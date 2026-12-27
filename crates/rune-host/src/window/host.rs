@@ -226,6 +226,8 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
     /// Before `win`: drops and releases any active shortcut grab, hook, tap, or Wayland inhibitor before `Win` drops.
     #[doc(hidden)] pub shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit,
+    /// Last `keyboard_layout_generation()` observed by this window once keycaps are read.
+    #[doc(hidden)] pub keyboard_layout_gen: Option<u64>,
     #[doc(hidden)] pub win: Option<Win>,
     #[doc(hidden)] pub gpu: Option<(Arc<Gpu>, Renderer)>,
     /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling

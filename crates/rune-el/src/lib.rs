@@ -329,7 +329,8 @@ pub use runtime::{
 pub use share::{Share, ShareError, ShareResult};
 pub use shortcuts::{
     DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, GlobalShortcutEvent, PhysicalKeyCode, Shortcut,
-    ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, modifier_keycaps,
+    ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, keyboard_layout_generation,
+    modifier_keycaps,
 };
 pub use states::{StateAccess, StateRef};
 pub use system_material::{

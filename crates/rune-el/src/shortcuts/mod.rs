@@ -2,7 +2,7 @@ pub mod double_tap;
 pub mod hold;
 pub mod keys;
 pub mod parse;
-pub use keys::{PhysicalKeyCode, modifier_keycaps};
+pub use keys::{PhysicalKeyCode, keyboard_layout_generation, modifier_keycaps};
 #[doc(hidden)] pub use keys::us_char;
 pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
 pub use hold::{GlobalShortcutEvent, ShortcutPhase};

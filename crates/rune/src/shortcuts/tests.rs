@@ -259,3 +259,100 @@ fn x11_numlock_keycodes_guards_zero_stride_and_u8_overflow() {
     let oversized_mods = vec![77u8; 32];
     assert_eq!(x11_numlock_mask(&[77], 1, &oversized_mods), 0x00ff);
 }
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")),
+))]
+#[test]
+fn shortcut_keycaps_follow_active_xkb_layout_and_generation() {
+    use winit::unix::xkb::{
+        XkbContext, XkbKeymap, XkbState, clear_active_layout, publish_keymap_layout,
+    };
+
+    const US_FR_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "us_fr" {
+            minimum = 8; maximum = 255;
+            <AE01> = 10;
+            <AE02> = 11;
+            <AD01> = 24;
+            <AD11> = 34;
+            <LFSH> = 50;
+            <SPCE> = 65;
+        };
+        xkb_types "us_fr" {
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "us_fr" {};
+        xkb_symbols "us_fr" {
+            name[group1] = "US";
+            name[group2] = "FR";
+            key <LFSH> { type = "ONE_LEVEL", [ Shift_L ] };
+            key <SPCE> { type = "ONE_LEVEL", [ space ] };
+            key <AE01> { type = "TWO_LEVEL", [ 1, exclam ], [ ampersand, 1 ] };
+            key <AE02> { type = "TWO_LEVEL", [ 2, at ], [ eacute, 2 ] };
+            key <AD01> { type = "TWO_LEVEL", [ q, Q ], [ a, A ] };
+            key <AD11> { type = "TWO_LEVEL", [ bracketleft, braceleft ], [ dead_circumflex, dead_diaeresis ] };
+            modifier_map Shift { <LFSH> };
+        };
+    };"#;
+
+    struct ClearGuard;
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            clear_active_layout();
+        }
+    }
+
+    let Some(context) = XkbContext::new() else {
+        assert!(std::env::var_os("CI").is_none(), "libxkbcommon.so must be loadable on Linux CI");
+        return;
+    };
+    let _labels = crate::labels::test_lock();
+    crate::set_labels(|_| None);
+    rune::ensure_el_hooks();
+    clear_active_layout();
+    let _clear = ClearGuard;
+
+    let parse = |s: &str| s.parse::<rune::Shortcut>().unwrap();
+    let mut seen = None;
+
+    // Without a loaded keymap, keycaps stay on US labels.
+    assert_eq!(parse("ctrl+1").keycaps(), ["Ctrl", "1"]);
+    let gen0 = rune::keyboard_layout_generation();
+    assert!(!rune_el::shortcuts::keys::poll_keyboard_layout_change(&mut seen));
+    assert_eq!(seen, Some(gen0));
+
+    let keymap = XkbKeymap::new_from_str(&context, US_FR_KEYMAP).expect("compile US/FR keymap");
+    let mut state = XkbState::new(&keymap).expect("create xkb state");
+    state.update_mask(0, 0, 0, 0, 0, 1);
+    assert!(publish_keymap_layout(&keymap, &state));
+
+    // Host poll observes the layout change once and advances the generation.
+    assert!(rune_el::shortcuts::keys::poll_keyboard_layout_change(&mut seen));
+    assert!(!rune_el::shortcuts::keys::poll_keyboard_layout_change(&mut seen));
+    assert_eq!(rune::keyboard_layout_generation(), gen0 + 1);
+
+    // AZERTY labels apply to keycaps(), while menu_keycaps(), named keys, and unmapped keys keep
+    // their canonical labels.
+    assert_eq!(parse("ctrl+1").keycaps(), ["Ctrl", "&"]);
+    assert_eq!(parse("ctrl+2").keycaps(), ["Ctrl", "É"]);
+    assert_eq!(parse("ctrl+q").keycaps(), ["Ctrl", "A"]);
+    assert_eq!(parse("ctrl+[").keycaps(), ["Ctrl", "^"]);
+    assert_eq!(parse("ctrl+k").keycaps(), ["Ctrl", "K"]);
+    assert_eq!(parse("ctrl+space").keycaps(), ["Ctrl", "Space"]);
+    assert_eq!(parse("ctrl+1").menu_keycaps(), ["Ctrl", "1"]);
+    assert_eq!(parse("ctrl+q").menu_keycaps(), ["Ctrl", "Q"]);
+
+    // Switching back to group 0 restores US labels and bumps generation again.
+    state.update_mask(0, 0, 0, 0, 0, 0);
+    assert!(publish_keymap_layout(&keymap, &state));
+    assert!(rune_el::shortcuts::keys::poll_keyboard_layout_change(&mut seen));
+    assert_eq!(parse("ctrl+1").keycaps(), ["Ctrl", "1"]);
+}

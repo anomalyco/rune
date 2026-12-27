@@ -1000,7 +1000,7 @@ pub use share::{Share, ShareError, ShareResult, SharedContent};
 #[cfg(feature = "full-runtime")]
 pub use shortcuts::{
     DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, GlobalShortcutEvent, PhysicalKeyCode, Shortcut,
-    ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, modifier_keycaps,
+    ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, keyboard_layout_generation, modifier_keycaps,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
@@ -1191,8 +1191,7 @@ fn init_rune_el_hooks_cold() {
     });
     #[cfg(feature = "text-full")]
     rune_el::text::segmenter::register_words_hook(crate::text::segmenter::words);
-    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-    rune_el::hooks::register_macos_shortcut_label(shortcuts::macos_shortcut_label);
+    shortcuts::register_layout_hooks();
     #[cfg(target_arch = "wasm32")]
     rune_el::hooks::register_web(rune_el::hooks::WebHooks {
         safe_area: platform::web::safe_area,

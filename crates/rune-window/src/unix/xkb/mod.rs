@@ -6,6 +6,7 @@
 
 pub mod compose;
 pub(crate) mod keymap;
+pub(crate) mod layout;
 pub(crate) mod state;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,9 @@ pub use self::keymap::XkbKeymap as Keymap;
 #[cfg(any(feature = "wayland", feature = "wayland-core"))]
 #[doc(hidden)]
 pub use self::keymap::read_keymap_fd_at;
+pub use self::layout::{active_key_label, active_layout_generation};
+#[doc(hidden)]
+pub use self::layout::{clear_active_layout, publish_keymap_layout};
 pub use self::state::XkbState;
 pub use self::state::XkbState as State;
 
@@ -202,6 +206,7 @@ pub(crate) struct KeyboardContext {
     pub(crate) core_keyboard_id: i32,
     state: Option<XkbState>,
     keymap: Option<XkbKeymap>,
+    keymap_id: u64,
     compose_state1: Option<XkbComposeState>,
     compose_state2: Option<XkbComposeState>,
     _compose_table: Option<XkbComposeTable>,
@@ -225,6 +230,7 @@ impl KeyboardContext {
             core_keyboard_id: 0,
             state: None,
             keymap: None,
+            keymap_id: 0,
             compose_state1,
             compose_state2,
             _compose_table: compose_table,
@@ -251,6 +257,7 @@ impl KeyboardContext {
             core_keyboard_id: 0,
             state: Some(state),
             keymap: Some(keymap),
+            keymap_id: layout::next_keymap_id(),
             compose_state1: Some(compose_state1),
             compose_state2: Some(compose_state2),
             _compose_table: Some(compose_table),
@@ -292,6 +299,16 @@ impl KeyboardContext {
         self.state.as_mut()
     }
 
+    /// Publishes the current keymap and effective layout group as this thread's active keycap
+    /// label snapshot, returning `true` when the resolved labels changed.
+    pub(crate) fn sync_active_layout(&self) -> bool {
+        if let (Some(keymap), Some(state)) = (self.keymap.as_ref(), self.state.as_ref()) {
+            layout::publish_active_layout(self.keymap_id, keymap, state)
+        } else {
+            false
+        }
+    }
+
     #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn keymap_mut(&mut self) -> Option<&mut XkbKeymap> {
         self.keymap.as_mut()
@@ -322,6 +339,8 @@ impl KeyboardContext {
         }
         self.state = Some(state);
         self.keymap = Some(keymap);
+        self.keymap_id = layout::next_keymap_id();
+        self.sync_active_layout();
         true
     }
 
@@ -383,6 +402,8 @@ impl KeyboardContext {
         if let (Some(keymap), Some(state)) = (keymap, state) {
             self.state = Some(state);
             self.keymap = Some(keymap);
+            self.keymap_id = layout::next_keymap_id();
+            self.sync_active_layout();
             true
         } else {
             false

@@ -209,18 +209,25 @@ pub fn clipboard_hook_registered() -> bool {
     crate::el::used::clipboard_used() || PLATFORM.get().is_some_and(|h| (h.clipboard_hook_registered)())
 }
 
-#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-static MACOS_SHORTCUT_LABEL: OnceLock<fn(&crate::Shortcut, &str) -> Option<String>> = OnceLock::new();
+static SHORTCUT_LABEL: OnceLock<fn(&crate::Shortcut, &str) -> Option<String>> = OnceLock::new();
+static KEYBOARD_LAYOUT_GENERATION: OnceLock<fn() -> u64> = OnceLock::new();
 
-#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-pub fn register_macos_shortcut_label(hook: fn(&crate::Shortcut, &str) -> Option<String>) {
-    MACOS_SHORTCUT_LABEL.get_or_init(|| hook);
+pub fn register_shortcut_label(hook: fn(&crate::Shortcut, &str) -> Option<String>) {
+    SHORTCUT_LABEL.get_or_init(|| hook);
 }
 
-#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 #[inline]
-pub fn macos_shortcut_label(shortcut: &crate::Shortcut, name: &str) -> Option<String> {
-    MACOS_SHORTCUT_LABEL.get().and_then(|h| h(shortcut, name))
+pub fn shortcut_label(shortcut: &crate::Shortcut, name: &str) -> Option<String> {
+    SHORTCUT_LABEL.get().and_then(|h| h(shortcut, name))
+}
+
+pub fn register_keyboard_layout_generation(hook: fn() -> u64) {
+    KEYBOARD_LAYOUT_GENERATION.get_or_init(|| hook);
+}
+
+#[inline]
+pub fn keyboard_layout_generation() -> u64 {
+    KEYBOARD_LAYOUT_GENERATION.get().map_or(0, |h| h())
 }
 
 static FOCUS_CLAIMS_MENU_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -165,8 +165,12 @@ Repeated key presses are consumed without registering again.
 `Shortcut` stores a `PhysicalKeyCode`. Parsing and Display use canonical US physical
 names; `keycaps()` is for display only. On the macOS main thread, printable labels
 use `TISCopyCurrentKeyboardLayoutInputSource` and `UCKeyTranslate` without changing
-the input source. Other platforms, background callers and unavailable layouts use
-US labels. Persist the canonical shortcut, not its translated keycaps.
+the input source. On Linux/BSD (Wayland and X11), printable labels use the active
+XKB keymap and layout group on the UI thread once loaded; on Windows, they use
+`MapVirtualKeyExW` for the calling thread's active layout. Other platforms,
+background callers and unavailable layouts use US labels.
+`keyboard_layout_generation()` advances when the active layout changes (and
+`keycaps()` tracks it automatically to refresh memos and open windows). Persist the canonical shortcut, not its translated keycaps.
 `menu_keycaps()` is the label a menu shows: the key the accelerator names on every
 layout (`cmd+b` is ⌘B on Dvorak, where `keycaps()` says ⌘X). Use it for menu items and
 hints of keys an app matches by character, `keycaps()` for global shortcuts.

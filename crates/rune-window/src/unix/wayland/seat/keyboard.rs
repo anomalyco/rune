@@ -275,6 +275,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 };
                 let gained_focus = win.lock().unwrap().add_seat_focus(seat_id.clone());
                 kb.focused_window = Some(window_id);
+                kb.xkb.sync_active_layout();
                 if gained_focus {
                     state.events_sink.push_window_event(WindowEvent::Focused(true), window_id);
                 }
@@ -393,6 +394,7 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                 match focused_window_id(&state.windows, &state.closed_flags, &mut kb.focused_window)
                 {
                     Some(window_id) => {
+                        kb.xkb.sync_active_layout();
                         seat.modifiers_pending = false;
                         state.events_sink.push_window_event(
                             WindowEvent::ModifiersChanged(Modifiers::from(seat.modifiers)),
