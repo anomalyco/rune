@@ -122,6 +122,9 @@ impl CanvasStyle {
     }
 }
 
+/// Predicate identifying companion DOM elements owned by a web canvas window.
+pub(crate) type OwnedFocusPredicate = Rc<RefCell<Option<Rc<dyn Fn(&EventTarget) -> bool>>>>;
+
 /// Owned DOM canvas state, style, listeners, observers, and rAF redraw handle.
 pub(crate) struct CanvasState {
     pub(crate) id: WindowId,
@@ -129,6 +132,7 @@ pub(crate) struct CanvasState {
     pub(crate) raw: HtmlCanvasElement,
     pub(crate) style: CanvasStyle,
     pub(crate) has_focus: Rc<Cell<bool>>,
+    pub(crate) owned_focus_target: OwnedFocusPredicate,
     pub(crate) prevent_default: Rc<Cell<bool>>,
     pub(crate) occlusion: super::turn_queue::WebOcclusionState,
     pub(crate) old_size: Cell<PhysicalSize<u32>>,
@@ -212,6 +216,7 @@ impl CanvasState {
             raw,
             style,
             has_focus: Rc::new(Cell::new(initially_focused)),
+            owned_focus_target: Rc::new(RefCell::new(None)),
             prevent_default: Rc::new(Cell::new(attrs.web.prevent_default)),
             occlusion: super::turn_queue::WebOcclusionState::default(),
             old_size: Cell::new(initial_size),
@@ -260,6 +265,9 @@ impl CanvasState {
     /// and removes owned backend DOM attributes (`data-raw-handle`, backend-added `tabindex`).
     pub(crate) fn remove_listeners(&mut self) {
         self.listeners.clear();
+        if let Ok(mut slot) = self.owned_focus_target.try_borrow_mut() {
+            *slot = None;
+        }
         self.resize_scale = None;
         self.intersection = None;
         self.dark_mode = None;

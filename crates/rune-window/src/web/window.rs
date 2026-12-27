@@ -321,6 +321,18 @@ impl WebWindow {
             }
         }
     }
+
+    pub(crate) fn web_set_owned_focus_target(
+        &self,
+        predicate: Option<Box<dyn Fn(&web_sys::EventTarget) -> bool>>,
+    ) {
+        if let Some(i) = self.inner()
+            && let Ok(canvas) = i.canvas.try_borrow()
+            && let Ok(mut slot) = canvas.owned_focus_target.try_borrow_mut()
+        {
+            *slot = predicate.map(Rc::from);
+        }
+    }
 }
 
 /// Builds a [`MonitorHandle`] from `window.screen` and `devicePixelRatio`.

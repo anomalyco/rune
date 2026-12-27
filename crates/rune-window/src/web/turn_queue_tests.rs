@@ -9,9 +9,9 @@ use std::rc::Rc;
 use super::enter_web_external_turn;
 use super::web_turn_queue::{
     DrainSchedule, MAX_CONSECUTIVE_MICROTASK_DRAINS, MicrotaskDrainBudget, TurnQueue,
-    WebLifecycleInput, WebLifecycleStep, WebOcclusionState, dedup_focus_change,
-    external_turn_depth, register_external_turn_wake_hook, should_defer_sync_wake,
-    step_web_lifecycle,
+    WebFocusAction, WebFocusInput, WebLifecycleInput, WebLifecycleStep, WebOcclusionState,
+    dedup_focus_change, external_turn_depth, register_external_turn_wake_hook,
+    should_defer_sync_wake, step_web_focus, step_web_lifecycle,
 };
 
 type MicrotaskQueue = RefCell<VecDeque<Box<dyn FnOnce()>>>;
@@ -109,19 +109,25 @@ impl MockRunner {
         self.wake_or_defer();
     }
 
-    fn fire_focus(self: &Rc<Self>) {
-        if dedup_focus_change(&self.has_focus, true) {
-            self.push_event(SimEvent::Focused(true));
+    fn fire_focus_input(self: &Rc<Self>, input: WebFocusInput) {
+        match step_web_focus(&self.has_focus, input) {
+            WebFocusAction::Unchanged => {}
+            WebFocusAction::Gained => self.push_event(SimEvent::Focused(true)),
+            WebFocusAction::Lost => {
+                if self.has_shift.replace(false) {
+                    self.push_event(SimEvent::ModifiersCleared);
+                }
+                self.push_event(SimEvent::Focused(false));
+            }
         }
     }
 
+    fn fire_focus(self: &Rc<Self>) {
+        self.fire_focus_input(WebFocusInput::CanvasFocus);
+    }
+
     fn fire_blur(self: &Rc<Self>) {
-        if dedup_focus_change(&self.has_focus, false) {
-            if self.has_shift.replace(false) {
-                self.push_event(SimEvent::ModifiersCleared);
-            }
-            self.push_event(SimEvent::Focused(false));
-        }
+        self.fire_focus_input(WebFocusInput::CanvasBlur { related_owned: false });
     }
 
     fn wake_or_defer(self: &Rc<Self>) {
@@ -753,4 +759,103 @@ fn web_lifecycle_non_persisted_pagehide_exits_without_occlusion_or_suspend() {
     assert!(!suspended.get());
     assert_eq!(step, WebLifecycleStep { sync_visibility: None, app_suspended: None, exit: true });
     assert_eq!(edge, None);
+}
+
+#[test]
+fn step_web_focus_preserves_focus_for_owned_companion_targets_and_blurs_on_exit() {
+    let has_focus = Cell::new(false);
+
+    // Canvas gains focus once; duplicate focus is a no-op.
+    assert_eq!(step_web_focus(&has_focus, WebFocusInput::CanvasFocus), WebFocusAction::Gained);
+    assert!(has_focus.get());
+    assert_eq!(step_web_focus(&has_focus, WebFocusInput::CanvasFocus), WebFocusAction::Unchanged);
+
+    // Focus moving canvas -> owned hidden text input (or a11y mirror / popup menu / clipboard)
+    // keeps window focus active with zero blur or refocus events.
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::CanvasBlur { related_owned: true }),
+        WebFocusAction::Unchanged,
+    );
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusOut { target_owned: true, related_owned: true }),
+        WebFocusAction::Unchanged,
+    );
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusIn { target_owned: true }),
+        WebFocusAction::Unchanged,
+    );
+    assert!(has_focus.get());
+
+    // Focus returning from owned input back to canvas stays focused with no duplicate Gained.
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusOut { target_owned: true, related_owned: true }),
+        WebFocusAction::Unchanged,
+    );
+    assert_eq!(step_web_focus(&has_focus, WebFocusInput::CanvasFocus), WebFocusAction::Unchanged);
+    assert!(has_focus.get());
+
+    // Focus leaving an owned companion input to a host element or sibling island blurs once.
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusOut { target_owned: true, related_owned: false }),
+        WebFocusAction::Lost,
+    );
+    assert!(!has_focus.get());
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusIn { target_owned: false }),
+        WebFocusAction::Unchanged,
+    );
+
+    // Unrelated host-to-host focus churn while unfocused does nothing.
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusOut { target_owned: false, related_owned: false }),
+        WebFocusAction::Unchanged,
+    );
+
+    // Direct focus into an owned companion element gains focus, and window blur clears it once.
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusIn { target_owned: true }),
+        WebFocusAction::Gained,
+    );
+    assert!(has_focus.get());
+    assert_eq!(step_web_focus(&has_focus, WebFocusInput::WindowBlur), WebFocusAction::Lost);
+    assert!(!has_focus.get());
+    assert_eq!(step_web_focus(&has_focus, WebFocusInput::WindowBlur), WebFocusAction::Unchanged);
+
+    // Fallback: if a focused owned node is removed without focusout and an unowned element gains
+    // focus, RootFocusIn { target_owned: false } still clears focus.
+    assert_eq!(step_web_focus(&has_focus, WebFocusInput::CanvasFocus), WebFocusAction::Gained);
+    assert_eq!(
+        step_web_focus(&has_focus, WebFocusInput::RootFocusIn { target_owned: false }),
+        WebFocusAction::Lost,
+    );
+    assert!(!has_focus.get());
+}
+
+#[test]
+fn held_modifiers_survive_canvas_to_owned_input_handoff_and_clear_on_real_blur() {
+    let runner = MockRunner::new(42, true);
+    runner.has_shift.set(true);
+
+    // Holding a modifier on canvas and focusing the app's hidden text input emits nothing.
+    runner.fire_focus_input(WebFocusInput::CanvasBlur { related_owned: true });
+    runner.fire_focus_input(WebFocusInput::RootFocusOut { target_owned: true, related_owned: true });
+    runner.fire_focus_input(WebFocusInput::RootFocusIn { target_owned: true });
+    assert!(runner.has_focus.get());
+    assert!(runner.has_shift.get(), "held modifier must survive canvas -> owned input focus move");
+    assert!(runner.log().is_empty());
+
+    // Returning focus to the canvas keeps the modifier held with no duplicate Focused(true).
+    runner.fire_focus_input(WebFocusInput::RootFocusOut { target_owned: true, related_owned: true });
+    runner.fire_focus();
+    assert!(runner.has_focus.get());
+    assert!(runner.has_shift.get());
+    assert!(runner.log().is_empty());
+
+    // Moving to an owned input and then leaving to an external element clears modifiers once.
+    runner.fire_focus_input(WebFocusInput::CanvasBlur { related_owned: true });
+    runner.fire_focus_input(WebFocusInput::RootFocusOut { target_owned: true, related_owned: false });
+    runner.fire_focus_input(WebFocusInput::WindowBlur);
+    assert!(!runner.has_focus.get());
+    assert!(!runner.has_shift.get());
+    assert_eq!(runner.log(), ["ModifiersCleared", "Focused(false)"]);
 }

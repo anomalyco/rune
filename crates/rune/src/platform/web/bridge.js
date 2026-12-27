@@ -921,19 +921,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(form, 'submit', event => event.preventDefault());
     const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
-    const syncMods = event => {
-        const basic = (event.shiftKey ? 1 : 0)
-            | (event.ctrlKey ? 2 : 0)
-            | (event.altKey ? 4 : 0)
-            | (event.metaKey ? 8 : 0);
-        const lockBits = event.pointerType === 'touch'
-            ? (h.modBits & ~15)
-            : (modState(event, 'CapsLock') ? 16 : 0)
-                | (modState(event, 'NumLock') ? 32 : 0)
-                | (modState(event, 'ScrollLock') ? 64 : 0)
-                | (modState(event, 'AltGraph') ? 128 : 0)
-                | (modState(event, 'Hyper') ? 256 : 0);
-        const bits = basic | lockBits;
+    const emitModsBits = bits => {
         if (bits === h.modBits) return;
         h.modBits = bits;
         if (sendFast) {
@@ -947,11 +935,27 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             });
         }
     };
+    const clearMods = () => { if (!h.disposed) emitModsBits(0); };
+    h.clearMods = clearMods;
+    const syncMods = event => {
+        const basic = (event.shiftKey ? 1 : 0)
+            | (event.ctrlKey ? 2 : 0)
+            | (event.altKey ? 4 : 0)
+            | (event.metaKey ? 8 : 0);
+        const lockBits = event.pointerType === 'touch'
+            ? (h.modBits & ~15)
+            : (modState(event, 'CapsLock') ? 16 : 0)
+                | (modState(event, 'NumLock') ? 32 : 0)
+                | (modState(event, 'ScrollLock') ? 64 : 0)
+                | (modState(event, 'AltGraph') ? 128 : 0)
+                | (modState(event, 'Hyper') ? 256 : 0);
+        emitModsBits(basic | lockBits);
+    };
     // Refresh modifiers from DOM events before winit's canvas listeners run: winit suppresses
     // ModifiersChanged on pointer/wheel when the canvas lacks focus (e.g. while a text field is
     // focused or in document mode) and emits KeyboardInput before ModifiersChanged.
     for (const name of ['pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout', 'wheel', 'keydown']) {
-        listen(window, name, event => { if (ownsTarget(rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
+        listen(window, name, event => { if (ownsFocusTarget(h, rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
     }
     const clearPendingHostTab = () => {
         h.pendingHostTabDir = null;
@@ -1450,12 +1454,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(window, 'pointerup', bubblePointerEnd, { passive: true });
     listen(window, 'pointercancel', bubblePointerEnd, { passive: true });
     listen(window, 'keyup', event => {
-        if (ownsTarget(event.target) && !(event.target === canvas && MOD_KEYS.includes(event.key))) syncMods(event);
+        const target = rawTarget(event);
+        if (ownsFocusTarget(h, target) && !(target === canvas && MOD_KEYS.includes(event.key))) syncMods(event);
     }, { capture: true, passive: true });
     // Let winit deliver a modifier key's own release on the canvas before clearing its flag so
     // on_physical_input handlers see the key-up first.
     listen(window, 'keyup', event => {
-        if (event.target === canvas && MOD_KEYS.includes(event.key)) syncMods(event);
+        if (rawTarget(event) === canvas && MOD_KEYS.includes(event.key)) syncMods(event);
     }, { passive: true });
     const resetClickThroughSession = () => {
         if (!h.clickThroughEmpty) return;
@@ -1520,7 +1525,20 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         send({ kind: 'fullscreen', active });
         reconcileKeyboardLock(h);
     };
-    listen(document, 'focusout', () => { if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); }); });
+    const onOwnedFocusOut = event => {
+        if (h.disposed || h.syncing) return;
+        const leaving = rawTarget(event);
+        if (!ownsFocusTarget(h, leaving)) return;
+        if (!ownsFocusTarget(h, blurTarget(h, event, leaving))) clearMods();
+    };
+    listen(document, 'focusout', event => {
+        onOwnedFocusOut(event);
+        if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); });
+    });
+    const focusShadow = canvasShadowRoot(canvas);
+    if (focusShadow && typeof focusShadow.addEventListener === 'function' && typeof focusShadow.removeEventListener === 'function') {
+        listen(focusShadow, 'focusout', onOwnedFocusOut);
+    }
     listen(document, 'fullscreenchange', onFullScreenChange);
     listen(document, 'webkitfullscreenchange', onFullScreenChange);
     if (isHandleFullScreen(h)) {
@@ -2199,7 +2217,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.pendingFieldBlur = true;
             queueMicrotask(checkFieldBlur);
         };
-        listen(field, 'blur', event => { if (isTempClipboard(event)) return; h.shift = false; onFieldLostFocus(event); });
+        listen(field, 'blur', event => {
+            if (isTempClipboard(event)) return;
+            h.shift = false;
+            if (!h.syncing && !ownsFocusTarget(h, blurTarget(h, event, field))) clearMods();
+            onFieldLostFocus(event);
+        });
         listen(field, 'focusout', onFieldLostFocus);
     }
     // When a Rune field or app-IME proxy is active, `keydown` leaves paste chords un-prevented so
@@ -2468,6 +2491,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         }
         if (shouldPreventKeydown(event, false, used, h.copyText)) event.preventDefault();
     });
+    listen(canvas, 'blur', event => {
+        if (h.disposed || h.syncing) return;
+        if (!ownsFocusTarget(h, blurTarget(h, event, canvas))) clearMods();
+    });
     if (h.preserveHostFocus) {
         listen(canvas, 'focus', event => {
             if (h.disposed) return;
@@ -2494,12 +2521,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(canvas, 'blur', event => {
             if (h.disposed || h.syncing) return;
             const related = event?.relatedTarget;
-            if (related && (ownsTarget(related) || isMenuTarget(h, related) || related.hasAttribute?.('data-rune-clipboard'))) return;
+            if (ownsFocusTarget(h, related)) return;
             queueMicrotask(() => {
                 if (h.disposed || h.syncing) return;
                 if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
                 const active = activeElementIn(h);
-                if (active && (ownsTarget(active) || isMenuTarget(h, active) || active.hasAttribute?.('data-rune-clipboard'))) return;
+                if (ownsFocusTarget(h, active)) return;
                 if (active && active !== document.body && active !== document.documentElement) h.priorHostFocus = null;
                 if (h.runeFocused && !h.key && !h.appIme && typeof h.menu?.done !== 'function') {
                     send({ kind: 'canvas_blur' });
@@ -3477,6 +3504,19 @@ function isMenuTarget(h, target) {
     return h.menu.menus.some(m => m.menu === target || (typeof Node === 'function' && target instanceof Node && m.menu.contains?.(target)));
 }
 
+export function ownsFocusTarget(h, target) {
+    if (!h || h.disposed || !target) return false;
+    return ownsBridgeTarget(h, target)
+        || isMenuTarget(h, target)
+        || !!target.hasAttribute?.('data-rune-clipboard');
+}
+
+function blurTarget(h, event, leaving) {
+    if (event?.relatedTarget != null) return event.relatedTarget;
+    const active = activeElementIn(h);
+    return active && active !== leaving ? active : null;
+}
+
 function isHostFocusable(h, el) {
     if (!el || el === document.body || el === document.documentElement) return false;
     if (ownsBridgeTarget(h, el) || isMenuTarget(h, el)) return false;
@@ -4324,8 +4364,6 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         top.menu.style.top = `${Math.min(maxT, Math.max(minT, box.top + y - dy))}px`;
     }
     if (h.preserveHostFocus) rememberHostFocus(h);
-    top.menu.focus({ preventScroll: true });
-    if (selected) top.focusRow(selected, false);
     const step = (level, by) => {
         const live = level.rows.filter(r => r.enabled);
         if (!live.length) return;
@@ -4363,6 +4401,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 && event.target && h.touchHandles.root.contains(event.target));
             if (outsideHost) h.priorHostFocus = null;
             answer(null, !outsideHost && !onTouchHandle);
+            if (outsideHost) h.clearMods?.();
         }
     };
     const onWindowBlur = () => answer(null, !h.preserveHostFocus);
@@ -4371,7 +4410,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     document.addEventListener('pointerdown', onDown, true);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', onResize);
-    h.menu = { menus, done: () => {
+    const menuEntry = { menus, done: () => {
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('pointerdown', onDown, true);
         window.removeEventListener('blur', onWindowBlur);
@@ -4379,6 +4418,10 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         for (const m of menus) m.menu.remove();
         menus.length = 0;
     } };
+    // Register h.menu before focusing so synchronous blur/focusout listeners see the menu as owned.
+    h.menu = menuEntry;
+    top.menu.focus({ preventScroll: true });
+    if (selected && h.menu === menuEntry) top.focusRow(selected, false);
     if (h.clickThroughEmpty) updateClickThrough(h, false);
 }
 
@@ -5601,7 +5644,9 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
             });
             el.addEventListener('blur', ev => {
-                if (h.disposed || h.syncing || h.key !== el._a11yPath) return;
+                if (h.disposed || h.syncing) return;
+                if (!ownsFocusTarget(h, blurTarget(h, ev, el))) h.clearMods?.();
+                if (h.key !== el._a11yPath) return;
                 if (ev?.relatedTarget?.hasAttribute?.('data-rune-clipboard')) return;
                 if (ev?.relatedTarget?._autoTextbox || ev?.relatedTarget === h.canvas) return;
                 h.send({ kind: 'field_blur', key: el._a11yPath });
@@ -7529,11 +7574,12 @@ function attachNativeViewLayerListeners(h, layer) {
         const related = event.relatedTarget;
         if (related && slot && (related === slot.clipEl || slot.clipEl.contains?.(related))) return;
         disarmNativeViewSentinels(h, id);
-        if (related && (ownsBridgeTarget(h, related) || isMenuTarget(h, related))) return;
+        if (ownsFocusTarget(h, related)) return;
+        if (!h.syncing && !ownsFocusTarget(h, blurTarget(h, event, event.target))) h.clearMods?.();
         queueMicrotask(() => {
             if (h.disposed || h.nvEntering || h.nvReclaiming) return;
             const active = activeElementIn(h);
-            if (active && (ownsBridgeTarget(h, active) || isMenuTarget(h, active))) return;
+            if (ownsFocusTarget(h, active)) return;
             if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
             h.send({ kind: 'native_view_focus', event: 'blurred', id });
         });

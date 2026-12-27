@@ -18279,3 +18279,153 @@ test('app-mode accessibility mirror clips containers with overflow:clip while pr
         }
     }
 });
+
+test('ownsFocusTarget covers owned companion DOM, isolates sibling islands, and preserves held modifiers across canvas-to-input handoffs', () => {
+    const { doc, win, canvas, events, h } = setup({ automation: true });
+    const canvasB = doc.createElement('canvas');
+    doc.body.append(canvasB);
+    const eventsB = [];
+    const hB = bridge.mount(canvasB, raw => { eventsB.push(JSON.parse(raw)); return true; }, true, false, false);
+    try {
+        // Populate a11y mirror (with automation textbox), focus proxy, popup menu, and temp clipboard.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/search', r: [0, 0, 120, 28], l: 'Search' },
+            { k: 'button', p: '#0/submit', r: [0, 32, 80, 28], t: 'Submit' },
+        ]));
+        const mirrorField = h.a11yNodes.get('input:#0/search');
+        const mirrorButton = h.a11yNodes.get('button:#0/submit');
+        assert.ok(mirrorField);
+        assert.ok(mirrorButton);
+        bridge.focusA11y(h, JSON.stringify({ p: '#0/btn', k: 'button', l: 'Go', r: [0, 0, 60, 24] }));
+        bridge.showMenu(h, JSON.stringify({ items: [{ id: 'copy', title: 'Copy' }] }), 10, 10, 120, false);
+        const menuEl = h.menu.menus[0].menu;
+        const menuRow = h.menu.menus[0].rows[0].row;
+        const clipboardField = doc.createElement('textarea');
+        clipboardField.setAttribute('data-rune-clipboard', '');
+        const hostInput = doc.createElement('input');
+        doc.body.append(hostInput);
+
+        // Owned targets return true.
+        for (const owned of [canvas, h.textarea, h.input, h.password, h.form, mirrorField, h.focusContainer, menuEl, menuRow, clipboardField]) {
+            assert.equal(bridge.ownsFocusTarget(h, owned), true);
+        }
+        // Unowned targets and sibling island targets return false.
+        for (const external of [null, undefined, hostInput, canvasB, hB.textarea, hB.input, hB.password, hB.a11y]) {
+            assert.equal(bridge.ownsFocusTarget(h, external), false);
+        }
+
+        bridge.hideMenu(h);
+        bridge.destroy(hB);
+        assert.equal(bridge.ownsFocusTarget(hB, canvasB), false, 'destroyed handle owns nothing');
+
+        // Hold Meta on canvas, then move focus from canvas -> hidden textarea and back.
+        // Neither transition may clear h.modBits or emit a mods-clear event.
+        canvas.focus();
+        events.length = 0;
+        win.dispatchEvent({ type: 'keydown', target: canvas, key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === true).length, 1);
+        events.length = 0;
+
+        h.textarea.inert = false;
+        h.textarea.focus();
+        assert.equal(h.modBits, 8, 'canvas -> textarea must keep held Meta');
+        assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+
+        // Temporary clipboard focus while on textarea must also keep held Meta.
+        h.textarea.dispatchEvent({ type: 'blur', relatedTarget: clipboardField });
+        assert.equal(h.modBits, 8, 'textarea -> data-rune-clipboard must keep held Meta');
+        assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+
+        // Returning textarea -> canvas keeps held Meta.
+        canvas.focus();
+        assert.equal(h.modBits, 8, 'textarea -> canvas must keep held Meta');
+        assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+
+        // Blurring canvas to an external host input clears held Meta and notifies Rust once.
+        hostInput.focus();
+        assert.equal(h.modBits, 0, 'canvas -> host input must clear held Meta');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Holding Meta while focused in textarea and blurring to host input also clears held Meta.
+        events.length = 0;
+        h.textarea.focus();
+        win.dispatchEvent({ type: 'keydown', target: h.textarea, key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        events.length = 0;
+        hostInput.focus();
+        assert.equal(h.modBits, 0, 'textarea -> host input must clear held Meta');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Real-browser window blur leaves document.activeElement on canvas with relatedTarget: null;
+        // held Meta must still clear.
+        canvas.focus();
+        win.dispatchEvent({ type: 'keydown', target: canvas, key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        events.length = 0;
+        canvas.dispatchEvent({ type: 'blur', relatedTarget: null });
+        assert.equal(h.modBits, 0, 'window blur with activeElement === canvas must clear held Meta');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Keyup inside a ShadowRoot (retargeted event.target, real inner node in composedPath) clears Meta.
+        events.length = 0;
+        h.textarea.focus();
+        win.dispatchEvent({ type: 'keydown', target: hostInput, composedPath: () => [h.textarea, hostInput], key: 'Meta', metaKey: true });
+        assert.equal(h.modBits, 8);
+        events.length = 0;
+        win.dispatchEvent({ type: 'keyup', target: hostInput, composedPath: () => [h.textarea, hostInput], key: 'Meta', metaKey: false });
+        assert.equal(h.modBits, 0, 'shadow DOM keyup must clear Meta via composedPath');
+        assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+
+        // Opening a popup menu while holding Meta on canvas or textarea preserves Meta across
+        // the synchronous blur, and releasing Meta while the menu has focus syncs back to 0.
+        for (const origin of [canvas, h.textarea]) {
+            origin.focus();
+            win.dispatchEvent({ type: 'keydown', target: origin, key: 'Meta', metaKey: true });
+            assert.equal(h.modBits, 8);
+            events.length = 0;
+            bridge.showMenu(h, JSON.stringify({ items: [{ id: 'paste', title: 'Paste' }] }), 10, 10, 120, false);
+            const openMenu = h.menu.menus[0].menu;
+            assert.equal(h.modBits, 8, 'opening popup menu must keep held Meta during synchronous blur');
+            assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+            win.dispatchEvent({ type: 'keyup', target: openMenu, key: 'Meta', metaKey: false });
+            assert.equal(h.modBits, 0, 'releasing Meta while popup menu is focused must clear h.modBits');
+            assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+            bridge.hideMenu(h);
+        }
+
+        // External focusout from non-field owned elements (popup menu, non-textbox a11y node,
+        // focusContainer, native view) clears held modifiers, while owned-to-owned keeps them.
+        const nvClip = doc.createElement('div');
+        nvClip.setAttribute('data-rune-native-view-id', '1');
+        const nvContainer = doc.createElement('div');
+        nvContainer.setAttribute('data-rune-native-view-container', '');
+        const nvInput = doc.createElement('input');
+        nvContainer.append(nvInput);
+        nvClip.append(nvContainer);
+        bridge.attachNativeView(h, '1', nvClip, nvContainer, false);
+        bridge.showMenu(h, JSON.stringify({ items: [{ id: 'cut', title: 'Cut' }] }), 10, 10, 120, false);
+        const blurMenu = h.menu.menus[0].menu;
+
+        for (const [label, ownedEl] of [
+            ['non-textbox a11y node', mirrorButton],
+            ['focusContainer', h.focusContainer],
+            ['native view', nvInput],
+            ['popup menu', blurMenu],
+        ]) {
+            win.dispatchEvent({ type: 'keydown', target: ownedEl, key: 'Meta', metaKey: true });
+            assert.equal(h.modBits, 8, `${label} keydown must record held Meta`);
+            events.length = 0;
+            doc.dispatchEvent({ type: 'focusout', target: ownedEl, relatedTarget: canvas });
+            assert.equal(h.modBits, 8, `${label} -> canvas must keep held Meta`);
+            assert.deepEqual(events.filter(e => e.kind === 'mods'), []);
+            doc.dispatchEvent({ type: 'focusout', target: ownedEl, relatedTarget: hostInput });
+            assert.equal(h.modBits, 0, `${label} -> host input must clear held Meta`);
+            assert.equal(events.filter(e => e.kind === 'mods' && e.meta === false).length, 1);
+        }
+        bridge.hideMenu(h);
+    } finally {
+        bridge.destroy(h);
+        bridge.destroy(hB);
+    }
+});
