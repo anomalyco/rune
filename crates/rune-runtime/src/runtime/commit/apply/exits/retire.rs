@@ -258,7 +258,7 @@ fn sanitize_retiring_secure_cold(old: &mut Node, text: &mut TextSystem, old_w: f
                 input.on_input_press = None;
                 input.field_menu = None;
                 if input.edit.focused { input.edit.focused = false; }
-                if input.edit.is_composing() { input.edit.cancel_composition(); }
+                if input.edit.is_composing() { if input.read_only { input.edit.cancel_composition(); } else { input.edit.finish_composition(); } }
                 if input.edit.is_secure() { input.edit.conceal(); }
                 if was_revealed && let Some(tn) = ex.text.as_mut() {
                     let spec = &mut tn.spec;

@@ -328,7 +328,23 @@ impl RuntimeCore {
         } else {
             let was_built = std::mem::replace(&mut self.tree.built, false);
             let saved_modal_scope = self.kbd.modal_scope.take();
+            let unmounted_composing = moved
+                && self.focused_input().is_none()
+                && old_path.as_deref().is_some_and(|old| {
+                    let old_view = self.tree.old_tree_view(&old_scratch, undo);
+                    old_view
+                        .old_slot_in_undo_by_path(old)
+                        .and_then(|i| old_view.old_node(i))
+                        .and_then(|n| n.input.as_deref())
+                        .is_some_and(|inp| inp.edit.is_composing())
+                });
             changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
+            if unmounted_composing {
+                self.edit.ime_empty_preedit = false;
+                self.kbd.clear_ime_key_up();
+                self.edit.ime_reset = true;
+                self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
+            }
             if let Some(link) = target_link {
                 match link { Some(k) => self.edit.set_link_focus(k), None => self.edit.blur_links() }
             } else if let Some(i) = self.focused_index() && self.tree.node(i).input.is_none() && !self.edit.link_focused(self.tree.node(i)) {
