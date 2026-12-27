@@ -86,13 +86,25 @@ fn note_commit_delta_clears_same_topo_on_structural_change() {
 
 #[test]
 fn patch_cur_topo_handles_parked_unparked_removed_inserted_and_unsynced() {
+    use crate::runtime::types::CommitUndo;
+
     let mut tree = TreeState::new();
-    tree.ensure_slot_len(5);
-    tree.topo[0] = link(1, 3, TOPO_NONE, TOPO_NONE);
-    tree.topo[1] = link(TOPO_NONE, TOPO_NONE, TOPO_NONE, 3);
-    tree.topo[2] = SlotTopo::EMPTY; // parked
-    tree.topo[3] = link(TOPO_NONE, TOPO_NONE, 1, TOPO_NONE); // unparked
-    tree.topo[4] = SlotTopo::EMPTY; // removed
+    let mut undo = CommitUndo::default();
+    let mut setup = CommitDelta::default();
+    for slot in 0..5 {
+        tree.insert_slot(slot, test_node((slot + 1) as u64, None, false), None, &mut undo, &mut setup);
+    }
+    for child in 1..5 {
+        tree.attach_child_tail(0, child, &mut undo, &mut setup);
+    }
+    tree.set_root_slot(Some(0));
+    tree.stage_park_subtree(&[2], &[2], &mut undo, &mut setup); // parked
+    tree.remove_slot(4, &mut undo, &mut setup); // removed
+    assert_eq!(tree.topo[0], link(1, 3, TOPO_NONE, TOPO_NONE));
+    assert_eq!(tree.topo[1], link(TOPO_NONE, TOPO_NONE, TOPO_NONE, 3));
+    assert_eq!(tree.topo[2], SlotTopo::EMPTY);
+    assert_eq!(tree.topo[3], link(TOPO_NONE, TOPO_NONE, 1, TOPO_NONE)); // unparked
+    assert_eq!(tree.topo[4], SlotTopo::EMPTY);
 
     let mut cur = vec![link(9, 9, 9, 9); 5];
     let delta = CommitDelta {
@@ -113,7 +125,10 @@ fn patch_cur_topo_handles_parked_unparked_removed_inserted_and_unsynced() {
     assert_eq!(cur, tree.topo);
 
     // Re-insertion after removal in the same delta restores `src[slot]`.
-    tree.topo[4] = link(TOPO_NONE, TOPO_NONE, 3, TOPO_NONE);
+    tree.insert_slot(4, test_node(6, None, false), None, &mut undo, &mut setup);
+    tree.attach_child_tail(0, 4, &mut undo, &mut setup);
+    tree.nodes_changed();
+    tree.mark_topo_synced();
     let reinsert = CommitDelta { removed: vec![4], inserted: vec![4], ..Default::default() };
     assert!(keep_topo::patch_cur_topo(&mut cur, &tree, &reinsert));
     assert_eq!(cur[4], tree.topo[4]);
@@ -121,9 +136,16 @@ fn patch_cur_topo_handles_parked_unparked_removed_inserted_and_unsynced() {
 
 #[test]
 fn sync_cur_topo_patches_across_two_frame_swap_and_falls_back() {
+    use crate::runtime::types::CommitUndo;
+
     let mut tree = TreeState::new();
+    let mut undo = CommitUndo::default();
+    let mut setup = CommitDelta::default();
     tree.ensure_slot_len(4);
-    tree.topo[0] = link(1, 1, TOPO_NONE, TOPO_NONE);
+    tree.insert_slot(0, test_node(1, None, false), None, &mut undo, &mut setup);
+    tree.insert_slot(1, test_node(2, None, false), None, &mut undo, &mut setup);
+    tree.attach_child_tail(0, 1, &mut undo, &mut setup);
+    tree.set_root_slot(Some(0));
     tree.mark_topo_synced();
     let g0 = tree.nodes_gen();
 
@@ -135,11 +157,10 @@ fn sync_cur_topo_patches_across_two_frame_swap_and_falls_back() {
     keep.cur_nodes_gen = Some(g0);
 
     // Frame N-1: G0 -> G1 inserts slot 2.
+    tree.insert_slot(2, test_node(3, None, false), None, &mut undo, &mut setup);
+    tree.attach_child_tail(0, 2, &mut undo, &mut setup);
     tree.nodes_changed();
     let g1 = tree.nodes_gen();
-    tree.topo[0] = link(1, 2, TOPO_NONE, TOPO_NONE);
-    tree.topo[1] = link(TOPO_NONE, TOPO_NONE, TOPO_NONE, 2);
-    tree.topo[2] = link(TOPO_NONE, TOPO_NONE, 1, TOPO_NONE);
     tree.mark_topo_synced();
     let d01 = CommitDelta { topo_changed: vec![0, 1], inserted: vec![2], ..Default::default() };
     keep.note_commit_delta(g0, g1, 4, &d01, 0);
@@ -152,11 +173,9 @@ fn sync_cur_topo_patches_across_two_frame_swap_and_falls_back() {
     keep.cur_nodes_gen = Some(g1);
 
     // Frame N: G1 -> G2 parks slot 1 and updates slot 0/2; cur_topo holds G0 after swap.
+    tree.stage_park_subtree(&[1], &[1], &mut undo, &mut setup);
     tree.nodes_changed();
     let g2 = tree.nodes_gen();
-    tree.topo[0] = link(2, 2, TOPO_NONE, TOPO_NONE);
-    tree.topo[1] = SlotTopo::EMPTY;
-    tree.topo[2] = link(TOPO_NONE, TOPO_NONE, TOPO_NONE, TOPO_NONE);
     tree.mark_topo_synced();
     let d12 = CommitDelta { topo_changed: vec![0, 2], parked: vec![1], ..Default::default() };
     keep.note_commit_delta(g1, g2, 4, &d12, 0);
@@ -192,9 +211,10 @@ fn sync_cur_topo_patches_across_two_frame_swap_and_falls_back() {
     assert_eq!(keep.cur_topo, tree.topo);
 
     // Gap (no note_commit_delta) and truncation fall back to full copy.
+    tree.remove_slot(2, &mut undo, &mut setup);
     tree.truncate_slots_for_test(3);
     let g4 = tree.nodes_gen();
-    tree.topo[0] = SlotTopo::EMPTY;
+    assert_eq!(tree.topo[0], SlotTopo::EMPTY);
     tree.mark_topo_synced();
     swap_topos(&mut keep);
     keep_topo::sync_cur_topo(&mut keep, &tree, g4);
