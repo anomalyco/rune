@@ -432,6 +432,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 "SPIR-V: workgroup type nesting exceeded maximum depth ({MAX_COMPOSITE_DEPTH})"
             )));
         }
+        self.charge_composite_expand()?;
         if !type_contains_atomic(self.b.module, ty)? {
             let zero = self.zero_value(ty)?;
             push_inst(&mut self.body, OP_STORE, &[ptr_id, zero.id]);

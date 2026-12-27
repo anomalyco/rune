@@ -8,8 +8,9 @@ use std::fmt::{self, Write as _};
 use super::{GlobalSlot, MslWriter};
 use super::bindings::{FnScope, ReachabilityWalker, ResolvedGlobals};
 use super::ext_sizes::{RtaAlias, scalar_of_type};
-use super::helpers::{LoopFrame, entry_stage, msl_ident, msl_uniform_array_wrap};
+use super::helpers::{LoopFrame, entry_stage, msl_ident, msl_scalar, msl_uniform_array_wrap};
 use super::stage_in::RetWrap;
+use crate::WgslError;
 use crate::ast::{AddressSpace, Expr, FnDecl, Stmt, StructDecl, TemplateArg, TypeExpr};
 use crate::check::{GlobalBindingInfo, Scalar, Type, ValidatedModule};
 
@@ -649,5 +650,120 @@ impl<'a> MslWriter<'a> {
             ));
         }
         None
+    }
+}
+
+/// Maximum AST/type nodes expanded while emitting compute `var<workgroup>` zero-initialization,
+/// preventing exponential output blowup on shared struct DAGs (arrays emit a loop, costing 1 node).
+const MAX_WORKGROUP_ZERO_INIT_NODES: usize = 8_192;
+const MAX_WORKGROUP_ZERO_INIT_DEPTH: usize = 64;
+
+impl MslWriter<'_> {
+    pub(super) fn write_workgroup_prologue(&mut self, workgroups: &[(String, Type)], li: Option<&str>) {
+        if self.emit_error.borrow().is_some() {
+            return;
+        }
+        let mut targets = Vec::with_capacity(workgroups.len());
+        for (name, ty) in workgroups {
+            let ptr = self.wg_ptr_names[name.as_str()].clone();
+            let base = self.module_ident(name);
+            let msl_ty = self.msl_type_resolved(ty);
+            let target = if self.param_names.contains(&base) {
+                if !self.locals.contains_key(name) {
+                    let alias = self.alloc_numbered(&format!("_rune_wg_{name}"));
+                    self.param_names.insert(alias.clone());
+                    self.renames.insert(name.clone(), alias.clone());
+                    writeln!(self.out, "    threadgroup {msl_ty}& {alias} = *{ptr};").ok();
+                    alias
+                } else {
+                    format!("(*{ptr})")
+                }
+            } else {
+                self.param_names.insert(base.clone());
+                writeln!(self.out, "    threadgroup {msl_ty}& {base} = *{ptr};").ok();
+                base
+            };
+            self.wg_arg_names.insert(name.clone(), target.clone());
+            targets.push(target);
+        }
+        if let Some(li_name) = li {
+            let mut budget = MAX_WORKGROUP_ZERO_INIT_NODES;
+            writeln!(self.out, "    if ({li_name} == 0u) {{").ok();
+            for (target, (_, ty)) in targets.iter().zip(workgroups) {
+                if !self.write_zero_init_target(target, ty, 2, 0, &mut budget) {
+                    break;
+                }
+            }
+            writeln!(self.out, "    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);").ok();
+        }
+    }
+
+    fn write_zero_init_target(
+        &mut self,
+        target: &str,
+        ty: &Type,
+        indent: usize,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 || depth > MAX_WORKGROUP_ZERO_INIT_DEPTH {
+            let mut slot = self.emit_error.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(WgslError::msg(
+                    "MSL: workgroup zero-initialization exceeded maximum expansion budget",
+                ));
+            }
+            return false;
+        }
+        *budget -= 1;
+        let pad = Indent(indent);
+        match ty {
+            Type::Atomic(s) => {
+                let z = if *s == Scalar::I32 { "0" } else { "0u" };
+                writeln!(self.out, "{pad}atomic_store_explicit(&({target}), {z}, memory_order_relaxed);").ok();
+            }
+            Type::Scalar(s) => {
+                let z = match s {
+                    Scalar::Bool => "false",
+                    Scalar::I32 => "0",
+                    Scalar::U32 => "0u",
+                    Scalar::F16 => "0.0h",
+                    Scalar::F32 => "0.0f",
+                };
+                writeln!(self.out, "{pad}{target} = {z};").ok();
+            }
+            Type::Vec(n, Scalar::Bool) => {
+                writeln!(self.out, "{pad}{target} = bool{n}(false);").ok();
+            }
+            Type::Vec(n, s) => {
+                writeln!(self.out, "{pad}{target} = {}{n}(0);", msl_scalar(*s)).ok();
+            }
+            Type::Mat(c, r, s) => {
+                let z = if *s == Scalar::F16 { "0.0h" } else { "0.0f" };
+                writeln!(self.out, "{pad}{target} = {}{c}x{r}({z});", msl_scalar(*s)).ok();
+            }
+            Type::Array { elem, len: Some(n), .. } => {
+                let idx = self.alloc_numbered("_rune_zi");
+                writeln!(self.out, "{pad}for (uint {idx} = 0u; {idx} < {n}u; {idx}++) {{").ok();
+                if !self.write_zero_init_target(&format!("{target}[{idx}]"), elem, indent + 1, depth + 1, budget) {
+                    return false;
+                }
+                writeln!(self.out, "{pad}}}").ok();
+            }
+            Type::Struct(sn) => {
+                let Some(fields) = self.module.struct_layout(sn).map(|sl| {
+                    sl.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect::<Vec<_>>()
+                }) else {
+                    return true;
+                };
+                for (fname, fty) in &fields {
+                    if !self.write_zero_init_target(&format!("{target}.{}", msl_ident(fname)), fty, indent, depth + 1, budget) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 }

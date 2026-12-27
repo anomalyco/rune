@@ -228,7 +228,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if let Type::Vec(n, _) = *ty {
             let tid = self.b.intern_type(SpvType::Vec(n, s))?;
             let elems = [c; 4];
-            Ok(self.emit_composite(tid, &elems[..usize::from(n)]))
+            self.emit_composite(tid, &elems[..usize::from(n)])
         } else {
             Ok(c)
         }

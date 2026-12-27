@@ -374,3 +374,98 @@ fn invalid_switch_selector_returns_error_cleanly() {
         .expect_err("over-deep switch selector must fail cleanly");
     assert!(err.to_string().contains("depth"), "unexpected error: {err}");
 }
+
+#[test]
+fn private_const_dag_is_memoized_and_deduplicated() {
+    let levels = 13;
+    let mut wgsl = String::from(
+        "struct S0 { a: f32, b: f32, c: f32, d: f32 }\nconst c0 = S0(1.0, 2.0, 3.0, 4.0);\n",
+    );
+    for i in 1..=levels {
+        let p = i - 1;
+        wgsl.push_str(&format!(
+            "struct S{i} {{ a: S{p}, b: S{p}, c: S{p}, d: S{p} }}\nconst c{i} = S{i}(c{p}, c{p}, c{p}, c{p});\n"
+        ));
+    }
+    wgsl.push_str(&format!(
+        "var<private> p: S{levels} = c{levels};\n@compute @workgroup_size(1) fn main() {{ _ = p; }}\n"
+    ));
+    let spv = compile_to_spv(&wgsl, &SpvOptions::default()).expect("memoized const DAG");
+    assert!(spv.len() < 2_000, "expected compact SPIR-V, got {} words", spv.len());
+}
+
+#[test]
+fn struct_dag_expansion_is_bounded_and_const_null_is_linear() {
+    let mut u32_dag = String::from("struct S0 { x: u32 }\n");
+    for i in 1..=28 {
+        let p = i - 1;
+        u32_dag.push_str(&format!("struct S{i} {{ a: S{p}, b: S{p} }}\n"));
+    }
+    // Block struct load exceeds expansion budget instead of blowing up.
+    let load_src = format!(
+        "{u32_dag}@group(0) @binding(0) var<storage, read> buf: S28;\n@compute @workgroup_size(1) fn main() {{ let v = buf; _ = v; }}\n"
+    );
+    assert!(compile_to_spv(&load_src, &SpvOptions::default()).is_err());
+
+    // Private zero-init uses DAG-safe nullability check and emits a compact OpConstantNull.
+    let null_src = format!(
+        "{u32_dag}var<private> p: S28 = S28();\n@compute @workgroup_size(1) fn main() {{ _ = p; }}\n"
+    );
+    let null_spv = compile_to_spv(&null_src, &SpvOptions::default()).expect("S28 const null");
+    assert!(null_spv.len() < 2_000, "expected compact SPIR-V, got {} words", null_spv.len());
+
+    // Atomic workgroup zero-init exceeds expansion budget.
+    let mut atomic_dag = String::from("struct S0 { x: atomic<u32> }\n");
+    for i in 1..=28 {
+        let p = i - 1;
+        atomic_dag.push_str(&format!("struct S{i} {{ a: S{p}, b: S{p} }}\n"));
+    }
+    let leaf = format!("w{}.x", ".a".repeat(28));
+    let wg_src = format!(
+        "{atomic_dag}var<workgroup> w: S28;\n@compute @workgroup_size(1) fn main() {{ _ = atomicLoad(&{leaf}); }}\n"
+    );
+    assert!(compile_to_spv(&wg_src, &SpvOptions::default()).is_err());
+
+    // Storage struct store with large array leaf exceeds expansion budget.
+    let mut arr_dag = String::from("struct S0 { x: array<u32, 65> }\n");
+    for i in 1..=20 {
+        let p = i - 1;
+        arr_dag.push_str(&format!("struct S{i} {{ a: S{p}, b: S{p} }}\n"));
+    }
+    let store_src = format!(
+        "{arr_dag}@group(0) @binding(0) var<storage, read_write> buf: S20;\n@compute @workgroup_size(1) fn main() {{ buf = S20(); }}\n"
+    );
+    assert!(compile_to_spv(&store_src, &SpvOptions::default()).is_err());
+}
+
+#[test]
+fn wide_struct_and_word_count_overflow_are_rejected() {
+    let mut buf = Vec::new();
+    let max_tail = vec![1u32; usize::from(u16::MAX) - 3];
+    assert!(super::layout::try_push_inst_parts(&mut buf, OP_COMPOSITE_CONSTRUCT, &[2, 3], &max_tail).is_ok());
+    assert_eq!(buf[0] >> 16, u32::from(u16::MAX));
+
+    let too_wide = vec![1u32; usize::from(u16::MAX) - 2];
+    assert!(super::layout::try_push_inst_parts(&mut buf, OP_COMPOSITE_CONSTRUCT, &[2, 3], &too_wide).is_err());
+
+    let mut wgsl = String::with_capacity(65_535 * 14);
+    wgsl.push_str("struct Wide {\n");
+    for i in 0..65_535 {
+        wgsl.push_str(&format!("f{i}: u32,\n"));
+    }
+    wgsl.push_str("}\n@group(0) @binding(0) var<storage, read> buf: Wide;\n@compute @workgroup_size(1) fn main() { let v = buf; _ = v; }\n");
+    assert!(compile_to_spv(&wgsl, &SpvOptions::default()).is_err());
+}
+
+#[test]
+fn nested_fixed_array_product_uses_loops_instead_of_unrolling() {
+    let wgsl = "\
+@group(0) @binding(0) var<storage, read_write> buf: array<array<array<array<u32, 64>, 64>, 64>, 64>;
+@compute @workgroup_size(1) fn main() {
+    let v = buf;
+    buf = v;
+}
+";
+    let spv = compile_to_spv(wgsl, &SpvOptions::default()).expect("nested array copy");
+    assert!(spv.len() < 10_000, "expected loop-backed copy, got {} words", spv.len());
+}

@@ -608,3 +608,42 @@ fn sum_arrays() -> u32 {
     }
     verify_msl_with_xcrun("issue_9173_hoisted_inferred_arrays", &out.source);
 }
+
+#[test]
+fn deeply_nested_builtin_calls_compile_without_exponential_blowup() {
+    let n = 45;
+    for (open, close) in [
+        ("abs(", ")"),
+        ("sign(", ")"),
+        ("min(", ", 1.0)"),
+        ("max(", ", 0.0)"),
+        ("clamp(", ", 0.0, 1.0)"),
+        ("sin(", ")"),
+    ] {
+        let expr = format!("{}a{}", open.repeat(n), close.repeat(n));
+        let wgsl = format!(
+            "@compute @workgroup_size(1) fn main() {{ let a: f32 = 1.0; let b = {expr}; _ = b; }}"
+        );
+        let out = compile_to_msl(&wgsl, &MslOptions::default())
+            .expect("nested builtin call should compile");
+        assert!(!out.source.is_empty());
+    }
+}
+
+#[test]
+fn workgroup_zero_init_rejects_exponential_struct_dag() {
+    let mut wgsl = String::from("struct S0 { x: u32 }\n");
+    for i in 1..=28 {
+        let p = i - 1;
+        wgsl.push_str(&format!("struct S{i} {{ a: S{p}, b: S{p} }}\n"));
+    }
+    let big = format!(
+        "{wgsl}var<workgroup> w: S28;\n@compute @workgroup_size(1) fn main() {{ _ = w.a; }}\n"
+    );
+    assert!(compile_to_msl(&big, &MslOptions::default()).is_err());
+
+    let small = format!(
+        "{wgsl}var<workgroup> w: S3;\n@compute @workgroup_size(1) fn main() {{ _ = w.a; }}\n"
+    );
+    assert!(compile_to_msl(&small, &MslOptions::default()).is_ok());
+}

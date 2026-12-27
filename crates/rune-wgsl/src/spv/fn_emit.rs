@@ -70,6 +70,7 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) ret_ty: Type,
     pub(super) output_sink: OutputSink,
     pub(super) terminated: bool,
+    pub(super) composite_budget: usize,
     loop_stack: Vec<(u32, u32)>, // (merge_label, continue_label)
 }
 
@@ -97,6 +98,9 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     }
     let spv_ret = b.spv_type_for(&ret_ty, false)?;
     let ret_ty_id = b.intern_type(spv_ret.clone())?;
+    if spv_param_tys.len() > layout::MAX_COMPOSITE_CONSTITUENTS as usize {
+        return Err(WgslError::msg(format!("SPIR-V: function '{}' exceeds maximum parameter count", f.name)));
+    }
     let fn_ty_id = b.intern_type(SpvType::Fn(Box::new(spv_ret), spv_param_tys.clone()))?;
     let fn_id = b.alloc_id();
     b.helper_fns.insert(f.name.clone(), (fn_id, ret_ty.clone(), param_tys.clone()));
@@ -138,6 +142,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         ret_ty,
         output_sink: OutputSink::None,
         terminated: false,
+        composite_budget: layout::MAX_COMPOSITE_EXPAND_NODES,
         loop_stack: Vec::new(),
     };
     ctx.emit_block(&f.body)?;
@@ -200,7 +205,7 @@ pub(crate) fn emit_entry_point(
             }
             let st_id = b.intern_type(SpvType::Struct { name: sn.clone(), mode: StructLayoutMode::Plain })?;
             let composed = b.alloc_id();
-            push_inst_parts(&mut preload, OP_COMPOSITE_CONSTRUCT, &[st_id, composed], &field_vals);
+            layout::try_push_inst_parts(&mut preload, OP_COMPOSITE_CONSTRUCT, &[st_id, composed], &field_vals)?;
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: composed, ty: pt }));
         } else {
             let io = ep_info.as_ref().and_then(|e| e.inputs.get(idx));
@@ -318,6 +323,7 @@ pub(crate) fn emit_entry_point(
         ret_ty,
         output_sink,
         terminated: false,
+        composite_budget: layout::MAX_COMPOSITE_EXPAND_NODES,
         loop_stack: Vec::new(),
     };
     if let Some((li_val, wg_globals)) = wg_init {
