@@ -822,7 +822,7 @@ impl RuneWindowDelegate {
             self.ivars().initial_active.set(true);
             // SAFETY: `_mtm` proves main-thread execution.
             let app = unsafe { NSApplication::shared_application() };
-            app.activate_ignoring_other_apps(true);
+            app.activate();
             self.window().make_key_and_order_front(None);
         }
     }

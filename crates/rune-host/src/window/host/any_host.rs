@@ -177,6 +177,10 @@ impl AnyHost for Host {
             main: self.keeps_loop,
         }
     }
+    #[cfg(target_os = "macos")]
+    fn is_on_active_space(&self) -> bool {
+        self.shown_win().is_some_and(|w| crate::platform::reopen::is_on_active_space(&w.window))
+    }
 
     fn wake_deadline(&self) -> Option<Instant> {
         if self.gpu_loss_failed() { return None; }

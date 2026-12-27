@@ -326,6 +326,9 @@ use super::*;
     fn key(&self) -> Option<&str> { None }
     /// How reopening the app sees it; overlays never come back.
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate { Default::default() }
+    /// Whether this host's shown window sits on the currently active macOS Space.
+    #[cfg(target_os = "macos")]
+    fn is_on_active_space(&self) -> bool { false }
     /// Runs `App::on_reopen` as an update; true when it handled the reopen.
     fn reopen_hook(&mut self, _event_loop: &ActiveEventLoop, _has_visible_windows: bool) -> bool { false }
     /// Whether this live host has `App::on_power` registered (overlays return false).

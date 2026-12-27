@@ -43,16 +43,47 @@ use std::sync::atomic::{AtomicU64, Ordering};
         .or_else(|| indexed().find(|(_, w)| w.main).map(|(i, _)| i))
 }
 
+/// The already-visible window to raise when a reopen arrives while a window shows: prefers the
+/// most recently focused (`focus_order`) reopenable visible window on the active Space, then any
+/// reopenable visible window on the active Space, then falls back to the same order across all
+/// Spaces so a window on another Space still comes forward.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[doc(hidden)] pub fn visible_target(
+    windows: &[Candidate],
+    focus_order: &[usize],
+    mut on_active_space: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    let is_visible = |i: usize| windows.get(i).is_some_and(|w| w.reopenable && w.visible);
+    let ordered = focus_order
+        .iter()
+        .copied()
+        .chain((0..windows.len()).filter(|i| !focus_order.contains(i)));
+    let mut fallback = None;
+    for i in ordered {
+        if !is_visible(i) { continue; }
+        if fallback.is_none() { fallback = Some(i); }
+        if on_active_space(i) { return Some(i); }
+    }
+    fallback
+}
+
+/// Whether `applicationShouldHandleReopen:hasVisibleWindows:` should synchronously request app
+/// activation while the Dock click's cooperative-activation context is active.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[inline]
+#[doc(hidden)] pub const fn should_activate_on_reopen(accessory: bool, quitting: bool) -> bool {
+    !accessory && !quitting
+}
+
 static HIDES: AtomicU64 = AtomicU64::new(0);
 
 /// A number larger than every earlier one, for the order windows hid in.
 #[doc(hidden)] pub fn stamp() -> u64 { HIDES.fetch_add(1, Ordering::Relaxed) + 1 }
 
 /// What the reopen method answers AppKit: whether AppKit should run its own reopen handling.
-/// When AppKit sees a visible window its handling changes nothing, and the activation that
-/// came with the reopen already brought the app forward, to the window's Space; so it goes
-/// ahead. Otherwise Rune brings the window back itself, unless the event never reached Rune's
-/// loop (it has exited), when AppKit still restores what it can.
+/// When AppKit sees a visible window its handling goes ahead while Rune also activates and raises
+/// the frontmost visible window. Otherwise Rune brings the window back itself, unless the event
+/// never reached Rune's loop (it has exited), when AppKit still restores what it can.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[doc(hidden)] pub fn appkit_handles(sent: bool, appkit_sees_visible: bool) -> bool { !sent || appkit_sees_visible }
 
@@ -146,7 +177,9 @@ thread_local! {
 }
 
 #[cfg(target_os = "macos")]
-#[doc(hidden)] pub use mac::{accessory, apply_app_hide, front, hide, install, unhide};
+#[doc(hidden)] pub use mac::{
+    accessory, activate, apply_app_hide, front, hide, install, is_on_active_space, unhide,
+};
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -163,8 +196,32 @@ mod mac {
                     eprintln!("rune: reopen callback panicked");
                     false
                 });
+            // Request activation synchronously inside `applicationShouldHandleReopen:` while
+            // the Dock's reopen Apple event still carries macOS 14+ cooperative activation.
+            if sent
+                && super::should_activate_on_reopen(
+                    accessory(),
+                    crate::quit::quitting() || crate::quit::cleanup::has_pending_quit(),
+                )
+            {
+                activate();
+            }
             super::appkit_handles(sent, visible)
         })));
+    }
+
+    /// Activates the app using `-[NSApplication activate]` (macOS 14+), falling back to
+    /// `activateIgnoringOtherApps:` on older macOS releases.
+    #[doc(hidden)] pub fn activate() {
+        if !NSThread::is_main_thread() { return; }
+        // SAFETY: verified main thread above.
+        unsafe { NSApplication::shared_application() }.activate();
+    }
+
+    /// Whether `window` sits on the currently active macOS Space.
+    #[doc(hidden)] pub fn is_on_active_space(window: &winit::window::Window) -> bool {
+        if !NSThread::is_main_thread() { return false; }
+        crate::platform::macos::ns_window(window).is_some_and(|w| w.is_on_active_space())
     }
 
     /// The app has no Dock icon now (`App::accessory`, `AppHandle::set_dock_icon(false)`).
@@ -208,8 +265,7 @@ mod mac {
     /// also works while the window is still deminiaturizing.
     #[doc(hidden)] pub fn front(window: &winit::window::Window) {
         if !NSThread::is_main_thread() { return; }
-        // SAFETY: verified main thread above.
-        unsafe { NSApplication::shared_application() }.activate_ignoring_other_apps(true);
+        activate();
         if let Some(window) = crate::platform::macos::ns_window(window) {
             window.make_key_and_order_front(None);
         }
@@ -264,6 +320,40 @@ mod tests {
         assert!(appkit_handles(true, true), "a window shows: AppKit's handling, which changes nothing");
         assert!(!appkit_handles(true, false), "none shows: Rune's");
         assert!(appkit_handles(false, false), "the loop is gone: AppKit's");
+    }
+
+    #[test]
+    fn visible_target_prefers_most_recently_focused_on_active_space() {
+        let windows = [window(true, None), window(true, None), window(true, None)];
+        // Both on the active Space: most recently focused wins.
+        assert_eq!(visible_target(&windows, &[2, 0, 1], |_| true), Some(2));
+        // Slot 2 was focused last on another Space; slot 1 is on the active Space.
+        assert_eq!(visible_target(&windows, &[2, 1, 0], |i| i == 1), Some(1));
+        // Unlisted active-Space window still beats a listed window on another Space.
+        assert_eq!(visible_target(&windows, &[0], |i| i == 2), Some(2));
+    }
+
+    #[test]
+    fn visible_target_falls_back_across_spaces_and_skips_ineligible_windows() {
+        let panel = Candidate { reopenable: false, ..window(true, None) };
+        let minimized = Candidate { minimized: true, ..window(false, None) };
+        let hidden = window(false, Some(4));
+        assert_eq!(visible_target(&[panel, minimized, hidden], &[0, 1, 2], |_| true), None);
+
+        let windows = [panel, hidden, window(true, None), window(true, None)];
+        // Stale out-of-bounds, panel, and hidden slots are skipped; when no window is on the
+        // active Space, the most recently focused visible window still comes forward.
+        assert_eq!(visible_target(&windows, &[99, 0, 1, 3, 2], |_| false), Some(3));
+        // Empty focus order falls back to the first visible reopenable slot.
+        assert_eq!(visible_target(&windows, &[], |_| false), Some(2));
+    }
+
+    #[test]
+    fn should_activate_on_reopen_skips_accessory_and_quitting() {
+        assert!(should_activate_on_reopen(false, false));
+        assert!(!should_activate_on_reopen(true, false));
+        assert!(!should_activate_on_reopen(false, true));
+        assert!(!should_activate_on_reopen(true, true));
     }
 
     #[test]
