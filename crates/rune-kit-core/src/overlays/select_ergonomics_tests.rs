@@ -287,17 +287,27 @@ fn popup_row_metrics_selected_fill_paints_selected_option_without_clobbering_hig
     });
     assert_eq!(scaled_kit.with_text_scale(1.25).popup_row_metrics().selected_fill, Some(SEL_FILL));
 
-    // Default (selected_fill = None): selected row keeps transparent rest fill (100% backward compatible).
-    let rt_default = settled(
+    // Default (selected_fill = None): selected row keeps transparent rest fill; opening visibly
+    // highlights the current option, and hovering another row clears it back to transparent.
+    let mut rt_default = settled(
         App { selected_fill: None, highlighted: None, current: "beta" },
         view,
         (360.0, 300.0),
     );
     let default_beta = find_el(&rt_default, "pick-option-beta");
     assert_eq!(default_beta.fill, Color::TRANSPARENT);
-    assert_eq!(default_beta.effective_fill, None);
+    assert!(default_beta.focused && default_beta.focus_visible);
+    assert!(color_close(default_beta.effective_fill, k.c.hover));
+    let default_alpha = find_el(&rt_default, "pick-option-alpha");
+    rt_default.pointer_move(
+        default_alpha.rect[0] + default_alpha.rect[2] * 0.5,
+        default_alpha.rect[1] + default_alpha.rect[3] * 0.5,
+    );
+    rt_default.frame(1.0 / 60.0);
+    assert_eq!(find_el(&rt_default, "pick-option-beta").effective_fill, None);
 
-    // With selected_fill = Some(SEL_FILL): selected row paints SEL_FILL while unselected rows stay clear.
+    // With selected_fill = Some(SEL_FILL): selected row keeps SEL_FILL as its rest fill (with the
+    // initial open highlight composited on top) while unselected rows stay clear.
     let mut rt = settled(
         App { selected_fill: Some(SEL_FILL), highlighted: None, current: "beta" },
         view,
@@ -308,7 +318,8 @@ fn popup_row_metrics_selected_fill_paints_selected_option_without_clobbering_hig
     assert_eq!(alpha.fill, Color::TRANSPARENT);
     assert_eq!(alpha.effective_fill, None);
     assert_eq!(beta.fill, SEL_FILL);
-    assert_eq!(beta.effective_fill, Some(SEL_FILL));
+    assert!(beta.focused && beta.focus_visible);
+    assert!(beta.effective_fill.is_some() && !color_close(beta.effective_fill, SEL_FILL));
 
     // Hovering the selected row still composites focus_highlight(hover) on top of SEL_FILL.
     let (bx, by) = (beta.rect[0] + beta.rect[2] * 0.5, beta.rect[1] + beta.rect[3] * 0.5);
@@ -488,5 +499,106 @@ fn select_focus_highlight_and_behavior_forwards_across_inline_and_field() {
         let a11y_beta = find_a11y(&tree, "pick-option-beta").expect("pick-option-beta");
         assert!(a11y_beta["position"].is_null());
         assert!(a11y_beta["setSize"].is_null());
+    }
+}
+
+#[test]
+fn select_pointer_open_highlights_enabled_current_option_and_advances_on_first_arrow() {
+    struct App {
+        state: crate::SelectState,
+        current: Option<String>,
+        keyed: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let sel = if s.keyed {
+            let opts = [
+                SelectOption::new("legacy", "Legacy").disabled(true),
+                SelectOption::new("small", "Small"),
+                SelectOption::new("large", "Large"),
+            ];
+            Select::options("size", &opts)
+        } else {
+            Select::new("size", &["Small", "Medium", "Large", "Huge", "Giant"])
+        };
+        let trigger = sel
+            .label("Size")
+            .placeholder("Choose size")
+            .current(s.current.as_deref())
+            .open_state(&s.state, |a: &mut App| &mut a.state)
+            .on_choose(|a: &mut App, v, _| a.current = Some(v.to_owned()))
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+    }
+
+    fn click_key(rt: &mut Runtime<App>, key: &str) {
+        let r = find_el(rt, key).rect;
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    let k = Kit::neutral(true);
+    let mut rt = settled(
+        App { state: crate::SelectState::new(), current: Some("Large".into()), keyed: false },
+        view,
+        (400.0, 320.0),
+    );
+
+    // Click to open: current option "Large" (option2) is highlighted right away.
+    click_key(&mut rt, "size-trigger");
+    assert!(rt.state.state.is_open());
+    let large = find_el(&rt, "option2");
+    assert!(large.focused && large.focus_visible, "current option must be visibly focused on pointer open");
+    assert!(color_close(large.effective_fill, k.c.hover));
+    assert_eq!(find_el(&rt, "option0").effective_fill, None);
+    assert_eq!(find_el(&rt, "option3").effective_fill, None);
+
+    // First Down advances straight to "Huge" (option3); Enter picks it and restores trigger focus
+    // without a focus ring because the pointer opened the listbox.
+    press_key(&mut rt, Key::Down);
+    let huge = find_el(&rt, "option3");
+    assert!(huge.focused && huge.focus_visible);
+    press_key(&mut rt, Key::Enter);
+    assert!(!rt.state.state.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("Huge"));
+    let trig = find_el(&rt, "size-trigger");
+    assert!(trig.focused && !trig.focus_visible, "pointer-opened select must restore focus without a ring");
+
+    // Reopen with the pointer: first Up advances straight from "Huge" to "Large"; Escape closes
+    // without a ring on the trigger.
+    rt.settle_all();
+    rt.frame(0.0);
+    click_key(&mut rt, "size-trigger");
+    assert!(find_el(&rt, "option3").focus_visible);
+    press_key(&mut rt, Key::Up);
+    assert!(find_el(&rt, "option2").focused && find_el(&rt, "option2").focus_visible);
+    press_key(&mut rt, Key::Escape);
+    assert!(!rt.state.state.is_open());
+    assert_eq!(rt.state.current.as_deref(), Some("Huge"));
+    let trig = find_el(&rt, "size-trigger");
+    assert!(trig.focused && !trig.focus_visible);
+
+    // Placeholder (None), out-of-list, and disabled current values stay unhighlighted on pointer open.
+    for current in [None, Some("missing"), Some("legacy")] {
+        let mut rt_unmatched = settled(
+            App {
+                state: crate::SelectState::new(),
+                current: current.map(str::to_owned),
+                keyed: true,
+            },
+            view,
+            (400.0, 320.0),
+        );
+        click_key(&mut rt_unmatched, "size-trigger");
+        assert!(rt_unmatched.state.state.is_open());
+        let first_enabled = find_el(&rt_unmatched, "size-option-small");
+        assert!(first_enabled.focused, "current={current:?}: fallback option takes focus");
+        assert!(!first_enabled.focus_visible, "current={current:?}: must stay unhighlighted on pointer open");
+        assert_eq!(first_enabled.effective_fill, None, "current={current:?}: no highlight fill");
     }
 }
