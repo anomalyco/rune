@@ -228,6 +228,8 @@ impl PaintKeep {
         self.end_nodes_gen = None;
         self.end_present_count = 0;
         self.pending_direct_fill = None;
+        self.direct_fill_scratch.clear();
+        shrink_live_vec(&mut self.direct_fill_scratch, 8, idle_rest);
         if idle_rest {
             self.direct_fill_slots.clear();
             shrink_tight_map(&mut self.direct_fill_slots, 0);
@@ -282,6 +284,7 @@ impl PaintKeep {
                     crate::runtime::paint::content::live_fill::DirectFillSlot,
                 )>() + 1,
             )
+            + vb(&self.direct_fill_scratch)
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
             + self.cycles.retained_bytes()
             + self.bank.retained_bytes()

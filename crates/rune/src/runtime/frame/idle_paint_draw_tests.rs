@@ -919,3 +919,65 @@ fn direct_live_fill_multi_clip_occlusion_and_custom_layer_bailout() {
         assert_same_instances(lrt.instances(), rrt.instances(), "custom layer bailout");
     }
 }
+
+#[test]
+fn direct_live_color_patches_theme_batch_fill_border_and_text_in_place() {
+    use crate::{FontSmoothing, Live, text};
+
+    const ROWS: usize = 48; // Exceeds the old 32-node cap (48 containers + 48 text leaves = 96).
+    struct State {
+        use_live: bool,
+        fill: (Live<Color>, Color),
+        border: (Live<Color>, Color),
+        ink: (Live<Color>, Color),
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::col().key("root").size(300.0, 1200.0).children((0..ROWS).map(|i| {
+            let label = text("Row").key(format!("t-{i}"));
+            let label = if s.use_live { label.live_text_color(&s.ink.0) } else { label.color(s.ink.1) };
+            let row = el().key(format!("r-{i}")).size(200.0, 20.0).border(1.0, s.border.1);
+            let row = if s.use_live {
+                row.live_fill(&s.fill.0).live_border(&s.border.0)
+            } else {
+                row.fill(s.fill.1)
+            };
+            row.child(label)
+        }))
+    }
+    let (d_bg, d_bd, d_fg) = (rgba(0.1, 0.1, 0.12, 1.0), rgba(0.25, 0.25, 0.3, 1.0), rgba(0.9, 0.9, 0.92, 1.0));
+    let (l_bg, l_bd, l_fg) = (rgba(0.96, 0.96, 0.98, 1.0), rgba(0.75, 0.76, 0.8, 1.0), rgba(0.12, 0.13, 0.16, 1.0));
+    let make = |use_live: bool| {
+        let mut rt = Runtime::new(
+            State {
+                use_live,
+                fill: (Live::new(d_bg), d_bg),
+                border: (Live::new(d_bd), d_bd),
+                ink: (Live::new(d_fg), d_fg),
+            },
+            view,
+            (300.0, 1200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        settle_frames(&mut rt);
+        rt
+    };
+    let mut lrt = make(true);
+    let mut rrt = make(false);
+    assert_same_instances(lrt.instances(), rrt.instances(), "theme init");
+    let snap = snap_keep(&lrt);
+
+    lrt.state.fill.0.set(l_bg);
+    lrt.state.border.0.set(l_bd);
+    lrt.state.ink.0.set(l_fg);
+    assert!(!lrt.frame(1.0 / 120.0));
+    rrt.update(|s, tx| {
+        s.fill.1 = l_bg;
+        s.border.1 = l_bd;
+        s.ink.1 = l_fg;
+        tx.instant();
+    });
+    assert!(!rrt.frame(1.0 / 120.0));
+    assert_same_instances(lrt.instances(), rrt.instances(), "theme swap");
+    let _ = assert_patched(&lrt, snap, (ROWS * 2) as u32, "theme swap 96 nodes");
+}

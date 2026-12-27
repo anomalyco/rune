@@ -344,8 +344,8 @@ impl RuntimeCore {
                 && self.scene.changed_ids().iter().all(|&id| {
                     self.frame
                         .last_latch_direct_fills
-                        .iter()
-                        .any(|&(_, fid)| fid == id)
+                        .binary_search_by_key(&id.0, |&(_, fid)| fid.0)
+                        .is_ok()
                 })
                 && self.idle_paint_eligible_with_moved(true)
             {

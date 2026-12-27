@@ -275,7 +275,22 @@ impl PaintNodeBoxInner for RuntimeCore {
             if fill[3] > 0.0005 { push_apart_fill_cold(&mut self.instances, fill, ring, upright_border, slant_uv); }
         } else if has_area && (fill[3] > 0.0005 || border_a > 0.0005) {
             if let Some(turn) = direct_shape_turn { push_direct_turn_box_cold(&mut self.instances, [r[0], r[1], w, h], radii, (fill, border), (bw, o), turn, (clip, fade)); }
-            else if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() { push_ring_inst(&mut self.instances, ring); }
+            else if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() {
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                let box_start = self.instances.len() as u32;
+                push_ring_inst(&mut self.instances, ring);
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                if self.tree.node(i).cold.get().is_some_and(|c| !c.live.is_empty()) {
+                    maybe_record_direct_fill_cold(self, &DirectFillCheck {
+                        i, o, box_start, fill_alpha: 0.0, resolved_alpha: 0.0, fill_replace_w,
+                        border_alpha: border_a, border_replace_w,
+                        border_plain: group_border.is_none() && focus_border.is_none(),
+                        plain_flags: slant == 0.0 && !has_any_shadow && native_material.is_none() && !under_punched
+                            && !turned && cover.is_none() && !isolate && !in_cache && !skip_paint && !in_open_layer
+                            && overlay == [0.0; 4] && group_fill.is_none(),
+                    });
+                }
+            }
             else if upright_border && fill[3] > 0.0005 { push_upright_slanted_box_cold(&mut self.instances, fill, ring, blur * s, slant_uv); }
             else {
                 if n.looping.is_some() {
@@ -287,11 +302,15 @@ impl PaintNodeBoxInner for RuntimeCore {
                         srgb, ring_rect: ring.rect,
                     });
                 }
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                let box_start = self.instances.len() as u32;
                 self.instances.push(Instance { fill, ..ring });
                 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
                 if !recorded_plain_rect && self.tree.node(i).cold.get().is_some_and(|c| !c.live.is_empty()) {
                     maybe_record_direct_fill_cold(self, &DirectFillCheck {
-                        i, o, fill_alpha: fill[3], resolved_alpha: resolved_fill.a, fill_replace_w,
+                        i, o, box_start, fill_alpha: fill[3], resolved_alpha: resolved_fill.a, fill_replace_w,
+                        border_alpha: border_a, border_replace_w,
+                        border_plain: border_kind == KIND_RECT && group_border.is_none() && focus_border.is_none(),
                         plain_flags: slant == 0.0 && !has_any_shadow && native_material.is_none() && !under_punched
                             && !turned && cover.is_none() && !isolate && !in_cache && !skip_paint && !in_open_layer
                             && overlay == [0.0; 4] && group_fill.is_none(),
@@ -430,6 +449,15 @@ impl PaintNodeBoxInner for RuntimeCore {
             mark_ranges,
             glyph_count,
         );
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        if let Some(ts) = text_start
+            && !recorded_plain_rect
+            && press_to.is_none()
+            && !turned && cover.is_none() && !isolate && !in_cache && !skip_paint && !in_open_layer
+            && self.tree.node(i).cold.get().is_some_and(|c| !c.live.is_empty())
+        {
+            maybe_record_direct_text_cold(self, i, o, ts);
+        }
         if !recorded_plain_rect && self.wants_leaf_opacity_slot(i) {
             self.maybe_record_leaf_cycle(paint_keep::cycle::LeafCycleInfo {
                 node: i,
@@ -466,7 +494,10 @@ impl PaintNodeBoxInner for RuntimeCore {
 }
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-struct DirectFillCheck { i: usize, o: f32, fill_alpha: f32, resolved_alpha: f32, fill_replace_w: f32, plain_flags: bool }
+struct DirectFillCheck {
+    i: usize, o: f32, box_start: u32, fill_alpha: f32, resolved_alpha: f32, fill_replace_w: f32,
+    border_alpha: f32, border_replace_w: f32, border_plain: bool, plain_flags: bool,
+}
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 struct CaCaretCheck<'a> { i: usize, pinh: &'a Inh, pcold_buf: Option<&'a InhCold>, sc: f32, o: f32, fade: [f32; 4], untransformed: bool }
@@ -574,30 +605,56 @@ fn push_upright_slanted_box_cold(out: &mut Vec<Instance>, fill: [f32; 4], ring: 
 #[cold]
 #[inline(never)]
 fn maybe_record_direct_fill_cold(rt: &mut RuntimeCore, a: &DirectFillCheck) {
-    let abs_idx = (rt.instances.len() - 1) as u32;
+    let box_len = (rt.instances.len() as u32).saturating_sub(a.box_start);
+    if !a.plain_flags || box_len == 0 { return; }
     let n = rt.tree.node(a.i);
     let node_id = n.id;
-    let eligible = a.plain_flags && a.fill_alpha > 0.0005 && a.fill_replace_w == 0.0
-        && n.vis.border_width() == 0.0
-        && n.vis.cold.get().is_none_or(|c| c.hover_fill.is_none() && c.press_fill.is_none()
-            && c.rare.get().and_then(|r| r.extra.get()).is_none_or(|e| {
-                e.border_dash.is_none() && e.outline.is_none() && e.effect.is_none()
-                    && e.backdrop_blur == 0.0 && e.blend_mode.is_normal()
-                    && e.cutouts.is_empty() && e.shader.is_none() && e.mask.is_none()
-            }))
+    let vc = n.vis.cold.get();
+    let vre = vc.and_then(|c| c.rare.get()).and_then(|r| r.extra.get());
+    let base_ok = vre.is_none_or(|e| {
+            e.border_dash.is_none() && e.outline.is_none() && e.effect.is_none()
+                && e.backdrop_blur == 0.0 && e.blend_mode.is_normal()
+                && e.cutouts.is_empty() && e.shader.is_none() && e.mask.is_none()
+        })
         && n.material.is_none() && n.looping.is_none() && !n.vis_flags.raise()
         && n.above.is_none() && n.matched.is_none()
         && n.vis.hover().a == 0.0 && n.vis.press().a == 0.0
         && n.focus.highlight.is_none() && n.focus.fill.is_none()
         && !rt.scene.store().is_animating(node_id, P_HOVER_C)
-        && !rt.scene.store().is_animating(node_id, P_PRESS_C)
-        && n.live.iter().any(|b| b.property == crate::live::Property::Fill)
-        && n.live.iter().filter(|b| b.property == crate::live::Property::Fill).all(|b| b.enter.is_none() && b.leave.is_none() && !b.is_tween());
-    if eligible {
+        && !rt.scene.store().is_animating(node_id, P_PRESS_C);
+    if !base_ok { return; }
+    let has_border_width = n.vis.border_width() > 0.0;
+    let box_fill_ok = box_len == 1 && a.fill_alpha > 0.0005 && a.fill_replace_w == 0.0
+        && vc.is_none_or(|c| c.hover_fill.is_none() && c.press_fill.is_none());
+    let box_border_ok = a.border_plain && has_border_width && a.border_alpha > 0.0005
+        && a.border_replace_w == 0.0 && n.focus.border.is_none()
+        && !rt.scene.store().has(node_id, P_BORDER_BOTTOM)
+        && vre.is_none_or(|e| e.hover_border.is_none() && e.press_border.is_none() && e.border_bottom.is_none() && e.border_linear.is_none());
+    let wants_box = n.live.iter().any(|b| matches!(b.property, crate::live::Property::Fill | crate::live::Property::Border));
+    if wants_box && (box_fill_ok || box_border_ok) {
         rt.record_pending_direct_fill(paint_content::live_fill::PendingDirectFill {
-            node_idx: a.i, node_id, abs_idx, o: a.o, was_opaque: a.resolved_alpha * a.o >= 1.0,
+            node_idx: a.i, node_id, o: a.o, box_abs: a.box_start, box_len,
+            box_fill_ok, box_border_ok, was_opaque: a.resolved_alpha * a.o >= 1.0,
+            has_border_width, text_abs: 0, text_len: 0, text_ok: false,
         });
     }
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[cold]
+#[inline(never)]
+fn maybe_record_direct_text_cold(rt: &mut RuntimeCore, i: usize, o: f32, text_start: usize) {
+    let text_len = rt.instances.len().saturating_sub(text_start) as u32;
+    if text_len == 0 { return; }
+    let n = rt.tree.node(i);
+    if n.material.is_some() || n.looping.is_some() || n.vis_flags.raise() || n.above.is_some() || n.matched.is_some() {
+        return;
+    }
+    if !n.live.iter().any(|b| b.property == crate::live::Property::TextColor) {
+        return;
+    }
+    let node_id = n.id;
+    rt.record_pending_direct_text(i, node_id, o, text_start as u32, text_len);
 }
 
 #[cold]
