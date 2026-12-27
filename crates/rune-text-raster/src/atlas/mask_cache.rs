@@ -14,6 +14,8 @@
 
 #[doc(hidden)]
 pub mod atlas_masks;
+#[cfg(test)]
+mod build_stamp_tests;
 #[doc(hidden)]
 pub mod codec;
 
@@ -217,25 +219,83 @@ pub fn save_with(sink: fn(Vec<u8>)) {
     let _sink = SINK.get_or_init(|| sink);
 }
 
+/// Minimum size of a mapped Windows PE header page (one 4 KiB page).
+#[cfg(any(target_os = "windows", test))]
+const PE_HEADER_PAGE: usize = 4096;
+/// Size of `IMAGE_DOS_HEADER` (`e_lfanew` occupies bytes `0x3c..0x40`).
+#[cfg(any(target_os = "windows", test))]
+const PE_DOS_HEADER_BYTES: usize = 0x40;
+/// Byte offset of `IMAGE_DOS_HEADER::e_lfanew`.
+#[cfg(any(target_os = "windows", test))]
+const PE_LFANEW_OFFSET: usize = 0x3c;
+/// Combined byte size of the 4-byte `"PE\0\0"` signature and 20-byte `IMAGE_FILE_HEADER`.
+#[cfg(any(target_os = "windows", test))]
+const PE_NT_FILE_HEADER_BYTES: usize = 24;
+/// Byte offset of `IMAGE_FILE_HEADER::TimeDateStamp` relative to `e_lfanew` (`4 + 4`).
+#[cfg(any(target_os = "windows", test))]
+const PE_TIMESTAMP_OFFSET: usize = 8;
+
+/// Parses the non-zero COFF `TimeDateStamp` from a PE header slice, validating DOS `"MZ"` magic,
+/// checked `e_lfanew` bounds within `header`, and the `"PE\0\0"` NT signature.
+#[cfg(any(target_os = "windows", test))]
+fn parse_pe_timestamp(header: &[u8]) -> Option<u64> {
+    if header.len() < PE_DOS_HEADER_BYTES || header.get(0..2)? != b"MZ" {
+        return None;
+    }
+    let lfanew: [u8; 4] = header.get(PE_LFANEW_OFFSET..PE_LFANEW_OFFSET + 4)?.try_into().ok()?;
+    let pe = usize::try_from(u32::from_le_bytes(lfanew)).ok()?;
+    if pe < PE_DOS_HEADER_BYTES {
+        return None;
+    }
+    let nt = header.get(pe..pe.checked_add(PE_NT_FILE_HEADER_BYTES)?)?;
+    if &nt[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let stamp = u32::from_le_bytes(nt[PE_TIMESTAMP_OFFSET..PE_TIMESTAMP_OFFSET + 4].try_into().ok()?);
+    (stamp != 0).then_some(u64::from(stamp))
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn windows_build_stamp() -> Option<u64> {
+    use rune_win32::Win32::Foundation::HMODULE;
+    use rune_win32::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW,
+    };
+
+    static STAMP: OnceLock<Option<u64>> = OnceLock::new();
+    *STAMP.get_or_init(|| {
+        let mut module: HMODULE = std::ptr::null_mut();
+        let addr = (windows_build_stamp as *const ()).cast::<u16>();
+        // SAFETY: `FROM_ADDRESS | UNCHANGED_REFCOUNT` resolves the currently executing module's
+        // base handle without altering its refcount; `addr` points into this module's code and
+        // `&raw mut module` is a valid aligned out-pointer.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                addr,
+                &raw mut module,
+            )
+        };
+        if ok == 0 || module.is_null() {
+            return None;
+        }
+        // SAFETY: `GetModuleHandleExW` returned the mapped PE image base (`SEC_IMAGE`) for the
+        // currently executing module, which stays mapped and read-only for this call; Windows
+        // maps at least one 4 KiB header page at byte 0 of every loaded PE image.
+        let header =
+            unsafe { std::slice::from_raw_parts(module.cast::<u8>().cast_const(), PE_HEADER_PAGE) };
+        parse_pe_timestamp(header)
+    })
+}
+
 /// This build's identity: the link time stamp the running image's PE header carries, which every
 /// link of other code changes. None where there's no such stamp, and the cache stays off.
-#[allow(unsafe_code)]
 pub fn build_stamp() -> Option<u64> {
     #[cfg(target_os = "windows")]
     {
-        unsafe extern "C" {
-            /// The image's base, which the MSVC linker defines.
-            static __ImageBase: u8;
-        }
-        // SAFETY: `__ImageBase` is the start of this module's mapped image: a DOS header whose
-        // `e_lfanew` (at 0x3c) leads to the PE signature and file header, all mapped and
-        // readable for the life of the process. Reads are unaligned.
-        unsafe {
-            let base = &raw const __ImageBase;
-            let pe = base.add(0x3c).cast::<u32>().read_unaligned() as usize;
-            let stamp = base.add(pe + 8).cast::<u32>().read_unaligned();
-            (stamp != 0).then_some(u64::from(stamp))
-        }
+        windows_build_stamp()
     }
     #[cfg(not(target_os = "windows"))]
     None
