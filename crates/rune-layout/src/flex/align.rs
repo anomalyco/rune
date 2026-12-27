@@ -63,8 +63,12 @@ pub(super) fn step_children_baselines(
             *i += 1;
             continue;
         }
+        let probing = s.input.run_mode == RunMode::ComputeSize;
         let measured = if *waiting {
             *waiting = false;
+            if probing {
+                solver.store.scratch.baseline_probe_depth -= 1;
+            }
             child_out.take().expect("baseline child output")
         } else {
             let slot = SlotId::from_node(node);
@@ -83,7 +87,13 @@ pub(super) fn step_children_baselines(
                 .maybe_max(Size::ZERO),
                 vertical_margins_are_collapsible: Line::FALSE,
             };
+            if probing {
+                solver.store.scratch.baseline_probe_depth += 1;
+            }
             if let Some(out) = solver.try_eval_immediate(slot, inp, s.in_whole_rows_col) {
+                if probing {
+                    solver.store.scratch.baseline_probe_depth -= 1;
+                }
                 out
             } else {
                 *waiting = true;
