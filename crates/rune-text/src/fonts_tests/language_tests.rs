@@ -270,6 +270,37 @@ fn mixed_script_paragraphs_isolate_han_language() {
     assert_eq!(def, ja);
     assert!(ovs.is_empty());
 }
+
+#[test]
+fn stray_kana_in_chinese_paragraph_keeps_chinese_han_language() {
+    let ja = Language::parse("ja").ok();
+    let zh = Language::parse("zh").ok();
+    let zht = Language::parse("zh-Hant").ok();
+    let zh_cn = Language::parse("zh-CN").ok();
+    let en = Language::parse("en").ok();
+
+    for sample in [
+        "ア是一个日文片假名，这段话中的中文显示不正常",
+        "是一个日文片假名，这段话中的中文显示不正常ア",
+        "あ是一个日文片假名，这段话中的中文显示不正常",
+        "ｱ是一个日文片假名，这段话中的中文显示不正常",
+        "ア是一个日文片假名",
+        "ア骨直角写",
+        "在中文里写「テスト」这个词也不会影响整段中文",
+    ] {
+        assert_eq!(of_text(sample, en), zh_cn, "en locale: {sample}");
+        assert_eq!(of_text(sample, None), zh_cn, "no locale: {sample}");
+        assert_eq!(of_text(sample, zh), zh, "zh locale: {sample}");
+        assert_eq!(of_text(sample, zht), zht, "zh-Hant locale: {sample}");
+        assert_eq!(of_text(sample, ja), ja, "ja locale: {sample}");
+    }
+
+    // Pure kana and genuine Japanese phrases remain Japanese.
+    for sample in ["ア", "あ", "ｱ", "設定を開く", "日本語のテスト", "日本語の", "日本語の中", "ファイル設定", "東京、大阪、京都は日本の都市です。"] {
+        assert_eq!(of_text(sample, en), ja, "expected ja under en: {sample}");
+        assert_eq!(of_text(sample, zht), ja, "expected ja under zh-Hant: {sample}");
+    }
+}
 /// End-to-end shaping: a Japanese kana paragraph above a Traditional Chinese Han paragraph
 /// must keep the Japanese paragraph on a Japanese CJK family while shaping the Chinese
 /// paragraph with the Traditional Chinese family.
