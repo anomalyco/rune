@@ -20,8 +20,8 @@ pub(super) struct VisibleRigidPx {
 
 #[inline(always)]
 pub(super) fn pinh_can_shift(pmod: &inh::InhMod, pinh: &Inh, pcold: &InhCold) -> bool {
-    !(pmod.scale != 1.0
-        || pcold.anchor != pcold.anchor_to
+    !(!pmod.scale.is_finite()
+        || pmod.scale <= 0.0
         || pmod.turn != 0
         || pinh.in_cache()
         || pinh.skip_paint()
@@ -186,7 +186,7 @@ fn rigid_corr_quantized_pair(c: [f32; 2]) -> bool {
 
 #[inline]
 pub(super) fn plan_rigid_glide_changed(rt: &RuntimeCore, i: usize, plan: &ShiftPlan) -> bool {
-    let xor = plan.growth_bottom_base_xor ^ plan.eff_opacity_base_xor;
+    let xor = plan.growth_bottom_base_xor ^ plan.eff_opacity_base_xor ^ plan.moving.base_xor;
     if !plan.growth_bottom_changed { return xor != 0; }
     let k = rt.paint.keep.or_init();
     let old_gb = rt.tree.node(i).parent()

@@ -618,6 +618,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
 #[doc(hidden)] pub fn visible_safe_bounds(
     sr: ShiftRec,
     pcold: &InhCold,
+    old_rounded: Option<([f32; 4], [f32; 4])>,
     (prev_vp, cur_vp): ([f32; 4], [f32; 4]),
     (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
     (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
@@ -650,9 +651,9 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
     };
     old_safe = inset_fade_safe(old_safe, pcold.paint_fade, old_pfo);
     old_safe = inset_fade_safe(old_safe, pcold.fade, old_fo);
-    if let Some((mask, radii)) = pcold.rounded {
-        let e = radii.map(crate::render::corner_extent);
-        for safe in [&mut old_safe, &mut new_safe] {
+    for (safe, rd) in [(&mut old_safe, old_rounded), (&mut new_safe, pcold.rounded)] {
+        if let Some((mask, radii)) = rd {
+            let e = radii.map(crate::render::corner_extent);
             if ddx != 0.0 || (check_edges & 0b0101) != 0 {
                 safe[0] = safe[0].max(mask[0] + e[0].max(e[3]));
                 safe[2] = safe[2].min(mask[2] - e[1].max(e[2]));

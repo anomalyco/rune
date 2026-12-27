@@ -301,7 +301,7 @@ fn recompute_shifted_hit_y_clamps_hidden_group_to_parent_group_rect() {
     let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::render::NO_CLIP;
     use crate::runtime::paint::inh::DEFAULT_GROUP_RECT;
-    use super::{ShiftMode, ShiftPlan};
+    use super::{MovingInhPlan, ShiftMode, ShiftPlan};
 
     let make_plan = |outer_group_rect: [f32; 4]| ShiftPlan {
         mode: ShiftMode::Visible,
@@ -347,6 +347,7 @@ fn recompute_shifted_hit_y_clamps_hidden_group_to_parent_group_rect() {
         growth_bottom_changed: false,
         growth_bottom_base_xor: 0,
         eff_opacity_base_xor: 0,
+        moving: MovingInhPlan::NONE,
     };
 
     fn direct_view(_: &(), _: &mut Cx<()>) -> El {

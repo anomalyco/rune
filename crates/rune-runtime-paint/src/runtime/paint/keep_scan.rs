@@ -55,6 +55,8 @@ fn inh_xor_mix(p: &Inh, m: &inh::InhMod, c: &InhCold) -> u64 {
     shift::contain::mix_growth_bottom(c.growth_bottom)
         ^ inh::rigid_glide_mask(c.rigid_gliding, c.rigid_corr)
         ^ inh::mix_eff_opacity(p.opacity, m.hit_opacity)
+        ^ inh::mix_round_mask(c.rounded)
+        ^ inh::mix_scale_anchors(c)
 }
 
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
@@ -69,7 +71,7 @@ fn inh_keys_for_parent(parent: Option<usize>, has_sticky: bool, sticky_frame: &i
     let xor_mix = inh_xor_mix(p, m, c);
     let mut base = fold_layer_snap(inh::inh_base_key(p, m, c, is_default_cold) ^ xor_mix, pixel_snap, c.snap_layer);
     if has_sticky { base = fold_sticky_band(base, parent, sticky_frame); }
-    base ^= xor_mix;
+    base ^= xor_mix ^ pixel_snap.layer_snap_y_mix(c.snap_layer);
     let lx = pixel_snap.layer_snap_x(c.snap_layer);
     (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
@@ -128,7 +130,7 @@ impl InhBaseKey {
                 let base = inh::inh_base_key(p, pmod, pcold, is_default);
                 let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
                 let raw_base = fold_layer_snap(base ^ xor_mix, pixel_snap, pcold.snap_layer);
-                let base = (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix;
+                let base = (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix ^ pixel_snap.layer_snap_y_mix(pcold.snap_layer);
                 *cache = Some((key, base));
                 base
             }
@@ -136,7 +138,7 @@ impl InhBaseKey {
     } else {
         let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
         let raw_base = fold_layer_snap(inh::inh_base_key(p, pmod, pcold, is_default) ^ xor_mix, pixel_snap, pcold.snap_layer);
-        (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix
+        (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix ^ pixel_snap.layer_snap_y_mix(pcold.snap_layer)
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.snap_shift_int, [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);

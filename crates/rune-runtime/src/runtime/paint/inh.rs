@@ -370,12 +370,12 @@ impl InhCold {
         let f2_zero = |a: [f32; 2]| (a[0].to_bits() | a[1].to_bits()) == 0;
         let f4_zero = |a: [f32; 4]| (a[0].to_bits() | a[1].to_bits() | a[2].to_bits() | a[3].to_bits()) == 0;
         let Self {
-            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded, outer,
-            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, font_smoothing, cover,
+            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded: _, outer,
+            anchor: _, anchor_to: _, blur, brightness, color_matrix, smart_invert_exempt, font_smoothing, cover,
             pressed, press_to, group_rect: _, group_hidden, still, held, scale_target,
             scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
             snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int: _, scroll_dy_err,
-            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
+            scroll_rigid_err, exact_anchor_y: _, exact_anchor_to_y: _, has_exact_anchor,
             in_scroll, rigid_corr: _, rigid_gliding: _, snap_layer, snap_parent, growth_bottom: _,
             screen_units, clip_spill: _,
         } = self;
@@ -389,7 +389,6 @@ impl InhCold {
             && font_smoothing.is_none()
             && *screen_units == crate::el::ScreenScale::NONE
             && color_matrix.is_none()
-            && rounded.is_none()
             && outer.is_none()
             && press_to.is_none()
             && snap_parent.is_none()
@@ -399,8 +398,6 @@ impl InhCold {
             && pressed.to_bits() == 0
             && scale_target.to_bits() == ONE
             && snap_phase.to_bits() == 0
-            && f2_zero(*anchor)
-            && f2_zero(*anchor_to)
             && f2_zero(*cover)
             && f2_zero(*press_off_by)
             && snap_steady[1].to_bits() == 0
@@ -409,9 +406,9 @@ impl InhCold {
             && f4_zero(*fade)
             && f4_zero(*paint_fade)
             && (snap_phase_err.to_bits() | snap_phase_exact.to_bits() | scroll_dy_err.to_bits()
-                | scroll_rigid_err.to_bits() | exact_anchor_y.to_bits() | exact_anchor_to_y.to_bits()) == 0
-            && still.0.to_bits() == ONE && f2_zero(still.1) && f2_zero(still.2)
-            && held.0.to_bits() == ONE && f2_zero(held.1) && f2_zero(held.2)
+                | scroll_rigid_err.to_bits()) == 0
+            && still.0.to_bits() == ONE
+            && held.0.to_bits() == ONE
     }
 
     /// True when every field except `clip_spill` matches `InhCold::DEFAULT` (resolved clips are
@@ -722,7 +719,7 @@ mod keys;
 #[doc(hidden)] pub use keys::inh_key;
 #[doc(hidden)] pub use keys::{
     inh_base_key, inh_key_from_base, inh_keys, mix_eff_opacity, mix_growth_bottom,
-    mix_rigid_glide, rigid_glide_mask,
+    mix_rigid_glide, mix_round_mask, mix_scale_anchors, rigid_glide_mask,
 };
 #[doc(hidden)] pub use super::state::StickyFrameTable;
 

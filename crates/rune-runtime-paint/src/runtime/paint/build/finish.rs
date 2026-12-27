@@ -538,7 +538,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                         && !self.paint.pixel_snap.or_init().node_gliding(self.tree.node(i).id)
                         && !pc_snap_parent_left_moving
                         && self.paint.pixel_snap.or_init().layer_settled(snap_layer));
-                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
+                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding: if snap_layer != 0 && snap_kept { pos_gliding } else { gliding }, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
             }
     }
 

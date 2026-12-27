@@ -323,3 +323,342 @@ fn corner_clear_inner_clip_and_rounded_chips_bail_on_active_rounded_corner_arc()
         assert_bit_exact(&copy, &fresh, &format!("active_corner_dirty_child scale={scale}"));
     }
 }
+
+#[test]
+fn mix_round_mask_and_scale_anchors_xor_invariance() {
+    use crate::runtime::paint::inh::{
+        Inh, InhCold, InhMod, inh_base_key, mix_round_mask, mix_scale_anchors,
+    };
+    let p = Inh::default();
+    let m = InhMod::DEFAULT;
+    let dflt = InhCold::DEFAULT;
+    assert_eq!(mix_round_mask(None), 0);
+    assert_eq!(mix_scale_anchors(&dflt), 0);
+
+    let base0 = inh_base_key(&p, &m, &dflt, true);
+    assert_eq!(base0, inh_base_key(&p, &m, &dflt, false));
+
+    let r1 = Some(([0.0, 0.0, 300.0, 200.0], [12.0; 4]));
+    let r2 = Some(([0.0, 0.0, 300.0, 420.0], [12.0; 4]));
+    let c1 = InhCold { rounded: r1, ..dflt };
+    let c2 = InhCold { rounded: r2, ..dflt };
+    let b1 = inh_base_key(&p, &m, &c1, false);
+    let b2 = inh_base_key(&p, &m, &c2, false);
+    assert_ne!(b1, base0);
+    assert_ne!(b1, b2);
+    assert_eq!(b1 ^ mix_round_mask(r1), base0);
+    assert_eq!(b1 ^ mix_round_mask(r1) ^ mix_round_mask(r2), b2);
+
+    let a1 = InhCold {
+        in_scroll: true,
+        has_exact_anchor: true,
+        anchor: [120.0, 80.0],
+        anchor_to: [120.0, 80.0],
+        still: (0.85, [120.0, 80.0], [120.0, 80.0]),
+        held: (0.85, [120.0, 80.0], [120.0, 80.0]),
+        exact_anchor_y: 160.0,
+        exact_anchor_to_y: 160.0,
+        ..dflt
+    };
+    let a2 = InhCold {
+        anchor: [120.0, 64.0],
+        anchor_to: [120.0, 64.0],
+        still: (0.85, [120.0, 64.0], [120.0, 64.0]),
+        held: (0.85, [120.0, 64.0], [120.0, 64.0]),
+        exact_anchor_y: 128.0,
+        exact_anchor_to_y: 128.0,
+        ..a1
+    };
+    let ba1 = inh_base_key(&p, &m, &a1, false);
+    let ba2 = inh_base_key(&p, &m, &a2, false);
+    assert_ne!(ba1, ba2);
+    assert_eq!(ba1 ^ mix_scale_anchors(&a1) ^ mix_scale_anchors(&a2), ba2);
+
+    // Changing the scale factor itself must NOT be masked out by `mix_scale_anchors`.
+    let a3 = InhCold { still: (0.9, a2.still.1, a2.still.2), ..a2 };
+    assert_ne!(ba1 ^ mix_scale_anchors(&a1) ^ mix_scale_anchors(&a3), inh_base_key(&p, &m, &a3, false));
+}
+
+#[test]
+fn animating_rounded_clip_reuses_stationary_content_strict() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    use crate::Spring;
+    const GROW: Spring = Spring::new(0.25, 0.0);
+
+    fn view(height: &f32, _: &mut Cx<f32>) -> El {
+        let rows = col()
+            .key("rows")
+            .absolute(0.0, 0.0)
+            .w(300.0)
+            .children((0..120).map(|i| {
+                el().key(format!("row-{i}"))
+                    .h(6.0)
+                    .child(text(format!("item-{i:03}")).font(TextStyle::new(10.0, 400.0)))
+            }));
+        el().w_full().h_full().child(
+            el().key("panel")
+                .absolute(0.0, 0.0)
+                .size(300.0, *height)
+                .corners([12.0; 4])
+                .clip_rounded(0.0)
+                .frame_motion(GROW)
+                .child(rows),
+        )
+    }
+
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut strict = Runtime::new(240.0, view, (400.0, 800.0), Env::new(true, scale));
+        let mut copy = Runtime::new(240.0, view, (400.0, 800.0), Env::new(true, scale));
+        let mut fresh = Runtime::new(240.0, view, (400.0, 800.0), Env::new(true, scale));
+        strict.set_paint_keep_strict(true);
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            while r.frame(1.0 / 60.0) {}
+        }
+        copy.paint.keep.or_insert().force_copy = true;
+
+        // Grow 240 -> 720, then shrink 720 -> 14 (crossing below 2 * radius = 24 to test clamping).
+        for (phase, target) in [("grow", 720.0f32), ("shrink", 14.0)] {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update(|h, _| *h = target);
+            }
+            let mut max_kept = 0usize;
+            #[cfg(debug_assertions)]
+            let mut saw_vis = false;
+            #[cfg(debug_assertions)]
+            let mut saw_off = false;
+            for frame in 0..90 {
+                let more_s = strict.frame(1.0 / 60.0);
+                let more_c = copy.frame(1.0 / 60.0);
+                fresh.paint.keep.or_insert().off_once = true;
+                let more_f = fresh.frame(1.0 / 60.0);
+                assert_eq!(
+                    strict.paint_keep_mismatches(),
+                    0,
+                    "scale={scale} {phase} frame={frame}: strict mismatch"
+                );
+                assert_bit_exact(&copy, &fresh, &format!("anim_round scale={scale} {phase} f={frame}"));
+                let kept = copy.paint.keep.or_init().last_kept;
+                if more_c {
+                    max_kept = max_kept.max(kept);
+                }
+                #[cfg(debug_assertions)]
+                {
+                    let sk = strict.paint.keep.or_init();
+                    let r2 = node_idx_by_key(&strict, "row-2");
+                    let r110 = node_idx_by_key(&strict, "row-110");
+                    if sk.verify_shift[r2].is_some_and(|p| p.mode == ShiftMode::Visible && p.moving.rounded_changed) {
+                        saw_vis = true;
+                    }
+                    if sk.verify_shift[r110].is_some_and(|p| p.mode == ShiftMode::Offscreen && p.moving.rounded_changed) {
+                        saw_off = true;
+                    }
+                }
+                if !more_s && !more_c && !more_f {
+                    break;
+                }
+            }
+            assert!(
+                max_kept >= 180,
+                "scale={scale} {phase}: expected most of 240 row/text nodes kept, got {max_kept}"
+            );
+            #[cfg(debug_assertions)]
+            {
+                assert!(saw_vis, "scale={scale} {phase}: expected visible row reuse across rounded clip resize");
+                assert!(saw_off, "scale={scale} {phase}: expected offscreen row reuse across rounded clip resize");
+            }
+        }
+    }
+}
+
+#[test]
+fn scrolled_rounded_cards_with_inner_clip_and_scale_reuse_strict() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+
+    fn view(spacer: &f32, _: &mut Cx<f32>) -> El {
+        let mut feed = col().key("feed").w(360.0).gap(12.0);
+        if *spacer > 0.0 {
+            feed = feed.child(el().key("spacer").size(360.0, *spacer));
+        }
+        for i in 0..16 {
+            let card = col()
+                .key(format!("card-{i}"))
+                .size(340.0, 240.0)
+                .px(16.0)
+                .py(56.0)
+                .gap(12.0)
+                .radius(12.0)
+                .clip_rounded(12.0)
+                .fill(rgb(0.16, 0.19, 0.24))
+                .child(
+                    el().key(format!("clip-{i}"))
+                        .size(260.0, 28.0)
+                        .clip_soft(0.0)
+                        .fill(rgb(0.22, 0.26, 0.32))
+                        .child(
+                            text(format!("clipped-card-line-{i:02}"))
+                                .key(format!("clip-txt-{i}"))
+                                .font(TextStyle::new(12.0, 400.0)),
+                        ),
+                )
+                .child(
+                    el().key(format!("scale-{i}"))
+                        .size(260.0, 28.0)
+                        .scale(0.85)
+                        .child(
+                            text(format!("scaled-card-line-{i:02}"))
+                                .key(format!("scale-txt-{i}"))
+                                .font(TextStyle::new(12.0, 400.0)),
+                        ),
+                )
+                .child(
+                    el().key(format!("plain-{i}"))
+                        .size(260.0, 24.0)
+                        .fill(rgb(0.20, 0.24, 0.30)),
+                );
+            feed = feed.child(card);
+        }
+        col()
+            .key("vp")
+            .size(380.0, 640.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(feed)
+    }
+
+    for (label, spacer, start_y) in [("near", 0.0f32, 60.0f32), ("deep", 8250.0, 8320.0)] {
+        for scale in [1.0f32, 2.0, 2.625] {
+            let mut strict = Runtime::new(spacer, view, (380.0, 640.0), Env::new(true, scale));
+            let mut copy = Runtime::new(spacer, view, (380.0, 640.0), Env::new(true, scale));
+            let mut fresh = Runtime::new(spacer, view, (380.0, 640.0), Env::new(true, scale));
+            strict.set_paint_keep_strict(true);
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.frame(0.0);
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("vp", 0.0, start_y);
+                    false
+                });
+                while r.frame(1.0 / 60.0) {}
+            }
+            copy.paint.keep.or_insert().force_copy = true;
+
+            let mut y = start_y;
+            let mut total_kept = 0usize;
+            #[cfg(debug_assertions)]
+            let (mut clip_hits, mut scale_hits, mut plain_hits) = (0usize, 0usize, 0usize);
+            for (step, dy) in [3.375f32, 7.25, 11.5, -4.75, 15.125, 2.5, 9.0, -6.25].into_iter().enumerate() {
+                y += dy;
+                for r in [&mut strict, &mut copy, &mut fresh] {
+                    r.update_if(|_, tx| {
+                        tx.scroll_to_instant("vp", 0.0, y);
+                        false
+                    });
+                }
+                strict.frame(1.0 / 120.0);
+                copy.frame(1.0 / 120.0);
+                fresh.paint.keep.or_insert().off_once = true;
+                fresh.frame(1.0 / 120.0);
+
+                assert_eq!(
+                    strict.paint_keep_mismatches(),
+                    0,
+                    "{label} scale={scale} step={step}: strict mismatch"
+                );
+                assert_bit_exact(&copy, &fresh, &format!("moving_clip {label} scale={scale} step={step}"));
+                for idx in 0..copy.paint.inh_scratch.len() {
+                    let c1 = copy.paint.inh_cold_of(&copy.paint.inh_scratch[idx]);
+                    let c2 = fresh.paint.inh_cold_of(&fresh.paint.inh_scratch[idx]);
+                    assert_eq!(c1.anchor, c2.anchor, "{label} scale={scale} step={step} node {idx}: anchor");
+                    assert_eq!(c1.anchor_to, c2.anchor_to, "{label} scale={scale} step={step} node {idx}: anchor_to");
+                    assert_eq!(c1.exact_anchor_y, c2.exact_anchor_y, "{label} scale={scale} step={step} node {idx}: exact_anchor_y");
+                }
+                total_kept += copy.paint.keep.or_init().last_kept;
+
+                #[cfg(debug_assertions)]
+                {
+                    let sk = strict.paint.keep.or_init();
+                    for i in 0..16 {
+                        let ci = node_idx_by_key(&strict, &format!("clip-{i}"));
+                        let si = node_idx_by_key(&strict, &format!("scale-txt-{i}"));
+                        let pi = node_idx_by_key(&strict, &format!("plain-{i}"));
+                        if sk.verify_shift[ci].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                            clip_hits += 1;
+                        }
+                        if sk.verify_shift[si].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                            scale_hits += 1;
+                        }
+                        if sk.verify_shift[pi].is_some_and(|p| p.mode == ShiftMode::Visible) {
+                            plain_hits += 1;
+                        }
+                    }
+                }
+            }
+
+            assert!(total_kept > 0, "{label} scale={scale}: expected PaintKeep reuse");
+            #[cfg(debug_assertions)]
+            {
+                assert!(plain_hits > 0, "{label} scale={scale}: expected plain child reuse (plain={plain_hits} clip={clip_hits} scale={scale_hits})");
+                assert!(clip_hits > 0, "{label} scale={scale}: expected inner rect-clip reuse (plain={plain_hits} clip={clip_hits} scale={scale_hits})");
+                let deep_non_pow2 = spacer > 0.0 && !is_pow2_scale(scale);
+                if deep_non_pow2 {
+                    assert_eq!(scale_hits, 0, "{label} scale={scale}: scaled child must fail closed on has_scroll_err");
+                } else {
+                    assert!(scale_hits > 0, "{label} scale={scale}: expected scaled text reuse (plain={plain_hits} clip={clip_hits} scale={scale_hits})");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scroll_inside_scale_fails_closed_strict() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = col().w(300.0).gap(8.0);
+        for i in 0..20 {
+            list = list.child(
+                el().key(format!("row-{i}"))
+                    .size(280.0, 32.0)
+                    .fill(rgb(0.2, 0.25, 0.32))
+                    .child(text(format!("inner-{i:02}")).font(TextStyle::new(12.0, 400.0))),
+            );
+        }
+        el().size(400.0, 400.0).scale(0.8).child(
+            col()
+                .key("vp")
+                .size(320.0, 320.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut strict = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    let mut copy = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    strict.set_paint_keep_strict(true);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        while r.frame(1.0 / 60.0) {}
+    }
+    copy.paint.keep.or_insert().force_copy = true;
+    for y in [10.0f32, 20.0, 35.0] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update_if(|_, tx| {
+                tx.scroll_to_instant("vp", 0.0, y);
+                false
+            });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.or_insert().off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "y={y}: strict mismatch");
+        assert_bit_exact(&copy, &fresh, &format!("scroll_in_scale y={y}"));
+        #[cfg(debug_assertions)]
+        for i in 0..20 {
+            let idx = node_idx_by_key(&strict, &format!("row-{i}"));
+            assert!(
+                strict.paint.keep.or_init().verify_shift[idx].is_none(),
+                "y={y} row-{i}: scroll below scale must not shift-reuse"
+            );
+        }
+    }
+}

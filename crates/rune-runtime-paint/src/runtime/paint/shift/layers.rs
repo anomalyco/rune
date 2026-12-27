@@ -268,8 +268,7 @@ rune_core::tls::thread_local! {
     prev_cold: &[InhCold],
     prev_recs: &[PaintRec],
     _o: usize,
-    shift_x: f32,
-    shift_y: f32,
+    plan: &ShiftPlan,
 ) -> bool {
     let get = |h: &Inh, table: &[InhCold]| {
         h.cold.checked_sub(1).and_then(|c| table.get(c as usize)).and_then(|c| c.rounded)
@@ -281,8 +280,10 @@ rune_core::tls::thread_local! {
             round_end = round_end.max(d + prev_recs[d].subtree_len as usize);
         }
         let mut expected = get(was, prev_cold);
-        if d < round_end {
-            shift_rounded_mask(&mut expected, shift_x, shift_y);
+        if plan.moving.rounded_changed {
+            super::moving_inh::move_rounded_mask(&mut expected, plan.moving.old_rounded, plan.moving.outer_rounded, plan.shift_x, plan.shift_y);
+        } else if d < round_end {
+            shift_rounded_mask(&mut expected, plan.shift_x, plan.shift_y);
         }
         let differs = match (get(cur, now_cold), expected) {
             (None, None) => false,
@@ -380,8 +381,11 @@ rune_core::tls::thread_local! {
             return true;
         }
         if check_off_round {
-            let rbits = |rd: Option<([f32; 4], [f32; 4])>| rd.map(|(m, rad)| (m.map(f32::to_bits), rad.map(f32::to_bits)));
-            if rbits(cc.rounded) != rbits(wc.rounded) {
+            let mut exp_r = wc.rounded;
+            if plan.moving.rounded_changed {
+                super::moving_inh::move_rounded_mask(&mut exp_r, plan.moving.old_rounded, plan.moving.outer_rounded, plan.shift_x, plan.shift_y);
+            }
+            if !super::moving_inh::rounded_bits_eq(cc.rounded, exp_r) {
                 return true;
             }
         }

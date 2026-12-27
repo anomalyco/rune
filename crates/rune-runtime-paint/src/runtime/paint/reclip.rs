@@ -79,14 +79,25 @@ use crate::runtime::rect::intersect;
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn blocked_by_mask_or_fade(
     pcold: &InhCold,
+    clips: ([f32; 4], [f32; 4]),
+    paint_clips: ([f32; 4], [f32; 4]),
+    old_fades: ([f32; 4], [f32; 4]),
+    no_inner_clip_or_layer: bool,
+) -> bool {
+    pcold.rounded.is_some()
+        || blocked_by_fade(pcold, clips, paint_clips, old_fades, no_inner_clip_or_layer)
+}
+
+/// Fade-only half of [`blocked_by_mask_or_fade`], used by `shift::plan` after it separately
+/// validates an inherited rounded-clip mask transition.
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[doc(hidden)] pub fn blocked_by_fade(
+    pcold: &InhCold,
     (old_c, new_c): ([f32; 4], [f32; 4]),
     (old_pc, new_pc): ([f32; 4], [f32; 4]),
     (old_fo, old_pfo): ([f32; 4], [f32; 4]),
     no_inner_clip_or_layer: bool,
 ) -> bool {
-    if pcold.rounded.is_some() {
-        return true;
-    }
     (0..4).any(|e| {
         let origin_changed = old_fo[e].to_bits() != pcold.fade_origin[e].to_bits()
             || old_pfo[e].to_bits() != pcold.paint_fade_origin[e].to_bits();

@@ -14,6 +14,9 @@ use crate::runtime::rect::{inset_edge, union};
 #[doc(hidden)] pub mod layers;
 #[path = "shift/note.rs"]
 #[doc(hidden)] pub mod note;
+#[path = "shift/moving_inh.rs"]
+#[doc(hidden)] pub mod moving_inh;
+#[doc(hidden)] pub use moving_inh::MovingInhPlan;
 #[path = "shift/plan.rs"]
 mod plan_helpers;
 
@@ -50,9 +53,10 @@ pub fn copy_shifted_or_siblings(
     glyph_count: &mut usize,
     tree_order: bool,
 ) -> usize {
-    if plan.mode == ShiftMode::Visible
-        && ((plan.growth_bottom_base_xor ^ plan.eff_opacity_base_xor) != 0 || plan.growth_bottom_changed)
-        && plan_helpers::plan_rigid_glide_changed(rt, i, &plan)
+    if plan.moving.any()
+        || (plan.mode == ShiftMode::Visible
+            && ((plan.growth_bottom_base_xor ^ plan.eff_opacity_base_xor) != 0 || plan.growth_bottom_changed)
+            && plan_helpers::plan_rigid_glide_changed(rt, i, &plan))
     {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
         return first_end;
@@ -193,6 +197,7 @@ impl Default for ShiftRec {
     /// XOR delta for `inh_base` (`growth_bottom`, plus `rigid_glide_mask` and `mix_eff_opacity`).
     #[doc(hidden)] pub growth_bottom_base_xor: u64,
     #[doc(hidden)] pub eff_opacity_base_xor: u64,
+    #[doc(hidden)] pub moving: MovingInhPlan,
 }
 
 #[inline(always)]
@@ -376,12 +381,17 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
         None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT, None),
     };
     let is_offscreen = (sr.flags & ANY_SEEN) == 0;
-    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor, eff_opacity_base_xor) = contain::match_shift_base(
-        sr.inh_base, inh_base, is_offscreen || (sr.flags & HAS_ATLAS_GLYPH) == 0,
-        (old_entering_cold.growth_bottom, pcold.growth_bottom),
-        ((old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr), (pcold.rigid_gliding, pcold.rigid_corr)),
-        old_parent_h, pinh, (&k.inh_mods, &rt.paint.inh_mods),
-    )?;
+    let allow_rigid = is_offscreen || (sr.flags & HAS_ATLAS_GLYPH) == 0;
+    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor, eff_opacity_base_xor, moving) =
+        match contain::match_shift_base(
+            sr.inh_base, inh_base, allow_rigid,
+            (old_entering_cold.growth_bottom, pcold.growth_bottom),
+            ((old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr), (pcold.rigid_gliding, pcold.rigid_corr)),
+            old_parent_h, pinh, (&k.inh_mods, &rt.paint.inh_mods),
+        ) {
+            Some((gb, rg, bx, ex)) => (gb, rg, bx, ex, MovingInhPlan::NONE),
+            None => moving_inh::match_shift_base_cold(rt, sr.inh_base, inh_base, allow_rigid, old_entering_cold, pcold, old_parent_h, pinh)?,
+        };
     let pmod = rt.paint.inh_mod_of(pinh);
     if !plan_helpers::pinh_can_shift(pmod, pinh, pcold)
         || (rt.tree.has_sticky && rt.scroll.holding() && plan_helpers::touches_scroll_hold(rt, k, i))
@@ -432,7 +442,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     let fade_edges = super::reclip::fade_origin_changed_edges(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
     let fade_origin_changed = fade_edges != 0;
     let group_rect_moved = pcold.group_rect.map(f32::to_bits) != old_group_rect.map(f32::to_bits);
-    let stationary_fade = eff_opacity_base_xor != 0 && !r.has_marker() && origin_rebase_y == 0.0
+    let stationary_fade = eff_opacity_base_xor != 0 && !r.has_marker() && origin_rebase_y == 0.0 && !moving.any()
         && !clip_changed && !fade_origin_changed && !group_rect_moved && !growth_bottom_changed && !rigid_glide_changed
         && contain::stationary_fade_coords_ok(pinh, sr_origin, pcold, old_cold, old_entering_cold, s);
     let no_row_shift = rt.paint.row_dy.is_empty() && (rt.motion.stacks.is_empty() || rt.commit.virtuals.is_empty());
@@ -444,13 +454,13 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
             || !f32_same(old_h.rigid[1], sr_origin[3])
             || (sr.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
     { return None; }
-    if (clip_changed || fade_origin_changed) && super::reclip::blocked_by_sticky(rt, i) { return None; }
+    if (clip_changed || fade_origin_changed || moving.rounded_changed) && super::reclip::blocked_by_sticky(rt, i) { return None; }
     let (ddx, ddy, ddy64) = plan_helpers::resolve_scroll_deltas(pinh, sr_origin, pcold, old_cold, (delta_origin, origin_rebase_y), has_scroll_err)?;
     let group_rect_rigid = pcold.group_rect == [old_group_rect[0] + ddx, old_group_rect[1] + ddy, old_group_rect[2] + ddx, old_group_rect[3] + ddy];
     if !group_rect_rigid && (pcold.group_hidden || (sr.flags & INNER_GROUP_HIDDEN) != 0) {
         return None;
     }
-    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed && !growth_bottom_changed && !rigid_glide_changed && eff_opacity_base_xor == 0 {
+    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed && !growth_bottom_changed && !rigid_glide_changed && eff_opacity_base_xor == 0 && !moving.any() {
         return None;
     }
     // Scroll offsets (`st.drawn`, `st.drawn_x`) sit on the 1/64 px grid; outside compensated
@@ -501,8 +511,19 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     } else if (old_entering_cold.growth_bottom.is_some() || pcold.growth_bottom.is_some())
         && !contain::growth_bottom_bounds_ok(sr, old_entering_cold.growth_bottom, pcold.growth_bottom, ddy_px, shift_y)
     { return None; }
-    let contain_plan = if stationary_fade && !has_scroll_err { contain::ContainPlan::stationary(pcold) } else {
-        contain::verify_shift(rt, sr, sr_origin, pinh, pcold, old_entering_cold, old_h.rigid[0], (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y), has_scroll_err, s, is_pow2_scale(s))?
+    let pow2 = is_pow2_scale(s);
+    let needs_scaled = pmod.scale != 1.0 || pcold.anchor != pcold.anchor_to || moving.anchors_changed || moving.layer_y_changed;
+    let contain_plan = if needs_scaled {
+        if !moving_inh::scaled_shift_ok(
+            rt, (i, o, r.subtree_len as usize), sr, sr_origin, cur_parent, (pinh, pmod, pcold),
+            (old_entering_cold, old_cold), (ddx, ddy, shift_x, shift_y), (old_ry, new_ry),
+            (is_offscreen, has_scroll_err, rigid_glide_changed, origin_rebase_y), (s, pow2), &moving,
+        ) { return None; }
+        contain::ContainPlan { contain_x_shifted: false, outer_snap_steady_x: pcold.snap_steady[0], outer_snap_contain_x: pcold.snap_contain[0], snap_layer: pcold.snap_layer }
+    } else if stationary_fade && !has_scroll_err {
+        contain::ContainPlan::stationary(pcold)
+    } else {
+        contain::verify_shift(rt, sr, sr_origin, pinh, pcold, old_entering_cold, old_h.rigid[0], (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y), has_scroll_err, s, pow2)?
     };
     if rigid_glide_changed && contain_plan.contain_x_shifted { return None; }
 
@@ -534,35 +555,30 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     let (mode, edge_clipped) = if stationary_fade && shift_x == 0.0 && shift_y == 0.0 && vp_edges == 0 && !contain_plan.contain_x_shifted && !has_scroll_err {
         (contain::stationary_fade_mode(r, sr, is_offscreen), false)
     } else if (sr.flags & ANY_SEEN) == 0 {
-        if !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px) {
-            return None;
-        }
+        if (moving.rounded_changed && !moving_inh::offscreen_rounded_ok(rt, sr, old_entering_cold, old_cold, pcold, old_outer_paint_clip, vis_clip))
+            || !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px)
+        { return None; }
         (ShiftMode::Offscreen, false)
     } else {
         let no_inner_clip_or_layer = (sr.flags & (INNER_CLIP | HAS_LAYER)) == 0;
+        let reclip_blocked = if pcold.rounded.is_some() || moving.rounded_changed {
+            (clip_changed || fade_origin_changed || moving.rounded_changed)
+                && !moving_inh::visible_rounded_reclip_ok(sr, old_entering_cold, old_cold, pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), (shift_x, shift_y), moving.rounded_changed)
+        } else {
+            (clip_changed || fade_origin_changed)
+                && (super::reclip::blocked_by_fade(pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), no_inner_clip_or_layer)
+                    || (clip_changed && (sr.flags & (HAS_LAYER | INNER_ROUND)) != 0 && layers::has_open_edge(old_outer_paint_clip)))
+        };
         if (sr.flags & SHIFT_VIS) == 0
             || (recompute_drawn_y && (sr.flags & HAS_UNBOXED_SHAPE) != 0)
             || ((sr.flags & INNER_ROUND) != 0 && (sr.flags & HAS_TEXT_FADE) != 0)
-            || ((clip_changed || fade_origin_changed)
-                && (super::reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), no_inner_clip_or_layer)
-                    || (clip_changed && (sr.flags & (HAS_LAYER | INNER_ROUND)) != 0 && layers::has_open_edge(old_outer_paint_clip))))
-        {
-            return None;
-        }
-        if (sr.flags & INNER_CLIP) != 0 {
-            // `visible_safe_bounds` keeps the entire shifted subtree clear of inherited soft-edge
-            // fades (where `pack_fade` clamps offset to 1.0 identically before and after the shift)
-            // and of inherited rounded-clip corner arcs; only nested layers or a moving outer clip
-            // still block `INNER_CLIP` under an inherited rounded mask.
-            if pcold.rounded.is_some() && ((sr.flags & HAS_LAYER) != 0 || clip_changed) {
-                return None;
-            }
-            if (sr.flags & CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px) {
-                return None;
-            }
-        }
+            || reclip_blocked
+            || ((sr.flags & INNER_CLIP) != 0
+                && ((pcold.rounded.is_some() && (sr.flags & HAS_LAYER) != 0)
+                    || ((sr.flags & CLIP_HIT) != 0 && (shift_x != ddx_px || shift_y != ddy_px))))
+        { return None; }
         let edge_clipped = if contain::visible_safe_bounds(
-            sr, pcold, (prev_vp, vp),
+            sr, pcold, old_entering_cold.rounded, (prev_vp, vp),
             (old_outer_clip, old_outer_paint_clip),
             (pinh_clip, vis_clip),
             (old_fade_origin, old_paint_fade_origin),
@@ -630,6 +646,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
         growth_bottom_changed,
         growth_bottom_base_xor,
         eff_opacity_base_xor,
+        moving,
     })
 }
 
@@ -733,7 +750,7 @@ fn offscreen_still_hidden(
         return false;
     }
     contain::visible_safe_bounds(
-        sr, pcold, (prev_vp, cur_vp),
+        sr, pcold, pcold.rounded, (prev_vp, cur_vp),
         (pinh_clip, vis_clip), (pinh_clip, vis_clip),
         (pcold.fade_origin, pcold.paint_fade_origin),
         (false, false, vp_edges),
