@@ -712,7 +712,7 @@ const _: Option<&dyn TypedDrainOps> = None;
 impl<S: 'static> TypedDrainOps for TypedWindowApp<S> {
     fn shared_core(&self) -> &crate::app::SharedCore { &self.shared.core }
     fn rt_core_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
-    fn drain_startup_updates(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) { crate::window::host::events::startup_updates(&self.shared, shortcuts, |f| { self.rt.update_if(f); menus.drain(); }); }
+    fn drain_startup_updates(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) { let _receiving = shortcuts.receiving(); self.shared.drain_startup_queued(&mut self.rt, || menus.drain()); }
     fn has_open_args(&self) -> bool { self.on_open_args.is_some() }
     fn dispatch_open_args(&mut self, launch: crate::app::shell_hooks::LaunchArgs) { if let Some(hook) = self.on_open_args.as_ref() { self.rt.update(|s, tx| hook(s, launch, tx)); } }
     fn has_spotlight_open(&self) -> bool { self.on_spotlight_open.is_some() }

@@ -273,6 +273,22 @@ impl<S: 'static> AppHandle<S> {
         self.shared.push_update(Box::new(f));
     }
 
+    /// Runs `f` on the UI thread with the window's [`Runtime`](crate::Runtime), in call order
+    /// after any [`Self::update`] or [`Self::update_if`] calls queued before it.
+    ///
+    /// Before `f` runs, earlier uncommitted updates and queued input are flushed with a zero-`dt`
+    /// step so `f` sees the current view even while the window is covered and draws no frames.
+    /// Input or state changes that `f` queues (such as `pointer_down` or `key`) are likewise
+    /// handled before the next queued `inspect` runs, without waiting for a drawn frame. A call
+    /// that only reads an up-to-date runtime asks for no frame; one that changes the runtime draws
+    /// as [`Self::update`] does.
+    ///
+    /// Supported on native window hosts and headless runtimes. Hosts that cannot lend a
+    /// `Runtime` (such as web) drop `f` without running it.
+    pub fn inspect(&self, f: impl FnOnce(&mut crate::Runtime<S>) + Send + 'static) {
+        self.shared.push_inspect(Box::new(f));
+    }
+
     /// Captures the running app's current laid-out frame as a static `[data-rune-static]` HTML
     /// and CSS first-frame snapshot on the UI thread without mutating layout, scroll, or
     /// animations.

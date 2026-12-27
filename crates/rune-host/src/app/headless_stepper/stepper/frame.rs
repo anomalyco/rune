@@ -122,9 +122,7 @@ pub(super) struct StepperRuntimeAdapter<'a, S: 'static> {
 
 impl<S: 'static> StepperRuntimeOps for StepperRuntimeAdapter<'_, S> {
     fn drain_shared_updates(&mut self) {
-        for update in self.shared.take_updates() {
-            let _ = self.rt.update_if(update);
-        }
+        let _ = self.shared.drain_runtime(self.rt);
     }
 
     fn frame(&mut self, dt: f64) {

@@ -537,7 +537,7 @@ impl<S: 'static> SharedRuntime<S> {
     }
 
     #[inline]
-    fn note_mutated(&mut self, mutated: bool) {
+    #[doc(hidden)] pub fn note_mutated(&mut self, mutated: bool) {
         self.shared.core.note_mutated(self.peer.id(), &self.seen_revision, mutated);
     }
 
