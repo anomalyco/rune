@@ -396,7 +396,12 @@ mod android_runtime {
                 let supported = gpu.adapter.is_surface_supported(surface);
                 Ok((Arc::new(gpu), actual_backend, supported))
             },
-            |gpu, surface| configure_surface(gpu, surface),
+            |gpu, surface| {
+                if rune_gpu::needs_runtime_wgsl_compiler(&gpu.device) {
+                    crate::gpu::register_wgsl_compiler();
+                }
+                configure_surface(gpu, surface)
+            },
             store_verified_gpu,
         )
     }
@@ -479,6 +484,9 @@ mod android_runtime {
                     |gpu, format| {
                         if gpu.is_lost() {
                             return None;
+                        }
+                        if rune_gpu::needs_runtime_wgsl_compiler(&gpu.device) {
+                            crate::gpu::register_wgsl_compiler();
                         }
                         Renderer::try_new_warm(&gpu.device, format).ok()
                     },

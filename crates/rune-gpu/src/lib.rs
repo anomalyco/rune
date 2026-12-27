@@ -276,6 +276,21 @@ pub fn register_wgsl_compiler() {
     }
 }
 
+/// Whether `device` must bypass Rune's offline precompiled `builtin_spv` archive and compile WGSL
+/// per stage at runtime (for example ARM Mali-G51 `r18p0` on Android, `#12032`).
+#[doc(hidden)]
+pub fn needs_runtime_wgsl_compiler(device: &crate::Device) -> bool {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+    {
+        device.needs_builtin_spv_bypass()
+    }
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))))]
+    {
+        let _ = device;
+        false
+    }
+}
+
 /// Whether `device` belongs to Rune's native Apple Metal backend and allocates sampled textures
 /// in `MTLStorageMode::Shared` (physical Apple Silicon unified memory).
 #[doc(hidden)]

@@ -45,6 +45,41 @@ pub(crate) const fn needs_short_entry_point_workaround(vendor_id: u32) -> bool {
     needs_short_entry_point_workaround_for(vendor_id, cfg!(target_os = "android"))
 }
 
+/// ARM Mali-G51 (Bifrost) Vulkan `deviceID`.
+pub(crate) const MALI_G51_DEVICE_ID: u32 = 0x7090_1010;
+/// ARM Mali `r18p0` (`VK_MAKE_VERSION(18, 0, 0)`) Vulkan `driverVersion`.
+pub(crate) const MALI_R18P0_DRIVER_VERSION: u32 = 0x0480_0000;
+
+/// Target-parameterized check for Android Vulkan drivers that crash in `libGLES_mali.so` when
+/// creating pipelines from Rune's offline multi-entry-point `builtin_spv` archive (`#12032`).
+///
+/// ARM Mali-G51 `r18p0` and earlier (`vendor = 0x13B5`, `device = 0x7090_1010`,
+/// `driver <= 0x0480_0000`) dereference a null pointer on the offline `uber_vulkan.spv` archive,
+/// while single-entry-point runtime `rune-wgsl` compilation renders cleanly.
+#[inline]
+pub(crate) const fn needs_builtin_spv_bypass_for(
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: u32,
+    is_android: bool,
+) -> bool {
+    is_android
+        && vendor_id == crate::present_policy::ARM_VENDOR_ID
+        && device_id == MALI_G51_DEVICE_ID
+        && driver_version <= MALI_R18P0_DRIVER_VERSION
+}
+
+/// Returns `true` when the active Vulkan device must bypass `builtin_spv` and compile WGSL per
+/// stage at runtime (or fail cleanly to CPU fallback if no runtime WGSL compiler is registered).
+#[inline]
+pub(crate) const fn needs_builtin_spv_bypass(
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: u32,
+) -> bool {
+    needs_builtin_spv_bypass_for(vendor_id, device_id, driver_version, cfg!(target_os = "android"))
+}
+
 struct EntrySite {
     inst_idx: usize,
     wc: usize,

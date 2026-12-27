@@ -425,3 +425,18 @@ fn extract_single_entry_point_splits_builtin_flat_archive_without_location_colli
         }
     }
 }
+
+#[test]
+fn builtin_spv_bypass_matches_only_affected_android_mali_g51() {
+    use super::spv_entry::{
+        MALI_G51_DEVICE_ID, MALI_R18P0_DRIVER_VERSION, needs_builtin_spv_bypass_for,
+    };
+    let arm = crate::present_policy::ARM_VENDOR_ID;
+    assert!(needs_builtin_spv_bypass_for(arm, MALI_G51_DEVICE_ID, MALI_R18P0_DRIVER_VERSION, true));
+    assert!(needs_builtin_spv_bypass_for(arm, MALI_G51_DEVICE_ID, MALI_R18P0_DRIVER_VERSION - 1, true));
+    // Newer Mali-G51 drivers, other ARM GPUs, other vendors, and non-Android hosts keep builtin_spv.
+    assert!(!needs_builtin_spv_bypass_for(arm, MALI_G51_DEVICE_ID, MALI_R18P0_DRIVER_VERSION + 1, true));
+    assert!(!needs_builtin_spv_bypass_for(arm, 0x9202_0010, MALI_R18P0_DRIVER_VERSION, true));
+    assert!(!needs_builtin_spv_bypass_for(QUALCOMM_VENDOR_ID, MALI_G51_DEVICE_ID, MALI_R18P0_DRIVER_VERSION, true));
+    assert!(!needs_builtin_spv_bypass_for(arm, MALI_G51_DEVICE_ID, MALI_R18P0_DRIVER_VERSION, false));
+}

@@ -184,6 +184,16 @@ fn insert_cached_stage(
 }
 
 impl Device {
+    #[inline]
+    pub(crate) fn needs_builtin_spv_bypass(&self) -> bool {
+        let props = &self.0.shared.physical_properties;
+        super::super::spv_entry::needs_builtin_spv_bypass(
+            props.vendor_id,
+            props.device_id,
+            props.driver_version,
+        )
+    }
+
     pub(super) fn create_shader_module_inner(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
         let ShaderSource::Wgsl(src) = desc.source else {
             self.0.shared.error_hub.report_validation("unsupported ShaderSource variant on Vulkan");
@@ -196,7 +206,9 @@ impl Device {
             return ShaderModule::invalid();
         }
         let device_key = self.0.shared.key;
-        if let Some(words) = lookup_builtin_spv_with_constants(src, &[]) {
+        if !self.needs_builtin_spv_bypass()
+            && let Some(words) = lookup_builtin_spv_with_constants(src, &[])
+        {
             if needs_separate_entry_points(self.0.shared.physical_properties.vendor_id)
                 && has_multiple_entry_points(words)
             {
@@ -316,7 +328,9 @@ impl Device {
                 if let Some(hit) = lookup_cached_stage(variants, stage, entry_point, &canonical) {
                     return Some((hit.module, EntryName::Shared(hit.entry_point)));
                 }
-                let builtin_words = if constants.is_empty() {
+                let builtin_words = if self.needs_builtin_spv_bypass() {
+                    None
+                } else if constants.is_empty() {
                     *split_base
                 } else {
                     lookup_builtin_spv_with_constants(wgsl_source, &canonical)
