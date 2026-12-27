@@ -241,12 +241,14 @@ impl RuntimeCore {
     ///
     /// When the active touch already entered `Mode::Menu` (for example a long press that opened
     /// this very menu), keep the contact alive so lifting it suppresses activation without a tap
-    /// and dragging can still widen a text selection into `Mode::SelectDrag`.
+    /// and dragging can still widen a text selection into `Mode::SelectDrag`. Also keep touch
+    /// contacts alive while a native host text menu is open so a dismissing tap held across a frame
+    /// still reaches `commit_touch_tap` on lift and clears the selection.
     #[doc(hidden)] pub fn release_pointer_for_popup(&mut self) -> bool {
         if self.host.popups.is_empty() || (self.pointer.pos.is_none() && !self.pointer_captured()) {
             return false;
         }
-        if self.touch_in_menu() {
+        if self.touch_in_menu() || (self.host.popups.is_open() && self.front_is_text_menu()) {
             self.cancel_raw_touches();
             self.cancel_gesture_arena();
             self.cancel_pointer_keep_raw_touches();
