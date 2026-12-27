@@ -375,6 +375,33 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn text_line(&self, key: &str, byte: usize) -> Option<crate::TextLine> { self.core().text_line(key, byte) }
 
+    /// Wrap-aware caret box and visual-row byte bounds for model byte `byte` with `affinity` in
+    /// the text field named `key` (focused or not), in unclipped window points after scrolling,
+    /// from the last layout. Accounts for concealed ranges, replacement pills, and IME preedit.
+    /// Returns `None` when `key` is missing, exiting, unmounted, not a text field, secure, uses
+    /// `El::text_geometry`, or has not been laid out yet. Inside handlers, call
+    /// [`Tx::text_caret_geometry`](crate::Tx::text_caret_geometry).
+    #[inline(always)]
+    pub fn text_caret_geometry(
+        &self,
+        key: &str,
+        byte: usize,
+        affinity: crate::text::Affinity,
+    ) -> Option<crate::TextCaretGeometry> {
+        self.core().text_caret_geometry(key, byte, affinity)
+    }
+
+    /// Unclipped window-point boxes `[x, y, w, h]` (one per visual row, in reading order, after
+    /// scrolling) covering model byte `range` of the text field named `key` (focused or not),
+    /// from the last layout. Accounts for concealed ranges, replacement pills, and IME preedit.
+    /// Returns an empty `Vec` for empty or reversed ranges, concealed-only ranges, missing or
+    /// secure fields, or fields using `El::text_geometry`. Inside handlers, call
+    /// [`Tx::text_range_rects`](crate::Tx::text_range_rects).
+    #[inline(always)]
+    pub fn text_range_rects(&self, key: &str, range: std::ops::Range<usize>) -> Vec<[f32; 4]> {
+        self.core().text_range_rects(key, range)
+    }
+
     /// 0-based visual line `(line, total)` holding the caret of the text field named `key`
     /// (focused or not), accounting for soft wrapping, explicit newlines, IME preedit, and
     /// [`Affinity`](crate::text::Affinity). Returns `None` when `key` is empty, missing,

@@ -503,7 +503,7 @@ macro_rules! stub_voids {
     }
 }
 #[doc(hidden)] pub mod field_lines {
-    pub use rune_el::runtime::field_lines::TextLine;
+    pub use rune_el::runtime::field_lines::{TextCaretGeometry, TextLine};
 
     #[derive(Clone, Debug, PartialEq)]
     #[doc(hidden)] pub struct FieldLine {
