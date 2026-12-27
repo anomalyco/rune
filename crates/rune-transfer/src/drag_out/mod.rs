@@ -524,6 +524,14 @@ pub fn picture(item: &DragItem, snapshot: Option<DragImage>) -> Option<DragImage
     }
 }
 
+/// Returns the current process's effective Unix user ID for private staging-root checks.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
 /// The path offered as text when a file drag has no text of its own.
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn path_text(path: &Path) -> String { path.to_string_lossy().into_owned() }
