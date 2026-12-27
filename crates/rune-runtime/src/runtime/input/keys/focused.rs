@@ -331,11 +331,10 @@ impl RuntimeCore {
     /// Queues a `Tx::read_clipboard_format` or `Tx::read_primary_selection_format` (and their
     /// `*_erased` variants) callback with its reply, marking it queued so unknown, wrong-kind,
     /// untaken, or duplicate `id`s are safe no-ops and return `false`.
-    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool {
-        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) {
-            return false;
-        }
-        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
+    #[doc(hidden)] pub fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) -> bool { self.format_read_result_typed(id, data.ok_or(crate::ClipboardReadError::Unavailable)) }
+    #[doc(hidden)] pub fn format_read_result_typed(&mut self, id: u64, result: Result<Vec<u8>, crate::ClipboardReadError>) -> bool {
+        if self.is_clipboard_read_untaken(id) || !self.edit.mark_clipboard_format_read_queued(id) { return false; }
+        self.frame.queue.push(Action::ClipboardFormatRead(id, result));
         true
     }
 
@@ -397,7 +396,7 @@ impl RuntimeCore {
             self.frame.queue.push(Action::PrimarySelectionRead(id, None));
             true
         } else if self.edit.mark_clipboard_format_read_queued(id) {
-            self.frame.queue.push(Action::ClipboardFormatRead(id, None));
+            self.frame.queue.push(Action::ClipboardFormatRead(id, Err(crate::ClipboardReadError::Unavailable)));
             true
         } else {
             false

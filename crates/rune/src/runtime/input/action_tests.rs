@@ -304,7 +304,7 @@ fn async_clipboard_format_and_subtree_capture_replies_keep_input_and_commit_why_
 
     let mut q = ActionQueue::default();
     let fmts = Action::ClipboardFormats(1, vec!["text/plain".into()]);
-    let fmt_read = Action::ClipboardFormatRead(2, Some(b"ok".to_vec()));
+    let fmt_read = Action::ClipboardFormatRead(2, Ok(b"ok".to_vec()));
     let sub_cap = Action::SubtreeCapture(3, Err("cancelled".into()));
     assert_eq!(super::queue::handler_name(&fmts), "a `clipboard_formats` callback");
     assert_eq!(super::queue::handler_name(&fmt_read), "a `read_clipboard_format` callback");

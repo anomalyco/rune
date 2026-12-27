@@ -23,7 +23,15 @@ pub(super) trait Backend {
         self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
     }
     fn primary_text(&mut self) -> Option<String> { None }
+    fn read_format_with(&mut self, mime: &str, opts: &super::ClipboardReadOptions) -> Result<Vec<u8>, super::ClipboardReadError> {
+        if opts.is_cancelled() { return Err(super::ClipboardReadError::Cancelled); }
+        opts.apply_to_bytes(self.read_format(mime))
+    }
     fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
+    fn read_primary_format_with(&mut self, mime: &str, opts: &super::ClipboardReadOptions) -> Result<Vec<u8>, super::ClipboardReadError> {
+        if opts.is_cancelled() { return Err(super::ClipboardReadError::Cancelled); }
+        opts.apply_to_bytes(self.read_primary_format(mime))
+    }
     fn find_text(&mut self) -> Option<String> { None }
     fn write_find_text(&mut self, _text: &str) {}
     fn revision(&self) -> Option<u64>;

@@ -189,6 +189,14 @@ impl MemoryClipboard {
     pub fn read_format(&self, mime: &str) -> Option<Vec<u8>> {
         self.ticked(|_, board| board.read_format(mime))
     }
+    /// Bounded raw-bytes read for `mime` on this memory clipboard.
+    pub fn read_format_with(&self, mime: &str, opts: &super::ClipboardReadOptions) -> Result<Vec<u8>, super::ClipboardReadError> {
+        self.ticked(|_, board| board.read_format_with(mime, opts))
+    }
+    /// Bounded raw-bytes read for `mime` on this memory clipboard's Linux PRIMARY selection.
+    pub fn read_primary_format_with(&self, mime: &str, opts: &super::ClipboardReadOptions) -> Result<Vec<u8>, super::ClipboardReadError> {
+        self.ticked(|_, board| board.read_primary_format_with(mime, opts))
+    }
     /// Makes later writes fail with `error`, or succeed again with `None`.
     pub fn fail_writes(&self, error: Option<&str>) {
         lock(&self.0).board.fail = error.map(Into::into);

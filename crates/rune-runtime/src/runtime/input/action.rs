@@ -165,7 +165,7 @@ use queue::{handler_name_for, stall_path};
     /// A `Tx::clipboard_formats` callback's id and the advertised MIME types.
     ClipboardFormats(u64, Vec<String>),
     /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
-    ClipboardFormatRead(u64, Option<Vec<u8>>),
+    ClipboardFormatRead(u64, Result<Vec<u8>, crate::ClipboardReadError>),
     /// A `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
     /// `Tx::copy_image_then` callback and what came of the copy.
     CopyImageDone(crate::el::CopyImageFn, Result<(), crate::CopyImageError>),

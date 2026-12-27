@@ -73,11 +73,20 @@ pub struct ClipboardReadRequest {
     pub id: u64,
     /// Which clipboard read operation and optional MIME type was requested.
     pub kind: ClipboardReadKind,
+    /// Optional per-read byte limit, idle timeout, and cancellation handle supplied to
+    /// [`Tx::read_clipboard_format_with`](crate::Tx::read_clipboard_format_with) or
+    /// [`Tx::read_primary_selection_format_with`](crate::Tx::read_primary_selection_format_with).
+    pub options: Option<crate::ClipboardReadOptions>,
 }
 
 impl ClipboardReadRequest {
     #[doc(hidden)]
     pub fn from_parts(id: u64, kind: ClipboardReadKind) -> Self {
-        Self { id, kind }
+        Self { id, kind, options: None }
+    }
+
+    #[doc(hidden)]
+    pub fn from_parts_with(id: u64, kind: ClipboardReadKind, options: Option<crate::ClipboardReadOptions>) -> Self {
+        Self { id, kind, options }
     }
 }
