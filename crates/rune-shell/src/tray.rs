@@ -151,6 +151,9 @@ pub enum TrayEvent {
     /// `AboutToShow`.
     MenuOpened,
     /// A menu item's `id`.
+    ///
+    /// On Linux Wayland StatusNotifierItem hosts that call `ProvideXdgActivationToken` before the
+    /// menu click, call [`Tray::take_activation_token`] inside the event callback to retrieve it.
     Menu(String),
     /// Whether a tray host is currently showing the icon resolved or changed.
     ///
@@ -234,6 +237,32 @@ impl std::error::Error for TrayError {}
 /// Runs on the tray's thread (or the main thread on macOS); keep it short and hand work to the app.
 #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
 #[doc(hidden)] pub type Handler = Arc<dyn Fn(TrayEvent) + Send + Sync>;
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+thread_local! {
+    static MENU_ACTIVATION_TOKEN: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+fn with_menu_activation_token<R>(token: Option<String>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MENU_ACTIVATION_TOKEN.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = MENU_ACTIVATION_TOKEN.with(|slot| slot.replace(token));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+fn take_menu_activation_token() -> Option<String> {
+    MENU_ACTIVATION_TOKEN.with(|slot| slot.borrow_mut().take())
+}
 
 pub struct Tray {
     #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]

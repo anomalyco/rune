@@ -14,6 +14,21 @@ impl Tray {
         #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
         { let _ = (spec, on_event); Err(TrayError::Unsupported) }
     }
+    /// Takes the XDG activation token delivered with the currently running [`TrayEvent::Menu`]
+    /// callback on Linux Wayland StatusNotifierItem hosts, if the host provided one.
+    ///
+    /// Call this synchronously inside the [`Tray::new`] callback while handling [`TrayEvent::Menu`]
+    /// (no [`Tray`] handle is needed, so the token can be forwarded alongside the menu item id to
+    /// another thread). Each token is returned at most once and is always consumed when the menu
+    /// click fires, even if the callback does not read it, so a later [`TrayEvent::Activate`] never
+    /// receives a stale token. Returns `None` outside a menu-click callback, when no token was
+    /// provided, and on macOS, Windows, and other platforms.
+    pub fn take_activation_token() -> Option<String> {
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
+        { super::take_menu_activation_token() }
+        #[cfg(not(all(target_os = "linux", feature = "dbus")))]
+        { None }
+    }
     pub fn set_menu(&self, menu: Vec<TrayItem>) {
         #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
         self.native.set_menu(menu);
