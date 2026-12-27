@@ -72,7 +72,7 @@ impl CompactDoc {
     /// `MAX_PACKED_OFFSET` reject with zero heap allocation. Returns `None` without modifying the
     /// live session if any offset exceeds packed bounds (zero truncation) or if live memory reads
     /// fail validation.
-    pub(super) fn from_live(wasm: &mut Wasm, line_count: usize, byte_len: usize) -> Option<Self> {
+    pub(super) fn from_live(lang: Lang, wasm: &mut Wasm, line_count: usize, byte_len: usize) -> Option<Self> {
         if line_count == 0 || line_count > i32::MAX as usize || u32::try_from(byte_len).is_err() {
             return None;
         }
@@ -126,7 +126,7 @@ impl CompactDoc {
                 let line_text = std::str::from_utf8(text_bytes).ok()?;
                 text.push_str(line_text);
                 text.push_str(ending.as_str());
-                if !pack_line_tokens(&mut tokens, line_text, utf16_len, tok_bytes, wide) {
+                if !pack_line_tokens_for_lang(lang, &mut tokens, line_text, utf16_len, tok_bytes, wide) {
                     return None;
                 }
             } else {
@@ -281,10 +281,23 @@ impl CompactDoc {
 
 /// Stream-packs raw live token records into `tokens` without an intermediate scratch `Vec`,
 /// coalescing contiguous untokenized gaps and omitting trailing `Token::NONE` / out-of-range runs.
+#[cfg(test)]
 fn pack_line_tokens(tokens: &mut Vec<u32>, line_text: &str, utf16_len: usize, tok_bytes: &[u8], wide: bool) -> bool {
+    pack_line_tokens_for_lang(Lang::PLAIN, tokens, line_text, utf16_len, tok_bytes, wide)
+}
+
+fn pack_line_tokens_for_lang(
+    lang: Lang,
+    tokens: &mut Vec<u32>,
+    line_text: &str,
+    utf16_len: usize,
+    tok_bytes: &[u8],
+    wide: bool,
+) -> bool {
     if line_text.len() > MAX_PACKED_OFFSET { return false; }
     let mut cursor = 0usize;
     for_each_line_token(line_text, utf16_len, tok_bytes, wide, |start, end, ty| {
+        let ty = crate::fix_token_for_lang(lang, &line_text[start..end], ty);
         if start > cursor {
             tokens.push(start as u32);
         }

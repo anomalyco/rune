@@ -1,0 +1,1 @@
+- **YAML syntax highlighting: keep digit-prefixed plain words as strings (#11977).** Reclassify YAML `number` tokens that do not match the YAML 1.2.2 Core Schema numeric patterns (such as `6dcc969c48`, `10Gi`, `100m`, and `277Mi`) as `string` across one-shot, browser worker, live session, and compacted session highlighting.

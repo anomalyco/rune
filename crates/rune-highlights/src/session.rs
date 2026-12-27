@@ -351,7 +351,7 @@ impl HighlightSession {
         }
         let wasm_bytes = wasm.memory_bytes();
         let live_bytes = size_of::<Wasm>() + wasm_bytes;
-        let Some(doc) = CompactDoc::from_live(wasm, *line_count, *byte_len) else {
+        let Some(doc) = CompactDoc::from_live(self.lang, wasm, *line_count, *byte_len) else {
             mark_freeze_blocked(compact_floor, wasm_bytes, *byte_len, self.revision);
             return false;
         };

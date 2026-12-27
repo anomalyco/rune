@@ -88,3 +88,70 @@ fn alias_table_constants_match_web_js() {
     assert_eq!(parse_export("ALIAS_TABLE_OFFSET"), rt::ALIAS_TABLE_OFFSET);
     assert_eq!(parse_export("ALIAS_TABLE_LEN"), rt::ALIAS_TABLE_LEN);
 }
+
+#[test]
+fn yaml_core_number_matches_spec_patterns() {
+    for valid in [
+        "0", "3607", "+42", "-17", "0o755", "0x0", "0xdeadBEEF",
+        "0.0", ".5", "5.", "-.25", "+12.34", "1e10", "1E-3", "2.5e+4", ".5e2",
+        ".inf", ".Inf", ".INF", "+.inf", "-.Inf", ".nan", ".NaN", ".NAN",
+        " 3607 ",
+    ] {
+        assert!(crate::is_yaml_core_number(valid), "expected YAML number: {valid:?}");
+    }
+    for invalid in [
+        "", " ", "+", "-", ".", "6dcc969c48", "10Gi", "100m", "277Mi", "3abc",
+        "9ec5f977-3371-49cc", "1.27-alpine", "1.2.3", "0o", "0o8", "0x", "0x1g",
+        "+0x10", "1e", "1e+", "1e2e3", "+.nan", "-.NaN", "1_000",
+    ] {
+        assert!(!crate::is_yaml_core_number(invalid), "expected YAML string: {invalid:?}");
+    }
+}
+
+#[test]
+fn yaml_digit_prefixed_plain_words_highlight_as_strings() {
+    let yaml = Lang::from_name("yaml").expect("yaml lang");
+    let src = "a: 6dcc969c48\nb: 9ec5f977-3371-49cc\nc: 10Gi\nd: 3607\ne: 100m\nf: 277Mi\ng: 3abc\nh: 0x1f\ni: 0o755\nj: 3.14\nk: 1e-5\n";
+    let expected = [
+        ("6dcc969c48", "string"),
+        ("9ec5f977-3371-49cc", "string"),
+        ("10Gi", "string"),
+        ("3607", "number"),
+        ("100m", "string"),
+        ("277Mi", "string"),
+        ("3abc", "string"),
+        ("0x1f", "number"),
+        ("0o755", "number"),
+        ("3.14", "number"),
+        ("1e-5", "number"),
+    ];
+
+    let mut h = Highlighter::new();
+    let runs = h.highlight(yaml, src);
+    for (text, kind) in expected {
+        let got = runs.iter().find(|(r, _)| src[r.clone()].trim_ascii() == text).map(|(_, t)| t.name());
+        assert_eq!(got, Some(kind), "one-shot token for {text:?}");
+    }
+
+    let mut session = crate::HighlightSession::new(yaml, src);
+    session.flush();
+    let doc_runs = session.doc_tokens_in_lines(0..session.line_count());
+    for (text, kind) in expected {
+        let got = doc_runs.iter().find(|(r, _)| src[r.clone()].trim_ascii() == text).map(|(_, t)| t.name());
+        assert_eq!(got, Some(kind), "session doc token for {text:?}");
+    }
+    let mut line_runs = Vec::new();
+    for (idx, (text, kind)) in expected.iter().enumerate() {
+        session.line_tokens_into(idx, &mut line_runs);
+        let line = session.line_text(idx).expect("line text");
+        let got = line_runs.iter().find(|(r, _)| line[r.clone()].trim_ascii() == *text).map(|(_, t)| t.name());
+        assert_eq!(got, Some(*kind), "session line {idx} token for {text:?}");
+    }
+    if session.freeze_if_ready() {
+        let compact_runs = session.doc_tokens_in_lines(0..session.line_count());
+        for (text, kind) in expected {
+            let got = compact_runs.iter().find(|(r, _)| src[r.clone()].trim_ascii() == text).map(|(_, t)| t.name());
+            assert_eq!(got, Some(kind), "compact session token for {text:?}");
+        }
+    }
+}
