@@ -348,6 +348,7 @@ impl RuntimeCore {
     /// a modal that opened, and focus that left the top modal.
     #[doc(hidden)] pub fn sync_modals(&mut self, app: &mut dyn AppDriver) -> bool {
         let returned = self.kbd.take_focus_returned();
+        let blurred = std::mem::take(&mut self.kbd.focus_blurred);
         let mut cb_dirty = false;
         // When one or more top modals unmount and a new modal mounts in the same commit,
         // `modal_scope` already belongs to the replacement modal, so running `Return` against
@@ -407,7 +408,7 @@ impl RuntimeCore {
         // Exiting visuals are already inert, so a closing modal counts as gone.
         while let Some(kept) = self.kbd.modal_top().filter(|p| self.node(p).is_none()).map(|top| {
             let inside = |f: &str| f.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-            self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)))
+            blurred || self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)))
         }) {
             cb_dirty |= self.modal_step(app, ModalEvent::TopRemoved { kept });
         }
@@ -415,7 +416,7 @@ impl RuntimeCore {
         // another pane's scoped modal remains open).
         for gone in self.kbd.modal_gone_paths(|p| self.node(p).is_none()) {
             let inside = |f: &str| f.strip_prefix(gone.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-            let kept = self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)));
+            let kept = blurred || self.kbd.focus.path().is_some_and(|f| !inside(f) && self.node_index(f).is_some_and(|i| self.can_focus(i)));
             cb_dirty |= self.modal_step(app, ModalEvent::Removed { path: gone, kept });
         }
         let layers: rune_core::SmallVec<(usize, bool, bool), INLINE_MODAL_LAYERS> = match self.kbd.modal_scope.as_ref() {

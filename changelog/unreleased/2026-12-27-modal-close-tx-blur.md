@@ -1,0 +1,1 @@
+- Modals: honor an explicit `Tx::blur` in the handler that closes a modal (including across `on_focus_change` commit revalidation and `text_input` `on_submit`) instead of returning focus to the opener.

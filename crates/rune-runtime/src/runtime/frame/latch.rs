@@ -217,7 +217,7 @@ impl RuntimeCore {
             self.kbd.pending_virtual_focus = None;
         }
         if std::mem::take(&mut tx.blur) {
-            if self.kbd.focus.path().is_some() {
+            if self.kbd.focus.path().is_some() || self.kbd.modal_top().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
                 self.commit.dirty = true;
             } else if matches!(

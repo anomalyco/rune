@@ -315,6 +315,7 @@ impl RuntimeCore {
         );
         let preserve_returned = revalidating && !had_explicit_request && asked.is_none() && self.kbd.focus.path() == next.as_deref();
         self.kbd.set_focus_returned(matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return))) || (preserve_returned && self.kbd.focus_returned()));
+        self.kbd.focus_blurred = (blurred && next.is_none()) || (preserve_returned && next.is_none() && self.kbd.focus_blurred);
         if drop_return && next.is_none() { self.kbd.focus_before_commit = None; }
         if asked.is_none() && let Some(owed) = waits { self.kbd.focus_owed = Some(owed); }
         let old_path = self.kbd.focus.owned();
