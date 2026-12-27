@@ -274,10 +274,16 @@ impl Store {
     /// is then exactly as if the write came ahead of every command recorded or submitted later.
     /// Never runs callbacks: the writer may hold a lock one takes.
     pub(super) fn write_idle(&self, shared: &Shared, offset: u64, data: &[u8]) -> bool {
+        if self.is_destroyed() {
+            return false;
+        }
         for retired in [false, true] {
             // Buffers that completed since the last submit still hold their keep lists.
             if retired { shared.reap(); }
             let mut slots = self.slots.lock();
+            if self.is_destroyed() {
+                return false;
+            }
             if slots.current.as_ref().is_some_and(idle) {
                 slots.write(offset, data);
                 return true;
@@ -292,10 +298,10 @@ impl Store {
     /// the write too, so it must be staged.
     pub(super) fn write_ahead(self: &Arc<Self>, shared: &Shared, offset: u64, data: &[u8], may_swap: impl FnOnce() -> bool) -> bool {
         assert!(offset.checked_add(data.len() as u64).is_some_and(|end| end <= self.size), "a write past the end of a buffer");
-        if self.pinned() { return false }
+        if self.pinned() || self.is_destroyed() { return false }
         if self.write_idle(shared, offset, data) { return true }
         let mut slots = self.slots.lock();
-        if slots.current.is_none() || !may_swap() { return false }
+        if self.is_destroyed() || slots.current.is_none() || !may_swap() { return false }
         let size = self.size;
         let (next, held) = match slots.spares.iter().position(|(raw, _)| idle(raw)) {
             Some(i) => slots.spares.remove(i).expect("a spare"),

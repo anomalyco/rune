@@ -32,12 +32,12 @@ pub(crate) const INLINE_SUBMIT_BATCH: usize = 4;
 const MAPPED_SUBMIT_ERR: &str =
     "Queue::submit: command buffer references a mapped or pending-map buffer";
 
-enum WriteCommitError {
+pub(in super::super) enum WriteCommitError {
     Destroyed,
     Mapped,
 }
 
-struct WriteCommitGuard<'a>(&'a MetalMapState);
+pub(in super::super) struct WriteCommitGuard<'a>(&'a MetalMapState);
 
 impl Drop for WriteCommitGuard<'_> {
     fn drop(&mut self) {
@@ -46,7 +46,9 @@ impl Drop for WriteCommitGuard<'_> {
     }
 }
 
-fn begin_write_commit(buffer: &Buffer) -> Result<Option<WriteCommitGuard<'_>>, WriteCommitError> {
+pub(in super::super) fn begin_write_commit(
+    buffer: &Buffer,
+) -> Result<Option<WriteCommitGuard<'_>>, WriteCommitError> {
     let Some(map_tracker) = &buffer.map_tracker else {
         return if buffer.raw.store.is_destroyed() {
             Err(WriteCommitError::Destroyed)
@@ -76,13 +78,37 @@ impl fmt::Debug for Queue {
 
 impl Queue {
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
-        if buffer.is_mapped_or_pending() {
-            self.0.0.report(
-                crate::types::ErrorFilter::Validation,
-                "Queue::write_buffer: cannot write to a mapped or pending-map buffer".into(),
+        let shared = &self.0.0;
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            return;
+        }
+        if !Arc::ptr_eq(shared, &buffer.raw.shared) {
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer: buffer does not belong to this queue's device".into(),
             );
             return;
         }
+        if !buffer.raw.store.is_valid() {
+            return;
+        }
+        let _commit_guard = match begin_write_commit(buffer) {
+            Ok(guard) => guard,
+            Err(WriteCommitError::Destroyed) => {
+                shared.report(
+                    ErrorFilter::Validation,
+                    "Queue::write_buffer: cannot write to a destroyed buffer".into(),
+                );
+                return;
+            }
+            Err(WriteCommitError::Mapped) => {
+                shared.report(
+                    ErrorFilter::Validation,
+                    "Queue::write_buffer: cannot write to a mapped or pending-map buffer".into(),
+                );
+                return;
+            }
+        };
         self.0.write_buffer_direct(&buffer.raw, offset, data);
     }
 
@@ -232,6 +258,9 @@ impl Queue {
             if wrote {
                 return;
             }
+        }
+        if store.is_destroyed() {
+            return;
         }
         let Some(target) = store.gpu_write() else {
             return;
@@ -636,6 +665,10 @@ pub mod util {
 #[cfg(test)]
 #[path = "mapped_submit_tests.rs"]
 mod mapped_submit_tests;
+
+#[cfg(test)]
+#[path = "write_buffer_tests.rs"]
+mod write_buffer_tests;
 
 #[cfg(test)]
 mod submit_iter_drop_tests {
