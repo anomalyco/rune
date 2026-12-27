@@ -81,6 +81,7 @@ class RuneMediaPlayer private constructor(
     @Volatile private var duckFactor: Float = 1f
     @Volatile private var audioFocusState: Long = FOCUS_ACTIVE
     private var resumeRateOnFocusGain: Float = 0f
+    private var controlGen: Long = 0L
     @Volatile private var pendingSeekUs: Long = -1L
     @Volatile private var pendingSeekExact: Boolean = true
     @Volatile private var pendingRestart: Boolean = false
@@ -242,6 +243,7 @@ class RuneMediaPlayer private constructor(
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 0f
         val engine = stateLock.withLock {
             if (closed.get()) return
+            controlGen++
             targetRate = clean
             resumeRateOnFocusGain = 0f
             audioFocusState = FOCUS_ACTIVE
@@ -304,6 +306,7 @@ class RuneMediaPlayer private constructor(
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 1f
         val engine = stateLock.withLock {
             if (closed.get()) return
+            controlGen++
             pendingRestart = true
             pendingSeekUs = 0L
             pendingSeekExact = true
@@ -323,6 +326,7 @@ class RuneMediaPlayer private constructor(
     fun pauseForBackground() {
         val engine = stateLock.withLock {
             if (closed.get()) return
+            controlGen++
             targetRate = 0f
             resumeRateOnFocusGain = 0f
             audioFocusState = FOCUS_ACTIVE
@@ -535,20 +539,23 @@ class RuneMediaPlayer private constructor(
         }
     }
 
-    private fun effectiveGain(): Float = if (muted) 0f else (volume * duckFactor).coerceIn(0f, 1f)
+    private fun effectiveGain(isMuted: Boolean = muted): Float =
+        if (isMuted) 0f else (volume * duckFactor).coerceIn(0f, 1f)
 
-    private fun requestAudioFocusIfNeeded() {
-        if (closed.get() || resourcesReleased.get() || !hasAudioTrack || muted) return
-        val ctx = appContext ?: return
+    private fun requestAudioFocusIfNeeded(isMuted: Boolean): Boolean {
+        if (closed.get() || resourcesReleased.get()) return false
+        if (!hasAudioTrack || isMuted) return true
+        val ctx = appContext ?: return true
         var staleReq: Any? = null
         val am = synchronized(resourceLock) {
-            if (hasAudioFocus || closed.get() || resourcesReleased.get()) return
+            if (closed.get() || resourcesReleased.get()) return false
+            if (hasAudioFocus) return true
             staleReq = focusRequest
             focusRequest = null
             audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
                 audioManager = it
             }
-        } ?: return
+        } ?: return true
         if (Build.VERSION.SDK_INT >= 26) {
             (staleReq as? AudioFocusRequest)?.let { old ->
                 try {
@@ -600,8 +607,11 @@ class RuneMediaPlayer private constructor(
                 } catch (_: Throwable) {
                     // Ignore teardown races.
                 }
+                return false
             }
+            return true
         }
+        return false
     }
 
     private fun abandonAudioFocus() {
@@ -733,12 +743,14 @@ class RuneMediaPlayer private constructor(
 
             while (!closed.get()) {
                 var rateSnapshot = 0f
+                var mutedSnapshot = false
                 var endedSnapshot = false
                 var seekingSnapshot = false
                 var seekTarget = -1L
                 var seekExact = true
                 var needAudioSync = false
                 var keepFocusForTransientLoss = false
+                var genSnapshot = 0L
 
                 stateLock.withLock {
                     if (pendingSeekUs >= 0L || pendingRestart) {
@@ -749,11 +761,13 @@ class RuneMediaPlayer private constructor(
                         ended = false
                     }
                     rateSnapshot = targetRate
+                    mutedSnapshot = muted
                     endedSnapshot = ended
                     seekingSnapshot = seeking
                     needAudioSync = audioDirty
                     audioDirty = false
                     keepFocusForTransientLoss = audioFocusState == FOCUS_PAUSED_TRANSIENT
+                    genSnapshot = controlGen
                 }
 
                 if (seekTarget >= 0L) {
@@ -797,23 +811,46 @@ class RuneMediaPlayer private constructor(
                     }
                 }
 
-                val isPlaying = rateSnapshot > 0f && !endedSnapshot
+                var isPlaying = rateSnapshot > 0f && !endedSnapshot
 
                 if (needAudioSync || (isPlaying != audioPlaying)) {
                     val track = audioTrack
                     if (track != null) {
-                        track.setVolume(effectiveGain())
                         if (isPlaying) {
-                            requestAudioFocusIfNeeded()
-                            if (appliedSpeed != rateSnapshot) {
-                                applyAudioSpeed(track, rateSnapshot)
-                                appliedSpeed = rateSnapshot
-                            }
-                            if (!audioPlaying) {
-                                track.play()
-                                audioPlaying = true
+                            if (requestAudioFocusIfNeeded(mutedSnapshot)) {
+                                track.setVolume(effectiveGain(mutedSnapshot))
+                                if (appliedSpeed != rateSnapshot) {
+                                    applyAudioSpeed(track, rateSnapshot)
+                                    appliedSpeed = rateSnapshot
+                                }
+                                if (!audioPlaying) {
+                                    track.play()
+                                    audioPlaying = true
+                                }
+                            } else {
+                                if (audioPlaying) {
+                                    track.pause()
+                                    audioPlaying = false
+                                }
+                                isPlaying = false
+                                val refusedCurrent = stateLock.withLock {
+                                    if (!closed.get() && controlGen == genSnapshot && !muted && targetRate > 0f && !ended) {
+                                        targetRate = 0f
+                                        resumeRateOnFocusGain = 0f
+                                        audioFocusState = FOCUS_PAUSED_PERMANENT
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                if (refusedCurrent) {
+                                    notifyNative()
+                                } else {
+                                    continue
+                                }
                             }
                         } else {
+                            track.setVolume(effectiveGain(mutedSnapshot))
                             if (audioPlaying) {
                                 track.pause()
                                 audioPlaying = false

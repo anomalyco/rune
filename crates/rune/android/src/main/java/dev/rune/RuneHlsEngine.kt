@@ -77,6 +77,7 @@ internal class RuneHlsEngine(
     private var targetRate: Float = sanitizeTargetRate(initialRate)
     private var appliedSpeed: Float = 1f
     private var muted: Boolean = initialMuted
+    private var desiredMuted: Boolean = initialMuted
     private var volume: Float = if (initialVolume.isFinite()) initialVolume.coerceIn(0f, 1f) else 0f
     private var duckFactor: Float = 1f
     private var pendingSeekUs: Long = initialPendingSeekUs
@@ -309,10 +310,18 @@ internal class RuneHlsEngine(
 
     fun setMuted(value: Boolean) {
         if (closed.get()) return
+        synchronized(focusLock) {
+            desiredMuted = value
+        }
         handler.post {
             if (closed.get()) return@post
             muted = value
-            currentMediaPlayer()?.let { applyVolumeOnHandler(it) }
+            val mp = currentMediaPlayer() ?: return@post
+            if (prepared && ready) {
+                applyPlaybackOnHandler(mp)
+            } else {
+                applyVolumeOnHandler(mp)
+            }
         }
     }
 
@@ -629,11 +638,28 @@ internal class RuneHlsEngine(
 
     private fun applyPlaybackOnHandler(mp: MediaPlayer) {
         if (closed.get() || !prepared || !ready) return
-        applyVolumeOnHandler(mp)
         val desiredRate = targetRate
         val shouldPlay = desiredRate > 0f && !ended
         if (shouldPlay) {
-            requestAudioFocusIfNeeded()
+            val observedGen = synchronized(focusLock) { controlGen }
+            if (!requestAudioFocusIfNeeded()) {
+                pausePlayerOnHandler(mp, abandonFocus = false)
+                val refusedCurrent = synchronized(focusLock) {
+                    if (!closed.get() && controlGen == observedGen && !desiredMuted) {
+                        resumeRateOnFocusGain = 0f
+                        audioFocusState = RuneMediaPlayer.FOCUS_PAUSED_PERMANENT
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (refusedCurrent) {
+                    targetRate = 0f
+                    notifySafe()
+                }
+                return
+            }
+            applyVolumeOnHandler(mp)
             val wasPlaying = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
             if (!wasPlaying) {
                 try {
@@ -660,6 +686,7 @@ internal class RuneHlsEngine(
             }
             schedulePositionTickOnHandler()
         } else {
+            applyVolumeOnHandler(mp)
             val keepFocus = synchronized(focusLock) {
                 audioFocusState == RuneMediaPlayer.FOCUS_PAUSED_TRANSIENT
             }
@@ -699,18 +726,20 @@ internal class RuneHlsEngine(
         }
     }
 
-    private fun requestAudioFocusIfNeeded() {
-        if (closed.get() || !hasAudioTrack || muted) return
-        val ctx = appContext ?: return
+    private fun requestAudioFocusIfNeeded(): Boolean {
+        if (closed.get()) return false
+        if (!hasAudioTrack || muted) return true
+        val ctx = appContext ?: return true
         var staleReq: Any? = null
         val am = synchronized(focusLock) {
-            if (hasAudioFocus || closed.get()) return
+            if (closed.get()) return false
+            if (hasAudioFocus) return true
             staleReq = focusRequest
             focusRequest = null
             audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
                 audioManager = it
             }
-        } ?: return
+        } ?: return true
         if (Build.VERSION.SDK_INT >= 26) {
             (staleReq as? AudioFocusRequest)?.let { old ->
                 try { am.abandonAudioFocusRequest(old) } catch (_: Throwable) {}
@@ -752,8 +781,11 @@ internal class RuneHlsEngine(
                         am.abandonAudioFocus(focusListener)
                     }
                 } catch (_: Throwable) {}
+                return false
             }
+            return true
         }
+        return false
     }
 
     private fun abandonAudioFocus() {

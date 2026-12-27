@@ -5,8 +5,9 @@ use super::super::phases::{Event, Run, Stage, step};
 use super::bridge::AndroidAudioFocusState;
 use super::state::AndroidMediaHost;
 
-/// Synchronizes [`Control`] with external Android `AudioManager` focus pauses and transient
-/// focus-gain resumes reported by `RuneMediaPlayer` / `RuneHlsEngine`.
+/// Synchronizes [`Control`] with external Android `AudioManager` focus pauses (including refused
+/// focus requests on `play()` / unmute) and transient focus-gain resumes reported by
+/// `RuneMediaPlayer` / `RuneHlsEngine`.
 ///
 /// Follows the reconciled-rate guard from `macos::pip_state::classify_pip_playback_sync`:
 /// - An explicit `Event::Play` (`c.play_pending_focus_sync`) overrides an earlier unconsumed

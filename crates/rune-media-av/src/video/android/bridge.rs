@@ -64,7 +64,8 @@ pub enum AndroidAudioFocusState {
     /// Normal app-controlled playback; no pending focus-driven pause or resume.
     #[default]
     Active,
-    /// Native session paused due to permanent `AUDIOFOCUS_LOSS` (does not auto-resume).
+    /// Native session paused due to permanent `AUDIOFOCUS_LOSS` or a refused focus request
+    /// (does not auto-resume).
     PausedPermanent,
     /// Native session paused due to `AUDIOFOCUS_LOSS_TRANSIENT` (auto-resumes on `AUDIOFOCUS_GAIN`
     /// unless the app explicitly pauses or plays first).
