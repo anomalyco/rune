@@ -85,8 +85,7 @@ impl El {
         /// edge auto-scroll during an active in-app or external drag (see [`DragAutoScroll`]).
         ///
         /// By default every scroll viewport auto-scrolls while an in-app payload drag
-        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) or an external OS drag (files, text,
-        /// handles, or MIME offers) holds the pointer near its edges. Pass
+        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) or external OS drag is near its edges. Pass
         /// [`DragAutoScroll::new`] to tune the edge zone and speed curve,
         /// [`DragAutoScroll::on_pointer_drag`] to also auto-scroll during held [`El::on_drag`] presses,
         /// or [`DragAutoScroll::disabled`] to turn edge auto-scroll off on this viewport.
