@@ -1,0 +1,1 @@
+- **Gate `OwnedBuffer` size assertion on 64-bit and `wasm32` (`rune-staging`):** Restrict the compile-time and unit-test `size_of::<OwnedBuffer>() == size_of::<rune_gpu::Buffer>()` checks to `any(target_pointer_width = "64", target_arch = "wasm32")` so 32-bit native targets such as Android `armeabi-v7a` compile where the Vulkan `Buffer` enum has no spare niche for `Option`.

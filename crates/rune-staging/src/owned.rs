@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Debug)]
 pub struct OwnedTexture(Option<rune_gpu::Texture>);
 
-/// Sole-ownership wrapper around [`rune_gpu::Buffer`] (`!Clone`, zero size overhead).
+/// Sole-ownership wrapper around [`rune_gpu::Buffer`] (`!Clone`, zero size overhead on 64-bit targets and `wasm32`).
 ///
 /// On native targets, dropping simply drops the underlying handle. On `wasm32`, dropping calls
 /// [`rune_gpu::Buffer::destroy`] immediately when no tracked `CommandEncoder` is open, or defers
@@ -24,6 +24,7 @@ pub struct OwnedBuffer(Option<rune_gpu::Buffer>);
 
 const _: () = {
     assert!(std::mem::size_of::<OwnedTexture>() == std::mem::size_of::<rune_gpu::Texture>());
+    #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
     assert!(std::mem::size_of::<OwnedBuffer>() == std::mem::size_of::<rune_gpu::Buffer>());
 };
 
