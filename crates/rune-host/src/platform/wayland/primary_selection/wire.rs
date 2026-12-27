@@ -45,7 +45,7 @@ use crate::platform::wayland::pipe_write::unix::ActiveWriter;
 use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_serial, latest_input, latest_selection};
 
 mod lazy;
-#[doc(hidden)] pub use lazy::{ClaimDispatch, provide, take_wanted, try_claim};
+#[doc(hidden)] pub use lazy::{ClaimDispatch, provide, take_wanted, try_claim, try_claim_offer};
 
 /// Set once any display slot enters `CONTROLLERS` so event-loop polls skip TLS init when unused
 /// and LTO can dead-strip primary selection when no selection hook is registered.
@@ -95,6 +95,7 @@ thread_local! {
     devices: FxHashMap<SeatId, ZwpPrimarySelectionDeviceV1>,
     offers: FxHashMap<OfferId, ZwpPrimarySelectionOfferV1>,
     sources: FxHashMap<SourceId, ZwpPrimarySelectionSourceV1>,
+    source_offers: FxHashMap<SourceId, rune_transfer::ClipboardOffer>,
     next_fd_id: WriteFdId,
     pending_fds: FxHashMap<WriteFdId, OwnedFd>,
     writers: Vec<ActiveWriter>,
@@ -126,6 +127,7 @@ impl QueueState {
             devices: FxHashMap::default(),
             offers: FxHashMap::default(),
             sources: FxHashMap::default(),
+            source_offers: FxHashMap::default(),
             next_fd_id: 1,
             pending_fds: FxHashMap::default(),
             writers: Vec::new(),
@@ -285,13 +287,14 @@ impl QueueState {
                         && let Some(device) = self.devices.get(&seat)
                     {
                         let source = manager.create_source(qh, source_id);
-                        for mime in OFFERED_MIMES { source.offer(mime.to_owned()); }
+                        lazy::advertise_source_mimes(&source, &self.source_offers, source_id);
                         device.set_selection(Some(&source), serial);
                         self.sources.insert(source_id, source);
                         self.needs_flush = true;
                     }
                 }
                 Effect::DestroySource { source_id } => {
+                    if let Some(offer) = self.source_offers.remove(&source_id) { offer.fire_lost(); }
                     if let Some(src) = self.sources.remove(&source_id) { src.destroy(); self.needs_flush = true; }
                 }
                 Effect::SelectionLost => { self.selection_lost = true; }
@@ -439,6 +442,10 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, SourceId> for QueueState {
         match event {
             zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
                 state.reap_finished_workers();
+                if let Some(offer) = state.source_offers.get(source_id).cloned() {
+                    lazy::send_offer_mime(state, &offer, &mime_type, fd);
+                    return;
+                }
                 let fd_id = state.next_fd_id;
                 state.next_fd_id = state.next_fd_id.wrapping_add(1).max(1);
                 state.pending_fds.insert(fd_id, fd);

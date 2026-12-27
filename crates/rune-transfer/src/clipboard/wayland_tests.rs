@@ -564,7 +564,7 @@ mod data_control_keep_alive_tests {
             lost_cb.store(true, Ordering::SeqCst);
         });
         let (reply, rx) = mpsc::channel();
-        assert!(slot.send_write_direct(offer, reply));
+        assert!(slot.send_write_direct(offer, crate::clipboard::ClipboardOfferToken::next(), reply));
         rx.recv_timeout(Duration::from_secs(3)).expect("write reply").expect("write ok");
         assert!(mock.wait_owned(Duration::from_secs(3)), "mock should receive set_selection");
 
@@ -720,5 +720,47 @@ mod data_control_keep_alive_tests {
         assert!(elapsed < Duration::from_secs(1), "bounded roundtrip took {elapsed:?}");
         assert!(mock.wait_disconnects(1, Duration::from_secs(2)));
         assert!(mock.sync_count() >= 1);
+    }
+
+    #[test]
+    fn data_control_writes_multi_mime_primary_offer_without_touching_clipboard() {
+        if !wayland_available() {
+            return;
+        }
+        let mock = MockCompositor::new("clipboard stays intact");
+        let conn = mock.connect().expect("connect mock compositor");
+        let mut board =
+            DataControlBoard::open_primary_with_connection(conn).expect("open primary data control");
+
+        let lost_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost_first_cb = Arc::clone(&lost_first);
+        let first = ClipboardOffer::new()
+            .mime("text/uri-list", b"file:///tmp/a.txt\r\n".to_vec())
+            .text("/tmp/a.txt")
+            .on_lost(move || lost_first_cb.store(true, Ordering::SeqCst));
+        board.write_primary_offer(&first).expect("write multi-MIME primary offer");
+        assert!(mock.wait_owned_primary(Duration::from_secs(3)));
+
+        assert_eq!(
+            board.read_primary_format("text/uri-list").as_deref(),
+            Some(&b"file:///tmp/a.txt\r\n"[..]),
+        );
+        assert_eq!(
+            board.read_primary_format(MIME_TEXT_UTF8).as_deref(),
+            Some(&b"/tmp/a.txt"[..]),
+        );
+        assert_eq!(board.text().as_deref().map(String::as_str), Some("clipboard stays intact"));
+
+        // Replacing PRIMARY fires the first offer's `on_lost` and leaves CLIPBOARD untouched.
+        let second = ClipboardOffer::new()
+            .mime("text/uri-list", b"file:///tmp/b.txt\r\n".to_vec())
+            .text("/tmp/b.txt");
+        board.write_primary_offer(&second).expect("replace multi-MIME primary offer");
+        assert!(lost_first.load(Ordering::SeqCst));
+        assert_eq!(
+            board.read_primary_format("text/uri-list").as_deref(),
+            Some(&b"file:///tmp/b.txt\r\n"[..]),
+        );
+        assert_eq!(board.text().as_deref().map(String::as_str), Some("clipboard stays intact"));
     }
 }

@@ -8,13 +8,22 @@ use super::{global_slot, send_request};
 use super::WORKER;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 use crate::clipboard::wayland;
-use crate::clipboard::{ClipboardOffer, ClipboardWrite, CopyError, Request, is_valid_mime};
+use crate::clipboard::{
+    ClipboardOffer, ClipboardOfferToken, ClipboardWrite, CopyError, Request, is_valid_mime,
+};
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Raw [`ClipboardOfferToken`] of the last non-secret offer published directly through a focused
+/// Wayland `wl_data_device`, or `0` when none is active.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-static FOCUSED_OFFER_OWNED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static FOCUSED_OFFER_TOKEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(super) fn reset_focused_offer_token() {
+    FOCUSED_OFFER_TOKEN.store(0, std::sync::atomic::Ordering::Release);
+}
 
 /// Attempts to write `copy` directly through winit's Wayland `wl_data_device` when focused,
 /// avoiding spawning the clipboard worker or opening a second data-control connection.
@@ -25,14 +34,14 @@ pub fn try_write_wayland_focused(copy: &ClipboardWrite) -> bool {
         if copy.is_secret() || copy.has_pending_image() || copy.has_own_pills() {
             return false;
         }
-        let is_offer = copy.clipboard_offer().is_some();
+        let token = copy.offer_token().map_or(0, ClipboardOfferToken::get);
         let offer = match copy.clipboard_offer() {
             Some(offer) => offer.clone(),
             None => ClipboardOffer::from_content(copy.content()),
         };
         let ok = wayland::try_write_focused(&offer, false);
         if ok {
-            FOCUSED_OFFER_OWNED.store(is_offer, std::sync::atomic::Ordering::Release);
+            FOCUSED_OFFER_TOKEN.store(token, std::sync::atomic::Ordering::Release);
         }
         ok
     }
@@ -44,16 +53,25 @@ pub fn try_write_wayland_focused(copy: &ClipboardWrite) -> bool {
 }
 
 /// Withdraws a non-secret [`ClipboardOffer`] written via [`try_write_wayland_focused`] if the
-/// window's `wl_data_device` still owns it.
+/// window's `wl_data_device` still owns it and (when `expected` is `Some`) its token matches.
 #[doc(hidden)]
-pub fn clear_wayland_focused_offer() {
+pub fn clear_wayland_focused_offer(expected: Option<ClipboardOfferToken>) {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-    if FOCUSED_OFFER_OWNED.swap(false, std::sync::atomic::Ordering::AcqRel)
-        && wayland::owns_clipboard()
     {
-        let (reply, _rx) = mpsc::channel();
-        let _ = wayland::send_clipboard(wayland::WaylandClipboardCmd::ClearIfOwned { reply });
+        use std::sync::atomic::Ordering;
+        let matched = match expected {
+            None => FOCUSED_OFFER_TOKEN.swap(0, Ordering::AcqRel) != 0,
+            Some(token) => FOCUSED_OFFER_TOKEN
+                .compare_exchange(token.get(), 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+        };
+        if matched && wayland::owns_clipboard() {
+            let (reply, _rx) = mpsc::channel();
+            let _ = wayland::send_clipboard(wayland::WaylandClipboardCmd::ClearIfOwned { reply });
+        }
     }
+    #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+    let _ = expected;
 }
 
 /// The clipboard worker's answer to a synchronous call. Where the display's data device carries
@@ -78,27 +96,47 @@ fn direct_wait<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
 /// with a live input serial). Prefer `Tx::copy_formats` inside UI
 /// handlers so the event thread never waits on OS clipboard I/O.
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    clipboard_write_formats_with_token(offer).map(|_| ())
+}
+
+/// Like [`clipboard_write_formats`], returning an opaque [`ClipboardOfferToken`] that can later be
+/// passed to [`clipboard_clear_offer_if`] or `Tx::clear_clipboard_offer_if` to withdraw only this
+/// exact offer.
+pub fn clipboard_write_formats_with_token(
+    offer: ClipboardOffer,
+) -> Result<ClipboardOfferToken, CopyError> {
     if offer.is_empty() {
         offer.fire_lost();
         return Err(CopyError::Failed("clipboard offer is empty".into()));
     }
+    let token = ClipboardOfferToken::next();
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
     if wayland::try_write_focused(&offer, false) {
-        FOCUSED_OFFER_OWNED.store(true, std::sync::atomic::Ordering::Release);
+        FOCUSED_OFFER_TOKEN.store(token.get(), std::sync::atomic::Ordering::Release);
         if let Some(slot) = WORKER.get() {
             slot.note_external_write();
         }
-        return Ok(());
+        return Ok(token);
     }
     let (reply, rx) = mpsc::channel();
-    if !global_slot().send_write_direct(offer.clone(), reply) {
+    if !global_slot().send_write_direct(offer.clone(), token, reply) {
         offer.fire_lost();
         return Err(CopyError::Failed("clipboard worker stopped".into()));
     }
-    direct_wait(&rx).unwrap_or_else(|_| {
-        offer.fire_lost();
-        Err(CopyError::Failed("clipboard write timed out".into()))
-    })
+    direct_wait(&rx)
+        .unwrap_or_else(|_| {
+            offer.fire_lost();
+            Err(CopyError::Failed("clipboard write timed out".into()))
+        })
+        .map(|()| token)
+}
+
+/// Withdraws the non-secret [`ClipboardOffer`] identified by `token` only if it is still the
+/// active owned clipboard offer. Stale tokens (after a newer in-app copy or an external
+/// replacement) do nothing. Prefer `Tx::clear_clipboard_offer_if` inside UI handlers.
+pub fn clipboard_clear_offer_if(token: ClipboardOfferToken) {
+    clear_wayland_focused_offer(Some(token));
+    super::send_if_running(Request::ClearOffer(Some(token)));
 }
 
 /// Lists the MIME types currently offered by the OS clipboard through the shared clipboard worker.

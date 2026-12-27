@@ -354,13 +354,17 @@ impl RuntimeCore {
             self.edit.pill_copy = None;
             self.edit.clear_single_caret_cache();
         }
-        if tx.take_cold(|cold| &mut cold.clear_offer) {
-            if self.copy_request.as_ref().is_some_and(|c| !c.is_secret() && c.clipboard_offer().is_some())
-                && let Some(old) = self.copy_request.take()
+        let clear_offer = tx.take_cold(|cold| &mut cold.clear_offer);
+        if !clear_offer.is_empty() {
+            if self.copy_request.as_ref().is_some_and(|c| !c.is_secret() && clear_offer.matches(c.offer_token()))
+                && let Some(mut old) = self.copy_request.take()
             {
                 old.fire_lost();
+                if let Some(id) = old.take_copy_image_id() {
+                    self.copy_image_result(id, Err(crate::CopyImageError::Superseded));
+                }
             }
-            self.edit.clear_offer_request = true;
+            self.edit.clear_offer_request.merge(clear_offer);
         }
         for superseded in tx.take_cold(|cold| &mut cold.superseded_copy_images).into_iter().filter_map(|cb| cb.take()) {
             self.edit.next_clipboard_read += 1;
@@ -398,9 +402,13 @@ impl RuntimeCore {
         self.latch_paste_requests(tx);
         let primary = tx.take_cold(|cold| &mut cold.primary_selection);
         #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
-        if let Some(provider) = primary { self.offer_primary(app, provider); }
+        match primary {
+            Some(crate::clipboard::tx::PrimaryOfferRequest::Text(provider)) => self.offer_primary(app, provider),
+            Some(crate::clipboard::tx::PrimaryOfferRequest::Formats(offer)) => self.offer_primary_formats(app, offer),
+            None => {}
+        }
         #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
-        let _ = primary;
+        if let Some(crate::clipboard::tx::PrimaryOfferRequest::Formats(offer)) = primary { offer.fire_lost(); }
         if let Some(text) = tx.take_cold(|cold| &mut cold.find_copy) {
             self.edit.find_copy_request = Some(text);
         }

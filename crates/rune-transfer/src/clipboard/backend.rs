@@ -50,5 +50,9 @@ pub(super) trait Backend {
     #[cfg(not(target_arch = "wasm32"))]
     fn set_ownership_wake(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
     #[cfg(not(target_arch = "wasm32"))]
+    fn save_targets(&mut self, _timeout: std::time::Duration) -> super::ClipboardHandoffOutcome {
+        super::ClipboardHandoffOutcome::Skipped
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn is_alive(&self) -> bool { true }
 }

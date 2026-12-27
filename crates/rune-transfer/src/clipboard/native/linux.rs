@@ -127,13 +127,18 @@ impl Backend for LinuxBoard {
         {
             let wl = res?;
             *self = Self::Wayland(wl);
+            super::reset_focused_offer_token();
             return Ok(());
         }
-        match self {
+        let res = match self {
             Self::Wayland(b) => b.write(copy),
             #[cfg(feature = "x11")]
             Self::X11(b) => b.write(copy),
+        };
+        if res.is_ok() {
+            super::reset_focused_offer_token();
         }
+        res
     }
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
@@ -145,13 +150,18 @@ impl Backend for LinuxBoard {
         {
             let wl = res?;
             *self = Self::Wayland(wl);
+            super::reset_focused_offer_token();
             return Ok(());
         }
-        match self {
+        let res = match self {
             Self::Wayland(b) => b.write_offer(offer, secret),
             #[cfg(feature = "x11")]
             Self::X11(b) => b.write_offer(offer, secret),
+        };
+        if res.is_ok() {
+            super::reset_focused_offer_token();
         }
+        res
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
@@ -285,6 +295,14 @@ impl Backend for LinuxBoard {
             Self::Wayland(b) => b.set_ownership_wake(wake),
             #[cfg(feature = "x11")]
             Self::X11(b) => b.set_ownership_wake(wake),
+        }
+    }
+
+    fn save_targets(&mut self, timeout: std::time::Duration) -> crate::clipboard::ClipboardHandoffOutcome {
+        match self {
+            Self::Wayland(_) => crate::clipboard::ClipboardHandoffOutcome::Skipped,
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.save_targets(timeout),
         }
     }
 

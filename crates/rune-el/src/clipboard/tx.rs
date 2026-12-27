@@ -18,6 +18,9 @@ impl PrimaryProvider {
 impl std::fmt::Debug for PrimaryProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrimaryProvider") }
 }
+/// Pending `Tx::offer_primary_selection` or `Tx::offer_primary_selection_formats` (last wins).
+#[derive(Clone, Debug)]
+#[doc(hidden)] pub enum PrimaryOfferRequest { Text(PrimaryProvider), Formats(crate::ClipboardOffer) }
 
 /// A `Tx::read_clipboard` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
 #[derive(Clone)]
@@ -105,10 +108,12 @@ impl Tx {
     }
 
     #[inline(never)]
-    fn set_primary_selection_inner(&mut self, provider: PrimaryProvider) {
+    fn set_primary_selection_inner(&mut self, req: PrimaryOfferRequest) {
         crate::el::used::mark_selection();
         crate::el::used::mark_clipboard();
-        self.cold_mut().primary_selection = Some(provider);
+        if let Some(PrimaryOfferRequest::Formats(prev)) = self.cold_mut().primary_selection.replace(req) {
+            prev.fire_lost();
+        }
     }
 
     #[inline(never)]
@@ -158,9 +163,16 @@ impl Tx {
     /// # }
     /// ```
     pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
-        self.set_primary_selection_inner(PrimaryProvider(Rc::new(move |states| {
+        self.set_primary_selection_inner(PrimaryOfferRequest::Text(PrimaryProvider(Rc::new(move |states| {
             states.cast::<S>().map(|s| text(s))
-        })));
+        }))));
+    }
+
+    /// Publishes a multi-MIME [`ClipboardOffer`](crate::ClipboardOffer) on Linux's primary selection
+    /// (Wayland `zwp_primary_selection_v1` / data-control, or X11 `PRIMARY`) without changing
+    /// `CLIPBOARD`. Empty offers and non-Linux platforms fire `on_lost` and do nothing.
+    pub fn offer_primary_selection_formats(&mut self, offer: crate::ClipboardOffer) {
+        self.set_primary_selection_inner(PrimaryOfferRequest::Formats(offer));
     }
 
     /// Request a clipboard write from the shell after this handler finishes.
@@ -376,14 +388,27 @@ impl Tx {
     /// A newer selection taken by another application, a plain/image copy, and secret copies are
     /// left untouched. A non-secret offer queued earlier in the same handler is dropped and its
     /// `on_lost` notice fires. No-op on web.
-    pub fn clear_clipboard_offer(&mut self) {
+    pub fn clear_clipboard_offer(&mut self) { self.clear_clipboard_offer_inner(None); }
+
+    /// Withdraw the non-secret [`ClipboardOffer`](crate::ClipboardOffer) identified by `token` only
+    /// while it is still the active owned offer. A stale token (after a newer in-app copy or an
+    /// external replacement) does nothing. No-op on web.
+    pub fn clear_clipboard_offer_if(&mut self, token: crate::ClipboardOfferToken) {
+        self.clear_clipboard_offer_inner(Some(token));
+    }
+
+    #[inline(never)]
+    fn clear_clipboard_offer_inner(&mut self, token: Option<crate::ClipboardOfferToken>) {
         crate::el::used::mark_clipboard();
         let cold = self.cold_mut();
-        if cold.copy.as_ref().is_some_and(|c| !c.is_secret() && c.clipboard_offer().is_some()) {
+        let pending_matches = cold.copy.as_ref().is_some_and(|c| {
+            !c.is_secret() && c.offer_token().is_some_and(|t| token.is_none_or(|want| want == t))
+        });
+        if pending_matches {
             if let Some(old) = cold.copy.take() { old.fire_lost(); }
             if let Some(cb) = cold.copy_image_callback.take() { cold.superseded_copy_images.push(cb); }
         }
-        cold.clear_offer = true;
+        cold.clear_offer.push(token);
     }
 
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
@@ -408,6 +433,27 @@ impl Tx {
     /// ```
     pub fn copy_formats(&mut self, offer: crate::ClipboardOffer) {
         self.set_copy(crate::ClipboardWrite::offer(offer), None);
+    }
+
+    /// Like [`Tx::copy_formats`], returning an opaque [`ClipboardOfferToken`](crate::ClipboardOfferToken)
+    /// for conditional withdrawal via [`Tx::clear_clipboard_offer_if`].
+    pub fn copy_formats_with_token(&mut self, offer: crate::ClipboardOffer) -> crate::ClipboardOfferToken {
+        let (write, token) = crate::ClipboardWrite::offer_with_token(offer);
+        self.set_copy(write, None);
+        token
+    }
+
+    /// Like [`Tx::copy_formats_then`], also returning the offer's [`ClipboardOfferToken`](crate::ClipboardOfferToken).
+    pub fn copy_formats_then_with_token<S: 'static>(
+        &mut self,
+        offer: crate::ClipboardOffer,
+        on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
+    ) -> crate::ClipboardOfferToken {
+        let (write, token) = crate::ClipboardWrite::offer_with_token(offer);
+        self.set_copy_with_fn(write, Box::new(move |s, result, tx| {
+            if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
+        }));
+        token
     }
 
     /// Like [`Tx::copy_formats`], and calls `on_result` on a later frame with `Ok(())` once the

@@ -178,6 +178,87 @@ pub(crate) fn x11_display_available(display: Option<&std::ffi::OsStr>) -> bool {
     display.is_some_and(|value| !value.is_empty())
 }
 
+/// Classifies an incoming X11 `SelectionNotify` event against an active `CLIPBOARD_MANAGER`
+/// `SAVE_TARGETS` handoff.
+///
+/// Returns `None` when the event belongs to another requestor, selection, or target;
+/// `Some(Rejected)` when `property == none_atom`; and `Some(Saved)` otherwise.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) const fn x11_classify_save_targets_notify(
+    requestor: u32,
+    selection: u32,
+    target: u32,
+    property: u32,
+    our_window: u32,
+    clipboard_manager: u32,
+    save_targets: u32,
+    none_atom: u32,
+) -> Option<super::ClipboardHandoffOutcome> {
+    if requestor != our_window || selection != clipboard_manager || target != save_targets {
+        return None;
+    }
+    if property == none_atom {
+        Some(super::ClipboardHandoffOutcome::Rejected)
+    } else {
+        Some(super::ClipboardHandoffOutcome::Saved)
+    }
+}
+
+/// Outcome of one `poll(2)` wait step inside [`x11_wait_save_targets`].
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveTargetsPoll {
+    Ready,
+    Interrupted,
+    Timeout,
+    Error,
+}
+
+/// Drives the bounded `SAVE_TARGETS` wait loop until `drain` observes a matching `SelectionNotify`,
+/// `timeout` elapses, or `wait` fails.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) fn x11_wait_save_targets(
+    timeout: std::time::Duration,
+    mut now: impl FnMut() -> rune_core::time::Instant,
+    mut drain: impl FnMut() -> Option<super::ClipboardHandoffOutcome>,
+    mut wait: impl FnMut(std::time::Duration) -> SaveTargetsPoll,
+) -> super::ClipboardHandoffOutcome {
+    if timeout.is_zero() {
+        return super::ClipboardHandoffOutcome::Skipped;
+    }
+    let clamped = super::process::clamp_handoff_timeout(timeout);
+    let start = now();
+    let deadline = start.checked_add(clamped).unwrap_or(start);
+    loop {
+        if let Some(outcome) = drain() {
+            return outcome;
+        }
+        let rem = deadline.saturating_duration_since(now());
+        if rem.is_zero() {
+            return super::ClipboardHandoffOutcome::TimedOut;
+        }
+        match wait(rem) {
+            SaveTargetsPoll::Ready | SaveTargetsPoll::Interrupted => continue,
+            SaveTargetsPoll::Timeout => {
+                return drain().unwrap_or(super::ClipboardHandoffOutcome::TimedOut);
+            }
+            SaveTargetsPoll::Error => return super::ClipboardHandoffOutcome::Rejected,
+        }
+    }
+}
+
+/// Computes the `X11Board::drop` thread-join bound so raising the configured `SAVE_TARGETS`
+/// deadline past `base_bound` lets the handoff finish before detaching.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) fn x11_handoff_join_bound(
+    handoff_timeout: std::time::Duration,
+    base_bound: std::time::Duration,
+) -> std::time::Duration {
+    let clamped = super::process::clamp_handoff_timeout(handoff_timeout);
+    base_bound.max(clamped.saturating_add(std::time::Duration::from_millis(100)))
+}
+
 /// Returns whether `SAVE_TARGETS` should be advertised and handed off to `CLIPBOARD_MANAGER`
 /// on exit. Only non-secret `CLIPBOARD` selections participate; `PRIMARY` never does.
 #[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]

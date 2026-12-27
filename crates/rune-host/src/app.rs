@@ -639,6 +639,18 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Sets the process-wide deadline for handing an owned non-secret X11 `CLIPBOARD` offer to
+    /// `CLIPBOARD_MANAGER` via `SAVE_TARGETS` during shutdown.
+    ///
+    /// Defaults to 200 ms (`clipboard::DEFAULT_HANDOFF_TIMEOUT`). Passing `Duration::ZERO` skips
+    /// the handoff without waiting. Secret offers and `PRIMARY` are always excluded. To trigger
+    /// the handoff explicitly and inspect its outcome, call `clipboard::save_targets`. Ignored on
+    /// non-X11 backends and on the web.
+    pub fn clipboard_handoff_timeout(self, timeout: std::time::Duration) -> Self {
+        rune_transfer::clipboard::set_handoff_timeout(timeout);
+        self
+    }
+
     /// Bounds how long programmatic window close (`WindowHandle::close`, `AppHandle::close`,
     /// `Tx::close_window`) and app quit (`AppHandle::quit`, `Tx::quit`) wait on Wayland for a
     /// pending [`WindowHandle::flash(true)`](crate::WindowHandle::flash) request to finish

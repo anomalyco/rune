@@ -411,3 +411,157 @@ fn offered_only_clipboard_read_and_declined_paste_hook_preserve_selection() {
     assert_eq!(rt.state.reads.last(), Some(&(true, vec!["image/webp".to_owned()])));
     assert!(rt.state.plain_pastes.is_empty(), "plain root on_paste must not fire for offered-only content");
 }
+
+#[test]
+fn tx_clear_clipboard_offer_if_distinguishes_offers_across_windows() {
+    #[derive(Default)]
+    struct State {
+        token: Option<ClipboardOfferToken>,
+        results: Vec<Result<(), CopyError>>,
+    }
+    fn view(_: &State, _: &mut crate::Cx<State>) -> El { el() }
+
+    let board = memory();
+    let mut win_a = Runtime::new(State::default(), view, (200.0, 200.0), Env::default());
+    let mut win_b = Runtime::new(State::default(), view, (200.0, 200.0), Env::default());
+    win_a.use_clipboard(&board);
+    win_b.use_clipboard(&board);
+    win_a.frame(0.0);
+    win_b.frame(0.0);
+
+    // Window A cuts file A; Window B then copies file B with identical MIME types.
+    win_a.update(|s, tx| {
+        let offer = ClipboardOffer::new()
+            .mime("text/uri-list", b"file:///a\r\n".to_vec())
+            .text("/a");
+        s.token = Some(tx.copy_formats_then_with_token(offer, |s: &mut State, r, _| s.results.push(r)));
+    });
+    win_a.frame(0.0);
+    let token_a = win_a.state.token.expect("token A");
+    assert_eq!(win_a.state.results, vec![Ok(())]);
+
+    win_b.update(|s, tx| {
+        let offer = ClipboardOffer::new()
+            .mime("text/uri-list", b"file:///b\r\n".to_vec())
+            .text("/b");
+        s.token = Some(tx.copy_formats_with_token(offer));
+    });
+    win_b.frame(0.0);
+    let token_b = win_b.state.token.expect("token B");
+
+    // Window A's async move completes and withdraws A: B must stay intact.
+    win_a.update(|_, tx| tx.clear_clipboard_offer_if(token_a));
+    win_a.frame(0.0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/b"));
+
+    // Same-handler copy C followed by stale clear B keeps C; clearing C withdraws C.
+    win_b.update(|s, tx| {
+        let token_c = tx.copy_formats_with_token(ClipboardOffer::new().text("/c"));
+        tx.clear_clipboard_offer_if(token_b);
+        s.token = Some(token_c);
+    });
+    win_b.frame(0.0);
+    let token_c = win_b.state.token.expect("token C");
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/c"));
+
+    win_b.update(|_, tx| tx.clear_clipboard_offer_if(token_c));
+    win_b.frame(0.0);
+    assert!(board.content().is_none());
+
+    // External replacement prevents a later token withdrawal from clearing peer data.
+    win_a.update(|s, tx| {
+        s.token = Some(tx.copy_formats_with_token(ClipboardOffer::new().text("/d")));
+    });
+    win_a.frame(0.0);
+    let token_d = win_a.state.token.expect("token D");
+    board.set_text("peer");
+    win_a.update(|_, tx| tx.clear_clipboard_offer_if(token_d));
+    win_a.frame(0.0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("peer"));
+}
+
+#[test]
+fn tx_offer_primary_selection_formats_publishes_multiple_mimes_without_touching_clipboard() {
+    #[derive(Default)]
+    struct State {
+        uris: Option<Result<Vec<u8>, ClipboardReadError>>,
+        plain: Option<Result<Vec<u8>, ClipboardReadError>>,
+    }
+    fn view(_: &State, _: &mut crate::Cx<State>) -> El { el() }
+
+    let board = memory();
+    let mut rt = Runtime::new(State::default(), view, (200.0, 200.0), Env::default());
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.copy("ordinary clipboard"));
+    rt.frame(0.0);
+    let rev_before = board.revision();
+
+    let lost = Arc::new(AtomicUsize::new(0));
+    let lost_cb = Arc::clone(&lost);
+    rt.update(|_, tx| {
+        tx.offer_primary_selection_formats(
+            ClipboardOffer::new()
+                .mime("text/uri-list", b"file:///tmp/a.txt\r\n".to_vec())
+                .text("/tmp/a.txt")
+                .on_lost(move || { lost_cb.fetch_add(1, Ordering::SeqCst); }),
+        );
+    });
+    rt.frame(0.0);
+
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("ordinary clipboard"));
+    assert_eq!(board.revision(), rev_before);
+
+    rt.update(|_, tx| {
+        tx.read_primary_selection_format_with(
+            "text/uri-list",
+            ClipboardReadOptions::new(),
+            |s: &mut State, r, _| s.uris = Some(r),
+        );
+        tx.read_primary_selection_format_with(
+            MIME_TEXT_UTF8,
+            ClipboardReadOptions::new(),
+            |s: &mut State, r, _| s.plain = Some(r),
+        );
+    });
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.uris, Some(Ok(b"file:///tmp/a.txt\r\n".to_vec())));
+    assert_eq!(rt.state.plain, Some(Ok(b"/tmp/a.txt".to_vec())));
+
+    // Replacing PRIMARY fires `on_lost` and still leaves CLIPBOARD untouched.
+    rt.update(|_, tx| {
+        tx.offer_primary_selection_formats(ClipboardOffer::new().text("/tmp/b.txt"));
+    });
+    rt.frame(0.0);
+    assert_eq!(lost.load(Ordering::SeqCst), 1);
+    assert_eq!(board.primary_text().as_deref(), Some("/tmp/b.txt"));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("ordinary clipboard"));
+}
+
+#[test]
+fn clipboard_handoff_timeout_defaults_to_200ms_and_updates() {
+    use std::time::Duration;
+
+    struct Restore(Duration);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_handoff_timeout(self.0);
+        }
+    }
+
+    let initial = handoff_timeout();
+    let _restore = Restore(initial);
+    assert_eq!(initial, DEFAULT_HANDOFF_TIMEOUT);
+    assert_eq!(initial, Duration::from_millis(200));
+
+    let make_spec = || crate::AppSpec::new("handoff", (100.0, 100.0), || (), |_, _| el());
+    let _app = crate::App::new(make_spec()).clipboard_handoff_timeout(Duration::from_millis(750));
+    assert_eq!(handoff_timeout(), Duration::from_millis(750));
+
+    let _app = crate::App::new(make_spec()).clipboard_handoff_timeout(Duration::ZERO);
+    assert_eq!(handoff_timeout(), Duration::ZERO);
+    assert_eq!(save_targets(Duration::ZERO), ClipboardHandoffOutcome::Skipped);
+    assert_eq!(save_targets(Duration::from_millis(50)), ClipboardHandoffOutcome::Skipped);
+}

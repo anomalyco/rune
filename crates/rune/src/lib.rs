@@ -301,7 +301,7 @@ pub use app_drag::{
 };
 #[cfg(feature = "full-runtime")]
 pub use clipboard::{
-    ClipboardChange, ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardOwner, ClipboardReadCancel, ClipboardReadError, ClipboardReadKind, ClipboardReadOptions, ClipboardReadRequest,
+    ClipboardChange, ClipboardContent, ClipboardHandoffOutcome, ClipboardImage, ClipboardOffer, ClipboardOfferToken, ClipboardOwner, ClipboardReadCancel, ClipboardReadError, ClipboardReadKind, ClipboardReadOptions, ClipboardReadRequest,
     ClipboardSubscription, ClipboardWrite, CopyError, CopyImageError, SecretCopy, SecretState,
     WebFile,
 };

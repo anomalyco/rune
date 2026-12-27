@@ -8,10 +8,10 @@ use std::sync::{Arc, mpsc};
 use rune_core::Waker;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{ClipboardOffer, CopyError};
+use super::{ClipboardHandoffOutcome, ClipboardOffer, CopyError};
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use super::ClipboardReadOptions;
-use super::{Backend, ClipboardContent, ClipboardReadError, ClipboardWrite, CopyImageError, MemoryClipboard, Slot};
+use super::{Backend, ClipboardContent, ClipboardOfferToken, ClipboardReadError, ClipboardWrite, CopyImageError, MemoryClipboard, Slot};
 
 /// RAII counter token for one queued or executing mutating clipboard request.
 ///
@@ -151,11 +151,15 @@ pub enum Request {
     SupersedeWrite,
     Write(ClipboardWrite, Option<Notify>),
     #[cfg(not(target_arch = "wasm32"))]
-    WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
+    WriteDirect { offer: ClipboardOffer, token: ClipboardOfferToken, reply: mpsc::Sender<Result<(), CopyError>> },
     /// Clear this secret, or whichever secret is held, if the clipboard still holds it.
     Clear(Option<Arc<Slot>>),
-    /// Withdraw the last non-secret [`ClipboardOffer`] written by this process if still owned.
-    ClearOffer,
+    /// Withdraw the last non-secret [`ClipboardOffer`] written by this process if still owned,
+    /// optionally requiring its [`ClipboardOfferToken`] to match.
+    ClearOffer(Option<ClipboardOfferToken>),
+    /// Hand the owned non-secret X11 `CLIPBOARD` offer to `CLIPBOARD_MANAGER` via `SAVE_TARGETS`.
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveTargets { timeout: std::time::Duration, reply: mpsc::Sender<ClipboardHandoffOutcome> },
     #[cfg(not(target_arch = "wasm32"))]
     Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
     /// Paste content already read synchronously on the UIKit main thread (iOS 16+ silent paste),
@@ -202,7 +206,7 @@ impl Request {
     /// and therefore participates in `in_flight_writes` / `write_gen` FIFO ordering.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn is_mutating(&self) -> bool {
-        matches!(self, Request::Write(..) | Request::WriteDirect { .. } | Request::Clear(_) | Request::ClearOffer)
+        matches!(self, Request::Write(..) | Request::WriteDirect { .. } | Request::Clear(_) | Request::ClearOffer(_))
     }
 }
 

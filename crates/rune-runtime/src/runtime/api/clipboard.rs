@@ -385,8 +385,10 @@ pub mod memory {
         if pending.clear_secret {
             m.handle(Request::Clear(None));
         }
-        if pending.clear_offer {
-            m.handle(Request::ClearOffer);
+        pending.clear_offer.for_each(|token| m.handle(Request::ClearOffer(token)));
+        #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
+        if let Some(offer) = rt.edit.primary.pending_offer.take() {
+            m.set_primary_offer(offer);
         }
         if let Some(text) = pending.find_copy {
             m.set_find_text(&text);

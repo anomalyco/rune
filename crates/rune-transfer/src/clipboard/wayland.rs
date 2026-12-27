@@ -282,7 +282,12 @@ impl DataControlBoard {
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn write_primary_text(&mut self, text: String) -> Result<(), String> {
         let offer = ClipboardOffer::new().text(text);
-        self.write_kind(SelectionKind::Primary, &offer, false)
+        self.write_primary_offer(&offer)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn write_primary_offer(&mut self, offer: &ClipboardOffer) -> Result<(), String> {
+        self.write_kind(SelectionKind::Primary, offer, false)
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -463,6 +468,10 @@ impl Clipboard {
 
     pub(super) fn write_primary(&mut self, text: String) {
         self.0.write_primary_text(text).ok();
+    }
+
+    pub(super) fn write_primary_offer(&mut self, offer: &ClipboardOffer) {
+        self.0.write_primary_offer(offer).ok();
     }
 
     pub(super) fn read_primary(&mut self) -> Option<String> {

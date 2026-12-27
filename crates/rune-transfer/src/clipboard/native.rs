@@ -8,12 +8,14 @@ mod direct;
 mod linux;
 
 pub use direct::{
-    clipboard_available_formats, clipboard_read_find, clipboard_read_format,
-    clipboard_read_primary, clipboard_read_primary_format, clipboard_write_find,
-    clipboard_write_formats,
+    clipboard_available_formats, clipboard_clear_offer_if, clipboard_read_find,
+    clipboard_read_format, clipboard_read_primary, clipboard_read_primary_format,
+    clipboard_write_find, clipboard_write_formats, clipboard_write_formats_with_token,
 };
 #[doc(hidden)]
 pub use direct::{clear_wayland_focused_offer, try_write_wayland_focused};
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+use direct::reset_focused_offer_token;
 
 /// Host hooks for the Linux primary-selection worker (owned by `rune`).
 #[cfg(target_os = "linux")]
@@ -67,6 +69,16 @@ impl PrimaryBoard {
             #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => {
                 x11.write_primary_text(text).ok();
+            }
+        }
+    }
+
+    pub fn write_offer(&mut self, offer: &ClipboardOffer) {
+        match &mut self.inner {
+            PrimaryBoardInner::Wayland(wl) => wl.write_primary_offer(offer),
+            #[cfg(feature = "x11")]
+            PrimaryBoardInner::X11(x11) => {
+                x11.write_primary_offer(offer).ok();
             }
         }
     }
@@ -212,6 +224,13 @@ pub fn keep_alive() -> Option<Duration> { WORKER.get().and_then(WorkerSlot::keep
 #[doc(hidden)]
 pub fn clear_secret_now() {
     if let Some(slot) = WORKER.get() { slot.send_if_running(Request::Clear(None)); }
+}
+
+pub(super) fn save_targets(timeout: Duration) -> ClipboardHandoffOutcome {
+    match WORKER.get() {
+        Some(slot) => slot.save_targets(timeout),
+        None => ClipboardHandoffOutcome::Skipped,
+    }
 }
 
 #[doc(hidden)]

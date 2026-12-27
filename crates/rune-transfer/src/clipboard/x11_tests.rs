@@ -294,3 +294,119 @@ fn unwatched_incr_windows_excludes_self_and_active_windows_and_deduplicates() {
     assert!(x11_unwatched_incr_windows(SELF, [200, 200], [200]).is_empty());
     assert_eq!(x11_unwatched_incr_windows(SELF, [200], []), vec![200]);
 }
+
+#[test]
+fn save_targets_notify_classification_checks_target_and_rejection() {
+    use super::x11_classify_save_targets_notify;
+    use crate::clipboard::ClipboardHandoffOutcome;
+
+    const WIN: u32 = 10;
+    const MGR: u32 = 20;
+    const SAVE: u32 = 30;
+    const PROP: u32 = 40;
+    const NONE: u32 = 0;
+
+    assert_eq!(
+        x11_classify_save_targets_notify(WIN, MGR, SAVE, PROP, WIN, MGR, SAVE, NONE),
+        Some(ClipboardHandoffOutcome::Saved),
+    );
+    assert_eq!(
+        x11_classify_save_targets_notify(WIN, MGR, SAVE, NONE, WIN, MGR, SAVE, NONE),
+        Some(ClipboardHandoffOutcome::Rejected),
+    );
+    // Unrelated target, selection, or requestor must be ignored.
+    assert_eq!(
+        x11_classify_save_targets_notify(WIN, MGR, SAVE + 1, PROP, WIN, MGR, SAVE, NONE),
+        None,
+    );
+    assert_eq!(
+        x11_classify_save_targets_notify(WIN, MGR + 1, SAVE, PROP, WIN, MGR, SAVE, NONE),
+        None,
+    );
+    assert_eq!(
+        x11_classify_save_targets_notify(WIN + 1, MGR, SAVE, PROP, WIN, MGR, SAVE, NONE),
+        None,
+    );
+}
+
+#[test]
+fn save_targets_wait_distinguishes_timeout_saved_rejected_eintr_and_zero() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    use super::{SaveTargetsPoll, x11_handoff_join_bound, x11_wait_save_targets};
+    use crate::clipboard::{ClipboardHandoffOutcome, DEFAULT_HANDOFF_TIMEOUT};
+
+    // Zero timeout skips without draining or polling.
+    assert_eq!(
+        x11_wait_save_targets(
+            Duration::ZERO,
+            rune_core::time::now,
+            || panic!("zero timeout must not drain"),
+            |_| panic!("zero timeout must not poll"),
+        ),
+        ClipboardHandoffOutcome::Skipped,
+    );
+
+    // Manager accepts SAVE_TARGETS and never replies -> TimedOut once deadline passes.
+    let base = rune_core::time::now();
+    let elapsed = Cell::new(Duration::ZERO);
+    let outcome = x11_wait_save_targets(
+        Duration::from_millis(50),
+        || base + elapsed.get(),
+        || None,
+        |rem| {
+            assert!(rem <= Duration::from_millis(50));
+            elapsed.set(elapsed.get() + rem);
+            SaveTargetsPoll::Timeout
+        },
+    );
+    assert_eq!(outcome, ClipboardHandoffOutcome::TimedOut);
+    assert_eq!(elapsed.get(), Duration::from_millis(50));
+
+    // Manager replies after an EINTR and an unrelated wakeup, before the deadline -> Saved.
+    let elapsed = Cell::new(Duration::ZERO);
+    let step = Cell::new(0u32);
+    let outcome = x11_wait_save_targets(
+        Duration::from_millis(200),
+        || base + elapsed.get(),
+        || (step.get() >= 2).then_some(ClipboardHandoffOutcome::Saved),
+        |_| {
+            let n = step.get();
+            step.set(n + 1);
+            elapsed.set(elapsed.get() + Duration::from_millis(10));
+            if n == 0 { SaveTargetsPoll::Interrupted } else { SaveTargetsPoll::Ready }
+        },
+    );
+    assert_eq!(outcome, ClipboardHandoffOutcome::Saved);
+
+    // Duration::MAX never overflows Instant arithmetic.
+    let outcome = x11_wait_save_targets(
+        Duration::MAX,
+        || base,
+        || Some(ClipboardHandoffOutcome::Rejected),
+        |_| SaveTargetsPoll::Error,
+    );
+    assert_eq!(outcome, ClipboardHandoffOutcome::Rejected);
+
+    // Join bound stays at base for default 200 ms, grows for larger timeouts, and clamps MAX.
+    let base_bound = Duration::from_millis(500);
+    assert_eq!(x11_handoff_join_bound(DEFAULT_HANDOFF_TIMEOUT, base_bound), base_bound);
+    assert_eq!(
+        x11_handoff_join_bound(Duration::from_secs(2), base_bound),
+        Duration::from_millis(2100),
+    );
+    assert!(x11_handoff_join_bound(Duration::MAX, base_bound) <= Duration::from_secs(3601));
+
+    // Multi-MIME PRIMARY offer advertises both text/uri-list and plain-text aliases without SAVE_TARGETS.
+    let offer = ClipboardOffer::new()
+        .mime(MIME_URI_LIST, b"file:///tmp/a.txt\r\n".to_vec())
+        .text("/tmp/a.txt");
+    let formats = offer.formats();
+    let targets = x11_offered_target_names(&formats, false);
+    assert!(targets.iter().any(|t| t == MIME_URI_LIST));
+    assert!(targets.iter().any(|t| t == MIME_TEXT_UTF8));
+    assert!(targets.iter().any(|t| t == "UTF8_STRING"));
+    assert_eq!(x11_resolve_target_mime(MIME_URI_LIST, &formats), Some(MIME_URI_LIST));
+    assert_eq!(x11_resolve_target_mime("UTF8_STRING", &formats), Some(MIME_TEXT_UTF8));
+    assert!(!x11_should_save_targets(SelectionKind::Primary, false));
+}

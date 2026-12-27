@@ -1,0 +1,1 @@
+- Linux clipboard: added `Tx::offer_primary_selection_formats` to publish a multi-MIME `ClipboardOffer` to `PRIMARY` (Wayland `zwp_primary_selection_v1`, Wayland data-control, X11 `PRIMARY`, and `MemoryClipboard`) without modifying `CLIPBOARD` (#12841).

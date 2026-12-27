@@ -3,7 +3,9 @@
 //! Multi-format clipboard offers ([`ClipboardOffer`]), lazy MIME providers, ownership-loss
 //! notices, and cross-platform MIME / URI-list helpers.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_core::sync::lock_unpoisoned;
@@ -18,6 +20,104 @@ pub const MAX_FORMAT_BYTES: usize = 32 * 1024 * 1024;
 pub use super::mime::{MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST};
 #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))), allow(dead_code))]
 pub const MIME_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+static NEXT_OFFER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque, process-unique identity returned when publishing a [`ClipboardOffer`].
+///
+/// Pass this token to `Tx::clear_clipboard_offer_if` or
+/// `clipboard_clear_offer_if` to withdraw that exact offer only
+/// while it is still the active owned clipboard offer. A stale token (after a newer in-app copy or
+/// an external application's replacement) is a no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClipboardOfferToken(NonZeroU64);
+
+impl ClipboardOfferToken {
+    /// Mints a fresh, non-zero, process-unique offer token.
+    #[doc(hidden)]
+    pub fn next() -> Self {
+        loop {
+            let raw = NEXT_OFFER_TOKEN.fetch_add(1, Ordering::Relaxed);
+            if let Some(nz) = NonZeroU64::new(raw) {
+                return Self(nz);
+            }
+        }
+    }
+
+    /// Raw non-zero integer representation for lock-free atomic slots.
+    #[doc(hidden)]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Coalesced pending `Tx::clear_clipboard_offer` / `Tx::clear_clipboard_offer_if` requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ClearOfferRequest {
+    #[default]
+    None,
+    /// Withdraw whichever non-secret offer this process last wrote.
+    Any,
+    /// Withdraw only if the active owned non-secret offer matches one of these tokens.
+    Tokens(Vec<ClipboardOfferToken>),
+}
+
+impl ClearOfferRequest {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    pub fn push(&mut self, token: Option<ClipboardOfferToken>) {
+        match (self, token) {
+            (slot, None) => *slot = Self::Any,
+            (Self::Any, Some(_)) => {}
+            (slot @ Self::None, Some(t)) => *slot = Self::Tokens(vec![t]),
+            (Self::Tokens(list), Some(t)) => {
+                if !list.contains(&t) {
+                    list.push(t);
+                }
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        match other {
+            Self::None => {}
+            Self::Any => *self = Self::Any,
+            Self::Tokens(tokens) => {
+                for t in tokens {
+                    self.push(Some(t));
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when this request would withdraw a pending non-secret offer carrying `token`.
+    pub fn matches(&self, token: Option<ClipboardOfferToken>) -> bool {
+        let Some(token) = token else { return false };
+        match self {
+            Self::None => false,
+            Self::Any => true,
+            Self::Tokens(list) => list.contains(&token),
+        }
+    }
+
+    /// Visits each withdrawal target (`None` for unconditional owned-offer clear, `Some(t)` for a
+    /// specific offer token).
+    pub fn for_each(self, mut f: impl FnMut(Option<ClipboardOfferToken>)) {
+        match self {
+            Self::None => {}
+            Self::Any => f(None),
+            Self::Tokens(list) => {
+                for t in list {
+                    f(Some(t));
+                }
+            }
+        }
+    }
+}
 
 /// Which X11 / Wayland selection a clipboard read targets.
 #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]

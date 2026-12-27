@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::content::{ClipboardContent, ClipboardImage, CopyImageError, MAX_IMAGE_BYTES, valid_image_size};
-use super::offer::ClipboardOffer;
+use super::offer::{ClipboardOffer, ClipboardOfferToken};
 use super::secret::{SecretCopy, Slot, Unwritten};
 use super::{CopyReply, Route};
 
@@ -48,6 +48,7 @@ pub(super) enum PendingImage {
 pub struct ClipboardWrite {
     pub(super) content: ClipboardContent,
     pub(super) offer: Option<ClipboardOffer>,
+    pub(super) offer_token: Option<ClipboardOfferToken>,
     pub(super) clear_after: Option<Duration>,
     secret: Option<Arc<Unwritten>>,
     /// A decoded image or `Pixels` handle to copy, encoded as PNG where the write is carried out.
@@ -66,6 +67,7 @@ impl ClipboardWrite {
         Self {
             content,
             offer: None,
+            offer_token: None,
             clear_after: None,
             secret: None,
             image: None,
@@ -79,12 +81,24 @@ impl ClipboardWrite {
 
     /// Multi-MIME clipboard write carrying every format and optional `on_lost` callback.
     pub fn offer(offer: ClipboardOffer) -> Self {
+        Self::offer_with_token(offer).0
+    }
+
+    /// Like [`Self::offer`], also returning the freshly minted [`ClipboardOfferToken`].
+    pub fn offer_with_token(offer: ClipboardOffer) -> (Self, ClipboardOfferToken) {
         let content = offer.to_content();
-        Self { offer: Some(offer), ..Self::new(content) }
+        let token = ClipboardOfferToken::next();
+        (Self { offer: Some(offer), offer_token: Some(token), ..Self::new(content) }, token)
     }
 
     pub fn clipboard_offer(&self) -> Option<&ClipboardOffer> {
         self.offer.as_ref()
+    }
+
+    /// Opaque identity of a [`ClipboardOffer`] write, if this write carries one.
+    #[inline]
+    pub fn offer_token(&self) -> Option<ClipboardOfferToken> {
+        self.offer_token
     }
 
     pub fn fire_lost(&self) {
@@ -246,6 +260,7 @@ impl ClipboardWrite {
         let write = Self {
             content: ClipboardContent::new(text),
             offer: None,
+            offer_token: None,
             clear_after: Some(clear_after),
             secret: Some(Arc::new(Unwritten(slot.clone()))),
             image: None,

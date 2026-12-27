@@ -180,16 +180,21 @@ impl WorkerSlot {
         }
     }
 
-    pub(super) fn send_write_direct(&self, offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>>) -> bool {
+    pub(super) fn send_write_direct(
+        &self,
+        offer: ClipboardOffer,
+        token: ClipboardOfferToken,
+        reply: mpsc::Sender<Result<(), CopyError>>,
+    ) -> bool {
         let rejected = self.slot.with_sender(|sender| match sender {
             Some(tx) => Self::send_tracked(
                 tx,
                 &self.latest_write,
                 &self.mutation_gen,
                 &self.in_flight_writes,
-                Request::WriteDirect { offer, reply },
+                Request::WriteDirect { offer, token, reply },
             ),
-            None => Some(Request::WriteDirect { offer, reply }),
+            None => Some(Request::WriteDirect { offer, token, reply }),
         });
         if let Some(rejected) = rejected {
             reply_no_clipboard(rejected);
@@ -220,8 +225,33 @@ impl WorkerSlot {
         self.slot.keep_alive()
     }
 
+    pub(super) fn save_targets(&self, timeout: Duration) -> ClipboardHandoffOutcome {
+        if timeout.is_zero() {
+            return ClipboardHandoffOutcome::Skipped;
+        }
+        let (reply, rx) = mpsc::channel();
+        let sent = self.slot.with_existing_sender(|sender| {
+            sender.is_some_and(|tx| {
+                tx.send(TrackedRequest::untracked(Request::SaveTargets { timeout, reply })).is_ok()
+            })
+        });
+        if !sent {
+            return ClipboardHandoffOutcome::Skipped;
+        }
+        let wait = super::process::clamp_handoff_timeout(timeout)
+            .saturating_add(Duration::from_millis(150));
+        match rx.recv_timeout(wait) {
+            Ok(outcome) => outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) => ClipboardHandoffOutcome::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ClipboardHandoffOutcome::Skipped,
+        }
+    }
+
     pub(super) fn shutdown(&self) {
-        self.slot.shutdown(TrackedRequest::untracked(Request::Shutdown));
+        self.slot.shutdown_with_timeout(
+            TrackedRequest::untracked(Request::Shutdown),
+            super::process::shutdown_join_bound(),
+        );
     }
 
     #[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "android"))))]
@@ -439,9 +469,12 @@ fn reply_no_clipboard(request: Request) {
                 if let Some(n) = notify { n.send(); }
             }
         }
-        Request::WriteDirect { offer, reply } => {
+        Request::WriteDirect { offer, reply, .. } => {
             offer.fire_lost();
             reply.send(Err(CopyError::Failed("no clipboard".into()))).ok();
+        }
+        Request::SaveTargets { reply, .. } => {
+            reply.send(ClipboardHandoffOutcome::Skipped).ok();
         }
         Request::Read { purpose, reply, wake } => {
             if let Some(answer) = purpose.reply(None) && reply.send(answer).is_ok() { wake(); }
@@ -486,7 +519,7 @@ fn reply_no_clipboard(request: Request) {
         Request::WriteFind { .. } => {}
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
         Request::SupersedeWrite => {}
-        Request::Clear(_) | Request::ClearOffer | Request::Shutdown | Request::Wake => {}
+        Request::Clear(_) | Request::ClearOffer(_) | Request::Shutdown | Request::Wake => {}
     }
 }
 
@@ -614,8 +647,12 @@ fn run_worker<B: Backend>(
             idle_since = Some(rune_core::time::now());
             continue;
         }
+        if let Request::SaveTargets { reply, .. } = &request && clipboard.is_none() {
+            reply.send(ClipboardHandoffOutcome::Skipped).ok();
+            continue;
+        }
         if (matches!(request, Request::Clear(_)) && core.hold.is_free())
-            || (matches!(request, Request::ClearOffer) && !core.last_offer_owned)
+            || matches!(request, Request::ClearOffer(expected) if !core.matches_offer(expected))
         {
             core.mutation_gen = core.mutation_gen.wrapping_add(1);
             if !clipboard.as_ref().is_some_and(Backend::holds_selection) {
@@ -642,7 +679,7 @@ fn run_worker<B: Backend>(
             continue;
         };
         let is_write = matches!(request, Request::Write(..) | Request::WriteDirect { .. });
-        let is_clear = matches!(request, Request::Clear(..) | Request::ClearOffer);
+        let is_clear = matches!(request, Request::Clear(..) | Request::ClearOffer(_));
         core.handle(cb, request);
         if is_write {
             super::watch::note_own_revision(cb.revision());
