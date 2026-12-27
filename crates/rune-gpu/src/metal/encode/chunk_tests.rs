@@ -308,6 +308,7 @@ fn clear_subresources_accumulates_passes_across_calls_and_flushes_held_on_rotate
         MetalTexture::new(
             &shared,
             Features::empty(),
+            &crate::types::Limits::default(),
             &crate::TextureDescriptor {
                 label: Some(label),
                 size: Extent3d {

@@ -462,7 +462,7 @@ pub(super) fn source_hash(source: &str) -> rune_core::blake3::Hash {
 
 impl ShaderModule {
     pub(crate) fn new(shared: &Shared, desc: crate::types::ShaderModuleDescriptor<'_>, checks: crate::types::ShaderRuntimeChecks) -> Self {
-        let crate::types::ShaderSource::Wgsl(source) = desc.source else { super::unsupported!("shaders other than WGSL") };
+        let crate::types::ShaderSource::Wgsl(source) = desc.source else { return super::resource_check::invalid_shader(shared) };
         ShaderModule::Naga(Box::new(Ir::new(shared, desc.label.unwrap_or("shader"), source, checks)))
     }
 

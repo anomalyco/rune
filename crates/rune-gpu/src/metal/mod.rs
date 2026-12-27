@@ -24,6 +24,7 @@ mod pool;
 mod query;
 mod queue;
 mod resource;
+mod resource_check;
 mod shader;
 mod store;
 mod submit;
