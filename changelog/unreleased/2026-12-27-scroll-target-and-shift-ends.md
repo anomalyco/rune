@@ -1,0 +1,1 @@
+- Add `ScrollPos::target` for inspecting active glide and notched wheel-ease destinations, and `Tx::shift_scroll_ends` to atomically shift a viewport's offset and in-flight smooth-scroll destination (deferring upper-bound clamping under `Tx::live_only` until the next layout commit) without cancelling momentum (#12001).

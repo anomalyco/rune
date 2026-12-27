@@ -547,6 +547,7 @@ fn growth_child_instant(tree: &types::TreeState, growth_indices: &[usize], scrol
             ..ScrollState::default()
         });
         e.x.flow = n.flow();
+        e.defer_upper_clamp = [false; 2];
         if n.hidden() {
             cold::reset_hidden_scroll_cold(e);
             continue;

@@ -40,7 +40,8 @@ impl requests::ScrollTables {
                 || matches!(st.x.motion, XMotion::Momentum(_))
                 || elastic
                 || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
-        let max = st.x.max;
+        let defer_x = st.defer_upper_clamp[0];
+        let max = if defer_x { st.x.max.max(st.x.offset).max(f64::from(f32::MAX) * 0.5) } else { st.x.max };
         let stepped = if elastic {
             let brake = scroll_fling::CoastBrake::from_decel(st.coast_decel[0], shared_t_stop);
             st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant, brake)
@@ -77,7 +78,11 @@ impl requests::ScrollTables {
             st.frame_scroll_motion = true;
         }
         if !st.coast_elastic[0] {
-            let clamped = scroll_offset::clamp_axis_offset(st.x.offset, st.x.max);
+            let clamped = if defer_x {
+                if st.x.offset.is_finite() { st.x.offset.max(0.0) } else { 0.0 }
+            } else {
+                scroll_offset::clamp_axis_offset(st.x.offset, st.x.max)
+            };
             if !st.x.offset.is_finite() || (clamped - st.x.offset).abs() > 1e-6 {
                 st.x.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);

@@ -248,11 +248,11 @@ impl ScrollState {
     else {
         return false;
     };
-    let to = aim.offset().map_or(st.max, |to| to.min(st.max));
+    let to = aim.offset().map_or(st.max, |to| if st.defer_upper_clamp[1] { to } else { to.min(st.max) });
     let detach = matches!(aim, GlideTo::OffsetDetached(_));
     // Content shrinking past the glide's end lands it there, rather than its speed carrying
     // it past and springing back.
-    if st.offset >= st.max && to >= st.max {
+    if !st.defer_upper_clamp[1] && st.offset >= st.max && to >= st.max {
         st.offset = st.max;
         st.mode = st.mode.to_rest();
         st.let_down = detach;

@@ -329,6 +329,7 @@ impl Tx {
             && cold.scroll_bottom.is_empty()
             && cold.scroll_pages.is_empty()
             && cold.scroll_flings.is_empty()
+            && cold.scroll_shifts.is_empty()
             && cold.scroll_stops.is_empty()
             && cold.scroll_releases.is_empty()
             && cold.keep_on_screen.is_empty()
@@ -613,6 +614,9 @@ impl Tx {
     /// differ.
     pub fn live_only(&mut self) {
         self.live_only = true;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            for shift in &mut cold.scroll_shifts { shift.3 = true; }
+        }
     }
 
     /// This handler's state changes only affect the window it ran in, not peer shared windows
@@ -761,5 +765,8 @@ impl Tx {
         self.motion = None;
         self.follow_edge = false;
         self.color_motion = None;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            for shift in &mut cold.scroll_shifts { shift.3 = true; }
+        }
     }
 }

@@ -39,6 +39,76 @@ impl RuntimeCore {
         }
     }
 
+    /// `Tx::shift_scroll_ends`: shifts a viewport's current offset and any in-flight glide or
+    /// notched wheel-ease destination without flushing layout or cancelling momentum.
+    #[doc(hidden)] pub fn apply_scroll_shifts(&mut self, shifts: Vec<(String, [f32; 2], [f32; 2], bool)>) {
+        let scale = f64::from(self.env.scale);
+        let clean = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+        for (key, [odx, ody], [tdx, tdy], defer_clamp) in shifts {
+            let (odx, ody, tdx, tdy) = (clean(odx), clean(ody), clean(tdx), clean(tdy));
+            let (has_x, has_y) = (odx != 0.0 || tdx != 0.0, ody != 0.0 || tdy != 0.0);
+            if !has_x && !has_y { continue; }
+            let Some(i) = self.scroll_viewport_on(&key, has_x, has_y) else { continue };
+            let (id, axes) = (self.tree.node(i).id, self.tree.node(i).scroll_axes);
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+            if has_x && axes.x() {
+                let before = st.x.offset;
+                if odx != 0.0 {
+                    st.x.offset = (before + odx).max(0.0);
+                    if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                }
+                let target_x = match &mut st.x.motion {
+                    XMotion::Glide { aim, .. } => { *aim = (*aim + tdx).max(0.0); Some(*aim) }
+                    XMotion::Wheel(curve) => {
+                        let new_to = (curve.target() + tdx).max(0.0);
+                        curve.follow(st.x.offset);
+                        if (curve.target() - new_to).abs() > 1e-9 { curve.retarget(new_to, scale); }
+                        Some(new_to)
+                    }
+                    XMotion::Momentum(_) | XMotion::Rest => None,
+                };
+                if defer_clamp && (st.x.offset > st.x.max || target_x.is_some_and(|t| t > st.x.max)) {
+                    st.defer_upper_clamp[0] = true;
+                }
+                let actual = st.x.offset - before;
+                if actual != 0.0 && matches!(scroll_touch::TouchScroll::hold_for(self.pointer.touch_scroll(), id, true), scroll_touch::TouchHold::Active(_)) {
+                    let _ = scroll_touch::step(self.pointer.touch_scroll_mut(), scroll_touch::TouchEvent::AnchorShift { id, horizontal: true, delta: actual });
+                }
+            }
+            if has_y && axes.y() {
+                let before = st.offset;
+                if ody != 0.0 {
+                    st.offset = (before + ody).max(0.0);
+                    let actual = st.offset - before;
+                    if actual.abs() > 1e-6 {
+                        st.note_anchor_shift(actual);
+                        st.note_source(crate::ScrollSource::Programmatic);
+                    }
+                }
+                let target_y = match &mut st.mode {
+                    ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } => {
+                        *to = (*to + tdy).max(0.0);
+                        Some(*to)
+                    }
+                    ScrollMode::Wheel { curve, .. } => {
+                        let new_to = (curve.target() + tdy).max(0.0);
+                        curve.follow(st.offset);
+                        if (curve.target() - new_to).abs() > 1e-9 { curve.retarget(new_to, scale); }
+                        Some(new_to)
+                    }
+                    ScrollMode::Glide { to: GlideTo::Bottom, .. } | ScrollMode::Momentum { .. } | ScrollMode::Rest(_) | ScrollMode::Pinned(_) => None,
+                };
+                if defer_clamp && (st.offset > st.max || target_y.is_some_and(|t| t > st.max)) {
+                    st.defer_upper_clamp[1] = true;
+                }
+                let actual = st.offset - before;
+                if actual != 0.0 && matches!(scroll_touch::TouchScroll::hold_for(self.pointer.touch_scroll(), id, false), scroll_touch::TouchHold::Active(_)) {
+                    let _ = scroll_touch::step(self.pointer.touch_scroll_mut(), scroll_touch::TouchEvent::AnchorShift { id, horizontal: false, delta: actual });
+                }
+            }
+        }
+    }
+
     /// `Tx::release_stick_bottom`: detaches each named `stick_bottom` vertical viewport from
     /// bottom-following without changing its scroll offset, halts any in-flight glide to the
     /// bottom, and marks pending reveals on that viewport detached. Returns the released viewport
