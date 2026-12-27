@@ -6,6 +6,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 #[cfg(unix)]
 use std::sync::Arc;
 
+mod traits;
+
 use crate::error::{Error, Result};
 use crate::names::{
     MAX_DEPTH, MAX_SIGNATURE_LEN, ObjectPath, Signature, is_basic_type,
@@ -77,7 +79,6 @@ impl From<std::fs::File> for Fd {
 /// Encoding `Value` in a `"v"` (variant) slot writes its inner signature followed by the payload.
 /// Nested `Value::Variant(Box<Value>)` preserves double-wrapped variants such as XDG Settings
 /// portal `Read` responses (`v(v(u))`), while [`Value::unwrap_variants`] strips all wrappers.
-#[derive(Clone, Debug)]
 pub enum Value {
     U8(u8),
     Bool(bool),
@@ -105,32 +106,6 @@ pub enum Value {
     Fd(Arc<OwnedFd>),
 }
 
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::U8(a), Self::U8(b)) => a == b,
-            (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::I16(a), Self::I16(b)) => a == b,
-            (Self::U16(a), Self::U16(b)) => a == b,
-            (Self::I32(a), Self::I32(b)) => a == b,
-            (Self::U32(a), Self::U32(b)) => a == b,
-            (Self::I64(a), Self::I64(b)) => a == b,
-            (Self::U64(a), Self::U64(b)) => a == b,
-            (Self::F64(a), Self::F64(b)) => a == b,
-            (Self::Str(a), Self::Str(b)) => a == b,
-            (Self::ObjectPath(a), Self::ObjectPath(b)) => a == b,
-            (Self::Signature(a), Self::Signature(b)) => a == b,
-            (Self::Bytes(a), Self::Bytes(b)) => a == b,
-            (Self::Array(sa, a), Self::Array(sb, b)) => sa == sb && a == b,
-            (Self::Struct(a), Self::Struct(b)) => a == b,
-            (Self::Dict(ka, va, a), Self::Dict(kb, vb, b)) => ka == kb && va == vb && a == b,
-            (Self::Variant(a), Self::Variant(b)) => a == b,
-            #[cfg(unix)]
-            (Self::Fd(a), Self::Fd(b)) => a.as_raw_fd() == b.as_raw_fd(),
-            _ => false,
-        }
-    }
-}
 
 impl Value {
     /// Returns the single-complete-type D-Bus signature of this value's payload.

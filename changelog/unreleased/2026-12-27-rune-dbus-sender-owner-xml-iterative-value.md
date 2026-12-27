@@ -1,0 +1,1 @@
+- `rune-dbus`: track resolved unique owners (`GetNameOwner` / `NameOwnerChanged`) for well-known `MatchRule` sender filters instead of accepting arbitrary `:…` senders, validate `ObjectServer::serve_at` names and XML-escape `introspect()` attributes, and implement iterative `Drop`, `Clone`, `PartialEq`, and `Debug` for `Value`.

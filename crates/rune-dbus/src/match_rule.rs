@@ -93,14 +93,21 @@ impl MatchRule {
         out
     }
 
+    /// Returns `true` if `msg` matches all fields configured on this rule, requiring an exact
+    /// `sender` match (use [`Self::matches_with_owner`] when matching a well-known sender against
+    /// its bus-resolved unique owner name).
+    pub fn matches(&self, msg: &Message) -> bool {
+        self.matches_with_owner(msg, None)
+    }
+
     /// Returns `true` if `msg` matches all fields configured on this rule.
     ///
-    /// Note on `sender`: D-Bus delivers signals with `header.sender` set to the sender's unique
-    /// name (e.g. `":1.12"`), even when `AddMatch` specified a well-known name like
-    /// `"org.a11y.Bus"`. When `self.sender` is a unique name (`:…`), exact equality is enforced;
-    /// when it is a well-known name, the bus daemon filters ownership server-side and client-side
-    /// matching accepts either the well-known name or any unique name.
-    pub fn matches(&self, msg: &Message) -> bool {
+    /// When `self.sender` is a unique name (`:…`), exact equality is enforced. When it is a
+    /// well-known name (e.g. `"org.a11y.Bus"`), `msg.header.sender` must equal either the
+    /// well-known name itself or `resolved_owner` (the unique owner tracked via `GetNameOwner` /
+    /// `NameOwnerChanged`), preventing unrelated `:…` peers from spoofing signals across multiple
+    /// subscriptions on the same connection.
+    pub fn matches_with_owner(&self, msg: &Message, resolved_owner: Option<&str>) -> bool {
         if let Some(ty) = self.msg_type && msg.header.msg_type != ty {
             return false;
         }
@@ -112,7 +119,7 @@ impl MatchRule {
                 if msg_sender != rule_sender {
                     return false;
                 }
-            } else if msg_sender != rule_sender && !msg_sender.starts_with(':') {
+            } else if msg_sender != rule_sender && resolved_owner != Some(msg_sender) {
                 return false;
             }
         }

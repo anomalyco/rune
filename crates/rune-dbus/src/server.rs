@@ -2,7 +2,6 @@
 //! (`Properties`, `Introspectable`, `Peer`), and [`dbus_properties!`] helper macro.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -11,6 +10,7 @@ use crate::decode::{DbusDecode, Decoder};
 use crate::encode::EncodedBody;
 use crate::error::MethodError;
 use crate::message::{Header, Message, MessageFlags};
+use crate::names::{validate_interface_name, validate_object_path};
 use crate::value::{Value, VarDict};
 
 const PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
@@ -170,9 +170,13 @@ impl ObjectServer {
     }
 
     /// Registers `iface` at `path`. Returns `true` if newly inserted, `false` if replacing an
-    /// existing registration for the same `(path, iface.name())`.
+    /// existing registration for the same `(path, iface.name())` or if `path` / `iface.name()` is
+    /// not a valid D-Bus object path or interface name.
     pub fn serve_at<I: Interface>(&mut self, path: &str, iface: I) -> bool {
         let name = iface.name();
+        if validate_object_path(path).is_err() || validate_interface_name(name).is_err() {
+            return false;
+        }
         let entry = self.objects.entry(path.to_owned()).or_default();
         entry.insert(name, Arc::new(iface)).is_none()
     }
@@ -235,16 +239,33 @@ impl ObjectServer {
         );
         if let Some(map) = ifaces {
             for (name, iface) in map {
-                writeln!(xml, "  <interface name=\"{name}\">").ok();
+                xml.push_str("  <interface name=\"");
+                push_xml_escaped(&mut xml, name);
+                xml.push_str("\">\n");
                 iface.introspect_xml(&mut xml);
                 xml.push_str("  </interface>\n");
             }
         }
         for child in children {
-            writeln!(xml, "  <node name=\"{child}\"/>").ok();
+            xml.push_str("  <node name=\"");
+            push_xml_escaped(&mut xml, &child);
+            xml.push_str("\"/>\n");
         }
         xml.push_str("</node>\n");
         Ok(xml)
+    }
+}
+
+fn push_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
     }
 }
 
@@ -519,4 +540,36 @@ fn machine_id() -> &'static str {
         }
         "00000000000000000000000000000000".to_owned()
     })
+}
+
+#[cfg(test)]
+mod introspect_security_tests {
+    use super::*;
+
+    struct DummyIface(&'static str);
+    impl Interface for DummyIface {
+        fn name(&self) -> &'static str { self.0 }
+        fn call(
+            &self,
+            _ctx: &CallContext<'_>,
+            member: &str,
+            _args: &mut Decoder<'_>,
+        ) -> core::result::Result<EncodedBody, MethodError> {
+            Err(MethodError::unknown_method(member))
+        }
+    }
+
+    #[test]
+    fn serve_at_rejects_invalid_names_and_escapes_xml() {
+        let mut srv = ObjectServer::new();
+        assert!(!srv.serve_at("/bad\"/><node name=\"x", DummyIface("dev.rune.Ok")));
+        assert!(!srv.serve_at("/ok", DummyIface("dev.rune.Bad\"><x")));
+        assert!(srv.serve_at("/ok", DummyIface("dev.rune.Ok")));
+        let xml = srv.introspect("/ok").unwrap();
+        assert!(xml.contains("<interface name=\"dev.rune.Ok\">"));
+
+        let mut esc = String::new();
+        push_xml_escaped(&mut esc, "a&b<c>d\"e'f");
+        assert_eq!(esc, "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+    }
 }
