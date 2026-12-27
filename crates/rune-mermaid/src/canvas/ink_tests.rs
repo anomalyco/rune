@@ -9,7 +9,7 @@ use crate::{DiagramStyle, Hover, scene};
 fn painted(ops: &[Op], surface: Color, p: [f32; 2]) -> Color {
     ops.iter().fold(surface, |under, op| match op {
         Op::Fill(points, color) => (0..inside_count(points, p)).fold(under, |u, _| over(*color, u)),
-        Op::Stroke { points, closed, width, cap, color } => {
+        Op::Stroke { points, closed, width, cap, color, .. } => {
             let mut segs: Vec<([f32; 2], [f32; 2])> = points.windows(2).map(|w| (w[0], w[1])).collect();
             if *closed && points.len() > 2 {
                 segs.push((points[points.len() - 1], points[0]));

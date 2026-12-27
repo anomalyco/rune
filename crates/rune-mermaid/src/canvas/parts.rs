@@ -245,6 +245,7 @@ fn pieces_inner(
     let mut seen: HashMap<String, (usize, Option<usize>)> = HashMap::with_capacity(runs.len());
     let mut rest_labels = 0usize;
     let mut rest_runs = 0usize;
+    let mut dash_budget = super::builder::MAX_SCENE_DASH_STEPS;
     let mut fill_labels = |labels: std::ops::Range<usize>, key: &str, kind: Option<Kind>| {
         for (j, i) in labels.enumerate() {
             label_keys[i] = match kind {
@@ -279,13 +280,13 @@ fn pieces_inner(
                 entry.get_mut().0 += 1;
                 let key = joined_usize(entry.key(), "~", n);
                 fill_labels(labels, &key, kind);
-                if let Some(built) = piece(c, ops, key, kind, map, analytic) {
+                if let Some(built) = piece(c, ops, key, kind, map, analytic, &mut dash_budget) {
                     pieces.push(built);
                 }
             }
             Entry::Vacant(entry) => {
                 fill_labels(labels, entry.key(), kind);
-                let slot = piece(c, ops, String::new(), kind, map, analytic).map(|built| {
+                let slot = piece(c, ops, String::new(), kind, map, analytic, &mut dash_budget).map(|built| {
                     let idx = pieces.len();
                     pieces.push(built);
                     idx
@@ -309,6 +310,7 @@ fn piece(
     kind: Option<Kind>,
     map: &dyn Fn([f32; 2]) -> [f32; 2],
     analytic: Option<rune::shape::PathBudget>,
+    dash_budget: &mut usize,
 ) -> Option<Piece> {
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
     let mut add = |p: [f32; 2], r: f32| {
@@ -368,21 +370,9 @@ fn piece(
                     shape
                 }
             }
-            Op::Stroke {
-                points,
-                closed,
-                width,
-                cap,
-                color,
-            } => {
+            op @ Op::Stroke { points, width, .. } => {
                 if points.len() >= 2 && *width > 0.0 {
-                    shape.stroke_with(
-                        points.iter().map(|&p| local(p)).collect::<Vec<_>>(),
-                        *closed,
-                        *width,
-                        *cap,
-                        *color,
-                    )
+                    super::builder::push_stroke(shape, op, &local, dash_budget)
                 } else {
                     shape
                 }
