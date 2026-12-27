@@ -537,7 +537,6 @@ impl RuntimeCore {
     /// Earliest non-app internal timer deadline merged into [`Self::poll_wake_deadline`]
     /// (pointer holds, gesture arena, tooltip delay, press repeat, keymap/paste timeouts, and
     /// covered accessibility refresh). These run in `frame_step`, never in `poll_alone`.
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn internal_poll_wake_deadline(&self) -> Option<f64> {
         self.poll_wake_deadline_with(None)
     }

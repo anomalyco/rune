@@ -597,3 +597,40 @@ fn resting_wake_with_queued_input_refuses_to_rest_until_delivered() {
     assert!(!pg.has_input_waiting());
     assert_eq!(pg.playground_state::<HandlerClockApp>().unwrap().focuses.last().map(|(k, _)| *k), Some("two"));
 }
+
+#[test]
+fn resting_wake_draws_frame_for_due_mouse_long_press() {
+    #[derive(Default)]
+    struct HoldApp {
+        fired: u32,
+    }
+
+    fn hold_view(_: &HoldApp, _: &mut Cx<HoldApp>) -> El {
+        crate::el()
+            .key("area")
+            .size(200.0, 100.0)
+            .on_long_press(|s: &mut HoldApp, _: crate::PointerEvent, _| s.fired += 1)
+    }
+
+    let mut rt = Runtime::new(HoldApp::default(), hold_view, (200.0, 100.0), Env::default());
+    install_clock(&mut rt);
+    rt.frame(0.0);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert!(!rt.animating && rt.rests());
+
+    let (x, y) = rt.find("area").unwrap();
+    rt.pointer_down(x, y);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert_eq!(rt.state.fired, 0);
+    assert!(rt.core().pointer.mouse_long_press_deadline().is_some(), "mouse long press is armed");
+    assert!(rt.rests(), "window may still rest before the long-press deadline is due");
+
+    reach_next_timer(&mut rt);
+    assert!(!rt.rests(), "due mouse long press must keep the runtime out of rest");
+    assert_eq!(rt.resting_wake(), None, "due mouse long press must request a frame, not poll alone");
+
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert_eq!(rt.state.fired, 1, "frame fired the due mouse long press");
+    assert!(rt.core().pointer.mouse_long_press_deadline().is_none());
+    assert!(rt.rests(), "window rests again once the long press fires");
+}
