@@ -321,36 +321,16 @@ impl CommandEncoder {
         copy_size: impl Into<Option<BufferAddress>>,
     ) {
         if !self.ensure_unlocked("copy_buffer_to_buffer") { return; }
-        self.track_buffer(source);
-        self.track_buffer(destination);
-        let size = copy_size
-            .into()
-            .unwrap_or_else(|| source.size().saturating_sub(source_offset));
-        if size == 0 {
-            return;
+        if self.raw.copy_buffer_to_buffer_direct(
+            &source.raw,
+            source_offset,
+            &destination.raw,
+            destination_offset,
+            copy_size.into(),
+        ) {
+            self.track_buffer(source);
+            self.track_buffer(destination);
         }
-        self.raw.with_rec(|rec| {
-            if rec.cb().is_none() {
-                return;
-            }
-            let (Some(src), Some(dst)) = (source.raw.raw(), destination.raw.store.gpu_write()) else {
-                return;
-            };
-            let Some(blit) = rec.blit("copy_buffer_to_buffer") else {
-                return;
-            };
-            // SAFETY: caller bounds validated against Metal buffer sizes.
-            unsafe {
-                blit.copy_from_buffer_to_buffer(
-                    &src.raw,
-                    source_offset as usize,
-                    &dst.raw,
-                    destination_offset as usize,
-                    size as usize,
-                );
-            }
-            rec.keep([src as _, dst as _]);
-        });
     }
 
     pub fn copy_buffer_to_texture(
@@ -452,22 +432,14 @@ impl CommandEncoder {
         destination_offset: BufferAddress,
     ) {
         if !self.ensure_unlocked("resolve_query_set") { return; }
-        self.track_buffer(destination);
-        let count = query_range.end.saturating_sub(query_range.start);
-        if count == 0 || !query_set.raw.raw.is_valid() || !destination.raw.store.is_valid() {
-            return;
+        if self.raw.resolve_query_set_direct(
+            &query_set.raw,
+            query_range,
+            &destination.raw,
+            destination_offset,
+        ) {
+            self.track_buffer(destination);
         }
-        let set = query_set.raw.raw.clone();
-        let Some(dst) = destination.raw.store.gpu_write() else {
-            return;
-        };
-        self.raw.with_rec(|rec| {
-            let Some(blit) = rec.blit("resolve_query_set") else {
-                return;
-            };
-            super::super::query::resolve_on_blit(blit, &set, query_range.start, count, &dst.raw, destination_offset);
-            rec.keep([set as _, dst as _]);
-        });
     }
 
     pub fn map_buffer_on_submit<S: RangeBounds<BufferAddress>>(

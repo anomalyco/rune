@@ -30,6 +30,154 @@ fn place_direct(
 }
 
 impl MetalEncoder {
+    /// Validates and encodes a buffer-to-buffer copy. Returns `false` when either buffer belongs
+    /// to a different device so the caller skips tracking foreign buffers on this encoder.
+    pub(in crate::metal) fn copy_buffer_to_buffer_direct(
+        &self,
+        source: &MetalBuffer,
+        source_offset: u64,
+        destination: &MetalBuffer,
+        destination_offset: u64,
+        copy_size: Option<u64>,
+    ) -> bool {
+        let shared = self.shared_arc();
+        let dev_id = shared.device_id();
+        if source.shared.device_id() != dev_id || destination.shared.device_id() != dev_id {
+            shared.report(
+                crate::types::ErrorFilter::Validation,
+                "CommandEncoder::copy_buffer_to_buffer: buffer belongs to a different device"
+                    .to_owned(),
+            );
+            return false;
+        }
+        if !source.store.is_valid() || !destination.store.is_valid() {
+            return true;
+        }
+        let same = Arc::ptr_eq(&source.store, &destination.store);
+        let size = match super::super::write_check::check_buffer_copy(
+            metal_buffer_side(source),
+            source_offset,
+            metal_buffer_side(destination),
+            destination_offset,
+            copy_size,
+            same,
+        ) {
+            Ok(size) => size,
+            Err(err) => {
+                refuse(self.rec(), "copy_buffer_to_buffer", "copy", err);
+                return true;
+            }
+        };
+        if size == 0 {
+            return true;
+        }
+        let (Ok(src_off), Ok(dst_off), Ok(len)) = (
+            usize::try_from(source_offset),
+            usize::try_from(destination_offset),
+            usize::try_from(size),
+        ) else {
+            return true;
+        };
+        self.with_rec(|rec| {
+            if rec.cb().is_none() {
+                return;
+            }
+            let (Some(src), Some(dst)) = (source.raw(), destination.store.gpu_write()) else {
+                return;
+            };
+            if src_off.checked_add(len).is_none_or(|end| end > src.raw.length())
+                || dst_off.checked_add(len).is_none_or(|end| end > dst.raw.length())
+            {
+                return;
+            }
+            let Some(blit) = rec.blit("copy_buffer_to_buffer") else {
+                return;
+            };
+            // SAFETY: `check_buffer_copy` verified distinct buffers, `COPY_SRC`/`COPY_DST` usage,
+            // 4-byte alignment, and bounds; we verified same-device ownership and that both
+            // `src_off + len` and `dst_off + len` fit within the backing `MTLBuffer` lengths.
+            unsafe {
+                blit.copy_from_buffer_to_buffer(&src.raw, src_off, &dst.raw, dst_off, len);
+            }
+            rec.keep([src as _, dst as _]);
+        });
+        true
+    }
+
+    /// Validates and encodes a query-set resolve. Returns `false` when either resource belongs to
+    /// a different device so the caller skips tracking a foreign buffer on this encoder.
+    pub(in crate::metal) fn resolve_query_set_direct(
+        &self,
+        query_set: &super::super::query::QuerySet,
+        query_range: core::ops::Range<u32>,
+        destination: &MetalBuffer,
+        destination_offset: u64,
+    ) -> bool {
+        let shared = self.shared_arc();
+        let dev_id = shared.device_id();
+        if query_set.device_id != dev_id || destination.shared.device_id() != dev_id {
+            shared.report(
+                crate::types::ErrorFilter::Validation,
+                "CommandEncoder::resolve_query_set: resource belongs to a different device"
+                    .to_owned(),
+            );
+            return false;
+        }
+        if !query_set.raw.is_valid() || !destination.store.is_valid() {
+            return true;
+        }
+        let Some(count) = query_range.end.checked_sub(query_range.start) else {
+            refuse(
+                self.rec(),
+                "resolve_query_set",
+                "resolve",
+                super::super::write_check::WriteError::QueryRange,
+            );
+            return true;
+        };
+        if let Err(err) = super::super::write_check::check_resolve_query_set(
+            query_set.count,
+            query_range.start,
+            count,
+            metal_buffer_side(destination),
+            destination_offset,
+        ) {
+            refuse(self.rec(), "resolve_query_set", "resolve", err);
+            return true;
+        }
+        if count == 0 {
+            return true;
+        }
+        let bytes = u64::from(count) * u64::from(crate::types::QUERY_SIZE);
+        let (Ok(dst_off), Ok(byte_len)) =
+            (usize::try_from(destination_offset), usize::try_from(bytes))
+        else {
+            return true;
+        };
+        let set = query_set.raw.clone();
+        let Some(dst) = destination.store.gpu_write() else {
+            return true;
+        };
+        if dst_off.checked_add(byte_len).is_none_or(|end| end > dst.raw.length()) {
+            return true;
+        }
+        self.with_rec(|rec| {
+            let Some(blit) = rec.blit("resolve_query_set") else {
+                return;
+            };
+            super::super::query::resolve_on_blit(
+                blit,
+                &set,
+                query_range.start,
+                count,
+                &dst.raw,
+                destination_offset,
+            );
+            rec.keep([set as _, dst as _]);
+        });
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::metal) fn copy_buffer_to_texture_direct(
         &self,
