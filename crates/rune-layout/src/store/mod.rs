@@ -23,6 +23,8 @@ mod prev;
 mod query;
 mod slot;
 mod splice;
+#[cfg(test)]
+mod splice_tests;
 mod tables;
 mod trim;
 #[cfg_attr(not(any(feature = "css-grid", test)), allow(dead_code))]
