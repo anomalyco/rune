@@ -445,6 +445,43 @@ impl RuntimeCore {
         self.pointer.last_interaction = Some(self.interaction_stamp_with_top(top_cached));
         changed
     }
+
+    /// Snaps every in-flight or delayed hover-family track (`P_HOVER`, `P_GROUP_LIT`,
+    /// `P_HOVER_SCALE`, `P_GROUP_SCALE`) directly to its target value, returning `true` when any
+    /// track was snapped.
+    #[doc(hidden)]
+    pub fn settle_hover_tracks(&mut self) -> bool {
+        if self.scene.store().active_len() == 0 {
+            return false;
+        }
+        let mut pending: Vec<(NodeId, Prop<f32>, f32)> = Vec::new();
+        {
+            let store = self.scene.store();
+            for (id, pid) in store.active() {
+                let prop = if pid == P_HOVER.id {
+                    P_HOVER
+                } else if pid == P_GROUP_LIT.id {
+                    P_GROUP_LIT
+                } else if pid == P_HOVER_SCALE.id {
+                    P_HOVER_SCALE
+                } else if pid == P_GROUP_SCALE.id {
+                    P_GROUP_SCALE
+                } else {
+                    continue;
+                };
+                if let Some(target) = store.target(id, prop) {
+                    pending.push((id, prop, target));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        for (id, prop, target) in pending {
+            scene_access::snap_mounted(&mut self.scene, id, prop, target);
+        }
+        true
+    }
 }
 
 /// Snaps track `prop` of node `id` back to `rest` immediately when it is away from rest.
