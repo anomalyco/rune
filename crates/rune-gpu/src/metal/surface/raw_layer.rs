@@ -223,6 +223,19 @@ fn new_observer_layer(root_layer: &CALayer) -> Retained<CAMetalLayer> {
     this
 }
 
+/// Detaches `layer` from its superlayer when it is a Rune-created `RuneMetalObserverLayer`
+/// sublayer and the caller is on the main thread, so dropping a `MetalSurface` releases the
+/// layer's `CAImageQueue` and last presented drawable instead of leaving it retained by the host
+/// view's root `CALayer`.
+pub(in crate::metal) fn detach_if_observer(layer: &CAMetalLayer) {
+    if NSThread::is_main_thread()
+        && let Some(&cls) = OBSERVER_CLASS.get()
+        && super::super::is_kind_of_class(layer.as_any_object(), cls)
+    {
+        layer.remove_from_superlayer();
+    }
+}
+
 fn from_retained_layer(root_layer: Retained<CALayer>) -> Retained<CAMetalLayer> {
     if super::super::is_kind_of_class(root_layer.as_any_object(), class!(CAMetalLayer)) {
         // SAFETY: verified above that `root_layer` is a `CAMetalLayer` instance.

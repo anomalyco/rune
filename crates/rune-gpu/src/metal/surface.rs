@@ -128,6 +128,7 @@ impl Drop for MetalSurface {
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
+        raw_layer::detach_if_observer(&self.layer);
     }
 }
 

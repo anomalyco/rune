@@ -508,9 +508,9 @@ impl Win {
         // from the window itself; or the CPU renderer draws it, whose buffer follows this size.
         #[cfg(target_os = "windows")]
         self.wait_present_worker();
-        let (Some(surface), Some(gpu)) = (&self.surface, gpu) else {
-            return true;
-        };
+        #[cfg(target_os = "macos")]
+        if self.native.hidden_drawable == super::HiddenDrawable::Shrunk { return true; }
+        let (Some(surface), Some(gpu)) = (&self.surface, gpu) else { return true; };
         let configured = super::configure(surface, gpu, &self.config);
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; only a failed configure drops the swap chain.
