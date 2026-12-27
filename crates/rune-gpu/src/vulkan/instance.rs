@@ -476,6 +476,7 @@ pub struct VulkanAdapter {
     pub(crate) device_api_version: u32,
     pub(crate) info: VulkanAdapterInfo,
     pub(crate) physical_properties: VulkanPhysicalProperties,
+    pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
     pub(crate) limits: Limits,
     pub(crate) features: Features,
     pub(crate) shader_f16_support: super::shader_f16::VulkanShaderF16Support,
@@ -597,25 +598,16 @@ impl VulkanAdapter {
         limits.max_compute_workgroup_size_z = props.limits.max_compute_work_group_size[2];
         limits.max_compute_invocations_per_workgroup =
             props.limits.max_compute_work_group_invocations;
-        limits.max_color_attachments = limits.max_color_attachments.min(props.limits.max_color_attachments);
-        limits.max_vertex_buffers = limits.max_vertex_buffers.min(props.limits.max_vertex_input_bindings);
+        super::pipeline_check::clamp_pipeline_limits(&mut limits, &props.limits);
         limits.max_immediate_size = props.limits.max_push_constants_size;
 
         // SAFETY: `physical_device` is valid on `instance.raw`.
         let vk_features = unsafe { instance.raw.get_physical_device_features(physical_device) };
-        let mut features = Features::empty();
-        if vk_features.dual_src_blend == vk::TRUE {
-            features |= Features::DUAL_SOURCE_BLENDING;
-        }
-        if vk_features.texture_compression_bc == vk::TRUE {
-            features |= Features::TEXTURE_COMPRESSION_BC;
-        }
-        if vk_features.texture_compression_etc2 == vk::TRUE {
-            features |= Features::TEXTURE_COMPRESSION_ETC2;
-        }
-        if vk_features.texture_compression_astc_ldr == vk::TRUE {
-            features |= Features::TEXTURE_COMPRESSION_ASTC;
-        }
+        let mut features = super::pipeline_check::probe_raster_features(&vk_features);
+        if vk_features.dual_src_blend == vk::TRUE { features |= Features::DUAL_SOURCE_BLENDING; }
+        if vk_features.texture_compression_bc == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_BC; }
+        if vk_features.texture_compression_etc2 == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_ETC2; }
+        if vk_features.texture_compression_astc_ldr == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_ASTC; }
         if supported_extensions.iter().any(|e| e.as_c_str() == vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
             && supported_extensions.iter().any(|e| e.as_c_str() == vk::KHR_EXTERNAL_MEMORY_FD_NAME)
         {
@@ -653,6 +645,7 @@ impl VulkanAdapter {
                 device_pci_bus_id,
             },
             physical_properties,
+            pipeline_limits: super::pipeline_check::VulkanPipelineLimits::from_vk_limits(&props.limits),
             limits,
             features,
             shader_f16_support,

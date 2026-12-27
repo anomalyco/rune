@@ -99,11 +99,14 @@ pub struct VulkanDeviceShared {
     pub has_android_hardware_buffer: bool,
     pub has_dual_src_blend: bool,
     pub has_independent_blend: bool,
+    pub has_depth_clamp: bool,
+    pub has_fill_mode_non_solid: bool,
     pub has_descriptor_indexing: bool,
     pub has_descriptor_binding_partially_bound: bool,
     pub has_extended_usage: bool,
     pub has_image_format_list: bool,
     pub has_storage_push_constant_16: bool,
+    pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
 
     hardware_lost: AtomicBool,
     error_gen: AtomicU64,
@@ -213,6 +216,7 @@ impl VulkanDevice {
 
         // SAFETY: `adapter.physical_device` is valid on `adapter.instance.raw`.
         let sup_v10 = unsafe { adapter.instance.raw.get_physical_device_features(adapter.physical_device) };
+        super::pipeline_check::check_requested_raster_features(desc.required_features, &sup_v10)?;
         let enabled_v10 = vk::PhysicalDeviceFeatures {
             dual_src_blend: sup_v10.dual_src_blend,
             independent_blend: sup_v10.independent_blend,
@@ -326,6 +330,14 @@ impl VulkanDevice {
             has_dedicated,
         );
 
+        let mut features = adapter.features();
+        if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+            && enabled_extensions.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME))
+        {
+            features.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+        }
+        if !enable_shader_f16 { features.remove(Features::SHADER_F16); }
+        super::pipeline_check::mask_unsupported_raster_features(&mut features, enabled_v10.depth_clamp == vk::TRUE, enabled_v10.fill_mode_non_solid == vk::TRUE);
         let shared = Arc::new(VulkanDeviceShared {
             key: DeviceKey::next(),
             instance: Arc::clone(&adapter.instance),
@@ -345,22 +357,15 @@ impl VulkanDevice {
             has_android_hardware_buffer: enabled_extensions.contains(&vk::ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_NAME),
             has_dual_src_blend: enabled_v10.dual_src_blend == vk::TRUE,
             has_independent_blend: enabled_v10.independent_blend == vk::TRUE,
+            has_depth_clamp: enabled_v10.depth_clamp == vk::TRUE,
+            has_fill_mode_non_solid: enabled_v10.fill_mode_non_solid == vk::TRUE,
             has_descriptor_indexing: has_indexing,
             has_descriptor_binding_partially_bound: has_partially_bound,
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
-            has_image_format_list: dev_ver >= vk::API_VERSION_1_2
-                || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
+            has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
             has_storage_push_constant_16: enable_shader_f16 && adapter.shader_f16_support.storage_push_constant_16,
-            features: {
-                let mut f = adapter.features();
-                if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
-                    && enabled_extensions.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME))
-                {
-                    f.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-                }
-                if !enable_shader_f16 { f.remove(Features::SHADER_F16); }
-                f
-            },
+            pipeline_limits: adapter.pipeline_limits,
+            features,
             enabled_extensions,
             hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
@@ -428,6 +433,8 @@ impl VulkanDevice {
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.shared.has_android_hardware_buffer }
     #[must_use] pub fn has_dual_src_blend(&self) -> bool { self.shared.has_dual_src_blend }
     #[must_use] pub fn has_independent_blend(&self) -> bool { self.shared.has_independent_blend }
+    #[must_use] pub fn has_depth_clamp(&self) -> bool { self.shared.has_depth_clamp }
+    #[must_use] pub fn has_fill_mode_non_solid(&self) -> bool { self.shared.has_fill_mode_non_solid }
     #[must_use] pub fn has_descriptor_indexing(&self) -> bool { self.shared.has_descriptor_indexing }
     #[must_use] pub fn strong_ref_count(&self) -> usize { Arc::strong_count(&self.shared) }
 
@@ -468,7 +475,8 @@ impl VulkanDevice {
             extent: vk::Extent3D { width: desc.size.width, height: desc.size.height, depth },
             mip_levels,
             array_layers,
-            samples: super::sample_count_to_vk(desc.sample_count),
+            samples: super::try_sample_count_to_vk(desc.sample_count)
+                .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"))?,
             tiling: vk::ImageTiling::OPTIMAL,
             usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
             sharing_mode: vk::SharingMode::EXCLUSIVE,
