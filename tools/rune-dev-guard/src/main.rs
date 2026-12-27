@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod depth;
+
 use std::path::{Path, PathBuf};
 
 use std::collections::HashSet;
@@ -205,65 +207,58 @@ fn normalize_lit(lit: &mut syn::Lit) {
 }
 
 fn scrub_constructor_literals(expr: &mut syn::Expr) {
-    match expr {
-        syn::Expr::Lit(l) => normalize_lit(&mut l.lit),
-        syn::Expr::Unary(u) => {
-            if matches!(u.op, syn::UnOp::Neg(_))
-                && let syn::Expr::Lit(l) = &mut *u.expr
-                && matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Float(_))
-            {
-                normalize_lit(&mut l.lit);
-                *expr = syn::Expr::Lit(l.clone());
-                return;
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            syn::Expr::Lit(l) => normalize_lit(&mut l.lit),
+            syn::Expr::Unary(u) => {
+                if matches!(u.op, syn::UnOp::Neg(_))
+                    && let syn::Expr::Lit(l) = &mut *u.expr
+                    && matches!(l.lit, syn::Lit::Int(_) | syn::Lit::Float(_))
+                {
+                    normalize_lit(&mut l.lit);
+                    *cur = syn::Expr::Lit(l.clone());
+                } else {
+                    stack.push(&mut u.expr);
+                }
             }
-            scrub_constructor_literals(&mut u.expr);
+            syn::Expr::Binary(b) => { stack.push(&mut b.right); stack.push(&mut b.left); }
+            syn::Expr::Cast(c) => stack.push(&mut c.expr),
+            syn::Expr::Paren(p) => stack.push(&mut p.expr),
+            syn::Expr::Group(g) => stack.push(&mut g.expr),
+            syn::Expr::Array(a) => stack.extend(a.elems.iter_mut()),
+            syn::Expr::Repeat(r) => stack.push(&mut r.expr), // Keep `r.len` exact.
+            syn::Expr::Reference(r) => stack.push(&mut r.expr),
+            syn::Expr::Tuple(t) => stack.extend(t.elems.iter_mut()),
+            syn::Expr::Struct(s) => {
+                if let Some(rest) = &mut s.rest { stack.push(rest); }
+                stack.extend(s.fields.iter_mut().map(|f| &mut f.expr));
+            }
+            syn::Expr::Call(c) => stack.extend(c.args.iter_mut()),
+            syn::Expr::MethodCall(m) => {
+                stack.extend(m.args.iter_mut());
+                stack.push(&mut m.receiver);
+            }
+            syn::Expr::Macro(m) if is_concat_of_literals(&m.mac) => m.mac.tokens = quote::quote!(""),
+            _ => {}
         }
-        syn::Expr::Binary(b) => { scrub_constructor_literals(&mut b.left); scrub_constructor_literals(&mut b.right); }
-        syn::Expr::Cast(c) => scrub_constructor_literals(&mut c.expr),
-        syn::Expr::Paren(p) => scrub_constructor_literals(&mut p.expr),
-        syn::Expr::Group(g) => scrub_constructor_literals(&mut g.expr),
-        syn::Expr::Array(a) => a.elems.iter_mut().for_each(scrub_constructor_literals),
-        syn::Expr::Repeat(r) => scrub_constructor_literals(&mut r.expr), // Keep `r.len` exact.
-        syn::Expr::Reference(r) => scrub_constructor_literals(&mut r.expr),
-        syn::Expr::Tuple(t) => t.elems.iter_mut().for_each(scrub_constructor_literals),
-        syn::Expr::Struct(s) => {
-            for f in &mut s.fields { scrub_constructor_literals(&mut f.expr); }
-            if let Some(rest) = &mut s.rest { scrub_constructor_literals(rest); }
-        }
-        syn::Expr::Call(c) => c.args.iter_mut().for_each(scrub_constructor_literals),
-        syn::Expr::MethodCall(m) => {
-            scrub_constructor_literals(&mut m.receiver);
-            m.args.iter_mut().for_each(scrub_constructor_literals);
-        }
-        syn::Expr::Macro(m) if is_concat_of_literals(&m.mac) => m.mac.tokens = quote::quote!(""),
-        _ => {}
     }
 }
 
 fn collect_token_stream_idents(tokens: impl ToTokens, out: &mut HashSet<String>) {
-    let ts = tokens.to_token_stream();
-    // A parse that stops early keeps the idents found so far: its error is not needed.
-    (|input: syn::parse::ParseStream<'_>| -> syn::Result<()> {
-        fn walk(input: syn::parse::ParseStream<'_>, out: &mut HashSet<String>) -> syn::Result<()> {
-            while !input.is_empty() {
-                if input.peek(syn::token::Paren) {
-                    let c; syn::parenthesized!(c in input); walk(&c, out)?;
-                } else if input.peek(syn::token::Brace) {
-                    let c; syn::braced!(c in input); walk(&c, out)?;
-                } else if input.peek(syn::token::Bracket) {
-                    let c; syn::bracketed!(c in input); walk(&c, out)?;
-                } else if let Ok(ident) = input.parse::<syn::Ident>() {
-                    out.insert(ident.to_string());
-                } else {
-                    input.step(|cur| cur.token_tree().map(|(_, rest)| ((), rest)).ok_or_else(|| cur.error("eof"))).ok();
-                }
+    let mut stack = vec![tokens.to_token_stream().into_iter()];
+    while let Some(iter) = stack.last_mut() {
+        match iter.next() {
+            Some(proc_macro2::TokenTree::Group(g)) => stack.push(g.stream().into_iter()),
+            Some(proc_macro2::TokenTree::Ident(ident)) => {
+                out.insert(ident.to_string());
             }
-            Ok(())
+            Some(proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_)) => {}
+            None => {
+                stack.pop();
+            }
         }
-        walk(input, out)
-    })
-    .parse2(ts)
-    .ok();
+    }
 }
 
 fn collect_non_doc_attr_idents(attrs: &[syn::Attribute], out: &mut HashSet<String>) {
@@ -381,11 +376,16 @@ fn analyze_const(
 }
 
 fn analyze_items(items: &[syn::Item], has_external_mod: bool, has_crate_context: bool, out: &mut FileAnalysis) {
-    for item in items {
+    let mut stack = vec![items.iter()];
+    while let Some(iter) = stack.last_mut() {
+        let Some(item) = iter.next() else {
+            stack.pop();
+            continue;
+        };
         match item {
             syn::Item::Mod(m) => {
                 collect_non_doc_attr_idents(&m.attrs, &mut out.pinned);
-                if let Some((_, sub)) = &m.content { analyze_items(sub, has_external_mod, has_crate_context, out); }
+                if let Some((_, sub)) = &m.content { stack.push(sub.iter()); }
             }
             syn::Item::Use(u) => {
                 collect_non_doc_attr_idents(&u.attrs, &mut out.pinned);
@@ -416,10 +416,18 @@ fn analyze_items(items: &[syn::Item], has_external_mod: bool, has_crate_context:
 }
 
 fn file_has_external_mod(items: &[syn::Item]) -> bool {
-    items.iter().any(|item| match item {
-        syn::Item::Mod(m) => m.content.as_ref().is_none_or(|(_, sub)| file_has_external_mod(sub)),
-        _ => false,
-    })
+    let mut stack = vec![items];
+    while let Some(slice) = stack.pop() {
+        for item in slice {
+            if let syn::Item::Mod(m) = item {
+                match &m.content {
+                    Some((_, sub)) => stack.push(sub),
+                    None => return true,
+                }
+            }
+        }
+    }
+    false
 }
 
 fn analyze_file(ast: &syn::File, has_crate_context: bool) -> FileAnalysis {
@@ -434,7 +442,7 @@ fn collect_crate_pinned<'a>(other_sources: impl IntoIterator<Item = &'a str>) ->
     let mut pinned = HashSet::new();
     let mut consts = Vec::new();
     for src in other_sources {
-        let ast = syn::parse_file(src)?;
+        let ast = depth::parse_file_bounded(src)?;
         let analysis = analyze_file(&ast, true);
         pinned.extend(analysis.pinned);
         consts.extend(analysis.consts);
@@ -547,7 +555,7 @@ fn contract_ast_with_pinned(mut ast: syn::File, crate_pinned: Option<&HashSet<St
 
 #[cfg(test)]
 fn contract_with_pinned(src: &str, crate_pinned: Option<&HashSet<String>>) -> Result<String, syn::Error> {
-    let ast = syn::parse_file(src)?;
+    let ast = depth::parse_file_bounded(src)?;
     Ok(contract_ast_with_pinned(ast, crate_pinned))
 }
 
@@ -640,11 +648,11 @@ fn run_guard(
 ) -> GuardDecision {
     let before_src = std::fs::read_to_string(before_path).expect("read source");
     let after_src = std::fs::read_to_string(after_path).expect("read source");
-    let before_ast = match syn::parse_file(&before_src) {
+    let before_ast = match depth::parse_file_bounded(&before_src) {
         Ok(ast) => ast,
         Err(e) => return GuardDecision::EditNotReady(e.to_string()),
     };
-    let after_ast = match syn::parse_file(&after_src) {
+    let after_ast = match depth::parse_file_bounded(&after_src) {
         Ok(ast) => ast,
         Err(e) => return GuardDecision::EditNotReady(e.to_string()),
     };
