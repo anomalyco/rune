@@ -1,0 +1,1 @@
+- **`Runtime::settle_all` and settling commits now land hover fades (#12769).** In-flight and delayed hover, group-hover, and hover-scale tracks (both the default exit fade and custom `El::hover_motion` curves) now snap to their targets on a settled frame, including hover transitions triggered when the settled layout places a row under or away from a resting pointer.

@@ -275,6 +275,9 @@ impl RuntimeCore {
         let _motion_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Motion);
         self.land_carried_interaction();
+        if self.settled {
+            self.settle_hover_tracks();
+        }
         self.motion.loops_stepped();
         let manual = app
             .playground_mut()
@@ -520,8 +523,14 @@ impl RuntimeCore {
             on
         };
         // A track that `build` itself started (such as a hover let go by landing layout) is in the
-        // store now even though the tick ran before `build`: fold it into `sources` / `waits` so
-        // traces, `reveal_fps`, and `loop_step` see it before the next frame.
+        // store now even though the tick ran before `build`: land hover tracks on a settled frame,
+        // then fold anything still running into `sources` / `waits`.
+        if self.settled && self.settle_hover_tracks() {
+            build_anim = true;
+            animating = true;
+            non_text_fill = true;
+            self.paint.repaint_pending = true;
+        }
         if self.scene.store().running() {
             waits = self.scene.store().waiting_until();
             if waits.is_none() {
