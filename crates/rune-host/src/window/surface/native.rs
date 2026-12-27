@@ -183,6 +183,10 @@ impl Prime {
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     #[doc(hidden)] pub wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
     #[doc(hidden)] pub wayland_present_probed: bool,
+    /// Wayland: defers clearing the `wl_surface` opaque region (`set_transparent(true)`) until after
+    /// the first alpha-format buffer is presented so wlroots recomputes visibility against the new
+    /// translucent buffer instead of the previous opaque one (#12140).
+    #[doc(hidden)] pub wayland_pending_transparent: bool,
     /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
     /// the window's `xdg_toplevel` and `wl_surface`. Held for its `Drop` implementation.
     #[allow(dead_code)]

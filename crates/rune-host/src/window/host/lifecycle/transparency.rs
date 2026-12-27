@@ -387,10 +387,23 @@ impl Host {
                 next_config.alpha_mode = rune_gpu::CompositeAlphaMode::Opaque;
             }
 
-            if !w.is_panel() {
+            let defer_wayland_transparent = should_defer_wayland_transparent(
+                wayland,
+                was_transparent,
+                transparent,
+                w.is_panel(),
+                w.config.alpha_mode,
+                next_config.alpha_mode,
+                (next_config.width, next_config.height),
+            );
+            if !w.is_panel() && !defer_wayland_transparent {
                 w.window.set_transparent(transparent);
                 #[cfg(target_os = "macos")]
                 w.native.background_color.reset();
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if !defer_wayland_transparent {
+                w.native.wayland_pending_transparent = false;
             }
 
             let mut configure_ok = true;
@@ -399,7 +412,7 @@ impl Host {
                 && next_config.height > 0
             {
                 if let Err(err) = configure_checked(surface, gpu, &next_config) {
-                    if !w.is_panel() {
+                    if !w.is_panel() && !defer_wayland_transparent {
                         w.window.set_transparent(was_transparent);
                         #[cfg(target_os = "macos")]
                         w.native.background_color.reset();
@@ -420,6 +433,10 @@ impl Host {
             }
 
             if configure_ok {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if defer_wayland_transparent {
+                    w.native.wayland_pending_transparent = true;
+                }
                 let effective_srgb = effective_srgb_blend_for_config(&w.config, srgb_blend);
                 let target_format = w.composition_target_format(effective_srgb);
                 w.alpha = alpha_pass(gpu, transparent, &w.config, target_format);
@@ -601,5 +618,50 @@ impl Host {
             rt.set_wayland_blur_materials(false);
             rt.set_backdrop_opaque_fallback(false);
         }
+    }
+}
+
+/// Whether switching a live window's transparency should defer clearing the `wl_surface` opaque
+/// region until after the first alpha-format buffer is presented.
+///
+/// On wlroots (e.g. sway 1.12 / wlroots 0.20.2), clearing the opaque region in the same
+/// `wl_surface.commit` as the swapchain's first alpha buffer recomputes scene visibility while
+/// the node still holds the previous opaque buffer, leaving everything behind the window culled
+/// until a move or resize (#12140).
+#[inline]
+fn should_defer_wayland_transparent(
+    wayland: bool,
+    was_transparent: bool,
+    transparent: bool,
+    is_panel: bool,
+    prev_alpha: rune_gpu::CompositeAlphaMode,
+    next_alpha: rune_gpu::CompositeAlphaMode,
+    size: (u32, u32),
+) -> bool {
+    wayland
+        && !was_transparent
+        && transparent
+        && !is_panel
+        && prev_alpha == rune_gpu::CompositeAlphaMode::Opaque
+        && next_alpha != rune_gpu::CompositeAlphaMode::Opaque
+        && size.0 > 0
+        && size.1 > 0
+}
+
+#[cfg(test)]
+mod wayland_defer_tests {
+    use super::should_defer_wayland_transparent;
+    use rune_gpu::CompositeAlphaMode as Alpha;
+
+    #[test]
+    fn defers_only_wayland_opaque_to_alpha_transition_on_sized_window() {
+        assert!(should_defer_wayland_transparent(true, false, true, false, Alpha::Opaque, Alpha::PreMultiplied, (800, 600)));
+        assert!(!should_defer_wayland_transparent(false, false, true, false, Alpha::Opaque, Alpha::PreMultiplied, (800, 600)));
+        assert!(!should_defer_wayland_transparent(true, true, true, false, Alpha::Opaque, Alpha::PreMultiplied, (800, 600)));
+        assert!(!should_defer_wayland_transparent(true, true, false, false, Alpha::PreMultiplied, Alpha::Opaque, (800, 600)));
+        assert!(!should_defer_wayland_transparent(true, false, true, true, Alpha::Opaque, Alpha::PreMultiplied, (800, 600)));
+        assert!(!should_defer_wayland_transparent(true, false, true, false, Alpha::Opaque, Alpha::Opaque, (800, 600)));
+        assert!(!should_defer_wayland_transparent(true, false, true, false, Alpha::PreMultiplied, Alpha::PreMultiplied, (800, 600)));
+        assert!(!should_defer_wayland_transparent(true, false, true, false, Alpha::Opaque, Alpha::PreMultiplied, (0, 600)));
     }
 }
