@@ -1,0 +1,1 @@
+- Text: added `rune::text::layout`, `layout_with`, `layout_styled`, and the opaque `MeasuredLayout` type for querying size, visual line metrics, caret geometry, hit-testing, affinity-preserving line-edge and vertical-line moves, and selection boxes using the active text system and layout cache (#11369).

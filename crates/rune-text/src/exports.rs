@@ -328,6 +328,7 @@ pub use crate::layout::underline::underline_edges_with_end;
 pub use crate::measure::ContentWidthsBatch;
 pub use crate::measure::FamiliesGuard;
 pub use crate::measure::FontsGuard;
+pub use crate::measure::MeasuredLayout;
 pub use crate::measure::MeasuredLineMetrics;
 pub use crate::measure::MiddleFit;
 pub use crate::measure::MiddleTruncate;
@@ -345,6 +346,9 @@ pub use crate::measure::fit_middle;
 pub use crate::measure::fit_middle_with;
 pub use crate::measure::font_epoch;
 pub use crate::measure::ink;
+pub use crate::measure::layout;
+pub use crate::measure::layout_styled;
+pub use crate::measure::layout_with;
 #[doc(hidden)]
 pub use crate::measure::lend;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

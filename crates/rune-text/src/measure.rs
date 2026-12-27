@@ -31,10 +31,12 @@ use super::{RichLayoutOptions, Span};
 
 pub(crate) mod cache;
 pub(crate) mod ink;
+mod layout;
 mod middle;
 mod stream;
 mod widths;
 pub use ink::{TextInk, ink};
+pub use layout::{MeasuredLayout, layout, layout_styled, layout_with};
 pub use middle::{MiddleFit, MiddleTruncate, MiddleTruncateOptions, fit_middle, fit_middle_with};
 pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -471,5 +473,7 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
     out
 }
 
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod tests;
