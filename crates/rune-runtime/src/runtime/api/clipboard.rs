@@ -23,6 +23,11 @@ impl<S: 'static> Runtime<S> {
     /// assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
     /// assert!(rt.take_copy_request().is_none());
     /// ```
+    #[inline(always)]
+    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> {
+        self.core_mut().take_copy_request()
+    }
+
     /// Sets whether `Shift+Insert` triggers Rune's built-in paste request (and its async paste
     /// ordering barrier) off macOS. Defaults to `true`.
     ///
@@ -38,11 +43,6 @@ impl<S: 'static> Runtime<S> {
     #[inline]
     pub fn shift_insert_pastes(&self) -> bool {
         self.core().kbd.shift_insert_pastes
-    }
-
-    #[inline(always)]
-    pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> {
-        self.core_mut().take_copy_request()
     }
 
     /// Resolves a callback-bearing [`ClipboardWrite`](crate::ClipboardWrite) drained from
