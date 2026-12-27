@@ -9,6 +9,7 @@ pub use lines::band_glyphs_exceed;
 #[doc(hidden)]
 pub use lines::certified_run_x_limits;
 pub(super) use lines::first_line_in_band;
+pub(crate) use replay::ZoomMaskCache;
 pub use super::place::GLIDE_PHASES;
 pub(crate) use super::place::{DIRECT_WRITE_KEY, Face, WINDFOIL_KEY};
 #[cfg(test)]

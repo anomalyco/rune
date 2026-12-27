@@ -300,6 +300,7 @@ impl TextSystem {
             coords_scratch: Vec::new(),
             slru_scratch: Default::default(),
             smoothing: FontSmoothing::default(),
+            zoom_masks: Default::default(),
             frame_counter: 0,
             instance_id: next_instance_id(),
             measurer: None,

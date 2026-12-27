@@ -201,6 +201,8 @@ pub struct TextSystem {
     /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
+    /// Bounded cache of saved inline glyph-mask slots across adjacent live-zoom raster scales.
+    zoom_masks: atlas::glyph_emit::ZoomMaskCache,
     /// Wrapping frame counter used by inline `BrokenParagraph` zoom-in-motion bypass.
     frame_counter: u16,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
