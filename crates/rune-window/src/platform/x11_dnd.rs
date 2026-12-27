@@ -186,6 +186,8 @@ pub enum X11DndAction {
     Move,
     /// `XdndActionLink`.
     Link,
+    /// `XdndActionAsk`.
+    Ask,
 }
 
 #[derive(Debug, Default)]
@@ -461,6 +463,14 @@ pub(crate) const fn plan_dnd_enter_cleanup(
     let cancel_hover_window = if prev_hover_emitted { prev_target } else { None };
     DndEnterCleanup { reject_finished, cancel_hover_window }
 }
+
+mod offer;
+pub use offer::{X11_DND_READ_IDLE_TIMEOUT, X11DndOfferEvent, X11DndReadError};
+pub(crate) use offer::{
+    ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer, X11_DND_MAX_MIME_LEN,
+    X11_DND_MAX_OFFER_MIMES, X11DndOfferChannel, X11IncrReceiver, X11IncrStep,
+    matches_x11_offer_notify, x11_dnd_long_length,
+};
 
 #[cfg(test)]
 #[path = "x11_dnd_tests.rs"]

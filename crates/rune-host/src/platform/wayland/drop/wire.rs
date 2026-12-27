@@ -8,7 +8,6 @@
 //! before exit.
 
 use std::cell::RefCell;
-use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
@@ -34,11 +33,11 @@ use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 use std::borrow::Cow;
 
 use super::machine::{
-    self, Effect, Event, OfferId, OfferSet, ReadOutcome, ReadPhase,
+    self, Effect, Event, OfferId, OfferSet, ReadOutcome,
     SelectedAction, State, SurfaceId, WindowMap, WindowToken,
 };
 use crate::platform::wayland::drain_queue;
-use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
+use crate::platform::wayland::pipe::unix::ActiveReader;
 use super::watch::{
     WakePool, destroy_globals, has_viewporter_global, seat_globals, wayland_ids,
     wayland_surface_id,
@@ -57,7 +56,9 @@ use crate::window::FileStep;
 #[doc(hidden)] pub mod app_drag;
 #[doc(hidden)] pub mod clipboard;
 #[doc(hidden)] pub mod overlay;
+mod offer;
 mod promised;
+#[doc(hidden)] pub use offer::{cancel_offer_read, finish_drop, read_offer, set_interest};
 #[doc(hidden)] pub use promised::{has_pending_promised_feedback, next_feedback_deadline, poll_feedback_timeouts, set_feedback};
 use app_drag::AppDragWire;
 #[doc(hidden)] pub use app_drag::{
@@ -207,24 +208,6 @@ pub(super) fn with_window_seats(window: &winit::window::Window, mut f: impl FnMu
     });
 }
 
-/// Updates which incoming drop payload classes `window`'s registered surface inspects.
-#[doc(hidden)] pub fn set_interest(window: &winit::window::Window, interest: super::types::DropInterest) {
-    if !has_any_controller() { return; }
-    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
-    CONTROLLERS.with(|map| {
-        if let Some(c) = map.borrow_mut().get_mut(&display_ptr) {
-            c.state.windows.set_interest(surface_id, interest);
-        }
-    });
-}
-
-/// Resolves or cancels a pending Wayland v3 `Ask` drop on `window` (`Tx::finish_drop`).
-#[doc(hidden)] pub fn finish_drop(window: &winit::window::Window, action: Option<rune_transfer::drag_out::DragOperation>) {
-    with_window_seats(window, |state, seat, surface, token| {
-        state.step_seat(seat, Event::FinishAsk { surface, token, action });
-    });
-}
-
 /// Pumps the display's shared Wayland data-device queue and worker replies, then drains any
 /// `FileStep`s queued for `window`, plus whether the display connection failed. Returns empty off
 /// Wayland or when no controller is bound.
@@ -364,42 +347,6 @@ impl QueueState {
                     drop_delivery = self.enqueue_step(surface, token, step, drop_delivery);
                 }
             }
-        }
-    }
-
-    fn fail_read(&self, seat: u32, attempt: Attempt) {
-        if self.reply_tx.send(WorkerReply { seat, attempt, outcome: ReadOutcome::Error }).is_ok() {
-            self.reply_pending.store(true, Ordering::Release);
-            self.wakers.wake();
-        }
-    }
-
-    fn start_read(&mut self, seat_name: u32, offer: OfferId, mime: Cow<'static, str>, max_bytes: usize, attempt: Attempt, phase: ReadPhase) {
-        let Some(wl_offer) = self.offers.get(&offer) else { self.fail_read(seat_name, attempt); return };
-        let (Some((read_fd, write_fd)), Some(cancel)) = (make_pipe(), CancelToken::new()) else {
-            self.fail_read(seat_name, attempt);
-            return;
-        };
-        wl_offer.receive(mime.into_owned(), write_fd.as_fd());
-        drop(write_fd);
-        self.needs_flush = true;
-
-        let cancel = Arc::new(cancel);
-        let reply_tx = self.reply_tx.clone();
-        let reply_pending = Arc::clone(&self.reply_pending);
-        let wakers = self.wakers.clone();
-        if let Some(reader) = ActiveReader::spawn(
-            "rune-wayland-drop-read", read_fd, cancel, max_bytes, phase.timeout(),
-            move |outcome| {
-                if reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok() {
-                    reply_pending.store(true, Ordering::Release);
-                    wakers.wake();
-                }
-            },
-        ) {
-            self.readers.insert(attempt, reader);
-        } else {
-            self.fail_read(seat_name, attempt);
         }
     }
 }

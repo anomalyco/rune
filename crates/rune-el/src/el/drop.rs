@@ -7,6 +7,9 @@ use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::{El, PointerEvent, Tx, handlers::zst_cache::CachedHandler};
 use crate::states::{StatesRef, downcast, downcast_ref};
 
+mod offer;
+pub use offer::*;
+
 /// The icon shown beside a native drop description label (Windows `DROPIMAGETYPE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -256,6 +259,7 @@ pub struct DropInfo<'a> {
     #[doc(hidden)] pub point: Option<PointerEvent>,
     pub mods: crate::Mods,
     #[doc(hidden)] pub allowed: DragOperations,
+    #[doc(hidden)] pub mimes: &'a [String],
 }
 
 impl<'a> DropInfo<'a> {
@@ -263,6 +267,8 @@ impl<'a> DropInfo<'a> {
     pub fn drag_id(&self) -> FileDragId { self.id }
     /// All paths carried by the active file drag.
     pub fn paths(&self) -> &'a [std::path::PathBuf] { self.paths }
+    /// MIME types advertised by an external MIME-offer drag (empty for path/handle/text-only drags).
+    pub fn mimes(&self) -> &'a [String] { self.mimes }
     /// Where the drag is on this element, in its own points and window points.
     pub fn point(&self) -> Option<PointerEvent> { self.point }
     /// Modifier keys currently held by the user during the drag (e.g. Shift to move, Ctrl to copy).
@@ -288,6 +294,7 @@ pub type DropFileHandlesFn = Rc<dyn Fn(crate::states::States<'_>, &[rune_transfe
     pub on_drop: Option<DropFilesFn>,
     pub on_drop_handles: Option<DropFileHandlesFn>,
     pub on_drop_text: Option<DropTextFn>,
+    pub on_drop_offer: Option<DropOfferFn>,
     pub accepts: Option<AcceptsFn>,
     pub accepts_drag: Option<AcceptsDragFn>,
     pub feedback: Option<DropFeedbackFn>,
@@ -317,6 +324,10 @@ impl DropSpec {
     /// Whether this element accepts plain-text drops ([`El::on_drop_text`]).
     #[doc(hidden)] pub fn takes_text_drop(&self) -> bool {
         self.on_drop_text.is_some()
+    }
+    /// Whether this element accepts external MIME-offer drops ([`El::on_drop_offer`]).
+    #[doc(hidden)] pub fn takes_offer_drop(&self) -> bool {
+        self.on_drop_offer.is_some()
     }
     /// The files of `paths` this element takes, when it's a drop target, and the rest. When
     /// `states` is `Some`, evaluates [`El::accepts_drag`] over the full drag slice first; if it
@@ -730,35 +741,6 @@ impl Tx {
     /// moves). `None` when no operation is selected or outside file-drop callbacks.
     pub fn drop_operation(&self) -> Option<DragOperation> { self.drop_operation }
 
-    /// In [`El::on_drop_hover`] (`true`), [`El::on_drop_move`], or
-    /// [`El::on_drop_rejected_hover`] (`true`): set the [`DragOperation`] this target offers
-    /// to the OS (`Copy`, `Move`, `Link`, or `None` to refuse the drop). Constrained to
-    /// [`Tx::drag_operations`] and cleared when the drag leaves this target.
-    pub fn set_drop_operation(&mut self, operation: Option<DragOperation>) {
-        self.cold_mut().drop_op_set = Some(operation);
-    }
-
-    /// In [`El::on_drop_hover`] (`true`), [`El::on_drop_move`], or
-    /// [`El::on_drop_rejected_hover`] (`true`): set or clear the native [`DropDescription`]
-    /// shown beneath the drag image on Windows (for example `"Copy to Documents"`). Cleared
-    /// automatically when the drag leaves this target.
-    pub fn set_drop_description(&mut self, description: Option<DropDescription>) {
-        self.cold_mut().drop_desc_set = Some(description);
-    }
-
-    /// Completes or cancels a pending [`DragOperation::Ask`] file drop identified by `id` (from
-    /// [`Tx::drag_id`] inside [`El::on_drop_files`]).
-    ///
-    /// On Wayland v3+, when a target accepts [`DragOperation::Ask`] and the compositor selects
-    /// `Ask` on drop, the `wl_data_offer` stays alive after `on_drop_files` returns so the app
-    /// can show an in-window Move/Copy/Cancel menu. Call `finish_drop` with
-    /// `Some(DragOperation::Copy)` or `Some(DragOperation::Move)` to commit that final action
-    /// (`wl_data_offer.set_actions` + `finish` + `destroy`), or `None` to cancel (`destroy`
-    /// without `finish`). Unresolved offers are cancelled automatically on window close or when
-    /// the next drag enters. Calling this for a non-`Ask` drop or a stale `id` is a no-op.
-    pub fn finish_drop(&mut self, id: FileDragId, operation: Option<DragOperation>) {
-        self.cold_mut().drop_finishes.push((id, operation));
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -769,6 +751,7 @@ impl Default for DropSpec {
             on_drop: None,
             on_drop_handles: None,
             on_drop_text: None,
+            on_drop_offer: None,
             accepts: None,
             accepts_drag: None,
             feedback: None,

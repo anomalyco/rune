@@ -80,9 +80,15 @@ rune_x11::atom_manager! {
         XdndActionCopy,
         XdndActionMove,
         XdndActionLink,
+        XdndActionAsk,
         XdndSelection,
         XdndFinished,
         XdndTypeList,
+        INCR,
+        _RUNE_XDND_DATA_0,
+        _RUNE_XDND_DATA_1,
+        _RUNE_XDND_DATA_2,
+        _RUNE_XDND_DATA_3,
         TextUriList: b"text/uri-list",
     }
 }

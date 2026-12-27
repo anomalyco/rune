@@ -434,6 +434,22 @@ impl X11EventLoopCore {
             .any(|w| w.has_pending_sync_configure())
     }
 
+    fn next_dnd_offer_timeout(&self, now: rune_core::time::Instant) -> Option<Duration> {
+        self.windows
+            .borrow()
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter_map(|w| w.dnd_offer_read_deadline())
+            .map(|dl| dl.saturating_duration_since(now))
+            .min()
+    }
+
+    fn poll_dnd_offer_timeouts(&self, now: rune_core::time::Instant) {
+        for w in self.windows.borrow().values().filter_map(Weak::upgrade) {
+            w.poll_dnd_offer_timeout(now);
+        }
+    }
+
     #[inline]
     fn needs_ime_drain(&self) -> bool {
         should_drain_ime(
@@ -571,7 +587,13 @@ impl X11EventLoopCore {
                 }
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
-                let sync_fallback = self.any_pending_sync_configure().then_some(Duration::from_millis(16));
+                let sync_fallback = match (
+                    self.any_pending_sync_configure().then_some(Duration::from_millis(16)),
+                    self.next_dnd_offer_timeout(start),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 let (timeout, requested_resume) = if self.has_pending_work(app) {
                     (Some(Duration::ZERO), None)
                 } else {
@@ -661,6 +683,7 @@ impl X11EventLoopCore {
                 restore_map_scratch(&mut self.windows_scratch, snap);
             }
 
+            self.poll_dnd_offer_timeouts(rune_core::time::now());
             app.about_to_wait(&active);
             // Apply IME requests queued inside `about_to_wait` without dispatching after it.
             self.processor.process_ime_requests();

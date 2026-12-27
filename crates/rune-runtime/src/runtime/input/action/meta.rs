@@ -168,6 +168,7 @@ use super::*;
         Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
         Action::ClipboardFormats(..) => "a `clipboard_formats` callback",
         Action::ClipboardFormatRead(..) => "a `read_clipboard_format` callback",
+        Action::DropFormatRead(..) => "a `read_drop_format` callback",
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
         Action::Shared(..) => "a `share` callback",

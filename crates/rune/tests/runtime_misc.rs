@@ -36,6 +36,7 @@ pub mod runtime {
     mod data_tests;
     mod drop_feedback_tests;
     mod drop_handles_tests;
+    mod drop_offer_tests;
     mod drop_tests;
     mod drop_text_tests;
     mod elements_tests;

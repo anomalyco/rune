@@ -172,6 +172,9 @@ impl Prime {
     /// Latest X11 XDND position generation dispatched into the runtime for this window.
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     #[doc(hidden)] pub x11_dnd_gen: std::cell::Cell<u64>,
+    /// Last `(commit_generation, active_modal)` synced to `set_x11_dnd_offer_interest`.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+    #[doc(hidden)] pub x11_dnd_interest_key: std::cell::Cell<Option<(u64, Option<usize>)>>,
     /// Hosted `El::native_view` containers (X11 child windows or Wayland subsurfaces), dropped
     /// strictly before `window` and its `wl_surface`.
     #[doc(hidden)] pub native_views: crate::window::shell_hooks::LinuxNativeViews,

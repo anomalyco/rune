@@ -381,14 +381,14 @@ fn route_enter_leaves_unmatching_offers_as_foreign_without_rejecting() {
     let mut windows = WindowMap::default();
     let tok = windows.register(10);
     assert_eq!(windows.entry_info(10), Some((tok, DropInterest::ALL)));
-    let tok_text = windows.register_with_interest(11, DropInterest { files: false, text: true });
-    assert_eq!(windows.entry_info(11), Some((tok_text, DropInterest { files: false, text: true })));
+    let tok_text = windows.register_with_interest(11, DropInterest { files: false, text: true, mimes: false });
+    assert_eq!(windows.entry_info(11), Some((tok_text, DropInterest { files: false, text: true, mimes: false })));
     let tok_none = windows.register_with_interest(12, DropInterest::NONE);
     assert_eq!(windows.entry_info(12), Some((tok_none, DropInterest::NONE)));
 
     // Text-only window (e.g. mounted text_input without on_drop_files): pure text/uri-list file
     // drag stays Foreign so a sibling wl_data_device keeps it unmolested across Drop and Leave.
-    windows.set_interest(10, DropInterest { files: false, text: true });
+    windows.set_interest(10, DropInterest { files: false, text: true, mimes: false });
     let ev = route_enter(1, 10, (4.0, 4.0), windows.entry_info(10), false, make_offer(&mut offers, 50, &[URI_LIST_MIME]));
     assert_eq!(ev, Event::EnterForeign { offer: Some(50) });
     assert!(step_vec(&mut seq, &mut state, ev).is_empty());
@@ -418,7 +418,7 @@ fn route_enter_leaves_unmatching_offers_as_foreign_without_rejecting() {
     assert!(matches!(ev_muted, Event::Enter { target: None, .. }));
 
     // File-only window ignores pure text and accepts text/uri-list.
-    windows.set_interest(10, DropInterest { files: true, text: false });
+    windows.set_interest(10, DropInterest { files: true, text: false, mimes: false });
     let ev_f_txt = route_enter(8, 10, (1.0, 1.0), windows.entry_info(10), false, make_offer(&mut offers, 57, &["text/plain"]));
     let ev_f_uri = route_enter(9, 10, (1.0, 1.0), windows.entry_info(10), false, make_offer(&mut offers, 58, &[URI_LIST_MIME]));
     assert_eq!(ev_f_txt, Event::EnterForeign { offer: Some(57) });

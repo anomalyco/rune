@@ -221,6 +221,7 @@ impl Action {
             | Action::PrimarySelectionRead(..)
             | Action::ClipboardFormats(..)
             | Action::ClipboardFormatRead(..)
+            | Action::DropFormatRead(..)
             | Action::CopyImageDone(..)
             | Action::Shared(..)
             | Action::UrlOpened(..)

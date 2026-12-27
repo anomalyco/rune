@@ -10,11 +10,15 @@ use super::text::{TextMime, decode_drop_text};
 #[doc(hidden)] pub use super::text::MAX_TEXT_DROP_BYTES;
 #[doc(hidden)] pub use super::types::{
     DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, DropInterest, HoverPayload,
-    MAX_URI_LIST_BYTES, OfferId, OfferInfo, OfferSet, ReadKind, ReadPhase, SelectedAction,
+    MAX_URI_LIST_BYTES, OFFER_READ_IDLE_TIMEOUT, OfferId, OfferInfo, OfferSet, OpenOffer, ReadKind, ReadPhase, SelectedAction,
     SurfaceId, URI_LIST_MIME, WindowMap, WindowToken, drag_operations_from_wayland_mask,
     wayland_actions_from_feedback, wayland_bit_from_operation,
 };
-use super::types::{can_deliver_drop, effective_allowed, is_ask_drop, normalize_feedback, should_auto_finish};
+use super::types::{can_deliver_drop, effective_allowed, normalize_feedback};
+
+mod offer;
+#[doc(hidden)] pub use offer::route_enter;
+use offer::{finish_or_destroy, reject_offer};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use super::types::{
     DROP_READ_TIMEOUT, ENTER_READ_TIMEOUT, MAX_PENDING_OFFERS, PROMISED_DROP_READ_TIMEOUT,
@@ -44,6 +48,8 @@ use crate::window::FileStep;
     #[doc(hidden)] pub pos: (f32, f32),
     /// Starts at 1 on `Enter` and increments on each promised-drag `Motion` to a new position.
     #[doc(hidden)] pub position_gen: u64,
+    /// Advertised MIME types retained when the target surface mounts `El::on_drop_offer`.
+    #[doc(hidden)] pub offer_mimes: Vec<String>,
 }
 
 /// Active drag-and-drop mode on one `wl_data_device`.
@@ -98,6 +104,9 @@ use crate::window::FileStep;
         surface: SurfaceId,
         token: WindowToken,
     },
+    /// An external MIME-offer drop was delivered; the offer stays alive for one or more bounded
+    /// `ReadOffer` transfers until `FinishAsk` (or replacement / window close / seat removal).
+    OpenOffer(Box<OpenOffer>),
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -141,6 +150,12 @@ const _: () = assert!(std::mem::size_of::<State>() <= 56);
     /// App resolved a pending `Ask` drop via `Tx::finish_drop(id, action)`.
     #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     FinishAsk { surface: SurfaceId, token: WindowToken, action: Option<DragOperation> },
+    /// App requested a bounded, idle-timed read of `mime` on an open MIME-offer drop.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    ReadOffer { surface: SurfaceId, token: WindowToken, read_id: u64, mime: String, max_bytes: usize },
+    /// App cancelled any in-flight `ReadOffer` on an open MIME-offer drop.
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    CancelOfferRead { surface: SurfaceId, token: WindowToken },
     /// Background pipe worker finished reading for `attempt`.
     ReadComplete { attempt: Attempt, outcome: ReadOutcome },
     /// A registered window's `DropTarget` was dropped.
@@ -167,37 +182,6 @@ const _: () = assert!(std::mem::size_of::<State>() <= 56);
     DestroyOffer(OfferId),
     Flush,
     EnqueueStep { surface: SurfaceId, token: WindowToken, step: FileStep },
-}
-
-fn reject_offer(effects: &mut Effects<Effect>, offer: OfferId, serial: u32, version: u32) {
-    effects.push(Effect::AcceptOffer { offer, serial, mime: None });
-    if version >= 3 {
-        effects.push(Effect::SetActions { offer, actions: DND_ACTION_NONE, preferred: DND_ACTION_NONE });
-    }
-    effects.push(Effect::Flush);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_or_destroy(
-    state: &mut State,
-    effects: &mut Effects<Effect>,
-    offer: OfferId,
-    version: u32,
-    source_actions: Option<DragOperations>,
-    selected_action: SelectedAction,
-    sent_actions: u32,
-    surface: SurfaceId,
-    token: WindowToken,
-) {
-    if is_ask_drop(version, selected_action, sent_actions) {
-        *state = State::AwaitingFinish { offer, version, source_actions, surface, token };
-        return;
-    }
-    if should_auto_finish(version, selected_action) {
-        effects.push(Effect::FinishOffer(offer));
-    }
-    effects.push(Effect::DestroyOffer(offer));
-    effects.push(Effect::Flush);
 }
 
 fn start_uri_read(offer: OfferId, attempt: Attempt, phase: ReadPhase) -> Effect {
@@ -232,6 +216,7 @@ fn begin_text_fallback(seq: &mut Seq, state: &mut State, active: Box<ActiveOffer
 fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool) {
     match old {
         State::Idle => {}
+        State::OpenOffer(open) => offer::tear_down_open_offer(effects, *open, emit_leave),
         State::Rejected { offer } | State::Foreign { offer, .. } | State::AwaitingFinish { offer, .. } => {
             effects.push(Effect::DestroyOffer(offer));
             effects.push(Effect::Flush);
@@ -266,41 +251,6 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
     }
 }
 
-/// Routes `wl_data_device.enter` into [`Event::Enter`] or [`Event::EnterForeign`].
-///
-/// Unregistered surfaces, and unmuted registered surfaces whose [`DropInterest`] does not match
-/// the offer (such as a pure `text/uri-list` drag entering a text-only window, or any drag
-/// entering a drag-out-only window or a window in its teardown grace period), route to
-/// [`Event::EnterForeign`] so Rune never sends `accept` or `set_actions` on the offer.
-#[doc(hidden)] pub fn route_enter(
-    serial: u32,
-    surface: SurfaceId,
-    pos: (f32, f32),
-    registered: Option<(WindowToken, DropInterest)>,
-    muted: bool,
-    mut offer: Option<OfferInfo>,
-) -> Event {
-    match registered {
-        None => Event::EnterForeign { offer: offer.map(|o| o.id) },
-        Some((token, interest)) => {
-            if !muted && offer.as_ref().is_some_and(|o| !interest.accepts_offer(o)) {
-                Event::EnterForeign { offer: offer.map(|o| o.id) }
-            } else {
-                if !muted && interest == (DropInterest { files: false, text: true })
-                    && let Some(info) = offer.as_mut()
-                    && info.promised_hover_paths.is_some()
-                    && info.text_mime.is_some()
-                {
-                    info.has_uri_list = false;
-                    info.promised_hover_paths = None;
-                }
-                let (x, y) = pos;
-                Event::Enter { serial, surface, target: (!muted).then_some(token), x, y, offer }
-            }
-        }
-    }
-}
-
 /// Advances `state` by `event` and returns the ordered effects to execute.
 #[doc(hidden)] pub fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Effect> {
     match event {
@@ -318,7 +268,8 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
             let old = std::mem::take(state);
             tear_down_active(&mut effects, old, true);
             let Some(info) = offer else { return effects; };
-            let Some(token) = target.filter(|_| info.has_uri_list || info.text_mime.is_some()) else {
+            let has_offer_mimes = info.wants_mimes && !info.mimes.is_empty();
+            let Some(token) = target.filter(|_| info.has_uri_list || has_offer_mimes || info.text_mime.is_some()) else {
                 reject_offer(&mut effects, info.id, serial, info.version);
                 *state = State::Rejected { offer: info.id };
                 return effects;
@@ -336,6 +287,7 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 token,
                 pos: (x, y),
                 position_gen: 1,
+                offer_mimes: if has_offer_mimes { info.mimes } else { Vec::new() },
             });
             if info.has_uri_list {
                 effects.push(Effect::AcceptOffer { offer: info.id, serial, mime: Some(Cow::Borrowed(URI_LIST_MIME)) });
@@ -365,6 +317,8 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                     effects.push(Effect::Flush);
                     *state = State::Fetching { active, attempt, fallback_text: info.text_mime };
                 }
+            } else if has_offer_mimes {
+                offer::enter_mime_offer(state, &mut effects, active);
             } else if let Some(text_mime) = info.text_mime {
                 effects.push(Effect::AcceptOffer { offer: info.id, serial, mime: Some(Cow::Owned(text_mime.mime.clone())) });
                 if info.version >= 3 {
@@ -405,12 +359,12 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                     },
                 })
             }
-            State::Idle | State::Rejected { .. } | State::Foreign { .. } | State::AwaitingPromisedFeedback { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
+            State::Idle | State::Rejected { .. } | State::Foreign { .. } | State::AwaitingPromisedFeedback { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } | State::OpenOffer(_) => Effects::none(),
         },
         Event::Leave => match state {
             // Compositors may send `leave` immediately after `drop`; keep waiting for promised
             // feedback / read / Ask finish, and keep a dropped foreign offer alive for wlroots.
-            State::Idle | State::Foreign { dropped: true, .. } | State::AwaitingPromisedFeedback { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } => Effects::none(),
+            State::Idle | State::Foreign { dropped: true, .. } | State::AwaitingPromisedFeedback { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } | State::OpenOffer(_) => Effects::none(),
             _ => {
                 let mut effects = Effects::none();
                 let old = std::mem::take(state);
@@ -463,6 +417,7 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                     HoverPayload::Promised { fallback_text, feedback_ready: true } => {
                         begin_promised_drop(seq, state, active, fallback_text)
                     }
+                    HoverPayload::Offer(mimes) => offer::deliver_mime_offer_drop(state, *active, mimes),
                 }
             }
             State::Fetching { active, attempt, fallback_text } => {
@@ -492,7 +447,7 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 };
                 Effects::two(start_uri_read(offer, attempt, ReadPhase::Drop), Effect::Flush)
             }
-            other @ (State::AwaitingPromisedFeedback { .. } | State::Dropping { .. } | State::AwaitingFinish { .. }) => { *state = other; Effects::none() }
+            other @ (State::AwaitingPromisedFeedback { .. } | State::Dropping { .. } | State::AwaitingFinish { .. } | State::OpenOffer(_)) => { *state = other; Effects::none() }
         },
         Event::OfferSourceActions { offer, actions } => match state {
             State::Hovering { active, .. } if active.offer == offer => {
@@ -515,6 +470,10 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
             }
             State::AwaitingFinish { offer: id, source_actions, .. } if *id == offer => {
                 *source_actions = Some(actions);
+                Effects::none()
+            }
+            State::OpenOffer(open) if open.offer == offer => {
+                open.source_actions = Some(actions);
                 Effects::none()
             }
             _ => Effects::none(),
@@ -541,6 +500,10 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 if active.offer == offer =>
             {
                 active.selected_action = action;
+                Effects::none()
+            }
+            State::OpenOffer(open) if open.offer == offer => {
+                open.selected_action = action;
                 Effects::none()
             }
             _ => Effects::none(),
@@ -607,8 +570,17 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 effects.push(Effect::Flush);
                 effects
             }
+            State::OpenOffer(open) if open.surface == surface && open.token == token => {
+                offer::finish_open_offer(*open, action)
+            }
             other => { *state = other; Effects::none() }
         },
+        Event::ReadOffer { surface, token, read_id, mime, max_bytes } => {
+            offer::read_open_offer(seq, state, surface, token, read_id, mime, max_bytes)
+        }
+        Event::CancelOfferRead { surface, token } => {
+            offer::cancel_open_offer_read(state, surface, token)
+        }
         Event::ReadComplete { attempt, outcome } => match std::mem::take(state) {
             State::Fetching { mut active, attempt: active_attempt, fallback_text } if active_attempt == attempt => {
                 let paths = match &outcome {
@@ -632,6 +604,9 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                                 operation: selected_action.to_drag_operation(),
                             },
                         })
+                    }
+                    (Some(_), _) if !active.offer_mimes.is_empty() => {
+                        offer::fallback_hover_mime_offer(state, active)
                     }
                     (Some(_), Some(text_mime)) => {
                         active.sent_accepted = true;
@@ -695,6 +670,10 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                                 });
                                 finish_or_destroy(state, &mut effects, offer, version, source_actions, selected_action, sent_actions, surface, token);
                                 effects
+                            } else if !active.offer_mimes.is_empty() && can_deliver_drop(version, selected_action, sent_actions) {
+                                let mut active = *active;
+                                let mimes = std::mem::take(&mut active.offer_mimes);
+                                offer::deliver_mime_offer_drop(state, active, mimes)
                             } else if let Some(text_mime) = fallback_text && can_deliver_drop(version, selected_action, sent_actions) {
                                 begin_text_fallback(seq, state, active, text_mime, hover_emitted)
                             } else {
@@ -709,7 +688,11 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                             Effects::two(start_uri_read(offer, next_attempt, ReadPhase::Drop), Effect::Flush)
                         }
                         ReadOutcome::Bytes(_) | ReadOutcome::TimedOut | ReadOutcome::Error | ReadOutcome::TooLarge => {
-                            if let Some(text_mime) = fallback_text && can_deliver_drop(version, selected_action, sent_actions) {
+                            if !active.offer_mimes.is_empty() && can_deliver_drop(version, selected_action, sent_actions) {
+                                let mut active = *active;
+                                let mimes = std::mem::take(&mut active.offer_mimes);
+                                offer::deliver_mime_offer_drop(state, active, mimes)
+                            } else if let Some(text_mime) = fallback_text && can_deliver_drop(version, selected_action, sent_actions) {
                                 begin_text_fallback(seq, state, active, text_mime, hover_emitted)
                             } else {
                                 destroy_dropping(surface, token, offer, hover_emitted)
@@ -743,6 +726,11 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                     }
                 }
             }
+            State::OpenOffer(mut open) => {
+                let effects = offer::complete_open_offer_read(&mut open, attempt, outcome);
+                *state = State::OpenOffer(open);
+                effects
+            }
             other => { *state = other; Effects::none() }
         },
         Event::UnregisterWindow { surface, token } => match std::mem::take(state) {
@@ -771,6 +759,11 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
             }
             State::AwaitingFinish { offer, surface: s, token: t, .. } if s == surface && t == token => {
                 Effects::two(Effect::DestroyOffer(offer), Effect::Flush)
+            }
+            State::OpenOffer(open) if open.surface == surface && open.token == token => {
+                let mut effects = Effects::none();
+                offer::tear_down_open_offer(&mut effects, *open, false);
+                effects
             }
             other => { *state = other; Effects::none() }
         },

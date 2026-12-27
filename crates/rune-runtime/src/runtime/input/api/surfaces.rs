@@ -33,6 +33,13 @@ impl<S: 'static> Runtime<S> {
         core_mut pub fn drop_file_handles_with(&mut self, handles: Vec<crate::FileHandle>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>);
         core_mut pub fn drop_text(&mut self, text: impl Into<String>, at: Option<(f32, f32)>);
         core_mut pub fn drop_text_with(&mut self, text: impl Into<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>);
+        core_mut pub fn drag_offer(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>);
+        core_mut pub fn drag_offer_with(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations);
+        core_mut pub fn drop_offer(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>);
+        core_mut pub fn drop_offer_with(&mut self, mimes: Vec<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>);
+        core_mut pub fn take_drop_read_cancels(&mut self) -> Vec<crate::FileDragId>;
+        core_mut pub fn take_drop_read_requests(&mut self) -> Vec<crate::DropReadRequest>;
+        core_mut pub fn complete_drop_read(&mut self, read_id: u64, result: Result<Vec<u8>, crate::DropReadError>) -> bool;
         core pub fn dragging_files(&self) -> bool;
         core pub fn drop_hovered(&self) -> Option<String>;
         core pub fn drop_rejected_hovered(&self) -> Option<String>;

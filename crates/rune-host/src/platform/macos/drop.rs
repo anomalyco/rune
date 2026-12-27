@@ -228,7 +228,7 @@ fn push_into(dest: &mut Dest, step: FileStep) {
         FileStep::Enter(..) | FileStep::EnterWith { .. } | FileStep::EnterFilesAndTextWith { .. } => {
             dest.reset_drag(true, false);
         }
-        FileStep::EnterTextWith { .. } => {
+        FileStep::EnterTextWith { .. } | FileStep::EnterOfferWith { .. } => {
             dest.reset_drag(true, true);
         }
         FileStep::Move(_) | FileStep::MoveWith { .. } => dest.over = true,
@@ -236,9 +236,11 @@ fn push_into(dest: &mut Dest, step: FileStep) {
         | FileStep::DropWith { .. }
         | FileStep::DropTextWith { .. }
         | FileStep::DropFilesAndTextWith { .. }
+        | FileStep::DropOfferWith { .. }
         | FileStep::Leave => {
             dest.reset_drag(false, false);
         }
+        FileStep::DropReadResult { .. } => {}
     }
     dest.steps.push(step);
 }

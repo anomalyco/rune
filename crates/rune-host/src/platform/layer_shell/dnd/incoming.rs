@@ -18,6 +18,8 @@ impl State {
             | FileStep::DropWith { mods, .. }
             | FileStep::DropTextWith { mods, .. }
             | FileStep::DropFilesAndTextWith { mods, .. }
+            | FileStep::EnterOfferWith { mods, .. }
+            | FileStep::DropOfferWith { mods, .. }
                 if *mods == crate::Mods::default() =>
             {
                 *mods = live_mods;

@@ -23,13 +23,15 @@ mod actions;
 mod text;
 #[path = "promised_tests.rs"]
 mod promised;
+#[path = "offer_tests.rs"]
+mod offer;
 
 fn uri_offer(id: u32, version: u32) -> OfferInfo {
-    OfferInfo { id, version, has_uri_list: true, text_mime: None, promised_hover_paths: None, source_actions: None, selected_action: SelectedAction::None }
+    OfferInfo { id, version, has_uri_list: true, text_mime: None, promised_hover_paths: None, source_actions: None, selected_action: SelectedAction::None, mimes: Vec::new(), wants_mimes: false }
 }
 
 fn non_uri_offer(id: u32, version: u32) -> OfferInfo {
-    OfferInfo { id, version, has_uri_list: false, text_mime: None, promised_hover_paths: None, source_actions: None, selected_action: SelectedAction::None }
+    OfferInfo { id, version, has_uri_list: false, text_mime: None, promised_hover_paths: None, source_actions: None, selected_action: SelectedAction::None, mimes: Vec::new(), wants_mimes: false }
 }
 
 fn step_vec(seq: &mut Seq, state: &mut State, event: Event) -> Vec<Effect> {
@@ -682,7 +684,7 @@ fn offer_set_bounds_pending_offers() {
     assert_eq!(set.insert(999, 3), Some(1));
     set.add_mime(999, "text/uri-list");
     set.set_action(999, SelectedAction::Copy);
-    assert_eq!(set.take(999), Some(OfferInfo { id: 999, version: 3, has_uri_list: true, text_mime: None, promised_hover_paths: None, source_actions: None, selected_action: SelectedAction::Copy }));
+    assert_eq!(set.take(999), Some(OfferInfo { id: 999, version: 3, has_uri_list: true, text_mime: None, promised_hover_paths: None, source_actions: None, selected_action: SelectedAction::Copy, mimes: vec!["text/uri-list".to_owned()], wants_mimes: false }));
     assert_eq!(set.drain_ids().len(), MAX_PENDING_OFFERS - 1);
     assert!(set.drain_ids().is_empty());
     assert_eq!(ReadPhase::Enter.timeout(), ENTER_READ_TIMEOUT);

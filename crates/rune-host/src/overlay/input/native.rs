@@ -514,6 +514,10 @@ impl OverlayCore {
                 if publish {
                     layer.set_drop_feedback(rt.drop_feedback());
                 }
+                let _ = rt.take_drop_read_cancels();
+                for req in rt.take_drop_read_requests() {
+                    let _ = rt.complete_drop_read(req.read_id, Err(crate::el::DropReadError::Unavailable));
+                }
                 for (_, op) in rt.take_drop_finishes() {
                     layer.finish_drop(op);
                 }
@@ -531,6 +535,10 @@ impl OverlayCore {
                     self.files.x11_dnd_gen,
                 );
             }
+        }
+        let _ = rt.take_drop_read_cancels();
+        for req in rt.take_drop_read_requests() {
+            let _ = rt.complete_drop_read(req.read_id, Err(crate::el::DropReadError::Unavailable));
         }
         let _ = rt.take_drop_finishes();
     }

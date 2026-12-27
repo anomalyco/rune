@@ -214,6 +214,15 @@ fn wayland_file_steps_drive_nested_targets_drop_move_and_drop_point() {
                 FileStep::DropFilesAndTextWith { paths, text, at, mods, allowed, operation } => {
                     rt.core_mut().drop_files_and_text_with(paths, text, Some(at), mods, allowed, operation);
                 }
+                FileStep::EnterOfferWith { mimes, at, mods, allowed, operation } => {
+                    rt.core_mut().drag_offer_with_selected(mimes, Some(at), mods, allowed, operation);
+                }
+                FileStep::DropOfferWith { mimes, at, mods, allowed, operation } => {
+                    rt.drop_offer_with(mimes, Some(at), mods, allowed, operation);
+                }
+                FileStep::DropReadResult { read_id, result } => {
+                    let _ = rt.complete_drop_read(read_id, result);
+                }
                 FileStep::Leave => rt.drag_files_leave(),
             }
         }
