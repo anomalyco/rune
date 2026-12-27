@@ -212,8 +212,8 @@ pub(super) fn run_poster_job(job: PosterJob) {
         let result = rune_objc::autoreleasepool(|| {
             if opened.is_none() {
                 let (mut asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
-                let generator =
-                    (kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX)));
+                let generator = (kind == Kind::Video && !asset::is_hls_source(&source))
+                    .then(|| asset::generator(&asset, Some(POSTER_MAX)));
                 let stream = if generator.is_some() {
                     asset.take_handle()
                 } else {
