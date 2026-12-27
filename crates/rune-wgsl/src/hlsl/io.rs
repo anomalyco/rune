@@ -126,15 +126,15 @@ fn builtin_name<'a>(binding: Option<&'a FieldBinding>, attrs: &'a [Attribute]) -
     })
 }
 
-fn for_each_vertex_param_offset(
-    module: &ValidatedModule,
-    io: Option<&EntryPointIo>,
-    param: &FnParam,
-    mut visit: impl FnMut(Option<&str>, VertexOffsetKind),
+fn for_each_param_builtin<'a>(
+    module: &'a ValidatedModule,
+    io: Option<&'a EntryPointIo>,
+    param: &'a FnParam,
+    mut visit: impl FnMut(Option<&'a str>, &'a str),
 ) {
     let binding = io.and_then(|entry| entry.binding.as_ref());
-    if let Some(kind) = builtin_name(binding, &param.attrs).and_then(vertex_offset_kind) {
-        visit(None, kind);
+    if let Some(name) = builtin_name(binding, &param.attrs) {
+        visit(None, name);
         return;
     }
     let struct_name = match io.map(|entry| &entry.ty) {
@@ -144,16 +144,14 @@ fn for_each_vertex_param_offset(
     let Some(struct_name) = struct_name else { return };
     if let Some(layout) = module.struct_layout(struct_name) {
         for field in &layout.fields {
-            if let Some(FieldBinding::Builtin(b)) = &field.binding
-                && let Some(kind) = vertex_offset_kind(b)
-            {
-                visit(Some(&field.name), kind);
+            if let Some(FieldBinding::Builtin(b)) = &field.binding {
+                visit(Some(&field.name), b);
             }
         }
     } else if let Some(decl) = module.ast.structs.iter().find(|s| s.name == struct_name) {
         for field in &decl.fields {
-            if let Some(kind) = builtin_name(None, &field.attrs).and_then(vertex_offset_kind) {
-                visit(Some(&field.name), kind);
+            if let Some(b) = builtin_name(None, &field.attrs) {
+                visit(Some(&field.name), b);
             }
         }
     }
@@ -174,11 +172,15 @@ pub(super) fn needs_vertex_special_constants(
         }
         let ep = module.entry_point(&f.name);
         for (idx, param) in f.params.iter().enumerate() {
-            for_each_vertex_param_offset(
+            for_each_param_builtin(
                 module,
                 ep.and_then(|e| e.inputs.get(idx)),
                 param,
-                |_, _| needed = true,
+                |_, b| {
+                    if vertex_offset_kind(b).is_some() {
+                        needed = true;
+                    }
+                },
             );
             if needed {
                 return true;
@@ -189,44 +191,60 @@ pub(super) fn needs_vertex_special_constants(
 }
 
 impl HlslWriter<'_> {
-    /// Emits prologue additions of `_rune_first_vertex` / `_rune_first_instance` onto vertex
-    /// `SV_VertexID` / `SV_InstanceID` entry parameters when `special_constants_register` is set.
+    /// Emits WGSL-to-HLSL entry-point built-in adjustments after `param_prologue`:
     ///
-    /// D3D12 omits `StartVertexLocation` / `BaseVertexLocation` from `SV_VertexID` and
-    /// `StartInstanceLocation` from `SV_InstanceID`, whereas WGSL includes those draw offsets
-    /// (wrapping in `u32`). Mutating the pass-by-value HLSL entry parameter leaves Input
-    /// Assembler vertex/instance buffer fetches unchanged.
-    pub(super) fn emit_vertex_index_offsets(
+    /// - Vertex `SV_VertexID` / `SV_InstanceID`: adds `_rune_first_vertex` / `_rune_first_instance`
+    ///   when `special_constants_register` is set (D3D12 omits draw offsets from both semantics).
+    /// - Fragment `SV_Position`: replaces `.w` with `1.0 / .w` because D3D12 supplies clip-space
+    ///   `w`, whereas WGSL defines fragment `@builtin(position).w` as the interpolated reciprocal
+    ///   `1.0 / vertex_w` (matching Metal `[[position]].w` and Vulkan `FragCoord.w`, as in
+    ///   `gfx-rs/wgpu#4963`).
+    pub(super) fn emit_entry_builtin_prologues(
         &mut self,
         stage: Option<WgslStage>,
         ep: Option<&EntryPointInfo>,
         params: &[FnParam],
     ) {
-        if stage != Some(WgslStage::Vertex) || self.special_constants.is_none() {
+        let Some(stage @ (WgslStage::Vertex | WgslStage::Fragment)) = stage else { return };
+        if stage == WgslStage::Vertex && self.special_constants.is_none() {
             return;
         }
         for (idx, param) in params.iter().enumerate() {
             let pname = self.emit_local_ident(&param.name);
-            let Some(names) = self.special_constants.as_ref() else { return };
             let out = &mut self.out;
-            for_each_vertex_param_offset(
+            let special = self.special_constants.as_ref();
+            for_each_param_builtin(
                 self.module,
                 ep.and_then(|e| e.inputs.get(idx)),
                 param,
-                |field, kind| {
-                    let member = match kind {
-                        VertexOffsetKind::FirstVertex => &names.first_vertex,
-                        VertexOffsetKind::FirstInstance => &names.first_instance,
-                    };
-                    match field {
-                        Some(field_name) => {
-                            writeln!(out, "    {pname}.{} += {member};", hlsl_ident(field_name))
-                                .ok();
-                        }
-                        None => {
-                            writeln!(out, "    {pname} += {member};").ok();
+                |field, b| match stage {
+                    WgslStage::Vertex => {
+                        let (Some(names), Some(kind)) = (special, vertex_offset_kind(b)) else {
+                            return;
+                        };
+                        let member = match kind {
+                            VertexOffsetKind::FirstVertex => &names.first_vertex,
+                            VertexOffsetKind::FirstInstance => &names.first_instance,
+                        };
+                        match field {
+                            Some(f) => {
+                                writeln!(out, "    {pname}.{} += {member};", hlsl_ident(f)).ok();
+                            }
+                            None => {
+                                writeln!(out, "    {pname} += {member};").ok();
+                            }
                         }
                     }
+                    WgslStage::Fragment if b == "position" => match field {
+                        Some(f) => {
+                            let fname = hlsl_ident(f);
+                            writeln!(out, "    {pname}.{fname}.w = 1.0 / {pname}.{fname}.w;").ok();
+                        }
+                        None => {
+                            writeln!(out, "    {pname}.w = 1.0 / {pname}.w;").ok();
+                        }
+                    },
+                    _ => {}
                 },
             );
         }

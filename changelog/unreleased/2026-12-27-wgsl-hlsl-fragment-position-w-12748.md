@@ -1,0 +1,1 @@
+- `rune-wgsl`: invert `.w` (`w = 1.0 / w`) in the HLSL fragment entry-point prologue for `@builtin(position)` parameters and input struct fields so DX12 matches WGSL (`1 / vertex_w`, matching Metal and Vulkan) instead of exposing Direct3D's clip-space `w` (#12748).

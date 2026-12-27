@@ -584,5 +584,137 @@ struct Partial {
         hlsl_block(&out.source, "float4 fs(", '{'),
         &["SV_Position", "TEXCOORD0", "TEXCOORD1", "TEXCOORD2"],
     );
+    assert!(out.source.contains("    pos.w = 1.0 / pos.w;\n"), "HLSL:\n{}", out.source);
     verify_hlsl_with_fxc("standalone_interleaved_fs", &out.source, &out.entry_points);
+}
+
+#[test]
+fn fragment_position_w_emits_reciprocal_12748() {
+    let repro = r#"
+@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let at = vec2<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0);
+    return vec4<f32>(at, 0.5, 1.0) * 4.0;
+}
+@fragment fn shade(@builtin(position) at: vec4<f32>) -> @location(0) f32 {
+    return at.w;
+}
+"#;
+    let out = compile_to_hlsl(repro, &HlslOptions::default()).expect("repro #12748");
+    let vs_body = hlsl_block(&out.source, "float4 corner(", '}');
+    assert!(!vs_body.contains("1.0 /"), "vertex shader must not invert w:\n{vs_body}");
+    let fs_body = hlsl_block(&out.source, "float shade(", '}');
+    let recip = fs_body.find("    at.w = 1.0 / at.w;\n").expect("missing reciprocal in shade");
+    let ret = fs_body.find("    return at.w;\n").expect("missing return in shade");
+    assert!(recip < ret, "reciprocal must run before user code:\n{fs_body}");
+    verify_hlsl_with_fxc("issue_12748_repro", &out.source, &out.entry_points);
+
+    // Covers struct, aliased struct, helper reuse (no double reciprocal), escaped keyword
+    // identifiers, shadowed parameter names, @invariant position, and flattened paired inputs.
+    let cases = r#"
+const shadowed: f32 = 1.0;
+
+struct FragIn {
+    @location(0) uv: vec2<f32>,
+    @invariant @builtin(position) point: vec4<f32>,
+    @location(1) @interpolate(flat) id: u32,
+}
+alias FsAlias = FragIn;
+
+struct Partial {
+    @location(1) @interpolate(flat) id: u32,
+    @builtin(position) pos: vec4<f32>,
+}
+
+fn read_w(v: FragIn) -> f32 {
+    return v.point.w + shadowed;
+}
+
+@vertex fn vs() -> FragIn {
+    return FragIn(vec2<f32>(0.0, 0.0), vec4<f32>(0.0, 0.0, 0.5, 4.0), 1u);
+}
+
+@fragment fn fs_struct(inp: FsAlias) -> @location(0) f32 {
+    return read_w(inp);
+}
+
+@fragment fn fs_partial(p: Partial) -> @location(0) f32 {
+    return p.pos.w + f32(p.id);
+}
+
+@fragment fn fs_kw_shadow(
+    @builtin(position) shadowed: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+) -> @location(0) f32 {
+    return shadowed.w + uv.x;
+}
+
+@fragment fn fs_keyword(@builtin(position) sample: vec4<f32>) -> @location(0) f32 {
+    return sample.w;
+}
+
+@fragment fn fs_no_pos(@location(0) uv: vec2<f32>) -> @location(0) f32 {
+    return uv.x;
+}
+"#;
+    let whole = compile_to_hlsl(cases, &HlslOptions::default()).expect("cases #12748");
+    let helper_body = hlsl_block(&whole.source, "float read_w(", '}');
+    assert!(!helper_body.contains("1.0 /"), "helper must not invert w again:\n{helper_body}");
+    let fs_struct = hlsl_block(&whole.source, "float fs_struct(", '}');
+    assert!(
+        fs_struct.contains("    inp._r_point.w = 1.0 / inp._r_point.w;\n"),
+        "missing struct/alias/escaped reciprocal:\n{fs_struct}"
+    );
+    let fs_kw_shadow = hlsl_block(&whole.source, "float fs_kw_shadow(", '}');
+    assert!(
+        fs_kw_shadow.contains("    _rune_loc_shadowed_0.w = 1.0 / _rune_loc_shadowed_0.w;\n"),
+        "missing shadowed param reciprocal:\n{fs_kw_shadow}"
+    );
+    let fs_keyword = hlsl_block(&whole.source, "float fs_keyword(", '}');
+    assert!(
+        fs_keyword.contains("    _r_sample.w = 1.0 / _r_sample.w;\n"),
+        "missing keyword param reciprocal:\n{fs_keyword}"
+    );
+    let fs_no_pos = hlsl_block(&whole.source, "float fs_no_pos(", '}');
+    assert!(!fs_no_pos.contains("1.0 /"), "no-position fs must not emit reciprocal:\n{fs_no_pos}");
+    verify_hlsl_with_fxc("issue_12748_cases", &whole.source, &whole.entry_points);
+
+    // Flattened paired struct input reconstructs `p.pos` before inverting `p.pos.w`, while a
+    // paired fragment shader without `@builtin(position)` does not touch `_rune_unused_*`.
+    let module = crate::parse_and_validate(cases).expect("validate #12748 cases");
+    let vs_sig = super::vertex_output_signature(&module, "vs").expect("vs signature");
+    let partial = compile_to_hlsl(
+        cases,
+        &HlslOptions {
+            entry_point: Some("fs_partial".to_owned()),
+            vertex_outputs: Some(vs_sig.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("paired fs_partial #12748");
+    let partial_body = hlsl_block(&partial.source, "float fs_partial(", '}');
+    let assign = partial_body.find("    p.pos = _rune_in_").expect("missing flattened p.pos assign");
+    let recip =
+        partial_body.find("    p.pos.w = 1.0 / p.pos.w;\n").expect("missing flattened reciprocal");
+    assert!(assign < recip, "reciprocal must run after struct reconstruction:\n{partial_body}");
+    verify_hlsl_with_fxc("issue_12748_paired_partial", &partial.source, &partial.entry_points);
+
+    let no_pos_paired = compile_to_hlsl(
+        cases,
+        &HlslOptions {
+            entry_point: Some("fs_no_pos".to_owned()),
+            vertex_outputs: Some(vs_sig),
+            ..Default::default()
+        },
+    )
+    .expect("paired fs_no_pos #12748");
+    assert!(
+        !no_pos_paired.source.contains("1.0 /"),
+        "unused SV_Position placeholder must not emit reciprocal:\n{}",
+        no_pos_paired.source
+    );
+    verify_hlsl_with_fxc(
+        "issue_12748_paired_no_pos",
+        &no_pos_paired.source,
+        &no_pos_paired.entry_points,
+    );
 }
