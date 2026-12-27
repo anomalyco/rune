@@ -1,0 +1,1 @@
+- **Wrapped underlines (#12943):** Trim trailing hanging whitespace from underlines on soft-wrapped lines (right edge in LTR, left edge in RTL) across `Span::underline`, `LinkPaint::underline`, `TextDecoration::underline`, and `El::double_underline`, while keeping underlines under trailing spaces at the end of text or before an explicit newline.

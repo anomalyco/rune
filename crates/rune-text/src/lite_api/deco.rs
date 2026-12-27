@@ -261,6 +261,29 @@ pub fn pill_chip_boxes(
 ) {}
 
 #[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnderlineBounds {
+    end: f32,
+}
+
+impl UnderlineBounds {
+    #[inline]
+    pub fn trim(self, a: f32, b: f32) -> Option<(f32, f32)> {
+        Some((a, b))
+    }
+
+    #[inline]
+    pub fn edges(self, origin_x: f32, a: f32, b: f32) -> Option<(f32, f32)> {
+        Some(underline_edges_with_end(self.end, origin_x, a, b))
+    }
+}
+
+#[doc(hidden)]
+pub fn underline_bounds(line: &LineView<'_>) -> UnderlineBounds {
+    UnderlineBounds { end: line_end(line) }
+}
+
+#[doc(hidden)]
 pub fn line_end(line: &LineView<'_>) -> f32 {
     line.offset() + line.advance()
 }

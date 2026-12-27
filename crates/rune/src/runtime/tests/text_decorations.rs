@@ -553,3 +553,71 @@ fn span_hover_paints_strikethrough_without_link_or_rebuild() {
     rt.frame(0.0);
     assert_eq!(rt.state.parent_presses, 1, "span_hover must let primary presses pass through");
 }
+
+#[test]
+fn wrapped_link_underline_trims_trailing_space_at_rest_and_on_hover() {
+    // Descender-free words so skip-ink keeps one underline rect per wrapped line.
+    const WORDS: &str = "the tall name of a link that runs across a few lines";
+    const WIDTH: f32 = 150.0;
+
+    fn font() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(20.0)
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(400.0, 400.0).child(
+            rich(WORDS, vec![Span::new(0, WORDS.len()).underline(BLUE)])
+                .font(font())
+                .w(WIDTH)
+                .link(
+                    Link::new(0..WORDS.len(), "https://example.com")
+                        .hover(LinkPaint::new().underline(AMBER)),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let layout = rt.text.layout_rich(WORDS, &[], font(), 1.0, Some(WIDTH));
+    assert!(layout.len() >= 3, "expected wrapped link across >= 3 lines");
+    let expected: Vec<f32> = layout
+        .lines()
+        .map(|l| {
+            let m = l.metrics();
+            if matches!(l.break_reason(), crate::text::BreakReason::Regular | crate::text::BreakReason::Emergency) {
+                assert!(m.hanging_advance > 1.0, "expected hanging trailing space on wrapped line");
+                m.advance - m.hanging_advance
+            } else {
+                m.advance
+            }
+        })
+        .collect();
+
+    let rects_of = |rt: &Runtime<()>, color: Color| -> Vec<[f32; 4]> {
+        let mut v: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, color))
+            .map(|q| q.rect)
+            .collect();
+        v.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        v
+    };
+
+    let rest = rects_of(&rt, BLUE);
+    assert_eq!(rest.len(), expected.len(), "rest underlines: {rest:?}");
+    for (r, &want) in rest.iter().zip(&expected) {
+        assert!((r[2] - want).abs() <= 1.0, "rest width {} vs expected {want}", r[2]);
+    }
+
+    // Hover the first line: LinkPaint::underline recolors in place and stays trimmed.
+    rt.pointer_move(rest[0][0] + 10.0, rest[0][1] - 6.0);
+    rt.frame(0.0);
+    assert!(rects_of(&rt, BLUE).is_empty(), "resting underlines must be recolored in place on hover");
+    let hovered = rects_of(&rt, AMBER);
+    assert_eq!(hovered.len(), expected.len(), "hovered underlines: {hovered:?}");
+    for (r, &want) in hovered.iter().zip(&expected) {
+        assert!((r[2] - want).abs() <= 1.0, "hovered width {} vs expected {want}", r[2]);
+    }
+}

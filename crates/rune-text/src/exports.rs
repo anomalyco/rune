@@ -343,6 +343,8 @@ pub use crate::layout::span::span_proof_stats;
 #[doc(hidden)]
 pub use crate::layout::tabular::TabularGlyphs;
 #[doc(hidden)]
+pub use crate::layout::underline::UnderlineBounds;
+#[doc(hidden)]
 pub use crate::layout::underline::auto_underline_offset;
 #[doc(hidden)]
 pub use crate::layout::underline::auto_underline_thickness;
@@ -350,6 +352,8 @@ pub use crate::layout::underline::auto_underline_thickness;
 pub use crate::layout::underline::for_each_skip_ink_segment;
 #[doc(hidden)]
 pub use crate::layout::underline::line_end;
+#[doc(hidden)]
+pub use crate::layout::underline::underline_bounds;
 #[doc(hidden)]
 pub use crate::layout::underline::underline_edges;
 #[doc(hidden)]

@@ -27,15 +27,15 @@ const PILL_LOOKUP_LINEAR_MAX: usize = 8;
 type LinkFxItem = (u32, u32, LinkPaint, f32, bool);
 type LinkBoxRow = (u32, u32, LinkPaint, f32, bool, Vec<(crate::text::BoundingBox, usize)>);
 
-type UnderlineLineData = (f32, f32, Vec<(f32, f32, f32, f32)>);
+type UnderlineLineData = (crate::text::UnderlineBounds, f32, Vec<(f32, f32, f32, f32)>);
 
 struct UnderlineLineEntry {
     line: usize,
     data: UnderlineLineData,
 }
 
-/// Per-line underline cache combining `line_end`, default font size, and variant runs: stores up
-/// to `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a `HashMap`.
+/// Per-line underline cache combining `underline_bounds`, default font size, and variant runs: stores
+/// up to `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a `HashMap`.
 enum UnderlineLineCache {
     Inline { buf: [Option<UnderlineLineEntry>; INLINE_UL_LINES], len: usize },
     Heap(HashMap<usize, UnderlineLineData>),
@@ -52,31 +52,31 @@ impl UnderlineLineCache {
         l: &crate::text::LineView<'_>,
         line_base: f32,
         bx: (f32, f32),
-    ) -> (f32, f32, f32) {
+    ) -> (f32, f32, crate::text::UnderlineBounds) {
         match self {
             Self::Inline { buf, len } => {
                 for entry in buf[..*len].iter().flatten() {
                     if entry.line == line {
-                        let (end, def_sz, ref runs) = entry.data;
+                        let (bounds, def_sz, ref runs) = entry.data;
                         let (base, sz) = dominant_underline_run(runs, line_base, def_sz, bx.0, bx.1);
-                        return (base, sz, end);
+                        return (base, sz, bounds);
                     }
                 }
                 let data = compute_underline_line(l, line_base);
                 let (base, sz) = dominant_underline_run(&data.2, line_base, data.1, bx.0, bx.1);
-                let end = data.0;
+                let bounds = data.0;
                 if *len < INLINE_UL_LINES {
                     buf[*len] = Some(UnderlineLineEntry { line, data });
                     *len += 1;
                 } else {
                     self.spill_insert(line, data);
                 }
-                (base, sz, end)
+                (base, sz, bounds)
             }
             Self::Heap(map) => {
-                let (end, def_sz, runs) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
+                let (bounds, def_sz, runs) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
                 let (base, sz) = dominant_underline_run(runs, line_base, *def_sz, bx.0, bx.1);
-                (base, sz, *end)
+                (base, sz, *bounds)
             }
         }
     }
@@ -100,7 +100,7 @@ fn compute_underline_line(l: &crate::text::LineView<'_>, line_base: f32) -> Unde
     let (def_sz, runs) = collect_underline_runs(l, line_base);
     #[cfg(any(test, feature = "test-helpers"))]
     count_link_line_end_visits(l);
-    (crate::text::line_end(l), def_sz, runs)
+    (crate::text::underline_bounds(l), def_sz, runs)
 }
 
 /// The link paints to draw this frame, by byte range, with the resting span's `bg_pad`.
@@ -271,12 +271,12 @@ impl LinkFx {
                 }
                 if let (Some(c), Some(l)) = (p.underline, &l) {
                     let line_base = l.metrics().baseline;
-                    let (run_base, font_size, end) = ul_lines
+                    let (run_base, font_size, bounds) = ul_lines
                         .get_or_insert_with(UnderlineLineCache::new)
                         .line_underline_geom(line, l, line_base, (bx0, bx1));
+                    let Some((x0, x1)) = bounds.edges(origin[0], bb.x0, bb.x1) else { continue };
                     let (off, h) = crate::text::underline_metrics(font_size, s, p.underline_thickness, p.underline_offset);
                     let y = (origin[1] + run_base + off).round();
-                    let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0, bb.x1);
                     let mut apply_seg = |sx0: f32, sx1: f32| {
                         let sw = sx1 - sx0;
                         let found = match ul_index.as_ref() {

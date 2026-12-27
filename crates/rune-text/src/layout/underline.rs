@@ -1,7 +1,6 @@
 //! Underline edges on whole device pixels.
 
-use crate::{LineView, PositionedItem};
-
+use crate::{BreakReason, LineView, PositionedItem};
 
 #[cfg(test)]
 thread_local! {
@@ -11,6 +10,99 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_line_end_item_visits() -> usize {
     LINE_END_ITEM_VISITS.with(|c| c.replace(0))
+}
+
+/// Per-line horizontal underline bounds in layout device px.
+///
+/// On lines that ended at a soft wrap ([`BreakReason::Regular`] or [`BreakReason::Emergency`]),
+/// trailing hanging whitespace is excluded from the visual trailing edge (right for LTR
+/// paragraphs, left for RTL paragraphs). Spaces at the end of the text ([`BreakReason::None`]) or
+/// before an explicit newline ([`BreakReason::Explicit`]) stay underlined.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnderlineBounds {
+    clip_lo: f32,
+    clip_hi: f32,
+    end: f32,
+}
+
+impl UnderlineBounds {
+    /// Trims a layout-local span `a..b` to exclude trailing hanging whitespace on a soft-wrapped
+    /// line. Returns `None` when trimming removes the entire span.
+    #[inline]
+    pub fn trim(self, a: f32, b: f32) -> Option<(f32, f32)> {
+        let lo = a.max(self.clip_lo);
+        let hi = b.min(self.clip_hi);
+        if lo == a && hi == b {
+            return Some((a, b));
+        }
+        (hi - lo > 1e-3).then_some((lo, hi))
+    }
+
+    /// Trims `a..b` against soft-wrap trailing whitespace and snaps it to whole device pixels
+    /// relative to `origin_x`. Returns `None` when trimming leaves no visible underline.
+    #[inline]
+    pub fn edges(self, origin_x: f32, a: f32, b: f32) -> Option<(f32, f32)> {
+        let (lo, hi) = self.trim(a, b)?;
+        let (l, r) = underline_edges_with_end(self.end, origin_x, lo, hi);
+        if (lo != a || hi != b) && r <= l {
+            return None;
+        }
+        Some((l, r))
+    }
+}
+
+#[inline]
+fn has_wrapped_hanging(line: &LineView<'_>) -> bool {
+    matches!(line.break_reason(), BreakReason::Regular | BreakReason::Emergency)
+        && line.hanging_advance().is_finite()
+        && line.hanging_advance() > 0.0
+}
+
+/// Computes [`UnderlineBounds`] for `line` in one pass over its glyph runs.
+#[doc(hidden)]
+pub fn underline_bounds(line: &LineView<'_>) -> UnderlineBounds {
+    let (mut start, mut end) = (f32::INFINITY, f32::NEG_INFINITY);
+    for item in line.items() {
+        if let PositionedItem::GlyphRun(gr) = item {
+            #[cfg(test)]
+            LINE_END_ITEM_VISITS.with(|c| c.set(c.get() + 1));
+            let x0 = gr.offset();
+            start = start.min(x0);
+            end = end.max(x0 + gr.advance());
+        }
+    }
+    if !end.is_finite() {
+        return UnderlineBounds { clip_lo: f32::NEG_INFINITY, clip_hi: f32::INFINITY, end: 0.0 };
+    }
+    let (mut clip_lo, mut clip_hi) = (f32::NEG_INFINITY, f32::INFINITY);
+    if has_wrapped_hanging(line) {
+        let hanging = line.hanging_advance();
+        if line.is_rtl() {
+            clip_lo = (start + hanging).min(end);
+        } else {
+            clip_hi = (end - hanging).max(start);
+            end = clip_hi;
+        }
+    }
+    UnderlineBounds { clip_lo, clip_hi, end }
+}
+
+/// Trims a layout-local underline span `a..b` on a soft-wrapped line using `cache` so each
+/// wrapped line is scanned at most once. Lines without soft-wrap hanging whitespace return `a..b`
+/// without scanning or inserting into `cache`.
+#[inline]
+pub(crate) fn trim_wrapped_cached(
+    cache: &mut rune_core::HashMap<usize, UnderlineBounds>,
+    line_idx: usize,
+    line: &LineView<'_>,
+    a: f32,
+    b: f32,
+) -> Option<(f32, f32)> {
+    if !has_wrapped_hanging(line) {
+        return Some((a, b));
+    }
+    cache.entry(line_idx).or_insert_with(|| underline_bounds(line)).trim(a, b)
 }
 
 /// Rightmost glyph-run edge on `line` in layout device px.
@@ -39,9 +131,13 @@ pub fn underline_edges_with_end(end: f32, origin_x: f32, a: f32, b: f32) -> (f32
 /// that ends its line runs on to where it ends, rounded as the next text box's start rounds (a
 /// text box is as wide as its text to a 64th of a pixel and starts at its exact place): a link
 /// split into a text element a word meets the next word's line with no gap or overlap at the space.
+/// Trailing hanging whitespace on soft-wrapped lines is trimmed before rounding.
 #[doc(hidden)]
 pub fn underline_edges(line: &LineView<'_>, origin_x: f32, a: f32, b: f32) -> (f32, f32) {
-    underline_edges_with_end(line_end(line), origin_x, a, b)
+    underline_bounds(line).edges(origin_x, a, b).unwrap_or_else(|| {
+        let x = (origin_x + a.round()).round();
+        (x, x)
+    })
 }
 
 /// Unrounded automatic underline thickness in device px (`font_size_px / 10`, at least `1.0`),

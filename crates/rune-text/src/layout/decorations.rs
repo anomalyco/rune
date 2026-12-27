@@ -253,7 +253,7 @@ impl TextSystem {
         for li in lines.start..lines.end.min(layout.len()) {
             let Some(line) = layout.get(li) else { continue };
             let mut last_bg: Option<(usize, f32, f32)> = None;
-            let mut line_end = None;
+            let mut ul_bounds = None;
             for item in line.items() {
                 let PositionedItem::GlyphRun(gr) = item else { continue };
                 let gr_r = gr.text_range();
@@ -303,10 +303,10 @@ impl TextSystem {
                         }
                     }
                     if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
+                        let bounds = *ul_bounds.get_or_insert_with(|| super::underline::underline_bounds(&line));
+                        let Some((l, r)) = bounds.edges(origin[0], sub_off, sub_off + w) else { return };
                         let (off, h) = super::underline::underline_metrics(gr.font_size(), scale, None, None);
                         let y = (origin[1] + run_base + off).round();
-                        let lend = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
-                        let (l, r) = super::underline::underline_edges_with_end(lend, origin[0], sub_off, sub_off + w);
                         skip_ink::for_each_skip_ink_segment(&line, origin, l, r, y, h, h, scale, |sx0, sx1| {
                             let deco = Deco { rect: [sx0, y, sx1 - sx0, h], color: uc, radius: 0.0 };
                             match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_line_on_line(deco, byte, start, end, li as u32)) }
@@ -364,6 +364,7 @@ impl TextSystem {
         }
         let mut span_index: Option<StrikeSpanIndex> = None;
         let mut line_cache: FxHashMap<usize, StrikeLine> = FxHashMap::default();
+        let mut ul_bounds: FxHashMap<usize, super::underline::UnderlineBounds> = FxHashMap::default();
         let multi = ranges.len() > 1;
         let mut box_cache = multi.then(super::cursor::RangeBoxCache::default);
         for &(s_start, s_end, sc) in ranges {
@@ -400,8 +401,12 @@ impl TextSystem {
                     continue;
                 }
                 let Some(line) = layout.get(line_idx) else { continue };
+                let (bx0, bx1) = if matches!(kind, LineDecoKind::DoubleUnderline) {
+                    let Some(t) = super::underline::trim_wrapped_cached(&mut ul_bounds, line_idx, &line, bb.x0, bb.x1) else { continue };
+                    t
+                } else { (bb.x0, bb.x1) };
+                let w = bx1 - bx0;
                 let m = line.metrics();
-                let (bx0, bx1) = (bb.x0, bb.x1);
                 let best = if use_cache {
                     line_cache
                         .entry(line_idx)
@@ -424,13 +429,13 @@ impl TextSystem {
                     }
                 };
                 let (base, (off, h, gap)) = best.unwrap_or((m.baseline, fallback));
-                let x0 = origin[0] + bb.x0;
+                let x0 = origin[0] + bx0;
                 let y = (origin[1] + base - off).round();
                 let lr = line.text_range();
                 let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
                 let multi_frag = (bi > 0 && boxes[bi - 1].1 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
                 let (fs, fe) = multi_frag
-                    .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
+                    .then(|| line_fragment_byte_range(layout, &line, a, b, bb.x0, bb.x1))
                     .flatten()
                     .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
                 let skip = matches!(kind, LineDecoKind::DoubleUnderline | LineDecoKind::Overline);

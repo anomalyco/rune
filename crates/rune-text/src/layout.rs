@@ -45,3 +45,5 @@ pub(crate) mod tabular;
 #[cfg(test)]
 mod trak_span_spacing_tests;
 pub(crate) mod underline;
+#[cfg(test)]
+mod underline_tests;

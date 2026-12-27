@@ -146,13 +146,14 @@ pub use cursor::{
     visual_step,
 };
 pub use deco::{
-    Deco, DecoPattern, PaintedDeco, PaintedDecoKind, PillIcon, SPAN_RADIUS, auto_underline_offset,
-    auto_underline_thickness, band_glyphs_exceed, bare_icons, bare_icons_in_lines,
-    certified_run_x_limits, custom_fragment_byte_range, for_each_skip_ink_segment, line_end,
-    line_fragment_byte_range, ltr_units, mono_center_shift_px, pill_chip_boxes, pill_chips,
-    pill_chips_with_images, pill_chips_with_images_in_lines, snap_custom_range,
-    snap_range_to_clusters, span_box_decorations, span_box_decorations_in_lines, underline_edges,
-    underline_edges_with_end, underline_metrics, wrapped_edge_pads,
+    Deco, DecoPattern, PaintedDeco, PaintedDecoKind, PillIcon, SPAN_RADIUS, UnderlineBounds,
+    auto_underline_offset, auto_underline_thickness, band_glyphs_exceed, bare_icons,
+    bare_icons_in_lines, certified_run_x_limits, custom_fragment_byte_range,
+    for_each_skip_ink_segment, line_end, line_fragment_byte_range, ltr_units, mono_center_shift_px,
+    pill_chip_boxes, pill_chips, pill_chips_with_images, pill_chips_with_images_in_lines,
+    snap_custom_range, snap_range_to_clusters, span_box_decorations, span_box_decorations_in_lines,
+    underline_bounds, underline_edges, underline_edges_with_end, underline_metrics,
+    wrapped_edge_pads,
 };
 pub use dir::{
     Direction, Flow, TextDir, collapse_whitespace, collapse_whitespace_owned, first_strong_char,
