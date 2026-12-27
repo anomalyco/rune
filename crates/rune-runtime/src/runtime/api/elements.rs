@@ -10,6 +10,17 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
 
+    /// Reachable inline text links from the last presented frame whose `id` starts with `prefix`,
+    /// in layout order, with one clipped `[x, y, w, h]` box per line that a primary press can
+    /// reach.
+    ///
+    /// Lines clipped away, covered by an element that takes the press, or blocked by an active
+    /// modal or [`El::inert`](crate::El::inert) subtree are left out; links with no reachable line
+    /// left are omitted. Nothing is computed until called. From handlers and `poll`, use
+    /// [`Tx::find_links`](crate::Tx::find_links).
+    #[inline(always)]
+    pub fn links(&self, prefix: &str) -> Vec<ShownLink> { self.core().links(prefix) }
+
     /// Visits every presented element in the last frame without allocating strings or vectors.
     ///
     /// Callable directly (including inside [`App::on_frame_drawn`](crate::App::on_frame_drawn)).

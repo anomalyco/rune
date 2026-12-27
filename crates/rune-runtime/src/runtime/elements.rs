@@ -18,7 +18,7 @@ pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
-pub use rune_el::runtime::elements::{ElementInfo, LayoutNode, ResolvedTextStyle};
+pub use rune_el::runtime::elements::{ElementInfo, LayoutNode, ResolvedTextStyle, ShownLink};
 
 /// One `El::matched` handover completed on the last frame: `from` left the tree at `from_rect`
 /// as `to` took over on the same frame at `to_rect`.
@@ -532,6 +532,7 @@ impl RuntimeCore {
                     P::TextCaretGeometry { key, byte, affinity, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_caret_geometry(&key, byte, affinity); f(app.states(), v, out); },
                     P::TextRangeRects { key, range, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_range_rects(&key, range); f(app.states(), v, out); },
                     P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; this.ensure_all_released_text_layouts(); let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::Links { prefix, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_all_released_text_layouts(); let v = this.links(&prefix); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },

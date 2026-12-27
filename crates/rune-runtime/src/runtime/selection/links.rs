@@ -2,6 +2,7 @@
 //! so only its glyphs take the pointer. The text element holds focus for its links and
 //! `LinkState::focus` says which one; links are reported to tools as their own elements.
 mod elements;
+mod shown;
 #[cfg(test)]
 pub(crate) use elements::{ElementPathIndex, PathMatch, fold_link_boxes_into};
 
