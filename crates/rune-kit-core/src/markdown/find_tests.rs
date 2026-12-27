@@ -167,3 +167,94 @@ fn folded_find_and_rendered_match_across_blocks_and_inline_code() {
     let dotless_slices: Vec<&str> = dotless.iter().map(|m| &tr_src[m[0].clone()]).collect();
     assert_eq!(dotless_slices, vec!["Istanbul"]);
 }
+
+fn make_piece(path: &str, range: Range<usize>, len: usize) -> rune::SelectedText {
+    rune::SelectedText {
+        path: path.to_owned(),
+        key: None,
+        range,
+        len,
+        whole: false,
+        text: String::new(),
+        content: String::new(),
+    }
+}
+
+#[test]
+fn rendered_place_block_sources_and_text_at_resolve_structure_and_offsets() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Rendered>();
+
+    let src = concat!(
+        "Same\n\n",
+        "Same\n\n",
+        "> Quoted\n\n",
+        "- Outer\n  - Inner\n\n",
+        "| H1 | H2 |\n| --- | --- |\n| A | B |\n\n",
+        "```diff\n-old\n+new\n```\n\n",
+        "```\n\tx\n```\n",
+    );
+    let r = Markdown::new(src).rendered();
+    let texts: Vec<&str> = r.texts().collect();
+    assert_eq!(texts, vec!["Same", "Same", "Quoted", "Outer", "Inner", "H1", "H2", "A", "B", "-old\n+new", "\tx"]);
+
+    // Places
+    assert_eq!(r.place(0), &[TextStep::Block(0)]);
+    assert_eq!(r.place(1), &[TextStep::Block(1)]);
+    assert_eq!(r.place(2), &[TextStep::Block(2), TextStep::Block(0)]);
+    assert_eq!(r.place(3), &[TextStep::Block(3), TextStep::Item(0), TextStep::Block(0)]);
+    assert_eq!(r.place(4), &[TextStep::Block(3), TextStep::Item(0), TextStep::Block(1), TextStep::Item(0), TextStep::Block(0)]);
+    assert_eq!(r.place(5), &[TextStep::Block(4), TextStep::Head, TextStep::Cell(0)]);
+    assert_eq!(r.place(8), &[TextStep::Block(4), TextStep::Row(0), TextStep::Cell(1)]);
+    assert_eq!(r.place(9), &[TextStep::Block(5)]);
+    assert_eq!(r.place(10), &[TextStep::Block(6)]);
+    assert!(r.place(99).is_empty());
+
+    // block_sources: ordered and non-overlapping
+    let bs = r.block_sources();
+    assert_eq!(bs.len(), 7);
+    for w in bs.windows(2) {
+        assert!(w[0].start <= w[0].end && w[0].end <= w[1].start);
+    }
+    assert!(bs.last().unwrap().end <= src.len());
+
+    // Equal paragraphs resolve to distinct entries; outside root returns None.
+    assert_eq!(r.text_at("app/doc", &make_piece("app/doc/b0", 0..4, 4)), Some((0, 0..4)));
+    assert_eq!(r.text_at("app/doc", &make_piece("app/doc/b1", 1..3, 4)), Some((1, 1..3)));
+    assert_eq!(r.text_at("app/doc", &make_piece("app/doc2/b0", 0..4, 4)), None);
+    assert_eq!(r.text_at("app/doc", &make_piece("other/b0", 0..4, 4)), None);
+    assert_eq!(r.text_at("", &make_piece("b1", 0..2, 4)), Some((1, 0..2)));
+
+    // Chunked, windowed, quote, nested list, and table paths (including windowed vr0).
+    assert_eq!(r.text_at("doc", &make_piece("doc/vblocks/g0/c0/b2/#1/b0", 0..6, 6)), Some((2, 0..6)));
+    assert_eq!(r.text_at("doc", &make_piece("doc/b3/g0/c0/i0/#1/b1/i0/#1/b0", 0..5, 5)), Some((4, 0..5)));
+    assert_eq!(r.text_at("doc", &make_piece("doc/b4/scroll/th/c1/#0", 0..2, 2)), Some((6, 0..2)));
+    assert_eq!(r.text_at("doc", &make_piece("doc/b4/vrows/vr0/c1/#0", 0..1, 1)), Some((8, 0..1)));
+
+    // Diff lines map into the single diff entry.
+    let (di, dr) = r.text_at("doc", &make_piece("doc/b5/card/l1/#0", 1..4, 4)).unwrap();
+    assert_eq!(di, 9);
+    assert_eq!(&texts[di][dr], "new");
+
+    // Code with tabs: monospace (len 2) and non-monospace expanded ("\t   x", len 5).
+    let (ci, cr_mono) = r.text_at("doc", &make_piece("doc/b6/scroll/#0", 1..2, 2)).unwrap();
+    assert_eq!(&texts[ci][cr_mono], "x");
+    let (ci2, cr_exp) = r.text_at("doc", &make_piece("doc/b6/scroll/#0", 4..5, 5)).unwrap();
+    assert_eq!((ci2, &texts[ci2][cr_exp]), (10, "x"));
+
+    // Custom block_keys (including a slash) and inline-code padding.
+    let code_src = "See `ab` after\n\nSecond\n";
+    let second_at = code_src.find("Second").unwrap();
+    let md = Markdown::new(code_src).block_keys([(second_at, "sec/two")]);
+    let rc = md.rendered();
+    let ((blocks, _, _, _, _), _) = doc_cached_for_render(code_src, Dialect::new(), None, false);
+    let Block::Para(inl) = &blocks[0] else { panic!("expected para") };
+    let after_pos = inl.text.find("after").unwrap();
+    let (ti, tr) = rc.text_at("md", &make_piece("md/b0", after_pos..after_pos + 5, inl.text.len())).unwrap();
+    let vis0 = rc.texts().nth(ti).unwrap();
+    assert_eq!(&vis0[tr.clone()], "after");
+    let sr = rc.source_ranges(code_src, ti, tr);
+    assert_eq!(sr.len(), 1);
+    assert_eq!(&code_src[sr[0].clone()], "after");
+    assert_eq!(rc.text_at("md", &make_piece("md/sec/two", 0..6, 6)), Some((1, 0..6)));
+}
