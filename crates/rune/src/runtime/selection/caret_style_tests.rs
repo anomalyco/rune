@@ -8,7 +8,7 @@ use crate::runtime::AnimSource;
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::runtime::selection::blink::{IDLE_TIMEOUT_SECS, PULSE_MIN_ALPHA, pulse_alpha};
 use crate::{
-    CaretStyle, Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, TextGeometryLine,
+    CaretShape, CaretStyle, Color, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, TextGeometryLine,
     TextStyle, Tx, col, el, memo, text, text_input,
 };
 
@@ -38,18 +38,17 @@ fn single_caret<S: 'static>(rt: &Runtime<S>) -> crate::render::Instance {
 
 #[test]
 fn struct_literal_default_and_builder_parity() {
-    let lit = CaretStyle {
-        width: 2.5,
-        inset: 1.5,
-        radius: 1.25,
-        pulse: Some(Duration::from_millis(1200)),
-    };
+    let mut mutated = CaretStyle::default();
+    mutated.width = 2.5;
+    mutated.inset = 1.5;
+    mutated.radius = 1.25;
+    mutated.pulse = Some(Duration::from_millis(1200));
     let built = CaretStyle::new()
         .width(2.5)
         .inset(1.5)
         .radius(1.25)
         .pulse(Duration::from_millis(1200));
-    assert_eq!(lit, built);
+    assert_eq!(mutated, built);
     assert_eq!(built.with_pulse(None).pulse, None);
     assert_eq!(CaretStyle::default(), CaretStyle::DEFAULT);
     assert!(CaretStyle::default().is_default());
@@ -57,65 +56,113 @@ fn struct_literal_default_and_builder_parity() {
     assert_eq!(CaretStyle::DEFAULT.inset, 0.0);
     assert_eq!(CaretStyle::DEFAULT.radius, 0.0);
     assert_eq!(CaretStyle::DEFAULT.pulse, None);
+    assert_eq!(CaretStyle::DEFAULT.shape, CaretShape::Bar);
+    assert_eq!(CaretStyle::DEFAULT.ink, None);
+    assert_eq!(CaretStyle::new().block_ink(Color::WHITE), Color::BLACK);
+    assert_eq!(CaretStyle::new().block_ink(Color::BLACK), Color::WHITE);
+    assert_eq!(CaretStyle::new().ink(Color::WHITE).block_ink(Color::WHITE), Color::WHITE);
+    assert!(!CaretStyle::new().shape(CaretShape::Block).is_default());
+    assert!(!CaretStyle::new().shape(CaretShape::Underline).is_default());
 }
 
 #[test]
 fn invalid_negative_nan_and_infinite_values_clamp_safely() {
-    let weird = CaretStyle {
-        width: f32::NAN,
-        inset: f32::NAN,
-        radius: f32::NAN,
-        pulse: Some(Duration::ZERO),
-    }
-    .sanitized();
+    let weird = CaretStyle::new()
+        .width(f32::NAN)
+        .inset(f32::NAN)
+        .radius(f32::NAN)
+        .pulse(Duration::ZERO)
+        .sanitized();
     assert_eq!(weird, CaretStyle::DEFAULT);
     assert!(weird.is_default());
 
-    let inf = CaretStyle {
-        width: f32::INFINITY,
-        inset: f32::INFINITY,
-        radius: f32::NEG_INFINITY,
-        pulse: Some(Duration::from_secs(999)),
-    }
-    .sanitized();
+    let inf = CaretStyle::new()
+        .width(f32::INFINITY)
+        .inset(f32::INFINITY)
+        .radius(f32::NEG_INFINITY)
+        .pulse(Duration::from_secs(999))
+        .sanitized();
     assert_eq!(inf.width, CaretStyle::DEFAULT_WIDTH);
     assert_eq!(inf.inset, 0.0);
     assert_eq!(inf.radius, 0.0);
     assert_eq!(inf.pulse, Some(CaretStyle::MAX_PULSE));
 
-    let neg = CaretStyle {
-        width: -5.0,
-        inset: -3.0,
-        radius: -2.0,
-        pulse: Some(Duration::from_millis(5)),
-    }
-    .sanitized();
+    let neg = CaretStyle::new()
+        .width(-5.0)
+        .inset(-3.0)
+        .radius(-2.0)
+        .pulse(Duration::from_millis(5))
+        .sanitized();
     assert_eq!(neg.width, CaretStyle::MIN_WIDTH);
     assert_eq!(neg.inset.to_bits(), 0.0_f32.to_bits());
     assert_eq!(neg.radius.to_bits(), 0.0_f32.to_bits());
     assert_eq!(neg.pulse, Some(CaretStyle::MIN_PULSE));
 
-    let neg_zero = CaretStyle {
-        width: 0.0,
-        inset: -0.0,
-        radius: -0.0,
-        pulse: None,
-    }
-    .sanitized();
+    let neg_zero = CaretStyle::new()
+        .width(0.0)
+        .inset(-0.0)
+        .radius(-0.0)
+        .sanitized();
     assert_eq!(neg_zero.width, CaretStyle::MIN_WIDTH);
     assert_eq!(neg_zero.inset.to_bits(), 0.0_f32.to_bits());
     assert_eq!(neg_zero.radius.to_bits(), 0.0_f32.to_bits());
 
-    let huge = CaretStyle {
-        width: 500.0,
-        inset: 9999.0,
-        radius: 500.0,
-        pulse: None,
-    }
-    .sanitized();
+    let huge = CaretStyle::new()
+        .width(500.0)
+        .inset(9999.0)
+        .radius(500.0)
+        .sanitized();
     assert_eq!(huge.width, CaretStyle::MAX_WIDTH);
     assert_eq!(huge.inset, CaretStyle::MAX_INSET);
     assert_eq!(huge.radius, CaretStyle::MAX_RADIUS);
+}
+
+#[test]
+fn block_and_underline_caret_shapes_cover_cluster_and_fallback() {
+    struct S {
+        edit: TextEdit,
+        style: CaretStyle,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(240.0, 60.0).child(
+            text_input(&s.edit, TextStyle::new(16.0, 400.0).lh(24.0))
+                .key("field")
+                .size(220.0, 40.0)
+                .caret(CARET_COLOR, SEL_COLOR)
+                .caret_style(s.style)
+                .on_edit(|s: &mut S| &mut s.edit),
+        )
+    }
+
+    let mut edit = TextEdit::new("W");
+    edit.focused = true;
+    edit.set_selection(0, 0);
+    let mut rt = Runtime::new(
+        S { edit, style: CaretStyle::new().shape(CaretShape::Block) },
+        view,
+        (240.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let block_q = single_caret(&rt);
+    assert!(block_q.rect[2] > 4.0, "block caret should cover 'W', got {:?}", block_q.rect);
+
+    // Underline matches the block's width and uses CaretStyle::width as its thickness.
+    rt.update(|s, _| s.style = CaretStyle::new().shape(CaretShape::Underline).width(3.0));
+    rt.frame(0.0);
+    let under_q = single_caret(&rt);
+    assert_eq!(under_q.rect[2], block_q.rect[2]);
+    assert_eq!(under_q.rect[3], 3.0);
+    assert!(((under_q.rect[1] + under_q.rect[3]) - (block_q.rect[1] + block_q.rect[3])).abs() < 1e-3);
+
+    // At end of text, block caret falls back to a positive default cell width.
+    rt.update(|s, _| {
+        s.style = CaretStyle::new().shape(CaretShape::Block);
+        s.edit.set_selection(1, 1);
+    });
+    rt.frame(0.0);
+    let eof_q = single_caret(&rt);
+    assert!(eof_q.rect[2] >= 4.0, "EOF block caret should use fallback width, got {:?}", eof_q.rect);
 }
 
 #[test]
@@ -153,12 +200,7 @@ fn default_caret_unchanged_and_custom_geometry_reflected_in_painted_quad() {
     assert_eq!(def_quad.radii, [0.0; 4]);
 
     // Custom width, vertical inset, and pill corner radius.
-    let custom = CaretStyle {
-        width: 4.0,
-        inset: 3.0,
-        radius: 2.0,
-        pulse: None,
-    };
+    let custom = CaretStyle::new().width(4.0).inset(3.0).radius(2.0);
     rt.update(|s, _| s.style = Some(custom));
     rt.frame(0.0);
     let q = single_caret(&rt);
