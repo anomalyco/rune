@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stage, package, verify, and (optionally) publish Rune's 73-crate development build
-# (`rune-ui`, 64 `rune-ui-*` internal crates, and 8
+# Stage, package, verify, and (optionally) publish Rune's 74-crate development build
+# (`rune-ui`, 65 `rune-ui-*` internal crates, and 8
 # public `rune-ui-*` companion crates) to crates.io without modifying any committed manifest in the repository.
 #
 # Usage:
@@ -18,9 +18,9 @@ usage() {
 Usage: scripts/publish-crates.sh --version <semver> [options]
 
 Stages a clean git archive of <rev> outside the repository, rewrites only the
-staged manifests for the 73-crate publish closure (rune-ui, 64 rune-ui-*
+staged manifests for the 74-crate publish closure (rune-ui, 65 rune-ui-*
 internal crates, and 8 public rune-ui-*
-companion crates), scans for public-repo hygiene and secrets, packages all 73
+companion crates), scans for public-repo hygiene and secrets, packages all 74
 .crate archives in dependency order, verifies an isolated unpacked consumer
 build, and publishes only when --publish is explicitly passed.
 
@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 71-crate publish closure (core + public companion crates) in topological publish order:
+# 74-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-wgsl|rune-wgsl|rune-ui-wgsl|rune_ui_wgsl|MIT"
@@ -170,6 +170,7 @@ CRATES=(
   "crates/rune-layout|rune-layout|rune-ui-layout|rune_ui_layout|MIT"
   "crates/rune-deflate|rune-deflate|rune-ui-deflate|rune_ui_deflate|MIT"
   "crates/rune-sha|rune-sha|rune-ui-sha|rune_ui_sha|MIT"
+  "crates/rune-rand|rune-rand|rune-ui-rand|rune_ui_rand|MIT"
   "crates/rune-codecs|rune-codecs|rune-ui-codecs|rune_ui_codecs|MIT"
   "crates/rune-avif-parse|rune-avif-parse|rune-ui-avif-parse|rune_ui_avif_parse|MIT"
   "crates/rune-exr|rune-exr|rune-ui-exr|rune_ui_exr|MIT"

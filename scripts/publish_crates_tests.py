@@ -27,6 +27,7 @@ EXPECTED_CRATES = [
     ("crates/rune-layout", "rune-layout", "rune-ui-layout", "rune_ui_layout", "MIT"),
     ("crates/rune-deflate", "rune-deflate", "rune-ui-deflate", "rune_ui_deflate", "MIT"),
     ("crates/rune-sha", "rune-sha", "rune-ui-sha", "rune_ui_sha", "MIT"),
+    ("crates/rune-rand", "rune-rand", "rune-ui-rand", "rune_ui_rand", "MIT"),
     ("crates/rune-codecs", "rune-codecs", "rune-ui-codecs", "rune_ui_codecs", "MIT"),
     ("crates/rune-avif-parse", "rune-avif-parse", "rune-ui-avif-parse", "rune_ui_avif_parse", "MIT"),
     ("crates/rune-exr", "rune-exr", "rune-ui-exr", "rune_ui_exr", "MIT"),
@@ -99,7 +100,7 @@ EXPECTED_CRATES = [
     ("crates/rune-notify", "rune-notify", "rune-ui-notify", "rune_notify", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[65:]
+COMPANIONS = EXPECTED_CRATES[[row[0] for row in EXPECTED_CRATES].index("crates/rune") + 1 :]
 
 FAKE_CARGO_PY = """\
 import io
@@ -221,10 +222,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_73_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_74_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 73)
+        self.assertEqual(len(expected_dirs), 74)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 
@@ -245,6 +246,8 @@ class PublishCratesTests(unittest.TestCase):
             self.assertTrue(crate_file.is_file(), f"missing archive {crate_file}")
 
     def test_companion_and_core_manifests(self) -> None:
+        self.assertEqual(len(COMPANIONS), 8)
+        self.assertEqual(COMPANIONS[0][0], "crates/rune-register")
         for folder, _repo_pkg, pub_name, lib_name, lic in COMPANIONS:
             staged = tomllib.loads((self.stage_dir / "src" / folder / "Cargo.toml").read_text(encoding="utf-8"))
             orig = tomllib.loads((REPO_ROOT / folder / "Cargo.toml").read_text(encoding="utf-8"))
@@ -280,6 +283,13 @@ class PublishCratesTests(unittest.TestCase):
         self.assertNotIn("lib", core)
         self.assertTrue(core["package"]["description"].startswith("Internal crate of rune-ui: "))
         self.assertEqual(core["package"]["license"], "MIT")
+
+        rand_pkg = tomllib.loads((self.stage_dir / "src" / "crates" / "rune-rand" / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(rand_pkg["package"]["name"], "rune-ui-rand")
+        self.assertEqual(rand_pkg["package"]["version"], TEST_VERSION)
+        self.assertNotIn("lib", rand_pkg)
+        self.assertTrue(rand_pkg["package"]["description"].startswith("Internal crate of rune-ui: "))
+        self.assertEqual(rand_pkg["package"]["license"], "MIT")
 
         text_pkg = tomllib.loads((self.stage_dir / "src" / "crates" / "rune-text" / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(text_pkg["package"]["license"], "MIT")
