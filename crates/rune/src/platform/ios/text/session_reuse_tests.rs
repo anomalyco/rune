@@ -472,3 +472,48 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     assert_eq!(mgr.active().expect("active").all_lines()[0].rect[1].to_bits(), y_fill_before.to_bits());
     assert_lines_match_fresh(&mut rt, &mgr, "after deferred fill");
 }
+#[test]
+fn selection_change_records_pre_reconcile_doc_for_will_change_and_keeps_oldest() {
+    let mut rt = Runtime::new(
+        State::new("alpha bravo charlie"),
+        view,
+        (320.0, 200.0),
+        Env::default(),
+    );
+    rt.set_system_caret_blink(None);
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.note.set_caret(3);
+        tx.focus("note", false);
+    });
+    settle(&mut rt);
+
+    let mut mgr = SessionManager::default();
+    let (_, open) = sync_reusing(&mut rt, &mut mgr);
+    assert!(matches!(open.effects.first(), Some(SessionEffect::OpenResponder { .. })));
+    let id = mgr.active().expect("active").id;
+    assert!(mgr.active().expect("active").take_prev_doc().is_none());
+
+    // Unchanged sync does not record a stale pre-reconcile snapshot.
+    let (_, same) = sync_reusing(&mut rt, &mut mgr);
+    assert!(same.effects.is_empty());
+    assert!(mgr.active().expect("active").take_prev_doc().is_none());
+
+    // Double-tap-like selection change from caret 3 to "bravo" (6..11).
+    rt.update(|s, _| s.note.set_selection(6, 11));
+    settle(&mut rt);
+    let (_, sel1) = sync_reusing(&mut rt, &mut mgr);
+    assert_eq!(sel1.effects, vec![SessionEffect::NotifyDocumentChanged { id }]);
+    assert_eq!(mgr.active().expect("active").doc.selected_range_utf16(), (6, 11));
+
+    // A second change before UIKit is notified keeps the oldest snapshot (caret 3).
+    rt.update(|s, _| s.note.set_selection(12, 19));
+    settle(&mut rt);
+    let (_, sel2) = sync_reusing(&mut rt, &mut mgr);
+    assert_eq!(sel2.effects, vec![SessionEffect::NotifyDocumentChanged { id }]);
+    let prev = mgr.active().expect("active").take_prev_doc().expect("prev_doc");
+    assert_eq!(prev.selected_range_utf16(), (3, 3));
+    assert_eq!(mgr.active().expect("active").doc.selected_range_utf16(), (12, 19));
+    // Draining clears the snapshot.
+    assert!(mgr.active().expect("active").take_prev_doc().is_none());
+}
