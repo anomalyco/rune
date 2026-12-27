@@ -390,6 +390,7 @@ impl TextEdit {
     pub fn redo(&mut self) {}
     pub const fn history_capacity(&self) -> usize { 0 }
     pub fn history_len(&self) -> (usize, usize) { (0, 0) }
+    pub fn history_group_id(&self) -> u64 { 0 }
     #[cfg(feature = "json")]
     pub fn history_json(&self, _max_steps: usize, _max_bytes: usize) -> Option<rune_json::Value> { None }
     #[cfg(feature = "json")]

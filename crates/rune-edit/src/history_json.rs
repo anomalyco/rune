@@ -343,6 +343,7 @@ impl TextEdit {
         (h.undo, h.redo) = (undo.into_inner().into(), redo.into_inner());
         h.bytes = h.undo.iter().chain(h.redo.iter()).map(Change::bytes).sum();
         h.trim();
+        h.group_id = h.undo.len() as u64;
         self.history = Arc::new(h);
         true
     }

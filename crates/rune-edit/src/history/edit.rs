@@ -447,7 +447,7 @@ impl TextEdit {
         let h = Arc::make_mut(&mut self.history);
         let Some(change) = h.undo.pop_back() else { return };
         // Public model text may have been replaced by the app. Never restore stale history.
-        if !change.leads_to(&self.text, true) { *h = History::default(); return; }
+        if !change.leads_to(&self.text, true) { let prev = h.group_id; *h = History::default(); h.group_id = prev; return; }
         self.restore(&change, true);
         Arc::make_mut(&mut self.history).redo.push(change);
     }
@@ -458,7 +458,7 @@ impl TextEdit {
         if self.preedit().is_some() { self.cancel_composition(); return; }
         let h = Arc::make_mut(&mut self.history);
         let Some(change) = h.redo.pop() else { return };
-        if !change.leads_to(&self.text, false) { *h = History::default(); return; }
+        if !change.leads_to(&self.text, false) { let prev = h.group_id; *h = History::default(); h.group_id = prev; return; }
         self.restore(&change, false);
         Arc::make_mut(&mut self.history).undo.push_back(change);
     }
@@ -472,6 +472,16 @@ impl TextEdit {
     /// stores it ([`TextEdit::history_json`]) only when it has.
     pub fn history_len(&self) -> (usize, usize) {
         (self.history.undo.len(), self.history.redo.len())
+    }
+
+    /// Monotonic ID of the most recently pushed undo step (`0` when no step has been pushed).
+    ///
+    /// Advances by `1` whenever an edit opens a new undo step, stays unchanged when an edit
+    /// coalesces into the open step, and keeps advancing after [`Self::MAX_HISTORY_STEPS`] or
+    /// byte-limit trimming keeps [`Self::history_len`] flat. Resets to `0` on
+    /// [`Self::clear_history`].
+    pub fn history_group_id(&self) -> u64 {
+        self.history.group_id
     }
 }
 
