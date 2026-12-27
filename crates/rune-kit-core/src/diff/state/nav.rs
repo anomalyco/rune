@@ -106,7 +106,8 @@ impl DiffState {
     /// Handle a key for the diff: `Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown` move the line
     /// cursor (with `Shift` extending the selection), `Left`/`Right` switch sides in split mode,
     /// `Space` toggles selection on the cursor line, `j`/`k` jump hunks, `]`/`[` jump files,
-    /// `Escape` clears the line selection, and `Cmd/Ctrl+C` copies it. Call it from the app's
+    /// `Escape` clears the line selection, and `Cmd/Ctrl+C` copies it (yielding to any active
+    /// selectable text selection). Call it from the app's
     /// window `on_key` or from an element's `on_key` wrapping [`DiffView`](crate::diff::DiffView);
     /// it returns whether it took the key.
     ///

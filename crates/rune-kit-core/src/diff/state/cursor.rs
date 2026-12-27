@@ -83,10 +83,15 @@ impl DiffState {
     /// - `j` / `k`: next and previous hunk (also moving the cursor when one is active).
     /// - `]` / `[`: next and previous file (also moving the cursor when one is active).
     /// - `Escape`: clear the active line selection and return [`DiffAction::Select`] with `None`.
-    /// - `Cmd/Ctrl+C` (or `Ctrl+Insert` off macOS): copy [`DiffState::selected_text`].
+    /// - `Cmd/Ctrl+C` (or `Ctrl+Insert` off macOS): copy [`DiffState::selected_text`], unless a
+    ///   selectable text selection is active (in which case it returns [`DiffAction::Ignored`] so
+    ///   the runtime copies the selected text).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> DiffAction {
         let ext_mod = { let ms = tx.key_modifier_state(); ms.hyper() || ms.xkb_meta() };
         if ev.is_command('c') || (!ext_mod && ev.edit_command_on(tx.key_platform()) == Some('c')) {
+            if has_text_selection(tx) {
+                return DiffAction::Ignored;
+            }
             return match self.selected_text() {
                 Some(text) => {
                     tx.copy(text);
@@ -113,7 +118,7 @@ impl DiffState {
                 "k" => self.jump_hunk(false, tx),
                 "]" => self.jump_file(true, tx),
                 "[" => self.jump_file(false, tx),
-                " " if self.allows_activate_key(tx) => self.toggle_cursor_selection(),
+                " " if self.allows_activate_key(tx) => self.toggle_cursor_selection(tx),
                 _ => DiffAction::Ignored,
             },
             Key::Enter if !shift && self.allows_activate_key(tx) => match self.cursor {
@@ -279,6 +284,9 @@ impl DiffState {
         if !extend {
             return DiffAction::Handled;
         }
+        if has_text_selection(tx) {
+            tx.clear_text_selection();
+        }
         let before = self.selection();
         let new_sel = match (before, prev) {
             (Some(sel), Some(p)) if sel.file == next.file && p.file == next.file && sel.end == p.at => {
@@ -308,10 +316,13 @@ impl DiffState {
         DiffAction::Handled
     }
 
-    fn toggle_cursor_selection(&mut self) -> DiffAction {
+    fn toggle_cursor_selection(&mut self, tx: &mut Tx) -> DiffAction {
         let Some(c) = self.cursor else { return DiffAction::Ignored };
         let single = LineRange::line(c.file, c.at);
         let next = (self.selection() != Some(single)).then_some(single);
+        if next.is_some() && has_text_selection(tx) {
+            tx.clear_text_selection();
+        }
         self.set_selection(next);
         DiffAction::Select(next)
     }
@@ -351,6 +362,10 @@ impl DiffState {
             _ => LineRange::line(file, at),
         }
     }
+}
+
+fn has_text_selection(tx: &Tx) -> bool {
+    tx.virtual_document_selection().is_some() || tx.text_selection().is_some()
 }
 
 fn side_key(side: Side) -> &'static str {

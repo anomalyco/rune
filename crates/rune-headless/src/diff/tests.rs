@@ -825,3 +825,64 @@ fn word_diff_ranges_returns_distinct_coalesced_ranges_and_bounds_huge_lines() {
     assert_eq!(da, vec![0..dense_old.len()]);
     assert_eq!(db, vec![0..dense_new.len()]);
 }
+
+#[test]
+fn headless_diff_copy_yields_to_active_text_selection() {
+    struct App {
+        diff: DiffState,
+        copied: Vec<String>,
+    }
+    fn view(s: &App, _cx: &mut Cx<App>) -> El {
+        HeadlessDiff::new("review")
+            .label("Diff")
+            .state(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+            .render_row(|a: &App, _i, row| match *row {
+                DiffVisibleRow::UnifiedLine { file, hunk, line } => {
+                    let l = &a.diff.files()[file].hunks[hunk].lines[line];
+                    rune::col().child(text(l.text.as_str()).key(format!("code-{line}")).selectable(true))
+                }
+                _ => rune::el(),
+            })
+            .on_action(|a: &mut App, act, tx| {
+                if let DiffKeyAction::CopyText(t) = act {
+                    a.copied.push(t.clone());
+                    tx.copy(t);
+                }
+            })
+            .build(&s.diff)
+    }
+
+    let fd = FileDiff::from_texts_with_context("x.rs", "old alpha\n", "new beta\n", 1);
+    let mut rt = Runtime::new(
+        App { diff: DiffState::new(vec![fd]), copied: Vec::new() },
+        view,
+        (340.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.0);
+
+    rt.key(key(Key::Tab));
+    rt.frame(0.016);
+    rt.key(key(Key::Down));
+    rt.frame(0.032);
+    rt.update(|_, tx| tx.select_text("code-0", 4..9));
+    rt.frame(0.048);
+    assert_eq!(rt.selected_text().as_deref(), Some("alpha"));
+
+    // Cmd/Ctrl+C with active text selection yields to runtime copy.
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::NONE } });
+    rt.frame(0.064);
+    assert!(rt.state.copied.is_empty(), "HeadlessDiff must yield copy when text is selected");
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("alpha"));
+
+    // Selecting lines via keyboard clears the older text selection and copies the selected lines.
+    rt.key(shift(Key::Down));
+    rt.frame(0.080);
+    assert_eq!(rt.selected_text(), None);
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::NONE } });
+    rt.frame(0.096);
+    assert_eq!(rt.state.copied, vec!["old alpha\nnew beta"]);
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("old alpha\nnew beta"));
+}

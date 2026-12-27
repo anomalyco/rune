@@ -512,3 +512,224 @@ fn window_and_ancestor_on_key_protect_unrelated_controls_while_allowing_unfocuse
     // Size invariant: Tx remains within its 400-byte budget.
     assert!(std::mem::size_of::<rune::Tx>() <= 400);
 }
+
+#[test]
+fn copy_prefers_active_text_selection_over_selected_lines_12883() {
+    struct App {
+        diff: DiffState,
+        focusable: bool,
+        whole: bool,
+        wrap_stop: bool,
+        last_took: Option<bool>,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> rune::El {
+        let mut dv = crate::diff::DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+            .focusable(s.focusable);
+        if s.whole {
+            dv = dv.whole(true);
+        }
+        let built = dv.build(s, &crate::Kit::neutral(true));
+        if s.wrap_stop {
+            rune::el()
+                .key("stop")
+                .w_full()
+                .h_full()
+                .focusable(true)
+                .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                    let took = s.diff.key(ev, tx);
+                    s.last_took = Some(took);
+                    took
+                })
+                .child(built)
+        } else {
+            rune::col().w_full().h_full().child(built)
+        }
+    }
+
+    let find = |rt: &rune::Runtime<App>, suffix: &str| {
+        let want = format!("/{suffix}");
+        rt.elements()
+            .into_iter()
+            .find(|e| (e.path == suffix || e.path.ends_with(&want)) && !e.exiting)
+            .unwrap_or_else(|| panic!("element ending with `{suffix}` not found"))
+    };
+    let drag_points = |rt: &mut rune::Runtime<App>, (x0, y0): (f32, f32), (x1, y1): (f32, f32)| {
+        rt.pointer_move(x0, y0);
+        settle_diff(rt);
+        rt.pointer_down(x0, y0);
+        settle_diff(rt);
+        for i in 1..=6 {
+            let t = i as f32 / 6.0;
+            rt.pointer_move(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x1, y1);
+        settle_diff(rt);
+    };
+    let copy_ev = rune::KeyEvent {
+        key: rune::Key::Command('c'),
+        mods: rune::Mods { cmd: true, ..rune::Mods::default() },
+    };
+
+    // 1. Exact #12883 repro across virtualized unified, split, and non-virtualized `whole(true)`.
+    for (mode, whole) in [
+        (DiffMode::Unified, false),
+        (DiffMode::Split, false),
+        (DiffMode::Unified, true),
+    ] {
+        let mut diff = DiffState::new(vec![FileDiff::from_texts(
+            "a.rs",
+            "alpha one\nbeta old\ngamma three\n",
+            "alpha one\nbeta word\ngamma three\n",
+        )]);
+        diff.set_mode(mode);
+        let mut rt = rune::Runtime::new(
+            App { diff, focusable: true, whole, wrap_stop: false, last_took: None },
+            view,
+            (800.0, 400.0),
+            rune::Env::new(true, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        settle_diff(&mut rt);
+
+        // Focus the diff root.
+        rt.key(plain_key(rune::Key::Tab));
+        settle_diff(&mut rt);
+        assert_eq!(focused_el_key(&rt).as_deref(), Some("diff"));
+
+        // Step 1: Drag over line numbers to select lines 1..=2 on the new side.
+        let (g0, g1) = if mode == DiffMode::Split {
+            (find(&rt, "df0.c1/new/n"), find(&rt, "df0.o2/new/n"))
+        } else {
+            (find(&rt, "df0.c1/gutter/nn"), find(&rt, "df0.n2/gutter/nn"))
+        };
+        drag_points(
+            &mut rt,
+            (g0.rect[0] + g0.rect[2] * 0.5, g0.rect[1] + g0.rect[3] * 0.5),
+            (g1.rect[0] + g1.rect[2] * 0.5, g1.rect[1] + g1.rect[3] * 0.5),
+        );
+        let line_sel = rt.state.diff.selection().expect("lines selected");
+        assert_eq!(rt.state.diff.selected_text().as_deref(), Some("alpha one\nbeta word"));
+
+        // With only lines selected, Cmd/Ctrl+C copies the selected lines.
+        rt.key(copy_ev.clone());
+        settle_diff(&mut rt);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("alpha one\nbeta word"),
+            "mode={mode:?} whole={whole}: lines copied when no text is selected"
+        );
+
+        // Step 2: Drag over a word in the code to select it; line selection stays active.
+        let code_suffix = if mode == DiffMode::Split { "df0.o2/new/code/text" } else { "df0.n2/code/text" };
+        let code = find(&rt, code_suffix);
+        let mid_y = code.rect[1] + code.rect[3] * 0.5;
+        drag_points(&mut rt, (code.rect[0] + 1.0, mid_y), (code.rect[0] + 34.0, mid_y));
+        assert_eq!(rt.state.diff.selection(), Some(line_sel), "lines stay selected after dragging code text");
+        let word = rt.selected_text().expect("code text selected");
+        assert!(
+            !word.is_empty() && word != "alpha one\nbeta word",
+            "mode={mode:?} whole={whole}: expected partial code selection, got {word:?}"
+        );
+
+        // Step 3: Cmd/Ctrl+C copies the selected text instead of the lines.
+        clipboard.set_text("sentinel");
+        rt.key(copy_ev.clone());
+        settle_diff(&mut rt);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(word.as_str()),
+            "mode={mode:?} whole={whole}: Cmd/Ctrl+C must copy active text selection"
+        );
+
+        // Non-macOS Ctrl+Insert also yields to the active text selection.
+        #[cfg(not(target_os = "macos"))]
+        {
+            clipboard.set_text("sentinel-ins");
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Insert,
+                mods: rune::Mods { ctrl: true, ..rune::Mods::default() },
+            });
+            settle_diff(&mut rt);
+            assert_eq!(
+                clipboard.text().as_deref().map(String::as_str),
+                Some(word.as_str()),
+                "mode={mode:?} whole={whole}: Ctrl+Insert must copy active text selection"
+            );
+        }
+
+        // Reverse order (mouse): dragging line numbers again clears text selection and copies lines.
+        drag_points(
+            &mut rt,
+            (g0.rect[0] + g0.rect[2] * 0.5, g0.rect[1] + g0.rect[3] * 0.5),
+            (g1.rect[0] + g1.rect[2] * 0.5, g1.rect[1] + g1.rect[3] * 0.5),
+        );
+        assert_eq!(rt.selected_text(), None, "gutter drag clears text selection");
+        clipboard.set_text("sentinel-gutter");
+        rt.key(copy_ev.clone());
+        settle_diff(&mut rt);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("alpha one\nbeta word"),
+            "mode={mode:?} whole={whole}: gutter selection after text selection copies lines"
+        );
+
+        // Reverse order (keyboard): selecting a line via Space/Shift+Down clears older text selection.
+        drag_points(&mut rt, (code.rect[0] + 1.0, mid_y), (code.rect[0] + 34.0, mid_y));
+        assert_eq!(rt.selected_text().as_deref(), Some(word.as_str()));
+        rt.key(plain_key(rune::Key::Down));
+        rt.key(text_key(" "));
+        settle_diff(&mut rt);
+        assert_eq!(rt.selected_text(), None, "keyboard line selection clears older text selection");
+        let expected_line = rt.state.diff.selected_text().expect("keyboard-selected line");
+        clipboard.set_text("sentinel-kbd");
+        rt.key(copy_ev.clone());
+        settle_diff(&mut rt);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(expected_line.as_str()),
+            "mode={mode:?} whole={whole}: keyboard line selection after text selection copies lines"
+        );
+    }
+
+    // 2. Wrapping focus stop / window `on_key` calling `DiffState::key` yields too.
+    for wrap_stop in [true, false] {
+        let mut diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "old line\n", "hello world\n")]);
+        diff.set_selection(Some(LineRange::line(0, LineRef::new(Side::New, 1))));
+        let mut rt = rune::Runtime::new(
+            App { diff, focusable: false, whole: false, wrap_stop, last_took: None },
+            view,
+            (800.0, 400.0),
+            rune::Env::new(true, 1.0),
+        );
+        if !wrap_stop {
+            rt.on_key = Some(|s, ev, tx| {
+                let took = s.diff.key(ev, tx);
+                s.last_took = Some(took);
+                took
+            });
+        }
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        settle_diff(&mut rt);
+        if wrap_stop {
+            rt.key(plain_key(rune::Key::Tab));
+            settle_diff(&mut rt);
+        }
+        rt.update(|_, tx| tx.select_text("df0.n1/code/text", 0..5));
+        settle_diff(&mut rt);
+        assert_eq!(rt.selected_text().as_deref(), Some("hello"));
+
+        rt.key(copy_ev.clone());
+        settle_diff(&mut rt);
+        assert_eq!(rt.state.last_took, Some(false), "wrap_stop={wrap_stop}: DiffState::key yields copy");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("hello"),
+            "wrap_stop={wrap_stop}: runtime copies selected text"
+        );
+    }
+}
