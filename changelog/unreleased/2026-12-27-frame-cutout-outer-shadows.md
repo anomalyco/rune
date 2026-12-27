@@ -1,0 +1,1 @@
+- **Paint (`rune-runtime-paint`):** Large outer box shadows with an interior cutout hole (such as `backdrop_blur`, native material, translucent, dimmed, and `shadow_outside` panels) now emit up to four disjoint whole-pixel clip-framed bands around the clear interior instead of shading every pixel under the panel (#12751).

@@ -95,6 +95,8 @@ use crate::runtime::tracks as motion_tracks;
     };
     if cast.opaque {
         bands::push_shadow_rel(out, inst, caster_rel, cast.shape);
+    } else if let Some(hole) = cast.hole.filter(|_| cast.frame_hole) {
+        bands::push_shadow_hole(out, inst, hole);
     } else {
         out.push(inst);
     }

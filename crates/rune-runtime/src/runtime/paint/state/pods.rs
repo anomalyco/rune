@@ -456,6 +456,8 @@ pub struct CaDotCandidate {
     pub fade: [f32; 4],
     /// The radius of a hole the shadows leave over the box (negative for continuous corners).
     pub hole: Option<f32>,
+    /// True when a cutout-hole shadow may be split into whole-pixel clip bands around the hole.
+    pub frame_hole: bool,
     /// The box paints itself solid, hiding the middle of its shadows (bands.rs).
     pub opaque: bool,
 }

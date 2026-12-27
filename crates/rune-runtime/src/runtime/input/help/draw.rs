@@ -154,7 +154,7 @@ impl RuntimeCore {
         let radii = [look.radius * s * k; 4];
         let cast = crate::runtime::paint::state::Caster {
             rect: r, radii, shape: radii, k_px: s, opacity: alpha, srgb, clip: NO_CLIP, fade: [0.0; 4], hole: None,
-            opaque: look.fill.a >= 1.0,
+            frame_hole: false, opaque: look.fill.a >= 1.0,
         };
         for sh in look.shadows.iter().flatten().filter(|sh| sh.color.a > 0.0) {
             crate::runtime::hooks::paint::push_shadow(&mut self.instances, sh, sh.color, &cast);

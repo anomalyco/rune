@@ -159,6 +159,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
                 .or(windows_blur_hole)
                 .or(blur_hole)
                 .or(dim_hole),
+            frame_hole: rounded.is_none() && fade == [0.0; 4] && !self.paint.spatial.has_open() && !pinh.in_cache(),
             opaque,
         };
         shadow_paint::push_node_outer_shadows(

@@ -156,6 +156,7 @@ fn dyadic_shadow_offsets_are_unchanged_and_hash_relative_is_position_invariant()
             clip: crate::render::NO_CLIP,
             fade: [0.0; 4],
             hole: Some(4.0 * scale),
+            frame_hole: true,
             opaque: false,
         };
         let sh = Shadow { x: 0.5, y: 1.0, blur: 8.0, spread: 0.5, color: Color::BLACK, inset: false };
@@ -181,6 +182,7 @@ fn dyadic_shadow_offsets_are_unchanged_and_hash_relative_is_position_invariant()
             clip: crate::render::NO_CLIP,
             fade: [0.0; 4],
             hole: (!opaque).then_some(4.0 * s),
+            frame_hole: true,
             opaque,
         };
         let sh = Shadow { x: 0.0, y: 1.0, blur: 8.0, spread: 0.0, color: Color::BLACK, inset: false };

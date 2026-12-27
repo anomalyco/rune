@@ -478,3 +478,96 @@ fn banded_circular_rings_match_unbanded_cpu_boot_pixels_byte_for_byte() {
     };
     assert_eq!(paint_rt(&rt.instances), paint_rt(&unbanded), "banded circular spread ring must match unbanded bytes");
 }
+
+#[test]
+fn push_shadow_hole_frames_large_cutout_and_handles_edge_cases() {
+    let hole_shadow = |rect: [f32; 4], uv: [f32; 4], hole_r: f32, clip: [f32; 4]| Instance {
+        rect,
+        radii: [16.0, 16.0, 16.0, hole_r],
+        fill: [0.0, 0.0, 0.0, 0.4],
+        border: [0.0; 4],
+        params: [0.0, KIND_SHADOW, 12.0, 1.0],
+        uv,
+        clip,
+        fade: [0; 4],
+    };
+
+    // 1. Large circular and continuous-corner holes emit 4 disjoint whole-pixel clip bands.
+    for hole_r in [16.0_f32, -16.0] {
+        let inst = hole_shadow([40.0, 48.0, 400.0, 300.0], [0.0, -8.0, 400.0, 300.0], hole_r, NO_CLIP);
+        let mut out = Vec::new();
+        push_shadow_hole(&mut out, inst, hole_r);
+        assert_eq!(out.len(), 4, "hole_r={hole_r}: expected 4 frame bands");
+        let e = (corner_extent(hole_r) + 1.0).ceil();
+        let (hx0, hy0, hx1, hy1) = (40.0 + e, 40.0 + e, 440.0 - e, 340.0 - e);
+        assert_eq!(out[0].clip, [NO_CLIP[0], NO_CLIP[1], NO_CLIP[2], hy0]);
+        assert_eq!(out[1].clip, [NO_CLIP[0], hy0, hx0, hy1]);
+        assert_eq!(out[2].clip, [hx1, hy0, NO_CLIP[2], hy1]);
+        assert_eq!(out[3].clip, [NO_CLIP[0], hy1, NO_CLIP[2], NO_CLIP[3]]);
+        for (k, a) in out.iter().enumerate() {
+            assert_eq!((a.rect, a.radii, a.uv, a.params), (inst.rect, inst.radii, inst.uv, inst.params));
+            for b in &out[k + 1..] {
+                let ov = [a.clip[0].max(b.clip[0]), a.clip[1].max(b.clip[1]), a.clip[2].min(b.clip[2]), a.clip[3].min(b.clip[3])];
+                assert_eq!(area(ov), 0.0, "hole_r={hole_r}: frame clips must not overlap");
+            }
+        }
+    }
+
+    // 2. Partially clipped panel extending past left and bottom omits empty bands.
+    let partial = hole_shadow([-40.0, 40.0, 400.0, 400.0], [0.0, 0.0, 400.0, 400.0], 12.0, [0.0, 0.0, 500.0, 300.0]);
+    let mut out = Vec::new();
+    push_shadow_hole(&mut out, partial, 12.0);
+    assert_eq!(out.len(), 2, "only top and right bands remain when left and bottom are clipped away");
+    assert_eq!(out[0].clip, [0.0, 0.0, 500.0, 53.0]);
+    assert_eq!(out[1].clip, [347.0, 53.0, 500.0, 300.0]);
+
+    // 3. Panel whose clear hole covers the entire clip emits zero shadow instances.
+    let covered = hole_shadow([-50.0, -50.0, 600.0, 500.0], [0.0, 0.0, 600.0, 500.0], 10.0, [0.0, 0.0, 400.0, 300.0]);
+    let mut out = Vec::new();
+    push_shadow_hole(&mut out, covered, 10.0);
+    assert!(out.is_empty(), "shadow wholly inside clear hole emits zero instances");
+
+    // 4. Fractional outer clip preserves outer edges and keeps synthesized edges on whole pixels.
+    let frac_clip = [10.25, 12.5, 480.75, 360.25];
+    let frac = hole_shadow([40.25, 48.75, 300.0, 220.0], [0.0, -8.0, 300.0, 220.0], -16.0, frac_clip);
+    let mut out = Vec::new();
+    push_shadow_hole(&mut out, frac, -16.0);
+    assert_eq!(out.len(), 4);
+    assert_eq!(out[0].clip[0], frac_clip[0]);
+    assert_eq!(out[0].clip[1], frac_clip[1]);
+    assert_eq!(out[0].clip[2], frac_clip[2]);
+    assert_eq!(out[0].clip[3].fract(), 0.0);
+    assert_eq!(out[1].clip[2].fract(), 0.0);
+    assert_eq!(out[2].clip[0].fract(), 0.0);
+    assert_eq!(out[3].clip[1].fract(), 0.0);
+    assert_eq!(out[3].clip[3], frac_clip[3]);
+
+    // 5. Byte-for-byte CPU raster parity for fractional origin + fractional outer clip.
+    let (w, h) = (500u32, 380u32);
+    let rt = crate::Runtime::new((), |_, _: &mut crate::Cx<()>| crate::el().size(500.0, 380.0), (w as f32, h as f32), crate::Env::new(true, 1.0));
+    let paint = |insts: &[Instance]| {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let scene = crate::render::cpu_boot::Scene::new(insts, &rt.text.atlas, &rt.images, (w, h), [1.0; 4]);
+        crate::render::cpu_boot::paint(&scene, &mut crate::render::cpu_boot::Target::new(&mut bgra, w, h), 1)
+            .expect("cpu_boot paints");
+        bgra
+    };
+    assert_eq!(paint(&out), paint(&[frac]), "clip-framed hole shadow must match single quad byte-for-byte");
+
+    // 6. Small, faded, no-hole, and non-finite inputs stay a single unframed instance.
+    let base = hole_shadow([40.0, 40.0, 400.0, 300.0], [0.0, 0.0, 400.0, 300.0], 12.0, NO_CLIP);
+    let cases = [
+        (hole_shadow([40.0, 40.0, 110.0, 110.0], [0.0, 0.0, 110.0, 110.0], 12.0, NO_CLIP), 12.0),
+        (Instance { fade: [1, 0, 0, 0], ..base }, 12.0),
+        (Instance { uv: [0.0; 4], ..base }, 12.0),
+        (Instance { clip: [0.0, 0.0, f32::INFINITY, 300.0], ..base }, 12.0),
+        (Instance { clip: [0.0, 0.0, 1e35, 300.0], ..base }, 12.0),
+        (base, f32::NAN),
+    ];
+    for (inst, r) in cases {
+        let mut out = Vec::new();
+        push_shadow_hole(&mut out, inst, r);
+        assert_eq!(out.len(), 1);
+        assert_eq!(bytemuck::bytes_of(&out[0]), bytemuck::bytes_of(&inst));
+    }
+}
