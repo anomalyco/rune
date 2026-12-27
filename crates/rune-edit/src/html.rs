@@ -35,7 +35,7 @@ enum ListKind {
 /// scheme-less URLs. Browsers drop ASCII tabs and newlines anywhere in a URL and leading
 /// controls and spaces, so `java\tscript:` is checked as `javascript:`; anything else with a
 /// scheme (`javascript:`, `data:`, `file:`, app-specific schemes) is rejected.
-fn is_safe_href(url: &str) -> bool {
+pub(crate) fn is_safe_href(url: &str) -> bool {
     // Max allowed scheme is 6 bytes (`mailto`); a 7-byte stack buffer captures any longer scheme
     // as a non-match with zero heap allocation.
     let mut scheme = [0u8; 7];

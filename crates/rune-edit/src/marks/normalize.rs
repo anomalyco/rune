@@ -196,6 +196,11 @@ impl TextEdit {
             {
                 return false;
             }
+            if let Mark::Link(url) = &m.mark
+                && !html::is_safe_href(url)
+            {
+                return false;
+            }
             if matches!(m.mark, Mark::Pill(_)) && bytes[m.start..m.end].contains(&b'\n') {
                 return false;
             }
@@ -263,6 +268,7 @@ impl TextEdit {
                     continue;
                 }
                 let mark = match &m.mark {
+                    Mark::Link(url) if !html::is_safe_href(url) => continue,
                     Mark::Color(raw) => {
                         let Some(norm) = html::normalize_hex(raw) else { continue };
                         Mark::Color(norm)
