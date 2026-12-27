@@ -365,6 +365,7 @@ impl Node {
         self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| {
             r.live.iter().any(|b| {
                 !b.property.is_color()
+                    && !b.property.is_shader_uniform()
                     && !matches!(
                         b.property,
                         crate::live::Property::Blur

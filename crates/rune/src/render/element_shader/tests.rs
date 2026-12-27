@@ -148,6 +148,44 @@ fn live_uniforms_update_without_view_rebuild() {
 }
 
 #[test]
+fn smoothed_live_uniform_eases_reverses_and_settles() {
+    struct State {
+        mix: Live<f32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let shader = ElementShader::new(LIVE_TINT_WGSL)
+            .live_f32(s.mix.smooth_with(rune_motion::Curve::tween(0.2, rune_motion::Easing::LINEAR)));
+        el().key("card").size(40.0, 30.0).fill(Color::WHITE).shader(shader)
+    }
+    let mut rt = Runtime::new(State { mix: Live::new(0.0) }, view, (64.0, 64.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    assert!(!rt.frame(0.0));
+    let commits = rt.stats.commits;
+    assert_eq!(rt.core().element_shaders()[0].params[0][0], 0.0);
+
+    // Move 0 -> 1: eases smoothly without rebuilding the view.
+    assert!(rt.state.mix.set(1.0));
+    let _ = rt.frame(0.04);
+    assert!(rt.frame(0.04), "smoothed uniform should keep requesting frames mid-flight");
+    let mid = rt.core().element_shaders()[0].params[0][0];
+    assert!(mid > 0.0 && mid < 1.0, "expected eased mid-flight value, got {mid}");
+    assert_eq!(rt.stats.commits, commits);
+
+    // Reverse midway back to 0 and settle cleanly.
+    assert!(rt.state.mix.set(0.0));
+    let mut settled = false;
+    for _ in 0..40 {
+        if !rt.frame(0.02) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "smoothed uniform must stop requesting frames once settled");
+    assert!((rt.core().element_shaders()[0].params[0][0] - 0.0).abs() < 1e-4);
+}
+
+
+#[test]
 fn clock_is_opt_in_and_sleeps_when_static_or_hidden() {
     fn view_static(_: &(), _: &mut Cx<()>) -> El {
         el().size(32.0, 32.0).fill(Color::WHITE).shader(ElementShader::new(INVERT_WGSL))

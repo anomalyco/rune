@@ -382,6 +382,11 @@ impl<T: LiveValue> Binding<T> {
         }
         self
     }
+    #[doc(hidden)]
+    #[inline]
+    pub fn into_parts(self) -> (Live<T>, Option<Anim>, Option<Anim>) {
+        (self.live, self.enter, self.leave)
+    }
 }
 impl<T: LiveValue> From<&Live<T>> for Binding<T> {
     fn from(live: &Live<T>) -> Self {
@@ -439,8 +444,23 @@ pub enum Property {
     HeightFrac,
     Width,
     Height,
+    ShaderF32(u8),
+    ShaderVec2(u8),
+    ShaderVec4(u8),
+    ShaderColor(u8),
 }
 impl Property {
+    /// A smoothed `ElementShader` live uniform slot (`El::shader`): moves paint only, never geometry.
+    #[inline]
+    pub const fn is_shader_uniform(self) -> bool {
+        matches!(
+            self,
+            Property::ShaderF32(_)
+                | Property::ShaderVec2(_)
+                | Property::ShaderVec4(_)
+                | Property::ShaderColor(_)
+        )
+    }
     /// A colour: it moves paint only, never geometry.
     pub fn is_color(self) -> bool {
         matches!(

@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use crate::color::Color;
 use crate::el::El;
-use crate::live::{Live, Source};
+use rune_motion::Anim;
+
+use crate::live::{Binding, Bound, Live, Property, Source};
 use crate::pixels::Pixels;
 use crate::SurfaceFit;
 
@@ -86,6 +88,25 @@ struct LiveUniformBinding {
     offset: u8,
     lanes: u8,
     value: LiveUniformSource,
+    enter: Option<Anim>,
+    leave: Option<Anim>,
+}
+
+impl LiveUniformBinding {
+    #[inline]
+    fn is_smoothed(&self) -> bool {
+        self.enter.is_some() || self.leave.is_some()
+    }
+
+    #[inline]
+    fn property(&self) -> Property {
+        match self.value {
+            LiveUniformSource::F32(_) => Property::ShaderF32(self.offset),
+            LiveUniformSource::Vec2(_) => Property::ShaderVec2(self.offset),
+            LiveUniformSource::Vec4(_) => Property::ShaderVec4(self.offset),
+            LiveUniformSource::Color(_) => Property::ShaderColor(self.offset),
+        }
+    }
 }
 
 /// Caller uniform parameters for an [`ElementShader`], packing up to
@@ -194,28 +215,35 @@ impl ShaderUniforms {
         self
     }
 
-    /// Appends a [`Live<f32>`] slot sampled on each frame without rebuilding the view.
-    pub fn live_f32(mut self, value: &Live<f32>) -> Self {
-        self.push_live(1, LiveUniformSource::F32(value.clone()));
+    /// Appends a [`Live<f32>`] or smoothed [`Binding<f32>`] (e.g. `live.smooth(spring)` or
+    /// `live.smooth_with(anim)`) slot sampled on each frame without rebuilding the view.
+    pub fn live_f32(mut self, value: impl Into<Binding<f32>>) -> Self {
+        let (live, enter, leave) = value.into().into_parts();
+        self.push_live(1, LiveUniformSource::F32(live), enter, leave);
         self
     }
 
-    /// Appends a [`Live<[f32; 2]>`] slot sampled on each frame without rebuilding the view.
-    pub fn live_vec2(mut self, value: &Live<[f32; 2]>) -> Self {
-        self.push_live(2, LiveUniformSource::Vec2(value.clone()));
+    /// Appends a [`Live<[f32; 2]>`] or smoothed [`Binding<[f32; 2]>`] slot sampled on each frame
+    /// without rebuilding the view.
+    pub fn live_vec2(mut self, value: impl Into<Binding<[f32; 2]>>) -> Self {
+        let (live, enter, leave) = value.into().into_parts();
+        self.push_live(2, LiveUniformSource::Vec2(live), enter, leave);
         self
     }
 
-    /// Appends a [`Live<[f32; 4]>`] slot sampled on each frame without rebuilding the view.
-    pub fn live_vec4(mut self, value: &Live<[f32; 4]>) -> Self {
-        self.push_live(4, LiveUniformSource::Vec4(value.clone()));
+    /// Appends a [`Live<[f32; 4]>`] or smoothed [`Binding<[f32; 4]>`] slot sampled on each frame
+    /// without rebuilding the view.
+    pub fn live_vec4(mut self, value: impl Into<Binding<[f32; 4]>>) -> Self {
+        let (live, enter, leave) = value.into().into_parts();
+        self.push_live(4, LiveUniformSource::Vec4(live), enter, leave);
         self
     }
 
-    /// Appends a [`Live<Color>`] slot (linear `[r, g, b, a]`) sampled on each frame without
-    /// rebuilding the view.
-    pub fn live_color(mut self, value: &Live<Color>) -> Self {
-        self.push_live(4, LiveUniformSource::Color(value.clone()));
+    /// Appends a [`Live<Color>`] or smoothed [`Binding<Color>`] slot (linear `[r, g, b, a]`)
+    /// sampled on each frame without rebuilding the view.
+    pub fn live_color(mut self, value: impl Into<Binding<Color>>) -> Self {
+        let (live, enter, leave) = value.into().into_parts();
+        self.push_live(4, LiveUniformSource::Color(live), enter, leave);
         self
     }
 
@@ -229,7 +257,13 @@ impl ShaderUniforms {
         }
     }
 
-    fn push_live(&mut self, lanes: u8, source: LiveUniformSource) {
+    fn push_live(
+        &mut self,
+        lanes: u8,
+        source: LiveUniformSource,
+        enter: Option<Anim>,
+        leave: Option<Anim>,
+    ) {
         let start = usize::from(self.len);
         if start + usize::from(lanes) > MAX_SHADER_UNIFORM_FLOATS {
             return;
@@ -239,6 +273,8 @@ impl ShaderUniforms {
             offset: self.len,
             lanes,
             value: source,
+            enter,
+            leave,
         });
         self.len += lanes;
     }
@@ -261,6 +297,25 @@ impl ShaderUniforms {
 
     #[doc(hidden)] pub fn live_sources(&self) -> impl Iterator<Item = &Arc<Source>> {
         self.live.iter().map(|b| b.value.source())
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_smoothed(&self) -> bool {
+        self.live.iter().any(LiveUniformBinding::is_smoothed)
+    }
+
+    #[doc(hidden)] pub fn smoothed_bounds(&self) -> impl Iterator<Item = Bound> + '_ {
+        self.live.iter().filter(|b| b.is_smoothed()).map(|b| Bound {
+            source: Arc::clone(b.value.source()),
+            property: b.property(),
+            enter: b.enter,
+            leave: b.leave,
+            seen: None,
+        })
+    }
+
+    #[doc(hidden)] pub fn smoothed_properties(&self) -> impl Iterator<Item = Property> + '_ {
+        self.live.iter().filter(|b| b.is_smoothed()).map(LiveUniformBinding::property)
     }
 }
 
@@ -405,26 +460,30 @@ impl ElementShader {
         self
     }
 
-    /// Appends a [`Live<f32>`] uniform parameter that animates without view rebuilds.
-    pub fn live_f32(mut self, value: &Live<f32>) -> Self {
+    /// Appends a [`Live<f32>`] or smoothed [`Binding<f32>`] uniform parameter that animates
+    /// without view rebuilds (for example `live.smooth(spring)` or `live.smooth_with(anim)`).
+    pub fn live_f32(mut self, value: impl Into<Binding<f32>>) -> Self {
         self.uniforms = self.uniforms.live_f32(value);
         self
     }
 
-    /// Appends a [`Live<[f32; 2]>`] uniform parameter that animates without view rebuilds.
-    pub fn live_vec2(mut self, value: &Live<[f32; 2]>) -> Self {
+    /// Appends a [`Live<[f32; 2]>`] or smoothed [`Binding<[f32; 2]>`] uniform parameter that
+    /// animates without view rebuilds.
+    pub fn live_vec2(mut self, value: impl Into<Binding<[f32; 2]>>) -> Self {
         self.uniforms = self.uniforms.live_vec2(value);
         self
     }
 
-    /// Appends a [`Live<[f32; 4]>`] uniform parameter that animates without view rebuilds.
-    pub fn live_vec4(mut self, value: &Live<[f32; 4]>) -> Self {
+    /// Appends a [`Live<[f32; 4]>`] or smoothed [`Binding<[f32; 4]>`] uniform parameter that
+    /// animates without view rebuilds.
+    pub fn live_vec4(mut self, value: impl Into<Binding<[f32; 4]>>) -> Self {
         self.uniforms = self.uniforms.live_vec4(value);
         self
     }
 
-    /// Appends a [`Live<Color>`] uniform parameter that animates without view rebuilds.
-    pub fn live_color(mut self, value: &Live<Color>) -> Self {
+    /// Appends a [`Live<Color>`] or smoothed [`Binding<Color>`] uniform parameter that animates
+    /// without view rebuilds.
+    pub fn live_color(mut self, value: impl Into<Binding<Color>>) -> Self {
         self.uniforms = self.uniforms.live_color(value);
         self
     }
@@ -532,6 +591,14 @@ impl El {
     /// ```
     pub fn shader(mut self, shader: ElementShader) -> Self {
         crate::el::used::mark_shader(); rune_core::render_used::mark_element_shader(); rune_core::render_used::mark_layer_effects();
+        if let Some(cold) = self.cold.get_mut_if_some() {
+            cold.live.retain(|b| !b.property.is_shader_uniform());
+        }
+        if shader.uniforms.has_smoothed() {
+            for bound in shader.uniforms.smoothed_bounds() {
+                self.bind_live(bound);
+            }
+        }
         self.vis.cold_mut().shader = Some(Rc::new(shader));
         self
     }

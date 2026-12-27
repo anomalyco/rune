@@ -9,6 +9,7 @@ use super::*;
 /// Per-node parameters passed from `open_node_layers` to [`emit_element_shader_layer`].
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct ShaderLayerArgs {
+    #[doc(hidden)] pub node_id: NodeId,
     #[doc(hidden)] pub start_idx: usize,
     #[doc(hidden)] pub rect: [f32; 4],
     #[doc(hidden)] pub r_exact: [f32; 4],
@@ -16,6 +17,51 @@ use super::*;
     #[doc(hidden)] pub visible: bool,
     #[doc(hidden)] pub now: f64,
     #[doc(hidden)] pub tex_ctx: Option<(crate::SurfacePlace, crate::ImageFilter, f32)>,
+}
+
+fn overlay_smoothed_uniforms(
+    rt: &RuntimeCore,
+    node_id: NodeId,
+    uniforms: &crate::el::ShaderUniforms,
+    params: &mut [[f32; 4]; 16],
+) {
+    use crate::live::Property;
+    use crate::runtime::motion::props::{
+        p_shader_color, p_shader_f32, p_shader_vec2, p_shader_vec4,
+    };
+    let write = |params: &mut [[f32; 4]; 16], offset: u8, vals: &[f32]| {
+        for (k, &v) in vals.iter().enumerate() {
+            let idx = usize::from(offset) + k;
+            if idx < 64 {
+                params[idx / 4][idx % 4] = v;
+            }
+        }
+    };
+    for prop in uniforms.smoothed_properties() {
+        match prop {
+            Property::ShaderF32(off) => {
+                if let Some(v) = rt.scene.get(node_id, p_shader_f32(off)) {
+                    write(params, off, &[v]);
+                }
+            }
+            Property::ShaderVec2(off) => {
+                if let Some(v) = rt.scene.get(node_id, p_shader_vec2(off)) {
+                    write(params, off, &[v.x, v.y]);
+                }
+            }
+            Property::ShaderVec4(off) => {
+                if let Some(v) = rt.scene.get(node_id, p_shader_vec4(off)) {
+                    write(params, off, &v.0);
+                }
+            }
+            Property::ShaderColor(off) => {
+                if let Some(c) = rt.scene.get(node_id, p_shader_color(off)) {
+                    write(params, off, &[c.r, c.g, c.b, c.a]);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Resolves uniform values and auxiliary textures for an isolated [`crate::el::ElementShader`]
@@ -28,7 +74,10 @@ use super::*;
     marker: &mut Instance,
 ) {
     let [rx, ry, w, h] = args.rect;
-    let (params, param_count) = shader.uniform_data().resolve();
+    let (mut params, param_count) = shader.uniform_data().resolve();
+    if shader.uniform_data().has_smoothed() {
+        overlay_smoothed_uniforms(rt, args.node_id, shader.uniform_data(), &mut params);
+    }
     let time = if shader.uses_clock() { rt.t as f32 } else { 0.0 };
     if shader.uses_clock() && args.visible {
         rt.paint.shader_clocks_active = true;

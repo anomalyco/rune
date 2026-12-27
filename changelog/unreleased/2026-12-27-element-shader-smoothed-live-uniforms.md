@@ -1,0 +1,1 @@
+- `ElementShader` / `ShaderUniforms`: `live_f32`, `live_vec2`, `live_vec4`, and `live_color` now accept `impl Into<Binding<T>>` (such as `live.smooth(spring)` and `live.smooth_with(anim)`) so shader uniforms ease, reverse, settle, and honor Reduce Motion without view rebuilds (#12156).
