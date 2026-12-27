@@ -91,9 +91,15 @@ impl VulkanQueue {
         &self, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, data: &[u8],
         bytes_per_row: u32, rows_per_image: u32, extent: Extent3d,
     ) -> Result<u64, VulkanError> {
-        pending_writes::write_texture(
-            &self.shared, self.pending(), dst, mip_level, origin, data, bytes_per_row, rows_per_image, extent,
-        )
+        self.write_texture_aspect(dst, mip_level, origin, TextureAspect::All, data, bytes_per_row, rows_per_image, extent)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_texture_aspect(
+        &self, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, aspect: TextureAspect,
+        data: &[u8], bytes_per_row: u32, rows_per_image: u32, extent: Extent3d,
+    ) -> Result<u64, VulkanError> {
+        pending_writes::write_texture(&self.shared, self.pending(), dst, mip_level, origin, aspect, data, bytes_per_row, rows_per_image, extent)
     }
 
     /// Atomically submits `command_buffers` with cross-device validation (P0-5), mapped-buffer

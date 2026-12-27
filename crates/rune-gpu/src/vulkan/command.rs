@@ -366,13 +366,13 @@ impl VulkanCommandEncoder {
         Ok(())
     }
 
-    pub fn copy_upload_to_texture(&mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d) -> Result<(), VulkanError> {
+    pub fn copy_upload_to_texture(&mut self, src: &UploadRef, bytes_per_row: u32, rows_per_image: u32, dst: &VulkanTexture, mip_level: u32, origin: Origin3d, extent: Extent3d, aspect: TextureAspect) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &dst.inner.shared)?;
         if !dst.usage().contains(TextureUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_upload_to_texture destination lacks COPY_DST")); }
         let end = src.offset.checked_add(src.size).ok_or(VulkanError::InvalidArgument("upload copy range overflowed"))?;
         let meta = CopyTextureMeta::from_texture(dst);
-        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, meta, mip_level, origin, extent, TextureAspect::All)? else { return Ok(()); };
-        let full = is_full_texture_overwrite(meta, mip_level, origin, extent, TextureAspect::All);
+        let Some(region) = build_buf_img_copy_checked(end, src.offset, bytes_per_row, rows_per_image, meta, mip_level, origin, extent, aspect)? else { return Ok(()); };
+        let full = is_full_texture_overwrite(meta, mip_level, origin, extent, aspect);
         self.record_buf_to_tex(src.buffer, dst, mip_level, region, full);
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
         Ok(())
