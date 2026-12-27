@@ -983,6 +983,10 @@ fn load_keyed_and_with_limits_render_via_rune_reexports() {
     let hit = cache.load_keyed_with_limits(key, Vec::new(), crate::ImageLimits::default());
     assert_eq!(img.id(), hit.id());
     assert!(cache.load_keyed_with_limits(key, png, crate::ImageLimits::new().with_max_side(4)).wait().is_err());
+    let rgba = cache.rgba_keyed(key, 8, 4, [10u8, 200, 40, 255].repeat(8 * 4));
+    assert_eq!(rgba.wait(), Ok([8, 4]));
+    assert_ne!(rgba.id(), img.id());
+    assert_eq!(cache.rgba_keyed(key, 8, 4, Vec::new()).id(), rgba.id());
 
     fn view(p: &crate::Pixels, _: &mut crate::Cx<crate::Pixels>) -> crate::El {
         crate::el().size(8.0, 4.0).pixels(p)
