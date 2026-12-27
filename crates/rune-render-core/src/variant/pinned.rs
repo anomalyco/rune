@@ -412,7 +412,10 @@ impl Renderer {
         #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]
         let format = self.format;
         #[cfg(target_os = "windows")]
-        if matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. })
+        if (matches!(self.uber, Uber::Windfoil { source: Source::Precompiled, .. })
+            || (matches!(self.uber, Uber::Windfoil { .. })
+                && dxbc::enabled()
+                && dxbc::skips_precompiled_uber(device)))
             && self.vertex_entry == "vs"
         {
             let key = PinnedKey { format, precompiled: true, windfoil: true };

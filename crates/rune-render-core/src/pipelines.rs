@@ -430,7 +430,7 @@ impl Renderer {
         }
         #[cfg(any(feature = "uber-shaders", test))]
         {
-            let wgsl = match uber {
+            let shader = match uber {
                 cache::UberKey::Windfoil { precompiled } => {
                     #[cfg(target_os = "windows")]
                     if precompiled && let Some(pair) = dxbc::uber(device, &mut make_pipeline) {
@@ -442,7 +442,7 @@ impl Renderer {
                     }
                     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let _ = precompiled;
-                    variant::windfoil_wgsl()
+                    dxbc::Shaders::from_windfoil_wgsl(device, variant::windfoil_wgsl())
                 }
                 cache::UberKey::Classic { precompiled } => {
                     #[cfg(target_os = "macos")]
@@ -451,10 +451,9 @@ impl Renderer {
                     }
                     #[cfg(not(target_os = "macos"))]
                     let _ = precompiled;
-                    metallib::uber_wgsl()
+                    dxbc::Shaders::from_wgsl(device, Some("uber"), metallib::uber_wgsl())
                 }
             };
-            let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
             let built = make_pipeline(&shader);
             (shader, built)
         }

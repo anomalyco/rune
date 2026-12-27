@@ -537,7 +537,7 @@ impl DevicePipelineCache {
             };
             if c.get_fill_pipeline(uber_key).is_none() {
                 let shader = built.shader.clone().unwrap_or_else(|| {
-                    crate::dxbc::Shaders::from_wgsl(&device, Some("uber"), super::windfoil_wgsl())
+                    crate::dxbc::Shaders::from_windfoil_wgsl(&device, super::windfoil_wgsl())
                 });
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {

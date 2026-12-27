@@ -717,7 +717,7 @@ impl Renderer {
         if let Some((shader, pipeline)) = windfoil_metallib::load(device, make_pipeline) {
             return Ok(Built { bind_layout, layout, shader: Some(dxbc::Shaders::one(shader)), pipeline, source: Source::Precompiled });
         }
-        let (shader, pipeline) = compile(device, windfoil_wgsl(), make_pipeline)?;
+        let (shader, pipeline) = dxbc::compile_windfoil(device, windfoil_wgsl(), make_pipeline)?;
         Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
     }
 

@@ -753,3 +753,69 @@ fn warp_spatial_lcd_mixed_rows_paint_non_blank() {
         assert_outline_row_painted("chunk_wgsl_outline_flat", &px_wgsl_out, outline_rect);
     });
 }
+
+#[test]
+fn warp_skips_precompiled_uber_and_keeps_other_dxbc_enabled() {
+    assert!(dxbc::should_skip_precompiled_uber(true, true));
+    assert!(!dxbc::should_skip_precompiled_uber(true, false));
+    assert!(!dxbc::should_skip_precompiled_uber(false, true));
+    assert!(!dxbc::should_skip_precompiled_uber(false, false));
+
+    let gpu = open_warp();
+    assert!(dxbc::skips_precompiled_uber(&gpu.device), "WARP must skip precompiled uber");
+    assert!(dxbc::uber(&gpu.device, |_| ()).is_none(), "dxbc::uber must return None on WARP");
+    assert!(
+        dxbc::uber_pinned_slot(&gpu.device, variant::DXBC_PINNED[0].slot, |_| ()).is_some(),
+        "pinned DXBC fragments must stay enabled on WARP",
+    );
+    assert!(
+        dxbc::surface_alpha(&gpu.device, rune_render_core::surface_alpha::WGSL, |_| ()).is_some(),
+        "built-in pass DXBC shaders must stay enabled on WARP",
+    );
+
+    let format = rune_gpu::TextureFormat::Bgra8Unorm;
+    let extra_fmt = rune_gpu::TextureFormat::Bgra8UnormSrgb;
+    let mut r = Renderer::try_create(&gpu.device, format, false).expect("windfoil renderer on WARP");
+    assert_eq!(r.uber_shader(), "windfoil (compiled)");
+    assert_eq!(r.uber_key, UberKey::Windfoil { precompiled: true });
+    assert!(
+        r.shader.as_ref().is_some_and(|s| s.bypass_dxbc_archive && !s.precompiled),
+        "WARP Windfoil uber module must bypass builtin_dxbc archive lookups",
+    );
+    assert!(
+        rune_gpu::lookup_builtin_dxbc(variant::windfoil_wgsl(), "fs").is_some(),
+        "builtin_dxbc bypass must stay scoped to uber pipeline creation",
+    );
+
+    // Draw directly through the runtime-compiled uber pipeline (before pinned pipelines attach).
+    let target = Offscreen::with_format(&gpu.device, WIDTH, HEIGHT, format);
+    let mut text = seed_text_with_outline(false).0;
+    let frame = [
+        rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, CLEAR),
+        rect(12.0, 16.0, 24.0, 24.0, [1.0, 0.0, 1.0, 1.0]),
+    ];
+    r.set_srgb_blend(true);
+    r.pinned = Some(Vec::new());
+    r.prepare_ui(&gpu.device, &gpu.queue, &mut text.atlas, &frame, (WIDTH, HEIGHT));
+    let px = draw_once(&gpu, &r, &target);
+    assert_eq!(pixel(&px, 20, 24), &[255, 0, 255, 255], "runtime-compiled uber rect must paint");
+
+    // Dropping and lazily rebuilding the uber shader for a second format must keep the bypass.
+    r.shader = None;
+    let (rebuilt, ()) = rune_render_core::Renderer::compile_uber_for_key(&gpu.device, r.uber_key, |_| ());
+    assert!(rebuilt.bypass_dxbc_archive && !rebuilt.precompiled);
+    r.add_format(&gpu.device, extra_fmt);
+    assert!(
+        rune_gpu::lookup_builtin_dxbc(variant::windfoil_wgsl(), "fs").is_some(),
+        "builtin_dxbc bypass must remain restored after extra-format rebuild",
+    );
+
+    // Pinned DXBC pipelines must still populate on WARP when DXBC is enabled.
+    r.start_pinned(&gpu.device);
+    r.wait_pinned();
+    let pinned = r.pinned.as_ref().expect("pinned slots populated on WARP");
+    assert!(
+        pinned.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).is_some(),
+        "WARP must keep precompiled pinned DXBC pipelines enabled",
+    );
+}

@@ -117,6 +117,7 @@ pub fn backdrop_composite(device: &rune_gpu::Device, wgsl: &str) -> Option<Shade
             vertex: m[0].clone(),
             fragment: m[1].clone(),
             precompiled: true,
+            bypass_dxbc_archive: false,
         },
     )
 }

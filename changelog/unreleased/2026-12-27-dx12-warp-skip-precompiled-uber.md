@@ -1,0 +1,1 @@
+- Windows (DX12 WARP): skip the shipped monolithic Windfoil `uber` DXBC and compile only `uber` from WGSL at runtime (including lazy format/blend rebuilds, while keeping pinned per-kind and built-in pass DXBC shaders enabled) to avoid `d3d10warp.dll`'s `ShaderJIT::ReadPointerOperand` out-of-bounds read and `0xC0000005` crash on headless and software-rendered frames (#12343).

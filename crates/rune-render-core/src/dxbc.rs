@@ -104,6 +104,8 @@ pub use stub::{
     RenderPipelineSpec, create_render_pipeline_pair, create_render_pipeline_with_shader,
     shader_from_wgsl,
 };
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(unused_imports))]
+pub(crate) use stub::compile_windfoil;
 pub use stub::{Shaders, pinned_spec_index};
 
 /// What a caller does when its precompiled shader is refused: makes it from WGSL.
@@ -154,10 +156,57 @@ impl Layout<false> {
     const fn check() {}
 }
 
+/// Whether a Windows DX12 device should skip the shipped monolithic Windfoil `uber` DXBC and
+/// compile it from WGSL at runtime instead.
+///
+/// Windows' inbox `d3d10warp.dll` (10.0.26100.x) and WARP 1.0.13 overflow their
+/// `ShaderJIT::ReadPointerOperand` table when translating the offline Naga-generated Windfoil
+/// `uber.fs` bytecode, reading out of bounds on every draw and crashing with `0xC0000005`.
+/// Compiling only `uber` at runtime avoids the overflow while keeping every other precompiled
+/// DXBC shader (pinned per-kind fragments, compact/LCD glyphs, and built-in passes) enabled.
+#[inline]
+pub const fn should_skip_precompiled_uber(is_dx12_warp: bool, can_compile_wgsl: bool) -> bool {
+    is_dx12_warp && can_compile_wgsl
+}
+
+/// Runtime [`should_skip_precompiled_uber`] check for `device`.
+///
+/// Returns `false` on hardware DX12 GPUs, non-DX12 backends, and lean builds without both
+/// `wgsl-compiler` and `uber-shaders` (where `windfoil_wgsl()` is a `b3:` sentinel or absent).
+#[inline]
+pub fn skips_precompiled_uber(device: &rune_gpu::Device) -> bool {
+    #[cfg(all(feature = "wgsl-compiler", any(feature = "uber-shaders", test)))]
+    {
+        if !rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()) {
+            return false;
+        }
+        let wgsl = super::uber_wgsl::windfoil();
+        should_skip_precompiled_uber(true, !wgsl.is_empty() && !wgsl.starts_with("b3:"))
+    }
+    #[cfg(not(all(feature = "wgsl-compiler", any(feature = "uber-shaders", test))))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+/// Cold WARP-only path that installs the runtime WGSL compiler hook and marks Windfoil's WGSL
+/// module to bypass `rune_gpu::builtin_dxbc` lookups on every pipeline creation.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+fn windfoil_wgsl_for_warp(device: &rune_gpu::Device, wgsl: &str) -> Shaders {
+    crate::register_wgsl_compiler();
+    let mut shaders = Shaders::from_wgsl(device, Some("uber"), wgsl);
+    shaders.bypass_dxbc_archive = true;
+    shaders
+}
+
 /// The precompiled Windfoil uber shader and its pipeline on a DX12 device, when the bytecode
-/// matches Windfoil's WGSL and layout and the driver takes it.
+/// matches Windfoil's WGSL and layout and the driver takes it (skipped on WARP when runtime WGSL
+/// compilation is available; see [`skips_precompiled_uber`]).
 pub fn uber<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    if !enabled() {
+    if !enabled() || skips_precompiled_uber(device) {
         return None;
     }
     load(device, (vertex()?, fragment()?), "uber", uber_fresh, WGSL, make_pipeline)
@@ -314,6 +363,7 @@ fn load_pair_inner(
                 vertex: vs.clone(),
                 fragment: fs.clone(),
                 precompiled: true,
+                bypass_dxbc_archive: false,
             };
             make_pipeline(&shaders);
             shaders_out = Some(shaders);

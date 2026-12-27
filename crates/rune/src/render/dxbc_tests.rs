@@ -625,7 +625,7 @@ fn video_dxbc_is_fresh() {
 #[test]
 fn renderers_load_the_precompiled_uber_shader() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    assert!(super::uber(&gpu.device, |_| ()).is_some(), "a DX12 device takes the uber bytecode");
+    assert_eq!(super::uber(&gpu.device, |_| ()).is_some(), !super::skips_precompiled_uber(&gpu.device), "hardware DX12 takes uber bytecode; WARP skips it");
     for (at, spec) in crate::render::variant::DXBC_PINNED.iter().enumerate() {
         if super::fragment_pinned(at).unwrap_or(&[]).is_empty() {
             assert!(!super::PINNED_FRESH[at], "absent pinned {} must not be fresh", spec.tag);
