@@ -331,6 +331,9 @@ impl Host {
         let (wayland_transient, transient_outcome) = if let Some(parent) = self.transient.parent.as_ref() {
             if self.wayland {
                 let (guard, outcome) = crate::platform::wayland::transient::attach(&window, parent, self.transient.is_modal());
+                if let (Some(g), Some(cb)) = (guard.as_ref(), self.transient.on_parent_lost.clone()) {
+                    g.on_parent_lost(move || (cb.0)());
+                }
                 (guard, Some(outcome))
             } else {
                 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

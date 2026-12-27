@@ -1,0 +1,1 @@
+- Wayland: added `WindowOptions::on_transient_parent_lost` and `App::on_transient_parent_lost` to notify a live mapped child window once on the UI thread when its successfully imported `xdg-foreign` parent is later destroyed (`zxdg_imported_v2.destroyed`), keeping initial rejection (`TransientOutcome::ParentGone`) distinct and suppressing notifications after teardown (#10647).

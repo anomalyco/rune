@@ -169,12 +169,22 @@ thread_local! {
     /// One cached `zxdg_importer_v2` / `xdg_wm_dialog_v1` controller per `wl_display` pointer on
     /// the UI thread, torn down in `shutdown` strictly before winit closes the display.
     static CONTROLLERS: RefCell<FxHashMap<usize, ForeignSlot<DisplayTransient>>> = RefCell::new(FxHashMap::default());
+    /// Fast-path flag indicating whether any controller on this thread has an active or queued
+    /// `zxdg_imported_v2.destroyed` watcher.
+    static HAS_WATCHERS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn refresh_has_watchers(controllers: &FxHashMap<usize, ForeignSlot<DisplayTransient>>) {
+    let any = controllers.values().any(|s| matches!(s, ForeignSlot::Live(c) if c.has_watchers()));
+    HAS_WATCHERS.with(|f| f.set(any));
 }
 
 #[derive(Default)]
 #[doc(hidden)] pub struct QueueState {
     #[doc(hidden)] pub destroyed: FxHashSet<ObjectId>,
     done_callbacks: FxHashSet<ObjectId>,
+    watchers: FxHashMap<ObjectId, Box<dyn FnOnce()>>,
+    pending_lost: Vec<(ObjectId, Box<dyn FnOnce()>)>,
 }
 
 noop_wayland_dispatch!(
@@ -192,7 +202,12 @@ impl Dispatch<WlCallback, ()> for QueueState {
 impl Dispatch<ZxdgImportedV2, ()> for QueueState {
     fn event(state: &mut Self, proxy: &ZxdgImportedV2, event: zxdg_imported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if matches!(event, zxdg_imported_v2::Event::Destroyed) {
-            state.destroyed.insert(proxy.id());
+            let id = proxy.id();
+            if let Some(cb) = state.watchers.remove(&id) {
+                state.pending_lost.push((id, cb));
+            } else {
+                state.destroyed.insert(id);
+            }
         }
     }
 }
@@ -331,7 +346,17 @@ impl DisplayTransient {
         Some(dialog)
     }
 
+    fn has_watchers(&self) -> bool {
+        !self.fq.is_dead()
+            && (!self.fq.state.watchers.is_empty() || !self.fq.state.pending_lost.is_empty())
+    }
+
     fn destroy_proxies(&mut self, dialog: Option<XdgDialogV1>, imported: Option<ZxdgImportedV2>) {
+        if let Some(imported) = imported.as_ref() {
+            let id = imported.id();
+            self.fq.state.watchers.remove(&id);
+            self.fq.state.pending_lost.retain(|(pid, _)| *pid != id);
+        }
         if !self.fq.check_alive() { return; }
         if let Some(dialog) = dialog { dialog.destroy(); }
         if let Some(imported) = imported {
@@ -351,6 +376,8 @@ impl Drop for DisplayTransient {
     fn drop(&mut self) {
         let (wm_dialog, importer) = (&mut self.wm_dialog, &mut self.importer);
         self.fq.teardown(|state| {
+            state.watchers.clear();
+            state.pending_lost.clear();
             state.destroyed.clear();
             state.done_callbacks.clear();
             if let Some(dialog_mgr) = wm_dialog.take() { dialog_mgr.destroy(); }
@@ -369,6 +396,30 @@ impl Drop for DisplayTransient {
     #[doc(hidden)] pub imported: Option<ZxdgImportedV2>,
 }
 
+impl TransientGuard {
+    /// Registers a one-shot callback invoked when the compositor later sends
+    /// `zxdg_imported_v2.destroyed` for this live imported parent. No-op for in-process parents,
+    /// dead displays, or after this guard is dropped.
+    #[doc(hidden)] pub fn on_parent_lost(&self, cb: impl FnOnce() + 'static) {
+        let Some(imported) = self.imported.as_ref() else { return };
+        if self.dead.load(Ordering::Acquire) { return; }
+        let id = imported.id();
+        CONTROLLERS.try_with(|controllers| {
+            let Ok(mut controllers) = controllers.try_borrow_mut() else { return };
+            if let Some(ForeignSlot::Live(controller)) = controllers.get_mut(&self.display_ptr)
+                && !controller.fq.is_dead()
+            {
+                if controller.fq.state.destroyed.remove(&id) {
+                    controller.fq.state.pending_lost.push((id, Box::new(cb)));
+                } else {
+                    controller.fq.state.watchers.insert(id, Box::new(cb));
+                }
+                HAS_WATCHERS.with(|f| f.set(true));
+            }
+        }).ok();
+    }
+}
+
 impl Drop for TransientGuard {
     fn drop(&mut self) {
         let (mut dialog, mut imported) = (self.dialog.take(), self.imported.take());
@@ -380,6 +431,7 @@ impl Drop for TransientGuard {
                 && let Some(ForeignSlot::Live(controller)) = controllers.get_mut(&self.display_ptr)
             {
                 controller.destroy_proxies(dialog.take(), imported.take());
+                refresh_has_watchers(&controllers);
             }
         }).ok();
         if self.dead.load(Ordering::Acquire) { return; }
@@ -559,7 +611,52 @@ fn with_live_controller(
 
 /// Drops every cached per-display `zxdg_importer_v2` / `xdg_wm_dialog_v1` controller strictly
 /// before winit closes `wl_display`.
+/// Returns `true` while any live controller on this thread is watching an imported
+/// `zxdg_imported_v2` parent for later destruction.
+#[inline]
+#[doc(hidden)] pub fn needs_wake_on_read() -> bool {
+    if !HAS_WATCHERS.try_with(Cell::get).unwrap_or(false) { return false; }
+    CONTROLLERS.try_with(|map| {
+        map.try_borrow().is_ok_and(|m| m.values().any(|s| matches!(s, ForeignSlot::Live(c) if c.has_watchers())))
+    }).unwrap_or(false)
+}
+
+/// Syscall-free check for whether a watched foreign-parent queue has unread or queued events.
+#[inline]
+#[doc(hidden)] pub fn has_pending_events() -> bool {
+    if !HAS_WATCHERS.try_with(Cell::get).unwrap_or(false) { return false; }
+    CONTROLLERS.try_with(|map| {
+        map.try_borrow().is_ok_and(|m| m.values().any(|s| {
+            matches!(s, ForeignSlot::Live(c) if c.has_watchers()
+                && (!c.fq.state.pending_lost.is_empty() || c.fq.queue.prepare_read().is_none()))
+        }))
+    }).unwrap_or(false)
+}
+
+/// Drains any pending `zxdg_imported_v2.destroyed` events on watched foreign-parent queues and
+/// invokes each live child's one-shot callback outside the controller borrow.
+#[doc(hidden)] pub fn dispatch_pending() {
+    if !HAS_WATCHERS.try_with(Cell::get).unwrap_or(false) { return; }
+    let mut ready: Vec<Box<dyn FnOnce()>> = Vec::new();
+    CONTROLLERS.try_with(|map| {
+        let Ok(mut map) = map.try_borrow_mut() else { return };
+        for slot in map.values_mut() {
+            if let ForeignSlot::Live(c) = slot && c.has_watchers() {
+                if c.fq.check_alive() {
+                    let _ = c.fq.drain();
+                }
+                ready.extend(c.fq.state.pending_lost.drain(..).map(|(_, cb)| cb));
+            }
+        }
+        refresh_has_watchers(&map);
+    }).ok();
+    for cb in ready {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+    }
+}
+
 #[doc(hidden)] pub fn shutdown() {
+    HAS_WATCHERS.try_with(|f| f.set(false)).ok();
     drop(take_tls_map(&CONTROLLERS));
 }
 

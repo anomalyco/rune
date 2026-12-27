@@ -223,26 +223,30 @@ impl Windows {
                 this.cleanup(event_loop);
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            let (primary_watch, primary_pending, drop_watch, drop_pending) =
+            let (primary_watch, primary_pending, drop_watch, drop_pending, transient_watch, transient_pending) =
                 if wayland && !event_loop.exiting() {
                     let pw = crate::platform::wayland::primary_selection::wire::needs_wake_on_read();
                     let pp = pw && crate::platform::wayland::primary_selection::wire::has_pending_events();
                     crate::platform::wayland::drop::poll_feedback_timeouts(now);
                     let dw = crate::platform::wayland::drop::needs_wayland_wake();
                     let dp = crate::platform::wayland::drop::has_pending_wayland_events();
-                    (pw, pp, dw, dp)
+                    let tw = crate::platform::wayland::transient::wire::needs_wake_on_read();
+                    let tp = tw && crate::platform::wayland::transient::wire::has_pending_events();
+                    (pw, pp, dw, dp, tw, tp)
                 } else {
-                    (false, false, false, false)
+                    (false, false, false, false, false, false)
                 };
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-            let (primary_watch, primary_pending, drop_watch, drop_pending) = (false, false, false, false);
+            let (primary_watch, primary_pending, drop_watch, drop_pending, transient_watch, transient_pending) =
+                (false, false, false, false, false, false);
             let has_display_watch = wayland
                 && !event_loop.exiting()
                 && (display_queue::has_watches()
                     || this.display_watch.needs_wayland_wake()
                     || this.session_lock.needs_wayland_wake()
                     || primary_watch
-                    || drop_watch);
+                    || drop_watch
+                    || transient_watch);
             let has_pending_display = wayland
                 && !event_loop.exiting()
                 && (drop_pending
@@ -250,7 +254,8 @@ impl Windows {
                         && (display_queue::has_pending()
                             || this.display_watch.has_pending_wayland_events()
                             || this.session_lock.has_pending_wayland_events()
-                            || primary_pending)));
+                            || primary_pending
+                            || transient_pending)));
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
