@@ -409,6 +409,20 @@ pub(super) fn has_non_plain_text_extra(spec: &TextSpec) -> bool {
         })
 }
 
+/// Like [`has_non_plain_text_extra`], but permits `LiveText` so unchanged single-line
+/// `LiveText` layouts carried across a rebuild are retained (wrapped `LiveText` remains
+/// excluded by [`wrapped_plain_eligible`]).
+#[inline]
+fn has_uncarryable_text_extra(spec: &TextSpec) -> bool {
+    spec.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .and_then(|r| r.extra.get())
+        .is_some_and(|e| {
+            e.positioned.is_some() || e.text_path.is_some() || e.advance_in.is_some()
+        })
+}
+
 /// Whether a wrapped `TextSpec` uses plain paragraph breaking (no `truncate`, `max_lines`,
 /// `by_line`, `live`, `text_columns`, `trailing_last_line`, or `line_widgets`).
 #[inline]
@@ -483,7 +497,7 @@ pub(super) fn can_keep_carried_layout(
         || spec.redacted
         || node.is_secure()
         || node.in_secure()
-        || has_non_plain_text_extra(spec)
+        || has_uncarryable_text_extra(spec)
         || !spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
     {
         return false;

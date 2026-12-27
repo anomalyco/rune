@@ -1,0 +1,1 @@
+- Runtime: carry unchanged single-line `LiveText` layouts across non-memo rebuilds (such as theme swaps) when the `LiveText` handle, `live_reflow` flag, style, shape key, and content match (#11790).

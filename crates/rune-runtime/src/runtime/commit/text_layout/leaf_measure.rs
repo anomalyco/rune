@@ -390,8 +390,8 @@ fn compute_layout_inner(
                 && nodes[i].elided.is_none()
                 && nodes[i].text_epoch() == epoch_before
             {
-                let can_reuse = if spec.cold.live.is_some() {
-                    !spec.cold.live_reflow
+                let can_reuse = if spec.cold.live.is_some() && !spec.cold.live_reflow {
+                    true
                 } else {
                     !is_input
                         && !node_secure
@@ -400,7 +400,7 @@ fn compute_layout_inner(
                 };
                 if can_reuse {
                     nodes[i].text_layout().filter(|l| {
-                        spec.cold.live.is_some()
+                        (spec.cold.live.is_some() && !spec.cold.live_reflow)
                             || match l {
                                 TextLayout::Single(_) => true,
                                 TextLayout::Custom(_) => text.has_measurer() && spec.spans.is_empty(),
