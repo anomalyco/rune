@@ -606,7 +606,22 @@ fn frame0_prefix_bootstrap_versioned_update_skips_full_key_scan_until_version_or
     rt.frame(1.0 / 60.0);
     assert_eq!(KEY_CALLS.get(), 0, "covered prefix window should make zero key calls");
 
-    // Bumping version hydrates and refreshes all keys cleanly.
+    // Bumping version with unchanged row count and keys (e.g. a theme swap) re-checks only the
+    // hydrated prefix instead of enumerating all 10,000 keys.
+    KEY_CALLS.set(0);
+    rt.update(|s, _| {
+        s.tick += 1;
+        s.version += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        KEY_CALLS.get() < 200,
+        "same-key version bump on prefix-bootstrapped list must stay O(prefix) (got {})",
+        KEY_CALLS.get(),
+    );
+    assert!(rt.commit.virtuals()["scroll/rows-prefix-ver"].has_unhydrated_prefix());
+
+    // Bumping version when prefix keys actually change hydrates and refreshes all keys cleanly.
     rt.update(|s, _| {
         s.prefix = "b";
         s.version += 1;

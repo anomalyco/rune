@@ -65,6 +65,17 @@ impl Measurement<'_> {
         let v = self.virtuals.get_mut(path).expect("inserted above");
         let target = if input.keys_trusted {
             input.prefix_target.filter(|&t| t > v.keys.len())?
+        } else if let Some(t) = input.prefix_target.filter(|&t| t > v.keys.len())
+            && input.frame0_prefix_cap.is_none()
+            && !input.restored
+            && !input.force_all
+            && input.has_version
+            && v.grid_cols == input.target_grid_cols
+            && v.grid_full_rows == *input.target_full_rows
+        {
+            let matched = input.probed_prefix.unwrap_or_else(|| input.rows.common_prefix_len(state, &v.keys));
+            if matched != v.keys.len() { return None; }
+            t
         } else if input.frame0_prefix_cap.is_none()
             && !input.restored
             && !input.force_all
@@ -495,7 +506,7 @@ impl Measurement<'_> {
             && source.is_some_and(|rows| v.keys.len() < rows.count);
         v.prefix_bootstrap = if prefix_bootstrapped && let Some(rows) = source {
             Some(prefix::build_prefix_bootstrap(
-                v, rows, state, estimate, el.cold.virtual_rows_append_only, prev_prefix_total, prev_append_probes,
+                v, rows, state, estimate, el.cold.virtual_rows_append_only, prev_prefix_total, prev_append_probes.filter(|_| version == prev_version),
             ))
         } else {
             None
