@@ -148,6 +148,7 @@ fn sample_entry(primary: bool, id: u64) -> Option<IslandMemory> {
         })
         .ok()??;
     let rc = weak.upgrade()?;
+    let _web_turn = rune_window::platform::web::enter_web_external_turn();
     let Ok(mut guard) = rc.try_borrow_mut() else {
         return fallback;
     };
