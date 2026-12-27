@@ -130,8 +130,8 @@ impl TextSystem {
     ) -> Option<std::time::Duration> {
         // A subpixel mode draws grayscale until the renderer can blend by channel, and after it
         // says it can't.
-        let requested = self.raster.requested;
-        if requested.lcd() && requested.drawn(self.raster.lcd_ok(&self.atlas)) != self.smoothing {
+        if self.raster.has_pending_smoothing_change(&self.atlas, self.smoothing) {
+            let requested = self.raster.requested;
             self.set_font_smoothing(requested);
         }
         self.atlas

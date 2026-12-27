@@ -397,6 +397,33 @@ impl PaintNodeBoxInner for RuntimeCore {
             });
         #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
         let ca_caret_eligible = false;
+        let eff_smoothing = self.tree.node(i).vis.cold.rare_extra_get()
+            .and_then(|e| e.font_smoothing)
+            .or_else(|| pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).font_smoothing);
+        let saved_smoothing = eff_smoothing.and_then(|mode| {
+            let n = self.tree.node(i);
+            if n.text_spec().is_none() && n.vis.grid.is_none() {
+                return None;
+            }
+            let prev_req = self.text.font_smoothing();
+            let prev_lcd = self.text.atlas.lcd;
+            let prev_lcd_wanted = self.text.atlas.lcd_wanted;
+            let allow_lcd = prev_lcd && !in_open_layer && !isolate && !in_cache;
+            let target = if mode == crate::text::FontSmoothing::System {
+                mode
+            } else {
+                mode.drawn(allow_lcd)
+            };
+            if target == prev_req && (allow_lcd || !prev_lcd) {
+                return None;
+            }
+            self.text.set_font_smoothing(target);
+            if !allow_lcd && self.text.atlas.lcd {
+                let gray = self.text.smoothing.drawn(false);
+                self.text.set_font_smoothing(gray);
+            }
+            Some((prev_req, prev_lcd, prev_lcd_wanted))
+        });
         let text_start = paint_content::paint_content_with(
             self,
             i,
@@ -449,8 +476,14 @@ impl PaintNodeBoxInner for RuntimeCore {
             mark_ranges,
             glyph_count,
         );
+        if let Some((prev_req, prev_lcd, prev_lcd_wanted)) = saved_smoothing {
+            self.text.set_font_smoothing(prev_req);
+            self.text.atlas.lcd = prev_lcd;
+            self.text.atlas.lcd_wanted = prev_lcd_wanted;
+        }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         if let Some(ts) = text_start
+            && eff_smoothing.is_none()
             && !recorded_plain_rect
             && press_to.is_none()
             && !turned && cover.is_none() && !isolate && !in_cache && !skip_paint && !in_open_layer

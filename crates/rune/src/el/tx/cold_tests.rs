@@ -128,7 +128,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 21] = [
+    let others: [(&str, Ask); 22] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
         ("defer_hover_enter", |tx| tx.defer_hover_enter(std::time::Duration::from_millis(50))),
         ("forward_wheel_to", |tx| tx.forward_wheel_to("list")),
@@ -149,6 +149,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("set_srgb_blend", |tx| tx.set_srgb_blend(false)),
         ("set_animated_images_paused", |tx| tx.set_animated_images_paused(true)),
         ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
+        ("set_text_tuning", |tx| tx.set_text_tuning(crate::text::TextTuning::new().gamma(1.2, 0.7))),
         ("set_wheel_glide", |tx| tx.set_wheel_glide(false)),
         ("set_wheel_curve", |tx| tx.set_wheel_curve(crate::WheelCurve::FastStart)),
         ("set_trackpad_momentum", |tx| tx.set_trackpad_momentum(false)),

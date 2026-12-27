@@ -444,6 +444,7 @@ pub use crate::positioned::PositionedText;
 #[doc(hidden)]
 pub use crate::raster::coretext_match;
 pub use crate::raster::coretext_match::FontSmoothing;
+pub use crate::raster::coretext_match::TextTuning;
 #[doc(hidden)]
 pub use crate::raster::effects::GlyphEffect;
 pub use crate::raster::macos::mask::MaskPlacement;
@@ -453,6 +454,7 @@ pub use crate::raster::macos::smoothing::ApplePipeline;
 #[doc(hidden)]
 pub use crate::raster::subpixel;
 pub use crate::raster::subpixel::SubpixelOrder;
+pub use crate::raster::subpixel::system_font_smoothing;
 pub use crate::raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use crate::raster::support::note_dual_source;

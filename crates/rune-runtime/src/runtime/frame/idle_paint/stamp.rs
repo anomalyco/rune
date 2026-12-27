@@ -145,6 +145,7 @@ impl RuntimeCore {
         (
             self.time_scale.to_bits(),
             self.text.font_smoothing(),
+            self.text.text_tuning().key_bits(),
             self.host.page.is_some(),
             self.images.animated_images_paused(),
             self.host.system_invert_colors,

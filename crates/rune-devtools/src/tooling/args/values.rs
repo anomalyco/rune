@@ -213,7 +213,7 @@ fn parse_dimensions(flag: &str, v: &str) -> Result<(f32, f32), String> {
 #[doc(hidden)] pub fn parse_font_smoothing(v: &str) -> Result<crate::FontSmoothing, String> {
     use crate::FontSmoothing as Fs;
     const TABLE: &[(&str, Fs)] = &[
-        ("on", Fs::On), ("off", Fs::Off), ("windfoil", Fs::Windfoil),
+        ("system", Fs::System), ("on", Fs::On), ("off", Fs::Off), ("windfoil", Fs::Windfoil),
         ("windfoil-chromium", Fs::WindfoilChromium), ("windfoilchromium", Fs::WindfoilChromium),
         ("windfoil-rgb", Fs::WindfoilRgb), ("windfoilrgb", Fs::WindfoilRgb),
         ("slug", Fs::Slug), ("hinted-gpu", Fs::HintedGpu), ("hintedgpu", Fs::HintedGpu),
@@ -226,7 +226,7 @@ fn parse_dimensions(flag: &str, v: &str) -> Result<(f32, f32), String> {
         .find_map(|&(name, mode)| s.eq_ignore_ascii_case(name).then_some(mode))
         .ok_or_else(|| {
             flag_err(format_args!(
-                "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
+                "--font-smoothing is system, on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
             ))
         })
 }

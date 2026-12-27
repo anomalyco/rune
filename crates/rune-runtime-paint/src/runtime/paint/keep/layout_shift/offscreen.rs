@@ -169,6 +169,7 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
         && pcold.brightness == 1.0
         && pcold.color_matrix.is_none()
         && !pcold.smart_invert_exempt
+        && pcold.font_smoothing.is_none()
         && pcold.cover == [0.0; 2]
         && pcold.pressed == 0.0
         && pcold.press_to.is_none()

@@ -82,6 +82,7 @@ impl VisualRareExtra {
             launch_fill, hold_landing, row_face, adaptive_stream, press_color, hover_border,
             press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale,
             hover_radius, group_radius, brightness_motion, color_matrix, ignores_invert_colors,
+            font_smoothing,
             blend_mode, layer_filter, layer_mips, layer_isolated, paint_contain, motion_snaps, reflow_motion,
             glide_wrap, reflow_turn, hairline, growth_card, paint_alpha, blur, rotate, rotate_y,
             rotate_x, perspective, perspective_origin, slant, affine, transform_3d, mask, motion_blur, mark,
@@ -118,6 +119,7 @@ impl VisualRareExtra {
             && hover_scale.is_none() && group_scale.is_none() && hover_radius.is_none()
             && group_radius.is_none() && brightness_motion.is_none() && color_matrix.is_none()
             && ignores_invert_colors.is_none()
+            && font_smoothing.is_none()
             && *blend_mode == crate::blend_mode::BlendMode::Normal
             && *layer_filter == crate::LayerFilter::Linear && !*layer_mips && !*layer_isolated
             && paint_contain.is_none() && !*motion_snaps && !*reflow_motion && !*glide_wrap

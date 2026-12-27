@@ -81,7 +81,7 @@ pub use positioned::PositionedText;
 pub use positioned::{PositionedA11yChunk, PositionedA11yLines};
 #[doc(hidden)]
 pub use raster::GlyphEffect;
-pub use raster::{ApplePipeline, FontSmoothing, SmoothingSupport, SubpixelOrder};
+pub use raster::{ApplePipeline, FontSmoothing, SmoothingSupport, SubpixelOrder, TextTuning};
 pub use rune_core::Affinity;
 pub use rune_motion::{AnimLoop, AnimPlayback, AnimRate, PlaybackClock, PlaybackSample};
 pub use segmenter::word_ends;

@@ -155,6 +155,12 @@ impl OverlayCore {
                     rt.sync_windows_tablet_mode_if_changed();
                     rt.sync_windows_languages_if_changed();
                     rt.sync_windows_hour_cycle_if_changed();
+                    if rt.sync_system_font_smoothing_if_changed()
+                        && rt.text.respect_user_font_smoothing()
+                        && rt.text.atlas.lcd_wanted
+                    {
+                        rt.set_detected_subpixel_order(crate::text::subpixel::system_order());
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 {

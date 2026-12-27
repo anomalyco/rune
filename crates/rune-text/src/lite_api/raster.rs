@@ -2,7 +2,7 @@
 
 pub use rune_paint::atlas::{note_dual_source, with_dual_source_for_test};
 pub use rune_text_types::raster::{
-    ApplePipeline, GlyphEffect, MaskPlacement, SmoothingInk, SmoothingSupport,
+    ApplePipeline, GlyphEffect, MaskPlacement, SmoothingInk, SmoothingSupport, TextTuning,
 };
 
 /// Inert stub when `text-full` is disabled; always returns `None`.
@@ -21,7 +21,7 @@ pub fn smoothed_glyph(
 
 #[doc(hidden)]
 pub mod coretext_match {
-    pub use rune_text_types::raster::{FontSmoothing, user_font_smoothing_queried};
+    pub use rune_text_types::raster::{FontSmoothing, TextTuning, user_font_smoothing_queried};
 }
 
 pub use coretext_match::FontSmoothing;
@@ -56,6 +56,33 @@ pub mod subpixel {
     #[inline]
     pub fn refresh_system_order() -> SubpixelOrder {
         SubpixelOrder::Flat
+    }
+
+    #[inline]
+    pub fn system_font_smoothing() -> super::FontSmoothing {
+        super::FontSmoothing::Off
+    }
+
+    #[inline]
+    pub fn refresh_system_font_smoothing() -> super::FontSmoothing {
+        super::FontSmoothing::Off
+    }
+
+    #[inline]
+    pub fn notify_system_font_smoothing_change() {}
+
+    #[inline]
+    pub fn system_font_smoothing_gen() -> u64 {
+        0
+    }
+
+    #[inline]
+    pub const fn from_windows_font_smoothing(enabled: bool, smoothing_type: u32) -> super::FontSmoothing {
+        if enabled && smoothing_type == WINDOWS_SMOOTHING_CLEARTYPE {
+            super::FontSmoothing::ClearType
+        } else {
+            super::FontSmoothing::DirectWrite
+        }
     }
 
     pub fn swap_lcd_bgr(mask: &mut [u8]) {

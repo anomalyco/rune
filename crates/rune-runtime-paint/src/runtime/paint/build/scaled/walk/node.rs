@@ -423,6 +423,9 @@ impl PaintIsolatedNodeWith for RuntimeCore {
             (None, None, [0.0; 4])
         };
 
+        let eff_font_smoothing = self.tree.node(i).vis.cold.rare_extra_get()
+            .and_then(|e| e.font_smoothing)
+            .or(pcold_ref.font_smoothing);
         let (eff_brightness, smart_invert_exempt, eff_color_matrix) = {
             let n = self.tree.node(i);
             let store = self.scene.store();
@@ -565,6 +568,7 @@ impl PaintIsolatedNodeWith for RuntimeCore {
             && eff_brightness == 1.0
             && eff_color_matrix.is_none()
             && !smart_invert_exempt
+            && eff_font_smoothing.is_none()
             && cover_offset == [0.0; 2]
             && pressed == 0.0
             && press_to.is_none()
@@ -577,7 +581,7 @@ impl PaintIsolatedNodeWith for RuntimeCore {
             super::cold::store_non_default_isolated_inh_cold(&mut self.paint, &mut next_rigid, super::cold::IsolatedInhColdCtx {
                 pcold_ref, parent_cold: if is_sub_root { 0 } else { parent_cold }, base_clip_id, paint_contain,
                 full_clip, clip, kids_fade, hit_fade, hit_origin, fade, fade_origin, rounded, outer, anchor,
-                anchor_to, blur, eff_brightness, eff_color_matrix, smart_invert_exempt, cover_offset, pressed,
+                anchor_to, blur, eff_brightness, eff_color_matrix, smart_invert_exempt, eff_font_smoothing, cover_offset, pressed,
                 press_to, screen_units,
             })
         };

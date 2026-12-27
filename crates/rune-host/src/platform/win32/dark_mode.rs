@@ -374,10 +374,45 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
     ensure_theme_refresh_hook();
 }
 
+/// Whether a `WM_SETTINGCHANGE` broadcast can change Windows font smoothing or ClearType
+/// subpixel geometry (from `SystemParametersInfoW` or the ClearType Text Tuner).
+#[doc(hidden)] pub fn is_font_smoothing_setting_change(
+    wparam: usize,
+    area_utf16: Option<&[u16]>,
+) -> bool {
+    const SPI_SETFONTSMOOTHING: usize = 0x004B;
+    const SPI_SETFONTSMOOTHINGTYPE: usize = 0x200B;
+    const SPI_SETFONTSMOOTHINGCONTRAST: usize = 0x200D;
+    const SPI_SETFONTSMOOTHINGORIENTATION: usize = 0x2013;
+    if matches!(
+        wparam,
+        SPI_SETFONTSMOOTHING
+            | SPI_SETFONTSMOOTHINGTYPE
+            | SPI_SETFONTSMOOTHINGCONTRAST
+            | SPI_SETFONTSMOOTHINGORIENTATION
+    ) {
+        return true;
+    }
+    if wparam != 0 {
+        return false;
+    }
+    match area_utf16 {
+        None | Some([]) => true,
+        Some(units) => {
+            const WINDOW_METRICS: &[u8] = b"WindowMetrics";
+            units.len() == WINDOW_METRICS.len()
+                && units
+                    .iter()
+                    .zip(WINDOW_METRICS)
+                    .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+        }
+    }
+}
+
 fn on_system_settings_change(
     hwnd: isize,
     message: u32,
-    _wparam: usize,
+    wparam: usize,
     area_utf16: Option<&[u16]>,
     run_theme_check: &mut dyn FnMut(),
 ) {
@@ -385,6 +420,10 @@ fn on_system_settings_change(
     if message == WM_SETTINGCHANGE {
         crate::platform::scroll_bars::notify_wm_setting_change();
         crate::runtime::invalidate_windows_wheel_spi_cache();
+        if is_font_smoothing_setting_change(wparam, area_utf16) {
+            crate::text::subpixel::notify_system_font_smoothing_change();
+            super::paint_wake::request_internal_paint(hwnd as HWND);
+        }
         super::touch_input::on_wm_setting_change(hwnd as HWND, area_utf16);
     }
     #[cfg(feature = "windows-system-material")]

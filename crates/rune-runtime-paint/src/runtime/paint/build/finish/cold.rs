@@ -31,6 +31,7 @@ use super::*;
     #[doc(hidden)] pub eff_brightness: f32,
     #[doc(hidden)] pub eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
     #[doc(hidden)] pub smart_invert_exempt: bool,
+    #[doc(hidden)] pub eff_font_smoothing: Option<crate::text::FontSmoothing>,
     #[doc(hidden)] pub cover_offset: [f32; 2],
     #[doc(hidden)] pub pressed: f32,
     #[doc(hidden)] pub press_to: Option<Color>,
@@ -626,6 +627,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
         next_cold.brightness = a.eff_brightness;
         next_cold.color_matrix = a.eff_color_matrix;
         next_cold.smart_invert_exempt = a.smart_invert_exempt;
+        next_cold.font_smoothing = a.eff_font_smoothing;
         next_cold.cover = a.cover_offset;
         next_cold.pressed = a.pressed;
         next_cold.press_to = a.press_to;

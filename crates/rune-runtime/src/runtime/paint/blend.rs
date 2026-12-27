@@ -139,6 +139,30 @@ impl RuntimeCore {
         self.text.font_smoothing()
     }
 
+    /// Overrides numeric text raster tuning (dilation weight, coverage gamma, and DirectWrite
+    /// contrast) layered on top of [`Self::font_smoothing`] from the next frame.
+    pub fn set_text_tuning(&mut self, tuning: crate::text::TextTuning) {
+        if self.text.set_text_tuning(tuning) {
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Active numeric text raster tuning overrides.
+    pub fn text_tuning(&self) -> crate::text::TextTuning {
+        self.text.text_tuning()
+    }
+
+    /// Re-resolves [`FontSmoothing::System`] when the host OS font-smoothing generation changed
+    /// (Windows `WM_SETTINGCHANGE`). Returns `true` when the generation advanced so the host can
+    /// also refresh per-monitor subpixel order.
+    #[doc(hidden)] pub fn sync_system_font_smoothing_if_changed(&mut self) -> bool {
+        let (gen_changed, mode_changed) = self.text.sync_system_font_smoothing_if_changed();
+        if mode_changed {
+            self.commit.dirty = true;
+        }
+        gen_changed
+    }
+
     /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
     /// per-pixel outlines (`Emit::Outline`). Defaults to `true`; low-fill-rate GPU hosts set this
     /// to `false` so fixed-scale glides stay on cached atlas quads (`Emit::Atlas` / `TextQuads`)

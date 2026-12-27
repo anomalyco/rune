@@ -230,6 +230,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             (
                 self.paint.srgb_blend,
                 self.text.smoothing,
+                self.text.text_tuning().key_bits(),
                 self.text.families(),
                 crate::text::icon::swap_id(),
                 self.host.system_reduced_transparency,

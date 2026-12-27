@@ -730,6 +730,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
                 }, crate::runtime::paint::content::SelRanges::Sorted(crate::runtime::selectable::SortedSelectionRanges::EMPTY))
             } else { (None, None, [0.0; 4]) };
             let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
+            let eff_font_smoothing = self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.font_smoothing).or(pcold.font_smoothing);
             if first_instance < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
             if (eff_brightness - 1.0).abs() > 1e-6 { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
             if let Some(matrix) = eff_color_matrix { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
@@ -745,6 +746,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             let mut next_cold = pcold;
             (next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (hit_fade, hit_origin, fade, fade_origin);
             (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units, next_cold.brightness, next_cold.color_matrix, next_cold.smart_invert_exempt) = (rounded, anchor, anchor_to, blur, screen_units, eff_brightness, eff_color_matrix, smart_invert_exempt);
+            next_cold.font_smoothing = eff_font_smoothing;
             let clip_id = self.paint.store_inh_clips(if is_root { inh::CLIP_DEFAULT } else { parent_clip_id }, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
             let mod_id = self.paint.store_inh_mod(if is_root { 0 } else { pinh.mod_id }, inh::InhMod { paint_opacity: o, hit_opacity: 0.0, scale: sc, group: 0.0, mark: 0, turn: turn_index });

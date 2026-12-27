@@ -21,7 +21,7 @@ use super::locales::Language;
 use super::measurer::TextMeasurer;
 use super::outline::{Emit, PathEffect};
 use super::paragraphs::{ParagraphLayout, TextLayout};
-use super::raster::{ApplePipeline, FontSmoothing, GlyphEffect, SubpixelOrder};
+use super::raster::{ApplePipeline, FontSmoothing, GlyphEffect, SubpixelOrder, TextTuning};
 use super::span::{ColorSpan, Span};
 
 #[derive(Clone, Default)]
@@ -106,6 +106,7 @@ pub struct TextSystem {
     pub rebroken: u32,
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
+    tuning: TextTuning,
     pub(super) dynamic_icons: DynamicIconCache,
     pub(super) empty_layout: Rc<BrokenParagraph>,
     #[cfg(feature = "text-system-core")]
@@ -144,6 +145,7 @@ impl TextSystem {
             shaped: 0,
             rebroken: 0,
             smoothing: FontSmoothing::Off,
+            tuning: TextTuning::DEFAULT,
             dynamic_icons: DynamicIconCache::default(),
             empty_layout: Rc::new(BrokenParagraph::empty()),
             #[cfg(feature = "text-system-core")]
@@ -404,6 +406,15 @@ impl TextSystem {
     pub fn direct_write(&mut self) -> bool { false }
     pub fn font_smoothing(&self) -> FontSmoothing { self.smoothing }
     pub fn set_font_smoothing(&mut self, mode: FontSmoothing) { self.smoothing = mode; }
+    pub fn text_tuning(&self) -> TextTuning { self.tuning }
+    pub fn set_text_tuning(&mut self, tuning: TextTuning) -> bool {
+        let next = tuning.sanitized();
+        let changed = self.tuning.key_bits() != next.key_bits();
+        self.tuning = next;
+        changed
+    }
+    #[doc(hidden)]
+    pub fn sync_system_font_smoothing_if_changed(&mut self) -> (bool, bool) { (false, false) }
     pub fn outline_gliding(&self) -> bool { self.outline_gliding }
     pub fn set_outline_gliding(&mut self, enabled: bool) -> bool {
         let changed = self.outline_gliding != enabled;

@@ -309,6 +309,8 @@ tx_cold_fields! {
             animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.
             font_smoothing: Option<crate::text::FontSmoothing>,
+            /// `Tx::set_text_tuning`.
+            text_tuning: Option<crate::text::TextTuning>,
             /// `Tx::set_wheel_glide`.
             wheel_glide: Option<bool>,
             /// `Tx::set_wheel_curve`.

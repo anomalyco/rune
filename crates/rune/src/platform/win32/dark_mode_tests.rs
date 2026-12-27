@@ -23,6 +23,23 @@ fn color_policy_refresh_matches_immersive_color_set_and_generic_broadcast() {
 }
 
 #[test]
+fn font_smoothing_setting_change_matches_spi_and_generic_broadcasts() {
+    for spi in [0x004Busize, 0x200B, 0x200D, 0x2013] {
+        assert!(is_font_smoothing_setting_change(spi, None), "SPI {spi:#x}");
+    }
+    assert!(is_font_smoothing_setting_change(0, None));
+    assert!(is_font_smoothing_setting_change(0, Some(&[])));
+    assert!(is_font_smoothing_setting_change(0, Some(&utf16("WindowMetrics"))));
+    assert!(is_font_smoothing_setting_change(0, Some(&utf16("windowmetrics"))));
+
+    // Unrelated SPI actions and named areas are ignored.
+    assert!(!is_font_smoothing_setting_change(0x002F, None)); // SPI_SETWORKAREA
+    for other in ["Environment", "Intl", "ImmersiveColorSet", "Policy"] {
+        assert!(!is_font_smoothing_setting_change(0, Some(&utf16(other))), "{other}");
+    }
+}
+
+#[test]
 fn setting_change_seam_refreshes_uxtheme_before_winit_reads_theme() {
     // Models uxtheme's process-cached ShouldAppsUseDarkMode: returns cached_dark until
     // RefreshImmersiveColorPolicyState copies registry_dark into cached_dark.

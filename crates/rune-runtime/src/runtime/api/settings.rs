@@ -157,6 +157,9 @@ impl<S: 'static> Runtime<S> {
         pub fn reveal_fps() -> f32;
         pub fn fade_stops() -> [f32; 2];
         pub fn font_smoothing() -> crate::FontSmoothing;
+        /// Active numeric text raster tuning overrides layered on top of
+        /// [`Self::font_smoothing`].
+        pub fn text_tuning() -> crate::text::TextTuning;
         /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
         /// outlines (`true` by default; `false` on low-fill-rate GPUs).
         pub fn outline_gliding() -> bool;
@@ -567,6 +570,9 @@ impl<S: 'static> Runtime<S> {
         /// ```
         pub fn set_reveal_fps(fps: f32);
         pub fn set_font_smoothing(mode: crate::FontSmoothing);
+        /// Overrides numeric text raster tuning (dilation weight, coverage gamma, and DirectWrite
+        /// contrast) layered on top of [`Self::font_smoothing`] from the next frame.
+        pub fn set_text_tuning(tuning: crate::text::TextTuning);
         /// Controls whether fixed-scale translation/scroll glides may switch Windfoil text to
         /// per-pixel outlines (`true` by default). Setting this to `false` keeps fixed-scale glides
         /// on cached atlas quads while actual scale animations still emit per-pixel outlines.

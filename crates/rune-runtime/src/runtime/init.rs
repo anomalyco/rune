@@ -115,6 +115,7 @@ impl RuntimeCore {
             text_drag_and_drop,
             srgb_blend,
             font_smoothing,
+            text_tuning,
             respect_user_font_smoothing,
             emoji_family,
             script_fallbacks,
@@ -149,6 +150,7 @@ impl RuntimeCore {
         self.set_srgb_blend(srgb_blend);
         self.set_respect_user_font_smoothing(respect_user_font_smoothing);
         self.set_font_smoothing(font_smoothing);
+        self.set_text_tuning(text_tuning);
         if let Some(emoji) = emoji_family {
             self.set_emoji_family(Some(&emoji));
         }

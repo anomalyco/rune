@@ -215,6 +215,10 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
             None => h.write_u8(0),
         }
         h.write_u8(u8::from(c.smart_invert_exempt));
+        match c.font_smoothing {
+            Some(mode) => { h.write_u8(1); std::hash::Hash::hash(&mode, &mut h); }
+            None => h.write_u8(0),
+        }
         hash_f32s(&mut h, &[c.still.0]);
         hash_f32s(&mut h, &c.still.1);
         hash_f32s(&mut h, &c.still.2);

@@ -344,6 +344,15 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Optional numeric overrides (dilation weight, coverage gamma, and DirectWrite contrast)
+    /// layered on top of this app's [`FontSmoothing`](crate::FontSmoothing) mode (see
+    /// [`TextTuning`](crate::text::TextTuning)). `Tx::set_text_tuning` adjusts them at run time.
+    #[inline]
+    pub fn text_tuning(mut self, tuning: crate::text::TextTuning) -> Self {
+        self.runtime.text_tuning = tuning;
+        self
+    }
+
     /// Opt-in preferred colour emoji font family (or comma-separated CSS family list) tried first
     /// for emoji graphemes (`Emoji_Presentation`, `U+FE0F`, ZWJ sequences, keycaps, skin tones,
     /// and regional-indicator flags) across every text slot (`Family::Sans`, `Family::Mono`,

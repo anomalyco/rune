@@ -5,7 +5,7 @@
 use rune_core::color::{Color, srgb_decode, srgb_encode};
 
 /// Chromium's `SK_GAMMA_CONTRAST` on Windows.
-const CONTRAST: f32 = 1.0;
+pub const DEFAULT_CONTRAST: f32 = 1.0;
 
 /// The luminance bucket (0–7) of text drawn in `c`, as Skia picks a grayscale mask's table:
 /// Rec. 709 luma of the 8-bit sRGB colour, top three bits. Alpha plays no part.
@@ -17,11 +17,16 @@ pub fn bucket(c: Color) -> u8 {
 
 /// The coverage table of luminance `bucket` (`SkTMaskGamma_build_correcting_lut`).
 pub fn table(bucket: u8) -> [u8; 256] {
+    table_with_contrast(bucket, DEFAULT_CONTRAST)
+}
+
+/// The coverage table of luminance `bucket` with an explicit Skia mask `contrast`.
+pub fn table_with_contrast(bucket: u8, contrast: f32) -> [u8; 256] {
     let src = scale255(bucket) as f32 / 255.0;
     let dst = 1.0 - src;
     let (lin_src, lin_dst) = (srgb_decode(src), srgb_decode(dst));
     // The contrast tapers to nothing as the text approaches white.
-    let contrast = CONTRAST * lin_dst;
+    let contrast = contrast * lin_dst;
     std::array::from_fn(|i| {
         let raw = i as f32 / 255.0;
         let a = raw + (1.0 - raw) * contrast * raw;

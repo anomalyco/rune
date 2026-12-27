@@ -128,7 +128,11 @@ impl Host {
         if windows_tablet_changed && crate::platform::win32::touch_input::system_tablet_mode() {
             self.note_windows_tablet_mode();
         }
-        if self.app.rt().text.needs_subpixel_detection() {
+        #[cfg(target_os = "windows")]
+        let font_smoothing_gen_changed = self.app.rt_mut().sync_system_font_smoothing_if_changed();
+        #[cfg(not(target_os = "windows"))]
+        let font_smoothing_gen_changed = false;
+        if font_smoothing_gen_changed || self.app.rt().text.needs_subpixel_detection() {
             self.sync_subpixel_order();
         }
         #[cfg(target_os = "linux")]

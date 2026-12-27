@@ -237,9 +237,10 @@ pub use paragraphs::{
 pub use positioned::{PositionedA11yChunk, PositionedA11yLines, PositionedText};
 pub use raster::{
     ApplePipeline, FontSmoothing, GlyphEffect, MaskPlacement, SmoothingInk, SmoothingSupport,
-    SubpixelOrder, coretext_match, smoothed_glyph,
+    SubpixelOrder, TextTuning, coretext_match, smoothed_glyph,
     note_dual_source, subpixel, with_dual_source_for_test,
 };
+pub use raster::subpixel::system_font_smoothing;
 pub use rune_core::Affinity;
 pub use rune_motion::{AnimLoop, AnimPlayback, AnimRate, PlaybackClock, PlaybackSample};
 #[doc(hidden)]

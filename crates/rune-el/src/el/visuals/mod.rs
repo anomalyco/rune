@@ -6,6 +6,7 @@ use super::*;
 mod blend_mode;
 mod color_filter;
 #[doc(hidden)] pub mod dot_cycle;
+mod font_smoothing;
 mod image;
 mod interaction;
 mod layer_filter;
