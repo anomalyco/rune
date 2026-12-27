@@ -682,7 +682,15 @@ impl VulkanDevice {
                 "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device",
             ));
         }
-        if let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants) {
+        let props = &self.shared.physical_properties;
+        let bypass_builtin = super::spv_entry::needs_builtin_spv_bypass(
+            props.vendor_id,
+            props.device_id,
+            props.driver_version,
+        );
+        if !bypass_builtin
+            && let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants)
+        {
             return Ok(VulkanShaderModule::from_spv(&self.shared, words)?);
         }
         #[cfg(feature = "wgsl-compiler")]
