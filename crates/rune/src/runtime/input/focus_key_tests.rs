@@ -609,11 +609,9 @@ fn keyboard_focus_only_stays_reachable_by_tab_modal_and_a11y() {
     assert_eq!(focused_key(&rt).as_deref(), Some("kbd-only"), "AccessKit Action::Focus focuses keyboard_focus_only");
 
     // 3. Disabled and inert keyboard_focus_only controls cannot be focused or pressed.
-    let inert_node = find_by_key(&tree, "inert-btn").expect("inert-btn in a11y tree");
-    let inert_actions: Vec<&str> = inert_node["actions"].as_array().map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str()).collect());
-    assert!(!inert_actions.contains(&"focus"), "inert element must not advertise focus action");
-    let (inert_id, _) = ak_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("inert-btn")).unwrap();
-    assert!(!rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: *inert_id, data: None }));
+    assert!(find_by_key(&tree, "inert-btn").is_none(), "inert element must be omitted from a11y tree");
+    assert!(!ak_tree.nodes.iter().any(|(_, n)| n.author_id() == Some("inert-btn")), "inert element must be omitted from AccessKit tree");
+    assert!(!rt.accessibility_action("inert-btn", Ak::Focus, None), "inert element must refuse Action::Focus");
     let before = rt.state.pressed.len();
     click_key(&mut rt, "inert-btn");
     assert_eq!(rt.state.pressed.len(), before, "inert click does not fire on_press");

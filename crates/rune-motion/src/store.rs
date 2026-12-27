@@ -469,7 +469,7 @@ impl AnimationStore {
     }
 
     #[inline]
-    fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
+    pub(crate) fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
         self.any_touch_seq = self.any_touch_seq.wrapping_add(1);
         let keep = match self.touch_filter {
             Some(f) => f(prop_id),

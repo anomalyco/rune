@@ -26,7 +26,7 @@ fn map_key_with_mods(windows: bool, key: &WKey, mods: Mods) -> Option<KeyEvent> 
             Key::Command(c.chars().next()?.to_ascii_lowercase())
         }
         WKey::Character(c) => Key::Text(c.as_str().to_owned()),
-        WKey::Dead(Some(c)) if !c.is_control() => Key::Dead(*c),
+        WKey::Dead(Some(c)) if !c.is_control() && mods.alt && !mods.ctrl && !mods.cmd => Key::Dead(*c),
         _ => return None,
     };
     Some(KeyEvent { key, mods })
