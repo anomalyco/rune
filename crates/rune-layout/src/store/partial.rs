@@ -149,7 +149,7 @@ impl FullCommitUndo {
 ///
 /// Allocates zero heap bytes when never used (all `Vec`s start empty).
 #[derive(Debug, Clone, Default)]
-pub(super) struct PartialCommitLog {
+pub(crate) struct PartialCommitLog {
     pub(super) saved_commit_gen: u32,
     pub(super) commit_gen_wrapped: bool,
     pub(super) saved_prev_live: usize,

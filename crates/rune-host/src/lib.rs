@@ -86,17 +86,17 @@ pub mod window;
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use input::cursor;
+pub use input::cursor;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use quit::relaunch;
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_core::cold;
+pub use rune_core::cold;
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub(crate) use rune_image::pixels;
+pub use rune_image::pixels;
 #[cfg(feature = "media")]
 #[doc(hidden)]
 #[allow(unused_imports)]
