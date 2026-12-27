@@ -487,7 +487,7 @@ fn system_pingfang_ui_and_hidden_weights_increase_ink() {
 fn system_pingfang_smoothed_dark_text_is_lighter_than_white_text() {
     let mut faces = Faces::default();
     for path in discover_pingfang_paths() {
-        let Ok(blob) = crate::fonts::system_fonts::blobs::load_blob(&path) else {
+        let Some(blob) = crate::fonts::system_fonts::blobs::load_blob(&path) else {
             continue;
         };
         let count = rune_font::face_count(blob.as_ref()).unwrap_or(0);
@@ -502,7 +502,7 @@ fn system_pingfang_smoothed_dark_text_is_lighter_than_white_text() {
             let Some(gid) = cmap.map('中').map(|g| g.to_u16()).filter(|&g| g != 0) else {
                 continue;
             };
-            let raster = |smooth: bool, lum: u8| {
+            let mut raster = |smooth: bool, lum: u8| {
                 let HvglRaster::Bitmap(alpha, _) = rasterize_alpha(
                     &mut faces,
                     &Job {
