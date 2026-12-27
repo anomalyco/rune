@@ -145,7 +145,7 @@ fn fade_stops_bits(stops: [f32; 2]) -> [u32; 2] {
     /// Cached adapter-aware partial-damage percentage cap keyed by GPU device identity.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
-    #[doc(hidden)] pub most_pct_cache: Option<(crate::compose::DeviceKey, u32)>,
+    #[doc(hidden)] pub most_pct_cache: plan::AdapterDamageCap,
     #[doc(hidden)] pub scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub scroll: scroll::ScrollScratch,

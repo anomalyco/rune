@@ -275,6 +275,33 @@ impl Damage {
         MOST_PCT
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_partial_present(
+        &mut self,
+        _gpu: &crate::render::Gpu,
+        _rects: &[[i32; 4]],
+        _size: (u32, u32),
+        _format: rune_gpu::TextureFormat,
+    ) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_partial_draw(
+        &mut self,
+        _rects: &[[u32; 4]],
+        _size: (u32, u32),
+        _format: rune_gpu::TextureFormat,
+    ) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_whole_damage(&mut self) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_scroll_damage(&mut self) {}
+
     #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_and_scroll_hint_inline(
         &mut self,
