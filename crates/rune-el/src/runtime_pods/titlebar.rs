@@ -99,6 +99,9 @@ pub struct Caption {
     /// (`linux::SYSTEM_CORNER_RADIUS` while floating on Wayland; `0.0` when maximized, tiled,
     /// full screen, on X11, or on non-Linux platforms). Drives the 1 pt floating perimeter border.
     pub csd_radius: f32,
+    /// Whether the window currently holds keyboard focus; dims Rune's Linux/Wayland default system
+    /// headerbar title and window controls when `false` to match GNOME's inactive backdrop state.
+    pub focused: bool,
 }
 
 impl Caption {
@@ -115,6 +118,7 @@ impl Caption {
             edges: linux::Sides::NONE,
             system_bar: false,
             csd_radius: 0.0,
+            focused: true,
         }
     }
 

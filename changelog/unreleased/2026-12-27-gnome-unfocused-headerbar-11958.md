@@ -1,0 +1,1 @@
+- **Linux/Wayland: dim unfocused system headerbar (`rune-el`, `rune-host`, #11958).** Track keyboard focus on `Caption::focused` for Rune's default GPU system headerbar (synced from `Window::has_focus` on focus changes) and dim its title text and window controls to 50% alpha when unfocused, matching GNOME's inactive headerbar styling.

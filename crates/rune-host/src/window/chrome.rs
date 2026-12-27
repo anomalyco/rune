@@ -315,6 +315,9 @@ fn custom_frame(w: &Win, borderless: bool, decoration_mode: crate::DecorationMod
             Some(t) => linux_caption(t, layout, maximized, full_screen, resizable, wm),
             None => linux_system_caption(layout, maximized, full_screen, resizable, wm),
         };
+        if caption.system_bar {
+            caption.focused = w.window.has_focus();
+        }
         let tiled = wm.tiled_edges.unwrap_or_default();
         let csd_alpha = wayland
             && crate::window::surface::corners::surface_has_csd_alpha(w.config.alpha_mode);

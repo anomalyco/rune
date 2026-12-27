@@ -334,6 +334,7 @@ impl State {
             edges: crate::titlebar::linux::Sides::NONE,
             system_bar: false,
             csd_radius: 0.0,
+            focused: true,
         }
     }
 }
