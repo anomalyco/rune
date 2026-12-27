@@ -436,7 +436,7 @@ impl El {
         /// [`WordBreak::Normal`](crate::text::WordBreak::Normal)).
         ///
         /// [`WordBreak::KeepHangul`](crate::text::WordBreak::KeepHangul) keeps Hangul words (and
-        /// particles immediately following closing brackets or closing quotation marks) together
+        /// particles after closing brackets, closing quotation marks, or Hanja) together
         /// without changing Chinese or Japanese line breaks. Passing `Normal` avoids allocating
         /// cold text state on plain text.
         [fn(e)] word_break / set_word_break(mode: crate::text::WordBreak) => {

@@ -70,7 +70,7 @@ pub enum WordBreak {
     #[default]
     Normal,
     /// Keeps Hangul words together (treating Hangul as alphabetic per the UAX #14 LB27 note and
-    /// keeping particles attached after closing brackets and closing quotation marks) without
+    /// keeping particles attached after closing brackets, closing quotes, and Hanja) without
     /// changing Chinese or Japanese line breaks.
     KeepHangul,
 }
