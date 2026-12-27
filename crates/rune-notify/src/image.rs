@@ -6,19 +6,22 @@
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 use std::collections::{BTreeMap, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
-use std::fs::{self, OpenOptions};
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+mod temp;
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unused_imports)]
+pub(crate) use temp::materialize_temp_file;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use temp::{create_private_temp_dir_in, verify_private_dir};
 
 /// Maximum byte size accepted for an encoded notification image, local image file, or RGBA buffer
 /// (8 MiB).
@@ -30,10 +33,6 @@ pub const MAX_IMAGE_DIMENSION: u32 = 4096;
 /// Maximum length in bytes accepted for a local image path.
 const MAX_IMAGE_PATH_LEN: usize = 4096;
 
-/// Maximum number of private temporary attachment files retained on disk per process before the
-/// oldest file is pruned.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_TEMP_FILES: usize = 64;
 
 /// Entry threshold at which [`ExpiryTracker`] sweeps already-expired deadlines on `arm_at`.
 /// Active (unexpired) entries are never evicted.
@@ -521,77 +520,6 @@ pub(crate) fn read_validated_bytes(img: &NotificationImage) -> Option<(ImageForm
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(dead_code)]
-fn private_temp_dir() -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("rune-notify-img-{}", std::process::id()));
-    fs::create_dir_all(&dir).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).ok();
-    }
-    Some(dir)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(dead_code)]
-fn track_temp_file(path: PathBuf) {
-    static TRACKED: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
-    let ring = TRACKED.get_or_init(|| Mutex::new(VecDeque::new()));
-    let evicted = {
-        let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push_back(path);
-        let mut old = Vec::new();
-        while guard.len() > MAX_TEMP_FILES {
-            if let Some(p) = guard.pop_front() {
-                old.push(p);
-            }
-        }
-        old
-    };
-    for old in evicted {
-        fs::remove_file(old).ok();
-    }
-}
-
-/// Materializes any validated [`NotificationImage`] into a fresh private temporary file with a
-/// validated raster image extension, enforcing [`MAX_IMAGE_BYTES`] and bounded temp-file pruning.
-///
-/// Always copies local [`NotificationImage::Path`] inputs so OS APIs that move attachment files
-/// (such as Apple's `UNNotificationAttachment`) never mutate the caller's original file.
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(dead_code)]
-pub(crate) fn materialize_temp_file(img: &NotificationImage) -> Option<PathBuf> {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let (fmt, bytes) = read_validated_bytes(img)?;
-    let dir = private_temp_dir()?;
-    for _ in 0..4 {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("img-{seq}.{}", fmt.extension()));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
-            Ok(mut file) => {
-                if file.write_all(&bytes).is_ok() && file.flush().is_ok() {
-                    track_temp_file(path.clone());
-                    return Some(path);
-                }
-                drop(file);
-                fs::remove_file(&path).ok();
-                return None;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        }
-    }
-    None
-}
 
 /// Resolves a [`NotificationImage`] to a validated, existing local file path:
 /// - `Path(p)` is validated and verified on disk without copying;
