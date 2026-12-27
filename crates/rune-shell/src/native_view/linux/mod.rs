@@ -47,11 +47,13 @@
 //!   `wl_surface` so embedder-managed viewports never trigger protocol errors.
 //! - **Hide rather than misclip:** Core `wl_subsurface` has no visual pixel clipping or cutout
 //!   regions (`wl_region` only affects input, not pixels). Whenever a Wayland slot is unmounted,
-//!   behind a modal, partially clipped by a scroll view/ancestor/window edge, or intersected by
-//!   any non-modal occluder, Rune destroys its `wl_subsurface` (unmapping it immediately while
-//!   keeping its `wl_surface` and [`NativeView::in_window`](super::NativeView::in_window) live)
-//!   and sets an empty input region so no misclipped or clickable surface remains above Rune
-//!   content.
+//!   behind a modal, partially clipped by a scroll view/ancestor/window edge (unless the slot
+//!   opted into [`NativeView::set_self_clipped`](super::NativeView::set_self_clipped), in which
+//!   case Rune keeps it mapped at the visible clip origin with a clip-sized input `wl_region`
+//!   while the embedder crops its own buffer or `wp_viewport`), or intersected by any non-modal
+//!   occluder, Rune destroys its `wl_subsurface` (unmapping it immediately while keeping its
+//!   `wl_surface` and [`NativeView::in_window`](super::NativeView::in_window) live) and sets an
+//!   empty input region so no misclipped or clickable surface remains above Rune content.
 //! - **Occupied bit and focus handoff boundaries:** Core Wayland provides no client API to query
 //!   child subsurfaces or move `wl_keyboard` focus into a subsurface on Tab. Apps should declare
 //!   content via [`NativeView::set_occupied`](super::NativeView::set_occupied) for
@@ -63,6 +65,7 @@
 #[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod plan;
 #[doc(hidden)] pub mod rounded_clip;
+#[doc(hidden)] pub mod wayland_plan;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub mod backend;

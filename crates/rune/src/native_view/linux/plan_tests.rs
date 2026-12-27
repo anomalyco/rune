@@ -425,6 +425,7 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
             w: 160,
             h: 80,
             hit_enabled: true,
+            input_clip: None,
         })
     );
 
@@ -439,6 +440,7 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
             w: 160,
             h: 80,
             hit_enabled: false,
+            input_clip: None,
         })
     );
 
@@ -492,6 +494,107 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
     let WaylandSlotPlan::Visible(vis_state) = plan_wayland_slot(&clean, 2.0) else { unreachable!() };
     assert!(shown_matches_wayland_draws(&[vis_state], &[clean.clone(), occluded.clone()], 2.0));
     assert!(!shown_matches_wayland_draws(&[vis_state], &[inert], 2.0));
+}
+
+#[test]
+fn wayland_self_clipped_keeps_partial_clip_visible_and_clips_input_region() {
+    let slot = NativeView::new();
+    assert!(!slot.is_self_clipped());
+    slot.set_self_clipped(true);
+    assert!(slot.is_self_clipped());
+    assert!(!slot.is_backed(), "set_self_clipped must not fabricate a backing handle");
+
+    // Partial clip on top/left/right/bottom at 2x scale stays mapped at the visible clip origin
+    // with a matching surface-local input region `(0, 0, w, h)`.
+    for (clip_px, expected) in [
+        ([26.0, 48.0, 318.0, 160.0], (13, 24, 159, 80)), // left
+        ([24.0, 128.0, 320.0, 80.0], (12, 64, 160, 40)), // top (half scrolled off)
+        ([24.0, 48.0, 200.0, 160.0], (12, 24, 100, 80)), // right
+        ([24.0, 48.0, 320.0, 90.0], (12, 24, 160, 45)),  // bottom
+        ([0.0, 100.0, 400.0, 200.0], (12, 50, 160, 54)), // intersected against rect
+    ] {
+        let d = make_draw(&slot, [24.0, 48.0, 320.0, 160.0], Some(clip_px), 0.0, false, vec![]);
+        let (x, y, w, h) = expected;
+        assert_eq!(
+            plan_wayland_slot(&d, 2.0),
+            WaylandSlotPlan::Visible(WaylandAppliedState {
+                view_id: slot.id(),
+                x,
+                y,
+                w,
+                h,
+                hit_enabled: true,
+                input_clip: Some((w, h)),
+            })
+        );
+    }
+
+    // Unclipped self-clipped slot keeps `input_clip: None` (full surface).
+    let unclipped = make_draw(&slot, [24.0, 48.0, 320.0, 160.0], None, 0.0, false, vec![]);
+    assert_eq!(
+        plan_wayland_slot(&unclipped, 2.0),
+        WaylandSlotPlan::Visible(WaylandAppliedState {
+            view_id: slot.id(),
+            x: 12,
+            y: 24,
+            w: 160,
+            h: 80,
+            hit_enabled: true,
+            input_clip: None,
+        })
+    );
+
+    // `El::inert` still disables hit-testing while partially clipped.
+    let inert = make_draw(&slot, [24.0, 48.0, 320.0, 160.0], Some([24.0, 128.0, 320.0, 80.0]), 0.0, true, vec![]);
+    assert_eq!(
+        plan_wayland_slot(&inert, 2.0),
+        WaylandSlotPlan::Visible(WaylandAppliedState {
+            view_id: slot.id(),
+            x: 12,
+            y: 64,
+            w: 160,
+            h: 40,
+            hit_enabled: false,
+            input_clip: Some((160, 40)),
+        })
+    );
+
+    // An occluder overlapping only the clipped-away top half does not hide the visible bottom half.
+    let occ_clipped_away = make_draw(
+        &slot,
+        [24.0, 48.0, 320.0, 160.0],
+        Some([24.0, 128.0, 320.0, 80.0]),
+        0.0,
+        false,
+        vec![occ([24.0, 48.0, 100.0, 60.0])],
+    );
+    assert!(matches!(plan_wayland_slot(&occ_clipped_away, 2.0), WaylandSlotPlan::Visible(_)));
+
+    // An occluder overlapping the visible portion still hides until the overlay closes.
+    let occ_visible = make_draw(
+        &slot,
+        [24.0, 48.0, 320.0, 160.0],
+        Some([24.0, 128.0, 320.0, 80.0]),
+        0.0,
+        false,
+        vec![occ([40.0, 140.0, 40.0, 40.0])],
+    );
+    assert_eq!(plan_wayland_slot(&occ_visible, 2.0), WaylandSlotPlan::Hidden(WaylandHideReason::Occluded));
+
+    // Zero-area, disjoint, or non-finite clips collapse to `EmptyRect`.
+    for bad in [[24.0, 48.0, 0.0, 80.0], [500.0, 48.0, 40.0, 80.0], [f32::NAN, 48.0, 40.0, 80.0]] {
+        let d = make_draw(&slot, [24.0, 48.0, 320.0, 160.0], Some(bad), 0.0, false, vec![]);
+        assert_eq!(plan_wayland_slot(&d, 2.0), WaylandSlotPlan::Hidden(WaylandHideReason::EmptyRect));
+    }
+
+    // Opting back out invalidates `shown_matches_wayland_draws` and hides on partial clip again.
+    let half = make_draw(&slot, [24.0, 48.0, 320.0, 160.0], Some([24.0, 128.0, 320.0, 80.0]), 0.0, false, vec![]);
+    let WaylandSlotPlan::Visible(half_state) = plan_wayland_slot(&half, 2.0) else { unreachable!() };
+    assert!(shown_matches_wayland_draws(&[half_state], &[half.clone()], 2.0));
+    slot.set_self_clipped(false);
+    assert!(!slot.is_self_clipped());
+    assert!(!shown_matches_wayland_draws(&[half_state], &[half.clone()], 2.0));
+    assert_eq!(plan_wayland_slot(&half, 2.0), WaylandSlotPlan::Hidden(WaylandHideReason::PartiallyClipped));
 }
 
 #[test]

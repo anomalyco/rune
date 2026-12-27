@@ -4,10 +4,12 @@
 //! `SharedGlobals`, and attaches/detaches a synchronized `wl_subsurface` (`set_sync`) as the slot
 //! transitions between visible and hidden states:
 //!
-//! - While unmounted, behind a modal, partially clipped, or intersected by any non-modal
-//!   occluder, the `wl_subsurface` is destroyed (unmapping the surface immediately) and an empty
-//!   input `wl_region` is applied, while the underlying `wl_surface` stays live so `is_backed()`
-//!   and `in_window()` remain `true`.
+//! - While unmounted, behind a modal, partially clipped (unless opted into
+//!   `NativeView::set_self_clipped`), or intersected by any non-modal occluder, the
+//!   `wl_subsurface` is destroyed (unmapping the surface immediately) and an empty input
+//!   `wl_region` is applied, while the underlying `wl_surface` stays live so `is_backed()` and
+//!   `in_window()` remain `true`. Self-clipped slots stay mapped at the visible clip origin with
+//!   a clip-sized input `wl_region` while the embedder crops its own buffer or `wp_viewport`.
 //! - Rune never attaches `wp_viewport` to the exposed `wl_surface`, avoiding protocol conflicts
 //!   with embedder-managed viewports.
 //! - GTK / WebKitGTK opens its own private `wl_display` connection and is not supported by raw
@@ -61,6 +63,13 @@ impl Drop for RetiredWaylandSurface {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputRegion {
+    Empty,
+    Full,
+    Clip(i32, i32),
+}
+
 /// Per-slot Wayland RAII container owning a `wl_surface` and optional active `wl_subsurface`
 /// bound to a live parent `wl_surface` on winit's shared `wl_display`.
 #[doc(hidden)] pub struct WaylandSlot {
@@ -70,7 +79,7 @@ impl Drop for RetiredWaylandSurface {
     surface: Option<WlSurface>,
     subsurface: Option<WlSubsurface>,
     last_pos: Option<(i32, i32)>,
-    last_hit_enabled: Option<bool>,
+    last_input: Option<InputRegion>,
     // Declared last so `subsurface`, `surface`, and `globals` drop strictly before winit's owned
     // `wl_display` connection can disconnect, keeping borrowed `DisplayHandle` / `WindowHandle`
     // pointers valid for the entire lifetime of `Backend`.
@@ -86,7 +95,7 @@ impl WaylandSlot {
     ) -> Option<Self> {
         let surface = globals.create_native_view_surface()?;
         // Start non-interactive until the first visible frame maps the subsurface.
-        apply_input_region(&globals, &surface, false);
+        apply_input_region(&globals, &surface, InputRegion::Empty);
         globals.conn().flush().ok();
         Some(Self {
             globals,
@@ -95,7 +104,7 @@ impl WaylandSlot {
             surface: Some(surface),
             subsurface: None,
             last_pos: None,
-            last_hit_enabled: Some(false),
+            last_input: Some(InputRegion::Empty),
             owned_display,
         })
     }
@@ -160,9 +169,16 @@ impl WaylandSlot {
             }
             self.last_pos = Some((next.x, next.y));
         }
-        if newly_attached || self.last_hit_enabled != Some(next.hit_enabled) {
-            apply_input_region(&self.globals, surface, next.hit_enabled);
-            self.last_hit_enabled = Some(next.hit_enabled);
+        let next_input = if !next.hit_enabled {
+            InputRegion::Empty
+        } else if let Some((w, h)) = next.input_clip {
+            InputRegion::Clip(w, h)
+        } else {
+            InputRegion::Full
+        };
+        if newly_attached || self.last_input != Some(next_input) {
+            apply_input_region(&self.globals, surface, next_input);
+            self.last_input = Some(next_input);
         }
         true
     }
@@ -181,11 +197,11 @@ impl WaylandSlot {
             sub.destroy();
             self.last_pos = None;
         }
-        if self.last_hit_enabled != Some(false)
+        if self.last_input != Some(InputRegion::Empty)
             && let Some(surface) = self.surface.as_ref()
         {
-            apply_input_region(&self.globals, surface, false);
-            self.last_hit_enabled = Some(false);
+            apply_input_region(&self.globals, surface, InputRegion::Empty);
+            self.last_input = Some(InputRegion::Empty);
         }
     }
 
@@ -196,7 +212,7 @@ impl WaylandSlot {
         self.hide();
         let surf = self.surface.take();
         self.last_pos = None;
-        self.last_hit_enabled = None;
+        self.last_input = None;
         if !self.globals.is_dead() {
             self.globals.conn().flush().ok();
         }
@@ -211,7 +227,7 @@ impl WaylandSlot {
         let sub = self.subsurface.take();
         let surf = self.surface.take();
         self.last_pos = None;
-        self.last_hit_enabled = None;
+        self.last_input = None;
         if self.globals.is_dead() {
             std::mem::forget(sub);
             std::mem::forget(surf);
@@ -233,15 +249,27 @@ impl Drop for WaylandSlot {
     }
 }
 
-fn apply_input_region(globals: &SharedGlobals, surface: &WlSurface, hit_enabled: bool) {
+fn apply_input_region(globals: &SharedGlobals, surface: &WlSurface, region: InputRegion) {
     if globals.is_dead() {
         return;
     }
-    if hit_enabled {
-        surface.set_input_region(None);
-    } else if let Some(empty) = globals.create_region() {
-        surface.set_input_region(Some(&empty));
-        empty.destroy();
+    match region {
+        InputRegion::Full => surface.set_input_region(None),
+        InputRegion::Empty => {
+            if let Some(empty) = globals.create_region() {
+                surface.set_input_region(Some(&empty));
+                empty.destroy();
+            }
+        }
+        InputRegion::Clip(w, h) => {
+            if let Some(clip) = globals.create_region() {
+                if w > 0 && h > 0 {
+                    clip.add(0, 0, w, h);
+                }
+                surface.set_input_region(Some(&clip));
+                clip.destroy();
+            }
+        }
     }
     // `set_input_region` is double-buffered on the subsurface; in synchronized mode this caches
     // the input region cleanly until the parent surface commits without touching any buffer.

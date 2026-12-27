@@ -40,8 +40,9 @@
 //!   `x11` feature) hosts a two-window child pair via `x11rb` + `shape` (hiding rather than
 //!   misclipping when SHAPE is unavailable for occlusion or `El::inert`). Wayland hosts a
 //!   synchronized `wl_subsurface` on winit's shared `wl_display` for same-connection renderers
-//!   (GTK/WebKitGTK opens its own `wl_display` and is not supported by raw `wl_subsurface` in v1),
-//!   avoids attaching a conflicting `wp_viewport`, hides whenever partially clipped or occluded,
+//!   (GTK/WebKitGTK opens its own `wl_display` and requires X11/XWayland rather than raw
+//!   `wl_subsurface`), avoids attaching a conflicting `wp_viewport`, hides whenever occluded or
+//!   partially clipped (unless opted into [`NativeView::set_self_clipped`]),
 //!   and opts out of programmatic Tab entry in v1 (declare content via [`NativeView::set_occupied`]
 //!   and use [`NativeView::tabbed_out`] when forwarding input).
 //! - **Cross-platform:** On unsupported targets (such as Android) or when created off the main
@@ -141,6 +142,7 @@ pub use rune_el::runtime_pods::native_view::{
     #[doc(hidden)] pub backend: Backend,
     #[doc(hidden)] pub inbox: RefCell<Option<Weak<FocusInbox>>>,
     #[doc(hidden)] pub occupied: Cell<bool>,
+    #[doc(hidden)] pub self_clipped: Cell<bool>,
 }
 
 impl crate::el::HostedNativeViewSlot for NativeViewInner {
@@ -216,6 +218,7 @@ impl NativeView {
                 backend: Backend::new(id),
                 inbox: RefCell::new(None),
                 occupied: Cell::new(false),
+                self_clipped: Cell::new(false),
             }),
             placement: NativeViewPlacement::Above,
         }
@@ -298,6 +301,29 @@ impl NativeView {
     #[inline]
     pub fn is_occupied(&self) -> bool {
         self.inner.occupied.get()
+    }
+
+    /// Declares whether the embedder crops its own surface to [`NativeViewDraw::clip`] when
+    /// partially clipped by a scroll view, clipping ancestor, or window edge.
+    ///
+    /// Core Wayland `wl_subsurface` cannot clip child surfaces, and Rune never attaches
+    /// `wp_viewport` to an embedder-owned `wl_surface`. By default (`false`), Wayland hides a
+    /// partially clipped slot rather than bleeding pixels outside its clip rect. When set to
+    /// `true`, Wayland keeps the `wl_subsurface` mapped at the visible clip's logical origin
+    /// `(clip.x, clip.y)` and restricts its `wl_surface` input region to `(0, 0, w, h)` (or empty
+    /// under `El::inert`), while the embedder crops its own buffer or `wp_viewport` from
+    /// [`NativeViewDraw::rect`] and [`NativeViewDraw::clip`]. Non-modal occluders intersecting
+    /// the visible portion and active modals still hide the slot while open. Takes effect on the
+    /// next synced frame; other platforms already clip the host container natively.
+    #[inline]
+    pub fn set_self_clipped(&self, self_clipped: bool) {
+        self.inner.self_clipped.set(self_clipped);
+    }
+
+    /// Whether the app declared this slot self-clipped via [`Self::set_self_clipped`].
+    #[inline]
+    pub fn is_self_clipped(&self) -> bool {
+        self.inner.self_clipped.get()
     }
 
     /// Whether the app has attached content to this container (either detected from platform child
