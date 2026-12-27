@@ -283,6 +283,7 @@ impl HandlersRare {
         count_opt_rc(&self.menu_shortcut, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.menu_shortcut_fallback, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_any_press, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_press_within, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.pointer_lock, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_drag, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.drag_out, seen, &mut sealed_bytes, &mut sealed_count);

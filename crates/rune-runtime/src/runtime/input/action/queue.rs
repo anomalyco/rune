@@ -118,6 +118,7 @@ impl RuntimeCore {
             | Action::GrowthSettled(p)
             | Action::AnimComplete { path: Some(p), .. }
             | Action::AnyPress(p, ..)
+            | Action::PressWithin(p, ..)
             | Action::SelectionChange(p, _) => self.path_local_only(p.as_str()),
             Action::Dismiss(p)
             | Action::Press(p, ..)
@@ -241,6 +242,7 @@ impl Action {
             | Action::MiddlePress(..)
             | Action::ModifiedPress(..)
             | Action::AnyPress(..)
+            | Action::PressWithin(..)
             | Action::Link(..)
             | Action::LinkSecondary(..)
             | Action::LinkHover(..)

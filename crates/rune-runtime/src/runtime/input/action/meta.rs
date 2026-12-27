@@ -32,6 +32,7 @@ use super::*;
         Action::MiddlePress(..) => "on_middle_press",
         Action::ModifiedPress(..) => "on_press_with",
         Action::AnyPress(..) => "on_any_press",
+        Action::PressWithin(..) => "on_press_within",
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
         Action::LinkHover(..) => "on_link_hover",
@@ -102,6 +103,7 @@ use super::*;
         | Action::LongPressDrag(path, _)
         | Action::EdgeDrag(path, _)
         | Action::AnyPress(path, ..)
+        | Action::PressWithin(path, ..)
         | Action::SelectionChange(path, _) => Some(path.as_str()),
         Action::Press(path, ..)
         | Action::DoublePress(path, ..)
@@ -190,6 +192,7 @@ use super::*;
         | Action::ModifiedPress(..)
         | Action::AnimComplete { .. }
         | Action::AnyPress(..)
+        | Action::PressWithin(..)
         | Action::Link(..)
         | Action::LinkSecondary(..)
         | Action::LinkHover(..)

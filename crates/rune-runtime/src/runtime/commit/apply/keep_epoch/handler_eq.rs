@@ -329,6 +329,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         menu_shortcut_fallback,
         modified_presses,
         on_any_press,
+        on_press_within,
+        keeps_press_from_within,
         secondary_repost,
         pointer_lock,
         gestures,
@@ -411,6 +413,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && a.on_any_press.is_some() == on_any_press.is_some()
+        && a.on_press_within.is_some() == on_press_within.is_some()
+        && a.keeps_press_from_within == *keeps_press_from_within
         && a.secondary_repost == *secondary_repost
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && same_gestures(&a.gestures, gestures)

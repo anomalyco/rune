@@ -47,6 +47,38 @@ impl RuntimeCore {
         self.host.press_activation.on_mouse_press(crate::input::press_activation::current())
     }
 
+    /// Queues [`El::on_press_within`] handlers on the topmost live, allowed element under `(x, y)`
+    /// and its ancestors, innermost first, after the press's focus or blur action is queued.
+    #[doc(hidden)] pub fn queue_press_within(
+        &mut self,
+        button: crate::PointerButton,
+        x: f32,
+        y: f32,
+        primary_target: Option<usize>,
+        activation: Option<crate::PressActivation>,
+    ) {
+        let Some(start) = self.top_hit(x, y) else { return };
+        let mut cur = Some(start);
+        let mut paths: Vec<types::NodePath> = Vec::new();
+        while let Some(i) = cur {
+            if self.subtree_exiting(i) || !self.allowed(i) { break; }
+            let n = self.tree.node(i);
+            if let Some(r) = n.handlers.get().and_then(|h| h.rare_get()) {
+                if r.on_press_within.is_some() { paths.push(n.path.clone()); }
+                if button == crate::PointerButton::Primary
+                    && r.keeps_press_from_within
+                    && primary_target.is_none_or(|ti| ti == i || !self.node_holds(i, ti))
+                {
+                    break;
+                }
+            }
+            cur = n.parent();
+        }
+        for path in paths {
+            self.frame.queue.push_press(Action::PressWithin(path, button), activation);
+        }
+    }
+
     #[doc(hidden)] pub fn pointer_down(&mut self, app: &mut dyn AppDriver, x: f32, y: f32) {
         self.observe_pointer_down(x, y, true, None, |rt| { let _ = rt.press_down(app, x, y, false); });
     }
@@ -234,6 +266,7 @@ impl RuntimeCore {
             if can_catch_scroll_drag {
                 self.interrupt_scroll_coast(None);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, None, activation);
             return false;
         }
         if let Some(mi) = modified_target {
@@ -266,6 +299,7 @@ impl RuntimeCore {
             if can_catch_scroll_drag {
                 self.interrupt_scroll_coast(None);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(mi), activation);
             return true;
         }
         if !touch && !target.is_some_and(|ti| self.bare_resize_edge(ti).is_some()) {
@@ -282,11 +316,13 @@ impl RuntimeCore {
                     self.interrupt_scroll_coast(None);
                 }
                 let _ = self.disarm_space_for_pointer(None);
+                self.queue_press_within(crate::PointerButton::Primary, x, y, target, activation);
                 return true;
             }
         }
         if can_catch_scroll_drag {
             if self.try_catch_mouse_scroll_drag(x, y, target) {
+                self.queue_press_within(crate::PointerButton::Primary, x, y, target, activation);
                 return true;
             }
             self.interrupt_scroll_coast(None);
@@ -307,6 +343,7 @@ impl RuntimeCore {
             if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() {
                 self.frame.queue.push(Action::Blur);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, None, activation);
             if !touch {
                 self.arm_mouse_scroll_drag(x, y, None);
             }
@@ -316,7 +353,9 @@ impl RuntimeCore {
         let pending = self.pointer.press.take_first();
         if self.node_disabled(ti) {
             if !self.node_press_disabled(ti) && self.tree.node(ti).handlers.on_press.is_some() {
-                return self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation);
+                let out = self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation);
+                self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
+                return out;
             }
             let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
@@ -332,6 +371,7 @@ impl RuntimeCore {
                     self.arm_mouse_scroll_drag(x, y, Some(ti));
                 }
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
             return true;
         }
         let link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging());
@@ -346,6 +386,7 @@ impl RuntimeCore {
             if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
             return true;
         }
         if let Some(edge) = self.bare_resize_edge(ti) {
@@ -373,12 +414,14 @@ impl RuntimeCore {
                 }
                 self.arm_mouse_long_press((x, y), now, activation);
             }
+            self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
             return true;
         }
         self.try_capture_pointer_lock(ti, x, y, touch);
         if !touch {
             self.apply_press_focus(ti, x, y, on_link);
         }
+        self.queue_press_within(crate::PointerButton::Primary, x, y, Some(ti), activation);
         let n = self.tree.node(ti);
         let d = self.down_drag(ti, x, y, clicks, touch);
         let path = n.path.clone();

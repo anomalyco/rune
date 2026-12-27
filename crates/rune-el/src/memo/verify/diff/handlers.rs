@@ -336,6 +336,8 @@ fn diff_handlers_rare(
         menu_shortcut_fallback,
         modified_presses,
         on_any_press,
+        on_press_within,
+        keeps_press_from_within,
         secondary_repost,
         pointer_lock,
         gestures,
@@ -387,6 +389,7 @@ fn diff_handlers_rare(
     let rare_diff = (|| -> Option<String> {
         cmp_opt_eq!(a.local_only, local_only, "local_only");
         cmp_eq!(a.secondary_repost, secondary_repost, "secondary_repost");
+        cmp_eq!(a.keeps_press_from_within, keeps_press_from_within, "keeps_press_from_within");
         cmp_opt_eq!(a.drag_threshold, drag_threshold, "drag_threshold");
         cmp_opt_f32!(a.click_slop, click_slop, "click_slop");
         cmp_eq!(a.touch_at_once, touch_at_once, "touch_at_once");
@@ -581,6 +584,7 @@ fn diff_handlers_rare(
         && a.menu_shortcut.is_some() == menu_shortcut.is_some()
         && a.menu_shortcut_fallback.is_some() == menu_shortcut_fallback.is_some()
         && a.on_any_press.is_some() == on_any_press.is_some()
+        && a.on_press_within.is_some() == on_press_within.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && a.on_drag.is_some() == on_drag.is_some()
         && a.drag_out.is_some() == drag_out.is_some()
