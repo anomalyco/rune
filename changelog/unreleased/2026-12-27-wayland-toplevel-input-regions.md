@@ -1,0 +1,1 @@
+- Linux (Wayland): support `OverlayInput::Regions` partial input regions and immediate click-through toggling on the `xdg_toplevel` overlay fallback via `wl_surface.set_input_region`, reporting `click_through: Supported` (#11498).

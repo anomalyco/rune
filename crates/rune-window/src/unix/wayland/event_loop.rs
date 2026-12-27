@@ -229,6 +229,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             enabled_buttons: attrs.enabled_buttons,
             theme: attrs.preferred_theme,
             content_corner_radius: None,
+            input_region: None,
             initial_configure_done: false,
             frame_callback_state: FrameCallbackState::None,
             next_frame_callback_id: 0,

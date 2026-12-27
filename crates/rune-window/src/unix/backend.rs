@@ -281,6 +281,7 @@ impl WindowBackend for UnixWindow {
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> { match_unix!(self, w => w.drag_resize_window(direction)) }
     fn show_window_menu(&self, position: Position) { match_unix!(self, w => w.show_window_menu(position)) }
     fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> { match_unix!(self, w => w.set_cursor_hittest(hittest)) }
+    fn set_input_region(&self, rects: Option<&[[i32; 4]]>) -> Result<(), ExternalError> { match_unix!(self, w => w.set_input_region(rects)) }
     fn current_monitor(&self) -> Option<MonitorHandle> { match_unix!(self, w => w.current_monitor()) }
     fn available_monitors(&self) -> Vec<MonitorHandle> { match_unix!(self, w => w.available_monitors()) }
     fn primary_monitor(&self) -> Option<MonitorHandle> { match_unix!(self, w => w.primary_monitor()) }

@@ -522,7 +522,13 @@ impl OverlayCore {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if self.options.input.resolved(self.interactive) == OverlayInput::Regions && let Some(x11) = &mut self.x11 { x11.regions(&regions, live.scale); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Backing::Layer(layer) = &live.backing { return layer.input_regions(&regions, self.interactive); }
+        match &live.backing {
+            Backing::Layer(layer) => return layer.input_regions(&regions, self.interactive),
+            Backing::Window(window) if super::toplevel::is_toplevel(window) => {
+                super::toplevel::apply_input_regions(window, self.options.input.resolved(self.interactive), &regions);
+            }
+            _ => {}
+        }
         let _ = (live, rt);
         false
     }
@@ -548,9 +554,7 @@ impl OverlayCore {
                 Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_input(resolved),
                 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
                 Some(Live { backing: Backing::Xwayland(surface), .. }) => surface.set_input(resolved),
-                // A Wayland toplevel's input region is all or nothing.
                 Some(Live { backing: Backing::Window(window), .. }) if super::toplevel::is_toplevel(window) => {
-                    window.set_cursor_hittest(resolved != OverlayInput::None).ok();
                     let caps = super::toplevel::toplevel_capabilities(resolved);
                     crate::sync::lock_unpoisoned(&self.shared.native).1 = caps;
                 }

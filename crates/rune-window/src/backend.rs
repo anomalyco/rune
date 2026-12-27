@@ -140,6 +140,9 @@ pub(crate) trait WindowBackend: Send + Sync {
     fn set_cursor_hittest(&self, _hittest: bool) -> Result<(), ExternalError> {
         Err(ExternalError::NotSupported(NotSupportedError::new()))
     }
+    fn set_input_region(&self, _rects: Option<&[[i32; 4]]>) -> Result<(), ExternalError> {
+        Err(ExternalError::NotSupported(NotSupportedError::new()))
+    }
     fn current_monitor(&self) -> Option<MonitorHandle>;
     fn available_monitors(&self) -> Vec<MonitorHandle>;
     fn primary_monitor(&self) -> Option<MonitorHandle>;
