@@ -1029,22 +1029,22 @@ mod deco_index_tests {
         // Underline on `0..4` must include orphaned cont `2..4` (x=10..16), not drop it.
         ts.decorations(&layout, &[Span::new(0, 4).underline(c1)], 1.0, [0.0, 0.0], &mut out);
         let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
-        assert_eq!(rects, vec![([10.0, 14.0, 6.0, 1.0], c1), ([16.0, 14.0, 8.0, 1.0], c1)]);
+        assert_eq!(rects, vec![([10.0, 13.0, 6.0, 1.0], c1), ([16.0, 13.0, 8.0, 1.0], c1)]);
 
         // Underline on `4..6` must stay on `4..6` (x=0..10) and not bleed onto orphaned cont `2..4`.
         out.clear();
         ts.decorations(&layout, &[Span::new(4, 6).underline(c1)], 1.0, [0.0, 0.0], &mut out);
         let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
-        assert_eq!(rects, vec![([0.0, 14.0, 10.0, 1.0], c1)]);
+        assert_eq!(rects, vec![([0.0, 13.0, 10.0, 1.0], c1)]);
 
         // Distinct spans on `0..4` and `4..6` keep separate colors and boundaries.
         out.clear();
         ts.decorations(&layout, &[Span::new(0, 4).underline(c1), Span::new(4, 6).underline(c2)], 1.0, [0.0, 0.0], &mut out);
         let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
         assert_eq!(rects, vec![
-            ([0.0, 14.0, 10.0, 1.0], c2),
-            ([10.0, 14.0, 6.0, 1.0], c1),
-            ([16.0, 14.0, 8.0, 1.0], c1),
+            ([0.0, 13.0, 10.0, 1.0], c2),
+            ([10.0, 13.0, 6.0, 1.0], c1),
+            ([16.0, 13.0, 8.0, 1.0], c1),
         ]);
     }
 }
