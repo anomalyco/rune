@@ -677,8 +677,13 @@ impl CpuCanvas {
             return false;
         }
         let requests = rt.take_subtree_captures();
+        let detached = rt.take_detached_captures();
         for (id, key, options) in requests {
             let res = if let Some(o) = options { self.painter.capture_subtree_with_core(rt, &key, o) } else { self.painter.capture_subtree_core(rt, &key) };
+            rt.resolve_subtree_capture(id, res);
+        }
+        for (id, root, size, opts) in detached {
+            let res = self.painter.capture_el_with_core(rt, *root, size, opts);
             rt.resolve_subtree_capture(id, res);
         }
         true

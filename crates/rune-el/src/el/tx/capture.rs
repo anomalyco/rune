@@ -87,18 +87,28 @@ impl Default for SubtreeCaptureOptions {
 #[doc(hidden)] pub type SubtreeCaptureFn =
     Box<dyn FnOnce(crate::states::States<'_>, Result<crate::Pixels, String>, &mut Tx)>;
 
-/// A [`Tx::capture_subtree`] or [`Tx::capture_subtree_with`] request. `Tx` is `Clone`; clones
-/// share the callback slot and the runtime takes it once when latching.
+/// Target of a queued [`SubtreeCaptureRequest`]: either a mounted element key or a detached
+/// [`El`](crate::El) tree laid out at an explicit logical size.
+#[doc(hidden)] pub enum SubtreeCaptureTarget {
+    Key(String),
+    Detached {
+        root: Box<crate::El>,
+        size: (f32, f32),
+    },
+}
+
+/// A [`Tx::capture_subtree`], [`Tx::capture_subtree_with`], or [`Tx::capture_el`] request. `Tx`
+/// is `Clone`; clones share the payload slot and the runtime takes it once when latching.
 #[derive(Clone)]
 #[doc(hidden)] pub struct SubtreeCaptureRequest {
     key: String,
     options: Option<SubtreeCaptureOptions>,
-    callback: Rc<Cell<Option<SubtreeCaptureFn>>>,
+    payload: Rc<Cell<Option<(SubtreeCaptureTarget, SubtreeCaptureFn)>>>,
 }
 
 impl SubtreeCaptureRequest {
-    #[doc(hidden)] pub fn take(self) -> Option<(String, Option<SubtreeCaptureOptions>, SubtreeCaptureFn)> {
-        self.callback.take().map(|cb| (self.key, self.options, cb))
+    #[doc(hidden)] pub fn take(self) -> Option<(SubtreeCaptureTarget, Option<SubtreeCaptureOptions>, SubtreeCaptureFn)> {
+        self.payload.take().map(|(target, cb)| (target, self.options, cb))
     }
 }
 
@@ -204,22 +214,97 @@ impl Tx {
         self.push_subtree_capture_erased(key, Some(options), on_result);
     }
 
+    /// Renders a detached [`El`](crate::El) tree offscreen at logical `size` (`(width, height)` in
+    /// view points) and `scale` (device pixels per point) over a transparent background (alpha 0),
+    /// delivering straight-alpha sRGB RGBA8 [`Pixels`](crate::Pixels) to `on_result` on a
+    /// subsequent frame.
+    ///
+    /// Reuses the running window's GPU device (with automatic tiling when the target exceeds the
+    /// GPU's maximum 2D texture dimension), registered fonts, `Env::system_dark`, and sRGB/linear
+    /// blend mode without mounting `root` in the window or opening a second GPU device. On
+    /// CPU-first, headless, and web CPU-canvas hosts it renders through Rune's CPU painter.
+    /// Subpixel RGB font smoothing switches to its grayscale twin so text composites cleanly over
+    /// transparent backgrounds.
+    ///
+    /// Returns `Err` when `size` or `scale` is non-finite or non-positive, or when the output
+    /// exceeds [`DEFAULT_SUBTREE_CAPTURE_MAX_BYTES`]. Use [`Self::capture_el_with`] to pass an
+    /// explicit crop `rect` or `max_bytes` cap, and `Pixels::to_rgba` / `Pixels::size` to inspect
+    /// the returned bytes.
+    pub fn capture_el<S: 'static>(
+        &mut self,
+        root: crate::El,
+        size: (f32, f32),
+        scale: f32,
+        on_result: impl FnOnce(&mut S, Result<crate::Pixels, String>, &mut Tx) + 'static,
+    ) {
+        self.capture_el_with::<S>(root, size, SubtreeCaptureOptions::new().scale(scale), on_result);
+    }
+
+    /// Like [`Self::capture_el`], configured with [`SubtreeCaptureOptions`] (optional `scale`
+    /// defaulting to the window's scale, optional `rect` crop in root-local points, and
+    /// `max_bytes` budget).
+    pub fn capture_el_with<S: 'static>(
+        &mut self,
+        root: crate::El,
+        size: (f32, f32),
+        options: SubtreeCaptureOptions,
+        on_result: impl FnOnce(&mut S, Result<crate::Pixels, String>, &mut Tx) + 'static,
+    ) {
+        let cb: SubtreeCaptureFn = Box::new(move |states, result, tx| {
+            if let Some(s) = states.cast::<S>() { on_result(s, result, tx); }
+        });
+        self.push_capture_request(
+            String::new(),
+            SubtreeCaptureTarget::Detached { root: Box::new(root), size },
+            Some(options),
+            cb,
+        );
+    }
+
+    /// [`Self::capture_el`] delivering the active state via [`StateAccess`](crate::StateAccess) so
+    /// non-generic handlers can render detached element trees without naming `S`.
+    pub fn capture_el_erased(
+        &mut self,
+        root: crate::El,
+        size: (f32, f32),
+        scale: f32,
+        on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<crate::Pixels, String>, &mut Tx) + 'static,
+    ) {
+        self.capture_el_with_erased(root, size, SubtreeCaptureOptions::new().scale(scale), on_result);
+    }
+
+    /// [`Self::capture_el_with`] delivering the active state via
+    /// [`StateAccess`](crate::StateAccess) so non-generic handlers can render detached element
+    /// trees with [`SubtreeCaptureOptions`] without naming `S`.
+    pub fn capture_el_with_erased(
+        &mut self,
+        root: crate::El,
+        size: (f32, f32),
+        options: SubtreeCaptureOptions,
+        on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<crate::Pixels, String>, &mut Tx) + 'static,
+    ) {
+        let cb: SubtreeCaptureFn = Box::new(move |states, result, tx| {
+            on_result(crate::states::StateAccess::new(states), result, tx);
+        });
+        self.push_capture_request(
+            String::new(),
+            SubtreeCaptureTarget::Detached { root: Box::new(root), size },
+            Some(options),
+            cb,
+        );
+    }
+
     fn push_subtree_capture<S: 'static>(
         &mut self,
         key: impl Into<String>,
         options: Option<SubtreeCaptureOptions>,
         on_result: impl FnOnce(&mut S, Result<crate::Pixels, String>, &mut Tx) + 'static,
     ) {
-        // Latch before enqueueing so Thin LTO strips subtree readback when unused.
-        crate::el::used::mark_subtree_capture();
+        let key = key.into();
         let cb: SubtreeCaptureFn = Box::new(move |states, result, tx| {
             if let Some(s) = states.cast::<S>() { on_result(s, result, tx); }
         });
-        self.cold_mut().subtree_captures.push(SubtreeCaptureRequest {
-            key: key.into(),
-            options,
-            callback: Rc::new(Cell::new(Some(cb))),
-        });
+        self.push_capture_request(key.clone(), SubtreeCaptureTarget::Key(key), options, cb);
     }
 
     fn push_subtree_capture_erased(
@@ -228,15 +313,26 @@ impl Tx {
         options: Option<SubtreeCaptureOptions>,
         on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<crate::Pixels, String>, &mut Tx) + 'static,
     ) {
-        // Latch before enqueueing so Thin LTO strips subtree readback when unused.
-        crate::el::used::mark_subtree_capture();
+        let key = key.into();
         let cb: SubtreeCaptureFn = Box::new(move |states, result, tx| {
             on_result(crate::states::StateAccess::new(states), result, tx);
         });
+        self.push_capture_request(key.clone(), SubtreeCaptureTarget::Key(key), options, cb);
+    }
+
+    fn push_capture_request(
+        &mut self,
+        key: String,
+        target: SubtreeCaptureTarget,
+        options: Option<SubtreeCaptureOptions>,
+        cb: SubtreeCaptureFn,
+    ) {
+        // Latch before enqueueing so Thin LTO strips subtree readback when unused.
+        crate::el::used::mark_subtree_capture();
         self.cold_mut().subtree_captures.push(SubtreeCaptureRequest {
-            key: key.into(),
+            key,
             options,
-            callback: Rc::new(Cell::new(Some(cb))),
+            payload: Rc::new(Cell::new(Some((target, cb)))),
         });
     }
 }
