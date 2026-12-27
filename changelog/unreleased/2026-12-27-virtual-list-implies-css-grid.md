@@ -1,0 +1,1 @@
+- Enable `css-grid` automatically with `virtual-list` so `El::virtual_grid*` no longer renders blank or mounts every tile in lean release builds, and log a one-time stderr warning when `Display::Grid` is laid out with `css-grid` disabled (#12037).

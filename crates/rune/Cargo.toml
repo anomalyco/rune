@@ -335,9 +335,10 @@ animated-icons = ["icons", "rune-runtime-paint/animated-icons"]
 # `default` and `desktop-shell`; omit under `default-features = false` to drop drag-preview
 # painting while keeping public `DragPayload` and `El::drag_preview*` APIs intact.
 app-drag = ["full-runtime", "rune-runtime-paint/app-drag"]
-# CSS Grid layout solver forwarded to `rune-layout/css-grid`. Enabled by `default` and
-# `desktop-shell`; omit under `default-features = false` so Flex-only builds compile out the Grid
-# solver while keeping public `GridTrack`, `GridPlacement`, and `Display::Grid` APIs intact.
+# CSS Grid layout solver forwarded to `rune-layout/css-grid`. Enabled by `default`,
+# `desktop-shell`, and `virtual-list`; omit under `default-features = false` so Flex-only builds
+# compile out the Grid solver while keeping public `GridTrack`, `GridPlacement`, and `Display::Grid`
+# APIs intact.
 css-grid = ["full-runtime", "rune-layout/css-grid"]
 # Terminal cell-grid paint hook registration (`grid()` / `paint_grid`). Enabled by `default` and
 # `desktop-shell`; omit under `default-features = false` to skip registering
@@ -419,7 +420,7 @@ text-selection = ["full-runtime", "rune-runtime/text-selection", "rune-runtime-p
 # disable with `default-features = false` so lean builds leave `VIRTUAL_HOOK` unregistered and
 # compile thin no-op stubs while keeping all public `El`/`Tx`/`Runtime` APIs, virtual-row text
 # selection, and non-virtual `El::growth` row-reorder animations intact.
-virtual-list = ["full-runtime", "rune-runtime/virtual-list", "rune-host/virtual-list"]
+virtual-list = ["full-runtime", "css-grid", "rune-runtime/virtual-list", "rune-host/virtual-list"]
 # Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
 # headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
 # absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests

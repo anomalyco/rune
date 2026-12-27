@@ -9,7 +9,6 @@ pub(crate) mod root;
 
 #[cfg(any(feature = "css-grid", feature = "block-layout", test))]
 use std::sync::OnceLock;
-#[cfg(any(feature = "css-grid", feature = "block-layout", test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::flex;
@@ -534,6 +533,10 @@ impl LayoutSolver<'_, '_> {
                 }
                 #[cfg(not(any(feature = "css-grid", test)))]
                 Display::Grid => {
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        eprintln!("rune-layout: Display::Grid laid out with `css-grid` feature disabled; enable `rune/css-grid`");
+                    }
                     debug_assert!(false, "Display::Grid laid out with `css-grid` feature disabled");
                     (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size::ZERO)))
                 }
