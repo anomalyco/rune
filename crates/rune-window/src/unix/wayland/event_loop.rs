@@ -54,6 +54,28 @@ fn restore_scratch<U>(slot: &mut Vec<U>, mut buf: Vec<U>) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn wayland_os_error(context: &str, err: &dyn std::fmt::Display) -> EventLoopError {
+    EventLoopError::Os(OsError::new(format!("{context}: {err}")))
+}
+
+/// Treats a temporarily full Wayland socket (`WouldBlock`) as non-fatal while surfacing sticky
+/// protocol (`EPROTO`) and transport errors so the event loop exits instead of spinning.
+pub(super) fn check_wayland_flush(
+    res: Result<(), rune_wayland::WaylandError>,
+) -> Result<(), EventLoopError> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(rune_wayland::WaylandError::Io(ref e))
+            if e.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(wayland_os_error("Wayland display flush error", &err)),
+    }
+}
+
 struct ProxyShared<T> {
     queue: Mutex<VecDeque<T>>,
     closed: AtomicBool,
@@ -464,7 +486,7 @@ impl WaylandEventLoopCore {
         state: &Rc<RefCell<WaylandState>>,
         timeout: Option<Duration>,
     ) -> Result<(), EventLoopError> {
-        conn.flush().ok();
+        check_wayland_flush(conn.flush())?;
         if let Some(guard) = self.event_queue.prepare_read() {
             let display_fd = guard.connection_fd().as_raw_fd();
             let ready = poll_fds(display_fd, self.wake_pipe.read_fd(), None, timeout).map_err(|e| {
@@ -486,9 +508,11 @@ impl WaylandEventLoopCore {
                     }
                 };
                 let mut st = state.borrow_mut();
-                let dispatch_ok = self.event_queue.dispatch_pending(&mut *st).is_ok();
+                self.event_queue
+                    .dispatch_pending(&mut *st)
+                    .map_err(|err| wayland_os_error("Wayland dispatch error", &err))?;
                 if should_mark_dispatched(
-                    read_ok && dispatch_ok,
+                    read_ok,
                     st.wake_on_wayland_read,
                     !st.events_sink.is_empty(),
                     st.has_pending_redraws(),
@@ -498,7 +522,15 @@ impl WaylandEventLoopCore {
             }
         } else {
             let mut st = state.borrow_mut();
-            self.event_queue.dispatch_pending(&mut *st).ok();
+            let dispatched = self
+                .event_queue
+                .dispatch_pending(&mut *st)
+                .map_err(|err| wayland_os_error("Wayland dispatch error", &err))?;
+            if dispatched == 0
+                && let Some(err) = conn.protocol_error()
+            {
+                return Err(wayland_os_error("Wayland protocol error", &err));
+            }
             if !st.events_sink.is_empty() || st.has_pending_redraws() {
                 st.dispatched_events = true;
             }
@@ -541,7 +573,10 @@ impl WaylandEventLoopCore {
             drop(removed);
             // Sync cursor/IME changes queued by app methods.
             self.sync_dirty_window_state(state, &qh);
-            conn.flush().ok();
+            if let Err(err) = check_wayland_flush(conn.flush()) {
+                run_result = Err(err);
+                break;
+            }
 
             let cause = if first_turn {
                 first_turn = false;
@@ -648,7 +683,12 @@ impl WaylandEventLoopCore {
             self.sync_dirty_window_state(state, &qh);
 
             app.about_to_wait(&active);
-            conn.flush().ok();
+            if let Err(err) = check_wayland_flush(conn.flush()) {
+                if !self.exiting.get() {
+                    run_result = Err(err);
+                }
+                break;
+            }
         }
 
         app.close_proxy();
@@ -657,7 +697,9 @@ impl WaylandEventLoopCore {
         // Flush destruction of all dropped Wayland windows before exit roundtrip.
         let removed = state.borrow_mut().take_closed_windows();
         drop(removed);
-        self.event_queue.roundtrip(&mut *state.borrow_mut()).ok();
+        if run_result.is_ok() {
+            self.event_queue.roundtrip(&mut *state.borrow_mut()).ok();
+        }
         run_result
     }
 }
