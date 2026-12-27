@@ -586,3 +586,116 @@ struct Partial {
     );
     verify_hlsl_with_fxc("standalone_interleaved_fs", &out.source, &out.entry_points);
 }
+
+#[test]
+fn fragment_position_w_is_reciprocated_to_match_wgsl_12748() {
+    let src = r#"
+struct V {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) id: u32,
+}
+
+struct Partial {
+    @location(1) @interpolate(flat) id: u32,
+    @builtin(position) pos: vec4<f32>,
+}
+
+struct RawIn {
+    @builtin(position) sample: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+alias FsIn = RawIn;
+
+fn read_w(v: V) -> f32 {
+    return v.pos.w;
+}
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let at = vec2<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0);
+    return V(vec4<f32>(at, 0.5, 1.0) * 4.0, at, i);
+}
+
+@fragment fn fs_bare(@builtin(position) at: vec4<f32>) -> @location(0) f32 {
+    return at.w;
+}
+
+@fragment fn fs_inv(@invariant @builtin(position) pos: vec4<f32>) -> @location(0) f32 {
+    return pos.w;
+}
+
+@fragment fn fs_full(v: V) -> @location(0) f32 {
+    return read_w(v);
+}
+
+@fragment fn fs_alias(input: FsIn) -> @location(0) f32 {
+    return input.sample.w;
+}
+
+@fragment fn fs_partial(p: Partial) -> @location(0) vec4<f32> {
+    return vec4<f32>(p.pos.xy, f32(p.id), p.pos.w);
+}
+
+@fragment fn fs_uv(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv, 0.0, 1.0);
+}
+"#;
+    let out = compile_to_hlsl(src, &HlslOptions::default()).expect("compile #12748 HLSL");
+    assert_semantic_order(
+        hlsl_block(&out.source, "float fs_bare(", '}'),
+        &["    at.w = 1.0 / at.w;\n", "    return at.w;"],
+    );
+    assert_semantic_order(
+        hlsl_block(&out.source, "float fs_inv(", '}'),
+        &["    pos.w = 1.0 / pos.w;\n", "    return pos.w;"],
+    );
+    assert_semantic_order(
+        hlsl_block(&out.source, "float fs_full(", '}'),
+        &["    v.pos.w = 1.0 / v.pos.w;\n", "    return read_w(v);"],
+    );
+    assert_semantic_order(
+        hlsl_block(&out.source, "float fs_alias(", '}'),
+        &["    input._r_sample.w = 1.0 / input._r_sample.w;\n", "    return input._r_sample.w;"],
+    );
+    for (label, marker) in [
+        ("vertex", "V vs("),
+        ("helper", "float read_w("),
+        ("fs_uv", "float4 fs_uv("),
+    ] {
+        let block = hlsl_block(&out.source, marker, '}');
+        assert!(!block.contains("1.0 /"), "{label} must not reciprocate position.w:\n{block}");
+    }
+    verify_hlsl_with_fxc("issue_12748_standalone", &out.source, &out.entry_points);
+
+    // Paired emission: flattened struct gets reciprocated after reconstruction, and an unused
+    // synthesized `SV_Position` placeholder stays untouched.
+    let module = crate::parse_and_validate(src).expect("validate #12748");
+    let vs_sig = super::vertex_output_signature(&module, "vs").expect("vs output signature");
+    let partial = compile_to_hlsl(
+        src,
+        &HlslOptions {
+            entry_point: Some("fs_partial".to_owned()),
+            vertex_outputs: Some(vs_sig.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("paired fs_partial HLSL");
+    assert_semantic_order(
+        hlsl_block(&partial.source, "float4 fs_partial(", '}'),
+        &["    p.pos = _rune_in_", "    p.pos.w = 1.0 / p.pos.w;\n", "    return "],
+    );
+    verify_hlsl_with_fxc("issue_12748_paired_partial", &partial.source, &partial.entry_points);
+
+    let uv_only = compile_to_hlsl(
+        src,
+        &HlslOptions {
+            entry_point: Some("fs_uv".to_owned()),
+            vertex_outputs: Some(vs_sig),
+            ..Default::default()
+        },
+    )
+    .expect("paired fs_uv HLSL");
+    assert!(uv_only.source.contains("_rune_unused_0 : SV_Position"), "HLSL:\n{}", uv_only.source);
+    assert!(!uv_only.source.contains("1.0 /"), "HLSL:\n{}", uv_only.source);
+    verify_hlsl_with_fxc("issue_12748_paired_uv", &uv_only.source, &uv_only.entry_points);
+}
