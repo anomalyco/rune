@@ -603,7 +603,26 @@ const splitLoader = createSplitLoader({ manifestUrl: '${manifest_url}' });"
         fi
     elif $watch; then
         reload='<script src="reload.js"></script>'
-        load="const v = Date.now(); const { default: init } = await import('./app.js?v=' + v); await init({ module_or_path: './app_bg.wasm?v=' + v });"
+        if $dev; then
+            load="const v = Date.now(); const { default: init } = await import('./app.js?v=' + v); await init({ module_or_path: './app_bg.wasm?v=' + v });
+    globalThis.__runeDevReload = async (stamp) => {
+        if (typeof globalThis.__runeDevTeardown !== 'function') return false;
+        const next = encodeURIComponent(String(stamp).trim() || String(Date.now()));
+        const wasmUrl = './app_bg.wasm?v=' + next;
+        const [{ default: nextInit }, moduleOrPath] = await Promise.all([
+            import('./app.js?v=' + next),
+            (typeof WebAssembly !== 'undefined' && typeof WebAssembly.compileStreaming === 'function' && typeof fetch === 'function')
+                ? Promise.resolve().then(() => WebAssembly.compileStreaming(fetch(wasmUrl, { cache: 'no-store' }))).catch(() => wasmUrl)
+                : Promise.resolve(wasmUrl),
+        ]);
+        try { globalThis.__runeDevSave?.(); } catch {}
+        if (!(await globalThis.__runeDevTeardown())) return false;
+        await nextInit({ module_or_path: moduleOrPath });
+        return true;
+    };"
+        else
+            load="const v = Date.now(); const { default: init } = await import('./app.js?v=' + v); await init({ module_or_path: './app_bg.wasm?v=' + v });"
+        fi
     else
         local js_hash wasm_hash js_url wasm_url
         js_hash=$(file_sha256_16 "$out/app.js") || return 1
@@ -4068,21 +4087,35 @@ build_once() {
     fi
     if $watch; then
         cat > "$out/reload.js" <<'JS' || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-// Reloads the page when web-build.sh --watch finishes a build.
+// Swaps the running dev Wasm module in place (falling back to a full page reload)
+// when web-build.sh --watch finishes a build.
 (() => {
     const url = new URL('.stamp', document.currentScript?.src ?? location.href);
     let last;
+    let busy = false;
     const timer = setInterval(async () => {
+        if (busy) return;
+        busy = true;
         try {
             const stamp = await (await fetch(url, { cache: 'no-store' })).text();
             if (last !== undefined && stamp !== last) {
-                clearInterval(timer);
                 try { window.__runeDevSave?.(); } catch {}
+                if (typeof window.__runeDevReload === 'function') {
+                    try {
+                        if (await window.__runeDevReload(stamp)) {
+                            last = stamp;
+                            return;
+                        }
+                    } catch {}
+                }
+                clearInterval(timer);
                 location.reload();
                 return;
             }
             last = stamp;
-        } catch {}
+        } catch {} finally {
+            busy = false;
+        }
     }, 500);
 })();
 JS
