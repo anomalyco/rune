@@ -163,6 +163,10 @@ use init::{HostInit, HostWaker};
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     #[doc(hidden)] pub _incoming: super::shell_hooks::IncomingListeners,
     #[doc(hidden)] pub release_gpu: bool,
+    /// On macOS, `release_gpu_when_closed` waits for a pending native full-screen exit to finish
+    /// ordering the window out before dropping `self.win`.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub pending_fullscreen_release: bool,
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
     #[doc(hidden)] pub minimized_gpu: minimized_gpu::MinimizedGpu,
     #[doc(hidden)] pub minimized_gpu_seq: crate::machine::Seq,

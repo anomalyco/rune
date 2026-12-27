@@ -786,6 +786,10 @@ impl MacOsWindow {
     pub(crate) fn cancel_pending_hide(&self) {
         self.on_main(RuneWindowDelegate::cancel_pending_hide);
     }
+
+    pub(crate) fn has_pending_hide(&self) -> bool {
+        self.on_main(RuneWindowDelegate::has_pending_hide)
+    }
 }
 
 impl RuneWindowDelegate {

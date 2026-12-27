@@ -116,6 +116,10 @@ pub(crate) enum FullscreenHideAction {
 }
 
 impl FullscreenHideState {
+    pub(crate) const fn has_pending_hide(self) -> bool {
+        matches!(self, Self::Entering { hide_after: true } | Self::Exiting { hide_after: true })
+    }
+
     pub(crate) fn step(&mut self, event: FullscreenHideEvent) -> FullscreenHideAction {
         let (next, action) = match (*self, event) {
             (
@@ -385,6 +389,10 @@ impl RuneWindowDelegate {
                 }
             }
         }
+    }
+
+    pub(crate) fn has_pending_hide(&self) -> bool {
+        self.state().fullscreen_hide.get().has_pending_hide()
     }
 
     pub(crate) fn cancel_pending_hide(&self) {
