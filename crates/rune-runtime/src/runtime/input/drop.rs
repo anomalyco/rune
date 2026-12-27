@@ -269,9 +269,25 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn drag_files_to_with_selected(&mut self, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, selected: Option<DragOperation>) -> bool {
+        self.drag_files_to_inner(at, mods, allowed, selected, false)
+    }
+
+    /// Re-evaluates external drop-target hover at the stationary drag position after a scroll
+    /// (wheel, trackpad, momentum, or programmatic) shifted the content underneath.
+    #[doc(hidden)] pub fn refresh_file_drag_hover_after_scroll(&mut self) -> bool {
+        let Some((at, meta)) = self.pointer.file_drag.over.as_ref().and_then(|o| {
+            let at = o.at.filter(|&(x, y)| self.in_viewport(x, y))?;
+            Some((at, o.meta))
+        }) else {
+            return false;
+        };
+        self.drag_files_to_inner(Some(at), meta.mods, meta.allowed, meta.selected, true)
+    }
+
+    fn drag_files_to_inner(&mut self, at: Option<(f32, f32)>, mods: crate::Mods, allowed: DragOperations, selected: Option<DragOperation>, content_moved: bool) -> bool {
         let Some(over) = &self.pointer.file_drag.over else { return false };
         let (id, meta) = (over.id, DragMeta { mods, allowed, selected });
-        let (moved, meta_changed, payload) = (over.at != at, over.meta != meta, over.payload.clone());
+        let (moved, meta_changed, payload) = (content_moved || over.at != at, over.meta != meta, over.payload.clone());
         let chain = self.drop_hit_chain(at);
         let within = self.chain_within_hover_paths(&chain, &payload);
         let within_same = within == over.within_aimed;
@@ -299,6 +315,9 @@ impl RuntimeCore {
         let Some(over) = &mut self.pointer.file_drag.over else { return false };
         over.at = at;
         over.meta = meta;
+        if content_moved && (need_hover || want_move) {
+            over.last_moved = None;
+        }
         if need_hover || (at.is_none() && (had_external_caret || dropped_hover)) {
             if let Some(target) = next_aimed { over.aimed = Some(target); }
             over.within_aimed = within;

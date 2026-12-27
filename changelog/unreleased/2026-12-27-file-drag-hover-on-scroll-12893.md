@@ -1,0 +1,1 @@
+- **External file drag: refresh `on_drop_hover` on scroll (#12893).** While an OS file or text drag hovers over a window, scrolling content under a stationary pointer (wheel, trackpad, momentum, or programmatic scroll) now re-evaluates drop-target hover, feedback, and `on_drop_move` local coordinates so the highlighted target stays aligned with the drop target.

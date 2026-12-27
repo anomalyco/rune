@@ -504,14 +504,17 @@ impl RuntimeCore {
         post_anim |= edge.queued;
         let drag_edge_queued = self.laid_drag_edge_scroll();
         post_anim |= drag_edge_queued;
-        if !drag_edge_queued && crate::app_drag::is_globally_active() {
+        let refresh_app_drag = !drag_edge_queued && crate::app_drag::is_globally_active();
+        let refresh_file_drag = self.dragging_files();
+        if refresh_app_drag || refresh_file_drag {
             let frame_id = self.frame.last_outer_frame_id();
             if scroll_anim
                 || scroll_clamped
                 || snap_moved
                 || (frame_id != 0 && self.scroll.scroll_motion_frame == frame_id)
             {
-                post_anim |= self.refresh_app_drag_hover_after_scroll();
+                if refresh_app_drag { post_anim |= self.refresh_app_drag_hover_after_scroll(); }
+                if refresh_file_drag { post_anim |= self.refresh_file_drag_hover_after_scroll(); }
             }
         }
         self.laid_autoscroll();
