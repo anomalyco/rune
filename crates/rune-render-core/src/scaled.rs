@@ -436,7 +436,7 @@ impl Renderer {
         #[cfg(feature = "media")]
         if !scaled.surfaces.is_empty() || self.surfaces.is_some() {
             self.prepare_surfaces_for_format_generic(
-                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom,
+                device, queue, &scaled.surfaces, scaled.size, format, scaled.srgb_blend, self.uploads.edr_headroom, false,
             );
         }
         #[cfg(not(feature = "media"))]

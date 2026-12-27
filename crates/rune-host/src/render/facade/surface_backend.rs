@@ -69,6 +69,16 @@ impl SurfaceBuildingBackend for MediaSurfaceBuilding {
             }) as Box<dyn SurfaceRendererBackend>
         })
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_finish(&self, device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+        MediaSurfaceRendererInner::wait_finish(device, &self.0).map(|inner| {
+            Box::new(MediaSurfaceRenderer {
+                inner,
+                scratch: Vec::new(),
+            }) as Box<dyn SurfaceRendererBackend>
+        })
+    }
 }
 
 impl SurfaceImporterBackend for MediaSurfaceImporter {

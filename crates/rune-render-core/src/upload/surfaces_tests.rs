@@ -637,3 +637,54 @@ fn prepare_scaled_preserves_linear_hdr_headroom_from_srgb_window() {
         ]
     );
 }
+
+#[test]
+fn prepare_surfaces_waits_for_in_flight_build_only_when_requested() {
+    use rune_gpu::TextureFormat as Tf;
+
+    struct PendingBuilding {
+        prepared: Arc<std::sync::Mutex<Vec<(Option<Tf>, bool, f32)>>>,
+        waited: Arc<AtomicBool>,
+    }
+
+    impl SurfaceBuildingBackend for PendingBuilding {
+        fn try_finish(&self, _device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+            None
+        }
+
+        fn wait_finish(&self, _device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+            self.waited.store(true, Ordering::Relaxed);
+            Some(Box::new(MockRenderer {
+                prepared: self.prepared.clone(),
+                ..MockRenderer::default()
+            }))
+        }
+    }
+
+    let Some((device, queue)) = scaled_test_device() else { return };
+    let mut renderer = crate::Renderer::new(&device, Tf::Bgra8Unorm);
+    let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let waited = Arc::new(AtomicBool::new(false));
+    renderer.surfaces_building = Some(Box::new(PendingBuilding {
+        prepared: prepared.clone(),
+        waited: waited.clone(),
+    }));
+
+    let mock = MockSurface::default();
+    mock.has_frame.store(true, Ordering::Relaxed);
+    let draws = [SurfaceDraw::new(mock, [0.0, 0.0, 8.0, 8.0])];
+
+    // Live (non-waiting) preparation leaves the in-flight build pending.
+    renderer.prepare_surfaces_for_format_generic(&device, &queue, &draws, (8, 8), Tf::Rgba8Unorm, true, 1.0, false);
+    assert!(!waited.load(Ordering::Relaxed));
+    assert!(renderer.surfaces.is_none());
+    assert!(renderer.surfaces_building.is_some());
+    assert!(prepared.lock().unwrap().is_empty());
+
+    // Capture (waiting) preparation finishes, installs, and prepares the surface renderer.
+    renderer.prepare_surfaces_for_format_generic(&device, &queue, &draws, (8, 8), Tf::Rgba8Unorm, true, 1.0, true);
+    assert!(waited.load(Ordering::Relaxed));
+    assert!(renderer.surfaces.is_some());
+    assert!(renderer.surfaces_building.is_none());
+    assert_eq!(*prepared.lock().unwrap(), vec![(Some(Tf::Rgba8Unorm), true, 1.0)]);
+}

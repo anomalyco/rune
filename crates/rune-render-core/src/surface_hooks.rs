@@ -74,6 +74,12 @@ impl<S: SurfaceRevision> SurfaceDrawList for &[SurfaceDraw<S>] {
 /// threads.
 pub trait SurfaceBuildingBackend: Send {
     fn try_finish(&self, device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>>;
+
+    /// Waits for an in-flight pipeline build to finish (or compiles synchronously when no worker
+    /// thread is running), for one-shot captures that have no follow-up frame.
+    fn wait_finish(&self, device: &rune_gpu::Device) -> Option<Box<dyn SurfaceRendererBackend>> {
+        self.try_finish(device)
+    }
 }
 
 /// Conditional `Send` bound matching `Renderer`'s cross-thread contract (`crates/rune/src/render/warmup.rs`):

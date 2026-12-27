@@ -394,21 +394,21 @@ impl Renderer {
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
     ) {
-        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format, self.srgb_blend, self.uploads.edr_headroom);
+        self.prepare_surfaces_for_format_generic(device, queue, draws, viewport, self.format, self.srgb_blend, self.uploads.edr_headroom, false);
     }
 
     /// Prepares native-surface draws targeting `target_format`, `target_srgb_blend`, and `headroom`.
     #[cfg(feature = "media")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_surfaces_for_format_generic<S: rune_image::place::SurfaceRevision>(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         draws: &[rune_image::place::SurfaceDraw<S>], viewport: (u32, u32),
-        target_format: rune_gpu::TextureFormat, target_srgb_blend: bool, headroom: f32,
+        target_format: rune_gpu::TextureFormat, target_srgb_blend: bool, headroom: f32, wait: bool,
     ) {
         let headroom = edr_headroom_for_target(target_format, target_srgb_blend, headroom);
-        let built = match &self.surfaces_building {
-            Some(building) => building.try_finish(device),
-            None => None,
-        };
+        let built = self.surfaces_building.as_ref().and_then(|b| {
+            if wait && self.surfaces.is_none() { b.wait_finish(device) } else { b.try_finish(device) }
+        });
         if built.is_some() {
             self.surfaces_building = None;
             self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
