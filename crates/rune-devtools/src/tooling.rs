@@ -590,6 +590,8 @@ mod lean_runtime_hooks {
         #[cfg(debug_assertions)] live_text_ignored: |_, _| {},
         #[cfg(debug_assertions)] overbuilt: |_, _, _, _| {},
         #[cfg(debug_assertions)] virtual_remount_fallback: |_, _| {},
+        #[cfg(debug_assertions)] virtual_list_feature_disabled: |_, _, _| {},
+        #[cfg(debug_assertions)] retained_paint_caret_blink_fallback: || {},
         #[cfg(debug_assertions)] poll_round_cap: |_| {},
         #[cfg(debug_assertions)] handler_site: |name, path| format!("{name} {path}"),
         #[cfg(debug_assertions)] stall_start: || None,
