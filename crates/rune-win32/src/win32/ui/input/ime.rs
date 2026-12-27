@@ -4,6 +4,8 @@ crate::link::link!("imm32.dll" "system" {
     pub fn ImmAssociateContextEx(param0: crate::Win32::Foundation::HWND, param1: HIMC, param2: u32) -> crate::core::BOOL;
     pub fn ImmGetCompositionStringW(param0: HIMC, param1: IME_COMPOSITION_STRING, lpbuf: *mut ::core::ffi::c_void, dwbuflen: u32) -> i32;
     pub fn ImmGetContext(param0: crate::Win32::Foundation::HWND) -> HIMC;
+    pub fn ImmGetConversionStatus(param0: HIMC, lpfdwconversion: *mut IME_CONVERSION_MODE, lpfdwsentence: *mut IME_SENTENCE_MODE) -> crate::core::BOOL;
+    pub fn ImmGetOpenStatus(param0: HIMC) -> crate::core::BOOL;
     pub fn ImmIsIME(param0: crate::Win32::UI::Input::KeyboardAndMouse::HKL) -> crate::core::BOOL;
     pub fn ImmNotifyIME(param0: HIMC, dwaction: NOTIFY_IME_ACTION, dwindex: NOTIFY_IME_INDEX, dwvalue: u32) -> crate::core::BOOL;
     pub fn ImmReleaseContext(param0: crate::Win32::Foundation::HWND, param1: HIMC) -> crate::core::BOOL;
@@ -13,6 +15,8 @@ crate::link::link!("imm32.dll" "system" {
 
 pub type HIMC = *mut ::core::ffi::c_void;
 pub type IME_COMPOSITION_STRING = u32;
+pub type IME_CONVERSION_MODE = u32;
+pub type IME_SENTENCE_MODE = u32;
 pub type NOTIFY_IME_ACTION = u32;
 pub type NOTIFY_IME_INDEX = u32;
 
@@ -31,10 +35,13 @@ pub const GCS_CURSORPOS: IME_COMPOSITION_STRING = 128u32;
 pub const GCS_RESULTSTR: IME_COMPOSITION_STRING = 2048u32;
 pub const IACE_CHILDREN: u32 = 1u32;
 pub const IACE_DEFAULT: u32 = 16u32;
+pub const IME_CMODE_ALPHANUMERIC: IME_CONVERSION_MODE = 0u32;
+pub const IME_CMODE_NATIVE: IME_CONVERSION_MODE = 1u32;
 pub const IMN_CHANGECANDIDATE: u32 = 3u32;
 pub const IMN_CLOSECANDIDATE: u32 = 4u32;
 pub const IMN_OPENCANDIDATE: u32 = 5u32;
 pub const IMN_SETCANDIDATEPOS: u32 = 9u32;
+pub const IMN_SETCONVERSIONMODE: u32 = 6u32;
 pub const IMN_SETOPENSTATUS: u32 = 8u32;
 pub const IMR_CONFIRMRECONVERTSTRING: u32 = 5u32;
 pub const IMR_DOCUMENTFEED: u32 = 7u32;

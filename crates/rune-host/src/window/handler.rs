@@ -362,6 +362,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
+                WakeEvent::InputSourceChanged => {
+                    this.input_source_watch.refresh();
+                    this.deliver_input_source(event_loop);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 WakeEvent::ClockChange(kind) => {
                     this.clock_change(event_loop, *kind);
                     this.cleanup(event_loop);

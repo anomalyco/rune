@@ -399,6 +399,7 @@ impl Host {
             | WakeEvent::DesktopPointer
             | WakeEvent::MemoryWarning
             | WakeEvent::NetworkStatus(..)
+            | WakeEvent::InputSourceChanged
             | WakeEvent::ClockChange(_) => {}
         }
     }

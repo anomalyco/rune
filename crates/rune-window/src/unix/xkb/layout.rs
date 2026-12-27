@@ -27,6 +27,7 @@ rune_core::tls::thread_local! {
 struct LayoutSnapshot {
     keymap_id: u64,
     layout: u32,
+    name: Option<String>,
     text: String,
     spans: [(u16, u8); EVDEV_CAP],
 }
@@ -57,7 +58,8 @@ impl LayoutSnapshot {
             text.push_str(&label);
             spans[evdev as usize] = (start, len);
         }
-        Self { keymap_id, layout, text, spans }
+        let name = keymap.layout_name(layout);
+        Self { keymap_id, layout, name, text, spans }
     }
 }
 
@@ -86,8 +88,9 @@ pub(crate) fn publish_active_layout(
     let next = LayoutSnapshot::build(keymap_id, layout, keymap, state);
     let changed = ACTIVE_LAYOUT.with(|slot| {
         let mut borrow = slot.borrow_mut();
-        let labels_changed =
-            borrow.as_ref().is_none_or(|cur| cur.text != next.text || cur.spans != next.spans);
+        let labels_changed = borrow.as_ref().is_none_or(|cur| {
+            cur.text != next.text || cur.spans != next.spans || cur.name != next.name
+        });
         *borrow = Some(next);
         labels_changed
     });
@@ -111,6 +114,12 @@ pub fn active_key_label(key: KeyCode) -> Option<String> {
         let start = usize::from(start);
         snap.text.get(start..start + usize::from(len)).map(str::to_owned)
     })
+}
+
+/// Returns the active XKB layout (group) name on the current thread (for example
+/// `"English (US)"`), or `None` when no keymap is loaded or the layout is unnamed.
+pub fn active_layout_name() -> Option<String> {
+    ACTIVE_LAYOUT.with(|slot| slot.borrow().as_ref().and_then(|snap| snap.name.clone()))
 }
 
 /// Monotonic counter incremented on the current thread whenever the published XKB keycap label

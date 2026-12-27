@@ -31,6 +31,7 @@ pub(super) struct SpliceBuilderReads {
     pub(super) caret: bool,
     pub(super) edr: bool,
     pub(super) network: bool,
+    pub(super) input_source: bool,
     pub(super) shortcuts_inhibit: bool,
     #[cfg(any(test, feature = "test-helpers"))]
     pub(super) built_order: Vec<u64>,
@@ -161,6 +162,7 @@ pub(super) fn run_splice_builders(
                 cx::shader_status::note_shader_read(ctx.extra_shader_reads, hash);
             }
             reads.network |= child_cx.network_status_read.get();
+            reads.input_source |= child_cx.input_source_read.get();
             reads.shortcuts_inhibit |= child_cx.shortcuts_inhibit_status_read.get();
             for read in child_cx.layout_reads.into_inner() {
                 layout_read::note_read_at(ctx.extra_layout_reads, &read.key, read.same, read.at);
@@ -488,6 +490,7 @@ impl Measurement<'_> {
             shader_status_reads: Some(self.shader_status_reads),
             shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read),
+            input_source_read: Some(self.input_source_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             blur_allowed_read: None,
             system_screen_reader_read: None,

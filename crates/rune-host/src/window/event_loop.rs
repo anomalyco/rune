@@ -385,6 +385,7 @@ fn run_configured(
         clipboard_watch: Default::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
         network_watch: crate::platform::network::NetworkWatch::default(),
+        input_source_watch: crate::platform::input_source::InputSourceWatch::default(),
         clock_watch: crate::clock::ClockWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),

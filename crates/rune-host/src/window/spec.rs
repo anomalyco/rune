@@ -342,6 +342,8 @@ impl<S: 'static> WindowSpec<S> {
         on_visibility(f: fn(&mut S, bool, &mut crate::Tx));
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
         on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut crate::Tx));
+        /// Runs when the active OS keyboard input source or IME conversion mode changes, like [`App::on_input_source_change`].
+        on_input_source_change(f: fn(&mut S, crate::InputSource, &mut crate::Tx));
         /// Called when a file drag enters (`true`) or leaves/drops on (`false`) this window, like
         /// [`App::on_file_drag`].
         on_file_drag(f: impl Fn(&mut S, bool, &mut crate::Tx) + 'static);

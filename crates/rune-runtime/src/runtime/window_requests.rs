@@ -254,13 +254,13 @@ use presentation::FitHold;
     /// per-turn delivery when `NetworkWatch::latest_snapshot` is polled.
     #[doc(hidden)] pub last_network_watch_gen: u64,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
-    #[doc(hidden)] pub network_status_read: bool,
+    #[doc(hidden)] pub network_status_read: bool, #[doc(hidden)] pub input_source: Rc<crate::InputSource>, #[doc(hidden)] pub input_source_gen: Rc<std::cell::Cell<u64>>, #[doc(hidden)] pub last_input_source_watch_gen: u64, #[doc(hidden)] pub input_source_read: bool,
     /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
     #[doc(hidden)] pub shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, #[doc(hidden)] pub blur_policy: crate::BlurPolicy, #[doc(hidden)] pub blur_allowed: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub blur_allowed_read: bool,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::shortcuts_inhibit_status`.
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
-    #[doc(hidden)] pub has_on_network_change: bool,
+    #[doc(hidden)] pub has_on_network_change: bool, #[doc(hidden)] pub has_on_input_source_change: bool,
     /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
     #[doc(hidden)] pub clock_generation: Rc<std::cell::Cell<u64>>,
     /// Whether the non-retained base view (or its reused `memo` / `region`) read `Cx::clock_generation`.
@@ -507,10 +507,10 @@ impl HostState {
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
             network_path_generation: 0,
             last_network_watch_gen: 0,
-            network_status_read: false,
+            network_status_read: false, input_source: Rc::new(crate::InputSource::UNKNOWN), input_source_gen: Rc::new(std::cell::Cell::new(0)), last_input_source_watch_gen: 0, input_source_read: false,
             shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)), blur_policy: crate::BlurPolicy::default(), blur_allowed: Rc::new(std::cell::Cell::new(true)), blur_allowed_read: false,
             shortcuts_inhibit_status_read: false,
-            has_on_network_change: false,
+            has_on_network_change: false, has_on_input_source_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
             clock_generation_read: false,
             clock_generation_cached: false,

@@ -11,6 +11,7 @@ use crate::{CloseResponse, SharedWindowSpec};
 /// `crate::runtime::api::host_ext`.
 #[doc(hidden)] pub trait HeadlessSecondaryExt<S: 'static> {
     fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool;
+    fn set_input_source_all(&mut self, source: crate::InputSource) -> bool;
     fn notify_network_path_change_all(&mut self);
     fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind);
     fn set_wall_time_all(&mut self, at: crate::time::SystemTime);
@@ -352,6 +353,28 @@ fn set_network_status_all_dyn(
 }
 
 #[inline(never)]
+fn set_input_source_all_dyn(
+    ops: &mut dyn SecondaryHostOps,
+    source: crate::InputSource,
+) -> bool {
+    ops.drain_shared_windows();
+    let mut changed = false;
+    if ops.is_window_closed() {
+        changed = ops.primary_core_mut().sync_input_source(source.clone());
+    } else {
+        let primary = source.clone();
+        ops.with_primary_driver(&mut |core, app| {
+            changed = core.set_input_source(app, primary.clone());
+        });
+    }
+    for_each_secondary_with_driver(ops, &mut |core, app| {
+        changed |= core.set_input_source(app, source.clone());
+    });
+    ops.drain_shared_windows();
+    changed
+}
+
+#[inline(never)]
 fn notify_network_path_change_all_dyn(ops: &mut dyn SecondaryHostOps) {
     ops.drain_shared_windows();
     if !ops.is_window_closed() {
@@ -639,6 +662,10 @@ impl<S: 'static> HeadlessSecondaryExt<S> for Runtime<S> {
     /// headless secondary window, returning whether any window's stored status changed.
     fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool {
         set_network_status_all_dyn(self, status)
+    }
+
+    fn set_input_source_all(&mut self, source: crate::InputSource) -> bool {
+        set_input_source_all_dyn(self, source)
     }
 
     /// Broadcasts [`Runtime::notify_network_path_change`] across the primary runtime and every

@@ -18,7 +18,7 @@ pub(super) mod dep_scratch;
     read_a11y_active, read_anchor_placement, read_blur_allowed, read_caret, read_clock_generation, read_current_url, read_edr_headroom,
     read_external_generation,
     read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
-    read_network_status, read_popup_open, read_selection, read_shader_status,
+    read_input_source, read_network_status, read_popup_open, read_selection, read_shader_status,
     read_shortcuts_inhibit_status, read_system_chrome, read_system_screen_reader, read_touch_selection,
     read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused,
     read_window_height, read_window_size, read_window_width,
@@ -76,7 +76,7 @@ pub use api::{
     /// and the status it returned.
     ShaderStatus(crate::runtime::ShaderStatusCell, u64, crate::ShaderStatus),
     /// A `Cx::network_status` read: its live shared cell and the sanitized status it returned.
-    NetworkStatus(Rc<Cell<crate::NetworkStatus>>, crate::NetworkStatus),
+    NetworkStatus(Rc<Cell<crate::NetworkStatus>>, crate::NetworkStatus), InputSource(Rc<Cell<u64>>, u64),
     /// A `Cx::clock_generation` read: its live shared generation cell and the value it returned.
     ClockGeneration(Rc<Cell<u64>>, u64),
     /// An external `memo::track_generation` read: its live shared generation cell and the value it returned.
@@ -114,7 +114,7 @@ impl PartialEq for Read {
             (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
-            (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y, (Read::InputSource(a, x), Read::InputSource(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ExternalGeneration(a, x), Read::ExternalGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
@@ -159,7 +159,7 @@ impl Seen {
             Read::PopupOpen(flag, open) => flag.get() == *open,
             Read::EdrHeadroom(cell, value) => cell.get() == *value,
             Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
-            Read::NetworkStatus(cell, value) => cell.get() == *value,
+            Read::NetworkStatus(cell, value) => cell.get() == *value, Read::InputSource(cell, generation) => cell.get() == *generation,
             Read::ClockGeneration(cell, generation) => cell.get() == *generation,
             Read::ExternalGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
@@ -203,7 +203,7 @@ impl Seen {
             Read::PopupOpen(..) => {}
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
-            Read::NetworkStatus(..) => replayed.network_status = true,
+            Read::NetworkStatus(..) => replayed.network_status = true, Read::InputSource(..) => replayed.input_source = true,
             Read::ClockGeneration(..) => replayed.clock_generation = true,
             Read::ExternalGeneration(..) => {}
             Read::WallWake(_, deadline_ns) => {
@@ -268,7 +268,7 @@ impl Seen {
     #[doc(hidden)] pub system_screen_reader: bool,
     #[doc(hidden)] pub edr_headroom: bool,
     pub shader_statuses: Vec<u64>,
-    #[doc(hidden)] pub network_status: bool,
+    #[doc(hidden)] pub network_status: bool, #[doc(hidden)] pub input_source: bool,
     pub shortcuts_inhibit_status: bool, pub blur_allowed: bool,
     #[doc(hidden)] pub clock_generation: bool, #[doc(hidden)] pub keyboard_inset: bool,
     pub wall_wake: Option<i128>, #[doc(hidden)] pub keyboard_shift: Option<crate::KeyboardShift>,

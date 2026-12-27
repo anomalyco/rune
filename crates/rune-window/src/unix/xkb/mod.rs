@@ -37,7 +37,7 @@ pub use self::keymap::XkbKeymap as Keymap;
 #[cfg(any(feature = "wayland", feature = "wayland-core"))]
 #[doc(hidden)]
 pub use self::keymap::read_keymap_fd_at;
-pub use self::layout::{active_key_label, active_layout_generation};
+pub use self::layout::{active_key_label, active_layout_generation, active_layout_name};
 #[doc(hidden)]
 pub use self::layout::{clear_active_layout, publish_keymap_layout};
 pub use self::state::XkbState;

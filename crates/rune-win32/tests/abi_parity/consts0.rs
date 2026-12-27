@@ -529,10 +529,13 @@ fn consts0() {
     check_val!(Win32::UI::Input::Ime::GCS_RESULTSTR);
     check_val!(Win32::UI::Input::Ime::IACE_CHILDREN);
     check_val!(Win32::UI::Input::Ime::IACE_DEFAULT);
+    check_val!(Win32::UI::Input::Ime::IME_CMODE_ALPHANUMERIC);
+    check_val!(Win32::UI::Input::Ime::IME_CMODE_NATIVE);
     check_val!(Win32::UI::Input::Ime::IMN_CHANGECANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_CLOSECANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_OPENCANDIDATE);
     check_val!(Win32::UI::Input::Ime::IMN_SETCANDIDATEPOS);
+    check_val!(Win32::UI::Input::Ime::IMN_SETCONVERSIONMODE);
     check_val!(Win32::UI::Input::Ime::IMN_SETOPENSTATUS);
     check_val!(Win32::UI::Input::Ime::IMR_CONFIRMRECONVERTSTRING);
     check_val!(Win32::UI::Input::Ime::IMR_DOCUMENTFEED);

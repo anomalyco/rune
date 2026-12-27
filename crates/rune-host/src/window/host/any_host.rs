@@ -334,6 +334,8 @@ impl AnyHost for Host {
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
     fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status, watch_gen)) }
+    fn wants_input_source_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_input_source_watch() }
+    fn input_source_changed(&mut self, event_loop: &ActiveEventLoop, source: &crate::InputSource, watch_gen: u64) { self.in_turn(|h| h.input_source_changed_in_turn(event_loop, source, watch_gen)) }
     fn wants_clock_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_clock_watch() }
     fn invalidate_dormant_clock_memos(&mut self) { if !self.life.finished() { self.app.rt_mut().invalidate_dormant_clock_memos(); } }
     fn clock_change(&mut self, event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) { self.in_turn(|h| h.clock_change_in_turn(event_loop, kind)) }

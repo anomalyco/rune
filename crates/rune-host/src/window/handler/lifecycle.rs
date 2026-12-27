@@ -97,6 +97,8 @@ impl Windows {
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
             this.network_watch.sync(&this.hosts, &this.proxy);
+            this.input_source_watch.sync(&this.hosts, &this.proxy);
+            this.deliver_input_source(event_loop);
             this.clock_watch.sync(&mut this.hosts, &this.proxy);
             crate::window::shell_hooks::incoming_settle();
             #[cfg(target_os = "macos")]
@@ -213,6 +215,8 @@ impl Windows {
                 if let Some((status, watch_gen)) = this.network_watch.latest_snapshot() {
                     this.network_status(event_loop, status, watch_gen);
                 }
+                this.input_source_watch.sync(&this.hosts, &this.proxy);
+                this.deliver_input_source(event_loop);
                 this.active_space_watch.sync(&this.hosts, &this.proxy);
                 this.clock_watch.sync(&mut this.hosts, &this.proxy);
             }
@@ -374,6 +378,7 @@ impl Windows {
         self.clipboard_watch.shutdown();
         self.memory_pressure.shutdown();
         self.network_watch.shutdown();
+        self.input_source_watch.shutdown();
         self.clock_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,

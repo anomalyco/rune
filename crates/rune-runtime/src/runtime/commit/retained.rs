@@ -328,6 +328,7 @@ impl Measurement<'_> {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= reads.network || replayed.network_status;
+        self.input_source_read |= reads.input_source || replayed.input_source;
         self.shortcuts_inhibit_status_read |=
             reads.shortcuts_inhibit || replayed.shortcuts_inhibit_status;
         for read in extra_layout_reads.drain(..).chain(replayed.layout) {

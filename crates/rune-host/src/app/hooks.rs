@@ -103,6 +103,12 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => runtime.on_network_change;
+        /// Runs when the host OS's active keyboard input source or IME conversion mode changes.
+        ///
+        /// Fires strictly on sanitized [`crate::InputSource`] transitions. Read reactively via
+        /// [`Cx::input_source`](crate::Cx::input_source); drive headless tests via
+        /// `Runtime::set_input_source`.
+        on_input_source_change(f: fn(&mut S, crate::InputSource, &mut Tx)) => runtime.on_input_source_change;
         /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
         /// is low on macOS, Linux, or Windows), or it was hidden, minimised or covered whole (and on
         /// macOS, Linux, Windows, iOS, and Android when the OS reports memory pressure, on iOS when

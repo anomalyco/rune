@@ -91,6 +91,11 @@ use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key}
     record(|| Read::NetworkStatus(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::input_source` read for the memo building, if any.
+#[doc(hidden)] pub fn read_input_source(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::InputSource(Rc::clone(cell), generation));
+}
+
 /// Records a `Cx::clock_generation` read for the memo building, if any.
 #[doc(hidden)] pub fn read_clock_generation(cell: &Rc<Cell<u64>>, generation: u64) {
     record(|| Read::ClockGeneration(Rc::clone(cell), generation));

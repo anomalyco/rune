@@ -181,6 +181,8 @@ pub mod runtime {
         mod display_features_tests;
         #[path = "cx/edr_headroom_tests.rs"]
         mod edr_headroom_tests;
+        #[path = "cx/input_source_tests.rs"]
+        mod input_source_tests;
         #[path = "cx/network_status_tests.rs"]
         mod network_status_tests;
         #[path = "cx/provided_tests.rs"]

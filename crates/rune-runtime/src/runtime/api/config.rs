@@ -68,6 +68,7 @@ impl<S> TurnScope<S> {
     #[doc(hidden)] pub on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
     #[doc(hidden)] pub on_service_worker_update: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    #[doc(hidden)] pub on_input_source_change: Option<fn(&mut S, crate::InputSource, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<OnClockChange<S>>,
     #[doc(hidden)] pub on_file_drag: Option<OnFileDrag<S>>,
     #[doc(hidden)] pub on_frame_landed: Option<OnFrameLanded<S>>,
@@ -125,6 +126,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_url_change: self.on_url_change,
             on_service_worker_update: self.on_service_worker_update,
             on_network_change: self.on_network_change,
+            on_input_source_change: self.on_input_source_change,
             on_clock_change: self.on_clock_change,
             on_file_drag: self.on_file_drag.clone(),
             on_frame_landed: self.on_frame_landed.clone(),
@@ -155,6 +157,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_url_change: None,
             on_service_worker_update: None,
             on_network_change: None,
+            on_input_source_change: None,
             on_clock_change: None,
             on_file_drag: None,
             on_frame_landed: None,
@@ -224,6 +227,7 @@ pub(crate) fn configure_parts<S: 'static>(
         on_url_change,
         on_service_worker_update,
         on_network_change,
+        on_input_source_change,
         on_clock_change,
         on_file_drag,
         on_frame_landed,
@@ -243,6 +247,7 @@ pub(crate) fn configure_parts<S: 'static>(
         has_on_file_drag: on_file_drag.is_some(),
         has_on_frame_landed: on_frame_landed.is_some(),
         has_on_network_change: on_network_change.is_some(),
+        has_on_input_source_change: on_input_source_change.is_some(),
         has_on_clock_change: on_clock_change.is_some(),
     };
     hooks.map_pointer = map_pointer;
@@ -255,6 +260,7 @@ pub(crate) fn configure_parts<S: 'static>(
     hooks.on_url_change = on_url_change;
     hooks.on_service_worker_update = on_service_worker_update;
     hooks.on_network_change = on_network_change;
+    hooks.on_input_source_change = on_input_source_change;
     hooks.on_clock_change = on_clock_change;
     hooks.on_file_drag = on_file_drag;
     hooks.on_frame_landed = on_frame_landed;
@@ -330,6 +336,7 @@ struct HookPresenceFlags {
     has_on_file_drag: bool,
     has_on_frame_landed: bool,
     has_on_network_change: bool,
+    has_on_input_source_change: bool,
     has_on_clock_change: bool,
 }
 
@@ -345,6 +352,7 @@ fn apply_runtime_core_config(
     core.set_has_on_file_drag(flags.has_on_file_drag);
     core.host.has_on_frame_landed = flags.has_on_frame_landed;
     core.host.has_on_network_change = flags.has_on_network_change;
+    core.host.has_on_input_source_change = flags.has_on_input_source_change;
     core.host.has_on_clock_change = flags.has_on_clock_change;
     core.configure_core(config);
 }

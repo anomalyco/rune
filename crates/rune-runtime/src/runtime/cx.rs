@@ -11,6 +11,7 @@ pub use rune_el::runtime::cx::{
 #[doc(hidden)] pub mod blur_policy;
 #[doc(hidden)] pub mod clock;
 #[doc(hidden)] pub mod edr_headroom;
+#[doc(hidden)] pub mod input_source;
 #[doc(hidden)] pub mod keyboard_inset;
 #[doc(hidden)] pub mod network_status;
 #[doc(hidden)] pub mod shader_status;

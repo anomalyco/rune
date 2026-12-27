@@ -142,6 +142,7 @@ impl RuntimeCore {
             edr_headroom_read: false,
             shader_status_reads: Vec::new(), shader_reads_epoch: std::cell::Cell::new(None),
             network_status_read: false,
+            input_source_read: false,
             shortcuts_inhibit_status_read: false,
             blur_allowed_read: false,
             system_screen_reader_read: false,

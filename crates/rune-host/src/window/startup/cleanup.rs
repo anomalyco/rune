@@ -82,6 +82,7 @@ impl Windows {
             self.clipboard_watch.shutdown();
             self.memory_pressure.shutdown();
             self.network_watch.shutdown();
+            self.input_source_watch.shutdown();
             self.clock_watch.shutdown();
         }
         let closed_overlays: Vec<usize> = if !(no_main && fast_exit) {
@@ -132,6 +133,7 @@ impl Windows {
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
             self.network_watch.sync(&self.hosts, &self.proxy);
+            self.input_source_watch.sync(&self.hosts, &self.proxy);
             self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }
         if should_exit && !(ok && crate::quit::programmatic_quit()) {

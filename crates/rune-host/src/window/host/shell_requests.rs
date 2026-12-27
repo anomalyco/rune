@@ -376,6 +376,18 @@ impl Host {
         self.publish();
     }
 
+    /// Handles a desktop OS keyboard input source / IME update inside the window's turn scope.
+    #[doc(hidden)] pub fn input_source_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, source: &crate::InputSource, watch_gen: u64) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        if !self.app.apply_input_source_watch_snapshot(source, watch_gen) {
+            return;
+        }
+        self.drain(event_loop, false);
+        self.publish();
+    }
+
     /// Handles a desktop OS memory-pressure warning inside the window's turn scope: trims Rune's
     /// own caches (dropping images too when unseen), invokes `App::on_rest` and
     /// `App::on_memory_warning` in order, trims renderer pools / heap, and flushes any `Tx` side
