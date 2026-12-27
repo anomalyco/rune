@@ -113,6 +113,9 @@ pub(crate) enum Op {
         width: f32,
         cap: LineCap,
         color: Color,
+        /// Optional `[on, off]` dash pattern in logical points, kept unexpanded for SVG export and
+        /// expanded lazily (under a shared per-scene budget) when building `Shape` geometry.
+        dash: Option<[f32; 2]>,
     },
 }
 

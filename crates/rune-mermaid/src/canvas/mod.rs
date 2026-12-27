@@ -28,6 +28,8 @@ pub(crate) mod svg;
 pub(crate) use builder::{
     Canvas, Measured, group_border, measure, measure_balanced, measure_wrap, over_color,
 };
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) use builder::{MAX_DASH_STEPS, expand_dashes};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use geometry::{
     arc, arrowhead, bezier, contains_polygon, diamond_head, dist, ellipse, lerp, rounded_rect,

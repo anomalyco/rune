@@ -380,7 +380,7 @@ pub fn render_svg(src: &str, style: &DiagramStyle) -> Option<String> {
 pub fn try_render_svg(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let scene = scenes::built(src, style, None, None).0?;
+        let scene = scenes::built_for_svg(src, style).0?;
         Ok(canvas::svg::render(&scene, style, true))
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -400,7 +400,7 @@ pub fn render_svg_bare(src: &str, style: &DiagramStyle) -> Option<String> {
 pub fn try_render_svg_bare(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let scene = scenes::built(src, style, None, None).0?;
+        let scene = scenes::built_for_svg(src, style).0?;
         Ok(canvas::svg::render(&scene, style, false))
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

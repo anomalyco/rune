@@ -129,7 +129,7 @@ fn emit_op(out: &mut String, op: &Op, ox: f32, oy: f32) {
             push_paint_attr(out, "fill", *color);
             out.push_str("/>\n");
         }
-        Op::Stroke { points, closed, width, cap, color } => {
+        Op::Stroke { points, closed, width, cap, color, dash } => {
             if points.len() < 2 || !width.is_finite() || *width <= 0.0 || color.a <= 1e-4 {
                 return;
             }
@@ -145,6 +145,17 @@ fn emit_op(out: &mut String, op: &Op, ox: f32, oy: f32) {
                 LineCap::Round => "round",
                 LineCap::Square => "square",
             });
+            if let Some([on, off]) = dash
+                && on.is_finite()
+                && off.is_finite()
+                && *on > 0.0
+                && *off > 0.0
+            {
+                out.push_str(r#"" stroke-dasharray=""#);
+                fmt_num(out, *on);
+                out.push(' ');
+                fmt_num(out, *off);
+            }
             out.push_str(r#"" stroke-linejoin="round"/>"#);
             out.push('\n');
         }

@@ -151,3 +151,23 @@ fn code_labels_serialize_in_monospace() {
     let prose = crate::render_svg("flowchart TD\n  A[Event arrives] -->|yes| B[Close stream]", &style).expect("draws");
     assert!(!prose.contains("monospace"), "{prose}");
 }
+
+#[test]
+fn dashed_lines_emit_single_path_with_stroke_dasharray() {
+    let mut dashed_src = String::from("sequenceDiagram\n");
+    let mut solid_src = String::from("sequenceDiagram\n");
+    for i in 0..20 {
+        dashed_src.push_str(&format!("  participant p{i}\n"));
+        solid_src.push_str(&format!("  participant p{i}\n"));
+    }
+    for _ in 0..10 {
+        dashed_src.push_str("  p0-->>p19: hi\n");
+        solid_src.push_str("  p0->>p19: hi\n");
+    }
+    let style = DiagramStyle::neutral(false);
+    let dashed = render_svg_bare(&dashed_src, &style).expect("dashed sequence renders");
+    let solid = render_svg_bare(&solid_src, &style).expect("solid sequence renders");
+    assert_static_safe(&dashed);
+    assert!(dashed.matches(r#"stroke-dasharray="4 3""#).count() >= 10, "{dashed}");
+    assert!(dashed.len() < solid.len() * 2, "dashed={} solid={}", dashed.len(), solid.len());
+}

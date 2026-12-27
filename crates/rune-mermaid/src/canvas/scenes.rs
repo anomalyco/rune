@@ -437,6 +437,18 @@ pub(crate) fn built(
     b
 }
 
+/// Builds (or reuses a cached) scene for SVG export only, skipping `pieces` and `hovers`
+/// construction on a cache miss so dashed lines stay unexpanded and never enter the scene cache
+/// without their GPU geometry.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn built_for_svg(src: &str, style: &DiagramStyle) -> Built {
+    let key = Lookup::new(src, style, None, false);
+    if let Some(b) = cached(&key) {
+        return b;
+    }
+    super::builder::with_svg_only(|| build(src, style, None, None))
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn build(
     src: &str,
