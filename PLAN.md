@@ -27,7 +27,7 @@ three desktops.
 | Text editing / IME | **Built:** `TextEdit` (`rune-edit`: rich marks, blocks, pills, multi-caret, undo) + native IME bridges (macOS, Windows, Wayland, Android `InputConnection`, iOS `UITextInput` + selection handles/edit menu, web `<textarea>`). **Target:** rope/`sum_tree` backing, iOS magnifying loupe UI, and Writing Tools | Unpatched `winit` IME, hidden native fields |
 | Layout | Taffy (flex, grid, block) over `rune-taffy::LayoutStore` plus `virtual_rows` virtualization | Custom flexbox solver, SwiftUI proposals |
 | State | Plain Rust `S`, keyed retained `El` tree, queued `&mut S` handlers, `Live<T>` bindings, explicit `rune::machine` state machines | Signals, `Rc<RefCell>` entities, immediate mode |
-| Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the UI thread by default today (with opt-in `El::retained_layer` worker presentation in `rune-present`; see `ARCHITECTURE.md`); a general dedicated display-link render thread over a command channel is **Target** | Animating by re-running views |
+| Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the UI thread by default today (with opt-in retained-layer worker presentation in `rune-present`; see `ARCHITECTURE.md`); a general dedicated display-link render thread over a command channel is **Target** | Animating by re-running views |
 | Accessibility | AccessKit (NSAccessibility, UI Automation, AT-SPI, Android TalkBack via `accesskit_android`, iOS VoiceOver via `UIAccessibilityElement`) + web DOM mirror, shared with headless agent `--tree` inspection | Custom per-OS a11y trees |
 | Shells | Vendored `winit` + native per-platform bridges (`platform/macos`, `win32`, `wayland`/`layer_shell`, `android`, `ios` UIKit / `ios/RuneView` + `LayerHost`, web `<canvas>`) | Unpatched `winit` alone, SDL3 |
 | Hot reload | **Built:** `rune dev` / `hot` feature via `subsecond::HotFn` on desktop, plus `rune-psychoscript`. **Target:** ≤ 100 ms live token/literal reload without recompile and iPhone split-process dev mode | View DSL interpreters |
@@ -97,7 +97,7 @@ UI stacks ([01](research/01-gpui-zed-warp.md), [02](research/02-rust-ui-ecosyste
 Today commit, layout, default motion sampling, paint, and GPU submission run on one UI thread
 while tasks, `Latest<T>`, image decoding, media pipelines, and GPU prewarming run on background
 pools, and three narrower paths offload to workers: Android Vulkan submit/present, plain macOS
-wgpu overlay submit/present, opt-in `El::retained_layer` sampling on `ThreadedPresenter`, and on
+wgpu overlay submit/present, opt-in retained-layer sampling on `ThreadedPresenter`, and on
 macOS direct Metal an opt-in single-direct-layer `PoseOnly` presentation lease
 (`RetainedLayerSpec::with_independent_present`) that keeps one opaque moving direct layer
 acquiring, encoding, and presenting while the app thread is busy (bounded to 16 pending reports

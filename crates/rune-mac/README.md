@@ -8,7 +8,7 @@ blinking or taking focus.
 | --- | --- |
 | `launch()` | Call first thing in `main`. When `scripts/mac-app` relaunched the app while it wasn't in front, it starts behind the app in front instead of taking focus. |
 | `remember_frame(name) -> bool` | Has AppKit save the window frame under `name` and restore it next launch, so a rebuild's window lands over the old one. Call it from `poll` until it returns true. |
-| `saved_size(name) -> Option<(f32, f32)>` | The size `remember_frame(name)` saved, to open the window at (`AppSpec::size`), so the layout doesn't animate to it at launch. |
+| `saved_size(name) -> Option<(f32, f32)>` | The size `remember_frame(name)` saved, to open the window at (`AppSpec.size`), so the layout doesn't animate to it at launch. |
 | `toggle_full_screen()`, `is_full_screen()` | The key window's macOS full screen (the green button, ⌃⌘F). |
 | `busy(on)` | Holds `scripts/mac-app`'s relaunch while on, for work a relaunch would lose. |
 | `notify` | `rune-notify`, re-exported: system notifications on macOS (`UNUserNotificationCenter`), Windows (toasts) and Linux (`org.freedesktop.Notifications`). See its README. |
