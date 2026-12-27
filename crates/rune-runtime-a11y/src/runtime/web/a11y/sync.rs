@@ -582,6 +582,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
             || mirror.is_page != self.host.page.is_some()
             || mirror.web_automation != self.host.web_automation
             || mirror.web_focus_default != self.commit.defaults.web_focus
+            || mirror.labelled_buttons_keep_text != self.commit.defaults.labelled_buttons_keep_text
             || mirror.has_portal != self.tree.has_portal
             || mirror.scroll_digest != sd
             || mirror.positioned_digest != pd
@@ -625,6 +626,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
         mirror.is_page = self.host.page.is_some();
         mirror.web_automation = self.host.web_automation;
         mirror.web_focus_default = self.commit.defaults.web_focus;
+        mirror.labelled_buttons_keep_text = self.commit.defaults.labelled_buttons_keep_text;
         mirror.has_portal = self.tree.has_portal;
         mirror.scroll_digest = sd;
         mirror.positioned_digest = pd;

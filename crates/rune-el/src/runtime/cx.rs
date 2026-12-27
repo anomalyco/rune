@@ -48,7 +48,7 @@ impl Default for Env {
     #[doc(hidden)] pub focus_into_popovers: bool,
     pub option_tab: bool,
     #[doc(hidden)] pub no_focus_rescue: bool,
-    pub keyboard_focus_only: bool, pub controls_preserve_focus_on_press: bool, pub keyboard_shift: KeyboardShift,
+    pub keyboard_focus_only: bool, pub controls_preserve_focus_on_press: bool, pub labelled_buttons_keep_text: bool, pub keyboard_shift: KeyboardShift,
     #[doc(hidden)] pub force_focus_rings: bool,
     pub marks: Rc<[super::TextMark]>, #[doc(hidden)] pub default_transition: Option<rune_motion::Transition>,
 }

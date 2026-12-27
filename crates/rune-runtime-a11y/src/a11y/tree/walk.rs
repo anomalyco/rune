@@ -157,7 +157,8 @@ fn repeats_control(
                 && t.cold.links.is_empty()
                 && !named_icon
                 && (name.contains(words)
-                    || (resolved_role == Role::Label
+                    || (!view.labelled_buttons_keep_text()
+                        && resolved_role == Role::Label
                         && matches!(slot.role, Role::Button | Role::DefaultButton)
                         && node::acc_author_name(view.node(c), |k| {
                             rels.keyed(view, c, k).map(|j| node::words(view, j))

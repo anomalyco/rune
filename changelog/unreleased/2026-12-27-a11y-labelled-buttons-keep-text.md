@@ -1,0 +1,1 @@
+- **Accessibility: add `Cx::labelled_buttons_keep_text`.** Opt-in window-wide default that lets a labelled `button` (or default button) keep its label as its accessible name while exposing visible, non-hidden descendant texts not already contained in that label (as text children in the native accessibility tree, and appended to `aria-description` in the web DOM mirror) (#12882).

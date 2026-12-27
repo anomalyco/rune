@@ -87,6 +87,7 @@ pub use crate::runtime::semantic::hooks::A11yWalkStats;
     proxy_focus: Option<AkId>,
     scale_bits: u32,
     web_focus: bool,
+    labelled_buttons_keep_text: bool,
     prev_commits: u64,
     prev_live_text_gen: u64,
     prev_live_layout_gen: u64,
@@ -173,6 +174,7 @@ impl WalkCache {
             && self.prev_drawn_gen == view.drawn_gen()
             && self.scale_bits == view.scale().to_bits()
             && self.web_focus == view.web_focus()
+            && self.labelled_buttons_keep_text == view.labelled_buttons_keep_text()
             && self.prev.expand_static_text_runs == stamp.expand_static_text_runs
             && !self.prev_has_exiting
             && !self.prev_has_non_contiguous
