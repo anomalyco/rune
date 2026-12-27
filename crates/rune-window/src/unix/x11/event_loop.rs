@@ -438,7 +438,7 @@ impl X11EventLoopCore {
     fn needs_ime_drain(&self) -> bool {
         should_drain_ime(
             self.processor.xim_needs_poll,
-            self.processor.pending_ime_events.len(),
+            0,
             self.processor.pending_xim_drained.len(),
         )
     }

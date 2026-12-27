@@ -46,6 +46,7 @@ pub(crate) enum ImeRequest {
 /// Replayed or committed event drained from the dedicated XIM `Display*` queue.
 #[derive(Debug)]
 pub(crate) enum XimDrainedEvent {
+    Ime(u32, ImeEvent),
     Commit(u32, String),
     ReplayedKey { window: u32, keycode: u32, pressed: bool, state: u16 },
 }
@@ -717,6 +718,7 @@ impl XimManager {
     pub(crate) fn drain_xim_events(&mut self) -> Vec<XimDrainedEvent> {
         self.inner.sync_im_lifecycle();
         let mut out = Vec::new();
+        out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
         let mut processed = false;
         // SAFETY: `self.inner.display` is a live `Display*`.
         while unsafe { (self.inner.xlib.XPending)(self.inner.display) } > 0 {
@@ -731,8 +733,10 @@ impl XimManager {
             let filtered = unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, 0) != 0 };
             if filtered {
                 self.inner.sync_im_lifecycle();
+                out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
                 continue;
             }
+            out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
             // SAFETY: Reading `xev.type_` is always valid for any `XEvent` union variant.
             let ty = unsafe { xev.type_ };
             if ty == ffi::KeyPress || ty == ffi::KeyRelease {
@@ -758,6 +762,7 @@ impl XimManager {
                 }
             }
             self.inner.sync_im_lifecycle();
+            out.extend(self.event_rx.try_iter().map(|(w, ev)| XimDrainedEvent::Ime(w, ev)));
         }
         if processed {
             // SAFETY: `self.inner.display` is a live `Display*`; flush any queued `XIM_SYNC_REPLY`

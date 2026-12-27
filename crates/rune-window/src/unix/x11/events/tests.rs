@@ -4,7 +4,7 @@ use rune_core::FxHashSet;
 use rune_x11::{CURRENT_TIME, Event as XrbEvent, xinput::Fp3232, xkb, xproto};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
-use crate::event::{ElementState, Modifiers, WindowEvent};
+use crate::event::{ElementState, Ime, Modifiers, WindowEvent};
 use crate::keyboard::{Key, ModifiersState, NamedKey};
 use crate::unix::xkb::{KeyboardContext, XkbContext, xkb_state_component};
 use crate::unix::x11::connection::xkb_select_events_masks;
@@ -12,7 +12,7 @@ use crate::unix::x11::event_loop::pop_next_xcb_event;
 use crate::unix::x11::hints::{adjust_size_for_dpi, cast_size_to_hint, dpi_normal_hints};
 use crate::unix::x11::input::{DeviceValuators, ScrollAxis, ValuatorInfo};
 use crate::unix::x11::make_window_id;
-use crate::unix::x11::xim::x11_key_state_from_xlib;
+use crate::unix::x11::xim::{ImeEvent, x11_key_state_from_xlib};
 use crate::unix::x11::monitor::{
     MAX_X11_SCALE_FACTOR, calc_dpi_factor, is_valid_x11_scale_factor,
 };
@@ -26,7 +26,7 @@ use super::input::{
 };
 use super::{
     PendingDndRequest, dispatch_xim_replayed_key, is_keyboard_mapping_notify,
-    is_keymap_reload_event, matches_pending_dnd_request,
+    is_keymap_reload_event, matches_pending_dnd_request, translate_ime_event,
 };
 
 fn fp(integral: i32) -> Fp3232 {
@@ -782,4 +782,36 @@ fn xim_replayed_key_preserves_event_modifier_state_after_xkb_clears() {
     composing.insert(WIN);
     dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, true, 0x15, |w, ev| evs.push((w, ev)));
     assert!(evs.is_empty());
+}
+
+#[test]
+fn translate_ime_event_keeps_next_preedit_after_commit_without_restart() {
+    const WIN: u32 = 0x42;
+    let mut composing = FxHashSet::default();
+
+    let start = translate_ime_event(&mut composing, WIN, ImeEvent::Start, true, true);
+    assert!(matches!(start, Some(WindowEvent::Ime(Ime::Preedit(ref s, Some((0, 0))))) if s.is_empty()));
+    assert!(composing.contains(&WIN));
+
+    let first = translate_ime_event(&mut composing, WIN, ImeEvent::Update("간".into(), 3), true, true);
+    assert!(matches!(first, Some(WindowEvent::Ime(Ime::Preedit(ref s, Some((3, 3))))) if s == "간"));
+
+    // Simulate `XimDrainedEvent::Commit` clearing `composing_windows` while the IM keeps its
+    // preedit callback session open and immediately draws the next Hangul syllable.
+    composing.remove(&WIN);
+    assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update(String::new(), 0), true, true).is_none());
+    assert!(!composing.contains(&WIN));
+
+    let next = translate_ime_event(&mut composing, WIN, ImeEvent::Update("나".into(), 3), true, true);
+    assert!(matches!(next, Some(WindowEvent::Ime(Ime::Preedit(ref s, Some((3, 3))))) if s == "나"));
+    assert!(composing.contains(&WIN));
+
+    let end = translate_ime_event(&mut composing, WIN, ImeEvent::End, true, true);
+    assert!(matches!(end, Some(WindowEvent::Ime(Ime::Preedit(ref s, None))) if s.is_empty()));
+    assert!(!composing.contains(&WIN));
+
+    // Stale-generation or inactive updates must never reopen composition.
+    assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update("다".into(), 3), false, true).is_none());
+    assert!(translate_ime_event(&mut composing, WIN, ImeEvent::Update("다".into(), 3), true, false).is_none());
+    assert!(!composing.contains(&WIN));
 }
