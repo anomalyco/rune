@@ -547,3 +547,78 @@ fn from_stiffness_damping_panics_on_tiny_stiffness_period_overflow() {
 fn from_stiffness_damping_panics_on_negative_stiffness_and_mass() {
     std::hint::black_box(Spring::from_stiffness_damping(-100.0, 10.0, -1.0));
 }
+
+#[test]
+fn width_leads_clamps_short_springs_to_min_duration() {
+    // Normal springs keep exact `duration * WIDTH_LEAD` scaling and leave Y unchanged.
+    let normal = LayoutAnim::new(motion::REFLOW).width_leads();
+    assert_eq!(normal.x.curve, Curve::Spring(Spring::new(motion::REFLOW.duration * rune_motion::WIDTH_LEAD, motion::REFLOW.bounce)));
+    assert_eq!(normal.y.curve, Curve::Spring(motion::REFLOW));
+
+    // Valid springs with `duration * WIDTH_LEAD < 1e-6` clamp to `1e-6` instead of panicking.
+    let short = Spring::new(1.1e-6, 0.0);
+    let led_short = LayoutAnim::new(short).width_leads();
+    assert_eq!(led_short.x.curve, Curve::Spring(Spring::new(1e-6, 0.0)));
+    assert_eq!(led_short.y.curve, Curve::Spring(short));
+
+    let short_bouncy = Spring::new(1.1e-6, 0.25);
+    let led_bouncy = LayoutAnim::new(short_bouncy).width_leads();
+    assert_eq!(led_bouncy.x.curve, Curve::Spring(Spring::new(1e-6, 0.25)));
+    assert_eq!(led_bouncy.y.curve, Curve::Spring(short_bouncy));
+
+    // Manually wrapped `Curve::Spring(Spring::NONE)` and `LayoutAnim::new(Spring::NONE)` never panic.
+    let wrapped_none = LayoutAnim::new(Curve::Spring(Spring::NONE)).width_leads();
+    assert_eq!(wrapped_none.x.curve, Curve::Spring(Spring::NONE));
+    let instant = LayoutAnim::new(Spring::NONE).width_leads();
+    assert_eq!(instant.x.curve, Curve::Instant);
+    assert_eq!(instant.y.curve, Curve::Instant);
+}
+
+#[test]
+fn with_exit_ratio_clamps_short_springs_and_preserves_none() {
+    // Normal springs scale duration by `ratio` and halve bounce as before.
+    let enter = Spring::new(0.3, 0.16);
+    let pair = SpringPair::with_exit_ratio(enter, 0.8);
+    assert_eq!(pair.enter, enter);
+    assert_eq!(pair.exit, Spring::new(0.3 * 0.8, 0.08));
+
+    // `Spring::NONE` stays `SpringPair::NONE` across valid positive ratios (including subnormal underflow).
+    assert_eq!(SpringPair::with_exit_ratio(Spring::NONE, 0.8), SpringPair::NONE);
+    assert_eq!(SpringPair::with_exit_ratio(Spring::NONE, 1.5), SpringPair::NONE);
+    assert_eq!(SpringPair::with_exit_ratio(Spring::NONE, f32::MIN_POSITIVE), SpringPair::NONE);
+
+    // Valid short springs clamp exit duration to `1e-6` while halving bounce.
+    let short = Spring::new(1.1e-6, 0.0);
+    let short_pair = SpringPair::with_exit_ratio(short, 0.8);
+    assert_eq!(short_pair.enter, short);
+    assert_eq!(short_pair.exit, Spring::new(1e-6, 0.0));
+
+    let short_bouncy = Spring::new(1.1e-6, 0.4);
+    let bouncy_pair = SpringPair::with_exit_ratio(short_bouncy, 0.8);
+    assert_eq!(bouncy_pair.enter, short_bouncy);
+    assert_eq!(bouncy_pair.exit, Spring::new(1e-6, 0.2));
+}
+
+#[test]
+#[should_panic(expected = "spring duration must be positive seconds")]
+fn with_exit_ratio_panics_on_zero_ratio() {
+    std::hint::black_box(SpringPair::with_exit_ratio(Spring::NONE, 0.0));
+}
+
+#[test]
+#[should_panic(expected = "spring duration must be positive seconds")]
+fn with_exit_ratio_panics_on_negative_ratio() {
+    std::hint::black_box(SpringPair::with_exit_ratio(Spring::SMOOTH, -0.8));
+}
+
+#[test]
+#[should_panic(expected = "spring duration must be positive seconds")]
+fn with_exit_ratio_panics_on_nan_ratio() {
+    std::hint::black_box(SpringPair::with_exit_ratio(Spring::SMOOTH, f32::NAN));
+}
+
+#[test]
+#[should_panic(expected = "spring duration must be positive seconds")]
+fn with_exit_ratio_panics_on_overflow_ratio() {
+    std::hint::black_box(SpringPair::with_exit_ratio(Spring::new(9_000.0, 0.0), 2.0));
+}

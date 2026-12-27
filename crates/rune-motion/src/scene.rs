@@ -91,8 +91,13 @@ impl LayoutAnim {
     /// The X axis springs faster (duration × 0.78), so a widening surface fits its content first
     /// (Kit rule 9: "the width should animate much faster").
     pub fn width_leads(mut self) -> LayoutAnim {
-        if let Curve::Spring(s) = self.x.curve {
-            self.x.curve = Curve::Spring(s.with_duration(s.duration * WIDTH_LEAD));
+        if let Curve::Spring(s) = self.x.curve
+            && s.duration.is_finite()
+            && s.duration > 0.0
+            && let Some(faster) =
+                Spring::try_new((s.duration * WIDTH_LEAD).max(Spring::MIN_DURATION), s.bounce)
+        {
+            self.x.curve = Curve::Spring(faster);
         }
         self
     }

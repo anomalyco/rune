@@ -29,7 +29,7 @@ pub struct Spring {
 impl Spring {
     /// Shortest valid spring duration in seconds (`Spring::NONE`), keeping `ω²` and layer
     /// coefficients well inside finite `f32` range.
-    const MIN_DURATION: f32 = 1e-6;
+    pub(crate) const MIN_DURATION: f32 = 1e-6;
 
     /// Fallible [`Spring::new`]. Returns `None` if `duration` is not in `[1e-6, 1e4)` or if
     /// `bounce` is not in `(−1, 1)`.
@@ -301,7 +301,21 @@ impl SpringPair {
     pub const NONE: SpringPair = SpringPair::new(Spring::NONE, Spring::NONE);
     /// A pair whose exit is `enter` shortened by `ratio` (Kit: 0.75–0.9).
     pub fn with_exit_ratio(enter: Spring, ratio: f32) -> SpringPair {
-        SpringPair { enter, exit: Spring::new(enter.duration * ratio, enter.bounce * 0.5) }
+        let scaled = enter.duration * ratio;
+        let exit_duration = if enter.duration.is_finite()
+            && enter.duration > 0.0
+            && ratio.is_finite()
+            && ratio > 0.0
+        {
+            if enter == Spring::NONE {
+                Spring::MIN_DURATION
+            } else {
+                scaled.max(Spring::MIN_DURATION)
+            }
+        } else {
+            scaled
+        };
+        SpringPair { enter, exit: Spring::new(exit_duration, enter.bounce * 0.5) }
     }
 }
 
