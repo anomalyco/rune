@@ -566,3 +566,48 @@ fn color_vector_lerp_sanitizes_non_finite_channels_and_alpha() {
     assert!(finite_color(p3_mix) && p3_mix.r > 1.0, "got {p3_mix:?}");
     assert_eq!(p3_red.lerp(&Color::WHITE, 0.0), p3_red);
 }
+
+#[test]
+fn deep_vector_group_drop_clone_eq_and_debug_do_not_overflow_stack() {
+    use std::fmt::Write as _;
+
+    struct CountSink(usize);
+    impl std::fmt::Write for CountSink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let depth = 10_000usize;
+            let mut g = VectorGroup::new().name("leaf");
+            for _ in 0..depth {
+                g = VectorGroup::new().node(g);
+            }
+            let cloned = g.clone();
+            assert_eq!(g, cloned);
+
+            let mut other = VectorGroup::new().name("other");
+            for _ in 0..depth {
+                other = VectorGroup::new().node(other);
+            }
+            assert_ne!(g, other);
+
+            let mut sink = CountSink(0);
+            write!(&mut sink, "{g:?}").unwrap();
+            assert!(sink.0 > depth);
+
+            let node = VectorNode::Group(cloned);
+            let node_copy = node.clone();
+            assert_eq!(node, node_copy);
+            drop(node_copy);
+            drop(node);
+            drop(other);
+            drop(g);
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
