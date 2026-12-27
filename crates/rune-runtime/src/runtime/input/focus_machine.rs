@@ -585,8 +585,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub key_modifier_state: crate::KeyModifierState,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     #[doc(hidden)] pub keys_lost: bool,
-    /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
-    /// `FocusLost` until window focus returns.
+    /// The queued window-deactivation `FocusLost` already ran for the current focus; suppress one
+    /// duplicate element-move `FocusLost` until focus moves or window focus returns.
     #[doc(hidden)] pub focus_lost_sent: bool,
     /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
     #[doc(hidden)] pub focus_lost_dirty: bool,

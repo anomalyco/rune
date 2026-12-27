@@ -644,11 +644,12 @@ impl RuntimeCore {
         true
     }
     /// Focus moving off an element inside the window: its handler hears `FocusLost`, and
-    /// modifier keys stay held. Skipped when window deactivation already delivered `FocusLost`.
-    /// Returns `(local_changed, shared_changed)`.
+    /// modifier keys stay held. Skipped once when window deactivation already delivered
+    /// `FocusLost` to the leaving element, then cleared so a newly focused element still hears
+    /// its own blur while the window stays inactive. Returns `(local_changed, shared_changed)`.
     #[doc(hidden)] pub fn physical_focus_lost_shared(&mut self, app: &mut dyn AppDriver) -> (bool, bool) {
         self.kbd.disarm_direction_chord();
-        if self.kbd.focus_lost_sent { return (false, false); }
+        if std::mem::take(&mut self.kbd.focus_lost_sent) { return (false, false); }
         let mut tx = Tx::default();
         let mut live = None;
         let mut local = None;

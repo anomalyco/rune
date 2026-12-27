@@ -391,13 +391,32 @@ impl RuntimeCore {
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
     /// until the window has focus again (or until unfocused input leaves held keys/modifiers
     /// stale again). Active or queued IME compositions (including live bound `TextEdit` state
-    /// not yet committed into the view) are finished before releasing keys. A hidden host steps
-    /// `hidden_timer_frame` while `keys_queued` to deliver them.
+    /// not yet committed into the view, deferred until the queued `FinishIme` rebuilds a stale
+    /// view) are finished before releasing keys. A hidden host steps `hidden_timer_frame` while
+    /// `keys_queued` to deliver them.
     #[doc(hidden)] pub fn keys_lost(&mut self, app: &mut dyn AppDriver) {
         self.cancel_pending_keymap();
         self.cancel_pending_pastes();
         self.disarm_space_notifying(app);
-        if self.has_active_or_queued_ime_composition_for(app) {
+        let view_stale = self.commit.dirty
+            || self.commit.state_dirty
+            || self.commit.retained.has_pending_live();
+        if view_stale && self.focused_input().is_some_and(|i| i.access.is_some()) {
+            // The committed view is out of date (for example a covered window whose state removed
+            // the focused field), so do not call its `on_edit` accessor yet. When no composition is
+            // already known from app IME, an empty-preedit start, or queued IME events, queue
+            // `FinishIme` without eagerly setting `ime_reset`: draining it rebuilds the view first
+            // and finishes (and resets) only if a live field is still composing.
+            let (known_visible, known_empty) = self.queued_ime_composition_state(
+                self.app_ime_composing(app),
+                self.edit.ime_empty_preedit,
+            );
+            if known_visible || known_empty {
+                self.finish_composition();
+            } else if self.queued_ime_composition_state(true, false).0 {
+                self.frame.queue.push(Action::FinishIme { reset_ime: true });
+            }
+        } else if self.has_active_or_queued_ime_composition_for(app) {
             self.finish_composition();
         }
         self.keys_lost_physical();
