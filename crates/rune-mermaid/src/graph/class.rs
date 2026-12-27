@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rune::Color;
+use crate::compat::Color;
 
 use super::lenient::{Lenient, Reader};
 use crate::canvas::Scene;

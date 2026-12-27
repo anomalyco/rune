@@ -9,7 +9,7 @@ mod tests;
 #[allow(dead_code)]
 pub(crate) mod worker;
 
-use rune::Color;
+use crate::compat::Color;
 
 use crate::DiagramStyle;
 use crate::canvas::Scene;

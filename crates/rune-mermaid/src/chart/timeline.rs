@@ -1,7 +1,7 @@
 //! Timelines (`timeline`): time periods left to right with their events stacked under them,
 //! grouped and coloured by `section`. Too many periods to fit across run top to bottom instead.
 
-use rune::Align;
+use crate::compat::Align;
 
 use super::{bold, chart_room, hue, ink, sanitize_fit_paint, section_bands, small, soft, solid, strong};
 use crate::canvas::{Canvas, Measured, Scene, arrowhead, measure_wrap, rounded_rect};

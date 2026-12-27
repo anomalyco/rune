@@ -1,4 +1,6 @@
-use crate::{DiagramStyle, Hover, prepare_drawing, render_drawing, render_svg, render_svg_bare};
+#[cfg(feature = "ui")]
+use crate::{Hover, prepare_drawing, render_drawing};
+use crate::{DiagramStyle, render_svg, render_svg_bare};
 
 fn parse_viewbox(svg: &str) -> [f32; 4] {
     let needle = "viewBox=\"";
@@ -64,6 +66,7 @@ fn bare_variant_omits_card_frame_and_reduces_viewbox_by_card_padding() {
     assert!(((fvb[3] - bvb[3]) - 32.0).abs() < 0.25, "height diff is 2*CARD_PAD: {fvb:?} vs {bvb:?}");
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn drawing_and_drawing_model_to_svg_match_render_svg_and_preserve_fitted_scale() {
     let src = "flowchart TD
@@ -170,4 +173,111 @@ fn dashed_lines_emit_single_path_with_stroke_dasharray() {
     assert_static_safe(&dashed);
     assert!(dashed.matches(r#"stroke-dasharray="4 3""#).count() >= 10, "{dashed}");
     assert!(dashed.len() < solid.len() * 2, "dashed={} solid={}", dashed.len(), solid.len());
+}
+
+#[test]
+fn try_render_svg_bare_with_custom_measurer_and_structured_errors() {
+    use std::cell::Cell;
+    use std::ops::Range;
+    use std::rc::Rc;
+
+    use crate::{
+        ApproxTextMeasurer, MermaidError, TextMeasurer, TextStyle, try_render_svg_bare,
+        try_render_svg_bare_with, try_render_svg_with,
+    };
+
+    struct WideMeasurer {
+        calls: Cell<usize>,
+        line_calls: Cell<usize>,
+        saw_code: Cell<bool>,
+    }
+
+    impl TextMeasurer for WideMeasurer {
+        fn measure(
+            &self,
+            text: &str,
+            code_ranges: &[Range<usize>],
+            code_size: f32,
+            font: TextStyle,
+            max_width: Option<f32>,
+        ) -> (f32, f32) {
+            self.calls.set(self.calls.get() + 1);
+            if !code_ranges.is_empty() && code_size > 0.0 {
+                self.saw_code.set(true);
+            }
+            let (w, h) = ApproxTextMeasurer.measure(text, code_ranges, code_size, font, max_width);
+            (w * 2.0, h)
+        }
+
+        fn measure_lines(
+            &self,
+            text: &str,
+            font: TextStyle,
+            max_width: Option<f32>,
+        ) -> Vec<(Range<usize>, f32)> {
+            self.line_calls.set(self.line_calls.get() + 1);
+            ApproxTextMeasurer.measure_lines(text, font, max_width)
+        }
+    }
+
+    let style = DiagramStyle::neutral(false);
+    let src = "flowchart LR\n  A[Start `init`] -->|ok| B[Done]\n";
+    let approx = try_render_svg_bare_with(src, &style, ApproxTextMeasurer).expect("approx svg");
+    let measurer = Rc::new(WideMeasurer {
+        calls: Cell::new(0),
+        line_calls: Cell::new(0),
+        saw_code: Cell::new(false),
+    });
+    let wide = try_render_svg_bare_with(src, &style, Rc::clone(&measurer)).expect("wide svg");
+    let framed = try_render_svg_with(src, &style, Rc::clone(&measurer)).expect("framed svg");
+    assert_static_safe(&approx);
+    assert_static_safe(&wide);
+    assert_static_safe(&framed);
+    assert!(wide.contains(">init</tspan>"), "inline code preserved: {wide}");
+    assert!(wide.contains(">ok</text>"), "edge label preserved: {wide}");
+    assert!(measurer.calls.get() > 0 && measurer.line_calls.get() > 0);
+    assert!(measurer.saw_code.get(), "inline code ranges forwarded to measurer");
+    assert!(
+        parse_viewbox(&wide)[2] > parse_viewbox(&approx)[2],
+        "wider measurer expands diagram viewBox"
+    );
+    assert!(framed.contains("<rect ") && !wide.contains("<rect "));
+
+    // Default measurer is restored after try_render_svg_bare_with returns.
+    let after = try_render_svg_bare(src, &style).expect("default svg");
+    assert_static_safe(&after);
+    assert_eq!(
+        try_render_svg_bare_with(src, &style, ApproxTextMeasurer).expect("approx again"),
+        approx,
+        "ApproxTextMeasurer is deterministic and scoped"
+    );
+
+    // Invalid inputs return structured MermaidError variants.
+    assert_eq!(try_render_svg_bare("", &style), Err(MermaidError::Empty));
+    assert_eq!(
+        try_render_svg_bare_with("notADiagram\n  A --> B", &style, ApproxTextMeasurer),
+        Err(MermaidError::UnsupportedDiagram {
+            header: "notADiagram".into(),
+        })
+    );
+}
+
+#[test]
+fn approx_text_measurer_wraps_utf8_and_handles_crlf() {
+    use crate::{ApproxTextMeasurer, TextMeasurer, TextStyle};
+
+    let font = TextStyle::new(13.0, 400.0).lh(18.0);
+    let sample = "alpha beta gamma delta\r\n日本語テスト\nsupercalifragilisticexpialidocious";
+    let lines = ApproxTextMeasurer.measure_lines(sample, font, Some(70.0));
+    assert!(lines.len() >= 4, "expected wrapped lines, got {lines:?}");
+    let mut prev_baseline = 0.0;
+    for (range, baseline) in &lines {
+        let slice = sample.get(range.clone()).expect("valid UTF-8 byte range");
+        assert!(!slice.contains('\r') && !slice.contains('\n'), "no newline in {slice:?}");
+        assert!(*baseline > prev_baseline, "baselines strictly increase");
+        prev_baseline = *baseline;
+    }
+    let (w, h) = ApproxTextMeasurer.measure(sample, &[], 0.0, font, Some(70.0));
+    assert!(w.is_finite() && w > 0.0 && w <= 75.0, "wrapped width {w}");
+    assert!((h - lines.len() as f32 * 18.0).abs() < 1e-3, "height {h}");
 }

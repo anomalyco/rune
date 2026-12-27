@@ -211,6 +211,7 @@ fn min_scale_zero_fits_any_width() {
 }
 
 /// The bare drawing is the card's drawing without the card: the same size, plus its title.
+#[cfg(feature = "ui")]
 #[test]
 fn a_drawing_is_the_card_without_its_padding() {
     let roomy = DiagramStyle { max_width: 4000.0, ..DiagramStyle::neutral(true) };
@@ -251,6 +252,7 @@ fn style_hash(style: &DiagramStyle) -> u64 {
     h.finish()
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
     // 210 nodes + 209 edges = 419 items: rejected at default 400, accepted with max_items(1_000).
@@ -289,6 +291,7 @@ fn max_items_defaults_to_400_and_opts_in_to_larger_flowcharts() {
     assert!(render(&dag, &big).is_some());
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn max_items_clamps_bounds_ignores_directives_and_keys_scene_cache() {
     let def = DiagramStyle::neutral(true);
@@ -365,7 +368,7 @@ fn a_class_name_ending_in_one_tilde_is_unreadable_not_a_panic() {
     let style = DiagramStyle::neutral(true);
     for src in ["classDiagram\n  class A~", "classDiagram\n  A~ --> B", "classDiagram\n  A~ : +f()"] {
         assert!(!supported(src), "{src:?} has no class to draw");
-        assert!(try_render(src, &style).is_err(), "{src:?} renders nothing, cleanly");
+        assert!(try_render_svg_bare(src, &style).is_err(), "{src:?} renders nothing, cleanly");
     }
 }
 

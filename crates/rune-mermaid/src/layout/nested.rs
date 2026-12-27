@@ -7,7 +7,7 @@
 //! proxy box and all frames, edges, and real nodes are drawn into one [`Canvas`] with their
 //! original indices intact.
 
-use rune::{Align, Color};
+use crate::compat::{Align, Color};
 
 use super::connector::{self, label_box, title_box};
 use super::draw::{

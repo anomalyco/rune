@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use rune::Color;
+use crate::compat::Color;
 
 use crate::DiagramStyle;
 
@@ -213,7 +213,7 @@ pub(crate) fn parse_edge_style_props(props: &str) -> EdgeStyle {
 /// `#hex`, `rgb(r, g, b)`, `rgba(r, g, b, a)`, or a common CSS colour word.
 pub(crate) fn parse_color_spec(s: &str) -> Option<Color> {
     let s = s.trim();
-    if let Some(c) = rune::color::hex(s) {
+    if let Some(c) = crate::compat::color::hex(s) {
         return Some(c);
     }
     let rgb_inner = if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rgb(")) {
@@ -236,7 +236,7 @@ pub(crate) fn parse_color_spec(s: &str) -> Option<Color> {
         if parts.next().is_some() {
             return None;
         }
-        let [r, g, b] = [r, g, b].map(|v| rune::color::srgb_decode((v / 255.0).clamp(0.0, 1.0)));
+        let [r, g, b] = [r, g, b].map(|v| crate::compat::color::srgb_decode((v / 255.0).clamp(0.0, 1.0)));
         return Some(Color { r, g, b, a: a.clamp(0.0, 1.0) });
     }
     let bytes = s.as_bytes();
@@ -258,5 +258,5 @@ pub(crate) fn parse_color_spec(s: &str) -> Option<Color> {
         "gray" | "grey" | "lightgray" | "lightgrey" | "silver" => "#9ca3af",
         _ => return None,
     };
-    rune::color::hex(hex)
+    crate::compat::color::hex(hex)
 }

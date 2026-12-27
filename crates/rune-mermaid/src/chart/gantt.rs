@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rune::Align;
+use crate::compat::Align;
 
 use super::date::{self, DAY, Span, Step};
 use super::{axis_x, bold, chart_room, ink, sanitize_fit_paint, small, soft, strong};

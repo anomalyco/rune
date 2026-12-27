@@ -1,4 +1,4 @@
-use rune::{Align, Color, TextStyle};
+use crate::compat::{Align, Color, TextStyle};
 
 use super::super::Canvas;
 use super::super::model::{Code, Label, Scene};

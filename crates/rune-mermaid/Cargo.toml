@@ -5,15 +5,23 @@ edition.workspace = true
 license.workspace = true
 description = "Native Mermaid diagrams for Rune (17 diagram types), drawn with Rune shapes and text."
 
+[features]
+default = ["ui"]
+# Rune UI runtime integration (`El` rendering, streaming fences, `Drawing`/`DrawingModel`,
+# runtime-scoped scene caching, `procwatch` gauges, and `rune::text` shaping). Disable with
+# `default-features = false` to parse diagrams and export static SVG without linking `rune`.
+ui = ["dep:procwatch", "dep:rune", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+
 [dependencies]
-procwatch = { workspace = true }
-rune = { workspace = true, features = ["text-full"] }
+procwatch = { workspace = true, optional = true }
+rune = { workspace = true, optional = true, features = ["text-full"] }
 rune-core = { workspace = true }
+rune-shape = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = { workspace = true }
-wasm-bindgen = { workspace = true }
-web-sys = { workspace = true, features = ["Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }

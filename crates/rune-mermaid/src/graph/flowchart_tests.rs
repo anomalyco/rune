@@ -509,9 +509,12 @@ fn flowchart_geometry_sanitizes_non_finite_and_negative_inputs_and_keys_cache() 
     for variant in [&wide_node, &tall_pad, &big_rad, &wide_gap, &deep_gap] {
         assert_ne!(hash_of(&base), hash_of(variant));
     }
-    let b0 = crate::canvas::scenes::built(src, &base, None, None).0.expect("cached base");
-    let b1 = crate::canvas::scenes::built(src, &wide_node, None, None).0.expect("cached wide");
-    assert!(b1.full[0] > b0.full[0], "scene cache differentiates FlowchartGeometry");
+    #[cfg(feature = "ui")]
+    {
+        let b0 = crate::canvas::scenes::built(src, &base, None, None).0.expect("cached base");
+        let b1 = crate::canvas::scenes::built(src, &wide_node, None, None).0.expect("cached wide");
+        assert!(b1.full[0] > b0.full[0], "scene cache differentiates FlowchartGeometry");
+    }
 }
 
 #[test]

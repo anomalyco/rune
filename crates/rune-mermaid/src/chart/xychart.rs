@@ -1,7 +1,7 @@
 //! XY charts (`xychart-beta`, `xychart`): bars and lines over a category or numeric x-axis and a
 //! value y-axis, upright or (`horizontal`) on their side.
 
-use rune::Align;
+use crate::compat::Align;
 
 use super::pie::number;
 use super::{axis_x, chart_room, hue, sanitize_fit_paint, small, solid};

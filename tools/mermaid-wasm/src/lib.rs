@@ -22,6 +22,9 @@ use rune::Color;
 use rune::text::{MeasureKey, MeasureVal};
 use rune::tok::Family;
 
+pub(crate) use rune as compat;
+pub(crate) use rune::tls;
+
 #[allow(dead_code)]
 mod canvas;
 #[path = "../../../crates/rune-mermaid/src/chart/mod.rs"]

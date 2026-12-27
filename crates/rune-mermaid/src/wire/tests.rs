@@ -2,9 +2,9 @@
 //! analytic fills, hover spots, streaming `SteadyMemory`, every `MermaidError` variant, SVG
 //! responses, and fail-closed rejection of malformed/truncated/oversized/NaN/corrupt payloads.
 
-use rune::shape::{DiagramPathSpec, PathBudget, PathCommand};
-use rune::tok::{Family, OpticalSize};
-use rune::{Align, Color, LineCap, Shape, TextStyle};
+use crate::compat::shape::{DiagramPathSpec, PathBudget, PathCommand};
+use crate::compat::tok::{Family, OpticalSize};
+use crate::compat::{Align, Color, LineCap, Shape, TextStyle};
 
 use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_WIRE_BYTES, WIRE_MAGIC, WireError,

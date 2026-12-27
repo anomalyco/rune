@@ -9,7 +9,7 @@
 //!
 //! The blend is in sRGB-encoded values, as apps blend by default (`App::srgb_blend`).
 
-use rune::Color;
+use crate::compat::Color;
 
 use super::Op;
 use super::hover::Trace;
@@ -148,11 +148,11 @@ pub(crate) fn over(top: Color, bottom: Color) -> Color {
 }
 
 fn enc(c: f32) -> f32 {
-    rune::color::srgb_encode(c.clamp(0.0, 1.0))
+    crate::compat::color::srgb_encode(c.clamp(0.0, 1.0))
 }
 
 fn dec(c: f32) -> f32 {
-    rune::color::srgb_decode(c.clamp(0.0, 1.0))
+    crate::compat::color::srgb_decode(c.clamp(0.0, 1.0))
 }
 
 fn bounds(points: &[[f32; 2]]) -> [f32; 4] {

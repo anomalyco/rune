@@ -1,4 +1,4 @@
-use rune::{Color, TextStyle};
+use crate::compat::{Color, TextStyle};
 
 use super::*;
 

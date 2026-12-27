@@ -15,6 +15,9 @@ crate-type = ["cdylib"]
 [dependencies]
 rune = { path = "rune-shim", package = "mermaid-rune-shim" }
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("ui"))'] }
+
 [profile.release]
 opt-level = "z"
 lto = true

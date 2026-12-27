@@ -257,6 +257,7 @@ fn svg_open_stroke_polylines(svg: &str) -> Vec<Vec<[f32; 2]>> {
     out
 }
 
+#[cfg(feature = "ui")]
 #[test]
 fn flowchart_retry_edge_stays_separate_from_incoming_edge_issue_4324() {
     let src = "flowchart LR\n    A[Request] --> B{Status?}\n    B -->|2xx| C([Done])\n    B -->|503| D[Wait backoff]\n    D --> A\n";
