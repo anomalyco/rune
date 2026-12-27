@@ -562,11 +562,28 @@ fn compute_layout_inner(
                     AvailableSpace::MinContent => Some(0.0),
                     AvailableSpace::MaxContent => None,
                 };
+                // Placement inspects the clamped, elided text, so measure against its last shown
+                // line rather than the uncut layout's last line.
+                let cut = match (l, w) {
+                    (TextFlow::Single(_), Some(w)) if clamped_wrap && !is_masked_secure && live_ph.is_none() => {
+                        let live = spec.cold.live.is_some()
+                            && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some());
+                        let (cut, elided) = layout_clamped_final(
+                            text, spec, spec.content_str(), scale, w * scale, wrap_px, line_alignment(spec), live,
+                        );
+                        elided.map(|e| (cut, rune_core::zeroize::Zeroizing::new(e.drawn_text(spec, spec.content_str()))))
+                    }
+                    _ => None,
+                };
+                let (tl, content) = match &cut {
+                    Some((cut, drawn)) => (TextFlow::Single(cut), drawn.as_str()),
+                    None => (l, spec.display_str(nodes[i].input.as_deref())),
+                };
                 let tp = inline::trailing_layout(
-                    l,
+                    tl,
                     spec,
                     nodes[i].flow(),
-                    Some(spec.display_str(nodes[i].input.as_deref())),
+                    Some(content),
                     trailing.gap,
                     child_w,
                     child_h,
