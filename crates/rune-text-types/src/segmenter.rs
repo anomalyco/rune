@@ -76,6 +76,9 @@ fn full_stop(c: char) -> bool {
 
 #[inline]
 fn is_word_char(c: char) -> bool {
+    if c == '\u{20E3}' {
+        return true;
+    }
     let props = rune_unicode::lookup(c);
     let gc = props.general_category();
     matches!(
@@ -88,14 +91,27 @@ fn is_word_char(c: char) -> bool {
             | GeneralCategory::DecimalNumber
             | GeneralCategory::LetterNumber
             | GeneralCategory::OtherNumber
+    ) || matches!(
+        props.word_break(),
+        rune_unicode::WordBreak::ALetter
+            | rune_unicode::WordBreak::HebrewLetter
+            | rune_unicode::WordBreak::Numeric
+            | rune_unicode::WordBreak::Katakana
+            | rune_unicode::WordBreak::RegionalIndicator
+            | rune_unicode::WordBreak::EBase
+            | rune_unicode::WordBreak::EBaseGAZ
+            | rune_unicode::WordBreak::EModifier
     ) || props.is_regional_indicator()
+        || props.is_emoji_presentation()
         || (props.is_extended_pictographic() && gc == GeneralCategory::OtherSymbol)
 }
 
 /// Whether UAX #29 word-bound segment `seg` contains at least one spoken word-bearing character
-/// (Unicode Letter `L*`, Number `N*`, Regional Indicator, or `OtherSymbol` `Extended_Pictographic`
-/// emoji), matching ICU `UBRK_WORD_NONE` / `unicode-segmentation` `unicode_words` while preserving
-/// emoji stops.
+/// (Unicode Letter `L*`, Number `N*`, word-bearing `Word_Break` class such as `ALetter`/`Katakana`
+/// symbols, Regional Indicator, `Emoji_Presentation`, `OtherSymbol` `Extended_Pictographic` emoji,
+/// or keycap mark `U+20E3`), matching ICU `UBRK_WORD_NONE` / `unicode-segmentation` `unicode_words`
+/// while preserving emoji stops and keeping `Extended_Pictographic` punctuation (`‼`, `⁉`, `〰`,
+/// `〽`) excluded.
 #[doc(hidden)]
 #[inline]
 pub fn is_word_segment(seg: &str) -> bool {
@@ -312,15 +328,16 @@ mod tests {
             "a", "0", "1,000.50", "3.14", "can't", "l'homme", "foo_bar", "\u{202f}ls",
             "e\u{0301}", "你", "あ", "カタカナ", "ロック・ロール", "ภ", "п", "مرحبا", "שלום",
             "👋", "🦀", "🇺🇸", "👍🏽", "❤️", "👨‍👩‍👧", ",\u{200D}👩",
+            "_foo", "#\u{FE0F}\u{20E3}", "*\u{FE0F}\u{20E3}", "0\u{FE0F}\u{20E3}", "Ⓐ", "㋐", "🏽",
         ] {
             assert!(is_word_segment(word), "expected word segment for {word:?}");
         }
 
         // first_segment_is_word rejects leading whitespace, Format, and punctuation while accepting words/emoji.
-        for non_word_start in ["", " ab", ", мир", "(hello)", "---", "「東京」", "\u{2066}cd", " \u{0300}a", "___"] {
+        for non_word_start in ["", " ab", ", мир", "(hello)", "---", "「東京」", "\u{2066}cd", " \u{0300}a", "___", "# a", "* a", "_ a"] {
             assert!(!first_segment_is_word(non_word_start), "expected non-word start for {non_word_start:?}");
         }
-        for word_start in ["hello", "Привет, мир", "1,000.50", "\u{202F}ls", "👋 hi", "🇺🇸", "你好", ",\u{200D}👩"] {
+        for word_start in ["hello", "Привет, мир", "1,000.50", "\u{202F}ls", "👋 hi", "🇺🇸", "你好", ",\u{200D}👩", "_foo", "#\u{FE0F}\u{20E3} hi", "*\u{FE0F}\u{20E3}", "Ⓐ", "㋐", "🏽"] {
             assert!(first_segment_is_word(word_start), "expected word start for {word_start:?}");
         }
 
@@ -383,6 +400,12 @@ mod tests {
             ("a 👍🏽 b", &[2, 5]),
             ("a ❤️ b", &[2, 5]),
             ("a 👨‍👩‍👧 b", &[2, 8]),
+            ("a #\u{FE0F}\u{20E3} b", &[2, 6]),
+            ("a *\u{FE0F}\u{20E3} b", &[2, 6]),
+            ("a Ⓐ ㋐ 🏽 b", &[2, 4, 6, 8]),
+            ("_foo", &[]),
+            ("a _foo b", &[2, 7]),
+            ("a # * _ b", &[8]),
         ];
         for &(input, want) in cases {
             assert_eq!(starts(input), want, "word_starts mismatch for {input:?}");

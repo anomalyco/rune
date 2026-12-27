@@ -374,6 +374,9 @@ fn uia_word_navigation_skips_whitespace_with_real_word_starts() {
         ("hi 👋 bye", &["hi 👋 bye", "👋 bye", "bye", ""]),
         ("a 🇺🇸 b", &["a 🇺🇸 b", "🇺🇸 b", "b", ""]),
         ("a 👨‍👩‍👧 b", &["a 👨‍👩‍👧 b", "👨‍👩‍👧 b", "b", ""]),
+        ("a #\u{FE0F}\u{20E3} b", &["a #\u{FE0F}\u{20E3} b", "#\u{FE0F}\u{20E3} b", "b", ""]),
+        ("a *\u{FE0F}\u{20E3} b", &["a *\u{FE0F}\u{20E3} b", "*\u{FE0F}\u{20E3} b", "b", ""]),
+        ("a Ⓐ ㋐ 🏽 b", &["a Ⓐ ㋐ 🏽 b", "Ⓐ ㋐ 🏽 b", "㋐ 🏽 b", "🏽 b", "b", ""]),
         ("你好世界", &["你好世界", "好世界", "世界", "界", ""]),
         ("你好，世界。", &["你好，世界。", "好，世界。", "世界。", "界。", ""]),
         ("「東京」、大阪！？『日本』", &["「東京」、大阪！？『日本』", "東京」、大阪！？『日本』", "京」、大阪！？『日本』", "大阪！？『日本』", "阪！？『日本』", "日本』", "本』", ""]),
@@ -504,4 +507,57 @@ fn uia_word_navigation_skips_whitespace_with_real_word_starts() {
     assert_eq!(text_of(&ep), "cd");
     assert_eq!(move_ep_unit(&ep, TextPatternRangeEndpoint_Start, TextUnit_Word, -1), -1);
     assert_eq!(text_of(&ep), "ab   cd");
+
+    // MoveEndpointByUnit skips punctuation in both directions for both End and Start.
+    let ru_ep = clone_r(&ru_doc);
+    set_ep(&ru_ep, TextPatternRangeEndpoint_End, &ru_doc, TextPatternRangeEndpoint_Start);
+    assert_eq!(move_ep_unit(&ru_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&ru_ep), "Привет, ");
+    assert_eq!(move_ep_unit(&ru_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&ru_ep), "Привет, мир");
+    assert_eq!(move_ep_unit(&ru_ep, TextPatternRangeEndpoint_End, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&ru_ep), "Привет, ");
+    assert_eq!(move_ep_unit(&ru_ep, TextPatternRangeEndpoint_End, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&ru_ep), "");
+    assert_eq!(move_ep_unit(&ru_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 2), 2);
+    assert_eq!(text_of(&ru_ep), "Привет, мир");
+    assert_eq!(move_ep_unit(&ru_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&ru_ep), "мир");
+    assert_eq!(move_ep_unit(&ru_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&ru_ep), "Привет, мир");
+
+    // MoveEndpointByUnit visits keycap emoji sequences as word stops in both directions while
+    // skipping adjacent punctuation.
+    let (_, _, kc_doc, _kc_ctx) = word_tails(
+        Role::MultilineTextInput,
+        &[("a, #\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} b", false, false)],
+    );
+    let kc_ep = clone_r(&kc_doc);
+    set_ep(&kc_ep, TextPatternRangeEndpoint_End, &kc_doc, TextPatternRangeEndpoint_Start);
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&kc_ep), "a, ");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&kc_ep), "a, #\u{FE0F}\u{20E3} ");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&kc_ep), "a, #\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} ");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&kc_ep), "a, #\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} b");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_End, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&kc_ep), "a, #\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} ");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_End, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&kc_ep), "a, #\u{FE0F}\u{20E3} ");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_End, TextUnit_Word, 2), 2);
+    assert_eq!(text_of(&kc_ep), "a, #\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} b");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&kc_ep), "#\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} b");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&kc_ep), "*\u{FE0F}\u{20E3} b");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&kc_ep), "b");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&kc_ep), "*\u{FE0F}\u{20E3} b");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&kc_ep), "#\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} b");
+    assert_eq!(move_ep_unit(&kc_ep, TextPatternRangeEndpoint_Start, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&kc_ep), "a, #\u{FE0F}\u{20E3} *\u{FE0F}\u{20E3} b");
 }
