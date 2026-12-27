@@ -7,7 +7,7 @@
 
 use super::linux_sources::{
     AlsaHintRecord, PulseOpenError, build_alsa_devices, classify_open_failure, pulse_device_param,
-    resolved_pulse_device_id, select_linux_devices,
+    resolve_pulse_loopback_source, resolved_pulse_device_id, select_linux_devices,
 };
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
@@ -216,23 +216,48 @@ pub(super) fn open_stream(
     device_id: Option<&str>,
     sample_rate: u32,
     channels: u16,
+    loopback: bool,
 ) -> Result<PlatformHandle, AudioInputError> {
-    let (capture, resolved_id) = match open_pulse(device_id, sample_rate, channels) {
-        Ok(c) => {
-            let default_source = if pulse_device_param(device_id).is_none() {
-                query_pulse_default_source()
-            } else {
-                None
-            };
-            let id = resolved_pulse_device_id(device_id, default_source.as_deref());
-            (c, id)
-        }
-        Err(pulse_err) => match open_alsa(device_id, sample_rate, channels) {
-            Ok(c) => (c, device_id.unwrap_or("default").to_owned()),
-            Err(alsa_err) => {
-                return Err(classify_open_failure(device_id, pulse_err, alsa_err));
+    let (capture, resolved_id) = if loopback {
+        let default_sink = if pulse_device_param(device_id).is_none() {
+            query_pulse_sinks().ok().and_then(|q| q.default_sink)
+        } else {
+            None
+        };
+        let sources = query_pulse_sources().ok();
+        let Some(target) =
+            resolve_pulse_loopback_source(device_id, default_sink.as_deref(), sources.as_ref())
+        else {
+            return Err(AudioInputError::DeviceNotFound(
+                "no PulseAudio/PipeWire output monitor source found".to_owned(),
+            ));
+        };
+        let capture = open_pulse(Some(&target), sample_rate, channels).map_err(|err| {
+            classify_open_failure(
+                Some(&target),
+                err,
+                "ALSA does not provide system-audio loopback".to_owned(),
+            )
+        })?;
+        (capture, target)
+    } else {
+        match open_pulse(device_id, sample_rate, channels) {
+            Ok(c) => {
+                let default_source = if pulse_device_param(device_id).is_none() {
+                    query_pulse_default_source()
+                } else {
+                    None
+                };
+                let id = resolved_pulse_device_id(device_id, default_source.as_deref());
+                (c, id)
             }
-        },
+            Err(pulse_err) => match open_alsa(device_id, sample_rate, channels) {
+                Ok(c) => (c, device_id.unwrap_or("default").to_owned()),
+                Err(alsa_err) => {
+                    return Err(classify_open_failure(device_id, pulse_err, alsa_err));
+                }
+            },
+        }
     };
     shared.set_resolved_device_id(Some(resolved_id));
 

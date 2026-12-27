@@ -410,7 +410,11 @@ pub(super) fn open_stream(
     device_id: Option<&str>,
     sample_rate: u32,
     channels: u16,
+    loopback: bool,
 ) -> Result<PlatformHandle, AudioInputError> {
+    if loopback {
+        return Err(AudioInputError::Unsupported);
+    }
     let (target_device_id, resolved_uid) = match device_id {
         Some(uid) => {
             let Some(id) = find_input_device_id(uid) else {
