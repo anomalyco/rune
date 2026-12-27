@@ -123,7 +123,7 @@ macro_rules! set_opt_str {
 }
 
 #[inline]
-fn cg_rect(frame: IosFrame) -> CGRect {
+pub(super) fn cg_rect(frame: IosFrame) -> CGRect {
     CGRect {
         origin: CGPoint {
             x: frame.x as CGFloat,

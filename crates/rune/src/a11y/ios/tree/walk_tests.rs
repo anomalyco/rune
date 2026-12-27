@@ -642,3 +642,129 @@ fn non_positive_or_non_finite_zoom_falls_back_to_unit_scale() {
     tree.clear();
     assert_eq!(tree.resync_zoom(1.5), None);
 }
+
+#[test]
+fn named_scrollers_and_groups_become_nested_groups_over_their_elements() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(320.0, 600.0)
+            .child(
+                col()
+                    .key("feed")
+                    .label("Feed")
+                    .size(300.0, 400.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        el().key("like")
+                            .role("button")
+                            .label("Like")
+                            .size(100.0, 40.0)
+                            .focusable(true)
+                            .on_press(|_: &mut ()| {}),
+                    )
+                    .child(
+                        col()
+                            .key("actions")
+                            .role("group")
+                            .label("Actions")
+                            .size(200.0, 40.0)
+                            .child(
+                                el().key("share")
+                                    .role("button")
+                                    .label("Share")
+                                    .size(100.0, 40.0)
+                                    .focusable(true)
+                                    .on_press(|_: &mut ()| {}),
+                            ),
+                    )
+                    .child(col().key("empty").role("group").label("Empty").size(200.0, 40.0)),
+            )
+            .child(
+                col()
+                    .key("plain")
+                    .size(300.0, 100.0)
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        el().key("more")
+                            .role("button")
+                            .label("More")
+                            .size(100.0, 40.0)
+                            .focusable(true)
+                            .on_press(|_: &mut ()| {}),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 600.0), Env::new(true, 2.0));
+    settle(&mut rt);
+
+    let mut adapter = IosAdapter::new(noop_waker());
+    let _ = adapter.sync_immediate(rt.core_mut(), "App");
+
+    let labels: Vec<_> = adapter.elements().iter().map(|e| e.label.as_deref()).collect();
+    assert_eq!(labels, [Some("Like"), Some("Share"), Some("Empty"), Some("More")]);
+
+    let groups = adapter.groups();
+    assert_eq!(groups.len(), 2, "expected Feed and Actions only: {groups:?}");
+    assert_eq!(groups[0].label, "Feed");
+    assert_eq!(groups[0].identifier.as_deref(), Some("feed"));
+    assert_eq!(groups[0].range, 0..3);
+    assert_eq!(groups[1].label, "Actions");
+    assert_eq!(groups[1].identifier.as_deref(), Some("actions"));
+    assert_eq!(groups[1].range, 1..2);
+}
+
+#[test]
+fn equal_range_nested_groups_stay_outer_first_and_delta_updates_rebuild() {
+    let mut root = Node::new(Role::Window);
+    root.set_label("Window");
+    root.set_children(vec![NodeId(1)]);
+
+    let mut outer = Node::new(Role::ScrollView);
+    outer.set_label("Outer");
+    outer.set_bounds(Rect::new(0.0, 10.0, 200.0, 110.0));
+    outer.set_children(vec![NodeId(2)]);
+
+    let mut inner = Node::new(Role::GenericContainer);
+    inner.set_label("Inner");
+    inner.set_bounds(Rect::new(0.0, 20.0, 200.0, 80.0));
+    inner.set_children(vec![NodeId(3)]);
+
+    let mut btn = Node::new(Role::Button);
+    btn.set_label("Go");
+    btn.set_bounds(Rect::new(10.0, 30.0, 90.0, 60.0));
+    btn.add_action(Action::Click);
+
+    let mut state = IosTreeState::default();
+    let initial = TreeUpdate {
+        nodes: vec![
+            (ROOT, root),
+            (NodeId(1), outer.clone()),
+            (NodeId(2), inner),
+            (NodeId(3), btn),
+        ],
+        tree: Some(TreeInfo::new(ROOT)),
+        tree_id: TreeId::ROOT,
+        focus: ROOT,
+        kind: rune_a11y::UpdateKind::Full,
+    };
+    let _ = state.apply_update(&initial);
+    let names: Vec<_> = state.groups().iter().map(|g| (g.label.as_str(), g.range.clone())).collect();
+    assert_eq!(names, [("Outer", 0..1), ("Inner", 0..1)]);
+
+    // Renaming a group node (reachable, non-element) triggers a full rebuild and reports changed.
+    outer.set_label("Renamed");
+    let delta = TreeUpdate {
+        nodes: vec![(NodeId(1), outer)],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: ROOT,
+        kind: rune_a11y::UpdateKind::Incremental,
+    };
+    let outcome = state.apply_update(&delta);
+    assert!(outcome.changed);
+    assert_eq!(state.groups()[0].label, "Renamed");
+
+    state.clear();
+    assert!(state.groups().is_empty());
+}

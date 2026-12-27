@@ -44,7 +44,7 @@ struct FallbackFrame<'a> {
 enum FallbackKind {
     ItemOrText { actionable: bool },
     StatusOrMeter,
-    Container,
+    Container { leaf_fallback: bool },
 }
 
 struct InteractiveFrame<'a> {
@@ -281,11 +281,12 @@ impl<'a> IosWalker<'a> {
             return;
         }
 
-        if role != Role::GenericContainer && role != Role::ScrollView {
+        let leaf_fallback = role != Role::GenericContainer && role != Role::ScrollView;
+        if leaf_fallback || (!ctx.is_root && self.has_direct_label(node)) {
             stack.push(WalkFrame::Fallback(FallbackFrame {
                 id, node, ctx, raw_frame, scroll, in_modal, is_focused,
                 before: acc.elements.len(),
-                kind: FallbackKind::Container,
+                kind: FallbackKind::Container { leaf_fallback },
             }));
         }
         stack.extend(node.children().iter().rev().map(|&id| WalkFrame::Enter { id, ctx: child_ctx }));
@@ -293,6 +294,9 @@ impl<'a> IosWalker<'a> {
 
     fn step_fallback(&self, fb: FallbackFrame<'a>, acc: &mut WalkAcc) {
         if acc.elements.len() != fb.before {
+            if !fb.ctx.is_root && matches!(fb.kind, FallbackKind::Container { .. }) {
+                super::groups::record_group(self, fb.id, fb.node, fb.raw_frame, fb.ctx.clip, fb.is_focused, fb.before, acc);
+            }
             return;
         }
         let emit_flags = fb.ctx.flags;
@@ -318,11 +322,12 @@ impl<'a> IosWalker<'a> {
                     self.mark_subtree_reachable(fb.node, &mut acc.reachable, &mut acc.has_shared_edges);
                 }
             }
-            FallbackKind::Container => {
+            FallbackKind::Container { leaf_fallback: true } => {
                 if is_node_actionable(fb.node, fb.is_focused) || self.has_direct_label(fb.node) {
                     self.push_element(fb.id, fb.node, fb.ctx.transform, fb.raw_frame, fb.ctx.clip, fb.scroll, fb.in_modal, fb.is_focused, emit_flags, acc);
                 }
             }
+            FallbackKind::Container { leaf_fallback: false } => {}
         }
     }
 

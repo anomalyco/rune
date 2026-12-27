@@ -29,6 +29,7 @@ use super::machine::Event;
 use super::view::{retain_live_view, step_view_retained, with_inner_mut};
 
 mod element;
+mod groups;
 mod text_input;
 
 #[link(name = "UIKit", kind = "framework")]
@@ -149,6 +150,7 @@ pub(super) fn schedule_a11y_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, de
 pub(super) struct IosAccessibilityHost {
     pub(super) adapter: IosAdapter,
     elements_by_node: HashMap<u64, Retained<AnyObject>>,
+    groups_by_node: HashMap<u64, Retained<AnyObject>>,
     live_ids: FxHashSet<u64>,
     cached_array: Option<Retained<AnyObject>>,
     /// AccessKit node currently holding UIKit VoiceOver focus in this `RuneView`, if any.
@@ -165,6 +167,7 @@ impl IosAccessibilityHost {
         Self {
             adapter: IosAdapter::new(waker),
             elements_by_node: HashMap::default(),
+            groups_by_node: HashMap::default(),
             live_ids: FxHashSet::default(),
             cached_array: None,
             voiceover_focus: None,
@@ -182,7 +185,12 @@ impl IosAccessibilityHost {
             // SAFETY: `el` is a live accessibility element being retired on the main thread.
             unsafe { element::retire_element(el) };
         }
+        for group in self.groups_by_node.values() {
+            // SAFETY: `group` is a live accessibility group being retired on the main thread.
+            unsafe { groups::retire_group(group) };
+        }
         self.elements_by_node = HashMap::default();
+        self.groups_by_node = HashMap::default();
         self.live_ids = FxHashSet::default();
         self.cached_array = None;
         self.voiceover_focus = None;
@@ -291,7 +299,6 @@ impl IosAccessibilityHost {
 
     unsafe fn rebuild_cached_elements(&mut self, view: &AnyObject, slot: &Arc<WakeSlot>) {
         let descs = self.adapter.elements();
-        let arr = NSMutableArray::with_capacity(descs.len());
         self.live_ids.clear();
         self.live_ids.reserve(descs.len());
         self.elements_by_node
@@ -326,7 +333,6 @@ impl IosAccessibilityHost {
             if let Some(el) = self.elements_by_node.get(&desc.node_id.0) {
                 // SAFETY: `el` is a live `RuneAccessibilityElement` owned by `elements_by_node`.
                 unsafe { element::configure_element(el, slot, desc) };
-                arr.add_object(el);
             }
         }
         let live_ids = &self.live_ids;
@@ -344,8 +350,16 @@ impl IosAccessibilityHost {
         {
             self.voiceover_focus = None;
         }
-        // SAFETY: `NSMutableArray` is a valid Objective-C object (`AnyObject`).
-        self.cached_array = Some(unsafe { arr.cast::<AnyObject>() });
+        // SAFETY: `view` and all cached elements/groups are live UIKit objects on the main thread.
+        self.cached_array = Some(unsafe {
+            groups::assemble_elements(
+                view,
+                descs,
+                self.adapter.groups(),
+                &self.elements_by_node,
+                &mut self.groups_by_node,
+            )
+        });
     }
 
     fn translate_notifications(&self, items: &[IosNotification]) -> Vec<PendingNotification> {
@@ -388,6 +402,10 @@ impl Drop for IosAccessibilityHost {
         for el in self.elements_by_node.values() {
             // SAFETY: `el` is a live accessibility element being retired on view teardown.
             unsafe { element::retire_element(el) };
+        }
+        for group in self.groups_by_node.values() {
+            // SAFETY: `group` is a live accessibility group being retired on view teardown.
+            unsafe { groups::retire_group(group) };
         }
     }
 }
