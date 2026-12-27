@@ -737,6 +737,7 @@ fn empty_view_raw() -> Arc<ViewRaw> {
     Arc::clone(EMPTY.get_or_init(|| {
         Arc::new(ViewRaw {
             raw: None,
+            extent: (0, 0),
             format: crate::types::TextureFormat::Rgba8Unorm,
             mtl_format: MTLPixelFormat::Invalid,
             aspect: crate::types::TextureAspect::All,

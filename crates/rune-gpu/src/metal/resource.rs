@@ -95,6 +95,8 @@ impl Drop for MetalTexture { fn drop(&mut self) { super::pool::drop_drawable_tex
 pub(crate) struct ViewRaw {
     /// `None` when the parent texture failed to allocate or `newTextureView` returned `nil`.
     pub(super) raw: Option<Obj<MTLTexture>>,
+    /// 2D extent `(width, height)` of this view's base mip level.
+    pub(super) extent: (u32, u32),
     pub(super) format: crate::types::TextureFormat,
     pub(super) mtl_format: MTLPixelFormat,
     pub(super) aspect: crate::types::TextureAspect,
@@ -524,12 +526,14 @@ impl MetalTexture {
         let aspect = desc.aspect;
         let usage = desc.usage.unwrap_or(t.usage);
         let device_id = (!t.drawable).then(|| self.shared.as_deref().map(Shared::device_id)).flatten();
+        let mip_size = t.size.mip_level_size(desc.base_mip_level, t.dimension);
+        let extent = (mip_size.width, mip_size.height);
         let make = |raw, view_mtl_format, mips, layers| {
             let texture = t.needs_lazy_view().then(|| self.raw.clone());
             let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
             MetalView {
                 raw: super::pool::make_view_raw(self.shared.as_deref(), ViewRaw {
-                    raw, format, mtl_format: view_mtl_format, aspect, dimension, sample_count: t.sample_count,
+                    raw, extent, format, mtl_format: view_mtl_format, aspect, dimension, sample_count: t.sample_count,
                     usage, device_id, drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
                 }),
                 shared: self.shared.clone(),

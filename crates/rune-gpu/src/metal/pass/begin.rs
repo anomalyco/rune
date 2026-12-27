@@ -198,6 +198,7 @@ impl MetalPass {
         let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
         let mut compact_xr = [None; MAX_COLOR_ATTACHMENTS];
         let mut sample_count = None;
+        let mut rt_extent = None;
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
             let target = attachment.view.raw.clone();
@@ -206,6 +207,7 @@ impl MetalPass {
                 compact_xr[i] = super::super::format::compact_format_of_mtl(target.mtl_format);
             }
             sample_count.get_or_insert(target.sample_count.max(1));
+            crate::pass_validate::merge_attachment_extent(&mut rt_extent, target.extent);
             let resolve = attachment.resolve_target.map(|r| r.raw.clone());
             d.mark_color(i);
             // SAFETY: `i < desc.color_attachments.len() <= max_color_attachments <= 8`.
@@ -246,6 +248,7 @@ impl MetalPass {
             let target = ds.view.raw.clone();
             ds_format = Some(target.format);
             sample_count.get_or_insert(target.sample_count.max(1));
+            crate::pass_validate::merge_attachment_extent(&mut rt_extent, target.extent);
             depth_read_only = !target.format.has_depth_aspect() || ds.depth_ops.is_none();
             stencil_read_only = !target.format.has_stencil_aspect() || ds.stencil_ops.is_none();
             let has_depth = target.format.has_depth_aspect()
@@ -333,7 +336,7 @@ impl MetalPass {
             desc.label.unwrap_or("rune metal render pass"),
         )));
         let bindings = shared.pool.take_pass_bindings();
-        Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
+        Self::new(rec, Some(raw), context, rt_extent.unwrap_or((0, 0)), compact_xr, keep, bindings, occlusion)
     }
 }
 
