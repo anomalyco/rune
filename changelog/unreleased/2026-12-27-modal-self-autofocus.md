@@ -1,0 +1,1 @@
+- Honor `El::autofocus` on a modal container itself when opening (unless a descendant is also marked `autofocus`) and when focus inside the open modal is lost, instead of jumping to its first text field or Tab stop (#11927).
