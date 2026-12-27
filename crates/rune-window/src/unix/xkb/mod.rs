@@ -106,20 +106,37 @@ pub(crate) fn reset_dead_keys() {
     RESET_DEAD_KEYS.store(true, Ordering::SeqCst);
 }
 
+pub(crate) const KEYSYM_UTF8_INITIAL_BUF: usize = 16;
+pub(crate) const KEYSYM_UTF8_MAX_BUF: usize = 4096;
+
 /// Converts an XKB [`Keysym`] to its UTF-8 representation (empty string when unmapped).
 pub fn keysym_to_utf8(sym: Keysym) -> String {
     let Some(lib) = xkb::xkbcommon_option() else {
         return String::new();
     };
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; KEYSYM_UTF8_INITIAL_BUF];
     // SAFETY: `buf` is valid for writing `buf.len()` bytes; `xkb_keysym_to_utf8` writes a
     // NUL-terminated UTF-8 sequence and returns 0 when unmapped, -1 if too small, or length + NUL.
     let len = unsafe { (lib.xkb_keysym_to_utf8)(sym.raw(), buf.as_mut_ptr().cast(), buf.len()) };
+    if len == -1 {
+        let mut heap = Vec::new();
+        return read_keysym_utf8_with(&mut heap, |ptr, cap| {
+            // SAFETY: `ptr` has `cap` writable bytes provided by `read_keysym_utf8_with`.
+            unsafe { (lib.xkb_keysym_to_utf8)(sym.raw(), ptr, cap) }
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    }
     if len <= 1 {
         return String::new();
     }
-    let text_len = (len as usize - 1).min(buf.len());
-    std::str::from_utf8(&buf[..text_len]).map(str::to_owned).unwrap_or_default()
+    let Ok(len) = usize::try_from(len) else {
+        return String::new();
+    };
+    if len > buf.len() {
+        return String::new();
+    }
+    std::str::from_utf8(&buf[..len - 1]).map(str::to_owned).unwrap_or_default()
 }
 
 /// Converts an XKB [`Keysym`] to its UCS-4/UTF-32 scalar value (`0` when unmapped).
@@ -212,7 +229,7 @@ impl KeyboardContext {
             compose_state2,
             _compose_table: compose_table,
             context,
-            scratch_buffer: Vec::with_capacity(16),
+            scratch_buffer: Vec::with_capacity(KEYSYM_UTF8_INITIAL_BUF),
         })
     }
 
@@ -238,7 +255,7 @@ impl KeyboardContext {
             compose_state2: Some(compose_state2),
             _compose_table: Some(compose_table),
             context,
-            scratch_buffer: Vec::with_capacity(16),
+            scratch_buffer: Vec::with_capacity(KEYSYM_UTF8_INITIAL_BUF),
         })
     }
 
@@ -438,30 +455,10 @@ impl KeyContext<'_> {
     }
 
     fn keysym_to_utf8_raw(&mut self, keysym: u32) -> Option<SmolStr> {
-        self.scratch_buffer.clear();
-        self.scratch_buffer.reserve(16);
-        loop {
-            // SAFETY: `scratch_buffer` has `capacity()` writable bytes for `xkb_keysym_to_utf8`.
-            let bytes_written = unsafe {
-                (xkbh().xkb_keysym_to_utf8)(
-                    keysym,
-                    self.scratch_buffer.as_mut_ptr().cast(),
-                    self.scratch_buffer.capacity(),
-                )
-            };
-            if bytes_written == 0 {
-                return None;
-            } else if bytes_written == -1 {
-                self.scratch_buffer.reserve(16);
-            } else {
-                let len = usize::try_from(bytes_written).ok()?;
-                // SAFETY: `xkb_keysym_to_utf8` initialized `len` bytes including the trailing NUL.
-                unsafe { self.scratch_buffer.set_len(len) };
-                break;
-            }
-        }
-        self.scratch_buffer.pop();
-        byte_slice_to_smol_str(self.scratch_buffer)
+        read_keysym_utf8_with(self.scratch_buffer, |ptr, len| {
+            // SAFETY: `ptr` has `len` writable bytes provided by `read_keysym_utf8_with`.
+            unsafe { (xkbh().xkb_keysym_to_utf8)(keysym, ptr, len) }
+        })
     }
 }
 
@@ -600,6 +597,39 @@ impl Deref for XkbContext {
     }
 }
 
+/// Reads a NUL-terminated UTF-8 string from an `xkb_keysym_to_utf8`-style query into
+/// `scratch_buffer` (returns `0` when unmapped, `-1` if the buffer is too small, or the number of
+/// bytes written including the trailing NUL). Doubles the buffer up to [`KEYSYM_UTF8_MAX_BUF`] on
+/// `-1` and rejects out-of-bounds or negative lengths without `Vec::set_len`.
+pub(crate) fn read_keysym_utf8_with<F>(scratch_buffer: &mut Vec<u8>, mut fill: F) -> Option<SmolStr>
+where
+    F: FnMut(*mut c_char, usize) -> c_int,
+{
+    let mut size = KEYSYM_UTF8_INITIAL_BUF;
+    loop {
+        scratch_buffer.clear();
+        scratch_buffer.resize(size, 0);
+        let bytes_written = fill(scratch_buffer.as_mut_ptr().cast(), scratch_buffer.len());
+        if bytes_written == 0 {
+            return None;
+        }
+        if bytes_written == -1 {
+            let next = size.saturating_mul(2);
+            if next > KEYSYM_UTF8_MAX_BUF {
+                return None;
+            }
+            size = next;
+            continue;
+        }
+        let len = usize::try_from(bytes_written).ok()?;
+        if len > scratch_buffer.len() {
+            return None;
+        }
+        let text_len = len.checked_sub(1)?;
+        return byte_slice_to_smol_str(&scratch_buffer[..text_len]);
+    }
+}
+
 pub(crate) fn make_string_with<F>(scratch_buffer: &mut Vec<u8>, mut f: F) -> Option<SmolStr>
 where
     F: FnMut(*mut c_char, usize) -> i32,
@@ -609,15 +639,14 @@ where
         return None;
     }
     let size = usize::try_from(size).ok()?;
+    let cap = size.checked_add(1)?;
     scratch_buffer.clear();
-    scratch_buffer.reserve(size + 1);
-    let written = f(scratch_buffer.as_mut_ptr().cast(), scratch_buffer.capacity());
+    scratch_buffer.resize(cap, 0);
+    let written = f(scratch_buffer.as_mut_ptr().cast(), scratch_buffer.len());
     if usize::try_from(written).ok()? != size {
         return None;
     }
-    // SAFETY: `f` wrote exactly `size` UTF-8 bytes into `scratch_buffer`.
-    unsafe { scratch_buffer.set_len(size) };
-    byte_slice_to_smol_str(scratch_buffer)
+    byte_slice_to_smol_str(&scratch_buffer[..size])
 }
 
 fn byte_slice_to_smol_str(bytes: &[u8]) -> Option<SmolStr> {

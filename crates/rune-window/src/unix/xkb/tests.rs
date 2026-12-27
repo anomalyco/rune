@@ -524,3 +524,105 @@ fn set_keymap_from_fd_preserves_modifiers_and_clamps_layout_group() {
     assert_eq!(st.modifiers(), ModifiersState::CONTROL | ModifiersState::CAPS_LOCK);
     assert_eq!(st.serialize_layout(xkb_state_component::XKB_STATE_LAYOUT_LOCKED), 0);
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn read_keysym_utf8_with_grows_on_too_small_caps_retries_and_rejects_out_of_bounds() {
+    use std::ffi::{c_char, c_int};
+    use super::{KEYSYM_UTF8_INITIAL_BUF, KEYSYM_UTF8_MAX_BUF, make_string_with, read_keysym_utf8_with};
+
+    assert_eq!(KEYSYM_UTF8_INITIAL_BUF, 16);
+    assert_eq!(KEYSYM_UTF8_MAX_BUF, 4096);
+
+    let sim_keysym = |src: &'static [u8]| {
+        move |dst: *mut c_char, cap: usize| -> c_int {
+            let needed = src.len() + 1;
+            if cap < needed {
+                return -1;
+            }
+            // SAFETY: `dst` has `cap >= src.len() + 1` writable bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), src.len());
+                *dst.cast::<u8>().add(src.len()) = 0;
+            }
+            needed as c_int
+        }
+    };
+
+    let mut scratch = Vec::with_capacity(KEYSYM_UTF8_INITIAL_BUF);
+
+    // Unmapped, unexpected negative, and normal short outputs.
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, _| 0), None);
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, _| -2), None);
+    assert_eq!(read_keysym_utf8_with(&mut scratch, sim_keysym("á".as_bytes())).as_deref(), Some("á"));
+
+    // Exact 16-byte fit (15 UTF-8 bytes + NUL).
+    assert_eq!(
+        read_keysym_utf8_with(&mut scratch, sim_keysym(b"123456789012345")).as_deref(),
+        Some("123456789012345"),
+    );
+
+    // Output requiring buffer growth after `-1` (20 bytes + NUL -> 16 then 32).
+    let mut seen_caps = Vec::new();
+    let long = b"0123456789abcdefghij";
+    let grown = read_keysym_utf8_with(&mut scratch, |dst, cap| {
+        assert!(
+            seen_caps.last().is_none_or(|&prev| cap > prev),
+            "buffer size must strictly grow after -1 (saw {cap} after {:?})",
+            seen_caps.last(),
+        );
+        seen_caps.push(cap);
+        sim_keysym(long)(dst, cap)
+    });
+    assert_eq!(grown.as_deref(), Some("0123456789abcdefghij"));
+    assert_eq!(seen_caps, vec![16, 32]);
+
+    // Perpetual `-1` stops cleanly at `KEYSYM_UTF8_MAX_BUF` instead of looping forever.
+    let mut cap_trace = Vec::new();
+    let capped = read_keysym_utf8_with(&mut scratch, |_, cap| {
+        assert!(
+            cap_trace.last().is_none_or(|&prev| cap > prev),
+            "buffer size must strictly grow after -1 (saw {cap} after {:?})",
+            cap_trace.last(),
+        );
+        cap_trace.push(cap);
+        -1
+    });
+    assert_eq!(capped, None);
+    assert_eq!(cap_trace, vec![16, 32, 64, 128, 256, 512, 1024, 2048, 4096]);
+
+    // Out-of-bounds positive return lengths are rejected cleanly without UB.
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, cap| (cap + 1) as c_int), None);
+    assert_eq!(read_keysym_utf8_with(&mut scratch, |_, _| c_int::MAX), None);
+
+    // Invalid UTF-8 returns None.
+    assert_eq!(read_keysym_utf8_with(&mut scratch, sim_keysym(&[0xff, 0xfe])), None);
+
+    // Sibling `make_string_with` handles normal, mismatched, error, and invalid UTF-8 cases.
+    let sim_snprintf = |src: &'static [u8]| {
+        move |dst: *mut c_char, cap: usize| -> i32 {
+            if !dst.is_null() && cap > 0 {
+                let copy = src.len().min(cap - 1);
+                // SAFETY: `dst` has `cap` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), copy);
+                    *dst.cast::<u8>().add(copy) = 0;
+                }
+            }
+            src.len() as i32
+        }
+    };
+    assert_eq!(make_string_with(&mut scratch, |_, _| 0), None);
+    assert_eq!(make_string_with(&mut scratch, |_, _| -1), None);
+    assert_eq!(make_string_with(&mut scratch, sim_snprintf("ç".as_bytes())).as_deref(), Some("ç"));
+    assert_eq!(make_string_with(&mut scratch, sim_snprintf(long)).as_deref(), Some("0123456789abcdefghij"));
+    assert_eq!(make_string_with(&mut scratch, sim_snprintf(&[0xff, 0xfe])), None);
+    let mut call = 0;
+    assert_eq!(
+        make_string_with(&mut scratch, |_, _| {
+            call += 1;
+            if call == 1 { 4 } else { 3 }
+        }),
+        None,
+    );
+}
