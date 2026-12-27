@@ -1,0 +1,1 @@
+- Web: hold `FrameClock` in `Running::commit_event_frame` when a synchronous DOM, window, or drag-and-drop `frame(0.0)` commit starts runtime or compositor animation from rest so the next `rAF` advances only elapsed time since the event instead of charging up to `MAX_GAP` (250 ms) of prior idle or press-hold time (#12021).

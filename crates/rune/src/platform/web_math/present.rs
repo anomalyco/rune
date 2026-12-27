@@ -389,6 +389,30 @@ pub(crate) const fn web_gpu_whole_damage_reason(gate: WebGpuDamageGate) -> Optio
     }
 }
 
+/// Commits a synchronous zero-dt web event frame and holds `clock` at `now()` when the commit
+/// starts motion from rest (`!was_animating && now_animating`).
+///
+/// Mirrors native `window::step_immediate_input_core`:
+/// - When neither the runtime nor a custom compositor was animating before the event commit and
+///   either becomes active after it, holds `clock` at `now()` so the next `rAF`'s
+///   `FrameClock::advance_core` does not charge the prior idle or press-hold gap (up to `MAX_GAP`)
+///   to newly started tracks.
+/// - When motion was already running (`was_animating`), leaves `clock` untouched so running
+///   animations keep real elapsed time on the next `rAF`.
+#[inline]
+pub(crate) fn commit_web_event_frame(
+    clock: &mut crate::frame::clock::FrameClock,
+    was_animating: bool,
+    commit: impl FnOnce() -> bool,
+    now: impl FnOnce() -> crate::time::Instant,
+) -> bool {
+    let now_animating = commit();
+    if !was_animating && now_animating {
+        clock.hold(now());
+    }
+    now_animating
+}
+
 #[cfg(test)]
 #[path = "present_tests.rs"]
 mod tests;

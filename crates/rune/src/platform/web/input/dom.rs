@@ -321,7 +321,7 @@ impl Running {
     }
 
     fn commit_dom_frame(&mut self, window: &Arc<Window>, activate: bool) {
-        self.app.frame(0.0);
+        self.commit_event_frame();
         self.commit_requests(window);
         self.sync_input(activate);
         self.sync_native_views();
@@ -451,7 +451,7 @@ impl Running {
                     return false;
                 }
                 self.frame_touch.mark_full();
-                self.app.frame(0.0);
+                self.commit_event_frame();
                 self.commit_requests(window);
                 if self.app.rt_mut().take_tab_exit().is_some() {
                     sync_tab_exit(&self.input.handle);
@@ -755,7 +755,7 @@ impl Running {
             _ => {}
         }
         // Commit within the DOM event: clipboard, link and soft-keyboard APIs need activation.
-        self.app.frame(0.0);
+        self.commit_event_frame();
         if is_key {
             let rt = self.app.rt_mut();
             sync_key(&self.input.handle, rt.take_key_consumed());
