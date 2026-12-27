@@ -66,6 +66,7 @@ jobs:
       - name: Check Web/Wasm core and guest targets
         run: |
           cargo check-wasm --profile dev-cold
+          cargo check --locked --profile dev-cold -p web-hello --features web-platform-text --target wasm32-unknown-unknown --lib
           RUSTFLAGS="--cfg rune_wasm_split" cargo check --locked --profile dev-cold -p rune --no-default-features --features full-runtime,web-a11y-split --target wasm32-unknown-unknown --lib
           # dev full-runtime,webgl is already checked by clippy-wasm in clippy.yml.
           cargo check-webgl --release
