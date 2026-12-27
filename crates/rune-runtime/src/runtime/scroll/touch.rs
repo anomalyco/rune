@@ -626,7 +626,8 @@ impl RuntimeCore {
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
-                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), false) {
+                    let keep_reduced = touch_origin && self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).scroll_edges.keep_under_reduced_motion());
+                    if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), keep_reduced) {
                         *self.pointer.touch_scroll_mut() = None;
                         continue;
                     }
@@ -700,6 +701,8 @@ impl RuntimeCore {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
+                    let keep_reduced = touch_origin && self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).scroll_edges.keep_under_reduced_motion());
+                    let instant = (self.reduced_motion && !keep_reduced) || self.settled;
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let (moving, hand_stepped) = 'coast: {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue 'effects };
@@ -721,7 +724,7 @@ impl RuntimeCore {
                                 max,
                                 dt,
                                 allow_rubber,
-                                self.reduced_motion || self.settled,
+                                instant,
                                 scroll_fling::CoastBrake::Touch,
                                 coast_stop_vel(touch_origin),
                             );
@@ -732,7 +735,7 @@ impl RuntimeCore {
                         }
                         let host_impact = curve == StretchCurve::HostTrackpad
                             && ((*offset == 0.0 && v < 0.0) || (*offset == max && v > 0.0));
-                        let source = if self.reduced_motion || self.settled {
+                        let source = if instant {
                             *offset = edge;
                             v = 0.0;
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }

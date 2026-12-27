@@ -11,6 +11,42 @@ fn assert_near(actual: f32, expected: f32, tol: f32, label: &str) {
 }
 
 #[test]
+fn touch_fling_velocity_matches_uikit_weights_and_guards_pullback() {
+    // Short final step before lift: 0.60 * v[-3] + 0.35 * v[-2] + 0.05 * v[-1] ≈ 3038 pt/s
+    // (UIScrollView reference: 3044 pt/s), whereas OLS under-reports it (~2255 pt/s).
+    let pts = [(0.0833, 370.0_f32), (0.1000, 312.7), (0.1167, 267.0), (0.1333, 260.0)];
+    let mut vt = VelocityTrack::new(pts[0].0, 0.0);
+    let mut prev_y = pts[0].1;
+    let mut pos = 0.0_f32;
+    for &(t, y) in &pts[1..] {
+        let d = prev_y - y;
+        pos += d;
+        vt.record(t, d, pos);
+        prev_y = y;
+    }
+    assert_near(vt.touch_fling_velocity(0.1333), 3038.0, 15.0, "short last step");
+    assert!(vt.release_velocity(0.1333) < 2500.0, "OLS stays unchanged for trackpads/drags");
+
+    // Brief finger-lift shake-back must fall back to OLS instead of reversing direction.
+    let shake = [
+        (0.000, 700.0_f32), (0.010, 680.0), (0.020, 660.0), (0.030, 640.0),
+        (0.040, 620.0), (0.050, 600.0), (0.058, 605.0), (0.066, 604.0), (0.074, 603.0),
+    ];
+    let mut sv = VelocityTrack::new(shake[0].0, 0.0);
+    let mut py = shake[0].1;
+    let mut sp = 0.0_f32;
+    for &(t, y) in &shake[1..] {
+        let d = py - y;
+        sp += d;
+        sv.record(t, d, sp);
+        py = y;
+    }
+    let ols = sv.release_velocity(0.074);
+    assert!(ols > 500.0, "expected forward OLS velocity, got {ols}");
+    assert_eq!(sv.touch_fling_velocity(0.074), ols);
+}
+
+#[test]
 fn velocity_track_is_compact_copy_and_preserves_el_tx_sizes() {
     assert_copy::<VelocityTrack>();
     assert_copy::<State>();
