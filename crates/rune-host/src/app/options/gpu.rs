@@ -17,19 +17,19 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Sets the startup GPU suballocation policy for wgpu devices ([`crate::GpuMemoryPolicy`]).
+    /// Sets the startup GPU memory suballocation policy ([`crate::GpuMemoryPolicy`]).
     ///
-    /// Without a call, Rune uses [`crate::GpuMemoryPolicy::MemoryUsage`]. Call this (or
-    /// [`crate::set_gpu_memory_policy`] before [`crate::prewarm_gpu`], [`crate::warm_gpu`], or
-    /// [`crate::warm_gpu_cache`]) to pick [`crate::GpuMemoryPolicy::Performance`] or a
-    /// [`crate::GpuMemoryPolicy::Manual`] block-size range before windows or overlays create
-    /// their GPU devices.
+    /// Stored process-wide and forwarded to `DeviceDescriptor::memory_hints` for devices created
+    /// from here on; changing the effective policy still restarts or discards any prewarmed or
+    /// parked device built under a different policy (call before [`crate::prewarm_gpu`],
+    /// [`crate::warm_gpu`], or [`crate::warm_gpu_cache`] to avoid that).
     ///
-    /// Applies process-wide to every wgpu device created from here on, and restarts or discards
-    /// any prewarmed or parked device built under a different policy. Honored by D3D12 (Windows)
-    /// and Vulkan (Linux); ignored by Rune's native Metal backend, wgpu's Metal backend, and
-    /// web backends. Resources larger than a `Manual` block range still succeed via dedicated
-    /// allocations.
+    /// None of Rune's current GPU backends read `memory_hints`, so this has no effect on
+    /// allocator block sizes: DX12 (Windows) always uses fixed `4 MiB` placed `DEFAULT` heaps
+    /// (with committed allocations for larger/MSAA and host-visible resources), Vulkan
+    /// (Linux/Android) always uses fixed `4 MiB` TLSF slabs under `256 KiB` (with dedicated
+    /// allocations at or above `256 KiB`), and Metal, WebGPU, WebGL2, and Noop ignore it.
+    /// Apps that tuned `4 MiB..4 MiB` blocks already get `4 MiB` by default and can drop this call.
     ///
     /// # Example
     ///
