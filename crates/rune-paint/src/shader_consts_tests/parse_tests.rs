@@ -165,7 +165,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
         "LAYER_ADDITIVE_PARAM",
         capture_once(shader_path, "fs additive flag", &fs, "let additive = (layer_flags & {}) != 0u;")[0],
     );
-    let layer_additive_lit = format!("{layer_additive_bit}.0");
+    let layer_additive_lit = format!("{layer_additive_bit}.0_f32");
     let fs_max_kind = parse_f32(shader_path, "fs max kind", capture_once(shader_path, "fs discard threshold", &fs, "if (kind > {}) { discard; }")[0]).0;
     assert_eq!(fs_max_kind, uber_max_kind, "{shader_path}: base_vs and fs max kind thresholds differ");
     let rect_thr = parse_f32(shader_path, "fs rect threshold", capture_once(shader_path, "fs rect branch", &fs, "if (kind < {}) { let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;")[0]).0;

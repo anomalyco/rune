@@ -208,7 +208,7 @@ fn vertical_scroll_fade_spans_match_scalar_oracle_and_preserve_non_occlusion() {
 
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
     let rect_insts = [back_rect, front_rect, grad_rect];
-    let scene = Scene::new(&rect_insts, &atlas, &images, size, clear).srgb_blend(true);
+    let scene = Scene::new(&rect_insts, &atlas, &images, size, clear).srgb_blend(true).dither(false);
     let mut got = vec![0u8; stride * size.1 as usize];
     let rep = paint(&scene, &mut Target::new(&mut got, size.0, size.1), 2).expect("paint fade scene");
     assert!(rep.span_px > 0, "vertical ScrollFade bands must execute row-constant span fast paths");
