@@ -3,15 +3,13 @@
 use super::*;
 use crate::el::virtual_list::VirtualList;
 
+mod ancestors;
 #[doc(hidden)] pub mod glide;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use glide::GLIDE_SETTLE_PASSES;
-#[doc(hidden)] pub use glide::{
-    GlideRevealEffect, GlideRevealEvent, GlideRevealState, step_glide_reveal,
-};
+#[doc(hidden)] pub use glide::{GlideRevealEffect, GlideRevealEvent, GlideRevealState, step_glide_reveal};
 
 #[doc(hidden)] pub use rune_el::runtime::scroll_reveal::ScrollReveal;
-
 
 /// Whether virtual list `list_path` matches a scope prefix `scope` from a key path: exact
 /// path, `/`-aligned encoded path suffix, or keyed-ancestor suffix (skipping unkeyed `#n`
@@ -231,6 +229,7 @@ impl RuntimeCore {
             }
         }
         self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual);
+        if r.all_ancestors { self.reveal_ancestor_viewports(app, r, instant || glide, released, exact_virtual); }
     }
 
     /// Cancels any active long-jump glide reveal and companion `sticky::Reveal` targeting `id`.

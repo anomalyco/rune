@@ -562,7 +562,7 @@ fn queue_delegate_to(
             host.set_caret_browse_selection(app, &path, anchor_path.into_string(), anchor, focus_path.into_string(), focus)
         }
         A11yAct::ScrollIntoView => {
-            tx.scroll_into_view(path);
+            tx.cold_mut().scroll_to.push(rune_el::runtime::ScrollReveal::into_view_all(None, path));
             true
         }
         A11yAct::Scroll { x, y, pages } => {

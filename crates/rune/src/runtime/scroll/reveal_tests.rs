@@ -872,5 +872,81 @@ mod visual_viewport_and_keyboard_inset {
         rt.frame(DT);
         assert!((scroll_offset(&rt, "vp") - 140.0).abs() < 0.5, "r5 (200..240) lands flush at view y=60: {}", scroll_offset(&rt, "vp"));
     }
+
+    fn scroll_offset_x<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
+        let i = rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let id = rt.tree.node(i).id;
+        rt.scroll.scrolls[&id].x.offset
+    }
+
+    #[test]
+    fn a11y_scroll_into_view_scrolls_all_ancestor_viewports() {
+        let mut rt = Runtime::new(
+            (),
+            |_: &(), _: &mut Cx<()>| {
+                let inner = col()
+                    .key("inner")
+                    .w_full()
+                    .h(60.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().w_full().h(200.0))
+                    .child(el().key("deep").w_full().h(20.0).role("button").label("Deep").focusable(true));
+                col()
+                    .key("outer")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().w_full().h(600.0))
+                    .child(inner)
+            },
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(DT);
+
+        // Tx::scroll_into_view keeps its single-viewport contract.
+        rt.update_if(|_, tx| { tx.scroll_into_view("deep"); false });
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "inner") - 160.0).abs() < 0.5);
+        assert_eq!(scroll_offset(&rt, "outer"), 0.0);
+
+        // Reset and invoke Action::ScrollIntoView: both inner and outer scroll (#11878).
+        rt.update(|_, tx| tx.scroll_to_y("inner", 0.0));
+        rt.frame(DT);
+        assert!(rt.accessibility_action("deep", rune_a11y::Action::ScrollIntoView, None));
+        rt.frame(DT);
+        assert!((scroll_offset(&rt, "inner") - 160.0).abs() < 0.5, "inner={}", scroll_offset(&rt, "inner"));
+        assert!((scroll_offset(&rt, "outer") - 460.0).abs() < 0.5, "outer={}", scroll_offset(&rt, "outer"));
+
+        // Nested horizontal viewports.
+        let mut hrt = Runtime::new(
+            (),
+            |_: &(), _: &mut Cx<()>| {
+                let inner = crate::el::row()
+                    .key("inner-x")
+                    .w(80.0)
+                    .h(40.0)
+                    .scroll_x()
+                    .child(el().w(200.0).h(40.0))
+                    .child(el().key("wide").w(20.0).h(40.0).role("button").label("Wide").focusable(true));
+                crate::el::row()
+                    .key("outer-x")
+                    .w(200.0)
+                    .h(40.0)
+                    .scroll_x()
+                    .child(el().w(500.0).h(40.0))
+                    .child(inner)
+            },
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        hrt.frame(0.0);
+        hrt.frame(DT);
+        assert!(hrt.accessibility_action("wide", rune_a11y::Action::ScrollIntoView, None));
+        hrt.frame(DT);
+        assert!((scroll_offset_x(&hrt, "inner-x") - 140.0).abs() < 0.5, "inner-x={}", scroll_offset_x(&hrt, "inner-x"));
+        assert!((scroll_offset_x(&hrt, "outer-x") - 380.0).abs() < 0.5, "outer-x={}", scroll_offset_x(&hrt, "outer-x"));
+    }
 }
 

@@ -1,0 +1,1 @@
+- Make accessibility `Action::ScrollIntoView` scroll every enclosing vertical and horizontal scroll viewport (not only the nearest one) while keeping `Tx::scroll_into_view`'s single-viewport contract unchanged (#11878).
