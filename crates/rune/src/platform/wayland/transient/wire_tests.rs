@@ -486,3 +486,81 @@ fn mark_display_dead_survives_host_disconnect_before_shutdown_and_guard_drop() -
     drop(guard);
     Ok(())
 }
+
+#[test]
+fn foreign_import_notifies_once_when_parent_later_destroyed_and_not_after_teardown() -> std::io::Result<()> {
+    shutdown();
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let MockCompositor { op_rx, thread, .. } = spawn_mock_compositor(server, true, false, Some("revoked"));
+
+    let host = Connection::from_socket(client).expect("socket connection");
+    let (globals, mut host_queue) = registry_queue_init::<HostState>(&host).expect("host globals");
+    let qh = host_queue.handle();
+    let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=6, ()).expect("compositor");
+    let wm_base = globals.bind::<XdgWmBase, _, _>(&qh, 1..=5, ()).expect("wm_base");
+    let surf = compositor.create_surface(&qh, ());
+    let xdg_surf = wm_base.get_xdg_surface(&surf, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    host_queue.flush().expect("flush");
+
+    let display = display_handle(&host);
+    let win = window_handle(&surf);
+    let tl = Some(toplevel_ptr(&toplevel));
+
+    // Initial rejection remains distinct (no guard, ParentGone, no watcher armed).
+    let (rejected, rejected_outcome) = attach_raw(display, win, tl, RawParent::Foreign("revoked"), false);
+    assert_eq!(rejected_outcome, TransientOutcome::ParentGone);
+    assert!(rejected.is_none());
+    assert!(!super::needs_wake_on_read());
+
+    // Live child receives exactly one notification when the peer revokes the export later.
+    let (guard, outcome) = attach_raw(display, win, tl, RawParent::Foreign("live-parent"), false);
+    assert_eq!(outcome, TransientOutcome::Applied);
+    let guard = guard.expect("live guard");
+    let WireOp::Import { id: imported_id, .. } =
+        wait_for(&op_rx, |op| matches!(op, WireOp::Import { handle, .. } if handle == "live-parent"))
+    else {
+        unreachable!();
+    };
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits_cb = Arc::clone(&hits);
+    guard.on_parent_lost(move || *hits_cb.lock().unwrap() += 1);
+    assert!(super::needs_wake_on_read());
+
+    send_msg(&mut server_tx, imported_id, 0, &[]).expect("send destroyed");
+    send_msg(&mut server_tx, imported_id, 0, &[]).expect("send duplicate destroyed");
+    let mut hs = HostState;
+    host_queue.roundtrip(&mut hs).expect("read destroyed");
+    assert!(super::has_pending_events());
+    super::dispatch_pending();
+    super::dispatch_pending();
+    assert_eq!(*hits.lock().unwrap(), 1);
+    assert!(!super::needs_wake_on_read());
+    drop(guard);
+
+    // Dropping the guard before dispatch suppresses any queued or subsequent notification.
+    let (guard2, outcome2) = attach_raw(display, win, tl, RawParent::Foreign("teardown-parent"), false);
+    assert_eq!(outcome2, TransientOutcome::Applied);
+    let guard2 = guard2.expect("second guard");
+    let WireOp::Import { id: imported_id2, .. } =
+        wait_for(&op_rx, |op| matches!(op, WireOp::Import { handle, .. } if handle == "teardown-parent"))
+    else {
+        unreachable!();
+    };
+    let hits2 = Arc::new(Mutex::new(0usize));
+    let hits2_cb = Arc::clone(&hits2);
+    guard2.on_parent_lost(move || *hits2_cb.lock().unwrap() += 1);
+    send_msg(&mut server_tx, imported_id2, 0, &[]).expect("send destroyed before teardown");
+    host_queue.roundtrip(&mut hs).expect("read destroyed before teardown");
+    drop(guard2);
+    super::dispatch_pending();
+    assert_eq!(*hits2.lock().unwrap(), 0);
+    assert!(!super::needs_wake_on_read());
+
+    shutdown();
+    drop(server_tx);
+    drop((toplevel, xdg_surf, surf, wm_base, compositor, globals, host_queue, host));
+    thread.join().unwrap();
+    Ok(())
+}

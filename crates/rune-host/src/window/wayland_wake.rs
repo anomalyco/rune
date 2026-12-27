@@ -133,6 +133,8 @@ use crate::window::AnyHost;
         },
     );
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    crate::platform::wayland::transient::wire::dispatch_pending();
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if let Some(source) = crate::platform::wayland::primary_selection::wire::take_wanted() {
         answer_primary_request(hosts, source, |source| crate::platform::wayland::primary_selection::wire::provide(source, None));
     }
