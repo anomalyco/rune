@@ -105,8 +105,10 @@ jobs:
       - name: Check core Windows crates (lib, bins, tests, unified feature set)
         run: >-
           cargo check --profile dev-cold
-          -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update -p rune-win32
+          -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-media-av -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update -p rune-win32
           --lib --bins --tests
           --features rune/speech,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
+      - name: Check Windows rune-media-av with ogg-audio (lib, tests)
+        run: cargo check --profile dev-cold -p rune-media-av --lib --tests --features ogg-audio
       - name: Check isolated flat-core hello-400k
         run: cargo check --locked --profile dev-cold -p hello-400k --bins

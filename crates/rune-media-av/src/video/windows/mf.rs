@@ -17,10 +17,12 @@ use rune_win32::Win32::System::Variant::VT_UI8;
 use rune_win32::core::PCWSTR;
 
 mod error;
+mod foreign;
 mod format;
 mod reader_state;
 
 pub(super) use error::no_decoder;
+pub(super) use foreign::open_audio;
 use error::{mf_message, open_error};
 use format::rotation;
 pub(super) use format::{Picture, Sound};
@@ -235,6 +237,28 @@ impl Library {
     }
 }
 
+/// Shuts down an owned `IMFMediaSource` if dropped before ownership moves into [`open`].
+pub(super) struct SourceGuard(Option<IMFMediaSource>);
+
+impl SourceGuard {
+    pub(super) fn new(source: IMFMediaSource) -> Self {
+        Self(Some(source))
+    }
+
+    pub(super) fn take(mut self) -> Result<IMFMediaSource, String> {
+        self.0.take().ok_or_else(|| "missing media source".into())
+    }
+}
+
+impl Drop for SourceGuard {
+    fn drop(&mut self) {
+        if let Some(source) = self.0.take() {
+            // SAFETY: `source` is uniquely owned by this guard and was not transferred to `open`.
+            unsafe { source.Shutdown() }.ok();
+        }
+    }
+}
+
 /// Owns an `IMFMediaSource` and its active `IMFSourceReader`, disconnected on reader release
 /// (`MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN`) so software video seeks can replace
 /// the reader on the same open media source without reopening files or network streams.
@@ -247,9 +271,24 @@ pub(super) struct Reader {
     video: Option<u32>,
     audio: Option<u32>,
     state: ReaderState,
+    /// Decoded temporary WAV backing `source` for foreign audio (`ogg-audio`). Declared after
+    /// `reader` and `source` so `Reader::drop` shuts down and releases both COM objects before
+    /// `Wav::drop` unlinks the file and its private directory.
+    #[cfg(feature = "ogg-audio")]
+    _decoded: Option<crate::video::foreign::Wav>,
 }
 
 impl Reader {
+    #[cfg(feature = "ogg-audio")]
+    fn keep_decoded(&mut self, wav: crate::video::foreign::Wav) {
+        self._decoded = Some(wav);
+    }
+
+    #[cfg(all(test, feature = "ogg-audio"))]
+    fn decoded_path(&self) -> Option<&std::path::Path> {
+        self._decoded.as_ref().map(crate::video::foreign::Wav::path)
+    }
+
     /// Marks this reader as backed by a DXVA hardware video decoder so subsequent seeks stay
     /// in place without recreating the hardware decoder session.
     pub(super) fn confirm_hardware(&mut self) {
@@ -399,7 +438,17 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
     })();
     match setup {
         Ok(Setup { raw, video, picture, audio, sound, has_sound, duration }) => {
-            let reader = Reader { lib, reader: Some(raw), source, manager, video, audio, state: ReaderState::Fresh };
+            let reader = Reader {
+                lib,
+                reader: Some(raw),
+                source,
+                manager,
+                video,
+                audio,
+                state: ReaderState::Fresh,
+                #[cfg(feature = "ogg-audio")]
+                _decoded: None,
+            };
             Ok(Opened { reader, video, picture, audio, sound, has_sound, duration })
         }
         Err(e) => {

@@ -27,11 +27,11 @@ ios-media = ["rune-objc/av-foundation", "rune-objc/core-media"]
 macos-media = ["rune-objc/av-foundation", "rune-objc/core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-media-surface/metal-backend", "rune-gpu/metal-backend"]
-# Opt-in macOS and iOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which
-# AVFoundation can't read, by decoding it in Rust (`rune-audio`) and handing AVPlayer the PCM.
-# Off by default so minimal builds avoid compiling `rune-audio`; those clips fail at once with a
-# clear message until enabled.
-ogg-audio = ["ios-media", "macos-media", "dep:rune-audio"]
+# Opt-in macOS, iOS, and Windows support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio
+# that AVFoundation or Media Foundation can't read, by decoding it in Rust (`rune-audio`) and
+# handing the platform player the PCM. Off by default so minimal builds avoid compiling
+# `rune-audio`; those clips fail with a clear message until enabled.
+ogg-audio = ["ios-media", "macos-media", "windows-media", "dep:rune-audio"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
 # elements and capture live PCM microphone input (`AudioInputStream::open_async`,
 # `list_audio_input_devices_async`) via `AudioWorkletNode` without pulling in `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
