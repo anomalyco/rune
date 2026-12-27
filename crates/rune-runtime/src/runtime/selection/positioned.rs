@@ -216,8 +216,9 @@ impl RuntimeCore {
                         }
                     }
                     if let Some(fill) = ul_fill {
-                        let ul_h = base_ul_h.min(pr[3]);
-                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h, pr[2], ul_h];
+                        let ul_h = p.underline_thickness.map_or(base_ul_h, |t| (t * s * tk).max(1.0)).min(pr[3]);
+                        let ul_off = p.underline_offset.unwrap_or(0.0) * s * tk;
+                        let ul_rect = [pr[0], pr[1] + pr[3] - ul_h + ul_off, pr[2], ul_h];
                         if super::visibility::rect_in_clip(ul_rect, b.clip) {
                             self.instances.push(rect_inst(ul_rect, fill, 0.0, b.clip, b.fade));
                         }

@@ -43,3 +43,68 @@ pub fn underline_edges_with_end(end: f32, origin_x: f32, a: f32, b: f32) -> (f32
 pub fn underline_edges(line: &LineView<'_>, origin_x: f32, a: f32, b: f32) -> (f32, f32) {
     underline_edges_with_end(line_end(line), origin_x, a, b)
 }
+
+/// Unrounded automatic underline thickness in device px (`font_size_px / 10`, at least `1.0`),
+/// matching Blink's `text-decoration-thickness: auto`.
+#[doc(hidden)]
+#[inline]
+pub fn auto_underline_thickness_raw(font_size_px: f32) -> f32 {
+    if font_size_px.is_finite() && font_size_px > 0.0 {
+        (font_size_px * 0.1).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Snapped automatic underline thickness in whole device px (`floor(font_size_px / 10)`, min `1.0`).
+#[doc(hidden)]
+#[inline]
+pub fn auto_underline_thickness(font_size_px: f32) -> f32 {
+    auto_underline_thickness_raw(font_size_px).floor().max(1.0)
+}
+
+/// Automatic gap in device px from the alphabetic baseline to the top edge of an underline of
+/// `thickness_px` (`ceil(thickness / 2).max(1.0)`), matching Blink's `text-underline-offset: auto`.
+#[doc(hidden)]
+#[inline]
+pub fn auto_underline_offset(thickness_px: f32) -> f32 {
+    if thickness_px.is_finite() && thickness_px > 0.0 {
+        (thickness_px * 0.5).ceil().max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Resolves `(offset_below_baseline_px, thickness_px)` in device px for an underline on text of
+/// `font_size_px` (device px), applying optional logical-point `thickness_pt` and baseline-relative
+/// `offset_pt` overrides (CSS `text-underline-offset`).
+#[doc(hidden)]
+#[inline]
+pub fn underline_metrics(
+    font_size_px: f32,
+    scale: f32,
+    thickness_pt: Option<f32>,
+    offset_pt: Option<f32>,
+) -> (f32, f32) {
+    let eff_size = if font_size_px.is_finite() && font_size_px > 0.0 {
+        font_size_px
+    } else {
+        10.0 * scale.max(1.0)
+    };
+    let raw_h = match thickness_pt {
+        Some(pt) => (pt * scale).max(0.5),
+        None => auto_underline_thickness_raw(eff_size),
+    };
+    let h = match thickness_pt {
+        Some(_) => raw_h,
+        None => raw_h.floor().max(1.0),
+    };
+    let off = match offset_pt {
+        Some(pt) => pt * scale,
+        None => auto_underline_offset(raw_h),
+    };
+    (off, h)
+}
+
+#[doc(hidden)]
+pub use super::decorations::skip_ink::for_each_skip_ink_segment;

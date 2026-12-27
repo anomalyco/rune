@@ -111,8 +111,9 @@ fn styled_decorations_emit_single_quad_patterns_double_pairs_and_custom_metrics(
         &mut shifted,
     );
     assert_eq!(shifted.len(), 1);
+    let base_y = origin[1] + layout.get(0).unwrap().metrics().baseline;
     assert!((shifted[0].rect[3] - 6.0).abs() < 1e-3, "3pt at 2x = 6px, got {}", shifted[0].rect[3]);
-    assert!((shifted[0].rect[1] - (solid[0].rect[1] + 8.0)).abs() <= 1.0, "4pt down at 2x = +8px");
+    assert_eq!(shifted[0].rect[1], (base_y + 8.0).round(), "4pt below baseline at 2x = +8px");
 
     // Empty, inverted, and zero-alpha decorations are skipped.
     let mut skipped = Vec::new();
@@ -307,7 +308,7 @@ fn patterned_decorations_are_scale_invariant_across_fractional_dpi_scales() {
         };
 
         for deco_style in [DecorationStyle::Dotted, DecorationStyle::Dashed, DecorationStyle::Wavy] {
-            let base = emit_one(&mut ts, scales[0], TextDecoration::underline(0..src.len()).style(deco_style).color(RED));
+            let base = emit_one(&mut ts, scales[0], TextDecoration::underline(0..src.len()).style(deco_style).skip_ink(false).color(RED));
             assert_eq!(base.len(), 1);
             let base_pat = base[0].pattern.expect("patterned style must emit DecoPattern");
             let base_period_pt = base_pat.period / scales[0];
@@ -316,7 +317,7 @@ fn patterned_decorations_are_scale_invariant_across_fractional_dpi_scales() {
             let base_thick_pt = base_pat.thickness / scales[0];
 
             for &scale in &scales {
-                let got = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).style(deco_style).color(RED));
+                let got = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).style(deco_style).skip_ink(false).color(RED));
                 assert_eq!(got.len(), 1);
                 let pat = got[0].pattern.expect("patterned style must emit DecoPattern");
 
@@ -365,13 +366,13 @@ fn patterned_decorations_are_scale_invariant_across_fractional_dpi_scales() {
 
         // Solid and Double retain crisp integer device-pixel heights across all scales.
         for &scale in &scales {
-            let solid = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).solid().color(BLUE));
+            let solid = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).solid().skip_ink(false).color(BLUE));
             assert_eq!(solid.len(), 1);
             assert!(solid[0].pattern.is_none());
             assert_eq!(solid[0].rect[3], solid[0].rect[3].round(), "Solid@{font_size}pt scale={scale} must be integer px");
             assert!(solid[0].rect[3] >= 1.0);
 
-            let dbl = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).double().color(GREEN));
+            let dbl = emit_one(&mut ts, scale, TextDecoration::underline(0..src.len()).double().skip_ink(false).color(GREEN));
             assert_eq!(dbl.len(), 2);
             assert!(dbl[0].pattern.is_none() && dbl[1].pattern.is_none());
             assert_eq!(dbl[0].rect[3], dbl[0].rect[3].round(), "Double[0]@{font_size}pt scale={scale} must be integer px");

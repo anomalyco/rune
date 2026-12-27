@@ -339,6 +339,7 @@ impl Shaper {
         }
         let metrics_index = builder.intern_metrics(metrics);
         let letter_spacing = if super::is_cursive_script(ctx.script) { 0.0 } else { ctx.style.letter_spacing };
+        let prev_runs = builder.runs.len();
         emit_shaped_run(
             builder, ctx.text, ctx.byte_range.clone(), ctx.char_range.clone(),
             ctx.analysis.char_info(), ctx.flattened.char_style_indices, ctx.style,
@@ -346,6 +347,14 @@ impl Shaper {
             ctx.run_style_idx, ctx.face_id, metrics_index, upem, ctx.bidi_level, ctx.is_emoji,
             gbuf.glyph_infos(), gbuf.glyph_positions(), coords, &mut self.char_bytes_scratch,
         );
+        if builder.runs.len() > prev_runs
+            && (super::super::unicode::is_cjk_script(ctx.script)
+                || (ctx.script == rune_unicode::Script::Common
+                    && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, ctx.script))))
+            && let Some(last) = builder.runs.last_mut()
+        {
+            last.flags |= super::super::shaped::RUN_FLAG_IS_CJK;
+        }
         self.buffer = Some(gbuf.clear());
         true
     }

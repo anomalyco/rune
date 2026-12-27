@@ -7,7 +7,7 @@
 use super::*;
 use crate::text::LinkPaint;
 use deco_index::{BgIndex, UnderlineIndex, apply_bg_single};
-use line_metrics::{LineMetricsCache, collect_shifted_baselines, dominant_baseline, scan_line_metrics};
+use line_metrics::{LineMetricsCache, collect_underline_runs, dominant_underline_run, scan_line_metrics};
 
 /// Line boxes of bytes `start..end` in layout device px, with each box's line index.
 #[doc(hidden)] pub fn boxes(layout: &BrokenParagraph, len: usize, start: u32, end: u32) -> Vec<(crate::text::BoundingBox, usize)> {
@@ -27,17 +27,18 @@ const PILL_LOOKUP_LINEAR_MAX: usize = 8;
 type LinkFxItem = (u32, u32, LinkPaint, f32, bool);
 type LinkBoxRow = (u32, u32, LinkPaint, f32, bool, Vec<(crate::text::BoundingBox, usize)>);
 
+type UnderlineLineData = (f32, f32, Vec<(f32, f32, f32, f32)>);
+
 struct UnderlineLineEntry {
     line: usize,
-    end: f32,
-    shifted: Vec<(f32, f32, f32)>,
+    data: UnderlineLineData,
 }
 
-/// Per-line underline cache combining `line_end` and shifted-baseline runs: stores up to
-/// `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a single `HashMap`.
+/// Per-line underline cache combining `line_end`, default font size, and variant runs: stores up
+/// to `INLINE_UL_LINES` distinct lines inline on the stack before spilling once to a `HashMap`.
 enum UnderlineLineCache {
     Inline { buf: [Option<UnderlineLineEntry>; INLINE_UL_LINES], len: usize },
-    Heap(HashMap<usize, (f32, Vec<(f32, f32, f32)>)>),
+    Heap(HashMap<usize, UnderlineLineData>),
 }
 
 impl UnderlineLineCache {
@@ -51,51 +52,55 @@ impl UnderlineLineCache {
         l: &crate::text::LineView<'_>,
         line_base: f32,
         bx: (f32, f32),
-    ) -> (f32, f32) {
+    ) -> (f32, f32, f32) {
         match self {
             Self::Inline { buf, len } => {
                 for entry in buf[..*len].iter().flatten() {
                     if entry.line == line {
-                        return (dominant_baseline(&entry.shifted, line_base, bx.0, bx.1), entry.end);
+                        let (end, def_sz, ref runs) = entry.data;
+                        let (base, sz) = dominant_underline_run(runs, line_base, def_sz, bx.0, bx.1);
+                        return (base, sz, end);
                     }
                 }
-                let (end, shifted) = compute_underline_line(l, line_base);
-                let run_base = dominant_baseline(&shifted, line_base, bx.0, bx.1);
+                let data = compute_underline_line(l, line_base);
+                let (base, sz) = dominant_underline_run(&data.2, line_base, data.1, bx.0, bx.1);
+                let end = data.0;
                 if *len < INLINE_UL_LINES {
-                    buf[*len] = Some(UnderlineLineEntry { line, end, shifted });
+                    buf[*len] = Some(UnderlineLineEntry { line, data });
                     *len += 1;
                 } else {
-                    self.spill_insert(line, end, shifted);
+                    self.spill_insert(line, data);
                 }
-                (run_base, end)
+                (base, sz, end)
             }
             Self::Heap(map) => {
-                let (end, shifted) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
-                (dominant_baseline(shifted, line_base, bx.0, bx.1), *end)
+                let (end, def_sz, runs) = map.entry(line).or_insert_with(|| compute_underline_line(l, line_base));
+                let (base, sz) = dominant_underline_run(runs, line_base, *def_sz, bx.0, bx.1);
+                (base, sz, *end)
             }
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn spill_insert(&mut self, line: usize, end: f32, shifted: Vec<(f32, f32, f32)>) {
+    fn spill_insert(&mut self, line: usize, data: UnderlineLineData) {
         let mut map = HashMap::default();
         if let Self::Inline { buf, len } = self {
             map.reserve(INLINE_UL_LINES * 2);
             for entry in buf[..*len].iter_mut().filter_map(Option::take) {
-                map.insert(entry.line, (entry.end, entry.shifted));
+                map.insert(entry.line, entry.data);
             }
         }
-        map.insert(line, (end, shifted));
+        map.insert(line, data);
         *self = Self::Heap(map);
     }
 }
 
-fn compute_underline_line(l: &crate::text::LineView<'_>, line_base: f32) -> (f32, Vec<(f32, f32, f32)>) {
-    let shifted = collect_shifted_baselines(l, line_base);
+fn compute_underline_line(l: &crate::text::LineView<'_>, line_base: f32) -> UnderlineLineData {
+    let (def_sz, runs) = collect_underline_runs(l, line_base);
     #[cfg(any(test, feature = "test-helpers"))]
     count_link_line_end_visits(l);
-    (crate::text::line_end(l), shifted)
+    (crate::text::line_end(l), def_sz, runs)
 }
 
 /// The link paints to draw this frame, by byte range, with the resting span's `bg_pad`.
@@ -266,31 +271,40 @@ impl LinkFx {
                 }
                 if let (Some(c), Some(l)) = (p.underline, &l) {
                     let line_base = l.metrics().baseline;
-                    let (run_base, end) = ul_lines
+                    let (run_base, font_size, end) = ul_lines
                         .get_or_insert_with(UnderlineLineCache::new)
                         .line_underline_geom(line, l, line_base, (bx0, bx1));
-                    let y = (origin[1] + run_base + 2.0 * s).round();
+                    let (off, h) = crate::text::underline_metrics(font_size, s, p.underline_thickness, p.underline_offset);
+                    let y = (origin[1] + run_base + off).round();
                     let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0, bb.x1);
-                    let w = x1 - x0;
-                    let found = match ul_index.as_ref() {
-                        Some(index) => index.find(out, x0, y, w),
-                        None => out.iter().position(|d| {
-                            #[cfg(any(test, feature = "test-helpers"))]
-                            count_link_ul_out_visit();
-                            d.is_line()
-                                && (d.rect[0] - x0).abs() < 1.5
-                                && (d.rect[2] - w).abs() < 1.5
-                                && (d.rect[1] - y).abs() < 1.5
-                        }),
-                    };
-                    if let Some(idx) = found {
-                        out[idx].color = c;
-                    } else {
-                        let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte: bytes.0, start_byte: bytes.1, end_byte: bytes.2, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
-                        if let Some(index) = ul_index.as_mut() {
-                            index.insert(idx, &out[idx]);
+                    let mut apply_seg = |sx0: f32, sx1: f32| {
+                        let sw = sx1 - sx0;
+                        let found = match ul_index.as_ref() {
+                            Some(index) => index.find(out, sx0, y, sw),
+                            None => out.iter().position(|d| {
+                                #[cfg(any(test, feature = "test-helpers"))]
+                                count_link_ul_out_visit();
+                                d.is_line()
+                                    && (d.rect[0] - sx0).abs() < 1.5
+                                    && (d.rect[2] - sw).abs() < 1.5
+                                    && (d.rect[1] - y).abs() < 1.5
+                            }),
+                        };
+                        if let Some(idx) = found {
+                            out[idx].color = c;
+                            out[idx].rect[3] = h;
+                        } else {
+                            let idx = out.len();
+                            out.push(PaintedDeco { deco: Deco { rect: [sx0, y, sw, h], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte: bytes.0, start_byte: bytes.1, end_byte: bytes.2, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
+                            if let Some(index) = ul_index.as_mut() {
+                                index.insert(idx, &out[idx]);
+                            }
                         }
+                    };
+                    if p.underline_skip_ink.unwrap_or(true) {
+                        crate::text::for_each_skip_ink_segment(l, origin, x0, x1, y, h, h, s, apply_seg);
+                    } else {
+                        apply_seg(x0, x1);
                     }
                 }
             }

@@ -278,6 +278,70 @@ pub fn underline_edges(line: &LineView<'_>, origin_x: f32, a: f32, b: f32) -> (f
 }
 
 #[doc(hidden)]
+#[inline]
+pub fn auto_underline_thickness(font_size_px: f32) -> f32 {
+    if font_size_px.is_finite() && font_size_px > 0.0 {
+        (font_size_px * 0.1).floor().max(1.0)
+    } else {
+        1.0
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn auto_underline_offset(thickness_px: f32) -> f32 {
+    if thickness_px.is_finite() && thickness_px > 0.0 {
+        (thickness_px * 0.5).ceil().max(1.0)
+    } else {
+        1.0
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn underline_metrics(
+    font_size_px: f32,
+    scale: f32,
+    thickness_pt: Option<f32>,
+    offset_pt: Option<f32>,
+) -> (f32, f32) {
+    let eff_size = if font_size_px.is_finite() && font_size_px > 0.0 {
+        font_size_px
+    } else {
+        10.0 * scale.max(1.0)
+    };
+    let raw_h = match thickness_pt {
+        Some(pt) => (pt * scale).max(0.5),
+        None => (eff_size * 0.1).max(1.0),
+    };
+    let h = match thickness_pt {
+        Some(_) => raw_h,
+        None => raw_h.floor().max(1.0),
+    };
+    let off = match offset_pt {
+        Some(pt) => pt * scale,
+        None => auto_underline_offset(raw_h),
+    };
+    (off, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn for_each_skip_ink_segment(
+    _line: &LineView<'_>,
+    _origin: [f32; 2],
+    x0: f32,
+    x1: f32,
+    _line_y: f32,
+    _line_h: f32,
+    _stroke_h: f32,
+    _scale: f32,
+    mut emit: impl FnMut(f32, f32),
+) {
+    emit(x0, x1);
+}
+
+#[doc(hidden)]
 pub fn mono_center_shift_px(_brush: u32, _font_size_px: f32) -> f32 { 0.0 }
 
 #[doc(hidden)]

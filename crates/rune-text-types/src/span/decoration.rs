@@ -58,6 +58,7 @@ pub struct TextDecoration {
     pub end: u32,
     line: DecorationLine,
     style: DecorationStyle,
+    skip_ink: Option<bool>,
     color: Option<Color>,
     thickness: Option<FinitePt>,
     offset: Option<FinitePt>,
@@ -72,6 +73,7 @@ impl TextDecoration {
             end: range.end.min(u32::MAX as usize) as u32,
             line,
             style: DecorationStyle::Solid,
+            skip_ink: None,
             color: None,
             thickness: None,
             offset: None,
@@ -137,17 +139,32 @@ impl TextDecoration {
     }
 
     /// Sets stroke thickness in logical points. Non-positive or non-finite values reset to the
-    /// font's default thickness.
+    /// automatic default thickness (size-based for underlines, font-metric for overlines and
+    /// strikethroughs).
     pub fn thickness(mut self, pt: f32) -> Self {
         self.thickness = (pt > 0.0).then(|| FinitePt::new(pt)).flatten();
         self
     }
 
-    /// Shifts the line vertically in logical points relative to the font's default position,
-    /// positive downward (CSS `text-underline-offset` semantics). Non-finite values reset to the
-    /// default position.
+    /// Sets the vertical offset in logical points, positive downward.
+    ///
+    /// For [`DecorationLine::Underline`], this is measured from the alphabetic baseline to the
+    /// underline's top edge (matching CSS `text-underline-offset`). For
+    /// [`DecorationLine::Strikethrough`] and [`DecorationLine::Overline`], it shifts the line
+    /// relative to its default position. Non-finite values reset to the default position.
     pub fn offset(mut self, pt: f32) -> Self {
         self.offset = FinitePt::new(pt);
+        self
+    }
+
+    /// Controls whether underlines and overlines break around intersecting glyph ink
+    /// (CSS `text-decoration-skip-ink`).
+    ///
+    /// By default, solid, double, dotted, and dashed underlines and overlines skip ink (`true`),
+    /// while [`DecorationStyle::Wavy`] stays continuous (`false`) so diagnostic squiggles remain
+    /// unbroken. Strikethroughs never skip ink.
+    pub fn skip_ink(mut self, skip: bool) -> Self {
+        self.skip_ink = Some(skip);
         self
     }
 
@@ -186,5 +203,22 @@ impl TextDecoration {
     /// Optional vertical offset override in logical points (positive downward).
     pub fn decoration_offset(&self) -> Option<f32> {
         self.offset.map(FinitePt::get)
+    }
+
+    /// Explicit ink-skipping override, or `None` when using the default for this line and style.
+    pub fn decoration_skip_ink(&self) -> Option<bool> {
+        self.skip_ink
+    }
+
+    /// Effective ink-skipping behaviour for this decoration.
+    ///
+    /// Always `false` for [`DecorationLine::Strikethrough`]. For underlines and overlines, returns
+    /// the explicit [`Self::skip_ink`] override when set, or `true` for every style except
+    /// [`DecorationStyle::Wavy`].
+    pub fn skips_ink(&self) -> bool {
+        if self.line == DecorationLine::Strikethrough {
+            return false;
+        }
+        self.skip_ink.unwrap_or(self.style != DecorationStyle::Wavy)
     }
 }

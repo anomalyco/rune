@@ -828,8 +828,8 @@ fn styled_decorations_custom_preserves_metrics_clamps_max_lines_and_clips_rows()
     assert!(out.iter().all(|d| d.is_line() && d.color == red && (d.rect[3] - 2.0).abs() < 1e-3));
     assert_eq!(out[0].line_index, 0);
     assert_eq!(out[1].line_index, 1);
-    assert!((out[0].rect[0] - 5.0).abs() < 1e-3 && (out[0].rect[1] - 31.0).abs() < 1e-3);
-    assert!((out[1].rect[1] - 51.0).abs() < 1e-3);
+    assert!((out[0].rect[0] - 5.0).abs() < 1e-3 && (out[0].rect[1] - 29.0).abs() < 1e-3);
+    assert!((out[1].rect[1] - 49.0).abs() < 1e-3);
 
     // Line-1 overline lands at origin_y + line.top (not line 0), and rows band clips line 0 out.
     let mut ov = Vec::new();
