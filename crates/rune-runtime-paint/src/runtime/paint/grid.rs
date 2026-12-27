@@ -73,7 +73,7 @@ impl PaintStateGridExt for state::PaintState {
             let row_h = ry1 - ry0;
             let y_has_span = y1 > y0;
             let row_color = if row.line.inked() { row.line.color } else { default_color };
-            let key = |emit: u64| {
+            let key = |emit: u64, outlines_gen: u64| {
                 use std::hash::{Hash, Hasher};
                 let mut h = rune_motion::Fx::default();
                 (
@@ -98,14 +98,16 @@ impl PaintStateGridExt for state::PaintState {
                     flow,
                     [row_color.r, row_color.g, row_color.b, row_color.a].map(f32::to_bits),
                     emit,
+                    outlines_gen,
                 )
                     .hash(&mut h);
                 h.finish()
             };
             let emit_before = text.emit_key();
+            let outlines_before = text.atlas.outlines.generation();
             let missed_before = text.atlas.missed();
             if let Some(d) = row.drawn.borrow().as_ref()
-                && d.key == key(emit_before)
+                && d.key == key(emit_before, outlines_before)
                 && let Some(dy) = drawn_dy(d, ry0)
             {
                 replay_drawn_row(d, dy, clip, glyph_count, text, instances);
@@ -209,10 +211,17 @@ impl PaintStateGridExt for state::PaintState {
                     }
                 }
             }
-            let has_shape = instances.len() > shape_start;
-            let has_radial = has_shape && (has_unquantized || instances[shape_start..].iter().any(|i| i.kind() == Some(crate::render::Kind::Radial)));
+            let has_over = instances.len() > shape_start;
+            let has_radial = has_over && (has_unquantized || instances[shape_start..].iter().any(|i| i.kind() == Some(crate::render::Kind::Radial)));
+            // Windfoil outline glyphs store a screen-space origin in `radii.xy` (`radii[3] > 0.0`),
+            // so route them through `Instance::translate_geometry` on vertical replay.
+            let has_outline = instances[start..shape_start]
+                .iter()
+                .any(|i| i.kind() == Some(crate::render::Kind::Glyph) && i.radii[3] > 0.0);
+            let has_shape = has_over || has_outline;
             if text.text_epoch() != laid_epoch
                 || text.emit_key() != emit_before
+                || text.atlas.outlines.generation() != outlines_before
                 || text.atlas.missed() != missed_before
                 || text.atlas.page_count() >= 8
             {
@@ -222,7 +231,7 @@ impl PaintStateGridExt for state::PaintState {
                 let (cached_instances, cached_pages) =
                     refill_drawn_buffers(prev_instances, &instances[start..], pages);
                 *row.drawn.borrow_mut() = Some(DrawnRow::new(
-                    key(text.emit_key()),
+                    key(text.emit_key(), text.atlas.outlines.generation()),
                     ry0,
                     [clip[1], clip[3]],
                     bounds.min_glyph_y1,
@@ -512,9 +521,11 @@ impl PaintStateGridPrivExt for state::PaintState {
             let f = fill_for(q);
             instances.extend(glyph_or_image(q, text, images, f, glyph_clip, fade));
             *glyph_count += 1;
-            if q.color != 0 || q.outline.is_some() {
+            if q.color != 0 {
                 *pages = None;
-            } else if let Some(pages) = pages.as_mut() {
+            } else if q.outline.is_none()
+                && let Some(pages) = pages.as_mut()
+            {
                 let (page, texels) = (q.atlas_page() as u16, (q.rect[2] * if q.lcd { 3.0 } else { 1.0 } * q.rect[3]) as u32);
                 match pages.iter_mut().find(|p| p.0 == page) {
                     Some(p) => p.1 += texels,
