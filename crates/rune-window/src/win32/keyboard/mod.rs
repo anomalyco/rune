@@ -13,12 +13,9 @@ use rune_core::time::now;
 use rune_win32::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardState, HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
-    MapVirtualKeyExW, VIRTUAL_KEY, VK_ABNT_C2, VK_ADD, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
-    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0,
-    VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8,
-    VK_NUMPAD9, VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
-    VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    MapVirtualKeyExW, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL,
+    VK_SHIFT,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     MSG, PM_NOREMOVE, PeekMessageW, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
@@ -29,14 +26,16 @@ use crate::event::{ElementState, KeyEvent};
 use crate::keyboard::scancode::from_win32_scancode;
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, NativeKeyCode, PhysicalKey, SmolStr};
 
-use self::layout::{Layout, LayoutCache, WindowsModifiers, hkl_from_u64};
+use self::layout::{
+    Layout, LayoutCache, WindowsModifiers, get_location, hkl_from_u64, resolve_vk_scancode,
+};
 use self::surrogate::{
     InlineUtf16, SurrogateAssembler, TranslatedRing, append_wparam_utf16, keyed_char_is_text,
     standalone_char_event,
 };
 use super::wndproc::ProcResult;
 
-pub(crate) use self::layout::warm_layout as warm_keyboard_layout;
+pub(crate) use self::layout::{fallback_modifier_scancode, warm_layout as warm_keyboard_layout};
 
 /// Assembled keyboard event paired with its synthetic focus-sync flag.
 pub(crate) struct MessageAsKeyEvent {
@@ -96,8 +95,13 @@ impl KeyEventBuilder {
 
         let match_res = match msg_kind {
             WM_SETFOCUS => {
+                let layout = get_layout();
                 let kbd_state = get_async_kbd_state();
-                let events = Self::synthesize_kbd_state(ElementState::Pressed, &kbd_state);
+                let events = Self::synthesize_kbd_state_with_layout(
+                    ElementState::Pressed,
+                    &kbd_state,
+                    &layout,
+                );
                 MatchResult::MessagesToDispatch(self.pending.complete_multi(events))
             }
             WM_KILLFOCUS => {
@@ -105,8 +109,13 @@ impl KeyEventBuilder {
                 *self.building.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.surrogates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.translated.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                let layout = get_layout();
                 let kbd_state = read_kbd_state();
-                let events = Self::synthesize_kbd_state(ElementState::Released, &kbd_state);
+                let events = Self::synthesize_kbd_state_with_layout(
+                    ElementState::Released,
+                    &kbd_state,
+                    &layout,
+                );
                 MatchResult::MessagesToDispatch(self.pending.complete_multi(events))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -333,13 +342,22 @@ impl KeyEventBuilder {
         }
     }
 
+    #[cfg(test)]
     fn synthesize_kbd_state(state: ElementState, key_state: &[u8; 256]) -> Vec<MessageAsKeyEvent> {
+        let layout = LayoutCache::current_layout();
+        Self::synthesize_kbd_state_with_layout(state, key_state, &layout)
+    }
+
+    fn synthesize_kbd_state_with_layout(
+        state: ElementState,
+        key_state: &[u8; 256],
+        layout: &Layout,
+    ) -> Vec<MessageAsKeyEvent> {
         const MODIFIER_VKS: [VIRTUAL_KEY; 8] = [
             VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RSHIFT, VK_RMENU, VK_RWIN,
         ];
 
         let mut events = Vec::new();
-        let layout = LayoutCache::current_layout();
         let hkl = hkl_from_u64(layout.hkl);
         let caps_lock_on = (key_state[usize::from(VK_CAPITAL)] & 1) != 0;
         let num_lock_on = (key_state[usize::from(VK_NUMLOCK)] & 1) != 0;
@@ -359,17 +377,16 @@ impl KeyEventBuilder {
                 return;
             }
             *slot = false;
-            // SAFETY: queries Win32 extended scancode for the active layout.
-            let scancode = unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) };
+            let scancode = resolve_vk_scancode(vkey, hkl);
             if scancode == 0 {
                 return;
             }
-            let physical_key = from_win32_scancode(scancode);
+            let physical_key = from_win32_scancode(u32::from(scancode));
             let mods = if caps_lock_on { WindowsModifiers::CAPS_LOCK } else { WindowsModifiers::empty() };
             let logical_key = layout.get_key(mods, num_lock_on, vkey, &physical_key);
             let key_without_modifiers =
                 layout.get_key(WindowsModifiers::empty(), false, vkey, &physical_key);
-            let location = get_location(scancode as u16, hkl);
+            let location = get_location(vkey, scancode, hkl);
             events.push(MessageAsKeyEvent {
                 event: KeyEvent {
                     physical_key,
@@ -458,7 +475,7 @@ impl PartialKeyEventInfo {
         } else {
             from_win32_scancode(u32::from(scancode))
         };
-        let location = get_location(scancode, hkl);
+        let location = get_location(vkey, scancode, hkl);
 
         let mods = WindowsModifiers::active_modifiers(kbd_state);
         let mods_without_ctrl = mods.remove_only_ctrl();
@@ -608,8 +625,7 @@ fn new_ex_scancode(scancode: u8, extended: bool) -> u16 {
 /// `VK_SNAPSHOT`, `VK_PACKET`, `VK_PROCESSKEY`, and `VK_OEM_*`) keep their raw scancode.
 fn resolve_scancode(vkey: u16, lp: &KeyLParam, hkl: HKL) -> u16 {
     if lp.scancode == 0 {
-        // SAFETY: valid VK, map type, and HKL handle.
-        return unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 };
+        return resolve_vk_scancode(vkey, hkl);
     }
     let raw = new_ex_scancode(lp.scancode, lp.extended);
     if matches!(vkey, 0x30..=0x39 | 0x41..=0x5A) {
@@ -666,29 +682,6 @@ fn next_kbd_msg(hwnd: HWND) -> Option<MSG> {
     // SAFETY: `PeekMessageW` writes `msg` if it returns `TRUE`.
     let ok = unsafe { PeekMessageW(&mut msg, target, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) };
     (ok != 0).then_some(msg)
-}
-
-fn get_location(scancode: u16, hkl: HKL) -> KeyLocation {
-    let extended = (scancode & 0xe000) == 0xe000;
-    // SAFETY: valid scancode, map type, and HKL handle.
-    let vkey = unsafe { MapVirtualKeyExW(u32::from(scancode), MAPVK_VSC_TO_VK_EX, hkl) } as u16;
-    match vkey {
-        VK_LSHIFT | VK_LCONTROL | VK_LMENU | VK_LWIN => KeyLocation::Left,
-        VK_RSHIFT | VK_RCONTROL | VK_RMENU | VK_RWIN => KeyLocation::Right,
-        VK_RETURN if extended => KeyLocation::Numpad,
-        VK_INSERT | VK_DELETE | VK_END | VK_DOWN | VK_NEXT | VK_LEFT | VK_CLEAR | VK_RIGHT
-        | VK_HOME | VK_UP | VK_PRIOR => {
-            if extended {
-                KeyLocation::Standard
-            } else {
-                KeyLocation::Numpad
-            }
-        }
-        VK_NUMPAD0 | VK_NUMPAD1 | VK_NUMPAD2 | VK_NUMPAD3 | VK_NUMPAD4 | VK_NUMPAD5
-        | VK_NUMPAD6 | VK_NUMPAD7 | VK_NUMPAD8 | VK_NUMPAD9 | VK_DECIMAL | VK_DIVIDE
-        | VK_MULTIPLY | VK_SUBTRACT | VK_ADD | VK_ABNT_C2 => KeyLocation::Numpad,
-        _ => KeyLocation::Standard,
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
