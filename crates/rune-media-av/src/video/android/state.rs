@@ -524,6 +524,9 @@ pub(crate) trait AndroidMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    fn buffering(&self) -> bool {
+        false
+    }
     fn audio_focus(&self) -> AndroidAudioFocusState {
         AndroidAudioFocusState::Active
     }
@@ -665,6 +668,12 @@ pub(crate) fn run_android_turn(
     let eff = step(c, Event::Finish { now });
     carry_effects(c, host, eff);
 
+    let next_buffering = c.playing() && !c.failed() && !c.ended() && host.buffering();
+    if c.buffering != next_buffering {
+        c.buffering = next_buffering;
+        c.generation = c.generation.wrapping_add(1);
+    }
+
     c.active() && !c.failed()
 }
 
@@ -698,6 +707,7 @@ pub(crate) fn apply_background_pause(c: &mut Control, live_position_us: Option<i
     } else {
         c.focus_interrupted = false;
         c.play_pending_focus_sync = false;
+        c.buffering = false;
     }
     if let Stage::Ready { rate, .. } = &mut c.stage {
         *rate = 0.0;

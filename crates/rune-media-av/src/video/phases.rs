@@ -70,6 +70,9 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             clear_autoplay_blocked(c);
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
+            if std::mem::take(&mut c.buffering) {
+                c.generation = c.generation.wrapping_add(1);
+            }
             if let Run::Playing { .. } = c.run {
                 c.run = Run::Paused;
             }
@@ -101,6 +104,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
+            c.buffering = false;
             let was_playing = c.playing();
             if matches!(c.run, Run::Playing { .. } | Run::Ended) {
                 c.run = Run::Paused;
@@ -276,6 +280,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         Event::Release => {
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
+            c.buffering = false;
             if c.stage.has_player() {
                 c.stage = Stage::Bare;
                 return Effects::one(Effect::DropPlayer);
@@ -284,6 +289,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         Event::Parked => {
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
+            c.buffering = false;
             // A video that never showed a frame shows a poster instead.
             let shown = c.stage.shown().is_some();
             if c.stage.has_player() {
@@ -340,6 +346,7 @@ fn failed(c: &mut Control, error: String) {
         c.autoplay_blocked = false;
         c.focus_interrupted = false;
         c.play_pending_focus_sync = false;
+        c.buffering = false;
         c.poster_seeking = None;
         c.presented = None;
         c.generation += 1;
@@ -650,6 +657,7 @@ impl Control {
         self.autoplay_blocked = false;
         self.focus_interrupted = false;
         self.play_pending_focus_sync = false;
+        self.buffering = false;
         self.pending = None;
         if let Stage::Ready { rate, settle, .. } = &mut self.stage {
             *rate = 0.0;
@@ -737,6 +745,7 @@ impl Control {
             return true;
         }
         self.run = Run::Ended;
+        self.buffering = false;
         self.generation += 1;
         false
     }

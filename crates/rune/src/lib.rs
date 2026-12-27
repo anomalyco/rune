@@ -896,7 +896,7 @@ pub use rune_media_av::{
     MediaRequest, MediaSource,
     MediaStream, MicPermission, MixerConfig, MixerError, MixerEvent, MixerEventKind,
     MultiTrackMixer, NeighborWindow, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,
-    PlayerState, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
+    PlayerState, ReadCancel, ReadCancelGuard, ReadinessKind, ReadinessToken, RealtimeStep, RecordFormat, Recorder,
     RecorderConfig, RecorderError, RecorderState, Recording, SampleFormat, ScreenCapture, ScreenCaptureConfig,
     ScreenCaptureError, ScreenListOptions, ScreenPickerKind, ScreenSource, ScreenSourceInfo, ScreenSourceKind,
     ScreenTarget, ScrubDirection, ScrubError,

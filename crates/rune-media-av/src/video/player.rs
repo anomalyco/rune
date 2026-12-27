@@ -394,6 +394,23 @@ impl Player {
     pub fn is_seeking(&self) -> bool {
         backend::is_seeking(&self.shared)
     }
+    /// Whether active playback is stalled waiting for more source bytes with no buffered output
+    /// left to play (including right after a seek into bytes that have not arrived yet).
+    ///
+    /// [`state`](Self::state) stays [`PlayerState::Playing`] while buffering so play/pause
+    /// controls keep reflecting playback intent; changes wake [`set_waker`](Self::set_waker).
+    /// Currently reported on Android for [`MediaSource::Stream`] playback; returns `false` while
+    /// paused, ended, failed, in headless runs, and on other backends.
+    pub fn is_buffering(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            backend::is_buffering(&self.shared)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
+    }
     /// Playback position in seconds. Video: as of the last drawn frame (or the last `seek`).
     /// Audio: read from the player when called on the main thread while it plays.
     pub fn time(&self) -> f64 {

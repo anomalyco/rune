@@ -633,7 +633,27 @@ internal class RuneHlsEngine(
         val desiredRate = targetRate
         val shouldPlay = desiredRate > 0f && !ended
         if (shouldPlay) {
-            requestAudioFocusIfNeeded()
+            val observedGen = synchronized(focusLock) { controlGen }
+            when (requestAudioFocusIfNeeded()) {
+                AudioFocusOutcome.GRANTED -> {}
+                AudioFocusOutcome.ABORTED -> return
+                AudioFocusOutcome.REFUSED -> {
+                    var shouldPause = false
+                    synchronized(focusLock) {
+                        if (!closed.get() && controlGen == observedGen && !muted && targetRate > 0f && !ended) {
+                            resumeRateOnFocusGain = 0f
+                            audioFocusState = RuneMediaPlayer.FOCUS_PAUSED_PERMANENT
+                            shouldPause = true
+                        }
+                    }
+                    if (shouldPause) {
+                        targetRate = 0f
+                        pausePlayerOnHandler(mp, abandonFocus = false)
+                        notifySafe()
+                    }
+                    return
+                }
+            }
             val wasPlaying = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
             if (!wasPlaying) {
                 try {
@@ -699,18 +719,20 @@ internal class RuneHlsEngine(
         }
     }
 
-    private fun requestAudioFocusIfNeeded() {
-        if (closed.get() || !hasAudioTrack || muted) return
-        val ctx = appContext ?: return
+    private fun requestAudioFocusIfNeeded(): AudioFocusOutcome {
+        if (closed.get()) return AudioFocusOutcome.ABORTED
+        if (!hasAudioTrack || muted) return AudioFocusOutcome.GRANTED
+        val ctx = appContext ?: return AudioFocusOutcome.GRANTED
         var staleReq: Any? = null
         val am = synchronized(focusLock) {
-            if (hasAudioFocus || closed.get()) return
+            if (closed.get()) return AudioFocusOutcome.ABORTED
+            if (hasAudioFocus) return AudioFocusOutcome.GRANTED
             staleReq = focusRequest
             focusRequest = null
             audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
                 audioManager = it
             }
-        } ?: return
+        } ?: return AudioFocusOutcome.GRANTED
         if (Build.VERSION.SDK_INT >= 26) {
             (staleReq as? AudioFocusRequest)?.let { old ->
                 try { am.abandonAudioFocusRequest(old) } catch (_: Throwable) {}
@@ -733,7 +755,8 @@ internal class RuneHlsEngine(
         } catch (_: Throwable) {
             AudioManager.AUDIOFOCUS_REQUEST_FAILED
         }
-        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        val outcome = classifyAudioFocusResult(result, AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        if (outcome == AudioFocusOutcome.GRANTED) {
             val keep = synchronized(focusLock) {
                 if (closed.get()) {
                     false
@@ -752,8 +775,16 @@ internal class RuneHlsEngine(
                         am.abandonAudioFocus(focusListener)
                     }
                 } catch (_: Throwable) {}
+                return AudioFocusOutcome.ABORTED
             }
+            return AudioFocusOutcome.GRANTED
         }
+        if (Build.VERSION.SDK_INT >= 26 && result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+            try {
+                (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+            } catch (_: Throwable) {}
+        }
+        return AudioFocusOutcome.REFUSED
     }
 
     private fun abandonAudioFocus() {

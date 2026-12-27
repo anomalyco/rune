@@ -217,6 +217,10 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
         self.native.session.as_ref().is_some_and(|s| s.status().ended)
     }
 
+    fn buffering(&self) -> bool {
+        self.native.session.as_ref().is_some_and(|s| s.status().buffering)
+    }
+
     fn audio_focus(&self) -> AndroidAudioFocusState {
         self.native
             .session
@@ -358,6 +362,19 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     ctl.is_seeking() || session_seeking
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    let session_buffering = lock(&shared.native)
+        .session
+        .as_ref()
+        .is_some_and(|s| s.status().buffering);
+    let ctl = lock(&shared.ctl);
+    if !ctl.playing() || ctl.failed() || ctl.ended() {
+        return false;
+    }
+    session_buffering
 }
 
 #[cfg(target_os = "android")]
