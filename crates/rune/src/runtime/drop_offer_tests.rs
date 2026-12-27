@@ -19,7 +19,7 @@ struct OfferApp {
     auto_finish: bool,
 }
 
-fn view(s: &OfferApp, _: &mut Cx) -> El {
+fn view(s: &OfferApp, _: &mut Cx<OfferApp>) -> El {
     let mut pane = el()
         .key("offer-pane")
         .size(100.0, 100.0)
