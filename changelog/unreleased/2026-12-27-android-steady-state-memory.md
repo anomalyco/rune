@@ -1,0 +1,1 @@
+- Android: reduced steady-state Vulkan memory by capping retained idle `UploadRing` slabs to 1 (down from 3) and defaulting unconfigured hardware Vulkan effect prewarming to `PrewarmEffects::ALL` instead of `ALL | SECONDARY` (apps can still opt into `SECONDARY` via `App::prewarm_effects`) (#10305).

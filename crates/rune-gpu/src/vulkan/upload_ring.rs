@@ -20,6 +20,9 @@ pub(super) const BASE_SLAB_BYTES: u64 = 256 * 1024;
 pub(super) const MAX_SLAB_BYTES: u64 = 2 * 1024 * 1024;
 /// Pooled-vs-oversized threshold preserved for callers sizing batched pending writes (`2 MiB`).
 pub(crate) const UPLOAD_SLAB_SIZE: u64 = MAX_SLAB_BYTES;
+#[cfg(target_os = "android")]
+const MAX_IDLE_UPLOAD_SLABS: usize = 1;
+#[cfg(not(target_os = "android"))]
 const MAX_IDLE_UPLOAD_SLABS: usize = 3;
 /// Stack-inline capacity for unique upload slabs pinned by a single `vkQueueSubmit`.
 pub(crate) const INLINE_PIN_SLABS: usize = 8;
