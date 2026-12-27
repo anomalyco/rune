@@ -62,6 +62,7 @@ struct Item {
 
 struct Parser {
     d: BlockDiagram,
+    depths: Vec<usize>,
     ids: HashMap<String, usize>,
     stack: Vec<usize>,
     styles: StyleSheet,
@@ -73,6 +74,7 @@ pub(crate) fn parse(body: &[SourceLine<'_>], max_items: usize) -> Result<BlockDi
     let root = Block { id: String::new(), label: String::new(), shape: NodeShape::Rect, span: 1, kind: Kind::Group { columns: None, children: Vec::new() }, style: NodeStyle::default() };
     let mut p = Parser {
         d: BlockDiagram { blocks: vec![root], edges: Vec::new() },
+        depths: vec![0],
         ids: HashMap::new(),
         stack: vec![0],
         styles: StyleSheet::default(),
@@ -108,7 +110,7 @@ impl Parser {
         self.limit.is_none().then_some(())
     }
 
-    fn group(&mut self) -> usize {
+    fn group(&self) -> usize {
         *self.stack.last().unwrap_or(&0)
     }
 
@@ -127,12 +129,16 @@ impl Parser {
             let mut parts = s["block".len()..].trim_start_matches(':').split(':');
             let id = parts.next().unwrap_or("").trim();
             let span = parts.next().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 24);
-            if self.stack.len() > MAX_DEPTH {
+            let existing = (!id.is_empty()).then(|| self.ids.get(id).copied()).flatten();
+            let depth = existing.map_or_else(|| self.depths[self.group()] + 1, |i| self.depths[i]);
+            if self.stack.len() > MAX_DEPTH || depth > MAX_DEPTH {
                 self.limit = Some(ParseFail::DepthLimit(MAX_DEPTH));
                 return None;
             }
             let i = self.add(Item { id: id.to_owned(), label: Some(String::new()), shape: None, arrow: None, span })?;
-            self.d.blocks[i].kind = Kind::Group { columns: None, children: Vec::new() };
+            if !matches!(self.d.blocks[i].kind, Kind::Group { .. }) {
+                self.d.blocks[i].kind = Kind::Group { columns: None, children: Vec::new() };
+            }
             self.stack.push(i);
         } else if let Some(rest) = word(s, "classDef") {
             self.styles.class_def(rest)?;
@@ -211,8 +217,9 @@ impl Parser {
         if kind != Kind::Space && !it.id.is_empty() {
             self.ids.insert(it.id.clone(), i);
         }
-        self.d.blocks.push(Block { id: it.id, label, shape: it.shape.unwrap_or(NodeShape::Rect), span: it.span, kind, style: NodeStyle::default() });
         let g = self.group();
+        self.d.blocks.push(Block { id: it.id, label, shape: it.shape.unwrap_or(NodeShape::Rect), span: it.span, kind, style: NodeStyle::default() });
+        self.depths.push(self.depths[g] + 1);
         if let Kind::Group { children, .. } = &mut self.d.blocks[g].kind {
             children.push(i);
         }
@@ -313,6 +320,7 @@ struct Layout<'a> {
     labels: Vec<Measured>,
     natural: Vec<[f32; 2]>,
     rects: Vec<[f32; 4]>,
+    placed: Vec<bool>,
     rows: GroupRows,
     /// The gap between rows.
     row_gap: f32,
@@ -323,7 +331,10 @@ impl Layout<'_> {
         if g == 0 { 0.0 } else { PAD }
     }
 
-    fn measure(&mut self, i: usize) -> [f32; 2] {
+    fn measure(&mut self, i: usize, depth: usize) -> [f32; 2] {
+        if depth > MAX_DEPTH + 1 {
+            return [0.0, 0.0];
+        }
         let m = &self.labels[i];
         let size = match &self.d.blocks[i].kind {
             Kind::Space => [0.0, 0.0],
@@ -340,7 +351,7 @@ impl Layout<'_> {
                     let mut tall: f32 = 0.0;
                     for idx in item_start..item_end {
                         let k = self.rows.items[idx].0;
-                        let s = self.measure(k);
+                        let s = self.measure(k, depth + 1);
                         let span = self.d.blocks[k].span.min(cols) as f32;
                         cell = cell.max((s[0] - (span - 1.0) * GAP) / span);
                         tall = tall.max(s[1]);
@@ -355,8 +366,12 @@ impl Layout<'_> {
         size
     }
 
-    fn place(&mut self, i: usize, r: [f32; 4]) {
+    fn place(&mut self, i: usize, r: [f32; 4], depth: usize) {
+        if depth > MAX_DEPTH + 1 {
+            return;
+        }
         self.rects[i] = r;
+        self.placed[i] = true;
         if !matches!(self.d.blocks[i].kind, Kind::Group { .. }) {
             return;
         }
@@ -372,7 +387,7 @@ impl Layout<'_> {
                 let (k, at) = self.rows.items[idx];
                 let span = self.d.blocks[k].span.min(cols) as f32;
                 let x = r[0] + pad + at as f32 * (cell + GAP);
-                self.place(k, [x, y, span * cell + (span - 1.0) * GAP, tall]);
+                self.place(k, [x, y, span * cell + (span - 1.0) * GAP, tall], depth + 1);
             }
             y += tall + self.row_gap;
         }
@@ -394,13 +409,13 @@ impl Layout<'_> {
 
 pub(crate) fn draw(d: &BlockDiagram, paint: &DiagramStyle) -> Option<Scene> {
     let n = d.blocks.len();
-    let mut l = Layout { d, labels: d.blocks.iter().map(|b| measure_wrap(&b.label, paint.font, 180.0)).collect(), natural: vec![[0.0; 2]; n], rects: vec![[0.0; 4]; n], rows: build_rows(d), row_gap: if d.edges.is_empty() { GAP } else { EDGE_GAP } };
-    let [w, h] = l.measure(0);
-    l.place(0, [0.0, 0.0, w, h]);
+    let mut l = Layout { d, labels: d.blocks.iter().map(|b| measure_wrap(&b.label, paint.font, 180.0)).collect(), natural: vec![[0.0; 2]; n], rects: vec![[0.0; 4]; n], placed: vec![false; n], rows: build_rows(d), row_gap: if d.edges.is_empty() { GAP } else { EDGE_GAP } };
+    let [w, h] = l.measure(0, 0);
+    l.place(0, [0.0, 0.0, w, h], 0);
     let mut c = Canvas::default();
     let group_border = crate::canvas::group_border(paint);
     for i in 1..n {
-        if matches!(d.blocks[i].kind, Kind::Group { .. }) {
+        if l.placed[i] && matches!(d.blocks[i].kind, Kind::Group { .. }) {
             let [x, y, w, h] = l.rects[i];
             let fill = d.blocks[i].style.fill.map_or(paint.cluster_fill, |_| d.blocks[i].style.resolve(paint).0);
             c.shape(rounded_rect(x, y, x + w, y + h, 6.0), fill, group_border, 1.0);
@@ -408,6 +423,9 @@ pub(crate) fn draw(d: &BlockDiagram, paint: &DiagramStyle) -> Option<Scene> {
     }
     let edge_font = crate::chart::small(paint);
     for e in &d.edges {
+        if !l.placed[e.from] || !l.placed[e.to] {
+            continue;
+        }
         let ((ca, sa), (cb, sb)) = (l.frame(e.from), l.frame(e.to));
         let outline = |i: usize| if matches!(d.blocks[i].kind, Kind::Node) { d.blocks[i].shape } else { NodeShape::Rect };
         let (pa, pb) = (boundary(outline(e.from), ca, sa, cb), boundary(outline(e.to), cb, sb, ca));
@@ -423,6 +441,9 @@ pub(crate) fn draw(d: &BlockDiagram, paint: &DiagramStyle) -> Option<Scene> {
         }
     }
     for (i, b) in d.blocks.iter().enumerate().skip(1) {
+        if !l.placed[i] {
+            continue;
+        }
         let (ctr, size) = l.frame(i);
         let colors = b.style.resolve(paint);
         match b.kind {
