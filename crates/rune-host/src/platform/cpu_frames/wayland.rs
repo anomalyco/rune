@@ -11,6 +11,9 @@
 #![allow(unsafe_code)]
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_wayland::backend::{Backend, ObjectId, WaylandError};
 use rune_wayland::globals::{GlobalListContents, registry_queue_init};
@@ -33,6 +36,10 @@ const _: () = assert!(MISSED <= u8::MAX as usize);
 /// The global of a compositor with explicit synchronization: with it, a driver's swap chain puts
 /// an object on the surface beside which no `wl_shm` buffer may be committed (`super`).
 const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
+/// Chunk size for background `MADV_POPULATE_WRITE` prefaulting. A multiple of standard Linux page
+/// sizes (4 KiB, 16 KiB, 64 KiB) so each chunk after a page-aligned `mmap` base stays aligned while
+/// keeping cancellation responsive on resize or close.
+const TOUCH_CHUNK: usize = 256 * 1024;
 
 #[doc(hidden)] pub struct Frames {
     liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -56,11 +63,35 @@ const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
     released: Vec<(u32, usize)>,
 }
 
+/// Shared ownership of a [`Pool`]'s `mmap` region so a detached `touch_first` worker keeps the
+/// virtual address range alive until its last `madvise` call returns.
+struct ShmMapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: `ShmMapping` owns an OS-level `mmap` region not tied to any thread; `Pool` is the sole
+// reader/writer of the mapped bytes while the background worker only calls `madvise` on the range.
+unsafe impl Send for ShmMapping {}
+// SAFETY: Shared references only expose `ptr` for `madvise(MADV_POPULATE_WRITE)` (which creates no
+// Rust references and does not overwrite initialized bytes) and defer `munmap` until the last
+// `Arc` drops.
+unsafe impl Sync for ShmMapping {}
+
+impl Drop for ShmMapping {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` come from a successful `libc::mmap` in `Frames::new_pool`, and
+        // the final `Arc<ShmMapping>` is dropping so neither `Pool` slices nor `touch_first` can
+        // access the range again.
+        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
+}
+
 #[doc(hidden)] pub struct Pool {
     id: u32,
     pool: WlShmPool,
-    map: *mut u8,
-    len: usize,
+    map: Arc<ShmMapping>,
+    touch_cancel: Arc<AtomicBool>,
     size: (u32, u32),
     stride: usize,
     buffers: Vec<WlBuffer>,
@@ -332,7 +363,7 @@ impl Frames {
     fn new_pool(&mut self, size: (u32, u32)) -> Option<Pool> {
         let layout = pool_layout(size)?;
         let fd = memory_file(layout.len)?;
-        // SAFETY: a shared mapping of the whole file just made; unmapped in `Pool::drop`.
+        // SAFETY: a shared mapping of the whole file just made; unmapped in `ShmMapping::drop`.
         let map = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -346,13 +377,15 @@ impl Frames {
         if map == libc::MAP_FAILED {
             return None;
         }
+        let ptr = NonNull::new(map.cast::<u8>())?;
+        let map = Arc::new(ShmMapping { ptr, len: layout.len });
         let pool = self.shm.create_pool(fd.as_fd(), layout.pool_size, &self.queue.handle(), ());
         self.made += 1;
         Some(Pool {
             id: self.made,
             pool,
-            map: map.cast(),
-            len: layout.len,
+            map,
+            touch_cancel: Arc::new(AtomicBool::new(false)),
             size: layout.size,
             stride: layout.stride,
             buffers: Vec::new(),
@@ -392,7 +425,7 @@ impl Frames {
             if x1 <= x0 { return; }
             for y in ys {
                 let row = y * pool.stride + x0;
-                std::ptr::copy_nonoverlapping(pool.map.add(frame * from + row), pool.map.add(frame * at + row), x1 - x0);
+                std::ptr::copy_nonoverlapping(pool.map.ptr.as_ptr().add(frame * from + row), pool.map.ptr.as_ptr().add(frame * at + row), x1 - x0);
             }
         };
         let kept = match &fill {
@@ -404,7 +437,7 @@ impl Frames {
         pool.painting = Some(at);
         // SAFETY: slot `at` of the mapping, which the compositor doesn't read (it released it, or
         // never had it) and `&mut self` keeps to this borrow.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(pool.map.add(frame * at), frame) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(pool.map.ptr.as_ptr().add(frame * at), frame) };
         Some(Canvas { bytes, stride: pool.stride, kept })
     }
 
@@ -459,34 +492,51 @@ impl Frames {
         let at = pool.slots.latest()?;
         let frame = pool.stride * pool.size.1 as usize;
         // SAFETY: slot `at` of the mapping; nothing writes it while `&self` is held.
-        Some((unsafe { std::slice::from_raw_parts(pool.map.add(frame * at), frame) }.to_vec(), pool.size))
+        Some((unsafe { std::slice::from_raw_parts(pool.map.ptr.as_ptr().add(frame * at), frame) }.to_vec(), pool.size))
     }
 }
 
 impl Pool {
     /// The first slot's pages made on a worker while the first frame is laid out: painting into
-    /// memory never touched takes a fault per 4 KiB (6.4 MB at 1600 x 1000). The worker only
-    /// asks the kernel for the pages; if the mapping goes first, the kernel refuses.
+    /// memory never touched takes a fault per 4 KiB (6.4 MB at 1600 x 1000). The worker shares
+    /// ownership of `ShmMapping` so `munmap` cannot race with `madvise`, and stops promptly when
+    /// the pool drops.
     fn touch_first(&self) {
-        let (map, len) = (self.map as usize, self.stride * self.size.1 as usize);
+        let map = Arc::clone(&self.map);
+        let cancel = Arc::clone(&self.touch_cancel);
+        let len = (self.stride * self.size.1 as usize).min(map.len);
         std::thread::Builder::new().name("rune-frame-touch".into()).spawn(move || {
-            // SAFETY: only makes pages present in a range that is this pool's mapping, or by
-            // then nobody's (the call fails) or another mapping's (its pages become present).
-            unsafe { libc::madvise(map as *mut libc::c_void, len, libc::MADV_POPULATE_WRITE) };
+            let mut offset = 0usize;
+            while offset < len && !cancel.load(Ordering::Relaxed) {
+                let chunk = (len - offset).min(TOUCH_CHUNK);
+                // SAFETY: `map` keeps the `mmap` region alive for the entire call, `offset + chunk
+                // <= len <= map.len` stays within the allocation, and `MADV_POPULATE_WRITE` only
+                // prefaults pages without aliasing Rust references or overwriting painted bytes.
+                let rc = unsafe {
+                    libc::madvise(
+                        map.ptr.as_ptr().add(offset).cast::<libc::c_void>(),
+                        chunk,
+                        libc::MADV_POPULATE_WRITE,
+                    )
+                };
+                if rc != 0 {
+                    break;
+                }
+                offset += chunk;
+            }
         }).ok();
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.touch_cancel.store(true, Ordering::Relaxed);
         if !self.dead {
             // A buffer the compositor still shows may go: its memory is the compositor's own
             // mapping of the file, which nothing writes again.
             for buffer in &self.buffers { buffer.destroy(); }
             self.pool.destroy();
         }
-        // SAFETY: the mapping made in `new_pool`; no slice of it outlives a `&mut Frames`.
-        unsafe { libc::munmap(self.map.cast(), self.len) };
     }
 }
 

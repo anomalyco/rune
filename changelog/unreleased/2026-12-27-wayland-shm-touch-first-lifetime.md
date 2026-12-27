@@ -1,0 +1,1 @@
+- Linux Wayland (`rune-host`): keep CPU-frame `wl_shm` mappings alive via `Arc<ShmMapping>` and cancel background `MADV_POPULATE_WRITE` prefaulting between 256 KiB chunks when `Pool` drops, eliminating the use-after-`munmap` virtual-address-reuse race on resize or close (#12143).
