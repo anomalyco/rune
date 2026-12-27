@@ -681,6 +681,11 @@ impl InlineIcon {
         self.help = (!text.is_empty()).then_some(text);
         self
     }
+    /// Horizontal room (in points) this icon reserves ahead of the following text (`size + gap`).
+    #[doc(hidden)]
+    pub fn extra_width(&self) -> f32 {
+        self.size + self.gap
+    }
 }
 
 impl PillStyle {

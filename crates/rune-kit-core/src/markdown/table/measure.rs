@@ -342,7 +342,8 @@ impl Renderer<'_> {
             && self.can_use_pre(pb.flags, pb.links())
             && (pb.links().is_empty()
                 || (self.link_look.is_none()
-                    && (self.link_pill.is_none() || self.link_keys.link_pill.is_some())))
+                    && (self.link_pill.is_none() || self.link_keys.link_pill.is_some())
+                    && (self.link_mark.is_none() || self.link_keys.link_mark.is_some())))
         {
             let head_rkey = self.table_row_width_key(
                 &t.head,
@@ -359,6 +360,7 @@ impl Renderer<'_> {
                 inline_code_key,
                 mk,
                 self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+                self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
                 self.s.link_icon.map(|v| v.map(f32::to_bits)),
                 cap.to_bits(),
                 self.s.table_pad.map(f32::to_bits),

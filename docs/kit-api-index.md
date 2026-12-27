@@ -7194,6 +7194,8 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn Markdown::link_favicon_key(self, key: impl Hash) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/link_icon.rs]
 - `pub fn Markdown::link_help(self, f: impl Fn(&str) -> Option<String> + 'static) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/links.rs]
 - `pub fn Markdown::link_help_key(self, key: impl Hash) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/links.rs]
+- `pub fn Markdown::link_mark(self, f: impl Fn(&str) -> Option<InlineIcon> + 'static) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/link_icon.rs]
+- `pub fn Markdown::link_mark_key(self, key: impl Hash) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/link_icon.rs]
 - `pub fn Markdown::link_menu(self, on: bool) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/links.rs]
 - `pub fn Markdown::link_pill(self, f: impl Fn(&str) -> Option<(rune::PillStyle, Option<rune::Pixels>)> + 'static) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/links.rs]
 - `pub fn Markdown::link_pill_key(self, key: impl Hash) -> Self` `[cfg(feature = "markdown")]` [crates/rune-kit-core/src/markdown/links.rs]

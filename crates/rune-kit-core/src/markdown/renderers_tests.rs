@@ -587,6 +587,10 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
         m.link_favicon = Some((Rc::new(|_| None), TypeId::of::<i8>()));
         m.link_keys.link_favicon = Some(1);
     });
+    flip("link_mark", |m| {
+        m.link_mark = Some((Rc::new(|_| None), TypeId::of::<i32>()));
+        m.link_keys.link_mark = Some(1);
+    });
     flip("on_visible_blocks.1", |m| {
         m.on_visible_blocks = Some(VisibleBlocksWire {
             handler: rune::VisibleRowsHandler::any(|_| false),
