@@ -689,6 +689,7 @@ impl RuntimeCore {
                         || c.tx.cold().is_some_and(|cold| {
                             !cold.keys.is_empty()
                                 || !cold.dispatch_actions.is_empty()
+                                || !cold.scoped_pointers.is_empty()
                                 || cold.keymap_op.is_some()
                                 || cold.cancel_pending_key_sequence
                         })
@@ -735,6 +736,15 @@ impl RuntimeCore {
                     c.rt.key(ev);
                 }
                 c.rt.latch_keymap(c.tx);
+                if c.tx.cold().is_some_and(|cold| !cold.scoped_pointers.is_empty()) {
+                    let (did_run, did_shared) = c.rt.run_scoped_pointers(c.app, c.tx);
+                    if did_run {
+                        *c.ran = true;
+                        *c.ran_shared |= did_shared;
+                        *c.handler_ran = true;
+                        *c.why |= CommitWhy::INPUT;
+                    }
+                }
                 let mut drag_cancelled = c.rt.flush_cancel_pointer(
                     c.app,
                     c.tx,

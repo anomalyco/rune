@@ -277,7 +277,7 @@ impl RuntimeCore {
             );
         }
         input_stage.end();
-        let cold_follow = |t: &Tx| t.cold().is_some_and(|c| !c.keys.is_empty() || !c.dispatch_actions.is_empty() || c.keymap_op.is_some() || c.cancel_pending_key_sequence);
+        let cold_follow = |t: &Tx| t.cold().is_some_and(|c| !c.keys.is_empty() || !c.dispatch_actions.is_empty() || !c.scoped_pointers.is_empty() || c.keymap_op.is_some() || c.cancel_pending_key_sequence);
         if app.has_poll() || cold_follow(&tx) {
             self.poll_follow_ups_staged(
                 app,

@@ -27,6 +27,7 @@ mod keys;
 mod press;
 mod quit;
 #[doc(hidden)] pub mod rects;
+mod scoped_pointer;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
@@ -40,6 +41,7 @@ pub use capture::{DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCa
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
 #[doc(hidden)] pub use cold::{TraceCalls, TxCold, TxColdSlot};
+#[doc(hidden)] pub use scoped_pointer::ScopedPointer;
 pub use commit::{Commit, MotionSource};
 #[doc(hidden)] pub use elements::GpuResourcesRead;
 pub use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
