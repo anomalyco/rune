@@ -2,8 +2,9 @@ use std::error::Error;
 use std::fmt::Write as _;
 
 use crate::{
-    DiagramStyle, Hover, MAX_DEPTH, MAX_ITEMS_CEILING, MermaidError, prepare_drawing, render,
-    render_drawing, render_svg, render_svg_bare, render_with_hover, try_prepare_drawing,
+    DiagramStyle, Hover, MAX_DEPTH, MAX_ITEMS_CEILING, MermaidError, SkippedStatement,
+    prepare_drawing, render, render_drawing, render_svg, render_svg_bare, render_with_hover,
+    skipped, skipped_statements, skipped_statements_with, try_prepare_drawing,
     try_render, try_render_drawing, try_render_svg, try_render_svg_bare, try_render_with_hover,
 };
 
@@ -253,4 +254,89 @@ fn all_try_entry_points_match_option_companions_and_cache_errors() {
     assert_eq!(try_render_svg(bad_src, &style), Err(expected.clone()));
     assert_eq!(try_render_svg_bare(ok_src, &style).ok(), render_svg_bare(ok_src, &style));
     assert_eq!(try_render_svg_bare(bad_src, &style), Err(expected));
+}
+
+#[test]
+fn skipped_lists_unrecognized_statements_in_order_and_ignores_metadata() {
+    let src = concat!(
+        "---\n",
+        "title: Sample\n",
+        "---\n",
+        "%%{init: {'theme': 'dark'}}%%\n",
+        "%% a comment\n",
+        "flowchart LR\n",
+        "  accTitle: My chart\n",
+        "  accDescr: Shows flow\n",
+        "  A[Start] --> B[End]\n",
+        "  click A \"https://example.com\"\n",
+        "  first bad statement\n",
+        "  B --> C\n",
+        "  second bad statement\n",
+    );
+    assert_eq!(
+        skipped(src),
+        vec!["first bad statement".to_owned(), "second bad statement".to_owned()],
+    );
+    assert_eq!(
+        skipped_statements(src),
+        vec![
+            SkippedStatement { line: 11, statement: "first bad statement".into() },
+            SkippedStatement { line: 13, statement: "second bad statement".into() },
+        ],
+    );
+    assert!(skipped("flowchart LR\n  A --> B\n  click A \"https://example.com\"").is_empty());
+}
+
+#[test]
+fn skipped_returns_empty_when_nothing_draws() {
+    for src in [
+        "",
+        "%% only a comment",
+        "kanban\n  todo[Task]",
+        "flowchart TD\n  this is not valid\n  also bad",
+        "flowchart TD\n  title Empty",
+    ] {
+        assert!(skipped(src).is_empty(), "source: {src:?}");
+        assert!(skipped_statements(src).is_empty(), "source: {src:?}");
+    }
+
+    let small = DiagramStyle::neutral(false).max_items(2);
+    let over_limit = "flowchart TD\n  A --> B\n  B --> C\n  bad line";
+    assert!(skipped_statements_with(over_limit, &small).is_empty());
+    assert_eq!(
+        skipped_statements_with(over_limit, &DiagramStyle::neutral(false)),
+        vec![SkippedStatement { line: 4, statement: "bad line".into() }],
+    );
+}
+
+#[test]
+fn skipped_works_across_every_diagram_kind() {
+    for (src, line, stmt) in [
+        ("flowchart LR\n  A --> B\n  not valid", 3, "not valid"),
+        ("sequenceDiagram\n  A->>B: hi\n  not a sequence message", 3, "not a sequence message"),
+        ("stateDiagram-v2\n  [*] --> Idle\n  not valid state syntax", 3, "not valid state syntax"),
+        ("classDiagram\n  class Foo\n  not a class", 3, "not a class"),
+        ("erDiagram\n  USER ||--o{ ORDER : places\n  nothing here at all", 3, "nothing here at all"),
+        ("gantt\n  dateFormat YYYY-MM-DD\n  Task A : 2024-01-01, 2d\n  broken task", 4, "broken task"),
+        ("pie\n  \"ok\" : 10\n  \"bad\" : -5", 3, "\"bad\" : -5"),
+        ("timeline\n  : orphan event\n  2024 : Launch", 2, ": orphan event"),
+        ("journey\n  Work: 5: Me\n  bad task without score", 3, "bad task without score"),
+        ("gitGraph\n  commit\n  bogusCmd foo", 3, "bogusCmd foo"),
+        ("quadrantChart\n  Item: [0.2, 0.8]\n  bad line", 3, "bad line"),
+        ("xychart-beta\n  bar [1, 2, 3]\n  bar bad", 3, "bar bad"),
+        ("sankey-beta\n  A,B,10\n  not,a number,here", 3, "not,a number,here"),
+        ("block-beta\n  a b\n  classDef broken", 3, "classDef broken"),
+        ("requirementDiagram\n  requirement req1 {\n    id: 1\n  }\n  nonsense", 5, "nonsense"),
+        ("C4Context\n  Person(u, \"User\")\n  UpdateLayoutConfig($c4ShapeInRow=\"3\")\n  not a c4 call", 4, "not a c4 call"),
+    ] {
+        assert_eq!(
+            skipped_statements(src),
+            vec![SkippedStatement { line, statement: stmt.into() }],
+            "source: {src:?}",
+        );
+    }
+
+    // Mindmap treats bare text as nodes and ignores icon/class/accessibility annotations.
+    let mindmap = "mindmap\n  root\n    ::icon(fa fa-book)\n    :::cls\n    accTitle: ignored\n    child";
+    assert!(skipped(mindmap).is_empty());
 }

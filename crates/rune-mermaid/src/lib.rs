@@ -184,6 +184,7 @@ pub use canvas::drawing::prepare_drawing;
 pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::model::Hover;
 pub use error::MermaidError;
+pub use error::SkippedStatement;
 pub use fence::{FenceDrawing, FenceId, forget_fence, try_render_streaming_fence};
 pub use style::{DiagramStyle, FlowchartGeometry};
 pub use web_state::set_web_mermaid_url;
@@ -492,6 +493,39 @@ pub fn supported_with(src: &str, style: &DiagramStyle) -> bool {
             header::classify_header(src),
             header::HeaderKind::Supported(_)
         ) && wasm_host::is_supported(src, style.max_items)
+    }
+}
+
+/// The statements a diagram that draws leaves out, in source order, under the default item limit
+/// (400). Empty when every statement reads, or when nothing draws (see [`try_render`]).
+///
+/// Comments, directives, front matter, and statements that are read and ignored on purpose (such
+/// as `click` or `accTitle`) are not listed. On browser `wasm32-unknown-unknown`, returns an empty
+/// list because parsing runs inside the lazily-fetched `mermaid.wasm` module.
+pub fn skipped(src: &str) -> Vec<String> {
+    skipped_statements(src).into_iter().map(|s| s.statement).collect()
+}
+
+/// Like [`skipped`], also returning each skipped statement's 1-based line number in `src`.
+pub fn skipped_statements(src: &str) -> Vec<SkippedStatement> {
+    skipped_statements_inner(src, MAX_ITEMS)
+}
+
+/// Like [`skipped_statements`], using `style`'s settings (such as [`DiagramStyle::max_items`]).
+pub fn skipped_statements_with(src: &str, style: &DiagramStyle) -> Vec<SkippedStatement> {
+    skipped_statements_inner(src, style.max_items)
+}
+
+fn skipped_statements_inner(src: &str, max_items: usize) -> Vec<SkippedStatement> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let (res, items) = error::collect_skipped(|| try_parse_with(src, max_items));
+        if res.is_ok() { items } else { Vec::new() }
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let _ = (src, max_items);
+        Vec::new()
     }
 }
 

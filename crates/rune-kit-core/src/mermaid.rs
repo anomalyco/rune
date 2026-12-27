@@ -25,9 +25,10 @@ use crate::markdown::MarkdownStyle;
 pub use crate::markdown::{DEFAULT_DIAGRAM_MAX_ITEMS, MAX_DIAGRAM_ITEMS};
 pub use rune_mermaid::{
     DiagramStyle, Drawing, DrawingModel, FenceDrawing, FenceId, FlowchartGeometry, Hover,
-    MermaidError, forget_fence, may_draw, prepare_drawing, render_drawing, render_streamed,
-    render_streaming, render_svg, render_svg_bare, render_with_hover, set_web_mermaid_url,
-    set_web_waker, supported, supported_with, try_prepare_drawing, try_render_drawing,
+    MermaidError, SkippedStatement, forget_fence, may_draw, prepare_drawing, render_drawing,
+    render_streamed, render_streaming, render_svg, render_svg_bare, render_with_hover,
+    set_web_mermaid_url, set_web_waker, skipped, skipped_statements, skipped_statements_with,
+    supported, supported_with, try_prepare_drawing, try_render_drawing,
     try_render_streaming_fence, try_render_svg, try_render_svg_bare, try_render_with_hover,
     web_ready_generation,
 };
