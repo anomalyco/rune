@@ -2,7 +2,7 @@
 //! app can align a gutter, per-line notes or rules with the field's own lines.
 use super::*;
 
-pub use rune_el::runtime::field_lines::TextLine;
+pub use rune_el::runtime::field_lines::{TextCaretGeometry, TextLine};
 
 
 /// Whether the visual line starting at display byte `start` begins a model line. A line that

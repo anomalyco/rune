@@ -314,7 +314,7 @@ pub use runtime::{
     ElementInfo, Env, HelpLook, HighlightAnchor, HighlightLayout, HighlightLayoutBatch,
     HighlightLayoutQuery, ImageMenu, KeyboardCurve, KeyboardShift, LayoutNode, Pick, Picked, Provided, RawPointerInput,
     ResolvedTextStyle, SelectedText, SelectionChange, StaticHtmlError, StaticHtmlOptions,
-    StaticHtmlSnapshot, TextHit, TextLine, TextMark, TextSelection, TouchHandleAnchor, TouchPhase,
+    StaticHtmlSnapshot, TextCaretGeometry, TextHit, TextLine, TextMark, TextSelection, TouchHandleAnchor, TouchPhase,
     TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot, VirtualDocumentCopyRange,
     VirtualDocumentEndpoint, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,

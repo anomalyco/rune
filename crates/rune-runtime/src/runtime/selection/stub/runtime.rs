@@ -23,7 +23,7 @@ use self::selectable::{SortedSelectionRanges, TextSelection, VirtualDocumentCopy
 use super::blink::CaretFingerprint;
 use super::caret::PendingClipboardRequests;
 use super::click::Hit;
-use super::field_lines::{FieldLine, FieldLinesStamp, FocusedFieldLines, TextLine};
+use super::field_lines::{FieldLine, FieldLinesStamp, FocusedFieldLines, TextCaretGeometry, TextLine};
 use super::host::{
     VirtualEdgeScrollStatus, VirtualEndpointGeometry, VirtualEndpointState, VirtualRangeGeometry,
     VirtualSelectionAffinity, VirtualSelectionEndpoint, VirtualSelectionHit, VirtualSelectionQuery,
@@ -344,7 +344,9 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn set_virtual_selection_ui_hidden(&mut self, _g: &str, _h: bool) -> bool = false;
         #[doc(hidden)] pub fn step_selection_copy(&self, _a: &dyn ViewDriver, _j: &mut SelectionCopyJob, _b: SelectionCopyBudget) -> SelectionCopyStep = SelectionCopyStep::Invalidated(SelectionCopyInvalidated::Finished);
         #[doc(hidden)] pub fn take_unfroze_dirty(&mut self) -> bool = false;
+        #[doc(hidden)] pub fn text_caret_geometry(&self, _key: &str, _byte: usize, _affinity: crate::text::Affinity) -> Option<TextCaretGeometry> = None;
         #[doc(hidden)] pub fn text_line(&self, _key: &str, _byte: usize) -> Option<TextLine> = None;
+        #[doc(hidden)] pub fn text_range_rects(&self, _key: &str, _range: Range<usize>) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn text_selection(&self) -> Option<(&str, Range<usize>)> = None;
         #[doc(hidden)] pub fn touch_handle_drag(&mut self, _a: &mut dyn AppDriver, _x: f32, _y: f32) -> bool = false;
         #[doc(hidden)] pub fn touch_handle_grab(&mut self, _h: Handle, _x: f32, _y: f32) -> bool = false;

@@ -19,6 +19,7 @@ mod cold;
 mod commit;
 mod elements;
 mod focus;
+mod geometry;
 #[doc(hidden)] pub mod hover;
 mod keymap;
 mod keys;

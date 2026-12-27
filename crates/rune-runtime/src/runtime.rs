@@ -265,7 +265,7 @@ pub use selection::host::{
 pub use selection::touch_ui::{
     TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
 };
-pub use selection::field_lines::TextLine;
+pub use selection::field_lines::{TextCaretGeometry, TextLine};
 pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 pub use selection::image_menu::ImageMenu;
 pub use selection::text_marks::TextMark;

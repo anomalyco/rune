@@ -43,7 +43,7 @@ pub use cx::{
 pub use element_path::{child_path, path_segment};
 pub use elements::{ElementInfo, LayoutNode, ResolvedTextStyle};
 pub use elements::text_hit::TextHit;
-pub use field_lines::TextLine;
+pub use field_lines::{TextCaretGeometry, TextLine};
 pub use help_look::HelpLook;
 pub use highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 #[doc(hidden)] pub use highlight_reads::{HighlightReadFn, HighlightReadRequest};

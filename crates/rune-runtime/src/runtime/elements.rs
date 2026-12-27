@@ -518,8 +518,7 @@ impl RuntimeCore {
             // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
             // motion on `live_only`) so neither suppresses outer peer wakes or alters outer motion.
             let outer = (tx.live_only, tx.local_only, tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion);
-            tx.live_only = false;
-            tx.local_only = false;
+            (tx.live_only, tx.local_only) = (false, false);
             let mut ran_cb = false;
             let ok = self.run_guarded_handler(app, tx, |this, app, out| {
                 use crate::el::PickRead as P;
@@ -530,6 +529,8 @@ impl RuntimeCore {
                     P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&within, true); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
                     P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, false); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
+                    P::TextCaretGeometry { key, byte, affinity, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_caret_geometry(&key, byte, affinity); f(app.states(), v, out); },
+                    P::TextRangeRects { key, range, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_range_rects(&key, range); f(app.states(), v, out); },
                     P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; this.ensure_all_released_text_layouts(); let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
@@ -550,8 +551,7 @@ impl RuntimeCore {
                 if !stayed_local { ran_shared = true; }
             }
         }
-        let had_gpu = !self.host.companion.gpu_resources_hosted()
-            && tx.cold().is_some_and(|cold| !cold.gpu_resource_reads.is_empty());
+        let had_gpu = !self.host.companion.gpu_resources_hosted() && tx.cold().is_some_and(|cold| !cold.gpu_resource_reads.is_empty());
         self.run_headless_gpu_resource_reads(app, tx, &mut ran_shared);
         dirtied |= had_gpu;
         if ran_shared { app.notify_state_changed(); }

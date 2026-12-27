@@ -21,3 +21,25 @@ impl TextLine {
         Self { rect, start, prev, next }
     }
 }
+/// Wrap-aware caret box and visual-row byte bounds for a model byte offset in a `text_input`,
+/// as `Runtime::text_caret_geometry` and
+/// [`Tx::text_caret_geometry`](crate::Tx::text_caret_geometry) read it from the last layout.
+/// Bytes index the field's [`TextEdit`](crate::TextEdit) text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TextCaretGeometry {
+    /// The caret line `[x, y, w, h]` in window points after scrolling (unclipped).
+    pub rect: [f32; 4],
+    /// First model byte of the visual row holding the caret.
+    pub row_start: usize,
+    /// Trailing model byte of the visual row holding the caret (before a hard line break, or
+    /// the next row's start at a soft wrap).
+    pub row_end: usize,
+}
+
+impl TextCaretGeometry {
+    #[doc(hidden)]
+    pub const fn from_parts(rect: [f32; 4], row_start: usize, row_end: usize) -> Self {
+        Self { rect, row_start, row_end }
+    }
+}
