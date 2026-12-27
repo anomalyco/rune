@@ -267,9 +267,10 @@ impl Layers {
     }
 
     /// Records the exact image and secondary glyph atlas pages drawn directly into each
-    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` children,
-    /// recording leaf images for `Disposition::InlineCutout` children, and skipping `Render`,
-    /// `Cached`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
+    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` and
+    /// `Disposition::ScrollFadeBlur` children, recording leaf images for
+    /// `Disposition::InlineCutout` children, and skipping `Render`, `Cached`, `Tiled`,
+    /// `BlurAtlas`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
     ///
     /// Runs in O(plan.len() + instances inside `Render` layers) with zero steady-state allocations.
     pub fn record_pages(&mut self, pb: &mut PageBindings, instances: &[Instance]) {
@@ -298,8 +299,10 @@ impl Layers {
                 }
                 let child_disp = self.planner.dispositions.get(child).copied().unwrap_or(Disposition::Skip);
                 match child_disp {
-                    Disposition::Inline => {
-                        // Inline child draws straight into this target's pass.
+                    Disposition::Inline | Disposition::ScrollFadeBlur { .. } => {
+                        // Inline children and a `ScrollFadeBlur`'s unblurred interior and exempt
+                        // sticky ranges draw directly into this target's pass (blurred edge strips
+                        // record their own pages below).
                         cursor = cursor.max((c.begin as usize + 1).min(range_end));
                         child += 1;
                     }
@@ -314,7 +317,7 @@ impl Layers {
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];
                     }
-                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip => {
+                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip => {
                         // Isolated/cached child composites its own texture; skipped child draws nothing.
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];

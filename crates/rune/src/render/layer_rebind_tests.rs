@@ -498,3 +498,103 @@ fn nested_isolated_inline_and_skipped_layers_record_only_own_pages() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 32));
     assert_eq!(renderer.layers_fx().page_binds, after_first_outline + 3, "rebind_all recreates only drawn page bindings");
 }
+
+/// An isolated `Disposition::Render` ancestor enclosing a `Disposition::ScrollFadeBlur` viewport
+/// must record and bind the image, secondary glyph atlas, inline-child, and `InlineCutout` leaf
+/// image pages drawn into the enclosing pass (for the unblurred interior and exempt sticky ranges),
+/// while excluding pages owned strictly by nested isolated children.
+#[test]
+fn scroll_fade_blur_inside_isolated_layer_records_and_binds_interior_pages() {
+    use super::layers::plan::Disposition;
+    use super::layers::scroll_fade_blur::{
+        LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, ScrollFadeBlurEdge,
+    };
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::default();
+    let mut images = crate::pixels::ImageAtlas::default();
+
+    let ps: Vec<_> = (0..4).map(|k| solid_page([k * 60, 120, 200, 255], 1024)).collect();
+    for (k, p) in ps.iter().enumerate() {
+        assert_eq!(images.place(p, [1024.0, 1024.0]).expect("place").page, k);
+    }
+    images.end_frame();
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+
+    // Populate secondary glyph atlas page 1 (index 0 in `Target::glyphs`).
+    text.begin_frame();
+    assert!(text.icon_quad(&TEST_ICON, 1900, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&TEST_ICON, 160, [0.0, 0.0]).is_some());
+    assert_eq!(text.atlas.page_count(), 2);
+
+    const W: u32 = 200;
+    const H: u32 = 200;
+    let vp = [0.0, 0.0, W as f32, H as f32];
+    let edge = ScrollFadeBlurEdge { strip_width_px: 24.0, sigma_edge_px: 4.0 };
+    // Layer 1 starts at instance index 1 (inside outer translucent Layer 0 at index 0).
+    let sfb = LayerScrollFadeBlurDraw::new(
+        1,
+        vp,
+        [ScrollFadeBlurEdge::default(), edge, ScrollFadeBlurEdge::default(), edge],
+    )
+    .expect("active top and bottom scroll fade blur strips");
+
+    let mut sfb_open = Instance::begin_layer(vp, vp, LayerSpec::default());
+    sfb_open.params[3] = LAYER_SCROLL_FADE_BLUR_PARAM;
+    sfb_open.uv = pack_u64_f32(sfb.state_hash);
+
+    let mut cutout_open = Instance::begin_layer([60.0, 80.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    cutout_open.radii = [76.0, 96.0, 4.0, 6.0];
+
+    let instances = vec![
+        // Layer 0 (outer isolated): translucent ancestor enclosing the blurred scroll viewport.
+        Instance::begin_layer(vp, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        // Layer 1 (ScrollFadeBlur): blurred edge strips + sharp interior drawn into Layer 0.
+        sfb_open,
+        // Direct interior image (page 0) and secondary glyph atlas page (page 1 -> slot 0).
+        image_inst([10.0, 80.0, 32.0, 32.0], 0, [0.0, 0.0, 32.0, 32.0]),
+        glyph_inst([10.0, 120.0, 16.0, 16.0], 1),
+        // Layer 2 (Inline child inside ScrollFadeBlur): image page 1 draws into Layer 0.
+        Instance::begin_layer([40.0, 80.0, 16.0, 16.0], [40.0, 80.0, 56.0, 96.0], LayerSpec::default()),
+        image_inst([40.0, 80.0, 16.0, 16.0], 1, [0.0, 0.0, 16.0, 16.0]),
+        Instance::end_layer(),
+        // Layer 3 (InlineCutout inside ScrollFadeBlur): leaf image page 2 draws into Layer 0.
+        cutout_open,
+        image_inst([60.0, 80.0, 32.0, 32.0], 2, [0.0, 0.0, 32.0, 32.0]),
+        Instance::end_layer(),
+        // Layer 4 (nested isolated Render inside ScrollFadeBlur): owns page 3 only.
+        Instance::begin_layer([100.0, 80.0, 32.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        image_inst([100.0, 80.0, 32.0, 32.0], 3, [0.0, 0.0, 32.0, 32.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (W, H));
+
+    let fx = renderer.layers_fx();
+    assert!(matches!(fx.planner.dispositions[0], Disposition::Render { .. }), "outer: {:?}", fx.planner.dispositions);
+    assert!(matches!(fx.planner.dispositions[1], Disposition::ScrollFadeBlur { .. }), "sfb: {:?}", fx.planner.dispositions);
+    assert_eq!(fx.planner.dispositions[2], Disposition::Inline, "inline child: {:?}", fx.planner.dispositions);
+    assert!(matches!(fx.planner.dispositions[3], Disposition::InlineCutout(_)), "cutout child: {:?}", fx.planner.dispositions);
+    assert!(matches!(fx.planner.dispositions[4], Disposition::Render { .. }), "nested render: {:?}", fx.planner.dispositions);
+
+    let outer = fx.targets[0].as_ref().expect("outer target");
+    assert_eq!(outer.needed_images, vec![0, 1, 2], "outer target must record ScrollFadeBlur interior/inline/cutout pages only");
+    assert_eq!(outer.images.iter().map(Option::is_some).collect::<Vec<_>>(), vec![true, true, true]);
+    assert_eq!(outer.needed_glyphs, vec![0], "outer target must record secondary glyph page drawn inside ScrollFadeBlur");
+    assert_eq!(outer.glyphs.iter().map(Option::is_some).collect::<Vec<_>>(), vec![true]);
+
+    let inner = fx.targets[4].as_ref().expect("nested isolated target");
+    assert_eq!(inner.needed_images, vec![3]);
+    assert_eq!(inner.images.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, false, false, true]);
+    assert!(inner.needed_glyphs.is_empty());
+
+    // Encoding the frame must succeed without tripping `resolve_glyph_bind`'s debug_assert!.
+    let target = Offscreen::new(&gpu.device, W, H);
+    let mut encoder = gpu.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
+    renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    gpu.queue.submit([encoder.finish()]);
+}
