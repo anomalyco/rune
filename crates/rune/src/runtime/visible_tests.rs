@@ -743,7 +743,7 @@ fn intersection_coexists_with_on_visible_and_supports_live_only_and_remount() {
     rt.update(|st, _| st.show = true);
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
-    assert_eq!((rt.state.vis_log.as_slice(), rt.state.int_log.as_slice()), (&[true, true][..], &[0.25, 1.0, 1.0][..]));
+    assert_eq!((rt.state.vis_log.as_slice(), rt.state.int_log.as_slice()), (&[true, false, true][..], &[0.25, 1.0, 1.0][..]));
 }
 
 #[test]
@@ -959,4 +959,29 @@ fn compute_intersection_and_threshold_bucket_guard_non_finite_and_overflow() {
     assert_eq!(threshold_bucket(true, f32::INFINITY, &[0.0, 0.5]), 0);
     assert_eq!(threshold_bucket(true, f32::NEG_INFINITY, &[0.0, 0.5]), 0);
     assert_eq!(threshold_bucket(true, 0.5, &[f32::NAN, 0.0, f32::NEG_INFINITY, 0.25, f32::INFINITY, 0.5, 0.75]), 3);
+}
+
+#[test]
+fn removed_visible_element_reports_false_with_latest_handler() {
+    struct State { show: bool, rev: u32, log: Vec<(u32, bool)> }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = crate::el().size(200.0, 100.0).instant_changes();
+        if s.show {
+            let r = s.rev;
+            root = root.child(
+                crate::el().key("row").size(100.0, 40.0)
+                    .on_visible(move |st: &mut State, on, _| st.log.push((r, on))),
+            );
+        }
+        root
+    }
+    let mut rt = Runtime::new(State { show: true, rev: 1, log: Vec::new() }, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0); rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, [(1, true)]);
+    rt.update(|st, _| st.rev = 2);
+    rt.frame(1.0 / 60.0); rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, [(1, true)]);
+    rt.update(|st, _| st.show = false);
+    rt.frame(1.0 / 60.0); rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, [(1, true), (2, false)]);
 }
