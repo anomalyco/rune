@@ -31,10 +31,12 @@ pub(super) fn record_missing_plugin(
     detail: Option<&str>,
     kind: Option<&str>,
 ) {
+    fn clean(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|s| !s.is_empty())
+    }
     if list.len() >= MAX_MISSING_PLUGINS {
         return;
     }
-    let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty());
     let label = match (clean(name), clean(detail), clean(kind)) {
         (Some(n), _, _) => n.to_owned(),
         (None, Some(d), Some(k)) => format!("{d} {k}"),

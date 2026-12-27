@@ -56,7 +56,7 @@ impl OverlayCore {
 #[doc(hidden)] pub fn apply_input_regions(window: &Window, input: OverlayInput, regions: &[[f32; 4]]) {
     match input {
         OverlayInput::All => { window.set_input_region(None).ok(); }
-        OverlayInput::None => { window.set_input_region(Some(&[])).ok(); }
+        OverlayInput::None | OverlayInput::Legacy => { window.set_input_region(Some(&[])).ok(); }
         OverlayInput::Regions => {
             let rects: Vec<[i32; 4]> = regions
                 .iter()
