@@ -311,7 +311,7 @@ impl MediaPlayback {
                 }
             }
             PlayerState::Ready => Self::paused(pos),
-            PlayerState::Ended | PlayerState::Failed(_) => Self::stopped(),
+            PlayerState::Ended | PlayerState::Failed(_) | _ => Self::stopped(),
         }
     }
 
