@@ -675,7 +675,8 @@ impl RuntimeCore {
             }).collect(),
         };
         for i in matched {
-            let point = self.pointer_event(i, x, y).with_touch(touch);
+            let mut point = self.pointer_event(i, x, y).with_touch(touch);
+            point.pressing = true;
             let path = self.tree.node(i).path.clone();
             self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
         }
