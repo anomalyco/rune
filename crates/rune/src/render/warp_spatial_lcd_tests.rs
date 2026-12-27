@@ -802,7 +802,7 @@ fn warp_skips_precompiled_uber_and_keeps_other_dxbc_enabled() {
 
     // Dropping and lazily rebuilding the uber shader for a second format must keep the bypass.
     r.shader = None;
-    let (rebuilt, ()) = Renderer::compile_uber_for_key(&gpu.device, r.uber_key, |_| ());
+    let (rebuilt, ()) = rune_render_core::Renderer::compile_uber_for_key(&gpu.device, r.uber_key, |_| ());
     assert!(rebuilt.bypass_dxbc_archive && !rebuilt.precompiled);
     r.add_format(&gpu.device, extra_fmt);
     assert!(
