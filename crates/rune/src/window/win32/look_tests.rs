@@ -191,3 +191,32 @@ fn covered_draw_asked_stays_deferred_while_os_notified_hidden() {
     assert!(rearmed.deadline().is_some());
     assert!(still_deferred.step(CoveredDrawEvent::Resume(t2)).deadline().is_some());
 }
+
+#[test]
+fn draws_while_covered_only_for_unminimized_z_order_cover() {
+    use super::draws_while_covered;
+
+    let mut life = Life::Unopened;
+    assert!(!draws_while_covered(life, false, false));
+
+    assert!(life.show());
+    assert!(!draws_while_covered(life, false, false), "uncovered window is live");
+
+    life.cover(Cover::Windows, true);
+    assert!(draws_while_covered(life, false, false), "z-order covered window uses CoveredDraw");
+    assert!(!draws_while_covered(life, true, false), "minimized window must not retain images");
+    assert!(!draws_while_covered(life, false, true), "deferred/locked window must not retain images");
+
+    life.cover(Cover::System, true);
+    assert!(!draws_while_covered(life, false, false), "system-occluded window must not retain images");
+    life.cover(Cover::System, false);
+    assert!(draws_while_covered(life, false, false));
+
+    life.cover(Cover::Surface, true);
+    assert!(!draws_while_covered(life, false, false), "surface-occluded window must not retain images");
+    life.cover(Cover::Surface, false);
+    assert!(draws_while_covered(life, false, false));
+
+    life.hide(|| 1);
+    assert!(!draws_while_covered(life, false, false), "hidden window must not retain images");
+}

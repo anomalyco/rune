@@ -113,6 +113,7 @@ impl LiveWake {
     dirty_ranges: [NodeId; MAX_DIRTY_RANGE_NODES],
     dirty_range_len: u8,
     dirty_range_overflow: bool,
+    draws_while_covered: bool,
     range_hash_delta: u64,
 }
 
@@ -124,6 +125,7 @@ impl LiveLane {
             dirty_ranges: [NodeId(0); MAX_DIRTY_RANGE_NODES],
             dirty_range_len: 0,
             dirty_range_overflow: false,
+            draws_while_covered: false,
             range_hash_delta: 0,
         }
     }
@@ -187,6 +189,14 @@ impl LiveLane {
     }
 
     #[doc(hidden)] pub fn visible(&self) -> bool { !matches!(self.state, LiveWake::Hidden { .. }) }
+
+    #[inline]
+    #[doc(hidden)] pub fn draws_while_covered(&self) -> bool { self.draws_while_covered }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_draws_while_covered(&mut self, draws: bool) {
+        self.draws_while_covered = draws;
+    }
 
     #[doc(hidden)] pub fn dirty(&self) -> bool { self.state.dirty() }
 
@@ -390,6 +400,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn set_live_visible(&mut self, app: &mut dyn AppDriver, visible: bool) {
         let changed = visible != self.frame.live.visible();
+        self.frame.live.set_draws_while_covered(false);
         self.frame.live.set_visible(visible);
         if visible {
             self.host.covered_a11y.reset();
@@ -427,6 +438,21 @@ impl RuntimeCore {
     }
     #[inline]
     #[doc(hidden)] pub fn live_visible(&self) -> bool { self.frame.live.visible() }
+    /// Records whether the host still draws settled frames after state changes while
+    /// `!live_visible()` (Windows `CoveredDraw` for a shown, unminimized window covered only by
+    /// other windows). Cleared automatically by [`Self::set_live_visible`].
+    #[inline]
+    #[doc(hidden)] pub fn set_draws_while_covered(&mut self, draws: bool) {
+        self.frame.live.set_draws_while_covered(draws);
+    }
+    /// Whether a state change should drop retained image handles immediately without waiting for
+    /// a view rebuild. True while `!live_visible()` unless the host still draws settled covered
+    /// frames, where the upcoming rebuild drops removed images and keeps still-displayed
+    /// `ImageCache` entries alive.
+    #[inline]
+    #[doc(hidden)] pub fn drops_images_on_state_change(&self) -> bool {
+        !self.frame.live.visible() && !self.frame.live.draws_while_covered()
+    }
     #[inline]
     pub fn live_pending(&self) -> bool {
         self.frame.live.pending()

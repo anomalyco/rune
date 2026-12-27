@@ -696,7 +696,7 @@ impl RuntimeCore {
         if shared_changed {
             app.notify_state_changed();
         }
-        if changed && !self.live_visible() {
+        if changed && self.drops_images_on_state_change() {
             self.drop_images();
         }
         self.frame.pending.polled_change |= changed;

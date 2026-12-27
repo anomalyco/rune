@@ -162,7 +162,7 @@ impl RuntimeCore {
         if (dirty_changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
-        if dirty_changed && !self.live_visible() {
+        if dirty_changed && self.drops_images_on_state_change() {
             self.drop_images();
         }
         (stale, minimize)
