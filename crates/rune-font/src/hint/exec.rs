@@ -273,7 +273,9 @@ impl Vm<'_> {
         if raw <= 0 || raw as usize > top_ix {
             return Err(HintError::StackUnderflow);
         }
-        let src = top_ix - raw as usize;
+        let count = raw as usize;
+        self.charge_items(count)?;
+        let src = top_ix - count;
         let value = self.stack[src];
         self.stack.copy_within(src + 1..top_ix, src);
         self.stack[top_ix - 1] = value;
@@ -346,11 +348,13 @@ impl Vm<'_> {
         if self.initial_program == ProgramKind::Glyph {
             return Err(HintError::DefinitionInGlyphProgram);
         }
-        let slot = if is_idef {
-            self.idefs.allocate_index(key)?
+        let (slot, steps) = if is_idef {
+            self.idefs.allocate_index_counted(key)
         } else {
-            self.fdefs.allocate_index(key)?
+            self.fdefs.allocate_index_counted(key)
         };
+        self.charge_items(steps)?;
+        let slot = slot?;
         let start = self.pc;
         let end_pc = loop {
             let (op_pc, op) = self.skip_next_op(programs)?;
