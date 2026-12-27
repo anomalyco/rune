@@ -230,10 +230,7 @@ pub(super) fn plain(ev: &KeyEvent) -> bool {
 /// The arrows that enter and leave a submenu where the key arrived: Right and Left, swapped
 /// right to left, as the submenu's chevron and Rune's focus navigation swap.
 pub(super) fn submenu_arrows(tx: &Tx) -> (Key, Key) {
-    match tx.key_direction() {
-        rune::Direction::Rtl => (Key::Left, Key::Right),
-        _ => (Key::Right, Key::Left),
-    }
+    headless::submenu_arrows(tx.key_direction())
 }
 
 /// What a row of a menu with controlled submenus does when the pointer rests on it.
