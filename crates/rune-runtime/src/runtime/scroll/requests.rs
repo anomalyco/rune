@@ -549,7 +549,7 @@ impl Transition for Event<'_> {
                 if first {
                     requests.arrive(Request::Reveal(Reveal { scope: scope.map(str::to_owned),
                         key: key.to_owned(), highlight: highlight.map(str::to_owned),
-                        viewport: viewport.to_owned(), center, align: None, detach, at_end }));
+                        viewport: viewport.to_owned(), center, align: None, detach, at_end, focus: false }));
                 } else if let Some(r) = requests.reveals.iter_mut().find(|r| r.viewport == viewport) {
                     r.detach |= detach;
                     r.at_end = !r.detach && (r.at_end || at_end);

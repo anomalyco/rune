@@ -295,7 +295,11 @@ impl RuntimeCore {
             st.offset
         };
         let top = (lo - vp_start) + cur - top_shift;
-        let raw_offset = scroll_edge::reveal_sides(cur, top, height, vis_viewport, margin).clamp(0.0, max);
+        let raw_offset = if r.focus_ring {
+            scroll_edge::reveal_focus_sides(cur, top, height, vis_viewport, margin)
+        } else {
+            scroll_edge::reveal_sides(cur, top, height, vis_viewport, margin)
+        }.clamp(0.0, max);
         let offset = if (raw_offset - cur).abs() > 1e-6 {
             let (ms, me) = scroll_edge::clamp_reveal_margins(margin, height, vis_viewport);
             let vis_lo = top + height + me - vis_viewport;
@@ -393,7 +397,11 @@ impl RuntimeCore {
             crate::el::Flow::Ltr => unscrolled_lo - vp_x0,
             crate::el::Flow::Rtl => vp_x1 - unscrolled_hi,
         };
-        let raw_offset = scroll_edge::reveal_sides(cur, left, width, viewport, margin).clamp(0.0, max);
+        let raw_offset = if r.focus_ring {
+            scroll_edge::reveal_focus_sides(cur, left, width, viewport, margin)
+        } else {
+            scroll_edge::reveal_sides(cur, left, width, viewport, margin)
+        }.clamp(0.0, max);
         let offset = if (raw_offset - cur).abs() > 1e-6 {
             let (ms, me) = scroll_edge::clamp_reveal_margins(margin, width, viewport);
             let vis_lo = left + width + me - viewport;

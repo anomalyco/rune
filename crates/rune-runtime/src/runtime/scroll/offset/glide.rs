@@ -252,6 +252,29 @@ pub fn place_aligned(
     }
 }
 
+/// Like [`place_aligned`], using [`super::super::edge::reveal_focus_sides`] for unaligned focus
+/// reveals so elements larger than `viewport` align to their nearest edge instead of jumping to
+/// their far end.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn place_reveal(
+    align: Option<crate::ScrollAlign>,
+    center: bool,
+    focus: bool,
+    offset: f64,
+    top: f64,
+    height: f64,
+    viewport: f64,
+    margin: (f64, f64),
+) -> f64 {
+    if focus && align.is_none() && !center {
+        super::super::edge::reveal_focus_sides(offset, top, height, viewport, margin)
+    } else {
+        place_aligned(align, center, offset, top, height, viewport, margin)
+    }
+}
+
 /// Launches the vertical glide for a resolved [`ScrollReveal`], applying its optional
 /// [`crate::ScrollGlide`] curve, `pre_jump`, and `hand` settings. Returns whether it is hand-driven.
 #[doc(hidden)]
@@ -331,11 +354,13 @@ pub fn retarget_reveal_glide(
 }
 
 impl Requests {
-    /// Records the explicit [`crate::ScrollAlign`] on the active `Reveal` for `viewport`, if any.
+    /// Records the explicit [`crate::ScrollAlign`] and focus-reveal flag on the active `Reveal`
+    /// for `viewport`, if any.
     #[inline]
-    pub(crate) fn set_reveal_align(&mut self, viewport: &str, align: Option<crate::ScrollAlign>) {
+    pub(crate) fn set_reveal_align(&mut self, viewport: &str, align: Option<crate::ScrollAlign>, focus: bool) {
         if let Some(r) = self.reveals.iter_mut().find(|r| r.viewport == viewport) {
             r.align = align;
+            r.focus = focus;
         }
     }
 }

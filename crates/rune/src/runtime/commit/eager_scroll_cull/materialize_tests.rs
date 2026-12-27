@@ -890,7 +890,7 @@ fn scoped_reveal_and_request_pin_merging_stay_isolated() {
     });
     let mk_rev = |scope: Option<&str>, key: &str, vp: &str| Reveal {
         scope: scope.map(str::to_owned), key: key.into(), highlight: None,
-        viewport: vp.into(), center: true, align: None, detach: false, at_end: false,
+        viewport: vp.into(), center: true, align: None, detach: false, at_end: false, focus: false,
     };
     reqs.reveals.push(mk_rev(Some("scope-a"), "row-260", &vp_a_path));
     reqs.reveals.push(mk_rev(Some("scope-b"), "row-270", &vp_a_path));

@@ -91,6 +91,8 @@ impl Keep {
     pub detach: bool,
     /// Whether this reveal lands at the bottom of a `stick_bottom` viewport.
     pub at_end: bool,
+    /// Whether this reveal came from focus navigation (aligns oversized targets to nearest edge).
+    pub focus: bool,
 }
 
 enum ResolvedKeep {
@@ -516,7 +518,7 @@ impl RuntimeCore {
             let sid = self.tree.node(s).id;
             let Some((cur, max)) = self.scroll.scrolls.get(&sid).map(|st| (st.offset, super::super::snap::clamp_max(st.max))) else { continue };
             let top = cur + rel_top;
-            let raw_to = scroll_offset::clamp_axis_offset(scroll_offset::place_aligned(r.align, r.center, cur, top, height, viewport, margin), max);
+            let raw_to = scroll_offset::clamp_axis_offset(scroll_offset::place_reveal(r.align, r.center, r.focus, cur, top, height, viewport, margin), max);
             let (to, snap_hit) = if snap_active {
                 let (ms, me) = super::super::edge::clamp_reveal_margins(margin, height, viewport);
                 let vis_lo = top + height + me - viewport;
