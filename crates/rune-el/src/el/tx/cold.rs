@@ -468,6 +468,11 @@ tx_cold_fields! {
             defer_to_menu: bool,
             /// Number of clipboard writes queued on this `Tx` via `Tx::set_copy`.
             copy_writes: u32,
+            /// Tag of the synthetic input this handler is running for (`Tx::input_tag`).
+            input_tag: Option<Rc<str>>,
+            /// Tag attached to subsequent `Tx::point_in`, `Tx::press_in`, and `Tx::drag_in`
+            /// calls on this `Tx` (`Tx::set_input_tag`).
+            outgoing_input_tag: Option<Rc<str>>,
         }
     }
 
