@@ -963,7 +963,7 @@ fn gpu_subtree_capture_waits_for_in_flight_surface_pipeline_build() {
     // Synchronous capture immediately after starting the window's background surface build.
     let mut sync_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let (tx, rx) = std::sync::mpsc::channel();
-    sync_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || { let _ = tx.send(()); });
+    sync_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || { tx.send(()).ok(); });
     let card = sync_renderer.capture_subtree_pixels(&gpu.device, &gpu.queue, &mut rt, "card").expect("sync card");
     check_card(&card, "sync");
     assert!(sync_renderer.surfaces.is_some() && sync_renderer.surfaces_building.is_none());
@@ -976,7 +976,7 @@ fn gpu_subtree_capture_waits_for_in_flight_surface_pipeline_build() {
     // Async readback queue capture immediately after starting a fresh background surface build.
     let mut async_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let (tx2, rx2) = std::sync::mpsc::channel();
-    async_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || { let _ = tx2.send(()); });
+    async_renderer.build_surfaces(&gpu.device, std::slice::from_ref(&draw), move || { tx2.send(()).ok(); });
     let prep = rt.core_mut().prepare_subtree_capture_bounded("card", async_renderer.max_texture_dim()).unwrap();
     let mut queue = SubtreeReadbackQueue::default();
     let core = rt.core_mut();
