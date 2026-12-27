@@ -259,6 +259,31 @@ pub(crate) fn decode_flac_frame_with_offset(
     Ok(header.block_size)
 }
 
+/// Decodes one FLAC frame from the start of a streaming prefix buffer, returning
+/// `(block_size, bytes_consumed)` and leaving `out` unchanged on error.
+pub(crate) fn decode_flac_frame_prefix(
+    bytes: &[u8],
+    info: &FlacStreamInfo,
+    limits: &DecodeLimits,
+    scratch: &mut Vec<i64>,
+    out: &mut Vec<f32>,
+) -> Result<(usize, usize), AudioError> {
+    if bytes.is_empty() {
+        return Err(AudioError::UnexpectedEof);
+    }
+    let mut reader = BitReader::new(bytes, 0);
+    let header = parse_frame_header(&mut reader, bytes, 0, info)?;
+    validate_frame_header(&header, info)?;
+    let prev_len = out.len();
+    if let Err(err) = decode_frame_body(
+        &mut reader, bytes, 0, info, &header, limits, 0, prev_len, None, false, scratch, out,
+    ) {
+        out.truncate(prev_len);
+        return Err(err);
+    }
+    Ok((header.block_size, reader.byte_pos()))
+}
+
 /// Decodes a sequence of raw RFC 9639 FLAC frame payloads into `out`, clearing any previous
 /// contents. Returns the total number of decoded PCM frames per channel.
 pub fn decode_flac_packets<'a, I>(

@@ -264,10 +264,19 @@ pub fn decode_wav_into(
     out.clear();
     try_reserve_exact(out, total_samples)?;
 
+    decode_wav_pcm_chunk(&info, parsed.data, out)?;
+    Ok(info)
+}
+
+/// Appends decoded interleaved `f32` samples for a slice of whole WAV frames into `out`.
+pub(crate) fn decode_wav_pcm_chunk(
+    info: &WavInfo,
+    data: &[u8],
+    out: &mut Vec<f32>,
+) -> Result<(), AudioError> {
     let stride = usize::from(info.block_align);
     let channels = usize::from(info.channels);
-    let data = parsed.data;
-
+    let total_samples = (data.len() / stride) * channels;
     match (info.encoding, info.bits_per_sample) {
         (WavEncoding::Pcm, 8) => decode_wav_u8(data, stride, channels, total_samples, out, |b| (f32::from(b) - 128.0) * (1.0 / 128.0)),
         (WavEncoding::Pcm, 16) => decode_wav_samples(data, stride, channels, out, sample_i16_le),
@@ -279,8 +288,35 @@ pub fn decode_wav_into(
         (WavEncoding::Mulaw, 8) => decode_wav_u8(data, stride, channels, total_samples, out, |b| f32::from(decode_mulaw(b)) * (1.0 / 32_768.0)),
         _ => return Err(AudioError::UnsupportedFormat),
     }
+    Ok(())
+}
 
-    Ok(info)
+/// Parses a `fmt ` chunk payload and validates frame alignment against `data_len`.
+pub(crate) fn parse_fmt_info(
+    payload: &[u8],
+    is_rf64: bool,
+    data_len: u64,
+) -> Result<WavInfo, AudioError> {
+    let fmt = parse_fmt(payload)?;
+    let bytes_per_sample = usize::from(fmt.bits_per_sample / 8);
+    let min_align = bytes_per_sample
+        .checked_mul(usize::from(fmt.channels))
+        .ok_or(AudioError::InvalidHeader)?;
+    let stride = usize::from(fmt.block_align);
+    if fmt.channels == 0 || fmt.sample_rate == 0 || stride == 0 || stride < min_align {
+        return Err(AudioError::InvalidHeader);
+    }
+    Ok(WavInfo {
+        encoding: fmt.encoding,
+        channels: fmt.channels,
+        sample_rate: fmt.sample_rate,
+        bits_per_sample: fmt.bits_per_sample,
+        valid_bits_per_sample: fmt.valid_bits_per_sample,
+        block_align: fmt.block_align,
+        channel_mask: fmt.channel_mask,
+        is_rf64,
+        total_frames: data_len / (stride as u64),
+    })
 }
 
 /// Decodes contiguous `N`-byte samples into `out` in `PCM_TILE`-sample stack tiles.

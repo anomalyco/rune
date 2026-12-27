@@ -48,6 +48,7 @@ pub mod mp4;
 pub mod ogg;
 pub mod opus;
 pub mod probe;
+pub mod stream;
 pub mod vorbis;
 pub mod wav;
 
@@ -143,6 +144,9 @@ pub use opus::Toc;
 pub use opus::parse_packet as parse_opus_packet;
 pub use probe::AudioFormat;
 pub use probe::probe;
+pub use stream::AudioSource;
+pub use stream::StreamDecoder;
+pub use stream::StreamError;
 pub use vorbis::VorbisDecoder;
 pub use vorbis::VorbisError;
 pub use wav::WavEncoding;
