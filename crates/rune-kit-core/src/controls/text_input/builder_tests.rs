@@ -956,3 +956,32 @@ fn text_input_on_key_preview_intercepts_before_editor_and_skips_when_disabled() 
     rt.frame(0.0);
     assert!(!rt.state.intercepted.contains(&"disabled"));
 }
+
+#[test]
+fn text_input_clear_button_follows_icon_button_metrics_and_field_height() {
+    fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let def = Kit::neutral(false);
+        let mut small = Kit::neutral(false);
+        let sm = crate::IconButtonMetrics { size: 20.0, radius: 4.0, icon: 12.0 };
+        small.metrics.icon_button = Some(crate::BySize { mini: sm, small: sm, regular: sm, large: sm, extra_large: sm });
+        let mut big = Kit::neutral(false);
+        let lg = crate::IconButtonMetrics { size: 32.0, radius: 6.0, icon: 16.0 };
+        big.metrics.icon_button = Some(crate::BySize { mini: lg, small: lg, regular: lg, large: lg, extra_large: lg });
+        col()
+            .child(TextInput::new(edit).clear_button().build(&def).key("def"))
+            .child(TextInput::new(edit).height(24.0).clear_button().build(&def).key("short"))
+            .child(TextInput::new(edit).height(24.0).clear_button().build(&small).key("themed"))
+            .child(TextInput::new(edit).height(24.0).clear_button().build(&big).key("clamped"))
+    }
+    let mut rt = Runtime::new(TextEdit::new("cart"), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for (path, expected) in [
+        ("def/action", 28.0),
+        ("short/action", 24.0),
+        ("themed/action", 20.0),
+        ("clamped/action", 24.0),
+    ] {
+        let r = find_path(&rt, path).rect;
+        assert_eq!((r[2], r[3]), (expected, expected), "{path}");
+    }
+}
