@@ -429,7 +429,7 @@ pub(super) fn has_table(root: &Block) -> bool { count_blocks(root, |b| usize::fr
 pub(super) fn task_count(root: &Block) -> usize { count_blocks(root, |b| match b { Block::List { items, .. } => items.len(), _ => 0 }) }
 
 fn inline_images(map: Option<&BlockMap>) -> &[(u32, u32)] { match map { Some(BlockMap::Inline(m)) => &m.1, _ => &[] } }
-fn quote_child_maps(map: Option<&BlockMap>) -> &[BlockMap] { match map { Some(BlockMap::Quote(m)) => m.as_slice(), _ => &[] } }
+fn quote_child_maps(map: Option<&BlockMap>) -> &[BlockMap] { match map { Some(BlockMap::Quote(m, _)) => m.as_slice(), _ => &[] } }
 fn list_item_maps(map: Option<&BlockMap>) -> &[Vec<BlockMap>] { match map { Some(BlockMap::List(m)) => m.as_slice(), _ => &[] } }
 fn table_cell_maps(map: Option<&BlockMap>) -> (&[SpanMap], &[Vec<SpanMap>]) {
     match map { Some(BlockMap::Table(t)) => (t.head.as_slice(), t.rows.as_slice()), _ => (&[], &[]) }

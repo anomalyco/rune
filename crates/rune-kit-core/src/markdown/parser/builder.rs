@@ -73,7 +73,7 @@ pub(super) struct TableContainer {
 
 pub(super) enum Container {
     Root,
-    Quote,
+    Quote(Option<crate::markdown::AlertKind>),
     List {
         ordered: bool,
         start: u64,
@@ -194,7 +194,7 @@ impl Builder {
                 .iter()
                 .enumerate()
                 .map(|(idx, (c, _, _))| match c {
-                    Container::Quote => 2,
+                    Container::Quote(_) => 2,
                     // A top-level streaming list (> 32 items) adds `g{}` + `c{}` chunk wrappers.
                     Container::List { .. } => if idx == 0 { 3 } else { 1 },
                     Container::Item(_) => 2,
@@ -379,7 +379,7 @@ impl Builder {
             Container::List { ordered, start, items, item_maps } => {
                 self.push(Block::List { start: ordered.then_some(start), items }, BlockMap::List(item_maps));
             }
-            Container::Quote => self.push(Block::Quote(blocks), BlockMap::Quote(maps)),
+            Container::Quote(alert) => self.push(Block::Quote(blocks), BlockMap::Quote(maps, alert)),
             Container::Table(tc) => {
                 let TableContainer { table: mut t, mut cells, head, mut rows, mut cell_maps, .. } = *tc;
                 if !cells.is_empty() {

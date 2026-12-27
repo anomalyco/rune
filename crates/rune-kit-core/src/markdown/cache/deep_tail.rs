@@ -19,7 +19,7 @@ pub(super) fn tail_ends_in_open_code(sources: &[Source], maps: &[BlockMap]) -> b
     while let Some(cur) = m {
         match cur {
             BlockMap::Diff { open: true, .. } => return true,
-            BlockMap::Quote(inner) => m = inner.last(),
+            BlockMap::Quote(inner, _) => m = inner.last(),
             BlockMap::List(items) => m = items.last().and_then(|v| v.last()),
             _ => return false,
         }
@@ -161,7 +161,7 @@ pub(super) fn detect_eof_deep_tail(src: &str, blocks: &[Block], maps: &[BlockMap
                 b = items.last()?.last()?;
                 m = imaps.last()?.last()?;
             }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => {
+            (Block::Quote(inner), BlockMap::Quote(imaps, _)) => {
                 b = inner.last()?;
                 m = imaps.last()?;
             }
@@ -199,7 +199,7 @@ pub(super) fn replace_eof_deep_tail(
                 b = ib;
                 m = im;
             }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => {
+            (Block::Quote(inner), BlockMap::Quote(imaps, _)) => {
                 let (Some(ib), Some(im)) = (inner.last_mut(), imaps.last_mut()) else { return None };
                 b = ib;
                 m = im;

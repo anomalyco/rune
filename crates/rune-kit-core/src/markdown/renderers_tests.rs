@@ -518,6 +518,7 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("dialect.hard_breaks", |m| m.dialect.hard_breaks = !m.dialect.hard_breaks);
     flip("dialect.html_as_text", |m| m.dialect.html_as_text = !m.dialect.html_as_text);
     flip("dialect.math_allow_suffix", |m| m.dialect.math_allow_suffix = !m.dialect.math_allow_suffix);
+    flip("dialect.alerts", |m| m.dialect.alerts = !m.dialect.alerts);
 
     flip("reveal_unit", |m| m.reveal_unit = rune::RevealUnit::Grapheme);
     flip("missing_image.alt", |m| m.missing_image = MissingImage::AltText);

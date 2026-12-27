@@ -176,7 +176,7 @@ fn transform_block(
                     }
                     Block::Table(t) => block_vals.push(transform_table(t, map, pre, key, wire)),
                     Block::Quote(inner) => {
-                        let inner_maps = if let BlockMap::Quote(m) = map { m.as_slice() } else { &[][..] };
+                        let inner_maps = if let BlockMap::Quote(m, _) = map { m.as_slice() } else { &[][..] };
                         let pre_inner = pre.inner();
                         stack.push(Step::FinishQuote(b, pre, inner.len()));
                         for (i, child) in inner.iter().enumerate().rev() {

@@ -292,7 +292,7 @@ fn plain_iter(
                             continue;
                         }
                         let inner_maps = match map_opt {
-                            Some(BlockMap::Quote(im)) => im.as_slice(),
+                            Some(BlockMap::Quote(im, _)) => im.as_slice(),
                             _ => &[][..],
                         };
                         let (c, l) = (*cols, *lists);

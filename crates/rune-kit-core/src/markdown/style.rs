@@ -38,6 +38,8 @@ pub struct MarkdownStyle {
     pub(super) code_block_fill: Color,
     pub(super) code_block_border: Color,
     pub(super) quote_rule: Color,
+    /// Rule and title colours for GitHub alerts: note, tip, important, warning, caution.
+    pub(super) alert_colors: [Color; 5],
     pub(super) quote: QuoteLook,
     pub(super) rule: Color,
     pub(super) body: TextStyle,
@@ -259,6 +261,7 @@ impl MarkdownStyle {
             code_block_fill: c.layer_01,
             code_block_border: c.border_muted,
             quote_rule: c.layer_03,
+            alert_colors: [c.info.fg, c.success.fg, link, c.warning.fg, c.danger.fg],
             quote: QuoteLook { width: 2.0, pad: 12.0, text: None },
             rule: c.border_base,
             body,

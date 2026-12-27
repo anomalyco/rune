@@ -54,11 +54,11 @@ pub(super) fn start(
             };
             b.code = Some((String::new(), fence, SpanMap::default(), true));
         }
-        Tag::BlockQuote(_) => {
+        Tag::BlockQuote(kind) => {
             b.flush_inline();
             if b.depth() + 2 <= MAX_ELEMENT_DEPTH && b.layout_fits(2) {
                 b.quote_slots.push(QuoteSlot::Nested);
-                b.stack.push((Container::Quote, Vec::new(), Vec::new()));
+                b.stack.push((Container::Quote(kind.map(AlertKind::from_md)), Vec::new(), Vec::new()));
             } else {
                 b.quote_slots.push(QuoteSlot::Merged { stack_len: b.stack.len(), list_slots_len: b.list_slots.len() });
             }

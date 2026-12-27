@@ -635,7 +635,7 @@ impl WindowedBlocks {
             let mut qpc = plain::QuotePlainCache::default();
             let child_el = match b {
                 Block::Quote(inner) => {
-                    let inner_maps = match map { BlockMap::Quote(m) => m.as_slice(), _ => &[][..] };
+                    let inner_maps = match map { BlockMap::Quote(m, _) => m.as_slice(), _ => &[][..] };
                     let (q, saved, first_task) = (r.s.quote, r.flow.get(), r.next_task.get());
                     let own = pb.map_or_else(|| own_block_dir(b), |p| p.dir);
                     r.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });

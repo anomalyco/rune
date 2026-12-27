@@ -214,7 +214,7 @@ pub(in crate::markdown) enum BlockMap {
     Diff { open: bool, map: SpanMap },
     DeepTail { lines: u32, map: SpanMap },
     List(Vec<Vec<BlockMap>>),
-    Quote(Vec<BlockMap>),
+    Quote(Vec<BlockMap>, Option<crate::markdown::AlertKind>),
     Table(Box<TableMap>),
     #[default]
     None,
@@ -241,7 +241,7 @@ impl BlockMap {
                     }
                 }
             }
-            BlockMap::Quote(inner) => {
+            BlockMap::Quote(inner, _) => {
                 for b in inner {
                     *b = std::mem::take(b).shift_src(offset);
                 }

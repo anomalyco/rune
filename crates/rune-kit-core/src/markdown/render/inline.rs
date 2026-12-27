@@ -270,7 +270,7 @@ pub(in crate::markdown) fn doc_tail_para_closed(src: &str, blocks: &[Block], map
                 quoted = true;
                 cur_blocks = inner;
                 cur_maps = match last_map {
-                    Some(BlockMap::Quote(m)) => m.as_slice(),
+                    Some(BlockMap::Quote(m, _)) => m.as_slice(),
                     _ => &[],
                 };
             }

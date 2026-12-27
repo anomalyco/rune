@@ -42,6 +42,9 @@ impl Options {
     /// double-tilde runs (`~~text~~`), keeping single tildes (`~`) literal. Intentionally excluded
     /// from [`Self::all`] so extension-only callers preserve `pulldown-cmark` 0.13 parity.
     pub const STRIKETHROUGH_DOUBLE_TILDE: Self = Self(1 << 15);
+    /// Enables GFM blockquote alerts (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
+    /// `[!CAUTION]`) independently of bare-URL autolinks.
+    pub const ENABLE_ALERTS: Self = Self(1 << 16);
 
     const ALL_BITS: u32 = Self::ENABLE_TABLES.0
         | Self::ENABLE_FOOTNOTES.0
@@ -51,7 +54,8 @@ impl Options {
         | Self::ENABLE_HEADING_ATTRIBUTES.0
         | Self::ENABLE_MATH.0
         | Self::ENABLE_GFM.0
-        | Self::ENABLE_AUTOLINKS.0;
+        | Self::ENABLE_AUTOLINKS.0
+        | Self::ENABLE_ALERTS.0;
 
     /// All recognized option bits, including opt-in behavior flags excluded from [`Self::all`].
     const KNOWN_BITS: u32 = Self::ALL_BITS

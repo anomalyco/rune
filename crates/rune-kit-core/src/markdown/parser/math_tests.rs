@@ -163,7 +163,7 @@ fn display_math_maps_back_to_its_source() {
     let (blocks, _, _, _, _, maps) = parse_doc(src, true);
     let Block::Quote(inner) = &blocks[0] else { panic!("{blocks:?}") };
     assert_eq!(inner[..], [Block::Code("a".into())]);
-    let BlockMap::Quote(m) = &maps[0] else { panic!() };
+    let BlockMap::Quote(m, _) = &maps[0] else { panic!() };
     let BlockMap::Code(m) = &m[0] else { panic!() };
     assert_eq!(m.0, [super::super::map::SpanMapEntry::new(7..8, 0..1).unwrap()]);
 }

@@ -54,8 +54,8 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
                         stack.push(Step::Len(item.len()));
                     }
                 }
-                BlockMap::Quote(inner) => {
-                    (4u8, inner.len()).hash(h);
+                BlockMap::Quote(inner, alert) => {
+                    (4u8, *alert, inner.len()).hash(h);
                     for b in inner.iter().rev() { stack.push(Step::Map(b)); }
                 }
                 BlockMap::Table(t) => {

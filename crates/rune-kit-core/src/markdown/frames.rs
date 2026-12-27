@@ -52,12 +52,65 @@ pub(crate) struct CodeWire {
     pub(super) wrap_default: bool,
 }
 
+/// A GitHub-style block-quote alert kind (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
+/// `> [!WARNING]`, `> [!CAUTION]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlertKind {
+    /// `> [!NOTE]`
+    Note,
+    /// `> [!TIP]`
+    Tip,
+    /// `> [!IMPORTANT]`
+    Important,
+    /// `> [!WARNING]`
+    Warning,
+    /// `> [!CAUTION]`
+    Caution,
+}
+
+impl AlertKind {
+    /// Display title drawn above the alert body and exposed as its accessible name.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Tip => "Tip",
+            Self::Important => "Important",
+            Self::Warning => "Warning",
+            Self::Caution => "Caution",
+        }
+    }
+
+    /// Index into [`MarkdownStyle::alert_colors`](super::MarkdownStyle::alert_colors).
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Note => 0,
+            Self::Tip => 1,
+            Self::Important => 2,
+            Self::Warning => 3,
+            Self::Caution => 4,
+        }
+    }
+
+    pub(super) const fn from_md(kind: rune_markdown::BlockQuoteKind) -> Self {
+        match kind {
+            rune_markdown::BlockQuoteKind::Note => Self::Note,
+            rune_markdown::BlockQuoteKind::Tip => Self::Tip,
+            rune_markdown::BlockQuoteKind::Important => Self::Important,
+            rune_markdown::BlockQuoteKind::Warning => Self::Warning,
+            rune_markdown::BlockQuoteKind::Caution => Self::Caution,
+        }
+    }
+}
+
 /// A block quote [`Markdown::quote_frame`](super::Markdown::quote_frame) is wrapping.
 #[non_exhaustive]
 pub struct QuoteFrame<'a> {
     /// What it says, as copying a selection of all of it gives it: a blank line between
     /// paragraphs, list items after their markers, no quote marks.
     pub text: &'a str,
+    /// The GitHub alert kind when parsed with [`Markdown::alerts`](super::Markdown::alerts)
+    /// enabled, or `None` for a plain block quote.
+    pub alert: Option<AlertKind>,
 }
 
 /// A code block [`Markdown::code_frame`](super::Markdown::code_frame) is wrapping.

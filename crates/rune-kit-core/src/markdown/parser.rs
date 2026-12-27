@@ -260,7 +260,8 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
     #[cfg(test)]
     PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
     let mut b = Builder::new(dialect.autolink, dialect.autolink_code);
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    if dialect.alerts { opts |= Options::ENABLE_ALERTS; }
     let (parse_src, mut math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
     let parse_src: &str = &parse_src;
     let parser = parser_ext(parse_src, opts);
@@ -526,7 +527,8 @@ pub(super) fn has_ordered_list(blocks: &[Block]) -> bool {
 /// Parses the written ordinal of each list item in `src` in document order, matching the `tasks`
 /// slot ordering of [`parse_doc_tail`] when no past-bound flattening occurred.
 pub(super) fn written_list_numbers(src: &str, dialect: Dialect) -> Vec<Option<u64>> {
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    if dialect.alerts { opts |= Options::ENABLE_ALERTS; }
     let (parse_src, _math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
     let parse_src: &str = &parse_src;
     let parser = parser_ext(parse_src, opts);

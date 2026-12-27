@@ -95,6 +95,8 @@ impl MarkdownStyle {
         /// ```
         [some] code_scroll_bar(style: crate::ScrollBarStyle) => code_bar;
         [set] quote_rule(c: Color) => quote_rule;
+        /// Rule and title colours for GitHub alerts, in order: note, tip, important, warning, caution.
+        [set] alert_colors(colors: [Color; 5]) => alert_colors;
         /// The colour of a link under the pointer, underlined in it (the link colour by default).
         [some] link_hover(c: Color) => link_hover;
         /// Code blocks' text where the highlighter leaves it uncoloured (the body text colour by
