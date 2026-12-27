@@ -168,6 +168,32 @@ impl MinimizedGpu {
     shown && !finished && !terminal_policy && !gpu_loss_failed && !launcher && has_healthy_gpu
 }
 
+/// Returns `true` when RivaTuner Statistics Server's hook DLL is currently loaded in this process.
+///
+/// RTSS caches the process's `ID3D12CommandQueue*` and crashes on restore when the D3D12 device
+/// and queue are intentionally released while minimized or hidden. Checked at GPU-release time (not
+/// cached at startup) so mid-session injection is caught, with zero impact when RTSS is absent.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub(super) fn rtss_hooks_loaded() -> bool {
+    use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+    #[cfg(target_pointer_width = "64")]
+    let name = rune_win32::core::w!("RTSSHooks64.dll");
+    #[cfg(not(target_pointer_width = "64"))]
+    let name = rune_win32::core::w!("RTSSHooks.dll");
+    // SAFETY: `name` is a static NUL-terminated UTF-16 module name; `GetModuleHandleW` only queries
+    // the current process's loaded module list without changing its reference count, and the
+    // returned handle is only tested for null (never dereferenced).
+    let h = unsafe { GetModuleHandleW(name) };
+    !h.is_null()
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline]
+pub(super) const fn rtss_hooks_loaded() -> bool {
+    false
+}
+
 impl Host {
     /// Whether this host's live native window currently reports minimized or zero-sized geometry.
     #[doc(hidden)] pub fn is_minimized_now(&self) -> bool {
@@ -195,6 +221,9 @@ impl Host {
 
     /// Whether this host currently satisfies all preconditions for an intentional minimized release.
     fn eligible_for_minimized_gpu_release(&self) -> bool {
+        if rtss_hooks_loaded() {
+            return false;
+        }
         let has_healthy_gpu = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost());
         can_release_minimized_gpu(
             self.life.shown(),

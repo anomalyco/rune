@@ -299,7 +299,7 @@ impl Host {
                 if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
                     self.app.rt_mut().drop_images();
                 }
-                if self.release_gpu && !launcher {
+                if self.release_gpu && !launcher && !super::super::minimized_gpu::rtss_hooks_loaded() {
                     self.release();
                 } else {
                     self.clear_backdrop_runtime_state();
@@ -441,7 +441,7 @@ impl Host {
         if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
             self.app.rt_mut().drop_images();
         }
-        if self.release_gpu && !launcher {
+        if self.release_gpu && !launcher && !super::super::minimized_gpu::rtss_hooks_loaded() {
             self.release();
         } else if is_wayland(event_loop) {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
