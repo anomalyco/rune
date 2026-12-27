@@ -89,7 +89,7 @@ impl RuntimeCore {
             Action::LinkSecondary(p, ..) => ("on_link_secondary", 3, Some(p)),
             Action::Dismiss(p) => ("dismiss", 3, Some(p)),
             Action::ScrimWheelDismiss(p) => ("dismiss", 3, Some(p.as_str())),
-            Action::Key { .. } | Action::Keymap(input::keymap::KeymapAction::Replay { .. }) | Action::Physical(..) => (if editing() { "key_edit" } else { "key" }, 3, focused),
+            Action::Key { .. } | Action::Keymap(input::keymap::KeymapAction::Replay { .. } | input::keymap::KeymapAction::HostedKey { .. }) | Action::Physical(..) => (if editing() { "key_edit" } else { "key" }, 3, focused),
             Action::Keymap(input::keymap::KeymapAction::Dispatch(_)) => ("on_action", 3, focused),
             Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => ("key_edit", 3, focused),
             Action::Paste(..) => ("paste", 3, focused),

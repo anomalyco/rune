@@ -46,7 +46,10 @@ use super::*;
         Action::LongPressDrag(..) => "on_long_press_drag",
         Action::EdgeDrag(..) => "on_edge_drag",
         Action::Key { .. }
-        | Action::Keymap(crate::runtime::input::keymap::KeymapAction::Replay { .. }) => "on_key",
+        | Action::Keymap(
+            crate::runtime::input::keymap::KeymapAction::Replay { .. }
+                | crate::runtime::input::keymap::KeymapAction::HostedKey { .. },
+        ) => "on_key",
         Action::Keymap(crate::runtime::input::keymap::KeymapAction::Dispatch(_)) => "on_action",
         Action::KeyUp(_) => "on_key_up",
         Action::Wheel(_)

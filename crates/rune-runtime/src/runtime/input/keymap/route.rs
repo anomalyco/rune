@@ -383,7 +383,8 @@ impl RuntimeCore {
         outcome
     }
 
-    /// Runs a queued `Action::Keymap` (timeout replay or `Tx::dispatch_action`).
+    /// Runs a queued `Action::Keymap` (timeout replay, `Tx::dispatch_action`, or hosted
+    /// `NativeView` key forwarding).
     #[doc(hidden)] pub fn run_keymap_action(
         &mut self,
         app: &mut dyn AppDriver,
@@ -395,7 +396,114 @@ impl RuntimeCore {
                 self.run_keymap_replay(app, keys, exact_len, scope, first_tried, one)
             }
             KeymapAction::Dispatch(id) => self.run_dispatch_action(app, &id, one),
+            KeymapAction::HostedKey { ev, physical_key, key_base, repeat, editable } => {
+                self.run_hosted_native_view_key(app, &ev, physical_key, key_base, repeat, editable, one)
+            }
         }
+    }
+
+    /// Queues an unhandled `keydown` forwarded from a hosted `NativeView` so it runs strictly
+    /// through the app's [`Keymap`] and, for unmodified `Escape`, open popover/layer/modal
+    /// dismissal. Returns `false` without queueing when no keymap is active and `ev` is not
+    /// unmodified `Escape`.
+    #[doc(hidden)] pub fn queue_hosted_native_view_key(
+        &mut self,
+        ev: KeyEvent,
+        physical_key: Option<crate::PhysicalKeyCode>,
+        key_base: Option<char>,
+        repeat: bool,
+        editable: bool,
+    ) -> bool {
+        let is_plain_escape = ev.key == crate::Key::Escape && ev.mods == crate::Mods::default();
+        if !is_plain_escape && !self.kbd.keymap.is_routing_active() {
+            return false;
+        }
+        self.frame.queue.push(Action::Keymap(KeymapAction::HostedKey {
+            ev,
+            physical_key,
+            key_base,
+            repeat,
+            editable,
+        }));
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_hosted_native_view_key(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        physical_key: Option<crate::PhysicalKeyCode>,
+        key_base: Option<char>,
+        repeat: bool,
+        editable: bool,
+        one: &mut Tx,
+    ) -> bool {
+        use input::KeyOutcome::{Handled, Ignored, Local};
+        one.by_keys = true;
+        one.key_repeat = repeat;
+        one.physical_key = physical_key;
+        one.key_base = key_base;
+        self.refresh_tx_focus(one);
+        if matches!(ev.key, crate::Key::Modifier { .. })
+            || (matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys)
+            || self.composing(app)
+            || app.playground_typing()
+        {
+            self.kbd.note_key_consumed(false);
+            return false;
+        }
+        let active_layer = self.active_key_layer();
+        let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
+        let plain_escape = ev.key == crate::Key::Escape && ev.mods == crate::Mods::default();
+        let mut tried = TriedKeymapHandlers::new();
+        let outcome = if let Some(outcome) =
+            self.route_keymap_key(app, ev, repeat, one, layer_scope, &mut tried)
+        {
+            outcome
+        } else if plain_escape && self.escape_surface(app, one, layer_scope) {
+            Handled
+        } else if plain_escape
+            && let Some(layer) = active_layer
+            && self.run_key_layer(app, layer, ev, one)
+        {
+            Handled
+        } else if plain_escape && let Some(i) = self.escape_modal() {
+            if repeat {
+                one.local_only = true;
+                Local
+            } else if let Some(f) =
+                self.tree.node(i).handlers.modal.as_ref().and_then(|m| m.dismiss.clone())
+            {
+                self.set_focus(app, None, self.kbd.focus.keyboard());
+                f(app.states(), one);
+                if self.is_node_local_only(i) {
+                    one.local_only = true;
+                }
+                Handled
+            } else {
+                one.local_only = true;
+                Local
+            }
+        } else if self.kbd.keymap.is_routing_active()
+            && !self.kbd.keymap.machine.is_pending()
+            && let Some(outcome) = self.route_keymap_idle_in_scope(
+                app,
+                ev,
+                repeat,
+                one,
+                layer_scope,
+                ActionScope::WindowFallback,
+                &mut tried,
+                editable,
+            )
+        {
+            outcome
+        } else {
+            Ignored
+        };
+        self.kbd.note_key_consumed(outcome.consumed());
+        outcome.commits()
     }
 
     /// Runs a queued `Action::Keymap(KeymapAction::Replay)` emitted when a pending chord timed out.
@@ -413,6 +521,7 @@ impl RuntimeCore {
     }
 
     /// Attempts to match `ev` against the active [`Keymap`] while idle in `scope`.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn route_keymap_idle_in_scope(
         &mut self,
@@ -423,6 +532,7 @@ impl RuntimeCore {
         layer_scope: Option<usize>,
         scope: ActionScope,
         tried: &mut TriedKeymapHandlers,
+        hosted_editable: bool,
     ) -> Option<input::KeyOutcome> {
         let keymap = self.kbd.keymap.keymap.clone()?;
         if keymap.is_empty()
@@ -432,7 +542,7 @@ impl RuntimeCore {
         }
         let chain = self.take_keymap_chain(layer_scope, scope);
         let cur = StrokeRef::from_tx(ev, one);
-        let suppress_typing = scope == ActionScope::WindowFallback && self.text_focused();
+        let suppress_typing = scope == ActionScope::WindowFallback && (self.text_focused() || hosted_editable);
         let (resolved, m) =
             self.match_chain_strokes(&keymap, &chain, &[cur], scope, suppress_typing);
         let outcome = if m.has_longer_prefix && !repeat && let Some(chord) = m.last_chord {
@@ -500,6 +610,7 @@ impl RuntimeCore {
             layer_scope,
             ActionScope::FocusLocal,
             tried,
+            false,
         )
     }
 
@@ -525,6 +636,7 @@ impl RuntimeCore {
             layer_scope,
             ActionScope::WindowFallback,
             tried,
+            false,
         )
     }
 

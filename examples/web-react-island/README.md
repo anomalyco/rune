@@ -15,6 +15,10 @@ Import `RuneIsland.tsx` (and see `App.tsx`) in your Vite, Next.js, or React app.
 container `<div>` with an explicit height lets Rune create a `100% x 100%` `<canvas>` per mount and
 remove it on unmount, so React `<StrictMode>` mount/unmount/remount cycles remain safe.
 
+For the reverse direction—rendering a React component into a Rune-laid-out `NativeView::named(name)`
+slot—import `useRuneSlot` or `<RuneSlot>` from `useRuneSlot.tsx`, which reads `globalThis.rune.slot(name)`
+and listens for bubbling `runeslotmount` / `runeslotunmount` events with `createPortal`.
+
 ## Standalone desktop preview
 
 ```sh

@@ -402,8 +402,11 @@ impl WebRuntimeCoreExt for RuntimeCore {
         };
         let base = crate::window::web_key_base_str(name, mods);
         let event_key = crate::KeyEvent { key, mods };
-        let activate = event_key.key == crate::Key::Tab || !self.web_has_text_proxy_focus();
         let repeat = flag("repeat");
+        if flag("native_view") {
+            return self.queue_hosted_native_view_key(event_key, code, base, repeat, flag("editable"));
+        }
+        let activate = event_key.key == crate::Key::Tab || !self.web_has_text_proxy_focus();
         if let Some(key) = code {
             // Only Space or stray non-editing keys reach here as text (ordinary field typing
             // arrives via `web_edit`), so `base` is the unmodified key when known.

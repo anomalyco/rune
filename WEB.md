@@ -408,7 +408,19 @@ When migrating an existing React or web page incrementally onto Rune, register n
 - **Update and unmount:** call `handle.update(propsJson)` to push new props (queued via `AppHandle::update_island`; invalid JSON rejects synchronously) and `handle.unmount()` to tear down the island, its listeners, `ResizeObserver`, and any Rune-owned `<canvas>`. `unmount()` is idempotent, and dropping the handle also unmounts it.
 - **Events out:** clone `IslandHost` into state and call `host.emit(eventType, detailJson)` or `host.emit_value(eventType, &value)` to dispatch a bubbling, composed, cancelable `CustomEvent` on `element`.
 
-See [`examples/web-react-island`](examples/web-react-island) for a complete Rust + React wrapper (`RuneIsland.tsx` and `App.tsx`).
+See [`examples/web-react-island`](examples/web-react-island) for a complete Rust + React wrapper (`RuneIsland.tsx`, `useRuneSlot.tsx`, and `App.tsx`).
+
+### Hosting DOM and React inside Rune (`El::native_view`)
+
+The reverse direction—where Rune owns layout and JavaScript fills a box—uses `NativeView` and `El::native_view`:
+
+- **Named slots:** create a slot with `NativeView::named("details-pane")`. On web, Rune writes `data-rune-slot="details-pane"` onto the slot's inner container `<div>` (an empty name stays unnamed).
+- **Discovery and lifecycle from JS:** while a Rune canvas or island is mounted, `globalThis.rune.slot(name)` returns the currently mounted container `<div>` or `null`. Whenever a named slot mounts or unmounts (including when the `El` is hidden behind `El::modal`, when the last `NativeView` clone is dropped and pruned, or when an island unmounts), Rune dispatches bubbling, composed `runeslotmount` and `runeslotunmount` `CustomEvent`s with `detail: { name }` on the app's `<canvas>` (so they bubble to the island's host element and `document`). `JsIslandHandle::unmount()` dispatches `runeslotunmount` synchronously before removing any Rune-owned `<canvas>`. In React, `useRuneSlot(name)` and `<RuneSlot name="...">` in [`examples/web-react-island/useRuneSlot.tsx`](examples/web-react-island/useRuneSlot.tsx) wrap this with `createPortal`.
+- **Focus and shortcut forwarding (`NativeView::set_forwards_keys`):** `Tab` and `Shift+Tab` cross the slot boundary through sentinels, `contenteditable` counts as a focus stop, and Rune keeps its hidden text proxy inactive while a hosted view owns the keyboard so the browser's IME runs in the hosted editor untouched. By default, other `keydown` events inside a slot stay in the hosted DOM. Call `slot.set_forwards_keys(true)` to opt a slot into forwarding unhandled `keydown` events from the bubble phase to Rune:
+  - Events where the hosted content already called `event.preventDefault()`, and IME composition events (`event.isComposing` or `event.keyCode === 229`), are never forwarded.
+  - Forwarded events run strictly through the app's `Keymap` (and, for unmodified `Escape`, open `El::on_escape` surfaces, active `El::key_layer`s, and `El::modal` dismissal)—not Rune's built-in page scrolling, default-button, or selection/paste fallbacks.
+  - Bare character-typing keys from editable targets (`input`, `textarea`, `select`, or `contenteditable`) are suppressed for `ActionScope::WindowFallback` bindings while no multi-stroke chord is pending, matching a focused Rune text input.
+  - Rune calls `event.preventDefault()` only when a binding or open surface consumes the key. Cross-origin `<iframe>` events cannot be observed.
 
 ## Two canvases while starting
 

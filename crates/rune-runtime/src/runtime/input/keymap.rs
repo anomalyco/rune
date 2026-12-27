@@ -32,6 +32,13 @@ use super::*;
         first_tried: TriedKeymapHandlers,
     },
     Dispatch(String),
+    HostedKey {
+        ev: KeyEvent,
+        physical_key: Option<crate::PhysicalKeyCode>,
+        key_base: Option<char>,
+        repeat: bool,
+        editable: bool,
+    },
 }
 
 #[doc(hidden)] pub use rune_el::runtime::keymap_cell::{KEYMAP_READ_CONTEXT, KEYMAP_READ_PENDING, KeymapCxCell};

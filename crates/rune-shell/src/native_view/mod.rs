@@ -57,6 +57,7 @@
 #[doc(hidden)] pub mod cutout;
 #[doc(hidden)] pub mod draw;
 #[doc(hidden)] pub mod focus;
+mod options;
 #[cfg(all(feature = "desktop-shell", target_os = "ios"))]
 #[doc(hidden)] pub mod ios;
 #[cfg(all(feature = "desktop-shell", any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
@@ -144,6 +145,8 @@ pub use rune_el::runtime_pods::native_view::{
     #[doc(hidden)] pub occupied: Cell<bool>,
     #[doc(hidden)] pub self_clipped: Cell<bool>,
     #[doc(hidden)] pub passes_scroll: Cell<bool>,
+    #[doc(hidden)] pub forwards_keys: Cell<bool>,
+    #[doc(hidden)] pub name: Option<Box<str>>,
 }
 
 impl crate::el::HostedNativeViewSlot for NativeViewInner {
@@ -211,16 +214,27 @@ impl NativeView {
     /// Off the main thread or on platforms without native view hosting yet, returns an unbacked
     /// slot whose [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)`.
     pub fn new() -> Self {
+        Self::new_with_name(None)
+    }
+
+    pub(super) fn new_with_name(name: Option<Box<str>>) -> Self {
         register_native_view();
         let id = NativeViewId::next();
+        let backend = Backend::new(id);
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32"))]
+        if let Some(ref slot_name) = name {
+            backend.set_slot_name(slot_name);
+        }
         Self {
             inner: Rc::new(NativeViewInner {
                 id,
-                backend: Backend::new(id),
+                backend,
                 inbox: RefCell::new(None),
                 occupied: Cell::new(false),
                 self_clipped: Cell::new(false),
                 passes_scroll: Cell::new(false),
+                forwards_keys: Cell::new(false),
+                name,
             }),
             placement: NativeViewPlacement::Above,
         }
