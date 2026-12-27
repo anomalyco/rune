@@ -76,11 +76,23 @@ fn horizontal_touch_drag_axis_drags_horizontally_and_yields_vertically_to_scroll
     assert_eq!(ups.len(), 1, "yielded drag must hear exactly one Up: {:?}", rt.state.drags);
     assert!(ups[0].3, "yielded drag Up must be cancelled: {:?}", rt.state.drags);
 
-    // 3. Tap within slop still fires on_press and non-cancelled Up.
+    // 3. Once the fling settles (tapping mid-fling catches it), a tap within slop still fires on_press and non-cancelled Up.
+    let (mut prev_y, mut still) = (list_scroll_y(&rt), 0);
+    for _ in 0..600 {
+        rt.frame(1.0 / 60.0);
+        let cur_y = list_scroll_y(&rt);
+        if (cur_y - prev_y).abs() < 1e-6 {
+            still += 1;
+            if still >= 4 { break; }
+        } else {
+            still = 0;
+            prev_y = cur_y;
+        }
+    }
     rt.state.drags.clear();
-    rt.touch(3, TouchPhase::Started, 100.0, 60.0, 1.0);
-    rt.touch(3, TouchPhase::Moved, 102.0, 61.0, 1.01);
-    rt.touch(3, TouchPhase::Ended, 102.0, 61.0, 1.02);
+    rt.touch(3, TouchPhase::Started, 100.0, 60.0, 12.0);
+    rt.touch(3, TouchPhase::Moved, 102.0, 61.0, 12.01);
+    rt.touch(3, TouchPhase::Ended, 102.0, 61.0, 12.02);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.taps, 1, "tap within slop must click");
     assert_eq!(rt.state.drags.last().map(|&(p, _, _, c)| (p, c)), Some((Phase::Up, false)));

@@ -232,7 +232,7 @@ impl Scene {
                 if has_live {
                     self.track_set_lanes(i, prop, class, value);
                 } else if !self.is_base_lanes(i, prop, value)
-                    && !self.try_set_base_lanes(i, prop, value)
+                    && !self.try_set_base_lanes(i, prop, class, value)
                 {
                     self.track_set_lanes(i, prop, class, value);
                 }
@@ -242,13 +242,13 @@ impl Scene {
                     let id = self.resting.nodes[idx].id;
                     if !self.resting.is_presented(&self.resting.nodes[idx])
                         && !self.store.has_raw(id, prop)
-                        && self.try_set_resting_base_lanes(idx, prop, value)
+                        && self.try_set_resting_base_lanes(idx, prop, class, value)
                     {
                         return;
                     }
                     let i = self.promote_resting(idx);
                     if self.sync_node_track_raw(i, prop).is_some()
-                        || !self.try_set_base_lanes(i, prop, value)
+                        || !self.try_set_base_lanes(i, prop, class, value)
                     {
                         self.track_set_lanes(i, prop, class, value);
                     }
@@ -260,10 +260,12 @@ impl Scene {
     /// Writes `OPACITY`, `RADIUS`, or `FILL` directly to active node `i`'s base storage without
     /// allocating an `AnimationStore` track. Snapshots any already-presented base visual so
     /// `presented()` stays isolated until the next `frame_at` and `paint_changed` still fires.
-    fn try_set_base_lanes(&mut self, i: usize, prop: PropId, value: &[f32]) -> bool {
+    fn try_set_base_lanes(&mut self, i: usize, prop: PropId, class: PropClass, value: &[f32]) -> bool {
         if prop == prop::OPACITY.id {
+            let id = self.nodes[i].id;
             self.nodes[i].opacity = value[0];
             self.mark_changed(i, prop);
+            self.store.record_touch(id, prop, class);
             return true;
         }
         if prop == prop::RADIUS.id || prop == prop::FILL.id {
@@ -282,14 +284,17 @@ impl Scene {
                 self.nodes[i].visual = new_vis;
             }
             self.mark_changed(i, prop);
+            self.store.record_touch(id, prop, class);
             return true;
         }
         false
     }
 
-    fn try_set_resting_base_lanes(&mut self, idx: usize, prop: PropId, value: &[f32]) -> bool {
+    fn try_set_resting_base_lanes(&mut self, idx: usize, prop: PropId, class: PropClass, value: &[f32]) -> bool {
         if prop == prop::OPACITY.id {
+            let id = self.resting.nodes[idx].id;
             self.resting.nodes[idx].opacity = value[0];
+            self.store.record_touch(id, prop, class);
             return true;
         }
         if prop == prop::RADIUS.id || prop == prop::FILL.id {
@@ -306,6 +311,7 @@ impl Scene {
                 self.visuals.release(old_vis, id);
                 self.resting.nodes[idx].visual = new_vis;
             }
+            self.store.record_touch(id, prop, class);
             return true;
         }
         false

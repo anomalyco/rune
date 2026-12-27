@@ -270,14 +270,16 @@ impl RuntimeCore {
             let newly_requested_win = first_newly_requested.or_else(|| {
                 has_virtual_inputs.then(|| self.min_virtual_focus_request(Some((&old_view, summary_ready, input_focused)))).flatten()
             }).filter(|&nr| {
-                let Some((ap, ..)) = asked.as_ref() else { return true };
                 let input_of = |p: &str| {
                     new_inputs.iter().find_map(|&j| {
                         let n = self.tree.node(j);
                         (n.path.as_str() == p).then(|| n.input.as_deref()).flatten()
                     }).or_else(|| self.commit.virtual_inputs.get(p).map(Box::as_ref))
                 };
-                !input_of(nr).zip(input_of(ap.as_str())).is_some_and(|(a, b)| a.edit.same_model(&b.edit))
+                let Some(nr_inp) = input_of(nr) else { return true };
+                let same_as = |p: &str| input_of(p).is_some_and(|b| nr_inp.edit.same_model(&b.edit));
+                let kept = self.kbd.focus.path().filter(|&p| keep_focus && input_focused && self.can_keep_focus_path(new_geom, p));
+                !asked.as_ref().is_some_and(|(ap, ..)| same_as(ap.as_str())) && !kept.is_some_and(same_as)
             });
             let has_newly_requested = newly_requested_win.is_some();
             let keep_pending_step = revalidating && !had_explicit_request && !has_newly_requested && asked.is_none() && self.kbd.pending_focus_step.is_some();

@@ -1,0 +1,1 @@
+- Fixed three regressions on `dev`: keep focus on the focused field during same-commit revalidation when two fields share one `TextEdit`, record store touches on untracked instant visual snaps so selection-group caches invalidate on opacity snaps, and restrict `map_key_with_mods` `Key::Dead` mapping to Option/Alt-only dead keys.
