@@ -43,6 +43,7 @@ pub mod linux;
 pub mod lock;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;
+mod mapped;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod metal;
 #[cfg(test)]
@@ -138,6 +139,8 @@ pub use types::{
     ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, PlaneRecycler,
     StridedByteFrame, Transfer,
 };
+pub(crate) use mapped::BytePlanesRef;
+pub use mapped::{MappedByteFrame, MappedBytes, MappedPlane};
 pub(crate) use types::Source;
 #[doc(hidden)]
 pub use types::validate_orient;

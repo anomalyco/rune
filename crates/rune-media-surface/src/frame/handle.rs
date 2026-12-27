@@ -366,7 +366,7 @@ impl VideoFrame {
     /// (`width * bytes_per_component`) for tightly packed 4:2:0 biplanar frames.
     #[must_use]
     pub fn stride_bytes(&self) -> Option<usize> {
-        self.as_strided_bytes().map(|view| view.stride_bytes)
+        self.frame.byte_planes().map(|planes| planes.strides[0])
     }
 }
 

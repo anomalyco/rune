@@ -500,10 +500,7 @@ fn byte_ring_trim_drops_unshown_to_zero_while_shown_keeps_one() {
             )
             .unwrap();
         let frame = surface.latest().expect("pushed frame");
-        #[allow(irrefutable_let_patterns)]
-        let Source::Bytes(b) = &frame.source else {
-            unreachable!();
-        };
+        let b = frame.byte_planes().expect("byte frame");
         pool.upload_frame(
             &gpu.device,
             &gpu.queue,
