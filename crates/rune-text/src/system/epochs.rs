@@ -43,6 +43,23 @@ impl TextSystem {
         self.paragraphs.clear();
     }
 
+    /// Drops cached shaped layouts when the process-wide [`crate::set_unicode_line_breaks`] switch
+    /// changed since this text system last observed it.
+    #[inline(always)]
+    pub(crate) fn follow_unicode_line_breaks(&mut self) {
+        let enabled = crate::engine::break_table::unicode_line_breaks();
+        if enabled != self.last_unicode_line_breaks {
+            self.follow_unicode_line_breaks_cold(enabled);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn follow_unicode_line_breaks_cold(&mut self, enabled: bool) {
+        self.last_unicode_line_breaks = enabled;
+        self.drop_shaped_caches();
+    }
+
     fn invalidate_for_system_fallback_caches(&mut self) {
         let prev = self.shaped_epoch;
         let next = prev.wrapping_add(1);

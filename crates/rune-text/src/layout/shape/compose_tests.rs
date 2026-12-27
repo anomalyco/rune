@@ -119,6 +119,10 @@ fn clear_bounded_drops_entries_and_shrinks_oversized_buffers() {
     assert!(arena.props.capacity() > CAP);
     assert!(scratch.cuts.capacity() > CAP);
     assert!(scratch.events.capacity() > CAP);
+    // Passes with > 32 events use the per-property heap sweep instead of `scratch.active`;
+    // reserve past CAP directly so `clear_bounded` is still verified to shrink it.
+    assert_eq!(scratch.active.capacity(), 0);
+    scratch.active.reserve(CAP + 64);
     assert!(scratch.active.capacity() > CAP);
 
     let arena_bytes_before = arena.heap_bytes();

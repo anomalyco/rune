@@ -561,7 +561,7 @@ fn lookup_tables_and_plain_ascii_scanner_match_reference() {
             11 => Some(false),
             _ if matches!(eff_lb, 3 | 5 | 6) => Some(false),
             3 => Some(eff_lb == 7),
-            6 | 10 | 7 => Some(false),
+            6 | 10 | 7 | 13 => Some(false),
             8 => Some(is_loose && eff_lb == 8),
             9 => Some(eff_lb != 9),
             _ if eff_lb == 4 => Some(false),

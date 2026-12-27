@@ -207,6 +207,8 @@ pub struct TextSystem {
     zoom_masks: atlas::glyph_emit::ZoomMaskCache,
     /// Wrapping frame counter used by inline `BrokenParagraph` zoom-in-motion bypass.
     frame_counter: u16,
+    /// Last observed process-wide `set_unicode_line_breaks` value for cache invalidation.
+    last_unicode_line_breaks: bool,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
     pub(crate) instance_id: u64,
     /// Optional pluggable host text measurer (`None` on the default Parley path).
