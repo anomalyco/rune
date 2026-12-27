@@ -503,7 +503,7 @@ impl Host {
         }
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         install_gpu(&mut self.gpu, &self.terminal_loss, &mut self.recover_wake, visible, gpu, renderer);
-        self.reset_minimized_gpu();
+        self.reset_minimized_gpu(); self.reset_hidden_surface();
         let (gpu, renderer) = self.gpu.as_mut().unwrap();
         rebuild_renderer_core(&gpu.device, renderer, target_format, self.app.rt_mut());
         #[cfg(target_os = "macos")]

@@ -177,7 +177,7 @@ impl Host {
         self.deferred_flash_close.clear();
         let window_existed = self.win.is_some();
         self.ends_app = false;
-        self.reset_minimized_gpu();
+        self.reset_minimized_gpu(); self.reset_hidden_surface();
         self.reset_frame_hold();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.recover_wake.disconnect();
@@ -321,7 +321,7 @@ impl Host {
         if let Some(window) = self.native_handle.native_window() {
             crate::window::shell_hooks::taskbar_remove_window(&window);
         }
-        self.reset_minimized_gpu();
+        self.reset_minimized_gpu(); self.reset_hidden_surface();
         self.life.finish();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -472,8 +472,10 @@ impl Host {
                 && w.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide);
             self.reset_frame_presented();
             #[cfg(target_os = "macos")]
-            if hidden_busy {
-                self.arm_macos_hidden_drawable_retire(crate::time::now());
+            {
+                let now = crate::time::now();
+                if hidden_busy { self.arm_macos_hidden_drawable_retire(now); }
+                self.note_hidden_surface_away(now);
             }
         }
         if rest_ran {

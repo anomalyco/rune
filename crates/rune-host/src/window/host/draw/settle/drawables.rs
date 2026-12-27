@@ -260,8 +260,10 @@ impl Host {
         ) {
             return;
         }
+        let now = crate::time::now();
         if l.shrink_hidden_drawable_internal(crate::window::surface::HiddenDrawableEvent::Unseen) {
-            self.arm_macos_hidden_drawable_retire(crate::time::now());
+            self.arm_macos_hidden_drawable_retire(now);
         }
+        self.note_hidden_surface_away(now);
     }
 }

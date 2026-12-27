@@ -155,6 +155,7 @@ impl Host {
                             ordered_in |= !self.life.shown() || !w.is_visible_native();
                             restored_hidden |= w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk;
                         }
+                        restored_hidden |= self.note_hidden_surface_shown();
                         self.sync_macos_panel_input();
                     }
                     if let Some(w) = &mut self.win { w.show(focus); }
@@ -174,6 +175,8 @@ impl Host {
                     self.sync_window_backdrop(true);
                 }
                 RevealEffect::Unminimize => {
+                    #[cfg(target_os = "macos")]
+                    { restored_hidden |= self.note_hidden_surface_shown(); }
                     if let Some(w) = &mut self.win {
                         #[cfg(target_os = "macos")]
                         {
@@ -215,6 +218,8 @@ impl Host {
                     if self.release_gpu_minimized.is_some() && !self.is_minimized_now() {
                         self.note_window_restored();
                     }
+                    #[cfg(target_os = "macos")]
+                    if !self.is_away_for_hidden_surface() { restored_hidden |= self.note_hidden_surface_shown(); }
                     #[cfg(target_os = "windows")]
                     if let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) {
                         let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd, false);
@@ -324,10 +329,11 @@ impl Host {
             return;
         }
         #[cfg(target_os = "macos")]
-        if self.life.shown() && let Some(w) = self.win.as_mut() {
-            let _ = w.restore_hidden_drawable_internal();
-            if w.is_minimized_native() && !w.is_panel() {
-                w.native.prime.arm_window(crate::time::now());
+        if self.life.shown() {
+            let _ = self.note_hidden_surface_shown();
+            if let Some(w) = self.win.as_mut() {
+                let _ = w.restore_hidden_drawable_internal();
+                if w.is_minimized_native() && !w.is_panel() { w.native.prime.arm_window(crate::time::now()); }
             }
         }
         let Some(w) = self.shown_win() else { return };

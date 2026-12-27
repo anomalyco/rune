@@ -242,6 +242,7 @@ impl AnyHost for Host {
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.wake_deadline(paced, settled_idle, now))
             .chain(self.minimized_gpu.deadline())
+            .chain(self.hidden_surface.deadline())
             .chain(self.retire.deadline())
             .chain(self.hidden_drawable_drain_deadline())
             .chain(self.frame_hold.deadline())

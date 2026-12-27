@@ -218,6 +218,7 @@ pub(super) struct WindowHostConfig {
     pub(super) keep_running: bool,
     pub(super) release_gpu: bool,
     pub(super) release_gpu_minimized: Option<std::time::Duration>,
+    pub(super) release_surface_hidden: Option<std::time::Duration>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) keyboard_dispatch: crate::KeyboardDispatch,
@@ -480,6 +481,7 @@ pub(super) fn finish_window_host(
             inspect_socket: prep.base.inspect_socket,
             release_gpu: cfg.release_gpu,
             release_gpu_minimized: cfg.release_gpu_minimized,
+            release_surface_hidden: cfg.release_surface_hidden,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first: cfg.cpu_first,
             keyboard_dispatch: cfg.keyboard_dispatch,

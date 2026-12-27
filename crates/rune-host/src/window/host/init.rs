@@ -127,6 +127,7 @@ impl HostWaker {
     #[doc(hidden)] pub inspect_socket: bool,
     #[doc(hidden)] pub release_gpu: bool,
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
@@ -258,6 +259,7 @@ impl Host {
             keep_running: app.keep_running,
             release_gpu: app.release_gpu,
             release_gpu_minimized: app.release_gpu_minimized,
+            release_surface_hidden: app.release_surface_hidden,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first: app.cpu_first,
             keyboard_dispatch: app.keyboard_dispatch,
@@ -429,6 +431,7 @@ impl Host {
             inspect_socket,
             release_gpu,
             release_gpu_minimized,
+            release_surface_hidden,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -650,6 +653,9 @@ impl Host {
             release_gpu_minimized,
             minimized_gpu: super::minimized_gpu::MinimizedGpu::default(),
             minimized_gpu_seq: crate::machine::Seq::new(),
+            release_surface_hidden,
+            hidden_surface: super::hidden_surface::HiddenSurface::default(),
+            hidden_surface_seq: crate::machine::Seq::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,

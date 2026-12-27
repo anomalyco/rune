@@ -306,6 +306,7 @@ fn finish_shared_host(typed: Box<dyn WindowApp>, p: SharedHostFinish) -> Host {
             inspect_socket: prep.inspect_socket,
             release_gpu: false,
             release_gpu_minimized: None,
+            release_surface_hidden: None,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first: crate::CpuFirst::Auto,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,

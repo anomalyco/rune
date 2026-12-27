@@ -128,6 +128,10 @@ impl Host {
         if self.release_gpu_minimized.is_some() && self.is_minimized_now() {
             self.note_window_minimized(crate::time::now());
         }
+        #[cfg(target_os = "macos")]
+        if self.is_minimized_now() {
+            self.note_hidden_surface_away(crate::time::now());
+        }
     }
 
     /// `Tx::set_title`: shows a title set since the window last showed one, hidden or covered

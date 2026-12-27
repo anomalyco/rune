@@ -364,7 +364,7 @@ impl Host {
             #[cfg(target_os = "macos")]
             let was_shrunk = !occluded
                 && self.life.shown()
-                && self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk);
+                && (self.hidden_surface.is_detached() || self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk));
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
                 let was_covered = self.life.covered();
                 let rest_before = self.rest;

@@ -17,6 +17,7 @@ impl Host {
     /// for lazy re-upload on restore, and triggers `maybe_trim_heap()`.
     #[doc(hidden)] pub fn release_live_gpu(&mut self) {
         self.assert_no_live_frame_texture();
+        self.reset_hidden_surface();
         if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
             // The old surface goes before the device that made it and before any replacement: a
@@ -60,7 +61,7 @@ impl Host {
                 w.native.dxgi_present.reset();
             }
             #[cfg(target_os = "macos")]
-            w.native.slot_wake.detach_surface(w.surface.as_ref());
+            { w.native.slot_wake.detach_surface(w.surface.as_ref()); w.native.present = None; }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if let Some(wp) = w.native.wayland_present.as_mut() {
                 wp.reset();
@@ -547,6 +548,14 @@ impl Host {
     #[doc(hidden)] pub fn replace_lost_surface(&mut self) -> bool {
         if let Some(mode) = self.minimized_gpu.released_mode() {
             return self.restore_minimized_gpu(mode);
+        }
+        #[cfg(target_os = "macos")]
+        if self.hidden_surface.is_detached() {
+            match self.restore_hidden_surface_for_frame() {
+                super::super::hidden_surface::RestoreOutcome::Restored => return true,
+                super::super::hidden_surface::RestoreOutcome::Deferred => return false,
+                super::super::hidden_surface::RestoreOutcome::FallbackToRecovery => {}
+            }
         }
         let lost = self.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
         #[cfg(target_os = "windows")]
