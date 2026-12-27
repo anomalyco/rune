@@ -54,9 +54,13 @@ pub mod full_faces {
     }
 
     pub fn add_font(_bytes: impl Into<Arc<[u8]>>) -> Vec<String> { Vec::new() }
+    pub fn add_font_with(_bytes: impl Into<Arc<[u8]>>, _face: rune_text_types::font_types::FontFace) -> Vec<String> { Vec::new() }
     pub fn add_static_font(_bytes: &'static [u8]) -> Vec<String> { Vec::new() }
+    pub fn add_static_font_with(_bytes: &'static [u8], _face: rune_text_types::font_types::FontFace) -> Vec<String> { Vec::new() }
     pub fn add_static_font_checked(_bytes: &'static [u8]) -> (Vec<String>, bool) { (Vec::new(), false) }
+    pub fn add_static_font_with_checked(_bytes: &'static [u8], _face: rune_text_types::font_types::FontFace) -> (Vec<String>, bool) { (Vec::new(), false) }
     pub fn add_font_checked(_bytes: Arc<[u8]>) -> (Vec<String>, bool) { (Vec::new(), false) }
+    pub fn add_font_with_checked(_bytes: Arc<[u8]>, _face: rune_text_types::font_types::FontFace) -> (Vec<String>, bool) { (Vec::new(), false) }
     pub fn arrive_one(_raw: Vec<u8>) -> (Vec<String>, bool) { (Vec::new(), false) }
     pub fn arrive(_faces: Vec<Vec<u8>>) -> Vec<String> { Vec::new() }
 }
@@ -138,8 +142,9 @@ impl Drop for ThreadLanguageGuard {
 }
 
 pub use rune_text_types::font_types::{
-    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, build_family_feature_map, build_script_map,
-    normalize_family_feature_key, normalize_feature_list, parse_script_families,
+    FamilyFeatureMap, FamilySizeAdjustMap, FontFace, ScriptFallbackMap, ScriptTag,
+    build_family_feature_map, build_script_map, normalize_family_feature_key,
+    normalize_family_size_adjust, normalize_feature_list, parse_script_families,
 };
 
 pub fn set_script_fonts<S, F>(_entries: impl IntoIterator<Item = (S, F)>)
@@ -161,3 +166,8 @@ pub fn clear_family_features() {}
 pub fn choose_family_features(_family: &str, _css: Option<&str>) {}
 pub fn choose_family_feature_list(_family: &str, _features: &[([u8; 4], u16)]) {}
 pub fn choose_all_family_features(_map: FamilyFeatureMap) {}
+
+pub fn set_family_size_adjust(_family: impl AsRef<str>, _factor: f32) {}
+pub fn clear_family_size_adjust() {}
+pub fn choose_family_size_adjust(_family: &str, _factor: Option<f32>) {}
+pub fn choose_all_family_size_adjust(_map: FamilySizeAdjustMap) {}

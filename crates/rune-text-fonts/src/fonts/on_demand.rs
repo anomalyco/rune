@@ -268,6 +268,25 @@ impl OnDemandState {
             .is_some_and(|slot| slot.has_unicode_ranges)
     }
 
+    /// Returns the merged post-load `unicode-range` restriction for `url`, or an empty `Vec` when
+    /// `url` is unknown or any rule targeting `url` is unrestricted.
+    pub fn url_unicode_ranges(&self, url: &str) -> Vec<RangeInclusive<u32>> {
+        let Some(url_idx) = self.urls.iter().position(|slot| slot.url == url) else {
+            return Vec::new();
+        };
+        let mut combined = Vec::new();
+        for rule in &self.rules {
+            if rule.url_idx != url_idx {
+                continue;
+            }
+            if rule.unicode_ranges.is_empty() {
+                return Vec::new();
+            }
+            combined.extend(rule.unicode_ranges.iter().cloned());
+        }
+        rune_text_types::font_types::normalize_unicode_ranges(combined)
+    }
+
     /// Transitions `url_idx` from `Idle` to `Loading` and returns its URL once; returns `None`
     /// when already `Loading`, `Loaded`, or `Failed`.
     pub fn mark_loading(&mut self, url_idx: usize) -> Option<String> {
@@ -418,12 +437,12 @@ pub fn set_fetcher(hook: FetchHook) {
 /// wake and redraw.
 #[doc(hidden)]
 pub fn complete_load(url: &str, bytes: Vec<u8>) -> bool {
-    let additive = {
+    let (additive, ranges) = {
         let guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-        guard.state.url_uses_additive(url)
+        (guard.state.url_uses_additive(url), guard.state.url_unicode_ranges(url))
     };
     let (families, newly_added) = if additive {
-        super::full_faces::add_font_additive_checked(Arc::from(bytes))
+        super::full_faces::add_font_additive_with_ranges_checked(Arc::from(bytes), &ranges)
     } else {
         super::full_faces::add_font_checked(Arc::from(bytes))
     };

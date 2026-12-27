@@ -10,8 +10,11 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use rune_text_types::font_types::{FontFace, normalize_unicode_ranges};
 
 use super::blob::FontBlob as Blob;
 use super::collection::{FamilyId, scan};
@@ -42,6 +45,14 @@ pub enum RegisterMode {
     Additive,
 }
 
+type FaceRanges = Option<Arc<[RangeInclusive<u32>]>>;
+
+fn pack_ranges(ranges: &[RangeInclusive<u32>]) -> FaceRanges {
+    if ranges.is_empty() { return None; }
+    let norm = normalize_unicode_ranges(ranges.iter().cloned());
+    (!norm.is_empty()).then(|| Arc::from(norm))
+}
+
 pub struct RegisteredFace {
     /// Lazily populated SipHash-1-3 digest of `blob.data()`, computed only once two or more
     /// same-length candidates collide (or a caller already hashed the bytes).
@@ -49,6 +60,7 @@ pub struct RegisteredFace {
     pub blob: Blob,
     families: Vec<String>,
     mode: RegisterMode,
+    unicode_ranges: FaceRanges,
 }
 
 #[derive(Default)]
@@ -101,9 +113,10 @@ impl Registry {
 
     /// Probes the append-only suffix `faces[start..]` under the registry lock for a live
     /// pointer-and-length hit or snapshots same-length candidates (never hashing or reading bytes).
-    fn probe_same_len_from(&self, start: usize, bytes: &[u8]) -> LengthProbe {
+    fn probe_same_len_from(&self, start: usize, bytes: &[u8], ranges: &[RangeInclusive<u32>]) -> LengthProbe {
         let mut matches = Vec::new();
         for face in &self.faces[start..] {
+            if face.unicode_ranges.as_deref().unwrap_or(&[]) != ranges { continue; }
             let data = face.blob.data();
             if data.len() != bytes.len() { continue; }
             // Both `face.blob` and `bytes` are simultaneously live immutable non-empty slices.
@@ -127,8 +140,8 @@ impl Registry {
         self.faces.iter().find(|face| face.blob.id() == id).map(|face| face.families.clone())
     }
 
-    fn push_new(&mut self, hash: Option<u64>, blob: Blob, families: Vec<String>, mode: RegisterMode) -> (Vec<String>, bool) {
-        self.faces.push(RegisteredFace { hash, blob, families: families.clone(), mode });
+    fn push_new(&mut self, hash: Option<u64>, blob: Blob, families: Vec<String>, mode: RegisterMode, unicode_ranges: FaceRanges) -> (Vec<String>, bool) {
+        self.faces.push(RegisteredFace { hash, blob, families: families.clone(), mode, unicode_ranges });
         (families, true)
     }
 
@@ -141,7 +154,7 @@ impl Registry {
         }
         let families = extract_families(raw.as_ref());
         if families.is_empty() { return (Vec::new(), false); }
-        self.push_new(hash, to_blob(raw), families, RegisterMode::Replace)
+        self.push_new(hash, to_blob(raw), families, RegisterMode::Replace, None)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -294,83 +307,93 @@ pub fn add_static_font(bytes: &'static [u8]) -> Vec<String> {
 /// rejected or already present).
 #[doc(hidden)]
 pub fn add_static_font_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
-    add_static_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Replace)
+    add_static_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Replace, None)
+}
+
+/// Registers font bytes with a [`FontFace`] descriptor (such as CSS `unicode-range`).
+/// Faces with non-empty ranges register additively so multiple subsets of one family coexist.
+pub fn add_font_with(bytes: impl Into<Arc<[u8]>>, face: FontFace) -> Vec<String> {
+    add_font_with_checked(bytes.into(), face).0
+}
+
+/// Zero-copy static-slice counterpart of [`add_font_with`].
+pub fn add_static_font_with(bytes: &'static [u8], face: FontFace) -> Vec<String> {
+    add_static_font_with_checked(bytes, face).0
+}
+
+/// Like [`add_font_with`], also returning whether the face was newly registered.
+#[doc(hidden)]
+pub fn add_font_with_checked(bytes: Arc<[u8]>, face: FontFace) -> (Vec<String>, bool) {
+    let ranges = pack_ranges(face.ranges());
+    let mode = if ranges.is_some() { RegisterMode::Additive } else { RegisterMode::Replace };
+    add_font_into(&ARRIVED, &COUNT, bytes, mode, ranges)
+}
+
+/// Like [`add_static_font_with`], also returning whether the face was newly registered.
+#[doc(hidden)]
+pub fn add_static_font_with_checked(bytes: &'static [u8], face: FontFace) -> (Vec<String>, bool) {
+    let ranges = pack_ranges(face.ranges());
+    let mode = if ranges.is_some() { RegisterMode::Additive } else { RegisterMode::Replace };
+    add_static_font_into(&ARRIVED, &COUNT, bytes, mode, ranges)
 }
 
 /// Like [`add_static_font_checked`], registering additively so multiple deferred lazy PUA
 /// subsets sharing a family, weight, and style coexist without replacing earlier subsets.
 pub fn add_static_font_additive_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
-    add_static_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Additive)
+    add_static_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Additive, None)
 }
 
-fn add_static_font_into(
-    registry: &Mutex<Registry>,
-    count: &AtomicUsize,
-    bytes: &'static [u8],
-    mode: RegisterMode,
-) -> (Vec<String>, bool) {
-    if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
-        return (Vec::new(), false);
-    }
+fn add_static_font_into(registry: &Mutex<Registry>, count: &AtomicUsize, bytes: &'static [u8], mode: RegisterMode, ranges: FaceRanges) -> (Vec<String>, bool) {
+    if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES { return (Vec::new(), false); }
     if super::woff2::is_woff2(bytes) {
-        let Some(decoded) = super::woff2::decode_woff2_for_registration(bytes, MAX_FONT_BYTES) else {
-            return (Vec::new(), false);
-        };
-        return add_sfnt_arc_into(registry, count, Arc::from(decoded), mode);
+        let Some(decoded) = super::woff2::decode_woff2_for_registration(bytes, MAX_FONT_BYTES) else { return (Vec::new(), false); };
+        return add_sfnt_arc_into(registry, count, Arc::from(decoded), mode, ranges);
     }
-    register_sfnt_into(registry, count, bytes, mode, Blob::from_static)
+    register_sfnt_into(registry, count, bytes, mode, ranges, Blob::from_static)
 }
 
 /// Like [`add_font`], also returning whether the blob was newly registered (`false` when
 /// rejected or already present).
 #[doc(hidden)]
 pub fn add_font_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
-    add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Replace)
+    add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Replace, None)
 }
 
 /// Like [`add_font_checked`], registering additively so multiple Unicode-range on-demand subsets
 /// sharing a family, weight, and style coexist without replacing earlier subsets.
 pub fn add_font_additive_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
-    add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Additive)
+    add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Additive, None)
 }
 
-fn add_font_into(
-    registry: &Mutex<Registry>,
-    count: &AtomicUsize,
-    bytes: Arc<[u8]>,
-    mode: RegisterMode,
-) -> (Vec<String>, bool) {
-    let Some(bytes) = super::woff2::decode_if_woff2(bytes, MAX_FONT_BYTES) else {
-        return (Vec::new(), false);
-    };
-    add_sfnt_arc_into(registry, count, bytes, mode)
+/// Like [`add_font_additive_checked`], keeping `ranges` as a post-load `unicode-range` restriction.
+pub fn add_font_additive_with_ranges_checked(bytes: Arc<[u8]>, ranges: &[RangeInclusive<u32>]) -> (Vec<String>, bool) {
+    add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Additive, pack_ranges(ranges))
 }
 
-fn add_sfnt_arc_into(registry: &Mutex<Registry>, count: &AtomicUsize, bytes: Arc<[u8]>, mode: RegisterMode) -> (Vec<String>, bool) {
-    register_sfnt_into(registry, count, bytes, mode, Blob::from_arc_slice)
+fn add_font_into(registry: &Mutex<Registry>, count: &AtomicUsize, bytes: Arc<[u8]>, mode: RegisterMode, ranges: FaceRanges) -> (Vec<String>, bool) {
+    let Some(bytes) = super::woff2::decode_if_woff2(bytes, MAX_FONT_BYTES) else { return (Vec::new(), false); };
+    add_sfnt_arc_into(registry, count, bytes, mode, ranges)
+}
+
+fn add_sfnt_arc_into(registry: &Mutex<Registry>, count: &AtomicUsize, bytes: Arc<[u8]>, mode: RegisterMode, ranges: FaceRanges) -> (Vec<String>, bool) {
+    register_sfnt_into(registry, count, bytes, mode, ranges, Blob::from_arc_slice)
 }
 
 /// Registers an SFNT/TTC buffer using an append-only snapshot loop so all byte comparisons,
 /// SipHash-1-3 digests, and metadata extraction execute strictly outside `registry`'s mutex.
-fn register_sfnt_into<B: AsRef<[u8]>>(
-    registry: &Mutex<Registry>,
-    count: &AtomicUsize,
-    raw: B,
-    mode: RegisterMode,
-    to_blob: fn(B) -> Blob,
-) -> (Vec<String>, bool) {
+fn register_sfnt_into<B: AsRef<[u8]>>(registry: &Mutex<Registry>, count: &AtomicUsize, raw: B, mode: RegisterMode, ranges: FaceRanges, to_blob: fn(B) -> Blob) -> (Vec<String>, bool) {
     if rune_font::face_count(raw.as_ref()).is_err() { return (Vec::new(), false); }
     let (mut seen, mut hash, mut backfill, mut families) = (SeenReg::default(), None, Vec::new(), None);
     loop {
         let candidates = {
             let mut arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
             arrived.backfill(&mut backfill);
-            match arrived.probe_same_len_from(seen.checked_len, raw.as_ref()) {
+            match arrived.probe_same_len_from(seen.checked_len, raw.as_ref(), ranges.as_deref().unwrap_or(&[])) {
                 LengthProbe::Hit(existing) => return (existing, false),
                 LengthProbe::Suffix(new_len, candidates) => {
                     seen.checked_len = new_len;
                     if candidates.is_empty() && let Some(fams) = families.take() {
-                        let res = arrived.push_new(hash, to_blob(raw), fams, mode);
+                        let res = arrived.push_new(hash, to_blob(raw), fams, mode, ranges);
                         count.store(arrived.faces.len(), Ordering::Release);
                         return res;
                     }
@@ -424,7 +447,7 @@ pub fn arrive_one(raw: Vec<u8>) -> (Vec<String>, bool) {
     let Some(blob) = decode_owned_sfnt(raw, MAX_FONT_BYTES) else {
         return (Vec::new(), false);
     };
-    register_sfnt_into(&ARRIVED, &COUNT, blob, RegisterMode::Replace, std::convert::identity)
+    register_sfnt_into(&ARRIVED, &COUNT, blob, RegisterMode::Replace, None, std::convert::identity)
 }
 
 /// Hands over a batch of faces atomically: decodes and validates each face one at a time
@@ -445,7 +468,7 @@ fn arrive_into(registry: &Mutex<Registry>, count: &AtomicUsize, faces: Vec<Vec<u
         let (new_len, candidates) = {
             let Ok(mut arrived) = registry.lock() else { return Vec::new() };
             arrived.backfill(&mut backfill);
-            match arrived.probe_same_len_from(0, blob.data()) {
+            match arrived.probe_same_len_from(0, blob.data(), &[]) {
                 LengthProbe::Hit(existing) => { push_unique(&mut names, existing); continue; }
                 LengthProbe::Suffix(new_len, candidates) => (new_len, candidates),
             }
@@ -483,7 +506,7 @@ fn arrive_into(registry: &Mutex<Registry>, count: &AtomicUsize, faces: Vec<Vec<u
         let families = extract_families(blob.data());
         if families.is_empty() { continue; }
         push_unique(&mut names, families.iter().map(String::as_str));
-        staged.push(StagedFace { face: RegisteredFace { hash, blob, families, mode: RegisterMode::Replace }, seen });
+        staged.push(StagedFace { face: RegisteredFace { hash, blob, families, mode: RegisterMode::Replace, unicode_ranges: None }, seen });
     }
     if !commit_staged_into(registry, count, staged, &mut names, &mut backfill) { return Vec::new(); }
     names
@@ -506,7 +529,7 @@ fn commit_staged_into(
             let cur_len = arrived.faces.len();
             for (i, item) in staged.iter_mut().enumerate() {
                 if item.seen.checked_len == cur_len { continue; }
-                match arrived.probe_same_len_from(item.seen.checked_len, item.face.blob.data()) {
+                match arrived.probe_same_len_from(item.seen.checked_len, item.face.blob.data(), &[]) {
                     LengthProbe::Hit(existing) => { push_unique(names, existing); keep[i] = false; }
                     LengthProbe::Suffix(new_len, candidates) => {
                         item.seen.checked_len = new_len;
@@ -559,7 +582,13 @@ impl TestFaceRegistry {
     }
 
     pub fn add_font(&self, bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
-        add_font_into(&self.registry, &self.count, bytes.into(), RegisterMode::Replace).0
+        add_font_into(&self.registry, &self.count, bytes.into(), RegisterMode::Replace, None).0
+    }
+
+    pub fn add_font_with(&self, bytes: impl Into<Arc<[u8]>>, face: FontFace) -> Vec<String> {
+        let ranges = pack_ranges(face.ranges());
+        let mode = if ranges.is_some() { RegisterMode::Additive } else { RegisterMode::Replace };
+        add_font_into(&self.registry, &self.count, bytes.into(), mode, ranges).0
     }
 
     pub fn behind(&self, ts: &FontState) -> bool {
@@ -633,7 +662,7 @@ impl FontState {
                         f.mode == RegisterMode::Replace
                             && f.families.iter().any(|name| name.eq_ignore_ascii_case("Inter"))
                     });
-                    let to_swap = slice.iter().map(|f| (f.blob.clone(), f.mode)).collect::<Vec<_>>();
+                    let to_swap = slice.iter().map(|f| (f.blob.clone(), f.mode, f.unicode_ranges.clone())).collect::<Vec<_>>();
                     (total, to_swap, replaced_inter)
                 } else {
                     (total, Vec::new(), false)
@@ -678,11 +707,11 @@ impl FontState {
             self.sync_fonts_gauge();
             return true;
         }
-        let faces: Vec<(Blob, RegisterMode)> = {
+        let faces: Vec<(Blob, RegisterMode, FaceRanges)> = {
             let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
             arrived.faces[self.faces_taken..]
                 .iter()
-                .map(|f| (f.blob.clone(), f.mode))
+                .map(|f| (f.blob.clone(), f.mode, f.unicode_ranges.clone()))
                 .collect()
         };
         if faces.is_empty() {
@@ -716,31 +745,26 @@ impl FontState {
         faces: &[Blob],
         declared: &[super::face_weights::FaceWeights],
     ) -> Vec<FamilyId> {
-        let entries: Vec<(Blob, RegisterMode)> =
-            faces.iter().map(|b| (b.clone(), RegisterMode::Replace)).collect();
+        let entries: Vec<(Blob, RegisterMode, FaceRanges)> =
+            faces.iter().map(|b| (b.clone(), RegisterMode::Replace, None)).collect();
         self.apply_faces_with(&entries, declared)
     }
 
     fn apply_faces_with(
         &mut self,
-        faces: &[(Blob, RegisterMode)],
+        faces: &[(Blob, RegisterMode, FaceRanges)],
         declared: &[super::face_weights::FaceWeights],
     ) -> Vec<FamilyId> {
         self.fallbacks.clear_color_family_cache();
         let mut added_families = Vec::new();
-        for (blob, mode) in faces {
+        for (blob, mode, ranges) in faces {
             let mut ids = match mode {
                 RegisterMode::Replace => super::face_weights::replace_blob_with(
-                    &mut self.fonts,
-                    &mut self.family_aliases,
-                    blob.clone(),
-                    declared,
+                    &mut self.fonts, &mut self.family_aliases, blob.clone(), declared,
                 ),
-                RegisterMode::Additive => super::face_weights::register_blob_with(
-                    &mut self.fonts,
-                    &mut self.family_aliases,
-                    blob.clone(),
-                    declared,
+                RegisterMode::Additive => super::face_weights::register_blob_with_ranges(
+                    &mut self.fonts, &mut self.family_aliases, blob.clone(), declared,
+                    ranges.as_deref().unwrap_or(&[]),
                 ),
             };
             rune_core::sort::small_sort_unstable_by(&mut ids, |a, b| a < b);

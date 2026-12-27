@@ -163,6 +163,25 @@ impl Tx {
         self.set_family_feature_list(family, std::iter::empty());
     }
 
+    /// Sets (or clears when `factor` is `1.0`, non-positive, or non-finite) a per-family size
+    /// adjustment multiplier (CSS `@font-face { size-adjust }`) across every window and overlay on
+    /// this thread. Glyphs from `family` (including the colour emoji font) draw and advance at
+    /// `factor` × the run's font size while the line box keeps the run's own metrics.
+    pub fn set_family_size_adjust(&mut self, family: impl AsRef<str>, factor: f32) {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let norm = crate::text::normalize_family_size_adjust(factor);
+            self.cold_mut().family_size_adjust_updates.push((key, norm));
+        }
+    }
+
+    /// Clears any per-family size adjustment registered for `family` across every window and
+    /// overlay on this thread.
+    pub fn clear_family_size_adjust(&mut self, family: impl AsRef<str>) {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            self.cold_mut().family_size_adjust_updates.push((key, None));
+        }
+    }
+
     /// Registers font bytes (TTF, OTF, TTC, or variable font) into the process-wide font
     /// collection at runtime, returning the registered family names in registration order.
     ///
@@ -201,6 +220,31 @@ impl Tx {
     /// bytes, invalidating layouts, or advancing [`rune::text::font_epoch`](crate::text::font_epoch).
     pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
         let (families, added) = crate::hooks::add_static_font_checked(bytes);
+        if added { self.cold_mut().fonts_added = true; }
+        families
+    }
+
+    /// Like [`Self::add_font`], applying a [`FontFace`](crate::FontFace) descriptor such as CSS
+    /// `@font-face { unicode-range }`. Faces with non-empty Unicode ranges register additively so
+    /// multiple builds or subsets of one family split code points by range regardless of
+    /// registration order.
+    pub fn add_font_with(
+        &mut self,
+        bytes: impl Into<std::sync::Arc<[u8]>>,
+        face: crate::text::FontFace,
+    ) -> Vec<String> {
+        let (families, added) = crate::hooks::add_font_with_checked(bytes.into(), face);
+        if added { self.cold_mut().fonts_added = true; }
+        families
+    }
+
+    /// Zero-copy static-slice counterpart of [`Self::add_font_with`].
+    pub fn add_static_font_with(
+        &mut self,
+        bytes: &'static [u8],
+        face: crate::text::FontFace,
+    ) -> Vec<String> {
+        let (families, added) = crate::hooks::add_static_font_with_checked(bytes, face);
         if added { self.cold_mut().fonts_added = true; }
         families
     }

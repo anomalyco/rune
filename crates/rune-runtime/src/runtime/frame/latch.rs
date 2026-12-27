@@ -453,6 +453,13 @@ impl RuntimeCore {
         for (tag, fam) in script_updates { self.set_script_fallback(tag, fam.as_deref()); }
         let family_feature_updates = tx.take_cold(|cold| &mut cold.family_feature_updates);
         for (family, feats) in family_feature_updates { self.set_family_feature_list(&family, feats); }
+        let family_size_adjust_updates = tx.take_cold(|cold| &mut cold.family_size_adjust_updates);
+        for (family, factor) in family_size_adjust_updates {
+            match factor {
+                Some(f) => self.set_family_size_adjust(&family, f),
+                None => self.clear_family_size_adjust(&family),
+            }
+        }
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
         if let Some(depth) = tx.take_cold(|cold| &mut cold.wide_color_depth) { self.set_wide_color_depth(depth); }
         if let Some(paused) = tx.take_cold(|cold| &mut cold.animated_images_paused) { self.set_animated_images_paused(paused); }

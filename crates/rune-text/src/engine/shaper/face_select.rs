@@ -209,10 +209,12 @@ impl AsciiCoverageCache {
                     self.entries.copy_within(0..i, 1);
                     self.entries[0] = entry;
                 }
-                return entry.has_charmap.then_some((entry.mask, entry.punct_mask));
+                let raw = entry.has_charmap.then_some((entry.mask, entry.punct_mask));
+                return if face.has_unicode_ranges() { raw.map(|m| cold::mask_ascii_cov_for_ranges(face, m)) } else { raw };
             }
         }
-        self.insert_slow(face, blob_id, face_index)
+        let raw = self.insert_slow(face, blob_id, face_index);
+        if face.has_unicode_ranges() { raw.map(|m| cold::mask_ascii_cov_for_ranges(face, m)) } else { raw }
     }
 }
 
@@ -264,7 +266,7 @@ impl FaceBucketCache {
             FirstFacePick::Slot(slot) => {
                 let entry = self.first_face.entries[usize::from(slot)].as_mut().expect("live slot");
                 let face = &entry.matched.as_ref().expect("matched face").face;
-                let hint_hit = hint.is_some_and(|h| face.blob().id() == h.blob_id && face.index() == h.index);
+                let hint_hit = !face.has_unicode_ranges() && hint.is_some_and(|h| face.blob().id() == h.blob_id && face.index() == h.index);
                 if hint_hit && punct_bits == 0 { return Some(CachedFace::Slot(slot)); }
                 let cov = if let Some(cov) = entry.cov {
                     #[cfg(test)]
@@ -279,7 +281,7 @@ impl FaceBucketCache {
                 masks_cover(cov, used_mask, punct_bits, hint_hit).then_some(CachedFace::Slot(slot))
             }
             FirstFacePick::Owned(m) => {
-                let hint_hit = hint.is_some_and(|h| m.face.blob().id() == h.blob_id && m.face.index() == h.index);
+                let hint_hit = !m.face.has_unicode_ranges() && hint.is_some_and(|h| m.face.blob().id() == h.blob_id && m.face.index() == h.index);
                 ((hint_hit && (used_mask & PUNCT_VIRTUAL_MASK) == 0)
                     || self.face_covers_ascii_or_punct(identity.1, &m.face, used_mask, hint_hit))
                     .then_some(CachedFace::Owned(SelectedFace { family: Some(m.family), face: m.face, synthesis: m.synthesis, is_emoji: false }))
@@ -405,7 +407,7 @@ fn probe_face_coverage(
         let Some(cm) = face.charmap_index().charmap(face.blob().data()) else {
             return ControlFlow::Continue(());
         };
-        cluster.coverage(&cm)
+        if face.has_unicode_ranges() { cluster.coverage_for_face(&cm, face) } else { cluster.coverage(&cm) }
     };
     let better = match best {
         None => true,

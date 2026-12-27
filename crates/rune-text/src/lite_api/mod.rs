@@ -173,7 +173,7 @@ pub use fontdb::woff2::{
     MAX_WOFF2_DECOMPRESSED_BYTES, Woff2Error, decode_woff2, decode_woff2_with_limit, is_woff2,
 };
 pub use fonts::face_weights::{self, FaceWeights, set_face_weights};
-pub use fonts::full_faces::{self, add_font, add_static_font};
+pub use fonts::full_faces::{self, add_font, add_font_with, add_static_font, add_static_font_with};
 pub use fonts::on_demand::{
     self, LazyFont, register_lazy_font, register_lazy_font_for, register_lazy_font_with,
 };
@@ -182,13 +182,16 @@ pub use fonts::system_fonts::{
     set_system_fonts, system_fonts_enabled,
 };
 pub use fonts::{
-    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, TextEmojiFallback, ThreadLanguageGuard, build_family_feature_map,
-    build_script_map, choose_all_family_features, choose_emoji_family, choose_families,
-    choose_family_feature_list, choose_family_features, choose_script_fallback,
-    choose_script_fallbacks, clear_family_features, clear_script_fonts, compare_names,
-    is_keyboard_symbol, is_pictographic, normalize_emoji_family, normalize_family_feature_key,
-    normalize_feature_list, parse_script_families, register_lazy_pua_fonts, resolved_family_of,
-    set_all_family_features, set_family_features, set_language, set_script_fonts,
+    FamilyFeatureMap, FamilySizeAdjustMap, FontFace, ScriptFallbackMap, ScriptTag,
+    TextEmojiFallback, ThreadLanguageGuard, build_family_feature_map, build_script_map,
+    choose_all_family_features, choose_all_family_size_adjust, choose_emoji_family,
+    choose_families, choose_family_feature_list, choose_family_features, choose_family_size_adjust,
+    choose_script_fallback, choose_script_fallbacks, clear_family_features,
+    clear_family_size_adjust, clear_script_fonts, compare_names, is_keyboard_symbol,
+    is_pictographic, normalize_emoji_family, normalize_family_feature_key,
+    normalize_family_size_adjust, normalize_feature_list, parse_script_families,
+    register_lazy_pua_fonts, resolved_family_of, set_all_family_features, set_family_features,
+    set_family_size_adjust, set_language, set_script_fonts,
 };
 pub use hash::{
     HangingIndent, LineLayout, Source as CaseSource, TextCase, byte_ordered, directed, elide_key,

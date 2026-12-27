@@ -270,17 +270,22 @@ impl TextSystem {
         has_ctrl: bool,
     ) -> bool {
         if has_ctrl { return false; }
-        let mut single: Option<(u64, u32, crate::fonts::blob::FontBlob)> = None;
+        let mut single: Option<(u64, u32, Option<crate::fonts::collection::FamilyId>, crate::fonts::blob::FontBlob)> = None;
         for run in &layout.shaped.runs {
             if run.font_size <= 0.0 || crate::is_hidden_size(run.font_size) { return false; }
             let f = &layout.shaped.faces[run.face_id as usize];
             match &single {
-                Some((id, idx, _)) if *id == f.blob.id() && *idx == f.index => {}
+                Some((id, idx, _, _)) if *id == f.blob.id() && *idx == f.index => {}
                 Some(_) => return false,
-                None => single = Some((f.blob.id(), f.index, f.blob.clone())),
+                None => single = Some((f.blob.id(), f.index, f.family, f.blob.clone())),
             }
         }
-        let Some((_, idx, blob)) = single else { return false };
+        let Some((_, idx, fam_id, blob)) = single else { return false };
+        if !self.font_state.family_size_adjust.is_empty()
+            && self.font_state.face_family_size_adjust(&blob, idx, fam_id).is_some()
+        {
+            return false;
+        }
         #[cfg(any(windows, test))]
         if crate::fonts::optical_scale::scale_for_font(&blob, idx).is_some() {
             return false;

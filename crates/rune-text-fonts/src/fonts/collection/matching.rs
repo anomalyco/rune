@@ -441,14 +441,36 @@ pub fn visit_matching_faces<B>(
     } else {
         None
     };
+    let has_ranged = faces.iter().any(FaceInfo::has_unicode_ranges);
     let default_attrs = Attributes::default();
+    let mut visited_default_bucket = None;
     if (winning_bucket.is_none() || attrs != default_attrs)
         && let Some(def_idx) = match_face(faces, default_attrs, synthesize_style)
     {
         let def = &faces[def_idx];
         let def_bucket = sanitized_bucket(def);
         if winning_bucket != Some(def_bucket) {
-            visit(def)?;
+            if has_ranged {
+                for face in faces {
+                    if sanitized_bucket(face) == def_bucket {
+                        visit(face)?;
+                    }
+                }
+            } else {
+                visit(def)?;
+            }
+            visited_default_bucket = Some(def_bucket);
+        }
+    }
+    // When a family splits scripts across `unicode-range` faces that differ in weight/axis range
+    // (for example a variable Latin face paired with a static Greek face), also offer remaining
+    // buckets so code points outside the winning bucket's ranges stay inside the same family.
+    if has_ranged {
+        for face in faces {
+            let b = sanitized_bucket(face);
+            if winning_bucket != Some(b) && visited_default_bucket != Some(b) {
+                visit(face)?;
+            }
         }
     }
     ControlFlow::Continue(())

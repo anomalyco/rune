@@ -397,6 +397,8 @@ impl TextSystem {
                 target: layout, engine_scratch: &mut self.engine_scratch,
                 fonts: &self.font_state.fonts, aliases: &self.font_state.family_aliases,
                 preferred_emoji: self.font_state.preferred_emoji.as_deref(),
+                family_size_adjust: &self.font_state.family_size_adjust,
+                family_size_adjust_blobs: &mut self.font_state.family_size_adjust_blobs,
             },
             &mut bufs,
             recycled_shaped,

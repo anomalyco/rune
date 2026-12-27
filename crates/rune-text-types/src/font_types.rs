@@ -243,6 +243,160 @@ pub fn family_features_map_hash(map: &FamilyFeatureMap) -> u64 {
     let v = h.finish();
     if v == 0 { 1 } else { v }
 }
+/// Per-font-family size adjustment factors (CSS `@font-face { size-adjust }`), keyed by
+/// normalized lowercase family name.
+#[doc(hidden)]
+pub type FamilySizeAdjustMap = BTreeMap<String, f32>;
+
+/// Minimum and maximum allowed per-family `size-adjust` multipliers.
+const MIN_FAMILY_SIZE_ADJUST: f32 = 0.1;
+const MAX_FAMILY_SIZE_ADJUST: f32 = 10.0;
+
+/// Normalizes a per-family `size-adjust` factor, returning `None` for unity (`~1.0`),
+/// non-finite, or non-positive values (which clear any adjustment).
+#[doc(hidden)]
+pub fn normalize_family_size_adjust(factor: f32) -> Option<f32> {
+    if factor.is_finite() && factor > 0.0 && (factor - 1.0).abs() > 1e-4 {
+        Some(factor.clamp(MIN_FAMILY_SIZE_ADJUST, MAX_FAMILY_SIZE_ADJUST))
+    } else {
+        None
+    }
+}
+
+/// Deterministic 64-bit hash of `map`, returning `0` iff `map` is empty.
+#[doc(hidden)]
+pub fn family_size_adjust_map_hash(map: &FamilySizeAdjustMap) -> u64 {
+    if map.is_empty() {
+        return 0;
+    }
+    let mut h = KeyHasher::default();
+    0x6661_6d73_697a_6501u64.hash(&mut h);
+    for (family, factor) in map {
+        family.hash(&mut h);
+        factor.to_bits().hash(&mut h);
+    }
+    let v = h.finish();
+    if v == 0 { 1 } else { v }
+}
+
+/// Combined deterministic 64-bit hash of per-family OpenType features and size adjustments.
+/// Bit-identical to [`family_features_map_hash`] whenever `size_adjust` is empty.
+#[doc(hidden)]
+pub fn combine_family_settings_hash(
+    features: &FamilyFeatureMap,
+    size_adjust: &FamilySizeAdjustMap,
+) -> u64 {
+    let fh = family_features_map_hash(features);
+    let sh = family_size_adjust_map_hash(size_adjust);
+    if sh == 0 {
+        return fh;
+    }
+    if fh == 0 {
+        return sh;
+    }
+    let mut h = KeyHasher::default();
+    fh.hash(&mut h);
+    sh.hash(&mut h);
+    let v = h.finish();
+    if v == 0 { 1 } else { v }
+}
+
+/// Normalizes inclusive Unicode code-point ranges: clamps ends to `U+10FFFF`, drops inverted
+/// ranges, sorts, and merges overlapping or adjacent intervals.
+#[doc(hidden)]
+pub fn normalize_unicode_ranges(
+    ranges: impl IntoIterator<Item = RangeInclusive<u32>>,
+) -> Vec<RangeInclusive<u32>> {
+    let mut out: Vec<RangeInclusive<u32>> = Vec::new();
+    for r in ranges {
+        let start = *r.start();
+        let end = (*r.end()).min(0x10_FFFF);
+        if start <= end {
+            out.push(start..=end);
+        }
+    }
+    if out.len() <= 1 {
+        return out;
+    }
+    out.sort_unstable_by_key(|r| (*r.start(), *r.end()));
+    let mut merged: Vec<RangeInclusive<u32>> = Vec::with_capacity(out.len());
+    for r in out {
+        if let Some(last) = merged.last_mut()
+            && *r.start() <= last.end().saturating_add(1)
+        {
+            if *r.end() > *last.end() {
+                *last = *last.start()..=*r.end();
+            }
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
+/// Returns whether `cp` lies inside sorted, non-overlapping `ranges` (always `true` when empty).
+#[doc(hidden)]
+#[inline]
+pub fn unicode_ranges_contain(ranges: &[RangeInclusive<u32>], cp: u32) -> bool {
+    if ranges.is_empty() {
+        return true;
+    }
+    if ranges.len() <= 8 {
+        return ranges.iter().any(|r| *r.start() <= cp && cp <= *r.end());
+    }
+    let idx = ranges.partition_point(|r| *r.end() < cp);
+    ranges.get(idx).is_some_and(|r| *r.start() <= cp)
+}
+
+/// Registration descriptor for a font face (matching CSS `@font-face` descriptors).
+///
+/// Pass to `Tx::add_font_with`, `App::add_font_with`, or `rune::text::add_font_with` to restrict
+/// which Unicode code points a registered face may serve. Faces registered with non-empty
+/// `unicode_ranges` are added alongside existing faces of the same family, width, style, and
+/// weight so multiple builds or subsets of one family split code points by range regardless of
+/// registration order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FontFace {
+    unicode_ranges: Vec<RangeInclusive<u32>>,
+}
+
+impl FontFace {
+    /// Creates an unrestricted face descriptor (the face serves every code point in its `cmap`).
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restricts this face to the inclusive Unicode code-point `ranges` (`0..=0x10FFFF`),
+    /// matching CSS `@font-face { unicode-range }`. Inverted ranges are ignored and overlapping
+    /// or adjacent ranges are merged. An empty list leaves the face unrestricted.
+    pub fn unicode_ranges(
+        mut self,
+        ranges: impl IntoIterator<Item = RangeInclusive<u32>>,
+    ) -> Self {
+        self.unicode_ranges = normalize_unicode_ranges(ranges);
+        self
+    }
+
+    /// Normalized inclusive Unicode code-point ranges (empty when unrestricted).
+    #[inline]
+    pub fn ranges(&self) -> &[RangeInclusive<u32>] {
+        &self.unicode_ranges
+    }
+
+    /// Whether this descriptor imposes no Unicode-range restriction.
+    #[inline]
+    pub fn is_unrestricted(&self) -> bool {
+        self.unicode_ranges.is_empty()
+    }
+
+    /// Whether `ch` is permitted by this descriptor's Unicode ranges (always `true` when empty).
+    #[inline]
+    pub fn matches_char(&self, ch: char) -> bool {
+        unicode_ranges_contain(&self.unicode_ranges, ch as u32)
+    }
+}
 /// Normalizes an optional emoji family name: trims surrounding whitespace and turns empty strings
 /// into `None`.
 #[doc(hidden)]
@@ -273,7 +427,8 @@ pub struct LazyFont {
     /// Optional italic predicate (`Some(true)` = italic only, `Some(false)` = upright only,
     /// `None` = either).
     pub italic: Option<bool>,
-    /// Optional inclusive Unicode scalar value ranges (`0..=0x10FFFF`).
+    /// Optional inclusive Unicode scalar value ranges (`0..=0x10FFFF`). Acts as both the fetch
+    /// trigger on web and the face's post-load `unicode-range` restriction (on web and native).
     pub unicode_ranges: Vec<RangeInclusive<u32>>,
 }
 

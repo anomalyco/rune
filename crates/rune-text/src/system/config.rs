@@ -14,6 +14,8 @@ use crate::fonts::default_fonts;
 use crate::fonts::face_weights;
 use crate::fonts::families::normalize_emoji_family;
 use crate::fonts::family_features::{FamilyFeatureMap, normalize_family_feature_key, normalize_feature_list};
+use crate::fonts::family_size_adjust::{FamilySizeAdjustMap, normalize_family_size_adjust};
+use rune_text_types::font_types::FontFace;
 use crate::fonts::script_fonts::{ScriptFallbackMap, ScriptTag, parse_script_families};
 use crate::fonts::system_fonts::LoadedFiles;
 use crate::{TextMeasurer, TextSystem};
@@ -22,6 +24,7 @@ use crate::{TextMeasurer, TextSystem};
 enum FontData {
     Static(&'static [u8]),
     Owned(Arc<[u8]>),
+    OwnedFace(Arc<[u8]>, FontFace),
 }
 
 /// Per-instance font and measurement configuration passed to [`TextSystem::with_config`].
@@ -59,6 +62,7 @@ pub struct FontConfig {
     emoji_family: Option<String>,
     script_fallbacks: ScriptFallbackMap,
     family_features: FamilyFeatureMap,
+    family_size_adjust: FamilySizeAdjustMap,
     language: Option<Language>,
     measurer: Option<Rc<dyn TextMeasurer>>,
 }
@@ -81,6 +85,7 @@ impl fmt::Debug for FontConfig {
             .field("emoji_family", &self.emoji_family)
             .field("script_fallbacks", &self.script_fallbacks)
             .field("family_features", &self.family_features)
+            .field("family_size_adjust", &self.family_size_adjust)
             .field("language", &self.language)
             .field("has_measurer", &self.measurer.is_some())
             .finish()
@@ -102,6 +107,7 @@ impl FontConfig {
             emoji_family: None,
             script_fallbacks: ScriptFallbackMap::new(),
             family_features: FamilyFeatureMap::new(),
+            family_size_adjust: FamilySizeAdjustMap::new(),
             language: None,
             measurer: None,
         }
@@ -202,6 +208,25 @@ impl FontConfig {
         self
     }
 
+    /// Appends owned font bytes with a [`FontFace`] descriptor (such as CSS `unicode-range`).
+    pub fn with_font_face(mut self, bytes: impl Into<Arc<[u8]>>, face: FontFace) -> Self {
+        self.fonts.push(FontData::OwnedFace(bytes.into(), face));
+        self
+    }
+
+    /// Registers a per-family size adjustment multiplier (CSS `@font-face { size-adjust }`) for
+    /// `family` on this instance (including colour emoji fonts). Passing `1.0`, a non-positive, or
+    /// a non-finite value clears any earlier adjustment for `family`.
+    pub fn family_size_adjust(mut self, family: impl AsRef<str>, factor: f32) -> Self {
+        if let Some(key) = normalize_family_feature_key(family.as_ref()) {
+            match normalize_family_size_adjust(factor) {
+                Some(val) => { self.family_size_adjust.insert(key, val); }
+                None => { self.family_size_adjust.remove(&key); }
+            }
+        }
+        self
+    }
+
     /// Sets the BCP 47 shaping/fallback language tag for this instance (e.g. `"ja"`, `"zh-Hans"`).
     /// Unparseable tags are ignored.
     pub fn language(mut self, tag: impl AsRef<str>) -> Self {
@@ -259,6 +284,14 @@ impl TextSystem {
                     let blob = Blob::from_arc_slice(Arc::clone(arc));
                     face_weights::register_blob(&mut collection, &mut family_aliases, blob, arc.as_ref())
                 }
+                FontData::OwnedFace(arc, face) => {
+                    match crate::fonts::woff2::decode_if_woff2(Arc::clone(arc), crate::fonts::full_faces::MAX_FONT_BYTES) {
+                        Some(decoded) => face_weights::register_blob_normalized_with_ranges(
+                            &mut collection, &mut family_aliases, Blob::from_arc_slice(decoded), face.ranges(),
+                        ),
+                        None => Vec::new(),
+                    }
+                }
             };
             rune_core::sort::small_sort_unstable_by(&mut added, |a, b| a < b);
             registered.extend(added);
@@ -289,6 +322,7 @@ impl TextSystem {
             config.system_fonts,
             config.script_fallbacks,
             config.family_features,
+            config.family_size_adjust,
             config.language,
             config.emoji_family,
             config.measurer,
@@ -330,10 +364,76 @@ impl TextSystem {
         names
     }
 
+    /// Like [`Self::add_font_bytes`], applying a [`FontFace`] descriptor (such as CSS
+    /// `unicode-range`).
+    #[inline]
+    pub fn add_font_bytes_with(&mut self, bytes: impl Into<Arc<[u8]>>, face: FontFace) -> Vec<String> {
+        self.add_font_bytes_with_inner(bytes.into(), face)
+    }
+
+    /// Like [`Self::add_static_font_bytes`], applying a [`FontFace`] descriptor (such as CSS
+    /// `unicode-range`).
+    pub fn add_static_font_bytes_with(&mut self, bytes: &'static [u8], face: FontFace) -> Vec<String> {
+        let names = self.font_state.add_static_font_bytes_with((&self.sans, &self.mono), bytes, face.ranges());
+        self.flush_font_effects();
+        names
+    }
+
     fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
         let names = self.font_state.add_font_bytes_inner((&self.sans, &self.mono), bytes);
         self.flush_font_effects();
         names
+    }
+
+    fn add_font_bytes_with_inner(&mut self, bytes: Arc<[u8]>, face: FontFace) -> Vec<String> {
+        let names = self.font_state.add_font_bytes_with_inner((&self.sans, &self.mono), bytes, face.ranges());
+        self.flush_font_effects();
+        names
+    }
+
+    /// Sets (or clears when `factor` is `1.0`, non-positive, or non-finite) the per-family size
+    /// adjustment multiplier for `family` on this text system (including colour emoji fonts).
+    /// Returns `true` iff the registered adjustment changed.
+    #[inline]
+    pub fn set_family_size_adjust(&mut self, family: impl AsRef<str>, factor: f32) -> bool {
+        let changed = self.font_state.set_family_size_adjust(family, factor);
+        if changed { self.flush_font_effects(); }
+        changed
+    }
+
+    /// Clears any registered size adjustment for `family` on this text system.
+    #[inline]
+    pub fn clear_family_size_adjust(&mut self, family: impl AsRef<str>) -> bool {
+        let changed = self.font_state.clear_family_size_adjust(family);
+        if changed { self.flush_font_effects(); }
+        changed
+    }
+
+    /// Clears all per-family size adjustments on this text system.
+    #[inline]
+    pub fn clear_all_family_size_adjust(&mut self) -> bool {
+        let changed = self.font_state.clear_all_family_size_adjust();
+        if changed { self.flush_font_effects(); }
+        changed
+    }
+
+    /// Registered size adjustment multiplier for `family`, or `None` when unadjusted (`1.0`).
+    #[inline]
+    pub fn family_size_adjust(&self, family: impl AsRef<str>) -> Option<f32> {
+        self.font_state.family_size_adjust(family)
+    }
+
+    /// All registered per-family size adjustments on this text system.
+    #[doc(hidden)]
+    #[inline]
+    pub fn family_size_adjust_map(&self) -> &FamilySizeAdjustMap {
+        self.font_state.family_size_adjust_map()
+    }
+
+    #[inline]
+    pub(crate) fn apply_family_size_adjust(&mut self, map: &FamilySizeAdjustMap) {
+        self.font_state.apply_family_size_adjust(map);
+        self.flush_font_effects();
     }
 
     /// Whether this `TextSystem` was built isolated via [`Self::with_config`].

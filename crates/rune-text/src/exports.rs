@@ -86,9 +86,22 @@ pub use crate::fonts::family_features::normalize_feature_list;
 pub use crate::fonts::family_features::set_all_family_features;
 pub use crate::fonts::family_features::set_family_features;
 #[doc(hidden)]
+pub use crate::fonts::family_size_adjust::FamilySizeAdjustMap;
+#[doc(hidden)]
+pub use crate::fonts::family_size_adjust::choose_all_family_size_adjust;
+#[doc(hidden)]
+pub use crate::fonts::family_size_adjust::choose_family_size_adjust;
+pub use crate::fonts::family_size_adjust::clear_family_size_adjust;
+#[doc(hidden)]
+pub use crate::fonts::family_size_adjust::normalize_family_size_adjust;
+pub use crate::fonts::family_size_adjust::set_family_size_adjust;
+#[doc(hidden)]
 pub use crate::fonts::full_faces;
 pub use crate::fonts::full_faces::add_font;
+pub use crate::fonts::full_faces::add_font_with;
 pub use crate::fonts::full_faces::add_static_font;
+pub use crate::fonts::full_faces::add_static_font_with;
+pub use rune_text_types::font_types::FontFace;
 #[doc(hidden)]
 pub use crate::fonts::language::ThreadLanguageGuard;
 pub use crate::fonts::language::set_language;

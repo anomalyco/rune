@@ -186,7 +186,7 @@ fn first_face_slot_covers(
 ) -> bool {
     let face = &ff.matched_at(slot).face;
     let punct_bits = scan_punct_bits(used_mask);
-    let hint_hit = hint.is_some_and(|h| face.blob().id() == h.blob_id && face.index() == h.index);
+    let hint_hit = !face.has_unicode_ranges() && hint.is_some_and(|h| face.blob().id() == h.blob_id && face.index() == h.index);
     if hint_hit && punct_bits == 0 {
         return true;
     }

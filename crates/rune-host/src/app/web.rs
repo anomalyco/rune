@@ -155,20 +155,31 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn report_font_load_error(url: &str, e: impl std::fmt::Display) {
+    let msg = format!("font {url}: {e}");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Image,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+        None,
+        &msg,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn load_font_url(fonts: &mut &'static [&'static [u8]], url: &str) {
     match crate::image::font_file(url) {
         Ok(bytes) => *fonts = with_font(fonts, bytes),
-        Err(e) => {
-            let msg = format!("font {url}: {e}");
-            eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Image,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
-                None,
-                &msg,
-            );
-        }
+        Err(e) => report_font_load_error(url, e),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_font_url_with(url: &str, face: crate::text::FontFace) {
+    match crate::image::font_file(url) {
+        Ok(bytes) => { let _ = crate::text::add_font_with(bytes, face); }
+        Err(e) => report_font_load_error(url, e),
     }
 }
 
@@ -430,8 +441,9 @@ impl<S: 'static> App<S> {
     }
 
     /// Registers a configured [`LazyFont`](crate::LazyFont) (family, URL, optional weight,
-    /// italic, and Unicode-range predicates) for on-demand fetching on web. On native it
-    /// behaves like [`Self::font_url`].
+    /// italic, and Unicode-range predicates) for on-demand fetching on web. Non-empty
+    /// `unicode_ranges` also restrict face selection after the font loads. On native it loads
+    /// eagerly and preserves any `unicode_ranges` restriction.
     pub fn font_url_on_demand_with(self, font: crate::text::LazyFont) -> Self {
         #[cfg(target_arch = "wasm32")]
         {
@@ -443,9 +455,14 @@ impl<S: 'static> App<S> {
         {
             let url = font.url.trim();
             if url.is_empty() {
-                self
-            } else {
+                return self;
+            }
+            let face = crate::text::FontFace::new().unicode_ranges(font.unicode_ranges);
+            if face.is_unrestricted() {
                 self.font_url(url)
+            } else {
+                load_font_url_with(url, face);
+                self
             }
         }
     }

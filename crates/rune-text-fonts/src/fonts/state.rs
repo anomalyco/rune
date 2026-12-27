@@ -12,11 +12,12 @@ use rune_text_types::engine_types::Variation;
 
 pub use super::active_ids::ActiveFamilyIdCache;
 use super::aliases::FamilyAliases;
-use super::blob::FontBlob as Blob;
+mod local_fonts;
 use super::collection::{FamilyId, FontCollection as Collection, MatchedFace};
 use super::css::FontFamilyName;
 use super::face_weights;
 use super::family_features::FamilyFeatureMap;
+use super::family_size_adjust::FamilySizeAdjustMap;
 use super::hidden_axes::hidden_axes;
 use super::lazy_pua::LazyPuaState;
 use super::locale::{
@@ -136,6 +137,12 @@ pub struct FontState {
         FxHashMap<(Family, u32, bool), Option<Rc<[([u8; 4], u16)]>>>,
     /// Resolved font face `(blob_id, face_index)` -> per-family default OpenType features cache.
     pub family_feature_blobs: FxHashMap<(u64, u32), Option<Rc<[([u8; 4], u16)]>>>,
+    /// Per-font-family size adjustment multipliers (`set_family_size_adjust`).
+    pub family_size_adjust: FamilySizeAdjustMap,
+    /// The `set_family_size_adjust` epoch this text system last followed.
+    pub family_size_adjust_epoch: u64,
+    /// Resolved font face `(blob_id, face_index)` -> per-family size adjustment cache.
+    pub family_size_adjust_blobs: FxHashMap<(u64, u32), Option<f32>>,
     /// The installed math families, once a text has needed them.
     pub math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),
@@ -242,6 +249,9 @@ impl FontState {
             family_features_epoch: 0,
             primary_family_features: Default::default(),
             family_feature_blobs: Default::default(),
+            family_size_adjust: std::collections::BTreeMap::new(),
+            family_size_adjust_epoch: 0,
+            family_size_adjust_blobs: Default::default(),
             math: None,
             mono_scripts: None,
             system_mono: None,
@@ -304,6 +314,7 @@ impl FontState {
         self.primary_extents.clear();
         self.primary_family_features.clear();
         self.family_feature_blobs.clear();
+        self.family_size_adjust_blobs.clear();
     }
 
     pub fn release_primary_caches(&mut self) {
@@ -314,6 +325,7 @@ impl FontState {
         self.primary_extents_sys_mono = Vec::new();
         self.primary_family_features = Default::default();
         self.family_feature_blobs = Default::default();
+        self.family_size_adjust_blobs = Default::default();
         self.active_ids.clear();
         self.loaded_family_ids = (0, 0, None);
         self.sync_fonts_gauge();
@@ -682,55 +694,7 @@ impl FontState {
         first
     }
 
-    pub fn add_static_font_bytes(
-        &mut self,
-        slot: (&str, &str),
-        bytes: &'static [u8],
-    ) -> Vec<String> {
-        let Some(blob) = super::woff2::normalize_static_font(bytes) else {
-            return Vec::new();
-        };
-        self.register_local_blob(slot, blob)
-    }
 
-    pub fn add_font_bytes_inner(
-        &mut self,
-        slot: (&str, &str),
-        bytes: Arc<[u8]>,
-    ) -> Vec<String> {
-        let Some(arc) = super::woff2::decode_if_woff2(bytes, super::full_faces::MAX_FONT_BYTES)
-        else {
-            return Vec::new();
-        };
-        self.register_local_blob(slot, Blob::from_arc_slice(arc))
-    }
-
-    fn register_local_blob(&mut self, slot: (&str, &str), blob: Blob) -> Vec<String> {
-        let ids =
-            face_weights::register_blob_normalized(&mut self.fonts, &mut self.family_aliases, blob);
-        let mut names = Vec::with_capacity(ids.len());
-        for id in ids {
-            if !self.fallbacks.own_families.contains(&id) {
-                self.fallbacks.own_families.push(id);
-            }
-            if let Some(name) = self.fonts.family_name(id) {
-                let owned = name.to_string();
-                if !names.contains(&owned) {
-                    names.push(owned);
-                }
-            }
-        }
-        if !names.is_empty() {
-            if let Some(shared) = &self.shared_fonts {
-                shared.bump_mutation_epoch();
-            }
-            self.fallbacks.clear_color_family_cache();
-            self.sync_cjk_fallbacks(slot);
-            self.drop_shaped();
-            self.sync_fonts_gauge();
-        }
-        names
-    }
 
     fn primary_extents_bytes(&self) -> usize {
         let map = self.primary_extents.capacity().saturating_mul(

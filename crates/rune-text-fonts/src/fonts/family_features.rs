@@ -371,7 +371,7 @@ impl FontState {
         if !changed {
             return false;
         }
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         if !self.isolated {
             measure_scope::note_family_features(&self.family_features);
         }
@@ -393,7 +393,7 @@ impl FontState {
             return false;
         }
         self.family_features.clear();
-        self.family_features_hash = 0;
+        self.refresh_family_settings_hash();
         if !self.isolated {
             measure_scope::note_family_features(&self.family_features);
         }
@@ -413,7 +413,7 @@ impl FontState {
             return false;
         }
         self.family_features = next;
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         if !self.isolated {
             measure_scope::note_family_features(&self.family_features);
         }
@@ -443,7 +443,7 @@ impl FontState {
             return;
         }
         self.family_features = map.clone();
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         self.drop_shaped();
     }
 
@@ -469,7 +469,7 @@ impl FontState {
             return false;
         }
         self.family_features = map;
-        self.family_features_hash = family_features_map_hash(&self.family_features);
+        self.refresh_family_settings_hash();
         self.drop_shaped();
         true
     }

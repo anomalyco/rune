@@ -24,6 +24,7 @@ use super::geom::{ZBand, point_in_rect, sanitize_coord, sanitize_dim, sanitize_s
     #[doc(hidden)] pub emoji_family: Option<String>,
     #[doc(hidden)] pub script_fallbacks: crate::text::ScriptFallbackMap,
     #[doc(hidden)] pub family_features: crate::text::FamilyFeatureMap,
+    #[doc(hidden)] pub family_size_adjust: crate::text::FamilySizeAdjustMap,
     #[doc(hidden)] pub font_smoothing: crate::FontSmoothing,
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
@@ -40,6 +41,7 @@ impl Default for WebOverlayDefaults {
             emoji_family: None,
             script_fallbacks: Default::default(),
             family_features: Default::default(),
+            family_size_adjust: Default::default(),
             font_smoothing: crate::FontSmoothing::default(),
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::default(),
@@ -211,6 +213,9 @@ fn prepare_overlay_core(
     }
     if core_cfg.family_features.is_empty() {
         core_cfg.family_features = defaults.family_features.clone();
+    }
+    if core_cfg.family_size_adjust.is_empty() {
+        core_cfg.family_size_adjust = defaults.family_size_adjust.clone();
     }
     core_cfg.font_smoothing = overrides.font_smoothing.unwrap_or(defaults.font_smoothing);
     core_cfg.wheel_glide = overrides.wheel_glide.unwrap_or(defaults.wheel_glide);

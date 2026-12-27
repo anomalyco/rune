@@ -180,6 +180,8 @@ pub(super) struct BuildTargets<'a> {
     pub(super) fonts: &'a Collection,
     pub(super) aliases: &'a FamilyAliases,
     pub(super) preferred_emoji: Option<&'a str>,
+    pub(super) family_size_adjust: &'a crate::fonts::family_size_adjust::FamilySizeAdjustMap,
+    pub(super) family_size_adjust_blobs: &'a mut rune_core::HashMap<(u64, u32), Option<f32>>,
 }
 
 pub(super) struct BuildBuffers<'a> {
@@ -300,7 +302,7 @@ pub(super) fn run_build_pass(
                     },
                 )
             }));
-        let shaped = crate::fonts::web_fallback::with_platform_family_scope_routed(
+        let mut shaped = crate::fonts::web_fallback::with_platform_family_scope_routed(
             ctx.text, ctx.sans, ctx.mono, ctx.mono_style, ctx.spec.spans,
             &ctx.scratch.resolved_styles.families, emoji_routed, sys.preferred_emoji,
             ctx.selected_emoji_sans, ctx.selected_emoji_mono,
@@ -311,6 +313,18 @@ pub(super) fn run_build_pass(
             },
         );
         **final_certified_ascii = sys.engine_scratch.shaper.take_last_certified_ascii_table();
+        if !sys.family_size_adjust.is_empty()
+            && apply_family_size_adjust(
+                &mut shaped,
+                sys.fonts,
+                sys.aliases,
+                sys.family_size_adjust,
+                sys.family_size_adjust_blobs,
+            )
+        {
+            sys.engine_scratch.shaper.clear_last_ascii_table();
+            **final_certified_ascii = None;
+        }
         line_break::break_new(
             sys.engine_scratch, sys.target, shaped, ctx.spec.content, ctx.spec.blocks,
             ctx.spec.code_block, ctx.spec.text_indent, ctx.spec.hanging_indent,
@@ -431,8 +445,61 @@ fn build_correction_pass(
         target, engine_scratch: &mut sys.engine_scratch,
         fonts: &sys.font_state.fonts, aliases: &sys.font_state.family_aliases,
         preferred_emoji: sys.font_state.preferred_emoji.as_deref(),
+        family_size_adjust: &sys.font_state.family_size_adjust,
+        family_size_adjust_blobs: &mut sys.font_state.family_size_adjust_blobs,
     };
     run_build_pass(ctx, &mut targets, bufs, None, pass);
+}
+
+/// Scales runs resolved to a family with a registered `size-adjust` multiplier (glyph draw size,
+/// offsets, and advances) while leaving `span_metrics` untouched so the line box keeps the run's
+/// own unadjusted metrics.
+#[cold]
+#[inline(never)]
+fn apply_family_size_adjust(
+    shaped: &mut Arc<crate::ShapedParagraph>,
+    fonts: &Collection,
+    aliases: &FamilyAliases,
+    map: &crate::fonts::family_size_adjust::FamilySizeAdjustMap,
+    cache: &mut rune_core::HashMap<(u64, u32), Option<f32>>,
+) -> bool {
+    let Some(para) = Arc::get_mut(shaped) else {
+        return false;
+    };
+    let mut changed = false;
+    for run in &mut para.runs {
+        if run.font_size <= 0.0 || crate::is_hidden_size(run.font_size) {
+            continue;
+        }
+        let face = &para.faces[run.face_id as usize];
+        let Some(factor) = crate::fonts::family_size_adjust::resolve_face_size_adjust(
+            map, aliases, fonts, &face.blob, face.index, face.family, cache,
+        ) else {
+            continue;
+        };
+        changed = true;
+        run.font_size *= factor;
+        for g in &mut para.glyphs[run.glyph_start as usize..run.glyph_end as usize] {
+            g.x *= factor;
+            g.y *= factor;
+            g.advance *= factor;
+        }
+        let mut run_adv = 0.0_f32;
+        for c in &mut para.clusters[run.cluster_start as usize..run.cluster_end as usize] {
+            c.advance *= factor;
+            run_adv += c.advance;
+        }
+        run.advance = run_adv;
+        if let Some(rare) = para.rare.as_deref_mut() {
+            let cr = run.cluster_start..run.cluster_end;
+            for (ci, adv) in &mut rare.ligature_advances {
+                if cr.contains(ci) {
+                    *adv *= factor;
+                }
+            }
+        }
+    }
+    changed
 }
 
 #[inline(never)]

@@ -15,7 +15,7 @@ use rune_paint::atlas::FillDriftSource;
 use super::atlas::{Atlas, GlyphQuad};
 use super::dynicon::DynamicIconCache;
 use super::engine::BrokenParagraph;
-use super::fonts::{FamilyFeatureMap, ScriptFallbackMap, ScriptTag, TextEmojiFallback};
+use super::fonts::{FamilyFeatureMap, FamilySizeAdjustMap, FontFace, ScriptFallbackMap, ScriptTag, TextEmojiFallback};
 use super::layout::{CachedElision, LayoutId};
 use super::locales::Language;
 use super::measurer::TextMeasurer;
@@ -32,6 +32,7 @@ pub struct FontConfig {
     emoji_family: Option<String>,
     script_fallbacks: ScriptFallbackMap,
     family_features: FamilyFeatureMap,
+    family_size_adjust: FamilySizeAdjustMap,
     language: Option<Language>,
     measurer: Option<Rc<dyn TextMeasurer>>,
 }
@@ -51,6 +52,7 @@ impl FontConfig {
     pub fn new() -> Self { Self::default() }
     pub fn fonts(self, _fonts: &[&'static [u8]]) -> Self { self }
     pub fn with_font(self, _bytes: impl Into<Arc<[u8]>>) -> Self { self }
+    pub fn with_font_face(self, _bytes: impl Into<Arc<[u8]>>, _face: FontFace) -> Self { self }
     pub fn lazy_pua_fonts(self, _fonts: &[&'static [u8]]) -> Self { self }
     pub fn bundled_fonts(self, _enabled: bool) -> Self { self }
     pub fn families(mut self, sans: impl Into<String>, mono: impl Into<String>) -> Self {
@@ -87,6 +89,15 @@ impl FontConfig {
         }
         self
     }
+    pub fn family_size_adjust(mut self, family: impl AsRef<str>, factor: f32) -> Self {
+        if let Some(key) = super::fonts::normalize_family_feature_key(family.as_ref()) {
+            match super::fonts::normalize_family_size_adjust(factor) {
+                Some(val) => { self.family_size_adjust.insert(key, val); }
+                None => { self.family_size_adjust.remove(&key); }
+            }
+        }
+        self
+    }
     pub fn language(mut self, tag: impl AsRef<str>) -> Self {
         self.language = Language::parse(tag.as_ref()).ok();
         self
@@ -118,6 +129,7 @@ pub struct TextSystem {
     language: Option<Language>,
     script_fallbacks: ScriptFallbackMap,
     family_features: FamilyFeatureMap,
+    family_size_adjust: FamilySizeAdjustMap,
     subpixel: SubpixelOrder,
     apple_pipeline: ApplePipeline,
     outline_gliding: bool,
@@ -157,6 +169,7 @@ impl TextSystem {
             language: None,
             script_fallbacks: ScriptFallbackMap::new(),
             family_features: FamilyFeatureMap::new(),
+            family_size_adjust: FamilySizeAdjustMap::new(),
             subpixel: SubpixelOrder::Flat,
             apple_pipeline: ApplePipeline::UNSMOOTHED,
             outline_gliding: false,
@@ -179,6 +192,7 @@ impl TextSystem {
         ts.emoji = config.emoji_family;
         ts.script_fallbacks = config.script_fallbacks;
         ts.family_features = config.family_features;
+        ts.family_size_adjust = config.family_size_adjust;
         ts.language = config.language;
         ts.measurer = config.measurer;
         ts
@@ -187,7 +201,9 @@ impl TextSystem {
     pub fn for_window(fonts: &[&'static [u8]], families: (&str, &str)) -> Self { Self::new(fonts, families) }
     pub fn for_child_surface() -> Self { Self::default() }
     pub fn add_font_bytes(&mut self, _bytes: impl Into<Arc<[u8]>>) -> Vec<String> { Vec::new() }
+    pub fn add_font_bytes_with(&mut self, _bytes: impl Into<Arc<[u8]>>, _face: FontFace) -> Vec<String> { Vec::new() }
     pub fn add_static_font_bytes(&mut self, _bytes: &'static [u8]) -> Vec<String> { Vec::new() }
+    pub fn add_static_font_bytes_with(&mut self, _bytes: &'static [u8], _face: FontFace) -> Vec<String> { Vec::new() }
     pub fn is_isolated(&self) -> bool { self.isolated }
     pub fn system_fonts_allowed(&self) -> bool {
         self.system_fonts.unwrap_or_else(super::fonts::system_fonts::system_fonts_enabled)
@@ -316,6 +332,26 @@ impl TextSystem {
             .map_or(&[], Vec::as_slice)
     }
     pub fn family_features_map(&self) -> &FamilyFeatureMap { &self.family_features }
+
+    pub fn set_family_size_adjust(&mut self, family: impl AsRef<str>, factor: f32) -> bool {
+        let Some(key) = super::fonts::normalize_family_feature_key(family.as_ref()) else { return false };
+        match super::fonts::normalize_family_size_adjust(factor) {
+            None => self.family_size_adjust.remove(&key).is_some(),
+            Some(val) => self.family_size_adjust.insert(key, val).map(f32::to_bits) != Some(val.to_bits()),
+        }
+    }
+    pub fn clear_family_size_adjust(&mut self, family: impl AsRef<str>) -> bool {
+        super::fonts::normalize_family_feature_key(family.as_ref()).is_some_and(|k| self.family_size_adjust.remove(&k).is_some())
+    }
+    pub fn clear_all_family_size_adjust(&mut self) -> bool {
+        let had = !self.family_size_adjust.is_empty();
+        self.family_size_adjust.clear();
+        had
+    }
+    pub fn family_size_adjust(&self, family: impl AsRef<str>) -> Option<f32> {
+        super::fonts::normalize_family_feature_key(family.as_ref()).and_then(|k| self.family_size_adjust.get(&k).copied())
+    }
+    pub fn family_size_adjust_map(&self) -> &FamilySizeAdjustMap { &self.family_size_adjust }
 
     pub fn set_async_fallback_waker(&mut self, _waker: Option<Arc<dyn Fn() + Send + Sync>>) {}
     pub fn async_fallbacks_enabled(&self) -> bool { false }

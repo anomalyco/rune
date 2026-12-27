@@ -176,6 +176,15 @@ pub fn register_blob_normalized(
     register_blob_with(collection, aliases, blob, declared_snapshot())
 }
 
+pub fn register_blob_normalized_with_ranges(
+    collection: &mut FontCollection,
+    aliases: &mut super::aliases::FamilyAliases,
+    blob: FontBlob,
+    ranges: &[std::ops::RangeInclusive<u32>],
+) -> Vec<FamilyId> {
+    register_blob_with_ranges(collection, aliases, blob, declared_snapshot(), ranges)
+}
+
 pub fn replace_blob_with(
     collection: &mut FontCollection,
     aliases: &mut super::aliases::FamilyAliases,
@@ -205,6 +214,16 @@ pub fn register_blob_with(
     blob: FontBlob,
     faces: &[FaceWeights],
 ) -> Vec<FamilyId> {
+    register_blob_with_ranges(collection, aliases, blob, faces, &[])
+}
+
+pub fn register_blob_with_ranges(
+    collection: &mut FontCollection,
+    aliases: &mut super::aliases::FamilyAliases,
+    blob: FontBlob,
+    faces: &[FaceWeights],
+    ranges: &[std::ops::RangeInclusive<u32>],
+) -> Vec<FamilyId> {
     let override_weight = if faces.is_empty() {
         None
     } else {
@@ -217,7 +236,7 @@ pub fn register_blob_with(
         weight: Some(weight),
         ..Default::default()
     });
-    let added = collection.register_fonts(blob.clone(), info);
+    let added = collection.register_fonts_with_ranges(blob.clone(), info, ranges);
     aliases.record_faces(collection, blob.as_ref(), &added);
     unique_family_ids(added)
 }

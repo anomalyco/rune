@@ -120,6 +120,7 @@ impl RuntimeCore {
             emoji_family,
             script_fallbacks,
             family_features,
+            family_size_adjust,
             lazy_pua_fonts,
             max_native_materials,
             blur_policy,
@@ -159,6 +160,9 @@ impl RuntimeCore {
         }
         if !family_features.is_empty() {
             self.set_family_features_map(family_features);
+        }
+        if !family_size_adjust.is_empty() {
+            self.set_family_size_adjust_map(family_size_adjust);
         }
         for batch in lazy_pua_fonts {
             crate::text::register_lazy_pua_fonts(batch);

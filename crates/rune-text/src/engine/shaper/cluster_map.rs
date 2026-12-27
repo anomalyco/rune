@@ -136,8 +136,19 @@ impl GraphemeCluster {
     }
 
     /// Evaluates font coverage over original, composed (NFC), and decomposed (NFD) forms.
+    #[inline]
     pub fn coverage(&self, charmap: &Charmap<'_>) -> Coverage {
-        let map = |ch: char| charmap.map(ch).is_some_and(|g| g != 0);
+        self.coverage_with(charmap, |_| true)
+    }
+
+    /// Like [`Self::coverage`], also enforcing `face`'s CSS `unicode-range` restriction.
+    #[inline]
+    pub fn coverage_for_face(&self, charmap: &Charmap<'_>, face: &FaceInfo) -> Coverage {
+        self.coverage_with(charmap, |ch| face.allows_char(ch))
+    }
+
+    fn coverage_with(&self, charmap: &Charmap<'_>, allow: impl Fn(char) -> bool) -> Coverage {
+        let map = |ch: char| allow(ch) && charmap.map(ch).is_some_and(|g| g != 0);
         if self.force_normalize && self.chars.len() == 2 {
             if let Some(comp) = compose_canonical(self.chars[0].0, self.chars[1].0) {
                 if map(comp) {
@@ -166,7 +177,7 @@ impl GraphemeCluster {
             }
         }
         // Try pairwise NFD decomposition (1 -> 2) as lower-priority fallback than direct cmap hits.
-        if self.chars.len() == 1 {
+        if self.chars.len() == 1 && allow(self.chars[0].0) {
             if let Decomposed::Expansion(a, b) = decompose_canonical_one(self.chars[0].0) {
                 let mut dc = 0_u8;
                 let mut dt = 0_u8;
