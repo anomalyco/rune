@@ -780,4 +780,62 @@ mod gpu_pin_tests {
         assert_eq!(slot1.pin_count_for_device(DEV_KEY), 0);
         assert_eq!(uploader.take_unpinned(), vec![Arc::as_ptr(&slot1) as usize]);
     }
+
+    #[test]
+    fn note_cached_pixels_keeps_standalone_gpu_slot_pinned_across_elided_frames_and_rest() {
+        const DEV_KEY: u64 = 0x11924_01;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let uploader = RecordingUploader::new(DEV_KEY);
+        let _guard = UploaderGuard(Arc::clone(&uploader));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img, id, slot) = make_standalone_image(&cache, 33);
+        let sig = img.pixels().cache_signature().expect("still standalone image");
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_none());
+        let alive = Arc::new(AtomicBool::new(true));
+        for payload in uploader.take_enqueued() {
+            if payload.id == id {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+            }
+        }
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_some());
+        atlas.note_cached_pixels(&[(img.pixels().clone(), sig.1)]);
+        atlas.end_frame();
+        assert_eq!(slot.pin_count_for_device(DEV_KEY), 1);
+        assert!(uploader.take_unpinned().is_empty());
+
+        // Elided cached-layer frames only call note_cached_pixels; the standalone slot must stay
+        // touched and pinned past the unshown grace window and across visible idle rest.
+        for _ in 0..=crate::atlas::UNSHOWN_GRACE_FRAMES + 5 {
+            atlas.note_cached_pixels(&[(img.pixels().clone(), sig.1)]);
+            atlas.end_frame();
+        }
+        assert!(atlas.has_slot(img.pixels(), 0));
+        assert!(slot.is_pinned_for_device(DEV_KEY));
+        assert_eq!(slot.pin_count_for_device(DEV_KEY), 1);
+        assert!(uploader.take_unpinned().is_empty());
+
+        // Elided layers emit no image instance, so settled visibility marks the slot off-screen;
+        // rest must still keep the standalone slot active and pinned.
+        atlas.mark_settled_visibility(|_, _| false);
+        atlas.rest();
+        assert!(atlas.has_slot(img.pixels(), 0));
+        assert_eq!(slot.pin_count_for_device(DEV_KEY), 1);
+        assert!(atlas.active_gpu_slot_ptrs().contains(&(Arc::as_ptr(&slot) as usize)));
+        assert!(uploader.take_unpinned().is_empty());
+
+        // A mismatched generation must not keep the stale standalone slot pinned.
+        atlas.note_cached_pixels(&[(img.pixels().clone(), sig.1.wrapping_add(1))]);
+        atlas.end_frame();
+        assert_eq!(slot.pin_count_for_device(DEV_KEY), 0);
+        assert_eq!(uploader.take_unpinned(), vec![Arc::as_ptr(&slot) as usize]);
+    }
 }

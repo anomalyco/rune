@@ -1,0 +1,1 @@
+- Image atlas: kept standalone GPU textures referenced by elided `El::cache` layers touched and pinned in `ImageAtlas::note_cached_pixels` when their generation matches, preventing idle rest from evicting large still images and flashing blank on the next repaint (#11924).
