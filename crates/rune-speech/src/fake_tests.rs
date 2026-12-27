@@ -61,3 +61,25 @@ fn fake_speech_voices_step_word_pause_resume_and_utf16() {
     assert_eq!(speech.active_word(), None);
     assert_eq!(speech.active_sentence(), None);
 }
+
+#[test]
+fn fake_speech_voices_loaded_distinguishes_pending_from_empty() {
+    let fake = FakeSpeech::new();
+    let speech = Speech::fake(&fake);
+    assert!(speech.voices_loaded());
+    assert!(speech.voices().is_empty());
+
+    fake.set_voices_loaded(false);
+    assert!(!speech.voices_loaded());
+    assert!(speech.voices().is_empty());
+
+    fake.set_voices(Vec::new());
+    assert!(speech.voices_loaded());
+    assert!(speech.voices().is_empty());
+    assert_eq!(speech.take_events(), vec![SpeechEvent::VoicesChanged]);
+
+    fake.set_voices_loaded(false);
+    speech.refresh_voices();
+    assert!(speech.voices_loaded());
+    assert_eq!(speech.take_events(), vec![SpeechEvent::VoicesChanged]);
+}

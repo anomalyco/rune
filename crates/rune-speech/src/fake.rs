@@ -31,6 +31,7 @@ struct ActiveFake {
 struct FakeInner {
     available: bool,
     voices: Arc<[SpeechVoice]>,
+    voices_loaded: bool,
     spoken: Vec<FakeUtterance>,
     active: Option<ActiveFake>,
     sink: Option<SpeechSink>,
@@ -72,6 +73,7 @@ impl FakeSpeech {
             inner: Arc::new(Mutex::new(FakeInner {
                 available: true,
                 voices: Arc::from([]),
+                voices_loaded: true,
                 spoken: Vec::new(),
                 active: None,
                 sink: None,
@@ -94,11 +96,21 @@ impl FakeSpeech {
         self.lock().available = available;
     }
 
-    /// Replaces the exposed voice catalog and emits [`SpeechEvent::VoicesChanged`](crate::SpeechEvent::VoicesChanged).
+    /// Sets whether [`Speech::voices_loaded`](crate::Speech::voices_loaded) returns `true`.
+    ///
+    /// Defaults to `true`; pass `false` to simulate an in-flight initial voice listing before
+    /// calling [`Self::set_voices`].
+    pub fn set_voices_loaded(&self, loaded: bool) {
+        self.lock().voices_loaded = loaded;
+    }
+
+    /// Replaces the exposed voice catalog, marks it loaded, and emits
+    /// [`SpeechEvent::VoicesChanged`](crate::SpeechEvent::VoicesChanged).
     pub fn set_voices(&self, voices: impl Into<Vec<SpeechVoice>>) {
         let sink = {
             let mut g = self.lock();
             g.voices = Arc::from(voices.into());
+            g.voices_loaded = true;
             g.sink.clone()
         };
         if let Some(sink) = sink {
@@ -279,8 +291,16 @@ impl SpeechBackend for FakeBackend {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).voices.clone()
     }
 
+    fn voices_loaded(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).voices_loaded
+    }
+
     fn refresh_voices(&self) {
-        let sink = self.inner.lock().unwrap_or_else(|e| e.into_inner()).sink.clone();
+        let sink = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.voices_loaded = true;
+            g.sink.clone()
+        };
         if let Some(sink) = sink {
             sink.on_voices_changed();
         }
