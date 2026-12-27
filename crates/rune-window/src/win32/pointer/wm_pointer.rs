@@ -80,7 +80,7 @@ where
         plan_pointer_history_batch(entries, pointers, MAX_POINTER_HISTORY)?;
     let requested_pointers = pointers;
     entries = requested_rows;
-    let infos = inline_or_heap(stack, heap, total);
+    let infos = try_inline_or_heap(stack, heap, total)?;
     if !fetch(&mut entries, &mut pointers, Some(infos)) {
         return None;
     }
@@ -107,6 +107,26 @@ pub(super) fn inline_or_heap<'a, T: Copy + Default, const N: usize>(
         heap.resize(len, T::default());
         heap.as_mut_slice()
     }
+}
+
+#[inline]
+fn try_inline_or_heap<'a, T: Copy + Default, const N: usize>(
+    stack: &'a mut [T; N],
+    heap: &'a mut Vec<T>,
+    len: usize,
+) -> Option<&'a mut [T]> {
+    if len <= N {
+        return Some(&mut stack[..len]);
+    }
+    let bytes = len.checked_mul(mem::size_of::<T>())?;
+    if bytes > isize::MAX as usize {
+        return None;
+    }
+    if let Some(additional) = len.checked_sub(heap.len()) {
+        heap.try_reserve(additional).ok()?;
+    }
+    heap.resize(len, T::default());
+    Some(heap.as_mut_slice())
 }
 
 pub(super) unsafe fn handle_wm_touch(
@@ -303,7 +323,9 @@ pub(super) fn read_typed_pointer_frame_history<'a, T: Copy + Default, const N: u
     if total == 0 {
         return &[];
     }
-    let buf = inline_or_heap(stack, heap, total);
+    let Some(buf) = try_inline_or_heap(stack, heap, total) else {
+        return &[];
+    };
     let mut out_entries = entries;
     let mut out_pointers = pointers;
     // SAFETY: `buf` holds `entries * pointers` initialized `T` slots writable by `get_history`.
