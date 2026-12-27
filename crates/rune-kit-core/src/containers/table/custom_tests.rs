@@ -422,6 +422,58 @@ fn virtual_row_heights_applies_variable_heights_and_syncs_scroll_extent() {
 }
 
 #[test]
+fn version_skips_offscreen_row_key_rescan_until_bumped() {
+    struct App {
+        ids: Vec<String>,
+        table: TableState,
+        version: u64,
+        key_calls: StdCell<usize>,
+        tick: u64,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let _tick = s.tick;
+        let t = Table::new(
+            |s: &App| &s.table,
+            |s: &mut App| &mut s.table,
+            |s: &App| s.ids.len(),
+            |s: &App, i| {
+                s.key_calls.set(s.key_calls.get() + 1);
+                Cow::Borrowed(s.ids[i].as_str())
+            },
+        )
+        .version(s.version)
+        .column(TableColumn::new("id", "ID").flex(1.0))
+        .virtual_overscan(0.5, 0.25)
+        .cell(|s: &App, i, _| Cell::text(&s.ids[i]));
+        col().size(360.0, 200.0).child(t.build(s, &k).h(200.0))
+    }
+    let app = App {
+        ids: (0..200).map(|i| format!("r{i}")).collect(),
+        table: TableState::new(),
+        version: 1,
+        key_calls: StdCell::new(0),
+        tick: 0,
+    };
+    let mut rt = Runtime::new(app, view, (360.0, 200.0), Env::new(true, 1.0));
+    step(&mut rt, 2);
+
+    rt.state.key_calls.set(0);
+    rt.update(|s, _| s.tick += 1);
+    step(&mut rt, 1);
+    let steady_calls = rt.state.key_calls.get();
+    assert!(steady_calls < 40, "unchanged Table::version must skip full 200-row key scan (got {steady_calls})");
+
+    rt.state.key_calls.set(0);
+    rt.update(|s, _| {
+        s.ids.swap(0, 1);
+        s.version = 2;
+    });
+    step(&mut rt, 2);
+    assert!(rt.state.key_calls.get() >= 200, "bumping Table::version must rescan all 200 row keys");
+}
+
+#[test]
 fn virtual_row_heights_version_skips_offscreen_rescan_until_bumped() {
     let mut app = RowHeightApp::new(200);
     app.use_heights = true;

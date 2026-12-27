@@ -90,6 +90,7 @@ pub(super) struct TableHandlers<S> {
     pub(super) fit_measure: Option<FitMeasureFn<S>>,
     pub(super) header_cell: Option<HeaderCellFn<S>>,
     row: Option<RowFn<S>>,
+    pub(super) rows_version: Option<u64>,
     pub(super) row_heights: Option<RowHeightFn<S>>,
     pub(super) row_heights_version: Option<u64>,
     pub(super) row_nesting: Option<NestingFn<S>>,
@@ -208,7 +209,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             on_open: self.on_open.clone(), row_nesting: self.row_nesting.clone(), on_toggle: self.on_toggle.clone(),
             row_heights: self.row_heights.clone(),
         });
-        bind_virtual_rows_inner(rows, count, spec, has_heights, self.row_heights_version, ops)
+        bind_virtual_rows_inner(rows, count, spec, has_heights, (self.rows_version, self.row_heights_version), ops)
     }
 
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El {
@@ -425,7 +426,7 @@ fn col_focus_handler(ops: &Rc<dyn TableRowOps>, cols: &Rc<[TableColumn]>, idx: u
 
 #[inline(never)]
 fn bind_virtual_rows_inner(
-    rows: El, count: usize, spec: RowSpec, has_heights: bool, row_heights_version: Option<u64>, ops: Rc<dyn TableRowOps>,
+    rows: El, count: usize, spec: RowSpec, has_heights: bool, (rows_version, row_heights_version): (Option<u64>, Option<u64>), ops: Rc<dyn TableRowOps>,
 ) -> El {
     let row_height = spec.style.row_height;
     let focus = if count > 0 && spec.plan.windowing_active && ops.has_get_mut() {
@@ -446,6 +447,7 @@ fn bind_virtual_rows_inner(
         pin_row_key(move |s, i| key_ops.row_key(s, i)),
         move |s, i| build_table_row(&build_ops, s, i, &spec, &focus),
     );
+    if let Some(version) = rows_version { rows = rows.virtual_rows_version(version); }
     if has_heights {
         rows = rows.virtual_row_heights_erased(move |s, i| {
             if matches!(ops.state_ref(s), TableStateSlot::Missing) { None } else { ops.row_height_override(s, i).flatten() }

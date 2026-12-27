@@ -564,6 +564,15 @@ impl<S: 'static> Table<S> {
         self
     }
 
+    /// Sets the row-key version forwarded to [`El::virtual_rows_version`] so commits after
+    /// unrelated state changes skip calling `row_id` for every row when `version` and the row
+    /// count are unchanged. Bump `version` whenever rows are reordered, replaced, or any row's
+    /// key changes while the row count stays the same.
+    pub fn version(mut self, version: u64) -> Self {
+        self.handlers.rows_version = Some(version);
+        self
+    }
+
     /// Forwards a version hash to [`El::virtual_row_heights_version`] so steady frames skip the
     /// `0..count` height scan when `version` (along with row count, keys, scale, cross-axis size,
     /// and any tracked reads inside the callback) is unchanged. Bump `version` whenever any
