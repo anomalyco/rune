@@ -549,3 +549,51 @@ fn native_setters_enqueue_commands_only_on_changes() {
     native.set_icon_name("alert-symbolic".into());
     assert_eq!(rx.try_recv(), TryRecv::Empty);
 }
+
+#[test]
+fn menu_click_exposes_and_consumes_xdg_activation_token() {
+    let spec = TraySpec::new("t", "T", super::super::TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]))
+        .menu(vec![TrayItem::action("open", "Open")]);
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
+        pixmaps, menu: DbusMenu::new(spec.menu), menu_on_primary_click: spec.menu_on_primary_click,
+        token: None,
+        host: HostState::Unknown,
+    }));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let on_event: Handler = Arc::new(move |e| {
+        let first = super::super::Tray::take_activation_token();
+        let second = super::super::Tray::take_activation_token();
+        seen.lock().unwrap().push((e, first, second));
+    });
+    let item = Item { model: model.clone(), on_event: on_event.clone() };
+    let dbus_menu = Menu { model: model.clone(), on_event };
+    let open_id = dbus_menu.get_group_properties(Vec::new(), Vec::new())[0].0;
+
+    // Without a token, a menu click receives None.
+    dbus_menu.clicked(open_id, "clicked");
+    // With a token, the menu click receives it once and a later Activate never gets a stale one.
+    item.provide_xdg_activation_token("tok-1".into());
+    dbus_menu.clicked(open_id, "clicked");
+    assert_eq!(super::super::Tray::take_activation_token(), None);
+    item.activate();
+
+    // Even when a callback ignores the token, the menu click still consumes and clears it.
+    let ignoring = Menu { model, on_event: Arc::new(|_| {}) };
+    item.provide_xdg_activation_token("tok-2".into());
+    ignoring.clicked(open_id, "clicked");
+    assert_eq!(super::super::Tray::take_activation_token(), None);
+    item.activate();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            (TrayEvent::Menu("open".into()), None, None),
+            (TrayEvent::Menu("open".into()), Some("tok-1".into()), None),
+            (TrayEvent::Activate { token: None }, None, None),
+            (TrayEvent::Activate { token: None }, None, None),
+        ]
+    );
+}
