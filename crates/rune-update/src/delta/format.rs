@@ -34,6 +34,8 @@ pub const OC_FORMAT_NAME: &str = "ocpatch-v1";
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 16_384;
 pub const MAX_DIRS: usize = 4_096;
+pub const MAX_REL_PATH_BYTES: usize = crate::path_confinement::MAX_REL_PATH_BYTES;
+pub const MAX_REL_PATH_DEPTH: usize = crate::path_confinement::MAX_REL_PATH_DEPTH;
 pub const MAX_TOTAL_OUTPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_TOTAL_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_SYMLINK_HOPS: usize = 16;
@@ -140,6 +142,11 @@ pub fn validate_rel_path(path: &str, field: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err(fail(format_args!("{field} must not be empty")));
     }
+    if path.len() > MAX_REL_PATH_BYTES {
+        return Err(fail(format_args!(
+            "{field} exceeds max path length ({MAX_REL_PATH_BYTES} bytes)"
+        )));
+    }
     if path.starts_with('/') || path.ends_with('/') {
         return Err(fail(format_args!(
             "{field} must be a normalized relative path: {path}"
@@ -150,7 +157,12 @@ pub fn validate_rel_path(path: &str, field: &str) -> Result<(), String> {
             "{field} contains forbidden characters: {path}"
         )));
     }
-    for segment in path.split('/') {
+    for (depth, segment) in path.split('/').enumerate() {
+        if depth >= MAX_REL_PATH_DEPTH {
+            return Err(fail(format_args!(
+                "{field} exceeds max path depth ({MAX_REL_PATH_DEPTH})"
+            )));
+        }
         if !safe_name(segment) {
             return Err(fail(format_args!(
                 "{field} contains unsafe path segment: {path}"
@@ -244,13 +256,14 @@ fn resolve_symlink_within_root(
     Ok(())
 }
 
-fn record_ancestors_ci(path: &str, ancestors_ci: &mut HashSet<String>) {
-    let lower = fold_rel_path(path);
-    let mut idx = 0;
-    while let Some(slash) = lower[idx..].find('/') {
-        let end = idx + slash;
-        ancestors_ci.insert(lower[..end].to_owned());
-        idx = end + 1;
+fn record_ancestors_ci(lower: &str, ancestors_ci: &mut HashSet<String>) {
+    let mut cur = lower;
+    while let Some(slash) = cur.rfind('/') {
+        cur = &cur[..slash];
+        if ancestors_ci.contains(cur) {
+            break;
+        }
+        ancestors_ci.insert(cur.to_owned());
     }
 }
 
@@ -303,10 +316,12 @@ pub fn validate_manifest_for(
     let mut ancestors_ci = HashSet::new();
     for dir in &manifest.dirs {
         validate_rel_path(dir, "dir")?;
-        if !seen_dirs_ci.insert(fold_rel_path(dir)) {
+        let lower = fold_rel_path(dir);
+        if seen_dirs_ci.contains(&lower) {
             return Err(fail(format_args!("duplicate dir in patch manifest: {dir}")));
         }
-        record_ancestors_ci(dir, &mut ancestors_ci);
+        record_ancestors_ci(&lower, &mut ancestors_ci);
+        seen_dirs_ci.insert(lower);
     }
 
     let mut seen_paths_ci = HashSet::with_capacity(manifest.entries.len());
@@ -328,7 +343,7 @@ pub fn validate_manifest_for(
                 "entry path collides with directory: {path}"
             )));
         }
-        record_ancestors_ci(path, &mut ancestors_ci);
+        record_ancestors_ci(&lower, &mut ancestors_ci);
 
         match entry {
             Entry::Copy {

@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
+use crate::path_confinement::{MAX_REL_PATH_BYTES, MAX_REL_PATH_DEPTH};
 use super::symlink::SymlinkTracker;
 use super::{
     DEFAULT_IO_BUF_BYTES, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_TOTAL_BYTES,
@@ -445,9 +446,15 @@ fn push_safe_parts<'a>(
     parts: impl Iterator<Item = &'a str>,
     raw: &str,
     portable: bool,
+    max_parts: usize,
 ) -> Result<usize, Error> {
     let mut count = 0usize;
     for part in parts {
+        if count >= max_parts {
+            return Err(Error::format(format!(
+                "archive path exceeds maximum depth ({MAX_REL_PATH_DEPTH})"
+            )));
+        }
         if !safe_component(part, portable) {
             return Err(Error::format(format!(
                 "archive contains unsafe path component in {raw:?}"
@@ -464,6 +471,11 @@ pub(crate) fn normalize_rel_path(
     is_dir: bool,
     policy: Policy<'_>,
 ) -> Result<Option<PathBuf>, Error> {
+    if raw.len() > MAX_REL_PATH_BYTES {
+        return Err(Error::format(format!(
+            "archive path exceeds maximum length ({MAX_REL_PATH_BYTES} bytes)"
+        )));
+    }
     if raw.starts_with('/') || raw.contains(['\0', '\\']) {
         return Err(Error::format(format!(
             "archive contains unsafe path: {raw:?}"
@@ -488,7 +500,13 @@ pub(crate) fn normalize_rel_path(
             )));
         }
         let mut rel = PathBuf::from(root);
-        let depth = push_safe_parts(&mut rel, parts, raw, policy.portable_names)?;
+        let depth = push_safe_parts(
+            &mut rel,
+            parts,
+            raw,
+            policy.portable_names,
+            MAX_REL_PATH_DEPTH - 1,
+        )?;
         if !is_dir && depth == 0 {
             return Err(Error::format(format!(
                 "archive non-directory entry collides with required root {root:?}"
@@ -513,7 +531,13 @@ pub(crate) fn normalize_rel_path(
         };
     }
     let mut rel = PathBuf::new();
-    push_safe_parts(&mut rel, s.split('/'), raw, policy.portable_names)?;
+    push_safe_parts(
+        &mut rel,
+        s.split('/'),
+        raw,
+        policy.portable_names,
+        MAX_REL_PATH_DEPTH,
+    )?;
     Ok(Some(rel))
 }
 
@@ -551,21 +575,25 @@ pub(crate) fn safe_component(name: &str, portable: bool) -> bool {
 }
 
 pub(crate) fn make_dir(path: &Path, made_dirs: &mut HashSet<PathBuf>) -> Result<(), Error> {
-    if made_dirs.contains(path) {
-        return Ok(());
+    let mut pending = Vec::new();
+    let mut cur = path;
+    while !made_dirs.contains(cur) {
+        let parent = cur
+            .parent()
+            .ok_or_else(|| Error::format("cannot create directory without parent"))?;
+        pending.push(cur);
+        cur = parent;
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::format("cannot create directory without parent"))?;
-    make_dir(parent, made_dirs)?;
     let mut builder = DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     builder.mode(0o755);
-    builder
-        .recursive(false)
-        .create(path)
-        .map_err(|e| create_error(path, "directory", e))?;
-    made_dirs.insert(path.to_owned());
+    for dir in pending.into_iter().rev() {
+        builder
+            .create(dir)
+            .map_err(|e| create_error(dir, "directory", e))?;
+        made_dirs.insert(dir.to_owned());
+    }
     Ok(())
 }
 

@@ -11,6 +11,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_ZIP_ENTRIES: usize = 32_768;
+const MAX_ZIP_PATH_BYTES: usize = 4_096;
+const MAX_ZIP_PATH_DEPTH: usize = 64;
 const MAX_ZIP_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -81,10 +83,13 @@ fn record_unique_path(
     if !seen_entries.insert(folded.clone()) {
         return Err(format!("duplicate ZIP entry path {raw_name:?}"));
     }
-    for (idx, b) in folded.bytes().enumerate() {
-        if b == b'/' && !seen_dirs.contains(&folded[..idx]) {
-            seen_dirs.insert(folded[..idx].to_owned());
+    let mut cur = folded.as_str();
+    while let Some(slash) = cur.rfind('/') {
+        cur = &cur[..slash];
+        if seen_dirs.contains(cur) {
+            break;
         }
+        seen_dirs.insert(cur.to_owned());
     }
     if is_dir {
         seen_dirs.insert(folded);
@@ -447,6 +452,11 @@ fn read_u32(data: &[u8], off: usize) -> Result<u32, String> {
 }
 
 fn validate_archive_rel_path(raw: &str, is_dir: bool) -> Result<PathBuf, String> {
+    if raw.len() > MAX_ZIP_PATH_BYTES {
+        return Err(format!(
+            "refusing archive path exceeding {MAX_ZIP_PATH_BYTES} bytes"
+        ));
+    }
     if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') || raw.contains('\0') {
         return Err(format!("refusing unsafe archive path {raw:?}"));
     }
@@ -459,7 +469,12 @@ fn validate_archive_rel_path(raw: &str, is_dir: bool) -> Result<PathBuf, String>
         return Err(format!("refusing empty archive path {raw:?}"));
     }
     let mut out = PathBuf::new();
-    for seg in trimmed.split('/') {
+    for (depth, seg) in trimmed.split('/').enumerate() {
+        if depth >= MAX_ZIP_PATH_DEPTH {
+            return Err(format!(
+                "refusing archive path exceeding max depth {MAX_ZIP_PATH_DEPTH}"
+            ));
+        }
         if seg.is_empty()
             || seg == "."
             || seg == ".."

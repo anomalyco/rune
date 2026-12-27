@@ -14,6 +14,11 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::Component;
 
+/// Maximum UTF-8 byte length permitted for a single relative archive or patch path.
+pub(crate) const MAX_REL_PATH_BYTES: usize = 4_096;
+/// Maximum number of `'/'`-separated components permitted in a relative archive or patch path.
+pub(crate) const MAX_REL_PATH_DEPTH: usize = 64;
+
 /// Maximum number of symlink dereferences permitted while resolving a chain (matches POSIX `SYMLOOP_MAX`).
 #[cfg(unix)]
 pub(crate) const MAX_SYMLINK_HOPS: usize = 40;

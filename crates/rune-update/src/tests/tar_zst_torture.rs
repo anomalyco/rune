@@ -872,3 +872,31 @@ fn tar_zst_pack_rejects_nfc_nfd_and_dangling_on_disk_escapes() {
         "expected Format error from validate_pack_chains, got {pack_err:?}"
     );
 }
+
+#[test]
+fn tar_zst_rejects_overlong_and_overdeep_paths() {
+    use crate::path_confinement::{MAX_REL_PATH_BYTES, MAX_REL_PATH_DEPTH};
+
+    let over_depth = vec!["a"; MAX_REL_PATH_DEPTH + 1].join("/");
+    let deep_zst = TarBuilder::new()
+        .pax(&[("path", &over_depth)])
+        .file("placeholder", 0o644, b"x")
+        .finish_zst();
+    expect_format_err(&deep_zst, Policy::default(), "over-deep tar path");
+
+    let over_len = "a".repeat(MAX_REL_PATH_BYTES + 1);
+    let long_zst = TarBuilder::new()
+        .pax(&[("path", &over_len)])
+        .file("placeholder", 0o644, b"x")
+        .finish_zst();
+    expect_format_err(&long_zst, Policy::default(), "over-long tar path");
+
+    let rooted_over_depth = format!("App/{}", vec!["a"; MAX_REL_PATH_DEPTH].join("/"));
+    let err = tar_zst::unpack::normalize_rel_path(
+        &rooted_over_depth,
+        false,
+        Policy::strict_bundle("App"),
+    )
+    .expect_err("required_root counts toward max depth");
+    assert!(matches!(err.kind(), ErrorKind::Format(_)), "got {err:?}");
+}
