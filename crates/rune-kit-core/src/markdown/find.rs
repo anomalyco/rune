@@ -8,9 +8,12 @@ use crate::search::{FoldScratch, FoldSearcher};
 
 use super::{Block, BlockMap, Dialect, InputTransform, Markdown, Source, SpanMap, doc_cached_for_render};
 
+mod place;
 mod ranges;
 #[cfg(feature = "mermaid")]
 mod supported;
+
+pub use place::TextStep;
 
 #[cfg(feature = "mermaid")]
 use supported::mermaid_supported;
@@ -131,6 +134,23 @@ impl Markdown {
     ) -> Vec<Vec<Range<usize>>> {
         find_with_transform(src, query, case, dialect, transform)
     }
+
+    /// Builds a [`Rendered`] view of this document using the builder's own parse and key
+    /// configuration (`dialect`, `input_transform`, `streaming`, `stream_key`, `text_links`, and
+    /// `block_keys`), sharing the parse cache with drawing.
+    ///
+    /// Borrows `self` so the same [`Markdown`] can still be built afterward, and returns an owned
+    /// `Send` [`Rendered`].
+    pub fn rendered(&self) -> Rendered {
+        let src = self.src.as_str();
+        let (doc, _, _, _, keys) = self.prepare_document(src, false, false);
+        let names = if keys.is_empty() {
+            Vec::new()
+        } else {
+            super::render::rendered_keys(doc.0.len(), &keys)
+        };
+        Rendered::from_doc(src, &doc.0, &doc.1, &doc.3, &doc.4, names)
+    }
 }
 
 enum Needle<'a> {
@@ -167,6 +187,29 @@ fn push_folded(out: &mut String, c: char) {
     } else {
         out.extend(c.to_lowercase());
     }
+}
+
+#[inline]
+fn skip_math_code(sources: &[Source], n: usize, code: &str) -> bool {
+    #[cfg(feature = "math")]
+    if let Some(src) = sources.get(n).filter(|s| s.len == code.len() && !s.open)
+        && crate::math::is_math_fence(src.lang.as_deref())
+        && crate::math::is_rendered(code)
+    {
+        return true;
+    }
+    let _ = (sources, n, code);
+    false
+}
+
+#[inline]
+fn skip_mermaid_code(code: &str) -> bool {
+    #[cfg(feature = "mermaid")]
+    if mermaid_supported(code) {
+        return true;
+    }
+    let _ = code;
+    false
 }
 
 /// Calls `f` with each searchable text of `blocks` and its map back to `src`, in document order.
@@ -310,6 +353,8 @@ fn find_in_text(
 struct RenderedBlock {
     text: String,
     segments: Vec<Seg>,
+    place: Box<[TextStep]>,
+    drawn: place::DrawnMap,
     #[cfg(feature = "mermaid")]
     is_mermaid: bool,
 }
@@ -317,6 +362,9 @@ struct RenderedBlock {
 #[derive(Clone, Debug, Default)]
 pub struct Rendered {
     blocks: Vec<RenderedBlock>,
+    block_sources: Vec<Range<usize>>,
+    tree: Vec<place::PlaceNode>,
+    names: Vec<String>,
     #[cfg(feature = "mermaid")]
     mermaid_gen: u64,
 }
@@ -339,25 +387,30 @@ impl Rendered {
     }
 
     fn new_impl(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> Self {
+        let ((blocks, sources, _, starts, maps), _) = doc_cached_for_render(src, dialect, transform, false);
+        Self::from_doc(src, &blocks, &sources, &starts, &maps, Vec::new())
+    }
+
+    fn from_doc(
+        src: &str,
+        blocks: &[Block],
+        sources: &[Source],
+        starts: &[usize],
+        maps: &[BlockMap],
+        names: Vec<String>,
+    ) -> Self {
         #[cfg(feature = "mermaid")]
         let mermaid_gen = crate::mermaid::web_ready_generation();
-        let ((blocks, sources, _, _, maps), _) = doc_cached_for_render(src, dialect, transform, false);
         let mut out = Vec::new();
         let mut next_source = 0usize;
-        each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map, is_mermaid| {
-            #[cfg(not(feature = "mermaid"))]
-            let _ = is_mermaid;
-            if let Some((vis, segments)) = visible(src, text, map) {
-                out.push(RenderedBlock {
-                    text: vis.into_owned(),
-                    segments,
-                    #[cfg(feature = "mermaid")]
-                    is_mermaid,
-                });
-            }
-        });
+        let mut cur_place = Vec::new();
+        let tree = place::collect_blocks(src, blocks, sources, &mut next_source, maps, &mut cur_place, &mut out);
+        let block_sources = place::build_block_sources(starts, src.len());
         Rendered {
             blocks: out,
+            block_sources,
+            tree,
+            names,
             #[cfg(feature = "mermaid")]
             mermaid_gen,
         }
@@ -366,6 +419,34 @@ impl Rendered {
     /// Each block's visible text, in document order (matches never cross from one to the next).
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.blocks.iter().map(|b| b.text.as_str())
+    }
+
+    /// Where text `i` (from [`Self::texts`]) sits in the document, from its top-level block down.
+    /// Returns an empty slice when `i` is out of bounds.
+    pub fn place(&self, i: usize) -> &[TextStep] {
+        self.blocks.get(i).map_or(&[], |b| &b.place)
+    }
+
+    /// The non-overlapping source UTF-8 byte ranges of each top-level block, in document order.
+    pub fn block_sources(&self) -> &[Range<usize>] {
+        &self.block_sources
+    }
+
+    /// Maps a selected piece of a rendered [`Markdown`] document to its entry index in
+    /// [`Self::texts`] and the corresponding UTF-8 byte range in that text, ready for
+    /// [`Self::source_ranges`].
+    ///
+    /// `root` is the element path of the [`Markdown`] root (for tree-rooted paths from
+    /// `Tx::text_selection` or `El::on_selection_change`), or `""` for paths already relative to
+    /// the [`Markdown`] root (as in `El::selection_copy`). Returns `None` when `piece` lies
+    /// outside `root` or does not name a mapped text entry.
+    ///
+    /// Accounts for inline-code padding, BiDi isolate marks, non-monospace 4-column tab expansion
+    /// in code/diff blocks, chunked and windowed wrappers, custom [`Markdown::block_keys`], and
+    /// per-line diff elements (`l0`, `l1`, ...), which map into the single diff entry's byte
+    /// range.
+    pub fn text_at(&self, root: &str, piece: &rune::SelectedText) -> Option<(usize, Range<usize>)> {
+        place::resolve_text_at(&self.blocks, &self.tree, &self.names, root, piece)
     }
 
     /// The source byte ranges `range` of block `block`'s visible text covers, merged where they
