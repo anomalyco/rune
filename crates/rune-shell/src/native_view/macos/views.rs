@@ -94,6 +94,7 @@ fn empty_ns_array() -> *mut AnyObject {
 
 #[doc(hidden)] pub struct ClipIvars {
     #[doc(hidden)] pub hit_enabled: Rc<Cell<bool>>,
+    #[doc(hidden)] pub passes_scroll: Rc<Cell<bool>>,
     #[doc(hidden)] pub container: ObjcWeak<NSView>,
     #[doc(hidden)] pub mask: Rc<RefCell<ClipMask>>,
 }
@@ -129,6 +130,9 @@ fn host_hit_test(view: &NSView, point: CGPoint) -> *mut AnyObject {
 fn clip_hit_test(view: &NSView, ivars: &ClipIvars, point: CGPoint) -> *mut AnyObject {
     catch_unwind(AssertUnwindSafe(|| {
         if !ivars.hit_enabled.get() || view.is_hidden() {
+            return ptr::null_mut();
+        }
+        if ivars.passes_scroll.get() && winit::platform::macos::is_dispatching_scroll_wheel() {
             return ptr::null_mut();
         }
         let frame = view.frame();

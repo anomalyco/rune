@@ -83,6 +83,13 @@ fn handle_clone_identity_equality_hash_and_support() {
     a.set_occupied(false);
     assert!(!a.is_occupied());
     assert!(!a.has_subviews());
+    let shared = a.clone();
+    assert!(!a.passes_scroll());
+    a.set_passes_scroll(true);
+    assert!(a.passes_scroll());
+    assert!(shared.passes_scroll());
+    shared.set_passes_scroll(false);
+    assert!(!a.passes_scroll());
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]

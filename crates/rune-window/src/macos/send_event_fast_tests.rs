@@ -7,11 +7,40 @@ use std::sync::atomic::AtomicU8;
 
 use super::super::app::{drain_pending_redraw, restore_pending_redraw};
 use super::{
-    DEVICE_EVENTS_DEFAULT, decode_device_events, encode_device_events, load_device_events_in,
-    load_device_events_mode, store_device_events_in,
+    DEVICE_EVENTS_DEFAULT, decode_device_events, encode_device_events, enter_scroll_dispatch,
+    is_dispatching_scroll_wheel, load_device_events_in, load_device_events_mode,
+    store_device_events_in,
 };
 use crate::event::DeviceEvents;
 use crate::window::WindowId;
+
+#[test]
+fn scroll_dispatch_scope_nests_and_clears_between_events() {
+    assert!(!is_dispatching_scroll_wheel());
+    {
+        let _outer = enter_scroll_dispatch(true);
+        assert!(is_dispatching_scroll_wheel());
+        {
+            let _inner = enter_scroll_dispatch(false);
+            assert!(!is_dispatching_scroll_wheel());
+        }
+        assert!(is_dispatching_scroll_wheel());
+    }
+    assert!(!is_dispatching_scroll_wheel());
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn scroll_dispatch_scope_restores_on_unwind() {
+    assert!(!is_dispatching_scroll_wheel());
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = enter_scroll_dispatch(true);
+        assert!(is_dispatching_scroll_wheel());
+        panic!("boom");
+    }));
+    assert!(res.is_err());
+    assert!(!is_dispatching_scroll_wheel());
+}
 
 #[test]
 fn device_events_mode_encoding_and_atomic_round_trip() {

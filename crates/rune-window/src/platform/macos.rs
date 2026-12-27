@@ -478,6 +478,19 @@ pub fn current_event_is_first_mouse() -> bool {
     }
 }
 
+/// Returns whether AppKit is actively inside `-[NSApplication sendEvent:]` for a `ScrollWheel`
+/// event on the current thread (`false` between events, unlike `NSApp.currentEvent`).
+pub fn is_dispatching_scroll_wheel() -> bool {
+    #[cfg(all(target_os = "macos", feature = "macos"))]
+    {
+        crate::macos::send_event::is_dispatching_scroll_wheel()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "macos")))]
+    {
+        false
+    }
+}
+
 /// Consumes non-`noop:` `doCommandBySelector:` selector names recorded for `window_id`, once.
 pub fn take_key_commands(window_id: WindowId) -> Vec<String> {
     #[cfg(all(target_os = "macos", feature = "macos"))]
