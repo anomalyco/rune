@@ -42,6 +42,8 @@ Options:
   --keep GLOB            With --split --profile, keep matching function names in main (repeatable)
   --no-default-keep      With --split --profile, disable built-in idle/cleanup keep rules
   --max-chunk-bytes N    With --split --profile, target max bytes per cold chunk (positive int)
+  --stable-names         Pass --stable-names to rune split (symbol-hashed bridge exports for less
+                         chunk churn across redeploys; split builds only)
   --keep-chunks N        Keep up to N previous split builds' content-addressed chunks on disk
                          when publishing over an existing folder (default: 0; split builds only)
   --immutable            Emit flat content-hashed entry/loader/manifest copies (for example
@@ -101,6 +103,7 @@ split_keeps=()
 split_no_default_keep=false
 split_max_chunk_bytes=
 split_max_chunk_bytes_explicit=false
+stable_names=false
 keep_chunks=0
 immutable=false
 keep_releases=0
@@ -144,6 +147,7 @@ while (($#)); do
         --no-default-keep) split_no_default_keep=true; shift ;;
         --max-chunk-bytes) split_max_chunk_bytes=${2:?--max-chunk-bytes needs a positive integer}; split_max_chunk_bytes_explicit=true; shift 2 ;;
         --max-chunk-bytes=*) split_max_chunk_bytes=${1#--max-chunk-bytes=}; split_max_chunk_bytes_explicit=true; shift ;;
+        --stable-names) stable_names=true; shift ;;
         --keep-chunks) keep_chunks=${2:?--keep-chunks needs a non-negative integer}; shift 2 ;;
         --keep-chunks=*) keep_chunks=${1#--keep-chunks=}; shift ;;
         --immutable) immutable=true; shift ;;
@@ -2570,7 +2574,9 @@ build_split_wasm() {
     if [[ -n $split_max_chunk_bytes ]]; then
         profile_args+=(--max-chunk-bytes "$split_max_chunk_bytes")
     fi
-    run_rune_split "$artifact" --out-dir "$split_stage" --pre-opt ${tag_args[@]+"${tag_args[@]}"} ${profile_args[@]+"${profile_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    local -a split_extra_args=()
+    if [[ "$stable_names" == true ]]; then split_extra_args+=(--stable-names); fi
+    run_rune_split "$artifact" --out-dir "$split_stage" --pre-opt ${split_extra_args[@]+"${split_extra_args[@]}"} ${tag_args[@]+"${tag_args[@]}"} ${profile_args[@]+"${profile_args[@]}"} || { rm -rf "$split_stage"; return 1; }
     if [[ ! -f "$split_stage/split-manifest.json" ]]; then
         echo "rune split finished but $split_stage/split-manifest.json is missing" >&2
         rm -rf "$split_stage"

@@ -313,7 +313,8 @@ pub fn manifest_chunks() -> Vec<Box<str>> {
 /// Returns the observable [`ChunkState`] of `chunk`.
 ///
 /// On browser `wasm32-unknown-unknown`, reflects the live [`SplitLoader`] state (`Unloaded`,
-/// `Loading`, or `Loaded`). On other targets all code is already linked into the binary, so any
+/// `Loading`, or `Loaded`), including chunks instantiated synchronously by an early-call stub
+/// (inspect [`sync_loads`] or [`is_chunk_loaded_sync`] for provenance). On other targets all code is already linked into the binary, so any
 /// non-empty chunk name reports [`ChunkState::Loaded`] (and an empty name reports
 /// [`ChunkState::Unloaded`]).
 pub fn chunk_state(chunk: &str) -> ChunkState {
@@ -343,5 +344,36 @@ pub fn is_chunk_loaded(chunk: &str) -> bool {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         !chunk.is_empty()
+    }
+}
+
+/// Returns `true` when `chunk` was brought in by a synchronous early-call fallback (`loadSync`).
+///
+/// Always returns `false` on non-browser targets or non-split builds.
+pub fn is_chunk_loaded_sync(chunk: &str) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        super::web::is_chunk_loaded_sync(chunk)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let _ = chunk;
+        false
+    }
+}
+
+/// Returns every synchronous early-call chunk load recorded by `window.__runeSplitSyncLoads()`,
+/// or an empty `Vec` on non-browser targets or non-split builds.
+///
+/// On browser `wasm32-unknown-unknown`, also reconciles recorded chunks into [`chunk_state`] as
+/// [`ChunkState::Loaded`].
+pub fn sync_loads() -> Vec<super::sync_load::SyncLoad> {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        super::web::sync_loads()
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        Vec::new()
     }
 }

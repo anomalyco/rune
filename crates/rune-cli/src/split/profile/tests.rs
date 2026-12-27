@@ -373,6 +373,10 @@ fn profile_split_moves_cold_funcs_and_data_and_installs_table_stubs() {
     // main exports __rune_split_loader_slot and keeps main_vtable, while cold data moves to cold-0.
     let main_parsed = parse_wasm_module_owned(main_bytes.clone()).unwrap();
     assert!(main_parsed.exports.iter().any(|e| e.name == LOADER_SLOT_EXPORT));
+    // Placeholder stubs call the host loader with (chunk_idx: i32, table_slot: i32) -> ().
+    assert!(main_parsed.types.iter().any(|t| {
+        t.params() == [wasmparser::ValType::I32, wasmparser::ValType::I32] && t.results().is_empty()
+    }));
     assert!(data_contains(main_bytes, b"MAIN_VTABLE_"));
     assert!(!data_contains(main_bytes, b"AAAAAAAA"));
     assert!(!data_contains(main_bytes, b"BBBBBBBB"));
@@ -430,13 +434,13 @@ fn profile_split_composes_with_explicit_split_points() {
 
 #[test]
 fn loader_bridge_wasm_from_chunk_loader_is_valid_mvp_wasm() {
-    const LOADER_BRIDGE_WASM: [u8; 45] = [
+    const LOADER_BRIDGE_WASM: [u8; 48] = [
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x05, 0x01, 0x60, 0x01, 0x7F, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x00,
         0x02, 0x07, 0x01, 0x01, 0x65, 0x01, 0x6C, 0x00, 0x00,
         0x03, 0x02, 0x01, 0x00,
         0x07, 0x05, 0x01, 0x01, 0x6C, 0x00, 0x01,
-        0x0A, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0B,
+        0x0A, 0x0A, 0x01, 0x08, 0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0B,
     ];
     Validator::new().validate_all(&LOADER_BRIDGE_WASM).expect("bridge wasm must validate");
 }
@@ -452,6 +456,7 @@ fn parse_split_cli_flags_for_instrument_and_profile() {
                 output: PathBuf::from("out.wasm"),
             },
             manifest: None,
+            stable_names: false,
         })
     );
 
@@ -475,9 +480,12 @@ fn parse_split_cli_flags_for_instrument_and_profile() {
                     keep: vec!["*warm_*".into()],
                     default_keep: false,
                     max_chunk_bytes: 4096,
+                    previous_layout: None,
+                    layout_out: None,
                 },
             },
             manifest: None,
+            stable_names: false,
         })
     );
 

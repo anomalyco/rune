@@ -658,6 +658,7 @@ fn cli_parses_split_and_finalize_manifest_flags_and_help() {
                 pre_opt: true,
             },
             manifest: Some(PathBuf::from("dist/custom.json")),
+            stable_names: false,
         })
     );
 
@@ -667,6 +668,7 @@ fn cli_parses_split_and_finalize_manifest_flags_and_help() {
         Command::Split(SplitArgs {
             mode: SplitMode::FinalizeManifest { dir: PathBuf::from("dist/web") },
             manifest: None,
+            stable_names: false,
         })
     );
 

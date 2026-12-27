@@ -20,6 +20,7 @@ use crate::split::plan::{
     ChunkBuildCtx, PlannedExport, PlannedExportTarget, bucket_chunk_table_slots, build_chunk_plan,
     build_main_plan, plan_cross_module_exports,
 };
+use crate::split::profile::pack::pack_cold_chunks;
 use crate::split::profile::{PlaceholderStub, ProfileSplitPlan};
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule};
 use crate::split::shared_guard::collect_shared_indirect_guard;
@@ -34,6 +35,18 @@ pub fn build_profile_split_plan(
     module: &ParsedModule,
     hot_from_profile: &DenseBitSet,
     max_chunk_bytes: u64,
+) -> Result<ProfileSplitPlan, CliError> {
+    build_profile_split_plan_with_options(module, hot_from_profile, max_chunk_bytes, false, None)
+}
+
+/// Like [`build_profile_split_plan`], optionally enabling `--stable-names` bridge exports and
+/// keeping functions in their previous `cold-N` chunk from `previous_layout` when they still fit.
+pub fn build_profile_split_plan_with_options(
+    module: &ParsedModule,
+    hot_from_profile: &DenseBitSet,
+    max_chunk_bytes: u64,
+    stable_names: bool,
+    previous_layout: Option<&BTreeMap<String, String>>,
 ) -> Result<ProfileSplitPlan, CliError> {
     if max_chunk_bytes == 0 {
         return Err(CliError::new("--max-chunk-bytes must be at least 1"));
@@ -170,30 +183,37 @@ pub fn build_profile_split_plan(
         data_slots[d as usize] = OwnerSlot::Main;
     }
 
-    // Pack cold functions (and their newly claimed data segments) into size-bounded `cold-N` chunks.
+    // Pack cold functions (and their newly claimed data segments) into crate-grouped, size-bounded
+    // `cold-N` chunks (preserving `previous_layout` assignments when they still fit).
     let mut cold_funcs: Vec<u32> = cold_pool_set.iter().collect();
     sort_funcs_canonical(module, &mut cold_funcs);
-    let cold_buckets = pack_cold_chunks(module, &cold_funcs, &main_data_set, max_chunk_bytes);
-
     let mut chunk_names = explicit_names;
     let used_names: BTreeSet<String> = chunk_names.iter().cloned().collect();
-    let mut next_cold_num = 0usize;
+    let cold_buckets = pack_cold_chunks(
+        module,
+        &cold_funcs,
+        &main_data_set,
+        max_chunk_bytes,
+        &used_names,
+        previous_layout,
+    );
     let cold_start_idx = num_explicit;
-    for bucket in &cold_buckets {
-        let name = loop {
-            let candidate = format!("cold-{next_cold_num}");
-            next_cold_num += 1;
-            if !used_names.contains(&candidate) {
-                break candidate;
-            }
-        };
+    let mut cold_layout = Vec::with_capacity(cold_buckets.len());
+    for (name, bucket) in cold_buckets {
         let c_idx = chunk_names.len() as u32;
-        chunk_names.push(name);
-        for &f in bucket {
+        let mut syms = BTreeSet::new();
+        for &f in &bucket {
             if let Some(off) = module.defined_func_offset(f) {
                 func_slots[off] = OwnerSlot::Chunk(c_idx);
             }
+            if let Some(sym) = module.func_names.get(f)
+                && !sym.is_empty()
+            {
+                syms.insert(sym.to_owned());
+            }
         }
+        cold_layout.push((name.clone(), syms.into_iter().collect()));
+        chunk_names.push(name);
     }
     let num_chunks = chunk_names.len();
 
@@ -227,7 +247,7 @@ pub fn build_profile_split_plan(
 
     let export_maps = plan_cross_module_exports(
         module, &split_func_set, &wbg, &func_slots,
-        &shared_funcs, &func_off, &chunk_funcs, &shared_data, &data_off, &chunk_data,
+        &shared_funcs, &func_off, &chunk_funcs, &shared_data, &data_off, &chunk_data, stable_names,
     )?;
     let main = build_main_plan(
         module,
@@ -241,6 +261,7 @@ pub fn build_profile_split_plan(
         &func_slots,
         &dispatch_slots,
         table_type,
+        stable_names,
     )?;
 
     let shared_indirect = collect_shared_indirect_guard(
@@ -263,6 +284,7 @@ pub fn build_profile_split_plan(
         main_global_exports: &export_maps.main_global_names,
         shared_func_exports: &empty_shared,
         table_type,
+        stable_names,
     };
     let shared = (!shared_funcs.is_empty() || !shared_data.is_empty())
         .then(|| {
@@ -316,6 +338,7 @@ pub fn build_profile_split_plan(
         plan: SplitPlan { main, shared, chunks, dispatch_slots: dispatch_slots.iter().collect() },
         stubs,
         loader_slot,
+        cold_layout,
     })
 }
 
@@ -417,7 +440,7 @@ fn drain_data_closure(
     }
 }
 
-fn reloc_data_segment(module: &ParsedModule, ty: RelocationType, sym_idx: u32) -> Option<u32> {
+pub(super) fn reloc_data_segment(module: &ParsedModule, ty: RelocationType, sym_idx: u32) -> Option<u32> {
     if matches!(
         ty,
         RelocationType::TypeIndexLeb
@@ -434,66 +457,6 @@ fn reloc_data_segment(module: &ParsedModule, ty: RelocationType, sym_idx: u32) -
         }
         _ => None,
     }
-}
-
-fn pack_cold_chunks(
-    module: &ParsedModule,
-    cold_funcs: &[u32],
-    main_data: &DenseBitSet,
-    max_chunk_bytes: u64,
-) -> Vec<Vec<u32>> {
-    if cold_funcs.is_empty() {
-        return Vec::new();
-    }
-    let mut buckets: Vec<Vec<u32>> = Vec::new();
-    let mut cur: Vec<u32> = Vec::new();
-    let mut cur_bytes = 0u64;
-    let mut claimed_data = main_data.clone();
-    let mut queue = VecDeque::new();
-
-    for &f in cold_funcs {
-        let Some(off) = module.defined_func_offset(f) else { continue };
-        let body = &module.bodies[off];
-        let fn_bytes = (body.body_range.len() as u64).saturating_add(16);
-
-        queue.clear();
-        let mut new_data_bytes = 0u64;
-        for &d in module.edges.used_data(&body.used_data) {
-            if (d as usize) < module.data_segments.len() && claimed_data.insert(d) {
-                queue.push_back(d);
-            }
-        }
-        for reloc in &body.relocs {
-            if let Some(d) = reloc_data_segment(module, reloc.entry.ty, reloc.entry.index)
-                && claimed_data.insert(d)
-            {
-                queue.push_back(d);
-            }
-        }
-        while let Some(d) = queue.pop_front() {
-            let seg = &module.data_segments[d as usize];
-            new_data_bytes = new_data_bytes.saturating_add(seg.data.len() as u64).saturating_add(16);
-            for reloc in &seg.relocs {
-                if let Some(next) = reloc_data_segment(module, reloc.entry.ty, reloc.entry.index)
-                    && claimed_data.insert(next)
-                {
-                    queue.push_back(next);
-                }
-            }
-        }
-
-        let item_bytes = fn_bytes.saturating_add(new_data_bytes);
-        if !cur.is_empty() && cur_bytes.saturating_add(item_bytes) > max_chunk_bytes {
-            buckets.push(std::mem::take(&mut cur));
-            cur_bytes = 0;
-        }
-        cur.push(f);
-        cur_bytes = cur_bytes.saturating_add(item_bytes);
-    }
-    if !cur.is_empty() {
-        buckets.push(cur);
-    }
-    buckets
 }
 
 fn assign_profile_data_slots(
@@ -649,8 +612,10 @@ fn assign_profile_table_slots(
         Ok(s)
     };
 
+    let mut dispatch_order: Vec<u32> = needs_dispatch.iter().collect();
+    sort_funcs_canonical(module, &mut dispatch_order);
     let mut dispatch_slots = DenseMap::with_capacity(total_funcs);
-    for func_idx in needs_dispatch.iter() {
+    for func_idx in dispatch_order {
         check_dense_index(func_idx, total_funcs, "dispatch function")?;
         let slot = match all_table_slots.get(func_idx) {
             Some(s) => s,

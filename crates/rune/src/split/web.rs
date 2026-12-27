@@ -108,14 +108,65 @@ pub fn set_deadline(deadline: Duration) {
     with_runtime(|rt| rt.loader.set_deadline(deadline));
 }
 
+fn apply_sync_loads(records: &[super::sync_load::SyncLoad]) -> bool {
+    if records.is_empty() {
+        return false;
+    }
+    let (changed, effects) = with_runtime(|rt| {
+        let mut changed = false;
+        let mut effects = rune_core::machine::Effects::none();
+        for rec in records {
+            if !rt.loader.is_loaded(&rec.chunk) {
+                changed = true;
+                for eff in rt.loader.mark_loaded_sync(rec.chunk.clone()) {
+                    effects.push(eff);
+                }
+            }
+        }
+        (changed, effects)
+    });
+    dispatch_effects(effects);
+    changed
+}
+
+fn reconcile_sync_loads() -> bool {
+    apply_sync_loads(&super::sync_load::read_js_sync_loads())
+}
+
+/// Returns every synchronous early-call chunk load recorded by `window.__runeSplitSyncLoads()`,
+/// and reconciles those chunks into the Rust [`SplitLoader`] as [`ChunkState::Loaded`].
+pub fn sync_loads() -> Vec<super::sync_load::SyncLoad> {
+    let records = super::sync_load::read_js_sync_loads();
+    apply_sync_loads(&records);
+    records
+}
+
 /// Returns the observable [`ChunkState`] for `chunk` in the browser split loader.
 pub fn chunk_state(chunk: &str) -> ChunkState {
-    with_runtime(|rt| rt.loader.state(chunk))
+    let state = with_runtime(|rt| rt.loader.state(chunk));
+    if state == ChunkState::Loaded || chunk.is_empty() {
+        return state;
+    }
+    if reconcile_sync_loads() {
+        return with_runtime(|rt| rt.loader.state(chunk));
+    }
+    state
 }
 
 /// Returns `true` when `chunk` has already been loaded and verified in the browser.
 pub fn is_chunk_loaded(chunk: &str) -> bool {
-    with_runtime(|rt| rt.loader.is_loaded(chunk))
+    matches!(chunk_state(chunk), ChunkState::Loaded)
+}
+
+/// Returns `true` when `chunk` was loaded by a synchronous early-call fallback.
+pub fn is_chunk_loaded_sync(chunk: &str) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    if with_runtime(|rt| rt.loader.is_loaded_sync(chunk)) {
+        return true;
+    }
+    reconcile_sync_loads() && with_runtime(|rt| rt.loader.is_loaded_sync(chunk))
 }
 
 /// Reads the logical split chunk names exposed by `window.__runeSplitChunks()` (installed by
@@ -158,6 +209,9 @@ pub fn prefetch(chunk: &str) {
     if chunk.is_empty() || !has_js_split_load() {
         return;
     }
+    if !with_runtime(|rt| rt.loader.is_loaded(chunk)) {
+        reconcile_sync_loads();
+    }
     let effects = with_runtime(|rt| {
         rt.refresh_main_build_id();
         let now = rt.now_secs();
@@ -196,6 +250,7 @@ where
     if collected.is_empty() {
         return;
     }
+    reconcile_sync_loads();
     let should_schedule = with_runtime(|rt| {
         rt.idle_queue
             .enqueue_all_with_policy(collected, policy, &rt.loader);
@@ -270,6 +325,7 @@ fn drain_one_idle_chunk() {
         with_runtime(|rt| rt.idle_queue.clear());
         return;
     }
+    reconcile_sync_loads();
     let hints = read_connection_hints();
     let (effects, more) = with_runtime(|rt| {
         rt.refresh_main_build_id();
@@ -361,6 +417,10 @@ impl EnsureLoaded {
 }
 
 fn begin_load(logical_name: &'static str) -> Option<CallerId> {
+    if with_runtime(|rt| rt.loader.is_loaded(logical_name)) {
+        return None;
+    }
+    reconcile_sync_loads();
     let pending = with_runtime(|rt| {
         if rt.loader.is_loaded(logical_name) {
             return None;

@@ -11,13 +11,14 @@
 //! via `Table(0)[__rune_split_loader_slot()]` and then re-dispatches through `Table(0)[slot]`.
 //! Instantiating the owning chunk overwrites `Table(0)[slot]` with the real function.
 
+mod pack;
 mod plan;
 mod wasm_edit;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -29,7 +30,10 @@ use crate::split::dense::DenseBitSet;
 use crate::split::graph::SplitPlan;
 use crate::split::reloc::{LinkingSymbol, ParsedModule};
 
-pub use plan::build_profile_split_plan;
+pub use pack::{LAYOUT_HEADER, format_cold_layout, parse_cold_layout};
+#[cfg(test)]
+pub(crate) use pack::symbol_crate_group;
+pub use plan::{build_profile_split_plan, build_profile_split_plan_with_options};
 pub use wasm_edit::{
     InstrumentSummary, inject_placeholder_stubs, instrument_wasm_bytes, instrument_wasm_file,
 };
@@ -53,7 +57,7 @@ pub const PROFILE_HASH_LO_EXPORT: &str = "__rune_profile_hash_lo";
 pub const PROFILE_HASH_HI_EXPORT: &str = "__rune_profile_hash_hi";
 
 /// Exported function on profile-split `main.wasm` returning the `Table(0)` slot reserved for the
-/// synchronous early-call chunk loader callback (`(i32) -> ()`).
+/// synchronous early-call chunk loader callback (`(chunk_idx: i32, table_slot: i32) -> ()`).
 pub const LOADER_SLOT_EXPORT: &str = "__rune_split_loader_slot";
 
 /// Default maximum target size (in bytes, code + owned constants) for each `cold-N` chunk.
@@ -72,10 +76,13 @@ pub struct ProfileOptions {
     pub keep: Vec<String>,
     pub default_keep: bool,
     pub max_chunk_bytes: u64,
+    pub previous_layout: Option<PathBuf>,
+    pub layout_out: Option<PathBuf>,
 }
 
 impl ProfileOptions {
-    /// Loads all configured profile files from disk into an in-memory [`ProfileSpec`].
+    /// Loads all configured profile files (and optional previous layout sidecar) into an in-memory
+    /// [`ProfileSpec`].
     pub fn load(&self) -> Result<ProfileSpec, CliError> {
         let mut profiles = Vec::with_capacity(self.profiles.len());
         for path in &self.profiles {
@@ -84,11 +91,24 @@ impl ProfileOptions {
             })?;
             profiles.push((path.display().to_string(), bytes));
         }
+        let previous_layout = match &self.previous_layout {
+            Some(path) => {
+                let text = fs::read_to_string(path).map_err(|err| {
+                    error_fmt(format_args!(
+                        "failed to read previous split layout {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                Some(parse_cold_layout(&text)?)
+            }
+            None => None,
+        };
         Ok(ProfileSpec {
             profiles,
             keep: self.keep.clone(),
             default_keep: self.default_keep,
             max_chunk_bytes: self.max_chunk_bytes,
+            previous_layout,
         })
     }
 }
@@ -104,6 +124,8 @@ pub struct ProfileSpec {
     pub default_keep: bool,
     /// Target maximum byte size (code + newly claimed constants) per `cold-N` chunk.
     pub max_chunk_bytes: u64,
+    /// Optional previous build's `symbol -> cold-N` assignment from `--previous-layout`.
+    pub previous_layout: Option<BTreeMap<String, String>>,
 }
 
 impl Default for ProfileSpec {
@@ -113,6 +135,7 @@ impl Default for ProfileSpec {
             keep: Vec::new(),
             default_keep: true,
             max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+            previous_layout: None,
         }
     }
 }
@@ -133,6 +156,8 @@ pub struct ProfileSplitPlan {
     pub plan: SplitPlan,
     pub stubs: Vec<PlaceholderStub>,
     pub loader_slot: Option<u32>,
+    /// `(cold_chunk_name, sorted_symbol_names)` for optional `--layout-out` sidecar emission.
+    pub cold_layout: Vec<(String, Vec<String>)>,
 }
 
 /// Computes a non-zero 64-bit BLAKE3 fingerprint of an uninstrumented input `.wasm` binary.

@@ -11,9 +11,10 @@ use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
 use crate::split::bridge::{
-    GENERIC_WRAPPER_PREFIX, HOST_BRIDGE_PREFIX, ImporterCounts, MAIN_FUNC_BRIDGE_PREFIX,
-    MAIN_GLOBAL_BRIDGE_PREFIX, ModuleStampCursor, SHARED_FUNC_BRIDGE_PREFIX,
-    count_generic_wrapper_ranks, next_bridge_name, rank_by_symbol, rank_host_imports,
+    GENERIC_WRAPPER_PREFIX, ImporterCounts, MAIN_FUNC_BRIDGE_PREFIX, MAIN_GLOBAL_BRIDGE_PREFIX,
+    ModuleStampCursor, SHARED_FUNC_BRIDGE_PREFIX, chunk_table_import_type,
+    collect_chunk_trampolines, count_generic_wrapper_ranks, pick_func_bridge_name,
+    pick_host_bridge_name, pick_symbol_bridge_name, rank_by_symbol, rank_host_imports,
 };
 use crate::split::data::collect_kept_main_globals;
 use crate::split::dense::{DenseBitSet, DenseMap, SlotMap, check_dense_index, checked_dense_value};
@@ -122,6 +123,7 @@ pub(super) struct ChunkBuildCtx<'a> {
     pub main_global_exports: &'a DenseNames,
     pub shared_func_exports: &'a DenseNames,
     pub table_type: TableType,
+    pub stable_names: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,6 +138,7 @@ pub(super) fn plan_cross_module_exports(
     shared_data: &[u32],
     data_off: &[usize],
     chunk_data: &[u32],
+    stable_names: bool,
 ) -> Result<ExportMaps, CliError> {
     let total_funcs = module.total_funcs() as usize;
     let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
@@ -251,34 +254,35 @@ pub(super) fn plan_cross_module_exports(
             });
         }
     }
+    let no_counts = ImporterCounts::new();
+    let f_counts = if stable_names { &no_counts } else { &func_importers };
+    let g_counts = if stable_names { &no_counts } else { &global_importers };
     let (mut next_h_rank, mut next_w_rank, mut next_m_rank, mut next_g_rank) = (0u32, 0, 0, 0);
-    for (f, key) in rank_host_imports(module, &main_needed_hosts, &func_importers) {
-        let name = next_bridge_name(HOST_BRIDGE_PREFIX, key.is_some(), &mut next_h_rank, "__rune_host_", f, &mut used_main);
+    for (f, key) in rank_host_imports(module, &main_needed_hosts, f_counts) {
+        let name = pick_host_bridge_name(key, stable_names, &mut next_h_rank, f, &mut used_main);
         let w_idx = main_export_wrappers.len();
         main_export_wrappers.push(PlannedExportWrapper { export_name: name.clone(), target_input_func: f });
         main_func_names.insert(f, name.clone());
         main_exports.push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
     }
-    for f in rank_by_symbol(&main_needed_funcs, &module.func_names, &func_importers) {
+    for f in rank_by_symbol(&main_needed_funcs, &module.func_names, f_counts) {
         if !main_func_names.contains_key(f) {
-            let has_name = module.func_names.get(f).is_some();
             if wbg.generic_import_shims.contains(f) {
-                let name = next_bridge_name(GENERIC_WRAPPER_PREFIX, has_name, &mut next_w_rank, "__rune_gen_", f, &mut used_main);
+                let name = pick_func_bridge_name(module, GENERIC_WRAPPER_PREFIX, "__rune_gen_", f, stable_names, &mut next_w_rank, &mut used_main);
                 let w_idx = main_export_wrappers.len();
                 main_export_wrappers.push(PlannedExportWrapper { export_name: name.clone(), target_input_func: f });
                 main_func_names.insert(f, name.clone());
                 main_exports.push(PlannedExport { name, target: PlannedExportTarget::Wrapper(w_idx) });
                 continue;
             }
-            let name = next_bridge_name(MAIN_FUNC_BRIDGE_PREFIX, has_name, &mut next_m_rank, "__rune_main_fn_", f, &mut used_main);
+            let name = pick_func_bridge_name(module, MAIN_FUNC_BRIDGE_PREFIX, "__rune_main_fn_", f, stable_names, &mut next_m_rank, &mut used_main);
             main_func_names.insert(f, name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
         }
     }
-    for g in rank_by_symbol(&main_needed_globals, &module.global_names, &global_importers) {
+    for g in rank_by_symbol(&main_needed_globals, &module.global_names, g_counts) {
         if !main_global_names.contains_key(g) {
-            let has_name = module.global_names.get(g).is_some();
-            let name = next_bridge_name(MAIN_GLOBAL_BRIDGE_PREFIX, has_name, &mut next_g_rank, "__rune_main_global_", g, &mut used_main);
+            let name = pick_symbol_bridge_name(MAIN_GLOBAL_BRIDGE_PREFIX, module.global_names.get(g), "__rune_main_global_", g, stable_names, &mut next_g_rank, &mut used_main);
             main_global_names.insert(g, name.clone());
             main_exports.push(PlannedExport { name, target: PlannedExportTarget::Global(g) });
         }
@@ -287,9 +291,8 @@ pub(super) fn plan_cross_module_exports(
 
     let (mut used_shared, mut shared_func_names, mut shared_exports, mut next_s_rank) =
         (HashSet::new(), DenseNames::with_limit(total_funcs), Vec::new(), 0u32);
-    for f in rank_by_symbol(&shared_needed_funcs, &module.func_names, &func_importers) {
-        let has_name = module.func_names.get(f).is_some();
-        let name = next_bridge_name(SHARED_FUNC_BRIDGE_PREFIX, has_name, &mut next_s_rank, "__rune_shared_fn_", f, &mut used_shared);
+    for f in rank_by_symbol(&shared_needed_funcs, &module.func_names, f_counts) {
+        let name = pick_func_bridge_name(module, SHARED_FUNC_BRIDGE_PREFIX, "__rune_shared_fn_", f, stable_names, &mut next_s_rank, &mut used_shared);
         shared_func_names.insert(f, name.clone());
         shared_exports.push(PlannedExport { name, target: PlannedExportTarget::Func(f) });
     }
@@ -318,6 +321,7 @@ pub(super) fn build_main_plan(
     func_slots: &[OwnerSlot],
     dispatch_slots: &DenseMap,
     table_type: TableType,
+    stable_names: bool,
 ) -> Result<ModulePlan, CliError> {
     let (mut host_funcs, mut trampolines) = (DenseBitSet::new(), DenseBitSet::new());
     let mut record_func = |f: u32| {
@@ -404,8 +408,7 @@ pub(super) fn build_main_plan(
             for func_idx in rank_by_symbol(&table_only, &module.func_names, &ImporterCounts::new()) {
                 let idx = export_wrappers.len();
                 wrapper_by_func.insert(func_idx, checked_dense_value(idx, "export wrapper")?);
-                let has_name = module.func_names.get(func_idx).is_some();
-                let export_name = next_bridge_name(GENERIC_WRAPPER_PREFIX, has_name, &mut next_w_rank, "__rune_gen_", func_idx, &mut used);
+                let export_name = pick_func_bridge_name(module, GENERIC_WRAPPER_PREFIX, "__rune_gen_", func_idx, stable_names, &mut next_w_rank, &mut used);
                 export_wrappers.push(PlannedExportWrapper { export_name, target_input_func: func_idx });
             }
         }
@@ -687,8 +690,12 @@ pub(super) fn build_chunk_plan(
         .then(|| module.primary_memory_type())
         .flatten()
         .map(|(_, _, mem)| (MAIN_IMPORT_MODULE.into(), "memory".into(), mem));
-    let import_table = needs_table
-        .then(|| (MAIN_IMPORT_MODULE.into(), "__indirect_function_table".into(), ctx.table_type));
+    let trampolines = collect_chunk_trampolines(&trampolines, ctx.dispatch_slots, ctx.stable_names);
+    let import_table = needs_table.then(|| (
+        MAIN_IMPORT_MODULE.into(),
+        "__indirect_function_table".into(),
+        chunk_table_import_type(ctx.table_type, &active_elements, &trampolines, ctx.stable_names),
+    ));
 
     let manifest_imports = collect_chunk_manifest_imports(
         &imported_funcs,
@@ -708,7 +715,7 @@ pub(super) fn build_chunk_plan(
         define_table: None,
         defined_globals: Vec::new(),
         defined_funcs: owned_funcs.to_vec(),
-        trampolines: trampolines.iter().filter_map(|c| ctx.dispatch_slots.get(c).map(|s| (c, s))).collect(),
+        trampolines,
         export_wrappers: Vec::new(),
         exports,
         start_func: None,

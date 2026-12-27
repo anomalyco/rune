@@ -218,6 +218,7 @@ fn parse_split_supports_chunk_tag_and_validates_lowercase_ascii() {
                 chunk_tag: "webgl".to_string(),
             },
             manifest: Some(PathBuf::from("dist/split-manifest-webgl.json")),
+            stable_names: false,
         })
     );
 
@@ -237,6 +238,7 @@ fn parse_split_supports_chunk_tag_and_validates_lowercase_ascii() {
                 chunk_tag: "webgl_2-alt".to_string(),
             },
             manifest: None,
+            stable_names: false,
         })
     );
 

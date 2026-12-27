@@ -271,8 +271,8 @@ and each chunk independently (comparing 1x `wasm-opt -Oz` against the unoptimize
 Brotli-11 size, or gzip-9 fallback, unless `--opt-by` or `--opt-level` overrides it; on split
 builds, `app_bg.wasm` is compared before `--finalize-manifest` hashes `main` and stamps the
 `rune_build_id` custom section, matching `--opt-by brotli`), stamps `split-manifest.json` into
-`chunk-loader.js`, and exposes `window.__runeSplitLoad`, `window.__runeSplitPrefetch`, and
-`window.__runeSplitChunks` so chunks share `main`'s linear memory, indirect function table, and
+`chunk-loader.js`, and exposes `window.__runeSplitLoad`, `window.__runeSplitPrefetch`,
+`window.__runeSplitChunks`, and `window.__runeSplitSyncLoads` so chunks share `main`'s linear memory, indirect function table, and
 stack pointer without duplicating `wasm-bindgen` glue. `chunk-loader.js` fetches, verifies, and compiles a requested chunk and its declared `shared` dependency in parallel as soon as the manifest resolves (before `bindMain`), awaiting `main` readiness only right before instantiation; pass `prefetchChunks` to `createSplitLoader(options)` to warm initial chunks automatically.
 
 To also move the `[data-rune-a11y]` DOM mirror's tree builder, diffing, and patch JSON
@@ -414,6 +414,30 @@ scripts/web-build.sh my-app --split --profile start.prof --out target/web
   `new WebAssembly.Module` so early calls also work inside non-JSPI frame and event callbacks) and
   then re-dispatches to the real function once the chunk overwrites its slot. Warm `cold-*` chunks
   asynchronously after the first frame with `rune::split::prefetch_idle()`.
+- **Reporting and gating synchronous early calls:** Each placeholder stub passes
+  `(chunk_idx, table_slot)` to `loadSync`, which records `{ chunk, bytes, fetchMs, compileMs, slot, function }`
+  (resolving `function` from the chunk's `name` section when present, or `null` on stripped builds)
+  and emits a `performance.measure` entry named `rune:split:sync-load:<chunk>[:<function>]`. Read the
+  list from `window.__runeSplitSyncLoads()` or `rune::split::sync_loads()`; `chunk_state` and
+  `is_chunk_loaded` automatically reconcile sync-loaded chunks as `ChunkState::Loaded`, and
+  `rune::split::is_chunk_loaded_sync(name)` reports whether a chunk took the synchronous fallback.
+  In CI, pass `--no-sync-loads` (or `WEB_NO_SYNC_LOADS=1`) to `scripts/web-smoke.mjs`, or run
+  `node scripts/check-web-split.mjs --check-sync-loads sync-loads.json [--names-dir named-out]` to
+  fail on unexpected synchronous loads (resolving stripped `slot` entries against a `--names` build).
+- **Keeping unchanged chunks stable across redeploys:** Pass `--stable-names` to `rune split` (or
+  `scripts/web-build.sh --split --stable-names`) to name cross-module bridge exports from a short
+  BLAKE3 base-62 hash of each symbol (lengthened on collision; unnamed defined functions hash their
+  signature and body) instead of global importer-frequency rank, and to clamp each chunk's imported
+  table minimum to the slots it uses (with no maximum). Profile-guided `cold-N` packing groups cold
+  functions by crate prefix (demangled, legacy `_ZN`, or Rust v0 `_R`) and starts a new chunk at
+  group boundaries that would exceed `--max-chunk-bytes`, and assigns new dispatch slots in
+  canonical symbol order. Pass `--layout-out <path>` and `--previous-layout <path>` (a build-only
+  sidecar, keeping `split-manifest.json` small) to pin each cold function to its previous `cold-N`
+  chunk while it still fits, and compare two builds with
+  `node scripts/check-web-split.mjs --check-stability <dirA> <dirB> [--changed <chunk>...]`.
+  Note that edits shifting `wasm-ld`'s global `.rodata` offsets or `Table(0)` slots (such as new
+  string literals, panic locations, or vtables) still change relocated constants in chunks that
+  reference those shifted addresses.
 - **Composition:** When `.rune_split_points` is also present, explicit `#[rune::split]` chunks
   keep their own names and async-only boundaries while the remaining cold code goes into `cold-*`.
 

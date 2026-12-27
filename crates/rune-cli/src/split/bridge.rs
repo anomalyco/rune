@@ -17,9 +17,13 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
-use crate::split::dense::DenseBitSet;
+use wasmparser::TableType;
+
+use crate::split::dense::{DenseBitSet, DenseMap};
 use crate::split::graph::OwnerSlot;
 use crate::split::names::DenseNames;
+use crate::split::patch::encode_func_type;
+use crate::split::plan::PlannedElemTarget;
 use crate::split::reloc::ParsedModule;
 
 pub(super) const HOST_BRIDGE_PREFIX: &str = "_h";
@@ -164,6 +168,160 @@ pub(super) fn next_bridge_name(
         format!("{fallback}{idx}")
     };
     unique_name(&base, used)
+}
+
+/// Minimum base-62 suffix length for `--stable-names` bridge exports (`62^6 ≈ 5.68e10`).
+const STABLE_HASH_MIN_LEN: usize = 6;
+
+/// Encodes a 32-byte BLAKE3 digest of `(prefix, key)` as 44 base-62 digits and picks the shortest
+/// unused prefix of length `>= 6`, lengthening on collision (and falling back to [`unique_name`]
+/// only for identical keys such as duplicate symbol names).
+pub(super) fn stable_bridge_name(
+    prefix: &str,
+    key: &[u8],
+    used: &mut HashSet<String>,
+) -> String {
+    let mut hasher = rune_core::blake3::Hasher::new();
+    hasher.update(b"rune-split-bridge-v1\0");
+    hasher.update(prefix.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(key);
+    let digest = hasher.finalize();
+    let bytes = digest.as_bytes();
+
+    let mut encoded = [0u8; 44];
+    let (lo_out, hi_out) = encoded.split_at_mut(22);
+    for (half, out) in [(&bytes[..16], lo_out), (&bytes[16..], hi_out)] {
+        let mut buf = [0u8; 16];
+        buf.copy_from_slice(half);
+        let mut v = u128::from_le_bytes(buf);
+        for slot in out.iter_mut() {
+            *slot = BASE62[(v % 62) as usize];
+            v /= 62;
+        }
+    }
+
+    let mut candidate = String::with_capacity(prefix.len() + encoded.len());
+    candidate.push_str(prefix);
+    for &b in &encoded[..STABLE_HASH_MIN_LEN] {
+        candidate.push(char::from(b));
+    }
+    if !used.contains(&candidate) {
+        used.insert(candidate.clone());
+        return candidate;
+    }
+    for &b in &encoded[STABLE_HASH_MIN_LEN..] {
+        candidate.push(char::from(b));
+        if !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
+    }
+    unique_name(&candidate, used)
+}
+
+/// Picks either a `--stable-names` hash or a frequency-ranked bridge name for a host import.
+pub(super) fn pick_host_bridge_name(
+    key: Option<(&str, &str)>,
+    stable: bool,
+    next_rank: &mut u32,
+    idx: u32,
+    used: &mut HashSet<String>,
+) -> String {
+    if stable && let Some((module, name)) = key {
+        let mut buf = Vec::with_capacity(4 + module.len() + name.len());
+        buf.extend_from_slice(&(module.len() as u32).to_le_bytes());
+        buf.extend_from_slice(module.as_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        return stable_bridge_name(HOST_BRIDGE_PREFIX, &buf, used);
+    }
+    next_bridge_name(HOST_BRIDGE_PREFIX, key.is_some(), next_rank, "__rune_host_", idx, used)
+}
+
+/// Picks either a `--stable-names` hash or a frequency-ranked bridge name for a defined function.
+///
+/// Under `--stable-names`, unnamed defined functions hash their signature and raw body bytes so
+/// inserting an unrelated function earlier in the module does not shift their bridge export name.
+pub(super) fn pick_func_bridge_name(
+    module: &ParsedModule,
+    prefix: &str,
+    fallback: &str,
+    idx: u32,
+    stable: bool,
+    next_rank: &mut u32,
+    used: &mut HashSet<String>,
+) -> String {
+    let sym = module.func_names.get(idx);
+    if stable {
+        if let Some(name) = sym {
+            return stable_bridge_name(prefix, name.as_bytes(), used);
+        }
+        if let Some(off) = module.defined_func_offset(idx) {
+            let body = &module.raw[module.bodies[off].body_range.clone()];
+            let mut buf = Vec::with_capacity(16 + body.len());
+            buf.extend_from_slice(b"\0anon-fn\0");
+            if let Ok(ty_idx) = module.func_type_index(idx)
+                && let Some(ty) = module.types.get(ty_idx as usize)
+            {
+                encode_func_type(ty, &mut buf).ok();
+            }
+            buf.extend_from_slice(body);
+            return stable_bridge_name(prefix, &buf, used);
+        }
+    }
+    next_bridge_name(prefix, sym.is_some(), next_rank, fallback, idx, used)
+}
+
+/// Picks either a `--stable-names` hash or a frequency-ranked bridge name for a global symbol.
+pub(super) fn pick_symbol_bridge_name(
+    prefix: &str,
+    sym: Option<&str>,
+    fallback: &str,
+    idx: u32,
+    stable: bool,
+    next_rank: &mut u32,
+    used: &mut HashSet<String>,
+) -> String {
+    if stable && let Some(name) = sym {
+        return stable_bridge_name(prefix, name.as_bytes(), used);
+    }
+    next_bridge_name(prefix, sym.is_some(), next_rank, fallback, idx, used)
+}
+
+/// Collects `(input_func_idx, table_slot)` trampolines for a chunk, sorting by slot under
+/// `--stable-names` so unrelated input-index shifts do not reorder emitted trampolines.
+pub(super) fn collect_chunk_trampolines(
+    trampolines: &DenseBitSet,
+    dispatch_slots: &DenseMap,
+    stable: bool,
+) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> =
+        trampolines.iter().filter_map(|c| dispatch_slots.get(c).map(|s| (c, s))).collect();
+    if stable {
+        out.sort_unstable_by_key(|&(f, s)| (s, f));
+    }
+    out
+}
+
+/// Computes a chunk's imported `__indirect_function_table` limits. Under `--stable-names`, binds
+/// only the minimum slot bound referenced by this chunk (with no maximum) so growing `main`'s
+/// table for another chunk does not rewrite untouched chunks.
+pub(super) fn chunk_table_import_type(
+    base: TableType,
+    active_elements: &[(u32, PlannedElemTarget)],
+    trampolines: &[(u32, u32)],
+    stable: bool,
+) -> TableType {
+    if !stable {
+        return base;
+    }
+    let min_needed = active_elements
+        .iter()
+        .map(|&(s, _)| u64::from(s) + 1)
+        .chain(trampolines.iter().map(|&(_, s)| u64::from(s) + 1))
+        .max()
+        .unwrap_or(0);
+    TableType { initial: min_needed.min(base.initial), maximum: None, ..base }
 }
 
 /// Returns host imports sorted deterministically by `(Reverse(importer_modules), (mod, name), idx)`.
