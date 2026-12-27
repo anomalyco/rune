@@ -153,21 +153,44 @@ pub fn decode_aiff_into(
     out.clear();
     try_reserve_exact(out, total_samples)?;
 
+    decode_aiff_pcm_chunk(&info, parsed.data, out)?;
+    Ok(info)
+}
+
+/// Appends decoded interleaved `f32` samples for a slice of whole AIFF/AIFC frames into `out`.
+pub(crate) fn decode_aiff_pcm_chunk(
+    info: &AiffInfo,
+    data: &[u8],
+    out: &mut Vec<f32>,
+) -> Result<(), AudioError> {
     match (info.encoding, info.bits_per_sample) {
         (AiffEncoding::PcmBe | AiffEncoding::PcmLe, 8) => {
-            decode_flat_u8(parsed.data, out, sample_i8_pcm);
+            decode_flat_u8(data, out, sample_i8_pcm);
         }
-        (AiffEncoding::PcmBe, 16) => decode_flat_tiled(parsed.data, out, sample_i16_be),
-        (AiffEncoding::PcmLe, 16) => decode_flat_tiled(parsed.data, out, sample_i16_le),
-        (AiffEncoding::PcmBe, 24) => decode_flat_tiled(parsed.data, out, sample_i24_be),
-        (AiffEncoding::PcmLe, 24) => decode_flat_tiled(parsed.data, out, sample_i24_le),
-        (AiffEncoding::PcmBe, 32) => decode_flat_tiled(parsed.data, out, sample_i32_be),
-        (AiffEncoding::PcmLe, 32) => decode_flat_tiled(parsed.data, out, sample_i32_le),
-        (AiffEncoding::IeeeFloatBe, 32) => decode_flat_tiled(parsed.data, out, sample_f32_be),
+        (AiffEncoding::PcmBe, 16) => decode_flat_tiled(data, out, sample_i16_be),
+        (AiffEncoding::PcmLe, 16) => decode_flat_tiled(data, out, sample_i16_le),
+        (AiffEncoding::PcmBe, 24) => decode_flat_tiled(data, out, sample_i24_be),
+        (AiffEncoding::PcmLe, 24) => decode_flat_tiled(data, out, sample_i24_le),
+        (AiffEncoding::PcmBe, 32) => decode_flat_tiled(data, out, sample_i32_be),
+        (AiffEncoding::PcmLe, 32) => decode_flat_tiled(data, out, sample_i32_le),
+        (AiffEncoding::IeeeFloatBe, 32) => decode_flat_tiled(data, out, sample_f32_be),
         _ => return Err(AudioError::UnsupportedFormat),
     }
+    Ok(())
+}
 
-    Ok(info)
+/// Parses a `COMM` chunk payload into [`AiffInfo`].
+pub(crate) fn parse_comm_info(payload: &[u8], is_aifc: bool) -> Result<AiffInfo, AudioError> {
+    let comm = parse_comm(payload, is_aifc)?;
+    Ok(AiffInfo {
+        encoding: comm.encoding,
+        channels: comm.channels,
+        sample_rate: comm.sample_rate,
+        bits_per_sample: comm.bits_per_sample,
+        is_aifc,
+        compression: comm.compression,
+        total_frames: u64::from(comm.total_frames),
+    })
 }
 
 #[inline]
