@@ -21,6 +21,13 @@ mod topology;
 use eligibility::{path_eq_or_under, repair_child_keys};
 use solve::{UntouchedScan, is_independent_subtree_container};
 
+/// Whether isolated `CommitKind::Retained` subtree splicing is compiled in. When off,
+/// `El::retained` still expands normally during full rebuilds and falls back to `Rebuild`.
+#[inline(always)]
+#[doc(hidden)] pub const fn retained_splice_enabled() -> bool {
+    cfg!(any(feature = "retained-region", test, feature = "test-helpers"))
+}
+
 /// Whether `RetainedRegion` runtime paths may execute in this process (`true` unconditionally
 /// under `hot` so a freshly reloaded `cdylib` can mount a region before the host latch flips).
 #[inline(always)]
@@ -79,7 +86,7 @@ impl Measurement<'_> {
         ingress_order: Vec<u64>,
         allow_in_place: bool,
     ) -> SpliceOutcome {
-        if !retained_region_active() {
+        if !retained_splice_enabled() || !retained_region_active() {
             self.recycle_all_scratch();
             return SpliceOutcome::Fallback;
         }

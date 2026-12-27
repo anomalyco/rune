@@ -76,14 +76,14 @@ impl Drop for SpatialNodesGuard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|
     f()
 }
 
-/// Returns `true` when content-local spatial node emission is enabled (always `true` outside tests,
-/// including `wasm32`; tests can override the current thread via `set_spatial_nodes_for_test`,
-/// `guard_spatial_nodes_for_test`, or `with_spatial_nodes_enabled`).
-#[inline]
+const SPATIAL_COMPILED: bool = cfg!(any(feature = "retained-paint", test, feature = "test-helpers"));
+/// Returns `true` when content-local spatial node emission is enabled (`retained-paint` or test
+/// override via `set_spatial_nodes_for_test` / `guard_spatial_nodes_for_test` / `with_spatial_nodes_enabled`).
+#[inline(always)]
 #[doc(hidden)] pub fn spatial_nodes_enabled() -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
     if let Some(v) = TEST_SPATIAL_NODES.with(std::cell::Cell::get) { return v; }
-    true
+    SPATIAL_COMPILED
 }
 
 /// Placement inputs for a sticky [`SpatialEntry`] so pure-scroll [`SpatialTree::flatten`]
@@ -275,28 +275,28 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
 }
 
 impl SpatialTree {
-    #[inline(always)] #[doc(hidden)] pub fn nodes(&self) -> &[SpatialNode] { if self.nodes.len() > 1 { &self.nodes } else { &[] } }
+    #[inline(always)] #[doc(hidden)] pub fn nodes(&self) -> &[SpatialNode] { if SPATIAL_COMPILED && self.nodes.len() > 1 { &self.nodes } else { &[] } }
     /// Exact unsnapped cumulative offset (logical points, `-0.0` normalized) for logical `paint.drawn` reads.
-    #[inline(always)] #[doc(hidden)] pub fn exact_offset_pt(&self, sid: u16) -> [f32; 2] { self.offsets_pt.get(usize::from(sid)).copied().unwrap_or([0.0, 0.0]) }
-    #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.offsets_pt.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() && self.cur_node_sid.is_empty() && self.draw_chunks.is_empty() && self.live_rects.is_empty() && self.live_children.is_empty() && self.waiting_nodes.is_empty() && self.fade_iso_rects.is_empty() && self.rigid.is_empty() }
-    #[inline(always)] #[doc(hidden)] pub fn draw_chunks(&self) -> &[DrawChunk] { if self.nodes.len() > 1 { &self.draw_chunks } else { &[] } }
-    #[inline(always)] #[doc(hidden)] pub fn is_chunks_valid_for(&self, stamp: (u64, u64, u64, usize)) -> bool { self.nodes.len() > 1 && !self.draw_chunks.is_empty() && self.draw_chunks_stamp == stamp }
-    #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; self.scroll_bg_safe_mask = [0; 4]; self.damage_hints = None; if clear_prev { self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_draw_chunks_stamp = (0, 0, 0, 0); } }
-    #[inline(always)] #[doc(hidden)] pub fn is_active(&self) -> bool { self.nodes.len() > 1 }
-    #[inline(always)] #[doc(hidden)] pub fn has_non_identity_nodes(&self) -> bool { self.nodes.len() > 1 && self.has_non_identity }
-    #[inline(always)] #[doc(hidden)] pub fn is_active_entries(&self) -> bool { self.entries.len() > 1 }
-    #[inline(always)] #[doc(hidden)] pub fn has_open(&self) -> bool { !self.active_stack.is_empty() }
-    #[inline(always)] #[doc(hidden)] pub fn cur_sid(&self) -> u16 { self.active_stack.last().map_or(0, |&(_, s)| s) }
-    #[inline(always)] #[doc(hidden)] pub fn can_push(&self) -> bool { self.entries.len() < MAX_SPATIAL_NODES }
-    #[inline(always)] #[doc(hidden)] pub fn is_owner_of_top(&self, idx: usize) -> bool { self.active_stack.last().is_some_and(|&(o, _)| o == idx) }
+    #[inline(always)] #[doc(hidden)] pub fn exact_offset_pt(&self, sid: u16) -> [f32; 2] { if !SPATIAL_COMPILED { return [0.0, 0.0]; } self.offsets_pt.get(usize::from(sid)).copied().unwrap_or([0.0, 0.0]) }
+    #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { !SPATIAL_COMPILED || (self.nodes.is_empty() && self.offsets_pt.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() && self.cur_node_sid.is_empty() && self.draw_chunks.is_empty() && self.live_rects.is_empty() && self.live_children.is_empty() && self.waiting_nodes.is_empty() && self.fade_iso_rects.is_empty() && self.rigid.is_empty()) }
+    #[inline(always)] #[doc(hidden)] pub fn draw_chunks(&self) -> &[DrawChunk] { if SPATIAL_COMPILED && self.nodes.len() > 1 { &self.draw_chunks } else { &[] } }
+    #[inline(always)] #[doc(hidden)] pub fn is_chunks_valid_for(&self, stamp: (u64, u64, u64, usize)) -> bool { SPATIAL_COMPILED && self.nodes.len() > 1 && !self.draw_chunks.is_empty() && self.draw_chunks_stamp == stamp }
+    #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { if !SPATIAL_COMPILED { return; } self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; self.scroll_bg_safe_mask = [0; 4]; self.damage_hints = None; if clear_prev { self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_draw_chunks_stamp = (0, 0, 0, 0); } }
+    #[inline(always)] #[doc(hidden)] pub fn is_active(&self) -> bool { SPATIAL_COMPILED && self.nodes.len() > 1 }
+    #[inline(always)] #[doc(hidden)] pub fn has_non_identity_nodes(&self) -> bool { SPATIAL_COMPILED && self.nodes.len() > 1 && self.has_non_identity }
+    #[inline(always)] #[doc(hidden)] pub fn is_active_entries(&self) -> bool { SPATIAL_COMPILED && self.entries.len() > 1 }
+    #[inline(always)] #[doc(hidden)] pub fn has_open(&self) -> bool { SPATIAL_COMPILED && !self.active_stack.is_empty() }
+    #[inline(always)] #[doc(hidden)] pub fn cur_sid(&self) -> u16 { if !SPATIAL_COMPILED { return 0; } self.active_stack.last().map_or(0, |&(_, s)| s) }
+    #[inline(always)] #[doc(hidden)] pub fn can_push(&self) -> bool { SPATIAL_COMPILED && self.entries.len() < MAX_SPATIAL_NODES }
+    #[inline(always)] #[doc(hidden)] pub fn is_owner_of_top(&self, idx: usize) -> bool { SPATIAL_COMPILED && self.active_stack.last().is_some_and(|&(o, _)| o == idx) }
     #[inline(always)] #[doc(hidden)] pub fn current_is_sticky(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.is_sticky()) }
     #[inline(always)] #[doc(hidden)] pub fn current_is_leaf(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.is_leaf()) }
     #[inline(always)] #[doc(hidden)] pub fn current_is_rigid_translate(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.is_rigid_translate()) }
     #[inline(always)] #[doc(hidden)] pub fn has_scroll_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_scroll()) }
     #[inline(always)] #[doc(hidden)] pub fn has_rigid_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_rigid_translate()) }
     #[inline(always)] #[doc(hidden)] pub fn has_scroll_or_rigid_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_container()) }
-    #[inline(always)] #[doc(hidden)] pub fn needs_promoted_scope_check(&self) -> bool { self.frame_enabled && !self.needs_retry && (self.rigid.motion || !self.promoted_live_rects.is_empty() || !self.rigid.promoted.is_empty()) }
-    #[inline] #[doc(hidden)] pub fn active_rigid_sid(&self) -> Option<u16> { if self.rigid.scopes.is_empty() || self.active_stack.is_empty() { return None; } self.active_stack.iter().rev().find_map(|&(_, s)| self.entries.get(usize::from(s)).is_some_and(|e| e.is_rigid_translate()).then_some(s)) }
+    #[inline(always)] #[doc(hidden)] pub fn needs_promoted_scope_check(&self) -> bool { SPATIAL_COMPILED && self.frame_enabled && !self.needs_retry && (self.rigid.motion || !self.promoted_live_rects.is_empty() || !self.rigid.promoted.is_empty()) }
+    #[inline] #[doc(hidden)] pub fn active_rigid_sid(&self) -> Option<u16> { if !SPATIAL_COMPILED || self.rigid.scopes.is_empty() || self.active_stack.is_empty() { return None; } self.active_stack.iter().rev().find_map(|&(_, s)| self.entries.get(usize::from(s)).is_some_and(|e| e.is_rigid_translate()).then_some(s)) }
     #[inline] #[doc(hidden)] pub fn rigid_has_axis_residual(&self, rsid: u16, axis: usize, scale: f32) -> bool { let Some(e) = self.entries.get(usize::from(rsid)) else { return false; }; let (dpx, dpt) = (f64::from(self.rigid.delta_px_of(rsid)[axis]), e.offset_pt[axis] * f64::from(scale)); !(dpx.is_finite() && dpt.is_finite() && (dpx - dpt).abs() <= 1e-4) }
     #[inline(always)] #[doc(hidden)] pub fn has_live_rect_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_live_rect()) }
     #[inline(always)] #[doc(hidden)] pub fn live_rect_count(&self) -> usize { self.live_rects.len() }
@@ -310,7 +310,7 @@ impl SpatialTree {
     #[inline] #[doc(hidden)] pub fn evict_live_rect(&mut self, id: NodeId) { self.promoted_live_rects.retain(|p| p.id != id); }
     #[inline(always)] #[doc(hidden)] pub fn cur_outline_glide(&self) -> bool { let s = usize::from(self.cur_sid()); s != 0 && self.entries.get(s).is_some_and(|e| e.outline_glide) }
     #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.iter().any(|s| s.id == id && s.ttl > 0) }
-    #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if self.nodes.len() > 1 { self.content_hash } else { 0 } }
+    #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if SPATIAL_COMPILED && self.nodes.len() > 1 { self.content_hash } else { 0 } }
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
     #[inline(always)] #[doc(hidden)] pub fn mark_clip_in_scroll(&mut self, sid: u16) { let s = usize::from(sid); if s < MAX_SPATIAL_NODES { self.clip_in_scroll_mask[s / 64] |= 1u64 << (s % 64); } }
     #[inline(always)] #[doc(hidden)] pub fn has_clip_in_scroll(&self, sid: u16) -> bool { let s = usize::from(sid); s < MAX_SPATIAL_NODES && ((self.clip_in_scroll_mask[s / 64] >> (s % 64)) & 1) != 0 }
@@ -320,12 +320,12 @@ impl SpatialTree {
     #[inline] #[doc(hidden)] pub fn has_dup_aa_frac_clip(&self, sid: u16) -> bool { fade::has_dup_aa_frac_clip(&self.nodes, usize::from(sid)) }
     #[inline] #[doc(hidden)] pub fn soft_fade_edge_mask(&self, sid: u16) -> u8 { fade::soft_fade_edge_mask(&self.entries, sid) }
     #[inline] #[doc(hidden)] pub fn can_chain_soft_fade(&self, parent_sid: u16, own_mask: u8, has_round: bool) -> bool { fade::can_chain_soft_fade(&self.entries, parent_sid, own_mask, has_round) }
-    #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
-    #[inline(always)] #[doc(hidden)] pub fn cur_sid_of(&self, i: usize) -> u16 { self.cur_node_sid.get(i).copied().unwrap_or(0) }
+    #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { if !SPATIAL_COMPILED { return 0; } self.prev_node_sid.get(o).copied().unwrap_or(0) }
+    #[inline(always)] #[doc(hidden)] pub fn cur_sid_of(&self, i: usize) -> u16 { if !SPATIAL_COMPILED { return 0; } self.cur_node_sid.get(i).copied().unwrap_or(0) }
     /// Whether spatial scope topology, flattened offsets/clips, or per-node `spatial_id`
     /// assignments changed relative to the prior paint pass.
     #[inline] #[doc(hidden)] pub fn geom_changed(&self) -> bool {
-        let cur = self.is_active_entries();
+        if !SPATIAL_COMPILED { return false; } let cur = self.is_active_entries();
         if !cur && !self.prev_had_spatial { return false; }
         if cur != self.prev_had_spatial || self.entries.len() != self.prev_scopes.len() { return true; }
         let common = self.cur_node_sid.len().min(self.prev_node_sid.len());
@@ -357,7 +357,7 @@ impl SpatialTree {
     }
 
     #[inline] #[doc(hidden)] pub fn active_cull_vp(&self, default_vp: [f32; 4]) -> [f32; 4] {
-        for &(_, s) in self.active_stack.iter().rev() {
+        if !SPATIAL_COMPILED { return default_vp; } for &(_, s) in self.active_stack.iter().rev() {
             if let Some(e) = self.entries.get(usize::from(s)) && !e.is_live_rect() {
                 return e.cull_local_rect;
             }

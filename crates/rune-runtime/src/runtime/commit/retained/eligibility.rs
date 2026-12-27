@@ -361,7 +361,7 @@ impl RuntimeCore {
     /// when a full `Rebuild` is required instead.
     #[inline]
     #[doc(hidden)] pub fn retained_global_blocker(&self, tx: &Tx) -> Option<RetainedFallbackReason> {
-        if !retained_region_active() {
+        if !retained_splice_enabled() || !retained_region_active() {
             return Some(RetainedFallbackReason::GlobalBlocked);
         }
         self.retained_global_blocker_cold(tx)

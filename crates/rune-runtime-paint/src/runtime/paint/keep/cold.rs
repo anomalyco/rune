@@ -198,7 +198,8 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
 }
 
 #[cold] #[inline(never)] pub(super) fn verify_bank_stamps(rt: &mut RuntimeCore, n: usize) {
-    let capture = bank::ENABLED && n >= bank::MIN_BANK_NODES && !rt.paint.spatial.is_active_entries();
+    if !bank::ENABLED { return; }
+    let capture = n >= bank::MIN_BANK_NODES && !rt.paint.spatial.is_active_entries();
     let geom = rt.tree.geom(&rt.commit.layout);
     let (scene, tree, text, trg) = (&rt.scene, &rt.tree, &rt.text, rt.tree.text_release_gen);
     let k = rt.paint.keep.or_insert();

@@ -184,7 +184,7 @@ impl RuntimeCore {
     /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
     /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
     fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
-        if commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
+        if commit::retained::retained_splice_enabled() && commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
             if self.commit.state_unchanged
                 && !self.commit.relayout
                 && (self.commit.watch.cause & CommitWhy::VIRTUAL == 0
@@ -243,6 +243,7 @@ impl RuntimeCore {
     /// (`prop::FRAME`, `prop::OFFSET`, `prop::OPACITY`, colours, etc.) interpolate presentation
     /// without altering committed target layout boxes, so `LayoutBoundary` stays bit-exact while
     /// `apply` preserves their running tracks on unchanged reused nodes.
+    #[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
     fn remount_spine_motion_scrolls(&self) -> Vec<NodeId> {
         let store = self.scene.store();
         if store.active_len() == 0 && self.motion.grows.is_empty() { return Vec::new(); }
@@ -289,6 +290,7 @@ impl RuntimeCore {
     /// Node and virtual-list paths currently referenced by an active, armed, dragging, or
     /// collapsed caret-browsing text selection so `LayoutBoundary` only blocks when selection
     /// touches or spans the remounting scrollport.
+    #[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
     fn remount_selection_paths(&self, selection: &[layout_read::SelectedRange]) -> Vec<String> {
         fn push_unique(paths: &mut Vec<String>, p: &str) {
             if !p.is_empty() && !paths.iter().any(|existing| existing == p) {
@@ -404,6 +406,7 @@ impl RuntimeCore {
         }
         self.commit.reuse.pending_relayout_scan = None;
         self.commit.reuse.layout_scan = None;
+        #[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
@@ -449,7 +452,7 @@ impl RuntimeCore {
                 }
             });
         }
-        if commit::retained::retained_region_active() && kind == CommitKind::Retained {
+        if commit::retained::retained_splice_enabled() && commit::retained::retained_region_active() && kind == CommitKind::Retained {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
                 let ingress_order = this.commit.retained.drain_live_order();

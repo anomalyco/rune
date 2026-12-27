@@ -16,6 +16,7 @@ impl RuntimeCore {
         region_id: u64,
         prev_above_fit: &[(usize, CompactStyle)],
     ) -> bool {
+        if !retained_splice_enabled() { return false; }
         let present_count = self.tree.present_count();
         let live_len = self.tree.live_len();
         let slot_cap = self.tree.slot_cap();

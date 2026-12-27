@@ -284,12 +284,18 @@ fn rebuild_spatial_draw_chunks_inner(
     sp.has_layer_effects_in_chunks = false;
 }
 
+/// Browser `wasm32` renders via `set_spatial_nodes` without calling `Renderer::prepare_chunks` or
+/// reading `damage_hints`, so skip chunk partitioning and damage-hint emission outside tests.
+pub(crate) const CHUNKS_ENABLED: bool =
+    !cfg!(all(target_arch = "wasm32", target_os = "unknown", not(test), not(feature = "test-helpers")));
+
 /// Rebuilds `rt.paint.spatial`'s ordered [`DrawChunk`] table from `rt.instances` and the active
 /// `SpatialTree` entries, or clears it (failing closed to flat `prepare_ui`) when the frame is
 /// ineligible (layers, effects, backdrop blurs, native surfaces, snapshots, or out-of-range
 /// `spatial_id`s).
 #[doc(hidden)]
 pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
+    if !CHUNKS_ENABLED { return; }
     let stamp = rt.instances_digest_key();
     let eligible_frame = rt.paint.spatial.is_active() && !rt.instances.is_empty() && !rt.paint.is_snapshot()
         && !rt.paint.is_masked_snapshot_pass() && rt.surfaces.is_empty() && rt.paint.element_shaders.is_empty()
@@ -415,6 +421,9 @@ impl LoopSpatialPatch {
         pre_stamp: (u64, u64, u64, usize),
         vp: [f32; 4],
     ) -> Self {
+        if !CHUNKS_ENABLED {
+            return Self { active: false, size: None, pre_rects: HintRects::default(), pre_fail: None };
+        }
         let sp = &rt.paint.spatial;
         let eligible = !sp.has_layer_effects_in_chunks
             && sp.is_chunks_valid_for(pre_stamp)
@@ -455,7 +464,7 @@ impl LoopSpatialPatch {
     /// partial-damage hints (false when inactive or already latched to fail-closed full hints).
     #[inline(always)]
     #[doc(hidden)] pub const fn wants_pre_bounds(&self) -> bool {
-        self.active && self.pre_fail.is_none()
+        CHUNKS_ENABLED && self.active && self.pre_fail.is_none()
     }
 
     /// Records the pre-mutation screen-space bounds of `range` (merged per touched chunk) before
@@ -533,7 +542,7 @@ impl LoopSpatialPatch {
     /// `draw_chunks_stamp`, and emits [`FrameDamageHints`] for sorted, deduplicated `patched`
     /// slots (failing closed on ineligible kinds, chunk mismatches, or bounds overflow).
     #[doc(hidden)] pub fn finish(self, rt: &mut RuntimeCore, patched: &[u32]) {
-        if !self.active {
+        if !CHUNKS_ENABLED || !self.active {
             return;
         }
         let post_stamp = rt.instances_digest_key();
