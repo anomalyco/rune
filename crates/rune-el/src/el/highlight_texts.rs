@@ -58,18 +58,19 @@ impl El {
         f: &mut dyn FnMut(&str, &mut Vec<crate::text::TextHighlight>),
         scratch: &mut Vec<crate::text::TextHighlight>,
     ) {
-        // A memo placeholder stands for a shared, cached subtree: leave it as it was cached.
-        let shown = !self.cold.has_memo() && self.cold.input.is_none();
-        if let Some(t) = self.text.as_mut().filter(|t| shown && !t.redacted && t.cold.live.is_none()) {
-            crate::el::TextSpec::ensure_unsealed_isolates(t);
-            scratch.clear();
-            f(t.content_str(), scratch);
-            if !scratch.is_empty() {
-                t.cold.highlights.append(scratch);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            // A memo placeholder stands for a shared, cached subtree: leave it as it was cached.
+            let shown = !node.cold.has_memo() && node.cold.input.is_none();
+            if let Some(t) = node.text.as_mut().filter(|t| shown && !t.redacted && t.cold.live.is_none()) {
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
+                scratch.clear();
+                f(t.content_str(), scratch);
+                if !scratch.is_empty() {
+                    t.cold.highlights.append(scratch);
+                }
             }
-        }
-        for child in &mut self.children {
-            child.highlight_texts_in(f, scratch);
+            stack.extend(node.children.iter_mut().rev());
         }
     }
 }

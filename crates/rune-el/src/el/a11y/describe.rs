@@ -33,21 +33,39 @@ impl El {
     }
 }
 
-fn count_inputs(el: &El) -> usize {
-    if el.cold.a11y.hidden || el.cold.has_memo() {
-        return 0;
+fn unique_input_path(root: &El) -> Option<Vec<usize>> {
+    if root.cold.a11y.hidden || root.cold.has_memo() {
+        return None;
     }
-    if el.cold.input.is_some() {
-        return 1;
+    if root.cold.input.is_some() {
+        return Some(Vec::new());
     }
-    let mut n = 0;
-    for child in &el.children {
-        n += count_inputs(child);
-        if n > 1 {
-            return n;
+    let mut stack: Vec<(&El, usize)> = vec![(root, 0)];
+    let mut found: Option<Vec<usize>> = None;
+    while let Some((node, next_idx)) = stack.last_mut() {
+        let node = *node;
+        let idx = *next_idx;
+        if idx >= node.children.len() {
+            stack.pop();
+            continue;
+        }
+        *next_idx = idx + 1;
+        let child = &node.children[idx];
+        if child.cold.a11y.hidden || child.cold.has_memo() {
+            continue;
+        }
+        if child.cold.input.is_some() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(stack.iter().map(|&(_, next)| next - 1).collect());
+            continue;
+        }
+        if !child.children.is_empty() {
+            stack.push((child, 0));
         }
     }
-    n
+    found
 }
 
 fn control_target_mut(el: &mut El) -> &mut El {
@@ -58,11 +76,8 @@ fn control_target_mut(el: &mut El) -> &mut El {
         }
         let role = cur.role_name();
         if matches!(role, "textbox" | "searchbox") {
-            if count_inputs(cur) == 1 {
-                while cur.cold.input.is_none() {
-                    let Some(idx) = cur.children.iter().position(|c| count_inputs(c) == 1) else {
-                        return cur;
-                    };
+            if let Some(path) = unique_input_path(cur) {
+                for idx in path {
                     cur = &mut cur.children[idx];
                 }
             }
