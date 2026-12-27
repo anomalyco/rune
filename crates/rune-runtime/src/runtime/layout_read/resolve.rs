@@ -499,10 +499,8 @@ impl LayoutSeen {
         }
 
         if !has_selection {
-            if self.rects.contains_key(SELECTION) {
-                Rc::make_mut(&mut self.rects.rects).remove(SELECTION);
-            }
-            self.rects.selection = Rc::default();
+            if self.rects.contains_key(SELECTION) { Rc::make_mut(&mut self.rects.rects).remove(SELECTION); }
+            if !self.rects.selection.is_empty() { self.rects.selection = Rc::default(); }
         }
         if !has_field_selection {
             self.rects.field_selection = None;
@@ -697,6 +695,7 @@ fn settle_retention_entries<V: Clone>(
     retention: &mut HashMap<String, LayoutKeyRetention>,
     policy: &SettlePolicy<'_>,
 ) {
+    if map.is_empty() && retention.is_empty() { return; }
     let drop_keys = {
         let mut keys = map.keys().map(String::as_str);
         collect_settle_drops(&mut keys, &|k: &str| map.contains_key(k), retention, policy)
