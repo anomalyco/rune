@@ -729,6 +729,16 @@ impl crate::window::shell_hooks::NativeViewsHost for linux::NativeViews {
         linux::NativeViews::sync(self, window, draws, scale);
     }
 
+    fn sync_wayland(
+        &mut self,
+        display: winit::raw_window_handle::WaylandDisplayHandle,
+        handle: winit::raw_window_handle::WaylandWindowHandle,
+        draws: &[NativeViewDraw],
+        scale: f32,
+    ) {
+        linux::NativeViews::sync_wayland(self, display, handle, draws, scale);
+    }
+
     fn after_present(&mut self) {
         linux::NativeViews::after_present(self);
     }

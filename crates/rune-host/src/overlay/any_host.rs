@@ -235,6 +235,7 @@ impl AnyHost for OverlayHost {
             let _ = self.core.surface.take_parked();
             crate::overlay::surface::clear_detached_render_tier(self.app.rt_mut());
             self.core.wayland_globals = None;
+            self.core.owned_display = None;
         }
     }
 

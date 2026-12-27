@@ -519,6 +519,7 @@ impl WindowsNativeViews {
     fn on_host_focus_change(&mut self, focused: bool);
     fn poll(&mut self);
     fn sync(&mut self, window: &winit::window::Window, draws: &[NativeViewDraw], scale: f32);
+    fn sync_wayland(&mut self, display: winit::raw_window_handle::WaylandDisplayHandle, handle: winit::raw_window_handle::WaylandWindowHandle, draws: &[NativeViewDraw], scale: f32);
     fn after_present(&mut self);
     fn detach_all(&mut self);
     fn detach_destroyed(&mut self);
@@ -546,6 +547,11 @@ impl LinuxNativeViews {
     #[doc(hidden)] pub fn sync(&mut self, window: &winit::window::Window, draws: &[NativeViewDraw], scale: f32) {
         if self.inner.get().is_none() && draws.is_empty() { return; }
         if let Some(i) = self.get_or_init_mut() { i.sync(window, draws, scale); }
+    }
+    #[inline]
+    #[doc(hidden)] pub fn sync_wayland(&mut self, display: winit::raw_window_handle::WaylandDisplayHandle, handle: winit::raw_window_handle::WaylandWindowHandle, draws: &[NativeViewDraw], scale: f32) {
+        if self.inner.get().is_none() && draws.is_empty() { return; }
+        if let Some(i) = self.get_or_init_mut() { i.sync_wayland(display, handle, draws, scale); }
     }
     #[inline] #[doc(hidden)] pub fn after_present(&mut self) { if let Some(i) = self.host_mut() { i.after_present(); } }
     #[inline] #[doc(hidden)] pub fn detach_all(&mut self) { if let Some(i) = self.host_mut() { i.detach_all(); } }

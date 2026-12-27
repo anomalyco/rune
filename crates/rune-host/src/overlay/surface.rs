@@ -518,6 +518,8 @@ impl OverlayCore {
                     wayland_backdrop,
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     wayland_present,
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    native_views,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                     materials,
                     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -528,7 +530,7 @@ impl OverlayCore {
                 drop(materials);
                 // Destroy per-surface Wayland proxies strictly before `backing`'s `wl_surface`.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                drop((wayland_present, wayland_backdrop));
+                drop((native_views, wayland_present, wayland_backdrop));
                 drop(alpha);
                 drop(surface);
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

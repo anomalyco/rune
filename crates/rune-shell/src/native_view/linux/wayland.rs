@@ -318,7 +318,7 @@ fn apply_input_region(globals: &SharedGlobals, surface: &WlSurface, region: Inpu
     surface.commit();
 }
 
-/// Borrows winit's live parent `wl_surface` proxy on `globals.conn()`.
+/// Borrows the host's live parent `wl_surface` proxy on `globals.conn()`.
 #[allow(unsafe_code)]
 #[doc(hidden)] pub fn borrow_parent_surface(
     globals: &SharedGlobals,
@@ -327,8 +327,9 @@ fn apply_input_region(globals: &SharedGlobals, surface: &WlSurface, region: Inpu
     if globals.is_dead() {
         return None;
     }
-    // SAFETY: `handle.surface` is a live `wl_surface` owned by winit's `Window`, and
-    // `NativeViews::detach_all` tears down all references strictly before `Win` (and `Window`) drops.
+    // SAFETY: `handle.surface` is a live `wl_surface` owned by winit's `Window` or an overlay
+    // `LayerSurface`, and `NativeViews::detach_all` tears down all references strictly before
+    // the owning `Window` or overlay `Backing` drops.
     let id =
         unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }
             .ok()?;

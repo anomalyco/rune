@@ -424,6 +424,14 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         let native_views = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let native_views = {
+            let mut nv = crate::window::shell_hooks::LinuxNativeViews::default();
+            if let Some(display) = self.owned_display.clone() {
+                nv.set_owned_display(display);
+            }
+            nv
+        };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Backing::Layer(layer) = &mut backing {
             layer.set_popup_parent_slot(Arc::clone(&self.shared.wayland_layer_popup), self.at.size);
         }
@@ -482,6 +490,8 @@ impl OverlayCore {
             wayland_present: None,
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_present_probed: false,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            native_views,
             #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
             present_damage,
             a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
