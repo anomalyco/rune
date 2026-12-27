@@ -468,6 +468,12 @@ the virtual clock.
 
   Use `{"t": 0.10, "focus_key": "body-editor"}` to move focus directly without a pointer click.
 
+- **Waiting for elements (`wait_s`):** Add `"wait_s": N` to any keyed step (`"tap"`, `"move"`,
+  `"wheel"`, `"drag"`, `"scroll"`, `"focus_key"`, `"drag_files"`/`"drop_files"`) to wait up to `N`
+  seconds for that element to mount before running the step. Because omitted `"type"` defaults to
+  `"tap"`, `{"t": 0.5, "key": "later", "wait_s": 5.0}` waits and then taps `"later"`. To only wait
+  without sending input, write `{"t": 0.5, "type": "wait", "key": "later", "wait_s": 5.0}`.
+
 - **Modifier flags (`cmd` versus `ctrl`):** `"key"`, `"key-up"`, and `"wheel"` steps accept
   boolean modifier flags mapped through `mods_from_script`:
 

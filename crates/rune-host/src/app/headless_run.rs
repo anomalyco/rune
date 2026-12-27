@@ -281,8 +281,10 @@ pub enum ScriptEvent {
     DropFiles { paths: Vec<std::path::PathBuf>, at: ScriptPoint },
     /// `{"drag_files": "leave"}`: the file drag left the window.
     DragFilesLeave,
-    /// `{"key": …, "wait_s": …}`: wait in headless `--script` up to `wait_s` seconds for an
-    /// element with `key` to exist before playing the keyed event that follows.
+    /// `{"type": "wait", "key": …, "wait_s": …}` (or `"wait_s"` on any keyed step, including
+    /// the default tap `{"key": …, "wait_s": …}`): wait in headless `--script` up to `wait_s`
+    /// seconds for an element with `key` to exist. `"type": "wait"` only waits; `"wait_s"` on
+    /// another keyed step waits and then plays that step.
     AwaitKey { key: String, wait_s: f64 },
     /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
     /// script window to the open window keyed `KEY`.

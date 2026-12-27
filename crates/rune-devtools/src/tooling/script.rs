@@ -271,7 +271,18 @@ use payloads::{parse_clipboard_payload, parse_service, parse_share, paste_conten
         } else {
             Pos::Rel(0.0, 0.0)
         };
-        if let (Pos::Key(key), Some(wait_s)) = (&pos, parse_wait_s(e.get("wait_s"))?) {
+        let wait_s = parse_wait_s(e.get("wait_s"))?;
+        if e["type"] == "wait" {
+            let key = e["key"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "a \"wait\" event needs a non-empty \"key\"".to_owned())?;
+            let wait_s = wait_s
+                .ok_or_else(|| "a \"wait\" event needs a positive \"wait_s\"".to_owned())?;
+            out.push(Ev { t, kind: Kind::AwaitKey { key: key.to_owned(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if let (Pos::Key(key), Some(wait_s)) = (&pos, wait_s) {
             out.push(Ev { t, kind: Kind::AwaitKey { key: key.clone(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
         }
         let ty = e["type"].as_str().unwrap_or("tap");
