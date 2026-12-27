@@ -1,0 +1,1 @@
+- Runtime / paint: sort lifted (`El::raise` and flying) slots and lifted-ancestor pass bumps by base paint rank instead of raw `SlotId` in `PaintState::update_layer_paint_order`, restoring tree-order paint stacking and hit-testing when an earlier raised element mounts after a later one (#11917).

@@ -207,23 +207,12 @@ impl PaintState {
         if tree.has_raise {
             self.order_lifted.extend(tree.walk_nodes().filter(|(_, nd)| nd.vis_flags.raise()).map(|(i, _)| i as u32));
         }
-        rune_core::sort::sort_u32(&mut self.order_lifted);
-        self.order_lifted.dedup();
-        self.lifted_anchors.clear();
-        self.order_lifted_pos.clear();
-        if !self.order_lifted.is_empty() || tree.has_above || tree.has_portal {
-            self.order_lifted_pos.resize(n, 0);
+        if self.order_lifted.len() > 1 {
+            rune_core::sort::sort_u32(&mut self.order_lifted);
+            self.order_lifted.dedup();
         }
-        let mut next_pass = 1u32;
-        for &r in &self.order_lifted {
-            self.order_lifted_pos[r as usize] = next_pass;
-            next_pass += 1;
-        }
-        if tree.has_above || tree.has_portal {
-            // An anchored overlay whose anchor paints after it (either mounted later in tree order,
-            // such as a select portal built before its dialog, or inside a `.raise()`/flying
-            // subtree) must paint after its anchor so `drawn[anchor]` is populated and the overlay
-            // draws and hit-tests above it.
+        let has_deps = tree.has_above || tree.has_portal;
+        if self.order_lifted.len() > 1 || has_deps {
             self.order_base_rank.clear();
             self.order_base_rank.resize(n, 0);
             let mut rank_pos = 0u32;
@@ -251,6 +240,31 @@ impl PaintState {
                     }
                 }
             }
+        }
+        if self.order_lifted.len() > 1 {
+            // Stable `SlotId`s reflect allocation/recycling order, not tree order; sort lifted
+            // slots by base paint rank (preorder with `paint_order`, sticky, and exiting slots
+            // already placed) before assigning passes.
+            let base_rank = &self.order_base_rank;
+            rune_core::sort::small_sort_unstable_by(&mut self.order_lifted, |&a, &b| {
+                (base_rank[a as usize], a) < (base_rank[b as usize], b)
+            });
+        }
+        self.lifted_anchors.clear();
+        self.order_lifted_pos.clear();
+        if !self.order_lifted.is_empty() || has_deps {
+            self.order_lifted_pos.resize(n, 0);
+        }
+        let mut next_pass = 1u32;
+        for &r in &self.order_lifted {
+            self.order_lifted_pos[r as usize] = next_pass;
+            next_pass += 1;
+        }
+        if has_deps {
+            // An anchored overlay whose anchor paints after it (either mounted later in tree order,
+            // such as a select portal built before its dialog, or inside a `.raise()`/flying
+            // subtree) must paint after its anchor so `drawn[anchor]` is populated and the overlay
+            // draws and hit-tests above it.
             self.order_above.clear();
             self.order_above.extend(
                 tree.walk_nodes()
@@ -278,6 +292,7 @@ impl PaintState {
             };
             for _ in 0..max_rounds {
                 let mut changed = false;
+                let mut added_lifted = false;
                 for &i_u32 in &self.order_above {
                     let i = i_u32 as usize;
                     let anchor_dep = tree.node(i).above.as_ref().and_then(|a| {
@@ -293,6 +308,8 @@ impl PaintState {
                         if (pass_of(j, &self.order_lifted_pos), self.order_base_rank[j]) > (pass_of(i, &self.order_lifted_pos), self.order_base_rank[i]) {
                             if self.order_lifted_pos[i] == 0 {
                                 self.lifted_anchors.push(i_u32);
+                                self.order_lifted.push(i_u32);
+                                added_lifted = true;
                             }
                             self.order_lifted_pos[i] = next_pass;
                             next_pass += 1;
@@ -300,30 +317,35 @@ impl PaintState {
                         }
                     }
                 }
+                if !changed {
+                    break;
+                }
+                if added_lifted && self.order_lifted.len() > 1 {
+                    let base_rank = &self.order_base_rank;
+                    rune_core::sort::small_sort_unstable_by(&mut self.order_lifted, |&a, &b| {
+                        (base_rank[a as usize], a) < (base_rank[b as usize], b)
+                    });
+                }
                 // Keep any lifted node after every lifted ancestor so `inh_scratch[parent]` is
-                // populated before the lifted child paints.
-                for u in 0..n {
-                    if self.order_lifted_pos[u] == 0 {
-                        continue;
-                    }
+                // populated before the lifted child paints. Walk in base paint-rank (preorder)
+                // order so sibling lifted descendants preserve tree order instead of raw `SlotId`
+                // order and lifted ancestors advance before their descendants.
+                for &u_u32 in &self.order_lifted {
+                    let u = u_u32 as usize;
                     let Some(p) = tree.parent_of(u) else { continue };
                     if pass_of(p, &self.order_lifted_pos) > self.order_lifted_pos[u] {
                         self.order_lifted_pos[u] = next_pass;
                         next_pass += 1;
-                        changed = true;
                     }
                 }
-                if !changed {
-                    break;
-                }
             }
-            if !self.lifted_anchors.is_empty() || !self.order_lifted.is_empty() {
+            if self.order_lifted.len() > 1 {
                 let lifted_pos = &self.order_lifted_pos;
-                self.order_lifted.clear();
-                self.order_lifted.extend((0..n).filter(|&i| lifted_pos[i] != 0).map(|i| i as u32));
                 rune_core::sort::small_sort_unstable_by(&mut self.order_lifted, |&a, &b| {
                     lifted_pos[a as usize] < lifted_pos[b as usize]
                 });
+            }
+            if self.lifted_anchors.len() > 1 {
                 rune_core::sort::sort_u32(&mut self.lifted_anchors);
                 self.lifted_anchors.dedup();
             }
