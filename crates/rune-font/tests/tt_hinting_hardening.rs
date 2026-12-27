@@ -406,3 +406,71 @@ fn composite_dag_shares_single_glyph_vm_budget() {
     let copy_sfnt = build_dag_font(&shift_leaf, u16::MAX, 128);
     assert_eq!(count_moves_and_shifted(&copy_sfnt, &mut scratch), (2048, 243));
 }
+
+#[test]
+fn def_mindex_and_getvariation_charge_instruction_budget() {
+    let mut stack = vec![0i32; 512];
+    let mut cvt = [0i32; 4];
+    let mut storage = [0i32; 4];
+    let mut twilight = make_zone(2);
+    let mut glyph = make_zone(2);
+    let mut fdefs = vec![FuncDef::default(); 256];
+    let mut idefs = vec![FuncDef::default(); 256];
+
+    let mut vm = Vm::new(
+        RetainedState::new(HintMode::Vertical, 1 << 16, 16),
+        &mut stack,
+        &mut cvt,
+        &mut storage,
+        &mut twilight,
+        &mut glyph,
+        DefTable::Mut(&mut fdefs),
+        DefTable::Mut(&mut idefs),
+        &[],
+        200,
+    );
+
+    // Negative-key FDEF (0x2C) and IDEF (0x89) scan all 256 slots in reverse.
+    vm.max_instructions = 100;
+    for op in [0x2Cu8, 0x89] {
+        let fpgm = [0xB8, 0xFF, 0xFF, op, 0x2D];
+        assert_eq!(
+            vm.run(ProgramKind::Font, &fpgm, &[], &[], false),
+            Err(HintError::InstructionBudgetExceeded)
+        );
+    }
+
+    // Direct-index FDEF still succeeds within a tight budget (PUSHB + FDEF + ENDF = 3).
+    vm.max_instructions = 3;
+    assert_eq!(
+        vm.run(ProgramKind::Font, &[0xB0, 1, 0x2C, 0x2D], &[], &[], false),
+        Ok(())
+    );
+
+    // MINDEX (0x26) charges the number of shifted stack slots.
+    let mut mindex_code = vec![0x40, 200];
+    mindex_code.resize(2 + 200, 7);
+    mindex_code.extend_from_slice(&[0xB0, 200, 0x26]);
+    vm.max_instructions = 100;
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &[], &[], &mindex_code, false),
+        Err(HintError::InstructionBudgetExceeded)
+    );
+    vm.max_instructions = 250;
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &[], &[], &mindex_code, false),
+        Ok(())
+    );
+
+    // GETVARIATION (0x91) charges axis_count (200) before pushing coordinates.
+    vm.max_instructions = 100;
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &[], &[], &[0x91], false),
+        Err(HintError::InstructionBudgetExceeded)
+    );
+    vm.max_instructions = 200;
+    assert_eq!(
+        vm.run(ProgramKind::Glyph, &[], &[], &[0x91], false),
+        Ok(())
+    );
+}

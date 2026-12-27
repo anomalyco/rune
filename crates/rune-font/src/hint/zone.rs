@@ -117,18 +117,28 @@ impl DefTable<'_> {
 
     /// Allocates or reuses a slot for `key`, returning its slice index.
     pub fn allocate_index(&mut self, key: i32) -> Result<usize, HintError> {
+        self.allocate_index_counted(key).0
+    }
+
+    pub(crate) fn allocate_index_counted(&mut self, key: i32) -> (Result<usize, HintError>, usize) {
         let Self::Mut(defs) = self else {
-            return Err(HintError::DefinitionInGlyphProgram);
+            return (Err(HintError::DefinitionInGlyphProgram), 0);
         };
-        let direct = key >= 0
-            && defs
-                .get(key as usize)
-                .is_some_and(|d| !d.active || d.key == key);
+        let mut steps = 0usize;
+        let direct = if key >= 0
+            && let Some(d) = defs.get(key as usize)
+        {
+            steps = 1;
+            !d.active || d.key == key
+        } else {
+            false
+        };
         let ix = if direct {
             key as usize
         } else {
             let mut slot = None;
             for (i, def) in defs.iter().enumerate().rev() {
+                steps += 1;
                 if def.active {
                     if def.key == key {
                         slot = Some(i);
@@ -138,7 +148,10 @@ impl DefTable<'_> {
                     slot = Some(i);
                 }
             }
-            slot.ok_or(HintError::TooManyDefinitions)?
+            let Some(ix) = slot else {
+                return (Err(HintError::TooManyDefinitions), steps);
+            };
+            ix
         };
         defs[ix] = FuncDef {
             start: 0,
@@ -147,7 +160,7 @@ impl DefTable<'_> {
             program: ProgramKind::Font,
             active: false,
         };
-        Ok(ix)
+        (Ok(ix), steps)
     }
 
     /// Writes `def` into a slot previously returned by [`Self::allocate_index`].

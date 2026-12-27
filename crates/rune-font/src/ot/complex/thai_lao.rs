@@ -3,13 +3,16 @@
 
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, GlyphId, Tag, tags, try_reserve, u16_at, u32_at};
+use crate::be::{F2Dot14, GlyphId, Tag, tags, try_reserve, try_resize_fill, u16_at, u32_at};
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::ot::complex::{merge_cluster_range, sort_marks_by_class};
 use crate::ot::gpos::Gpos;
 use crate::ot::gsub::Gsub;
-use crate::ot::layout::{GlyphInfo, LayoutTable, resolve_feature_value};
+use crate::ot::layout::{
+    GlyphInfo, LayoutTable, build_feature_subst_index, lookup_indexed_feature_subst,
+    resolve_feature_value,
+};
 use crate::ot::shape::FeatureSetting;
 
 /// Returns the Thai/Lao-modified canonical combining class (matches HarfBuzz / Uniscribe).
@@ -79,21 +82,48 @@ fn layout_has_enabled_feature(
     let Some(total_feats) = u16_at(layout.feature_list, 0) else {
         return false;
     };
-    let subst = layout.matching_feature_subst(coords);
-    let check = |fi: u16, required: bool| -> bool {
-        if fi >= total_feats {
+    let valid_features = (total_feats as usize).min(layout.feature_list.len().saturating_sub(2) / 6);
+    if valid_features == 0 {
+        return false;
+    }
+    let mut stack_seen = [0u64; 16];
+    let mut heap_seen = Vec::new();
+    let seen: &mut [u64] = if valid_features <= 1024 {
+        &mut stack_seen[..valid_features.div_ceil(64)]
+    } else {
+        if try_resize_fill(&mut heap_seen, valid_features.div_ceil(64), 0u64).is_err() {
             return false;
         }
-        let Some(raw) = u32_at(layout.feature_list, 2 + fi as usize * 6) else {
+        &mut heap_seen[..]
+    };
+    let subst_table = layout.matching_feature_subst(coords);
+    let mut subst_index: Option<Vec<(u16, u16, u32)>> = None;
+    let mut check = |fi: u16, required: bool| -> bool {
+        let idx = fi as usize;
+        if idx >= valid_features {
+            return false;
+        }
+        let bit = 1u64 << (idx & 63);
+        let slot = &mut seen[idx >> 6];
+        if (*slot & bit) != 0 {
+            return false;
+        }
+        *slot |= bit;
+        let Some(raw) = u32_at(layout.feature_list, 2 + idx * 6) else {
             return false;
         };
         let tag = Tag::from_u32(raw);
         if tag != target || resolve_feature_value(tag, required, false, features) == 0 {
             return false;
         }
-        layout
-            .feature_table(fi, subst)
-            .and_then(|ft| u16_at(ft, 2))
+        let feat = subst_table
+            .and_then(|st| {
+                let records = subst_index
+                    .get_or_insert_with(|| build_feature_subst_index(st).unwrap_or_default());
+                lookup_indexed_feature_subst(st, records, fi)
+            })
+            .or_else(|| layout.feature_table(fi, None));
+        feat.and_then(|ft| u16_at(ft, 2))
             .is_some_and(|count| count > 0)
     };
     let req_idx = u16_at(lang_sys, 2).unwrap_or(0xFFFF);

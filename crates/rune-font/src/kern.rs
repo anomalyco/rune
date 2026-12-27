@@ -14,6 +14,7 @@ const LOOKUP_EXTENSION_POS: u16 = 9;
 pub(crate) const MAX_LEGACY_KERN_SUBTABLES: u32 = 64;
 const MAX_GPOS_KERN_SUBTABLES: usize = 1024;
 const MAX_GPOS_KERN_SKIPPED: usize = 65_536;
+const MAX_GPOS_KERN_LINKS: usize = 262_144;
 
 /// Zero-copy legacy `kern` table reader (OpenType version 0 and Apple AAT version 1, format 0).
 #[derive(Clone, Copy, Debug)]
@@ -219,13 +220,11 @@ impl<'a> GposKern<'a> {
         let lookup_count = u16_at(lookup_list, 0).ok_or(err)?;
 
         let mut lookups = Vec::new();
-        collect_script_kern(script_list, feature_list, tags::LATN, &mut lookups)?;
+        collect_script_kern(script_list, feature_list, tags::LATN, lookup_count, &mut lookups)?;
         if lookups.is_empty() {
-            collect_script_kern(script_list, feature_list, tags::DFLT, &mut lookups)?;
+            collect_script_kern(script_list, feature_list, tags::DFLT, lookup_count, &mut lookups)?;
         }
         rune_alloc::sort::small_sort_unstable_by(&mut lookups, |a, b| a < b);
-        lookups.dedup();
-        lookups.retain(|&idx| idx < lookup_count);
 
         let mut lookup_ranges = Vec::new();
         let mut subtables = Vec::new();
@@ -394,8 +393,12 @@ fn collect_script_kern(
     script_list: &[u8],
     feature_list: &[u8],
     script_tag: Tag,
+    lookup_count: u16,
     out: &mut Vec<u16>,
 ) -> Result<(), FontError> {
+    if lookup_count == 0 {
+        return Ok(());
+    }
     let Some(script_count) = u16_at(script_list, 0).map(|c| c as usize) else {
         return Ok(());
     };
@@ -426,18 +429,73 @@ fn collect_script_kern(
     let Some(lang) = tail_at(script, dflt_off) else {
         return Ok(());
     };
+    let feat_total = u16_at(feature_list, 0).unwrap_or(0) as usize;
+    let valid_features = feat_total.min(feature_list.len().saturating_sub(2) / 6);
+    if valid_features == 0 {
+        return Ok(());
+    }
+    let mut feat_stack = [0u64; 16];
+    let mut feat_heap = Vec::new();
+    let seen_features: &mut [u64] = if valid_features <= 1024 {
+        &mut feat_stack[..valid_features.div_ceil(64)]
+    } else {
+        try_resize_fill(&mut feat_heap, valid_features.div_ceil(64), 0u64)?;
+        &mut feat_heap[..]
+    };
+    let lookup_len = lookup_count as usize;
+    let mut lookup_stack = [0u64; 16];
+    let mut lookup_heap = Vec::new();
+    let seen_lookups: &mut [u64] = if lookup_len <= 1024 {
+        &mut lookup_stack[..lookup_len.div_ceil(64)]
+    } else {
+        try_resize_fill(&mut lookup_heap, lookup_len.div_ceil(64), 0u64)?;
+        &mut lookup_heap[..]
+    };
+    let mut mark_feature = |fi: u16| -> bool {
+        let idx = fi as usize;
+        if idx >= valid_features {
+            return false;
+        }
+        let bit = 1u64 << (idx & 63);
+        let slot = &mut seen_features[idx >> 6];
+        if (*slot & bit) != 0 {
+            return false;
+        }
+        *slot |= bit;
+        true
+    };
+    let mut remaining_links = MAX_GPOS_KERN_LINKS;
     let req_idx = u16_at(lang, 2).unwrap_or(0xFFFF);
-    if req_idx != 0xFFFF {
-        collect_feature_if_kern(feature_list, req_idx, out)?;
+    if req_idx != 0xFFFF && mark_feature(req_idx) {
+        collect_feature_if_kern(
+            feature_list,
+            req_idx,
+            lookup_count,
+            seen_lookups,
+            &mut remaining_links,
+            out,
+        )?;
     }
     let Some(feat_count) = u16_at(lang, 4).map(|c| c as usize) else {
         return Ok(());
     };
     for i in 0..feat_count {
+        if remaining_links == 0 {
+            break;
+        }
         let Some(fi) = u16_at(lang, 6 + i * 2) else {
             break;
         };
-        collect_feature_if_kern(feature_list, fi, out)?;
+        if mark_feature(fi) {
+            collect_feature_if_kern(
+                feature_list,
+                fi,
+                lookup_count,
+                seen_lookups,
+                &mut remaining_links,
+                out,
+            )?;
+        }
     }
     Ok(())
 }
@@ -445,12 +503,12 @@ fn collect_script_kern(
 fn collect_feature_if_kern(
     feature_list: &[u8],
     feature_idx: u16,
+    lookup_count: u16,
+    seen_lookups: &mut [u64],
+    remaining_links: &mut usize,
     out: &mut Vec<u16>,
 ) -> Result<(), FontError> {
-    let Some(count) = u16_at(feature_list, 0) else {
-        return Ok(());
-    };
-    if feature_idx >= count {
+    if *remaining_links == 0 {
         return Ok(());
     }
     let base = 2 + feature_idx as usize * 6;
@@ -467,11 +525,22 @@ fn collect_feature_if_kern(
         return Ok(());
     };
     let max_entries = feat.len().saturating_sub(4) / 2;
-    let take = lc.min(max_entries);
-    try_reserve(out, take)?;
+    let take = lc.min(max_entries).min(*remaining_links);
+    *remaining_links -= take;
     for i in 0..take {
-        if let Some(li) = u16_at(feat, 4 + i * 2) {
-            out.push(li);
+        if let Some(li) = u16_at(feat, 4 + i * 2)
+            && li < lookup_count
+        {
+            let idx = li as usize;
+            let bit = 1u64 << (idx & 63);
+            let slot = &mut seen_lookups[idx >> 6];
+            if (*slot & bit) == 0 {
+                *slot |= bit;
+                if out.len() == out.capacity() {
+                    try_reserve(out, 1)?;
+                }
+                out.push(li);
+            }
         }
     }
     Ok(())

@@ -28,6 +28,9 @@ const F1_STACK_CAP: usize = 8;
 const F4_MARK: u16 = 0x8000;
 const F4_DONT_ADVANCE: u16 = 0x4000;
 const F4_ACTION_OFFSET_MASK: u32 = 0x00FF_FFFF;
+const F4_POINT_CACHE_LEN: usize = 32;
+const F4_MIN_OUTLINE_DECODES: usize = 16;
+const F4_MAX_OUTLINE_DECODES: usize = 256;
 
 const F6_VALUES_ARE_LONG: u32 = 0x0000_0001;
 
@@ -439,6 +442,7 @@ fn apply_format_4(
     let mut idx = 0usize;
     let mut mark: Option<usize> = None;
     let mut eot_steps = 0u8;
+    let mut point_cache = F4PointCache::new(glyphs.len());
 
     while *budget > 0 {
         *budget -= 1;
@@ -466,6 +470,8 @@ fn apply_format_4(
                 glyphs[m].gid,
                 glyphs[idx].gid,
                 scratch,
+                &mut point_cache,
+                budget,
             )
         {
             glyphs[idx].x_offset = mx - cx;
@@ -499,14 +505,16 @@ fn resolve_f4_anchors(
     mark_gid: GlyphId,
     curr_gid: GlyphId,
     scratch: &mut GlyphScratch,
+    point_cache: &mut F4PointCache,
+    budget: &mut usize,
 ) -> Option<((f32, f32), (f32, f32))> {
     match action_type {
         0 => {
             let base = action_idx.checked_mul(4)?;
             let mark_pt = u16_at(actions, base)?;
             let curr_pt = u16_at(actions, base + 2)?;
-            let ma = glyf_control_point(font, mark_gid, mark_pt, coords, scratch)?;
-            let ca = glyf_control_point(font, curr_gid, curr_pt, coords, scratch)?;
+            let ma = point_cache.lookup(font, mark_gid, mark_pt, coords, scratch, budget)?;
+            let ca = point_cache.lookup(font, curr_gid, curr_pt, coords, scratch, budget)?;
             Some((ma, ca))
         }
         1 => {
@@ -530,14 +538,59 @@ fn resolve_f4_anchors(
     }
 }
 
-fn glyf_control_point(
-    font: &FontRef<'_>,
-    gid: GlyphId,
-    point_index: u16,
-    coords: &[F2Dot14],
-    scratch: &mut GlyphScratch,
-) -> Option<(f32, f32)> {
-    outline_glyf_glyph(font, gid, coords, scratch, &mut NullSink).ok()?;
-    let pt = scratch.points.get(point_index as usize)?;
-    Some((pt.x, pt.y))
+type F4CacheEntry = Option<(u16, u16, Option<(f32, f32)>)>;
+
+struct F4PointCache {
+    entries: [F4CacheEntry; F4_POINT_CACHE_LEN],
+    last_gid: Option<GlyphId>,
+    remaining_decodes: usize,
+}
+
+impl F4PointCache {
+    fn new(glyph_count: usize) -> Self {
+        Self {
+            entries: [None; F4_POINT_CACHE_LEN],
+            last_gid: None,
+            remaining_decodes: glyph_count
+                .saturating_mul(2)
+                .clamp(F4_MIN_OUTLINE_DECODES, F4_MAX_OUTLINE_DECODES),
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        font: &FontRef<'_>,
+        gid: GlyphId,
+        point_index: u16,
+        coords: &[F2Dot14],
+        scratch: &mut GlyphScratch,
+        budget: &mut usize,
+    ) -> Option<(f32, f32)> {
+        let slot = ((gid.0 as usize).wrapping_mul(31) ^ (point_index as usize))
+            & (F4_POINT_CACHE_LEN - 1);
+        if let Some((cg, cp, val)) = self.entries[slot]
+            && cg == gid.0
+            && cp == point_index
+        {
+            return val;
+        }
+        if self.last_gid != Some(gid) {
+            if self.remaining_decodes == 0 || *budget == 0 {
+                return None;
+            }
+            self.remaining_decodes -= 1;
+            self.last_gid = None;
+            if outline_glyf_glyph(font, gid, coords, scratch, &mut NullSink).is_err() {
+                *budget = budget.saturating_sub(1);
+                self.entries[slot] = Some((gid.0, point_index, None));
+                return None;
+            }
+            let cost = scratch.points.len().div_ceil(16).max(1);
+            *budget = budget.saturating_sub(cost);
+            self.last_gid = Some(gid);
+        }
+        let val = scratch.points.get(point_index as usize).map(|pt| (pt.x, pt.y));
+        self.entries[slot] = Some((gid.0, point_index, val));
+        val
+    }
 }

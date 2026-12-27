@@ -204,6 +204,7 @@ impl Vm<'_> {
             return self.do_call(true, 1, 0x91, programs);
         }
         let count = self.axis_count as usize;
+        self.charge_items(count)?;
         for i in 0..count {
             let coord = self.coords.get(i).copied().unwrap_or(F2Dot14::ZERO);
             self.push(coord.to_raw() as i32)?;

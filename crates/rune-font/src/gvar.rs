@@ -24,6 +24,9 @@ const DELTA_RUN_COUNT_MASK: u8 = 0x3F;
 /// Number of TrueType phantom points appended to every glyph in `gvar`.
 pub(crate) const PHANTOM_POINTS: usize = 4;
 
+/// Maximum cumulative axis-scalar and point-delta work per `Gvar::compute_deltas` call.
+const MAX_GVAR_WORK: usize = 2_097_152;
+
 /// Outline control point stored in `GlyphScratch`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Point {
@@ -248,6 +251,7 @@ impl<'a> Gvar<'a> {
 
         let axis_count = self.axis_count as usize;
         let tuple_bytes = axis_count.checked_mul(2).ok_or(FontError::Overflow)?;
+        let mut work = 0usize;
 
         for _ in 0..tuple_count {
             let var_data_size = header.read_u16().map_err(|_| err)? as usize;
@@ -274,9 +278,17 @@ impl<'a> Gvar<'a> {
             }
 
             let tuple_slice = serial.read_bytes(var_data_size).map_err(|_| err)?;
+            work = work.saturating_add(axis_count);
+            if work > MAX_GVAR_WORK {
+                return Err(err);
+            }
             let scalar = tuple_scalar(axis_count, peak, intermediate, input.coords);
             if scalar == 0.0 {
                 continue;
+            }
+            work = work.saturating_add(total_points);
+            if work > MAX_GVAR_WORK {
+                return Err(err);
             }
 
             let mut tcur = Cursor::new(tuple_slice);
