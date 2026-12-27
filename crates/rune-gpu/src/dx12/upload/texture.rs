@@ -48,6 +48,7 @@ pub struct Dx12TextureInner {
     pub sample_count: u32,
     pub dimension: types::TextureDimension,
     pub format: types::TextureFormat,
+    pub(crate) view_formats: Box<[types::TextureFormat]>,
     pub usage: types::TextureUsages,
     pub plane_slice: u32,
     pub(crate) subresource_states: Mutex<SmallVec<D3D12_RESOURCE_STATES, 1>>,
@@ -139,9 +140,7 @@ impl Dx12Texture {
         heaps: &Arc<DescriptorHeaps>,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Self, Dx12Error> {
-        if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
-            return Err(Dx12Error::InvalidArgument("texture dimensions must be non-zero".into()));
-        }
+        super::validate::validate_texture_desc(desc)?;
         let is_depth = desc.format.has_depth_aspect() || desc.format.has_stencil_aspect();
         let needs_typeless = !desc.view_formats.is_empty()
             || (is_depth && desc.usage.contains(types::TextureUsages::TEXTURE_BINDING));
@@ -169,7 +168,7 @@ impl Dx12Texture {
             types::TextureDimension::D2 => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             types::TextureDimension::D3 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         };
-        let mips = desc.mip_level_count.max(1);
+        let mips = desc.mip_level_count;
         let depth_or_layers = u16::try_from(desc.size.depth_or_array_layers)
             .map_err(|_| Dx12Error::InvalidArgument("texture depth_or_array_layers exceeds u16::MAX".into()))?;
         let mips_u16 = u16::try_from(mips)
@@ -187,14 +186,14 @@ impl Dx12Texture {
             DepthOrArraySize: depth_or_layers,
             MipLevels: mips_u16,
             Format: dxgi_fmt,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: desc.sample_count.max(1), Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: desc.sample_count, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: flags,
         };
         let rtds_mask = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
         let class = if flags.0 & rtds_mask != 0 { HeapClass::RtDsTextures } else { HeapClass::NonRtDsTextures };
         let use_placed = class == HeapClass::RtDsTextures
-            || can_zero_via_copy(desc.format, dxgi_fmt, desc.dimension, desc.size, mips, desc.sample_count.max(1));
+            || can_zero_via_copy(desc.format, dxgi_fmt, desc.dimension, desc.size, mips, desc.sample_count);
         let (resource, placed) = allocator.alloc_default_resource(
             device, class, &rdesc, D3D12_RESOURCE_STATE_COMMON, None, use_placed,
         )?;
@@ -207,9 +206,10 @@ impl Dx12Texture {
                 size: desc.size,
                 mip_level_count: mips,
                 array_layer_count: array_layers,
-                sample_count: desc.sample_count.max(1),
+                sample_count: desc.sample_count,
                 dimension: desc.dimension,
                 format: desc.format,
+                view_formats: desc.view_formats.into(),
                 usage: desc.usage,
                 plane_slice: 0,
                 subresource_states: Mutex::new(init_subresource_states(
@@ -265,6 +265,7 @@ impl Dx12Texture {
                 sample_count: desc.sample_count.max(1),
                 dimension: desc.dimension,
                 format: desc.format,
+                view_formats: desc.view_formats.into(),
                 usage: desc.usage,
                 plane_slice,
                 subresource_states: Mutex::new(init_subresource_states(initial_state, sub_count)),
@@ -479,7 +480,10 @@ impl Dx12Texture {
         &self,
         desc: &types::TextureViewDescriptor<types::Label<'_>>,
     ) -> Result<Dx12TextureView, Dx12Error> {
-        let (format, base_mip, base_layer) = (desc.format.unwrap_or(self.format), desc.base_mip_level, desc.base_array_layer);
+        let (format, effective_usage) = super::validate::validate_texture_view(
+            self.format, &self.view_formats, self.usage, self.sample_count, desc,
+        )?;
+        let (base_mip, base_layer) = (desc.base_mip_level, desc.base_array_layer);
         let (view_dim, mip_count, layer_count) = resolve_texture_view_range(
             self.dimension, self.size, self.mip_level_count, self.array_layer_count, desc,
         )?;
@@ -490,14 +494,14 @@ impl Dx12Texture {
             rtv: None, dsv: None, ro_dsvs: Default::default(), srv: None, uav: None,
             heaps: Arc::clone(&self.heaps), _live: OnceLock::new(),
         };
-        if !is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+        if !is_depth && effective_usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.rtv.alloc(&self.device)?;
             inner.rtv = Some(h);
             let rtv_desc = build_rtv_desc(self, format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating an RTV.
             unsafe { self.device.CreateRenderTargetView(&self.resource, Some(&rtv_desc), h.raw) };
         }
-        if is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
+        if is_depth && effective_usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.dsv.alloc(&self.device)?;
             inner.dsv = Some(h);
             let dsv_desc = build_dsv_desc(
@@ -506,7 +510,7 @@ impl Dx12Texture {
             // SAFETY: `self.resource` and `h.raw` are valid for creating a DSV.
             unsafe { self.device.CreateDepthStencilView(&self.resource, Some(&dsv_desc), h.raw) };
         }
-        if self.usage.contains(types::TextureUsages::TEXTURE_BINDING) {
+        if effective_usage.contains(types::TextureUsages::TEXTURE_BINDING) {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
             inner.srv = Some(h);
             let srv_plane =
@@ -518,7 +522,7 @@ impl Dx12Texture {
             // SAFETY: `self.resource` and `h.raw` are valid for creating an SRV.
             unsafe { self.device.CreateShaderResourceView(&self.resource, Some(&srv_desc), h.raw) };
         }
-        if self.usage.contains(types::TextureUsages::STORAGE_BINDING)
+        if effective_usage.contains(types::TextureUsages::STORAGE_BINDING)
             && let Some(uav_desc) = build_uav_desc(
                 self.sample_count, format, view_dim, base_mip, base_layer, layer_count, self.size.depth_or_array_layers,
             )
