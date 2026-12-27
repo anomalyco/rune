@@ -427,6 +427,30 @@ fn png_rgba8_with_options_skips_cicp_even_without_icc_feature() {
     )
     .expect("preserve cICP decode");
     assert_eq!(preserved.as_raw(), &raw);
+
+    let exact_limits = crate::ImageLimits::new()
+        .with_max_side(2)
+        .with_max_pixels(2)
+        .with_max_alloc(8)
+        .with_max_encoded_bytes(cicp_p3_png.len() as u64);
+    let preserved_limited = crate::png_rgba8_with_options(
+        &cicp_p3_png,
+        crate::PngDecodeOptions::new()
+            .with_color_space_conversion(crate::ColorSpaceConversion::None)
+            .with_limits(exact_limits),
+    )
+    .expect("preserve cICP decode with exact limits");
+    assert_eq!(preserved_limited.as_raw(), &raw);
+    assert!(
+        crate::png_rgba8_with_options(
+            &cicp_p3_png,
+            crate::PngDecodeOptions::new()
+                .with_color_space_conversion(crate::ColorSpaceConversion::None)
+                .with_limits(exact_limits.with_max_side(1)),
+        )
+        .is_err(),
+        "preserve cICP decode must reject when side exceeds caller limits"
+    );
 }
 
 #[cfg(not(feature = "png"))]

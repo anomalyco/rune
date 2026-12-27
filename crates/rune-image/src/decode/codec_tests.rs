@@ -395,3 +395,160 @@ fn png_rgba8_with_limits_enforces_budgets_and_hard_ceilings_without_resizing() {
     assert_eq!(dec16.dimensions(), (4, 4));
     assert_eq!(dec16.get_pixel(0, 0).0, [1, 128, 255, 128]);
 }
+
+#[test]
+fn png_rgba8_with_options_combines_limits_and_color_space_conversion_none() {
+    use crate::{ColorSpaceConversion, PngDecodeOptions};
+
+    // Defaults stay unchanged: unset limits (None) and Default color conversion.
+    let defaults = PngDecodeOptions::new();
+    assert_eq!(defaults, PngDecodeOptions::default());
+    assert_eq!(defaults.color_space_conversion(), ColorSpaceConversion::Default);
+    assert_eq!(defaults.limits(), None);
+
+    let (w, h) = (16u32, 8u32);
+    let palette = [
+        [200u8, 120, 60, 255],
+        [200, 120, 60, 128],
+        [200, 120, 60, 64],
+        [200, 120, 60, 0],
+        [30, 200, 220, 200],
+    ];
+    let raw: Vec<u8> = palette
+        .into_iter()
+        .cycle()
+        .take((w * h) as usize)
+        .flatten()
+        .collect();
+
+    let untagged_png = encode_png_rgba(w, h, &raw);
+    let p3_cicp_opts = rune_codecs::png::EncodeOptions {
+        cicp: Some(rune_codecs::png::Cicp {
+            color_primaries: 12,
+            transfer_characteristics: 13,
+            matrix_coefficients: 0,
+            video_full_range: true,
+        }),
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    let p3_png = rune_codecs::png::encode_rgba8_with_options(w, h, &raw, &p3_cicp_opts)
+        .expect("encode Display P3 cICP PNG");
+    let untagged_decoded = crate::png_rgba8(&untagged_png).expect("decode untagged PNG");
+    assert_eq!(untagged_decoded.as_raw(), raw.as_slice());
+
+    let generous = ImageLimits::new()
+        .with_max_side(64)
+        .with_max_pixels(64 * 64)
+        .with_max_alloc(64 * 64 * 4)
+        .with_max_encoded_bytes(64 * 1024);
+
+    // Builder order is commutative and accessor returns configured limits.
+    let preserve_generous = PngDecodeOptions::new()
+        .with_color_space_conversion(ColorSpaceConversion::None)
+        .with_limits(generous);
+    assert_eq!(
+        preserve_generous,
+        PngDecodeOptions::new()
+            .with_limits(generous)
+            .with_color_space_conversion(ColorSpaceConversion::None)
+    );
+    assert_eq!(preserve_generous.limits(), Some(generous));
+
+    // Existing default conversion path stays intact with and without caller limits.
+    let converted_default = crate::png_rgba8(&p3_png).expect("default png_rgba8");
+    assert_ne!(
+        converted_default.as_raw(),
+        untagged_decoded.as_raw(),
+        "Display P3 cICP fixture must transform RGB bytes under default conversion"
+    );
+    assert_eq!(
+        crate::png_rgba8_with_options(&p3_png, PngDecodeOptions::new().with_limits(generous))
+            .expect("default conversion with limits"),
+        converted_default
+    );
+    assert_eq!(
+        crate::png_rgba8_with_limits(&p3_png, generous).expect("png_rgba8_with_limits parity"),
+        converted_default
+    );
+
+    // Combined ColorSpaceConversion::None + generous limits matches untagged straight RGBA8.
+    let preserved = crate::png_rgba8_with_options(&p3_png, preserve_generous)
+        .expect("Display P3 PNG with generous limits and ColorSpaceConversion::None");
+    assert_eq!(preserved.dimensions(), (w, h));
+    assert_eq!(preserved, untagged_decoded);
+
+    // Exact matching limits succeed without conversion.
+    let exact = ImageLimits::new()
+        .with_max_side(w)
+        .with_max_pixels(u64::from(w) * u64::from(h))
+        .with_max_alloc(u64::from(w) * u64::from(h) * 4)
+        .with_max_encoded_bytes(p3_png.len() as u64);
+    let exact_opts = PngDecodeOptions::new()
+        .with_color_space_conversion(ColorSpaceConversion::None)
+        .with_limits(exact);
+    assert_eq!(
+        crate::png_rgba8_with_options(&p3_png, exact_opts).expect("exact budget decode"),
+        untagged_decoded
+    );
+
+    // Tighter side, pixel, allocation, and encoded-byte budgets reject rather than resize.
+    let err_side = crate::png_rgba8_with_options(
+        &p3_png,
+        exact_opts.with_limits(exact.with_max_side(w - 1)),
+    )
+    .expect_err("side over budget must fail");
+    assert!(err_side.0.contains("budget"), "unexpected side error: {err_side}");
+
+    let err_pixels = crate::png_rgba8_with_options(
+        &p3_png,
+        exact_opts.with_limits(exact.with_max_pixels(u64::from(w) * u64::from(h) - 1)),
+    )
+    .expect_err("pixels over budget must fail");
+    assert!(err_pixels.0.contains("budget"), "unexpected pixels error: {err_pixels}");
+
+    let err_alloc = crate::png_rgba8_with_options(
+        &p3_png,
+        exact_opts.with_limits(exact.with_max_alloc(u64::from(w) * u64::from(h) * 4 - 1)),
+    )
+    .expect_err("alloc over budget must fail");
+    assert!(err_alloc.0.contains("budget"), "unexpected alloc error: {err_alloc}");
+
+    let err_encoded = crate::png_rgba8_with_options(
+        &p3_png,
+        exact_opts.with_limits(exact.with_max_encoded_bytes((p3_png.len() - 1) as u64)),
+    )
+    .expect_err("encoded length over budget must fail");
+    assert!(err_encoded.0.contains("byte limit"), "unexpected encoded error: {err_encoded}");
+
+    // CRC validation stays intact when both options are combined.
+    let mut bad_crc = p3_png.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xff;
+    assert!(
+        crate::png_rgba8_with_options(&bad_crc, preserve_generous).is_err(),
+        "corrupted CRC must fail with combined limits and ColorSpaceConversion::None"
+    );
+
+    // Hard ceilings stay enforced when limits are supplied, while unset limits keep png_rgba8's
+    // wide-strip default behaviour intact.
+    let wide_raw = [200u8, 120, 60, 128].repeat(8193);
+    let wide_p3 = rune_codecs::png::encode_rgba8_with_options(8193, 1, &wide_raw, &p3_cicp_opts)
+        .expect("encode 8193x1 Display P3 PNG");
+    let preserve_no_limits =
+        PngDecodeOptions::new().with_color_space_conversion(ColorSpaceConversion::None);
+    let wide_decoded = crate::png_rgba8_with_options(&wide_p3, preserve_no_limits)
+        .expect("unset limits keeps png_rgba8 wide-strip default");
+    assert_eq!(wide_decoded.dimensions(), (8193, 1));
+    assert_eq!(wide_decoded.get_pixel(0, 0).0, [200, 120, 60, 128]);
+    let maxed = ImageLimits::new()
+        .with_max_side(u32::MAX)
+        .with_max_pixels(u64::MAX)
+        .with_max_alloc(u64::MAX)
+        .with_max_source_side(16_384)
+        .with_max_source_pixels(u64::MAX)
+        .with_max_source_alloc(u64::MAX);
+    assert!(
+        crate::png_rgba8_with_options(&wide_p3, preserve_no_limits.with_limits(maxed)).is_err(),
+        "caller cannot lift ImageLimits hard ceiling via PngDecodeOptions::with_limits"
+    );
+}

@@ -966,4 +966,29 @@ fn png_rgba8_with_options_preserves_encoded_channels_and_keeps_default_conversio
         png_rgba8_with_options(&over_budget_png, preserve_opts).is_err(),
         "over-budget PNG header must be rejected in preserve mode"
     );
+
+    // Caller limits combine with ColorSpaceConversion::None for both cICP and iCCP profiles.
+    let exact_cicp = ImageLimits::new().with_max_side(5).with_max_pixels(5).with_max_alloc(20);
+    assert_eq!(
+        png_rgba8_with_options(&cicp_p3_png, preserve_opts.with_limits(exact_cicp))
+            .expect("exact limits + preserve cICP decode must succeed"),
+        untagged_decoded
+    );
+    assert!(
+        png_rgba8_with_options(&cicp_p3_png, preserve_opts.with_limits(exact_cicp.with_max_alloc(19)))
+            .is_err()
+    );
+    let icc_limits = ImageLimits::new()
+        .with_max_side(5)
+        .with_max_pixels(5)
+        .with_max_alloc(display_p3_icc().len() as u64);
+    assert_eq!(
+        png_rgba8_with_options(&icc_p3_png, preserve_opts.with_limits(icc_limits))
+            .expect("limits + preserve iCCP decode must succeed"),
+        untagged_decoded
+    );
+    assert!(
+        png_rgba8_with_options(&icc_p3_png, preserve_opts.with_limits(icc_limits.with_max_side(4)))
+            .is_err()
+    );
 }

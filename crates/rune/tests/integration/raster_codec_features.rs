@@ -192,6 +192,20 @@ fn encode_png_rgba8_roundtrips_through_rune_reexport() {
         .expect("png_rgba8_with_limits through rune::image re-export");
     assert_eq!(decoded.dimensions(), (2, 2));
     assert_eq!(decoded.into_raw(), rgba);
+
+    let combined_opts = rune::image::PngDecodeOptions::new()
+        .with_color_space_conversion(rune::image::ColorSpaceConversion::None)
+        .with_limits(exact);
+    assert_eq!(
+        rune::image::png_rgba8_with_options(&png, combined_opts)
+            .expect("png_rgba8_with_options with limits through rune::image re-export")
+            .into_raw(),
+        rgba
+    );
+    assert!(
+        rune::image::png_rgba8_with_options(&png, combined_opts.with_limits(tight)).is_err(),
+        "png_rgba8_with_options with tight limits must fail through rune::image re-export"
+    );
 }
 
 #[cfg(not(feature = "png"))]
