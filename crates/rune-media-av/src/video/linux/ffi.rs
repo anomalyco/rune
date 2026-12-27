@@ -14,9 +14,9 @@ mod seek_pts_tests;
 pub(crate) use element::GstElementRef;
 
 use super::abi::{
-    GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED, GST_MESSAGE_EOS,
-    GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi, GstBuffer, GstMapInfo, GstMessage,
-    take_gerror,
+    GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED,
+    GST_MESSAGE_ELEMENT, GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi,
+    GstBuffer, GstMapInfo, GstMessage, take_gerror,
 };
 use super::caps::{
     DmabufFallbackAction, DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout,
@@ -25,8 +25,10 @@ use super::caps::{
 };
 use super::lifecycle::DmabufLifecycle;
 use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
-use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs, is_gst_not_negotiated};
+use super::diagnostics::{format_gst_error_with_missing, record_missing_plugin};
+use super::state::{DecodedFrame, gst_ns_to_secs, is_gst_not_negotiated};
 use crate::native_surface::ByteFrame;
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -46,6 +48,7 @@ pub(crate) enum BusEvent {
 pub(crate) struct GstBusRef {
     api: GstApi,
     ptr: *mut c_void,
+    missing_plugins: RefCell<Vec<String>>,
 }
 
 // SAFETY: `GstBus` is thread-safe and refcounted; each bus handle lives on one worker thread.
@@ -117,13 +120,59 @@ impl GstBusRef {
                     Some(s)
                 };
                 let not_negotiated = is_gst_not_negotiated(&message, debug_str.as_deref());
+                let missing = self.missing_plugins.borrow();
                 BusEvent::Error {
-                    message: format_gst_error(&message, debug_str.as_deref()),
+                    message: format_gst_error_with_missing(
+                        &message,
+                        debug_str.as_deref(),
+                        &missing,
+                    ),
                     not_negotiated,
                 }
             }
+            GST_MESSAGE_ELEMENT => {
+                self.note_missing_plugin(msg);
+                BusEvent::Other
+            }
             other => self.parse_extended(msg, other),
         }
+    }
+
+    fn note_missing_plugin(&self, msg: *mut c_void) {
+        let (Some(get_structure), Some(get_name)) =
+            (self.api.gst_message_get_structure, self.api.gst_structure_get_name)
+        else {
+            return;
+        };
+        // SAFETY: `msg` is a live `GstMessage*`; the returned `GstStructure*` is borrowed from it.
+        let st = unsafe { get_structure(msg) };
+        if st.is_null() {
+            return;
+        }
+        // SAFETY: `st` is a non-null `GstStructure*`; returned name is interned (transfer-none).
+        let st_name = unsafe { get_name(st) };
+        // SAFETY: `st_name` is checked non-null before reading.
+        if st_name.is_null() || unsafe { CStr::from_ptr(st_name) }.to_bytes() != b"missing-plugin" {
+            return;
+        }
+        let field = |key: &CStr| {
+            // SAFETY: `st` is a live `GstStructure*`; `gst_structure_get_string` returns NULL when
+            // the field is absent or not a string, and otherwise a borrowed NUL-terminated string.
+            let p = unsafe { (self.api.gst_structure_get_string)(st, key.as_ptr()) };
+            (!p.is_null()).then(|| {
+                // SAFETY: `p` is non-null and valid for the lifetime of `msg`.
+                unsafe { CStr::from_ptr(p) }.to_string_lossy()
+            })
+        };
+        let name = field(c"name");
+        let detail = field(c"detail");
+        let kind = field(c"type");
+        record_missing_plugin(
+            &mut self.missing_plugins.borrow_mut(),
+            name.as_deref(),
+            detail.as_deref(),
+            kind.as_deref(),
+        );
     }
 
     fn parse_extended(&self, msg: *mut c_void, msg_type: c_int) -> BusEvent {

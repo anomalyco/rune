@@ -426,7 +426,11 @@ impl GstElementRef {
     pub(crate) fn bus(&self) -> Option<GstBusRef> {
         // SAFETY: `gst_element_get_bus` returns a new strong reference to the pipeline's bus.
         let ptr = unsafe { (self.api.gst_element_get_bus)(self.ptr) };
-        (!ptr.is_null()).then_some(GstBusRef { api: self.api, ptr })
+        (!ptr.is_null()).then(|| GstBusRef {
+            api: self.api,
+            ptr,
+            missing_plugins: std::cell::RefCell::new(Vec::new()),
+        })
     }
 
     pub(crate) fn appsink_configure(&self, caps: &GstCapsRef, sync: bool, drop: bool, max_buffers: u32) {

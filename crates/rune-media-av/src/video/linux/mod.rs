@@ -36,6 +36,9 @@ mod audio_sink;
 #[cfg(test)]
 mod autoplug_tests;
 pub(crate) mod caps;
+mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod dmabuf_tests;
 #[cfg(target_os = "linux")]
