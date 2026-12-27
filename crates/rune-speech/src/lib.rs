@@ -54,7 +54,8 @@ use crate::machine::{SpeechBackend, SpeechEngine, SpeechSink};
 
 pub use crate::fake::{FakeSpeech, FakeUtterance};
 pub use crate::model::{
-    MAX_UTTERANCE_BYTES, SpeechError, SpeechEvent, SpeechOptions, SpeechState, SpeechVoice,
+    MAX_UTTERANCE_BYTES, SpeechAudioSession, SpeechError, SpeechEvent, SpeechOptions, SpeechState,
+    SpeechVoice,
     SpeechVoiceQuality, UtteranceId,
 };
 
@@ -158,7 +159,7 @@ impl Speech {
         self.owner.engine.pause();
     }
 
-    /// Resumes the active utterance if it is currently paused.
+    /// Resumes the active utterance if it is currently paused or interrupted.
     pub fn resume(&self) {
         self.owner.engine.resume();
     }
@@ -188,6 +189,11 @@ impl Speech {
     /// Returns `true` when the active utterance is paused.
     pub fn is_paused(&self) -> bool {
         self.state() == SpeechState::Paused
+    }
+
+    /// Returns `true` when the active utterance was interrupted by the OS audio session.
+    pub fn is_interrupted(&self) -> bool {
+        self.state() == SpeechState::Interrupted
     }
 
     /// Returns `true` when an utterance is active (either speaking or paused).
