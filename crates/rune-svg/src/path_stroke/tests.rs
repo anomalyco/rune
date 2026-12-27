@@ -765,3 +765,22 @@ fn push_path_builder_updates_contour_state_and_ignores_empty() {
     assert_eq!(keep.last_move_to_index, 2);
     assert!(keep.move_to_required);
 }
+
+#[test]
+fn huge_coordinate_curve_stroke_stays_bounded() {
+    for mag in [1e6_f32, 1e9, 1e11] {
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        pb.quad_to(0.0, mag, mag, 0.0);
+        let path = pb.finish().unwrap();
+        let mut stroker = PathStroker::new();
+        let mut out = PathBuf::new();
+        let ok = stroker.stroke_into(&path, &Stroke::new(mag), 1.0, &mut out);
+        assert!(stroker.heap_bytes() < 8 * 1024 * 1024, "mag={mag} heap={}", stroker.heap_bytes());
+        if ok {
+            assert!(out.verbs.len() <= super::stroker::MAX_STROKE_STEPS);
+        } else {
+            assert!(out.verbs.is_empty());
+        }
+    }
+}

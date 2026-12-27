@@ -29,8 +29,22 @@ const CONIC_RECURSIVE_LIMIT: usize = 2;
 
 // 3x limits seen in practice for normal cubics (5, 26) and quads/conics (11).
 const RECURSIVE_LIMITS: [i32; 4] = [5 * 3, 26 * 3, 11 * 3, 11 * 3];
+// Relative tolerance floor (64 f32 ULPs) so huge coordinates converge despite f32 quantization.
+const ULP_TOL_FACTOR: f32 = 64.0 * f32::EPSILON;
+
+#[inline]
+fn pt_mag(p: Point) -> f32 { p.x.abs().max(p.y.abs()) }
 
 impl PathStroker {
+    #[inline]
+    fn consume_step(&mut self) -> bool {
+        if self.remaining_steps == 0 {
+            self.budget_exceeded = true;
+            return false;
+        }
+        self.remaining_steps -= 1;
+        true
+    }
     pub(super) fn quad_to(&mut self, p1: Point, p2: Point, iter: Option<&SegmentsIter<'_>>) {
         let quad = [self.prev_pt, p1, p2];
         let (reduction, reduction_type) = check_quad_linear(&quad);
@@ -225,6 +239,7 @@ impl PathStroker {
     }
 
     fn quad_stroke(&mut self, quad: &[Point; 3], quad_points: &mut QuadConstruct) -> bool {
+        if !self.consume_step() { return false; }
         let result_type = self.compare_quad_quad(quad, quad_points);
         if result_type == ResultType::Quad {
             let path = if self.stroke_type == StrokeType::Outer {
@@ -284,6 +299,7 @@ impl PathStroker {
         weight: f32,
         quad_points: &mut QuadConstruct,
     ) -> bool {
+        if !self.consume_step() { return false; }
         let result_type = self.compare_quad_conic(conic, weight, quad_points);
         if result_type == ResultType::Quad {
             let path = if self.stroke_type == StrokeType::Outer {
@@ -338,14 +354,13 @@ impl PathStroker {
     }
 
     fn cubic_stroke(&mut self, cubic: &[Point; 4], quad_points: &mut QuadConstruct) -> bool {
+        if !self.consume_step() { return false; }
         if !self.found_tangents {
             let result_type = self.tangents_meet(cubic, quad_points);
             if result_type != ResultType::Quad {
-                let ok = points_within_dist(
-                    quad_points.quad[0],
-                    quad_points.quad[2],
-                    self.inv_res_scale,
-                );
+                let mag = pt_mag(quad_points.quad[0]).max(pt_mag(quad_points.quad[2]));
+                let tol = self.inv_res_scale.max(mag * ULP_TOL_FACTOR);
+                let ok = points_within_dist(quad_points.quad[0], quad_points.quad[2], tol);
                 if (result_type == ResultType::Degenerate || ok)
                     && self.cubic_mid_on_line(cubic, quad_points)
                 {
@@ -679,14 +694,16 @@ impl PathStroker {
         quad_points: &QuadConstruct,
     ) -> ResultType {
         let stroke_mid = eval_quad_at(stroke, NormalizedF32::HALF);
-        if points_within_dist(ray[0], stroke_mid, self.inv_res_scale) {
+        let mag = pt_mag(stroke[0]).max(pt_mag(stroke[1])).max(pt_mag(stroke[2])).max(pt_mag(ray[0]));
+        let tol = self.inv_res_scale.max(mag * ULP_TOL_FACTOR);
+        if points_within_dist(ray[0], stroke_mid, tol) {
             return if sharp_angle(&quad_points.quad) {
                 ResultType::Split
             } else {
                 ResultType::Quad
             };
         }
-        if !pt_in_quad_bounds(stroke, ray[0], self.inv_res_scale) {
+        if !pt_in_quad_bounds(stroke, ray[0], tol) {
             return ResultType::Split;
         }
 
@@ -697,7 +714,7 @@ impl PathStroker {
         }
 
         let quad_pt = eval_quad_at(stroke, roots[0].to_normalized());
-        let error = self.inv_res_scale * (1.0 - (roots[0].get() - 0.5).abs() * 2.0);
+        let error = tol * (1.0 - (roots[0].get() - 0.5).abs() * 2.0);
         if points_within_dist(ray[0], quad_pt, error) {
             return if sharp_angle(&quad_points.quad) {
                 ResultType::Split
@@ -731,7 +748,9 @@ impl PathStroker {
         if (numer_a >= 0.0) == (numer_b >= 0.0) {
             let dist1 = pt_to_tangent_line(start, end, quad_points.tangent_end);
             let dist2 = pt_to_tangent_line(end, start, quad_points.tangent_start);
-            return if dist1.max(dist2) <= self.inv_res_scale_squared {
+            let tol = self.inv_res_scale.max(pt_mag(start).max(pt_mag(end)) * ULP_TOL_FACTOR);
+            let tol_sq = self.inv_res_scale_squared.max(tol * tol);
+            return if dist1.max(dist2) <= tol_sq {
                 ResultType::Degenerate
             } else {
                 ResultType::Split
