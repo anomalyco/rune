@@ -100,8 +100,19 @@ fn step_both<S: 'static>(
 ) {
     f(a);
     f(b);
-    let anim_a = a.frame(dt);
-    let anim_b = b.frame(dt);
+    let mut anim_a = a.frame(dt);
+    let mut anim_b = b.frame(dt);
+    // Progressive eager-scroll-cull overscan yields on a 2 ms wall-clock budget;
+    // drain leftover overscan on both runtimes so CI load cannot skew parity.
+    if a.core().commit.eager_scroll_cull.has_incomplete_overscan()
+        || b.core().commit.eager_scroll_cull.has_incomplete_overscan()
+    {
+        let unlimited = std::time::Duration::from_secs(60);
+        a.core_mut().materialize_eager_scroll_culls_within(unlimited, usize::MAX);
+        b.core_mut().materialize_eager_scroll_culls_within(unlimited, usize::MAX);
+        anim_a = a.frame(0.0);
+        anim_b = b.frame(0.0);
+    }
     assert_eq!(anim_a, anim_b, "{label}: animating mismatch");
     assert_same_state(a, b, label);
 }

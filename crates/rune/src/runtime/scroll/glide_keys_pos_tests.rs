@@ -93,7 +93,8 @@ fn scroll_key_glide_virtual_row_end_align_follows_ease_out_tween() {
     assert!(!is_gliding(&rt, "vp"));
 
     // Reduced motion jumps instead of running the tween.
-    rt.reduced_motion = true;
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
     rt.update(|_, tx| {
         tx.scroll_key_glide(
             "r20",
@@ -199,22 +200,27 @@ fn key_scroll_defaults_and_gliding_held_arrow_and_overrides() {
     assert!((offset_y(&rt, "vp") - 48.0).abs() < 0.5);
     assert!(!is_gliding(&rt, "vp"));
 
-    // Tx::scroll_page follows page_overlap (200 - 30 = 170) and glide; Tx::instant jumps.
-    rt.update(|_, tx| tx.scroll_page("vp", 1));
+    // Tx::scroll_page follows page_overlap (200 - 30 = 170) and glide; App::headless_runtime
+    // enables motion_needs_cause, so an out-of-input update opts in with tx.animated().
+    rt.update(|_, tx| {
+        tx.animated();
+        tx.scroll_page("vp", 1);
+    });
     rt.frame(0.1);
     assert!(is_gliding(&rt, "vp"));
     rt.frame(0.1);
     assert!((offset_y(&rt, "vp") - 218.0).abs() < 0.5);
 
     // Reduced motion jumps even when a glide curve is configured.
-    rt.reduced_motion = true;
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
     rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
     rt.frame(0.0);
     assert!((offset_y(&rt, "vp") - 242.0).abs() < 0.5);
     assert!(!is_gliding(&rt, "vp"));
 
     // Per-viewport El::key_scroll overrides Tx::set_key_scroll.
-    rt.reduced_motion = false;
+    rt.set_system_reduced_motion(false);
     rt.update(|s, tx| {
         tx.set_key_scroll(KeyScroll::new().line(10.0).page_fraction(0.5));
         *s = Some(KeyScroll::new().line(60.0).page_fraction(0.5));

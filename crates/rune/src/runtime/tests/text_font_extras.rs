@@ -41,8 +41,8 @@ fn el_font_synthesis_inherits_overrides_and_invalidates_memo() {
                     col()
                         .font_synthesis(*allow, *allow)
                         .child(col().child(text("upright").key("inherited").font(italic)))
-                        .child(memo("synth-memo", 0u32, move || {
-                            text("memoized").key("memoized").font(italic)
+                        .child(memo("memoized", 0u32, move || {
+                            text("memoized").font(italic)
                         }))
                         .child(
                             col()
