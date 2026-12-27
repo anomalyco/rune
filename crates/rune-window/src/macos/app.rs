@@ -409,6 +409,9 @@ impl RuneApplicationDelegate {
     }
 
     fn will_terminate(&self) {
+        if super::hooks::should_defer_will_terminate() {
+            return;
+        }
         self.internal_exit();
         if let Some(payload) = self.ivars().panic_info.take() {
             if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {

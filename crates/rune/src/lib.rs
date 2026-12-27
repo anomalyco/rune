@@ -794,8 +794,8 @@ pub use print::{PrintError, PrintJob, PrintOutcome, PrintResult, print_supported
 pub use quit::exit_deadline;
 #[cfg(feature = "full-runtime")]
 pub use quit::{
-    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, orderly_exit,
-    quit_reason, quitting, session_ending, spawn_relaunch,
+    QuitCleanup, QuitCleanupStatus, QuitReason, fast_exit, fast_exit_hide_after_last, nested_loop,
+    orderly_exit, quit_reason, quitting, session_ending, spawn_relaunch,
 };
 #[cfg(feature = "full-runtime")]
 pub use raw_window_handle;

@@ -616,6 +616,25 @@ pub fn set_should_terminate_handler(handler: Option<fn() -> usize>) -> bool {
     }
 }
 
+/// Registers an optional main-thread callback consulted by
+/// `RuneApplicationDelegate::applicationWillTerminate:`. Returning `true` suppresses
+/// `LoopExiting` until the caller invokes [`trigger_internal_exit`].
+#[cfg(target_os = "macos")]
+pub fn set_will_terminate_defer_handler(handler: Option<fn() -> bool>) {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::set_will_terminate_defer_handler(handler);
+    #[cfg(not(feature = "macos"))]
+    let _ = handler;
+}
+
+/// Synchronously runs `RuneApplicationDelegate`'s idempotent `LoopExiting` teardown on the main
+/// thread (used to finish a termination deferred by [`set_will_terminate_defer_handler`]).
+#[cfg(target_os = "macos")]
+pub fn trigger_internal_exit() {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::trigger_internal_exit();
+}
+
 /// Returns `true` when a non-Rune `NSApplicationDelegate` already implements
 /// `application:continueUserActivity:restorationHandler:`.
 #[cfg(target_os = "macos")]
