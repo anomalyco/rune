@@ -392,13 +392,25 @@ impl TypedPage {
         }
     }
 
-    pub(in super::super) fn drain_shared_inner(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests {
-        if !self.state.is_started() && !self.state.has_shared_updates() {
+    pub(in super::super) fn drain_shared_inner(
+        &mut self,
+        env: StackEnv,
+        wake: &Waker,
+        visible: bool,
+    ) -> WindowRequests {
+        let was_started = self.state.is_started();
+        if !was_started && !self.state.has_shared_updates() {
             return self.state.take_shared_window_requests();
         }
         self.ensure_runtime_inner(env, wake);
         if !self.state.is_started() {
             return self.state.take_shared_window_requests();
+        }
+        if !was_started {
+            // A fresh runtime starts live-visible; apply the slot's real visibility before
+            // draining queued updates or running its first background poll.
+            self.state.set_shared_visible(visible);
+            self.state.with_driver(&mut |core, app| core.set_live_visible(app, visible));
         }
         #[cfg(target_os = "android")]
         if let Some(core) = self.state.core_mut() {
