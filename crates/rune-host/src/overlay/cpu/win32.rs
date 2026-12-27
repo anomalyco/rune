@@ -404,6 +404,7 @@ impl OverlayCore {
             self.sync_window_backdrop(app.rt_mut(), false);
         }
         self.take_window_requests(app.rt_mut());
+        self.begin_drag_out(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if self.options.keys.takes_keys() && let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) {
             let focused = window.has_focus();
