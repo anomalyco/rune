@@ -349,9 +349,12 @@ impl Area {
     /// non-zero ([`FillRule::NonZero`]) or odd ([`FillRule::EvenOdd`]), so a point in a hole
     /// misses. Points on an edge may land on either side.
     pub fn contains(&self, p: [f32; 2]) -> bool {
-        let Some([x0, y0, x1, y1]) = self.0.bounds else { return false };
-        if !(p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) {
+        if !p[0].is_finite() || !p[1].is_finite() {
             return false;
+        }
+        let Some([x0, y0, x1, y1]) = self.0.bounds else { return self.0.rule.is_inverse() };
+        if !(p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) {
+            return self.0.rule.is_inverse();
         }
         let q = [p[0] as f64, p[1] as f64];
         let mut poly = Vec::new();

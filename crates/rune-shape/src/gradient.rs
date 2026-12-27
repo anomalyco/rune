@@ -541,7 +541,7 @@ impl super::Shape {
             .filter(|sub| sub.points.len() >= 3)
             .map(|sub| sub.points.clone())
             .collect();
-        if !contours.is_empty() {
+        if !contours.is_empty() || rule.is_inverse() {
             let gradient = self.push_gradient(gradient);
             self.ops.push(super::Op::FillCompoundGradient { contours, rule, gradient });
         }
@@ -550,7 +550,7 @@ impl super::Shape {
 
     /// Fills pre-triangulated `area` with `gradient`.
     pub fn fill_area_gradient(mut self, area: &super::Area, gradient: Gradient) -> super::Shape {
-        if !area.is_empty() && !gradient.is_empty() {
+        if (!area.is_empty() || area.rule().is_inverse()) && !gradient.is_empty() {
             let gradient = self.push_gradient(gradient);
             self.ops.push(super::Op::FillAreaGradient { area: area.clone(), gradient });
         }

@@ -75,6 +75,8 @@ pub(super) fn is_filled(wn: i32, rule: FillRule) -> bool {
     match rule {
         FillRule::NonZero => wn != 0,
         FillRule::EvenOdd => (wn & 1) != 0,
+        FillRule::InverseNonZero => wn == 0,
+        FillRule::InverseEvenOdd => (wn & 1) == 0,
     }
 }
 

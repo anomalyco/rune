@@ -34,7 +34,9 @@ use crate::shape::{Op, Shape};
                 || styled.style.cap() == crate::LineCap::Square
                 || !(single_open || (styled.color.a >= 0.9995 && round_solid))
         }
-        Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Tris(..) => false,
+        Op::FillCompound { rule, .. } => rule.is_inverse(),
+        Op::FillArea { area, .. } => area.rule().is_inverse(),
+        Op::Fill { .. } | Op::Tris(..) => false,
         Op::FillDiagram { .. }
         | Op::FillGradient { .. }
         | Op::FillCompoundGradient { .. }

@@ -319,14 +319,60 @@ fn push_fill_diagram_cold(
         return true;
     }
     let contours = spec.flatten_contours();
-    if contours.is_empty() { return false; }
-    let (verts, tris) = crate::shape::triangulate_compound(&contours, spec.fill_rule());
+    let rule = spec.fill_rule();
+    if contours.is_empty() && !rule.is_inverse() { return false; }
+    let (verts, tris) = if rule.is_inverse() {
+        let Some([x0, y0, x1, y1]) = inverse_fill_local_bounds(ctx) else { return false };
+        let b = [x0 - offset[0], y0 - offset[1], x1 - offset[0], y1 - offset[1]];
+        crate::shape::triangulate_compound_in_bounds(&contours, rule, b)
+    } else {
+        crate::shape::triangulate_compound(&contours, rule)
+    };
     if verts.iter().any(|p| !(p[0] + offset[0]).is_finite() || !(p[1] + offset[1]).is_finite()) {
         return false;
     }
-    let off_grid = !verts.iter().all(|p| pt_local_on_grid([p[0] + offset[0], p[1] + offset[1]], ctx.k, ctx.quantize));
+    let off_grid = rule.is_inverse()
+        || !verts.iter().all(|p| pt_local_on_grid([p[0] + offset[0], p[1] + offset[1]], ctx.k, ctx.quantize));
     push_triangles(out, &verts, &tris, spec.anti_alias(), |p| ctx.at([p[0] + offset[0], p[1] + offset[1]]), |_| fill, ctx.clip, ctx.fade);
     off_grid
+}
+
+/// Maps the active device-pixel clip (intersected with `cull_clip` and clamped to keep `f32`
+/// triangle edge math accurate) back into local shape coordinates for inverse fill rules.
+#[cold]
+fn inverse_fill_local_bounds(ctx: &ShapeCtx) -> Option<[f32; 4]> {
+    const MAX_DEV_EXTENT: f32 = 65_536.0;
+    if !ctx.k[0].is_finite() || !ctx.k[1].is_finite() || ctx.k[0].abs() <= 1e-6 || ctx.k[1].abs() <= 1e-6
+        || !ctx.origin[0].is_finite() || !ctx.origin[1].is_finite()
+    {
+        return None;
+    }
+    let cx0 = ctx.clip[0].max(ctx.cull_clip[0]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
+    let cy0 = ctx.clip[1].max(ctx.cull_clip[1]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
+    let cx1 = ctx.clip[2].min(ctx.cull_clip[2]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
+    let cy1 = ctx.clip[3].min(ctx.cull_clip[3]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
+    if !(cx1 > cx0 && cy1 > cy0) {
+        return None;
+    }
+    let (mut lx0, mut ly0, mut lx1, mut ly1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for [px, py] in [[cx0, cy0], [cx1, cy0], [cx1, cy1], [cx0, cy1]] {
+        let [ux, uy] = match ctx.turn_sc {
+            Some((sin, cos, pivot)) => {
+                let (dx, dy) = (px - pivot[0], py - pivot[1]);
+                [pivot[0] + cos * dx + sin * dy, pivot[1] - sin * dx + cos * dy]
+            }
+            None => [px, py],
+        };
+        let (lx, ly) = ((ux - ctx.origin[0]) / ctx.k[0], (uy - ctx.origin[1]) / ctx.k[1]);
+        if !lx.is_finite() || !ly.is_finite() {
+            return None;
+        }
+        lx0 = lx0.min(lx);
+        ly0 = ly0.min(ly);
+        lx1 = lx1.max(lx);
+        ly1 = ly1.max(ly);
+    }
+    (lx1 > lx0 && ly1 > ly0).then_some([lx0, ly0, lx1, ly1])
 }
 
 #[cold]
@@ -339,47 +385,72 @@ fn push_cold_op(
         Op::StrokeStyled(styled) => {
             let crate::shape::StyledStrokeOp { points, closed, width, style, color } = styled.as_ref();
             let fill = premul(*color, ctx.opacity, ctx.srgb);
-            if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 { return false; }
+            if fill[3] <= 0.0005 || !width.is_finite() || points.len() < 2 { return false; }
+            let eff_width = if style.is_hairline() {
+                if *width < 0.0 || !ctx.stroke_k_px.is_finite() || ctx.stroke_k_px <= 0.0 { return false; }
+                1.0 / ctx.stroke_k_px
+            } else {
+                if *width <= 0.0 { return false; }
+                *width
+            };
             let single_open = !*closed && points.len() == 2;
             let round_solid = style.cap() == LineCap::Round && style.join() == crate::shape::LineJoin::Round;
             if !style.is_dashed() && style.cap() != LineCap::Square && (single_open || (fill[3] >= 0.9995 && round_solid)) {
-                let hw = *width * ctx.stroke_k_px * 0.5;
+                let hw = if style.is_hairline() { 0.5 } else { eff_width * ctx.stroke_k_px * 0.5 };
                 *unshiftable |= !stroke_seg_local_on_grid(points, ctx.k, hw, ctx.quantize);
                 push_shape_segments(out, points, *closed, hw, style.cap() == LineCap::Round, fill, ctx);
                 false
             } else if style.is_dashed() && style.cap() != LineCap::Square
                 && color.a >= 1.0 && ctx.opacity >= 1.0 && fill[3] >= 1.0 && ctx.fade == [0.0; 4]
                 && let Some(flags) = dashed::try_push_opaque_dashed_stroke(
-                    out, points, *closed, *width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.cull_clip, ctx.fade,
+                    out, points, *closed, eff_width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.cull_clip, ctx.fade,
                 )
             {
                 *clip_culled |= flags.clip_culled;
                 if flags.emitted_triangles || !flags.all_on_grid { *unshiftable = true; true } else { false }
             } else {
                 *unshiftable = true;
-                *clip_culled |= push_expanded_shape_stroke(out, points, *closed, *width, style, fill, ctx);
+                *clip_culled |= push_expanded_shape_stroke(out, points, *closed, eff_width, style, fill, ctx);
                 true
             }
         }
         Op::FillCompound { contours, rule, color, anti_alias } => {
             let fill = premul(*color, ctx.opacity, ctx.srgb);
             if fill[3] <= 0.0005 { return false; }
-            let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
+            let (verts, tris) = if rule.is_inverse() {
+                *unshiftable = true;
+                *clip_culled = true;
+                let Some(b) = inverse_fill_local_bounds(ctx) else { return false };
+                crate::shape::triangulate_compound_in_bounds(contours, *rule, b)
+            } else {
+                crate::shape::triangulate_compound(contours, *rule)
+            };
             *unshiftable |= !pts_local_on_grid(&verts, ctx.k, ctx.quantize);
             push_flat_triangles(out, &verts, &tris, *anti_alias, fill, ctx);
-            false
+            rule.is_inverse()
         }
         Op::FillArea { area, color, anti_alias } => {
             let fill = premul(*color, ctx.opacity, ctx.srgb);
             if fill[3] <= 0.0005 { return false; }
+            if area.rule().is_inverse() {
+                *unshiftable = true;
+                *clip_culled = true;
+                let Some(b) = inverse_fill_local_bounds(ctx) else { return false };
+                let (verts, tris) = crate::shape::triangulate_compound_in_bounds(area.contours(), area.rule(), b);
+                push_flat_triangles(out, &verts, &tris, *anti_alias, fill, ctx);
+                return true;
+            }
             let (verts, tris) = area.triangles();
             *unshiftable |= !pts_local_on_grid(verts, ctx.k, ctx.quantize);
             push_flat_triangles(out, verts, tris, *anti_alias, fill, ctx);
             false
         }
         Op::FillDiagram { spec, offset, color, budget } => {
+            if spec.fill_rule().is_inverse() {
+                *clip_culled = true;
+            }
             *unshiftable |= push_fill_diagram_cold(out, spec, *offset, *color, budget.as_deref(), ctx, outlines);
-            false
+            spec.fill_rule().is_inverse()
         }
         Op::Tris(tris) => {
             let crate::shape::TrisOp { points, colors } = tris.as_ref();
@@ -394,12 +465,25 @@ fn push_cold_op(
         }
         Op::FillCompoundGradient { contours, rule, gradient } => {
             *unshiftable = true;
-            let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
+            let (verts, tris) = if rule.is_inverse() {
+                *clip_culled = true;
+                let Some(b) = inverse_fill_local_bounds(ctx) else { return false };
+                crate::shape::triangulate_compound_in_bounds(contours, *rule, b)
+            } else {
+                crate::shape::triangulate_compound(contours, *rule)
+            };
             push_gradient_mesh(out, &verts, &tris, shape.gradient(*gradient), ctx);
             true
         }
         Op::FillAreaGradient { area, gradient } => {
             *unshiftable = true;
+            if area.rule().is_inverse() {
+                *clip_culled = true;
+                let Some(b) = inverse_fill_local_bounds(ctx) else { return false };
+                let (verts, tris) = crate::shape::triangulate_compound_in_bounds(area.contours(), area.rule(), b);
+                push_gradient_mesh(out, &verts, &tris, shape.gradient(*gradient), ctx);
+                return true;
+            }
             let (verts, tris) = area.triangles();
             push_gradient_mesh(out, verts, tris, shape.gradient(*gradient), ctx);
             true

@@ -8,6 +8,7 @@
 //! and writing into caller-supplied [`PathBuf`] scratch buffers.
 
 mod curves;
+mod hairline;
 mod reduce;
 
 use crate::geom::{Cap, Join, Point, Transform};
