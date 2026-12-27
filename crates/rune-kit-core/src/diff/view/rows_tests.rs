@@ -466,3 +466,48 @@ fn line_numbers_yield_vertical_touch_and_respect_select_by_numbers() {
         .any(|n| n.path.contains("/gutter/") && n.handlers.on_drag.is_some());
     assert!(!any_drag, "select_by_numbers(false) must omit line-number drag handlers");
 }
+
+#[test]
+fn diff_view_inside_stale_memo_does_not_panic_after_collapse_and_scroll() {
+    struct App {
+        diff: DiffState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        col().w_full().h_full().child(rune::memo("panel", 1u32, || {
+            DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff).build(s, &kit)
+        }))
+    }
+
+    let body: String = (1..=80).map(|i| format!("line {i}\n")).collect();
+    let files = vec![
+        FileDiff::from_texts("first.txt", "", &body),
+        FileDiff::from_texts("second.txt", "", &body),
+    ];
+    let mut rt = Runtime::new(
+        App { diff: DiffState::new(files) },
+        view,
+        (600.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let before = rt.state.diff.rows.len();
+    rt.update(|s, _| s.diff.set_collapsed(0, true));
+    let after = rt.state.diff.rows.len();
+    assert!(after < before);
+
+    let key_fn = super::super::keys(Rc::new(|a: &App| &a.diff));
+    let mut emitted = Vec::new();
+    key_fn(&rt.state, after, &mut |k| emitted.push(k.to_owned()));
+    key_fn(&rt.state, before, &mut |k| emitted.push(k.to_owned()));
+    assert!(emitted.is_empty(), "out-of-bounds row keys must not emit or panic");
+    key_fn(&rt.state, 0, &mut |k| emitted.push(k.to_owned()));
+    assert_eq!(emitted.len(), 1);
+
+    for _ in 0..40 {
+        rt.wheel(300.0, 120.0, -200.0);
+        rt.frame(1.0 / 60.0);
+    }
+}

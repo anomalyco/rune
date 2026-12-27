@@ -423,8 +423,10 @@ impl<S: 'static> DiffView<S> {
 /// stack buffer with zero heap allocation per row.
 fn keys<S: 'static>(get: Get<S>) -> impl Fn(&S, usize, &mut dyn FnMut(&str)) + 'static {
     move |s, i, emit| {
-        let buf = get(s).keys[i].format_buf();
-        emit(buf.as_str());
+        if let Some(key) = get(s).keys.get(i) {
+            let buf = key.format_buf();
+            emit(buf.as_str());
+        }
     }
 }
 
@@ -608,8 +610,10 @@ impl View {
     }
 
     fn row(&self, s: &dyn Any, st: &DiffState, i: usize) -> El {
-        let r = st.rows[i];
-        let key_buf = st.keys[i].format_buf();
+        let (Some(&r), Some(k)) = (st.rows.get(i), st.keys.get(i)) else {
+            return col();
+        };
+        let key_buf = k.format_buf();
         let key = key_buf.as_str();
         let base_ver = (self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels);
         let el = match r {
@@ -687,7 +691,7 @@ impl View {
         highlights: marks::RowHighlights,
         marked: (bool, bool),
     ) -> El {
-        let r = st.rows[i];
+        let Some(&r) = st.rows.get(i) else { return col() };
         let f = r.file();
         let (a, b) = self.cells(st, r);
         let Some(a) = a else { return col() };

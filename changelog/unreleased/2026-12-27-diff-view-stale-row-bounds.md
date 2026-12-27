@@ -1,0 +1,1 @@
+- `DiffView` (`rune-kit-core`): bounds-check row and key lookups in `View::row`, `View::line`, and `keys` so scrolling a memoized diff with a stale virtual-list row count after collapsing a file or switching modes no longer panics.
