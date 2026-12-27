@@ -6176,6 +6176,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn DiffView::file_note(self, f: impl Fn(&S, usize) -> El + 'static) -> Self` [crates/rune-kit-core/src/diff/view/chrome.rs]
 - `pub fn DiffView::focusable(self, on: bool) -> Self` [crates/rune-kit-core/src/diff/view/actions.rs]
 - `pub fn DiffView::fold_row(self, fold_row: FoldRow) -> Self` [crates/rune-kit-core/src/diff/view.rs]
+- `pub fn DiffView::handlers_version(self, version: impl std::hash::Hash) -> Self` [crates/rune-kit-core/src/diff/view/actions.rs]
 - `pub fn DiffView::header_actions(self, f: impl Fn(&S, usize) -> El + 'static) -> Self` [crates/rune-kit-core/src/diff/view/chrome.rs]
 - `pub fn DiffView::header_height(self, height: f32) -> Self` [crates/rune-kit-core/src/diff/view/chrome.rs]
 - `pub fn DiffView::key(self, key: impl Into<String>) -> Self` [crates/rune-kit-core/src/diff/view.rs]
