@@ -644,7 +644,14 @@ impl SurfaceImporter {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            feature = "web-surface"
+        )
+    ))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn apply_keep_previous_for_draw(
         &mut self,
         surface: &NativeSurface,
@@ -673,6 +680,7 @@ impl SurfaceImporter {
     }
 
     #[cfg(test)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn apply_keep_previous_direct(
         &mut self,
         queue: &rune_gpu::Queue,
