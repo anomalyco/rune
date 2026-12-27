@@ -290,6 +290,7 @@ impl Adapter {
     #[must_use] pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
         self.0.get_presentation_timestamp()
     }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
 
     pub fn request_device(
         &self,

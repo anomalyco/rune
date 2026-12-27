@@ -286,6 +286,11 @@ impl Adapter {
     #[must_use] pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
         self.0.pipeline_cache_props()
     }
+    /// Returns Linux DRM primary/render node `(major, minor)` IDs from `VK_EXT_physical_device_drm`
+    /// without opening a logical device (`None` off Linux, below Vulkan 1.1, or without the extension).
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> {
+        self.0.drm_node_ids()
+    }
 
     pub fn request_device(
         &self,

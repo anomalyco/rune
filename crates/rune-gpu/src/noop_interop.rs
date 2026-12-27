@@ -4,7 +4,12 @@
 
 #![allow(unsafe_code)]
 
-
+impl crate::noop::NoopAdapter {
+    #[must_use]
+    pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> {
+        None
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vulkan_stubs {
