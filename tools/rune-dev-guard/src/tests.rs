@@ -366,3 +366,45 @@ fn crate_dir_errors_and_depth_limit_fail_closed_while_skip_dirs_and_syntax_error
         GuardDecision::RestartNeeded(reason) if reason.contains("directory depth limit")
     ));
 }
+
+#[test]
+fn deeply_nested_inputs_are_rejected_without_stack_overflow() {
+    let cases = [
+        format!("m!({}x{});\n", "(".repeat(50_000), ")".repeat(50_000)),
+        format!("#[a({}x{})] fn f() {{}}\n", "(".repeat(50_000), ")".repeat(50_000)),
+        format!("{}fn f() {{}}{}\n", "mod m { ".repeat(5_000), " }".repeat(5_000)),
+        format!("const X: i32 = {}1{};\n", "(".repeat(5_000), ")".repeat(5_000)),
+    ];
+    for src in &cases {
+        let err = contract(src).expect_err("pathological nesting must be rejected");
+        assert!(err.to_string().contains("delimiter nesting"), "got: {err}");
+    }
+
+    // Delimiters inside comments, strings, raw strings, and char literals do not count.
+    let many_parens = "(".repeat(depth::MAX_DELIMITER_DEPTH + 64);
+    let harmless = format!(
+        "// {many_parens}\n/* {many_parens} */\nconst S: &str = \"{many_parens}\";\nconst R: &str = r#\"{many_parens}\"#;\nconst C: char = '(';\nfn f<'a>(x: &'a str) -> &'a str {{ x }}\n"
+    );
+    assert!(contract(&harmless).is_ok());
+
+    // Exactly at MAX_DELIMITER_DEPTH succeeds; one deeper is rejected.
+    let at_limit = format!(
+        "const X: i32 = {}1{};\n",
+        "(".repeat(depth::MAX_DELIMITER_DEPTH),
+        ")".repeat(depth::MAX_DELIMITER_DEPTH),
+    );
+    assert!(contract(&at_limit).is_ok());
+    let over_limit = format!(
+        "const X: i32 = {}1{};\n",
+        "(".repeat(depth::MAX_DELIMITER_DEPTH + 1),
+        ")".repeat(depth::MAX_DELIMITER_DEPTH + 1),
+    );
+    assert!(contract(&over_limit).is_err());
+
+    // Iterative token-stream ident collection handles nested groups directly.
+    let mut idents = HashSet::new();
+    collect_token_stream_idents(quote::quote!(a(b[c { d }])), &mut idents);
+    for name in ["a", "b", "c", "d"] {
+        assert!(idents.contains(name), "missing {name}");
+    }
+}
