@@ -141,7 +141,7 @@ fn web_a11y_mirror_exposes_tablist_closable_tabs_and_close_buttons() {
         assert_eq!(closes.len(), want_closes, "closable={closable}, hover_none={hover_none}: {items:?}");
         for close in closes {
             assert_eq!(close["t"], "Close tab");
-            assert_eq!(close["a"], tablist_idx);
+            assert_eq!(close.get("a"), items[tablist_idx].get("a"), "close button attaches to the tablist's parent");
         }
     }
 }

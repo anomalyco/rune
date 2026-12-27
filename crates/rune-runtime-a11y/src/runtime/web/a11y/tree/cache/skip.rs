@@ -11,7 +11,7 @@ use super::super::pose::MirrorPose;
 use super::buf::{
     CachedWebNode, F_CLEARS_FLOW, F_DESC_ALWAYS_BLOCK, F_DESC_CARET, F_DESC_GROWTH, F_DESC_NO_REUSE, F_DESC_REL,
     F_DESC_VIRTUAL, F_END_INLINE_MASK, F_HAS_RELATION, F_INLINE_CANDIDATE, F_NON_CONTIG,
-    F_NO_REUSE_MASK, F_POSITIONED_TEXT, F_SUBTREE_GONE, F_VIRTUAL_LIST, INH_PAGE_SELECT, NONE,
+    F_NO_REUSE_MASK, F_POSITIONED_TEXT, F_SUBTREE_GONE, F_VIRTUAL_LIST, INH_IN_TABLIST, INH_PAGE_SELECT, NONE,
     OpenRec, WebInh,
 };
 use crate::dirty::{A11yDirtyTracker, DfsMap};
@@ -304,6 +304,7 @@ fn would_join_inline(
         || prev_r.items_start == NONE
         || prev_r.inh != entering
         || (prev_r.flags & (F_NO_REUSE_MASK | F_NON_CONTIG)) != 0
+        || (entering.bits & INH_IN_TABLIST) != 0
     {
         return SkipVerdict::No;
     }
@@ -440,6 +441,7 @@ fn would_join_inline(
         || parent_rec.old_node == NONE
         || core.tree.node(p_slot).elided.is_some()
         || (core.tree.has_sticky && core.scroll.requests.has_keeps())
+        || (entering.bits & INH_IN_TABLIST) != 0
     {
         return None;
     }

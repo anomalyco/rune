@@ -49,11 +49,20 @@ impl MirrorSink for SubSink<'_> {
     #[inline] fn last_lang(&self) -> Option<Option<Language>> {
         self.sub_items.last().map(|c| c.lang).or_else(|| self.base_len.checked_sub(1).map(|i| self.prev_items[i].lang))
     }
+    #[inline] fn role_at(&self, idx: usize) -> Option<&str> {
+        if idx < self.base_len { self.prev_items[idx].item.role } else { self.sub_items[idx - self.base_len].item.role }
+    }
+    #[inline] fn parent_at(&self, idx: usize) -> Option<usize> {
+        if idx < self.base_len { self.prev_items[idx].parent } else { self.sub_items[idx - self.base_len].parent }
+    }
     #[inline] fn last_item(&self) -> Option<&A11yItem> {
         self.sub_items.last().map(|c| c.item.as_ref()).or_else(|| self.base_len.checked_sub(1).map(|i| self.prev_items[i].item.as_ref()))
     }
     #[inline] fn note_flow_write(&mut self) { *self.flow_gen = self.flow_gen.wrapping_add(1); }
     #[inline] fn note_inline_write(&mut self) { *self.inline_gen = self.inline_gen.wrapping_add(1); }
+    #[inline] fn note_lifted(&mut self, idx: usize) {
+        if idx >= self.base_len { self.sub_items[idx - self.base_len].has_lifted = true; } else { self.aborted = true; }
+    }
 
     fn last_item_mut(&mut self) -> Option<&mut A11yItem> {
         let Some(ci) = self.sub_items.last_mut() else { self.aborted = true; return None; };
@@ -69,7 +78,7 @@ impl MirrorSink for SubSink<'_> {
         let key: Rc<str> = Rc::from(self.key_buf.as_str());
         *self.next_rev = self.next_rev.wrapping_add(1).max(1);
         self.sub_items.push(CachedItem {
-            item: Rc::new(item), parent, key, flow, lang, rev: *self.next_rev, owner: self.node_idx as u32, skip_len: 1,
+            item: Rc::new(item), parent, key, flow, lang, rev: *self.next_rev, owner: self.node_idx as u32, skip_len: 1, has_lifted: false,
         });
     }
 }
@@ -270,7 +279,7 @@ fn collect_ancestor_scrollers(
             {
                 sub_moved_parents.push(idx);
             }
-            if *ci.item != *old_ci.item || ci.flow != old_ci.flow || ci.lang != old_ci.lang || ci.skip_len != old_ci.skip_len {
+            if *ci.item != *old_ci.item || ci.flow != old_ci.flow || ci.lang != old_ci.lang || ci.skip_len != old_ci.skip_len || ci.has_lifted != old_ci.has_lifted {
                 dirty_items.push((idx, ci));
             } else if old_ci.parent.is_some_and(|p| sub_moved_parents.contains(&p)) {
                 moved_parent_children.push(idx);

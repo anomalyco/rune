@@ -6914,7 +6914,7 @@ test('RUNE_AUTOMATION renders real <input>/<textarea> mirror textboxes with dire
             { k: 'textbox', g: 'input', p: '#0/search', r: [16, 16, 240, 32], o: 'searchbox', t: 'Search', v: 'initial', ph: 'Find...', ti: 'search-in' },
             { k: 'textbox', g: 'textarea', p: '#0/bio', r: [16, 60, 240, 80], o: 'textbox', t: 'Bio', v: 'line 1', ml: true, ph: 'About you' },
             { k: 'textbox', g: 'input', p: '#0/pw', r: [16, 150, 240, 32], o: 'textbox', t: 'Password', sec: true, ph: 'Secret' },
-            { k: 'textbox', g: 'input', p: '#0/combo', r: [16, 190, 240, 32], o: 'combobox', t: 'Country', v: 'NZ', x: false, ac: 'list' },
+            { k: 'textbox', g: 'input', p: '#0/combo', r: [16, 190, 240, 32], o: 'combobox', t: 'Country', v: 'NZ', x: false, ac: 'list', iph: 'Pick country' },
             { k: 'textbox', g: 'input', p: '#0/ro', r: [16, 230, 240, 32], o: 'textbox', t: 'Token', v: 'fixed', ro: true },
             { k: 'textbox', g: 'input', p: '#0/dis', r: [16, 270, 240, 32], o: 'textbox', t: 'Locked', v: 'nope', dis: true },
         ]));
@@ -6945,6 +6945,9 @@ test('RUNE_AUTOMATION renders real <input>/<textarea> mirror textboxes with dire
         assert.equal(combo.tagName, 'INPUT');
         assert.equal(combo.getAttribute('role'), 'combobox');
         assert.equal(combo.value, 'NZ');
+        assert.equal(combo.getAttribute('placeholder'), 'Pick country', 'HTML placeholder survives on automation combobox inputs');
+        assert.equal(combo.getAttribute('aria-placeholder'), null, 'combobox must not carry aria-placeholder');
+        assert.equal(combo.getAttribute('aria-multiline'), null, 'combobox must not carry aria-multiline');
 
         assert.equal(ro.readOnly, true);
         assert.equal(dis.getAttribute('aria-disabled'), 'true');

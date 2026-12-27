@@ -533,7 +533,7 @@ impl PatchState {
                 if let Some(sp) = in_span {
                     let skip = next.items[k].skip_len.max(1) as usize;
                     let ks: &str = &next.items[k].key;
-                    if skip > 1 && k + skip <= sp.new_start + sp.len && !parent_slot.contains_key(ks) {
+                    if skip > 1 && !next.items[k].has_lifted && k + skip <= sp.new_start + sp.len && !parent_slot.contains_key(ks) {
                         k += skip;
                         continue;
                     }

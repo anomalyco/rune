@@ -58,6 +58,7 @@ use crate::text::Language;
     #[doc(hidden)] pub node_segs: Vec<NodeSeg>,
     #[doc(hidden)] pub staged_inlines: Vec<(NodeId, CachedInline)>,
     #[doc(hidden)] pub staged_skip_patches: Vec<(u32, u32)>,
+    #[doc(hidden)] pub staged_lifted: Vec<u32>,
     #[doc(hidden)] pub staged_node_flags_or: Vec<(u32, u32)>,
     #[doc(hidden)] pub next_scroller_nodes: Vec<u32>,
     #[doc(hidden)] pub next_scroll_subtrees: Vec<u32>,
@@ -81,6 +82,7 @@ impl StageBuf {
         self.node_segs.clear();
         self.staged_inlines.clear();
         self.staged_skip_patches.clear();
+        self.staged_lifted.clear();
         self.staged_node_flags_or.clear();
         self.next_scroller_nodes.clear();
         self.next_scroll_subtrees.clear();
@@ -98,6 +100,7 @@ impl StageBuf {
         clear_if_over(&mut self.node_segs, n_cap);
         clear_if_over(&mut self.staged_inlines, n_cap);
         clear_if_over(&mut self.staged_skip_patches, i_cap);
+        clear_if_over(&mut self.staged_lifted, i_cap);
         clear_if_over(&mut self.staged_node_flags_or, n_cap);
         clear_if_over(&mut self.next_scroller_nodes, n_cap);
         clear_if_over(&mut self.next_scroll_subtrees, n_cap);
@@ -108,7 +111,7 @@ impl StageBuf {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn item_at<'a>(&'a self, prev_items: &'a [CachedItem], idx: usize) -> &'a CachedItem {
+    fn item_seg(&self, idx: usize) -> (usize, usize) {
         let n = self.item_seg_ends.len();
         let seg_i = if n > 0
             && idx < self.item_seg_ends[n - 1] as usize
@@ -119,10 +122,35 @@ impl StageBuf {
             self.item_seg_ends.partition_point(|&e| e as usize <= idx)
         };
         let seg_start = if seg_i == 0 { 0 } else { self.item_seg_ends[seg_i - 1] as usize };
+        (seg_i, seg_start)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn item_at<'a>(&'a self, prev_items: &'a [CachedItem], idx: usize) -> &'a CachedItem {
+        let (seg_i, seg_start) = self.item_seg(idx);
         let off = idx - seg_start;
         match self.item_segs[seg_i] {
             ItemSeg::Reused { old_start, .. } => &prev_items[old_start as usize + off],
             ItemSeg::Fresh { .. } => &self.staged_items[self.item_fresh_starts[seg_i] as usize + off],
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn parent_at(&self, prev_items: &[CachedItem], idx: usize) -> Option<usize> {
+        let (seg_i, seg_start) = self.item_seg(idx);
+        let off = idx - seg_start;
+        match self.item_segs[seg_i] {
+            ItemSeg::Reused { old_start, old_outer, new_outer, .. } => {
+                let old_idx = old_start as usize + off;
+                remap_parent(
+                    prev_items[old_idx].parent,
+                    u32_to_opt(old_outer),
+                    u32_to_opt(new_outer),
+                    old_start as usize,
+                    seg_start,
+                )
+            }
+            ItemSeg::Fresh { .. } => self.staged_items[self.item_fresh_starts[seg_i] as usize + off].parent,
         }
     }
 
@@ -376,7 +404,9 @@ impl MirrorTreeCache {
         }
         for (ii, sl) in self.stage.staged_skip_patches.drain(..) {
             self.cur.items[ii as usize].skip_len = sl;
+            self.cur.items[ii as usize].has_lifted = false;
         }
+        for ii in self.stage.staged_lifted.drain(..) { self.cur.items[ii as usize].has_lifted = true; }
         for (ni, bits) in self.stage.staged_node_flags_or.drain(..) {
             let idx = ni as usize;
             if idx < self.cur.nodes.len() {
@@ -724,8 +754,11 @@ impl MirrorSink for StagedSink<'_> {
     #[inline] fn last_flow(&self) -> Option<Flow> { self.stage.new_items_len.checked_sub(1).map(|i| self.stage.item_at(self.prev_items, i).flow) }
     #[inline] fn lang_at(&self, idx: usize) -> Option<Language> { self.stage.item_at(self.prev_items, idx).lang }
     #[inline] fn last_lang(&self) -> Option<Option<Language>> { self.stage.new_items_len.checked_sub(1).map(|i| self.stage.item_at(self.prev_items, i).lang) }
+    #[inline] fn role_at(&self, idx: usize) -> Option<&str> { self.stage.item_at(self.prev_items, idx).item.role }
+    #[inline] fn parent_at(&self, idx: usize) -> Option<usize> { self.stage.parent_at(self.prev_items, idx) }
     #[inline] fn last_item(&self) -> Option<&A11yItem> { self.stage.new_items_len.checked_sub(1).map(|i| self.stage.item_at(self.prev_items, i).item.as_ref()) }
     #[inline] fn note_container(&mut self, kind: u8) { self.own_kind = kind; }
+    #[inline] fn note_lifted(&mut self, idx: usize) { self.stage.staged_lifted.push(idx as u32); }
     #[inline] fn note_merged(&mut self) { self.merged = true; }
     #[inline] fn note_inline_candidate(&mut self) { self.inline_candidate = true; }
     #[inline] fn note_flow_write(&mut self) { *self.flow_gen = self.flow_gen.wrapping_add(1); }
@@ -747,7 +780,7 @@ impl MirrorSink for StagedSink<'_> {
         let key: Rc<str> = Rc::from(self.key_buf.as_str());
         *self.next_rev = self.next_rev.wrapping_add(1).max(1);
         self.stage.push_fresh_item(CachedItem {
-            item: Rc::new(item), parent, key, flow, lang, rev: *self.next_rev, owner: self.node_idx as u32, skip_len: 1,
+            item: Rc::new(item), parent, key, flow, lang, rev: *self.next_rev, owner: self.node_idx as u32, skip_len: 1, has_lifted: false,
         });
         #[cfg(any(test, feature = "test-helpers"))] { *self.items_rebuilt += 1; }
     }

@@ -17,7 +17,7 @@ use super::buf::{
     F_DESC_STICKY, F_DESC_VIRTUAL, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_ID_COLLIDES,
     F_POSITIONED_TEXT,
     F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp, INH_A11Y_DISABLED,
-    INH_CARET_GROUP, INH_DELEGATED_A11Y, INH_FOCUS_DISABLED, INH_IN_CONTROL, INH_PAGE_SELECT,
+    INH_CARET_GROUP, INH_DELEGATED_A11Y, INH_FOCUS_DISABLED, INH_IN_CONTROL, INH_IN_TABLIST, INH_PAGE_SELECT,
     INH_PARENT_INLINE_WIDGETS, INH_PARENT_UNKEYED, INH_PRESS_DISABLED, INH_READ_ONLY, INH_SECURE,
     NO_SCROLL, WebInh,
 };
@@ -136,6 +136,11 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         }
         if n.text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty()) { bits |= INH_PARENT_INLINE_WIDGETS; }
         if n.key.is_none() { bits |= INH_PARENT_UNKEYED; }
+        if n.role() == "tablist" {
+            bits |= INH_IN_TABLIST;
+        } else if pushed_container && n.scroll_axes != ScrollAxes::X && crate::a11y::roles::container_aria(n.role()).is_some() {
+            bits &= !INH_IN_TABLIST;
+        }
         let parent_lang = if pushed_container {
             (!n.is_secure() && !n.in_secure()).then(|| self.tree.tables.node_lang(n)).flatten().or(root_lang)
         } else {

@@ -149,9 +149,9 @@ fn tablist_and_closable_tabs_mirror_with_sibling_close_buttons() {
     assert_eq!(summary, [
         ("group", Some("div"), Some("tablist"), "Tabs", None, None, None),
         ("button", None, Some("tab"), "Alpha", Some(true), Some((1, Some(2))), Some(0)),
-        ("button", None, None, "Close Alpha", None, None, Some(0)),
+        ("button", None, None, "Close Alpha", None, None, None),
         ("button", None, Some("tab"), "Beta", Some(false), Some((2, Some(2))), Some(0)),
-        ("button", None, None, "Close Beta", None, None, Some(0)),
+        ("button", None, None, "Close Beta", None, None, None),
     ]);
 
     let tab_b_path = items[3].path.clone();

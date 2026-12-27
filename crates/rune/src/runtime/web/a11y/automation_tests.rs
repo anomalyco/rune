@@ -208,3 +208,108 @@ fn automation_mode_mirrors_inputs_as_form_controls_while_focused_and_keeps_passw
     assert_eq!(rt.state.readonly.text, "fixed");
     assert_eq!(rt.state.disabled.text, "locked");
 }
+
+#[test]
+fn automation_combobox_keeps_html_placeholder_without_aria_textbox_attributes() {
+    use crate::Color;
+
+    struct Scene {
+        search: TextEdit,
+        combo: TextEdit,
+    }
+
+    fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
+        let ph = Color::WHITE;
+        col().size(360.0, 160.0)
+            .child(
+                text_input(&s.search, crate::tok::type_::BODY)
+                    .key("search").single_line().role("searchbox").label("Search")
+                    .placeholder("Find...", ph).on_edit(|s: &mut Scene| &mut s.search).size(240.0, 32.0),
+            )
+            .child(
+                text_input(&s.combo, crate::tok::type_::BODY)
+                    .key("combo").role("combobox").label("Country")
+                    .placeholder("Pick country", ph).on_edit(|s: &mut Scene| &mut s.combo).size(240.0, 48.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        Scene { search: TextEdit::new(""), combo: TextEdit::new("NZ") },
+        view,
+        (360.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().host.web_automation = true;
+    rt.frame(0.0);
+    let items = items_json(&rt);
+    let search = find_key(&items, "search");
+    let combo = find_key(&items, "combo");
+    assert_eq!((&search["g"], &search["o"], search.get("ph"), search.get("iph")),
+        (&json!("input"), &json!("searchbox"), Some(&json!("Find...")), None));
+    assert_eq!((&combo["g"], &combo["o"], combo.get("ml"), combo.get("ph"), combo.get("iph")),
+        (&json!("input"), &json!("combobox"), None, None, Some(&json!("Pick country"))));
+}
+
+#[test]
+fn combobox_input_omits_textbox_only_aria_attributes() {
+    use crate::{Color, TextEdit, text_input};
+
+    struct State {
+        bio: TextEdit,
+        search: TextEdit,
+        combo: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let ph = Color::WHITE;
+        crate::col().size(400.0, 260.0)
+            .child(
+                text_input(&s.bio, crate::tok::type_::BODY)
+                    .key("bio").label("Bio").placeholder("Write bio", ph).size(240.0, 64.0)
+                    .on_edit(|s: &mut State| &mut s.bio),
+            )
+            .child(
+                text_input(&s.search, crate::tok::type_::BODY)
+                    .key("search").single_line().role("searchbox").label("Search")
+                    .placeholder("Find", ph).size(240.0, 32.0)
+                    .on_edit(|s: &mut State| &mut s.search),
+            )
+            .child(
+                text_input(&s.combo, crate::tok::type_::BODY)
+                    .key("combo").role("combobox").label("Country")
+                    .placeholder("Pick", ph).size(240.0, 48.0)
+                    .on_edit(|s: &mut State| &mut s.combo),
+            )
+    }
+
+    let state = State { bio: TextEdit::default(), search: TextEdit::default(), combo: TextEdit::default() };
+    let mut rt = Runtime::new(state, view, (400.0, 260.0), Env::default());
+    rt.frame(0.0);
+    let items = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
+    let bio = items.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/bio"))).expect("bio");
+    let search = items.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/search"))).expect("search");
+    let combo = items.iter().find(|v| v["p"].as_str().is_some_and(|p| p.ends_with("/combo"))).expect("combo");
+
+    assert_eq!((&bio["o"], bio.get("ml"), bio.get("ph")), (&json!("textbox"), Some(&json!(true)), Some(&json!("Write bio"))));
+    assert_eq!((&search["o"], search.get("ml"), search.get("ph")), (&json!("searchbox"), None, Some(&json!("Find"))));
+    assert_eq!((&combo["o"], combo.get("ml"), combo.get("ph"), combo.get("iph")), (&json!("combobox"), None, None, None));
+
+    let mut mirror = A11yMirror::default();
+    let _ = rt.core().web_a11y_patch(&mut mirror);
+    let combo_path = combo["p"].as_str().expect("combo path");
+    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": combo_path})));
+    rt.frame(0.0);
+    let combo_focus: rune_json::Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("combobox focus proxy")).unwrap();
+    assert_eq!(
+        (&combo_focus["o"], combo_focus.get("ml"), combo_focus.get("ph"), combo_focus.get("iph")),
+        (&json!("combobox"), None, None, None),
+    );
+
+    let search_path = search["p"].as_str().expect("search path");
+    assert!(rt.web_a11y_action(&json!({"kind": "a11y_press", "path": search_path})));
+    rt.frame(0.0);
+    let search_focus: rune_json::Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("searchbox focus proxy")).unwrap();
+    assert_eq!((&search_focus["o"], search_focus.get("ml"), search_focus.get("ph")), (&json!("textbox"), None, Some(&json!("Find"))));
+}
