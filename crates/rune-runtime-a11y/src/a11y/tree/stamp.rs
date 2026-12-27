@@ -234,9 +234,10 @@ rune_core::tls::thread_local! {
 fn fold_semantic_content(n: &Node, own: u64, h: &mut u64) {
     let vis_flags = u64::from(n.hidden())
         | (u64::from(n.a11y.hidden) << 1)
-        | (u64::from(n.vis.opacity <= 0.01) << 2);
+        | (u64::from(n.vis.opacity <= 0.01) << 2)
+        | (u64::from(n.inert()) << 3);
     let role_h = hash_str(n.role());
-    *h = mix(mix(mix(*h, n.id.0), role_h ^ (vis_flags << 61)), own);
+    *h = mix(mix(mix(*h, n.id.0), role_h ^ (vis_flags << 60)), own);
 }
 
 #[allow(clippy::too_many_arguments)]

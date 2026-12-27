@@ -645,7 +645,7 @@ fn delegated_a11y_action_blocks_disabled_inert_and_modal_occluded_targets() {
     let tree = rt.accessibility_tree();
     assert!(node_by_key(&tree, "ok").supports_action(Ak::Click));
     assert!(!node_by_key(&tree, "off").supports_action(Ak::Click));
-    assert!(!node_by_key(&tree, "in").supports_action(Ak::Click));
+    assert!(!tree.nodes.iter().any(|(_, n)| n.author_id() == Some("in")), "inert subtree must be omitted from a11y tree");
     assert!(!rt.accessibility_action("off", Ak::Click, None));
     assert!(!rt.accessibility_action("in", Ak::Click, None));
     rt.frame(0.016);
