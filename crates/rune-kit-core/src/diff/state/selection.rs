@@ -1,6 +1,6 @@
 //! Line selection, drag tracking, and the side used to copy selected text.
 
-use super::{CompactDiffKey, DiffLine, DiffState, LineRange, LineRef, Side};
+use super::{CompactDiffKey, DiffLine, DiffMode, DiffState, LineRange, LineRef, Side};
 use crate::line_selection::{Column, LineEvent, LineSelection};
 
 impl DiffState {
@@ -13,18 +13,50 @@ impl DiffState {
         let _ = self.lines.step(LineEvent::Set(sel.map(LineRange::lines)), |_| None);
     }
 
-    /// The selected lines' text on the side the selection started on, one per line, without
-    /// numbers or markers: what copying the selection gives.
+    /// Whether [`DiffMode::Unified`] selects and copies removed and added lines together
+    /// (`false` by default). Has no effect in [`DiffMode::Split`].
+    pub fn select_both_sides(&self) -> bool {
+        self.select_both_sides
+    }
+
+    /// Enable or disable selecting and copying removed and added lines together in
+    /// [`DiffMode::Unified`].
+    ///
+    /// When `true` in unified mode, dragging across code keeps both removed and added lines in
+    /// the same text-selection group, and [`Self::selected_text`] returns every selected line in
+    /// display order (without line numbers or diff markers). [`DiffMode::Split`] is unchanged.
+    pub fn set_select_both_sides(&mut self, on: bool) {
+        if self.select_both_sides != on {
+            self.select_both_sides = on;
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn selects_both_sides(&self) -> bool {
+        self.select_both_sides && self.mode == DiffMode::Unified
+    }
+
+    /// The selected lines' text, one per line, without numbers or markers: what copying the
+    /// selection gives.
+    ///
+    /// By default (and always in [`DiffMode::Split`]), returns only lines on the side the
+    /// selection started on. When [`Self::select_both_sides`] is enabled in [`DiffMode::Unified`],
+    /// returns every selected line (removed, added, and context) in display order.
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection()?;
         let side = sel.start.side;
+        let other = if side == Side::Old { Side::New } else { Side::Old };
+        let both = self.selects_both_sides();
         let (a, b) = self.selected_rows(&sel)?;
         let mut out = Vec::new();
         for r in a..=b {
-            if let Some(&row) = self.rows.get(r as usize)
-                && let Some(n) = self.row_line(row, side)
-            {
-                out.push(self.side_line(sel.file, side, n).unwrap_or_default().to_owned());
+            let Some(&row) = self.rows.get(r as usize) else { continue };
+            let line = self
+                .row_line(row, side)
+                .map(|n| (side, n))
+                .or_else(|| both.then(|| self.row_line(row, other).map(|n| (other, n))).flatten());
+            if let Some((s, n)) = line {
+                out.push(self.side_line(sel.file, s, n).unwrap_or_default().to_owned());
             }
         }
         Some(out.join("\n"))
@@ -115,12 +147,12 @@ impl DiffState {
     /// side a selection copies, the only part the view reads. When `hold` is true, an active text
     /// selection keeps the current side fixed until a press starts on the other side.
     pub(crate) fn hover_text(&mut self, side: Side, cell: CompactDiffKey, inside: bool, hold: bool) -> bool {
-        self.copy.step(side, cell, inside, hold)
+        self.copy.step(side, cell, inside, hold) && !self.selects_both_sides()
     }
 
     /// Switches the side a text selection copies when a primary press starts on `side`; returns
     /// whether that changed the side.
     pub(crate) fn press_text(&mut self, side: Side) -> bool {
-        self.copy.press(side)
+        self.copy.press(side) && !self.selects_both_sides()
     }
 }

@@ -146,11 +146,12 @@ impl View {
         let base_gutter = opaque_over(l.gutter_fill(c.kind, lit), bg);
         let gutter_fill = if is_cursor { crate::over(l.hover, base_gutter) } else { base_gutter };
         let digits = st.digits(f);
-        let copy = match c.kind {
-            LineKind::Context => true,
-            LineKind::Added => st.copy_side() == Side::New,
-            LineKind::Removed => st.copy_side() == Side::Old,
-        };
+        let copy = st.selects_both_sides()
+            || match c.kind {
+                LineKind::Context => true,
+                LineKind::Added => st.copy_side() == Side::New,
+                LineKind::Removed => st.copy_side() == Side::Old,
+            };
         let hover_side = if c.kind == LineKind::Removed { Side::Old } else { Side::New };
         // The marker, numbers and "+" hold to the viewport's left edge while the code scrolls
         // sideways under them, on the gutter's own opaque fill.
@@ -378,7 +379,7 @@ impl View {
         if self.touch_select_code {
             box_el = self.bind.bind_code_tap(box_el, f, LineRef::new(src, n));
         }
-        let switch_on_press = select != CodeSelect::Off && side != st.copy_side();
+        let switch_on_press = select != CodeSelect::Off && !st.selects_both_sides() && side != st.copy_side();
         let mut code = self.bind.bind_code_hover(box_el.child(t), side, row_key, switch_on_press);
         if c.no_newline {
             let mut eof = text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0);

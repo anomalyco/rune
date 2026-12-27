@@ -1,0 +1,1 @@
+- **`rune-kit` `DiffState::set_select_both_sides`:** Added `DiffState::select_both_sides` and `DiffState::set_select_both_sides` (default `false`) to opt into selecting and copying removed and added lines together in unified mode, covering both code-drag text selection and `DiffState::selected_text` in display order while leaving split mode unchanged (#12884).
