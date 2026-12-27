@@ -3,8 +3,12 @@
 //! off-Apple too.
 
 mod inner;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod obs;
 #[allow(unused_imports)]
 pub(crate) use self::inner::*;
+#[allow(unused_imports)]
+pub(crate) use self::obs::*;
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -29,6 +33,10 @@ mod tests;
 #[cfg(test)]
 #[path = "embed_frame_timeout_tests.rs"]
 mod timeout_tests;
+
+#[cfg(test)]
+#[path = "embed_frame_obs_tests.rs"]
+mod obs_tests;
 
 #[cfg(all(test, any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
 #[path = "embed_frame_prestep_tests.rs"]

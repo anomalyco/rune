@@ -338,18 +338,15 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
 /// stepping animations to `target` (for example `CADisplayLink.targetTimestamp`) when supplied or
 /// to `crate::time::now()` when `None`.
 #[inline]
-pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
-    surface: &mut E,
-    target: Option<Instant>,
-) -> FrameSummary {
+pub(crate) fn run_embed_frame_at<E: EmbedSurface>(surface: &mut E, target: Option<Instant>) -> FrameSummary {
     let _scope = surface.scope_frame_stages();
-    let mut host = EmbedFrameHost {
-        surface,
-        target,
-        t0: None,
-        acquire_us: 0,
-        summary: FrameSummary::default(),
-    };
+    run_embed_frame_in_scope(surface, target)
+}
+
+/// Runs one embedded layer frame inside a caller-owned stage and observation scope.
+#[inline]
+pub(crate) fn run_embed_frame_in_scope<E: EmbedSurface>(surface: &mut E, target: Option<Instant>) -> FrameSummary {
+    let mut host = EmbedFrameHost { surface, target, t0: None, acquire_us: 0, summary: FrameSummary::default() };
     host_step::run(&mut host);
     host.summary
 }

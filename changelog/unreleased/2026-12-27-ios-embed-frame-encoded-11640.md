@@ -1,0 +1,1 @@
+- **Embedded / iOS frame observations (`rune`):** Deliver finished-frame `FrameObservation::Encoded` reports from `LayerHost` and `ErasedLayerHost` (used by iOS) using the same monotonic `seq` as stage events, closing `FrameStage::Redraw` (`Redraw::End`) and its stage scope before delivering `Encoded` and skipping suspended/detached frames (#11640).

@@ -34,8 +34,7 @@ pub(crate) struct ErasedLayerHost {
     core: Box<LayerHostCore>,
     clipboard: Option<crate::clipboard::Client>,
     frame_capture: crate::frame::capture::CaptureClient,
-    observability: crate::frame::stage::HostObservability,
-    stage_seq: u64,
+    observability: embed_frame::EmbedObservability,
     wake: Waker,
 }
 
@@ -92,7 +91,6 @@ impl ErasedLayerHost {
             clipboard: None,
             frame_capture,
             observability: Default::default(),
-            stage_seq: 0,
             wake: host_wake,
         })
     }
@@ -116,7 +114,7 @@ impl ErasedLayerHost {
         obs: crate::frame::stage::WindowObservability,
         window: Option<&str>,
     ) {
-        self.observability = crate::frame::stage::new_host_observability(obs, window);
+        self.observability.set(obs, window);
     }
 
     pub(crate) fn receive_clipboard(&self, rt: &mut RuntimeCore) -> bool {
@@ -209,8 +207,14 @@ impl ErasedLayerHost {
         }
         _ = self.receive_clipboard(core_rt);
         _ = self.receive_frame_captures(core_rt);
-        let out =
-            embed_frame::run_embed_frame_at(&mut ErasedFrameSurface { host: self, rt }, Some(at));
+        let suspended = self.core.suspended
+            || self.core.surface.as_ref().is_none_or(|a| a.config.width == 0 || a.config.height == 0);
+        let obs = self.observability.begin(suspended);
+        let out = embed_frame::run_embed_frame_in_scope(
+            &mut ErasedFrameSurface { host: self, rt },
+            Some(at),
+        );
+        self.observability.finish(obs, &out, Some(at), rt.core());
         self.flush_clipboard(rt.core_mut());
         out
     }
@@ -306,15 +310,6 @@ impl EmbedSurface for ErasedFrameSurface<'_> {
 
     fn steps_before_acquire(&self) -> bool {
         self.host.core.gpu.backend() == rune_gpu::Backend::Metal && !self.host.core.gpu.is_lost()
-    }
-
-    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
-        let seq = (!self.suspended() && self.host.observability.wants_stages()).then(|| {
-            let seq = self.host.stage_seq;
-            self.host.stage_seq = self.host.stage_seq.wrapping_add(1);
-            seq
-        });
-        self.host.observability.scope_stages(seq)
     }
 
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth {
