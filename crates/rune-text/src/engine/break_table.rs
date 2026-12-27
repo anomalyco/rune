@@ -10,6 +10,25 @@
 #![forbid(unsafe_code)]
 
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static UNICODE_LINE_BREAKS: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables pure Unicode (UAX #14) line breaking for the whole process, skipping
+/// Chromium/Blink's ASCII line-break override table on both full and ASCII fast paths.
+///
+/// Defaults to `false` (Chromium's ASCII overrides enabled, matching the web). Call before
+/// laying out text so previously cached layouts are not reused under the old rule.
+pub fn set_unicode_line_breaks(enabled: bool) {
+    UNICODE_LINE_BREAKS.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether pure Unicode (UAX #14) line breaking is enabled
+/// (see [`set_unicode_line_breaks`]).
+#[inline]
+pub fn unicode_line_breaks() -> bool {
+    UNICODE_LINE_BREAKS.load(Ordering::Relaxed)
+}
 
 /// Looks up Chromium/Blink's ASCII line-break override for `(before_before, before, after)`.
 ///

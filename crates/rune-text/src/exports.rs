@@ -37,6 +37,8 @@ pub use crate::block::code_digits_for_count;
 #[doc(hidden)]
 pub use crate::block::code_run_digits;
 pub use crate::direction::Direction;
+pub use crate::engine::break_table::set_unicode_line_breaks;
+pub use crate::engine::break_table::unicode_line_breaks;
 #[doc(hidden)]
 pub use crate::engine::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,

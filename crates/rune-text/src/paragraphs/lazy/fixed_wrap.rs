@@ -175,6 +175,7 @@ impl FixedWrapCfg {
         mono_tab_columns: NonZeroU8,
         wrap_anywhere: bool,
     ) -> Option<Self> {
+        if crate::engine::break_table::unicode_line_breaks() { return None; }
         let mw = max_width.filter(|w| w.is_finite() && *w > 0.0)?;
         if !scale.is_finite()
             || scale <= 0.0
