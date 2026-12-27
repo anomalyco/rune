@@ -647,6 +647,60 @@ fn load_resized_and_file_resized_preserve_intrinsic_size_and_clamp_target_dimens
 }
 
 #[test]
+fn load_resized_and_file_resized_round_to_nearest_drawn_pixel() {
+    use crate::place::{SurfaceFit, SurfacePlace, placement_px};
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = encode_test_png(400, 400, [40, 140, 220, 255]);
+    let path =
+        std::env::temp_dir().join(format!("rune-file-resized-round-{}.png", std::process::id()));
+    std::fs::write(&path, &png).expect("write temp png");
+
+    // 101 pt @ 1.25x = 126.25 px, which draws at 126 px (not 127 px from ceil).
+    // 101.2 pt @ 1.25x = 126.5 px and 126.499 pt @ 1x (126.5 on the 1/64 px grid) snap to 127 px.
+    for (size_pt, scale, expected) in [
+        ([101.0, 101.0], 1.25, [126, 126]),
+        ([101.2, 101.2], 1.25, [127, 127]),
+        ([126.499, 126.499], 1.0, [127, 127]),
+    ] {
+        let mem = cache.load_resized(png.clone(), size_pt, scale, SurfaceFit::Fit);
+        let file = cache.file_resized(&path, size_pt, scale, SurfaceFit::Fit);
+        assert_eq!(mem.wait(), Ok(expected), "load_resized {size_pt:?} @ {scale}");
+        assert_eq!(file.wait(), Ok(expected), "file_resized {size_pt:?} @ {scale}");
+        let (rect, _) = placement_px(
+            Some(SurfaceFit::Fit),
+            SurfacePlace::CENTRED,
+            size_pt,
+            (expected[0], expected[1]),
+            scale,
+            1.0,
+        )
+        .expect("finite placement");
+        assert_eq!([rect[2], rect[3]], [expected[0] as f32, expected[1] as f32]);
+    }
+
+    // Fractional target deduplicates with the matching exact device-pixel target.
+    let frac = cache.file_resized(&path, [101.0, 101.0], 1.25, SurfaceFit::Fit);
+    let exact = cache.file_resized(&path, [126.0, 126.0], 1.0, SurfaceFit::Fit);
+    assert!(Arc::ptr_eq(frac.state(), exact.state()));
+
+    // Non-square Stretch and Fill also round each axis to the nearest drawn pixel (126.25 x 63.125).
+    let stretched = cache.file_resized(&path, [101.0, 50.5], 1.25, SurfaceFit::Stretch);
+    let filled = cache.file_resized(&path, [101.0, 50.5], 1.25, SurfaceFit::Fill);
+    assert_eq!(stretched.wait(), Ok([126, 63]));
+    assert_eq!(filled.wait(), Ok([126, 126]));
+
+    // Non-positive and non-finite inputs clamp safely to 1 px.
+    for (pt, scale) in [(0.0, 2.0), (-8.0, 2.0), (8.0, -2.0), (f32::NAN, 2.0), (f32::INFINITY, 2.0)]
+    {
+        let img = cache.load_resized(png.clone(), [pt, pt], scale, SurfaceFit::Fit);
+        assert_eq!(img.wait(), Ok([1, 1]), "edge {pt} @ {scale}");
+    }
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn with_default_limits_applies_to_cache_loads_without_affecting_default_caches() {
     use crate::SurfaceFit;
 

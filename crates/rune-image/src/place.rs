@@ -450,7 +450,7 @@ fn grid_px(v_pt: f32, scale: f32) -> f32 {
 /// to the runtime's `paint/build.rs` + `pixel_snap` edge snapper at rest (`snap_weight = 1.0`)
 /// or while easing.
 #[inline]
-fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
+pub(crate) fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
     let raw = v_pt * scale;
     let u = if snap_weight.is_nan() { 0.0 } else { snap_weight.clamp(0.0, 1.0) };
     if u <= 0.0 {

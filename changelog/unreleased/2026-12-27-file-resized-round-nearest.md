@@ -1,0 +1,1 @@
+- Round `ImageCache::file_resized` and `ImageCache::load_resized` (and their `*_with_limits` variants) target dimensions to the nearest device pixel using the same resting snap as `El::pixels_fit` instead of rounding up, avoiding 1 px oversized decodes that blur fine details when drawn (#12927).

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{Image, ImageCache, ImageId, ImageLimits, Input, SvgFontSnapshot};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
 use crate::mips::ResizeTarget;
-use crate::place::SurfaceFit;
+use crate::place::{SurfaceFit, snap_box_axis};
 
 #[inline]
 fn capture_for_bytes(bytes: &[u8]) -> SvgFontSnapshot {
@@ -16,6 +16,18 @@ fn capture_for_bytes(bytes: &[u8]) -> SvgFontSnapshot {
     #[cfg(not(feature = "svg-text"))]
     let _ = bytes;
     SvgFontSnapshot::empty()
+}
+
+/// Converts a logical extent for `load_resized` / `file_resized` to device pixels using the same
+/// resting nearest-pixel snap as `El::pixels_fit` (`place::snap_box_axis`), clamped to
+/// `1..=MAX_SIDE` (non-finite or non-positive inputs clamp to 1 px).
+#[inline]
+fn resized_pixels(size_pt: f32, scale: f32) -> u32 {
+    if !size_pt.is_finite() || !scale.is_finite() || size_pt <= 0.0 || scale <= 0.0 {
+        return 1;
+    }
+    let (px, _) = snap_box_axis(size_pt, scale, 1.0);
+    if px.is_finite() { px.clamp(1.0, crate::MAX_SIDE as f32) as u32 } else { 1 }
 }
 
 #[inline]
@@ -355,7 +367,10 @@ impl ImageCache {
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///
-    /// Never upscales rasters whose dimensions are already at or below the target box. Use this
+    /// Each axis rounds to the nearest device pixel using the same resting snap as `El::pixels_fit`
+    /// and clamps to `1..=8192` px (non-finite or non-positive inputs clamp to 1 px), so decoded
+    /// images match their drawn size 1:1 instead of rounding 1 px up. Never upscales rasters whose
+    /// dimensions are already at or below the target box. Use this
     /// for non-square shelf cards and media tiles so decoded textures pack cleanly onto shared
     /// shelf pages (`<= 512 px`) instead of decoding oversized axes. Streaming animations
     /// (`with_stream_animations_over`) and `wasm32` browser-decoded formats fit within the
@@ -408,8 +423,8 @@ impl ImageCache {
         fit: SurfaceFit,
         limits: ImageLimits,
     ) -> Image {
-        let target_w = scaled_pixels(size_pt[0], scale);
-        let target_h = scaled_pixels(size_pt[1], scale);
+        let target_w = resized_pixels(size_pt[0], scale);
+        let target_h = resized_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
         let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {
@@ -598,7 +613,9 @@ impl ImageCache {
     /// to exact Retina physical dimensions while preserving the oriented source dimensions on
     /// [`Image::intrinsic_size`].
     ///
-    /// Applies [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
+    /// Each axis rounds to the nearest device pixel using the same resting snap as `El::pixels_fit`
+    /// and clamps to `1..=8192` px (non-finite or non-positive inputs clamp to 1 px). Applies
+    /// [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
     /// `with_first_frame_only(true)` on media-heavy caches). On `wasm32`, browser-fetched URLs
     /// scale to fit `max(target_w, target_h)`. Use [`ImageCache::file_resized_with_limits`] to
     /// override limits per call.
@@ -636,8 +653,8 @@ impl ImageCache {
         limits: ImageLimits,
     ) -> Image {
         let path = path.to_path_buf();
-        let target_w = scaled_pixels(size_pt[0], scale);
-        let target_h = scaled_pixels(size_pt[1], scale);
+        let target_w = resized_pixels(size_pt[0], scale);
+        let target_h = resized_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
         let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {
