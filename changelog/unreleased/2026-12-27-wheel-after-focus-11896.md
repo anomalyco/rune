@@ -1,0 +1,1 @@
+- **Mouse wheel after keyboard focus return (`rune-host`, #11896).** When an active wheel event arrives with no tracked pointer after losing focus, sample the window's pointer position once via `DropPointer::sample_window_once` before dispatching the wheel step, so scrolling works immediately without moving or clicking the mouse first.
