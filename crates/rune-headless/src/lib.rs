@@ -326,6 +326,7 @@ pub use roving::RovingOutcome;
 pub use rune::A11yAuditOptions;
 pub use rune::A11yAuditRule;
 pub use rune::A11yIssue;
+pub use rune::A11ySourceLocation;
 pub use scroll_bar::ScrollBarAria;
 pub use scroll_bar::ThumbGeometry;
 pub use scroll_bar::TrackPressAction;

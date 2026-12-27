@@ -540,6 +540,12 @@ impl<'a> SemanticView<'a> {
         self.core.tree.node_is_secure(i)
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn node_key_source(self, i: usize) -> Option<rune_core::A11ySourceLocation> {
+        let loc = self.core.tree.key_index.source_of(self.core.tree.node(i).id.0)?;
+        Some(rune_core::A11ySourceLocation::from_panic_location(loc))
+    }
+
     #[inline(always)]
     #[doc(hidden)] pub fn is_node_read_only(self, i: usize) -> bool {
         self.core.is_node_read_only(i)

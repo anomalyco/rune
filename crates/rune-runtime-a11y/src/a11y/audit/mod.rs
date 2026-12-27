@@ -16,7 +16,7 @@ use super::tree::{
 
 #[doc(hidden)] pub mod contrast;
 
-pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 
 /// Runs the accessibility audit over `view` with `options`.
 #[doc(hidden)] pub fn audit(view: SemanticView<'_>, options: &A11yAuditOptions) -> Vec<A11yIssue> {
@@ -130,6 +130,7 @@ impl AuditCx<'_> {
         rule: A11yAuditRule,
         detail: String,
         in_secure: bool,
+        rt: Option<usize>,
     ) {
         if self.options.allows_key(key.as_deref()) {
             return;
@@ -139,7 +140,8 @@ impl AuditCx<'_> {
         } else {
             detail
         };
-        self.issues.push(A11yIssue { key, role, rule, detail });
+        let location = rt.and_then(|i| self.view.node_key_source(i));
+        self.issues.push(A11yIssue::from_parts(key, role, rule, detail, location));
     }
 
     fn composite_manages_items(&self, id: AkId, n: &AkNode) -> bool {
@@ -235,6 +237,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::UnnamedControl,
                     format!("{role_name} has no accessible name"),
                     in_secure,
+                    rt_own,
                 );
             }
         }
@@ -257,6 +260,7 @@ impl AuditCx<'_> {
                         A11yAuditRule::FocusRoleMismatch,
                         format!("focusable element has non-interactive role {role_name:?}"),
                         in_secure,
+                        rt_own,
                     );
                 }
             } else if !focusable && is_control_role(role) && !n.is_disabled() {
@@ -272,6 +276,7 @@ impl AuditCx<'_> {
                         A11yAuditRule::FocusRoleMismatch,
                         format!("interactive {role_name} is not focusable"),
                         in_secure,
+                        rt_own,
                     );
                 }
             }
@@ -314,6 +319,7 @@ impl AuditCx<'_> {
                                 "hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"
                             ),
                             in_secure,
+                            rt_own,
                         );
                     }
                 }
@@ -330,6 +336,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::UnnamedImage,
                     "image has no accessible name".into(),
                     in_secure,
+                    rt_own,
                 );
             }
         }
@@ -357,6 +364,7 @@ impl AuditCx<'_> {
                 A11yAuditRule::DanglingControls,
                 format!("controls target {target_key:?} is not mounted{state}"),
                 in_secure,
+                rt_own,
             );
         }
 
@@ -401,6 +409,7 @@ impl AuditCx<'_> {
                                 "label {explicit_label:?} does not contain visible text {vis:?}"
                             ),
                             in_secure,
+                            rt_own,
                         );
                     }
                 }
@@ -464,6 +473,7 @@ impl AuditCx<'_> {
                         roles::name(container.role())
                     ),
                     in_secure,
+                    rt_host,
                 );
             }
         }
@@ -499,6 +509,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::SmallTarget,
                     format!("hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"),
                     view.node_is_secure(i),
+                    Some(i),
                 );
             }
         });

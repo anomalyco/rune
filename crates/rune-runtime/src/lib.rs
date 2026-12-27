@@ -292,7 +292,7 @@ pub mod window {
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use rune_core::growth::StreamEdge;

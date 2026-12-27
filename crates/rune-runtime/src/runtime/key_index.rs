@@ -11,6 +11,8 @@ use super::*;
 #[doc(hidden)] pub const SCAN_READS: usize = 8;
 
 const NONE: u32 = u32::MAX;
+#[cfg(debug_assertions)]
+const MAX_KEY_SOURCES: usize = 65_536;
 
 /// Nodes by key and by highlight key, each by the key's hash. A lookup still checks each
 /// candidate with [`crate::flight::selects`], so two keys sharing a hash only share a chain.
@@ -26,6 +28,9 @@ const NONE: u32 = u32::MAX;
     /// Each highlight key's first entry, and entries of `(node, next entry)`.
     marks: HashMap<u64, u32>,
     mark_chain: Vec<(u32, u32)>,
+    /// Debug-only `El::key` call sites keyed by raw `NodeId` for `Runtime::a11y_audit`.
+    #[cfg(debug_assertions)]
+    key_sources: HashMap<u64, &'static std::panic::Location<'static>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +209,40 @@ impl KeyIndex {
         if self.next_key.capacity() > 64 { self.next_key.shrink_to(0); }
         if self.marks.capacity() > 64 { self.marks.shrink_to(0); }
         if self.mark_chain.capacity() > 64 { self.mark_chain.shrink_to(0); }
+        #[cfg(debug_assertions)]
+        if self.key_sources.capacity() > self.key_sources.len().saturating_mul(2).saturating_add(64) {
+            self.key_sources.shrink_to_fit();
+        }
+    }
+
+    /// Records or clears the debug-build `El::key` call site for raw `NodeId` `id`.
+    #[cfg(debug_assertions)]
+    #[inline]
+    #[doc(hidden)] pub fn record_source(
+        &mut self,
+        id: u64,
+        source: Option<&'static std::panic::Location<'static>>,
+    ) {
+        match source {
+            Some(loc) => {
+                if self.key_sources.len() < MAX_KEY_SOURCES || self.key_sources.contains_key(&id) {
+                    self.key_sources.insert(id, loc);
+                }
+            }
+            None if !self.key_sources.is_empty() => {
+                self.key_sources.remove(&id);
+            }
+            None => {}
+        }
+    }
+
+    /// Returns the debug-build `El::key` call site recorded for raw `NodeId` `id`, if any.
+    #[inline]
+    #[doc(hidden)] pub fn source_of(&self, id: u64) -> Option<&'static std::panic::Location<'static>> {
+        #[cfg(debug_assertions)]
+        { self.key_sources.get(&id).copied() }
+        #[cfg(not(debug_assertions))]
+        { let _ = id; None }
     }
 
     /// The nodes changed under the same commit.

@@ -11,6 +11,7 @@ including enclosing `#[cfg(...)]` feature/platform gates.
 from __future__ import annotations
 
 import argparse
+import json
 import posixpath
 import re
 import sys
@@ -28,6 +29,72 @@ KNOWN_MACROS = frozenset({
 })
 TEST_FILE_RE = re.compile(r"(^|/)(tests?\.rs|.*_tests?\.rs|tests/)")
 RAW_STR_RE = re.compile(r'(?:[bc])?r(#*)"')
+
+A11Y_JSON_SCHEMA = 1
+
+# Structured accessibility semantics for `El` builder methods emitted by `--json`.
+EL_A11Y_SEMANTICS: dict[str, dict[str, object]] = {
+    "label": {"sets_name": True},
+    "set_label": {"sets_name": True},
+    "label_static": {"sets_name": True},
+    "labelled_by": {"sets_name": True},
+    "help": {"sets_name_fallback": True},
+    "set_help": {"sets_name_fallback": True},
+    "placeholder": {"sets_name_fallback": True},
+    "description": {"sets_description": True},
+    "described_by": {"sets_description": True},
+    "role": {"sets_role": True, "role_from_arg": 0},
+    "set_role": {"sets_role": True, "role_from_arg": 0},
+    "href": {"sets_role": True, "role": "link", "pressable": True},
+    "focusable": {"sets_focusable": True, "focusable_from_arg": 0},
+    "tab_index": {"sets_focusable": True},
+    "tab_always": {"sets_focusable": True},
+    "on_press": {"pressable": True, "default_role": "button"},
+    "set_on_press": {"pressable": True, "default_role": "button"},
+    "chain_on_press": {"pressable": True, "default_role": "button"},
+    "on_background_press": {"pressable": True},
+    "chain_on_background_press": {"pressable": True},
+    "on_double_press": {"pressable": True},
+    "on_secondary_press": {"pressable": True},
+    "on_long_press": {"pressable": True},
+    "a11y_hidden": {"hides": True},
+    "hidden": {"hides_from_arg": 0},
+    "set_hidden": {"hides_from_arg": 0},
+    "inert": {"inert": True},
+    "disabled": {"disables_from_arg": 0},
+    "aria_disabled": {"disables_from_arg": 0},
+    "controls": {"sets_controls": True},
+    "active_descendant": {"sets_active_descendant": True},
+    "live_region": {"sets_live_region": True},
+    "modal": {"modal": True},
+    "a11y_modal": {"modal": True},
+    "checked": {"sets_state": True},
+    "checked_mixed": {"sets_state": True},
+    "expanded": {"sets_state": True},
+    "a11y_selected": {"sets_state": True},
+    "a11y_value": {"sets_state": True},
+}
+
+# Naming and role metadata for `rune-kit-core` / `rune-headless` components emitted by `--json`.
+KIT_A11Y_COMPONENTS: dict[str, dict[str, object]] = {
+    "Button": {"role": "button", "name_arg": 0, "name_methods": ["label", "help"], "self_named": False},
+    "IconButton": {"role": "button", "name_arg": None, "name_methods": ["label", "help"], "self_named": False},
+    "CopyButton": {"role": "button", "name_arg": None, "name_methods": ["label", "help"], "self_named": True},
+    "Checkbox": {"role": "checkbox", "name_arg": None, "name_methods": ["label"], "self_named": False},
+    "Switch": {"role": "switch", "name_arg": None, "name_methods": ["label"], "self_named": False},
+    "Link": {"role": "link", "name_arg": 0, "name_methods": ["label"], "self_named": False},
+    "MenuItem": {"role": "menuitem", "name_arg": 0, "name_methods": ["a11y_label", "help"], "self_named": False},
+    "Dialog": {"role": "dialog", "name_arg": 1, "name_methods": ["label", "title"], "self_named": False},
+    "Disclosure": {"role": "button", "name_arg": None, "name_methods": ["label"], "self_named": False},
+    "TextField": {"role": "textbox", "name_arg": 0, "name_methods": ["label", "placeholder"], "self_named": False},
+    "TextInput": {"role": "textbox", "name_arg": None, "name_methods": ["label", "placeholder"], "self_named": False},
+    "TextArea": {"role": "textbox", "name_arg": None, "name_methods": ["label", "placeholder"], "self_named": False},
+    "Select": {"role": "combobox", "name_arg": None, "name_methods": ["label", "help", "placeholder"], "self_named": False},
+    "Combobox": {"role": "combobox", "name_arg": None, "name_methods": ["label", "placeholder"], "self_named": False},
+    "Slider": {"role": "slider", "name_arg": None, "name_methods": ["label"], "self_named": False},
+    "Progress": {"role": "progressbar", "name_arg": None, "name_methods": ["label"], "self_named": False},
+    "Spinner": {"role": "progressbar", "name_arg": None, "name_methods": ["label"], "self_named": True},
+}
 TOKEN_RE = re.compile(
     r"(?P<NL>\n)|(?P<WS>[ \t\r]+)|(?P<LCOMMENT>//[^\n]*)|(?P<BCOMMENT>/\*)"
     r'|(?P<RAWSTR>(?:[bc])?r\#*")|(?P<STR>(?:[bc])?"(?:\\.|[^"\\])*")'
@@ -584,7 +651,7 @@ def parse_file(path: Path, rel: str, warnings: list[str], file_cfgs: tuple[str, 
     return entries
 
 
-def generate_index(repo_root: Path) -> tuple[str, list[str]]:
+def collect_index_entries(repo_root: Path) -> tuple[dict[str, list[Entry]], list[str]]:
     src_roots = [repo_root / "crates" / "rune" / "src"]
     rune_el_src = repo_root / "crates" / "rune-el" / "src"
     if rune_el_src.is_dir():
@@ -624,6 +691,11 @@ def generate_index(repo_root: Path) -> tuple[str, list[str]]:
         grouped[best.owner].append(best._replace(cfg=merge_arm_cfgs([e.cfg for e in group])))
     for t in TARGET_TYPES:
         grouped[t].sort(key=lambda x: (0 if x.kind == "field" else 1, x.name, x.rel_path, x.line))
+    return grouped, warnings
+
+
+def generate_index(repo_root: Path) -> tuple[str, list[str]]:
+    grouped, warnings = collect_index_entries(repo_root)
     total = sum(len(v) for v in grouped.values())
     counts = ", ".join(f"`{t}` ({len(grouped[t])})" for t in TARGET_TYPES)
     lines = [
@@ -641,6 +713,36 @@ def generate_index(repo_root: Path) -> tuple[str, list[str]]:
     for t in TARGET_TYPES:
         lines.extend([f"## {t} ({len(grouped[t])})", "", *(item.format_line() for item in grouped[t]), ""])
     return "\n".join(lines), warnings
+
+
+def generate_index_json(repo_root: Path) -> tuple[str, list[str]]:
+    grouped, warnings = collect_index_entries(repo_root)
+    types_out: dict[str, list[dict[str, object]]] = {}
+    for t in TARGET_TYPES:
+        rows: list[dict[str, object]] = []
+        for item in grouped[t]:
+            row: dict[str, object] = {
+                "owner": item.owner,
+                "name": item.name,
+                "kind": item.kind,
+                "signature": item.signature,
+                "summary": item.summary,
+                "path": item.rel_path,
+                "line": item.line,
+                "cfg": item.cfg or None,
+            }
+            if item.owner == "El" and item.kind != "field":
+                sem = EL_A11Y_SEMANTICS.get(item.name)
+                if sem is not None:
+                    row["a11y"] = dict(sem)
+            rows.append(row)
+        types_out[t] = rows
+    payload = {
+        "schema": A11Y_JSON_SCHEMA,
+        "types": types_out,
+        "kit_components": KIT_A11Y_COMPONENTS,
+    }
+    return json.dumps(payload, indent=2, sort_keys=False) + "\n", warnings
 
 
 def _resolve_mod_dir(rel: str, cur_dir: str | None, mod_name: str, path_attr: str | None) -> str:
@@ -1128,23 +1230,8 @@ def _collect_kit_type_visibility(toks: list[Tok]) -> tuple[set[str], set[str]]:
     return pub_types, non_pub_types
 
 
-def generate_kit_index(repo_root: Path) -> tuple[str, list[str]]:
-    lines = [
-        "# Rune Headless & Kit Core Public API Index",
-        "",
-        "Generated by `python3 scripts/gen-api-index.py --kit`. Do not edit by hand; re-run the script",
-        "and verify with `python3 scripts/gen-api-index.py --kit --check` when adding, removing, or",
-        "changing public items in `crates/rune-headless/src` or `crates/rune-kit-core/src`.",
-        "",
-        "Zero-cargo surface snapshot of explicit `pub` declarations (types, public fields, enum variants,",
-        "traits and associated items, free functions, constants, statics, type aliases, modules, exported",
-        "macros, and inherent `pub` items on non-private types) plus crate-root `pub use` re-exports from",
-        "`src/lib.rs`, without expanding crate-local declarative macros or running nightly rustdoc.",
-        "Feature- or platform-gated entries are marked with `` `[cfg(...)]` ``. Source line numbers,",
-        "doc-comment prose, `const`/`static` initializers, and section counts are omitted so body-only",
-        "edits and unrelated parallel PRs stay churn- and conflict-free.",
-        "",
-    ]
+def collect_kit_entries(repo_root: Path) -> list[tuple[str, list[KitEntry], list[KitEntry]]]:
+    result: list[tuple[str, list[KitEntry], list[KitEntry]]] = []
     for crate in KIT_CRATES:
         src_root = repo_root / "crates" / crate / "src"
         if not src_root.is_dir():
@@ -1181,6 +1268,28 @@ def generate_kit_index(repo_root: Path) -> tuple[str, list[str]]:
             (reexports if rank == 5 else items).append(merged)
         items.sort(key=lambda x: (x.group, x.rank, x.name, x.text, x.rel_path, x.cfg))
         reexports.sort(key=lambda x: (x.text, x.rel_path, x.cfg))
+        result.append((crate, items, reexports))
+    return result
+
+
+def generate_kit_index(repo_root: Path) -> tuple[str, list[str]]:
+    lines = [
+        "# Rune Headless & Kit Core Public API Index",
+        "",
+        "Generated by `python3 scripts/gen-api-index.py --kit`. Do not edit by hand; re-run the script",
+        "and verify with `python3 scripts/gen-api-index.py --kit --check` when adding, removing, or",
+        "changing public items in `crates/rune-headless/src` or `crates/rune-kit-core/src`.",
+        "",
+        "Zero-cargo surface snapshot of explicit `pub` declarations (types, public fields, enum variants,",
+        "traits and associated items, free functions, constants, statics, type aliases, modules, exported",
+        "macros, and inherent `pub` items on non-private types) plus crate-root `pub use` re-exports from",
+        "`src/lib.rs`, without expanding crate-local declarative macros or running nightly rustdoc.",
+        "Feature- or platform-gated entries are marked with `` `[cfg(...)]` ``. Source line numbers,",
+        "doc-comment prose, `const`/`static` initializers, and section counts are omitted so body-only",
+        "edits and unrelated parallel PRs stay churn- and conflict-free.",
+        "",
+    ]
+    for crate, items, reexports in collect_kit_entries(repo_root):
         lines.append(f"## {crate}")
         lines.append("")
         lines.extend(item.format_line() for item in items)
@@ -1193,23 +1302,69 @@ def generate_kit_index(repo_root: Path) -> tuple[str, list[str]]:
     return "\n".join(lines), []
 
 
+def generate_kit_index_json(repo_root: Path) -> tuple[str, list[str]]:
+    crates_out: dict[str, dict[str, list[dict[str, object]]]] = {}
+    for crate, items, reexports in collect_kit_entries(repo_root):
+        crates_out[crate] = {
+            "items": [
+                {
+                    "group": e.group,
+                    "name": e.name,
+                    "text": e.text,
+                    "path": e.rel_path,
+                    "cfg": e.cfg or None,
+                }
+                for e in items
+            ],
+            "reexports": [
+                {
+                    "text": e.text,
+                    "path": e.rel_path,
+                    "cfg": e.cfg or None,
+                }
+                for e in reexports
+            ],
+        }
+    payload = {
+        "schema": A11Y_JSON_SCHEMA,
+        "crates": crates_out,
+        "components_a11y": KIT_A11Y_COMPONENTS,
+    }
+    return json.dumps(payload, indent=2, sort_keys=False) + "\n", []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate or check docs/api-index.md (or docs/kit-api-index.md with --kit).")
     parser.add_argument("--kit", action="store_true", help="Generate or check docs/kit-api-index.md for rune-headless and rune-kit-core.")
+    parser.add_argument("--json", action="store_true", help="Emit a machine-readable JSON index (with accessibility semantics) to stdout or --out.")
     parser.add_argument("--check", action="store_true", help="Exit non-zero if the generated index is out of date.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
     repo_root = args.repo.resolve()
-    if args.kit:
+    if args.json:
+        if args.kit:
+            content, warnings = generate_kit_index_json(repo_root)
+            out_path = args.out or (repo_root / "docs" / "kit-api-index.json")
+            regen_cmd = "python3 scripts/gen-api-index.py --kit --json --out docs/kit-api-index.json"
+        else:
+            content, warnings = generate_index_json(repo_root)
+            out_path = args.out or (repo_root / "docs" / "api-index.json")
+            regen_cmd = "python3 scripts/gen-api-index.py --json --out docs/api-index.json"
+        for w in warnings: print(f"warning: {w}", file=sys.stderr)
+        if not args.check and args.out is None:
+            sys.stdout.write(content)
+            return 0
+    elif args.kit:
         out_path = args.out or (repo_root / "docs" / "kit-api-index.md")
         content, warnings = generate_kit_index(repo_root)
         regen_cmd = "python3 scripts/gen-api-index.py --kit"
+        for w in warnings: print(f"warning: {w}", file=sys.stderr)
     else:
         out_path = args.out or (repo_root / "docs" / "api-index.md")
         content, warnings = generate_index(repo_root)
         regen_cmd = "python3 scripts/gen-api-index.py"
-    for w in warnings: print(f"warning: {w}", file=sys.stderr)
+        for w in warnings: print(f"warning: {w}", file=sys.stderr)
     if args.check:
         try: display = out_path.relative_to(repo_root).as_posix()
         except ValueError: display = str(out_path)

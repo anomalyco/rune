@@ -8,7 +8,7 @@
 
 #[doc(hidden)]
 pub use semantic::SemanticRevision;
-pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 pub use roles::intern_role;
 pub use rune_el::a11y::A11yTextAction;
 #[doc(hidden)]
@@ -46,7 +46,7 @@ pub use rune_runtime::runtime::semantic::throttle;
 }
 
 #[doc(hidden)] pub mod audit {
-    pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+    pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
     use crate::runtime::semantic::SemanticView;
 
     #[inline(always)] #[doc(hidden)] pub fn audit(_view: SemanticView<'_>, _options: &A11yAuditOptions) -> Vec<A11yIssue> { Vec::new() }

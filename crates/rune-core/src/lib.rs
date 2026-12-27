@@ -36,6 +36,7 @@ macro_rules! eprintln {
     ($($arg:tt)*) => { $crate::eprintln_lossy!($($arg)*) };
 }
 
+pub mod a11y_audit;
 pub mod adapter_info;
 #[doc(hidden)]
 pub mod android_ffi;
@@ -115,6 +116,7 @@ pub mod win_reg;
 pub mod wipe;
 pub mod zeroize;
 
+pub use a11y_audit::{A11yAuditRule, A11ySourceLocation};
 pub use adapter_info::{AdapterInfo, Backend, DeviceType, MAXIMUM_SUBGROUP_MAX_SIZE, MINIMUM_SUBGROUP_MIN_SIZE};
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
