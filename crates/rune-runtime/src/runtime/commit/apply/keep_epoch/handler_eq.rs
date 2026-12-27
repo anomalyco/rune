@@ -334,6 +334,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         modified_presses,
         on_any_press,
         on_press_within,
+        on_layout_bounds,
         keeps_press_from_within,
         secondary_repost,
         pointer_lock,
@@ -419,6 +420,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         }
         && a.on_any_press.is_some() == on_any_press.is_some()
         && a.on_press_within.is_some() == on_press_within.is_some()
+        && a.on_layout_bounds.is_some() == on_layout_bounds.is_some()
         && a.keeps_press_from_within == *keeps_press_from_within
         && a.secondary_repost == *secondary_repost
         && a.pointer_lock.is_some() == pointer_lock.is_some()

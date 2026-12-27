@@ -242,7 +242,7 @@ impl RuntimeCore {
         laid: Option<[f32; 4]>,
         queued: &mut bool,
     ) -> Option<([f32; 4], u32)> {
-        if self.subtree_exiting(i) {
+        if self.subtree_exiting(i) || (!screen && self.tree.node(i).handlers.on_layout.is_none()) {
             return None;
         }
         let [x, y, w, h] = laid.unwrap_or_else(|| self.laid_out_tree(i));

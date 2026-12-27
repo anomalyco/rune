@@ -139,7 +139,7 @@ impl RuntimeCore {
                 matches!(
                     a,
                     Action::Layout(..)
-                        | Action::ScreenLayout(..)
+                        | Action::ScreenLayout(..) | Action::LayoutBounds(..)
                         | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::VisibleGone(..)
                         | Action::Intersection(..)
@@ -356,7 +356,7 @@ impl RuntimeCore {
                         | Action::TextHoverOffset(..)
                         | Action::HoverFocus(..)
                         | Action::Layout(..)
-                        | Action::ScreenLayout(..)
+                        | Action::ScreenLayout(..) | Action::LayoutBounds(..)
                         | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::VisibleGone(..)
                         | Action::Intersection(..)

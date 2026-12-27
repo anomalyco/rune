@@ -99,6 +99,7 @@ impl RuntimeCore {
             | Action::VisibleRowsDetail(p, _)
             | Action::Layout(p, _)
             | Action::ScreenLayout(p, _)
+            | Action::LayoutBounds(p, ..)
             | Action::DrawnLayout(p, ..)
             | Action::Visible(p, _) | Action::VisibleGone(p, _)
             | Action::Intersection(p, _)
@@ -199,6 +200,7 @@ impl Action {
         match self {
             Action::Layout(..)
             | Action::ScreenLayout(..)
+            | Action::LayoutBounds(..)
             | Action::DrawnLayout(..)
             | Action::Visible(..) | Action::VisibleGone(..)
             | Action::Intersection(..)

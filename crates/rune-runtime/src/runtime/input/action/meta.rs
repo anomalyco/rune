@@ -21,6 +21,7 @@ use super::*;
         Action::Intersection(..) => "on_intersection",
         Action::Layout(..) => "on_layout_tx",
         Action::ScreenLayout(..) => "on_screen_layout",
+        Action::LayoutBounds(..) => "on_layout_bounds",
         Action::PointerMove(..) => "on_pointer_move_local",
         Action::PointerLockMotion(..) => "pointer_lock",
         Action::Hover(_) => "on_hover",
@@ -88,6 +89,7 @@ use super::*;
         | Action::DrawnLayout(path, ..)
         | Action::Layout(path, _)
         | Action::ScreenLayout(path, _)
+        | Action::LayoutBounds(path, ..)
         | Action::Hover(path)
         | Action::HoverChange(path, _)
         | Action::LinkHover(path, ..)
@@ -181,6 +183,7 @@ use super::*;
         | Action::Intersection(..)
         | Action::Layout(..)
         | Action::ScreenLayout(..)
+        | Action::LayoutBounds(..)
         | Action::PointerMove(..)
         | Action::PointerLockMotion(..)
         | Action::Hover(_)
@@ -231,6 +234,7 @@ use super::*;
         | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
         | Action::ScreenLayout(path, _)
+        | Action::LayoutBounds(path, ..)
         | Action::ScrimWheelDismiss(path)
         | Action::ScrollSnap(path, _)
         | Action::GrowthSettled(path) => Some(path.as_str()),

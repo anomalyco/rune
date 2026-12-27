@@ -256,7 +256,7 @@ impl NodeLists {
         }
         let mut put_scroll_offset = false;
         if let Some(h) = n.handlers.get() {
-            if h.on_layout.is_some() {
+            if h.on_layout.is_some() || h.rare_get().is_some_and(|r| r.on_layout_bounds.is_some()) {
                 put(1, i);
             }
             if h.on_screen_layout.is_some() {

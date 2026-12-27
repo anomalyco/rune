@@ -100,6 +100,7 @@ struct DrawnGate {
     screen: LayoutGate,
     drawn: DrawnGate,
     #[doc(hidden)] pub visible: crate::runtime::visible::VisibleGate,
+    pub(super) bounds_fired: rune_core::fx::FxHashMap<NodeId, ([f32; 4], crate::el::layout_watch::LayoutBounds, u32)>,
     same_topo_rebuilds: u64,
     last_commit_nodes_gen: u64,
     clean_prev_commit: u64,
@@ -165,10 +166,13 @@ impl RuntimeCore {
         let lists = self.node_lists();
         let has_layout = !lists.on_layout.is_empty() || !self.commit.layout_fired_empty(false);
         let has_screen = !lists.on_screen_layout.is_empty() || !self.commit.layout_fired_empty(true);
-        if !has_layout && !has_screen { return false; }
+        let has_bounds = !self.tree.report_gates.bounds_fired.is_empty()
+            || lists.on_layout.iter().any(|&i| self.tree.get_node(i).is_some_and(|n| n.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.on_layout_bounds.is_some())));
+        if !has_layout && !has_screen && !has_bounds { return false; }
         let quiet = !self.layout_feedback_open();
         let mut queued = false;
         if has_layout { queued |= self.report_rects(quiet, false); }
+        if has_bounds { queued |= self.report_layout_bounds(quiet); }
         if has_screen { queued |= self.report_rects(quiet, true); }
         queued
     }
