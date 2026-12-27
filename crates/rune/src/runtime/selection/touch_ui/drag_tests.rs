@@ -613,7 +613,7 @@ fn caret_handle_stays_visible_drags_and_opens_menu_during_preedit() {
     rt.ime(Ime::Select(6..15));
     rt.ime(Ime::Preedit("wonderful".into(), Some((3, 3)), Vec::new()));
     rt.frame(0.0);
-    assert_eq!(rt.state.edit.preedit(), Some(("wonderful", Some((3, 3)))));
+    assert_eq!(rt.state.preedit(), Some(("wonderful", Some((3, 3)))));
 
     let snap = rt.core().touch_selection_snapshot().expect("caret stays visible during preedit");
     assert_eq!(snap.kind, TouchSelectionKind::FieldCaret);
@@ -638,9 +638,9 @@ fn caret_handle_stays_visible_drags_and_opens_menu_during_preedit() {
     assert!(rt.core_mut().touch_handle_grab(Handle::Caret, snap.start.x, mid_y));
     assert!(rt.with_scoped_driver(|core, app| core.touch_handle_drag(app, target_x, mid_y)));
     rt.core_mut().touch_handle_release();
-    assert!(rt.state.edit.preedit().is_none());
-    assert_eq!(rt.state.edit.text, "hello wonderful world");
-    assert_eq!(rt.state.edit.range(), (2, 2));
+    assert!(rt.state.preedit().is_none());
+    assert_eq!(rt.state.text, "hello wonderful world");
+    assert_eq!(rt.state.range(), (2, 2));
     assert!(rt.core().edit.ime_reset);
 
     // Tapping the caret handle for the text menu commits the composition at the visible cursor.
@@ -649,9 +649,9 @@ fn caret_handle_stays_visible_drags_and_opens_menu_during_preedit() {
     rt.ime(Ime::Preedit("wonderful".into(), Some((3, 3)), Vec::new()));
     rt.frame(0.0);
     assert!(rt.with_scoped_driver(|core, app| core.open_selection_text_menu(app)));
-    assert!(rt.state.edit.preedit().is_none());
-    assert_eq!(rt.state.edit.text, "hello wonderful world");
-    assert_eq!(rt.state.edit.range(), (9, 9));
+    assert!(rt.state.preedit().is_none());
+    assert_eq!(rt.state.text, "hello wonderful world");
+    assert_eq!(rt.state.range(), (9, 9));
     assert!(rt.core().edit.ime_reset);
     assert!(rt.core().popup_menu().is_some());
 }
