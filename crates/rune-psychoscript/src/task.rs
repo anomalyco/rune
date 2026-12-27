@@ -43,10 +43,19 @@ struct Parked {
 /// Maximum number of active deferred callbacks run in a single [`drain_defers`] batch.
 const DEFER_BATCH_LIMIT: usize = 100_000;
 
+/// How [`Sched`] advances logical time between host clock updates.
+#[derive(Clone, Copy)]
+enum ClockSource {
+    /// Default live-window mode: interpolates real monotonic elapsed time since `read_at`.
+    Wall { read_at: Instant },
+    /// Authoritative host-clock mode: returns `Sched::clock` verbatim with no wall interpolation.
+    Host,
+}
+
 /// Per-VM scheduler stored inside `Session` user data.
 pub(crate) struct Sched {
     clock: f64,
-    read_at: Instant,
+    clock_source: ClockSource,
     timers: BinaryHeap<Reverse<Due>>,
     parked: FxHashMap<u64, Parked>,
     defers: VecDeque<(u64, FnHandle)>,
@@ -68,7 +77,7 @@ impl Sched {
     pub(crate) fn new(shared: Arc<Shared>, clock: f64) -> Self {
         Sched {
             clock,
-            read_at: rune::time::now(),
+            clock_source: ClockSource::Wall { read_at: rune::time::now() },
             timers: BinaryHeap::new(),
             parked: FxHashMap::default(),
             defers: VecDeque::new(),
@@ -102,20 +111,27 @@ impl Sched {
     }
 
     pub(crate) fn set_clock(&mut self, clock: f64) {
-        self.set_clock_at(clock, rune::time::now());
+        self.clock = clock;
+        if let ClockSource::Wall { read_at } = &mut self.clock_source {
+            *read_at = rune::time::now();
+        }
+    }
+
+    pub(crate) fn set_host_clock(&mut self, clock: f64) {
+        self.clock = clock;
+        self.clock_source = ClockSource::Host;
     }
 
     pub(crate) fn set_clock_at(&mut self, clock: f64, read_at: Instant) {
         self.clock = clock;
-        self.read_at = read_at;
-    }
-
-    pub(crate) fn now_at(&self, at: Instant) -> f64 {
-        self.clock + at.saturating_duration_since(self.read_at).as_secs_f64()
+        self.clock_source = ClockSource::Wall { read_at };
     }
 
     fn now(&self) -> f64 {
-        self.clock + self.read_at.elapsed().as_secs_f64()
+        match self.clock_source {
+            ClockSource::Wall { read_at } => self.clock + read_at.elapsed().as_secs_f64(),
+            ClockSource::Host => self.clock,
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -135,14 +151,7 @@ impl Sched {
         let id = self.alloc_id();
         let since = self.now();
         let at = since + seconds.max(0.0);
-        self.parked.insert(
-            id,
-            Parked {
-                func,
-                since,
-                is_wait,
-            },
-        );
+        self.parked.insert(id, Parked { func, since, is_wait });
         self.timers.push(Reverse(Due(at, id)));
         self.maybe_compact_timers();
         self.changed = true;
@@ -567,12 +576,19 @@ fn drain_completions(session: &mut Session, tracker: &mut PollTracker) -> usize 
 }
 
 fn drain_timers(session: &mut Session, now: f64, tracker: &mut PollTracker) -> usize {
+    // Snapshot the latest ID so 0-delay timers scheduled mid-drain wait for the next poll.
+    let Some(cutoff) = session.with_user_data::<Sched, _>(|s| s.next) else { return 0 };
+    let mut deferred = Vec::new();
     let mut ran = 0;
     while tracker.can_run() {
         let next = session.with_user_data_mut::<Sched, _>(|s| {
             while let Some(Reverse(Due(at, id))) = s.timers.peek().copied() {
                 if at > now { break; }
                 s.timers.pop();
+                if id > cutoff {
+                    if s.parked.contains_key(&id) { deferred.push(Reverse(Due(at, id))); }
+                    continue;
+                }
                 if let Some(p) = s.parked.remove(&id) { return Some(p); }
             }
             s.maybe_compact_timers();
@@ -596,6 +612,12 @@ fn drain_timers(session: &mut Session, now: f64, tracker: &mut PollTracker) -> u
         tracker.record();
         ran += 1;
         if session.is_fatal() { clear_defers(session); break; }
+    }
+    if !deferred.is_empty() && !session.is_fatal() {
+        session.with_user_data_mut::<Sched, _>(|s| {
+            let parked = &s.parked;
+            s.timers.extend(deferred.into_iter().filter(|d| parked.contains_key(&d.0.1)));
+        });
     }
     ran
 }
@@ -769,10 +791,8 @@ pub(crate) fn collect_unhandled_rejections(session: &mut Session) {
     if !rejections.is_empty() {
         session.with_user_data_mut::<Sched, _>(|s| {
             for msg in rejections {
-                s.errors.push(ScriptError::new(
-                    ErrorKind::Runtime,
-                    format!("Unhandled promise rejection: {msg}"),
-                ));
+                let err = format!("Unhandled promise rejection: {msg}");
+                s.errors.push(ScriptError::new(ErrorKind::Runtime, err));
             }
         });
     }
@@ -791,3 +811,8 @@ mod tests;
 #[cfg(feature = "compiler")]
 #[path = "task_budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "task_clock_tests.rs"]
+mod clock_tests;
