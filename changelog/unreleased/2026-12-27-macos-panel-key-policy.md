@@ -1,0 +1,1 @@
+- macOS: added `MacWindowOptions::key_policy(KeyPolicy)` so ordinary and shared `nonactivating_panel(true)` windows can pass `KeyPolicy::None` to accept clicks and drags without ever becoming the key window, keeping `KeyPolicy::OnDemand` as the default (#12336).

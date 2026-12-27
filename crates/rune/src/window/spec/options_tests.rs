@@ -674,3 +674,37 @@ fn linux_window_options_defaults_builders_and_forwarding() {
     #[cfg(target_pointer_width = "64")]
     assert!(std::mem::size_of::<WindowOptions>() <= 64);
 }
+
+#[test]
+fn macos_panel_key_policy_defaults_to_on_demand_and_allows_none() {
+    let default_panel = MacWindowOptions::default().nonactivating_panel(true);
+    assert_eq!(default_panel.panel_key_policy(), crate::KeyPolicy::OnDemand);
+    assert_eq!(
+        WindowOptions::launcher_panel().macos_options().panel_key_policy(),
+        crate::KeyPolicy::OnDemand,
+    );
+
+    let pointer_only = MacWindowOptions::default()
+        .nonactivating_panel(true)
+        .key_policy(crate::KeyPolicy::None);
+    assert_eq!(pointer_only.panel_key_policy(), crate::KeyPolicy::None);
+    assert!(!pointer_only.panel_key_policy().takes_keys());
+
+    let overlaid = pointer_only
+        .with_portable_exclude(Some(true))
+        .with_runtime_document(None, Some(&false));
+    assert_eq!(overlaid.panel_key_policy(), crate::KeyPolicy::None);
+
+    let shared = crate::SharedWindowSpec::new("shelf", "Shelf", (240.0, 160.0), |_: &(), _| crate::el())
+        .macos_window(pointer_only);
+    assert_eq!(shared.macos_window.panel_key_policy(), crate::KeyPolicy::None);
+
+    let via_opts = WindowOptions::default()
+        .macos(|m| m.nonactivating_panel(true).key_policy(crate::KeyPolicy::None));
+    let shared_via_opts = crate::SharedWindowSpec::new("shelf", "Shelf", (240.0, 160.0), |_: &(), _| crate::el())
+        .options(via_opts);
+    assert_eq!(shared_via_opts.macos_window.panel_key_policy(), crate::KeyPolicy::None);
+
+    let shared_reset = shared_via_opts.options(WindowOptions::default());
+    assert_eq!(shared_reset.macos_window.panel_key_policy(), crate::KeyPolicy::OnDemand);
+}
