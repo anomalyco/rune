@@ -500,3 +500,50 @@ fn file_image_helpers_reject_oversized_and_truncated_headers() {
         std::fs::remove_file(path).ok();
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn private_temp_dir_uses_unique_non_symlink_directory() {
+    use crate::image::{create_private_temp_dir_in, verify_private_dir};
+
+    let base = std::env::temp_dir().join(format!("rune-notify-dir-test-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    std::fs::create_dir_all(&base).expect("create test base");
+
+    let first = create_private_temp_dir_in(&base).expect("first private dir");
+    let second = create_private_temp_dir_in(&base).expect("second private dir");
+    assert_ne!(first, second);
+    let predictable = base.join(format!("rune-notify-img-{}", std::process::id()));
+    assert_ne!(first, predictable);
+
+    let file_path = base.join("not-a-dir");
+    std::fs::write(&file_path, b"x").expect("write file");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let id = verify_private_dir(&first, None).expect("valid 0700 dir");
+        assert_eq!(verify_private_dir(&first, Some(id)), Some(id));
+        assert_eq!(verify_private_dir(&first, Some((id.0, id.1, id.2.wrapping_add(1)))), None);
+        assert_eq!(verify_private_dir(&file_path, None), None);
+
+        let victim = base.join("victim");
+        std::fs::create_dir(&victim).expect("create victim");
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(verify_private_dir(&victim, None), None);
+
+        symlink(&victim, &predictable).expect("symlink predictable");
+        assert_eq!(verify_private_dir(&predictable, None), None);
+        let third = create_private_temp_dir_in(&base).expect("third private dir");
+        assert_ne!(third, predictable);
+        let victim_mode = std::fs::symlink_metadata(&victim).expect("stat victim").permissions().mode() & 0o777;
+        assert_eq!(victim_mode, 0o755);
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(verify_private_dir(&first));
+        assert!(!verify_private_dir(&file_path));
+    }
+
+    std::fs::remove_dir_all(&base).ok();
+}

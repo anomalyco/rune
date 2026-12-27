@@ -1,0 +1,1 @@
+- `rune-notify`: materialize notification image attachments in an unpredictable, atomically created `0o700` per-process temporary directory verified via `symlink_metadata` (non-symlink, exact mode, and matching owner/inode on reuse) instead of a predictable `rune-notify-img-<pid>` path.
