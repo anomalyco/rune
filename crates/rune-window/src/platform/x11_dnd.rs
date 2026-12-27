@@ -174,10 +174,25 @@ pub(crate) struct PendingStatus {
     pub(crate) generation: u64,
 }
 
+/// XDND action atom sent in `XdndStatus` and `XdndFinished` when a drop target accepts a drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum X11DndAction {
+    /// Fallback (`XdndActionPrivate`) when no concrete operation was supplied.
+    #[default]
+    Private,
+    /// `XdndActionCopy`.
+    Copy,
+    /// `XdndActionMove`.
+    Move,
+    /// `XdndActionLink`.
+    Link,
+}
+
 #[derive(Debug, Default)]
 struct X11DndFeedbackInner {
     generation: u64,
     feedback: u8,
+    action: X11DndAction,
     pending: Option<PendingStatus>,
 }
 
@@ -231,21 +246,61 @@ impl X11DndFeedbackState {
 
     /// Records `accepted` when `expected_gen` is `None` or matches the current generation, and
     /// atomically claims any deferred `XdndStatus` whose generation matches.
+    #[cfg(test)]
     pub(crate) fn set_feedback_for_gen(
         &self,
         expected_gen: Option<u64>,
         accepted: bool,
     ) -> Option<(u32, u32, bool)> {
+        self.set_feedback_action_for_gen(expected_gen, accepted.then_some(X11DndAction::Private))
+            .map(|(source, count, action)| (source, count, action.is_some()))
+    }
+
+    /// Records `action` (`None` rejects, `Some` accepts with that XDND action) when `expected_gen`
+    /// is `None` or matches the current generation, and atomically claims any deferred
+    /// `XdndStatus` whose generation matches.
+    pub(crate) fn set_feedback_action_for_gen(
+        &self,
+        expected_gen: Option<u64>,
+        action: Option<X11DndAction>,
+    ) -> Option<(u32, u32, Option<X11DndAction>)> {
         let mut inner = self.lock();
         if expected_gen.is_some_and(|expected| inner.generation != expected) {
             return None;
         }
-        inner.feedback = if accepted { DND_FEEDBACK_ACCEPTED } else { DND_FEEDBACK_REJECTED };
+        match action {
+            Some(act) => {
+                inner.feedback = DND_FEEDBACK_ACCEPTED;
+                inner.action = act;
+            }
+            None => {
+                inner.feedback = DND_FEEDBACK_REJECTED;
+                inner.action = X11DndAction::Private;
+            }
+        }
         let current_gen = inner.generation;
         if inner.pending.is_some_and(|p| p.generation == current_gen) {
-            inner.pending.take().map(|p| (p.source, p.count, accepted))
+            inner.pending.take().map(|p| (p.source, p.count, action))
         } else {
             None
+        }
+    }
+
+    /// Returns the currently stored accepted XDND action (defaults to [`X11DndAction::Private`]).
+    #[inline]
+    pub(crate) fn action(&self) -> X11DndAction {
+        self.lock().action
+    }
+
+    /// Returns `None` when feedback is still unknown, `Some(None)` when explicitly rejected, and
+    /// `Some(Some(action))` when explicitly accepted with `action`.
+    #[inline]
+    pub(crate) fn explicit_action(&self) -> Option<Option<X11DndAction>> {
+        let inner = self.lock();
+        match inner.feedback {
+            DND_FEEDBACK_ACCEPTED => Some(Some(inner.action)),
+            DND_FEEDBACK_REJECTED => Some(None),
+            _ => None,
         }
     }
 
@@ -265,6 +320,7 @@ impl X11DndFeedbackState {
         if !same_pos {
             let next_gen = self.bump_generation(&mut inner);
             inner.feedback = DND_FEEDBACK_UNKNOWN;
+            inner.action = X11DndAction::Private;
             if let Some(old) = inner.pending.take() {
                 if old.source == source && source != 0 {
                     inner.pending =
@@ -360,6 +416,7 @@ impl X11DndFeedbackState {
         let mut inner = self.lock();
         self.bump_generation(&mut inner);
         inner.feedback = DND_FEEDBACK_UNKNOWN;
+        inner.action = X11DndAction::Private;
         inner.pending.take().map(|p| (p.source, p.count))
     }
 

@@ -491,8 +491,8 @@ impl OverlayCore {
                 && let Some(fb) = rt.drop_feedback()
             {
                 use winit::platform::x11::WindowExtX11;
-                window.set_x11_dnd_feedback_for_gen(
-                    !fb.accepted_operations().is_empty(),
+                window.set_x11_dnd_feedback_action_for_gen(
+                    crate::window::chrome::platform_sync::x11_dnd_action_from_feedback(fb),
                     self.files.x11_dnd_gen,
                 );
             }

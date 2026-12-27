@@ -10,8 +10,8 @@ use rune_x11::{self as x11, xproto::{self, EventMask}};
 
 use crate::event::WindowEvent;
 use crate::platform::x11::{
-    PositionDecision, decode_xdnd_position_root, lookup_x11_promised_drag, pack_dnd_drop_root,
-    plan_dnd_enter_cleanup, unpack_dnd_drop_root,
+    PositionDecision, X11DndAction, decode_xdnd_position_root, lookup_x11_promised_drag,
+    pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root,
 };
 
 use super::connection::XConnection;
@@ -25,8 +25,18 @@ pub(crate) const MAX_DND_URI_LIST_BYTES: usize = 1024 * 1024;
 /// XDND acceptance state sent in `XdndStatus` / `XdndFinished`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DndState {
-    Accepted,
+    Accepted(X11DndAction),
     Rejected,
+}
+
+#[inline]
+pub(crate) fn xdnd_action_atom(atoms: &super::atoms::Atoms, action: X11DndAction) -> xproto::Atom {
+    match action {
+        X11DndAction::Copy => atoms.XdndActionCopy,
+        X11DndAction::Move => atoms.XdndActionMove,
+        X11DndAction::Link => atoms.XdndActionLink,
+        X11DndAction::Private => atoms.XdndActionPrivate,
+    }
 }
 
 /// Error returned when parsing a `text/uri-list` payload.
@@ -52,7 +62,7 @@ pub(crate) fn send_xdnd_status(
 ) {
     let atoms = xconn.atoms();
     let (flags, action) = match state {
-        DndState::Accepted => (1u32, atoms.XdndActionPrivate),
+        DndState::Accepted(act) => (1u32, xdnd_action_atom(atoms, act)),
         DndState::Rejected => (0u32, x11::NONE),
     };
     xconn.send_client_msg(
@@ -147,7 +157,7 @@ impl Dnd {
     ) {
         let atoms = self.xconn.atoms();
         let (flags, action) = match state {
-            DndState::Accepted => (1u32, atoms.XdndActionPrivate),
+            DndState::Accepted(act) => (1u32, xdnd_action_atom(atoms, act)),
             DndState::Rejected => (0u32, x11::NONE),
         };
         self.xconn.send_client_msg(
@@ -195,8 +205,8 @@ impl Dnd {
         result: Option<&Result<Vec<PathBuf>, DndDataParseError>>,
     ) -> DndState {
         match result {
-            None => DndState::Accepted,
-            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted,
+            None => DndState::Accepted(X11DndAction::Private),
+            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted(X11DndAction::Private),
             _ => DndState::Rejected,
         }
     }
@@ -206,7 +216,7 @@ impl Dnd {
         result: Option<&Result<Vec<PathBuf>, DndDataParseError>>,
     ) -> DndState {
         match result {
-            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted,
+            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted(X11DndAction::Private),
             _ => DndState::Rejected,
         }
     }
@@ -321,10 +331,18 @@ impl X11WindowInner {
     }
 
     pub(crate) fn set_dnd_feedback(&self, accepted: bool, expected_gen: Option<u64>) {
-        if let Some((source, count, accepted)) =
-            self.dnd_feedback.set_feedback_for_gen(expected_gen, accepted)
+        self.set_dnd_feedback_action(accepted.then_some(X11DndAction::Private), expected_gen);
+    }
+
+    pub(crate) fn set_dnd_feedback_action(
+        &self,
+        action: Option<X11DndAction>,
+        expected_gen: Option<u64>,
+    ) {
+        if let Some((source, count, action)) =
+            self.dnd_feedback.set_feedback_action_for_gen(expected_gen, action)
         {
-            let state = if accepted { DndState::Accepted } else { DndState::Rejected };
+            let state = action.map_or(DndState::Rejected, DndState::Accepted);
             send_xdnd_status_count(&self.xconn, self.xwindow, source, state, count);
             self.xconn.xcb().flush().ok();
         }
@@ -501,7 +519,11 @@ impl X11EventProcessor {
             }
             match outcome.decision {
                 PositionDecision::Reply { source: reply_src, count, accepted } => {
-                    let state = if accepted { DndState::Accepted } else { DndState::Rejected };
+                    let state = if accepted {
+                        DndState::Accepted(win.dnd_feedback.action())
+                    } else {
+                        DndState::Rejected
+                    };
                     send_xdnd_status_count(&self.xconn, ev.window, reply_src, state, count);
                 }
                 PositionDecision::Defer => {
@@ -523,7 +545,17 @@ impl X11EventProcessor {
             });
             self.dnd.convert_selection(ev.window, time);
         }
-        let status = Dnd::status_state(self.dnd.result.as_ref());
+        let status = match Dnd::status_state(self.dnd.result.as_ref()) {
+            DndState::Accepted(fallback) => {
+                let win = windows.get(&ev.window).and_then(Weak::upgrade);
+                match win.as_ref().and_then(|w| w.dnd_feedback.explicit_action()) {
+                    Some(Some(action)) => DndState::Accepted(action),
+                    Some(None) => DndState::Rejected,
+                    None => DndState::Accepted(fallback),
+                }
+            }
+            DndState::Rejected => DndState::Rejected,
+        };
         self.dnd.send_status(ev.window, source, status);
         self.xconn.xcb().flush().ok();
     }
@@ -588,11 +620,28 @@ impl X11EventProcessor {
             return;
         }
         let wid = make_window_id(ev.window);
-        let state = Dnd::finish_state(self.dnd.result.as_ref());
-        if let Some(Ok(ref paths)) = self.dnd.result {
+        let win = windows.get(&ev.window).and_then(Weak::upgrade);
+        let state = match Dnd::finish_state(self.dnd.result.as_ref()) {
+            DndState::Accepted(fallback) => {
+                match win.as_ref().and_then(|w| w.dnd_feedback.explicit_action()) {
+                    Some(Some(action)) => DndState::Accepted(action),
+                    Some(None) => DndState::Rejected,
+                    None => DndState::Accepted(fallback),
+                }
+            }
+            DndState::Rejected => DndState::Rejected,
+        };
+        if matches!(state, DndState::Accepted(_))
+            && let Some(Ok(ref paths)) = self.dnd.result
+        {
             for path in paths {
                 self.events_sink.push_window_event(WindowEvent::DroppedFile(path.clone()), wid);
             }
+        } else if self.dnd.hover_emitted {
+            self.events_sink.push_window_event(WindowEvent::HoveredFileCancelled, wid);
+        }
+        if let Some(w) = win.as_ref() {
+            w.clear_dnd_session();
         }
         self.dnd.send_finished(ev.window, source, state);
         self.reset_dnd();
@@ -637,7 +686,11 @@ impl X11EventProcessor {
                     for path in paths {
                         self.events_sink.push_window_event(WindowEvent::DroppedFile(path), wid);
                     }
-                    self.dnd.send_finished(ev.requestor, req.source, DndState::Accepted);
+                    let action = windows
+                        .get(&ev.requestor)
+                        .and_then(Weak::upgrade)
+                        .map_or(X11DndAction::Private, |w| w.dnd_feedback.action());
+                    self.dnd.send_finished(ev.requestor, req.source, DndState::Accepted(action));
                 }
                 _ => {
                     if let Some(win) = windows.get(&ev.requestor).and_then(Weak::upgrade) {

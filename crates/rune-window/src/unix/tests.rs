@@ -368,9 +368,10 @@ mod x11_tests {
                 PathBuf::from("/nonexistent/rune-dnd/c.txt"),
             ]
         );
-        assert_eq!(Dnd::status_state(None), DndState::Accepted);
+        use crate::platform::x11::X11DndAction;
+        assert_eq!(Dnd::status_state(None), DndState::Accepted(X11DndAction::Private));
         assert_eq!(Dnd::finish_state(None), DndState::Rejected);
-        assert_eq!(Dnd::finish_state(Some(&Ok(parsed))), DndState::Accepted);
+        assert_eq!(Dnd::finish_state(Some(&Ok(parsed))), DndState::Accepted(X11DndAction::Private));
 
         let mixed = b"https://example.com/a\r\nfile://remote/b\r\nfile:///nonexistent/ok.txt\r\n";
         assert_eq!(Dnd::parse_data(mixed).unwrap(), vec![PathBuf::from("/nonexistent/ok.txt")]);

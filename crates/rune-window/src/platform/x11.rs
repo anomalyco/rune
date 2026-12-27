@@ -17,7 +17,7 @@ macro_rules! if_x11 {
     }};
 }
 
-pub use super::x11_dnd::X11PromisedDragGuard;
+pub use super::x11_dnd::{X11DndAction, X11PromisedDragGuard};
 #[allow(unused_imports)]
 pub(crate) use super::x11_dnd::{
     PositionDecision, X11DndFeedbackState, decode_xdnd_position_root, lookup_x11_promised_drag,
@@ -219,6 +219,9 @@ pub trait WindowExtX11 {
     /// Updates the hovered XDND acceptance only when the window's position generation still
     /// matches `generation`, preventing stale feedback from an earlier `XdndPosition`.
     fn set_x11_dnd_feedback_for_gen(&self, accepted: bool, generation: u64);
+    /// Updates the hovered XDND acceptance and chosen action (`None` rejects) only when the
+    /// window's position generation still matches `generation`.
+    fn set_x11_dnd_feedback_action_for_gen(&self, action: Option<X11DndAction>, generation: u64);
     /// Returns the window's monotonic X11 XDND position/session feedback generation.
     fn x11_dnd_feedback_gen(&self) -> u64;
     /// Returns the latched root-window coordinates `(x, y)` of an active promised `XdndPosition`.
@@ -319,6 +322,9 @@ impl WindowExtX11 for Window {
     }
     fn set_x11_dnd_feedback_for_gen(&self, accepted: bool, generation: u64) {
         if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback(accepted, Some(generation)); }, else { let _ = (accepted, generation); })
+    }
+    fn set_x11_dnd_feedback_action_for_gen(&self, action: Option<X11DndAction>, generation: u64) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback_action(action, Some(generation)); }, else { let _ = (action, generation); })
     }
     fn x11_dnd_feedback_gen(&self) -> u64 {
         if_x11!(as_x11_window(self).map_or(0, |w| w.inner.dnd_feedback_gen()), else 0)
