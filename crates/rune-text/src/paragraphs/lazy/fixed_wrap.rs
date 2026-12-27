@@ -10,7 +10,31 @@ use std::num::NonZeroU8;
 use std::ops::ControlFlow;
 
 use super::super::{Alignment, Family, Flow, HangingIndent, TextInput};
-use super::{AsciiLine, AsciiPairCache, Lazy, advance_waiting_y, printable_or_tab, tab_advance};
+use super::{
+    AsciiFastBreak, AsciiLine, AsciiPairCache, Lazy, advance_waiting_y, printable_or_tab,
+    scan_printable_or_tab_mask, tab_advance,
+};
+
+/// Whether each printable-ASCII or `\t` byte of `bytes` keeps its own cell on a guarded
+/// fixed-pitch face (returning `Some(has_tab)`). A face with substitutions can merge two
+/// characters into one glyph or swap in a glyph of another width, so rejected lines shape eagerly.
+#[inline]
+fn fixed_cells_hold(ascii: &AsciiLine, bytes: &[u8]) -> Option<bool> {
+    let AsciiFastBreak::Guarded(table) = &ascii.fast_break else {
+        return Some(bytes.contains(&b'\t'));
+    };
+    let (has_tab, mask) = scan_printable_or_tab_mask(bytes)?;
+    let ok = table.can_shape(bytes, mask, true, !has_tab)
+        && (!has_tab
+            || (mask & table.fallback_first_mask) == 0
+            || (mask & table.fallback_second_mask) == 0
+            || bytes.windows(2).all(|p| {
+                let b0 = if p[0] == b'\t' { b' ' } else { p[0] };
+                let b1 = if p[1] == b'\t' { b' ' } else { p[1] };
+                (table.fallback_next_mask[usize::from(b0 - 0x20)] & (1_u128 << b1)) == 0
+            }));
+    ok.then_some(has_tab)
+}
 
 /// Maximum source-paragraph byte length deferred via proportional `AsciiShapeTable` wrapping.
 pub(in crate::paragraphs) const PROP_WRAP_MAX_BYTES: usize = 2_048;
@@ -234,7 +258,8 @@ impl FixedWrapCfg {
     #[inline]
     pub(in crate::paragraphs) fn can_defer_printable(self, ascii: &AsciiLine, bytes: &[u8]) -> bool {
         if !self.proportional {
-            return true;
+            return !matches!(ascii.fast_break, AsciiFastBreak::Guarded(_))
+                || fixed_cells_hold(ascii, bytes).is_some();
         }
         if bytes.len() > PROP_WRAP_MAX_BYTES {
             return false;
@@ -294,6 +319,8 @@ impl FixedWrapCfg {
                 return None;
             }
             false
+        } else if matches!(ascii.fast_break, AsciiFastBreak::Guarded(_)) {
+            fixed_cells_hold(ascii, bytes)?
         } else {
             if !eligible_known && !printable_or_tab(bytes) {
                 return None;

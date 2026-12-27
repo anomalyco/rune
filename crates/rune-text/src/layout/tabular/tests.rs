@@ -420,7 +420,7 @@ fn cache_bound_and_invalidation_on_font_scale_and_drop_shaped() {
 
 /// Builds an in-memory modified copy of a TrueType font with one table replaced or added,
 /// recalculating table offsets and checksums so `skrifa` and `harfrust` load it cleanly.
-fn patch_sfnt_table(base: &[u8], tag: [u8; 4], payload: &[u8]) -> &'static [u8] {
+pub(crate) fn patch_sfnt_table(base: &[u8], tag: [u8; 4], payload: &[u8]) -> &'static [u8] {
     let u16_be = |b: &[u8], o: usize| u16::from_be_bytes([b[o], b[o + 1]]);
     let u32_be = |b: &[u8], o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     let sfnt_ver = u32_be(base, 0);
@@ -482,7 +482,7 @@ fn patch_sfnt_table(base: &[u8], tag: [u8; 4], payload: &[u8]) -> &'static [u8] 
     Box::leak(out.into_boxed_slice())
 }
 
-fn gid_of(font_bytes: &[u8], ch: char) -> u16 {
+pub(crate) fn gid_of(font_bytes: &[u8], ch: char) -> u16 {
     rune_font::FontRef::from_data(font_bytes)
         .unwrap()
         .cmap()
@@ -495,7 +495,7 @@ fn gid_of(font_bytes: &[u8], ch: char) -> u16 {
 
 /// Builds a minimal GSUB v1.0 table with one `liga` feature (Type 4 LigatureSubst) turning
 /// `seq[0] + seq[1..]` into `target`.
-fn build_single_ligature_gsub(seq: &[u16], target: u16) -> Vec<u8> {
+pub(crate) fn build_single_ligature_gsub(seq: &[u16], target: u16) -> Vec<u8> {
     let mut b = Vec::new();
     let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
     // Header (10 bytes): version 1.0, scriptList=10, featureList=30, lookupList=44
