@@ -222,52 +222,65 @@ fn order_entries<'a>(entries: &[&'a dyn MenuNode]) -> Vec<&'a dyn MenuNode> {
 }
 
 #[inline(never)]
-fn map_entries(
+fn map_entries<'a>(
     ctx: &BuildCtx<'_>,
-    entries: &[&dyn MenuNode],
+    entries: &[&'a dyn MenuNode],
     ancestors_enabled: bool,
     menu_open: bool,
     prefix: &[usize],
     current_submenu: &[usize],
     shortcuts: &mut CollectedShortcuts,
 ) -> Vec<MenuEntry> {
-    let ordered = order_entries(entries);
-    let mut used_keys: HashSet<String> = HashSet::with_capacity(ordered.len());
-    let mut out = Vec::with_capacity(ordered.len());
+    struct PendingSub<'a> {
+        title: &'a str,
+        access_key: Option<char>,
+        checked: Option<bool>,
+        effective_enabled: bool,
+        is_open: bool,
+    }
+    struct Frame<'a> {
+        iter: std::iter::Enumerate<std::vec::IntoIter<&'a dyn MenuNode>>,
+        ancestors_enabled: bool,
+        prefix: Vec<usize>,
+        used_keys: HashSet<String>,
+        out: Vec<MenuEntry>,
+        pending: Option<PendingSub<'a>>,
+    }
 
-    for (idx, item) in ordered.into_iter().enumerate() {
-        let info = item.info();
-        if info.is_separator {
-            out.push(MenuEntry::Separator);
-            continue;
-        }
-        let effective_enabled = ancestors_enabled && info.is_enabled;
-        if let Some(count) = item.child_count() {
-            let mut path = Vec::with_capacity(prefix.len() + 1);
-            path.extend_from_slice(prefix);
-            path.push(idx);
-            let is_open = menu_open && effective_enabled && current_submenu.starts_with(&path);
-            let child_refs: Vec<&dyn MenuNode> = (0..count).filter_map(|i| item.child(i)).collect();
-            let sub_entries = map_entries(
-                ctx,
-                &child_refs,
-                effective_enabled,
-                menu_open,
-                &path,
-                current_submenu,
-                shortcuts,
-            );
-            let mut row = KitMenuItem::new(info.title)
+    let root_ordered = order_entries(entries);
+    let root_len = root_ordered.len();
+    let mut stack = vec![Frame {
+        iter: root_ordered.into_iter().enumerate(),
+        ancestors_enabled,
+        prefix: prefix.to_vec(),
+        used_keys: HashSet::with_capacity(root_len),
+        out: Vec::with_capacity(root_len),
+        pending: None,
+    }];
+
+    loop {
+        let step = stack.last_mut().and_then(|frame| {
+            frame.iter.next().map(|(idx, item)| (idx, item, frame.ancestors_enabled))
+        });
+        let Some((idx, item, parent_enabled)) = step else {
+            let Some(frame) = stack.pop() else {
+                return Vec::new();
+            };
+            let Some(sub) = frame.pending else {
+                return frame.out;
+            };
+            let path = frame.prefix;
+            let mut row = KitMenuItem::new(sub.title)
                 .key(sub_menu_key(ctx.bar_key, &path))
-                .disabled(!effective_enabled);
-            if let Some(ch) = info.access_key {
+                .disabled(!sub.effective_enabled);
+            if let Some(ch) = sub.access_key {
                 row = row.access_key(ch);
             }
-            if let Some(on) = info.checked {
+            if let Some(on) = sub.checked {
                 row = row.checked(on);
             }
-            row = row.submenu(sub_entries, is_open);
-            if effective_enabled {
+            row = row.submenu(frame.out, sub.is_open);
+            if sub.effective_enabled {
                 let toggle_access = Rc::clone(ctx.access);
                 let toggle_path: Rc<[usize]> = Rc::from(path);
                 row.sub_toggle = Some(BoolHandler::from_erased(move |s, open, _| {
@@ -286,7 +299,48 @@ fn map_entries(
                     }
                 }));
             }
-            out.push(MenuEntry::item(row));
+            if let Some(parent) = stack.last_mut() {
+                parent.out.push(MenuEntry::item(row));
+            }
+            continue;
+        };
+
+        let info = item.info();
+        if info.is_separator {
+            if let Some(frame) = stack.last_mut() {
+                frame.out.push(MenuEntry::Separator);
+            }
+            continue;
+        }
+        let effective_enabled = parent_enabled && info.is_enabled;
+        if let Some(count) = item.child_count() {
+            let mut path = match stack.last() {
+                Some(frame) => {
+                    let mut p = Vec::with_capacity(frame.prefix.len() + 1);
+                    p.extend_from_slice(&frame.prefix);
+                    p
+                }
+                None => Vec::with_capacity(1),
+            };
+            path.push(idx);
+            let is_open = menu_open && effective_enabled && current_submenu.starts_with(&path);
+            let child_refs: Vec<&'a dyn MenuNode> = (0..count).filter_map(|i| item.child(i)).collect();
+            let child_ordered = order_entries(&child_refs);
+            let child_len = child_ordered.len();
+            stack.push(Frame {
+                iter: child_ordered.into_iter().enumerate(),
+                ancestors_enabled: effective_enabled,
+                prefix: path,
+                used_keys: HashSet::with_capacity(child_len),
+                out: Vec::with_capacity(child_len),
+                pending: Some(PendingSub {
+                    title: info.title,
+                    access_key: info.access_key,
+                    checked: info.checked,
+                    effective_enabled,
+                    is_open,
+                }),
+            });
             continue;
         }
 
@@ -296,12 +350,16 @@ fn map_entries(
         } else {
             format!("{}-item-{clean_id}", ctx.bar_key)
         };
-        let row_key = if used_keys.insert(base_key.clone()) {
-            base_key
+        let row_key = if let Some(frame) = stack.last_mut() {
+            if frame.used_keys.insert(base_key.clone()) {
+                base_key
+            } else {
+                let disambiguated = format!("{base_key}-{idx}");
+                frame.used_keys.insert(disambiguated.clone());
+                disambiguated
+            }
         } else {
-            let disambiguated = format!("{base_key}-{idx}");
-            used_keys.insert(disambiguated.clone());
-            disambiguated
+            base_key
         };
 
         let mut row = KitMenuItem::new(info.title)
@@ -339,10 +397,10 @@ fn map_entries(
                 action(s, tx);
             }));
         }
-        out.push(MenuEntry::item(row));
+        if let Some(frame) = stack.last_mut() {
+            frame.out.push(MenuEntry::item(row));
+        }
     }
-
-    out
 }
 
 #[inline(never)]

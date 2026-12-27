@@ -80,7 +80,7 @@ fn parse_shortcut_keycaps(s: &str) -> Vec<String> {
 impl MenuItem {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn build(
-        self,
+        mut self,
         k: &Kit,
         style: MenuStyle,
         menu_key: &str,
@@ -91,8 +91,8 @@ impl MenuItem {
         layer: &mut Vec<El>,
     ) -> El {
         let MenuStyle { standard, look, leading_check, trailing_slots, show_cues } = style;
-        let key = self.key.unwrap_or_else(|| format!("{menu_key}-item{index}"));
-        let a11y_name = self.a11y_label.unwrap_or_else(|| self.label.clone());
+        let key = self.key.take().unwrap_or_else(|| format!("{menu_key}-item{index}"));
+        let a11y_name = self.a11y_label.take().unwrap_or_else(|| self.label.clone());
         let c = &k.c;
         let mm = k.menu_metrics();
         let row_m = k.popup_row_metrics();
@@ -117,7 +117,7 @@ impl MenuItem {
         // its intrinsic width (no `grow(1.0)`, whose zero flex-basis would leave the menu at its
         // minimum width) while still shrinking when the surface clamps to a narrow window.
         let mut content = row().key("content").shrink().min_w(0.0).gap(8.0).center_y().a11y_hidden();
-        if let Some(l) = self.lead {
+        if let Some(l) = self.lead.take() {
             content = content.child(l);
         }
         if let Some(i) = self.icon {
@@ -147,7 +147,7 @@ impl MenuItem {
         if let Some(s) = a11y_shortcut.as_deref() {
             h_item = h_item.shortcut(s);
         }
-        if let Some(h) = self.help {
+        if let Some(h) = self.help.take() {
             h_item = h_item.help(h);
         }
         let a11y_desc = self.a11y_description.as_deref().or(self.description.as_deref());
@@ -160,11 +160,11 @@ impl MenuItem {
             h_item = h_item.expanded(*open);
         }
         let has_description = self.description.is_some();
-        let mut label = access_key_text(self.label, self.access_key, show_cues, font, ink, !self.wrap);
+        let mut label = access_key_text(std::mem::take(&mut self.label), self.access_key, show_cues, font, ink, !self.wrap);
         if self.wrap {
             label = label.wrap().shrink().min_w(0.0);
         }
-        content = match self.description {
+        content = match self.description.take() {
             Some(d) => {
                 let (font, ink) = if standard { (k.ty.text_xsmall, c.text_weak) } else { (k.ty.small, c.text_faint) };
                 let desc = text(d).key("description").font(font).color(ink);
@@ -214,18 +214,18 @@ impl MenuItem {
         if has_shortcut || self.badge.is_some() || has_trailing_check || has_sub || trailing_slots > 0 {
             e = e.child(spacer().a11y_hidden());
         }
-        if let Some(kb) = self.shortcut_keybind {
+        if let Some(kb) = self.shortcut_keybind.take() {
             e = e.child(kb.build(k).key("shortcut").a11y_hidden());
-        } else if let Some(s) = self.shortcut {
+        } else if let Some(s) = self.shortcut.take() {
             if look.keybind_shortcuts.unwrap_or(false) {
-                let caps = self.auto_keycaps.unwrap_or_else(|| parse_shortcut_keycaps(&s));
+                let caps = self.auto_keycaps.take().unwrap_or_else(|| parse_shortcut_keycaps(&s));
                 e = e.child(Keybind::new(&caps).build(k).key("shortcut").a11y_hidden());
             } else {
                 let st = TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium };
                 e = e.child(text(s).key("shortcut").font(st).color(c.text_faint).dir(Direction::Ltr).a11y_hidden());
             }
         }
-        if let Some(b) = self.badge {
+        if let Some(b) = self.badge.take() {
             e = e.child(
                 row()
                     .a11y_hidden()
@@ -313,7 +313,7 @@ impl MenuItem {
                     }
                 }));
         }
-        if let Some((entries, open)) = self.sub {
+        if let Some((entries, open)) = self.sub.take() {
             // It points where the submenu opens: left, right to left (`menu.css`).
             let chevron = icon(k.glyph.caret_right, k.text_size(TRAILING_SLOT)).key("chevron").a11y_hidden().mirror_in_rtl().color(if standard {
                 c.std_icon
@@ -347,7 +347,7 @@ impl MenuItem {
             e = e.child(el().key("trailing-slot").size(slot, slot).a11y_hidden());
         }
         let user_hover: Option<Rc<[BoolHandler]>> =
-            (!inactive && !self.hovers.is_empty()).then(|| self.hovers.into());
+            (!inactive && !self.hovers.is_empty()).then(|| std::mem::take(&mut self.hovers).into());
         let hover_wrap_key = user_hover
             .as_ref()
             .filter(|_| has_row_hover)
@@ -362,7 +362,7 @@ impl MenuItem {
             let closes_subs_and_cues =
                 self.close_on_pick && (closer.is_some() || self.checked.is_none());
             let closers: Closers = if closes_subs_and_cues { tree.clone() } else { Rc::new([]) };
-            let calls: Rc<[TxHandler]> = self.selects.into();
+            let calls: Rc<[TxHandler]> = std::mem::take(&mut self.selects).into();
             e = e.on_press(TxHandler::from_erased(move |s, tx| {
                 run_item_select(s, tx, &closers, closer.as_ref(), closes_subs_and_cues, &calls);
             }));

@@ -34,10 +34,62 @@ fn map_entries<S: 'static>(
     open_path: &Rc<RefCell<Vec<usize>>>,
     on_resolve: &ResolveFn<S>,
 ) -> Vec<MenuEntry> {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| match entry {
+    struct PendingSub<'a> {
+        title: &'a str,
+        enabled: bool,
+        access_key: Option<char>,
+        is_open: bool,
+    }
+    struct Frame<'a> {
+        iter: std::iter::Enumerate<std::slice::Iter<'a, PopupEntry>>,
+        prefix: Vec<usize>,
+        out: Vec<MenuEntry>,
+        pending: Option<PendingSub<'a>>,
+    }
+
+    let mut stack = vec![Frame {
+        iter: entries.iter().enumerate(),
+        prefix: prefix.to_vec(),
+        out: Vec::with_capacity(entries.len()),
+        pending: None,
+    }];
+
+    loop {
+        let next = stack.last_mut().and_then(|frame| frame.iter.next());
+        let Some((idx, entry)) = next else {
+            let Some(frame) = stack.pop() else {
+                return Vec::new();
+            };
+            let Some(sub) = frame.pending else {
+                return frame.out;
+            };
+            let path = frame.prefix;
+            let sub_key = sub_menu_key(menu_key, &path);
+            let toggle_open = Rc::clone(open_path);
+            let mut row = MenuItem::new(sub.title)
+                .key(sub_key)
+                .disabled(!sub.enabled);
+            if let Some(key) = sub.access_key {
+                row = row.access_key(key);
+            }
+            let row = row
+                .submenu(frame.out, sub.is_open)
+                .on_submenu(move |_: &mut S, open: bool| {
+                    let mut cur = toggle_open.borrow_mut();
+                    if open {
+                        cur.clear();
+                        cur.extend_from_slice(&path);
+                    } else if cur.starts_with(&path) {
+                        cur.truncate(path.len() - 1);
+                    }
+                });
+            if let Some(parent) = stack.last_mut() {
+                parent.out.push(MenuEntry::item(row));
+            }
+            continue;
+        };
+
+        let mapped = match entry {
             PopupEntry::Separator => MenuEntry::Separator,
             PopupEntry::Item(item) => {
                 let id = item.id().to_owned();
@@ -66,35 +118,36 @@ fn map_entries<S: 'static>(
                 MenuEntry::item(row)
             }
             PopupEntry::Submenu { title, menu, enabled, .. } => {
-                let mut path = Vec::with_capacity(prefix.len() + 1);
-                path.extend_from_slice(prefix);
+                let mut path = match stack.last() {
+                    Some(frame) => {
+                        let mut p = Vec::with_capacity(frame.prefix.len() + 1);
+                        p.extend_from_slice(&frame.prefix);
+                        p
+                    }
+                    None => Vec::with_capacity(1),
+                };
                 path.push(idx);
                 let is_open = *enabled && current_open.starts_with(&path);
-                let sub_entries = map_entries(menu_key, menu.entries(), &path, current_open, open_path, on_resolve);
-                let sub_key = sub_menu_key(menu_key, &path);
-                let toggle_open = Rc::clone(open_path);
-                let mut row = MenuItem::new(title)
-                    .key(sub_key)
-                    .disabled(!*enabled);
-                if let Some(key) = menu.access_key_char() {
-                    row = row.access_key(key);
-                }
-                let row = row
-                    .submenu(sub_entries, is_open)
-                    .on_submenu(move |_: &mut S, open: bool| {
-                        let mut cur = toggle_open.borrow_mut();
-                        if open {
-                            cur.clear();
-                            cur.extend_from_slice(&path);
-                        } else if cur.starts_with(&path) {
-                            cur.truncate(path.len() - 1);
-                        }
-                    });
-                MenuEntry::item(row)
+                let children = menu.entries();
+                stack.push(Frame {
+                    iter: children.iter().enumerate(),
+                    prefix: path,
+                    out: Vec::with_capacity(children.len()),
+                    pending: Some(PendingSub {
+                        title,
+                        enabled: *enabled,
+                        access_key: menu.access_key_char(),
+                        is_open,
+                    }),
+                });
+                continue;
             }
             _ => MenuEntry::Separator,
-        })
-        .collect()
+        };
+        if let Some(frame) = stack.last_mut() {
+            frame.out.push(mapped);
+        }
+    }
 }
 
 impl Menu {
