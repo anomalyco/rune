@@ -563,7 +563,7 @@ impl Running {
                 }
                 None
             }
-            WindowEvent::MouseWheel { delta, phase, .. } => {
+            WindowEvent::MouseWheel { delta, phase, inverted, .. } => {
                 let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
                 let wheel = crate::input::host_events::web_mouse_wheel_input_with_meta(
@@ -576,7 +576,7 @@ impl Running {
                     points,
                     wheel_meta,
                 );
-                let (redraw, used) = self.in_canvas.manager.mouse_wheel(wheel, self.input.document, self.input.fit_height)?;
+                let (redraw, used) = self.in_canvas.manager.mouse_wheel_with_inverted(wheel, self.input.document, self.input.fit_height, *inverted)?;
                 if let Some(used) = used {
                     input::sync_wheel(&self.input.handle, used);
                 }

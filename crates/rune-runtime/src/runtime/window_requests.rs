@@ -39,6 +39,7 @@ use presentation::FitHold;
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     #[doc(hidden)] pub backdrop_opaque_fallback: bool,
     #[doc(hidden)] pub system_reduced_motion: bool,
+    #[doc(hidden)] pub natural_scrolling: Option<bool>,
     /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
     #[doc(hidden)] pub system_caret_blink: Option<crate::platform::caret_blink::CaretBlinkTiming>,
     #[doc(hidden)] pub system_accent: crate::SystemAccent,
@@ -404,6 +405,7 @@ impl HostState {
             gpu_adapter_info: None,
             backdrop_opaque_fallback: false,
             system_reduced_motion: false,
+            natural_scrolling: None,
             system_caret_blink: Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
             system_accent: crate::SystemAccent::DEFAULT,
             system_contrast: None,

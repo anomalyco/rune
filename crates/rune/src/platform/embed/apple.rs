@@ -586,6 +586,7 @@ pub(super) fn configure_ios_runtime(core: &mut LayerHostCore, rt: &mut RuntimeCo
     core.last_system_hour_cycle = hc;
     rt.sync_os_hour_cycle(hc);
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_natural_scrolling(crate::platform::preferences::natural_scrolling());
     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
     rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
     rt.set_bold_text(crate::platform::preferences::bold_text());

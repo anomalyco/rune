@@ -781,7 +781,7 @@ impl RuneView {
         if self.ivars().app_delegate.allows_device_events() {
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
         }
-        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase, source: MouseScrollSource::Unknown });
+        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase, source: MouseScrollSource::Unknown, inverted: event.is_direction_inverted_from_device() });
     }
 
     fn handle_swipe(&self, event: &NSEvent) {

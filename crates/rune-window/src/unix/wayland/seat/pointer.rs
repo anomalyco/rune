@@ -212,7 +212,7 @@ fn flush_axis_frame(state: &mut WaylandState, seat_id: &rune_wayland::backend::O
         translate_axis_frame(frame, scale, framed, &mut ptr.scroll_phase)
     {
         state.events_sink.push_window_event(
-            WindowEvent::MouseWheel { device_id: WAYLAND_DEVICE_ID, delta, phase, source },
+            WindowEvent::MouseWheel { device_id: WAYLAND_DEVICE_ID, delta, phase, source, inverted: None },
             window_id,
         );
     }

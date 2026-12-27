@@ -123,6 +123,7 @@ impl window_requests::HostState {
         set_differentiate_without_color(bool) => system_differentiate_without_color;
         set_invert_colors(bool) => system_invert_colors;
         set_large_content_viewer_enabled(bool) => large_content_viewer_enabled;
+        set_natural_scrolling(Option<bool>) => natural_scrolling;
     }
 
     host_settings! { @set_scroll
@@ -412,6 +413,8 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn differentiate_without_color -> bool => system_differentiate_without_color;
         /// What [`Cx::invert_colors`] currently reports.
         #[doc(hidden)] pub fn invert_colors -> bool => system_invert_colors;
+        /// What [`Cx::natural_scrolling`] currently reports.
+        #[doc(hidden)] pub fn natural_scrolling -> Option<bool> => natural_scrolling;
         /// The last stored [`crate::WindowManagerState`].
         #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
         #[doc(hidden)] pub fn window_manager_state -> crate::WindowManagerState => wm_state;
@@ -537,6 +540,8 @@ impl RuntimeCore {
         pub fn set_system_reduced_transparency(reduced: bool);
         /// Returns whether the stored reduced-motion preference changed.
         pub fn set_system_reduced_motion(reduced: bool);
+        /// Sets what [`Cx::natural_scrolling`] reports; a change marks the view dirty and invalidates memos.
+        pub fn set_natural_scrolling(enabled: Option<bool>);
         /// Sets what [`Cx::bold_text`] reports; a change marks the view dirty and invalidates memos.
         pub fn set_bold_text(enabled: bool);
         /// Sets what [`Cx::button_shapes`] reports; a change marks the view dirty and invalidates memos.

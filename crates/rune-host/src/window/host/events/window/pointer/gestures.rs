@@ -8,6 +8,7 @@ impl Host {
         delta: winit::event::MouseScrollDelta,
         phase: winit::event::TouchPhase,
         source: winit::event::MouseScrollSource,
+        inverted: Option<bool>,
     ) {
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
@@ -43,7 +44,7 @@ impl Host {
                 crate::GesturePhase::Moved => return,
             }
         } else {
-            host_events::wheel_step_with_source(app.rt_mut(), delta, source, phase, cancelled, scale, self.mods);
+            host_events::wheel_step_with_inverted(app.rt_mut(), delta, source, phase, cancelled, scale, self.mods, inverted);
         }
         #[cfg(target_os = "windows")]
         if l.native.tooltip.is_initialized() && !app.rt().has_visible_help() {

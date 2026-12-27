@@ -252,6 +252,9 @@ pub enum WindowEvent {
         delta: MouseScrollDelta,
         phase: TouchPhase,
         source: MouseScrollSource,
+        /// Whether the OS inverted this event's scroll direction from the device's movement
+        /// (natural scrolling), or `None` when the platform does not report it.
+        inverted: Option<bool>,
     },
     /// Mouse button pressed or released.
     MouseInput { device_id: DeviceId, state: ElementState, button: MouseButton },

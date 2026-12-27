@@ -212,6 +212,18 @@ impl NSEvent {
         Some(from_objc_bool(ok))
     }
 
+    /// Returns whether the OS inverted this scroll event's direction from the device's movement
+    /// (`isDirectionInvertedFromDevice`, natural scrolling), or `None` outside `ScrollWheel`.
+    #[inline]
+    pub fn is_direction_inverted_from_device(&self) -> Option<bool> {
+        if self.event_type() != NSEventType::ScrollWheel {
+            return None;
+        }
+        // SAFETY: `self` is a valid `ScrollWheel` `NSEvent`.
+        let ok: BOOL = unsafe { msg_send![self.as_objc_ptr(), isDirectionInvertedFromDevice] };
+        Some(from_objc_bool(ok))
+    }
+
     /// Returns the gesture/scroll phase (`phase`), or `None` for non-gesture/scroll events.
     #[inline]
     pub fn phase(&self) -> Option<NSEventPhase> {

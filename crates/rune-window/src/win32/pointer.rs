@@ -205,6 +205,7 @@ pub(crate) unsafe fn handle_pointer_message(
                     delta: MouseScrollDelta::LineDelta(0.0, value),
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Unknown,
+                    inverted: None,
                 },
             );
             Some(ProcResult::Value(0))
@@ -219,6 +220,7 @@ pub(crate) unsafe fn handle_pointer_message(
                     delta: MouseScrollDelta::LineDelta(value, 0.0),
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Unknown,
+                    inverted: None,
                 },
             );
             Some(ProcResult::Value(0))

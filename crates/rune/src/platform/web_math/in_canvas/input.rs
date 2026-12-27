@@ -393,11 +393,24 @@ impl InCanvasManager {
     }
 
     /// Routes a mouse wheel event to the topmost visible window under `self.last_pointer`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn mouse_wheel(
         &mut self,
         input: WheelInput,
         document: bool,
         fit_height: bool,
+    ) -> Option<(bool, Option<bool>)> {
+        self.mouse_wheel_with_inverted(input, document, fit_height, None)
+    }
+
+    /// Routes a mouse wheel event with optional OS direction-inversion metadata to the topmost
+    /// visible window under `self.last_pointer`.
+    pub(crate) fn mouse_wheel_with_inverted(
+        &mut self,
+        input: WheelInput,
+        document: bool,
+        fit_height: bool,
+        inverted: Option<bool>,
     ) -> Option<(bool, Option<bool>)> {
         let pos = self.last_pointer?;
         let (idx, region) = self.hit_test_top(pos)?;
@@ -411,7 +424,7 @@ impl InCanvasManager {
         let mut res = (false, None);
         slot.with_driver(&mut |rt, app| {
             let _ = rt.observe_pointer(app, lx, ly);
-            res = host_events::web_wheel(rt, input, document, fit_height);
+            res = host_events::web_wheel_with_inverted(rt, input, document, fit_height, inverted);
         });
         Some(res)
     }

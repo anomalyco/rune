@@ -242,6 +242,7 @@ impl Measurement<'_> {
             system_languages: self.system_languages.clone(),
             system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
+            natural_scrolling: self.natural_scrolling,
             double_click_interval: self.double_click_interval,
             pointer_locked: self.pointer_locked, window_focused: self.window_focused, window_focused_read: std::cell::Cell::new(false),
             pointer_mode: self.pointer_mode,

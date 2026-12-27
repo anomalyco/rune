@@ -74,6 +74,8 @@ impl<S: 'static> Runtime<S> {
         /// default). Contrast with [`Self::reduced_motion`], which returns the effective committed
         /// value after any per-commit [`Cx::reduced_motion`](crate::Cx::reduced_motion) override.
         pub fn system_reduced_motion() -> bool;
+        /// Host natural scrolling preference ([`Cx::natural_scrolling`]; `None` by default).
+        pub fn natural_scrolling() -> Option<bool>;
         /// Effective reduced-motion flag from the last commit (`false` by default).
         ///
         /// Each commit seeds this from [`Self::system_reduced_motion`], applies any
@@ -424,6 +426,8 @@ impl<S: 'static> Runtime<S> {
         /// [`Self::frame`] (unless the view overrides it with
         /// [`Cx::reduced_motion`](crate::Cx::reduced_motion)).
         pub fn set_system_reduced_motion(reduced: bool);
+        /// Sets what [`Cx::natural_scrolling`] reports, marking the view and its memos dirty when it changes.
+        pub fn set_natural_scrolling(enabled: Option<bool>);
         pub fn set_system_text_scale(scale: f32);
         /// Overrides the 12/24-hour clock preference reported by [`Cx::system_hour_cycle`] and
         /// [`Cx::uses_24_hour_time`], marking the view and its memos dirty when it changes.

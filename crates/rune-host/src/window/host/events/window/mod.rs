@@ -477,7 +477,7 @@ impl Host {
                 ..
             } => self.on_keyboard_input(event_loop, event),
             WindowEvent::Ime(ime) => self.on_ime(event_loop, ime),
-            WindowEvent::MouseWheel { delta, phase, source, .. } => self.on_wheel(delta, phase, source),
+            WindowEvent::MouseWheel { delta, phase, source, inverted, .. } => self.on_wheel(delta, phase, source, inverted),
             WindowEvent::PinchGesture { delta, phase, .. } => self.on_pinch(delta, phase),
             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
@@ -820,6 +820,7 @@ mod tests {
                 delta: MouseScrollDelta::LineDelta(0.0, 1.0),
                 phase: TouchPhase::Moved,
                 source: MouseScrollSource::Unknown,
+                inverted: None,
             },
             WindowEvent::PinchGesture { device_id: dev, delta: 0.1, phase: TouchPhase::Moved },
             WindowEvent::RotationGesture { device_id: dev, delta: 1.0, phase: TouchPhase::Moved },

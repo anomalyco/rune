@@ -12,6 +12,7 @@ macro_rules! measurement {
             current_url: $core.host.current_url.clone(),
             current_url_gen: $core.host.current_url_gen.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
+            natural_scrolling: $core.host.natural_scrolling,
             double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
             window_focused: $core.host.window_focused == Some(true),
