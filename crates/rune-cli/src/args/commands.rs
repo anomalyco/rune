@@ -423,8 +423,15 @@ pub(super) fn parse_replay(args: &[String]) -> Result<Command, CliError> {
 
 pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
     let mut input: Option<PathBuf> = None;
+    let mut out_short: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut out_file: Option<PathBuf> = None;
     let mut pre_opt = false;
+    let mut instrument = false;
+    let mut profiles: Vec<PathBuf> = Vec::new();
+    let mut keep: Vec<String> = Vec::new();
+    let mut no_default_keep = false;
+    let mut max_chunk_bytes: Option<u64> = None;
     let mut manifest: Option<PathBuf> = None;
     let mut chunk_tag: Option<String> = None;
     let mut finalize_dir: Option<PathBuf> = None;
@@ -434,8 +441,39 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
         let (flag, inline) = split_flag(args[i].as_str());
         match flag {
             "-h" | "--help" => return Ok(Command::Help(Some("split".to_string()))),
-            "-o" | "--out-dir" => {
+            "-o" => {
+                out_short = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--out-dir" => {
                 out_dir = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--out" => {
+                out_file = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--instrument" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--instrument does not take a value"));
+                }
+                instrument = true;
+            }
+            "--profile" => {
+                profiles.push(PathBuf::from(value_or_next(args, &mut i, "--profile", inline)?));
+            }
+            "--keep" => {
+                keep.push(value_or_next(args, &mut i, "--keep", inline)?.to_owned());
+            }
+            "--no-default-keep" => {
+                if inline.is_some() {
+                    return Err(CliError::usage("--no-default-keep does not take a value"));
+                }
+                no_default_keep = true;
+            }
+            "--max-chunk-bytes" => {
+                let raw = value_or_next(args, &mut i, "--max-chunk-bytes", inline)?;
+                let parsed: u64 = raw.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    usage_fmt(format_args!("invalid --max-chunk-bytes `{raw}`: expected positive integer"))
+                })?;
+                max_chunk_bytes = Some(parsed);
             }
             "--pre-opt" => {
                 if inline.is_some() {
@@ -474,10 +512,20 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
         i += 1;
     }
 
+    let has_profile_opts =
+        !profiles.is_empty() || !keep.is_empty() || no_default_keep || max_chunk_bytes.is_some();
+
     if let Some(dir) = finalize_dir {
-        if input.is_some() || out_dir.is_some() || pre_opt {
+        if input.is_some()
+            || out_dir.is_some()
+            || out_short.is_some()
+            || out_file.is_some()
+            || pre_opt
+            || instrument
+            || has_profile_opts
+        {
             return Err(CliError::usage(
-                "--finalize-manifest cannot be combined with <input.wasm>, --out-dir, or --pre-opt",
+                "--finalize-manifest cannot be combined with <input.wasm>, --out-dir, --pre-opt, --instrument, or --profile options",
             ));
         }
         let mode = match chunk_tag {
@@ -487,15 +535,58 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
         return Ok(Command::Split(SplitArgs { mode, manifest }));
     }
 
+    if instrument {
+        if out_dir.is_some() || pre_opt || manifest.is_some() || chunk_tag.is_some() || has_profile_opts {
+            return Err(CliError::usage(
+                "--instrument cannot be combined with --out-dir, --pre-opt, --manifest, --chunk-tag, or --profile options",
+            ));
+        }
+        let input = input.ok_or_else(|| {
+            CliError::usage("`rune split --instrument` requires <input.wasm> -o <out.wasm>")
+        })?;
+        let output = out_file.or(out_short).ok_or_else(|| {
+            CliError::usage("`rune split --instrument` requires -o <out.wasm> (or --out <out.wasm>)")
+        })?;
+        return Ok(Command::Split(SplitArgs {
+            mode: SplitMode::Instrument { input, output },
+            manifest: None,
+        }));
+    }
+
+    if out_file.is_some() {
+        return Err(CliError::usage("--out is only valid with --instrument; use --out-dir <dir>"));
+    }
+    if profiles.is_empty() && has_profile_opts {
+        return Err(CliError::usage(
+            "--keep, --no-default-keep, and --max-chunk-bytes require --profile <path>",
+        ));
+    }
+
     let input = input.ok_or_else(|| {
         CliError::usage("`rune split` requires <input.wasm> --out-dir <dir> (or --finalize-manifest <dir>)")
     })?;
-    let out_dir = out_dir.ok_or_else(|| {
+    let out_dir = out_dir.or(out_short).ok_or_else(|| {
         CliError::usage("`rune split` requires --out-dir <dir>")
     })?;
-    let mode = match chunk_tag {
-        Some(chunk_tag) => SplitMode::SplitTagged { input, out_dir, pre_opt, chunk_tag },
-        None => SplitMode::Split { input, out_dir, pre_opt },
+    let mode = if !profiles.is_empty() {
+        SplitMode::SplitProfile {
+            input,
+            out_dir,
+            pre_opt,
+            chunk_tag,
+            profile: crate::split::profile::ProfileOptions {
+                profiles,
+                keep,
+                default_keep: !no_default_keep,
+                max_chunk_bytes: max_chunk_bytes
+                    .unwrap_or(crate::split::profile::DEFAULT_MAX_CHUNK_BYTES),
+            },
+        }
+    } else {
+        match chunk_tag {
+            Some(chunk_tag) => SplitMode::SplitTagged { input, out_dir, pre_opt, chunk_tag },
+            None => SplitMode::Split { input, out_dir, pre_opt },
+        }
     };
     Ok(Command::Split(SplitArgs { mode, manifest }))
 }

@@ -45,7 +45,7 @@ pub(super) fn fold_identical_funcs(module: &mut ParsedModule) -> Result<(), CliE
     else {
         return Ok(());
     };
-    let split_entries = module.resolve_split_entries()?;
+    let split_entries = if module.has_split_points_section { module.resolve_split_entries()? } else { BTreeMap::new() };
     let (pinned, main_roots) = collect_pinned(module, total_funcs, &split_entries)?;
     let canon_types = intern_types(&module.types);
     let mut canon: Vec<u32> = (0..total_funcs).collect();

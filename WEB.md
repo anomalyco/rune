@@ -256,6 +256,43 @@ Two patterns keep `main` decoupled from heavy feature code:
 - **Process-wide registry:** When a split chunk registers shared codecs, syntax grammars, or
   format handlers once per page, call a `#[rune::split]` initializer that populates an app-defined
   `OnceLock` / `RefCell` registry and resolves `SplitSlot<()>` to `LazyState::Ready(())`.
+
+### Cutting by a recorded start (`--instrument` and `--profile`)
+
+When most of an app is statically reachable from the first screen (for example through vtables)
+even though startup executes only a fraction of it, `rune split` can partition directly from one
+or more recorded startup runs without Binaryen:
+
+1. **Instrument** the pre-`wasm-bindgen` `--emit-relocs --no-merge-data-segments` module:
+   `rune split --instrument app.wasm -o app.inst.wasm`. This appends a mutable `i32` global bitset
+   (no new imports and no linear-memory changes), skips compile-time `wasm-bindgen` descriptors,
+   keys every function by its exact pre-`wasm-bindgen` defined-function index (avoiding duplicate
+   symbol-name collisions), and exports `__rune_profile_len`, `__rune_profile_word`,
+   `__rune_profile_hash_lo`, and `__rune_profile_hash_hi`.
+2. **Record** a startup run in your browser harness and dump an `RPROF` v1 binary profile with
+   `captureSplitProfile(mainExports)` from `chunk-loader.js` (`scripts/web-chunk-loader.mjs`).
+   Text profiles are also accepted (one `idx:<n>`, `def:<n>`, or `sym:<name>` per line, plus
+   optional `hash=<16hex>`; `sym:` keeps every defined function sharing that name).
+3. **Split** the original uninstrumented `app.wasm` (repeat `--profile` to union multiple runs):
+   `rune split app.wasm --out-dir out --profile start.prof --pre-opt`. Stale binary profiles whose
+   64-bit module hash or function count does not match `app.wasm` are rejected.
+
+- **Keep rules:** By default `--profile` also keeps idle/between-frame cleanup functions
+  (`shrink_*`, `compact_*`, `rest`, `on_rest`, `trim_unused`, `give_back`) that a single
+  recording can miss. Add extra glob patterns with repeatable `--keep <glob>`, or pass
+  `--no-default-keep` to opt out of the built-in rules.
+- **Chunk sizing and early calls:** Cold functions and their owned constants are packed into
+  `cold-0`, `cold-1`, … up to `--max-chunk-bytes` (default `6291456`, 6 MiB, leaving headroom
+  below Chromium's 8 MB main-thread synchronous `new WebAssembly.Module` limit); constants shared
+  by two or more chunks move to `shared`. `main` keeps vtables and fills each cold `Table(0)` slot
+  with a placeholder stub that calls `Table(0)[__rune_split_loader_slot()]` (wired automatically by
+  `bindMain()` in `chunk-loader.js` to synchronous `loadSync`, using synchronous XHR +
+  `new WebAssembly.Module` so early calls also work inside non-JSPI frame and event callbacks) and
+  then re-dispatches to the real function once the chunk overwrites its slot. Warm `cold-*` chunks
+  asynchronously after the first frame with `rune::split::prefetch_idle()`.
+- **Composition:** When `.rune_split_points` is also present, explicit `#[rune::split]` chunks
+  keep their own names and async-only boundaries while the remaining cold code goes into `cold-*`.
+
 ## Your own page
 
 The script writes `index.html` only if there is none, or if the existing one still has the
