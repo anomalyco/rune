@@ -1,0 +1,1 @@
+- Fixed `TextEdit::restore_history_json` and `restore_history_json_str` accepting single-hunk entries with mismatched before/after lengths (`bl`/`al`), which could later wipe undo/redo history on redo. Fixes #12147.
