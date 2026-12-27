@@ -59,7 +59,24 @@ pub fn field_selection_impl(
 /// mounted `Role::TextRun` children of its anchor and focus text nodes.
 #[doc(hidden)]
 pub fn caret_selection(view: SemanticView<'_>, host: usize) -> Option<TextSelection> {
-    let (h, ai, a_byte, fi, f_byte) = view.caret_browse_endpoints()?;
+    endpoints_to_selection(view, host, view.caret_browse_endpoints()?)
+}
+
+/// Active non-empty selection for a plain (non-`caret_browsing`) `El::selection_group(true)`
+/// host `host`, referencing the mounted `Role::TextRun` children of its endpoints.
+#[doc(hidden)]
+pub fn group_selection(view: SemanticView<'_>, host: usize) -> Option<TextSelection> {
+    if view.node(host).is_secure() {
+        return None;
+    }
+    endpoints_to_selection(view, host, view.selection_group_endpoints()?)
+}
+
+fn endpoints_to_selection(
+    view: SemanticView<'_>,
+    host: usize,
+    (h, ai, a_byte, fi, f_byte): (usize, usize, usize, usize, usize),
+) -> Option<TextSelection> {
     if h != host
         || !node::in_tree(view, ai)
         || !node::in_tree(view, fi)

@@ -219,6 +219,44 @@ fn caret_browsing_omits_selection_while_static_text_runs_are_collapsed() {
 }
 
 #[test]
+fn plain_selection_group_publishes_non_empty_selection_and_omits_when_collapsed() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("root").size(400.0, 200.0).child(
+            col()
+                .key("grp")
+                .role("group")
+                .selection_group(true)
+                .size(400.0, 100.0)
+                .child(text("Hello selectable world").key("t").selectable(true).size(300.0, 40.0)),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.a11y_activate("PlainGroupSel");
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_some());
+    let initial = rt.accessibility_tree();
+    assert!(find_by_key(&initial, "grp").1.text_selection().is_none());
+
+    // Drag across the selectable text inside the non-caret_browsing selection_group.
+    rt.pointer_down(2.0, 12.0);
+    rt.pointer_move(250.0, 12.0);
+    rt.pointer_up(250.0, 12.0);
+    rt.frame(0.0);
+    assert!(rt.a11y_update().is_some());
+    let selected = rt.accessibility_tree();
+    let (_, grp_node) = find_by_key(&selected, "grp");
+    assert!(grp_node.text_selection().is_some(), "non-empty drag selection should be published");
+    assert!(grp_node.is_read_only());
+
+    // Collapsing static text runs must clear text_selection so no dangling TextRun id is emitted.
+    rt.set_a11y_expand_static_text_runs(false);
+    assert!(rt.a11y_update().is_some());
+    let collapsed = rt.accessibility_tree();
+    assert!(find_by_key(&collapsed, "grp").1.text_selection().is_none());
+}
+
+#[test]
 fn text_runs_suppressed_flag_tracks_collapsed_selectable_static_text() {
     fn view(s: &App, _: &mut Cx<App>) -> El {
         col()

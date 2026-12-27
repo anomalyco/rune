@@ -239,9 +239,14 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
     if selector == sel!(accessibilityPerformDecrement) {
         return node.supports_decrement(&filter);
     }
-    if selector == sel!(accessibilityNumberOfCharacters)
-        || selector == sel!(accessibilitySelectedText)
+    if selector == sel!(accessibilitySelectedText)
         || selector == sel!(accessibilitySelectedTextRange)
+    {
+        return node.supports_text_ranges()
+            || long_text(node).is_some()
+            || node.text_selection().is_some();
+    }
+    if selector == sel!(accessibilityNumberOfCharacters)
         || selector == sel!(accessibilityInsertionPointLineNumber)
         || selector == sel!(accessibilityRangeForLine:)
         || selector == sel!(accessibilityRangeForPosition:)

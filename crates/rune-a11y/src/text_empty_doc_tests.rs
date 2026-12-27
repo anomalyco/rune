@@ -183,3 +183,80 @@ fn empty_root_web_area_supports_text_ranges_and_anchor_upgrade() {
     ]);
     assert!(weak.upgrade(&populated).is_none());
 }
+
+#[test]
+fn feed_with_text_runs_supports_read_only_text_ranges_and_selection_inside_root_web_area() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1), NodeId(6)]);
+
+    let mut web = Node::new(Role::RootWebArea);
+    web.set_children([NodeId(2)]);
+
+    let mut feed = Node::new(Role::Feed);
+    feed.set_children([NodeId(3), NodeId(4)]);
+    feed.set_text_selection(TextSelection {
+        anchor: WeakPosition { node: NodeId(5), character_index: 0 },
+        focus: WeakPosition { node: NodeId(5), character_index: 5 },
+    });
+
+    let mut article1 = Node::new(Role::Article);
+    article1.set_children([NodeId(7)]);
+    let mut article2 = Node::new(Role::Article);
+    article2.set_children([NodeId(5)]);
+
+    let empty_feed = Node::new(Role::Feed);
+
+    let tree = mk_tree(vec![
+        (NodeId(0), root),
+        (NodeId(1), web),
+        (NodeId(2), feed),
+        (NodeId(3), article1),
+        (NodeId(4), article2),
+        (NodeId(5), text_run("world!")),
+        (NodeId(6), empty_feed),
+        (NodeId(7), text_run("hello ")),
+    ]);
+
+    let feed_ref = tree.node_by_id(NodeId(2)).unwrap();
+    assert!(feed_ref.supports_text_ranges());
+    assert!(feed_ref.is_read_only());
+    let sel = feed_ref.text_selection().expect("feed selection");
+    assert_eq!(sel.text(), "world");
+    assert_eq!(sel.start().to_global_utf16_index(), 6);
+    assert_eq!(sel.end().to_global_utf16_index(), 11);
+
+    // Enclosing RootWebArea still spans through Role::Feed without nesting a text boundary.
+    let web_ref = tree.node_by_id(NodeId(1)).unwrap();
+    assert_eq!(web_ref.document_range().text(), "hello world!");
+
+    // Empty Role::Feed does not report text ranges.
+    let empty_ref = tree.node_by_id(NodeId(6)).unwrap();
+    assert!(!empty_ref.supports_text_ranges());
+    assert!(empty_ref.is_read_only());
+}
+
+#[test]
+fn plain_group_with_text_selection_resolves_selected_range_without_text_range_role() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+
+    let mut group = Node::new(Role::Group);
+    group.set_children([NodeId(2)]);
+    group.set_text_selection(TextSelection {
+        anchor: WeakPosition { node: NodeId(2), character_index: 6 },
+        focus: WeakPosition { node: NodeId(2), character_index: 11 },
+    });
+
+    let tree = mk_tree(vec![
+        (NodeId(0), root),
+        (NodeId(1), group),
+        (NodeId(2), text_run("hello world")),
+    ]);
+
+    let group_ref = tree.node_by_id(NodeId(1)).unwrap();
+    assert!(!group_ref.supports_text_ranges());
+    let sel = group_ref.text_selection().expect("group selection");
+    assert_eq!(sel.text(), "world");
+    assert_eq!(sel.start().to_global_utf16_index(), 6);
+    assert_eq!(sel.end().to_global_utf16_index(), 11);
+}
