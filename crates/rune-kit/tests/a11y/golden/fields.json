@@ -21,11 +21,6 @@
           ],
           "key": "value",
           "role": "group"
-        },
-        {
-          "key": "action",
-          "name": "Clear",
-          "role": "button"
         }
       ],
       "key": "search",

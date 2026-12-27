@@ -417,10 +417,9 @@ fn a_plain_field_draws_no_box_but_still_focuses_on_a_press_anywhere_and_types() 
     let b_cy = b[1] + b[3] * 0.5;
     let lead = by_path(&rt, "plain/value/leading").rect;
     let inp = by_path(&rt, "plain/value/input").rect;
-    let clear = by_path(&rt, "plain/action").rect;
-    assert_eq!((b[3], lead[2], lead[3], inp[3], clear[3]), (56.0, 26.0, 18.0, 24.0, 28.0));
-    assert!((clear[0] + clear[2] - (b[0] + b[2])).abs() < 0.01, "clear button reaches the right edge");
-    for (name, r) in [("leading", lead), ("input", inp), ("clear", clear)] {
+    assert!(!rt.elements().iter().any(|e| e.path.ends_with("plain/action")), "empty plain field hides clear button");
+    assert_eq!((b[3], lead[2], lead[3], inp[3]), (56.0, 26.0, 18.0, 24.0));
+    for (name, r) in [("leading", lead), ("input", inp)] {
         assert!(((r[1] + r[3] * 0.5) - b_cy).abs() < 0.01, "{name} vertically centred in 56 pt plain box: {r:?} vs {b:?}");
     }
     let placeholder_glyphs: Vec<_> = rt.instances.iter().filter(|i| {
@@ -452,6 +451,10 @@ fn a_plain_field_draws_no_box_but_still_focuses_on_a_press_anywhere_and_types() 
     rt.key(rune::KeyEvent { key: rune::Key::Text("hi".into()), mods: rune::Mods::default() });
     rt.frame(0.0);
     assert_eq!(rt.state.plain.text, "hi");
+    let clear = by_path(&rt, "plain/action").rect;
+    assert_eq!(clear[3], 28.0);
+    assert!((clear[0] + clear[2] - (b[0] + b[2])).abs() < 0.01, "clear button reaches the right edge");
+    assert!(((clear[1] + clear[3] * 0.5) - b_cy).abs() < 0.01, "clear vertically centred in 56 pt plain box: {clear:?} vs {b:?}");
     rt.pointer_down(b[0] + 1.0, b[1] + b[3] - 1.0);
     rt.pointer_up(b[0] + 1.0, b[1] + b[3] - 1.0);
     rt.frame(1.0 / 60.0);
