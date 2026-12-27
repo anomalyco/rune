@@ -259,7 +259,7 @@ fn is_always_whole(t: &TextSpec) -> bool {
     t.redacted || t.truncate || t.truncate_fade || t.max_lines > 0
         || text_extra(t).is_some_and(|ex| {
             ex.live.is_some() || ex.advance_in.is_some() || ex.text_path.is_some()
-                || !ex.inline_boxes.is_empty() || ex.trailing_last_line.is_some()
+                || !ex.inline_boxes.is_empty() || ex.trailing_last_line.is_some() || ex.ellipsis_el.is_some()
         })
 }
 

@@ -287,7 +287,7 @@ impl SplicePlan {
             if *can_subtree
                 && (node_has_external_layout_dep(n)
                     || n.text_spec().is_some_and(|t| {
-                        t.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(t)
+                        t.cold.trailing_last_line.is_some() || t.cold.ellipsis_el.is_some() || inline::has_auto_line_widgets(t)
                     }))
             {
                 *can_subtree = false;

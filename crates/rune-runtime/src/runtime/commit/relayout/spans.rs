@@ -461,6 +461,15 @@ fn place_inline_with_undo(
 ) {
     if undo.saved_valid {
         let saved_len = undo.saved_slot_len;
+        if parent_idx < saved_len
+            && nodes[parent_idx].text_spec().is_some_and(|t| t.cold.ellipsis_el.is_some())
+            && !old_idx.is_dirty(parent_idx)
+            && !old_idx.has_undo_node(parent_idx, undo)
+        {
+            let idx = undo.updated_nodes.len();
+            undo.record_updated_node(parent_idx, nodes[parent_idx].clone());
+            old_idx.note_undo_node(parent_idx, idx, saved_len);
+        }
         let mut cur = next_present_in_tree(nodes, topo, parent_idx, parent_idx);
         while let Some(d) = cur {
             cur = next_present_in_tree(nodes, topo, parent_idx, d);

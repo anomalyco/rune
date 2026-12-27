@@ -87,7 +87,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         live_source: _,
         positioned, link_cursor, helps, span_hovers, on_link_hover, on_link_focus, on_hover_offset, word_at, advance_in,
         caret, caret_style, selection_style, rings,
-        hanging_indent, line_layouts, middle_truncate, middle_truncate_options, strikes, double_strikes,
+        hanging_indent, line_layouts, middle_truncate, middle_truncate_options, ellipsis, ellipsis_el, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
         font_features, line_height_mode, word_break, text_wrap, text_box_trim, text_box_edge, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
@@ -121,6 +121,8 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.line_layouts.iter().zip(line_layouts).all(|(x, y)| x.hash_bits() == y.hash_bits())
         && a.middle_truncate == *middle_truncate
         && opt_box_eq(&a.middle_truncate_options, middle_truncate_options)
+        && a.ellipsis == *ellipsis
+        && a.ellipsis_el == *ellipsis_el
         && a.strikes == *strikes
         && a.double_strikes == *double_strikes
         && a.double_underlines == *double_underlines

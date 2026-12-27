@@ -292,7 +292,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             let w = (geom.w(&nodes[i]) - ins[0] - ins[2]).max(0.0);
             relayout::lay_out_text(&mut self.text, &mut nodes[i], &tables, geom, w, scale);
             if nodes[i].text().is_some_and(|t| {
-                !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
+                !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.cold.ellipsis_el.is_some() || !t.cold.line_widgets.is_empty()
             }) {
                 inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &topo, &tables, &mut local_overrides, &mut root_origins, i, scale);
             }

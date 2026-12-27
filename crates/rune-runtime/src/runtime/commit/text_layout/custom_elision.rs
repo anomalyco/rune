@@ -2,7 +2,7 @@
 //! leaves (`truncated_custom`, `clamped_custom`), mirroring [`super::elision`] for Parley
 //! `TextLayout::Single`.
 
-use super::elision::{bounded, cut_bounds, has_fewer_graphemes, head_meets_min_px, head_prefix_meets_min_px, is_blank_slice, refine_middle_tail, resolve_middle_tail_idx, spec_middle_options};
+use super::elision::{bounded, cut_bounds, has_fewer_graphemes, head_meets_min_px, head_prefix_meets_min_px, is_blank_slice, refine_middle_tail, resolve_middle_tail_idx, spec_ellipsis_str, spec_middle_options};
 use super::*;
 
 fn custom_head_width_px(text: &TextSystem, spec: &TextSpec, input: &crate::text::TextInput<'_>, content_len: usize, head: usize, scale: f32) -> f32 {
@@ -199,7 +199,7 @@ fn end_truncated_custom(
     max_w: f32,
 ) -> Option<(Rc<crate::text::CustomTextLayout>, Elision)> {
     let mt = spec_middle_options(spec);
-    let primary = mt.as_ref().map_or(Elision::ELLIPSIS, crate::text::MiddleTruncateOptions::ellipsis_str);
+    let primary = spec_ellipsis_str(spec);
     let tail_graphemes = mt.as_ref().and_then(|m| m.base.tail_graphemes);
     let bounds = cut_bounds(content, 0, content.len(), &[]);
     let n = bounds.len() - 1;
@@ -716,7 +716,7 @@ fn clamp_head_or_middle_custom(
     let lines = spec.max_lines as usize;
     let max_w = w.max(0.0) * full.scale;
     let mt = spec_middle_options(spec);
-    let primary = mt.as_ref().map_or(Elision::ELLIPSIS, crate::text::MiddleTruncateOptions::ellipsis_str);
+    let primary = spec_ellipsis_str(spec);
     let tail_graphemes = mt.as_ref().and_then(|m| m.base.tail_graphemes);
     let end_mode = spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0);
     if lines == 0

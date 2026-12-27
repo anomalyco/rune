@@ -445,6 +445,8 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.line_layouts == rb.line_layouts
         && ra.middle_truncate == rb.middle_truncate
         && opt_box_eq(&ra.middle_truncate_options, &rb.middle_truncate_options)
+        && ra.ellipsis == rb.ellipsis
+        && ra.ellipsis_el == rb.ellipsis_el
         && ra.strikes == rb.strikes
         && ra.double_strikes == rb.double_strikes
         && ra.double_underlines == rb.double_underlines

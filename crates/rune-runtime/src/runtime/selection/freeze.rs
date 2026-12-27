@@ -163,6 +163,7 @@ fn text_freezable(t: &TextSpec) -> bool {
     if entry.spec.cold.inline_boxes.len() != new_t.cold.inline_boxes.len()
         || entry.spec.cold.line_widgets.len() != new_t.cold.line_widgets.len()
         || entry.spec.cold.trailing_last_line != new_t.cold.trailing_last_line
+        || entry.spec.cold.ellipsis_el != new_t.cold.ellipsis_el
     {
         return None;
     }

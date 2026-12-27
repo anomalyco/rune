@@ -622,7 +622,7 @@ fn child_definite_in_flex_parent(
         }
     }
     if n.text_spec().is_some_and(|spec| {
-        spec.cold.trailing_last_line.is_some() || inline::has_auto_line_widgets(spec)
+        spec.cold.trailing_last_line.is_some() || spec.cold.ellipsis_el.is_some() || inline::has_auto_line_widgets(spec)
     }) {
         return Err(RemountBoundaryBlocker::InteriorHazard);
     }

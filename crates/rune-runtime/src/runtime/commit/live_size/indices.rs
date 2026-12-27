@@ -58,7 +58,7 @@ pub(crate) fn next_present_in(nodes: &[Node], topo: &[types::SlotTopo], root: us
 
 #[inline(always)]
 fn spec_needs_inline(spec: &crate::el::TextSpec) -> bool {
-    spec.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.inline_boxes.is_empty() || r.trailing_last_line.is_some() || !r.line_widgets.is_empty())
+    spec.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.inline_boxes.is_empty() || r.trailing_last_line.is_some() || r.ellipsis_el.is_some() || !r.line_widgets.is_empty())
 }
 
 /// Fast O(1) membership stamp recorded when [`LiveSizeScratch`] snapshots a slice so cached

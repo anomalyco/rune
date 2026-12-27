@@ -135,6 +135,7 @@ mod text_wrap_and_trim;
 mod thought_sticky;
 mod tier1_accessors;
 mod titlebar_press;
+mod custom_ellipsis;
 mod trailing_last_line;
 mod transparent;
 mod unseen_entrances;

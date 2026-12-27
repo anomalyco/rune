@@ -354,6 +354,7 @@ fn root_allows_retained_sibling_reuse(root: &El, shared: &Shared) -> bool {
             !t.redacted
                 && t.cold.inline_boxes.is_empty()
                 && t.cold.trailing_last_line.is_none()
+                && t.cold.ellipsis_el.is_none()
                 && t.cold.line_widgets.is_empty()
         })
 }
