@@ -44,7 +44,7 @@ fn box_cov(p: [f32; 2], h: [f32; 2], radii: [f32; 4]) -> f32 {
 pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 4] {
     let kind = i.params[1] as u32;
     // An effect slot (kind 12) holds a compositor's place in the stream and covers no pixels.
-    if kind == 12 {
+    if kind == 12 || i.rect[2] < 0.0 || i.rect[3] < 0.0 || i.params[2] < 0.0 {
         return [0.0; 4];
     }
     // A glyph's params[0] turns its quad clockwise about the rect centre. Undo the turn so

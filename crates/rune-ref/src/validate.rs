@@ -13,10 +13,12 @@ fn reject(what: &str, p: &Primitive) -> String {
     format!("{what} {} ({})", p.node, p.source)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_layers(
     primitives: &[Primitive],
     range: std::ops::Range<usize>,
     ctx: layer::LayerCtx,
+    depth: usize,
     additive: bool,
     origin: [i32; 2],
     size: (u32, u32),
@@ -39,6 +41,7 @@ fn validate_layers(
                         primitives,
                         cursor + 1..close,
                         ctx.inline_child(p.clip),
+                        depth + 1,
                         false,
                         origin,
                         size,
@@ -46,7 +49,9 @@ fn validate_layers(
                     )?;
                 }
             } else if p.fill[3] > 0.0 {
-                let scope = layer::plan_scope(primitives, cursor, close, ctx);
+                let Some(scope) = layer::plan_scope(primitives, cursor, close, ctx, depth) else {
+                    return Err(reject("unsupported layer", p));
+                };
                 if scope.visible {
                     let [x0, y0, x1, y1] = scope.target_edges;
                     let w = f64::from(x1) - f64::from(x0);
@@ -59,6 +64,7 @@ fn validate_layers(
                             primitives,
                             cursor + 1..close,
                             scope.child_ctx,
+                            depth + 1,
                             p.params[0] == 1.0,
                             [lx, ly],
                             (lw, lh),
@@ -184,6 +190,7 @@ impl Scene {
                 &self.primitives,
                 0..self.primitives.len(),
                 layer::LayerCtx::root((self.width, self.height)),
+                0,
                 false,
                 [0, 0],
                 (self.width, self.height),

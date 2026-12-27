@@ -21,10 +21,19 @@ pub(super) fn sd(p: [f32; 2], h: [f32; 2], radii: [f32; 4]) -> f32 {
     q[0].max(q[1]).min(0.0) + sqrtf(a * a + b * b) - r
 }
 pub(super) fn sd_slanted(p: [f32; 2], h: [f32; 2], radii: [f32; 4], slant: f32) -> f32 {
-    if slant == 0.0 || !slant.is_finite() || h[1] <= 0.0 {
+    if slant == 0.0
+        || !slant.is_finite()
+        || !h[0].is_finite()
+        || !h[1].is_finite()
+        || h[0] <= 0.0
+        || h[1] <= 0.0
+    {
         return sd(p, h, radii);
     }
     let max_t = h[0] / h[1];
+    if !max_t.is_finite() || max_t <= 0.0 {
+        return sd(p, h, radii);
+    }
     let t = slant.clamp(-max_t, max_t);
     let hx = (h[0] - t.abs() * h[1]).max(0.0);
     let c = 1.0 / sqrtf(1.0 + t * t);
@@ -72,8 +81,20 @@ fn erf(x: f32) -> f32 {
     s - s / (r * r)
 }
 pub(super) fn shadow(p: [f32; 2], h: [f32; 2], sigma: f32, radii: [f32; 4]) -> f32 {
+    if !h[0].is_finite()
+        || !h[1].is_finite()
+        || h[0] <= 0.0
+        || h[1] <= 0.0
+        || !sigma.is_finite()
+        || sigma <= 0.0
+    {
+        return 0.0;
+    }
     let lo = p[1] - h[1];
     let hi = p[1] + h[1];
+    if lo > hi || !lo.is_finite() || !hi.is_finite() {
+        return 0.0;
+    }
     let start = (-3.0 * sigma).clamp(lo, hi);
     let end = (3.0 * sigma).clamp(lo, hi);
     let step = (end - start) / 4.0;
@@ -104,6 +125,9 @@ pub(super) fn segment(p: [f32; 2], a: [f32; 2], b: [f32; 2], hw: f32, round: boo
     let weight = (hw * 2.0).min(1.0);
     let ab = [b[0] - a[0], b[1] - a[1]];
     let len = sqrtf(ab[0] * ab[0] + ab[1] * ab[1]);
+    if !len.is_finite() {
+        return 0.0;
+    }
     let ap = [p[0] - a[0], p[1] - a[1]];
     let d = if len < 1e-4 {
         if !round {

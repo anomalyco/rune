@@ -40,6 +40,7 @@ pub(super) fn layer_scope_may_hit_pixel(
     start: usize,
     close: usize,
     parent: layer::LayerCtx,
+    depth: usize,
     pt: [f32; 2],
     pad: f32,
 ) -> bool {
@@ -53,7 +54,10 @@ pub(super) fn layer_scope_may_hit_pixel(
         return false;
     }
     let all_sub_finite = primitives[start + 1..close].iter().all(all_finite);
-    let edges = match all_sub_finite.then(|| layer::plan_scope(primitives, start, close, parent)) {
+    let edges = match all_sub_finite
+        .then(|| layer::plan_scope(primitives, start, close, parent, depth))
+        .flatten()
+    {
         Some(scope) if !scope.visible && pad <= 1.0 => return false,
         Some(scope) if scope.visible => {
             if !scope.target_edges.iter().all(|v| v.is_finite()) {
@@ -161,6 +165,10 @@ fn fallback_scope_bounds(
                 }
                 cursor = sub_close + 1;
                 continue;
+            }
+            if c.rect[2] > 0.0 && c.rect[3] > 0.0 {
+                let rect_edges = [c.rect[0], c.rect[1], c.rect[0] + c.rect[2], c.rect[1] + c.rect[3]];
+                union_rect(next.inline_child(rect_edges).limit);
             }
             clip_stack.push(next);
             cursor += 1;

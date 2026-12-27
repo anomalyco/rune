@@ -1,5 +1,5 @@
 //! Bounded layer planning matching `rune::render::layers` and `Instance::layer_bounds`.
-use crate::{NO_CLIP, Primitive};
+use crate::{MAX_LAYER_DEPTH, NO_CLIP, Primitive};
 use rune_libm::{ceilf, cosf, floorf, roundf, sinf};
 
 /// Maximum offscreen dimension for a cached subtree (`layers::MAX_CACHE_DIM`).
@@ -332,12 +332,18 @@ pub(crate) fn primitive_layer_bounds(p: &Primitive) -> [f32; 4] {
 }
 
 /// Plans a layer scope at `start` (`close` is its matching kind 9) matching `layers.rs`.
+/// Returns `None` once nesting reaches [`MAX_LAYER_DEPTH`] so unvalidated scenes cannot
+/// recurse unboundedly or spend `O(D^2)` time scanning nested layer closes.
 pub(crate) fn plan_scope(
     primitives: &[Primitive],
     start: usize,
     close: usize,
     parent: LayerCtx,
-) -> PlannedScope {
+    depth: usize,
+) -> Option<PlannedScope> {
+    if depth >= MAX_LAYER_DEPTH {
+        return None;
+    }
     let p = &primitives[start];
     let affine = (p.params[3] == 3.0)
         .then_some([p.border[0], p.border[1], p.border[2], p.border[3], p.uv[0], p.uv[1]]);
@@ -405,8 +411,11 @@ pub(crate) fn plan_scope(
         while cursor < close {
             let child = &primitives[cursor];
             if child.params[1] == 8.0 {
+                if depth + 1 >= MAX_LAYER_DEPTH {
+                    return None;
+                }
                 let sub_close = find_layer_close(primitives, cursor, close);
-                let sub = plan_scope(primitives, cursor, sub_close, child_ctx);
+                let sub = plan_scope(primitives, cursor, sub_close, child_ctx, depth + 1)?;
                 union(&mut edges, sub.outer);
                 cursor = sub_close + 1;
             } else if child.params[1] == 9.0 {
@@ -472,13 +481,13 @@ pub(crate) fn plan_scope(
             v.clamp(i32::MIN as f32, i32::MAX as f32) as i32
         }
     };
-    PlannedScope {
+    Some(PlannedScope {
         child_ctx,
         target_edges,
         target: target_edges.map(clamp_i32),
         outer,
         visible,
-    }
+    })
 }
 
 #[cfg(test)]

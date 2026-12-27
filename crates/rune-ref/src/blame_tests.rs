@@ -687,3 +687,147 @@ fn blame_pixel_off_viewport_blur_skips_non_finite_nested_layers() {
     assert!(!sib_hit.complete);
     assert_eq!(sib_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
 }
+
+#[test]
+fn blame_pixel_ignores_negative_rect_dimensions_and_negative_sigma() {
+    let make_scene = |primitives| Scene {
+        width: 16,
+        height: 16,
+        clear: [0.0; 4],
+        primitives,
+        atlas: tiny_atlas(),
+    };
+
+    // Negative rect[3] shadow previously panicked in f32::clamp(lo > hi) inside sdf::shadow.
+    let mut neg_h_shadow = rect_prim(1, "neg_h_shadow", [0.0, 0.0, 10.0, -2.0], [1.0; 4]);
+    neg_h_shadow.params = [0.0, 1.0, 10.0, 1.0];
+    let attr = make_scene(vec![neg_h_shadow]).blame_pixel(0, 0);
+    assert!(attr.complete);
+    assert_eq!(attr.total_contributors, 0);
+
+    // Negative rect[2] and negative sigma shadows are also skipped cleanly.
+    let mut neg_w_shadow = rect_prim(2, "neg_w_shadow", [0.0, 0.0, -10.0, 4.0], [1.0; 4]);
+    neg_w_shadow.params = [0.0, 1.0, 10.0, 1.0];
+    let attr = make_scene(vec![neg_w_shadow]).blame_pixel(0, 0);
+    assert!(attr.complete);
+    assert_eq!(attr.total_contributors, 0);
+
+    let mut neg_sigma_shadow = rect_prim(3, "neg_sigma", [0.0, 0.0, 10.0, 10.0], [1.0; 4]);
+    neg_sigma_shadow.params = [0.0, 1.0, -5.0, 1.0];
+    let attr = make_scene(vec![neg_sigma_shadow]).blame_pixel(5, 5);
+    assert!(attr.complete);
+    assert_eq!(attr.total_contributors, 0);
+
+    // Slanted kind 0 and kind 11 with negative rect[2] previously panicked in sdf::sd_slanted.
+    let mut neg_slanted_rect = rect_prim(4, "neg_slanted_rect", [0.0, 0.0, -4.0, 10.0], [1.0; 4]);
+    neg_slanted_rect.params = [0.0, 0.0, 5.0, 1.0];
+    neg_slanted_rect.uv = [0.5, 0.0, 0.0, -1.0];
+    let attr = make_scene(vec![neg_slanted_rect]).blame_pixel(0, 5);
+    assert!(attr.complete);
+    assert_eq!(attr.total_contributors, 0);
+
+    let mut neg_slanted_grad = rect_prim(5, "neg_slanted_grad", [0.0, 0.0, -4.0, 10.0], [1.0; 4]);
+    neg_slanted_grad.border = [0.0, 0.0, 1.0, 1.0];
+    neg_slanted_grad.params = [0.0, 11.0, 5.0, 1.0];
+    neg_slanted_grad.uv = [0.1, 0.0, 0.0, 0.5];
+    let attr = make_scene(vec![neg_slanted_grad]).blame_pixel(0, 5);
+    assert!(attr.complete);
+    assert_eq!(attr.total_contributors, 0);
+
+    // Valid shadow and valid slanted rect continue to contribute as before.
+    let mut ok_shadow = rect_prim(6, "ok_shadow", [2.0, 2.0, 10.0, 10.0], [0.5, 0.5, 0.5, 1.0]);
+    ok_shadow.params = [0.0, 1.0, 2.0, 1.0];
+    let attr = make_scene(vec![ok_shadow]).blame_pixel(7, 7);
+    assert!(attr.complete);
+    assert_eq!(attr.total_contributors, 1);
+
+    let mut ok_slanted = rect_prim(7, "ok_slanted", [2.0, 2.0, 10.0, 8.0], [1.0, 0.0, 0.0, 1.0]);
+    ok_slanted.params = [0.0, 0.0, 0.0, 1.0];
+    ok_slanted.uv = [0.5, 0.0, 0.0, -1.0];
+    let attr = make_scene(vec![ok_slanted]).blame_pixel(7, 6);
+    assert!(attr.complete);
+    assert_eq!(attr.total_contributors, 1);
+}
+
+#[test]
+fn blame_pixel_bounds_deeply_nested_non_inline_and_blurred_layers() {
+    let build_nested = |outer: Primitive, depth: usize, leaf: Option<Primitive>| {
+        let mut primitives = Vec::with_capacity(depth * 2 + 3);
+        primitives.push(outer);
+        for i in 0..depth {
+            primitives.push(layer_open(10 + i as u32, NO_CLIP, 1.0, 0.0));
+        }
+        if let Some(p) = leaf {
+            primitives.push(p);
+        }
+        for i in (0..depth).rev() {
+            primitives.push(layer_close(10 + i as u32));
+        }
+        primitives.push(layer_close(1));
+        Scene {
+            width: 64,
+            height: 64,
+            clear: [0.0; 4],
+            primitives,
+            atlas: tiny_atlas(),
+        }
+    };
+
+    let depth = 4096;
+
+    // Deeply nested layers inside a non-inline (alpha = 0.5) outer layer must not overflow
+    // the stack and still localize hits via the iterative fallback bounds.
+    let isolated = build_nested(
+        layer_open(1, NO_CLIP, 0.5, 0.0),
+        depth,
+        Some(rect_prim(9999, "leaf", [0.0, 0.0, 8.0, 8.0], [1.0; 4])),
+    );
+    let hit = isolated.blame_pixel(2, 2);
+    assert!(!hit.complete);
+    assert_eq!(hit.unsupported.len(), 1);
+    assert_eq!(hit.unsupported[0].reason, UnsupportedReason::IsolatedLayer);
+    assert!(isolated.blame_pixel(30, 30).complete);
+
+    // Deeply nested layers inside a blurred outer layer must not overflow the stack either.
+    let blurred = build_nested(
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        depth,
+        Some(rect_prim(9999, "leaf", [0.0, 0.0, 8.0, 8.0], [1.0; 4])),
+    );
+    let blur_hit = blurred.blame_pixel(2, 2);
+    assert!(!blur_hit.complete);
+    assert_eq!(blur_hit.unsupported.len(), 1);
+    assert_eq!(blur_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+    assert!(blurred.blame_pixel(40, 40).complete);
+
+    // Deeply nested cached layer with an explicit rect still flags IsolatedLayer on hit pixels.
+    let mut cached_leaf = layer_open(9998, NO_CLIP, 1.0, 0.0);
+    cached_leaf.rect = [0.0, 0.0, 8.0, 8.0];
+    cached_leaf.params[3] = 1.0;
+    let mut cached_prims = Vec::with_capacity(depth * 2 + 4);
+    cached_prims.push(layer_open(1, NO_CLIP, 0.5, 0.0));
+    for i in 0..depth {
+        cached_prims.push(layer_open(10 + i as u32, NO_CLIP, 1.0, 0.0));
+    }
+    cached_prims.push(cached_leaf);
+    cached_prims.push(layer_close(9998));
+    for i in (0..depth).rev() {
+        cached_prims.push(layer_close(10 + i as u32));
+    }
+    cached_prims.push(layer_close(1));
+    let cached_scene = Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives: cached_prims,
+        atlas: tiny_atlas(),
+    };
+    let cached_hit = cached_scene.blame_pixel(2, 2);
+    assert!(!cached_hit.complete);
+    assert_eq!(cached_hit.unsupported[0].reason, UnsupportedReason::IsolatedLayer);
+    assert!(cached_scene.blame_pixel(30, 30).complete);
+
+    // Deeply nested empty layers do not taint the pixel.
+    let empty = build_nested(layer_open(1, NO_CLIP, 0.5, 0.0), depth, None);
+    assert!(empty.blame_pixel(2, 2).complete);
+}

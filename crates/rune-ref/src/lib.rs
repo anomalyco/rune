@@ -128,6 +128,7 @@ impl Frame {
             scene,
             0..scene.primitives.len(),
             layer::LayerCtx::root((self.width, self.height)),
+            0,
             false,
         );
     }
@@ -138,6 +139,7 @@ impl Frame {
         scene: &Scene,
         range: std::ops::Range<usize>,
         ctx: layer::LayerCtx,
+        depth: usize,
         additive: bool,
     ) {
         let (mut cursor, end) = (range.start, range.end);
@@ -148,6 +150,10 @@ impl Frame {
             let p = &scene.primitives[cursor];
             if p.params[1] == 8.0 {
                 let close = layer::find_layer_close(&scene.primitives, cursor, end);
+                if depth >= MAX_LAYER_DEPTH {
+                    cursor = close + 1;
+                    continue;
+                }
                 if layer::is_inline_layer(p, additive) {
                     let sub_scissor = if p.clip == NO_CLIP {
                         scissor
@@ -161,12 +167,14 @@ impl Frame {
                             scene,
                             cursor + 1..close,
                             ctx.inline_child(p.clip),
+                            depth + 1,
                             false,
                         );
                     }
                 } else if p.fill[3] > 0.0 {
-                    let scope = layer::plan_scope(&scene.primitives, cursor, close, ctx);
-                    if let Some(([lx, ly, rx, ry], lw, lh)) = checked_layer_target(&scope) {
+                    if let Some(scope) = layer::plan_scope(&scene.primitives, cursor, close, ctx, depth)
+                        && let Some(([lx, ly, rx, ry], lw, lh)) = checked_layer_target(&scope)
+                    {
                         let len = lw as usize * lh as usize;
                         // Isolated layers accumulate in linear float (matching GPU Rgba16Float);
                         // PlusLighter blends children additively inside and saturates before compositing.
@@ -184,6 +192,7 @@ impl Frame {
                             scene,
                             cursor + 1..close,
                             scope.child_ctx,
+                            depth + 1,
                             layer_additive,
                         );
                         let perspective = layer::layer_perspective(p);
