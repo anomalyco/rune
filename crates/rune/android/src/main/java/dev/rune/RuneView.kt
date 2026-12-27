@@ -2322,12 +2322,19 @@ open class RuneView @JvmOverloads constructor(
     }
 
     /**
-     * Called by Rust (via JNI) to open an `http:`, `https:`, or `mailto:` link using
+     * Called by Rust (via JNI) to open an `http:`, `https:`, `mailto:`, `tel:`, or `sms:` link
+     * using `Intent.ACTION_DIAL` (`tel:`), `Intent.ACTION_SENDTO` (`sms:`), or
      * `Intent.ACTION_VIEW`. Returns `null` on success, or an error string when no app handles
      * the link or the launch fails.
      */
     fun openUrl(url: String): String? {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val uri = Uri.parse(url)
+        val action = when (uri.scheme?.lowercase(java.util.Locale.ROOT)) {
+            "tel" -> Intent.ACTION_DIAL
+            "sms" -> Intent.ACTION_SENDTO
+            else -> Intent.ACTION_VIEW
+        }
+        val intent = Intent(action, uri)
         val target = findActivity(context)
         if (target == null) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -109,7 +109,7 @@ impl ImageMenu {
     }
 
     /// Source URL offered by **Copy Image Address** (shown only when valid under
-    /// `http:`, `https:` or `mailto:`, matching Rune's link menu) and used to infer a
+    /// `http:` or `https:`) and used to infer a
     /// filename when [`Self::file_name`] and [`Self::save_path`] are unset. An empty string
     /// clears it.
     pub fn address(mut self, url: impl Into<String>) -> Self {
@@ -118,10 +118,11 @@ impl ImageMenu {
         self
     }
 
-    /// Validated address eligible for **Copy Image Address** (`http:`, `https:`, `mailto:`).
+    /// Validated address eligible for **Copy Image Address** (`http:` or `https:`).
     #[doc(hidden)] pub fn valid_address(&self) -> Option<&str> {
         let raw = self.address.as_deref()?;
-        crate::open_url::check(raw).is_ok().then(|| raw.trim())
+        let checked = crate::open_url::check(raw).ok()?;
+        (checked.starts_with("http://") || checked.starts_with("https://")).then(|| raw.trim())
     }
 
     /// Pure menu state derived in O(1) from `self` without touching the filesystem or encoding.

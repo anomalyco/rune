@@ -67,6 +67,8 @@ fn is_inline_url(url: &str) -> bool {
     url.starts_with("http://")
         || url.starts_with("https://")
         || url.starts_with("mailto:")
+        || url.starts_with("tel:")
+        || url.starts_with("sms:")
         || url.starts_with('/')
         || url.starts_with("./")
         || url.starts_with("../")

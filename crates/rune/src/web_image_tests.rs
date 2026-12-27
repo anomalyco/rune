@@ -29,6 +29,8 @@ fn url_validation_allows_http_https_relative_and_rejects_unsafe_schemes() {
         "   ",
         "javascript:alert(1)",
         "mailto:user@example.com",
+        "tel:+14155550101",
+        "sms:+14155550101?body=hi",
         "file:///etc/passwd",
         "data:image/png;base64,AAAA",
         "//evil.example.com/x.png",
