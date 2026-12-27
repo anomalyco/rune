@@ -167,8 +167,14 @@ pub(super) enum Act {
     EnsureFx(f32),
     /// Run `prop::PRESENCE` to its target.
     Run { target: f32, anim: Anim },
+    /// Run `prop::PRESENCE` to its target, scaling any inherited velocity by `vel_scale` after
+    /// re-solving its `(at0, at1)` look pair.
+    RunScaled { target: f32, anim: Anim, vel_scale: f32 },
     /// Run `prop::PRESENCE_OPACITY` to its target.
     RunFx { target: f32, anim: Anim },
+    /// Run `prop::PRESENCE_OPACITY` to its target, scaling any inherited velocity by `vel_scale`
+    /// after re-solving its `(at0, at1)` look pair.
+    RunFxScaled { target: f32, anim: Anim, vel_scale: f32 },
     /// The node presents again.
     Dirty,
     /// Its transform pivots here (a removal that scales).
@@ -222,6 +228,43 @@ impl IntoIterator for Acts {
     }
 }
 
+/// Computes the velocity multiplier for a presence track whose `(at0, at1)` look pair changed from
+/// `(old0, old1)` to `(new0, new1)` across `lanes`.
+///
+/// Re-solving an endpoint by dividing by a small `p` or `1 - p` stretches one unit of presence in
+/// screen space (and flips its sign for asymmetric transitions like `push` and `slide`). Taking
+/// the smallest-magnitude `d_old / d_new` ratio (clamped to `[-1, 1]`, and `0` when active lanes
+/// disagree in sign) preserves screen-space velocity on matching lanes without letting any lane
+/// overshoot backward or spike in speed.
+fn velocity_scale_lanes(old0: &Fx, old1: &Fx, new0: &Fx, new1: &Fx, lanes: &[usize]) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for &k in lanes {
+        let d_new = new1[k] - new0[k];
+        if !d_new.is_finite() || d_new.abs() <= 1e-6 {
+            continue;
+        }
+        let d_old = old1[k] - old0[k];
+        let r = d_old / d_new;
+        if !r.is_finite() {
+            return Some(0.0);
+        }
+        let r = r.clamp(-1.0, 1.0);
+        best = Some(match best {
+            None => r,
+            Some(prev) if prev * r < 0.0 => 0.0,
+            Some(prev) if r.abs() < prev.abs() => r,
+            Some(prev) => prev,
+        });
+    }
+    best
+}
+
+fn spatial_velocity_scale(old0: &Fx, old1: &Fx, new0: &Fx, new1: &Fx, shared_fx: bool) -> f32 {
+    velocity_scale_lanes(old0, old1, new0, new1, &SPATIAL_LANES)
+        .or_else(|| shared_fx.then(|| velocity_scale_lanes(old0, old1, new0, new1, &EFFECTS_LANES)).flatten())
+        .unwrap_or(1.0)
+}
+
 /// Moves `state` one event on, bumping `generation` where a new exit begins, and returns what the
 /// scene should do about it.
 pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> Acts {
@@ -267,11 +310,21 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                     at0[10] = 1.0;
                 }
             }
+            let vel_scale = if p > 0.001 {
+                spatial_velocity_scale(&old0, &old1, &at0, &FX_ID, fx_entrance.is_none())
+            } else {
+                1.0
+            };
             *generation += 1;
             *state = Entering { at0, at1: FX_ID };
-            acts.extend([Act::Dirty, Act::Run { target: 1.0, anim: entrance }]);
+            acts.extend([Act::Dirty, Act::RunScaled { target: 1.0, anim: entrance, vel_scale }]);
             if let Some(fx) = fx_entrance {
-                acts.extend([Act::EnsureFx(p_fx), Act::RunFx { target: 1.0, anim: fx }]);
+                let vel_scale_fx = if p_fx > 0.001 {
+                    velocity_scale_lanes(&old0, &old1, &at0, &FX_ID, &EFFECTS_LANES).unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                acts.extend([Act::EnsureFx(p_fx), Act::RunFxScaled { target: 1.0, anim: fx, vel_scale: vel_scale_fx }]);
             }
             let base = entrance.curve.logical_duration();
             let seconds = fx_entrance.map_or(base, |fx| base.max(fx.curve.logical_duration()));
@@ -359,17 +412,21 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
             acts.push(Act::Dirty);
             if unplayed {
                 acts.push(Act::Land(1.0));
+                acts.push(Act::Run { target: 0.0, anim: exit });
             } else {
+                let vel_scale = spatial_velocity_scale(&old0, &old1, &target, &at1, fx_exit.is_none());
                 acts.push(Act::Ensure);
+                acts.push(Act::RunScaled { target: 0.0, anim: exit, vel_scale });
             }
-            acts.push(Act::Run { target: 0.0, anim: exit });
             if let Some(fx) = fx_exit {
                 if unplayed_fx {
                     acts.push(Act::LandFx(1.0));
+                    acts.push(Act::RunFx { target: 0.0, anim: fx });
                 } else {
+                    let vel_scale_fx = velocity_scale_lanes(&old0, &old1, &target, &at1, &EFFECTS_LANES).unwrap_or(1.0);
                     acts.push(Act::EnsureFx(p_fx));
+                    acts.push(Act::RunFxScaled { target: 0.0, anim: fx, vel_scale: vel_scale_fx });
                 }
-                acts.push(Act::RunFx { target: 0.0, anim: fx });
             }
             let base = exit.curve.logical_duration();
             let seconds = fx_exit.map_or(base, |fx| base.max(fx.curve.logical_duration()));

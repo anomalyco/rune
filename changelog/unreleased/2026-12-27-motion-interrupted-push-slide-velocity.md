@@ -1,0 +1,1 @@
+- **Motion: stop interrupted `push` and `slide` entrances from shooting backward (#12012).** Rescale inherited presence-track velocity when `Event::Exit` or `Event::Revive` re-solves an element's `(at0, at1)` transition look pair, keeping screen-space speed bounded and direction-consistent across asymmetric transitions while leaving symmetric transitions unchanged.
