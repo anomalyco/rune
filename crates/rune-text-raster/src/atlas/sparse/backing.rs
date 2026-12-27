@@ -344,30 +344,56 @@ impl Atlas {
     }
 
     pub fn write_bordered_pixels_inner(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
-        let (page, ax, ay, side) = (usize::from(slot.page), u32::from(slot.x), u32::from(slot.y), px + 2);
+        let (Some(side), Some(need)) = (px.checked_add(2), (px as usize).checked_mul(px as usize)) else {
+            return;
+        };
+        if cov.len() < need {
+            return;
+        }
+        let (page, ax, ay) = (usize::from(slot.page), u32::from(slot.x), u32::from(slot.y));
+        let (Some(x0_u32), Some(y0)) = (ax.checked_sub(1), ay.checked_sub(1)) else {
+            return;
+        };
+        let (Some(x1_u32), Some(y1)) = (
+            ax.checked_add(side).and_then(|v| v.checked_add(1)),
+            ay.checked_add(side).and_then(|v| v.checked_add(1)),
+        ) else {
+            return;
+        };
+        if x1_u32 > ATLAS_SIZE || y1 > ATLAS_SIZE {
+            return;
+        }
         let gpu = self.backing == AtlasBacking::Gpu;
         let (data, dirty, dirty_rect, sparse) = if page == 0 {
             (&mut self.data, &mut self.dirty, &mut self.dirty_rect, &mut self.sparse)
         } else {
-            let p = &mut self.pages[page - 1];
+            let Some(p) = self.pages.get_mut(page - 1) else {
+                return;
+            };
             (&mut p.data, &mut p.dirty, &mut p.dirty_rect, &mut p.sparse)
         };
-        let (y0, y1) = (ay - 1, ay + side + 1);
         if gpu && !sparse.external_data && data.is_empty() {
-            sparse.update_bordered(ax, ay, px, cov);
+            sparse.update_bordered(ax, ay, px, &cov[..need]);
             *dirty = union_rows(*dirty, Some((y0, y1)));
             self.bump_page_rev(page);
             self.sync_gauge();
             return;
         }
-        let x0 = (ax - 1) as usize;
-        let x1 = (ax + side + 1) as usize;
-        for gy in [ay - 1, ay, ay + px + 1, ay + side] {
+        let Some(need_bytes) = (y1 as usize).checked_mul(ATLAS_SIZE as usize) else {
+            return;
+        };
+        if data.len() < need_bytes {
+            return;
+        }
+        let (x0, x1) = (x0_u32 as usize, x1_u32 as usize);
+        for gy in [y0, ay, ay + px + 1, ay + side] {
             let row_start = gy as usize * ATLAS_SIZE as usize;
             data[row_start + x0..row_start + x1].fill(0);
         }
+        let px_usize = px as usize;
         for row in 0..px {
-            let src = &cov[(row * px) as usize..((row + 1) * px) as usize];
+            let r = row as usize;
+            let src = &cov[r * px_usize..(r + 1) * px_usize];
             let line = (ay + 1 + row) as usize * ATLAS_SIZE as usize;
             data[line + x0] = 0;
             data[line + ax as usize] = 0;
