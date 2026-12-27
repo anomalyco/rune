@@ -188,7 +188,9 @@ pub(super) fn push_span_line_height_modes(
         match mode {
             LineHeightMode::Relative => {
                 arena.push(range.clone(), Prop::LineHeight(LineHeight::Absolute(abs_px)));
-                for rr in resized_ranges {
+                let first = resized_ranges.partition_point(|rr| rr.end <= range.start);
+                for rr in &resized_ranges[first..] {
+                    if rr.start >= range.end { break; }
                     let lo = rr.start.max(range.start);
                     let hi = rr.end.min(range.end);
                     if lo < hi {

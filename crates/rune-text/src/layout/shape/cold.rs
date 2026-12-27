@@ -508,7 +508,6 @@ impl TextSystem {
         let emoji = emoji_slot.as_slice();
         let check_mono = !mono_spans.is_empty();
         let check_spans = !scratch.resolved_styles.families.is_empty();
-        let text_len = text.len();
         let mut extra_stacks: Vec<rich::ExtraEmojiStack> = Vec::new();
         let mut extra_routed: Vec<(Range<usize>, usize)> = Vec::new();
         let mut span_cache: Vec<Option<Option<usize>>> = Vec::new();
@@ -518,35 +517,38 @@ impl TextSystem {
         let slot = (self.sans.as_str(), self.mono.as_str());
         let routes = &scratch.routes;
         let resolved_families = &scratch.resolved_styles.families;
+        let family_style_indices = &scratch.resolved_styles.family_style_indices;
+        let families_disjoint = check_spans
+            && resolved_families.windows(2).all(|w| w[0].0.end <= w[1].0.start);
         let stacks = &mut scratch.stacks;
         let stack_primary_lens = &mut scratch.stack_primary_lens;
         let routed = &mut scratch.routed;
 
         let mut push_sub = |sub: Range<usize>| {
-            if check_spans
-                && let Some((span_idx, (span_range, span_stack))) = resolved_families
+            let span_hit = if !check_spans {
+                None
+            } else if families_disjoint {
+                let idx = resolved_families.partition_point(|(r, _)| r.end <= sub.start);
+                resolved_families
+                    .get(idx)
+                    .filter(|(r, _)| r.start <= sub.start)
+                    .map(|entry| (idx, entry))
+            } else {
+                resolved_families
                     .iter()
                     .enumerate()
                     .rfind(|(_, (r, _))| r.start <= sub.start && sub.start < r.end)
-            {
+            };
+            if let Some((span_idx, (_, span_stack))) = span_hit {
                 if span_cache.is_empty() {
                     span_cache.resize(resolved_families.len(), None);
                 }
                 let cached = match span_cache[span_idx] {
                     Some(hit) => hit,
                     None => {
-                        let span_fam = flat_styles
-                            .iter()
-                            .rev()
-                            .find(|s| {
-                                let rs = (s.start() as usize).min(text_len);
-                                let re = (s.end() as usize).min(text_len);
-                                s.span_family().is_some()
-                                    && rs < re
-                                    && text.is_char_boundary(rs)
-                                    && text.is_char_boundary(re)
-                                    && (rs..re) == *span_range
-                            })
+                        let span_fam = family_style_indices
+                            .get(span_idx)
+                            .and_then(|&si| flat_styles.get(si))
                             .and_then(crate::SpanStyle::span_family);
                         let span_selected = match span_fam {
                             Some(fam) => font_state.selected_color_family_names_for_span(slot, fam),
@@ -620,7 +622,7 @@ impl TextSystem {
                 push_sub(range.clone());
                 continue;
             }
-            collect_emoji_route_cuts(text, range, mono_spans, resolved_families, &mut cuts);
+            collect_emoji_route_cuts(text, range, mono_spans, resolved_families, families_disjoint, &mut cuts);
             if cuts.is_empty() {
                 push_sub(range.clone());
                 continue;
@@ -675,10 +677,19 @@ fn collect_emoji_route_cuts(
     range: &Range<usize>,
     mono_spans: &SpanMap<()>,
     resolved_families: &[(Range<usize>, crate::layout::shape_styles::FamilyStack)],
+    families_disjoint: bool,
     cuts: &mut Vec<usize>,
 ) {
     cuts.clear();
-    for (r, _) in resolved_families {
+    let first = if families_disjoint {
+        resolved_families.partition_point(|(r, _)| r.end <= range.start)
+    } else {
+        0
+    };
+    for (r, _) in &resolved_families[first..] {
+        if families_disjoint && r.start >= range.end {
+            break;
+        }
         if r.start < range.end && range.start < r.end {
             if r.start > range.start {
                 cuts.push(r.start);
