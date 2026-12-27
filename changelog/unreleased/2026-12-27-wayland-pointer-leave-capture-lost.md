@@ -1,0 +1,1 @@
+- Wayland: losing pointer focus (`wl_pointer.leave`, an unannounced focus switch on `enter`, or seat pointer teardown) while a mouse button is held now clears tracked buttons and emits `WindowEvent::CaptureLost` so active drags cancel cleanly instead of staying stuck open. Fixes #11907.

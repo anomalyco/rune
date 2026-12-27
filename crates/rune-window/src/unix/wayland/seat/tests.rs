@@ -21,7 +21,10 @@ use super::keyboard::{
     enter_modifiers_update, evdev_to_xkb_keycode, keymap_modifiers_update,
     should_clear_keyboard_focus,
 };
-use super::pointer::{should_clear_pointer_surface, wayland_button_to_mouse};
+use super::pointer::{
+    record_pointer_button, should_clear_pointer_surface, take_held_pointer_buttons,
+    wayland_button_to_mouse,
+};
 
 #[test]
 fn checked_shm_layout_rejects_non_positive_overflow_and_short_buffers() {
@@ -238,4 +241,25 @@ fn keyboard_modifier_sync_across_leave_enter_and_keymap_reload() {
     assert!(pending);
     assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
     assert!(!pending);
+}
+
+#[test]
+fn held_pointer_buttons_track_and_drain_on_capture_loss() {
+    let mut held = Vec::new();
+    assert!(!take_held_pointer_buttons(&mut held));
+
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x111, true);
+    assert_eq!(held, vec![0x110, 0x111]);
+
+    record_pointer_button(&mut held, 0x110, false);
+    assert_eq!(held, vec![0x111]);
+    assert!(take_held_pointer_buttons(&mut held));
+    assert!(held.is_empty());
+    assert!(!take_held_pointer_buttons(&mut held));
+
+    record_pointer_button(&mut held, 0x110, true);
+    record_pointer_button(&mut held, 0x110, false);
+    assert!(!take_held_pointer_buttons(&mut held));
 }

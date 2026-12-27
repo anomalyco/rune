@@ -62,6 +62,7 @@ pub(crate) struct PointerState {
     pub(crate) position: LogicalPosition<f64>,
     pub(crate) latest_enter_serial: Option<u32>,
     pub(crate) latest_button_serial: u32,
+    pub(crate) held_buttons: Vec<u32>,
     pub(crate) pending_axis: PendingAxisFrame,
     pub(crate) has_pending_axis: bool,
     pub(crate) scroll_phase: TouchPhase,
@@ -87,15 +88,25 @@ impl PointerState {
             position: LogicalPosition::new(0.0, 0.0),
             latest_enter_serial: None,
             latest_button_serial: 0,
+            held_buttons: Vec::new(),
             pending_axis: PendingAxisFrame::default(),
             has_pending_axis: false,
             scroll_phase: TouchPhase::Ended,
         }
     }
 
+    pub(crate) fn record_button(&mut self, button: u32, pressed: bool) {
+        record_pointer_button(&mut self.held_buttons, button, pressed);
+    }
+
+    pub(crate) fn take_held_buttons(&mut self) -> bool {
+        take_held_pointer_buttons(&mut self.held_buttons)
+    }
+
     pub(crate) fn clear_surface_focus(&mut self) -> Option<WindowId> {
         let prev = self.surface.take();
         self.latest_enter_serial = None;
+        self.held_buttons.clear();
         self.scroll_phase = TouchPhase::Ended;
         self.pending_axis = PendingAxisFrame::default();
         self.has_pending_axis = false;
@@ -132,6 +143,26 @@ pub(crate) fn should_clear_pointer_surface(
     current_still_open: bool,
 ) -> bool {
     current.is_some_and(|id| id == leaving || !current_still_open)
+}
+
+/// Updates the set of pointer button codes currently held on the focused Wayland surface.
+#[inline]
+pub(crate) fn record_pointer_button(held: &mut Vec<u32>, button: u32, pressed: bool) {
+    if pressed {
+        if !held.contains(&button) {
+            held.push(button);
+        }
+    } else {
+        held.retain(|&b| b != button);
+    }
+}
+
+/// Clears tracked held pointer buttons and returns whether any button was still down.
+#[inline]
+pub(crate) fn take_held_pointer_buttons(held: &mut Vec<u32>) -> bool {
+    let had = !held.is_empty();
+    held.clear();
+    had
 }
 
 /// Maps a Linux `input-event-codes.h` pointer button code to [`MouseButton`], mapping both the
@@ -214,9 +245,18 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     .and_then(|p| p.surface);
                 if let Some(prev_id) = prev_surface
                     && prev_id != window_id
-                    && let Some(prev_win) = state.windows.get(&prev_id)
                 {
-                    prev_win.lock().unwrap().pointer_left(proxy);
+                    let lost_capture = state
+                        .seats
+                        .get_mut(&seat_id)
+                        .and_then(|s| s.pointer.as_mut())
+                        .is_some_and(PointerState::take_held_buttons);
+                    if let Some(prev_win) = state.windows.get(&prev_id) {
+                        prev_win.lock().unwrap().pointer_left(proxy);
+                        if lost_capture {
+                            state.events_sink.push_window_event(WindowEvent::CaptureLost, prev_id);
+                        }
+                    }
                 }
                 let Some(win) = state.windows.get(&window_id).cloned() else {
                     if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut())
@@ -280,18 +320,20 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     state.serial_tracker.lock().unwrap().on_pointer_leave(seat_name, surface.id().protocol_id());
                 }
                 let window_id = make_window_id(&surface);
-                let cleared = if let Some(ptr) =
+                let (cleared, lost_capture) = if let Some(ptr) =
                     state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut())
                 {
                     let current_still_open =
                         ptr.surface.is_some_and(|id| state.windows.contains_key(&id));
                     if should_clear_pointer_surface(ptr.surface, window_id, current_still_open) {
-                        ptr.clear_surface_focus()
+                        let had_held = ptr.take_held_buttons();
+                        let prev = ptr.clear_surface_focus();
+                        (prev, had_held && prev == Some(window_id))
                     } else {
-                        None
+                        (None, false)
                     }
                 } else {
-                    None
+                    (None, false)
                 };
                 if let Some(win) = state.windows.get(&window_id) {
                     let was_entered = {
@@ -301,6 +343,11 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                         st.entered_pointers.len() != before
                     };
                     if was_entered || cleared == Some(window_id) {
+                        // Wayland keeps an implicit grab while a button is held, so a leave with a
+                        // button still down means the grab is gone and no release will follow.
+                        if lost_capture {
+                            state.events_sink.push_window_event(WindowEvent::CaptureLost, window_id);
+                        }
                         state.events_sink.push_window_event(
                             WindowEvent::CursorLeft { device_id: WAYLAND_DEVICE_ID },
                             window_id,
@@ -363,6 +410,9 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     ButtonState::Released => ElementState::Released,
                     _ => return,
                 };
+                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
+                    ptr.record_button(button, pressed);
+                }
                 if let Some((position, scale)) = resync_move {
                     state.events_sink.push_window_event(
                         WindowEvent::CursorMoved {
