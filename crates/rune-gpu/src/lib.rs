@@ -140,8 +140,8 @@ pub use builtin_spv::{
     register_builtin_spv_library, register_effects_spv_library, register_uber_spv_library,
 };
 pub use compact_wide_color::{
-    CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
-    texture_compact_wide_color,
+    CompactWideColorFormat, set_surface_compact_wide_color, set_surface_pass_through_color_space,
+    surface_compact_wide_color, texture_compact_wide_color,
 };
 pub use bundle::{
     RenderBundle, RenderBundleDepthStencil, RenderBundleDescriptor, RenderBundleEncoder,

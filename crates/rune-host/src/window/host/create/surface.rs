@@ -268,12 +268,16 @@ impl Host {
         let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, retain_large_damage, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
         let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            let mut wl_color = None;
             let (config, launch_drawables) = configure_surface(
                 gpu, surface, size, &params, "the GPU adapter can't present to this window",
                 |config, translucent| {
                     #[cfg(target_os = "macos")]
                     let launch_drawables = LaunchDrawables::cap(config);
                     set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+                    { wl_color = crate::window::surface::wayland_color::prepare_surface_color(&window, surface, &gpu.adapter, config); }
                     #[cfg(target_os = "macos")]
                     return Ok(launch_drawables);
                     #[cfg(not(target_os = "macos"))]
@@ -282,6 +286,8 @@ impl Host {
                 || "the new GPU surface refused its configuration".to_owned(),
             )?;
             let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            crate::window::surface::wayland_color::finish_surface_color(&window, wl_color);
             Ok((config, launch_drawables, renderer))
         };
         #[cfg(target_os = "macos")]

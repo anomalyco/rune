@@ -65,3 +65,21 @@ pub fn texture_compact_wide_color(texture: &crate::Texture) -> Option<CompactWid
         None
     }
 }
+
+/// Opts a native Vulkan surface into (or out of) `VK_COLOR_SPACE_PASS_THROUGH_EXT` for
+/// extended-range sRGB (`ExtendedSrgbLinear` / `ExtendedSrgb`) swapchains on the next
+/// `Surface::configure`, letting the windowing host tag the surface directly (for example via
+/// Wayland `wp_color_management_v1`) while keeping `SurfaceConfiguration::color_space` as the
+/// semantic encoding. Returns `true` on the native Vulkan backend and `false` elsewhere.
+#[cfg_attr(
+    not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))),
+    allow(unused_variables)
+)]
+pub fn set_surface_pass_through_color_space(surface: &crate::Surface<'_>, enabled: bool) -> bool {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+    return surface.with_raw(|s| s.set_pass_through_color_space(enabled)).is_some();
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))))]
+    {
+        false
+    }
+}

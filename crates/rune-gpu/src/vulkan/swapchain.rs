@@ -22,10 +22,10 @@ pub use self::policy::{
     PresentRects, PresentRectsMode, clamp_present_rect, compute_swapchain_extent_for,
     select_pre_transform, select_present_mode,
 };
-pub(crate) use self::policy::{ActiveSwapchainConfig, acquire_requires_recreate, compute_swapchain_extent, present_requires_recreate, resolve_swapchain_view_formats};
+pub(crate) use self::policy::{ActiveSwapchainConfig, acquire_requires_recreate, compute_swapchain_extent, present_requires_recreate, resolve_swapchain_view_formats, uses_pass_through_color_space, vk_color_space_to_flags};
 use self::policy::{
-    acquired_image_layout, mark_presented_image, normalize_suboptimal, plan_swapchain_create,
-    take_presented_image,
+    acquired_image_layout, mark_presented_image, normalize_suboptimal,
+    plan_swapchain_create_with_pass_through, take_presented_image,
 };
 
 pub(crate) struct BinarySemSlot {
@@ -380,7 +380,7 @@ impl VulkanSwapchain {
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
         let Some(mut plan) =
-            plan_swapchain_create(surface, config, &caps, &formats, &modes, supports_mutable, surface_handle.is_wayland && device.has_incremental_present, old_handle)?
+            plan_swapchain_create_with_pass_through(surface, config, &caps, &formats, &modes, supports_mutable, surface_handle.is_wayland && device.has_incremental_present, surface_handle.pass_through_color_space.load(Ordering::Acquire), old_handle)?
         else {
             return Ok(None);
         };

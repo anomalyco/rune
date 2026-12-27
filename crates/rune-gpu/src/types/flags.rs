@@ -353,6 +353,7 @@ rune_alloc::bitflags! {
         const BT2100_HLG = 1 << 4;
         const EXTENDED_SRGB = 1 << 5;
         const EXTENDED_DISPLAY_P3 = 1 << 6;
+        const PASS_THROUGH = 1 << 7;
     }
 }
 

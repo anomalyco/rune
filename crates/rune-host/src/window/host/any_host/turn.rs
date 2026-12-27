@@ -494,6 +494,7 @@ impl Host {
         {
             self.flush_deferred_open_urls(Some(event_loop));
             self.poll_wayland_backdrop();
+            self.poll_wayland_color();
             self.poll_wayland_activation(event_loop, crate::time::now());
             self.poll_native_view_focus_and_redraw();
         }
