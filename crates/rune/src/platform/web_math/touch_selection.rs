@@ -62,6 +62,13 @@ impl WebTouchSelectionState {
         self.dragging.is_some()
     }
 
+    /// Whether the active selection was started or manipulated via touch.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_touch_owned(&self) -> bool {
+        self.touch_owned || self.dragging.is_some()
+    }
+
     /// Whether [`Self::sync`] needs any selection snapshot or kind from `RuntimeCore`.
     #[inline]
     pub(crate) fn needs_snapshot(&self, touch_select_active: bool) -> bool {
