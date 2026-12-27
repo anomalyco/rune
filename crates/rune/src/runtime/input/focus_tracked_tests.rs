@@ -547,6 +547,40 @@ fn two_fields_over_one_editor_keep_focus_and_hide_unfocused_caret() {
 }
 
 #[test]
+fn explicit_focus_beats_tree_order_for_shared_editor_initial_focus() {
+    #[derive(Default)]
+    struct Form {
+        text: TextEdit,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let field = |key: &str| {
+            text_input(&s.text, TextStyle::new(14.0, 400.0))
+                .key(key)
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut Form| &mut s.text)
+        };
+        col()
+            .key("root")
+            .size(240.0, 200.0)
+            .child(field("first"))
+            .child(field("second"))
+    }
+    let mut rt = Runtime::new(Form::default(), view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.text.focused = true;
+        tx.focus("second", false);
+    });
+    rt.frame(0.0);
+    assert!(rt.kbd.focus.path().is_some_and(|p| p.ends_with("/second")));
+    assert!(rt.state.text.focused);
+    let first_focused = rt.node("root/first")
+        .and_then(|n| n.input.as_deref())
+        .is_some_and(|i| i.edit.focused);
+    assert!(!first_focused, "unfocused sibling must not paint as focused");
+}
+
+#[test]
 fn unfocused_sync_and_unmount_preserve_ime_composition_and_reset_ime() {
     struct App {
         composer: TextEdit,
