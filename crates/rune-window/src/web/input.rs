@@ -223,6 +223,13 @@ pub(crate) fn wheel_delta(window: &Window, event: &WheelEvent) -> Option<MouseSc
     }
 }
 
+fn wheel_inverted(event: &WheelEvent) -> Option<bool> {
+    thread_local! {
+        static KEY: JsValue = JsValue::from_str("webkitDirectionInvertedFromDevice");
+    }
+    KEY.with(|key| js_sys::Reflect::get(event.as_ref(), key).ok()?.as_bool())
+}
+
 struct ModifierAtoms {
     caps_lock: JsValue,
     num_lock: JsValue,
@@ -558,7 +565,7 @@ impl CanvasInputListeners {
                     if prevent.get() { e.prevent_default(); }
                     sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
                     if let Some(delta) = wheel_delta(&window, &e) {
-                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown });
+                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: wheel_inverted(&e) });
                     }
                 }
             }),

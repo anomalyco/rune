@@ -125,6 +125,7 @@ fn force_normalization_and_event_variants() {
         delta: MouseScrollDelta::LineDelta(0.0, -3.0),
         phase: TouchPhase::Moved,
         source: MouseScrollSource::Wheel,
+        inverted: None,
     };
     assert!(matches!(wheel, WindowEvent::MouseWheel { .. }));
     assert_eq!(MouseButton::Other(4), MouseButton::Other(4));

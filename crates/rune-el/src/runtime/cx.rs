@@ -134,6 +134,7 @@ impl PrimaryPointer {
     #[doc(hidden)] pub system_languages: Option<Rc<[String]>>,
     pub system_hour_cycle: Option<crate::HourCycle>,
     #[doc(hidden)] pub system_reduced_motion: bool,
+    #[doc(hidden)] pub natural_scrolling: Option<bool>,
     pub double_click_interval: f64,
     #[doc(hidden)] pub pointer_locked: bool,
     pub window_focused: bool, pub window_focused_read: std::cell::Cell<bool>,
@@ -308,6 +309,7 @@ impl CxCore {
         system_increased_contrast -> bool => system_increased_contrast;
         system_reduced_transparency -> bool => system_reduced_transparency;
         system_reduced_motion -> bool => system_reduced_motion;
+        natural_scrolling -> Option<bool> => natural_scrolling;
         system_text_scale -> f32 => system_text_scale;
         large_content_viewer_enabled -> bool => large_content_viewer_enabled;
         pointer_locked -> bool => pointer_locked;
@@ -683,6 +685,10 @@ impl<S> Cx<S> {
         pub fn system_reduced_transparency() -> bool;
         /// The host's OS accessibility preference, independent of this commit's override.
         pub fn system_reduced_motion() -> bool;
+        /// Whether the OS's natural scrolling setting is on (`com.apple.swipescrolldirection` on
+        /// macOS, `None` where the platform does not expose it or headless unless set). A change
+        /// re-runs the view and its memos.
+        pub fn natural_scrolling() -> Option<bool>;
         /// The double-click interval (seconds) Rune uses to count consecutive presses
         /// ([`Tx::press_clicks`](crate::Tx::press_clicks), [`Drag::clicks`](crate::Drag::clicks))
         /// and trigger [`El::on_double_press`](crate::El::on_double_press): the OS setting on

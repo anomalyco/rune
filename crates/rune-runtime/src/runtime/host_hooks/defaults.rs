@@ -84,6 +84,7 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     button_shapes: || false,
     differentiate_without_color: || false,
     invert_colors: || false,
+    natural_scrolling: || None,
     has_rtl_keyboard_layout: || false,
     #[cfg(target_os = "windows")]
     win32_tablet_setting_gen: || 0,

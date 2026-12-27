@@ -76,6 +76,7 @@ mod defaults;
     #[doc(hidden)] pub button_shapes: fn() -> bool,
     #[doc(hidden)] pub differentiate_without_color: fn() -> bool,
     #[doc(hidden)] pub invert_colors: fn() -> bool,
+    #[doc(hidden)] pub natural_scrolling: fn() -> Option<bool>,
     #[doc(hidden)] pub has_rtl_keyboard_layout: fn() -> bool,
 
     // OS probes & browser history/URL.
@@ -407,6 +408,13 @@ pub fn reduced_transparency_preset() -> bool {
 #[doc(hidden)]
 pub fn text_scale_preset() -> Option<f32> {
     (platform().text_scale_preset)()
+}
+
+#[cfg(any(feature = "a11y-tree", test, feature = "test-helpers"))]
+#[inline]
+#[doc(hidden)]
+pub fn natural_scrolling() -> Option<bool> {
+    (platform().natural_scrolling)()
 }
 
 #[cfg(any(feature = "a11y-tree", test, feature = "test-helpers"))]

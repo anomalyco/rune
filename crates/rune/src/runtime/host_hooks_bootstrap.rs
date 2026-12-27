@@ -132,6 +132,7 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         button_shapes: crate::platform::preferences::button_shapes,
         differentiate_without_color: crate::platform::preferences::differentiate_without_color,
         invert_colors: crate::platform::preferences::invert_colors,
+        natural_scrolling: crate::platform::preferences::natural_scrolling,
         has_rtl_keyboard_layout: crate::platform::ime::has_rtl_keyboard_layout,
 
         #[cfg(target_os = "windows")]

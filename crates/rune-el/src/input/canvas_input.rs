@@ -125,6 +125,10 @@ pub struct WheelEvent {
     /// It came from a page-granularity wheel event (Windows
     /// `SPI_GETWHEELSCROLLLINES == WHEEL_PAGESCROLL` or browser `WheelEvent.DOM_DELTA_PAGE`).
     pub page: bool,
+    /// Whether the OS inverted this event's deltas from the device's physical movement (natural
+    /// scrolling): `NSEvent.isDirectionInvertedFromDevice` on macOS, Safari's
+    /// `webkitDirectionInvertedFromDevice` on the web, and `None` where the platform does not say.
+    pub inverted: Option<bool>,
     /// Timestamp of this wheel event in seconds on a steady clock, or `None` when constructed
     /// without an explicit timestamp before dispatch.
     ///
@@ -209,6 +213,9 @@ impl WheelEvent {
         /// assert!(!WheelEvent::new(0.0, -100.0).page);
         /// ```
         page: bool;
+        /// Sets whether the OS inverted this event's deltas from the device's movement
+        /// (`WheelEvent::inverted`, i.e. natural scrolling).
+        inverted: Option<bool>;
         /// Sets the event timestamp in seconds on a steady clock (`WheelEvent::time`).
         ///
         /// Leave `None` (the default) for the runtime to stamp the event on dispatch from the active

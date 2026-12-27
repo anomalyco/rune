@@ -106,6 +106,7 @@ impl<'a> SemanticHost<'a> {
         self.core
             .set_differentiate_without_color(crate::runtime::host_hooks::differentiate_without_color());
         self.core.set_invert_colors(crate::runtime::host_hooks::invert_colors());
+        self.core.set_natural_scrolling(crate::runtime::host_hooks::natural_scrolling());
         !was_dirty && self.core.commit.dirty
     }
 
