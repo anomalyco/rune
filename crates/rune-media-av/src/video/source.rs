@@ -2,15 +2,127 @@
 //! headers.
 
 use super::{Kind, Player, ThumbnailRequest};
+use crate::lock::lock;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+type CancelCallback = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct ReadCancelState {
+    next_id: u64,
+    waiters: Vec<(u64, CancelCallback)>,
+}
+
+#[derive(Default)]
+struct ReadCancelInner {
+    cancelled: AtomicBool,
+    state: Mutex<ReadCancelState>,
+}
+
+/// Per-read cancellation token passed to [`ByteStream::read_at_cancellable`].
+///
+/// A playback backend cancels the token when a seek, restart, or close supersedes an in-flight
+/// read. Each read gets its own token, so cancelling one player's read never interrupts another
+/// player reading a cloned [`MediaStream`].
+#[derive(Clone, Default)]
+pub struct ReadCancel {
+    inner: Arc<ReadCancelInner>,
+}
+
+impl ReadCancel {
+    /// Creates a new, uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether this read has been cancelled.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Marks this read as cancelled and runs every registered wake callback once.
+    ///
+    /// Callbacks run outside the token's internal lock. Calling `cancel` more than once is a no-op.
+    pub fn cancel(&self) {
+        let waiters = {
+            let mut state = lock(&self.inner.state);
+            if self.inner.cancelled.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            std::mem::take(&mut state.waiters)
+        };
+        for (_, callback) in waiters {
+            callback();
+        }
+    }
+
+    /// Registers `callback` to run when this token is cancelled, returning a guard that
+    /// unregisters it when dropped.
+    ///
+    /// If the token is already cancelled, `callback` runs inline before `on_cancel` returns, so
+    /// register before locking any mutex that `callback` also acquires. Keep `callback` minimal
+    /// (for example, notifying a `Condvar`); it may run while a seek or close is in progress and
+    /// must not call back into [`Player`].
+    pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) -> ReadCancelGuard {
+        self.on_cancel_boxed(Box::new(callback))
+    }
+
+    fn on_cancel_boxed(&self, callback: CancelCallback) -> ReadCancelGuard {
+        if self.is_cancelled() {
+            callback();
+            return ReadCancelGuard { inner: None, id: 0 };
+        }
+        let id = {
+            let mut state = lock(&self.inner.state);
+            if self.inner.cancelled.load(Ordering::Acquire) {
+                drop(state);
+                callback();
+                return ReadCancelGuard { inner: None, id: 0 };
+            }
+            let id = state.next_id;
+            state.next_id = id.wrapping_add(1);
+            state.waiters.push((id, callback));
+            id
+        };
+        ReadCancelGuard { inner: Some(Arc::clone(&self.inner)), id }
+    }
+}
+
+impl std::fmt::Debug for ReadCancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadCancel").field("cancelled", &self.is_cancelled()).finish()
+    }
+}
+
+/// Guard returned by [`ReadCancel::on_cancel`] that removes the registered callback on drop.
+pub struct ReadCancelGuard {
+    inner: Option<Arc<ReadCancelInner>>,
+    id: u64,
+}
+
+impl Drop for ReadCancelGuard {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else { return };
+        let mut state = lock(&inner.state);
+        state.waiters.retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl std::fmt::Debug for ReadCancelGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadCancelGuard").field("active", &self.inner.is_some()).finish()
+    }
+}
 
 /// A random-access, read-only byte stream for in-memory or container-embedded media.
 ///
 /// Implementations can borrow bytes that already exist (a decoded asset, a container
-/// sub-resource) or synthesize them; Rune asks only for ranges it needs.
+/// sub-resource), synthesize them, or wait for a progressive download; Rune asks only for ranges
+/// it needs.
 pub trait ByteStream: Send + Sync {
     /// Total byte length of the media stream.
     fn len(&self) -> u64;
@@ -28,7 +140,30 @@ pub trait ByteStream: Send + Sync {
     fn ext(&self) -> &str;
 
     /// Reads up to `dst.len()` bytes starting at `offset`. Returns 0 at or past EOF.
+    ///
+    /// Implementations may block while waiting for bytes to arrive (for example, a progressive
+    /// download). Without overriding [`read_at_cancellable`](Self::read_at_cancellable), a
+    /// blocked read delays pending seeks and player close until it returns.
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize>;
+
+    /// Reads up to `dst.len()` bytes starting at `offset`, returning
+    /// [`io::ErrorKind::Interrupted`] if `cancel` fires while waiting for bytes.
+    ///
+    /// Backends that support read cancellation (currently Android) treat an
+    /// [`io::ErrorKind::Interrupted`] result when `cancel.is_cancelled()` as a signal to handle a
+    /// pending seek, restart, or close — never as EOF or a playback failure. The default
+    /// implementation checks `cancel` and delegates to [`read_at`](Self::read_at).
+    fn read_at_cancellable(
+        &self,
+        offset: u64,
+        dst: &mut [u8],
+        cancel: &ReadCancel,
+    ) -> io::Result<usize> {
+        if cancel.is_cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        self.read_at(offset, dst)
+    }
 }
 
 /// A cheap, cloneable handle to a [`ByteStream`], for [`MediaSource::Stream`].
@@ -91,6 +226,18 @@ impl MediaStream {
     /// Reads up to `dst.len()` bytes starting at `offset`, returning 0 at or past EOF.
     pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
         self.stream.read_at(offset, dst)
+    }
+
+    /// Reads up to `dst.len()` bytes starting at `offset`, aborting with
+    /// [`io::ErrorKind::Interrupted`] when `cancel` fires (see
+    /// [`ByteStream::read_at_cancellable`]).
+    pub fn read_at_cancellable(
+        &self,
+        offset: u64,
+        dst: &mut [u8],
+        cancel: &ReadCancel,
+    ) -> io::Result<usize> {
+        self.stream.read_at_cancellable(offset, dst, cancel)
     }
 
     /// The whole stream.

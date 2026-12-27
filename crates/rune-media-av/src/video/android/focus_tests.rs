@@ -1,7 +1,8 @@
 use super::super::phases::{Event, Item, step};
 use super::super::{Control, Kind, MediaSource, Meta, PlayerState};
 use super::bridge::{
-    AndroidAudioFocusState, AndroidSessionStatus, AndroidSourceSpec, STATUS_FOCUS_SHIFT,
+    AndroidAudioFocusState, AndroidSessionStatus, AndroidSourceSpec, STATUS_FLAG_BUFFERING,
+    STATUS_FOCUS_SHIFT,
 };
 use super::state::{AndroidMediaHost, meta_from_status, run_android_turn};
 use crate::native_surface::{ByteFrame, Orient};
@@ -14,6 +15,7 @@ struct MockAndroidHost {
     meta: Option<Meta>,
     rate: f32,
     current_time: f64,
+    buffering: bool,
     audio_focus: AndroidAudioFocusState,
     rate_calls: Vec<f32>,
 }
@@ -75,6 +77,10 @@ impl AndroidMediaHost for MockAndroidHost {
 
     fn ended(&self) -> bool {
         false
+    }
+
+    fn buffering(&self) -> bool {
+        self.buffering
     }
 
     fn audio_focus(&self) -> AndroidAudioFocusState {
@@ -262,4 +268,98 @@ fn background_playback_opt_in_skips_pause_for_audio_only() {
     let video_player = super::super::Player::url("https://example.com/clip.mp4");
     video_player.set_background_playback(true);
     assert!(!video_player.background_playback());
+}
+
+#[test]
+fn refused_audio_focus_on_initial_play_pauses_and_retry_requests_again() {
+    for kind in [Kind::Audio, Kind::Video] {
+        let mut ctl = Control { kind, muted: false, ..Control::default() };
+        let src = MediaSource::Url("https://example.com/clip.m4a".into());
+        let now = rune_core::time::now();
+        let pv = kind == Kind::Video;
+        let status = AndroidSessionStatus {
+            ready: true,
+            duration_us: 40_000_000,
+            width: if pv { 640 } else { 0 },
+            height: if pv { 360 } else { 0 },
+            has_audio: true,
+            ..AndroidSessionStatus::default()
+        };
+        let mut host = MockAndroidHost {
+            item: Some(Item::Loading),
+            current_time: 3.88,
+            ..MockAndroidHost::default()
+        };
+
+        // App calls play() while still loading, then the session becomes ready and sends SetRate(1.0).
+        step(&mut ctl, Event::Play);
+        assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, pv));
+        host.item = Some(Item::Ready);
+        host.meta = Some(meta_from_status(&status, kind).unwrap());
+        assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(16), pv));
+        assert_eq!(host.rate_calls, vec![1.0]);
+        host.rate_calls.clear();
+
+        // Native worker receives AUDIOFOCUS_REQUEST_FAILED: keeps track paused and reports PausedPermanent.
+        let gen_before = ctl.generation;
+        host.rate = 0.0;
+        host.audio_focus = AndroidAudioFocusState::PausedPermanent;
+        assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(32), pv));
+        assert_eq!((ctl.state(), ctl.playing(), ctl.focus_interrupted), (PlayerState::Ready, false, false));
+        assert_eq!(ctl.time, 3.88);
+        assert!(ctl.generation > gen_before);
+        assert!(host.rate_calls.is_empty());
+
+        // Next play() after the call ends re-issues SetRate(1.0) so Kotlin requests focus again.
+        step(&mut ctl, Event::Play);
+        assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(48), pv));
+        assert_eq!((ctl.state(), ctl.playing(), host.rate), (PlayerState::Playing, true, 1.0));
+        assert_eq!(host.rate_calls, vec![1.0]);
+    }
+}
+
+#[test]
+fn buffering_flag_is_disjoint_from_focus_and_syncs_generation_while_playing() {
+    assert!(!AndroidSessionStatus::default().buffering);
+    // Bit 7 must not perturb the 2-bit audio-focus field at bits 5..6.
+    for code in 0..=3i64 {
+        let with_buf = (code << STATUS_FOCUS_SHIFT) | STATUS_FLAG_BUFFERING;
+        let without_buf = code << STATUS_FOCUS_SHIFT;
+        assert_eq!(
+            AndroidAudioFocusState::from_status_flags(with_buf),
+            AndroidAudioFocusState::from_status_flags(without_buf),
+        );
+    }
+
+    let (mut ctl, mut host, src, now) = start_playing(Kind::Audio);
+    assert!(!ctl.buffering);
+
+    // Entering buffering keeps state() == Playing and bumps generation once to wake the app.
+    let gen0 = ctl.generation;
+    host.buffering = true;
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, false));
+    assert_eq!(ctl.state(), PlayerState::Playing);
+    assert!(ctl.buffering);
+    assert!(ctl.generation > gen0);
+
+    let gen1 = ctl.generation;
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(16), false));
+    assert_eq!(ctl.generation, gen1);
+
+    // Leaving buffering bumps generation once.
+    host.buffering = false;
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(32), false));
+    assert!(!ctl.buffering);
+    assert!(ctl.generation > gen1);
+
+    // Pausing clears buffering even if the host still reports a stalled read.
+    host.buffering = true;
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(48), false));
+    assert!(ctl.buffering);
+    let gen2 = ctl.generation;
+    step(&mut ctl, Event::Pause);
+    assert!(!ctl.buffering);
+    assert!(ctl.generation > gen2);
+    assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(64), false));
+    assert!(!ctl.buffering);
 }

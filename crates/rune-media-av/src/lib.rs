@@ -263,6 +263,8 @@ pub use video::MediaSource;
 pub use video::MediaStream;
 pub use video::Player;
 pub use video::PlayerState;
+pub use video::ReadCancel;
+pub use video::ReadCancelGuard;
 pub use video::Thumbnail;
 pub use video::ThumbnailPrecision;
 pub use video::ThumbnailRequest;

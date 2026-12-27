@@ -177,6 +177,8 @@ pub use source::ByteStream;
 pub use source::MediaRequest;
 pub use source::MediaSource;
 pub use source::MediaStream;
+pub use source::ReadCancel;
+pub use source::ReadCancelGuard;
 pub use thumbnails::Thumbnail;
 pub use thumbnails::ThumbnailPrecision;
 pub use thumbnails::ThumbnailRequest;

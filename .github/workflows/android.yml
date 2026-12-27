@@ -156,6 +156,13 @@ jobs:
             crates/rune/android/src/main/java/dev/rune/RunePhotoPickerState.kt \
             crates/rune/android/src/test/java/dev/rune/RunePhotoPickerStateTest.kt
           java -jar /tmp/rune-photo-picker-state-test.jar
+      - name: Test Android media audio clock and state helpers
+        shell: bash
+        run: |
+          kotlinc -jvm-target 11 -include-runtime -d /tmp/rune-media-audio-state-test.jar \
+            crates/rune/android/src/main/java/dev/rune/RuneMediaAudioState.kt \
+            crates/rune/android/src/test/java/dev/rune/RuneMediaAudioStateTest.kt
+          java -jar /tmp/rune-media-audio-state-test.jar
       - name: Build and verify android-hello APK
         shell: bash
         run: bash scripts/android-run.sh --build-only --abi x86_64

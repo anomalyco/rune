@@ -9,7 +9,8 @@ use rune_core::android_ffi::{
 };
 use rune_media_av::video::android_bridge::{
     AndroidAudioFocusState, AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus,
-    check_plane_bounds, color_info_from_media_format, validate_frame_dimensions,
+    STATUS_FLAG_BUFFERING, check_plane_bounds, color_info_from_media_format,
+    validate_frame_dimensions,
 };
 
 use super::super::bridge::{LocalRef, from_jstring, jni_clear_exception, to_jstring_ref};
@@ -141,6 +142,7 @@ pub(super) unsafe fn parse_status_longs(
         rotation_degrees: i32::try_from(vals[5]).unwrap_or(0),
         fps: f32::from_bits((vals[6] as u64) as u32),
         has_audio: (flags & FLAG_HAS_AUDIO) != 0,
+        buffering: (flags & STATUS_FLAG_BUFFERING) != 0,
         audio_focus: AndroidAudioFocusState::from_status_flags(flags),
     })
 }

@@ -57,6 +57,9 @@ pub struct AndroidDecodedFrame {
 /// `RuneMediaPlayer.getStatusLongs()[0]`.
 pub const STATUS_FOCUS_SHIFT: u32 = 5;
 pub const STATUS_FOCUS_MASK: i64 = 0b11;
+/// Bit flag in `RuneMediaPlayer.getStatusLongs()[0]` indicating active playback is starved waiting
+/// for more source bytes.
+pub const STATUS_FLAG_BUFFERING: i64 = 1 << 7;
 
 /// External Android `AudioManager` focus state reported by `RuneMediaPlayer` and `RuneHlsEngine`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,6 +103,7 @@ pub struct AndroidSessionStatus {
     pub rotation_degrees: i32,
     pub fps: f32,
     pub has_audio: bool,
+    pub buffering: bool,
     pub audio_focus: AndroidAudioFocusState,
 }
 

@@ -1,0 +1,1 @@
+- **Android `Player::audio`: report smooth, heard playback time (#12708).** `Player::time()` now derives audio-only position from `AudioTrack.getTimestamp` (falling back to `playbackHeadPosition` with bounded extrapolation) minus unplayed buffered PCM frames instead of the last written packet's PTS, eliminating ~100 ms jumps and buffer lead.
