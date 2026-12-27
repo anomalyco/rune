@@ -306,3 +306,34 @@ fn multi_span_ltr_and_rtl_ligatures_emit_matching_quad_positions_direct_and_cach
         assert_eq!(s_r3, u_r3);
     }
 }
+
+#[test]
+fn external_glyph_run_builder_and_invalid_input_guards() {
+    let mut ts = TextSystem::default();
+    let empty_blob = FontBlob::from_static(&[]);
+    let invalid_blob = FontBlob::from_static(b"not-a-font");
+    let glyphs = [
+        ExternalGlyph { glyph_id: 1, pos: [0.0, 12.0] },
+        ExternalGlyph { glyph_id: 2, pos: [f32::NAN, 12.0] },
+        ExternalGlyph { glyph_id: 3, pos: [8.0, f32::INFINITY] },
+    ];
+    let run = ExternalGlyphRun::new(&invalid_blob, 16.0, &glyphs)
+        .face_index(2)
+        .normalized_coords(&[0, 8192])
+        .fake_bold(true)
+        .skew_degrees(200);
+    assert_eq!(run.face_index, 2);
+    assert_eq!(run.normalized_coords, &[0, 8192]);
+    assert!(run.fake_bold);
+    assert_eq!(run.skew_degrees, 63);
+
+    let mut out = Vec::new();
+    ts.glyphs_for_external_run(&ExternalGlyphRun::new(&empty_blob, 16.0, &glyphs), [0.0, 0.0], &mut out);
+    ts.glyphs_for_external_run(&ExternalGlyphRun::new(&invalid_blob, 0.0, &glyphs), [0.0, 0.0], &mut out);
+    ts.glyphs_for_external_run(&ExternalGlyphRun::new(&invalid_blob, -4.0, &glyphs), [0.0, 0.0], &mut out);
+    ts.glyphs_for_external_run(&ExternalGlyphRun::new(&invalid_blob, f32::NAN, &glyphs), [0.0, 0.0], &mut out);
+    ts.glyphs_for_external_run(&ExternalGlyphRun::new(&invalid_blob, 16.0, &[]), [0.0, 0.0], &mut out);
+    ts.glyphs_for_external_run(&run, [f32::NAN, 0.0], &mut out);
+    ts.glyphs_for_external_run(&run, [0.0, 0.0], &mut out);
+    assert!(out.is_empty());
+}

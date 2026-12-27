@@ -198,6 +198,13 @@ impl TextSystem {
         self.emit_lines(&run.layout, 0..run.layout.len(), origin, k, false, None, None, out);
     }
 
+    pub fn glyphs_for_external_run(
+        &mut self,
+        _run: &crate::ExternalGlyphRun<'_>,
+        _origin: [f32; 2],
+        _out: &mut Vec<GlyphQuad>,
+    ) {}
+
     pub fn path_glyphs_for_layout(&mut self, layout: &BrokenParagraph, k: f32, _out: &mut Vec<PathGlyph>) -> f32 {
         layout.width * k
     }
