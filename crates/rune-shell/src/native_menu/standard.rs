@@ -190,6 +190,29 @@ impl Standard {
     tops == 1 && app_menu.first() == Some(&Some("orderFrontStandardAboutPanel:")) && app_menu.last() == Some(&Some("terminate:"))
 }
 
+/// How an item currently sitting in a macOS `NSMenu` relates to the app's previous snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum MenuSlot {
+    /// Not placed by Rune's `Native` (standard, system, or AppKit-injected item).
+    Foreign,
+    /// Placed by Rune's `Native` with an explicit rule (`replaces_about`, `after`, or `Location::App`).
+    Anchored,
+    /// Placed by Rune's `Native` in the menu's default trailing position.
+    Appended,
+}
+
+/// Index of the first [`MenuSlot::Foreign`] item after the last [`MenuSlot::Appended`] item in a
+/// menu, if any.
+///
+/// Before `Native::clear` removes the app's items during `set_menu`, remembering that item lets
+/// replacement default-placed items insert ahead of trailing AppKit-injected items (such as
+/// **Enter Full Screen** in **View**) instead of appending after them, while keeping `after`
+/// items and the app menu on their own rules.
+#[doc(hidden)] pub fn trailing_anchor_index(slots: &[MenuSlot]) -> Option<usize> {
+    let last_appended = slots.iter().rposition(|&slot| slot == MenuSlot::Appended)?;
+    ((last_appended + 1)..slots.len()).find(|&i| slots[i] == MenuSlot::Foreign)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +349,27 @@ mod tests {
         assert_eq!(resolve_yields(&[builtin_quit(Some(cmd_q.clone())), custom(false, shift_cmd_q), custom(false, opt_cmd_q)]), ["q", "q", "q"]);
         // Removing the custom ⌘Q item restores ⌘Q to built-in Quit even if its current key was cleared.
         assert_eq!(resolve_yields(&[builtin_quit(None), std_close]), ["q", "w"]);
+    }
+
+    #[test]
+    fn trailing_anchor_picks_first_foreign_item_after_last_appended_app_item() {
+        use MenuSlot::{Anchored, Appended, Foreign};
+
+        // View menu with AppKit's Enter Full Screen (and an optional leading separator) after app items.
+        assert_eq!(trailing_anchor_index(&[Appended, Appended, Appended, Foreign]), Some(3));
+        assert_eq!(trailing_anchor_index(&[Appended, Appended, Foreign, Foreign]), Some(2));
+        // No trailing foreign item -> append at the end.
+        assert_eq!(trailing_anchor_index(&[Appended, Appended, Appended]), None);
+        assert_eq!(trailing_anchor_index(&[Foreign, Appended, Appended]), None);
+        assert_eq!(trailing_anchor_index(&[Foreign, Foreign]), None);
+        assert_eq!(trailing_anchor_index(&[]), None);
+        // App items chained via `after` an appended app item are skipped to reach the trailing foreign item.
+        assert_eq!(trailing_anchor_index(&[Appended, Anchored, Anchored, Foreign]), Some(3));
+        // An app item placed via `after` the trailing foreign item does not lose the anchor for appended items.
+        assert_eq!(trailing_anchor_index(&[Appended, Appended, Foreign, Anchored]), Some(2));
+        // A menu with only `after`-anchored / app-menu items sets no trailing anchor (default append stays at end).
+        assert_eq!(trailing_anchor_index(&[Foreign, Anchored, Foreign, Foreign]), None);
+        // Interleaved foreign items pick the first foreign item after the last appended app item.
+        assert_eq!(trailing_anchor_index(&[Foreign, Appended, Foreign, Appended, Foreign]), Some(4));
     }
 }

@@ -278,8 +278,15 @@ fn install_dock_hook() -> Result<(), MenuError> {
         .map_err(|msg| MenuError::Backend(msg.into()))
 }
 
+struct Entry {
+    menu: Retained<NSMenu>,
+    item: Retained<NSMenuItem>,
+    /// Placed in the menu's default trailing position (not `replaces_about`, `after`, or `Location::App`).
+    appended: bool,
+}
+
 #[doc(hidden)] pub struct Native {
-    entries: Vec<(Retained<NSMenu>, Retained<NSMenuItem>)>,
+    entries: Vec<Entry>,
     /// Top-level menus it made, in their menu bars.
     tops: Vec<(Retained<NSMenu>, Retained<NSMenuItem>)>,
     targets: Vec<Retained<MenuTarget>>,
@@ -297,14 +304,58 @@ impl Native {
         Ok(Self { entries: Vec::new(), tops: Vec::new(), targets: Vec::new(), repeats: None })
     }
 
+    /// Before `clear` removes this app's items, remembers for each menu the first non-app item
+    /// after the last default-placed app item so `set` can re-insert ahead of AppKit-injected
+    /// trailing items (such as **Enter Full Screen** in **View**).
+    fn trailing_anchors(&self) -> Vec<(Retained<NSMenu>, Retained<NSMenuItem>)> {
+        let mut menus: Vec<&Retained<NSMenu>> = Vec::new();
+        for entry in &self.entries {
+            if entry.appended && !menus.iter().any(|m| ptr::eq(m.as_ptr(), entry.menu.as_ptr())) {
+                menus.push(&entry.menu);
+            }
+        }
+        let mut anchors = Vec::new();
+        let mut slots = Vec::new();
+        for menu in menus {
+            let count = menu.number_of_items();
+            let cap = usize::try_from(count).unwrap_or(0);
+            slots.clear();
+            slots.reserve(cap);
+            let mut items = Vec::with_capacity(cap);
+            for i in 0..count {
+                let Some(item) = menu.item_at_index(i) else { continue };
+                let slot = self
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        ptr::eq(e.menu.as_ptr(), menu.as_ptr())
+                            && ptr::eq(e.item.as_ptr(), item.as_ptr())
+                    })
+                    .map_or(super::standard::MenuSlot::Foreign, |e| {
+                        if e.appended {
+                            super::standard::MenuSlot::Appended
+                        } else {
+                            super::standard::MenuSlot::Anchored
+                        }
+                    });
+                slots.push(slot);
+                items.push(item);
+            }
+            if let Some(index) = super::standard::trailing_anchor_index(&slots) {
+                anchors.push((menu.clone(), items.swap_remove(index)));
+            }
+        }
+        anchors
+    }
+
     fn clear(&mut self) {
         self.repeats = None;
-        for (menu, item) in self.entries.drain(..) {
+        for entry in self.entries.drain(..) {
             // SAFETY: AppKit's target is non-retaining. Clear targets recursively through any
             // nested submenus before releasing our targets, even if a currently tracking menu
             // keeps removed items alive.
-            unsafe { clear_item_targets(&item) };
-            menu.remove_item(&item);
+            unsafe { clear_item_targets(&entry.item) };
+            entry.menu.remove_item(&entry.item);
         }
         // A menu the standard items joined stays for them.
         for (root, top) in self.tops.drain(..) {
@@ -333,6 +384,7 @@ impl Native {
                 (d, item)
             })
             .collect();
+        let trailing = self.trailing_anchors();
         self.clear();
         // Ensure the default menu bar exists before `adding` releases yieldable keys (including
         // built-in Quit's ⌘Q), so a custom item claiming ⌘Q never collides with `terminate:`.
@@ -390,6 +442,7 @@ impl Native {
                         _ => continue,
                     }
                 };
+                let mut appended = false;
                 if d.meta.replaces_about {
                     // SAFETY: index `0` is always in `0..=number_of_items()`, `item` is unattached.
                     unsafe { menu.insert_item_at_index(&item, 0) };
@@ -423,7 +476,19 @@ impl Native {
                     unsafe { menu.insert_item_at_index(&item, index) };
                     last_app_item = Some(item.clone());
                 } else {
-                    menu.add_item(&item);
+                    if let Some(index) = trailing
+                        .iter()
+                        .find(|(m, _)| ptr::eq(m.as_ptr(), menu.as_ptr()))
+                        .map(|(_, before)| menu_index_of_item(&menu, before))
+                        .filter(|&i| i >= 0 && i <= menu.number_of_items())
+                    {
+                        // SAFETY: `index` is verified in `0..=menu.number_of_items()`, and `item`
+                        // is unattached.
+                        unsafe { menu.insert_item_at_index(&item, index) };
+                    } else {
+                        menu.add_item(&item);
+                    }
+                    appended = true;
                 }
                 if !matches!(d.kind, EntryKind::Separator) {
                     placed.push((&d.meta.id, item.clone()));
@@ -431,7 +496,7 @@ impl Native {
                 if *location != Location::Dock {
                     collect_repeats(&item, &mut repeated);
                 }
-                self.entries.push((menu, item));
+                self.entries.push(Entry { menu, item, appended });
             }
         });
         self.targets = new_targets;

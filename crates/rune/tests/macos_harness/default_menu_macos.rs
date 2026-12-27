@@ -318,6 +318,65 @@ pub fn main() {
         default_macos::sync_standard_objc(&app);
         assert_eq!(key_of(&root, "Window", "Close"), "w", "standard Close restores ⌘W after nested submenu removal");
         app.set_main_menu(None);
+
+        // Re-setting menus keeps the app's View items ahead of an AppKit-injected trailing item
+        // (such as Enter Full Screen), while `after` items and the app menu keep their own rules.
+        use rune_shell::native_menu::{Description, EntryKind, ItemMeta, Location, macos};
+        let mut native = macos::Native::new().expect("main-thread Native");
+        let sink: macos::Sink = std::sync::Arc::new(|_| {});
+        let menu_desc = |title: &str, location: Location, after: Option<&str>| {
+            let mut meta = ItemMeta::new(title.to_owned());
+            meta.location = location;
+            meta.after = after.map(str::to_owned);
+            Description { meta, kind: EntryKind::Action }
+        };
+        let view_items = [
+            menu_desc("Light", Location::Named("View".into()), None),
+            menu_desc("Dark", Location::Named("View".into()), None),
+            menu_desc("Next Page", Location::Named("View".into()), None),
+            menu_desc("Settings", Location::App, None),
+        ];
+        native.set(&view_items, sink.clone()).expect("first Native::set");
+        let root = app.main_menu().expect("main menu");
+        let view_menu = (0..root.number_of_items())
+            .filter_map(|i| root.item_at_index(i))
+            .find(|i| default_macos::name(i) == "View")
+            .and_then(|i| i.submenu())
+            .expect("View menu");
+        let full_screen = make_item("Enter Full Screen", Some(sel!(toggleFullScreen:)), "f");
+        view_menu.add_item(&full_screen);
+        let menu_titles = |menu: &NSMenu| -> Vec<String> {
+            (0..menu.number_of_items())
+                .filter_map(|i| menu.item_at_index(i))
+                .map(|i| i.title().to_string())
+                .collect()
+        };
+        assert_eq!(menu_titles(&view_menu), ["Light", "Dark", "Next Page", "Enter Full Screen"]);
+        for _ in 0..2 {
+            native.set(&view_items, sink.clone()).expect("repeat Native::set");
+            assert_eq!(menu_titles(&view_menu), ["Light", "Dark", "Next Page", "Enter Full Screen"]);
+        }
+        let with_after = [
+            menu_desc("Light", Location::Named("View".into()), None),
+            menu_desc("Dark", Location::Named("View".into()), None),
+            menu_desc("Next Page", Location::Named("View".into()), None),
+            menu_desc("After Full Screen", Location::Named("View".into()), Some("toggleFullScreen:")),
+            menu_desc("Settings", Location::App, None),
+        ];
+        for _ in 0..2 {
+            native.set(&with_after, sink.clone()).expect("Native::set with after");
+            assert_eq!(
+                menu_titles(&view_menu),
+                ["Light", "Dark", "Next Page", "Enter Full Screen", "After Full Screen"],
+            );
+        }
+        let app_menu = root.item_at_index(0).unwrap().submenu().unwrap();
+        assert_eq!(app_menu.item_at_index(1).unwrap().title().to_string(), "Settings");
+        view_menu.remove_item(&full_screen);
+        native.set(&view_items, sink).expect("Native::set after trailing item removed");
+        assert_eq!(menu_titles(&view_menu), ["Light", "Dark", "Next Page"]);
+        drop(native);
+        app.set_main_menu(None);
     }
-    println!("PASS: default titles/selectors/keys, Services, idempotence, custom and empty menus preserved; standard Edit/Window items, nil targets, Mac menu order, custom equivalents win (including ⌘Q across promote), custom About hides/restores standard About, shared menus kept, no Quit until promoted");
+    println!("PASS: default titles/selectors/keys, Services, idempotence, custom and empty menus preserved; standard Edit/Window items, nil targets, Mac menu order, custom equivalents win (including ⌘Q across promote), custom About hides/restores standard About, shared menus kept, no Quit until promoted, trailing AppKit items stay after app items on set_menu");
 }
