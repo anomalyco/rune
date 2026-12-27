@@ -107,14 +107,22 @@ pub fn child_path(parent: &str, key: &str) -> String {
 /// Build the owned path directly, without cloning a key or formatting an index into a temporary
 /// segment first. Measurement and flattening must use the same identity rule.
 #[doc(hidden)] pub fn node_path(parent: &str, key: Option<&str>, index: usize) -> String {
+    let mut path = String::new();
+    write_node_path(&mut path, parent, key, index);
+    path
+}
+
+/// Writes `node_path(parent, key, index)` into `out`, reusing `out`'s existing allocation.
+#[inline]
+#[doc(hidden)] pub fn write_node_path(out: &mut String, parent: &str, key: Option<&str>, index: usize) {
     let extra = match key {
         Some(k) => k.len() + if key_needs_escape(k) { 8 } else { 0 },
         None => 21,
     };
-    let mut path = String::with_capacity(parent.len() + usize::from(!parent.is_empty()) + extra);
-    path.push_str(parent);
-    push_segment(&mut path, key, index);
-    path
+    out.clear();
+    out.reserve(parent.len() + usize::from(!parent.is_empty()) + extra);
+    out.push_str(parent);
+    push_segment(out, key, index);
 }
 
 #[inline]

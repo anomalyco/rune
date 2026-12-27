@@ -204,7 +204,11 @@ impl Pins {
                     source,
                 };
             }
-            Pins::Pinned { source: current, .. } => *current = source,
+            Pins::Pinned { source: current, .. } => {
+                if let Source::Rebuild(old) = std::mem::replace(current, source) {
+                    crate::el::virtual_rows::RowSource::recycle_rc(old);
+                }
+            }
         }
     }
 

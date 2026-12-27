@@ -12,7 +12,7 @@ use crate::runtime::layout_read::{
 use super::SCOPES;
 
 mod api;
-mod dep_scratch;
+pub(super) mod dep_scratch;
 
 #[doc(hidden)] pub use api::{
     read_a11y_active, read_anchor_placement, read_blur_allowed, read_caret, read_clock_generation, read_current_url, read_edr_headroom,

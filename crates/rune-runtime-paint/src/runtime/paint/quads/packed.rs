@@ -364,11 +364,11 @@ fn intern_style(
     pages.clear();
     styles.clear();
     uvs.clear();
-    if insts.capacity() > src.len().saturating_mul(2).max(16) {
-        insts.shrink_to(src.len().max(8));
+    if insts.capacity() > src.len().saturating_mul(4).max(64) {
+        insts.shrink_to(src.len().saturating_mul(2).max(16));
     }
-    if pages.capacity() > src_pages.len().saturating_mul(2).max(8) {
-        pages.shrink_to(src_pages.len().max(4));
+    if pages.capacity() > src_pages.len().saturating_mul(4).max(16) {
+        pages.shrink_to(src_pages.len().saturating_mul(2).max(8));
     }
     let Some(first) = src.first() else {
         shrink_side(styles);
