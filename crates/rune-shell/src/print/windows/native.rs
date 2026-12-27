@@ -5,7 +5,6 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_win32::Win32::Foundation::{FreeLibrary, HGLOBAL, HINSTANCE, HWND, LPARAM};
 use rune_win32::Win32::Graphics::Gdi::HDC;
@@ -17,7 +16,10 @@ use rune_win32::Win32::UI::Shell::ShellExecuteW;
 use rune_win32::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use rune_win32::core::{BOOL, PCWSTR};
 
-use super::{encode_wide, sanitize_temp_stem};
+use super::{
+    SPOOL_MAX_AGE, encode_wide, ensure_spool_dir, sanitize_temp_stem, sweep_stale_spool_files,
+    write_unique_spool_file_in,
+};
 use crate::print::{PreparedSource, PrintError, PrintOptions, PrintOutcome, PrintResult};
 use raster::print_raster_pages;
 
@@ -208,13 +210,13 @@ fn resolve_gdi_print() -> Option<&'static GdiPrintApi> {
 }
 
 fn print_via_shell_verb(bytes: &[u8], ext: &str, options: &PrintOptions) -> PrintResult {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let pid = std::process::id();
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let stem = sanitize_temp_stem(options.job_name_str());
-    let path = std::env::temp_dir().join(format!("rune-print-{pid}-{seq}-{stem}.{ext}"));
+    let spool_dir = ensure_spool_dir(&std::env::temp_dir()).map_err(|e| {
+        PrintError::Failed(format!("failed to prepare temporary print spool directory: {e}"))
+    })?;
+    sweep_stale_spool_files(&spool_dir, rune_core::time::system_now(), SPOOL_MAX_AGE);
 
-    std::fs::write(&path, bytes)
+    let stem = sanitize_temp_stem(options.job_name_str());
+    let path = write_unique_spool_file_in(&spool_dir, &stem, ext, bytes)
         .map_err(|e| PrintError::Failed(format!("failed to write temporary {ext} file: {e}")))?;
 
     let verb = encode_wide("print");

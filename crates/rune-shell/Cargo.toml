@@ -30,7 +30,7 @@ macos-backdrop = ["desktop-shell"]
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog"]
 png = ["rune-image/png", "rune-transfer/png", "rune-host/png"]
 # Internal test hooks enabled by `rune`'s `[dev-dependencies]` for retained unit tests.
-test-hooks = ["dep:rune-json", "rune-el/test-helpers", "rune-host/test-hooks"]
+test-hooks = ["dep:rune-json", "dep:rune-rand", "rune-el/test-helpers", "rune-host/test-hooks"]
 text-edit = ["rune-el/text-edit", "rune-host/text-edit"]
 tooling = ["devtools", "rune-el/tooling", "rune-host/tooling"]
 windows-system-material = ["desktop-shell", "rune-host/windows-system-material"]
@@ -50,6 +50,12 @@ rune-transfer = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+rune-rand = { workspace = true, default-features = false }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_arch = "wasm32")))'.dependencies]
+rune-rand = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }
@@ -83,6 +89,9 @@ rune-json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-host = { workspace = true, features = ["test-hooks"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows", target_arch = "wasm32")))'.dev-dependencies]
+rune-rand = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

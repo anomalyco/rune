@@ -102,25 +102,47 @@ use super::handoff::{
     (path.as_os_str().len() <= PATH_MAX).then_some(path)
 }
 
-/// `<temp>/rune-<uid>`, made 0700; none when it's someone else's or others may write to it.
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn own_temp_dir() -> Option<PathBuf> {
+fn current_uid() -> u32 {
     // SAFETY: getuid has no preconditions and can't fail.
-    let uid = unsafe { libc::getuid() };
+    unsafe { libc::getuid() }
+}
+
+/// True when `path` is a real directory (not a symlink) owned by this user with no group or
+/// other permissions (`mode & 0o077 == 0`).
+pub(crate) fn is_own_private_dir(path: &Path) -> bool {
+    let uid = current_uid();
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0
+    })
+}
+
+/// Creates `dir` with mode `0o700` (if absent) and returns `true` only when `dir` is a private
+/// directory owned by this user ([`is_own_private_dir`]).
+pub(crate) fn ensure_own_private_dir(dir: &Path) -> bool {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(_) => return false,
+    }
+    is_own_private_dir(dir)
+}
+
+/// `<base>/<prefix>-<uid>`, made 0700; none when it's someone else's or others may access it.
+pub(crate) fn own_temp_dir_in(base: &Path, prefix: &str) -> Option<PathBuf> {
+    let dir = base.join(format!("{prefix}-{}", current_uid()));
+    ensure_own_private_dir(&dir).then_some(dir)
+}
+
+/// `<temp>/rune-<uid>`, made 0700; none when it's someone else's or others may write to it.
+#[doc(hidden)] pub fn own_temp_dir() -> Option<PathBuf> {
     // macOS's per-user temporary folder (`/var/folders/…/T`) leaves too little of a socket's
     // 104 bytes for its name: `/tmp`, where the folder's owner and mode keep it the user's.
     #[cfg(target_os = "macos")]
     let temp = std::path::PathBuf::from("/tmp");
     #[cfg(not(target_os = "macos"))]
     let temp = std::env::temp_dir();
-    let dir = temp.join(format!("rune-{uid}"));
-    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
-    }
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    (meta.is_dir() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0).then_some(dir)
+    own_temp_dir_in(&temp, "rune")
 }
 
 #[doc(hidden)] pub fn claimed(path: PathBuf, listener: UnixListener) -> bool {
