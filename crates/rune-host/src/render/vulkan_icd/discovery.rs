@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 #[doc(hidden)] pub const OVERRIDE_ENV_VARS: &[&str] = &[
     "WGPU_ADAPTER_NAME",
     "WGPU_POWER_PREF",
+    "DRI_PRIME",
     "VK_ICD_FILENAMES",
     "VK_DRIVER_FILES",
     "VK_ADD_DRIVER_FILES",

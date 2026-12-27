@@ -208,6 +208,9 @@ fn override_env_vars_bypass_direct_loading() {
     assert!(!has_override_env(|name| {
         (name == "VK_LOADER_DEBUG").then(|| OsString::from("all"))
     }));
+    assert!(has_override_env(|name| {
+        (name == "DRI_PRIME").then(|| OsString::from("pci-0000_79_00_0!"))
+    }));
     for &var in OVERRIDE_ENV_VARS {
         assert!(
             has_override_env(|name| (name == var).then(|| OsString::from("1"))),
