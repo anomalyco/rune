@@ -214,7 +214,7 @@ impl crate::cold::Empty for FocusSpec {
     pub outside: bool,
     pub wheel_outside: bool,
     pub secondary_repost: Option<bool>,
-    pub scope: Option<String>,
+    pub scope: Option<String>, pub accessories: Vec<String>,
 }
 
 struct OnKey;

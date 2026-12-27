@@ -13,6 +13,7 @@ impl El {
             wheel_outside: false,
             secondary_repost: None,
             scope: None,
+            accessories: Vec::new(),
             dismiss,
         });
         self
@@ -55,6 +56,16 @@ impl El {
     fn set_modal_scope_inner(mut self, key: String) -> Self {
         if let Some(m) = self.modal_mut() {
             m.scope = (!key.is_empty()).then_some(key);
+        }
+        self
+    }
+    #[inline(never)]
+    fn add_modal_accessory_inner(mut self, key: String) -> Self {
+        if !key.is_empty()
+            && let Some(m) = self.modal_mut()
+            && !m.accessories.iter().any(|k| k == &key)
+        {
+            m.accessories.push(key);
         }
         self
     }
@@ -235,6 +246,25 @@ impl El {
             return self;
         }
         self.set_modal_scope_inner(host.into())
+    }
+    /// Keeps the element keyed `key`, its descendants, and non-modal overlays anchored to or
+    /// portaled from it live while this modal is open, without dismissing it (for example a tab
+    /// strip, titlebar, or IME/formatting toolbar). Chainable to allow multiple accessories.
+    ///
+    /// Unlike [`El::modal_exempt`], which applies globally across every active modal, an accessory
+    /// only exempts `key` from modal layers that declare it: any other active modal whose isolation
+    /// covers that element (such as an inner blocking [`El::modal_trap`] or an enclosing
+    /// whole-window modal) without also listing `key` still blocks it.
+    ///
+    /// Pointer, hover, cursor, window drag/resize, and accessibility follow [`El::modal_exempt`]
+    /// semantics, while initial modal focus and `Tab`/`Shift+Tab` stay trapped inside the modal.
+    /// Pointer focus and IME preservation follow explicit [`El::preserve_focus_on_press`] and
+    /// [`El::keeps_text_selection`] on the accessory subtree. Ignored on non-modals or empty keys.
+    pub fn modal_accessory(self, key: impl Into<String>) -> Self {
+        if self.handlers.get().is_none_or(|h| h.rare_get().is_none_or(|r| r.modal.is_none())) {
+            return self;
+        }
+        self.add_modal_accessory_inner(key.into())
     }
     /// Keeps this element, its descendants, and non-modal overlays anchored to or portaled from it
     /// live outside active modal isolation (default `false`), for custom window chrome such as

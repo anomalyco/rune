@@ -501,7 +501,7 @@ fn close_mask(
 
 /// Builds the exempt-chrome mask and its sparse member list for built-in window captions and
 /// `El::modal_exempt(true)` nodes, returning `None` when none exist.
-pub(crate) fn build_exempt_mask(ctx: &ModalBuildCtx<'_>) -> Option<(Vec<bool>, Vec<usize>)> {
+pub(crate) fn build_exempt_mask(ctx: &ModalBuildCtx<'_>, extra_roots: &[usize]) -> Option<(Vec<bool>, Vec<usize>)> {
     let is_root = |i: usize, n: &Node| {
         (n.modal_exempt() || is_window_caption(ctx.tree, n))
             && !n.hidden()
@@ -533,9 +533,8 @@ pub(crate) fn build_exempt_mask(ctx: &ModalBuildCtx<'_>) -> Option<(Vec<bool>, V
             }
         }
     }
-    if members.is_empty() {
-        return None;
-    }
+    members.extend_from_slice(extra_roots);
+    if members.is_empty() { return None; }
     let mut exempt = vec![false; ctx.tree.slot_cap()];
     let mut write = 0usize;
     for pos in 0..members.len() {

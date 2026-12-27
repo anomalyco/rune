@@ -77,6 +77,54 @@ fn anchor_scope_node(tree: &types::TreeState, key_index: Option<&crate::runtime:
     found.filter(|&j| !is_exiting(j) && !is_unmounted(j))
 }
 
+/// Resolves keyed `El::modal_accessory` roots permitted by every active modal whose isolation
+/// covers them (whole-window modals cover every node; scoped modals cover their host subtree).
+pub(super) fn collect_accessory_roots(
+    tree: &types::TreeState,
+    all: &[(usize, Option<usize>)],
+    key_index: Option<&crate::runtime::key_index::KeyIndex>,
+    is_exiting: &dyn Fn(usize) -> bool,
+    is_unmounted: &dyn Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for &(modal_idx, _) in all {
+        let Some(spec) = tree.node(modal_idx).handlers.get().and_then(|h| h.modal.as_ref()) else {
+            continue;
+        };
+        for key in &spec.accessories {
+            if key.is_empty() {
+                continue;
+            }
+            let Some(node_idx) = super::resolve_modal_host(
+                tree, modal_idx, key, key_index, is_exiting, is_unmounted,
+            ) else {
+                continue;
+            };
+            if out.contains(&node_idx) {
+                continue;
+            }
+            let allowed_by_all = all.iter().all(|&(other_idx, other_host)| {
+                let covers = match other_host {
+                    None => true,
+                    Some(h) => node_idx == h || super::node_in_subtree_tree(tree, node_idx, h),
+                };
+                if !covers {
+                    return true;
+                }
+                tree.node(other_idx)
+                    .handlers
+                    .get()
+                    .and_then(|h| h.modal.as_ref())
+                    .is_some_and(|m| m.accessories.iter().any(|k| k == key))
+            });
+            if allowed_by_all {
+                out.push(node_idx);
+            }
+        }
+    }
+    out
+}
+
 /// Whether an exempt node qualifies as an interactive/hit/drag surface for frame-0 occlusion tests
 /// (omitting bare full-window wrappers such as `rune-frame-edges`).
 pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
