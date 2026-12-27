@@ -61,12 +61,22 @@ fn resting_visual_eq(rp: &RigidChildPose, b: &PresentedVisualBits, transform: [u
         && transform == RESTING_TRANSFORM_BITS
 }
 
-/// Updates `SpatialRigidState::motion`, ticks quiet-frame TTLs down, and evicts unmounted nodes.
+/// Minimum subtree node count before a `prop::OFFSET` (`live_offset`) node is promoted into its
+/// own `RigidTranslate` scope, keeping tiny 1–3 node knobs/badges off the 32-slot table.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+const MIN_OFFSET_RIGID_SUBTREE: usize = 4;
+
+/// Updates `SpatialRigidState::motion` and `offset_motion`, ticks quiet-frame TTLs down, and evicts
+/// unmounted nodes.
 #[inline]
 pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
+    let store = rt.scene.store();
+    let offset_motion = store.has_prop_bucket(prop::OFFSET.id)
+        && (store.active_len() > 0 || !rt.scene.paint_changed().is_empty());
     let sp = &mut rt.paint.spatial;
     let live_resize_x = sp.live_resize_x;
     sp.rigid.sync_motion(live_resize_x, rt.frame.live_size_springs, rt.frame.live_layout_gen);
+    sp.rigid.offset_motion = offset_motion;
     if !sp.rigid.promoted.is_empty() {
         let tree = &rt.tree;
         sp.rigid.promoted.retain(|p| tree.slot_of_id(p.id).is_some());
@@ -113,11 +123,53 @@ impl Below {
     }
 }
 
-/// Returns `true` when descendant `i` uses unrebased `Scene` pose sources inside `RigidTranslate`.
+/// Subtracts `d` (points) from node `i`'s unrounded `f64` scene origin before re-applying
+/// `presented_snap`, avoiding ±0.5/64 px half-pixel flips when painting an offset scope at zero.
+#[inline]
+fn unoffset_rect(
+    ctx: crate::runtime::motion::scene_access::SceneReadCtx<'_>,
+    i: usize,
+    id: rune_motion::NodeId,
+    rect: Rect,
+    d: [f64; 2],
+) -> Rect {
+    let ex = crate::runtime::motion::scene_access::exact_x_f64_at(ctx, i, id).unwrap_or(f64::from(rect.x));
+    let ey = crate::runtime::motion::scene_access::exact_y_f64_at(ctx, i, id).unwrap_or(f64::from(rect.y));
+    ctx.scene.presented_snap().snap_rect(Rect::new((ex - d[0]) as f32, (ey - d[1]) as f32, rect.w, rect.h))
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline]
+fn centred_matches_plain(sp: snap::Rest, axis: usize, ra: f32, rb: f32) -> bool {
+    snap::resting(sp, axis, (ra, rb)).is_none_or(|(lo, hi)| {
+        let p_lo = snap::round(ra);
+        lo == p_lo && hi == snap::round(rb).max(p_lo + 1.0)
+    })
+}
+
+/// Returns `true` when node `i` uses unrebased `Scene` pose sources inside `RigidTranslate`.
 #[inline]
 pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
-    if rt.paint.spatial.active_rigid_sid().is_none() { return false; }
+    let Some(rsid) = rt.paint.spatial.active_rigid_sid() else { return false; };
     let n = rt.tree.node(i);
+    if let Some(rs) = rt.paint.spatial.rigid.scopes.iter().find(|rs| rs.sid == rsid && rs.offset_owned) {
+        if n.looping.is_some() || n.material.is_some() || n.scroll.is_some() || n.scroll_axes.x() {
+            return true;
+        }
+        if rt.paint.spatial.cur_outline_glide()
+            && (n.vis.grid.is_some()
+                || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some()))
+        {
+            return true;
+        }
+        let store = rt.scene.store();
+        if rs.node_idx == i {
+            return store.is_animating(n.id, prop::FRAME);
+        }
+        return store.is_animating(n.id, prop::FRAME)
+            || store.is_animating(n.id, prop::OFFSET)
+            || rt.scene_get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0);
+    }
     n.looping.is_some() || rt.scene_rest(n.id).is_some() || rt.scene_get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
 }
 
@@ -139,8 +191,12 @@ pub(super) fn rebase_active_rigid(rt: &RuntimeCore, i: usize, p: &mut Presented)
     }
     let d = rs.delta_pt;
     if d[0] != 0.0 || d[1] != 0.0 {
-        p.rect.x = (f64::from(p.rect.x) - d[0]) as f32;
-        p.rect.y = (f64::from(p.rect.y) - d[1]) as f32;
+        if rs.offset_owned {
+            p.rect = unoffset_rect(rt.scene_ctx(), i, p.node, p.rect, d);
+        } else {
+            p.rect.x = (f64::from(p.rect.x) - d[0]) as f32;
+            p.rect.y = (f64::from(p.rect.y) - d[1]) as f32;
+        }
         p.anchor.x = (f64::from(p.anchor.x) - d[0]) as f32;
         p.anchor.y = (f64::from(p.anchor.y) - d[1]) as f32;
     }
@@ -149,7 +205,7 @@ pub(super) fn rebase_active_rigid(rt: &RuntimeCore, i: usize, p: &mut Presented)
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[inline]
-fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId) -> bool {
+fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId, allow_own_offset: bool) -> bool {
     let n = rt.tree.node(i);
     n.has_live_rect() || n.scroll.is_some() || n.scroll_axes.x() || n.sticky.is_some()
         || n.growth.is_some() || n.looping.is_some() || n.above.is_some() || n.vis.has_surface()
@@ -158,7 +214,8 @@ fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId) -> bool {
         || n.vis.layer_opacity < 1.0 || n.static_scale != 1.0 || n.vis.uniform_scale_xy() != 1.0
         || n.scale_track() || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_h_at(i) >= 0.0
-        || rt.scene_get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+        || (allow_own_offset && n.material.is_some())
+        || (!allow_own_offset && rt.scene_get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0))
         || n.vis.cold.get().is_some_and(|c| {
             matches!(c.paint_contain, Some(PaintContain::Origin(_)))
                 || c.clip_in_scroll || c.no_offset_snap || c.hover_scale.is_some() || c.group_scale.is_some()
@@ -176,20 +233,22 @@ fn overlaps_cull(r: [f32; 4], vp: [f32; 4]) -> bool {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn fresh_rigid_scope(
-    node_id: NodeId, node_idx: usize, subtree_len: usize, dense_preorder: bool, parent_sid: u16, self_origin: bool,
-    scale: f32, p: &Presented, base_inh_d_pt: [f32; 2], base_rigid_pt: [f32; 2],
-    base_layout_sz_pt: [f32; 2], parent_snap: Option<snap::Parent>,
-    base_lo_px: [f32; 2], base_extent_px: [f32; 2], r_exact: [f32; 4],
+    node_id: NodeId, node_idx: usize, subtree_len: usize, dense_preorder: bool, offset_owned: bool,
+    parent_sid: u16, self_origin: bool, scale: f32, rect: Rect, anchor: [f32; 2],
+    base_inh_d_pt: [f32; 2], base_rigid_pt: [f32; 2], base_layout_sz_pt: [f32; 2],
+    parent_snap: Option<snap::Parent>, base_lo_px: [f32; 2], base_extent_px: [f32; 2],
+    r_exact: [f32; 4], delta_pt: [f64; 2], delta_px: [f32; 2],
 ) -> SpatialRigidScope {
     SpatialRigidScope {
-        sid: 0, parent_sid, prev_scope_idx: u16::MAX, self_origin, dense_preorder, node_id, node_idx, subtree_len, scale,
-        base_pos_pt: [p.rect.x, p.rect.y], base_rect: [p.rect.x, p.rect.y, p.rect.w, p.rect.h],
-        base_anchor: [p.anchor.x, p.anchor.y], base_inh_d_pt, base_rigid_pt, base_layout_sz_pt,
+        sid: 0, parent_sid, prev_scope_idx: u16::MAX, self_origin, dense_preorder, offset_owned,
+        node_id, node_idx, subtree_len, scale,
+        base_pos_pt: [rect.x, rect.y], base_rect: [rect.x, rect.y, rect.w, rect.h],
+        base_anchor: anchor, base_inh_d_pt, base_rigid_pt, base_layout_sz_pt,
         base_parent_snap: if self_origin { None } else { parent_snap },
         base_lo_px, base_extent_px,
         base_exact_span_px: [r_exact[2] - r_exact[0], r_exact[3] - r_exact[1]],
         base_bounds_px: [base_lo_px[0], base_lo_px[1], base_lo_px[0] + base_extent_px[0], base_lo_px[1] + base_extent_px[1]],
-        delta_pt: [0.0; 2], delta_px: [0.0; 2], children_start: 0, children_len: 0,
+        delta_pt, delta_px, children_start: 0, children_len: 0,
     }
 }
 
@@ -216,14 +275,24 @@ pub(super) fn try_open_spatial_rigid_translate(
     if !rt.paint.spatial.frame_enabled || rt.paint.spatial.needs_retry { return false; }
     let id = rt.tree.node(i).id;
     let promoted = rt.paint.spatial.rigid.is_promoted(id);
-    if !promoted && !rt.paint.spatial.rigid.motion { return false; }
+    let (own_off_opt, off_anim) = if promoted || rt.paint.spatial.rigid.offset_motion {
+        (rt.scene_get(id, prop::OFFSET), rt.scene.store().is_animating(id, prop::OFFSET))
+    } else {
+        (None, false)
+    };
+    let has_own_off = off_anim || own_off_opt.is_some_and(|o| o.x != 0.0 || o.y != 0.0);
+    if !promoted && !rt.paint.spatial.rigid.motion && !(rt.paint.spatial.rigid.offset_motion && has_own_off) {
+        return false;
+    }
     if rt.paint.spatial.is_spilled(id) { rt.paint.spatial.rigid.evict(id); return false; }
+    let prev_pk = promoted.then(|| rt.paint.spatial.rigid.prev_scopes.iter().position(|ps| ps.node_id == id)).flatten();
+    let is_offset_scope = has_own_off || prev_pk.is_some_and(|pk| rt.paint.spatial.rigid.prev_scopes[pk].offset_owned);
     let clip_px = pinh_clips.1;
     if rt.paint.spatial.is_owner_of_top(i) || rt.paint.spatial.current_is_leaf()
         || rt.paint.spatial.active_rigid_sid().is_some() || !rt.paint.spatial.can_push()
         || pinh.clip_id == inh::CLIP_OVERFLOW || pinh_clips.0.map(f32::to_bits) != clip_px.map(f32::to_bits)
         || !(clip_px[2] > clip_px[0] && clip_px[3] > clip_px[1])
-        || node_disallows_rigid(rt, i, id)
+        || node_disallows_rigid(rt, i, id, is_offset_scope)
     {
         return false;
     }
@@ -231,8 +300,23 @@ pub(super) fn try_open_spatial_rigid_translate(
     let self_origin = n.vis.cold.get().is_some_and(|c| matches!(c.paint_contain, Some(PaintContain::SelfOrigin)));
     let worthy_leaf = n.text().is_some() || n.vis.cold.get().is_some_and(|c| c.icon.is_some());
     let cap_thin = !n.in_flow();
+    let steps = pinh.snap_steps() || rt.reduced_motion || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
+    let gliding = is_offset_scope && off_anim && !steps;
     let pmod = *rt.paint.inh_mod_of(pinh);
     let pcold = *pcold_buf.as_ref().unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
+    // Atlas-mask text (e.g. macOS `FontSmoothing::On`, `DirectWrite`, `ClearType`) selects
+    // sub-pixel glide phases during paint; keep it on the normal path while gliding so glyphs do
+    // not step whole pixels inside a fractional `SpatialNode`.
+    if gliding
+        && (!rt.text.draws_outline_glides()
+            || rt.host.renderer_kind.is_cpu()
+            || pcold.font_smoothing.is_some()
+            || n.vis.grid.is_some()
+            || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some()))
+    {
+        if promoted { rt.paint.spatial.rigid.evict(id); }
+        return false;
+    }
     let inh_bad = if self_origin && !n.has_press_scale() && (!pcold.in_scroll || super::super::motion_cold::in_scroll_rest_fallback(rt.scene_ctx(), id, s).is_none()) {
         let mut pc_check = pcold;
         pc_check.clear_scroll_snap();
@@ -240,6 +324,11 @@ pub(super) fn try_open_spatial_rigid_translate(
         live_leaf::inh_disallows_live_rect(pinh, &pmod, &pc_check)
     } else {
         live_leaf::inh_disallows_live_rect(pinh, &pmod, &pcold)
+    };
+    let rest_bad = if is_offset_scope {
+        (p.flags & rune_motion::flags::ANCESTOR_ANIMATED) != 0 || (!off_anim && rt.scene_rest(id).is_some())
+    } else {
+        rt.scene_rest(id).is_some()
     };
     if !layers.is_empty() || is_flight || raised || pinh.in_cache() || !rt.paint.row_dy.is_empty() || inh_bad
         || pcold.rounded.is_some() || has_nonzero_fade(pcold.paint_fade) || has_nonzero_fade(pcold.fade)
@@ -250,7 +339,7 @@ pub(super) fn try_open_spatial_rigid_translate(
         || !live_leaf::is_identity_transform(p.transform)
         || !(p.rect.x.is_finite() && p.rect.y.is_finite() && p.rect.w > 0.0 && p.rect.h > 0.0
             && p.rect.w.is_finite() && p.rect.h.is_finite() && s.is_finite() && s > 0.0)
-        || rt.scene.store().is_animating(id, prop::FRAME) || rt.scene_rest(id).is_some()
+        || rt.scene.store().is_animating(id, prop::FRAME) || rest_bad
     {
         return false;
     }
@@ -263,14 +352,17 @@ pub(super) fn try_open_spatial_rigid_translate(
             crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, i)
         }
     };
-    if sub_len == 0 || (!promoted && sub_len <= 1 && !worthy_leaf) { return false; }
+    if sub_len == 0
+        || (!promoted && if is_offset_scope { sub_len < MIN_OFFSET_RIGID_SUBTREE } else { sub_len <= 1 && !worthy_leaf })
+    {
+        return false;
+    }
     let (nw, nh) = rt.tree.geom(&rt.commit.layout).size(rt.tree.node(i));
     if !(nw > 0.0 && nh > 0.0 && nw.is_finite() && nh.is_finite()) {
         if promoted { rt.paint.spatial.rigid.evict(id); }
         return false;
     }
     let parent_sid = rt.paint.spatial.cur_sid();
-    let prev_pk = promoted.then(|| rt.paint.spatial.rigid.prev_scopes.iter().position(|ps| ps.node_id == id)).flatten();
     let rigid_snap = |rect: Rect, inh_d: [f32; 2], rigid_pt: [f32; 2], psnap: Option<snap::Parent>| {
         let rpx = if self_origin {
             [snap::quantize_px(grid(rect.x + inh_d[0], s) * s), snap::quantize_px(grid(rect.y + inh_d[1], s) * s)]
@@ -282,13 +374,37 @@ pub(super) fn try_open_spatial_rigid_translate(
     let inh_d = [pinh.dx, pinh.dy];
     let cull_vp = rt.paint.spatial.active_cull_vp(rt.paint.spatial.frame_vp);
     let (mut restore_snap, mut rebase_owner) = (None, None);
+    let (off_pt, off_px, target_rect, target_anc) = if is_offset_scope {
+        let o = own_off_opt.unwrap_or(Vec2::ZERO);
+        if !(o.x.is_finite() && o.y.is_finite()) { return false; }
+        let dpt = [f64::from(o.x), f64::from(o.y)];
+        let dpx = if gliding { [o.x * s, o.y * s] } else { [snap::round(o.x * s), snap::round(o.y * s)] };
+        if !(dpx[0].is_finite() && dpx[1].is_finite()) { return false; }
+        let zr = unoffset_rect(rt.scene_ctx(), i, id, p.rect, dpt);
+        let za = [(f64::from(p.anchor.x) - dpt[0]) as f32, (f64::from(p.anchor.y) - dpt[1]) as f32];
+        (dpt, dpx, zr, za)
+    } else {
+        ([0.0; 2], [0.0; 2], p.rect, [p.anchor.x, p.anchor.y])
+    };
+    let check_offset_centred = |re: [f32; 4], psnap: Option<snap::Parent>| -> bool {
+        if !is_offset_scope || self_origin { return true; }
+        let Some(sp) = psnap else { return true; };
+        let rpx = [snap::quantize_px(pinh.rigid[0] * s), snap::quantize_px(pinh.rigid[1] * s)];
+        centred_matches_plain(sp.rest, 0, re[0] - rpx[0], re[2] - rpx[0])
+            && centred_matches_plain(sp.rest, 1, re[1] - rpx[1], re[3] - rpx[1])
+            && centred_matches_plain(sp.rest, 0, re[0] + off_px[0] - rpx[0], re[2] + off_px[0] - rpx[0])
+            && centred_matches_plain(sp.rest, 1, re[1] + off_px[1] - rpx[1], re[3] + off_px[1] - rpx[1])
+    };
     let mut scope = if let Some(pk) = prev_pk {
         let ps = rt.paint.spatial.rigid.prev_scopes[pk];
         let size_same = ((nw - ps.base_layout_sz_pt[0]) * s).abs() < 1e-3
             && ((nh - ps.base_layout_sz_pt[1]) * s).abs() < 1e-3
             && ((p.rect.w - ps.base_rect[2]) * s).abs() <= WOBBLE_PX
             && ((p.rect.h - ps.base_rect[3]) * s).abs() <= WOBBLE_PX;
-        if !size_same || ps.self_origin != self_origin
+        let base_same = !is_offset_scope
+            || (((target_rect.x - ps.base_pos_pt[0]) * s).abs() <= WOBBLE_PX
+                && ((target_rect.y - ps.base_pos_pt[1]) * s).abs() <= WOBBLE_PX);
+        if !size_same || !base_same || ps.offset_owned != is_offset_scope || ps.self_origin != self_origin
             || pinh.dx.to_bits() != ps.base_inh_d_pt[0].to_bits()
             || pinh.dy.to_bits() != ps.base_inh_d_pt[1].to_bits()
             || (!self_origin && pinh.rigid.map(f32::to_bits) != ps.base_rigid_pt.map(f32::to_bits))
@@ -296,9 +412,11 @@ pub(super) fn try_open_spatial_rigid_translate(
             rt.paint.spatial.rigid.evict(id);
             return false;
         }
-        let Some((cur_lo, cur_ext, cur_re)) = rigid_snap(p.rect, inh_d, pinh.rigid, ps.base_parent_snap) else { return false; };
-        if !overlaps_cull(cur_re, cull_vp) { return false; }
-        let ext_ok = if self_origin {
+        let Some((cur_lo, cur_ext, cur_re)) = rigid_snap(target_rect, inh_d, pinh.rigid, ps.base_parent_snap) else { return false; };
+        let vis_re = [cur_re[0] + off_px[0], cur_re[1] + off_px[1], cur_re[2] + off_px[0], cur_re[3] + off_px[1]];
+        if !overlaps_cull(vis_re, cull_vp) { return false; }
+        if !check_offset_centred(cur_re, ps.base_parent_snap) { rt.paint.spatial.rigid.evict(id); return false; }
+        let ext_ok = if self_origin || is_offset_scope {
             cur_ext == ps.base_extent_px
                 && (cur_re[2] - cur_re[0] - ps.base_exact_span_px[0]).abs() <= WOBBLE_PX
                 && (cur_re[3] - cur_re[1] - ps.base_exact_span_px[1]).abs() <= WOBBLE_PX
@@ -309,10 +427,14 @@ pub(super) fn try_open_spatial_rigid_translate(
         if ps.parent_sid == parent_sid && ps.node_idx == i && ps.subtree_len == sub_len && ps.dense_preorder == dense
             && ps.scale.to_bits() == s.to_bits() && pk < usize::from(u16::MAX)
         {
-            let delta_pt = [f64::from(p.rect.x) - f64::from(ps.base_pos_pt[0]), f64::from(p.rect.y) - f64::from(ps.base_pos_pt[1])];
-            let delta_px = [cur_lo[0] - ps.base_lo_px[0], cur_lo[1] - ps.base_lo_px[1]];
+            let (delta_pt, delta_px) = if is_offset_scope {
+                (off_pt, off_px)
+            } else {
+                ([f64::from(p.rect.x) - f64::from(ps.base_pos_pt[0]), f64::from(p.rect.y) - f64::from(ps.base_pos_pt[1])],
+                 [cur_lo[0] - ps.base_lo_px[0], cur_lo[1] - ps.base_lo_px[1]])
+            };
             if !(delta_pt[0].is_finite() && delta_pt[1].is_finite() && delta_px[0].is_finite() && delta_px[1].is_finite()) { return false; }
-            if rt.paint.spatial.rigid.motion || delta_pt != ps.delta_pt { rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32); }
+            if rt.paint.spatial.rigid.motion || off_anim || delta_pt != ps.delta_pt { rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32); }
             if !self_origin && pcold.snap_parent != ps.base_parent_snap { restore_snap = Some(ps.base_parent_snap); }
             let (sf, wf) = (f64::from(s), f64::from(WOBBLE_PX));
             let anc_ok = ((f64::from(p.anchor.x) - f64::from(ps.base_anchor[0]) - delta_pt[0]) * sf).abs() <= wf
@@ -321,15 +443,21 @@ pub(super) fn try_open_spatial_rigid_translate(
             rebase_owner = Some((ps.base_rect, next_anc));
             SpatialRigidScope { sid: 0, prev_scope_idx: pk as u16, delta_pt, delta_px, children_start: 0, children_len: 0, ..ps }
         } else {
-            if !rt.paint.spatial.rigid.motion { return false; }
+            if !rt.paint.spatial.rigid.motion && !(is_offset_scope && (off_anim || has_own_off)) { return false; }
             rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32);
-            fresh_rigid_scope(id, i, sub_len, dense, parent_sid, self_origin, s, p, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, cur_lo, cur_ext, cur_re)
+            if is_offset_scope { rebase_owner = Some(([target_rect.x, target_rect.y, target_rect.w, target_rect.h], target_anc)); }
+            fresh_rigid_scope(id, i, sub_len, dense, is_offset_scope, parent_sid, self_origin, s, target_rect, target_anc, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, cur_lo, cur_ext, cur_re, off_pt, off_px)
         }
     } else {
-        let Some((base_lo, base_ext, r_exact)) = rigid_snap(p.rect, inh_d, pinh.rigid, pcold.snap_parent) else { return false; };
-        if !overlaps_cull(r_exact, cull_vp) { return false; }
+        let Some((base_lo, base_ext, r_exact)) = rigid_snap(target_rect, inh_d, pinh.rigid, pcold.snap_parent) else { return false; };
+        let vis_re = [r_exact[0] + off_px[0], r_exact[1] + off_px[1], r_exact[2] + off_px[0], r_exact[3] + off_px[1]];
+        if !overlaps_cull(vis_re, cull_vp) { return false; }
+        if !check_offset_centred(r_exact, pcold.snap_parent) {
+            if promoted { rt.paint.spatial.rigid.evict(id); }
+            return false;
+        }
         if !promoted {
-            let shifted = {
+            let shifted = (is_offset_scope && off_anim) || {
                 let k = rt.paint.keep.or_init();
                 let o = if k.on { k.old.get(i).copied().unwrap_or(NONE) as usize } else { NONE as usize };
                 (o != NONE as usize && rt.paint.spatial.prev_sid_of(o) == parent_sid)
@@ -342,10 +470,11 @@ pub(super) fn try_open_spatial_rigid_translate(
                     })
             };
             if !shifted || !rt.paint.spatial.rigid.promote(id, sub_len as u32) { return false; }
-        } else if rt.paint.spatial.rigid.motion {
+        } else if rt.paint.spatial.rigid.motion || off_anim {
             rt.paint.spatial.rigid.refresh_ttl(id, sub_len as u32);
         }
-        fresh_rigid_scope(id, i, sub_len, dense, parent_sid, self_origin, s, p, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, base_lo, base_ext, r_exact)
+        if is_offset_scope { rebase_owner = Some(([target_rect.x, target_rect.y, target_rect.w, target_rect.h], target_anc)); }
+        fresh_rigid_scope(id, i, sub_len, dense, is_offset_scope, parent_sid, self_origin, s, target_rect, target_anc, inh_d, pinh.rigid, [nw, nh], pcold.snap_parent, base_lo, base_ext, r_exact, off_pt, off_px)
     };
     if rt.paint.spatial.rigid.scopes.len() >= MAX_PROMOTED_RIGID { return false; }
     let next_sid = rt.paint.spatial.entries.len().max(1) as u16;
@@ -353,7 +482,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     let pe = rt.paint.spatial.entries.get(usize::from(parent_sid)).copied().unwrap_or(SpatialEntry::IDENTITY);
     let entry = SpatialEntry {
         parent: parent_sid, node_id: id, node_idx: i, kind: SpatialKind::RigidTranslate,
-        snap_int: [true, true], outline_glide: pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
+        snap_int: [!gliding, !gliding], outline_glide: gliding || pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
         offset_pt: scope.delta_pt, local_clip_px: clip_px, own_bounds_px: scope.base_bounds_px,
         opacity: 1.0, ..SpatialEntry::IDENTITY
     };
@@ -435,7 +564,18 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         if !(((onw - rs.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((onh - rs.base_layout_sz_pt[1]) * s).abs() < 1e-3
             && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
         { continue; }
-        let d = [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])];
+        let d = if rs.offset_owned {
+            if store.is_animating(rs.node_id, prop::FRAME) { continue; }
+            let o = store.get(rs.node_id, prop::OFFSET).unwrap_or(Vec2::ZERO);
+            if !(o.x.is_finite() && o.y.is_finite()) { continue; }
+            let d = [f64::from(o.x), f64::from(o.y)];
+            if ((f64::from(op.rect.x) - d[0] - f64::from(rs.base_pos_pt[0])) * sf).abs() > wf
+                || ((f64::from(op.rect.y) - d[1] - f64::from(rs.base_pos_pt[1])) * sf).abs() > wf
+            { continue; }
+            d
+        } else {
+            [f64::from(op.rect.x) - f64::from(rs.base_pos_pt[0]), f64::from(op.rect.y) - f64::from(rs.base_pos_pt[1])]
+        };
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
         let mut below = Below::new(tree, rs);
         for rel in 0..want {
@@ -449,7 +589,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
                 || !prev_seen.get(c).copied().unwrap_or(false) || prev_node_sid.get(c).copied().unwrap_or(0) == 0
             { continue; }
             let Some(rp) = origins.get_rigid(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, &rt.scene), c, cn.id, cn.parent(), crate::runtime::paint::helpers::tree_has_child(tree, c)) else { continue; };
-            if rp.has_rest { continue; }
+            if (rp.has_rest && !rs.offset_owned) || (rs.offset_owned && store.is_animating(cn.id, prop::FRAME)) { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
             let pose_ok = |rect: Rect, anchor: Vec2| {
@@ -542,7 +682,12 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
             let (cnw, cnh) = geom.size(cn);
             children.push(SpatialRigidChild {
                 node_id: cn.id, valid: true, reconciled: false, visible: cp.opacity > 0.001,
-                base_rect: [(f64::from(cp.rect.x) - d[0]) as f32, (f64::from(cp.rect.y) - d[1]) as f32, cp.rect.w, cp.rect.h],
+                base_rect: if rs.offset_owned && (d[0] != 0.0 || d[1] != 0.0) {
+                    let zr = unoffset_rect(crate::runtime::motion::scene_access::SceneReadCtx::new(tree, &rt.commit.layout, &rt.scene), c, cn.id, cp.rect, d);
+                    [zr.x, zr.y, zr.w, zr.h]
+                } else {
+                    [(f64::from(cp.rect.x) - d[0]) as f32, (f64::from(cp.rect.y) - d[1]) as f32, cp.rect.w, cp.rect.h]
+                },
                 base_anchor: [(f64::from(cp.anchor.x) - d[0]) as f32, (f64::from(cp.anchor.y) - d[1]) as f32],
                 base_layout_sz_pt: [cnw, cnh],
                 visual: live_leaf::visual_bits(&cp),

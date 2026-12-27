@@ -37,6 +37,7 @@ use super::super::state::scratch::shrink_live_vec;
     #[doc(hidden)] pub prev_scope_idx: u16,
     #[doc(hidden)] pub self_origin: bool,
     #[doc(hidden)] pub dense_preorder: bool,
+    #[doc(hidden)] pub offset_owned: bool,
     #[doc(hidden)] pub node_id: NodeId,
     #[doc(hidden)] pub node_idx: usize,
     #[doc(hidden)] pub subtree_len: usize,
@@ -117,6 +118,7 @@ impl SpatialRigidChild {
     layout_gen_set: bool,
     prev_had_layer_effects: bool,
     #[doc(hidden)] pub motion: bool,
+    #[doc(hidden)] pub offset_motion: bool,
 }
 
 impl SpatialRigidState {
@@ -206,6 +208,12 @@ impl SpatialRigidState {
         self.scopes.iter().find_map(|rs| (rs.sid == sid).then_some(rs.delta_px)).unwrap_or([0.0; 2])
     }
 
+    /// Whether active `RigidTranslate` scope `sid` carries its owner's own `prop::OFFSET`.
+    #[inline]
+    #[doc(hidden)] pub fn is_offset_scope(&self, sid: u16) -> bool {
+        self.scopes.iter().any(|rs| rs.sid == sid && rs.offset_owned)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn sync_motion(&mut self, live_resize_x: bool, springs: bool, live_layout_gen: u64) {
         let gen_changed = self.layout_gen_set && self.layout_gen != live_layout_gen;
@@ -260,6 +268,7 @@ impl SpatialRigidState {
         self.from_scene_scratch.clear();
         self.prev_had_layer_effects = false;
         self.motion = false;
+        self.offset_motion = false;
     }
 
     #[inline]

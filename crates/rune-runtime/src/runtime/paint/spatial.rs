@@ -295,7 +295,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn has_scroll_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_scroll()) }
     #[inline(always)] #[doc(hidden)] pub fn has_rigid_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_rigid_translate()) }
     #[inline(always)] #[doc(hidden)] pub fn has_scroll_or_rigid_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_container()) }
-    #[inline(always)] #[doc(hidden)] pub fn needs_promoted_scope_check(&self) -> bool { SPATIAL_COMPILED && self.frame_enabled && !self.needs_retry && (self.rigid.motion || !self.promoted_live_rects.is_empty() || !self.rigid.promoted.is_empty()) }
+    #[inline(always)] #[doc(hidden)] pub fn needs_promoted_scope_check(&self) -> bool { SPATIAL_COMPILED && self.frame_enabled && !self.needs_retry && (self.rigid.motion || self.rigid.offset_motion || !self.promoted_live_rects.is_empty() || !self.rigid.promoted.is_empty()) }
     #[inline] #[doc(hidden)] pub fn active_rigid_sid(&self) -> Option<u16> { if !SPATIAL_COMPILED || self.rigid.scopes.is_empty() || self.active_stack.is_empty() { return None; } self.active_stack.iter().rev().find_map(|&(_, s)| self.entries.get(usize::from(s)).is_some_and(|e| e.is_rigid_translate()).then_some(s)) }
     #[inline] #[doc(hidden)] pub fn rigid_has_axis_residual(&self, rsid: u16, axis: usize, scale: f32) -> bool { let Some(e) = self.entries.get(usize::from(rsid)) else { return false; }; let (dpx, dpt) = (f64::from(self.rigid.delta_px_of(rsid)[axis]), e.offset_pt[axis] * f64::from(scale)); !(dpx.is_finite() && dpt.is_finite() && (dpx - dpt).abs() <= 1e-4) }
     #[inline(always)] #[doc(hidden)] pub fn has_live_rect_entry(&self) -> bool { self.entries.iter().skip(1).any(|e| e.is_live_rect()) }
