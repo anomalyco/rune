@@ -180,7 +180,17 @@ fn viewbox_syntax_variants_and_rejection() {
     };
     assert_eq!(siblings.view_box(), Some([0.0, 0.0, 24.0, 24.0]));
 
-    // Malformed, zero, negative, or over-cap viewBoxes disable rendering rather than falling back.
+    // Trusted icons may use coordinate-space viewBoxes wider or taller than 4096 units.
+    static BIG: Icon = Icon::svg(
+        "big",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4584.79 757.79"><rect width="4584.79" height="757.79"/></svg>"#,
+    );
+    assert_eq!(BIG.view_box(), Some([0.0, 0.0, 4584.79, 757.79]));
+    assert_eq!(OwnedIcon::svg("big", BIG.body).view_box(), Some([0.0, 0.0, 4584.79, 757.79]));
+    assert!(icon_coverage(&BIG, 64).iter().any(|&c| c > 0));
+    assert!(Icon::from_restricted_svg("big", BIG.body).is_err());
+
+    // Malformed, zero, negative, or non-finite viewBoxes disable rendering rather than falling back.
     for bad in [
         r#"<svg viewBox="0 0 0 16"><rect width="16" height="16"/></svg>"#,
         r#"<svg viewBox="0 0 16 0"><rect width="16" height="16"/></svg>"#,
@@ -190,7 +200,7 @@ fn viewbox_syntax_variants_and_rejection() {
         r#"<svg viewBox="0 0 16 16,"><rect width="16" height="16"/></svg>"#,
         r#"<svg viewBox="0,,0 16 16"><rect width="16" height="16"/></svg>"#,
         r#"<svg viewBox="0 0 NaN 16"><rect width="16" height="16"/></svg>"#,
-        r#"<svg viewBox="0 0 5000 16"><rect width="16" height="16"/></svg>"#,
+        r#"<svg viewBox="0 0 inf 16"><rect width="16" height="16"/></svg>"#,
     ] {
         let icon = Icon { name: "bad", view: 16.0, body: bad };
         assert_eq!(icon.view_box(), None, "expected None for {bad}");

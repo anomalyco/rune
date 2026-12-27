@@ -39,7 +39,7 @@ impl Icon {
     /// The resolved `[min_x, min_y, width, height]` viewBox used to map this icon into its square
     /// box: parsed from a root `<svg viewBox="...">` in `body` when present, otherwise
     /// `[0.0, 0.0, self.view, self.view]`. Returns `None` if the viewBox is missing, malformed,
-    /// non-positive, or exceeds the viewBox dimension cap.
+    /// non-finite, or non-positive.
     pub fn view_box(&self) -> Option<[f32; 4]> {
         view_box::resolve(self.body, self.view)
     }

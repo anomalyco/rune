@@ -1,0 +1,1 @@
+- **`rune-text-types`: allow trusted SVG icon `viewBox` dimensions above 4096 (#11212).** Stop applying the untrusted `SvgLimits::MAX_VIEW_DIM` cap in `icon::view_box` so `Icon::svg` and `OwnedIcon::svg` scale large coordinate-space `viewBox` values instead of rendering blank; `from_restricted_svg` and `svg_sanitize` keep enforcing the cap.
