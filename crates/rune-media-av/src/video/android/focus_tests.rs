@@ -259,6 +259,7 @@ fn background_playback_opt_in_skips_pause_for_audio_only() {
     audio_player.set_background_playback(false);
     assert!(!audio_player.background_playback());
 
+    let video_player = super::super::Player::url("https://example.com/clip.mp4");
     video_player.set_background_playback(true);
     assert!(!video_player.background_playback());
 }

@@ -76,6 +76,16 @@ impl AppDragState {
     }
 
     #[inline]
+    pub(crate) fn push_handoff_fallbacks(
+        &mut self,
+        path: &str,
+        on_start: Option<crate::el::PressFn>,
+        on_end: Option<crate::el::DragEndFn>,
+    ) {
+        self.fallbacks.push(path, on_start, on_end);
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn take_handoff_drag_start(&mut self, path: &str) -> Option<crate::el::PressFn> {
         self.fallbacks.take_start(path)
     }
