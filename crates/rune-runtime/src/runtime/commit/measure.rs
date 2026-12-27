@@ -6,7 +6,7 @@ use crate::el::ElFlags;
 #[cfg(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))))]
 #[doc(hidden)] pub use crate::runtime::virtual_list::measure_stub as virtuals;
 #[doc(hidden)] pub use virtuals::{collect_virtual_focus, collect_virtual_inputs, resize_proportion::ResizeProportions};
-pub(super) mod scratch;
+pub(crate) mod scratch;
 
 /// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
 /// retry measures again because a virtual window fell short; past eight retries the pass is

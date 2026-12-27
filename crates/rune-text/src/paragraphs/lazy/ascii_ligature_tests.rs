@@ -64,7 +64,7 @@ fn bold_and_italic_fixed_pitch_lines_wait_and_keep_exact_height() {
         at += l.len() + 1;
     }
     let style = TextStyle::new(13.0, 400.0).mono();
-    let spec = TextInput { by_line: true, ..TextInput::plain(&content, &spans, style) };
+    let spec = TextInput { by_line: true, by_paragraph: true, ..TextInput::plain(&content, &spans, style) };
     let tl = ts.layout_text(&spec, false, 2.0, Some(1_200.0), Alignment::Start, None);
     let TextLayout::Paragraphs(pl) = &tl else { panic!("expected Paragraphs") };
     assert!(pl.waiting(), "fixed-pitch bold/italic lines should stay deferred");
