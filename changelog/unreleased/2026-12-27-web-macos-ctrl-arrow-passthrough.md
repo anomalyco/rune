@@ -1,0 +1,1 @@
+- **Web (`rune`): pass macOS `Control+(Shift+)ArrowLeft/ArrowRight` through to synced text proxies (#12347).** Allow focused, synchronized, non-secure, unclamped DOM text proxies on macOS to handle those four chords natively (supporting `DefaultKeyBinding.dict` word movement and selection via `selectionchange`) instead of preventing default and moving by one character in Rune.
