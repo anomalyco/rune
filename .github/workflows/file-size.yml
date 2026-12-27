@@ -30,6 +30,8 @@ jobs:
           python3 scripts/gen-api-index.py --check
       - name: Verify docs/kit-api-index.md drift check
         run: python3 scripts/gen-api-index.py --kit --check
+      - name: Verify agent skill links and API identifiers
+        run: python3 scripts/check-agent-skill.py
       - name: Check Win32 lParam pointer convention
         run: node scripts/check-win32-lparam-casts.mjs
       - name: Check Android TLS bank convention
