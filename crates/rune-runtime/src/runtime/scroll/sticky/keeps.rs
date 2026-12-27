@@ -507,7 +507,7 @@ impl RuntimeCore {
             let rel_top = f64::from((drawn_top - ds[1]) / scale) - (top_inset + vis_cover);
             let height = f64::from(drawn_h / scale) + vis_cover;
             let viewport = vis_h / scale_f64;
-            let margin = f64::from(self.tree.node(s).scroll_edges.margin);
+            let margin = super::super::edge::reveal_margins_y(self.tree.node(s));
             let stick = self.tree.node(s).scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
             let snap_active = self.snap_axis_active(s, false);
@@ -516,9 +516,9 @@ impl RuntimeCore {
             let top = cur + rel_top;
             let raw_to = scroll_offset::clamp_axis_offset(reveal::place(r.center, cur, top, height, viewport, margin), max);
             let (to, snap_hit) = if snap_active {
-                let eff_margin = margin.min(((viewport - height) / 2.0).max(0.0));
-                let vis_lo = top + height + eff_margin - viewport;
-                let vis_hi = top - eff_margin;
+                let (ms, me) = super::super::edge::clamp_reveal_margins(margin, height, viewport);
+                let vis_lo = top + height + me - viewport;
+                let vis_hi = top - ms;
                 self.resolve_snap_reveal_hit(s, false, raw_to, (vis_lo, vis_hi), max)
             } else {
                 (raw_to, None)

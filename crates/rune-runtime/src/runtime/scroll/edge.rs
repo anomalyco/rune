@@ -20,16 +20,78 @@ fn partial(width: f32, strength: f32) -> (f32, f32) {
     (width / (1.0 - offset), offset)
 }
 
-/// The scroll offset that shows `[top, top + height)` with `margin` to spare, moving as little
-/// as possible from `offset` (unclamped). A row taller than the viewport that already fills it
-/// stays put, so placing it again doesn't flip it from its end to its start.
-#[doc(hidden)] pub fn reveal(offset: f64, top: f64, height: f64, viewport: f64, margin: f64) -> f64 {
-    let margin = margin.min(((viewport - height) / 2.0).max(0.0));
-    let (start, end) = (top - margin, top + height + margin);
+/// Effective per-edge reveal insets `[top, right, bottom, left]` in points for viewport `n`:
+/// explicit `El::scroll_padding` / `El::scroll_padding_sides` / `El::scroll_margin_sides` when
+/// set, otherwise the uniform `El::scroll_margin`.
+#[inline]
+#[doc(hidden)] pub fn reveal_margins(n: &Node) -> [f64; 4] {
+    let fallback = n.scroll_edges.margin.max(0.0);
+    let sides = n.cold.get()
+        .and_then(|c| c.scroll_snap.as_deref())
+        .map_or([fallback; 4], |s| s.effective_padding(fallback));
+    sides.map(f64::from)
+}
+
+/// Vertical `(top, bottom)` reveal insets in points for viewport `n`.
+#[inline]
+#[doc(hidden)] pub fn reveal_margins_y(n: &Node) -> (f64, f64) {
+    let m = reveal_margins(n);
+    (m[0], m[2])
+}
+
+/// Physical horizontal `(left, right)` reveal insets in points for viewport `n`.
+#[inline]
+#[doc(hidden)] pub fn reveal_margins_x_physical(n: &Node) -> (f64, f64) {
+    let m = reveal_margins(n);
+    (m[3], m[1])
+}
+
+/// Logical horizontal `(start, end)` reveal insets in points for viewport `n` (`Flow::Rtl` swaps
+/// left and right because `scroll.x.offset` counts inward from the right edge).
+#[inline]
+#[doc(hidden)] pub fn reveal_margins_x(n: &Node) -> (f64, f64) {
+    let m = reveal_margins(n);
+    match n.flow() {
+        crate::el::Flow::Ltr => (m[3], m[1]),
+        crate::el::Flow::Rtl => (m[1], m[3]),
+    }
+}
+
+/// Clamps `(start, end)` reveal margins so they fit in the spare room `viewport - height`,
+/// shrinking proportionally when their sum exceeds it (and matching `margin.min(spare / 2.0)`
+/// identically when both sides are equal).
+#[inline]
+#[doc(hidden)] pub fn clamp_reveal_margins(margins: (f64, f64), height: f64, viewport: f64) -> (f64, f64) {
+    let (s, e) = (margins.0.max(0.0), margins.1.max(0.0));
+    let spare = (viewport - height).max(0.0);
+    if s == e {
+        let m = s.min(spare / 2.0);
+        return (m, m);
+    }
+    let sum = s + e;
+    if sum <= spare || sum <= 0.0 {
+        (s, e)
+    } else {
+        let k = spare / sum;
+        (s * k, e * k)
+    }
+}
+
+/// Like [`reveal`], with independent `(start, end)` margins (for example `(top, bottom)`).
+#[doc(hidden)] pub fn reveal_sides(offset: f64, top: f64, height: f64, viewport: f64, margins: (f64, f64)) -> f64 {
+    let (ms, me) = clamp_reveal_margins(margins, height, viewport);
+    let (start, end) = (top - ms, top + height + me);
     if start <= offset && end >= offset + viewport { offset }
     else if start < offset { start }
     else if end > offset + viewport { end - viewport }
     else { offset }
+}
+
+/// The scroll offset that shows `[top, top + height)` with `margin` to spare, moving as little
+/// as possible from `offset` (unclamped). A row taller than the viewport that already fills it
+/// stays put, so placing it again doesn't flip it from its end to its start.
+#[doc(hidden)] pub fn reveal(offset: f64, top: f64, height: f64, viewport: f64, margin: f64) -> f64 {
+    reveal_sides(offset, top, height, viewport, (margin, margin))
 }
 
 impl requests::ScrollTables {
@@ -402,6 +464,16 @@ mod tests {
         assert_eq!(reveal(600.0, 300.0, 500.0, 200.0, 24.0), 600.0, "and placing it again leaves it there");
         assert_eq!(reveal(400.0, 300.0, 500.0, 200.0, 24.0), 400.0, "a row filling the viewport: no move");
         assert_eq!(reveal(700.0, 300.0, 500.0, 200.0, 24.0), 300.0, "its end in view: its start");
+    }
+
+    #[test]
+    fn reveal_sides_applies_independent_start_and_end_margins() {
+        assert_eq!(reveal_sides(100.0, 300.0, 20.0, 200.0, (0.0, 48.0)), 168.0, "clear of bottom bar");
+        assert_eq!(reveal_sides(100.0, 90.0, 20.0, 200.0, (0.0, 48.0)), 90.0, "flush at top");
+        assert_eq!(reveal_sides(100.0, 100.0, 20.0, 200.0, (0.0, 48.0)), 100.0, "already flush at top");
+        assert_eq!(reveal_sides(100.0, 240.0, 20.0, 200.0, (0.0, 48.0)), 108.0, "inside bottom inset moves up");
+        assert_eq!(reveal_sides(100.0, 300.0, 180.0, 200.0, (0.0, 48.0)), 300.0, "tall row gives all spare room to bottom");
+        assert_eq!(reveal_sides(100.0, 300.0, 180.0, 200.0, (10.0, 30.0)), 295.0, "tall row splits spare room proportionally");
     }
 
 }

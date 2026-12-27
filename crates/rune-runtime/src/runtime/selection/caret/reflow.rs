@@ -263,7 +263,7 @@ impl RuntimeCore {
             }
             let [_, vy0, _, vy1] = self.viewport_visible_rect_f64(v);
             let view_h = (vy1 - vy0).max(0.0);
-            let margin = f64::from(self.tree.node(v).scroll_edges.margin);
+            let margin = scroll_edge::reveal_margins_y(self.tree.node(v));
             let stick = self.tree.node(v).scroll.is_some_and(|s| s.stick_bottom);
             let Some((cur_y, max_y)) = self.scroll.scrolls.get(&vp.id).map(|st| (st.offset, st.max)) else {
                 continue;
@@ -283,7 +283,7 @@ impl RuntimeCore {
                 };
                 let after_rel_y = caret_rel_y - (raw - cur_y);
                 if after_rel_y < 0.0 || after_rel_y + caret[3] > view_h {
-                    let delta = scroll_edge::reveal(0.0, after_rel_y, caret[3], view_h, margin);
+                    let delta = scroll_edge::reveal_sides(0.0, after_rel_y, caret[3], view_h, margin);
                     (raw + delta).clamp(0.0, max_y)
                 } else {
                     raw
@@ -291,7 +291,7 @@ impl RuntimeCore {
             } else {
                 let at_zero = cur_y + caret_rel_y;
                 if at_zero < 0.0 || at_zero + caret[3] > view_h {
-                    scroll_edge::reveal(0.0, at_zero, caret[3], view_h, margin).clamp(0.0, max_y)
+                    scroll_edge::reveal_sides(0.0, at_zero, caret[3], view_h, margin).clamp(0.0, max_y)
                 } else {
                     0.0
                 }
@@ -344,8 +344,8 @@ impl RuntimeCore {
             let view_w = (vx1 - vx0).max(0.0);
             let at = caret[0] - vx0;
             if at >= 0.0 && at + caret[2] <= view_w { continue; }
-            let margin = f64::from(self.tree.node(v).scroll_edges.margin);
-            let delta = scroll_edge::reveal(0.0, at, caret[2], view_w, margin);
+            let margin = scroll_edge::reveal_margins_x_physical(self.tree.node(v));
+            let delta = scroll_edge::reveal_sides(0.0, at, caret[2], view_w, margin);
             if delta == 0.0 { continue; }
             if let Some(st) = self.scroll.scrolls.get_mut(&vp.id) {
                 let before = st.x.offset;
@@ -593,8 +593,12 @@ impl RuntimeCore {
                 }
                 let view = f64::from(end - start);
                 let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
-                let margin = f64::from(self.tree.node(v).scroll_edges.margin);
-                let delta = scroll_edge::reveal(0.0, at, len, view, margin);
+                let margin = if horizontal {
+                    scroll_edge::reveal_margins_x_physical(self.tree.node(v))
+                } else {
+                    scroll_edge::reveal_margins_y(self.tree.node(v))
+                };
+                let delta = scroll_edge::reveal_sides(0.0, at, len, view, margin);
                 if delta == 0.0 { continue; }
                 let id = self.tree.node(v).id;
                 let stick = self.tree.node(v).scroll.is_some_and(|s| s.stick_bottom);
@@ -608,11 +612,11 @@ impl RuntimeCore {
                     }
                 }) else { continue };
                 let target = if (raw - cur).abs() > 1e-6 {
-                    let eff_margin = margin.min(((view - len) / 2.0).max(0.0));
+                    let (ms, me) = scroll_edge::clamp_reveal_margins(margin, len, view);
                     let (vis_lo, vis_hi) = if horizontal && rtl {
-                        (cur - at + eff_margin, cur + view - at - len - eff_margin)
+                        (cur - at + ms, cur + view - at - len - me)
                     } else {
-                        (cur + at + len + eff_margin - view, cur + at - eff_margin)
+                        (cur + at + len + me - view, cur + at - ms)
                     };
                     self.snap_reveal_target(v, horizontal, raw, (vis_lo, vis_hi), max)
                 } else {

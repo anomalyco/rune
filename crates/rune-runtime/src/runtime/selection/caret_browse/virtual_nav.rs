@@ -539,7 +539,7 @@ impl RuntimeCore {
         };
         let id = self.tree.node(s_idx).id;
         self.cancel_glide_reveal_for(id);
-        let margin = f64::from(self.tree.node(s_idx).scroll_edges.margin);
+        let margin = scroll_edge::reveal_margins_y(self.tree.node(s_idx));
         let stick = self.tree.node(s_idx).scroll.is_some_and(|s| s.stick_bottom);
         let actual_vp = f64::from(self.node_h(self.tree.node(s_idx))).max(viewport);
         let max = self.scroll_overflow(s_idx).max(0.0);
@@ -554,14 +554,14 @@ impl RuntimeCore {
                     (scroll.offset - actual_vp).clamp(0.0, max)
                 };
                 let target_in_vp = list_top_in_scroll + ly;
-                let candidate = scroll_edge::reveal(shifted, row_top, row_h, actual_vp, margin).clamp(0.0, max);
+                let candidate = scroll_edge::reveal_sides(shifted, row_top, row_h, actual_vp, margin).clamp(0.0, max);
                 if (candidate - shifted).abs() > actual_vp {
                     (target_in_vp - actual_vp * 0.5).clamp(0.0, max)
                 } else {
                     candidate
                 }
             } else {
-                let revealed = scroll_edge::reveal(scroll.offset, row_top, row_h, actual_vp, margin).clamp(0.0, max);
+                let revealed = scroll_edge::reveal_sides(scroll.offset, row_top, row_h, actual_vp, margin).clamp(0.0, max);
                 if (revealed - scroll.offset).abs() < 1e-6 && !already_mounted {
                     if down {
                         (row_top + row_h - actual_vp + 1.0).clamp(0.0, max)

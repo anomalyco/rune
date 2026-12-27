@@ -1,0 +1,1 @@
+- **Per-edge scroll reveal insets.** Added `El::scroll_margin_sides([top, right, bottom, left])` and made `Tx::scroll_into_view`, focus reveals, and caret reveals honour `El::scroll_padding` / `El::scroll_padding_sides` (falling back to `El::scroll_margin`), with proportional clamping for tall rows and `Flow::Rtl` support (#11533).

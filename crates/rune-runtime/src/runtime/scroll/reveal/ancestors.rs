@@ -101,7 +101,7 @@ impl RuntimeCore {
 
         let path = self.tree.node(s).path.to_string();
         let viewport = f64::from(self.node_h(self.tree.node(s)));
-        let margin = f64::from(self.tree.node(s).scroll_edges.margin);
+        let margin = scroll_edge::reveal_margins_y(self.tree.node(s));
         let stick = self.tree.node(s).scroll.is_some_and(|sp| sp.stick_bottom);
         let detach = stick && released.contains(&id);
         let max = super::super::snap::clamp_max(self.scroll_overflow(s));
@@ -124,11 +124,11 @@ impl RuntimeCore {
         };
         let top = (lo - vp_start) + cur - top_shift;
         let height = (hi - lo).max(0.0) + vis_cover;
-        let raw_offset = scroll_edge::reveal(cur, top, height, vis_viewport, margin).clamp(0.0, max);
+        let raw_offset = scroll_edge::reveal_sides(cur, top, height, vis_viewport, margin).clamp(0.0, max);
         let offset = if (raw_offset - cur).abs() > 1e-6 {
-            let eff_margin = margin.min(((vis_viewport - height) / 2.0).max(0.0));
-            let vis_lo = top + height + eff_margin - vis_viewport;
-            let vis_hi = top - eff_margin;
+            let (ms, me) = scroll_edge::clamp_reveal_margins(margin, height, vis_viewport);
+            let vis_lo = top + height + me - vis_viewport;
+            let vis_hi = top - ms;
             self.snap_reveal_target(s, false, raw_offset, (vis_lo, vis_hi), max)
         } else {
             cur
@@ -207,7 +207,7 @@ impl RuntimeCore {
 
         let (flow, margin, viewport) = {
             let view = self.tree.node(v);
-            (view.flow(), f64::from(view.scroll_edges.margin), f64::from(self.node_w(view)))
+            (view.flow(), scroll_edge::reveal_margins_x(view), f64::from(self.node_w(view)))
         };
         let vt = self.node_target(v);
         let [v_dx, _] = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, v);
@@ -224,11 +224,11 @@ impl RuntimeCore {
             crate::el::Flow::Rtl => vp_x1 - unscrolled_hi,
         };
         let width = (hi - lo).max(0.0);
-        let raw_offset = scroll_edge::reveal(cur, left, width, viewport, margin).clamp(0.0, max);
+        let raw_offset = scroll_edge::reveal_sides(cur, left, width, viewport, margin).clamp(0.0, max);
         let offset = if (raw_offset - cur).abs() > 1e-6 {
-            let eff_margin = margin.min(((viewport - width) / 2.0).max(0.0));
-            let vis_lo = left + width + eff_margin - viewport;
-            let vis_hi = left - eff_margin;
+            let (ms, me) = scroll_edge::clamp_reveal_margins(margin, width, viewport);
+            let vis_lo = left + width + me - viewport;
+            let vis_hi = left - ms;
             self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
         } else {
             cur

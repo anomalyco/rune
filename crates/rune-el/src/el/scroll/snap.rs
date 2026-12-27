@@ -279,17 +279,20 @@ impl El {
         [fn(e)] scroll_snap_stop / set_scroll_snap_stop(stop: ScrollSnapStop) => {
             e.edit_scroll_snap(|s| s.stop = stop);
         };
-        /// Sets a uniform snapport inset in points on all four sides of a scroll-snap viewport
-        /// (CSS `scroll-padding`). Negative and non-finite values clamp to `0.0`.
+        /// Sets a uniform scrollport inset in points on all four sides of a scroll viewport
+        /// (CSS `scroll-padding`), applied to scroll snapping as well as `Tx::scroll_into_view`,
+        /// focus reveals, and caret reveals. Negative and non-finite values clamp to `0.0`.
         ///
-        /// When unset, the snapport inset falls back to [`El::scroll_margin`] for backward
+        /// When unset, the inset falls back to [`El::scroll_margin`] for backward
         /// compatibility; calling `scroll_padding(0.0)` explicitly overrides it to zero.
         [fn(e)] scroll_padding / set_scroll_padding(pts: f32) => {
             let p = sanitize_non_neg(pts);
             e.set_scroll_padding_sides([p, p, p, p]);
         };
-        /// Sets per-side snapport insets `[top, right, bottom, left]` in points on a scroll-snap
-        /// viewport (CSS `scroll-padding`). Negative and non-finite values clamp to `0.0`.
+        /// Sets per-side scrollport insets `[top, right, bottom, left]` in points on a scroll
+        /// viewport (CSS `scroll-padding`), applied to scroll snapping as well as
+        /// `Tx::scroll_into_view`, focus reveals, and caret reveals. Negative and non-finite values
+        /// clamp to `0.0`.
         [fn(e)] scroll_padding_sides / set_scroll_padding_sides(sides: [f32; 4]) => {
             let clean = sides.map(sanitize_non_neg);
             e.edit_scroll_snap(|s| s.padding = Some(clean));
