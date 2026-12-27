@@ -395,18 +395,28 @@ impl Player {
         backend::is_seeking(&self.shared)
     }
     /// Whether active playback is stalled waiting for more source bytes with no buffered output
-    /// left to play (including right after a seek into bytes that have not arrived yet).
+    /// left to play (including while the item is still loading or right after a seek into bytes
+    /// that have not arrived yet).
     ///
     /// [`state`](Self::state) stays [`PlayerState::Playing`] while buffering so play/pause
-    /// controls keep reflecting playback intent; changes wake [`set_waker`](Self::set_waker).
-    /// Currently reported on Android for [`MediaSource::Stream`] playback; returns `false` while
-    /// paused, ended, failed, in headless runs, and on other backends.
+    /// controls keep reflecting playback intent; changes wake [`set_waker`](Self::set_waker) and
+    /// views drawing the clip. Currently reported on macOS and iOS (`AVPlayer`) and on Android
+    /// for [`MediaSource::Stream`] playback; returns `false` while paused, ended, failed, in
+    /// headless runs, and on other backends.
     pub fn is_buffering(&self) -> bool {
-        #[cfg(target_os = "android")]
+        #[cfg(any(
+            target_os = "android",
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+        ))]
         {
             backend::is_buffering(&self.shared)
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(
+            target_os = "android",
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+        )))]
         {
             false
         }

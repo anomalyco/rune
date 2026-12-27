@@ -148,9 +148,9 @@ fn seek_done_retries_cancelled_and_short_exact_seeks_and_accepts_keyframe_seeks(
         play_after: Some(1.0),
         retries: 0,
     });
-    assert_eq!(expire_pending_seek(&mut dropped, t0 + Duration::from_secs(1)), None);
+    assert_eq!(expire_pending_seek(&mut dropped, true, t0 + Duration::from_secs(1)), None);
     assert_eq!(
-        expire_pending_seek(&mut dropped, t0 + SEEK_SETTLE_TIMEOUT),
+        expire_pending_seek(&mut dropped, true, t0 + SEEK_SETTLE_TIMEOUT),
         Some(ExpiredSeek { play_after: Some(1.0), floor: 2.0, exact: true })
     );
     assert!(dropped.is_none());
@@ -426,7 +426,7 @@ impl Port for MockAv {
         self.seek_calls.push((0.0, true));
     }
     fn frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> (f64, Result<Option<f64>, String>) {
-        if let Some(expired) = expire_pending_seek(&mut self.pending_seek, self.now) {
+        if let Some(expired) = expire_pending_seek(&mut self.pending_seek, true, self.now) {
             let floor = if expired.exact { expired.floor } else { self.current.max(0.0) };
             self.playback_floor = PlaybackFloor::new(floor, true);
             self.last_raw_item_time = None;

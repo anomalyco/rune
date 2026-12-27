@@ -1,17 +1,27 @@
-use super::super::asset;
 use super::super::playback::{self, PlaybackCheck, PlaybackFloor, StallAction, StallSample};
+use super::super::{Objects, asset};
 use super::{Av, start_native_playback};
 use crate::video::Kind;
 use crate::video::turn::Port;
-use rune_objc::av_foundation::AVPlayerTimeControlStatus;
 use rune_core::time::Instant;
+use rune_objc::av_foundation::{AVPlayerItemStatus, AVPlayerTimeControlStatus};
 use std::sync::atomic::Ordering;
 
+/// Whether the currently active `AVPlayerItem` reports an empty playback buffer. Main thread only.
+pub(in super::super) fn buffer_empty(objects: &Objects) -> bool {
+    super::looper::active_item(objects).is_playback_buffer_empty()
+}
+
 impl Av<'_> {
-    /// Expires a `pending_seek` that has outlived `SEEK_SETTLE_TIMEOUT` and launches any deferred
-    /// playback rate so a dropped completion handler cannot leave the player paused forever.
+    /// Expires a local `pending_seek` that has outlived `SEEK_SETTLE_TIMEOUT` and launches any
+    /// deferred playback rate so a dropped completion handler cannot leave the player paused
+    /// forever. Non-local clips wait until AVFoundation completes the seek.
     pub(super) fn expire_seek_if_due(&mut self, now: Instant) {
-        let Some(expired) = playback::expire_pending_seek(&mut self.player().pending_seek, now) else {
+        let expired = {
+            let p = self.player();
+            playback::expire_pending_seek(&mut p.pending_seek, p.is_local, now)
+        };
+        let Some(expired) = expired else {
             return;
         };
         let current = self.current();
@@ -29,6 +39,41 @@ impl Av<'_> {
         if let Some((rate, is_local)) = resume {
             start_native_playback(&self.objects().player, rate, is_local);
         }
+    }
+
+    pub(super) fn should_hold_seek(&self) -> bool {
+        let Some(p) = self.native.player.as_ref() else { return false };
+        if p.is_local {
+            return false;
+        }
+        let Some(o) = p.objects.as_ref() else { return false };
+        let has_pending = p.pending_seek.is_some();
+        let waiting = !has_pending
+            && o.player.time_control_status()
+                == AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate;
+        let empty = !has_pending && !waiting && buffer_empty(o);
+        playback::should_hold_seek(p.is_local, has_pending, empty, waiting)
+    }
+
+    pub(super) fn is_buffering(&self) -> bool {
+        let Some(p) = self.native.player.as_ref() else { return false };
+        let Some(o) = p.objects.as_ref() else { return false };
+        let root_status = o.item.status();
+        if root_status == AVPlayerItemStatus::Failed {
+            return false;
+        }
+        let active = super::looper::active_item(o);
+        let active_status = active.status();
+        if active_status == AVPlayerItemStatus::Failed {
+            return false;
+        }
+        let item_loading = root_status != AVPlayerItemStatus::ReadyToPlay
+            || active_status != AVPlayerItemStatus::ReadyToPlay;
+        let waiting = o.player.time_control_status()
+            == AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate;
+        let has_pending = p.pending_seek.is_some();
+        let empty = !p.is_local && has_pending && active.is_playback_buffer_empty();
+        playback::classify_buffering(item_loading, waiting, p.is_local, has_pending, empty)
     }
 
     pub(super) fn playback_stopped(&mut self) -> bool {

@@ -16,6 +16,7 @@ use crate::video::turn::Port;
 use crate::video::{Kind, Meta, Shared};
 use player::{can_step, create_player};
 pub(super) use player::{issue_seek, release_objects, start_native_playback};
+pub(super) use status::buffer_empty;
 use rune_core::machine::Attempt;
 use rune_core::main_queue::on_main;
 use rune_core::time::Instant;
@@ -524,5 +525,13 @@ impl Port for Av<'_> {
 
     fn stopped(&mut self) -> bool {
         self.playback_stopped()
+    }
+
+    fn hold_seek(&self) -> bool {
+        self.should_hold_seek()
+    }
+
+    fn buffering(&self) -> bool {
+        self.is_buffering()
     }
 }

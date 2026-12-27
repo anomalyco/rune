@@ -363,7 +363,9 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         if !c.playing() {
             native.pending_recreates = 0;
         }
-        turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), now);
+        let mut av = Av::new(shared, &mut native, Some(mtm), None);
+        turn::reconcile(&mut c, &mut av, now);
+        turn::sync_buffering(&mut c, &av);
         let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
         (c.playing(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now))
     };
@@ -375,6 +377,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     } else if playing {
         park::unpark(shared);
     }
+    shared.settle(true);
 }
 
 /// Main thread: completes an asynchronous `AVPlayer` seek, retrying cancelled or drifted exact
@@ -449,6 +452,14 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     lock(&shared.ctl).is_seeking()
+}
+
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let c = lock(&shared.ctl);
+    c.playing() && !c.failed() && !c.ended() && c.buffering
 }
 
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
@@ -527,9 +538,25 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     finish(shared, native, c, turn, asked, now)
 }
 
-/// The display link draws a playing clip every refresh.
-pub(super) fn due(_: &Shared) -> Option<Instant> {
-    None
+/// The display link draws a playing clip every refresh. A paused video waiting on an in-flight
+/// seek (or an empty non-local playback buffer) backs off to [`playback::PAUSED_SEEK_POLL`];
+/// `seek_done` wakes its windows immediately once AVFoundation finishes the seek.
+pub(super) fn due(shared: &Shared) -> Option<Instant> {
+    let (playing, failed, waiting_seek) = {
+        let c = lock(&shared.ctl);
+        (c.playing(), c.failed(), c.is_seeking_stage())
+    };
+    if playing || failed || !waiting_seek {
+        return None;
+    }
+    let native = shared.native.try_lock().ok()?;
+    let p = native.player.as_ref()?;
+    let has_pending = p.pending_seek.is_some();
+    let empty = !p.is_local
+        && !has_pending
+        && MainThreadMarker::new().is_some()
+        && p.objects.as_ref().is_some_and(port::buffer_empty);
+    playback::paused_seek_due(p.is_local, has_pending, empty, rune_core::time::now())
 }
 
 /// Poster requests and parking, shared by video pulls and audio drives. Returns whether the
