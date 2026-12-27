@@ -477,3 +477,106 @@ fn trim_exits_scratch() { trim_slot(&EXITS_SCRATCH); }
 fn take_exits_scratch() -> ScratchGuard<ExitsScratch> {
     take_slot(&EXITS_SCRATCH, rest_exits_scratch, trim_exits_scratch)
 }
+
+#[derive(Default)]
+struct RetireScratch {
+    actions: Vec<retire::RetireAction>,
+    materialized_present_out: Vec<usize>,
+    removed_sorted: Vec<usize>,
+    raw: Vec<(usize, bool, usize, bool)>,
+    cand_idx: HashMap<usize, usize>,
+    roots: Vec<usize>,
+    ordered: Vec<(usize, bool)>,
+    visited: Vec<bool>,
+    stack: Vec<usize>,
+    candidates: Vec<usize>,
+    pending_exiting: HashMap<NodeId, usize>,
+    dropped_exiting: HashSet<NodeId>,
+    reinserted_set: HashSet<usize>,
+    parked_in_scene: HashSet<usize>,
+    undo_map: HashMap<usize, retire::UndoRef>,
+}
+
+impl ScratchBuf for RetireScratch {
+    fn clear(&mut self) {
+        self.actions.clear();
+        self.materialized_present_out.clear();
+        self.removed_sorted.clear();
+        self.raw.clear();
+        self.cand_idx.clear();
+        self.roots.clear();
+        self.ordered.clear();
+        self.visited.clear();
+        self.stack.clear();
+        self.candidates.clear();
+        self.pending_exiting.clear();
+        self.dropped_exiting.clear();
+        self.reinserted_set.clear();
+        self.parked_in_scene.clear();
+        self.undo_map.clear();
+    }
+    fn cap(&mut self) {
+        shrink_clear(&mut self.actions, 256);
+        shrink_clear(&mut self.materialized_present_out, 64);
+        shrink_clear(&mut self.removed_sorted, 256);
+        shrink_clear(&mut self.raw, 256);
+        clear_shrink_map(&mut self.cand_idx, 256);
+        shrink_clear(&mut self.roots, 128);
+        shrink_clear(&mut self.ordered, 256);
+        shrink_clear(&mut self.visited, 256);
+        shrink_clear(&mut self.stack, 128);
+        shrink_clear(&mut self.candidates, 256);
+        clear_shrink_map(&mut self.pending_exiting, 128);
+        clear_shrink_set(&mut self.dropped_exiting, 128);
+        clear_shrink_set(&mut self.reinserted_set, 128);
+        clear_shrink_set(&mut self.parked_in_scene, 128);
+        clear_shrink_map(&mut self.undo_map, 512);
+    }
+    fn trim(&mut self) {
+        shrink_clear(&mut self.actions, 32);
+        shrink_clear(&mut self.materialized_present_out, 16);
+        shrink_clear(&mut self.removed_sorted, 32);
+        shrink_clear(&mut self.raw, 32);
+        clear_shrink_map(&mut self.cand_idx, 32);
+        shrink_clear(&mut self.roots, 16);
+        shrink_clear(&mut self.ordered, 32);
+        shrink_clear(&mut self.visited, 32);
+        shrink_clear(&mut self.stack, 16);
+        shrink_clear(&mut self.candidates, 32);
+        clear_shrink_map(&mut self.pending_exiting, 16);
+        clear_shrink_set(&mut self.dropped_exiting, 16);
+        clear_shrink_set(&mut self.reinserted_set, 16);
+        clear_shrink_set(&mut self.parked_in_scene, 16);
+        clear_shrink_map(&mut self.undo_map, 32);
+    }
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(&self.actions)
+            .saturating_add(vec_cap_bytes(&self.materialized_present_out))
+            .saturating_add(vec_cap_bytes(&self.removed_sorted))
+            .saturating_add(vec_cap_bytes(&self.raw))
+            .saturating_add(map_cap_bytes(&self.cand_idx))
+            .saturating_add(vec_cap_bytes(&self.roots))
+            .saturating_add(vec_cap_bytes(&self.ordered))
+            .saturating_add(vec_cap_bytes(&self.visited))
+            .saturating_add(vec_cap_bytes(&self.stack))
+            .saturating_add(vec_cap_bytes(&self.candidates))
+            .saturating_add(map_cap_bytes(&self.pending_exiting))
+            .saturating_add(set_cap_bytes(&self.dropped_exiting))
+            .saturating_add(set_cap_bytes(&self.reinserted_set))
+            .saturating_add(set_cap_bytes(&self.parked_in_scene))
+            .saturating_add(map_cap_bytes(&self.undo_map))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static RETIRE_SCRATCH: RefCell<ScratchSlot<RetireScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_retire_scratch() { rest_slot(&RETIRE_SCRATCH); }
+fn trim_retire_scratch() { trim_slot(&RETIRE_SCRATCH); }
+
+#[inline]
+fn take_retire_scratch() -> ScratchGuard<RetireScratch> {
+    take_slot(&RETIRE_SCRATCH, rest_retire_scratch, trim_retire_scratch)
+}
