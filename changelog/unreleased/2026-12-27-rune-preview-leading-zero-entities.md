@@ -1,0 +1,1 @@
+- `rune-preview`: decode HTML/SVG/CSS numeric character references with arbitrarily many leading zeros (and optional trailing semicolons) before the named-entity length cap so padded entities cannot bypass URL-scheme or inline-CSS sanitization.
