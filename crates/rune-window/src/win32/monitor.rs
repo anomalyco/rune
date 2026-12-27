@@ -50,6 +50,32 @@ pub(crate) fn primary_monitor() -> MonitorHandle {
     monitor_handle_from_hmonitor(hmonitor)
 }
 
+/// Returns the DPI scale factor of the monitor containing `point`, or the nearest monitor when
+/// `point` lies outside every monitor rectangle (falling back to `BASE_DPI` if none are found).
+pub(crate) fn scale_factor_at(point: PhysicalPosition<i32>) -> f64 {
+    let (px, py) = (i64::from(point.x), i64::from(point.y));
+    let mut best: Option<(i128, f64)> = None;
+    for m in available_monitors() {
+        let pos = m.position();
+        let sz = m.size();
+        if sz.width == 0 || sz.height == 0 {
+            continue;
+        }
+        let (x0, y0) = (i64::from(pos.x), i64::from(pos.y));
+        let (x1, y1) = (x0 + i64::from(sz.width) - 1, y0 + i64::from(sz.height) - 1);
+        let dx = i128::from(if px < x0 { x0 - px } else if px > x1 { px - x1 } else { 0 });
+        let dy = i128::from(if py < y0 { y0 - py } else if py > y1 { py - y1 } else { 0 });
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq == 0 {
+            return m.scale_factor();
+        }
+        if best.is_none_or(|(d, _)| dist_sq < d) {
+            best = Some((dist_sq, m.scale_factor()));
+        }
+    }
+    best.map_or_else(|| dpi_to_scale_factor(BASE_DPI), |(_, s)| s)
+}
+
 /// Returns the monitor nearest to `hwnd`.
 pub(crate) fn current_monitor(hwnd: HWND) -> MonitorHandle {
     // SAFETY: `MonitorFromWindow` handles invalid handles gracefully with `MONITOR_DEFAULTTONEAREST`.
