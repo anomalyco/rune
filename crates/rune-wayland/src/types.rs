@@ -611,7 +611,7 @@ impl ProxyInner {
 
     /// Sends a non-constructor request, silently ignoring dead/inert proxies (matching `wayland-client`).
     #[inline]
-    pub(crate) fn send(&self, opcode: u16, args: &[SendArg<'_>]) {
+    pub fn send(&self, opcode: u16, args: &[SendArg<'_>]) {
         if let Some(backend) = self.backend.upgrade() {
             backend.send_request(&self.id, opcode, args, None, None).ok();
         }
@@ -619,7 +619,7 @@ impl ProxyInner {
 
     /// Sends a constructor request, returning an inert proxy if the parent or backend is dead.
     #[inline]
-    pub(crate) fn send_ctor<I: Proxy>(
+    pub fn send_ctor<I: Proxy>(
         &self,
         opcode: u16,
         args: &[SendArg<'_>],

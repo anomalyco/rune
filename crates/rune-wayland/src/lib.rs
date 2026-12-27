@@ -9,6 +9,19 @@
 //! `wayland-sys`, `quick-xml`, `scoped-tls`, and `downcast-rs` while preserving genuine
 //! `libwayland-client` `wl_display*` and `wl_surface*` C pointers for Vulkan WSI.
 //!
+//! Downstream crates can generate bindings for additional Wayland protocol XML files that share
+//! this crate's [`Connection`], [`EventQueue`], and built-in interfaces (such as `wl_surface`,
+//! `wl_output`, and `wl_seat`) without adding them to Rune:
+//!
+//! ```text
+//! node tools/gen-wayland-protocols.mjs --external --out src/my_proto.rs path/to/protocol.xml
+//! ```
+//!
+//! Pass `--crate-path <path>` when `rune-wayland` is renamed or re-exported, and repeatable
+//! `--import <mod-path>` flags to reference interfaces generated in another module. Generated
+//! code targets the hidden `__bindings` module, which carries no stability promise beyond matching
+//! the generator from the same `rune-wayland` revision.
+//!
 //! On non-desktop-Unix targets (Windows, Apple platforms, Android, Redox, and WebAssembly) — or
 //! when neither `wayland-core` nor `wayland` is enabled — this crate compiles to an empty
 //! `#![no_std]` crate.
@@ -57,6 +70,53 @@ pub use types::{
     ConnectError, Dispatch, DispatchError, InvalidId, ObjectId, ObjectInfo, ProtocolError, Proxy,
     WEnum, WaylandError,
 };
+
+/// Support items consumed by protocol bindings generated with `tools/gen-wayland-protocols.mjs`.
+///
+/// Not a stable public API: items here are only guaranteed to match the generator from the same
+/// `rune-wayland` revision. Only populate [`ffi::SyncSlice`], [`ffi::WlInterface`],
+/// [`ffi::WlMessage`], [`Interface`], and [`MessageDesc`] with valid, immutable `'static`
+/// Wayland protocol descriptors as emitted by the generator.
+#[doc(hidden)]
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
+pub mod __bindings {
+    pub use crate::queue::{Connection, QueueHandle};
+    pub use crate::types::{
+        Arg, ArgType, Dispatch, DispatchError, Interface, MessageDesc, ObjectData, ObjectId, Proxy,
+        ProxyInner, RawArgs, RawArgsIntoIter, RawMessage, SendArg, WEnum, bad_message,
+        same_interface, sender_proxy, take_opt_proxy, take_proxy, to_cstring,
+    };
+    pub use crate::{
+        __wl_bits as wl_bits, __wl_enum as wl_enum, __wl_proxy_struct as wl_proxy_struct,
+    };
+
+    /// C ABI descriptor types and shared empty type table for generated `wl_interface` statics.
+    pub mod ffi {
+        pub use crate::ffi::{SyncSlice, TYPES_NULL, WlInterface, WlMessage};
+    }
+
+    /// Flat re-export of every protocol interface module enabled in this `rune-wayland` build.
+    pub mod all {
+        pub use crate::proto::all::*;
+    }
+
+    /// Returns `inner` unchanged when its interface matches `interface`, or an inert
+    /// [`ProxyInner`] for `interface` on the same backend otherwise.
+    #[inline]
+    pub fn check_proxy_inner(inner: ProxyInner, interface: &'static Interface) -> ProxyInner {
+        if same_interface(inner.id.interface(), interface) {
+            inner
+        } else {
+            ProxyInner::inert(inner.backend, interface)
+        }
+    }
+
+    /// Borrows the [`ObjectId`] backing `proxy` without cloning its liveness handle.
+    #[inline]
+    pub fn object_id<P: Proxy>(proxy: &P) -> &ObjectId {
+        &proxy.inner().id
+    }
+}
 
 /// Re-exports matching `wayland_client::backend` / `wayland_backend::client`.
 /// Core Wayland protocol (`wayland.xml`, excluding legacy `wl_shell*`).

@@ -79,7 +79,9 @@ macro_rules! delegate_noop {
 }
 
 /// Generates a `#[repr(u32)]` Wayland enum with `TryFrom<u32>` and `From<E> for u32`.
-macro_rules! wl_enum {
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __wl_enum {
     ($name:ident { $($variant:ident = $val:expr),* $(,)? }) => {
         #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[non_exhaustive]
@@ -88,18 +90,18 @@ macro_rules! wl_enum {
             $($variant = $val,)*
         }
 
-        impl TryFrom<u32> for $name {
+        impl ::core::convert::TryFrom<u32> for $name {
             type Error = ();
             #[inline]
-            fn try_from(val: u32) -> Result<Self, ()> {
+            fn try_from(val: u32) -> ::core::result::Result<Self, ()> {
                 match val {
-                    $($val => Ok(Self::$variant),)*
-                    _ => Err(()),
+                    $($val => ::core::result::Result::Ok(Self::$variant),)*
+                    _ => ::core::result::Result::Err(()),
                 }
             }
         }
 
-        impl From<$name> for u32 {
+        impl ::core::convert::From<$name> for u32 {
             #[inline]
             fn from(val: $name) -> u32 {
                 val as u32
@@ -109,7 +111,9 @@ macro_rules! wl_enum {
 }
 
 /// Generates a zero-dependency `u32` bitfield type matching the `bitflags` surface used by Rune.
-macro_rules! wl_bits {
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __wl_bits {
     ($name:ident { $($flag:ident = $val:expr),* $(,)? }) => {
         #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
         #[repr(transparent)]
@@ -127,8 +131,12 @@ macro_rules! wl_bits {
             #[inline]
             pub const fn bits(self) -> u32 { self.0 }
             #[inline]
-            pub const fn from_bits(bits: u32) -> Option<Self> {
-                if (bits & !Self::ALL_BITS) == 0 { Some(Self(bits)) } else { None }
+            pub const fn from_bits(bits: u32) -> ::core::option::Option<Self> {
+                if (bits & !Self::ALL_BITS) == 0 {
+                    ::core::option::Option::Some(Self(bits))
+                } else {
+                    ::core::option::Option::None
+                }
             }
             #[inline]
             pub const fn from_bits_truncate(bits: u32) -> Self { Self(bits & Self::ALL_BITS) }
@@ -158,49 +166,51 @@ macro_rules! wl_bits {
             pub const fn complement(self) -> Self { Self(!self.0 & Self::ALL_BITS) }
         }
 
-        impl core::ops::BitOr for $name {
+        impl ::core::ops::BitOr for $name {
             type Output = Self;
             #[inline]
             fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
         }
-        impl core::ops::BitOrAssign for $name {
+        impl ::core::ops::BitOrAssign for $name {
             #[inline]
             fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
         }
-        impl core::ops::BitAnd for $name {
+        impl ::core::ops::BitAnd for $name {
             type Output = Self;
             #[inline]
             fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) }
         }
-        impl core::ops::BitAndAssign for $name {
+        impl ::core::ops::BitAndAssign for $name {
             #[inline]
             fn bitand_assign(&mut self, rhs: Self) { self.0 &= rhs.0; }
         }
-        impl core::ops::BitXor for $name {
+        impl ::core::ops::BitXor for $name {
             type Output = Self;
             #[inline]
             fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) }
         }
-        impl core::ops::BitXorAssign for $name {
+        impl ::core::ops::BitXorAssign for $name {
             #[inline]
             fn bitxor_assign(&mut self, rhs: Self) { self.0 ^= rhs.0; }
         }
-        impl core::ops::Sub for $name {
+        impl ::core::ops::Sub for $name {
             type Output = Self;
             #[inline]
             fn sub(self, rhs: Self) -> Self { Self(self.0 & !rhs.0) }
         }
-        impl core::ops::Not for $name {
+        impl ::core::ops::Not for $name {
             type Output = Self;
             #[inline]
             fn not(self) -> Self { self.complement() }
         }
-        impl TryFrom<u32> for $name {
+        impl ::core::convert::TryFrom<u32> for $name {
             type Error = ();
             #[inline]
-            fn try_from(val: u32) -> Result<Self, ()> { Self::from_bits(val).ok_or(()) }
+            fn try_from(val: u32) -> ::core::result::Result<Self, ()> {
+                Self::from_bits(val).ok_or(())
+            }
         }
-        impl From<$name> for u32 {
+        impl ::core::convert::From<$name> for u32 {
             #[inline]
             fn from(val: $name) -> u32 { val.0 }
         }
@@ -208,36 +218,40 @@ macro_rules! wl_bits {
 }
 
 /// Declares a typed proxy struct backed by `ProxyInner`.
-macro_rules! wl_proxy_struct {
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __wl_proxy_struct {
     ($name:ident, $desc:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub struct $name {
-            pub(crate) inner: $crate::types::ProxyInner,
+            pub(crate) inner: $crate::__bindings::ProxyInner,
         }
         #[allow(unused_variables, unreachable_code)]
-        impl $crate::types::Proxy for $name {
+        impl $crate::__bindings::Proxy for $name {
             type Event = Event;
             #[inline]
-            fn interface() -> &'static $crate::types::Interface { &$desc }
+            fn interface() -> &'static $crate::__bindings::Interface { &$desc }
             #[inline]
-            fn from_inner(inner: $crate::types::ProxyInner) -> Self {
-                if $crate::types::same_interface(inner.id.interface(), &$desc) {
-                    Self { inner }
-                } else {
-                    Self { inner: $crate::types::ProxyInner::inert(inner.backend, &$desc) }
+            fn from_inner(inner: $crate::__bindings::ProxyInner) -> Self {
+                Self {
+                    inner: $crate::__bindings::check_proxy_inner(inner, &$desc),
                 }
             }
             #[inline]
-            fn inner(&self) -> &$crate::types::ProxyInner { &self.inner }
+            fn inner(&self) -> &$crate::__bindings::ProxyInner { &self.inner }
             fn parse_event(
-                conn: &$crate::queue::Connection,
-                msg: $crate::types::RawMessage,
-                sender_data: Option<::std::sync::Arc<dyn $crate::types::ObjectData>>,
-            ) -> Result<(Self, Event), $crate::types::DispatchError> {
+                conn: &$crate::__bindings::Connection,
+                msg: $crate::__bindings::RawMessage,
+                sender_data: ::core::option::Option<
+                    ::std::sync::Arc<dyn $crate::__bindings::ObjectData>,
+                >,
+            ) -> ::core::result::Result<(Self, Event), $crate::__bindings::DispatchError> {
                 parse_event_impl(conn, msg, sender_data)
             }
         }
     };
 }
 
-pub(crate) use {wl_bits, wl_enum, wl_proxy_struct};
+pub(crate) use crate::{
+    __wl_bits as wl_bits, __wl_enum as wl_enum, __wl_proxy_struct as wl_proxy_struct,
+};
