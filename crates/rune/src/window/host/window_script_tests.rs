@@ -182,14 +182,19 @@ fn a_turn_prints_marks_done_and_errors_with_both_times() {
     s.start(t0);
     let mut fed = Vec::new();
     let mut step = |e: &Ev, _: (f32, f32), _: &mut Option<(f32, f32)>| -> Result<((f32, f32), bool), String> { fed.push(e.t); Ok(((1.0, 1.0), true)) };
-    assert_eq!(s.replay(t0, &mut step), Turn { lines: vec!["rune-mark moved 0 0.000".into()], ran: true });
-    assert_eq!(s.replay(t0 + secs(0.25), &mut step), Turn { lines: vec!["rune-script-done 0.2 0.250".into()], ran: true });
+    assert_eq!(s.replay(t0, &mut step), Turn { lines: vec!["rune-mark moved 0 0.000".into()], ran: true, input: true });
+    assert_eq!(s.replay(t0 + secs(0.25), &mut step), Turn { lines: vec!["rune-script-done 0.2 0.250".into()], ran: true, input: true });
     assert_eq!(fed, vec![0.0, 0.2], "the mark feeds nothing");
 
     let mut s = script(rune_json::json!([{"t": 0.0, "type": "move", "key": "gone"}, {"t": 0.1, "type": "move", "x": 1, "y": 1}]));
     s.start(t0);
     let turn = s.replay(t0 + secs(1.0), |_, _, _| Err("no element with key \"gone\"".into()));
-    assert_eq!(turn, Turn { lines: vec!["rune-script-error 0 1.000 no element with key \"gone\"".into()], ran: false });
+    assert_eq!(turn, Turn { lines: vec!["rune-script-error 0 1.000 no element with key \"gone\"".into()], ran: false, input: false });
+
+    let mut s = WindowScript::new(vec![Ev { t: 0.0, kind: Kind::Focus(true), pos: Pos::Xy(0.0, 0.0) }], t0);
+    s.start(t0);
+    let turn = s.replay(t0, |_, _, _| Ok(((0.0, 0.0), true)));
+    assert!(turn.ran && !turn.input, "non-input script events do not stamp input_to_frame");
     assert_eq!(s.next_at(), None, "an error ends the replay");
 
     let mut s = script(rune_json::json!([{"t": 0.0, "menu": "Edit/Copy"}]));

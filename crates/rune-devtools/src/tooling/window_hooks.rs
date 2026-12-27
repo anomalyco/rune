@@ -268,6 +268,9 @@ impl WindowScriptCore {
                     if e.kind.is_up() {
                         self.drag_target = None;
                     }
+                    if e.kind.stamps_input_time() {
+                        turn.input = true;
+                    }
                     turn.ran = true;
                 }
                 Ok((_, false)) => {

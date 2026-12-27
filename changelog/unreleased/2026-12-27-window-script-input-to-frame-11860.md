@@ -1,0 +1,1 @@
+- **Record `FrameEncoded::input_to_frame` for scripted window input (`rune-host`, `rune-devtools`, #11860).** Track whether a replayed `--window-script` turn delivered an event that stamps input time and call `Host::note_input` with the delivery timestamp so scripted runs report input-to-frame latency like native input.

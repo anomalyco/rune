@@ -71,6 +71,9 @@ impl super::Host {
             }
             out.flush().ok();
         }
+        if turn.input {
+            self.note_input(now);
+        }
         if turn.ran
             && let Some(w) = &mut self.win
         {
