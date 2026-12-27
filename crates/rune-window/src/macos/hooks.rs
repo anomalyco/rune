@@ -41,6 +41,7 @@ pub(crate) fn has_shared_application() -> bool {
 pub(crate) type DockMenuProvider = Box<dyn Fn() -> Option<Retained<NSMenu>>>;
 pub(crate) type ReopenHandler = Box<dyn Fn(bool) -> bool>;
 pub(crate) type ShouldTerminateHandler = fn() -> usize;
+pub(crate) type WillTerminateDeferHandler = fn() -> bool;
 pub(crate) type ContinueUserActivityHandler = fn(&AnyObject) -> bool;
 pub(crate) type RemoteNotificationHandler = fn(Option<&AnyObject>);
 pub(crate) type StandardMenuActionHandler = fn(&NSView, Sel);
@@ -50,6 +51,8 @@ thread_local! {
     static DOCK_MENU_PROVIDER: RefCell<Option<DockMenuProvider>> = const { RefCell::new(None) };
     static REOPEN_HANDLER: RefCell<Option<ReopenHandler>> = const { RefCell::new(None) };
     static SHOULD_TERMINATE_HANDLER: Cell<Option<ShouldTerminateHandler>> = const { Cell::new(None) };
+    static WILL_TERMINATE_DEFER_HANDLER: Cell<Option<WillTerminateDeferHandler>> =
+        const { Cell::new(None) };
     static CONTINUE_USER_ACTIVITY_HANDLER: Cell<Option<ContinueUserActivityHandler>> =
         const { Cell::new(None) };
     static DID_REGISTER_REMOTE_NOTIFICATIONS: Cell<Option<RemoteNotificationHandler>> =
@@ -196,6 +199,28 @@ pub(crate) fn invoke_should_terminate_handler() -> usize {
             .map_or(NSTERMINATE_NOW, |handler| handler())
     })
     .unwrap_or(NSTERMINATE_NOW)
+}
+
+pub(crate) fn set_will_terminate_defer_handler(handler: Option<WillTerminateDeferHandler>) {
+    if MainThreadMarker::new().is_some() {
+        WILL_TERMINATE_DEFER_HANDLER.set(handler);
+    }
+}
+
+pub(crate) fn should_defer_will_terminate() -> bool {
+    std::panic::catch_unwind(|| {
+        WILL_TERMINATE_DEFER_HANDLER.get().is_some_and(|handler| handler())
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn trigger_internal_exit() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(delegate) = RuneApplicationDelegate::get(mtm) {
+        delegate.internal_exit();
+    }
 }
 
 pub(crate) fn has_foreign_continue_user_activity_delegate() -> bool {

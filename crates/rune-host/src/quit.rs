@@ -27,6 +27,9 @@ use std::sync::{Arc, Mutex};
 /// macOS Apple Event four-character codes (`CoreServices/AE/AppleEvents.h` and `AERegistry.h`).
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
 #[doc(hidden)] pub mod mac_ae;
+mod nested;
+#[cfg(test)]
+mod nested_tests;
 #[doc(hidden)] pub mod process;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub mod relaunch;
@@ -40,6 +43,7 @@ mod win32;
 
 pub use cleanup::QuitCleanup;
 pub use cleanup::QuitCleanupStatus;
+pub use nested::nested_loop;
 pub use process::{fast_exit, fast_exit_hide_after_last, orderly_exit};
 #[cfg(not(target_arch = "wasm32"))]
 pub use process::exit_deadline;
