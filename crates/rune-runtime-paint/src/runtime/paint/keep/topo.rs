@@ -322,7 +322,7 @@ impl PaintKeep {
     /// True when `i`'s `len`-node subtree occupies contiguous dense pre-order slots `i..i + len`
     /// in the current frame.
     #[inline(always)]
-    pub(super) fn cur_subtree_dense(&self, i: usize, len: usize) -> bool {
+    pub(in crate::runtime::paint) fn cur_subtree_dense(&self, i: usize, len: usize) -> bool {
         len <= 1 || self.cur_dense_preorder || self.cur_dense_sub.get(i).copied().unwrap_or(false)
     }
 
