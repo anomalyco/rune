@@ -11056,6 +11056,56 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
     }
 });
 
+test('holdStaticForA11y keeps [data-rune-static] until first syncA11y flush or explicit release', () => {
+    for (const mode of ['patch', 'snapshot', 'release']) {
+        const { doc, body, canvas, h } = setup({ page: false });
+        const rafQueue = [];
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            doc.append(body);
+            const staticStyle = doc.createElement('style');
+            staticStyle.setAttribute('data-rune-static', '');
+            const staticRoot = doc.createElement('div');
+            staticRoot.setAttribute('data-rune-static', '');
+            const staticBtn = doc.createElement('button');
+            staticRoot.append(staticBtn);
+            body.append(staticStyle, staticRoot);
+            staticBtn.focus();
+
+            bridge.holdStaticForA11y(h, true);
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), true, `${mode}: static root stays until mirror flush`);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), false);
+
+            if (mode === 'patch') bridge.syncA11y(h, '{"p":1,"d":[],"u":[]}');
+            else if (mode === 'snapshot') bridge.syncA11y(h, '[]');
+            else bridge.holdStaticForA11y(h, false);
+
+            assert.equal(staticStyle.parentElement, null);
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), false, `${mode}: static root hands off`);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), true);
+            assert.equal(doc.activeElement, canvas);
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    }
+});
+
 test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches safely, evicts capture-stopped entries, and preserves forwarded wheelDelta', async () => {
     const { win, canvas, h } = setup();
     const out = new Float64Array(5);

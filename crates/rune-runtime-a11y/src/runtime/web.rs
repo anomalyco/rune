@@ -307,10 +307,27 @@ pub(crate) fn install_web_hooks() {
     #[allow(clippy::needless_update)]
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(unused_mut))]
     let mut hooks = hooks::WebHooks {
-        #[cfg(any(
-            feature = "json",
+        #[cfg(all(
             target_arch = "wasm32",
-            any(test, feature = "test-helpers")
+            target_os = "unknown",
+            rune_wasm_split,
+            feature = "web-a11y-split",
+            not(any(test, feature = "test-helpers")),
+        ))]
+        a11y_json: a11y::hook::dispatch_a11y_json,
+        #[cfg(all(
+            any(
+                feature = "json",
+                target_arch = "wasm32",
+                any(test, feature = "test-helpers")
+            ),
+            not(all(
+                target_arch = "wasm32",
+                target_os = "unknown",
+                rune_wasm_split,
+                feature = "web-a11y-split",
+                not(any(test, feature = "test-helpers")),
+            )),
         ))]
         a11y_json: <crate::runtime::RuntimeCore as a11y::WebA11yCoreExt>::a11y_json,
         page_text_selects:

@@ -856,7 +856,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
-        embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
+        embedded, fitHeight, page, focused: false, presented: false, swapped: false, staticReady: false, a11yFlushed: false, holdStaticForA11y: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
         fullScreen: false,
@@ -6301,11 +6301,27 @@ function syncAutoTextboxHandoff(h) {
     }
 }
 
+function markA11yFlushed(h) {
+    if (h.a11yFlushed) return;
+    h.a11yFlushed = true;
+    if (h.staticReady && !h.swapped) dropStatic(h);
+}
+
+// Holds `[data-rune-static]` in place after `runepresent` until the first `syncA11y` flush (or
+// until released with `hold = false`), so split-chunk mirror builds never leave a gap with neither
+// the static export nor the live mirror in the accessibility tree.
+export function holdStaticForA11y(h, hold) {
+    if (h.disposed) return;
+    h.holdStaticForA11y = !!hold;
+    if (!h.holdStaticForA11y && h.staticReady && !h.swapped) dropStatic(h);
+}
+
 export function syncA11y(h, json) {
     if (h.disposed) return;
     const payload = JSON.parse(json);
     if (payload && !Array.isArray(payload) && payload.p === 1) {
         syncA11yPatch(h, payload);
+        markA11yFlushed(h);
         return;
     }
     const items = payload;
@@ -6348,6 +6364,7 @@ export function syncA11y(h, json) {
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
     resyncMirrorFocus(h);
+    markA11yFlushed(h);
 }
 
 // An app's focus (`Runtime::web_a11y_focus`), for a reader: the browser's own focus stays on the
@@ -8406,7 +8423,11 @@ export function presented(h) {
     h.presented = true;
     h.canvas.dispatchEvent(new CustomEvent('runepresent', { bubbles: true }));
     const raf = globalThis.requestAnimationFrame;
-    if (typeof raf === 'function') raf(() => raf(() => { if (!h.disposed) dropStatic(h); }));
+    if (typeof raf === 'function') raf(() => raf(() => {
+        if (h.disposed) return;
+        h.staticReady = true;
+        dropStatic(h);
+    }));
 }
 
 // CSSOM `CSS.escape` for `#id` selectors (leading digits, `-<digit>`, lone `-`, etc.).
@@ -8444,6 +8465,7 @@ export function cssEscape(value) {
 
 function dropStatic(h) {
     if (h.disposed || h.swapped) return;
+    if (h.holdStaticForA11y && !h.a11yFlushed) return;
     const parts = [...document.querySelectorAll('[data-rune-static]')];
     const exported = parts.find((el) => el.tagName !== 'STYLE');
     if (!exported) {
