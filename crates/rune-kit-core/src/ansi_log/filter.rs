@@ -49,8 +49,9 @@ pub struct FilePathSpan {
 /// Parses an accumulated OSC payload (`pending` starting with `ESC ]`) as an OSC 8 hyperlink.
 ///
 /// Returns `Some(Some(uri))` when opening a valid hyperlink, `Some(None)` when closing one
-/// (`8;...;`) or rejecting a disallowed URI (control characters or `javascript:` / `data:` /
-/// `vbscript:`, closing any previously open link), and `None` when the sequence is not OSC 8.
+/// (`8;...;`) or rejecting a disallowed URI (control characters, embedded or non-ASCII whitespace,
+/// missing or invalid RFC 3986 scheme, or `javascript:` / `data:` / `vbscript:`, closing any
+/// previously open link), and `None` when the sequence is not OSC 8.
 pub(super) fn parse_osc8(pending: &[u8]) -> Option<Option<String>> {
     let body = pending.strip_prefix(b"\x1b]8;")?;
     let semi = body.iter().position(|&b| b == b';')?;
@@ -58,20 +59,38 @@ pub(super) fn parse_osc8(pending: &[u8]) -> Option<Option<String>> {
     if uri_bytes.is_empty() {
         return Some(None);
     }
-    let Ok(uri) = std::str::from_utf8(uri_bytes) else {
+    let Ok(raw) = std::str::from_utf8(uri_bytes) else {
         return Some(None);
     };
-    if uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if raw.chars().any(char::is_control) {
         return Some(None);
     }
-    if let Some(colon) = uri.find(':') {
-        let scheme = &uri[..colon];
-        if scheme.eq_ignore_ascii_case("javascript")
-            || scheme.eq_ignore_ascii_case("data")
-            || scheme.eq_ignore_ascii_case("vbscript")
-        {
-            return Some(None);
-        }
+    let uri = raw.trim_matches(' ');
+    if uri.is_empty() || uri.chars().any(char::is_whitespace) {
+        return Some(None);
+    }
+    let Some(colon) = uri.find([':', '/', '?', '#']) else {
+        return Some(None);
+    };
+    if uri.as_bytes()[colon] != b':' {
+        return Some(None);
+    }
+    let (scheme, rest) = uri.split_at(colon);
+    let uri_body = &rest[1..];
+    if scheme.len() < 2
+        || uri_body.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return Some(None);
+    }
+    if scheme.eq_ignore_ascii_case("javascript")
+        || scheme.eq_ignore_ascii_case("data")
+        || scheme.eq_ignore_ascii_case("vbscript")
+    {
+        return Some(None);
     }
     Some(Some(uri.to_owned()))
 }
