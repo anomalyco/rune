@@ -1,0 +1,1 @@
+- Wayland (`rune-wayland`): verify the original child `alive` flag and matching `wl_proxy_get_user_data` pointer under the backend lock in `Backend::install_child_data`, and check `id.alive` in `Backend::destroy_if_known`, preventing use-after-free or destroying an unrelated proxy when an `event` callback destroys a proxy whose `wl_proxy*` address is reused (#12123).

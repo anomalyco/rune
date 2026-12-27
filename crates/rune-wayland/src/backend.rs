@@ -371,16 +371,24 @@ impl Backend {
     }
 
     /// # Safety
-    /// `child_udata` must be the `ProxyUserData` pointer attached to `child_ptr`.
+    /// `child_udata` must be the `ProxyUserData` pointer originally attached to `child_ptr` with
+    /// liveness flag `child_alive`.
     pub(crate) unsafe fn install_child_data(
         &self,
         child_ptr: *mut WlProxy,
         child_udata: *mut ProxyUserData,
+        child_alive: &AtomicBool,
         data: Arc<dyn ObjectData>,
     ) {
         let guard = self.lock_state();
-        if guard.known_proxies.contains(&child_ptr) {
-            // SAFETY: `child_ptr` is still owned by this backend and serialized by `guard`.
+        if !child_alive.load(Ordering::Acquire) || !guard.known_proxies.contains(&child_ptr) {
+            return;
+        }
+        // SAFETY: `child_ptr` is in `known_proxies` and serialized by `guard`.
+        let current = unsafe { (self.inner.lib.wl_proxy_get_user_data)(child_ptr) };
+        if current == child_udata.cast() {
+            // SAFETY: `child_alive` is still true and `child_ptr` still owns `child_udata` under
+            // `guard`, so `child_udata` has not been freed or replaced by a reused proxy address.
             unsafe {
                 (*child_udata).data = data;
             }
@@ -389,7 +397,9 @@ impl Backend {
 
     pub(crate) fn destroy_if_known(&self, proxy: *mut WlProxy, id: &ObjectId) {
         let guard = self.lock_state();
-        if guard.known_proxies.contains(&proxy) {
+        if id.alive.as_ref().is_some_and(|a| a.load(Ordering::Acquire))
+            && guard.known_proxies.contains(&proxy)
+        {
             self.destroy_object_inner(guard, id, true);
         }
     }
