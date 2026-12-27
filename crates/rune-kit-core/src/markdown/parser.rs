@@ -36,7 +36,9 @@ pub(super) fn parser_ext(src: &str, opts: Options) -> Parser<'_> {
     // wide tables while preserving interior empty cells.
     Parser::new_ext_with_max_block_depth(
         src,
-        opts | Options::NO_TABLE_CELL_PADDING | Options::TABLES_INTERRUPT_PARAGRAPH,
+        opts | Options::NO_TABLE_CELL_PADDING
+            | Options::TABLES_INTERRUPT_PARAGRAPH
+            | Options::STRIKETHROUGH_DOUBLE_TILDE,
         PARSER_MAX_BLOCK_DEPTH,
     )
 }

@@ -848,3 +848,67 @@ fn table_rejects_columns_past_1024_and_type7_accepts_closing_pre() {
         .iter()
         .any(|e| matches!(e, Event::Start(Tag::HtmlBlock))));
 }
+
+#[test]
+fn strikethrough_double_tilde_keeps_single_tildes_literal() {
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::STRIKETHROUGH_DOUBLE_TILDE;
+
+    assert_eq!(
+        events_only(
+            "Items 1~5 are fine. Check **real footage 1~2 clips** before release.",
+            opts,
+        ),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Text(Cow::Borrowed("Items 1~5 are fine. Check ")),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("real footage 1~2 clips")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed(" before release.")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    assert_eq!(
+        events_only("~one~", opts),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Text(Cow::Borrowed("~one~")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    assert_eq!(
+        events_only("~one~ and ~~two~~ and ~~~three~~~", opts),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Text(Cow::Borrowed("~one~ and ")),
+            Event::Start(Tag::Strikethrough),
+            Event::Text(Cow::Borrowed("two")),
+            Event::End(TagEnd::Strikethrough),
+            Event::Text(Cow::Borrowed(" and ~~~three~~~")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    assert_eq!(
+        events_only("**real ~~1~2~~ clips**", opts),
+        vec![
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("real ")),
+            Event::Start(Tag::Strikethrough),
+            Event::Text(Cow::Borrowed("1~2")),
+            Event::End(TagEnd::Strikethrough),
+            Event::Text(Cow::Borrowed(" clips")),
+            Event::End(TagEnd::Strong),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    // Modifier alone does not enable strikethrough; Options::all() keeps single-tilde parity.
+    let mod_only = events_only("~~two~~", Options::STRIKETHROUGH_DOUBLE_TILDE);
+    assert!(!mod_only.iter().any(|e| matches!(e, Event::Start(Tag::Strikethrough))));
+    let all = events_only("~one~", Options::all());
+    assert!(all.iter().any(|e| matches!(e, Event::Start(Tag::Strikethrough))));
+}
