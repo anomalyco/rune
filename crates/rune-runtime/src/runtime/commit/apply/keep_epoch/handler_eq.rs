@@ -336,6 +336,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         drag_out,
         drag_threshold,
         click_slop,
+        hit_slop,
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
@@ -418,6 +419,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.drag_out.is_some() == drag_out.is_some()
         && opt_f32_bits(a.drag_threshold, *drag_threshold)
         && opt_f32_bits(a.click_slop, *click_slop)
+        && a.hit_slop.map(f32::to_bits) == hit_slop.map(f32::to_bits)
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis

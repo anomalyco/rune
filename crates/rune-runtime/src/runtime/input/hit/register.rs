@@ -99,6 +99,9 @@ impl RuntimeCore {
                         ay + (rect_pt[3] - ay) / py,
                     ]
                 } else { rect_pt };
+                let rect_pt = if let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4]) {
+                    [rect_pt[0] - slop[3], rect_pt[1] - slop[0], rect_pt[2] + slop[1], rect_pt[3] + slop[2]]
+                } else { rect_pt };
                 let cr = [
                     rect_pt[0].max(c[0] / s),
                     rect_pt[1].max(c[1] / s),

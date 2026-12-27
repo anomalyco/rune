@@ -257,6 +257,7 @@ impl DerefMut for HandlersMid {
     pub drag_threshold: Option<f32>,
     /// `El::click_slop`: per-axis mouse/pen click drift slop in points (`None` keeps `CLICK_SLOP`).
     pub click_slop: Option<f32>,
+    pub hit_slop: [f32; 4],
     /// `El::touch_drags_at_once`.
     pub touch_at_once: bool,
     /// `El::touch_drag_axis`: `Some(true)` drags horizontally on touch, `Some(false)` vertically.
@@ -502,9 +503,7 @@ impl Handlers {
     /// avoiding allocating `HandlersMid` on clear/reset paths.
     #[inline(always)]
     #[doc(hidden)] pub fn rare_mut_if_some(&mut self) -> Option<&mut HandlersRare> {
-        self.mid
-            .get_mut_if_some()
-            .and_then(|m| m.rare.get_mut_if_some())
+        self.mid.get_mut_if_some().and_then(|m| m.rare.get_mut_if_some())
     }
 
     #[inline]
@@ -741,6 +740,7 @@ impl Empty for HandlersRare {
         drag_out: None,
         drag_threshold: None,
         click_slop: None,
+        hit_slop: [0.0; 4],
         touch_at_once: false,
         touch_drag_axis: None,
         claims_drag_axis: None, claims_drag_axis_ratio: None,

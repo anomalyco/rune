@@ -362,6 +362,7 @@ impl Toast {
                             .role("button")
                             .label(rune::labels::label(rune::Label::Close))
                             .size(visual_side, visual_side)
+                            .hit_slop(((24.0 - visual_side) * 0.5).max(0.0))
                             .center()
                             .radius(4.0)
                             .focusable(true)

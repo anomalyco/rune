@@ -312,6 +312,7 @@ pub(super) fn header_row(
     style: &TableStyle,
     resize_mode: ColumnResizeMode,
     keyboard_resize: bool,
+    resize_handle_hit_slop: f32,
     bind: &dyn TableBind,
     tree: Option<&TreeVisuals>,
     rows_path: Option<&Rc<str>>,
@@ -421,6 +422,7 @@ pub(super) fn header_row(
                 style.rule,
                 j == last,
                 keyboard_resize,
+                resize_handle_hit_slop,
                 bind,
             ));
         } else if j != last {
@@ -447,6 +449,7 @@ fn resize_handle(
     rule: Color,
     last: bool,
     keyboard_resize: bool,
+    resize_handle_hit_slop: f32,
     bind: &dyn TableBind,
 ) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
@@ -461,7 +464,8 @@ fn resize_handle(
     .pin(None, Some(6.0), Some(-4.0), Some(6.0))
     .w(9.0)
     .justify_center()
-    .cursor(Cursor::ResizeColumn);
+    .cursor(Cursor::ResizeColumn)
+    .hit_slop(resize_handle_hit_slop);
     if keyboard_resize {
         let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
         handle = handle

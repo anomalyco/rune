@@ -33,6 +33,7 @@ struct GripStep {
     tab_stop: bool,
     fine: f32,
     coarse: f32,
+    hit_slop: f32,
 }
 
 /// The resize grip's width, straddling nothing: it sits inside the pane's edge.
@@ -184,6 +185,7 @@ pub struct SplitView {
     reduced: bool,
     grip_tab_stop: bool,
     grip_step: [f32; 2],
+    grip_hit_slop: f32,
     sidebar_grip_label: Option<String>,
     inspector_grip_label: Option<String>,
     sidebar_region_label: Option<String>,
@@ -223,6 +225,7 @@ impl SplitView {
             reduced: false,
             grip_tab_stop: false,
             grip_step: [GRIP_STEP, GRIP_COARSE_STEP],
+            grip_hit_slop: 0.0,
             sidebar_grip_label: None,
             inspector_grip_label: None,
             sidebar_region_label: None,
@@ -371,6 +374,9 @@ impl SplitView {
         self.grip_tab_stop = on;
         self
     }
+    /// Optional horizontal pointer hit-area outset (in points) on the sidebar and inspector resize
+    /// grips via [`El::hit_slop_xy`](rune::El::hit_slop_xy) without changing layout (default `0.0`).
+    pub fn grip_hit_slop(mut self, points: f32) -> Self { self.grip_hit_slop = points; self }
     /// Points a focused grip resizes a pane by on plain (`fine`) and Shift-modified (`coarse`)
     /// Left/Right arrows, and the step reported for assistive technology (`fine`). Non-finite or
     /// non-positive `fine` falls back to `8.0`; non-finite or non-positive `coarse` falls back
@@ -526,7 +532,7 @@ impl SplitView {
             spring,
             motion: self.motion,
             reduced: self.reduced,
-            grip: GripStep { tab_stop: self.grip_tab_stop, fine: self.grip_step[0], coarse: self.grip_step[1] },
+            grip: GripStep { tab_stop: self.grip_tab_stop, fine: self.grip_step[0], coarse: self.grip_step[1], hit_slop: self.grip_hit_slop },
             sidebar_grip_label: self.sidebar_grip_label.as_deref(),
             inspector_grip_label: self.inspector_grip_label.as_deref(),
             sidebar_region_label: self.sidebar_region_label.as_deref(),

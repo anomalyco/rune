@@ -211,7 +211,8 @@ impl Checkbox {
                 .min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
             if has_visible_text { r.center_y() } else { r.center() }
         } else {
-            row().center_y()
+            let r = row().center_y();
+            if has_visible_text { r } else { r.hit_slop(((24.0 - cb.size) * 0.5).max(0.0)) }
         };
         if self.wrap != LabelWrap::None {
             root = root.shrink();
