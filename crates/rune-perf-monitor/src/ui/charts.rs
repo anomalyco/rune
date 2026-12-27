@@ -21,6 +21,8 @@ use crate::ui::ring::{
 use crate::ui::snapshot::{FramePoint, PanelSnapshot};
 use crate::ui::sparkline::build_memory_spark;
 use crate::ui::theme::PerfTheme;
+use crate::ui::waterfall::bounded_dash_plan;
+pub(crate) use crate::ui::waterfall::budget_dash_count;
 
 const ALPHA_EPS: f32 = 0.0005;
 
@@ -180,13 +182,6 @@ pub struct StageSlice {
     pub label: &'static str,
     pub ramp: usize,
     pub ms: f64,
-}
-
-/// Number of horizontal budget dashes emitted for a full histogram of width `w` at pixel size `px`.
-#[inline]
-pub(crate) fn budget_dash_count(w: f32, px: f32) -> usize {
-    let min_dim = px * 0.125;
-    (((w - min_dim).max(0.0) / 7.0).floor() as usize) + 1
 }
 
 /// Auto-expanding Y-axis ceiling shared between histogram/tape charts and axis tick labels.
@@ -592,13 +587,18 @@ fn render_vertical_bars(
             (false, None) => s,
         };
         if full {
-            let (dashes, dash_min) = (budget_dash_count(w, px), px * 0.125);
+            let (dashes, dash_min, (_, pitch, dash_w)) = (
+                budget_dash_count(w, px),
+                px * 0.125,
+                bounded_dash_plan(0.0, w, 3.0, 7.0),
+            );
             for d in 0..dashes {
-                let x = (d as f32) * 7.0;
-                let dw = (w - x).clamp(0.0, 3.0);
+                let x = (d as f64) * pitch;
+                let (xf, dw) = (x as f32, (f64::from(w) - x).clamp(0.0, dash_w) as f32);
                 shape = push_rect(
                     shape,
-                    (dw > 0.0 && dw >= dash_min).then_some([x, y_line, dw, line_h]),
+                    (xf.is_finite() && dw > 0.0 && dw >= dash_min)
+                        .then_some([xf, y_line, dw, line_h]),
                 );
             }
         } else {

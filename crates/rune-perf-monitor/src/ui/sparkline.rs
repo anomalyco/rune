@@ -8,6 +8,7 @@ use rune::{Color, LineCap, Shape, ShapeGradient};
 use crate::ui::charts::hairline;
 use crate::ui::snapshot::PanelSnapshot;
 use crate::ui::theme::PerfTheme;
+use crate::ui::waterfall::{MAX_DASHES, bounded_dash_plan};
 
 fn push_dashed_polyline(
     mut shape: Shape,
@@ -17,10 +18,31 @@ fn push_dashed_polyline(
     color: Color,
 ) -> Shape {
     const EPS: f64 = 1e-6;
-    let (dash_on, dash_off) = (f64::from(dash[0]), f64::from(dash[1]));
-    let period = dash_on + dash_off;
+    let (mut dash_on, mut dash_off) = (f64::from(dash[0]), f64::from(dash[1]));
+    let mut period = dash_on + dash_off;
     if pts.len() < 2 || !(period.is_finite() && dash_on > EPS && dash_off > EPS) {
         return shape;
+    }
+    let mut total_len = 0.0f64;
+    for seg in pts.windows(2) {
+        let len = (f64::from(seg[1][0]) - f64::from(seg[0][0]))
+            .hypot(f64::from(seg[1][1]) - f64::from(seg[0][1]));
+        if len.is_finite() && len > EPS {
+            total_len += len;
+        }
+    }
+    if !(total_len.is_finite() && total_len > EPS) {
+        return shape;
+    }
+    let max_span = period * (MAX_DASHES as f64);
+    if total_len > max_span {
+        let scale_up = total_len / max_span;
+        dash_on *= scale_up;
+        dash_off *= scale_up;
+        period = dash_on + dash_off;
+        if !(period.is_finite() && dash_on > EPS && dash_off > EPS) {
+            return shape;
+        }
     }
     let flush = |s: Shape, run: &mut Vec<[f32; 2]>| -> Shape {
         if run.len() >= 2 {
@@ -32,7 +54,10 @@ fn push_dashed_polyline(
     };
     let mut phase = 0.0f64;
     let mut run: Vec<[f32; 2]> = Vec::new();
-    for seg in pts.windows(2) {
+    let mut steps_left = MAX_DASHES
+        .saturating_mul(4)
+        .saturating_add(pts.len().saturating_mul(2));
+    'outer: for seg in pts.windows(2) {
         let (x0, y0) = (f64::from(seg[0][0]), f64::from(seg[0][1]));
         let (x1, y1) = (f64::from(seg[1][0]), f64::from(seg[1][1]));
         let (dx, dy) = (x1 - x0, y1 - y0);
@@ -43,6 +68,10 @@ fn push_dashed_polyline(
         let inv = 1.0 / len;
         let mut cursor = 0.0f64;
         while cursor < len - EPS {
+            if steps_left == 0 {
+                break 'outer;
+            }
+            steps_left -= 1;
             let on = phase < dash_on;
             let rem = if on { dash_on - phase } else { period - phase };
             if rem <= EPS {
@@ -183,10 +212,15 @@ pub(crate) fn build_memory_spark(
     if !mini && let Some(pk) = peak_val {
         let line_h = hairline(px, h);
         let yp = y_of(pk).clamp(0.0, (h - line_h).max(0.0));
-        let mut x = pad_x;
-        while x < x_max {
-            shape = shape.rect([x, yp, 3.0f32.min(x_max - x), line_h], theme.mem_peak);
-            x += 7.0;
+        let (count, eff_pitch, eff_dash) = bounded_dash_plan(pad_x, x_max, 3.0, 7.0);
+        let (x_start, x_end) = (f64::from(pad_x), f64::from(x_max));
+        for idx in 0..count {
+            let x64 = x_start + (idx as f64) * eff_pitch;
+            let dw = eff_dash.min(x_end - x64) as f32;
+            let x = x64 as f32;
+            if x.is_finite() && dw.is_finite() && dw > 0.0 {
+                shape = shape.rect([x, yp, dw, line_h], theme.mem_peak);
+            }
         }
     }
 
@@ -239,10 +273,16 @@ pub(crate) fn build_memory_spark(
         let tick_w = hairline(px, w);
         let rx = (pad_x + (((rest_at - t_min) / t_span) as f32) * plot_w)
             .clamp(0.0, (w - tick_w).max(0.0));
-        let mut y = (pad_top - 1.0).max(0.0);
-        while y < y_bot {
-            shape = shape.rect([rx, y, tick_w, 2.0f32.min(y_bot - y)], theme.mem_rest);
-            y += 4.0;
+        let y_start = (pad_top - 1.0).max(0.0);
+        let (count, eff_pitch, eff_dash) = bounded_dash_plan(y_start, y_bot, 2.0, 4.0);
+        let (y0_64, y1_64) = (f64::from(y_start), f64::from(y_bot));
+        for idx in 0..count {
+            let y64 = y0_64 + (idx as f64) * eff_pitch;
+            let dh = eff_dash.min(y1_64 - y64) as f32;
+            let y = y64 as f32;
+            if y.is_finite() && dh.is_finite() && dh > 0.0 {
+                shape = shape.rect([rx, y, tick_w, dh], theme.mem_rest);
+            }
         }
     }
 

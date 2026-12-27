@@ -5,8 +5,12 @@ use rune::{Cx, El, Env, Runtime, Shape, el};
 
 use super::{ChartOpts, PerfChartKind, budget_dash_count, build_live_shape, build_shape};
 use crate::ui::ring::{LiveBar, LiveRing, PLOT_CAPACITY, PixelGrid};
-use crate::ui::snapshot::{BinMetrics, FramePoint, PanelSnapshot};
+use crate::ui::snapshot::{BinMetrics, FramePoint, MemoryPoint, PanelSnapshot};
 use crate::ui::theme::PerfTheme;
+use crate::ui::waterfall::{
+    MAX_DASHES, build_budget_hairline_shape, build_hatch_swatch_shape, build_waterfall_hatch_shape,
+    push_hatch_rect,
+};
 
 fn make_ring(mode: usize) -> LiveRing {
     let mut ring = LiveRing::new();
@@ -383,4 +387,134 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
             .all(|q| q.rect[2] == 0.0 && q.rect[3] == 0.0 && q.clip == [0.0; 4]),
         "every alpha-culled populated slot must emit a zero-extent hidden placeholder"
     );
+}
+
+#[test]
+fn hatch_and_dashed_shapes_stay_bounded_on_large_finite_dimensions_and_non_finite_steps() {
+    let theme = PerfTheme::dark();
+    let bg = theme.surface_2();
+    let stroke = theme.hatch_stroke();
+
+    // Non-finite step values are rejected cleanly.
+    for bad_step in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            push_hatch_rect(
+                Shape::new(),
+                [0.0, 0.0, 80.0, 10.0],
+                2.0,
+                bg,
+                stroke,
+                bad_step
+            )
+            .is_empty(),
+            "non-finite step {bad_step} must not emit geometry"
+        );
+    }
+
+    // Normal sizes preserve expected stripe and dash counts.
+    let normal_hatch = push_hatch_rect(Shape::new(), [0.0, 0.0, 100.0, 6.5], 2.0, bg, stroke, 4.2);
+    assert!(
+        normal_hatch.ops.len() > 20 && normal_hatch.ops.len() <= 30,
+        "unexpected normal hatch op count: {}",
+        normal_hatch.ops.len()
+    );
+    let normal_hairline =
+        build_budget_hairline_shape(Shape::new(), [100.0, 80.0], 1.0, 0.5, stroke);
+    assert_eq!(normal_hairline.ops.len(), 14);
+    assert_eq!(budget_dash_count(240.0, 1.0), 35);
+
+    // Extreme finite dimensions (including f32 ULP stall >= 2^27 and iw + ih -> +inf at 2e38)
+    // must terminate with bounded ops rather than looping forever or OOMing.
+    for (rect, radius) in [
+        ([0.0, 0.0, 2e8, 6.5], 2.0),
+        ([0.0, 0.0, 6.5, 2e8], 2.0),
+        ([0.0, 0.0, 2e38, 2e38], 1e38),
+        ([1e38, 1e38, 2e38, 2e38], 2.0),
+    ] {
+        let sh = push_hatch_rect(Shape::new(), rect, radius, bg, stroke, 4.2);
+        assert!(
+            !sh.is_empty() && sh.ops.len() <= MAX_DASHES + 1,
+            "rect={rect:?}: ops={} exceeded cap {}",
+            sh.ops.len(),
+            MAX_DASHES + 1
+        );
+    }
+    let huge_wf_hatch = build_waterfall_hatch_shape(Shape::new(), [2e8, 6.5], 0.0, 1.0, bg, stroke);
+    assert!(!huge_wf_hatch.is_empty() && huge_wf_hatch.ops.len() <= MAX_DASHES + 1);
+    let huge_swatch = build_hatch_swatch_shape([2e38, 2e38], bg, stroke);
+    assert!(!huge_swatch.is_empty() && huge_swatch.ops.len() <= MAX_DASHES + 1);
+
+    for size in [[100.0, 2e8], [100.0, 2e38], [2e38, 2e38]] {
+        let hairline = build_budget_hairline_shape(Shape::new(), size, 1.0, 0.5, stroke);
+        assert!(
+            !hairline.is_empty() && hairline.ops.len() <= MAX_DASHES,
+            "size={size:?}: hairline ops={} exceeded cap {MAX_DASHES}",
+            hairline.ops.len()
+        );
+    }
+
+    // Sibling path 1: MemorySpark peak hairline, rest-reclaim ticks, and dashed heap polyline.
+    let mut snap = PanelSnapshot::default();
+    snap.process.last_rest_reclaim_at_ms = Some(500.0);
+    snap.process.samples = vec![
+        MemoryPoint {
+            at_ms: 0.0,
+            resident_bytes: Some(120 * 1024 * 1024),
+            resident_peak_bytes: Some(150 * 1024 * 1024),
+            heap_live_bytes: Some(40 * 1024 * 1024),
+            ..MemoryPoint::default()
+        },
+        MemoryPoint {
+            at_ms: 1_000.0,
+            resident_bytes: Some(130 * 1024 * 1024),
+            resident_peak_bytes: Some(150 * 1024 * 1024),
+            heap_live_bytes: Some(45 * 1024 * 1024),
+            ..MemoryPoint::default()
+        },
+    ];
+    for size in [[2e8, 80.0], [240.0, 2e8], [2e38, 2e38]] {
+        let spark = build_shape(
+            PerfChartKind::MemorySpark,
+            &snap,
+            &theme,
+            size,
+            1.0,
+            &ChartOpts::default(),
+        );
+        assert!(
+            !spark.is_empty() && spark.ops.len() <= MAX_DASHES * 4,
+            "MemorySpark size={size:?}: ops={} exceeded cap",
+            spark.ops.len()
+        );
+    }
+
+    // Sibling path 2: Histogram horizontal budget dashes (static + fixed-arity live).
+    for huge_w in [2e8f32, 2e38, f32::MAX] {
+        assert_eq!(budget_dash_count(huge_w, 1.0), MAX_DASHES);
+        let static_hist = build_shape(
+            PerfChartKind::Histogram,
+            &snap,
+            &theme,
+            [huge_w, 80.0],
+            1.0,
+            &ChartOpts::default(),
+        );
+        assert!(static_hist.ops.len() <= MAX_DASHES + 16);
+
+        let ring = make_ring(2);
+        let live_hist = build_live_shape(
+            PerfChartKind::Histogram,
+            &ring,
+            5.0,
+            16.0,
+            &theme,
+            [huge_w, 80.0],
+            1.0,
+            &ChartOpts::default(),
+            Shape::new(),
+        );
+        let slots = PixelGrid::for_span(huge_w, 1.0).visible.min(PLOT_CAPACITY);
+        let expected_ops = 1 + 3 * slots + MAX_DASHES + slots.saturating_sub(1);
+        assert_eq!(live_hist.ops.len(), expected_ops);
+    }
 }

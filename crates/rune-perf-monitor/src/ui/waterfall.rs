@@ -266,6 +266,48 @@ pub(crate) fn resolve_waterfall(
     }
 }
 
+/// Hard cap on generated diagonal hatch stripes or dashed-hairline segments per vector shape.
+///
+/// Matches the 2,048-segment cap used by `rune-kit-core` (`MAX_DASHES`) and `rune-text-raster`
+/// (`MAX_DASH_SEGMENTS`) so large finite rect dimensions cannot stall in `f32` ULP loops or OOM.
+pub(crate) const MAX_DASHES: usize = 2048;
+
+/// Computes `(count, eff_pitch, eff_dash)` in `f64` for a dashed span covering `[start, end)`,
+/// widening pitch (and dash proportionally) when `span / pitch` exceeds [`MAX_DASHES`].
+#[inline]
+pub(crate) fn bounded_dash_plan(start: f32, end: f32, dash: f32, pitch: f32) -> (usize, f64, f64) {
+    let span = f64::from(end) - f64::from(start);
+    let base_pitch = f64::from(pitch);
+    let base_dash = f64::from(dash);
+    if !(span.is_finite()
+        && span > 0.0
+        && base_pitch.is_finite()
+        && base_pitch > 0.0
+        && base_dash.is_finite()
+        && base_dash > 0.0)
+    {
+        return (0, 0.0, 0.0);
+    }
+    let raw_count = (span / base_pitch).ceil();
+    if raw_count.is_finite() && raw_count <= MAX_DASHES as f64 {
+        (raw_count as usize, base_pitch, base_dash)
+    } else {
+        let eff_pitch = span / (MAX_DASHES as f64);
+        let eff_dash = eff_pitch * (base_dash / base_pitch);
+        (MAX_DASHES, eff_pitch, eff_dash)
+    }
+}
+
+/// Number of horizontal budget dashes emitted for a full histogram of width `w` at pixel size `px`.
+#[inline]
+pub(crate) fn budget_dash_count(w: f32, px: f32) -> usize {
+    let span = (f64::from(w) - f64::from(px) * 0.125).max(0.0);
+    if !span.is_finite() {
+        return 1;
+    }
+    ((span / 7.0).floor().min((MAX_DASHES - 1) as f64) as usize) + 1
+}
+
 /// Draws a rounded rectangle filled with `bg` and analytically clipped 45-degree diagonal stripes
 /// inset by stroke half-thickness against all four edges and rounded corners so strokes never bleed.
 pub(crate) fn push_hatch_rect(
@@ -279,7 +321,14 @@ pub(crate) fn push_hatch_rect(
     const STROKE_W: f32 = 0.9;
     const HALF_W: f32 = STROKE_W * 0.5;
     let [x0, y0, w, h] = rect;
-    if !(x0.is_finite() && y0.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+    if !(x0.is_finite()
+        && y0.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && step.is_finite()
+        && w > 0.0
+        && h > 0.0)
+    {
         return shape;
     }
     let r = if radius.is_finite() {
@@ -288,15 +337,28 @@ pub(crate) fn push_hatch_rect(
         0.0
     };
     shape = shape.rounded_rect(rect, r, bg);
-    let (iw, ih) = (w - 2.0 * HALF_W, h - 2.0 * HALF_W);
+    let half_w = f64::from(HALF_W);
+    let (iw, ih) = (f64::from(w) - 2.0 * half_w, f64::from(h) - 2.0 * half_w);
     if iw <= 0.0 || ih <= 0.0 {
         return shape;
     }
-    let rc = (r - HALF_W).max(0.0);
+    let rc = (f64::from(r) - half_w).max(0.0);
     let rc2 = rc * rc;
-    let step = step.max(2.0);
-    let mut s = -ih;
-    while s < iw + ih {
+    let span = iw + 2.0 * ih;
+    let base_step = f64::from(step.max(2.0));
+    let raw_count = (span / base_step).ceil();
+    let (count, eff_step) = if raw_count.is_finite() && raw_count <= MAX_DASHES as f64 {
+        (raw_count as usize, base_step)
+    } else {
+        (MAX_DASHES, span / (MAX_DASHES as f64))
+    };
+    let (x0_64, y0_64, h_64) = (f64::from(x0), f64::from(y0), f64::from(h));
+    let limit = iw + ih;
+    for idx in 0..count {
+        let s = -ih + (idx as f64) * eff_step;
+        if s >= limit {
+            break;
+        }
         let mut t0 = (-s).max(0.0);
         let mut t1 = (iw - s).min(ih);
         let mut skip = false;
@@ -344,15 +406,18 @@ pub(crate) fn push_hatch_rect(
             }
         }
         if !skip && t1 > t0 + 0.1 {
-            shape = shape.segment(
-                [x0 + HALF_W + s + t0, y0 + h - HALF_W - t0],
-                [x0 + HALF_W + s + t1, y0 + h - HALF_W - t1],
-                STROKE_W,
-                LineCap::Butt,
-                stroke,
-            );
+            let p0 = [
+                (x0_64 + half_w + s + t0) as f32,
+                (y0_64 + h_64 - half_w - t0) as f32,
+            ];
+            let p1 = [
+                (x0_64 + half_w + s + t1) as f32,
+                (y0_64 + h_64 - half_w - t1) as f32,
+            ];
+            if p0[0].is_finite() && p0[1].is_finite() && p1[0].is_finite() && p1[1].is_finite() {
+                shape = shape.segment(p0, p1, STROKE_W, LineCap::Butt, stroke);
+            }
         }
-        s += step;
     }
     shape
 }
@@ -435,13 +500,15 @@ pub(crate) fn build_budget_hairline_shape(
     };
     let line_w = hairline(1.0 / sc, w).max(1.0);
     let x = (budget_frac.clamp(0.0, 1.0) * w).clamp(0.0, (w - line_w).max(0.0));
-    let mut y = 0.0f32;
-    while y < h {
-        let dh = 3.0f32.min(h - y);
-        if dh > 0.0 {
+    let (count, eff_pitch, eff_dash) = bounded_dash_plan(0.0, h, 3.0, 6.0);
+    let h64 = f64::from(h);
+    for idx in 0..count {
+        let y64 = (idx as f64) * eff_pitch;
+        let dh = eff_dash.min(h64 - y64) as f32;
+        let y = y64 as f32;
+        if y.is_finite() && dh.is_finite() && dh > 0.0 {
             shape = shape.rect([x, y, line_w, dh], color);
         }
-        y += 6.0;
     }
     shape
 }
