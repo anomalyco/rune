@@ -684,11 +684,13 @@ impl AndroidSurface {
     pub(crate) fn flush_present_for_capture(&mut self) { drop(self.wait_present()); }
     pub(crate) fn invalidate_cached_gpu(&self) { super::prewarm::invalidate_gpu(&self.gpu); }
 
-    /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment.
+    /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment on the same GPU.
     pub(crate) fn sync_renderer(&self, renderer: &mut Renderer, rt: &mut RuntimeCore) {
-        rt.set_outline_gliding(self.gpu.outline_gliding());
         if let Some(attached) = &self.surface {
-            let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
+            let srgb_blend = rt.srgb_blend();
+            let target_format = crate::window::blend_target(attached.config.format, srgb_blend);
+            if renderer.format() == target_format && renderer.srgb_blend() == srgb_blend { return; }
+            rt.set_outline_gliding(self.gpu.outline_gliding());
             crate::window::rebuild_renderer_core(&self.gpu.device, renderer, target_format, rt);
         }
     }
