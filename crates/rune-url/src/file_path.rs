@@ -224,7 +224,7 @@ fn from_windows_unc(unc_body: &str) -> Result<Url, ()> {
     let host = parse_host(raw_host, false).map_err(|_| ())?;
     match &host {
         Host::Ipv6(_) => return Err(()),
-        Host::Domain(domain) if domain == "localhost" => return Err(()),
+        Host::Domain(domain) if domain == "localhost" || is_dot_only(domain) => return Err(()),
         Host::Domain(_) | Host::Ipv4(_) => {}
     }
     let (share, tail) = match rest.split_once(['\\', '/']) {

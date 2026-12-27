@@ -290,6 +290,9 @@ fn authority_fast_forward_and_at_fallback() {
         ("http://[::1/", ParseError::InvalidIpv6Address),
         ("http://[[::1]]:80/", ParseError::InvalidIpv6Address),
         ("foo://a[b]c:80/", ParseError::InvalidDomainCharacter),
+        #[cfg(feature = "idna")]
+        ("http://bad host\u{00e9}/", ParseError::InvalidDomainCharacter),
+        #[cfg(not(feature = "idna"))]
         ("http://bad host\u{00e9}/", ParseError::IdnaError),
     ];
     for (input, expected) in err_cases {

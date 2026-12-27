@@ -95,7 +95,7 @@ pub(crate) const fn is_forbidden_host_byte(byte: u8) -> bool {
 
 /// Returns `true` if `byte` is a WHATWG forbidden domain code point.
 #[inline]
-const fn is_forbidden_domain_byte(byte: u8) -> bool {
+pub(crate) const fn is_forbidden_domain_byte(byte: u8) -> bool {
     byte <= 0x1F || byte == b'%' || byte == 0x7F || is_forbidden_host_byte(byte)
 }
 
@@ -111,26 +111,12 @@ pub(crate) fn parse_host(input: &str, is_opaque: bool) -> Result<Host<String>, P
     if is_opaque {
         return parse_opaque_host(input).map(Host::Domain);
     }
-    if input.is_empty() {
-        return Err(ParseError::EmptyHost);
+    let mut host_str = String::new();
+    match parse_special_host_into(input, &mut host_str)? {
+        HostInternal::None | HostInternal::Domain => Ok(Host::Domain(host_str)),
+        HostInternal::Ipv4(addr) => Ok(Host::Ipv4(addr)),
+        HostInternal::Ipv6(addr) => Ok(Host::Ipv6(addr)),
     }
-    let decoded = percent_decode_str(input)
-        .decode_utf8()
-        .map_err(|_| ParseError::InvalidDomainCharacter)?;
-    if !decoded.is_ascii() {
-        return Err(ParseError::IdnaError);
-    }
-    let ascii = decoded.to_ascii_lowercase();
-    if ascii.is_empty() {
-        return Err(ParseError::EmptyHost);
-    }
-    if ascii.bytes().any(is_forbidden_domain_byte) {
-        return Err(ParseError::InvalidDomainCharacter);
-    }
-    if ends_in_a_number(&ascii) {
-        return parse_ipv4(&ascii).map(Host::Ipv4);
-    }
-    Ok(Host::Domain(ascii))
 }
 
 /// Parses a WHATWG host directly into `host_str`, replacing its contents, and returns the matching
@@ -161,11 +147,19 @@ pub(crate) fn parse_host_into(
         append_percent_encoded(host_str, input.as_bytes(), CONTROLS);
         return Ok(HostInternal::Domain);
     }
+    parse_special_host_into(input, host_str)
+}
+
+fn parse_special_host_into(
+    input: &str,
+    host_str: &mut String,
+) -> Result<HostInternal, ParseError> {
     if input.is_empty() {
         return Err(ParseError::EmptyHost);
     }
     let mut has_upper = false;
     let mut has_forbidden = false;
+    let mut has_hyphen = false;
     let mut needs_decode = false;
     for &b in input.as_bytes() {
         if b == b'%' || !b.is_ascii() {
@@ -174,23 +168,43 @@ pub(crate) fn parse_host_into(
         }
         has_upper |= b.is_ascii_uppercase();
         has_forbidden |= is_forbidden_domain_byte(b);
+        has_hyphen |= b == b'-';
     }
     if !needs_decode {
         if has_forbidden {
             return Err(ParseError::InvalidDomainCharacter);
         }
+        #[cfg(feature = "idna")]
+        if has_hyphen && crate::idna::has_ace_prefix(input.as_bytes()) {
+            let ascii = crate::idna::domain_to_ascii(input, false)?;
+            return finish_ascii_host_into(&ascii, false, host_str);
+        }
+        let _ = has_hyphen;
         return finish_ascii_host_into(input, has_upper, host_str);
     }
     let decoded = percent_decode_str(input)
         .decode_utf8()
         .map_err(|_| ParseError::InvalidDomainCharacter)?;
-    if !decoded.is_ascii() {
-        return Err(ParseError::IdnaError);
+    if decoded.is_ascii() {
+        if decoded.bytes().any(is_forbidden_domain_byte) {
+            return Err(ParseError::InvalidDomainCharacter);
+        }
+        #[cfg(feature = "idna")]
+        if crate::idna::has_ace_prefix(decoded.as_bytes()) {
+            let ascii = crate::idna::domain_to_ascii(&decoded, false)?;
+            return finish_ascii_host_into(&ascii, false, host_str);
+        }
+        return finish_ascii_host_into(&decoded, true, host_str);
     }
-    if decoded.bytes().any(is_forbidden_domain_byte) {
-        return Err(ParseError::InvalidDomainCharacter);
+    #[cfg(feature = "idna")]
+    {
+        let ascii = crate::idna::domain_to_ascii(&decoded, false)?;
+        finish_ascii_host_into(&ascii, false, host_str)
     }
-    finish_ascii_host_into(&decoded, true, host_str)
+    #[cfg(not(feature = "idna"))]
+    {
+        Err(ParseError::IdnaError)
+    }
 }
 
 fn finish_ascii_host_into(

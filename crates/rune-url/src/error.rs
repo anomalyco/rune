@@ -10,7 +10,7 @@ use core::fmt;
 pub enum ParseError {
     /// A URL that requires a host (such as `http://`) had an empty host.
     EmptyHost,
-    /// A domain contained non-ASCII bytes or failed ASCII domain validation.
+    /// A domain failed IDNA / UTS #46 processing, or contained non-ASCII without the `idna` feature.
     IdnaError,
     /// A port number was empty-with-garbage, non-numeric, or exceeded `65535`.
     InvalidPort,
