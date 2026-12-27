@@ -65,12 +65,13 @@ mod mac {
     fn notify(window: *mut AnyObject, old: *mut AnyObject, new: *mut AnyObject) {
         // SAFETY: called on the AppKit main thread with a live `NSWindow` and non-null `NSAppearance`/`NSNull` pointers.
         unsafe {
-            let delegate: *mut AnyObject = msg_send![window, delegate];
             let change: *mut AnyObject = msg_send![class!(NSMutableDictionary), dictionary];
             let _: () = msg_send![change, setObject: old, forKey: NSKeyValueChangeOldKey];
             let _: () = msg_send![change, setObject: new, forKey: NSKeyValueChangeNewKey];
-            let key = NSString::from_str("effectiveAppearance");
-            let _: () = msg_send![delegate, observeValueForKeyPath: key.as_objc_ptr(), ofObject: window, change: change, context: std::ptr::null_mut::<std::ffi::c_void>()];
+            rune_window::platform::macos::deliver_appearance_kvo_change(
+                &*window.cast::<rune_objc::app_kit::NSWindow>(),
+                &*change.cast::<rune_objc::foundation::NSDictionary>(),
+            );
         }
     }
 

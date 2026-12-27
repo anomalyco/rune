@@ -3,8 +3,8 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_objc::app_kit::{
@@ -13,17 +13,17 @@ use rune_objc::app_kit::{
     NSWindowStyleMask,
 };
 use rune_objc::foundation::{
-    NSDictionary, NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSKeyValueObservingOptions,
-    NSNotification, NSNumber, NSObject,
+    NSDictionary, NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSNotification, NSNumber,
+    NSObject,
 };
 use rune_objc::{
-    AnyObject, BOOL, CGFloat, Class, NO, NSPoint, NSRect, NSSize, NSString, Retained, Sel,
-    autoreleasepool, class, from_objc_bool, ivar_offset, msg_send, msg_send_super, register_once,
-    sel,
+    AnyObject, BOOL, CGFloat, Class, NO, NSPoint, NSRect, NSSize, Retained, Sel, autoreleasepool,
+    class, from_objc_bool, ivar_offset, msg_send, msg_send_super, register_once, sel,
 };
 
 use super::MainThreadMarker;
 use super::app::RuneApplicationDelegate;
+use super::appearance_observer::AppearanceObserver;
 use super::event_loop::RunLoop;
 use super::fullscreen::{
     FullscreenHideAction, FullscreenHideEvent, FullscreenHideState, appearance_to_theme,
@@ -31,9 +31,9 @@ use super::fullscreen::{
 };
 use super::monitor::flip_window_screen_coordinates;
 use super::objc::{
-    ENC_BOOL_OBJ, ENC_USIZE_OBJ_USIZE, ENC_VOID_0, ENC_VOID_1, ENC_VOID_4_KVO, IVAR_NAME,
-    add_ivars_slot, add_m, add_protocol, down_ref, drop_ivars_on_main, impl_objc_subclass,
-    read_ivars, retain_obj, set_style_flag, take_ivars, write_ivars,
+    ENC_BOOL_OBJ, ENC_USIZE_OBJ_USIZE, ENC_VOID_0, ENC_VOID_1, IVAR_NAME, add_ivars_slot, add_m,
+    add_protocol, down_ref, drop_ivars_on_main, impl_objc_subclass, read_ivars, retain_obj,
+    set_style_flag, take_ivars, write_ivars,
 };
 use super::view::RuneView;
 use super::window::{RuneWindow, new_ns_window};
@@ -81,7 +81,7 @@ pub(crate) struct DelegateState {
     pub(crate) fullscreen_retry_gen: Cell<u64>,
     pub(crate) pending_fullscreen_retry_gen: Cell<Option<u64>>,
     pub(crate) window_level: Cell<WindowLevel>,
-    observing_appearance: Cell<bool>,
+    appearance_observer: RefCell<Option<Rc<AppearanceObserver>>>,
 }
 
 impl_objc_subclass!(RuneWindowDelegate => NSObject);
@@ -255,44 +255,18 @@ unsafe extern "C-unwind" fn imp_retry_initial_fs(this: *mut AnyObject, _cmd: Sel
     }
 }
 
-unsafe extern "C-unwind" fn imp_observe_value(
-    this: *mut AnyObject,
-    _cmd: Sel,
-    key_path: *const AnyObject,
-    _object: *const AnyObject,
-    change: *const NSDictionary,
-    _context: *mut c_void,
-) {
-    if this.is_null() || key_path.is_null() || change.is_null() {
-        return;
-    }
-    // SAFETY: `key_path` is a non-null `NSString *` supplied by Foundation KVO.
-    let path = unsafe { NSString::read_ptr(key_path) };
-    if path != "effectiveAppearance" {
-        return;
-    }
-    // SAFETY: `this` and `change` are non-null live Objective-C objects supplied by KVO.
-    let (d, change) = unsafe { (&*this.cast::<RuneWindowDelegate>(), &*change) };
-    d.on_appearance_change(change);
-}
-
 unsafe extern "C-unwind" fn imp_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
     let (_, offset) = RuneWindowDelegate::class_and_offset();
-    // SAFETY: `_rune_ivars` holds null or `Box<DelegateState>`. Remove the registered KVO observer
-    // while `self` and `window` are still live, swap the slot to null before `super dealloc`, and
-    // drop `DelegateState` on the main queue if released off-thread.
+    // SAFETY: `_rune_ivars` holds null or `Box<DelegateState>`. Swap the slot to null before
+    // `super dealloc` and hand `raw` directly to `drop_ivars_on_main`, without touching `!Sync`
+    // ivars or AppKit KVO off the main thread; any still-attached `AppearanceObserver` unregisters
+    // on the main queue inside `AppearanceObserver::drop`.
     unsafe {
         let raw = take_ivars::<DelegateState>(this, offset);
         if !raw.is_null() {
-            if (*raw).observing_appearance.replace(false) {
-                let key = NSString::from_str("effectiveAppearance");
-                let win_ptr = (*raw).window.as_objc_ptr();
-                let (): () =
-                    msg_send![win_ptr, removeObserver: this, forKeyPath: key.as_objc_ptr()];
-            }
             drop_ivars_on_main(raw);
         }
         let (): () = msg_send_super![this, class!(NSObject), dealloc];
@@ -329,7 +303,6 @@ impl RuneWindowDelegate {
                     super::occlusion::register(b);
                     add_m!(b, sel!(windowDidChangeScreen:), imp_did_change_screen, FnNotif, ENC_VOID_1);
                     add_m!(b, sel!(retryInitialFullScreen:), imp_retry_initial_fs, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
-                    add_m!(b, sel!(observeValueForKeyPath:ofObject:change:context:), imp_observe_value, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject, *const AnyObject, *const NSDictionary, *mut c_void), ENC_VOID_4_KVO);
                     add_m!(b, sel!(dealloc), imp_dealloc, unsafe extern "C-unwind" fn(*mut AnyObject, Sel), ENC_VOID_0);
                 }
             });
@@ -356,10 +329,26 @@ impl RuneWindowDelegate {
         unsafe { MainThreadMarker::new_unchecked() }
     }
 
+    pub(crate) fn stop_observing_appearance(&self) {
+        // Release the `RefCell` borrow before `AppearanceObserver::drop` invokes KVO removal.
+        let observer = self.ivars().appearance_observer.borrow_mut().take();
+        drop(observer);
+    }
+
+    pub(crate) fn deliver_appearance_change(&self, change: &NSDictionary) {
+        // Clone the `Rc` and drop the `RefCell` borrow before sending `observeValueForKeyPath:` so
+        // synchronous event dispatch that closes the window can call `stop_observing_appearance`.
+        let observer = self.ivars().appearance_observer.borrow().clone();
+        if let Some(observer) = observer {
+            observer.deliver_change(change);
+        }
+    }
+
     fn on_will_close(&self) {
         self.ivars().closing.set(true);
         self.ivars().initial_fullscreen.set(false);
         self.invalidate_fullscreen_retry();
+        self.stop_observing_appearance();
         self.detach_from_panel();
         if let Some(Fullscreen::Exclusive(mode)) = self.ivars().fullscreen.replace(None) {
             restore_and_release_display(&mode.monitor());
@@ -462,7 +451,7 @@ impl RuneWindowDelegate {
         self.apply_fullscreen_hide_action(action);
     }
 
-    fn on_appearance_change(&self, change: &NSDictionary) {
+    pub(super) fn on_appearance_change(&self, change: &NSDictionary) {
         // SAFETY: `NSKeyValueChangeOldKey` and `NSKeyValueChangeNewKey` are Foundation constants.
         let (old_val, new_val) = unsafe {
             (change.object_for_key(NSKeyValueChangeOldKey), change.object_for_key(NSKeyValueChangeNewKey))
@@ -549,7 +538,7 @@ impl RuneWindowDelegate {
             fullscreen_retry_gen: Cell::new(0),
             pending_fullscreen_retry_gen: Cell::new(None),
             window_level: Cell::new(attrs.window_level),
-            observing_appearance: Cell::new(false),
+            appearance_observer: RefCell::new(None),
         };
         // SAFETY: `alloc` + writing `_rune_ivars` + designated `-[NSObject init]` returns a `+1`
         // `RuneWindowDelegate` (or releases `raw` on failure, firing `imp_dealloc`).
@@ -571,17 +560,9 @@ impl RuneWindowDelegate {
         // SAFETY: `delegate` conforms to `NSWindowDelegate` and is retained by `MacOsWindow`.
         unsafe { window.set_delegate(Some(delegate.as_any_object())) };
 
-        let key = NSString::from_str("effectiveAppearance");
-        // SAFETY: Removed unconditionally in `imp_dealloc` when `observing_appearance` is true.
-        unsafe {
-            window.add_observer_for_key_path(
-                delegate.as_any_object(),
-                &key,
-                NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Old,
-                ptr::null_mut(),
-            );
+        if let Some(observer) = AppearanceObserver::attach(&window, &delegate) {
+            *delegate.ivars().appearance_observer.borrow_mut() = Some(Rc::new(observer));
         }
-        delegate.ivars().observing_appearance.set(true);
 
         if attrs.blur { delegate.set_blur(true); }
         if let Some(min) = attrs.min_inner_size { delegate.set_min_inner_size(Some(min)); }

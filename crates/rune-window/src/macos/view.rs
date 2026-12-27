@@ -230,9 +230,11 @@ unsafe extern "C-unwind" fn imp_frame_did_change(this: *mut AnyObject, _cmd: Sel
     if let Some(v) = v {
         v.ivars().last_mouse_location.set(None);
         v.reset_tracking_rect();
-        let rect = v.frame();
-        let physical = LogicalSize::new(rect.size.width, rect.size.height).to_physical::<u32>(v.scale_factor());
-        v.queue_event(WindowEvent::Resized(physical));
+        if let Some(scale) = v.scale_factor() {
+            let rect = v.frame();
+            let physical = LogicalSize::new(rect.size.width, rect.size.height).to_physical::<u32>(scale);
+            v.queue_event(WindowEvent::Resized(physical));
+        }
     }
 }
 
@@ -250,7 +252,7 @@ unsafe extern "C-unwind" fn imp_did_change_backing(this: *mut AnyObject, _cmd: S
 unsafe extern "C-unwind" fn imp_draw_rect(this: *mut AnyObject, _cmd: Sel, _rect: NSRect) {
     // SAFETY: Valid `RuneView` receiver on the main thread.
     let v = unsafe { view_ref(this) };
-    if let Some(v) = v && let Some(window) = v.ivars().ns_window.load() {
+    if let Some(v) = v && let Some(window) = v.window() {
         v.ivars().app_delegate.handle_redraw(window.id());
     }
 }
@@ -298,24 +300,24 @@ unsafe extern "C-unwind" fn imp_flags_changed(this: *mut AnyObject, _cmd: Sel, e
 unsafe extern "C-unwind" fn imp_insert_tab(this: *mut AnyObject, _cmd: Sel, _s: *mut AnyObject) {
     // SAFETY: Valid `RuneView` receiver on the main thread.
     let v = unsafe { view_ref(this) };
-    if let Some(v) = v {
-        let window = v.window();
-        if window.first_responder().is_some_and(|r| ptr::eq(r.as_objc_ptr(), v.as_objc_ptr())) {
-            // SAFETY: `window` and `v` are live AppKit objects on the main thread.
-            unsafe { let (): () = msg_send![&*window, selectNextKeyView: v.as_objc_ptr()]; }
-        }
+    if let Some(v) = v
+        && let Some(window) = v.window()
+        && window.first_responder().is_some_and(|r| ptr::eq(r.as_objc_ptr(), v.as_objc_ptr()))
+    {
+        // SAFETY: `window` and `v` are live AppKit objects on the main thread.
+        unsafe { let (): () = msg_send![&*window, selectNextKeyView: v.as_objc_ptr()]; }
     }
 }
 
 unsafe extern "C-unwind" fn imp_insert_backtab(this: *mut AnyObject, _cmd: Sel, _s: *mut AnyObject) {
     // SAFETY: Valid `RuneView` receiver on the main thread.
     let v = unsafe { view_ref(this) };
-    if let Some(v) = v {
-        let window = v.window();
-        if window.first_responder().is_some_and(|r| ptr::eq(r.as_objc_ptr(), v.as_objc_ptr())) {
-            // SAFETY: `window` and `v` are live AppKit objects on the main thread.
-            unsafe { let (): () = msg_send![&*window, selectPreviousKeyView: v.as_objc_ptr()]; }
-        }
+    if let Some(v) = v
+        && let Some(window) = v.window()
+        && window.first_responder().is_some_and(|r| ptr::eq(r.as_objc_ptr(), v.as_objc_ptr()))
+    {
+        // SAFETY: `window` and `v` are live AppKit objects on the main thread.
+        unsafe { let (): () = msg_send![&*window, selectPreviousKeyView: v.as_objc_ptr()]; }
     }
 }
 
@@ -770,7 +772,8 @@ impl RuneView {
         self.mouse_motion_if_changed(event);
         let (x, y) = (event.scrolling_delta_x(), event.scrolling_delta_y());
         let delta = if event.has_precise_scrolling_deltas() {
-            MouseScrollDelta::PixelDelta(LogicalPosition::new(x, y).to_physical(self.scale_factor()))
+            let Some(scale) = self.scale_factor() else { return };
+            MouseScrollDelta::PixelDelta(LogicalPosition::new(x, y).to_physical(scale))
         } else {
             MouseScrollDelta::LineDelta(x as f32, y as f32)
         };
@@ -823,9 +826,9 @@ impl RuneView {
         {
             return;
         }
+        let Some(scale) = self.scale_factor() else { return };
         self.ivars().pending_quick_look.set(Some((view_point.x, view_point.y)));
-        let position = LogicalPosition::new(view_point.x, view_point.y)
-            .to_physical::<f64>(self.scale_factor());
+        let position = LogicalPosition::new(view_point.x, view_point.y).to_physical::<f64>(scale);
         self.update_modifiers(event, false);
         self.ivars().last_mouse_location.set(Some(physical_position_key(position)));
         self.queue_event(WindowEvent::CursorMoved { device_id: DEVICE_ID, position });
@@ -852,8 +855,8 @@ impl RuneView {
         }
     }
 
-    pub(crate) fn window(&self) -> Retained<RuneWindow> {
-        self.ivars().ns_window.load().expect("RuneView must have a RuneWindow")
+    pub(crate) fn window(&self) -> Option<Retained<RuneWindow>> {
+        self.ivars().ns_window.load()
     }
 
     pub(crate) fn window_opt(&self) -> Option<Retained<NSWindow>> {
@@ -861,7 +864,9 @@ impl RuneView {
     }
 
     pub(crate) fn queue_event(&self, event: WindowEvent) {
-        self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
+        if let Some(window) = self.window() {
+            self.ivars().app_delegate.maybe_queue_window_event(window.id(), event);
+        }
     }
 
     pub(crate) fn dispatch_keyboard_event(
@@ -869,16 +874,19 @@ impl RuneView {
         event: WindowEvent,
         meta: super::hooks::KeyEventMetadata,
     ) {
-        self.ivars().app_delegate.dispatch_keyboard_event(self, self.window().id(), event, meta);
+        if let Some(window) = self.window() {
+            self.ivars().app_delegate.dispatch_keyboard_event(self, window.id(), event, meta);
+        }
     }
 
     pub(crate) fn view_state(&self) -> &ViewState {
         self.ivars()
     }
 
-    pub(crate) fn scale_factor(&self) -> f64 {
+    pub(crate) fn scale_factor(&self) -> Option<f64> {
         NSView::window(self)
-            .map_or_else(|| self.window().backing_scale_factor(), |w| w.backing_scale_factor())
+            .map(|w| w.backing_scale_factor())
+            .or_else(|| self.window().map(|w| w.backing_scale_factor()))
     }
 
     pub(crate) fn with_ime<R>(&self, f: impl FnOnce(&mut MacosIme) -> R) -> R {
