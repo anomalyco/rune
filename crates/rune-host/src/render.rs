@@ -345,11 +345,17 @@ pub mod metal {
 
 /// Instanced `wgpu` UI renderer with lazy bounded group layers, partial-damage tracking, and
 /// optional Rune host attachment.
+///
+/// Both fields live behind `Box` so moving `Renderer` by value through window and surface setup
+/// paths (such as `Host::create_gpu`) stays two pointers wide even in unoptimized builds.
 pub struct Renderer {
-    #[doc(hidden)] pub core: rune_render_core::RendererCore,
+    #[doc(hidden)] pub core: Box<rune_render_core::RendererCore>,
     /// Host GPU instance, adapter, and callback state attached once per renderer setup.
-    #[doc(hidden)] pub gpu_host: Option<gpu_loss::GpuHost>,
+    #[doc(hidden)] pub gpu_host: Option<Box<gpu_loss::GpuHost>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Renderer>() == 2 * std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<Option<Renderer>>() == 2 * std::mem::size_of::<usize>());
 
 impl Renderer {
     #[doc(hidden)]
