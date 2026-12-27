@@ -160,13 +160,20 @@ impl AnyHost for OverlayHost {
     }
 
     fn wants_active_space_watch(&self) -> bool {
-        !self.core.closed && !self.core.shared.is_closed() && self.app.has_on_active_space()
+        if self.core.closed || self.core.shared.is_closed() { return false; }
+        if self.app.has_on_active_space() { return true; }
+        #[cfg(target_os = "macos")]
+        { self.core.presence.shown() && self.core.panel.as_ref().is_some_and(crate::platform::macos::Panel::joins_all_spaces) }
+        #[cfg(not(target_os = "macos"))]
+        { false }
     }
 
     fn active_space_changed(&mut self, _event_loop: &ActiveEventLoop) {
         if self.core.closed || self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.core.rejoin_active_space_panel(&mut *self.app);
         if self.app.notify_active_space() {
             finish_overlay_notify(&mut self.core, &mut *self.app);
         }

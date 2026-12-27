@@ -107,7 +107,8 @@ impl Host {
         let mut restore_maximized = false;
         #[cfg(not(target_os = "windows"))]
         let restore_maximized = false;
-        for effect in reveal.effects(self.found()) {
+        let found = self.found();
+        for effect in reveal.effects(found) {
             match effect {
                 RevealEffect::ReadSystem => {
                     let rt = self.app.rt_mut();
@@ -122,7 +123,16 @@ impl Host {
                         self.idle = false;
                     }
                 }
-                RevealEffect::Place => self.apply_placement(event_loop),
+                RevealEffect::Place => {
+                    self.apply_placement(event_loop);
+                    #[cfg(target_os = "macos")]
+                    if reveal != Reveal::Cached
+                        && matches!(found, Found::Shown { .. })
+                        && self.win.as_mut().is_some_and(Win::rejoin_shown_panel)
+                    {
+                        ordered_in = true;
+                    }
+                }
                 RevealEffect::Create => {
                     let focus = reveal_focus(reveal, self.open_inactive, self.shown, self.no_activate());
                     self.create(event_loop, token.take(), focus);

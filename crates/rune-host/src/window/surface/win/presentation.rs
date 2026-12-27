@@ -189,6 +189,29 @@ impl Win {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn panel_joins_all_spaces(&self) -> bool {
+        self.native.panel.as_ref().is_some_and(crate::platform::macos::Panel::joins_all_spaces)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn rejoin_shown_panel(&mut self) -> bool {
+        let Some(panel) = &self.native.panel else { return false };
+        if !panel.rejoin_shown() { return false; }
+        self.restore_hidden_drawable();
+        self.native.prime.arm_panel();
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn rejoin_panel_on_active_space_change(&mut self) -> bool {
+        let Some(panel) = &self.native.panel else { return false };
+        if !panel.rejoin_on_active_space_change() { return false; }
+        self.restore_hidden_drawable();
+        self.native.prime.arm_panel();
+        true
+    }
+
     /// Maps an X11 replacement window that was kept hidden across runtime transparency recreation
     /// until its first frame presented (or its fallback deadline elapsed).
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

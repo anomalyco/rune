@@ -48,8 +48,8 @@ pub use transient::{TransientOutcome, TransientParent};
     LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
     MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
     MAC_COLLECTION_IGNORES_CYCLE, MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, MAC_COLLECTION_STATIONARY,
-    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, TabbingEligibility, can_add_tabbed_window,
-    rejoin_spaces_action, sanitize_collection_behavior,
+    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, TabbingEligibility, active_space_rejoin_action,
+    can_add_tabbed_window, panel_joins_all_spaces, rejoin_spaces_action, sanitize_collection_behavior,
 };
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use options::{represented_file_title, represented_path_is_dir};

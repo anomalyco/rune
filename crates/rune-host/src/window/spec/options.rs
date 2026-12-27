@@ -687,6 +687,12 @@ const _: () = {
     ResetAllSpaces { order_out: bool },
 }
 
+/// Whether a macOS panel's sanitized `NSWindow.CollectionBehavior` mask includes `CanJoinAllSpaces`.
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub const fn panel_joins_all_spaces(behavior: usize) -> bool {
+    (sanitize_collection_behavior(behavior) & MAC_COLLECTION_CAN_JOIN_ALL_SPACES) != 0
+}
+
 /// Decides what Space-rejoin work `presentation::rejoin_spaces` should run before `OrderIn`.
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 #[doc(hidden)] pub const fn rejoin_spaces_action(behavior: usize, visible: bool, on_active_space: bool) -> RejoinAction {
@@ -697,6 +703,17 @@ const _: () = {
         RejoinAction::OrderOut
     } else {
         RejoinAction::None
+    }
+}
+
+/// Decides what Space-rejoin work a visible macOS panel needs on an active-Space change.
+/// Only `CanJoinAllSpaces` panels follow Space switches; `MoveToActiveSpace` panels stay put until shown.
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub const fn active_space_rejoin_action(behavior: usize, visible: bool, on_active_space: bool) -> RejoinAction {
+    if !visible || on_active_space || !panel_joins_all_spaces(behavior) {
+        RejoinAction::None
+    } else {
+        RejoinAction::ResetAllSpaces { order_out: true }
     }
 }
 

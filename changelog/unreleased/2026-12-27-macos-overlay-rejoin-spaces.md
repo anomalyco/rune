@@ -1,0 +1,1 @@
+- macOS: flush the Core Animation transaction between clearing and restoring `NSWindow.collectionBehavior` in `rejoin_spaces`, and rejoin already-shown overlays and `CanJoinAllSpaces` non-activating panels on `show()` and active-Space changes so a panel stranded on another Space recovers across all Spaces (#12759).

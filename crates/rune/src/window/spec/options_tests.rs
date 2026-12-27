@@ -197,6 +197,84 @@ fn rejoin_spaces_action_handles_all_spaces_and_move_to_active_space_panels() {
 }
 
 #[test]
+fn active_space_rejoin_action_only_resets_visible_stranded_all_spaces_panels() {
+    assert!(panel_joins_all_spaces(OVERLAY_PANEL_COLLECTION_BEHAVIOR));
+    assert!(!panel_joins_all_spaces(LAUNCHER_PANEL_COLLECTION_BEHAVIOR));
+    assert!(!panel_joins_all_spaces(0));
+    assert!(!panel_joins_all_spaces(OVERLAY_PANEL_COLLECTION_BEHAVIOR | MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE));
+
+    // Only visible CanJoinAllSpaces panels off the active Space auto-rejoin on Space switches.
+    assert_eq!(
+        active_space_rejoin_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, true, false),
+        RejoinAction::ResetAllSpaces { order_out: true }
+    );
+    assert_eq!(
+        active_space_rejoin_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, true, true),
+        RejoinAction::None
+    );
+    assert_eq!(
+        active_space_rejoin_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, false, false),
+        RejoinAction::None
+    );
+    assert_eq!(
+        active_space_rejoin_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, false, true),
+        RejoinAction::None
+    );
+
+    // MoveToActiveSpace panels (launchers and custom overlays) stay on their Space until shown.
+    for (visible, active) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert_eq!(active_space_rejoin_action(LAUNCHER_PANEL_COLLECTION_BEHAVIOR, visible, active), RejoinAction::None);
+        assert_eq!(active_space_rejoin_action(0, visible, active), RejoinAction::None);
+        let combined = OVERLAY_PANEL_COLLECTION_BEHAVIOR | MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE;
+        assert_eq!(active_space_rejoin_action(combined, visible, active), RejoinAction::None);
+    }
+}
+
+#[test]
+fn macos_rejoin_spaces_flushes_transaction_and_covers_visible_overlays_and_panels() {
+    let presentation = include_str!("../../../../rune-host/src/platform/macos/presentation.rs");
+    let default_pos = presentation
+        .find("panel.set_collection_behavior(Behavior::Default);")
+        .expect("Behavior::Default reset");
+    let flush_pos = presentation[default_pos..]
+        .find("super::flush_present_transaction();")
+        .expect("CATransaction flush between Default and restored behavior");
+    let restore_pos = presentation[default_pos..]
+        .find("panel.set_collection_behavior(sanitized);")
+        .expect("restored collection behavior");
+    assert!(
+        flush_pos < restore_pos,
+        "flush_present_transaction must run between Default and restored behavior"
+    );
+    assert!(presentation.contains("pub fn joins_all_spaces("));
+    assert!(presentation.contains("pub fn rejoin_shown("));
+    assert!(presentation.contains("pub fn rejoin_on_active_space_change("));
+
+    let overlay_lifetime = include_str!("../../../../rune-host/src/overlay/lifetime.rs");
+    assert!(
+        overlay_lifetime.contains("self.rejoin_shown_panel(app);"),
+        "show_fading must rejoin an already-shown macOS overlay stranded on another Space"
+    );
+    let overlay_host = include_str!("../../../../rune-host/src/overlay/any_host.rs");
+    assert!(
+        overlay_host.contains("Panel::joins_all_spaces")
+            && overlay_host.contains("self.core.rejoin_active_space_panel(&mut *self.app);"),
+        "OverlayHost must watch active Space changes for shown CanJoinAllSpaces panels and rejoin"
+    );
+    let window_show = include_str!("../../../../rune-host/src/window/host/lifecycle/show.rs");
+    assert!(
+        window_show.contains("Win::rejoin_shown_panel"),
+        "Host::reveal must rejoin already-shown non-launcher macOS panels"
+    );
+    let window_host = include_str!("../../../../rune-host/src/window/host/any_host.rs");
+    assert!(
+        window_host.contains("Win::panel_joins_all_spaces")
+            && window_host.contains("h.rejoin_active_space_panel();"),
+        "Host must watch active Space changes for shown CanJoinAllSpaces panels and rejoin"
+    );
+}
+
+#[test]
 fn app_and_window_spec_app_id_default_override_and_clear() {
     let spec = || crate::AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| crate::el());
     assert_eq!(crate::App::new(spec()).app_id, None);

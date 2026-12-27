@@ -328,8 +328,21 @@ impl AnyHost for Host {
         #[cfg(not(target_os = "macos"))]
         { false }
     }
-    fn wants_active_space_watch(&self) -> bool { !self.life.finished() && self.app.has_active_space() }
-    fn active_space_changed(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_active_space())) }
+    fn wants_active_space_watch(&self) -> bool {
+        if self.life.finished() { return false; }
+        if self.app.has_active_space() { return true; }
+        #[cfg(target_os = "macos")]
+        { self.life.shown() && self.win.as_ref().is_some_and(Win::panel_joins_all_spaces) }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+    fn active_space_changed(&mut self, event_loop: &ActiveEventLoop) {
+        self.in_turn(|h| {
+            #[cfg(target_os = "macos")]
+            h.rejoin_active_space_panel();
+            h.run_app_hook_in_turn(event_loop, |a| a.queue_on_active_space());
+        })
+    }
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
     fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status, watch_gen)) }
@@ -408,6 +421,20 @@ impl AnyHost for Host {
             } else {
                 self.retire.clear();
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Host {
+    fn rejoin_active_space_panel(&mut self) {
+        if !self.life.shown() || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        if self.win.as_mut().is_some_and(Win::rejoin_panel_on_active_space_change)
+            && let Some(w) = &self.win
+        {
+            w.request_redraw();
         }
     }
 }

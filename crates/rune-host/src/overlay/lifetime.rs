@@ -94,7 +94,11 @@ impl OverlayCore {
 
     #[doc(hidden)] pub fn show_fading(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, fade: Duration) {
         if self.poll_terminal_gpu_loss(app) { return; }
-        if self.presence.shown() { return; }
+        if self.presence.shown() {
+            #[cfg(target_os = "macos")]
+            self.rejoin_shown_panel(app);
+            return;
+        }
         self.last_pointer = None;
         self.refresh_preferences_for_show(app.rt_mut());
         if !self.presence.fading() { self.fit_for_show_in(app, Some(event_loop)); }
@@ -397,5 +401,29 @@ impl OverlayCore {
             self.commit_at(app, now);
             self.warm_frame(app);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn rejoin_shown_panel(&mut self, app: &mut dyn OverlayApp) {
+        if self.panel.as_ref().is_some_and(|panel| panel.rejoin_shown()) {
+            self.after_panel_rejoined(app);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn rejoin_active_space_panel(&mut self, app: &mut dyn OverlayApp) {
+        if self.presence.shown()
+            && self.panel.as_ref().is_some_and(|panel| panel.rejoin_on_active_space_change())
+        {
+            self.after_panel_rejoined(app);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn after_panel_rejoined(&mut self, app: &mut dyn OverlayApp) {
+        self.occlusion_read = false;
+        self.prime.arm();
+        self.sync_occlusion(app);
+        if !self.presence.occluded() { self.ensure_pacing(); }
     }
 }
