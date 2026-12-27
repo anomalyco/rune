@@ -42,7 +42,7 @@ fn oversized_layer() -> Layer {
         hw_bilinear: false,
         frame: rect,
         hole: [0.0; 4],
-        inline_cutout: super::super::cutout::InlineCutout::None,
+        inline_cutout: super::super::cutout::InlineCutout::None, dither: Default::default(),
     }
 }
 

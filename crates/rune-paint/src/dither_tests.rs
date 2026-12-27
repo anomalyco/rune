@@ -221,3 +221,69 @@ fn dither_sanitizes_non_finite_rgb_channels_zero_gate_and_skip_predicate() {
     assert!(da_faint.iter().all(|v| v.is_finite()));
     assert_eq!([da_faint[0], da_faint[1], da_faint[2]], [0.0; 3]);
 }
+
+#[test]
+fn layer_dither_flags_roundtrip_and_preserve_exact_endpoints() {
+    use crate::dither::{LayerDither, dither_layer};
+    use crate::{Blend, Instance, KIND_GRADIENT, KIND_INSET, KIND_RECT, KIND_SHADOW, LayerSpec, NO_CLIP};
+    use bytemuck::Zeroable;
+    use rune_core::BlendMode;
+
+    // Flag packing in params[0] bits 12..=13 survives with_blend_mode, with_isolated, and with_layer_mips.
+    let base = Instance::begin_layer(
+        [0.0, 0.0, 32.0, 32.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    );
+    assert_eq!(base.layer_dither(), LayerDither::None);
+    for mode in [LayerDither::None, LayerDither::Alpha, LayerDither::Full] {
+        let tagged = base
+            .with_layer_dither(mode)
+            .with_blend_mode(BlendMode::Multiply)
+            .with_isolated(true)
+            .with_layer_mips(true);
+        assert_eq!(tagged.layer_dither(), mode);
+        assert_eq!(tagged.layer_blend(), Blend::PlusLighter);
+        assert_eq!(tagged.layer_blend_mode(), BlendMode::Multiply);
+        assert!(tagged.layer_isolated());
+        assert!(tagged.layer_mips());
+    }
+
+    // `of_instance` classifies flat, shadow/inset (Alpha), and gradient (Full).
+    let rect = Instance { params: [0.0, KIND_RECT, 0.0, 1.0], fill: [0.5; 4], ..Instance::zeroed() };
+    let soft_sh = Instance { params: [0.0, KIND_SHADOW, 4.0, 1.0], fill: [0.0, 0.0, 0.0, 0.5], ..Instance::zeroed() };
+    let crisp_sh = Instance { params: [0.0, KIND_SHADOW, 0.5, 1.0], fill: [0.0, 0.0, 0.0, 0.5], ..Instance::zeroed() };
+    let soft_in = Instance { params: [0.0, KIND_INSET, 1.0, 1.0], fill: [0.0, 0.0, 0.0, 0.5], ..Instance::zeroed() };
+    let grad = Instance { params: [0.0, KIND_GRADIENT, 0.0, 1.0], fill: [0.1; 4], uv: [0.2; 4], ..Instance::zeroed() };
+    let eq_grad = Instance { params: [0.0, KIND_GRADIENT, 0.0, 1.0], fill: [0.1; 4], uv: [0.1; 4], ..Instance::zeroed() };
+    assert_eq!(LayerDither::of_instance(&rect), LayerDither::None);
+    assert_eq!(LayerDither::of_instance(&crisp_sh), LayerDither::None);
+    assert_eq!(LayerDither::of_instance(&eq_grad), LayerDither::None);
+    assert_eq!(LayerDither::of_instance(&soft_sh), LayerDither::Alpha);
+    assert_eq!(LayerDither::of_instance(&soft_in), LayerDither::Alpha);
+    assert_eq!(LayerDither::of_instance(&grad), LayerDither::Full);
+    assert_eq!(LayerDither::Alpha.union(LayerDither::Full), LayerDither::Full);
+    assert_eq!(LayerDither::Full.union(LayerDither::Alpha), LayerDither::Full);
+
+    // `dither_layer` keeps transparent and opaque alpha exact.
+    let p = [3.5, 7.5];
+    assert_eq!(dither_layer([0.0; 4], LayerDither::Full, p, true), [0.0; 4]);
+    let opaque = [0.25, 0.5, 0.75, 1.0];
+    assert_eq!(dither_layer(opaque, LayerDither::None, p, true), opaque);
+    assert_eq!(dither_layer(opaque, LayerDither::Alpha, p, true), opaque);
+    let mut saw_rgb_diff = false;
+    let mut saw_alpha_diff = false;
+    for x in 0..16 {
+        let lp = [x as f32 + 0.5, 5.5];
+        let full_op = dither_layer(opaque, LayerDither::Full, lp, true);
+        assert_eq!(full_op[3], 1.0, "opaque alpha must stay exact");
+        if full_op[0] != opaque[0] { saw_rgb_diff = true; }
+        let trans = [0.1, 0.2, 0.3, 0.5];
+        let al = dither_layer(trans, LayerDither::Alpha, lp, true);
+        assert!(al[0] <= al[3] && al[1] <= al[3] && al[2] <= al[3]);
+        if al[3] != trans[3] { saw_alpha_diff = true; }
+        let fl = dither_layer(trans, LayerDither::Full, lp, false);
+        assert!(fl[0] <= fl[3] && fl[1] <= fl[3] && fl[2] <= fl[3]);
+    }
+    assert!(saw_rgb_diff && saw_alpha_diff);
+}

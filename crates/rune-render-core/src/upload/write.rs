@@ -764,6 +764,7 @@ impl Renderer {
         self.forget_instances();
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
+        self.uploads.dither_mask = None;
         self.uploads.reset_globals_fallback();
         if let Some(sp) = self.uploads.spatial.as_deref_mut() {
             sp.mark_all_dirty();

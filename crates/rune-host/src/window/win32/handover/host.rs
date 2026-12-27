@@ -423,6 +423,7 @@ impl Host {
             } else {
                 let rt = self.app.rt_mut();
                 renderer.set_fade_stops(rt.fade_stops());
+                renderer.set_dither(rt.dither());
                 crate::render::runtime_hooks::set_element_shaders(
                     &mut *renderer,
                     rt.element_shaders(),

@@ -470,6 +470,7 @@ fn build_scene(rt: &RuntimeCore, size: (u32, u32), clear: [f32; 4]) -> Scene<'_>
     let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, clear)
         .lcd(!rt.transparent && rt.text.atlas.lcd)
         .srgb_blend(rt.srgb_blend())
+        .dither(rt.dither())
         .fade_stops(rt.fade_stops())
         .backdrop_filters(rt.backdrop_filters())
         .effect_backdrops(rt.effect_backdrops())

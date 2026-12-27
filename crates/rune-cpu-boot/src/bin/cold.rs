@@ -165,7 +165,7 @@ pub(super) fn open_layer(state: &mut PlanState<'_>, index: usize, i: &Instance) 
     let plan_id = state.plans.len() as u32;
     state.marks.push((index as u32, plan_id));
     state.open.push(OpenLayer { at: state.plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: sp.eff_clip, limit, cache, turn, xform, fx_pad, free, frame, sp_off: sp.sp_off, sp_unrotated });
-    state.plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None, cpu_effect: false });
+    state.plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None, cpu_effect: false, dither: rune_paint::dither::LayerDither::None });
 }
 
 #[cold]
@@ -258,7 +258,9 @@ pub(super) fn close_layer(state: &mut PlanState<'_>, index: usize) {
     if l.show == Show::Hidden { l.bounds = [0; 4]; l.vis = [0; 4]; }
     let child_visible = l.show != Show::Hidden;
     let child_blends = child_visible && !l.blend_mode.is_normal();
+    let child_dither = if child_visible { l.dither } else { rune_paint::dither::LayerDither::None };
     if child_visible && let Some(p) = state.open.last_mut() {
+        state.plans[p.at].dither = state.plans[p.at].dither.union(child_dither);
         if !p.cache { union_edges(&mut p.edges, edges[0], edges[1], edges[2], edges[3]); }
         if child_blends && state.plans[p.at].show == Show::Flat { state.plans[p.at].show = Show::Render; }
     }

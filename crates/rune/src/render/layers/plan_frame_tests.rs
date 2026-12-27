@@ -469,7 +469,7 @@ fn in_place_rejects_active_element_shader_layers() {
         free: false, hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
-        inline_cutout: cutout::InlineCutout::None,
+        inline_cutout: cutout::InlineCutout::None, dither: Default::default(),
     };
     let rect = [0.0, 0.0, 32.0, 32.0];
     let cases = [

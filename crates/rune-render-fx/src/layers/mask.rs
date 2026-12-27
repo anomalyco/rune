@@ -177,7 +177,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     if (any(p < vec2<f32>(0.0)) || any(p >= i.rect.zw)) {
         discard;
     }
-    let additive = i.params.x == 1.0;
+    let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+    let additive = (layer_flags & 1u) != 0u;
     var color: vec4<f32>;
     if (i.uv.z > 0.0) {
         let local = p * i.uv.zw / i.rect.zw - vec2<f32>(0.5);
@@ -198,7 +199,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         * eval_mask_alpha(screen)
         * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw)
         * mask_hole_alpha(screen, i.radii);
-    return color * alpha;
+    let out_c = color * alpha;
+    if (dither_target_on(g.pad.y, projection.z)) {
+        return dither_layer(out_c, layer_flags, p, g.flags.x > 0.5);
+    }
+    return out_c;
 }
 "#;
 /// Linear-mask layer composite shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).

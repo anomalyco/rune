@@ -554,14 +554,15 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         let any_plus_lighter = layers.plan.iter().any(|l| l.blend == Blend::PlusLighter);
         let [vw_bits, vh_bits] = [(viewport.0 as f32).to_bits(), (viewport.1 as f32).to_bits()];
         let srgb_bits = (self.srgb_blend as u8 as f32).to_bits();
+        let dither_bits = (self.dither_mask() as f32).to_bits();
         let stops_valid = |t: &Target, stops: Option<[f32; 2]>| match stops {
             None => t.composite_globals_state == CompositeGlobalsState::Main,
             Some(s) => {
                 t.composite_globals_state == CompositeGlobalsState::Custom
                     && t.composite_globals.as_ref().is_some_and(|(_, c)| {
                         *c != [u32::MAX; 8]
-                            && [c[0], c[1], c[4], c[6], c[7]]
-                                == [vw_bits, vh_bits, srgb_bits, s[0].to_bits(), s[1].to_bits()]
+                            && [c[0], c[1], c[3], c[4], c[6], c[7]]
+                                == [vw_bits, vh_bits, dither_bits, srgb_bits, s[0].to_bits(), s[1].to_bits()]
                     })
             }
         };

@@ -114,6 +114,7 @@ impl RuntimeCore {
             tab_visits_controls,
             text_drag_and_drop,
             srgb_blend,
+            dither,
             font_smoothing,
             text_tuning,
             respect_user_font_smoothing,
@@ -150,6 +151,7 @@ impl RuntimeCore {
         self.set_tab_visits_controls(tab_visits_controls);
         self.set_text_drag_and_drop(text_drag_and_drop);
         self.set_srgb_blend(srgb_blend);
+        self.set_dither(dither);
         self.set_respect_user_font_smoothing(respect_user_font_smoothing);
         self.set_font_smoothing(font_smoothing);
         self.set_text_tuning(text_tuning);

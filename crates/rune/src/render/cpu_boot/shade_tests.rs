@@ -104,8 +104,10 @@ fn mixed_and_rtl_mirrored_shadows_match_gpu_and_mirror_pixels() {
             max_cpu_mirror = max_cpu_mirror.max((0..4).map(|k| cl[k].abs_diff(cr[k])).max().unwrap());
         }
     }
-    assert!(max_gpu_mirror <= 1, "GPU RTL shadow is not the horizontal mirror of LTR: max diff {max_gpu_mirror}");
-    assert!(max_cpu_mirror <= 1, "CPU RTL shadow is not the horizontal mirror of LTR: max diff {max_cpu_mirror}");
+    // Default ±3/255 element-local TPDF shadow-alpha dither is keyed by `x` rather than `w - 1 - x`,
+    // so mirrored pixels can differ by up to 2 * 3 + 1 LSB (while CPU and GPU still match within 2 LSB above).
+    assert!(max_gpu_mirror <= 7, "GPU RTL shadow is not the horizontal mirror of LTR: max diff {max_gpu_mirror}");
+    assert!(max_cpu_mirror <= 7, "CPU RTL shadow is not the horizontal mirror of LTR: max diff {max_cpu_mirror}");
 }
 
 #[test]
@@ -758,4 +760,68 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     let d = drift(Pixels::bgra(&cpu_px, w, h, w as usize * 4), Pixels::bgra(&gpu_px, w, h, w as usize * 4));
     assert_eq!(d.over_two, 0, "fractional premul/tint CPU/GPU drift: {d:?}");
     assert!(d.max <= 2, "fractional premul/tint CPU/GPU max diff > 2: {d:?}");
+}
+
+#[test]
+fn dithered_gradients_and_shadows_match_gpu_and_skip_hdr() {
+    use crate::render::{KIND_GRADIENT, KIND_RADIAL};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (w, h) = (128u32, 64u32);
+    let clear = [0.04, 0.05, 0.07, 1.0];
+    let grad = Instance {
+        rect: [0.0, 0.0, 128.0, 32.0],
+        radii: [0.0; 4],
+        fill: [0.06, 0.08, 0.12, 0.25],
+        border: [0.0; 4],
+        params: [0.0, KIND_GRADIENT, 0.0, 1.0],
+        uv: [0.07, 0.09, 0.13, 0.30],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let radial = Instance {
+        rect: [0.0, 32.0, 64.0, 32.0],
+        radii: [0.0; 4],
+        fill: [0.10, 0.12, 0.16, 1.0],
+        border: [0.12, 0.14, 0.18, 1.0],
+        params: [0.0, KIND_RADIAL, 0.0, 1.0],
+        uv: [32.0, 16.0, 32.0, 16.0],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let shadow = Instance {
+        fill: [0.0, 0.0, 0.0, 0.45],
+        ..outer_shadow([76.0, 38.0, 36.0, 18.0], [4.0; 4], 6.0)
+    };
+    let instances = [grad, radial, shadow];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    let render_gpu = |dither: bool| -> Vec<u8> {
+        let format = rune_gpu::TextureFormat::Bgra8Unorm;
+        let mut renderer = Renderer::new(&gpu.device, format);
+        assert!(renderer.dither(), "Renderer defaults to dither == true");
+        renderer.set_srgb_blend(true);
+        renderer.set_dither(dither);
+        let mut a = Atlas::new();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut a, &instances, (w, h));
+        let target = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+
+    let gpu_on = render_gpu(true);
+    let gpu_off = render_gpu(false);
+    assert_ne!(gpu_on, gpu_off, "8-bit GPU renderer must dither when enabled");
+
+    let mut cpu_on = vec![0u8; (w * h * 4) as usize];
+    let scene_on = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).dither(true);
+    paint(&scene_on, &mut Target::new(&mut cpu_on, w, h), 1).expect("CPU paints dithered");
+    let d = drift(Pixels::bgra(&cpu_on, w, h, w as usize * 4), Pixels::bgra(&gpu_on, w, h, w as usize * 4));
+    assert_eq!(d.over_two, 0, "dithered CPU/GPU drift exceeded 2 LSB: {d:?}");
+
+    // HDR `Rgba16Float` targets never enable dithering.
+    let hdr = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    assert_eq!(hdr.dither_mask(), 0, "Rgba16Float must keep dithering off");
 }

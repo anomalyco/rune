@@ -36,6 +36,20 @@ impl RuntimeCore {
         self.paint.srgb_blend()
     }
 
+    /// Enables or disables element-local TPDF dithering for gradients, soft shadows, and flagged
+    /// isolated-layer composites on 8-bit render targets (`true` by default), matching `App::dither`.
+    pub fn set_dither(&mut self, enabled: bool) {
+        if self.paint.dither != enabled {
+            self.paint.dither = enabled;
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Whether element-local TPDF dithering is enabled on 8-bit render targets (`true` by default).
+    pub fn dither(&self) -> bool {
+        self.paint.dither
+    }
+
     /// Sets the requested wide-color drawable depth (`App::wide_color_depth` /
     /// `Tx::set_wide_color_depth`).
     pub fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) {

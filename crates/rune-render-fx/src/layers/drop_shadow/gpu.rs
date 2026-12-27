@@ -63,6 +63,7 @@ pub(super) struct DropShadowBlurKey {
     fade_stops: [u32; 2],
     srgb_blend: bool,
     additive: bool,
+    dither: bool,
 }
 
 pub(super) struct CachedAlphaBlur {
@@ -87,7 +88,7 @@ impl DropShadowBlurKey {
     pub(super) fn test_key(content_hash: u64, sigma_bits: u32) -> Self {
         Self {
             content_hash, content_size: [32, 32], sigma_bits, atlas_gen: 1, image_gen: 2,
-            bindings: 3, fade_stops: [0, 0], srgb_blend: false, additive: false,
+            bindings: 3, fade_stops: [0, 0], srgb_blend: false, additive: false, dither: false,
         }
     }
 }
@@ -433,7 +434,7 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
     /// visible `LAYER_DROP_SHADOW_PARAM` layers in the current frame.
     fn prepare_drop_shadows(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, instances: &[Instance]) {
         self.layers.encode_tracker.prune_finished();
-        let rotate_in_flight = self.take_drop_shadow_in_flight();
+        let (rotate_in_flight, dither) = (self.take_drop_shadow_in_flight(), self.dither_mask() != 0);
         let Some(fx) = self.layers.fx.layers_mut() else {
             return;
         };
@@ -539,7 +540,7 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             for (slot, vs) in valid_slots[..distinct_count].iter().copied().enumerate() {
                 let key = content_hash_opt.map(|content_hash| DropShadowBlurKey {
                     content_hash, content_size, sigma_bits: canon_bits(vs.sigma),
-                    atlas_gen, image_gen, bindings, fade_stops, srgb_blend, additive,
+                    atlas_gen, image_gen, bindings, fade_stops, srgb_blend, additive, dither,
                 });
                 let ds = &mut fx.drop_shadow;
                 if let Some(cache_idx) = key.and_then(|k| ds.key_index.lookup(&ds.cache, k, CachedAlphaBlur::cache_key, |e| {
@@ -563,7 +564,7 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
                 layer_work = merge_work(layer_work, vs.want);
                 let src_info = [content_origin[0] - rect[0], content_origin[1] - rect[1], rect[2], rect[3]];
                 let (direct, uniform_indices) = push_blur_pass_uniforms(
-                    &mut scratch.blur_uniforms, vs.sigma, vs.pad, vs.padded, vs.reduced, vs.scale, src_info, additive,
+                    &mut scratch.blur_uniforms, vs.sigma, vs.pad, vs.padded, vs.reduced, vs.scale, src_info, additive, dither,
                 );
                 scratch.blur_passes.push(StagedBlurPass { cache_idx, layer_index, direct, used: vs.reduced, uniform_indices });
             }

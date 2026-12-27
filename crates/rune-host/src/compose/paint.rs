@@ -82,6 +82,7 @@ impl AtlasPrepareBefore {
     {
         let _upload = StageGuard::enter(FrameStage::Upload);
         renderer.set_fade_stops(rt.fade_stops());
+        renderer.set_dither(rt.dither());
         crate::frame::host_step::sync_effect_slices(renderer, rt);
         renderer.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));
         let before = AtlasPrepareBefore::capture(rt);
@@ -122,6 +123,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_dither(self.rt.dither());
         self.ui.set_effect_backdrops(self.rt.effect_backdrops());
         self.ui.set_spatial_nodes(self.rt.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.rt.core());
@@ -145,6 +147,7 @@ impl<S: 'static> Frame<'_, S> {
         self.rt.core_mut().frame.clear_default_ui_prepared();
         let _upload = StageGuard::enter(FrameStage::Upload);
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_dither(self.rt.dither());
         self.ui.set_effect_backdrops(&[]);
         self.ui.set_spatial_nodes(self.rt.spatial_nodes());
         let before = AtlasPrepareBefore::capture(self.rt.core());

@@ -628,7 +628,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         // Float intermediates accumulate One/One without saturation. Saturate each texel before
         // bilinear filtering and before applying this scope's opacity so resampling and nesting
         // preserve plus-lighter's bounded coverage.
-        let additive = i.params.x == 1.0;
+        let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+        let additive = (layer_flags & 1u) != 0u;
         var color: vec4<f32>;
         if (i.border.y != 0.0) {
             // Turned: sample the upright contents where this pixel turns back to, bilinearly,
@@ -657,7 +658,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         } else {
             color = layer_load(vec2<i32>(floor(p)), additive);
         }
-        return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii) * spatial_a;
+        let out_c = color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii) * spatial_a;
+        if (dither_target_on(g.pad.y, projection.z)) {
+            return dither_layer(out_c, layer_flags, screen - i.rect.xy, g.flags.x > 0.5);
+        }
+        return out_c;
     }
     let kind = fragment_kind(i);
     if (kind > 11.5) { discard; }
@@ -677,6 +682,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     }
     let half = i.rect.zw * 0.5;
     let center = i.rect.xy + half;
+    let dither_on = dither_target_on(g.pad.y, projection.z);
+    let dither_srgb = g.flags.x > 0.5;
     var col = vec4<f32>(0.0);
     if (kind < 0.5) {
         let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;
@@ -715,6 +722,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let hole = i.uv.zw * 0.5;
             col = col * clamp(0.5 + sd_rounded(screen - (i.rect.xy + i.uv.xy + hole), hole, vec4<f32>(i.radii.w)), 0.0, 1.0);
         }
+        if (dither_on && i.params.z > 0.5) {
+            col = dither_alpha(col, screen - i.rect.xy);
+        }
     } else if (kind > 6.5) {
         let d = sd_rounded(screen - center, half, i.radii);
         if (kind > 10.5) {
@@ -752,7 +762,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 col = vec4<f32>(0.0);
             } else {
                 let u = select(clamp((t - t0) / (t1 - t0), 0.0, 1.0), select(0.0, 1.0, t >= t0), t1 <= t0 + 1e-6);
-                col = mix(i.fill, i.border, u) * cov;
+                var raw = mix(i.fill, i.border, u);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.border, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * cov;
             }
         } else if (kind > 9.5) {
             if (i.uv.w > 0.5) {
@@ -766,7 +780,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 let ring = clamp(0.5 - d / (soft * 2.0), 0.0, 1.0) - clamp(0.5 - (d + bw) / (soft * 2.0), 0.0, 1.0);
                 let t = clamp((screen.y - i.rect.y) / max(i.rect.w, 1.0), 0.0, 1.0);
                 let arc = ring_arc(screen - i.rect.xy, i.rect.zw, i.radii, bw);
-                col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
+                var raw = mix(i.fill, i.border, t);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.border, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
             }
         } else {
             // Image (kind 7): params.z bitmask: 1=premul, 2=tint, 4=nearest, 8=Display P3, 16=linear UNORM, 32=BT.2020, 64=invert, 128=opaque.
@@ -889,6 +907,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 lit = shadow(q, ih, i.params.z, radii);
             }
             col = i.fill * box_cov(screen - center, half, i.radii) * (1.0 - clamp(lit, 0.0, 1.0));
+            if (dither_on && i.params.z >= 0.3) {
+                col = dither_alpha(col, screen - i.rect.xy);
+            }
         } else {
             // With a border width, kind 0 whose ring runs from `border` (top) to `uv` (bottom).
             let d = sd_rounded(screen - center, half, i.radii);
@@ -896,9 +917,17 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let soft = max(i.params.z, 0.5);
             let bw = i.params.x;
             if (bw > 0.0) {
-                col = border_over(i.fill, mix(i.border, i.uv, t), d, d + bw, soft, bw, i.params.w, any(i.radii != vec4<f32>(0.0)));
+                var edge_col = mix(i.border, i.uv, t);
+                if (dither_on) {
+                    edge_col = dither_gradient(edge_col, i.border, i.uv, screen - i.rect.xy, dither_srgb);
+                }
+                col = border_over(i.fill, edge_col, d, d + bw, soft, bw, i.params.w, any(i.radii != vec4<f32>(0.0)));
             } else {
-                col = mix(i.fill, i.uv, t) * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
+                var raw = mix(i.fill, i.uv, t);
+                if (dither_on) {
+                    raw = dither_gradient(raw, i.fill, i.uv, screen - i.rect.xy, dither_srgb);
+                }
+                col = raw * clamp(0.5 - d / (soft * 2.0), 0.0, 1.0);
             }
         }
     } else {

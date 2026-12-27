@@ -63,7 +63,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 
@@ -159,15 +159,15 @@ fn uniform_slab_planner_rotates_in_flight_defers_empty_and_caps_buffer_size() {
 fn blur_and_composite_uniform_slots_are_distinct_across_multiple_shadows() {
     crate::install_fx_bootstrap();
     let mut blur_u = Vec::new();
-    let (d0, idx0) = push_blur_pass_uniforms(&mut blur_u, 2.0, 6.0, [76.0, 60.0], [76.0, 60.0], [1.0, 1.0], [0.0, 0.0, 64.0, 48.0], false);
+    let (d0, idx0) = push_blur_pass_uniforms(&mut blur_u, 2.0, 6.0, [76.0, 60.0], [76.0, 60.0], [1.0, 1.0], [0.0, 0.0, 64.0, 48.0], false, false);
     assert!(d0);
     assert_eq!(&idx0[..2], &[0, 1]);
 
-    let (d1, idx1) = push_blur_pass_uniforms(&mut blur_u, 12.0, 36.0, [136.0, 120.0], [34.0, 30.0], [4.0, 4.0], [0.0, 0.0, 64.0, 48.0], false);
+    let (d1, idx1) = push_blur_pass_uniforms(&mut blur_u, 12.0, 36.0, [136.0, 120.0], [34.0, 30.0], [4.0, 4.0], [0.0, 0.0, 64.0, 48.0], false, false);
     assert!(!d1);
     assert_eq!(idx1, [2, 3, 4]);
 
-    let (d2, idx2) = push_blur_pass_uniforms(&mut blur_u, 1.5, 5.0, [40.0, 40.0], [40.0, 40.0], [1.0, 1.0], [0.0, 0.0, 30.0, 30.0], true);
+    let (d2, idx2) = push_blur_pass_uniforms(&mut blur_u, 1.5, 5.0, [40.0, 40.0], [40.0, 40.0], [1.0, 1.0], [0.0, 0.0, 30.0, 30.0], true, false);
     assert!(d2);
     assert_eq!(&idx2[..2], &[5, 6]);
     assert_eq!(blur_u.len(), 7);

@@ -676,6 +676,7 @@ fn prepare_default_ui_for_upload_inner(
     sync_effects: bool,
 ) -> bool {
     renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_dither(rt.dither());
     if sync_effects {
         crate::frame::host_step::sync_effect_slices(renderer, rt);
     }

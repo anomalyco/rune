@@ -164,7 +164,9 @@ impl Renderer {
     ) {
         let packed = pack(viewport);
         let viewport_changed = self.uploads.viewport.swap(packed, Ordering::Relaxed) != packed;
-        let mode_changed = self.uploads.srgb.replace(mode) != Some(mode);
+        let dither_mask = self.dither_mask();
+        let dither_changed = self.uploads.dither_mask.replace(dither_mask) != Some(dither_mask);
+        let mode_changed = (self.uploads.srgb.replace(mode) != Some(mode)) || dither_changed;
         let globals_plan =
             plan_globals_write(viewport_changed, mode_changed, cfg!(target_arch = "wasm32"));
         if globals_plan != GlobalsWritePlan::None {
@@ -184,7 +186,7 @@ impl Renderer {
                     crate::pipelines::descriptors::supports_plain_image_view(device);
                 [
                     plain_enabled as u8 as f32,
-                    0.0,
+                    dither_mask as f32,
                     self.srgb_blend as u8 as f32,
                     byte_source as u8 as f32,
                     self.fade_stops[0],

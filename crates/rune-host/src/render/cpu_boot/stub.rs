@@ -280,7 +280,7 @@ impl<'a> Scene<'a> {
         self
     }
 
-    #[doc(hidden)]
+    /// Enables or disables element-local TPDF dithering for gradients and soft shadows (on by default).
     pub fn dither(self, _on: bool) -> Self {
         self
     }

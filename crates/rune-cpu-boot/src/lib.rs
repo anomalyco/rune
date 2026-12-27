@@ -264,7 +264,7 @@ impl<'a> Scene<'a> {
                 }
             }
         }).collect();
-        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: false, spatial_nodes: &[SpatialNode::IDENTITY], sw_fx: software_fx::SoftwareFx::default() }
+        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: true, spatial_nodes: &[SpatialNode::IDENTITY], sw_fx: software_fx::SoftwareFx::default() }
     }
 
     /// Target dimensions in device pixels (test helper).
@@ -433,7 +433,7 @@ impl<'a> Scene<'a> {
         self
     }
 
-    #[doc(hidden)]
+    /// Enables or disables element-local TPDF dithering for gradients and soft shadows (on by default).
     pub fn dither(mut self, on: bool) -> Self {
         self.dither = on;
         self

@@ -344,6 +344,7 @@ impl RuntimeCore {
         let mut scratch_core = RuntimeCore::new_scratch((w, h), Env::new(self.env.system_dark, scale), borrowed_text);
         scratch_core.set_transparent(true);
         scratch_core.set_srgb_blend(self.paint.srgb_blend);
+        scratch_core.set_dither(self.paint.dither);
         scratch_core.reduced_motion = self.reduced_motion;
         scratch_core.commit.defaults = self.commit.defaults.clone();
         let scratch = Runtime::from_core(scratch_core, std::cell::Cell::new(Some(root)), detached_view);

@@ -117,6 +117,7 @@ struct Out {
     @location(0) @interpolate(flat) fill: vec4<f32>,
     @location(1) @interpolate(flat) clip: vec4<f32>,
     @location(2) @interpolate(flat) fade: vec4<u32>,
+    @location(3) @interpolate(flat) params_x: f32,
 };
 
 @vertex
@@ -130,6 +131,7 @@ fn vs(i: In) -> Out {
     o.fill = i.fill;
     o.clip = i.clip;
     o.fade = i.fade;
+    o.params_x = i.params.x;
     return o;
 }
 
@@ -151,7 +153,13 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     let sigma = u.curve_origin.y * d * d;
     let p_tmp = screen - u.curve_origin.zw;
     let blurred = progressive_gaussian_1d(p_tmp, u.pass_axis.zw, sigma, u.valid_bounds);
-    return blurred * mask_a;
+    let out_c = blurred * mask_a;
+    if (dither_target_on(g.pad.y, projection.z)) {
+        let layer_flags = u32(max(i.params_x, 0.0) + 0.5);
+        let dither_flags = select(layer_flags, layer_flags | 8192u, sigma > 0.0);
+        return dither_layer(out_c, dither_flags, p_tmp, g.flags.x > 0.5);
+    }
+    return out_c;
 }
 "#;
 /// Pass 2 composite quad progressive Gaussian blur body (pre-minified on `wasm32`, or pre-hashed Pass 2 `"b3:<64-hex>"` sentinel on lean native).

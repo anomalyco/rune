@@ -71,6 +71,8 @@ pub struct Layer {
     /// Inline leaf cutout role when this cutout scope (and up to 3 nested cutout children) wraps
     /// a single `Kind::Rect` or `Kind::Image` and renders without an offscreen layer pass.
     pub inline_cutout: super::cutout::InlineCutout,
+    /// Composite dithering requirement accumulated from this layer's contents and blur.
+    pub dither: rune_paint::dither::LayerDither,
 }
 
 impl Layer {

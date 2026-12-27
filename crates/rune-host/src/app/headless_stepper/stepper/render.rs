@@ -181,6 +181,7 @@ use super::resolve_stepper_capture_plan;
     let _encode = StageGuard::enter(FrameStage::Encode);
     let clear = rt_core.clear_color_for([wp as f32, hp as f32]);
     renderer.set_fade_stops(rt_core.fade_stops());
+    renderer.set_dither(rt_core.dither());
     renderer.set_element_shaders(rt_core.element_shaders());
     renderer.set_layer_masks(rt_core.layer_masks());
     renderer.set_layer_motion_blurs(rt_core.layer_motion_blurs());

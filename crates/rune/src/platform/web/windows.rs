@@ -403,6 +403,7 @@ impl WebWindows {
             build_window_instances(&rt.instances, style, staged);
             if staged.is_empty() { return; }
             slot_gpu.renderer.set_fade_stops(rt.fade_stops());
+            slot_gpu.renderer.set_dither(rt.dither());
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
@@ -462,6 +463,7 @@ impl WebWindows {
             compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
             let mut scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
+                .dither(rt.dither())
                 .fade_stops(rt.fade_stops())
                 .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)

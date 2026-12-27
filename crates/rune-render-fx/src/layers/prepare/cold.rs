@@ -76,13 +76,14 @@ pub(super) fn sync_fade_stop_globals(renderer: &mut crate::Renderer, device: &ru
         && crate::pipelines::descriptors::supports_plain_image_view(device);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
+    let dither_mask = renderer.dither_mask();
     let fx = renderer.layers.fx.layers_mut().unwrap();
     for index in 0..fx.plan.len() {
         let Some(stops) = fx.plan[index].fade_stops else { continue };
         let Some(t) = fx.targets[index].as_mut() else { continue };
         let globals = Globals {
             viewport: [renderer.layers.viewport.0 as f32, renderer.layers.viewport.1 as f32],
-            pad: [plain_enabled as u8 as f32, 0.0],
+            pad: [plain_enabled as u8 as f32, dither_mask as f32],
             flags: [renderer.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
         };
         let words: [u32; 8] = bytemuck::cast(globals);

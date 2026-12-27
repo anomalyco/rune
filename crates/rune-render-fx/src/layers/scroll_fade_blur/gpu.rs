@@ -596,7 +596,10 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                     if reallocated {
                         st.quad_cache = DescriptorSlot::new();
                     }
-                    let quad = strip_composite_quad(st.geom.vis_rect, &layer);
+                    let mut quad = strip_composite_quad(st.geom.vis_rect, &layer);
+                    if !crate::layers_core::policy::is_sdr_8bit(st.src.texture.format()) {
+                        quad = quad.with_layer_dither(layer.dither);
+                    }
                     write_pod_at(
                         &mut self.layers.descriptor_commit,
                         &mut st.quad_cache,

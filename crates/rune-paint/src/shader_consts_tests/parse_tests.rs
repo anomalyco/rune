@@ -160,11 +160,12 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     let fs = wgsl_block(shader_path, &shader_code, "fn", "fs");
     let fs_layer_k = parse_f32(shader_path, "fs layer kind", capture_once(shader_path, "fs layer branch", &fs, "if (fragment_kind(i) == {})")[0]).0;
     assert_eq!(fs_layer_k, f32::from(kind_layer), "{shader_path}: fs layer kind differs from base_vs");
-    let (_, layer_additive_lit) = parse_f32(
+    let layer_additive_bit = parse_u32(
         shader_path,
         "LAYER_ADDITIVE_PARAM",
-        capture_once(shader_path, "fs additive flag", &fs, "let additive = i.params.x == {};")[0],
+        capture_once(shader_path, "fs additive flag", &fs, "let additive = (layer_flags & {}) != 0u;")[0],
     );
+    let layer_additive_lit = format!("{layer_additive_bit}.0");
     let fs_max_kind = parse_f32(shader_path, "fs max kind", capture_once(shader_path, "fs discard threshold", &fs, "if (kind > {}) { discard; }")[0]).0;
     assert_eq!(fs_max_kind, uber_max_kind, "{shader_path}: base_vs and fs max kind thresholds differ");
     let rect_thr = parse_f32(shader_path, "fs rect threshold", capture_once(shader_path, "fs rect branch", &fs, "if (kind < {}) { let slanted = i.uv.z == 0.0 && i.uv.w < 0.0;")[0]).0;

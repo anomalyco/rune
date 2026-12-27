@@ -40,7 +40,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4],
         fade_stops: None, support: 0.0, cache: None, cached_hit: false, planned: Planned::Inline,
         turn: None, free: false, hw_bilinear: false, frame: [0.0; 4], hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 

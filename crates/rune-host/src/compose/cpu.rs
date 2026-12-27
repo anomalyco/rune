@@ -408,6 +408,7 @@ fn build_cpu_scene(
     let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, size, clear)
         .lcd(lcd)
         .srgb_blend(core.srgb_blend())
+        .dither(core.dither())
         .fade_stops(core.fade_stops())
         .backdrop_filters(core.backdrop_filters())
         .effect_backdrops(core.effect_backdrops())

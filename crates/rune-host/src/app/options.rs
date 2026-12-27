@@ -48,6 +48,12 @@ impl<S: 'static> App<S> {
         /// backgrounds, as CoreText does. On by default. With a `Compositor`, `Frame::srgb_blend`
         /// says which encoding its passes must match.
         srgb_blend(enabled: bool) => runtime.srgb_blend;
+        /// Apply subtle, element-local triangular-PDF dithering to gradients, soft shadows, and
+        /// isolated layers containing them (or blurs) when rendering to 8-bit targets, eliminating
+        /// visible banding on both the CPU and GPU renderers. On by default; always off on
+        /// floating-point and 10-bit targets such as `Rgba16Float`. Pass `false` for pixel-exact
+        /// undithered output (for example in screenshot tests).
+        dither(enabled: bool) => runtime.dither;
         /// Opts this window into retaining a full-window `"last frame"` partial-damage texture
         /// above Apple Silicon's default `8 MiB` cap (default `false`).
         ///

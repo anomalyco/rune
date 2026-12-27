@@ -132,7 +132,7 @@ fn fs_blur_atlas_composite(i: Out) -> @location(0) vec4<f32> {
     let inv_dim = vec2<f32>(1.0) / vec2<f32>(textureDimensions(images));
     var color: vec4<f32>;
     if (mode == 1u) {
-        let additive = i.params.x > 0.5;
+        let additive = (u32(max(i.params.x, 0.0) + 0.5) & 1u) != 0u;
         let w0 = i.params.z;
         let o1 = i.border.x;
         let w1 = i.border.y;
@@ -223,5 +223,9 @@ fn fs_blur_atlas_composite(i: Out) -> @location(0) vec4<f32> {
             color = sample_atlas_tile(center, lo, size, inv_dim, false);
         }
     }
-    return color * mask;
+    let out_c = color * mask;
+    if (dither_target_on(g.pad.y, projection.z)) {
+        return dither_layer(out_c, 8192u, p, g.flags.x > 0.5);
+    }
+    return out_c;
 }

@@ -193,6 +193,7 @@ impl Renderer {
         if self.uploads.disable_plain_image_view != disabled {
             self.uploads.disable_plain_image_view = disabled;
             self.uploads.srgb = None;
+            self.uploads.dither_mask = None;
         }
     }
 

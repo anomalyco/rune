@@ -48,8 +48,10 @@ pub use bounds::{
     unturn_point_2x3,
 };
 pub use dither::{
-    DITHER_ZERO_GATE, GRADIENT_ALPHA_DITHER, GRADIENT_RGB_DITHER, SHADOW_ALPHA_DITHER,
-    can_skip_dithered_alpha_8bit, dither_alpha, dither_gradient, grain, pcg2d, zero_gate,
+    DITHER_ZERO_GATE, GRADIENT_ALPHA_DITHER, GRADIENT_RGB_DITHER, LAYER_DITHER_ALPHA_BIT,
+    LAYER_DITHER_FULL_BIT, LAYER_DITHER_MASK, LayerDither, SHADOW_ALPHA_DITHER,
+    can_skip_dithered_alpha_8bit, dither_alpha, dither_gradient, dither_layer, grain, pcg2d,
+    zero_gate,
 };
 pub use effects_pod::{
     BlurCohortSlot, DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM,

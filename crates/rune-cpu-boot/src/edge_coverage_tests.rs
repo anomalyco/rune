@@ -206,7 +206,7 @@ fn ref_paint_in_layer(
 
 fn paint_cpu(instances: &[Instance], size: (u32, u32), clear: [f32; 4], threads: usize) -> (Vec<u8>, Report) {
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
-    let scene = Scene::new(instances, &atlas, &images, size, clear).srgb_blend(true);
+    let scene = Scene::new(instances, &atlas, &images, size, clear).srgb_blend(true).dither(false);
     let mut out = vec![0u8; (size.0 * size.1 * 4) as usize];
     let report = paint(&scene, &mut Target::new(&mut out, size.0, size.1), threads).expect("CPU paints scene");
     (out, report)
@@ -219,7 +219,7 @@ fn assert_matches_ref(label: &str, instances: &[Instance], size: (u32, u32), cle
     let (got2, _) = paint_cpu(instances, size, clear, 2);
     assert_eq!(got2, expected, "{label}: 2-thread output drifted from brute-force reference");
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
-    let scene = Scene::new(instances, &atlas, &images, size, clear).srgb_blend(true);
+    let scene = Scene::new(instances, &atlas, &images, size, clear).srgb_blend(true).dither(false);
     let mut painter = CpuPainter::new(2);
     let mut retained = vec![0u8; (size.0 * size.1 * 4) as usize];
     painter
@@ -238,7 +238,7 @@ fn clipped_edge_tiles_cover_and_cull_exact_odd_viewports() {
             rect_inst([0.0, 0.0, w, h], [0.9, 0.1, 0.1, 1.0], [0.0; 4], NO_CLIP, [0; 4]),
             rect_inst([0.0, 0.0, w, h], [0.15, 0.45, 0.85, 1.0], [0.0; 4], NO_CLIP, [0; 4]),
         ];
-        let scene = Scene::new(&instances, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let scene = Scene::new(&instances, &atlas, &images, size, CLEAR).srgb_blend(true).dither(false);
         let bins = Bins::of(&scene);
         assert!(
             bins.covered.iter().all(|&c| c),
@@ -569,7 +569,7 @@ fn backdrop_blur_reads_prevent_edge_tile_culling() {
     instances.push(rect_inst([0.0, 32.0, 101.0, 21.0], [0.2, 0.2, 0.8, 1.0], [0.0; 4], NO_CLIP, [0; 4]));
 
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
-    let scene = Scene::new(&instances, &atlas, &images, size, CLEAR).srgb_blend(true);
+    let scene = Scene::new(&instances, &atlas, &images, size, CLEAR).srgb_blend(true).dither(false);
     let bins = Bins::of(&scene);
     assert!(bins.quiet[3], "blur-read bottom-right edge tile must be marked quiet");
     assert!(
@@ -610,7 +610,7 @@ fn asymmetric_continuous_corner_midline_pixel_equivalence() {
     let bg = rect_inst([0.0, 0.0, 65.0, 65.0], [0.9, 0.15, 0.1, 0.6], [0.0; 4], NO_CLIP, [0; 4]);
     let fg = rect_inst([0.0, 0.0, 65.0, 65.0], [0.1, 0.45, 0.9, 1.0], [0.0, -32.5, 0.0, 0.0], NO_CLIP, [0; 4]);
     let instances = [bg, fg];
-    let scene = Scene::new(&instances, &atlas, &images, size, CLEAR).srgb_blend(true);
+    let scene = Scene::new(&instances, &atlas, &images, size, CLEAR).srgb_blend(true).dither(false);
     let bins = Bins::of(&scene);
     assert!(
         !bins.covered[3],
@@ -877,7 +877,7 @@ fn vertical_radial_linear_gradient_row_span_matches_reference() {
     let drad = [radial_inst([0.0, 0.0, 64.0, 64.0], [0.0; 4], [0.10, 0.20, 0.30, 0.80], [0.20, 0.30, 0.40, 0.90], [0.0, 1.0], [0.0, 1.0 / 64.0, 0.0, 0.0], NO_CLIP, [0; 4])];
     let mut off = vec![0u8; (dsize.0 * dsize.1 * 4) as usize];
     let mut on = vec![0u8; (dsize.0 * dsize.1 * 4) as usize];
-    let sc_off = Scene::new(&drad, &atlas, &images, dsize, [0.0; 4]).srgb_blend(true);
+    let sc_off = Scene::new(&drad, &atlas, &images, dsize, [0.0; 4]).srgb_blend(true).dither(false);
     let sc_on = Scene::new(&drad, &atlas, &images, dsize, [0.0; 4]).srgb_blend(true).dither(true);
     paint(&sc_off, &mut Target::new(&mut off, dsize.0, dsize.1), 1).expect("CPU paints undithered");
     paint(&sc_on, &mut Target::new(&mut on, dsize.0, dsize.1), 1).expect("CPU paints dithered");

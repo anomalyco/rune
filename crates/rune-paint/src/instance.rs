@@ -491,7 +491,7 @@ impl Instance {
     #[inline]
     pub fn with_blend_mode(mut self, mode: BlendMode) -> Self {
         if matches!(self.kind(), Some(Kind::Layer)) {
-            let preserve = self.layer_flags().unwrap_or(0) & (1 | LAYER_ISOLATE_BIT | (LAYER_FILTER_MASK << LAYER_FILTER_SHIFT) | LAYER_MIPS_BIT);
+            let preserve = self.layer_flags().unwrap_or(0) & (1 | LAYER_ISOLATE_BIT | (LAYER_FILTER_MASK << LAYER_FILTER_SHIFT) | LAYER_MIPS_BIT | crate::dither::LAYER_DITHER_MASK);
             self.params[0] = (preserve | (u32::from(mode.as_u8()) << 1)) as f32;
         }
         self

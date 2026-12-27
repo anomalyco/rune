@@ -25,6 +25,7 @@ use super::ALPHA_EPS;
         return;
     }
     renderer.set_fade_stops(rt.fade_stops());
+    renderer.set_dither(rt.dither());
     if opacity <= ALPHA_EPS || rt.instances.is_empty() {
         renderer.set_element_shaders(&[]);
         renderer.set_layer_masks(&[]);

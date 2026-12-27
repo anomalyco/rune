@@ -41,6 +41,7 @@ struct Out {
     @location(3) @interpolate(flat) uv: vec4<f32>,
     @location(4) @interpolate(flat) clip: vec4<f32>,
     @location(5) @interpolate(flat) fade: vec4<u32>,
+    @location(6) @interpolate(flat) params_x: f32,
 };
 
 @vertex
@@ -57,6 +58,7 @@ fn vs(i: In) -> Out {
     o.uv = i.uv;
     o.clip = i.clip;
     o.fade = i.fade;
+    o.params_x = i.params.x;
     return o;
 }
 
@@ -182,13 +184,22 @@ fn finish_hsl(base: vec3<f32>, lum_src: vec3<f32>, src: vec4<f32>, dst: vec4<f32
     return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
 }
 
+fn finish_blend(i: Out, out_c: vec4<f32>) -> vec4<f32> {
+    if (dither_target_on(g.pad.y, projection.z)) {
+        let layer_flags = u32(max(i.params_x, 0.0) + 0.5);
+        let screen = i.pos.xy + projection.xy;
+        return dither_layer(out_c, layer_flags, screen - i.rect.xy, g.flags.x > 0.5);
+    }
+    return out_c;
+}
+
 @fragment
 fn fs_difference(i: Out) -> @location(0) vec4<f32> {
     let src = load_src(i);
     if (src.a <= 0.0 && all(src.rgb == vec3<f32>(0.0))) { discard; }
     let dst = load_dst(i);
     let rgb = src.rgb + dst.rgb - 2.0 * min(src.rgb * dst.a, dst.rgb * src.a);
-    return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
 }
 
 @fragment
@@ -201,7 +212,7 @@ fn fs_overlay(i: Out) -> @location(0) vec4<f32> {
         overlay_ch(src.g, src.a, dst.g, dst.a),
         overlay_ch(src.b, src.a, dst.b, dst.a),
     );
-    return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
 }
 
 @fragment
@@ -214,7 +225,7 @@ fn fs_color_dodge(i: Out) -> @location(0) vec4<f32> {
         color_dodge_ch(src.g, src.a, dst.g, dst.a),
         color_dodge_ch(src.b, src.a, dst.b, dst.a),
     );
-    return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
 }
 
 @fragment
@@ -227,7 +238,7 @@ fn fs_color_burn(i: Out) -> @location(0) vec4<f32> {
         color_burn_ch(src.g, src.a, dst.g, dst.a),
         color_burn_ch(src.b, src.a, dst.b, dst.a),
     );
-    return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
 }
 
 @fragment
@@ -240,7 +251,7 @@ fn fs_hard_light(i: Out) -> @location(0) vec4<f32> {
         overlay_ch(dst.g, dst.a, src.g, src.a),
         overlay_ch(dst.b, dst.a, src.b, src.a),
     );
-    return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
 }
 
 @fragment
@@ -253,7 +264,7 @@ fn fs_soft_light(i: Out) -> @location(0) vec4<f32> {
         soft_light_ch(src.g, src.a, dst.g, dst.a),
         soft_light_ch(src.b, src.a, dst.b, dst.a),
     );
-    return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
 }
 
 @fragment
@@ -263,7 +274,7 @@ fn fs_hue(i: Out) -> @location(0) vec4<f32> {
     let dst = load_dst(i);
     let sda = src.rgb * dst.a;
     let dsa = dst.rgb * src.a;
-    return finish_hsl(hsl_set_sat(sda, hsl_sat(dsa)), dsa, src, dst);
+    return finish_blend(i, finish_hsl(hsl_set_sat(sda, hsl_sat(dsa)), dsa, src, dst));
 }
 
 @fragment
@@ -273,7 +284,7 @@ fn fs_saturation(i: Out) -> @location(0) vec4<f32> {
     let dst = load_dst(i);
     let sda = src.rgb * dst.a;
     let dsa = dst.rgb * src.a;
-    return finish_hsl(hsl_set_sat(dsa, hsl_sat(sda)), dsa, src, dst);
+    return finish_blend(i, finish_hsl(hsl_set_sat(dsa, hsl_sat(sda)), dsa, src, dst));
 }
 
 @fragment
@@ -281,7 +292,7 @@ fn fs_color(i: Out) -> @location(0) vec4<f32> {
     let src = load_src(i);
     if (src.a <= 0.0 && all(src.rgb == vec3<f32>(0.0))) { discard; }
     let dst = load_dst(i);
-    return finish_hsl(src.rgb * dst.a, dst.rgb * src.a, src, dst);
+    return finish_blend(i, finish_hsl(src.rgb * dst.a, dst.rgb * src.a, src, dst));
 }
 
 @fragment
@@ -289,7 +300,7 @@ fn fs_luminosity(i: Out) -> @location(0) vec4<f32> {
     let src = load_src(i);
     if (src.a <= 0.0 && all(src.rgb == vec3<f32>(0.0))) { discard; }
     let dst = load_dst(i);
-    return finish_hsl(dst.rgb * src.a, src.rgb * dst.a, src, dst);
+    return finish_blend(i, finish_hsl(dst.rgb * src.a, src.rgb * dst.a, src, dst));
 }
 "#;
 

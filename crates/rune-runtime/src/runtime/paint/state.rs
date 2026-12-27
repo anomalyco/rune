@@ -50,6 +50,7 @@ use super::*;
     #[doc(hidden)] pub drawn: Vec<[f32; 4]>,
     /// Gamma-space (sRGB) blending for translucent fills, shadows and blurs (on by default).
     #[doc(hidden)] pub srgb_blend: bool,
+    #[doc(hidden)] pub dither: bool,
     #[doc(hidden)] pub wide_color_depth: crate::WideColorDepth,
     /// The shell shows native views for the first `max_native_materials` of `materials`; their
     /// elements skip their fill and cut their shadows out of their interior.
@@ -361,7 +362,7 @@ impl PaintState {
             inh_mods: Vec::new(),
             inh_mods_anim_base: None,
             drawn: Vec::new(),
-            srgb_blend: true, wide_color_depth: crate::WideColorDepth::Float16,
+            srgb_blend: true, dither: true, wide_color_depth: crate::WideColorDepth::Float16,
             native_materials: false,
             native_dot_cycles: false,
             native_carets: false,

@@ -793,7 +793,7 @@ mod tests {
             turn: None,
             cache: Some(key),
             cache_ref: None,
-            cpu_effect: false,
+            cpu_effect: false, dither: Default::default(),
         }
     }
 

@@ -78,6 +78,9 @@ impl Painter<'_, '_> {
         let clip = Clip::of_spatial_layer(self.scene.spatial_nodes, begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = unit_opacity(begin.fill[3]);
         if opacity <= 0.0 && mode.preserves_transparent_source() { return; }
+        let dither_mode = if self.depth == 0 && self.scene.dither { l.dither } else { rune_paint::dither::LayerDither::None };
+        let dither_on = dither_mode != rune_paint::dither::LayerDither::None;
+        let (origin_x, origin_y) = (l.bounds[0] as f32, l.bounds[1] as f32);
         let segs = self.segments(r, None, &clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
@@ -87,7 +90,7 @@ impl Painter<'_, '_> {
             let (whole, vis) = (seg.whole, &seg.vis);
             // Where the clip is constant across x and there's no hole, the composite is each texel
             // by `row_opacity`: a row at a time, into the window or the parent layer.
-            let (fa, fb) = if !l.additive && l.hole[3] <= 0.0 { centres(whole, r[0], r[2]) } else { (r[2], r[2]) };
+            let (fa, fb) = if !l.additive && l.hole[3] <= 0.0 && !dither_on { centres(whole, r[0], r[2]) } else { (r[2], r[2]) };
             for (va, vb) in vis.iter() {
                 let (a, b) = (fa.max(va), fb.min(vb));
                 if b <= a { continue; }
@@ -135,11 +138,14 @@ impl Painter<'_, '_> {
                 let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                 let h = hole_alpha([px, py], l.hole);
                 // Whole and opaque over the window: the texel itself, in 8-bit steps.
-                if mode.is_normal() && self.depth == 0 && s[3] == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
+                if !dither_on && mode.is_normal() && self.depth == 0 && s[3] == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
                     self.surface.row(x, y, 1).copy_from_slice(&blend::opaque(s));
                     continue;
                 }
-                let c = s.map(|v| v * opacity * a * h);
+                let mut c = s.map(|v| v * opacity * a * h);
+                if dither_on {
+                    c = rune_paint::dither::dither_layer(c, dither_mode, [px - origin_x, py - origin_y], self.scene.srgb_blend);
+                }
                 if !skip_zero_px || c != [0.0; 4] {
                     if mode.is_normal() { self.put(x, y, c); } else { self.put_mode(x, y, c, mode); }
                 }

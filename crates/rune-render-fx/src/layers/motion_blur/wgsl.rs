@@ -116,7 +116,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     }
     let scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;
     let span = select(i.rect.zw, i.uv.zw, scaled);
-    let additive = i.params.x == 1.0;
+    let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+    let additive = (layer_flags & 1u) != 0u;
 
     var color = vec4<f32>(0.0);
     if (clamped_len < 0.25) {
@@ -146,7 +147,12 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         }
         color = acc / max(wsum, 1e-4);
     }
-    return color * mask_a;
+    let out_c = color * mask_a;
+    if (dither_target_on(g.pad.y, projection.z)) {
+        let dither_flags = select(layer_flags, layer_flags | 8192u, clamped_len >= 0.25);
+        return dither_layer(out_c, dither_flags, screen - i.rect.xy, g.flags.x > 0.5);
+    }
+    return out_c;
 }
 "#;
 /// Motion-blur layer composite shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).

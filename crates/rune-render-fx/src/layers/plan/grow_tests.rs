@@ -58,7 +58,7 @@ fn layer_of(w: f32, h: f32, mips: bool, cache: Option<(u64, u64)>) -> Layer {
         hw_bilinear: false,
         frame: rect,
         hole: [0.0; 4],
-        inline_cutout: super::super::cutout::InlineCutout::None,
+        inline_cutout: super::super::cutout::InlineCutout::None, dither: Default::default(),
     }
 }
 

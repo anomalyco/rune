@@ -73,7 +73,6 @@ struct Out {
     @location(5) @interpolate(flat) uv: vec4<f32>,
     @location(6) @interpolate(flat) clip: vec4<f32>,
     @location(7) @interpolate(flat) fade: vec4<u32>,
-    @location(8) local_p: vec2<f32>,
 };
 
 @vertex
@@ -99,7 +98,6 @@ fn vs(i: In) -> Out {
     o.uv = i.uv;
     o.clip = i.clip;
     o.fade = i.fade;
-    o.local_p = p - i.rect.xy;
     return o;
 }
 
@@ -136,18 +134,19 @@ fn filtered_bilinear(p: vec2<f32>, span: vec2<f32>, fw: vec2<f32>, sharp: bool, 
 fn fs(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
     let is_persp = i.params.w == 5.0;
-    let a = i.border.x;
-    let b = i.border.y;
-    let c = i.border.z;
-    let d = i.border.w;
+    // Invert affine and perspective transforms per pixel (avoids non-uniform-w varying tearing on Tegra X1).
+    let h2 = select(vec3<f32>(0.0, 0.0, 1.0), i.fill.xyz, is_persp);
+    let a = i.border.x - screen.x * h2.x;
+    let b = i.border.y - screen.x * h2.y;
+    let c = i.border.z - screen.y * h2.x;
+    let d = i.border.w - screen.y * h2.y;
     let det = a * d - b * c;
     let norm_sq = a * a + b * b + c * c + d * d;
-    let singular = !is_persp && abs(det) <= 1e-12 * max(norm_sq, 1.0);
+    let singular = abs(det) <= 1e-12 * max(norm_sq, 1.0);
     let behind = is_persp && i.pos.w <= 1e-6;
     let safe_det = select(det, 1.0, singular);
-    let q = screen - i.uv.xy;
-    let aff_p = vec2<f32>(d * q.x - b * q.y, -c * q.x + a * q.y) / safe_det - i.rect.xy;
-    let p_raw = select(aff_p, i.local_p, is_persp);
+    let q = screen * h2.z - i.uv.xy;
+    let p_raw = vec2<f32>(d * q.x - b * q.y, -c * q.x + a * q.y) / safe_det - i.rect.xy;
     let scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;
     let span = select(i.rect.zw, i.uv.zw, scaled);
     let safe_rw = select(vec2<f32>(1.0), i.rect.zw, scaled);
@@ -183,7 +182,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     } else {
         color = filtered_bilinear(p, span, fw, filter_mode == 2u, additive);
     }
-    return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * filtered_hole_alpha(screen, i.radii);
+    let out_c = color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * filtered_hole_alpha(screen, i.radii);
+    if (dither_target_on(g.pad.y, projection.z)) {
+        return dither_layer(out_c, flags, screen - i.rect.xy, g.flags.x > 0.5);
+    }
+    return out_c;
 }
 "#;
 /// Filtered affine/perspective composite shader body (pre-minified on `wasm32`).

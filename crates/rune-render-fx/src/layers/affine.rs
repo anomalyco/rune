@@ -58,7 +58,6 @@ struct Out {
     @location(5) @interpolate(flat) uv: vec4<f32>,
     @location(6) @interpolate(flat) clip: vec4<f32>,
     @location(7) @interpolate(flat) fade: vec4<u32>,
-    @location(8) local_p: vec2<f32>,
 };
 
 @vertex
@@ -84,7 +83,6 @@ fn vs(i: In) -> Out {
     o.uv = i.uv;
     o.clip = i.clip;
     o.fade = i.fade;
-    o.local_p = p - i.rect.xy;
     return o;
 }
 
@@ -107,7 +105,17 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         if (i.pos.w <= 1e-6) {
             discard;
         }
-        p = i.local_p;
+        // Invert the 3x3 homography per pixel from `screen` instead of interpolating a varying
+        // across vertices with differing `w` (avoids torn vertical stripes on Tegra X1 Vulkan).
+        let ab = vec2<f32>(i.border.x - screen.x * i.fill.x, i.border.y - screen.x * i.fill.y);
+        let cd = vec2<f32>(i.border.z - screen.y * i.fill.x, i.border.w - screen.y * i.fill.y);
+        let e = vec2<f32>(screen.x * i.fill.z - i.uv.x, screen.y * i.fill.z - i.uv.y);
+        let det = ab.x * cd.y - ab.y * cd.x;
+        let norm_sq = dot(ab, ab) + dot(cd, cd);
+        if (abs(det) <= 1e-12 * max(norm_sq, 1.0)) {
+            discard;
+        }
+        p = vec2<f32>(cd.y * e.x - ab.y * e.y, ab.x * e.y - cd.x * e.x) / det - i.rect.xy;
     } else {
         let a = i.border.x;
         let b = i.border.y;
@@ -127,7 +135,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     if (scaled) {
         p = p * span / i.rect.zw;
     }
-    let additive = i.params.x == 1.0;
+    let layer_flags = u32(max(i.params.x, 0.0) + 0.5);
+    let additive = (layer_flags & 1u) != 0u;
     let hw_bilinear = i.params.w == 3.0 && i.fill.x == 1.0;
     var color: vec4<f32>;
     if (hw_bilinear && !additive && all(p >= vec2<f32>(0.5)) && all(p <= span - vec2<f32>(0.5))) {
@@ -144,7 +153,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             f.y,
         );
     }
-    return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * affine_hole_alpha(screen, i.radii);
+    let out_c = color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * affine_hole_alpha(screen, i.radii);
+    if (dither_target_on(g.pad.y, projection.z)) {
+        return dither_layer(out_c, layer_flags, screen - i.rect.xy, g.flags.x > 0.5);
+    }
+    return out_c;
 }
 "#;
 /// Affine layer composite shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).
