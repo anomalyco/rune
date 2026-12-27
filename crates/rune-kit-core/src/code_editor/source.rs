@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::panic::Location;
 use std::rc::Rc;
 
-use rune::{Direction, El, TextStr, col, text};
+use rune::{Direction, El, TextStr, WordBreak, col, text};
 
 enum CodeSource<'a> {
     Borrowed(&'a str),
@@ -87,6 +87,7 @@ pub struct CodeView<'a> {
     gutter_width: Option<f32>,
     wrap: bool,
     wrap_anywhere: bool,
+    word_break: WordBreak,
     line_starts: Option<&'a [usize]>,
     active_line: Option<usize>,
     selectable: bool,
@@ -131,6 +132,7 @@ impl<'a> CodeView<'a> {
             gutter_width: None,
             wrap: false,
             wrap_anywhere: false,
+            word_break: WordBreak::Normal,
             line_starts: None,
             active_line: None,
             selectable: true,
@@ -159,6 +161,13 @@ impl<'a> CodeView<'a> {
     /// default).
     pub fn selectable(mut self, on: bool) -> Self {
         self.selectable = on;
+        self
+    }
+
+    /// Sets the word-breaking mode for wrapped lines (default [`WordBreak::Normal`]), forwarded
+    /// to [`El::word_break`] and matched when measuring wrapped gutter rows and layout snapshots.
+    pub fn word_break(mut self, mode: WordBreak) -> Self {
+        self.word_break = mode;
         self
     }
 
@@ -250,6 +259,7 @@ impl<'a> CodeView<'a> {
                     wrap_width: resolved_wrap_width,
                     wrap_pending,
                     wrap_anywhere: self.wrap_anywhere,
+                    word_break: self.word_break,
                     line_starts,
                     format_numbers: self.surface.line_numbers,
                 },
@@ -290,6 +300,7 @@ impl<'a> CodeView<'a> {
                 source: src,
                 text_probe,
                 opts,
+                word_break: self.word_break,
                 folds: fold_map,
                 measure_rows: !wrap_pending,
                 secure: false,
@@ -299,7 +310,7 @@ impl<'a> CodeView<'a> {
                     resolve_line_starts(src, line_starts)
                 });
                 let bm = CodeLayoutSnapshot::clone_byte_map_for(cached_snap.as_ref(), byte_map.take(), &folds);
-                CodeLayoutSnapshot::build_with_folds_inner(src, starts, folds, bm, opts, !wrap_pending, false)
+                CodeLayoutSnapshot::build_with_folds_inner(src, starts, folds, bm, opts, self.word_break, !wrap_pending, false)
             })
         });
 
@@ -315,9 +326,9 @@ impl<'a> CodeView<'a> {
         code = if !self.wrap {
             code.nowrap()
         } else if self.wrap_anywhere {
-            code.wrap_anywhere().wrap_greedy()
+            code.wrap_anywhere().wrap_greedy().word_break(self.word_break)
         } else {
-            code.wrap().wrap_greedy()
+            code.wrap().wrap_greedy().word_break(self.word_break)
         };
         if self.by_line {
             code = code.by_line();

@@ -604,3 +604,42 @@ fn wrap_indent_indents_wrapped_continuation_lines_across_row_memos() {
         "hanging indent should wrap deeply indented text onto more lines: plain={plain_h}, indented={indented_h}"
     );
 }
+
+#[test]
+fn word_break_reflows_wrapped_hangul_lines_across_row_memos() {
+    struct App {
+        diff: DiffState,
+        mode: rune::WordBreak,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let dv = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+            .line_numbers(DiffNumbers::New)
+            .word_break(s.mode);
+        col().w_full().h_full().child(dv.build(s, &k))
+    }
+
+    let line = format!("{}\n", "가나다라마바사아자차카타파하".repeat(4));
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.md", "", &line)]);
+    diff.set_wrap(true);
+
+    let mut rt = Runtime::new(App { diff, mode: rune::WordBreak::Normal }, view, (220.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    let text_h = |rt: &Runtime<App>| {
+        rt.elements().into_iter().find(|e| e.path.ends_with("/code/text")).expect("rendered code text").rect[3]
+    };
+    let normal_h = text_h(&rt);
+
+    rt.update(|s, _| s.mode = rune::WordBreak::KeepHangul);
+    rt.frame(0.0);
+    settle(&mut rt);
+    let keep_h = text_h(&rt);
+    assert!(keep_h * 1.5 < normal_h, "KeepHangul must keep Hangul word on one line: normal={normal_h}, keep={keep_h}");
+
+    rt.update(|s, _| s.mode = rune::WordBreak::Normal);
+    rt.frame(0.0);
+    settle(&mut rt);
+    let back_h = text_h(&rt);
+    assert!((back_h - normal_h).abs() < 0.5, "toggling back to Normal must restore height: {normal_h} vs {back_h}");
+}

@@ -12,6 +12,7 @@ pub(super) fn build_details(
     is_open: bool,
     body: Option<El>,
     dir: Option<rune::Direction>,
+    word_break: rune::WordBreak,
 ) -> El {
     let label = if meta.summary.is_empty() { "Details" } else { meta.summary.as_str() };
     let mark = if is_open { "▾" } else { "▸" };
@@ -22,7 +23,7 @@ pub(super) fn build_details(
         .gap(6.0)
         .center_y()
         .child(rune::text(mark).key("details-mark").font(s.body).color(s.muted).a11y_hidden())
-        .child(rune::text(label).key("details-title").font(title_style).color(s.text).wrap().shrink().a11y_hidden());
+        .child(rune::text(label).key("details-title").font(title_style).color(s.text).wrap().word_break(word_break).shrink().a11y_hidden());
     let summary = match wire {
         Some(w) => (w.toggle)(
             summary

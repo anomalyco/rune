@@ -498,7 +498,7 @@ fn block_size_crossing_262144_262145_and_borderline_budget_drop_superblocks() {
     std::thread::spawn(move || {
         let k = Kit::neutral(true);
         let _ = line_metrics_per_logical_line_in_budget(
-            &border_doc_omit, 33_000, k.ty.mono, None, false, None, borderline_budget,
+            &border_doc_omit, 33_000, k.ty.mono, None, false, rune::WordBreak::Normal, None, borderline_budget,
         );
         assert_eq!(gutter_caches_slot().borrow().wrap_rows_bytes(), base_doc_bytes);
         assert_eq!(
@@ -514,7 +514,7 @@ fn block_size_crossing_262144_262145_and_borderline_budget_drop_superblocks() {
         let k = Kit::neutral(true);
         let exact_budget = base_doc_bytes + sb_bytes;
         let _ = line_metrics_per_logical_line_in_budget(
-            &border_doc, 33_000, k.ty.mono, None, false, None, exact_budget,
+            &border_doc, 33_000, k.ty.mono, None, false, rune::WordBreak::Normal, None, exact_budget,
         );
         assert_eq!(gutter_caches_slot().borrow().wrap_rows_bytes(), exact_budget);
         assert_eq!(
@@ -633,6 +633,7 @@ fn gutter_numbers_tile_builder_and_decimal_cursor_match_oracle_everywhere() {
                 wrap_width: Some(120.0),
                 wrap_pending: false,
                 wrap_anywhere: false,
+                word_break: rune::WordBreak::Normal,
                 line_starts: None,
                 format_numbers: true,
             },

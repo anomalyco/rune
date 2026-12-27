@@ -709,7 +709,7 @@ impl Renderer<'_> {
         let block_count = if trailing_after.is_some() { mirrored.len - 1 } else { mirrored.len };
         let uniform_est = (self.s.body.line_px() * 2.0 + self.s.paragraph_margin[1]).max(1.0);
         let (math_scope, math_ver) = math::WindowMathScope::capture(mirrored.has_math);
-        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, has_trailing, math_ver);
+        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, has_trailing, math_ver, self.word_break);
         let style_est_ver = style_estimates_digest(self.cfg, self.s);
         let est_ver = estimates_version_digest(mirrored.est_epoch, mirrored.prefix_epoch, style_est_ver);
         let copy_rev = hash_of((

@@ -209,7 +209,7 @@ impl Renderer<'_> {
         // its column's natural width never wraps its last word.
         let raw_widths = if inl.text.is_empty() {
             (0.0, 0.0)
-        } else if span_styles.is_empty() {
+        } else if span_styles.is_empty() && self.word_break == rune::WordBreak::Normal {
             rune::text::content_widths(&inl.text, &spans, font)
         } else {
             rune::text::content_widths_styled(
@@ -217,7 +217,7 @@ impl Renderer<'_> {
                 &spans,
                 &span_styles,
                 font,
-                rune::text::RichLayoutOptions::default(),
+                rune::text::RichLayoutOptions::default().word_break(self.word_break),
             )
         };
         let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
@@ -302,7 +302,7 @@ impl Renderer<'_> {
             let mut pending: Vec<(usize, Vec<f32>, Vec<f32>)> =
                 misses.iter().map(|&idx| (idx, vec![0.0f32; n], vec![0.0f32; n])).collect();
             let mut slow: Vec<(usize, usize)> = Vec::new();
-            let opts = rune::text::RichLayoutOptions::default();
+            let opts = rune::text::RichLayoutOptions::default().word_break(self.word_break);
             if can_fast_plain {
                 rune::text::with_content_widths(|batch| {
                     let mut ss_buf: Vec<rune::SpanStyle> = Vec::new();
@@ -389,7 +389,7 @@ impl Renderer<'_> {
         if can_fast_plain {
             // `row_idx == 0` is the header; `row_idx >= 1` is body row `row_idx - 1`.
             let mut slow: Vec<(usize, usize)> = Vec::new();
-            let opts = rune::text::RichLayoutOptions::default();
+            let opts = rune::text::RichLayoutOptions::default().word_break(self.word_break);
             rune::text::with_content_widths(|batch| {
                 let mut ss_buf: Vec<rune::SpanStyle> = Vec::new();
                 for (j, inl) in head_cells.iter().take(n).enumerate() {

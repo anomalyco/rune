@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, col, memo, row};
+use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, WordBreak, col, memo, row};
 
 use super::state::{Annotation, CompactDiffKey, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
@@ -283,6 +283,7 @@ pub struct DiffView<S> {
     select_by_numbers: bool,
     line_numbers: DiffNumbers,
     wrap_indent: Option<u8>,
+    word_break: WordBreak,
     caret_browsing: bool,
     a11y_line_labels: bool,
     look: look::LookSpec,
@@ -309,6 +310,7 @@ impl<S: 'static> DiffView<S> {
             select_by_numbers: true,
             line_numbers: DiffNumbers::default(),
             wrap_indent: None,
+            word_break: WordBreak::Normal,
             caret_browsing: false,
             a11y_line_labels: true,
             look: look::LookSpec::default(),
@@ -413,6 +415,7 @@ impl<S: 'static> DiffView<S> {
             select_by_numbers: self.select_by_numbers,
             line_numbers: self.line_numbers,
             wrap_indent: self.wrap_indent,
+            word_break: self.word_break,
             caret_browsing: self.caret_browsing,
             a11y_line_labels: self.a11y_line_labels,
             labels: self.labels,
@@ -472,6 +475,7 @@ struct View {
     select_by_numbers: bool,
     line_numbers: DiffNumbers,
     wrap_indent: Option<u8>,
+    word_break: WordBreak,
     caret_browsing: bool,
     a11y_line_labels: bool,
     labels: Option<labels::LabelsFn>,
@@ -655,7 +659,7 @@ impl View {
                         highlights.version(),
                         st.syntax_version(r),
                     ),
-                    (self.line_numbers, self.wrap_indent),
+                    (self.line_numbers, self.wrap_indent, self.word_break),
                 );
                 memo(key, version, move || self.line(s, st, i, highlights, marked))
             }

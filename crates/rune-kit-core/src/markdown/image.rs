@@ -156,7 +156,7 @@ impl Renderer<'_> {
             return el().w_full().h(0.0);
         }
         let ink = self.flow.get().ink.unwrap_or(self.s.text);
-        let mut alt_el = self.with_reveal(text(alt.to_owned()).font(self.s.body).color(ink));
+        let mut alt_el = self.with_reveal(text(alt.to_owned()).font(self.s.body).color(ink).word_break(self.word_break));
         if self.wrap_anywhere {
             alt_el = alt_el.wrap_anywhere();
         }

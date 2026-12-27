@@ -216,6 +216,7 @@ impl CodeEditor {
                 wrap_width: resolved.wrap_width,
                 wrap_pending,
                 wrap_anywhere: self.wrap_anywhere,
+                word_break: rune::WordBreak::Normal,
                 // Keep `None` so `wrap_rows` stays on its `O(1)` identity hash, shares the default
                 // cache key with `CodeView`, and preserves Tier 2 superblock scanning and skips.
                 line_starts: None,
@@ -310,14 +311,14 @@ impl CodeEditor {
             let settled = confirmed
                 || (explicit_wrap_width.is_some() && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
             let query = SnapshotCacheQuery {
-                source: &edit.text, text_probe, opts, folds: fold_map, measure_rows: !pending, secure: is_secure,
+                source: &edit.text, text_probe, opts, word_break: rune::WordBreak::Normal, folds: fold_map, measure_rows: !pending, secure: is_secure,
             };
             handle.publish_or_reuse(query, settled, cached_snap.as_ref(), |folds| {
                 let starts = CodeLayoutSnapshot::clone_line_starts_or(
                     cached_snap.as_ref(), owned_starts, || resolve_line_starts(&edit.text, None),
                 );
                 let bm = CodeLayoutSnapshot::clone_byte_map_for(cached_snap.as_ref(), fold_byte_map, &folds);
-                CodeLayoutSnapshot::build_with_folds_inner(&edit.text, starts, folds, bm, opts, !pending, is_secure)
+                CodeLayoutSnapshot::build_with_folds_inner(&edit.text, starts, folds, bm, opts, rune::WordBreak::Normal, !pending, is_secure)
             });
         }
 

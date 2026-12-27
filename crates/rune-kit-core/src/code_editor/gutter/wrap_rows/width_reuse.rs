@@ -72,6 +72,7 @@ impl WrapRowsDoc {
 pub(super) struct WrapRowsConfig {
     pub(super) style: TextStyle,
     pub(super) wrap_anywhere: bool,
+    pub(super) word_break: rune::WordBreak,
     pub(super) metrics: crate::MetricsKey,
 }
 
@@ -90,7 +91,7 @@ impl WrapRowsBucket {
         metrics: crate::MetricsKey,
         width_bits: Option<u32>,
     ) -> bool {
-        self.config == WrapRowsConfig { style, wrap_anywhere, metrics }
+        self.config == WrapRowsConfig { style, wrap_anywhere, word_break: rune::WordBreak::Normal, metrics }
             && self.slots.iter().any(|s| s.has_width(width_bits))
     }
 }
@@ -429,9 +430,7 @@ pub(super) fn reuse_width_or_remeasure(
     let floor_doc = floor.map(|(fw_bits, f_cached)| slot.mru.with_width_and_cached(fw_bits, f_cached));
     insert_slot_into_bucket(
         caches,
-        config.style,
-        config.wrap_anywhere,
-        post_metrics,
+        WrapRowsConfig { metrics: post_metrics, ..config },
         WrapRowsSlot { mru, floor: floor_doc },
         None,
         budget,
@@ -526,9 +525,7 @@ fn resolve_width_reuse(
 /// evicting any sibling's active `mru` entry.
 pub(super) fn insert_slot_into_bucket(
     caches: &RefCell<GutterCaches>,
-    style: TextStyle,
-    wrap_anywhere: bool,
-    metrics: crate::MetricsKey,
+    config: WrapRowsConfig,
     mut new_slot: WrapRowsSlot,
     replace_id: Option<DocIdentity>,
     budget: usize,
@@ -540,8 +537,7 @@ pub(super) fn insert_slot_into_bucket(
         new_slot.floor = None;
     }
     let target_id = new_slot.identity();
-    let config = WrapRowsConfig { style, wrap_anywhere, metrics };
-    let config_key = hash_of((style, wrap_anywhere, metrics));
+    let config_key = hash_of((config.style, config.wrap_anywhere, config.word_break, config.metrics));
     let mut guard = caches.borrow_mut();
     let mut slots = guard
         .wrap_rows

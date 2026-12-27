@@ -450,6 +450,7 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
     let mut h = PairHasher::new();
     (
         cfg.wrap_anywhere,
+        cfg.word_break,
         cfg.scroll_wide,
         cfg.wrap_code,
         cfg.missing_image,

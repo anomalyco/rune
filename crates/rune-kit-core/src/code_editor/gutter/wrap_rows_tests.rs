@@ -223,6 +223,7 @@ fn gutter_plan_with_folds_and_code_editor_gutter_stay_aligned() {
             wrap_width: Some(160.0),
             wrap_pending: false,
             wrap_anywhere: false,
+            word_break: rune::WordBreak::Normal,
             line_starts: None,
             format_numbers: true,
         },

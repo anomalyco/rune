@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::TextStyle;
+use rune::{TextStyle, WordBreak};
 
 use self::compact::{
     DocFingerprints, MAX_BLOCKS_BEFORE_DOUBLE, SUPERBLOCK_GROUPS, SuperblockDigest, VisualRowCounts,
@@ -242,8 +242,7 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
     (0..cached.line_count()).map(|i| cached.visual_rows(i)).collect()
 }
 
-/// Uncached counterpart of [`line_metrics_per_logical_line`] for `.secure()` editors: measures
-/// line metrics directly without reading, writing, or retaining plaintext in caches or scratch.
+#[cfg(test)]
 pub(super) fn line_metrics_per_logical_line_uncached(
     display_text: &str,
     line_count: usize,
@@ -252,12 +251,29 @@ pub(super) fn line_metrics_per_logical_line_uncached(
     wrap_anywhere: bool,
     line_starts: Option<&[usize]>,
 ) -> CachedLineMetrics {
+    line_metrics_per_logical_line_uncached_with(
+        display_text, line_count, style, wrap_width, wrap_anywhere, WordBreak::Normal, line_starts,
+    )
+}
+
+/// Uncached counterpart of [`line_metrics_per_logical_line_with`] for `.secure()` editors:
+/// measures line metrics directly without reading, writing, or retaining plaintext in caches or
+/// scratch.
+pub(super) fn line_metrics_per_logical_line_uncached_with(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    word_break: WordBreak,
+    line_starts: Option<&[usize]>,
+) -> CachedLineMetrics {
     let line_starts = line_starts.filter(|s| !s.is_empty());
     let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
     if display_text.is_empty() {
         return CachedLineMetrics::empty_uniform(line_count, style.line_px());
     }
-    let options = layout_options(wrap_width, wrap_anywhere);
+    let options = layout_options(wrap_width, wrap_anywhere, word_break);
     full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts, true)
 }
 
@@ -319,7 +335,7 @@ fn cached_entry_has_superblocks(style: TextStyle, wrap_width: Option<f32>, wrap_
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
     let (metrics, _) = wrap_metrics_key()?;
-    let config_key = hash_of((style, wrap_anywhere, metrics));
+    let config_key = hash_of((style, wrap_anywhere, WordBreak::Normal, metrics));
     let caches = gutter_caches_slot();
     let mut guard = caches.borrow_mut();
     let bucket = guard.wrap_rows.get(&config_key)?;
@@ -330,8 +346,7 @@ fn cached_entry_has_superblocks(style: TextStyle, wrap_width: Option<f32>, wrap_
     }
 }
 
-/// Incrementally measures compact per-logical-line visual row counts and sparse exact unrounded
-/// heights at optional `wrap_width` points, reusing unchanged lines or blocks from cache.
+#[cfg(test)]
 pub(in crate::code_editor) fn line_metrics_per_logical_line(
     display_text: &str,
     line_count: usize,
@@ -340,17 +355,35 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     wrap_anywhere: bool,
     line_starts: Option<&[usize]>,
 ) -> CachedLineMetrics {
-    line_metrics_per_logical_line_in_budget(
-        display_text, line_count, style, wrap_width, wrap_anywhere, line_starts, WRAP_ROWS_BUDGET,
+    line_metrics_per_logical_line_with(
+        display_text, line_count, style, wrap_width, wrap_anywhere, WordBreak::Normal, line_starts,
     )
 }
 
+/// Incrementally measures compact per-logical-line visual row counts and sparse exact unrounded
+/// heights at optional `wrap_width` points, reusing unchanged lines or blocks from cache.
+pub(in crate::code_editor) fn line_metrics_per_logical_line_with(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    word_break: WordBreak,
+    line_starts: Option<&[usize]>,
+) -> CachedLineMetrics {
+    line_metrics_per_logical_line_in_budget(
+        display_text, line_count, style, wrap_width, wrap_anywhere, word_break, line_starts, WRAP_ROWS_BUDGET,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn line_metrics_per_logical_line_in_budget(
     display_text: &str,
     line_count: usize,
     style: TextStyle,
     wrap_width: Option<f32>,
     wrap_anywhere: bool,
+    word_break: WordBreak,
     line_starts: Option<&[usize]>,
     budget: usize,
 ) -> CachedLineMetrics {
@@ -362,17 +395,18 @@ fn line_metrics_per_logical_line_in_budget(
     }
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
+    let word_break = if wrap_width.is_some() { word_break } else { WordBreak::Normal };
     let pre = wrap_metrics_key();
     let pre_metrics = pre.map(|(m, _)| m);
     let line_starts_hash = hash_line_starts(line_starts);
-    let config = pre_metrics.map(|metrics| WrapRowsConfig { style, wrap_anywhere, metrics });
+    let config = pre_metrics.map(|metrics| WrapRowsConfig { style, wrap_anywhere, word_break, metrics });
     let doc_hash = doc_identity_hash(display_text, line_count, line_starts_hash);
     let edges = text_edges(display_text.as_bytes());
     let target_id = (doc_hash, edges, display_text.len(), line_count, line_starts_hash);
 
     let caches = gutter_caches_slot();
     let (same_doc_slot, candidates): (Option<WrapRowsSlot>, Vec<WrapRowsDoc>) = if let Some(config) = config {
-        let config_key = hash_of((style, wrap_anywhere, config.metrics));
+        let config_key = hash_of((style, wrap_anywhere, word_break, config.metrics));
         let mut guard = caches.borrow_mut();
         if let Some(bucket) = guard.wrap_rows.get(&config_key).filter(|b| b.config == config) {
             let matched = bucket.slots.iter().find(|s| s.identity() == target_id);
@@ -398,7 +432,7 @@ fn line_metrics_per_logical_line_in_budget(
         (None, Vec::new())
     };
 
-    let options = layout_options(wrap_width, wrap_anywhere);
+    let options = layout_options(wrap_width, wrap_anywhere, word_break);
     if let (Some(slot), Some(config)) = (same_doc_slot, config) {
         return reuse_width_or_remeasure(
             &caches,
@@ -549,9 +583,7 @@ fn line_metrics_per_logical_line_in_budget(
     };
     insert_slot_into_bucket(
         &caches,
-        style,
-        wrap_anywhere,
-        post_metrics,
+        WrapRowsConfig { style, wrap_anywhere, word_break, metrics: post_metrics },
         WrapRowsSlot::single(doc),
         if same_metrics { replace_id } else { None },
         budget,

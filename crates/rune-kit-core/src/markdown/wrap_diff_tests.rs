@@ -797,3 +797,81 @@ fn inline_code_and_hanja_keep_following_hangul_particles_attached() {
     let hanja_lines = wrap_before_last(&hanja.text, "은");
     assert_eq!(hanja_lines, vec!["이 문서에서 韓", "國은"]);
 }
+
+#[test]
+fn word_break_keeps_hangul_and_invalidates_eager_and_windowed_memos() {
+    struct State {
+        doc: String,
+        mode: rune::WordBreak,
+        windowed: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = MarkdownStyle::neutral(true).text_width(180.0);
+        col()
+            .key("vp")
+            .size(180.0, 320.0)
+            .scroll(rune::ScrollSpec { stick_bottom: false })
+            .child(
+                Markdown::new(s.doc.clone())
+                    .windowed(s.windowed)
+                    .word_break(s.mode)
+                    .render(&style)
+                    .key("md"),
+            )
+    }
+
+    let word = "가나다라마바사아자차카타파하".repeat(4);
+
+    // 1. Eager Markdown (whole-doc memo cache).
+    let mut rt = Runtime::new(
+        State { doc: format!("{word}\n\ntail"), mode: rune::WordBreak::Normal, windowed: false },
+        view,
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let r0 = RENDERS.with(Cell::get);
+    let normal_h = find_by_suffix(&rt, "md/b0").rect[3];
+
+    rt.update(|s, tx| { tx.instant(); s.mode = rune::WordBreak::KeepHangul; });
+    rt.frame(1.0 / 60.0);
+    assert!(RENDERS.with(Cell::get) > r0, "toggling word_break must miss whole-doc memo cache");
+    let keep_h = find_by_suffix(&rt, "md/b0").rect[3];
+    assert!(keep_h * 1.5 < normal_h, "KeepHangul must keep unbroken Hangul word on one line: normal={normal_h} keep={keep_h}");
+
+    rt.update(|s, tx| { tx.instant(); s.mode = rune::WordBreak::Normal; });
+    rt.frame(1.0 / 60.0);
+    assert!((find_by_suffix(&rt, "md/b0").rect[3] - normal_h).abs() < 0.5, "toggling back to Normal must restore wrapped height");
+
+    // 2. Windowed Markdown (> WINDOW_BLOCKS_MIN blocks, lazily built via `vblocks` + settled-block memo).
+    let mut win_doc = format!("{word}\n\n");
+    for i in 1..=(render::WINDOW_BLOCKS_MIN + 8) {
+        win_doc.push_str(&format!("Paragraph {i} filler text.\n\n"));
+    }
+    let mut wrt = Runtime::new(
+        State { doc: win_doc, mode: rune::WordBreak::Normal, windowed: true },
+        view,
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    reset_block_builds();
+    wrt.frame(0.0);
+    wrt.settle_all();
+    wrt.frame(0.0);
+    assert!(wrt.elements().iter().any(|e| e.key.as_deref() == Some("vblocks")), "expected windowed vblocks");
+    let win_builds = block_builds();
+    let win_normal_h = find_by_suffix(&wrt, "vblocks/b0").rect[3];
+
+    wrt.update(|s, tx| { tx.instant(); s.mode = rune::WordBreak::KeepHangul; });
+    wrt.frame(1.0 / 60.0);
+    wrt.settle_all();
+    wrt.frame(0.0);
+    assert!(block_builds() > win_builds, "toggling word_break must invalidate windowed settled-block memo");
+    let win_keep_h = find_by_suffix(&wrt, "vblocks/b0").rect[3];
+    assert!(
+        win_keep_h * 1.5 < win_normal_h,
+        "windowed KeepHangul must reflow prose block: normal={win_normal_h} keep={win_keep_h}"
+    );
+}

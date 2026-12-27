@@ -79,6 +79,7 @@ impl Markdown {
             scroll_wide: false,
             wrap_code: false,
             wrap_anywhere: false,
+            word_break: rune::WordBreak::Normal,
             tentative: None,
             highlighter: Highlighter::builtin(),
             renderers: None,
@@ -384,6 +385,12 @@ impl Markdown {
         /// let view = Markdown::new(src).wrap_anywhere(true).build(&kit);
         /// ```
         [set] wrap_anywhere(on: bool) => wrap_anywhere;
+        /// Sets the word-breaking mode for wrapped text (default
+        /// [`WordBreak::Normal`](rune::WordBreak::Normal)), forwarded to
+        /// [`El::word_break`](rune::El::word_break). Applies to paragraphs, headings, lists,
+        /// block quotes, `<details>` summaries, table cells, missing-image alt text, diff fences,
+        /// and code fences (including lazily built [`Self::windowed`] blocks).
+        [set] word_break(mode: rune::WordBreak) => word_break;
         /// Draws `f(card, frame)` in place of each diagram's card, so an app can put its own
         /// controls on it (a button that opens it larger) or key it. Fences that draw as their
         /// source, or nothing yet while streaming, don't come here.
@@ -573,6 +580,7 @@ impl Markdown {
             scroll_wide,
             wrap_code,
             wrap_anywhere,
+            word_break,
             tentative,
             highlighter,
             renderers,
@@ -647,6 +655,7 @@ impl Markdown {
             scroll_wide: *scroll_wide,
             wrap_code: *wrap_code,
             wrap_anywhere: *wrap_anywhere,
+            word_break: *word_break,
             tentative: *tentative,
             highlighter: highlighter.clone(),
             renderers: renderers.clone(),

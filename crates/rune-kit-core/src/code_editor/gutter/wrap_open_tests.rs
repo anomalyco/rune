@@ -237,6 +237,7 @@ fn flex_open_matches_explicit_wrap_width_with_folds_caret_and_gutter_hit_testing
                 wrap_width: None,
                 wrap_pending: true,
                 wrap_anywhere: false,
+                word_break: rune::WordBreak::Normal,
                 line_starts: None,
                 format_numbers: true,
             },

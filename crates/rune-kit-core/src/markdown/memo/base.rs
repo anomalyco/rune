@@ -55,7 +55,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         src: _, key: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion, windowed,
         on_link: _, on_link_call: _, on_highlight, on_link_secondary: _, on_link_hover: _, link_keys, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, inline_text, inline_text_key: _, selectable, word_at, copy_source: _, copy_source_with: _, copy_html: _, mono_tab_columns,
-        scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
+        scroll_wide, wrap_code: _, wrap_anywhere, word_break, tentative: _, highlighter: _,
         renderers: _, diagram_frame: _, diagram_frame_key: _,
         code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
         quote_frame: _, details: _, table_frame: _, table_header_cell: _, table_frame_key: _, table_collapsed: _, table_column_hidden: _, table_state_key: _, link_favicon: _, link_pill: _, emoji: _, images: _, on_image: _, missing_image,
@@ -74,6 +74,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         reveal_lines.map(f32::to_bits),
         *missing_image,
         *mono_tab_columns,
+        *word_break,
         *heading_level_offset,
     ).hash(&mut h);
     word_at.as_ref().map(|w| w.type_id).hash(&mut h);
