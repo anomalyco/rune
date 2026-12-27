@@ -471,3 +471,103 @@ fn vfr_clip_steps_via_snap_then_native_step_by_without_assuming_constant_frame_d
     assert!(new.fake.snaps.is_empty());
     assert_eq!(new.fake.steps, [1, -1]);
 }
+
+#[test]
+fn turn_syncs_buffering_across_loading_waiting_resume_and_terminal_transitions() {
+    let now = rune_core::time::now();
+    let loading_wait = Script { buffering: true, ..Script::LOADING };
+    let ready_wait = Script { buffering: true, ..Script::READY };
+
+    for audio in [false, true] {
+        let mut new = New::new(audio, now);
+        new.run(Open);
+        assert!(!new.c.buffering, "default buffering is false before playback");
+
+        // Paused while item loads does not report buffering.
+        new.run(Pull(loading_wait));
+        assert!(!new.c.buffering);
+
+        // Playing while item is still loading sets buffering and bumps generation once.
+        new.run(Play);
+        let gen0 = new.c.generation;
+        new.run(Pull(loading_wait));
+        assert_eq!(new.c.state(), PlayerState::Playing);
+        assert!(new.c.buffering);
+        assert_eq!(new.c.generation, gen0.wrapping_add(1));
+
+        // Repeated pulls while still loading keep generation steady.
+        let gen1 = new.c.generation;
+        new.run(Pull(loading_wait));
+        assert!(new.c.buffering);
+        assert_eq!(new.c.generation, gen1);
+
+        // Becoming ready and playing clears buffering and bumps generation once.
+        new.run(Pull(Script::READY));
+        assert_eq!(new.c.state(), PlayerState::Playing);
+        assert!(!new.c.buffering);
+        assert_eq!(new.c.generation, gen1.wrapping_add(1));
+
+        // Mid-playback stall (`WaitingToPlayAtSpecifiedRate`) keeps Playing and bumps once.
+        let gen2 = new.c.generation;
+        new.run(Pull(ready_wait));
+        assert_eq!(new.c.state(), PlayerState::Playing);
+        assert!(new.c.buffering);
+        assert_eq!(new.c.generation, gen2.wrapping_add(1));
+        new.run(Pull(ready_wait));
+        assert_eq!(new.c.generation, gen2.wrapping_add(1));
+
+        // Resuming playback clears buffering and bumps generation once.
+        new.run(Pull(Script::READY));
+        assert!(!new.c.buffering);
+        assert_eq!(new.c.generation, gen2.wrapping_add(2));
+
+        // Pausing clears buffering immediately and bumps generation even if port still waits.
+        new.run(Pull(ready_wait));
+        assert!(new.c.buffering);
+        let gen_pause = new.c.generation;
+        new.run(Pause);
+        assert!(!new.c.buffering);
+        assert_eq!(new.c.generation, gen_pause.wrapping_add(1));
+        new.run(Pull(ready_wait));
+        assert!(!new.c.buffering);
+
+        // Ending clears buffering and bumps generation.
+        new.run(Play);
+        new.run(Pull(ready_wait));
+        assert!(new.c.buffering);
+        let gen_end = new.c.generation;
+        new.run(Pull(Script { buffering: true, ..Script::END }));
+        assert_eq!(new.c.state(), PlayerState::Ended);
+        assert!(!new.c.buffering);
+        assert!(new.c.generation > gen_end);
+
+        // Failure clears buffering and bumps generation.
+        new.run(Play);
+        new.run(Pull(ready_wait));
+        assert!(new.c.buffering);
+        let gen_fail = new.c.generation;
+        new.run(Pull(Script::ITEM_FAILS));
+        assert!(matches!(new.c.state(), PlayerState::Failed(_)));
+        assert!(!new.c.buffering);
+        assert!(new.c.generation > gen_fail);
+    }
+
+    // Video step and park also clear buffering and bump generation.
+    let mut video = New::new(false, now);
+    video.run(Open);
+    video.run(Play);
+    video.run(Pull(ready_wait));
+    assert!(video.c.buffering);
+    let gen_step = video.c.generation;
+    video.send(Event::Step(1));
+    assert!(!video.c.buffering);
+    assert_eq!(video.c.generation, gen_step.wrapping_add(1));
+
+    video.run(Play);
+    video.run(Pull(ready_wait));
+    assert!(video.c.buffering);
+    let gen_park = video.c.generation;
+    video.run(Park);
+    assert!(!video.c.buffering);
+    assert_eq!(video.c.generation, gen_park.wrapping_add(1));
+}

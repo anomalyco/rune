@@ -16,6 +16,8 @@ use crate::video::turn::Port;
 use crate::video::{Kind, Meta, Shared};
 use player::{can_step, create_player};
 pub(super) use player::{issue_seek, release_objects, start_native_playback};
+#[cfg(target_os = "macos")]
+pub(super) use status::objects_buffering;
 use rune_core::machine::Attempt;
 use rune_core::main_queue::on_main;
 use rune_core::time::Instant;
@@ -524,5 +526,13 @@ impl Port for Av<'_> {
 
     fn stopped(&mut self) -> bool {
         self.playback_stopped()
+    }
+
+    fn buffering(&self) -> bool {
+        self.native
+            .player
+            .as_ref()
+            .and_then(|p| p.objects.as_ref())
+            .is_some_and(status::objects_buffering)
     }
 }

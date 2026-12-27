@@ -96,6 +96,21 @@ pub(in crate::video) fn classify_playback(
     }
 }
 
+/// Whether an `AVPlayer` snapshot is waiting for data before playback can advance: true while the
+/// item is still loading (`AVPlayerItemStatus::Unknown`) or `AVPlayer.timeControlStatus` is
+/// `WaitingToPlayAtSpecifiedRate`, and `false` once failed.
+pub(in crate::video) const fn is_av_buffering(
+    item_ready: bool,
+    item_failed: bool,
+    active_failed: bool,
+    waiting_for_rate: bool,
+) -> bool {
+    if item_failed || active_failed {
+        return false;
+    }
+    !item_ready || waiting_for_rate
+}
+
 /// Whether `current` sits close enough to a positive `duration` that a `Paused` (`rate == 0`)
 /// player without an end notification yet counts as having reached the end rather than stalling
 /// at startup or mid-clip. Always `false` at `current <= 0.0`.

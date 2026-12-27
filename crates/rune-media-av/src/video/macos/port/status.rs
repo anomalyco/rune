@@ -1,11 +1,27 @@
-use super::super::asset;
 use super::super::playback::{self, PlaybackCheck, PlaybackFloor, StallAction, StallSample};
+use super::super::{Objects, asset};
 use super::{Av, start_native_playback};
 use crate::video::Kind;
 use crate::video::turn::Port;
-use rune_objc::av_foundation::AVPlayerTimeControlStatus;
 use rune_core::time::Instant;
+use rune_objc::av_foundation::{AVPlayerItemStatus, AVPlayerTimeControlStatus};
 use std::sync::atomic::Ordering;
+
+/// Whether `objects` is still loading its `AVPlayerItem` or waiting for buffered bytes
+/// (`AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate`). Main thread only.
+pub(in super::super) fn objects_buffering(objects: &Objects) -> bool {
+    let status = objects.item.status();
+    let active_failed = objects.looper.is_some()
+        && super::looper::active_item(objects).status() == AVPlayerItemStatus::Failed;
+    let waiting = objects.player.time_control_status()
+        == AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate;
+    playback::is_av_buffering(
+        status == AVPlayerItemStatus::ReadyToPlay,
+        status == AVPlayerItemStatus::Failed,
+        active_failed,
+        waiting,
+    )
+}
 
 impl Av<'_> {
     /// Expires a `pending_seek` that has outlived `SEEK_SETTLE_TIMEOUT` and launches any deferred

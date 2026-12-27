@@ -36,10 +36,11 @@ struct Script {
     item_time: f64,
     current: f64,
     player_rate: f32,
+    buffering: bool,
 }
 
 impl Script {
-    const LOADING: Script = Script { on_main: true, make_fails: false, item: Reports::Loading, frame: Frame::Same, item_time: 0.0, current: 0.0, player_rate: 0.0 };
+    const LOADING: Script = Script { on_main: true, make_fails: false, item: Reports::Loading, frame: Frame::Same, item_time: 0.0, current: 0.0, player_rate: 0.0, buffering: false };
     const READY: Script = Script { item: Reports::Ready, player_rate: 1.0, item_time: 0.4, current: 0.4, ..Script::LOADING };
     const FRAME: Script = Script { frame: Frame::New(0.3), item_time: 0.3, current: 0.3, ..Script::READY };
     const AT_SEEK: Script = Script { item_time: 0.3, current: 0.3, ..Script::READY };
@@ -281,6 +282,9 @@ impl Port for Fake {
     fn stopped(&mut self) -> bool {
         self.log.push(Cmd::ReadRate);
         self.script.player_rate == 0.0
+    }
+    fn buffering(&self) -> bool {
+        self.script.buffering
     }
 }
 

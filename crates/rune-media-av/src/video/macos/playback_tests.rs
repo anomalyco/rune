@@ -970,3 +970,17 @@ fn floor_query_selection_backward_seek_early_unlock_and_preroll_cap() {
         StallAction::Recreate
     );
 }
+
+#[test]
+fn is_av_buffering_tracks_loading_waiting_and_failure() {
+    // Still loading (`Unknown`) reports buffering whether or not AVPlayer is already waiting.
+    assert!(is_av_buffering(false, false, false, false));
+    assert!(is_av_buffering(false, false, false, true));
+    // Ready item buffers iff `AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate`.
+    assert!(is_av_buffering(true, false, false, true));
+    assert!(!is_av_buffering(true, false, false, false));
+    // Primary item or active looper replica failure never reports buffering.
+    assert!(!is_av_buffering(false, true, false, true));
+    assert!(!is_av_buffering(true, true, false, true));
+    assert!(!is_av_buffering(true, false, true, true));
+}

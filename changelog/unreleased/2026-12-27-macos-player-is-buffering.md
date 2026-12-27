@@ -1,0 +1,1 @@
+- macOS/iOS: `Player::is_buffering()` now reports `true` while an active clip's `AVPlayerItem` is still loading or `AVPlayer.timeControlStatus` is `WaitingToPlayAtSpecifiedRate`, stays `PlayerState::Playing`, clears on resume/pause/end/failure, and wakes `set_waker` and views on transitions (#12879).

@@ -54,6 +54,10 @@ pub(super) trait Port {
     fn current(&self) -> f64;
     /// Whether the player has stopped at the end of its item. Asked only of one told to run.
     fn stopped(&mut self) -> bool;
+    /// Whether the native player is currently loading or waiting for buffered bytes before
+    /// playback can advance (e.g. `AVPlayerItem` still loading or
+    /// `AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate`).
+    fn buffering(&self) -> bool { false }
 }
 
 /// How a turn ended.
@@ -159,6 +163,14 @@ fn follow(c: &mut Control, port: &mut impl Port, frame_time: Option<f64>, now: I
     send(c, port, Event::Follow { current, stopped, frame_time, now });
 }
 
+fn sync_buffering(c: &mut Control, port: &impl Port) {
+    let next = c.playing() && !c.failed() && !c.ended() && port.alive() && port.buffering();
+    if c.buffering != next {
+        c.buffering = next;
+        c.generation = c.generation.wrapping_add(1);
+    }
+}
+
 /// One pull of a video, or one tick of audio: take a finished load, make or update the player,
 /// pull its frame and follow it to the end.
 pub(super) fn turn(c: &mut Control, port: &mut impl Port, now: Instant) -> Turn {
@@ -205,9 +217,13 @@ pub(super) fn turn(c: &mut Control, port: &mut impl Port, now: Instant) -> Turn 
             }
         }
         (Kind::Video, false) => {}
-        (Kind::Audio, false) => return Turn::Loading,
+        (Kind::Audio, false) => {
+            sync_buffering(c, port);
+            return Turn::Loading;
+        }
         (Kind::Audio, true) => follow(c, port, None, now),
     }
     step(c, Event::Finish { now });
+    sync_buffering(c, port);
     Turn::Finished
 }

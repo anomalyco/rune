@@ -355,6 +355,8 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         return;
     };
     if native.player.is_none() {
+        drop(native);
+        shared.settle(false);
         return;
     }
     let now = rune_core::time::now();
@@ -375,6 +377,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     } else if playing {
         park::unpark(shared);
     }
+    shared.settle(false);
 }
 
 /// Main thread: completes an asynchronous `AVPlayer` seek, retrying cancelled or drifted exact
@@ -449,6 +452,14 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     lock(&shared.ctl).is_seeking()
+}
+
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let c = lock(&shared.ctl);
+    c.playing() && !c.failed() && !c.ended() && c.buffering
 }
 
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {

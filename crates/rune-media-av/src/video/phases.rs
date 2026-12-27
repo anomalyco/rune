@@ -35,6 +35,13 @@ fn clear_autoplay_blocked(c: &mut Control) {
     }
 }
 
+#[inline]
+fn clear_buffering(c: &mut Control) {
+    if std::mem::take(&mut c.buffering) {
+        c.generation = c.generation.wrapping_add(1);
+    }
+}
+
 /// The one place a clip's phases change.
 pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
     match event {
@@ -70,9 +77,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             clear_autoplay_blocked(c);
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
-            if std::mem::take(&mut c.buffering) {
-                c.generation = c.generation.wrapping_add(1);
-            }
+            clear_buffering(c);
             if let Run::Playing { .. } = c.run {
                 c.run = Run::Paused;
             }
@@ -104,7 +109,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
-            c.buffering = false;
+            clear_buffering(c);
             let was_playing = c.playing();
             if matches!(c.run, Run::Playing { .. } | Run::Ended) {
                 c.run = Run::Paused;
@@ -280,7 +285,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         Event::Release => {
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
-            c.buffering = false;
+            clear_buffering(c);
             if c.stage.has_player() {
                 c.stage = Stage::Bare;
                 return Effects::one(Effect::DropPlayer);
@@ -289,7 +294,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         Event::Parked => {
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
-            c.buffering = false;
+            clear_buffering(c);
             // A video that never showed a frame shows a poster instead.
             let shown = c.stage.shown().is_some();
             if c.stage.has_player() {

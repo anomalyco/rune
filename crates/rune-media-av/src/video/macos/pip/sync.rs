@@ -169,15 +169,16 @@ pub(super) fn sync_pip_playback(shared: &Arc<Shared>, only_if_active: bool) {
     let mut clear_recreates = false;
     let changed = if let Some(p) = native.player.as_mut() {
         let sample = p.objects.as_ref().map(|o| {
-            let (status, av_rate, current, duration) = (
+            let (status, av_rate, current, duration, av_buffering) = (
                 o.player.time_control_status(),
                 o.player.rate(),
                 asset::seconds(o.player.current_time()),
                 asset::seconds(o.item.duration()),
+                port::objects_buffering(o),
             );
-            (status, av_rate, current, duration, o.ended.load(Ordering::Acquire))
+            (status, av_rate, current, duration, o.ended.load(Ordering::Acquire), av_buffering)
         });
-        if let Some((status, av_rate, current, duration, did_play_to_end)) = sample {
+        if let Some((status, av_rate, current, duration, did_play_to_end, av_buffering)) = sample {
             let applied_rate = match c.stage {
                 Stage::Ready { rate, .. } => Some(rate),
                 _ => None,
@@ -197,7 +198,7 @@ pub(super) fn sync_pip_playback(shared: &Arc<Shared>, only_if_active: bool) {
                 current,
                 duration: c.duration.filter(|d| *d > 0.0).unwrap_or(duration),
             });
-            let changed = apply_pip_control_sync(&mut c, sync, current);
+            let mut changed = apply_pip_control_sync(&mut c, sync, current);
             if changed {
                 match sync {
                     PipPlaybackSync::None => {}
@@ -222,6 +223,12 @@ pub(super) fn sync_pip_playback(shared: &Arc<Shared>, only_if_active: bool) {
                         }
                     }
                 }
+            }
+            let next_buffering = c.playing() && !c.failed() && !c.ended() && av_buffering;
+            if c.buffering != next_buffering {
+                c.buffering = next_buffering;
+                c.generation = c.generation.wrapping_add(1);
+                changed = true;
             }
             changed
         } else {

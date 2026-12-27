@@ -388,9 +388,18 @@ pub(crate) struct Control {
     /// frame pull. Cleared on `pause`, `step`, failure, release, parking, or end.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) play_pending_focus_sync: bool,
-    /// Set on Android while active playback is stalled waiting for source bytes with no buffered
-    /// output left to play. Cleared on pause, step, end, failure, release, or parking.
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    /// Set on Android, macOS, and iOS while active playback is waiting for source bytes or item
+    /// loading before playback can advance. Cleared on pause, step, end, failure, release, or
+    /// parking.
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            test
+        )),
+        allow(dead_code)
+    )]
     pub(crate) buffering: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
