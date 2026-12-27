@@ -80,12 +80,12 @@ const TEX_OFFSET_ALIGN: u64 = 512;
 /// on `wasm32` (where `rune_gpu::Buffer` is `!Send` and `on_submitted_work_done` still requires `Send`),
 /// while `map_buffer_on_submit` callbacks never retain `Inner` or its `rune_gpu::Device`.
 pub(crate) struct ReturnedQueue {
-    chunks: Mutex<Option<Vec<Chunk>>>,
+    chunks: Mutex<Option<trim::ReturnedState>>,
 }
 
 impl Default for ReturnedQueue {
     fn default() -> Self {
-        Self { chunks: Mutex::new(Some(Vec::new())) }
+        Self { chunks: Mutex::new(Some(trim::ReturnedState::default())) }
     }
 }
 
@@ -259,7 +259,7 @@ impl KeepGen {
 /// Hands a chunk back when the GPU has finished copying out of it. Dropped without that (its
 /// encoder was dropped unsubmitted, or the device was lost), it counts a lost chunk.
 struct Return {
-    chunk: Option<Chunk>,
+    ticket: Option<u64>,
     atomics: Arc<StagingAtomics>,
     returned: Arc<ReturnedQueue>,
     track_oversized_in_flight: bool,
@@ -284,7 +284,10 @@ impl Drop for Return {
         if self.track_oversized_in_flight {
             self.atomics.oversized_in_flight.fetch_sub(1, Ordering::AcqRel);
         }
-        if self.chunk.is_some() { self.atomics.lost.fetch_add(1, Ordering::Relaxed); }
+        if let Some(id) = self.ticket.take() {
+            drop(self.returned.take_in_flight(id));
+            self.atomics.lost.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -476,16 +479,7 @@ impl Staging {
                 .saturating_mul(std::mem::size_of::<rune_gpu::Texture>());
             chunks.saturating_add(pending).saturating_add(recorded_textures)
         };
-        let returned = self
-            .shared
-            .returned
-            .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or(0, |v| {
-                v.capacity().saturating_mul(std::mem::size_of::<Chunk>())
-            });
+        let returned = self.shared.returned.heap_bytes();
         std::mem::size_of::<StagingShared>()
             .saturating_add(std::mem::size_of::<StagingAtomics>())
             .saturating_add(std::mem::size_of::<ReturnedQueue>())
@@ -737,8 +731,9 @@ impl Inner {
                 None
             };
             let buffer = chunk.buffer.clone();
+            let ticket = returned.park_in_flight(chunk, retired);
             let mut back = Return {
-                chunk: Some(chunk),
+                ticket,
                 atomics: Arc::clone(atomics),
                 returned: Arc::clone(returned),
                 track_oversized_in_flight: is_oversized,
@@ -747,12 +742,8 @@ impl Inner {
             };
             encoder.map_buffer_on_submit(&buffer, rune_gpu::MapMode::Write, .., move |mapped| {
                 let done_size = back.finish_in_flight();
-                if mapped.is_ok()
-                    && let Some(chunk) = back.chunk.take()
-                    && back.keep.is_none_or(|k| k.is_live(&back.atomics))
-                {
-                    let dropped = back.returned.push(&back.atomics, chunk, done_size, back.keep);
-                    drop(dropped);
+                if mapped.is_ok() && let Some(id) = back.ticket.take() {
+                    drop(back.returned.complete_in_flight(&back.atomics, id, done_size, back.keep));
                 }
             });
         }

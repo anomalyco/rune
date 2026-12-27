@@ -14,8 +14,18 @@ fn release(atomics: &StagingAtomics, chunks: &[Chunk]) {
     atomics.counters.returned_chunks.fetch_sub(chunks.len(), Ordering::Relaxed);
 }
 
+/// Open state of [`ReturnedQueue`], owning both returned chunks and in-flight recyclable chunks
+/// so `map_buffer_on_submit` callbacks capture only a `u64` ticket and never retain a
+/// `rune_gpu::Buffer` (or its backing GPU device) past `StagingShared::drop`.
+#[derive(Default)]
+pub(crate) struct ReturnedState {
+    chunks: Vec<Chunk>,
+    in_flight: Vec<(u64, Chunk)>,
+    next_id: u64,
+}
+
 impl ReturnedQueue {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<Chunk>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<ReturnedState>> {
         self.chunks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -35,8 +45,64 @@ impl ReturnedQueue {
         atomics.oversized_gen.fetch_add(1, Ordering::Release);
     }
 
+    /// Parks a recyclable chunk while its `map_buffer_on_submit` callback is in flight, returning
+    /// its ticket ID (or pushing `chunk` onto `retired` to drop outside the lock if closed).
+    pub(crate) fn park_in_flight(&self, chunk: Chunk, retired: &mut Vec<Chunk>) -> Option<u64> {
+        let mut q = self.lock();
+        let Some(st) = q.as_mut() else {
+            retired.push(chunk);
+            return None;
+        };
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1);
+        st.in_flight.push((id, chunk));
+        Some(id)
+    }
+
+    /// Moves a completed in-flight chunk into the returned queue when `keep` is still live, or
+    /// returns `Some(chunk)` to drop outside the lock if invalidated.
+    pub(crate) fn complete_in_flight(
+        &self,
+        atomics: &StagingAtomics,
+        id: u64,
+        done_size: u64,
+        keep: Option<KeepGen>,
+    ) -> Option<Chunk> {
+        let mut q = self.lock();
+        let st = q.as_mut()?;
+        let pos = st.in_flight.iter().position(|(k, _)| *k == id)?;
+        let (_, chunk) = st.in_flight.swap_remove(pos);
+        if keep.is_some_and(|k| !k.is_live(atomics)) {
+            return Some(chunk);
+        }
+        st.chunks.push(chunk);
+        atomics.counters.returned_bytes.fetch_add(done_size, Ordering::Relaxed);
+        atomics.counters.returned_chunks.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Removes an uncompleted in-flight chunk (dropped encoder or failed map) so the caller can
+    /// drop it outside the lock.
+    pub(crate) fn take_in_flight(&self, id: u64) -> Option<Chunk> {
+        let mut q = self.lock();
+        let st = q.as_mut()?;
+        let pos = st.in_flight.iter().position(|(k, _)| *k == id)?;
+        Some(st.in_flight.swap_remove(pos).1)
+    }
+
+    /// Heap capacity in bytes held by the returned and in-flight chunk vectors.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.lock().as_ref().map_or(0, |st| {
+            let returned = st.chunks.capacity().saturating_mul(std::mem::size_of::<Chunk>());
+            let in_flight =
+                st.in_flight.capacity().saturating_mul(std::mem::size_of::<(u64, Chunk)>());
+            returned.saturating_add(in_flight)
+        })
+    }
+
     /// Enqueues a returning chunk if the queue is still open and `keep` is still live under the
     /// returned lock, returning `Some(chunk)` to drop outside the lock otherwise.
+    #[cfg(test)]
     pub(crate) fn push(
         &self,
         atomics: &StagingAtomics,
@@ -48,10 +114,10 @@ impl ReturnedQueue {
         if keep.is_some_and(|k| !k.is_live(atomics)) {
             return Some(chunk);
         }
-        let Some(chunks) = q.as_mut() else {
+        let Some(st) = q.as_mut() else {
             return Some(chunk);
         };
-        chunks.push(chunk);
+        st.chunks.push(chunk);
         atomics.counters.returned_bytes.fetch_add(done_size, Ordering::Relaxed);
         atomics.counters.returned_chunks.fetch_add(1, Ordering::Relaxed);
         None
@@ -62,30 +128,32 @@ impl ReturnedQueue {
     pub(crate) fn take(&self, atomics: &StagingAtomics, out: &mut Vec<Chunk>) {
         out.clear();
         let mut q = self.lock();
-        let Some(chunks) = q.as_mut() else {
+        let Some(st) = q.as_mut() else {
             return;
         };
-        if chunks.is_empty() {
+        if st.chunks.is_empty() {
             return;
         }
-        std::mem::swap(chunks, out);
+        std::mem::swap(&mut st.chunks, out);
         release(atomics, out);
     }
 
-    /// Closes the returned queue on teardown and returns queued chunks to drop outside the lock.
+    /// Closes the returned queue on teardown and returns queued and in-flight chunks to drop
+    /// outside the lock.
     pub(crate) fn close(&self, atomics: &StagingAtomics) -> Vec<Chunk> {
         let mut q = self.lock();
-        let Some(chunks) = q.take() else {
+        let Some(mut st) = q.take() else {
             return Vec::new();
         };
-        release(atomics, &chunks);
-        chunks
+        release(atomics, &st.chunks);
+        st.chunks.extend(st.in_flight.into_iter().map(|(_, chunk)| chunk));
+        st.chunks
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         let q = self.lock();
-        q.as_ref().is_none_or(Vec::is_empty)
+        q.as_ref().is_none_or(|st| st.chunks.is_empty())
     }
 }
 

@@ -446,7 +446,11 @@ module.exports = {
         assert_eq!(st.get("dl").as_i64(), Some(2), "budget {budget:?}");
         assert_eq!(st.get("later").as_i64(), Some(0), "budget {budget:?}");
 
-        rt.frame(0.25);
+        // Poll directly at 10.25 instead of `rt.frame(0.25)`: headless `Runtime::frame` sub-steps
+        // a coarse delta every `TIMER_FRAME` (~16.7 ms) when a 0-delay wake is already due.
+        rt.update(|s, tx| {
+            assert!(s.poll(10.25, tx), "budget {budget:?}");
+        });
         let st = rt.state.query("state", []).expect("state poll 3");
         assert_eq!(st.get("iv").as_i64(), Some(3), "budget {budget:?}");
         assert_eq!(st.get("to").as_i64(), Some(3), "budget {budget:?}");
