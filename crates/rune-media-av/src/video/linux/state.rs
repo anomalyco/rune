@@ -69,6 +69,7 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 }
 
 /// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
+#[cfg_attr(not(test), allow(dead_code))]
 #[cold]
 #[inline(never)]
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {

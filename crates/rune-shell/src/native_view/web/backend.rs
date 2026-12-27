@@ -155,9 +155,9 @@ impl Backend {
             return;
         };
         if passes_scroll {
-            let _ = clip.set_attribute("data-rune-passes-scroll", "");
+            clip.set_attribute("data-rune-passes-scroll", "").ok();
         } else {
-            let _ = clip.remove_attribute("data-rune-passes-scroll");
+            clip.remove_attribute("data-rune-passes-scroll").ok();
         }
     }
 
