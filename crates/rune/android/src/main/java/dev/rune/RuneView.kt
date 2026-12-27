@@ -157,6 +157,8 @@ open class RuneView @JvmOverloads constructor(
     private var lastNetworkStatusKey: Int = -1
     private var lastNetworkPathKey: String? = null
     private var contrastChangeListener: Any? = null
+    private var touchExplorationStateChangeListener:
+        AccessibilityManager.TouchExplorationStateChangeListener? = null
     private val activeImeAnimations: MutableSet<Any> =
         Collections.newSetFromMap(IdentityHashMap())
     private var imeAnimationPrepared = false
@@ -1224,12 +1226,24 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
-    private fun syncSystemAccessibility(uiContrastOverride: Float? = null) {
-        if (detached) return
+    private fun readTouchExplorationEnabled(): Boolean {
+        return try {
+            accessibilityManager?.isTouchExplorationEnabled == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun syncSystemAccessibility(
+        uiContrastOverride: Float? = null,
+        touchExplorationOverride: Boolean? = null,
+    ) {
+        if (detached || destroyed) return
         val animatorScale = readAnimatorDurationScale()
         val animatorsEnabled = readAnimatorsEnabled()
         val highTextContrast = readHighTextContrastEnabled()
         val uiContrast = uiContrastOverride ?: readUiModeContrast()
+        val touchExploration = touchExplorationOverride ?: readTouchExplorationEnabled()
         nativeSystemAccessibility(
             animatorScale != null,
             animatorScale ?: 1.0f,
@@ -1238,6 +1252,7 @@ open class RuneView @JvmOverloads constructor(
             highTextContrast,
             uiContrast != null,
             uiContrast ?: 0.0f,
+            touchExploration,
         )
     }
 
@@ -1423,6 +1438,28 @@ open class RuneView @JvmOverloads constructor(
                 }
             }
         }
+        if (touchExplorationStateChangeListener == null) {
+            val am = accessibilityManager
+            if (am != null) {
+                val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        syncSystemAccessibility(touchExplorationOverride = enabled)
+                    } else {
+                        mainHandler.post {
+                            if (!detached && !destroyed) {
+                                syncSystemAccessibility()
+                            }
+                        }
+                    }
+                }
+                try {
+                    am.addTouchExplorationStateChangeListener(listener)
+                    touchExplorationStateChangeListener = listener
+                } catch (_: Throwable) {
+                    // Ignore AccessibilityManager environments that refuse listeners.
+                }
+            }
+        }
     }
 
     private fun unregisterAccessibilityObservers() {
@@ -1447,6 +1484,15 @@ open class RuneView @JvmOverloads constructor(
                         // Ignore teardown races.
                     }
                 }
+            }
+        }
+        val touchExplorationListener = touchExplorationStateChangeListener
+        touchExplorationStateChangeListener = null
+        if (touchExplorationListener != null) {
+            try {
+                accessibilityManager?.removeTouchExplorationStateChangeListener(touchExplorationListener)
+            } catch (_: Throwable) {
+                // Ignore teardown races.
             }
         }
     }
@@ -3304,6 +3350,7 @@ open class RuneView @JvmOverloads constructor(
         highTextContrast: Boolean,
         hasUiContrast: Boolean,
         uiContrast: Float,
+        touchExplorationEnabled: Boolean,
     )
     private external fun nativeTextScale(fontScale: Float)
     private external fun nativeSetLocales(languageTags: String)

@@ -522,30 +522,47 @@ fn android_reduced_motion_and_increased_contrast_cache_toggle_and_reset() {
         fn drop(&mut self) {
             set_android_reduced_motion(false);
             set_android_increased_contrast(false);
+            set_android_screen_reader(false);
         }
     }
     let _reset = ResetGuard;
 
     set_android_reduced_motion(false);
     set_android_increased_contrast(false);
+    set_android_screen_reader(false);
     assert!(!read_android_reduced_motion());
     assert!(!read_android_increased_contrast());
+    assert!(!read_android_screen_reader());
 
     set_android_reduced_motion(true);
     assert!(read_android_reduced_motion());
     assert!(!read_android_increased_contrast());
+    assert!(!read_android_screen_reader());
 
     set_android_increased_contrast(true);
     assert!(read_android_reduced_motion());
     assert!(read_android_increased_contrast());
+    assert!(!read_android_screen_reader());
+
+    set_android_screen_reader(true);
+    assert!(read_android_reduced_motion());
+    assert!(read_android_increased_contrast());
+    assert!(read_android_screen_reader());
 
     set_android_reduced_motion(false);
     assert!(!read_android_reduced_motion());
     assert!(read_android_increased_contrast());
+    assert!(read_android_screen_reader());
 
     set_android_increased_contrast(false);
     assert!(!read_android_reduced_motion());
     assert!(!read_android_increased_contrast());
+    assert!(read_android_screen_reader());
+
+    set_android_screen_reader(false);
+    assert!(!read_android_reduced_motion());
+    assert!(!read_android_increased_contrast());
+    assert!(!read_android_screen_reader());
 }
 
 #[test]

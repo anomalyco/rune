@@ -189,6 +189,11 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_screen_reader(&mut self, active: bool) {
+        self.env.screen_reader = active;
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_text_scale(&mut self, scale: f32) {
         self.env.text_scale = super::machine::sanitize_text_scale(scale);
         self.sync_top_env();

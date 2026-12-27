@@ -319,6 +319,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetReducedTransparency(reduced) => host.stack.set_reduced_transparency(reduced),
                 Effect::SetReducedMotion(reduced) => host.stack.set_reduced_motion(reduced),
                 Effect::SetIncreasedContrast(increased) => host.stack.set_increased_contrast(increased),
+                Effect::SetScreenReader(active) => host.stack.set_screen_reader(active),
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
                 Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
