@@ -173,6 +173,8 @@ pub struct TextSystem {
     tabular: layout::tabular::TabularCache,
     /// Zero-`Weak` 2-slot cache for incremental single-paragraph shaping and line breaking.
     incremental_edit: layout::shape::incremental::IncrementalEditCache,
+    /// Zero-`Weak` 2-slot cache for incremental tail-shaping of streamed styled paragraphs.
+    stream_append: layout::shape::append::StreamAppendCache,
     runs: Cache<Rc<RunLayout>>,
     generation: u32,
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale

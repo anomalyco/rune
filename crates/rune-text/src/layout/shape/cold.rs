@@ -108,6 +108,13 @@ impl TextSystem {
         ) {
             return l;
         }
+        if let Some(l) = self.try_layout_stream_append(
+            spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
+            allow_keyboard_route, byte_order, base, has_indented_blocks, fit, pretty,
+            cache, no_inline_extras, plain_single, shape_key, key, g, scratch, prev_hint,
+        ) {
+            return l;
+        }
         let scan = prepare::TextScanFlags::scan(text);
         if scan.is_ascii_or_ui_punct
             && !scan.has_ctrl
@@ -437,6 +444,12 @@ impl TextSystem {
             self.record_incremental_slot(
                 spec, scale, max_width, keep, stamp_id, base, byte_order,
                 no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, owned_span, cert,
+            );
+        }
+        if !pretty && !fit && !has_indented_blocks && no_inline_extras {
+            self.record_stream_append_slot(
+                spec, scan, scale, max_width, keep, stamp_id, base, byte_order,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished,
             );
         }
         finished

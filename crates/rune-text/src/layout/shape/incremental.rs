@@ -133,7 +133,7 @@ impl IncrementalConfigKey {
     }
 
     #[inline]
-    fn heap_bytes(&self) -> usize {
+    pub(super) fn heap_bytes(&self) -> usize {
         std::mem::size_of_val(&*self.element_features)
     }
 }
@@ -302,7 +302,7 @@ fn tight_edit_bounds(
 }
 
 #[inline]
-fn build_incremental_break_params(
+pub(super) fn build_incremental_break_params(
     shaped: &crate::engine::ShapedParagraph,
     text: &str,
     spec: &TextInput<'_>,
@@ -760,6 +760,7 @@ impl TextSystem {
             if hit || slot.same_commit_diff.is_some_and(|s| s.prev_definite_key == old_key || s.prev_definite_layout_id == old_id) { slot.same_commit_diff = None; }
             if eligible && old_id != 0 && new_id != 0 && slot.layout_id == old_id { slot.last_key = new_key; slot.layout_id = new_id; slot.top2_width = None; }
         }
+        self.stream_append.rebind_moved(old_key, old_id, new_key, new_id, eligible);
     }
 
     /// Rebinds any [`IncrementalEditCache`] slot referencing `old` to `new` after a fractional-`y`
@@ -772,6 +773,7 @@ impl TextSystem {
                 scd.prev_definite_layout_id = new;
             }
         }
+        self.stream_append.rebind_layout_id(old, new);
     }
 }
 

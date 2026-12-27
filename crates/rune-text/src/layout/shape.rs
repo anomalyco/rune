@@ -661,6 +661,13 @@ impl TextSystem {
             self.try_rebreak_incremental_same_commit(
                 g, shape_key, spec, scale, max_width, align, &shaped, target,
             )
+            .map(|r| (false, r))
+            .or_else(|| {
+                self.try_rebreak_append_same_commit(
+                    g, shape_key, spec, scale, max_width, align, &shaped, target,
+                )
+                .map(|r| (true, r))
+            })
         } else {
             None
         };
@@ -689,8 +696,12 @@ impl TextSystem {
             drop(shaped);
         }
         let new_id = crate::layout::id::stamp(&l);
-        if let Some((slot_idx, top2)) = same_commit_rebreak {
-            self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+        if let Some((is_append, (slot_idx, top2))) = same_commit_rebreak {
+            if is_append {
+                self.finish_append_same_commit_rebreak(slot_idx, key, new_id, top2);
+            } else {
+                self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+            }
         } else if let Some((old_key, Some(old_id))) = removed {
             self.rebind_moved_rebreak(old_key, old_id, key, new_id, eligible_for_rebreak);
         }
@@ -723,6 +734,7 @@ impl TextSystem {
     }
 }
 
+pub(crate) mod append;
 mod cold;
 pub(crate) mod compose;
 pub(crate) mod incremental;
