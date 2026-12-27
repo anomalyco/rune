@@ -40,6 +40,7 @@ mod id_pruning;
 mod inline_box;
 mod input_clipboard;
 mod input_ctrl_insert;
+mod input_shift_delete;
 mod instant_entrances;
 mod lang;
 mod layout_hover;

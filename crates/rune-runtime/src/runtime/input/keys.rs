@@ -398,17 +398,15 @@ impl RuntimeCore {
         {
             return true;
         }
+        let edit_cmd = ev.edit_command_on(key_platform);
         let input_handles = if cmd_dispatch == CommandDispatch::SuppressText
-            || (ext_mod && matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)))
+            || (ext_mod && (matches!(&ev.key, crate::edit::Key::Text(_) | crate::edit::Key::Command(_)) || edit_cmd.is_some()))
         {
             false
         } else if !ext_mod && ev.control_binding_on(key_platform).is_some() {
             true
-        } else if !ext_mod
-            && (matches!(&ev.key, crate::edit::Key::Command(_))
-                || (matches!(&ev.key, crate::edit::Key::Text(_)) && ev.edit_command_on(key_platform).is_some()))
-        {
-            match ev.edit_command_on(key_platform) {
+        } else if !ext_mod && (matches!(&ev.key, crate::edit::Key::Command(_)) || edit_cmd.is_some()) {
+            match edit_cmd {
                 Some('a') => true,
                 Some('z') => !read_only,
                 Some('y') => !read_only && !mac,
