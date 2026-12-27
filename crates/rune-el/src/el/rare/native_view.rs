@@ -129,6 +129,13 @@ impl El {
     /// on iOS), leaving restores first responder to Rune's view, and tabbing past the hosted
     /// view's first/last key view advances back into Rune's Tab order.
     ///
+    /// On Linux/Wayland, core `wl_subsurface` cannot clip child surfaces, so partially clipped
+    /// hosts unmap by default; embedders that crop their own buffer or `wp_viewport` from
+    /// `NativeViewDraw::{rect, clip}` can call `NativeView::set_self_clipped(true)` to stay
+    /// mapped at the visible clip origin with a clip-sized input region. Toolkits that open their
+    /// own private `wl_display` (such as GTK and WebKitGTK) cannot attach to Rune's shared
+    /// Wayland surface and require X11/XWayland.
+    ///
     /// On unsupported targets (such as Android) and in headless runs, the element lays out
     /// normally, draws its own fill and border, and reports its placement through
     /// [`Runtime::native_views`](crate::Runtime::native_views).

@@ -25,10 +25,6 @@ const MAX_COORD_PX: f32 = 1_000_000.0;
 /// misclipping.
 #[doc(hidden)] pub const MAX_SHAPE_RECTS: usize = 1024;
 
-/// Edge tolerance in physical pixels when checking whether a clip rect cuts into a draw rect on
-/// Wayland (avoids hiding on sub-half-pixel float rounding noise).
-const PARTIAL_CLIP_EPS: f32 = 0.5;
-
 /// Active Linux display backend backing an attached [`NativeView`](super::super::NativeView) slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
@@ -343,7 +339,7 @@ impl X11SlotDiff {
 }
 
 #[inline]
-fn sanitize_px(v: f32) -> f32 {
+pub(super) fn sanitize_px(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-MAX_COORD_PX, MAX_COORD_PX) } else { 0.0 }
 }
 
@@ -658,129 +654,7 @@ pub(super) fn edge_rounded_rect(r: [f32; 4]) -> X11Rect {
         .collect()
 }
 
-/// Why a Wayland `wl_subsurface` slot must stay hidden (unmapped) for a frame rather than
-/// misclipping or leaking input above Rune content.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)] pub enum WaylandHideReason {
-    /// Element bounds collapsed to zero or non-finite area.
-    EmptyRect,
-    /// Enclosing scroll view, clipping ancestor, or window edge clips into the element.
-    /// Core `wl_subsurface` cannot clip child buffers without attaching a conflicting
-    /// `wp_viewport`, so Rune hides rather than bleeding pixels past the clip rect.
-    PartiallyClipped,
-    /// One or more non-modal Rune occluders intersect the element. Core `wl_subsurface` has no
-    /// cutout mask primitive, so Rune hides rather than drawing above Rune's overlay.
-    Occluded,
-}
-
-/// Last-applied Wayland surface-local logical state for one visible hosted `wl_subsurface`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)] pub struct WaylandAppliedState {
-    #[doc(hidden)] pub view_id: NativeViewId,
-    /// Surface-local logical X coordinate passed to `wl_subsurface.set_position`.
-    #[doc(hidden)] pub x: i32,
-    /// Surface-local logical Y coordinate passed to `wl_subsurface.set_position`.
-    #[doc(hidden)] pub y: i32,
-    /// Logical width in surface coordinates (advisory / change-detection only; Rune never
-    /// attaches a `wp_viewport` to the embedder's `wl_surface`).
-    #[doc(hidden)] pub w: i32,
-    /// Logical height in surface coordinates.
-    #[doc(hidden)] pub h: i32,
-    /// `true` for normal input (`set_input_region(None)`), `false` for `El::inert` (empty
-    /// `wl_region` so pointer input passes through to Rune).
-    #[doc(hidden)] pub hit_enabled: bool,
-}
-
-/// Per-slot Wayland presentation decision for one frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)] pub enum WaylandSlotPlan {
-    Visible(WaylandAppliedState),
-    Hidden(#[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))] WaylandHideReason),
-}
-
-/// Whether `clip` trims any edge of `rect` by more than [`PARTIAL_CLIP_EPS`] physical pixels.
-#[inline]
-#[doc(hidden)] pub fn is_partially_clipped(rect: [f32; 4], clip: Option<[f32; 4]>) -> bool {
-    let Some(c) = clip else {
-        return false;
-    };
-    if !rect.iter().all(|v| v.is_finite()) || !c.iter().all(|v| v.is_finite()) {
-        return true;
-    }
-    c[0] > rect[0] + PARTIAL_CLIP_EPS
-        || c[1] > rect[1] + PARTIAL_CLIP_EPS
-        || (c[0] + c[2]) < (rect[0] + rect[2]) - PARTIAL_CLIP_EPS
-        || (c[1] + c[3]) < (rect[1] + rect[3]) - PARTIAL_CLIP_EPS
-}
-
-/// Whether any non-modal occluder in `occluders` intersects `rect` with positive physical area.
-#[inline]
-#[doc(hidden)] pub fn has_intersecting_occluder(rect: [f32; 4], occluders: &[Occluder]) -> bool {
-    if !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
-        return false;
-    }
-    let rx0 = rect[0];
-    let ry0 = rect[1];
-    let rx1 = rect[0] + rect[2];
-    let ry1 = rect[1] + rect[3];
-    occluders.iter().any(|occ| {
-        if !occ.rect.iter().all(|v| v.is_finite()) || occ.rect[2] <= 0.0 || occ.rect[3] <= 0.0 {
-            return false;
-        }
-        let ox0 = occ.rect[0];
-        let oy0 = occ.rect[1];
-        let ox1 = occ.rect[0] + occ.rect[2];
-        let oy1 = occ.rect[1] + occ.rect[3];
-        ox1 > rx0 && oy1 > ry0 && ox0 < rx1 && oy0 < ry1
-    })
-}
-
-/// Plans Wayland `wl_subsurface` visibility, logical surface position, and `El::inert` input
-/// gating for one [`NativeViewDraw`].
-#[doc(hidden)] pub fn plan_wayland_slot(draw: &NativeViewDraw, scale: f32) -> WaylandSlotPlan {
-    if !draw.rect.iter().all(|v| v.is_finite()) || draw.rect[2] <= 0.0 || draw.rect[3] <= 0.0 {
-        return WaylandSlotPlan::Hidden(WaylandHideReason::EmptyRect);
-    }
-    if is_partially_clipped(draw.rect, draw.clip) {
-        return WaylandSlotPlan::Hidden(WaylandHideReason::PartiallyClipped);
-    }
-    if has_intersecting_occluder(draw.rect, &draw.occluders) {
-        return WaylandSlotPlan::Hidden(WaylandHideReason::Occluded);
-    }
-    let (rect_pt, _, _) = draw.points(scale);
-    let x = sanitize_px(rect_pt[0] as f32).round() as i32;
-    let y = sanitize_px(rect_pt[1] as f32).round() as i32;
-    let w = sanitize_px(rect_pt[2] as f32).round() as i32;
-    let h = sanitize_px(rect_pt[3] as f32).round() as i32;
-    if w <= 0 || h <= 0 {
-        return WaylandSlotPlan::Hidden(WaylandHideReason::EmptyRect);
-    }
-    WaylandSlotPlan::Visible(WaylandAppliedState {
-        view_id: draw.view_id,
-        x,
-        y,
-        w,
-        h,
-        hit_enabled: !draw.inert,
-    })
-}
-
-/// Whether `shown` (currently mapped Wayland subsurfaces in back-to-front paint order) exactly
-/// matches `draws` at `scale`.
-#[doc(hidden)] pub fn shown_matches_wayland_draws(
-    shown: &[WaylandAppliedState],
-    draws: &[NativeViewDraw],
-    scale: f32,
-) -> bool {
-    let winners = dedup_last_indices(draws);
-    let mut visible_count = 0usize;
-    for idx in winners {
-        if let WaylandSlotPlan::Visible(state) = plan_wayland_slot(&draws[idx], scale) {
-            if shown.get(visible_count) != Some(&state) {
-                return false;
-            }
-            visible_count += 1;
-        }
-    }
-    visible_count == shown.len()
-}
+#[doc(hidden)] pub use super::wayland_plan::{
+    WaylandAppliedState, WaylandHideReason, WaylandSlotPlan, has_intersecting_occluder,
+    is_partially_clipped, plan_wayland_slot, shown_matches_wayland_draws,
+};
