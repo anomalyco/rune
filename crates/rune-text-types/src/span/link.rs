@@ -1,5 +1,6 @@
 //! Pressable inline link byte ranges ([`Link`]) and state overrides ([`LinkPaint`]).
 
+use super::decoration::TextDecoration;
 use rune_core::color::Color;
 
 /// A pressable byte range of a text element: a link, an @mention, a file chip. Attach with
@@ -96,9 +97,20 @@ impl Link {
     }
 }
 
-/// A link's look in one state, painted over its resting span style without reshaping. Unset
-/// parts keep the span's own.
+/// Paint-only line-decoration override carried by [`LinkPaint`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinkDecoration {
+    /// Remove all resting line decorations over the range while the state holds.
+    Clear,
+    /// Replace all resting line decorations over the range with this decoration (whose own byte
+    /// range is ignored in favour of the link or hovered span range).
+    Replace(TextDecoration),
+}
+
+/// A link's (or `El::span_hover` range's) look in one state, painted over its resting span style
+/// without reshaping. Unset parts keep the span's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct LinkPaint {
     #[doc(hidden)]
     pub color: Option<Color>,
@@ -108,6 +120,7 @@ pub struct LinkPaint {
     pub ring: Option<(Color, f32)>,
     #[doc(hidden)]
     pub underline: Option<Color>,
+    decoration: Option<LinkDecoration>,
 }
 
 impl LinkPaint {
@@ -129,12 +142,48 @@ impl LinkPaint {
         self.ring = (width > 0.0 && width.is_finite()).then_some((c, width));
         self
     }
+    /// A solid underline in `c`, recolouring a matching resting `Span::underline` while leaving
+    /// separate `El::text_decoration` and double-line decorations intact. Use
+    /// [`Self::decoration`] to replace all resting line decorations over the range.
     pub fn underline(mut self, c: Color) -> Self {
         self.underline = Some(c);
+        self.decoration = None;
+        self
+    }
+    /// Replaces all resting line decorations (`Span::underline`, strikes, overlines, double lines,
+    /// and `El::text_decoration`) over the range with `decoration` while this state holds.
+    ///
+    /// `decoration`'s own byte range is ignored; the link's or hovered span's range is used. When
+    /// `decoration` omits an explicit colour and [`Self::color`] is set, it inherits that colour.
+    pub fn decoration(mut self, decoration: TextDecoration) -> Self {
+        self.decoration = Some(LinkDecoration::Replace(decoration.with_range(0..0)));
+        self.underline = None;
+        self
+    }
+    /// Removes all resting line decorations (`Span::underline`, strikes, overlines, double lines,
+    /// and `El::text_decoration`) over the range while this state holds.
+    pub fn no_decoration(mut self) -> Self {
+        self.decoration = Some(LinkDecoration::Clear);
+        self.underline = None;
         self
     }
     #[doc(hidden)]
+    pub fn replaces_decorations(&self) -> bool {
+        self.decoration.is_some()
+    }
+    #[doc(hidden)]
+    pub fn replacement_decoration(&self) -> Option<TextDecoration> {
+        match self.decoration {
+            Some(LinkDecoration::Replace(d)) => Some(d),
+            _ => None,
+        }
+    }
+    #[doc(hidden)]
     pub fn is_empty(&self) -> bool {
-        self.color.is_none() && self.bg.is_none() && self.ring.is_none() && self.underline.is_none()
+        self.color.is_none()
+            && self.bg.is_none()
+            && self.ring.is_none()
+            && self.underline.is_none()
+            && self.decoration.is_none()
     }
 }

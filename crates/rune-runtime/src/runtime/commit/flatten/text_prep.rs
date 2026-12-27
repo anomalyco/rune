@@ -20,6 +20,8 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has inline `.link(..)` spans")
     } else if !t.cold.helps.is_empty() {
         Some("it has `.text_help(..)` ranges")
+    } else if !t.cold.span_hovers.is_empty() {
+        Some("it has `.span_hover(..)` ranges")
     } else if !t.cold.pills.is_empty() {
         Some("it has inline `.pill(..)` chips")
     } else if !t.cold.isolates_slice().is_empty() {

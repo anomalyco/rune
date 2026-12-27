@@ -110,7 +110,38 @@ impl LinkFx {
 
     #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn has_underline(&self, byte: u32) -> bool {
-        self.0.iter().any(|(a, b, p, _, _)| byte >= *a && byte < *b && p.underline.is_some_and(|c| c.a > 0.0))
+        self.0.iter().any(|(a, b, p, _, _)| {
+            byte >= *a
+                && byte < *b
+                && (p.underline.is_some_and(|c| c.a > 0.0)
+                    || p.replacement_decoration().is_some_and(|d| {
+                        d.decoration_line() == crate::text::DecorationLine::Underline
+                            && d.decoration_color().is_none_or(|c| c.a > 0.0)
+                    }))
+        })
+    }
+
+    /// Whether any active paint in this frame replaces or clears resting line decorations.
+    #[inline]
+    #[doc(hidden)] pub fn has_decoration_override(&self) -> bool {
+        self.0.iter().any(|(_, _, p, _, _)| p.replaces_decorations())
+    }
+
+    /// Appends `(start, end, replacement)` in drawn-byte coordinates for every active paint that
+    /// replaces (`Some`) or clears (`None`) resting line decorations.
+    #[doc(hidden)] pub fn collect_decoration_overrides(
+        &self,
+        out: &mut Vec<(u32, u32, Option<crate::text::TextDecoration>)>,
+    ) {
+        for &(a, b, p, _, _) in &self.0 {
+            if a >= b || !p.replaces_decorations() {
+                continue;
+            }
+            let rep = p.replacement_decoration().map(|d| {
+                if d.decoration_color().is_none() { p.color.map_or(d, |c| d.color(c)) } else { d }
+            });
+            out.push((a, b, rep));
+        }
     }
 
     #[doc(hidden)] pub fn decos_piece(&self, piece: &crate::text::Piece<'_>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {

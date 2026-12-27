@@ -180,7 +180,7 @@ impl PaintRec {
     prev_focus_flags: (bool, bool, bool),
     prev_default_ring: Option<NodeId>,
     /// Live nodes whose link hover/press/focus state was active on the previous paint.
-    prev_link_nodes: [Option<NodeId>; 2],
+    prev_link_nodes: [Option<NodeId>; 3],
     /// This paint copies what it can, and records what it paints (Pass 0 when raised/lifted exist).
     #[doc(hidden)] pub on: bool,
     #[doc(hidden)] pub recording: bool,

@@ -17,6 +17,62 @@ impl El {
         }
         self
     }
+    /// Apply a paint-only [`LinkPaint`](crate::text::LinkPaint) to UTF-8 byte `range` while the
+    /// pointer hovers its shaped glyphs, without making the range pressable, focusable, a Tab stop,
+    /// or an accessibility link node.
+    ///
+    /// Unlike [`El::on_hover_offset`], the look updates on pointer enter and leave without
+    /// rebuilding the view or reshaping text, and the text keeps its normal cursor and lets
+    /// primary presses pass through to ancestors. Empty ranges and empty paints are ignored.
+    pub fn span_hover(mut self, range: std::ops::Range<usize>, paint: crate::text::LinkPaint) -> Self {
+        if range.start >= range.end || paint.is_empty() {
+            return self;
+        }
+        crate::el::used::mark_selection();
+        if let Some(t) = &mut self.text {
+            crate::el::TextSpec::ensure_unsealed_isolates(t);
+            let start = range.start.min(u32::MAX as usize) as u32;
+            let end = range.end.min(u32::MAX as usize) as u32;
+            if start < end {
+                t.cold.span_hovers.push((start, end, paint));
+            }
+        }
+        self
+    }
+    /// Appends multiple paint-only hover ranges; see [`El::span_hover`].
+    #[inline]
+    pub fn span_hovers(
+        self,
+        ranges: impl IntoIterator<Item = (std::ops::Range<usize>, crate::text::LinkPaint)>,
+    ) -> Self {
+        let mut iter = ranges.into_iter();
+        self.span_hovers_inner(&mut iter)
+    }
+
+    fn span_hovers_inner(
+        mut self,
+        ranges: &mut dyn Iterator<Item = (std::ops::Range<usize>, crate::text::LinkPaint)>,
+    ) -> Self {
+        let Some(t) = &mut self.text else { return self };
+        let mut marked = false;
+        for (range, paint) in ranges {
+            if range.start >= range.end || paint.is_empty() {
+                continue;
+            }
+            let start = range.start.min(u32::MAX as usize) as u32;
+            let end = range.end.min(u32::MAX as usize) as u32;
+            if start >= end {
+                continue;
+            }
+            if !marked {
+                crate::el::used::mark_selection();
+                crate::el::TextSpec::ensure_unsealed_isolates(t);
+                marked = true;
+            }
+            t.cold.span_hovers.push((start, end, paint));
+        }
+        self
+    }
     /// The pointer's shape over this text's links while the text is [`El::selectable`] (or sets no
     /// cursor of its own): the hand unless this names another, such as [`Cursor::Default`] for a
     /// link that reads as plain text. Selectable text keeps the I-beam for itself, so

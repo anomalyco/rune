@@ -178,7 +178,7 @@ pub(super) fn live_bindings_static_ok(n: &super::Node) -> bool {
 
 /// Marks only nodes whose link hover/press/focus paint is active on the current or previous
 /// frame so idle link-bearing text nodes keep cleanly without poisoning their ancestors.
-#[doc(hidden)] pub fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
+#[doc(hidden)] pub fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 3]) {
     let n = tree.slot_cap();
     for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
         if let Some(i) = tree.slot_of_id(id) && i < n { k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND; }

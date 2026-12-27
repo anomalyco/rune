@@ -572,10 +572,7 @@ macro_rules! stub_voids {
     use crate::runtime::{Node, text_height, text_width, text_x_flow, text_y};
     use crate::text::{PaintedDeco, Piece, TextFlow};
 
-    #[inline]
-    #[doc(hidden)] pub fn link_count(_n: &Node) -> usize {
-        0
-    }
+    #[inline] #[doc(hidden)] pub fn link_count(_n: &Node) -> usize { 0 }
 
     #[derive(Clone, Copy, Default)]
     #[doc(hidden)] pub struct LinkFx;
@@ -585,8 +582,10 @@ macro_rules! stub_voids {
             #[doc(hidden)] pub fn is_empty(&self) -> bool = true;
             #[doc(hidden)] pub fn glyph_color(&self, _byte: u32) -> Option<Color> = None;
             #[doc(hidden)] pub fn has_underline(&self, _byte: u32) -> bool = false;
+            #[doc(hidden)] pub fn has_decoration_override(&self) -> bool = false;
         }
         stub_voids! {
+            #[doc(hidden)] pub fn collect_decoration_overrides(&self, _out: &mut Vec<(u32, u32, Option<crate::text::TextDecoration>)>);
             #[doc(hidden)] pub fn decos_piece(&self, _p: &Piece<'_>, _len: usize, _s: f32, _o: [f32; 2], _out: &mut Vec<PaintedDeco>);
         }
     }

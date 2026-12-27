@@ -199,6 +199,13 @@ impl RuntimeCore {
         } else {
             h.write_u8(0);
         }
+        if let Some((id, span)) = self.hovered_span_hover() {
+            h.write_u8(1);
+            h.write_u64(id.0);
+            span.hash(&mut h);
+        } else {
+            h.write_u8(0);
+        }
         self.pointer.hash_help_paint_state(&mut h);
         self.edit.link_focus().hash(&mut h);
         if let Some(dc) = self.edit.text_drag.drop_caret() {

@@ -472,6 +472,43 @@ impl RuntimeCore {
         Some((self.tree.node(i).id, self.link_at(i, x, y).filter(|&k| self.capture_allows_link(path, k))?))
     }
 
+    /// The `El::span_hover` range index of node `i` under window point `(x, y)`.
+    #[doc(hidden)] pub fn span_hover_at(&self, i: usize, x: f32, y: f32) -> Option<usize> {
+        if self.node_disabled(i) { return None; }
+        let spec = self.tree.node(i).text_spec()?;
+        if spec.cold.span_hovers.is_empty() { return None; }
+        self.span_at(i, x, y, 0.0, false, &mut spec.cold.span_hovers.iter().map(|&(s, e, _)| (s, e)))
+    }
+
+    /// Which of node `i`'s `El::span_hover` ranges is currently hovered by the pointer, if any.
+    #[doc(hidden)] pub fn span_hover_state(&self, i: usize) -> Option<usize> {
+        if !self.pointer.hovers() { return None; }
+        let spec = self.tree.node(i).text_spec()?;
+        if spec.cold.span_hovers.is_empty() { return None; }
+        let path = self.tree.node(i).path.as_str();
+        if self.pointer.hover_hit.as_deref() != Some(path) { return None; }
+        if self.hover_captured_path().is_some_and(|cap| cap != path) { return None; }
+        if !self.allowed(i) { return None; }
+        let (x, y) = self.pointer.pos?;
+        self.span_hover_at(i, x, y)
+    }
+
+    /// The text node and `El::span_hover` range index currently hovered by the pointer, if any.
+    #[doc(hidden)] pub fn hovered_span_hover(&self) -> Option<(NodeId, usize)> {
+        if !self.pointer.hovers() { return None; }
+        let (x, y) = self.pointer.pos?;
+        let path = self.pointer.hover_hit.as_deref()?;
+        if self.hover_captured_path().is_some_and(|cap| cap != path) { return None; }
+        let i = self.live_index(path)?;
+        let has = self.tree.node(i).text()
+            .and_then(|t| t.cold.get())
+            .and_then(|c| c.rare.get())
+            .and_then(|r| r.extra.get())
+            .is_some_and(|e| !e.span_hovers.is_empty());
+        if !has || !self.allowed(i) { return None; }
+        Some((self.tree.node(i).id, self.span_hover_at(i, x, y)?))
+    }
+
     /// Link index of node `i` actively pressed by a pending touch contact still over that link.
     fn touch_pressed_link_on(&self, i: usize) -> Option<usize> {
         let path = &self.tree.node(i).path;
@@ -502,14 +539,17 @@ impl RuntimeCore {
         (hovered, pressed, focused)
     }
 
-    /// Up to two live `NodeId`s whose `link_fx` can be non-empty on this frame: the hovered or
-    /// touch-pressed text-with-links node (subsuming any mouse-pressed link, since mouse `pressed`
-    /// requires `hovered`, and mutually exclusive with touch press, since touch clears `hovered`)
-    /// and the keyboard-focused text-with-links node.
-    #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 2] {
+    /// Up to three live `NodeId`s whose `link_fx` can be non-empty on this frame: the hovered or
+    /// touch-pressed text-with-links node, the keyboard-focused text-with-links node, and the
+    /// hovered `El::span_hover` text node (when distinct).
+    #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 3] {
         let link_id = |path: &str| {
             let i = self.tree.index_of_path(path)?;
             self.tree.node(i).text().is_some_and(|t| !t.cold.links.is_empty()).then_some(self.tree.node(i).id)
+        };
+        let span_hover_id = |path: &str| {
+            let i = self.tree.index_of_path(path)?;
+            self.tree.node(i).text().is_some_and(|t| !t.cold.span_hovers.is_empty()).then_some(self.tree.node(i).id)
         };
         let hovered = self.pointer.pos.and(self.pointer.hovered.as_deref()).and_then(link_id);
         let pointer = hovered.or_else(|| {
@@ -520,35 +560,51 @@ impl RuntimeCore {
         let focused = self.edit.link_focus()
             .filter(|_| self.kbd.focus.keyboard())
             .and_then(|_| self.kbd.focus.path())
-            .and_then(link_id);
-        [pointer, focused.filter(|&id| Some(id) != pointer)]
+            .and_then(link_id)
+            .filter(|&id| Some(id) != pointer);
+        let span_hover = self.pointer.pos
+            .filter(|_| self.pointer.hovers())
+            .and(self.pointer.hover_hit.as_deref())
+            .and_then(span_hover_id)
+            .filter(|&id| Some(id) != pointer && Some(id) != focused);
+        [pointer, focused, span_hover]
     }
 
-    /// The paints node `i`'s links show this frame.
+    /// The paints node `i`'s links and `El::span_hover` ranges show this frame.
     #[doc(hidden)] pub fn link_fx(&self, i: usize) -> LinkFx {
-        let Some(spec) = self.tree.node(i).text().filter(|t| !t.cold.links.is_empty()) else { return LinkFx(Vec::new()) };
-        let (hovered, pressed, focused) = self.link_states(i);
+        let Some(spec) = self.tree.node(i).text().filter(|t| !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty()) else { return LinkFx(Vec::new()) };
         let mut fx = Vec::new();
-        for (k, l) in spec.cold.links.iter().enumerate() {
-            let paint = if pressed == Some(k) {
-                l.pressed.unwrap_or(l.hover)
-            } else if hovered == Some(k) {
-                l.hover
-            } else if focused == Some(k) {
-                let p = l.focused.unwrap_or(l.hover);
-                if p.is_empty() {
-                    let ink = spec.spans.color_at(l.start as usize);
-                    LinkPaint::new().underline(ink.unwrap_or(spec.color))
-                } else { p }
-            } else { continue };
-            let (a, b) = drawn(self.tree.node(i), l.start, l.end);
-            let is_pill = spec.cold.pills.iter().any(|p| p.bare.is_none() && p.start == l.start && p.end == l.end);
-            let pad = if is_pill {
-                -1.0
-            } else {
-                spec.spans.iter().find(|sp| sp.start < l.end && sp.end > l.start && sp.bg.is_some()).map_or(2.0, |sp| sp.bg_pad).max(0.0)
-            };
-            fx.push((a, b, paint, pad, !spec.cold.rings.is_empty()));
+        let has_rings = !spec.cold.rings.is_empty();
+        if !spec.cold.links.is_empty() {
+            let (hovered, pressed, focused) = self.link_states(i);
+            for (k, l) in spec.cold.links.iter().enumerate() {
+                let paint = if pressed == Some(k) {
+                    l.pressed.unwrap_or(l.hover)
+                } else if hovered == Some(k) {
+                    l.hover
+                } else if focused == Some(k) {
+                    let p = l.focused.unwrap_or(l.hover);
+                    if p.is_empty() {
+                        let ink = spec.spans.color_at(l.start as usize);
+                        LinkPaint::new().underline(ink.unwrap_or(spec.color))
+                    } else { p }
+                } else { continue };
+                let (a, b) = drawn(self.tree.node(i), l.start, l.end);
+                let is_pill = spec.cold.pills.iter().any(|p| p.bare.is_none() && p.start == l.start && p.end == l.end);
+                let pad = if is_pill {
+                    -1.0
+                } else {
+                    spec.spans.iter().find(|sp| sp.start < l.end && sp.end > l.start && sp.bg.is_some()).map_or(2.0, |sp| sp.bg_pad).max(0.0)
+                };
+                fx.push((a, b, paint, pad, has_rings));
+            }
+        }
+        if let Some(k) = self.span_hover_state(i)
+            && let Some(&(start, end, paint)) = spec.cold.span_hovers.get(k)
+        {
+            let (a, b) = drawn(self.tree.node(i), start, end);
+            let pad = spec.spans.iter().find(|sp| sp.start < end && sp.end > start && sp.bg.is_some()).map_or(2.0, |sp| sp.bg_pad).max(0.0);
+            fx.push((a, b, paint, pad, has_rings));
         }
         LinkFx(fx)
     }

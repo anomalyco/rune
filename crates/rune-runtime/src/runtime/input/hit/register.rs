@@ -32,6 +32,7 @@ impl RuntimeCore {
             || self.is_line_widget_child(i)
             || n.text().and_then(|t| t.cold.get()).is_some_and(|c| {
                 !c.links.is_empty()
+                    || !c.span_hovers.is_empty()
                     || c.on_hover_offset.is_some()
                     || (self.tree.has_text_help && !c.helps.is_empty())
                     || (self.tree.has_icon_help && !c.pills.is_empty())
@@ -64,7 +65,7 @@ impl RuntimeCore {
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
-            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
+            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && !n.inert() && effective_opacity > 0.001 && visible
         {
@@ -113,7 +114,7 @@ impl RuntimeCore {
                 if modal_ok {
                     let full_text_hit = self.tree.node(i)
                         .text()
-                        .is_some_and(|t| t.cold.on_hover_offset.is_some());
+                        .is_some_and(|t| t.cold.on_hover_offset.is_some() || !t.cold.span_hovers.is_empty());
                     if full_text_hit || !self.push_link_hits(i, rect_pt, rect) {
                         self.hit.push_hit(node_id, rect);
                     }

@@ -649,7 +649,7 @@ fn multi_paragraph_reveal_remaps_pill_icon_start_and_wrapped_link_decos() {
     fn link_view(src: &String, _: &mut Cx<String>) -> El {
         let mut t = text(src.clone()).key("lnk").w(150.0).wrap().selectable(true).reveal(0.30);
         if let Some(i) = src.find("alpha") {
-            let paint = LinkPaint { color: None, bg: Some(HOVER_BG), underline: Some(HOVER_UL), ring: None };
+            let paint = LinkPaint::new().bg(HOVER_BG).underline(HOVER_UL);
             t = t.link(Link::new(i..src.len(), "wrapped").hover(paint)).on_link(|_: &mut String, _, _| {});
         }
         col().w(180.0).child(t)

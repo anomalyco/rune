@@ -108,6 +108,7 @@ impl std::ops::DerefMut for TextRare {
     /// See [`El::link_cursor`](crate::El::link_cursor).
     #[doc(hidden)] pub link_cursor: Option<crate::el::Cursor>,
     pub helps: Vec<crate::el::TextHelp>,
+    #[doc(hidden)] pub span_hovers: Vec<(u32, u32, crate::text::LinkPaint)>,
     #[doc(hidden)] pub on_link_hover: Option<LinkHoverFn>,
     pub on_link_focus: Option<LinkFocusFn>,
     #[doc(hidden)] pub on_hover_offset: Option<HoverOffsetFn>,
@@ -208,6 +209,7 @@ impl Clone for TextExtra {
             positioned: self.positioned.clone(),
             link_cursor: self.link_cursor,
             helps: self.helps.clone(),
+            span_hovers: self.span_hovers.clone(),
             on_link_hover: self.on_link_hover.clone(),
             on_link_focus: self.on_link_focus.clone(),
             on_hover_offset: self.on_hover_offset.clone(),
@@ -358,7 +360,7 @@ impl Empty for TextExtra {
         source: None, live: None, live_reflow: false,
         #[cfg(debug_assertions)]
         live_source: None,
-        positioned: None, link_cursor: None, helps: Vec::new(),
+        positioned: None, link_cursor: None, helps: Vec::new(), span_hovers: Vec::new(),
         on_link_hover: None, on_link_focus: None, on_hover_offset: None, word_at: None,
         advance_in: None, caret: None, caret_style: None, selection_style: None,
         rings: Vec::new(),
@@ -444,7 +446,7 @@ impl TextExtra {
     /// Retained heap bytes owned by this `TextExtra` box (excluding the enclosing `Rc` header).
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
-            + vec_cap_bytes(&self.helps) + vec_cap_bytes(&self.rings)
+            + vec_cap_bytes(&self.helps) + vec_cap_bytes(&self.span_hovers) + vec_cap_bytes(&self.rings)
             + vec_cap_bytes(&self.line_layouts) + vec_cap_bytes(&self.strikes) + vec_cap_bytes(&self.double_strikes)
             + vec_cap_bytes(&self.double_underlines) + vec_cap_bytes(&self.overlines) + vec_cap_bytes(&self.text_decorations)
             + vec_cap_bytes(&self.span_boxes) + vec_cap_bytes(&self.case_ranges)

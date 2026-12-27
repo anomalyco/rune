@@ -190,7 +190,7 @@ pub(super) fn has_unrecomputable_text_hit(rt: &RuntimeCore, n: &Node, mask: u8) 
     let has_hit = (mask & RANGE_HITS) != 0;
     let has_help = (mask & RANGE_HELP) != 0;
     (!tc.links.is_empty()
-        && ((has_hit && n.input.is_none() && !t.selectable && tc.on_hover_offset.is_none())
+        && ((has_hit && n.input.is_none() && !t.selectable && tc.on_hover_offset.is_none() && tc.span_hovers.is_empty())
             || (has_help && rt.tree.has_link_help && tc.links.iter().any(|l| l.help.is_some()))))
         || (has_help && rt.tree.has_text_help && !tc.helps.is_empty())
         || (has_help
