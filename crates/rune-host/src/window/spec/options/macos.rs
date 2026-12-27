@@ -3,9 +3,43 @@
 use super::MacWindowOptions;
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 use super::{
-    LAUNCHER_PANEL_COLLECTION_BEHAVIOR, OVERLAY_PANEL_COLLECTION_BEHAVIOR,
+    LAUNCHER_PANEL_COLLECTION_BEHAVIOR, OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction,
     sanitize_collection_behavior,
 };
+
+/// Ordered AppKit and Core Animation operations executed for a [`RejoinAction`].
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RejoinStep {
+    OrderOut,
+    ClearBehavior,
+    /// Flush the Core Animation transaction so WindowServer observes the cleared `Default` mask
+    /// instead of coalescing `Default` -> restored mask into a no-op within the same turn.
+    FlushTransaction,
+    RestoreBehavior,
+}
+
+/// Expands a [`RejoinAction`] into the exact ordered steps `presentation::rejoin_spaces` runs.
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub const fn rejoin_spaces_steps(action: RejoinAction) -> &'static [RejoinStep] {
+    match action {
+        RejoinAction::None => &[],
+        RejoinAction::OrderOut => &[RejoinStep::OrderOut],
+        RejoinAction::ResetAllSpaces { order_out: false } => &[
+            RejoinStep::ClearBehavior,
+            RejoinStep::FlushTransaction,
+            RejoinStep::RestoreBehavior,
+        ],
+        RejoinAction::ResetAllSpaces { order_out: true } => &[
+            RejoinStep::OrderOut,
+            RejoinStep::ClearBehavior,
+            RejoinStep::FlushTransaction,
+            RejoinStep::RestoreBehavior,
+        ],
+    }
+}
 
 impl MacWindowOptions {
     /// Sets whether a [`Self::nonactivating_panel`] may take keyboard focus.

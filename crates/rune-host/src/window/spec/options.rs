@@ -700,6 +700,9 @@ const _: () = {
     }
 }
 
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub use macos::{RejoinStep, rejoin_spaces_steps};
+
 /// Normalizes a requested window content aspect ratio `(width, height)`, clearing any
 /// constraint whose width or height is non-positive or non-finite.
 #[doc(hidden)] pub fn sanitize_aspect_ratio(ratio: Option<(f32, f32)>) -> Option<(f32, f32)> {

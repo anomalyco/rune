@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 use rune_objc::app_kit::{NSAnimationContext, NSPanel};
-use rune_objc::{BOOL, RcBlock, Retained, from_objc_bool, msg_send};
+use rune_objc::{RcBlock, Retained};
 use crate::machine::{Attempt, Effects};
 use super::{Panel, set_sharing};
 use super::presence::{Effect, Event, Presence};
@@ -32,7 +32,7 @@ fn carry_out(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, effects: 
     for effect in effects {
         match effect {
             Effect::SetSharing(exclude) => set_sharing(panel, exclude),
-            Effect::RejoinSpaces => rejoin_spaces(panel),
+            Effect::RejoinSpaces => { rejoin_spaces(panel); }
             Effect::OrderIn { clear_alpha } => if !panel.is_visible() {
                 if clear_alpha { panel.set_alpha_value(0.0); }
                 panel.order_front_regardless();
@@ -52,31 +52,38 @@ fn carry_out(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, effects: 
 /// For `CanJoinAllSpaces` panels (overlays and non-launcher floating panels), an
 /// activation-policy change (its Dock icon shown or hidden) can leave the window server
 /// tying the panel to one Space while AppKit still reports the old mask, and setting the
-/// same mask again changes nothing. Clearing to `Default` and restoring the mask forces
-/// the window server to apply it again, ordering out first if the panel is still shown on
-/// another Space.
+/// same mask again changes nothing. Clearing to `Default`, flushing the Core Animation
+/// transaction so the window server does not coalesce both writes into a no-op, and restoring
+/// the mask forces the window server to apply it again, ordering out first if the panel is
+/// still shown on another Space.
 ///
 /// For `MoveToActiveSpace` panels (launchers), a panel still shown on another Space orders
 /// out first so `OrderIn` (`orderFrontRegardless`) moves it onto the active Space; an
 /// already hidden panel needs no mask reset.
-#[allow(unsafe_code)]
-fn rejoin_spaces(panel: &NSPanel) {
-    use crate::window::spec::{RejoinAction, rejoin_spaces_action, sanitize_collection_behavior};
+///
+/// Returns `true` when any rejoin step ran.
+fn rejoin_spaces(panel: &NSPanel) -> bool {
+    use crate::window::spec::options::{
+        RejoinStep, rejoin_spaces_action, rejoin_spaces_steps, sanitize_collection_behavior,
+    };
     use rune_objc::app_kit::NSWindowCollectionBehavior as Behavior;
     let behavior = panel.collection_behavior();
-    // SAFETY: `panel` is a live `NSPanel` on the main thread; `isOnActiveSpace` returns `BOOL`.
-    let on_active: BOOL = unsafe { msg_send![panel, isOnActiveSpace] };
-    let on_active = from_objc_bool(on_active);
-    match rejoin_spaces_action(behavior.0, panel.is_visible(), on_active) {
-        RejoinAction::None => {}
-        RejoinAction::OrderOut => panel.order_out(None),
-        RejoinAction::ResetAllSpaces { order_out } => {
-            if order_out { panel.order_out(None); }
-            let sanitized = Behavior(sanitize_collection_behavior(behavior.0));
-            panel.set_collection_behavior(Behavior::Default);
-            panel.set_collection_behavior(sanitized);
+    let action = rejoin_spaces_action(behavior.0, panel.is_visible(), panel.is_on_active_space());
+    let steps = rejoin_spaces_steps(action);
+    if steps.is_empty() {
+        return false;
+    }
+    for &step in steps {
+        match step {
+            RejoinStep::OrderOut => panel.order_out(None),
+            RejoinStep::ClearBehavior => panel.set_collection_behavior(Behavior::Default),
+            RejoinStep::FlushTransaction => super::flush_present_transaction(),
+            RejoinStep::RestoreBehavior => {
+                panel.set_collection_behavior(Behavior(sanitize_collection_behavior(behavior.0)));
+            }
         }
     }
+    true
 }
 
 /// Animates the panel's alpha to `alpha`, replacing any fade in flight. Over a length, its
@@ -109,6 +116,19 @@ impl Panel {
         self.refresh_monitors();
         self.pointer.observe(&self.panel, self.wake.as_ref());
         carry_out(&self.panel, &self.presence, effects);
+    }
+
+    /// Re-applies Space membership and orders the panel back in when a shown panel is no longer
+    /// on the active Space. Returns `true` when the panel was rejoined; does nothing when the
+    /// panel is hidden, already visible on the active Space, or pinned to a single Space.
+    pub fn rejoin_if_stranded(&self) -> bool {
+        if !self.presence.get().visible() || !rejoin_spaces(&self.panel) {
+            return false;
+        }
+        if !self.panel.is_visible() {
+            self.panel.order_front_regardless();
+        }
+        true
     }
 
     pub fn prewarm(&self) -> Prewarm {
