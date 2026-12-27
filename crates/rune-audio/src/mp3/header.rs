@@ -354,7 +354,9 @@ pub(super) fn find_first_frame(data: &[u8]) -> Result<(usize, FrameHeader), Mp3E
 /// Result of locating the next frame matching the active stream parameters.
 pub(super) enum NextFrame {
     Found(usize, FrameHeader),
-    Truncated,
+    /// A compatible header started at `start`, but its frame extends past `data.len()`.
+    /// Carries the truncated frame's PCM samples per channel.
+    Truncated(u16),
     EndOfStream,
 }
 
@@ -379,7 +381,7 @@ pub(super) fn find_next_frame(
         {
             if pos + hdr.frame_len > data.len() {
                 if pos == start {
-                    return NextFrame::Truncated;
+                    return NextFrame::Truncated(hdr.samples_per_frame());
                 }
                 continue;
             }
@@ -387,6 +389,52 @@ pub(super) fn find_next_frame(
         }
     }
     NextFrame::EndOfStream
+}
+
+/// Estimates PCM samples dropped in an incomplete trailing frame at or after `start` once
+/// [`find_next_frame`] returned [`NextFrame::EndOfStream`], covering 1-3 byte partial sync headers
+/// and truncated compatible frames following non-sync bytes.
+pub(super) fn trailing_truncated_samples(
+    data: &[u8],
+    start: usize,
+    version: MpegVersion,
+    sample_rate: u32,
+    channels: u16,
+    default_samples: u16,
+) -> u16 {
+    let Some(tail) = data.get(start..) else {
+        return 0;
+    };
+    if tail.is_empty() {
+        return 0;
+    }
+    let full_end = if tail.len() >= HEADER_LEN {
+        let last = tail.len() - HEADER_LEN;
+        for pos in 0..=last {
+            if tail[pos] != 0xFF || (tail[pos + 1] & 0xE0) != 0xE0 {
+                continue;
+            }
+            if let Ok(hdr) = parse_frame_header(read_u32_be(tail, pos))
+                && hdr.matches_stream(version, sample_rate, channels)
+                && hdr.frame_len > tail.len() - pos
+            {
+                return hdr.samples_per_frame();
+            }
+        }
+        last + 1
+    } else {
+        0
+    };
+    let rem = &tail[full_end..];
+    if rem
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == 0xFF && rem.get(i + 1).is_none_or(|&n| (n & 0xE0) == 0xE0))
+    {
+        default_samples
+    } else {
+        0
+    }
 }
 
 /// Reflected CRC-16/IBM (polynomial `0xA001`, initial value `0x0000`) used by LAME info tags.

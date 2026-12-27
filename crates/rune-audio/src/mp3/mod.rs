@@ -28,6 +28,7 @@ use core::mem::size_of;
 pub use self::header::{ChannelMode, MpegVersion};
 use self::header::{
     FrameHeader, HEADER_LEN, NextFrame, find_first_frame, find_next_frame, parse_frame_header,
+    trailing_truncated_samples,
     parse_info_tag, read_side_info, read_u32_be, strip_id3_tags,
 };
 use self::huffman::{BitReader, BitReservoir, read_huffman_samples};
@@ -337,6 +338,7 @@ impl Mp3Decoder {
         out: &mut Vec<f32>,
     ) -> Result<Mp3Info, Mp3Error> {
         self.decode_all_into_with_options(bytes, false, out)
+            .map(|(info, _)| info)
     }
 
     pub(crate) fn decode_all_into_with_options(
@@ -344,7 +346,7 @@ impl Mp3Decoder {
         bytes: &[u8],
         skip_corrupt_frames: bool,
         out: &mut Vec<f32>,
-    ) -> Result<Mp3Info, Mp3Error> {
+    ) -> Result<(Mp3Info, u64), Mp3Error> {
         let mut staging = Self::with_limits(self.limits);
         let mut pcm = Vec::new();
         let data = strip_id3_tags(bytes)?;
@@ -362,6 +364,11 @@ impl Mp3Decoder {
         let sample_rate = first_hdr.sample_rate;
         let channels = first_hdr.channels();
         let mut saw_audio = false;
+        let mut skipped_interior_frames = 0u64;
+        let mut pending_skipped_frames = 0u64;
+        let mut truncated_tail_frames = 0u64;
+        let mut partial_tail_frames = 0u64;
+        let mut has_trailing_bytes = false;
 
         loop {
             match find_next_frame(data, pos, version, sample_rate, channels) {
@@ -372,20 +379,58 @@ impl Mp3Decoder {
                     }
                     let slice = &data[frame_pos..frame_pos + hdr.frame_len];
                     match staging.decode_audio_frame(slice, &hdr, &mut pcm) {
-                        Ok(_) => {}
+                        Ok(_) => {
+                            skipped_interior_frames =
+                                skipped_interior_frames.saturating_add(pending_skipped_frames);
+                            pending_skipped_frames = 0;
+                        }
                         Err(Mp3Error::InvalidData | Mp3Error::UnexpectedEof)
                             if skip_corrupt_frames =>
                         {
                             staging.reservoir.clear();
+                            pending_skipped_frames = pending_skipped_frames
+                                .saturating_add(u64::from(hdr.samples_per_frame()));
                         }
                         Err(e) => return Err(e),
                     }
                     pos = frame_pos + hdr.frame_len;
                 }
-                NextFrame::Truncated => return Err(Mp3Error::UnexpectedEof),
-                NextFrame::EndOfStream => break,
+                NextFrame::Truncated(truncated_samples)
+                    if skip_corrupt_frames && staging.decoded_frames > 0 =>
+                {
+                    truncated_tail_frames = u64::from(truncated_samples);
+                    break;
+                }
+                NextFrame::Truncated(_) => return Err(Mp3Error::UnexpectedEof),
+                NextFrame::EndOfStream => {
+                    if staging.decoded_frames > 0 && pos < data.len() {
+                        has_trailing_bytes = true;
+                        partial_tail_frames = u64::from(trailing_truncated_samples(
+                            data,
+                            pos,
+                            version,
+                            sample_rate,
+                            channels,
+                            info_hdr.samples_per_frame(),
+                        ));
+                    }
+                    break;
+                }
             }
         }
+
+        // Exclude skipped interior corrupt frames from the missing-tail count so they do not
+        // cancel trailing LAME encoder padding; any skipped frames after the last decoded frame
+        // remain part of the missing tail.
+        let missing_tail_frames = if truncated_tail_frames > 0 || has_trailing_bytes {
+            let accounted = staging.decoded_frames.saturating_add(skipped_interior_frames);
+            match gapless.total_frames {
+                Some(expected) => expected.saturating_sub(accounted).max(truncated_tail_frames),
+                None => truncated_tail_frames.max(partial_tail_frames),
+            }
+        } else {
+            0
+        };
 
         let info = Mp3Info {
             version: info_hdr.version,
@@ -398,7 +443,7 @@ impl Mp3Decoder {
         };
         *self = staging;
         *out = pcm;
-        Ok(info)
+        Ok((info, missing_tail_frames))
     }
 
     fn decode_audio_frame(
@@ -505,7 +550,7 @@ pub fn probe_mp3(bytes: &[u8]) -> Result<Mp3Info, Mp3Error> {
             first_hdr.channels(),
         ) {
             NextFrame::Found(_, audio_hdr) => audio_hdr,
-            NextFrame::Truncated | NextFrame::EndOfStream => first_hdr,
+            NextFrame::Truncated(_) | NextFrame::EndOfStream => first_hdr,
         };
         (tag, next)
     } else {

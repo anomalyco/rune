@@ -540,3 +540,34 @@ fn container_decode_limits_cover_mp4_tables_aac_scratch_and_vorbis_headers() {
         1024
     );
 }
+
+#[test]
+fn skip_corrupt_packets_tolerates_truncated_trailing_adts_frame() {
+    let frame = [0xff, 0xf1, 0x50, 0x40, 0x01, 0x7f, 0xfc, 0x01, 0x40, 0x00, 0x07];
+    let strict = rune_audio::DecodeOptions::default();
+    let tolerant = rune_audio::DecodeOptions {
+        skip_corrupt_packets: true,
+        ..rune_audio::DecodeOptions::default()
+    };
+
+    // 2 complete ADTS frames + truncated trailing frame body or header.
+    for tail_len in [2usize, 6, 9] {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame);
+        stream.extend_from_slice(&frame);
+        stream.extend_from_slice(&frame[..tail_len]);
+
+        assert_eq!(
+            rune_audio::decode_with_options(&stream, &strict),
+            Err(AudioError::UnexpectedEof)
+        );
+        let decoded = rune_audio::decode_with_options(&stream, &tolerant).unwrap();
+        assert_eq!(decoded.audio.frame_count(), 2 * 1024);
+    }
+
+    // Zero decoded frames followed by truncation still returns UnexpectedEof.
+    assert_eq!(
+        rune_audio::decode_with_options(&frame[..9], &tolerant),
+        Err(AudioError::UnexpectedEof)
+    );
+}

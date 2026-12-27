@@ -258,9 +258,11 @@ pub struct DecodeOptions {
     pub limits: DecodeLimits,
     /// Whether to strip container-level leading priming delay and trailing encoder padding.
     pub apply_trim: bool,
-    /// Whether to skip individual corrupt framed audio packets or frames while still failing on
-    /// container/header errors, EOF, resource limits, out-of-memory, and
-    /// [`AudioError::UnsupportedFormat`].
+    /// Whether to skip individual corrupt framed audio packets or frames (and, for MP3 and ADTS
+    /// AAC only, treat a truncated trailing frame as end-of-stream once at least one audio frame
+    /// has decoded) while still failing on container/header errors, truncated EOF in zero-frame
+    /// streams and all other formats (including native FLAC and container formats), resource
+    /// limits, out-of-memory, and [`AudioError::UnsupportedFormat`].
     pub skip_corrupt_packets: bool,
 }
 

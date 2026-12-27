@@ -361,6 +361,25 @@ fn decodes_m4a_fixture_and_trims_elst_priming_delay() {
     assert_eq!((raw.trimmed_leading_frames(), raw.trimmed_trailing_frames()), (0, 0));
 }
 
+#[cfg(feature = "audio-decode")]
+#[test]
+fn decodes_mp3_with_overlapping_trailing_id3v1_tag() {
+    // Three silent MPEG-1 Layer III 128 kbps 44.1 kHz mono frames (417 B each), with a trailing
+    // 128-byte ID3v1 tag starting 40 bytes before the final frame ends.
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0xC0]);
+    let mut mp3 = Vec::with_capacity(417 * 3 - 40 + 128);
+    mp3.extend_from_slice(&frame);
+    mp3.extend_from_slice(&frame);
+    mp3.extend_from_slice(&frame[..417 - 40]);
+    mp3.extend_from_slice(b"TAG");
+    mp3.resize(mp3.len() + 125, 0);
+
+    let clip = AudioClip::decode_with_hint(mp3, Some("mp3"), AudioTrim::Auto).unwrap();
+    assert_eq!((clip.sample_rate(), clip.channels()), (44_100, 1));
+    assert_eq!(clip.total_frames(), 2 * 1_152);
+}
+
 #[cfg(not(any(feature = "audio-decode", feature = "ogg-audio")))]
 #[test]
 fn non_wav_fails_clearly_when_decoders_disabled() {
