@@ -8,8 +8,8 @@ use crate::runtime::selection::touch_ui::{
 use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, TouchPhase, col, text, text_input};
 
 use super::field_touch::{
-    FieldTouchEffect, FieldTouchEvent, FieldTouchPhase, FieldTouchState, HANDLE_HIT_RADIUS_PT,
-    hit_test_handle, step_field_touch,
+    CARET_DRAG_SLOP_PT, FieldTouchEffect, FieldTouchEvent, FieldTouchPhase, FieldTouchState,
+    HANDLE_HIT_RADIUS_PT, hit_test_caret, hit_test_handle, step_field_touch,
 };
 
 fn range_snapshot(start_x: f32, end_x: f32, rev: u64) -> TouchSelectionSnapshot {
@@ -66,6 +66,54 @@ fn handle_hit_test_respects_44pt_radius_tie_breaks_and_skips_collapsed_caret() {
         ..snap
     };
     assert_eq!(hit_test_handle(&caret, 50.0, 50.0), None);
+}
+
+#[test]
+fn dragging_collapsed_caret_waits_for_slop_moves_caret_and_reopens_menu() {
+    let caret = TouchSelectionSnapshot {
+        kind: TouchSelectionKind::FieldCaret,
+        end: None,
+        ..range_snapshot(50.0, 50.0, 1)
+    };
+    assert!(hit_test_caret(&caret, 50.0, 50.0));
+    assert!(hit_test_caret(&caret, 50.0 + HANDLE_HIT_RADIUS_PT - 1.0, 50.0));
+    assert!(!hit_test_caret(&caret, 50.0 + HANDLE_HIT_RADIUS_PT + 2.0, 50.0));
+    assert!(!hit_test_caret(&caret, f32::NAN, 50.0));
+
+    let mut state = FieldTouchState::default();
+    let _ = step_field_touch(&mut state, FieldTouchEvent::Sync { snapshot: Some(caret) });
+
+    // A tap inside the caret target stays unclaimed so normal tap/double-tap reaches Rune.
+    let effs = step_field_touch(&mut state, FieldTouchEvent::TouchBegan { id: 1, x: 52.0, y: 50.0 });
+    assert!(effs.is_empty());
+    assert!(!state.claims_touch(1));
+    assert!(!state.is_manipulating());
+    let effs = step_field_touch(&mut state, FieldTouchEvent::TouchMoved { id: 1, x: 52.0 + CARET_DRAG_SLOP_PT * 0.5, y: 50.0 });
+    assert!(effs.is_empty());
+    assert!(!state.claims_touch(1));
+    let _ = step_field_touch(&mut state, FieldTouchEvent::TouchEnded { id: 1, x: 53.0, y: 50.0 });
+    assert_eq!(state.phase, FieldTouchPhase::Idle);
+
+    // Moving past slop claims the touch, hides the menu, moves the caret, and tracks the loupe.
+    let _ = step_field_touch(&mut state, FieldTouchEvent::TouchBegan { id: 2, x: 50.0, y: 50.0 });
+    let effs: Vec<_> = step_field_touch(&mut state, FieldTouchEvent::TouchMoved { id: 2, x: 80.0, y: 50.0 }).into_iter().collect();
+    assert!(state.claims_touch(2));
+    assert!(state.is_manipulating());
+    assert_eq!(state.loupe_point(), Some((80.0, 50.0)));
+    assert!(effs.contains(&FieldTouchEffect::HideEditMenu));
+    assert!(effs.contains(&FieldTouchEffect::MoveFloatingCursor { target: (80.0, 50.0) }));
+
+    let effs: Vec<_> = step_field_touch(&mut state, FieldTouchEvent::TouchEnded { id: 2, x: 96.0, y: 50.0 }).into_iter().collect();
+    assert!(!state.claims_touch(2));
+    assert_eq!(state.phase, FieldTouchPhase::Idle);
+    assert!(effs.contains(&FieldTouchEffect::MoveFloatingCursor { target: (96.0, 50.0) }));
+    assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
+
+    // Losing the collapsed caret (e.g. long-press word selection) clears PendingCaret cleanly.
+    let _ = step_field_touch(&mut state, FieldTouchEvent::TouchBegan { id: 3, x: 50.0, y: 50.0 });
+    let effs: Vec<_> = step_field_touch(&mut state, FieldTouchEvent::Sync { snapshot: Some(range_snapshot(40.0, 90.0, 2)) }).into_iter().collect();
+    assert_eq!(state.phase, FieldTouchPhase::Idle);
+    assert!(effs.contains(&FieldTouchEffect::RequestEditMenu));
 }
 
 #[test]

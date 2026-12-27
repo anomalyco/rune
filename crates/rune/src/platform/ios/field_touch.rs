@@ -14,6 +14,10 @@ use crate::runtime::selection::touch_ui::{
 /// diameter).
 pub(crate) const HANDLE_HIT_RADIUS_PT: f32 = 22.0;
 
+/// Minimum movement in logical points before a touch on a collapsed caret begins dragging it,
+/// letting taps, double-taps, and long-presses pass through to Rune.
+pub(crate) const CARET_DRAG_SLOP_PT: f32 = 4.0;
+
 /// Visual diameter of each selection lollipop circle in logical points.
 pub(crate) const HANDLE_LOLLIPOP_DIAMETER_PT: f32 = 10.0;
 
@@ -39,6 +43,17 @@ pub(crate) enum FieldTouchPhase {
     DraggingHandle {
         touch_id: u64,
         handle: Handle,
+        loupe: (f32, f32),
+    },
+    /// Finger `touch_id` touched inside a collapsed caret's 44 pt hit target and has not yet
+    /// moved past [`CARET_DRAG_SLOP_PT`].
+    PendingCaret {
+        touch_id: u64,
+        origin: (f32, f32),
+    },
+    /// User is dragging a collapsed text-field caret with finger `touch_id`.
+    DraggingCaret {
+        touch_id: u64,
         loupe: (f32, f32),
     },
     /// User activated keyboard trackpad floating-cursor mode (`beginFloatingCursorAtPoint:`).
@@ -165,27 +180,55 @@ pub(crate) fn hit_test_handle(
     best.map(|(h, _)| h)
 }
 
+/// Tests whether `(x, y)` lands within the 44 pt diameter touch target of a visible collapsed
+/// `FieldCaret` in `snapshot`.
+pub(crate) fn hit_test_caret(snapshot: &TouchSelectionSnapshot, x: f32, y: f32) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    if snapshot.kind != TouchSelectionKind::FieldCaret || !snapshot.start.visible {
+        return false;
+    }
+    let max_d2 = HANDLE_HIT_RADIUS_PT * HANDLE_HIT_RADIUS_PT;
+    dist_sq_to_vertical_segment(
+        x,
+        y,
+        snapshot.start.x,
+        snapshot.start.top,
+        snapshot.start.bottom,
+    ) <= max_d2
+}
+
 impl FieldTouchState {
-    /// Returns `true` when `id` is currently captured by an active selection handle drag so
-    /// `RuneView` must NOT forward it to Rune's normal touch/scroll engine.
+    /// Returns `true` when `id` is currently captured by an active selection handle or caret drag
+    /// so `RuneView` must NOT forward it to Rune's normal touch/scroll engine.
     #[inline]
     pub(crate) fn claims_touch(&self, id: u64) -> bool {
-        matches!(self.phase, FieldTouchPhase::DraggingHandle { touch_id, .. } if touch_id == id)
+        matches!(
+            self.phase,
+            FieldTouchPhase::DraggingHandle { touch_id, .. }
+                | FieldTouchPhase::DraggingCaret { touch_id, .. }
+                if touch_id == id
+        )
     }
 
-    /// Returns `true` while dragging a handle or steering the floating cursor.
+    /// Returns `true` while dragging a handle, dragging a caret, or steering the floating cursor.
     #[inline]
     pub(crate) fn is_manipulating(&self) -> bool {
-        !matches!(self.phase, FieldTouchPhase::Idle)
+        !matches!(
+            self.phase,
+            FieldTouchPhase::Idle | FieldTouchPhase::PendingCaret { .. }
+        )
     }
 
-    /// Current loupe / magnification focal point in view points, if dragging a handle or floating
-    /// cursor.
+    /// Current loupe / magnification focal point in view points, if dragging a handle, caret, or
+    /// floating cursor.
     #[inline]
     pub(crate) fn loupe_point(&self) -> Option<(f32, f32)> {
         match self.phase {
-            FieldTouchPhase::Idle => None,
-            FieldTouchPhase::DraggingHandle { loupe, .. } => Some(loupe),
+            FieldTouchPhase::Idle | FieldTouchPhase::PendingCaret { .. } => None,
+            FieldTouchPhase::DraggingHandle { loupe, .. }
+            | FieldTouchPhase::DraggingCaret { loupe, .. } => Some(loupe),
             FieldTouchPhase::FloatingCursor { current, .. } => Some(current),
         }
     }
@@ -252,51 +295,99 @@ pub(crate) fn step_field_touch(
                     effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
                     return effects;
                 }
+                if state.snapshot.as_ref().is_some_and(|snap| hit_test_caret(snap, x, y)) {
+                    state.phase = FieldTouchPhase::PendingCaret {
+                        touch_id: id,
+                        origin: (x, y),
+                    };
+                }
                 state.touch_active = true;
             }
         }
         FieldTouchEvent::TouchMoved { id, x, y } => {
-            if let FieldTouchPhase::DraggingHandle {
-                touch_id,
-                handle,
-                ..
-            } = state.phase
-                && touch_id == id
-                && x.is_finite()
-                && y.is_finite()
-            {
-                state.phase = FieldTouchPhase::DraggingHandle {
-                    touch_id,
-                    handle,
-                    loupe: (x, y),
-                };
-                effects.push(FieldTouchEffect::DragHandle { x, y });
-                effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+            if !x.is_finite() || !y.is_finite() {
+                return effects;
+            }
+            match state.phase {
+                FieldTouchPhase::DraggingHandle { touch_id, handle, .. } if touch_id == id => {
+                    state.phase = FieldTouchPhase::DraggingHandle {
+                        touch_id,
+                        handle,
+                        loupe: (x, y),
+                    };
+                    effects.push(FieldTouchEffect::DragHandle { x, y });
+                    effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                }
+                FieldTouchPhase::PendingCaret { touch_id, origin } if touch_id == id => {
+                    let dx = x - origin.0;
+                    let dy = y - origin.1;
+                    if dx * dx + dy * dy >= CARET_DRAG_SLOP_PT * CARET_DRAG_SLOP_PT {
+                        state.phase = FieldTouchPhase::DraggingCaret {
+                            touch_id,
+                            loupe: (x, y),
+                        };
+                        state.touch_active = false;
+                        effects.push(FieldTouchEffect::HideEditMenu);
+                        effects.push(FieldTouchEffect::MoveFloatingCursor { target: (x, y) });
+                        effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                    }
+                }
+                FieldTouchPhase::DraggingCaret { touch_id, .. } if touch_id == id => {
+                    state.phase = FieldTouchPhase::DraggingCaret {
+                        touch_id,
+                        loupe: (x, y),
+                    };
+                    effects.push(FieldTouchEffect::MoveFloatingCursor { target: (x, y) });
+                    effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                }
+                _ => {}
             }
         }
         FieldTouchEvent::TouchEnded { id, x, y } => {
-            if let FieldTouchPhase::DraggingHandle { touch_id, .. } = state.phase
-                && touch_id == id
-            {
-                if x.is_finite() && y.is_finite() {
-                    effects.push(FieldTouchEffect::DragHandle { x, y });
+            match state.phase {
+                FieldTouchPhase::DraggingHandle { touch_id, .. } if touch_id == id => {
+                    if x.is_finite() && y.is_finite() {
+                        effects.push(FieldTouchEffect::DragHandle { x, y });
+                    }
+                    state.phase = FieldTouchPhase::Idle;
+                    effects.push(FieldTouchEffect::ReleaseHandle);
+                    effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                    effects.push(FieldTouchEffect::RequestEditMenu);
+                    return effects;
                 }
-                state.phase = FieldTouchPhase::Idle;
-                effects.push(FieldTouchEffect::ReleaseHandle);
-                effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
-                effects.push(FieldTouchEffect::RequestEditMenu);
-                return effects;
+                FieldTouchPhase::DraggingCaret { touch_id, .. } if touch_id == id => {
+                    if x.is_finite() && y.is_finite() {
+                        effects.push(FieldTouchEffect::MoveFloatingCursor { target: (x, y) });
+                    }
+                    state.phase = FieldTouchPhase::Idle;
+                    effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                    effects.push(FieldTouchEffect::RequestEditMenu);
+                    return effects;
+                }
+                FieldTouchPhase::PendingCaret { touch_id, .. } if touch_id == id => {
+                    state.phase = FieldTouchPhase::Idle;
+                }
+                _ => {}
             }
             state.touch_active = false;
         }
         FieldTouchEvent::TouchCancelled { id } => {
-            if let FieldTouchPhase::DraggingHandle { touch_id, .. } = state.phase
-                && touch_id == id
-            {
-                state.phase = FieldTouchPhase::Idle;
-                effects.push(FieldTouchEffect::ReleaseHandle);
-                effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
-                return effects;
+            match state.phase {
+                FieldTouchPhase::DraggingHandle { touch_id, .. } if touch_id == id => {
+                    state.phase = FieldTouchPhase::Idle;
+                    effects.push(FieldTouchEffect::ReleaseHandle);
+                    effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                    return effects;
+                }
+                FieldTouchPhase::DraggingCaret { touch_id, .. } if touch_id == id => {
+                    state.phase = FieldTouchPhase::Idle;
+                    effects.push(FieldTouchEffect::UpdateOverlay(state.overlay_pose()));
+                    return effects;
+                }
+                FieldTouchPhase::PendingCaret { touch_id, .. } if touch_id == id => {
+                    state.phase = FieldTouchPhase::Idle;
+                }
+                _ => {}
             }
             state.touch_active = false;
         }
@@ -357,10 +448,19 @@ pub(crate) fn step_field_touch(
             state.snapshot = snapshot;
             state.last_revision = next_rev;
 
-            // Cancel an active handle drag if the underlying selection disappeared.
+            // Cancel an active handle or caret drag if the underlying selection disappeared.
             if matches!(state.phase, FieldTouchPhase::DraggingHandle { .. }) && !now_has_range {
                 state.phase = FieldTouchPhase::Idle;
                 effects.push(FieldTouchEffect::ReleaseHandle);
+            }
+            let now_has_caret =
+                snapshot.is_some_and(|s| s.kind == TouchSelectionKind::FieldCaret);
+            if matches!(
+                state.phase,
+                FieldTouchPhase::PendingCaret { .. } | FieldTouchPhase::DraggingCaret { .. }
+            ) && !now_has_caret
+            {
+                state.phase = FieldTouchPhase::Idle;
             }
 
             let lost_range = state.had_range && !now_has_range;
@@ -388,7 +488,9 @@ pub(crate) fn step_field_touch(
                     state.phase = FieldTouchPhase::Idle;
                     effects.push(FieldTouchEffect::ReleaseHandle);
                 }
-                FieldTouchPhase::FloatingCursor { .. } => {
+                FieldTouchPhase::FloatingCursor { .. }
+                | FieldTouchPhase::PendingCaret { .. }
+                | FieldTouchPhase::DraggingCaret { .. } => {
                     state.phase = FieldTouchPhase::Idle;
                 }
                 FieldTouchPhase::Idle => {}
