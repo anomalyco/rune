@@ -4,7 +4,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{El, LayoutHandler, Live, Spring, StateAccess, Tx, col, el};
+use rune::{El, LayoutHandler, Live, MotionIntent, Spring, StateAccess, Transition, Tx, col, el, row};
 
 use super::confinement::{
     ActionMask, CanMoveFn, Confinement, StateView, allowed_groups_for, collect_selected_ids_for_group,
@@ -42,6 +42,8 @@ pub(crate) struct EagerBuildArgs {
     pub label: Option<String>,
     pub item_role: SortableItemRole,
     pub cross_group: bool,
+    pub horizontal: bool,
+    pub long_press_lift: bool,
     pub gap: f32,
     pub group_gap: f32,
     pub on_layout: Option<LayoutHandler>,
@@ -161,7 +163,9 @@ pub(crate) fn build_eager_list(mut args: EagerBuildArgs, view_state: Option<&dyn
     args.measure.set_detached_ghost(pending_ghost);
 
     let mut list = apply_container_a11y(
-        col().key(args.list_key.clone()).w_full().gap(args.group_gap).motion(args.list_spring),
+        (if args.horizontal { row().key(args.list_key.clone()) } else { col().key(args.list_key.clone()).w_full() })
+            .gap(args.group_gap)
+            .motion(args.list_spring),
         args.item_role,
         args.label.as_deref(),
     )
@@ -222,6 +226,8 @@ pub(crate) fn build_eager_list(mut args: EagerBuildArgs, view_state: Option<&dyn
                 scroll_key: args.active_scroll_key,
                 presentation: args.presentation,
                 keyboard_mode: args.keyboard_mode,
+                horizontal: args.horizontal,
+                long_press_lift: args.long_press_lift,
             },
         );
     } else {
@@ -296,7 +302,12 @@ fn build_group(
     };
 
     let mut group_col =
-        col().key(group_key(&args.list_key, &gid)).role("group").label(glabel).w_full().gap(args.gap).child(header_el);
+        (if args.horizontal { row() } else { col().w_full() })
+            .key(group_key(&args.list_key, &gid))
+            .role("group")
+            .label(glabel)
+            .gap(args.gap)
+            .child(header_el);
     if let Some(desc) = group.description {
         group_col = group_col.description(desc);
     }
@@ -419,6 +430,8 @@ fn build_items_column(
                         scroll_key,
                         can_move_up,
                         can_move_down,
+                        horizontal: args.horizontal,
+                        long_press_lift: args.long_press_lift,
                     },
                     k.c.border_focus,
                 )
@@ -486,6 +499,8 @@ fn build_items_column(
                         scroll_key,
                         can_move_up,
                         can_move_down,
+                        horizontal: args.horizontal,
+                        long_press_lift: args.long_press_lift,
                     },
                 );
             }
@@ -509,16 +524,17 @@ fn build_items_column(
                     is_kbd_lifted,
                     hide_inline_lift: false,
                     transparent_wrapper: true,
+                    horizontal: args.horizontal,
                 },
                 k,
             );
             let mut slot =
-                el().key(item_key(&args.list_key, &item.id)).role("none").w_full().drawn_rect_into(&rect).child(inner);
+                (if args.horizontal { el() } else { el().w_full() }).key(item_key(&args.list_key, &item.id)).role("none").drawn_rect_into(&rect).child(inner);
             if is_pointer_dragged && let Some(min_h) = clamped_slot_min_h {
                 slot = slot.min_h(min_h);
             }
             if show_drop_bar {
-                slot = attach_drop_indicator(slot, &args.list_key, args.gap, index, count, active_target, k);
+                slot = if args.horizontal { attach_drop_indicator_h(slot, &args.list_key, args.gap, index, count, active_target, k) } else { attach_drop_indicator(slot, &args.list_key, args.gap, index, count, active_target, k) };
             }
             if held
                 && let Some(ref access) = args.access
@@ -547,11 +563,12 @@ fn build_items_column(
                     is_kbd_lifted,
                     hide_inline_lift: false,
                     transparent_wrapper: false,
+                    horizontal: args.horizontal,
                 },
                 k,
             );
-            let mut slot = apply_slot_a11y(el().key(item_key(&args.list_key, &item.id)), args.item_role, meta)
-                .w_full()
+            let slot_base = apply_slot_a11y(el().key(item_key(&args.list_key, &item.id)), args.item_role, meta);
+            let mut slot = (if args.horizontal { slot_base } else { slot_base.w_full() })
                 .drawn_rect_into(&rect)
                 .child(inner);
             if is_pointer_dragged && let Some(min_h) = clamped_slot_min_h {
@@ -565,7 +582,7 @@ fn build_items_column(
                 k,
             );
             if show_drop_bar {
-                slot = attach_drop_indicator(slot, &args.list_key, args.gap, index, count, active_target, k);
+                slot = if args.horizontal { attach_drop_indicator_h(slot, &args.list_key, args.gap, index, count, active_target, k) } else { attach_drop_indicator(slot, &args.list_key, args.gap, index, count, active_target, k) };
             }
             if let Some(ref access) = args.access {
                 if has_handle {
@@ -600,6 +617,8 @@ fn build_items_column(
                             scroll_key,
                             can_move_up,
                             can_move_down,
+                            horizontal: args.horizontal,
+                            long_press_lift: args.long_press_lift,
                         },
                     );
                 }
@@ -615,8 +634,37 @@ fn build_items_column(
         None => format!("{}-body", args.list_key),
     };
     let body = apply_wrapper_role(
-        col().key(body_key).w_full().gap(args.gap).drawn_rect_into(body_rect).children(children),
+        (if args.horizontal { row() } else { col().w_full() }).key(body_key).gap(args.gap).drawn_rect_into(body_rect).children(children),
         args.item_role.transparent_body(),
     );
     (body, measured_items)
+}
+
+fn attach_drop_indicator_h(
+    mut slot: El,
+    list_key: &str,
+    gap: f32,
+    index: usize,
+    count: usize,
+    active_target: Option<&super::machine::SortableTarget>,
+    k: &Kit,
+) -> El {
+    let Some(t) = active_target else { return slot };
+    let make_bar = || {
+        el().key(format!("{list_key}-drop-bar"))
+            .w(2.0)
+            .radius(k.radius.xs.min(1.0))
+            .fill(k.c.border_focus)
+            .transition(Transition::none())
+            .motion_intent(MotionIntent::CUT)
+            .a11y_hidden()
+    };
+    if t.gap == index {
+        let left = super::items::drop_indicator_pin_offset(gap, t.gap == 0);
+        slot = slot.child(make_bar().pin(Some(left), Some(0.0), None, Some(0.0)));
+    } else if t.gap == count && index + 1 == count {
+        let right = super::items::drop_indicator_pin_offset(gap, true);
+        slot = slot.child(make_bar().pin(None, Some(0.0), Some(right), Some(0.0)));
+    }
+    slot
 }

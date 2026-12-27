@@ -21,7 +21,7 @@ use super::labels::{LabelsFn, SortableLabel};
 use super::machine::{SortableDropOnto, SortableKeyboardMode, SortableMove, SortableMultiMove, SortableState};
 use super::measure::for_list;
 use super::roles::{SortableItemRole, apply_container_a11y};
-use super::types::SortableLiftStyle;
+use super::types::{SortableAxis, SortableLiftStyle};
 use super::virtual_rows::{VirtualBuildArgs, VirtualOptions, VirtualSpec, build_virtual_list};
 use crate::Kit;
 use crate::overlays::combobox::builder_setters;
@@ -47,6 +47,8 @@ pub(super) struct SortableListInner {
     label: Option<String>,
     item_role: SortableItemRole,
     cross_group: bool,
+    axis: SortableAxis,
+    long_press_lift: bool,
     content: ListContent,
     pub(super) virtual_opts: VirtualOptions,
     gap: f32,
@@ -154,6 +156,16 @@ impl<S: 'static> SortableList<S> {
         /// originating group. Combine with [`SortableGroup::locked`] or [`Self::can_move`] for
         /// per-group or dynamic rules.
         [set] cross_group(allow: bool) => inner.cross_group;
+        /// Primary layout and reorder axis for eager lists (default [`SortableAxis::Vertical`]).
+        ///
+        /// [`SortableAxis::Horizontal`] lays items out in a row, resolves crossings and lift
+        /// offsets along X, uses `Left`/`Right` arrows for keyboard reordering, and uses a
+        /// horizontal `scroll_x` viewport with edge auto-scroll when [`Self::scrollable`] is set.
+        [set] axis(axis: SortableAxis) => inner.axis;
+        /// Starts pointer/touch drags on a long press (via [`El::on_long_press_drag`]) instead of
+        /// immediately after drag slop, so a plain swipe continues to scroll the enclosing scroll
+        /// view (default `false`).
+        [set] long_press_lift(on: bool) => inner.long_press_lift;
         /// Disables automatic scroll anchoring on the virtual rows body (when using
         /// [`Self::virtual_rows`]) and on the built-in vertical scroll viewport (when enabled),
         /// forwarding [`El::no_scroll_anchor`].
@@ -432,6 +444,8 @@ impl SortableListInner {
             label: None,
             item_role: SortableItemRole::List,
             cross_group: true,
+            axis: SortableAxis::Vertical,
+            long_press_lift: false,
             content: ListContent::Flat(Vec::new()),
             virtual_opts: VirtualOptions::default(),
             gap: 4.0,
@@ -564,8 +578,10 @@ impl SortableListInner {
             clamp_to_viewport: self.clamp_drag_to_viewport.or(self.ghost_clamp_to_viewport).unwrap_or(false),
         });
 
+        let horizontal = !is_virtual && self.axis == SortableAxis::Horizontal;
         let scroll_opts = ScrollWrapOptions {
             inline_ghost,
+            horizontal,
             no_scroll_anchor: self.no_scroll_anchor,
             transparent_wrappers: self.item_role.transparent_scroll_wrappers(),
             on_viewport_layout: self.on_viewport_layout.take(),
@@ -618,6 +634,8 @@ impl SortableListInner {
                     label: self.label,
                     item_role: self.item_role,
                     cross_group: self.cross_group,
+                    horizontal,
+                    long_press_lift: self.long_press_lift,
                     gap: self.gap,
                     group_gap: self.group_gap,
                     on_layout: self.on_layout.take(),

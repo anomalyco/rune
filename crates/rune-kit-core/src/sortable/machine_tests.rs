@@ -752,7 +752,7 @@ fn non_finite_move_or_refresh_clears_target_when_outside_and_preserves_scroll_of
         assert!(up.is_empty(), "PointerUp after {bad_pt:?} must not commit");
 
         let mut sr = start_drag(&mut layout, Some(80.0));
-        let src = LayoutDragSource { layout: &layout, drop_onto_flags: DropOntoFlags::EMPTY, allowed_groups: None };
+        let src = LayoutDragSource { layout: &layout, drop_onto_flags: DropOntoFlags::EMPTY, allowed_groups: None, horizontal: false, scroll_x: 0.0 };
         sr.refresh_pointer_target(bad_pt, &src);
         assert_eq!(sr.target(), None, "refresh_pointer_target {bad_pt:?} must clear stale target");
     }
