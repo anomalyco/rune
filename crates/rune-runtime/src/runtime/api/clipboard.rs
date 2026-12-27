@@ -354,6 +354,9 @@ pub mod memory {
         if pending.clear_secret {
             m.handle(Request::Clear(None));
         }
+        if pending.clear_offer {
+            m.handle(Request::ClearOffer);
+        }
         if let Some(text) = pending.find_copy {
             m.set_find_text(&text);
         }

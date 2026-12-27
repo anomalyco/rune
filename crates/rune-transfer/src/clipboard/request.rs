@@ -151,6 +151,8 @@ pub enum Request {
     WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
     /// Clear this secret, or whichever secret is held, if the clipboard still holds it.
     Clear(Option<Arc<Slot>>),
+    /// Withdraw the last non-secret [`ClipboardOffer`] written by this process if still owned.
+    ClearOffer,
     #[cfg(not(target_arch = "wasm32"))]
     Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
     /// Paste content already read synchronously on the UIKit main thread (iOS 16+ silent paste),
@@ -193,7 +195,7 @@ impl Request {
     /// and therefore participates in `in_flight_writes` / `write_gen` FIFO ordering.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn is_mutating(&self) -> bool {
-        matches!(self, Request::Write(..) | Request::WriteDirect { .. } | Request::Clear(_))
+        matches!(self, Request::Write(..) | Request::WriteDirect { .. } | Request::Clear(_) | Request::ClearOffer)
     }
 }
 

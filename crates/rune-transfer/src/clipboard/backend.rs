@@ -28,6 +28,9 @@ pub(super) trait Backend {
     fn write_find_text(&mut self, _text: &str) {}
     fn revision(&self) -> Option<u64>;
     fn clear(&mut self) -> Result<(), String>;
+    /// Clears the clipboard only if this backend still owns a non-secret selection (used when
+    /// `handles_own_lost_notice()` is true). Returns `Ok(true)` when a selection was cleared.
+    fn clear_if_owned(&mut self) -> Result<bool, String> { Ok(false) }
     /// True when `revision()` alone proves whether the clipboard still holds our last write
     /// without reading its contents back (iOS 16+, where background reads trigger the paste banner).
     fn revision_only_unchanged(&self) -> bool { false }

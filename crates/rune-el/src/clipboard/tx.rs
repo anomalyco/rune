@@ -369,6 +369,23 @@ impl Tx {
         cold.clear_secret = true;
     }
 
+    /// Withdraw the last non-secret [`ClipboardOffer`](crate::ClipboardOffer) this process wrote
+    /// (for example after finishing a cut-and-paste move), leaving the clipboard empty only while
+    /// that offer is still owned.
+    ///
+    /// A newer selection taken by another application, a plain/image copy, and secret copies are
+    /// left untouched. A non-secret offer queued earlier in the same handler is dropped and its
+    /// `on_lost` notice fires. No-op on web.
+    pub fn clear_clipboard_offer(&mut self) {
+        crate::el::used::mark_clipboard();
+        let cold = self.cold_mut();
+        if cold.copy.as_ref().is_some_and(|c| !c.is_secret() && c.clipboard_offer().is_some()) {
+            if let Some(old) = cold.copy.take() { old.fire_lost(); }
+            if let Some(cb) = cold.copy_image_callback.take() { cold.superseded_copy_images.push(cb); }
+        }
+        cold.clear_offer = true;
+    }
+
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
     pub fn request_paste(&mut self) {
         crate::el::used::mark_clipboard();

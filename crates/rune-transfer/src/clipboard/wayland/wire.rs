@@ -176,7 +176,7 @@ struct SeatEntry {
 struct OwnedSelection {
     offer: ClipboardOffer,
     secret: bool,
-    sources: HashMap<u64, DataControlSource>,
+    sources: HashMap<u64, (u32, DataControlSource)>,
 }
 
 pub(super) struct WlState {
@@ -253,7 +253,7 @@ impl WlState {
         if let Some(owned) = self.owned_slot_mut(kind).take() {
             let mut sources: Vec<_> = owned.sources.into_iter().collect();
             sources.sort_unstable_by_key(|(sid, _)| *sid);
-            for (_, src) in sources {
+            for (_, (_, src)) in sources {
                 src.destroy();
             }
             if fire_lost {
@@ -305,7 +305,7 @@ impl WlState {
                     }
                 }
             }
-            sources.insert(sid, source);
+            sources.insert(sid, (seat_id, source));
         }
         if sources.is_empty() {
             offer.fire_lost();
@@ -332,6 +332,28 @@ impl WlState {
                 entry.device.set_selection(None);
             }
         }
+    }
+
+    /// Clears only seats whose non-secret clipboard source is still owned (not yet cancelled by
+    /// the compositor), leaving any peer's selection untouched and firing `on_lost` once.
+    fn clear_if_owned(&mut self) -> bool {
+        if self.owned.as_ref().is_none_or(|o| o.secret) {
+            return false;
+        }
+        let Some(owned) = self.owned.take() else {
+            return false;
+        };
+        let mut sources: Vec<_> = owned.sources.into_iter().collect();
+        sources.sort_unstable_by_key(|(sid, _)| *sid);
+        for (_, (seat_id, src)) in sources {
+            if let Some(entry) = self.seats.get(&seat_id) {
+                entry.device.set_selection(None);
+            }
+            src.destroy();
+        }
+        owned.offer.fire_lost();
+        self.sync_ownership();
+        true
     }
 
     fn current_offer(&self, kind: SelectionKind) -> Option<(&DataControlOffer, &[String])> {
@@ -462,7 +484,7 @@ impl DataControlHandler for WlState {
     fn on_source_cancelled(&mut self, source_id: u64) {
         for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
             let lost_all = if let Some(owned) = self.owned_slot_mut(kind) {
-                if let Some(src) = owned.sources.remove(&source_id) {
+                if let Some((_, src)) = owned.sources.remove(&source_id) {
                     src.destroy();
                     owned.sources.is_empty()
                 } else {
@@ -499,6 +521,9 @@ pub(super) enum Cmd {
     },
     Clear {
         reply: mpsc::Sender<Result<(), String>>,
+    },
+    ClearIfOwned {
+        reply: mpsc::Sender<Result<bool, String>>,
     },
     Shutdown,
 }
@@ -615,6 +640,11 @@ pub(super) fn run_loop(
                     state.clear();
                     queue.flush().ok();
                     reply.send(Ok(())).ok();
+                }
+                Cmd::ClearIfOwned { reply } => {
+                    let cleared = state.clear_if_owned();
+                    if cleared { queue.flush().ok(); }
+                    reply.send(Ok(cleared)).ok();
                 }
                 Cmd::Shutdown => {
                     should_exit = true;

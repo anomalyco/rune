@@ -232,6 +232,14 @@ impl Backend for LinuxBoard {
         }
     }
 
+    fn clear_if_owned(&mut self) -> Result<bool, String> {
+        match self {
+            Self::Wayland(b) => b.clear_if_owned(),
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.clear_if_owned(),
+        }
+    }
+
     fn handles_own_lost_notice(&self) -> bool {
         match self {
             Self::Wayland(b) => b.handles_own_lost_notice(),

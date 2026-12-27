@@ -50,6 +50,7 @@ enum Cmd {
     ReadFormat(Box<ReadFormatCmd>),
     ReadTarget(Box<ReadTargetCmd>),
     Clear { reply: mpsc::Sender<Result<(), String>> },
+    ClearIfOwned { reply: mpsc::Sender<Result<bool, String>> },
     Shutdown,
 }
 
@@ -94,6 +95,11 @@ fn run_loop(
                 }
                 Cmd::Clear { reply } => {
                     let res = state.clear();
+                    ownership.set_active(state.has_active_work());
+                    reply.send(res).ok();
+                }
+                Cmd::ClearIfOwned { reply } => {
+                    let res = state.clear_if_owned();
                     ownership.set_active(state.has_active_work());
                     reply.send(res).ok();
                 }
@@ -329,6 +335,14 @@ impl Backend for X11Board {
     fn clear(&mut self) -> Result<(), String> {
         let (reply, rx) = mpsc::channel();
         if !self.send(Cmd::Clear { reply }) {
+            return Err("X11 clipboard worker stopped".into());
+        }
+        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| Err("X11 clipboard clear timed out".into()))
+    }
+
+    fn clear_if_owned(&mut self) -> Result<bool, String> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::ClearIfOwned { reply }) {
             return Err("X11 clipboard worker stopped".into());
         }
         rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| Err("X11 clipboard clear timed out".into()))

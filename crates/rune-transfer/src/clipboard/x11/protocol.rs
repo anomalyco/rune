@@ -265,6 +265,25 @@ impl X11State {
         Ok(())
     }
 
+    /// Releases the owned non-secret selection using `owned.timestamp` so the X server atomically
+    /// ignores the clear if another client took ownership at a later timestamp.
+    pub(super) fn clear_if_owned(&mut self) -> Result<bool, String> {
+        if self.owned.as_ref().is_none_or(|o| o.secret) {
+            return Ok(false);
+        }
+        let Some(owned) = self.owned.take() else {
+            return Ok(false);
+        };
+        let ts = owned.timestamp;
+        owned.offer.fire_lost();
+        self.clear_all_incrs();
+        self.conn
+            .set_selection_owner(x11::NONE, self.owned_selection(), ts)
+            .map_err(|e| e.to_string())?;
+        self.conn.flush().ok();
+        Ok(true)
+    }
+
     /// Hands every form of a non-secret owned `CLIPBOARD` offer to `CLIPBOARD_MANAGER` via
     /// `SAVE_TARGETS` before shutdown.
     pub(super) fn save_targets_on_exit(&mut self) {

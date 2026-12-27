@@ -150,7 +150,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn has_pending_clipboard(&self) -> bool {
         self.copy_request.is_some()
-            || self.edit.clear_secret_request
+            || self.edit.clear_secret_request || self.edit.clear_offer_request
             || self.edit.find_copy_request.is_some()
             || !self.edit.clipboard_read_requests.is_empty()
             || self.edit.paste_queue.has_pending()
@@ -170,6 +170,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
         PendingClipboardRequests {
             clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
+            clear_offer: std::mem::take(&mut self.edit.clear_offer_request),
             find_copy: self.edit.find_copy_request.take(),
             pastes: self.edit.paste_queue.take_outbound(),
             reads: self.take_clipboard_read_requests(),

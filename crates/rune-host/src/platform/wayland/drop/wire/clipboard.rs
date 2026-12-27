@@ -790,6 +790,11 @@ impl Controller {
                 self.state.drop_clipboard(true);
                 reply.send(Ok(())).ok();
             }
+            ClipboardCmd::ClearIfOwned { reply } => {
+                let ok = self.state.clipboard.as_ref().is_some_and(|o| !o.secret);
+                if ok { self.state.drop_clipboard(true); }
+                reply.send(Ok(ok)).ok();
+            }
         }
     }
 }
