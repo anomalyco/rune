@@ -535,6 +535,7 @@ struct WindowedBlocks {
     tail_para_closed: bool,
     settled_greedy_tail: bool,
     copy_src: Option<Rc<CopySourceOwner>>,
+    list_numbers: Option<Rc<Vec<Option<u64>>>>,
     math: math::WindowMathScope,
 }
 
@@ -563,6 +564,7 @@ impl WindowedBlocks {
         r.verified_stream = blk.verified_stream.filter(|&s| Some(s) == self.verified_stream);
         r.tail_para_closed = self.tail_para_closed;
         r.settled_greedy_tail = self.settled_greedy_tail;
+        r.list_numbers = self.list_numbers.clone();
         r
     }
 
@@ -730,6 +732,7 @@ impl Renderer<'_> {
             tail_para_closed: self.tail_para_closed,
             settled_greedy_tail: self.settled_greedy_tail,
             copy_src,
+            list_numbers: self.list_numbers.clone(),
             math: math_scope,
         });
         let key_snap = Rc::clone(&snap);
@@ -809,6 +812,7 @@ mod tests {
             tail_para_closed: false,
             settled_greedy_tail: false,
             copy_src: None,
+            list_numbers: None,
             math: math::WindowMathScope::default(),
         }
     }

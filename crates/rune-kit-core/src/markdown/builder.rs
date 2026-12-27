@@ -93,6 +93,7 @@ impl Markdown {
             justify: false,
             reveal_lines: None,
             heading_level_offset: 0,
+            preserve_list_numbers: false,
         }
     }
 
@@ -188,6 +189,10 @@ impl Markdown {
         /// Markdown heading by `offset` (`0` by default) without changing visual font size, colour,
         /// or margins.
         [set] heading_level_offset(offset: u8) => heading_level_offset;
+        /// Keeps each ordered list item's written number (for example `1.`, `3.`, `5.`) instead of
+        /// renumbering sequentially from the list's first item as CommonMark specifies (`false` by
+        /// default).
+        [set] preserve_list_numbers(on: bool) => preserve_list_numbers;
         /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
         /// code and links whole. Headings, code, tables and quotes with code stay ragged.
         /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
@@ -473,6 +478,7 @@ impl Markdown {
             justify,
             reveal_lines,
             heading_level_offset,
+            preserve_list_numbers,
         } = self;
         Markdown {
             src: MarkdownSource::default(),
@@ -539,6 +545,7 @@ impl Markdown {
             justify: *justify,
             reveal_lines: *reveal_lines,
             heading_level_offset: *heading_level_offset,
+            preserve_list_numbers: *preserve_list_numbers,
         }
     }
 }

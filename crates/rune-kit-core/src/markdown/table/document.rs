@@ -97,6 +97,7 @@ impl Markdown {
             tasks,
             task_base: 0,
             next_task: Cell::new(0),
+            list_numbers: None,
             current_block_key: RefCell::new(default_block_key()),
             current_top_block: Cell::new(0),
             doc_id: None,
