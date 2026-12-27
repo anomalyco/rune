@@ -1,0 +1,1 @@
+- Windows updater (`rune-update`): retry the final staging-to-ready directory rename on transient `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`, and `PermissionDenied` errors with bounded backoff (up to 12 attempts, 25–250 ms) using `tx::windows::retry_transient`.

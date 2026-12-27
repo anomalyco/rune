@@ -503,3 +503,66 @@ fn locate_rejects_reparse_top_level_dir_and_staged_zip_rejects_symlink_and_trave
     }
     std::fs::remove_dir_all(&sb).ok();
 }
+
+#[test]
+fn rename_staged_with_retry_handles_transient_errors_and_caps_backoff() {
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+
+    // Transient Win32 holds (ERROR_ACCESS_DENIED=5, ERROR_SHARING_VIOLATION=32,
+    // ERROR_LOCK_VIOLATION=33) and PermissionDenied retry with doubling backoff capped at 250 ms.
+    let mut transient = [
+        Error::from_raw_os_error(5),
+        Error::from_raw_os_error(32),
+        Error::from_raw_os_error(33),
+        Error::new(ErrorKind::PermissionDenied, "busy"),
+    ]
+    .into_iter();
+    let mut sleeps = Vec::new();
+    let res = super::rename_staged_with_retry(
+        || transient.next().map_or(Ok(()), Err),
+        |d| sleeps.push(d),
+    );
+    assert!(res.is_ok());
+    assert_eq!(
+        sleeps,
+        vec![
+            Duration::from_millis(25),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+        ]
+    );
+
+    // Non-transient errors fail immediately without sleeping.
+    let mut attempts = 0usize;
+    sleeps.clear();
+    let err = super::rename_staged_with_retry(
+        || {
+            attempts += 1;
+            Err(Error::new(ErrorKind::NotFound, "missing"))
+        },
+        |d| sleeps.push(d),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert_eq!(attempts, 1);
+    assert!(sleeps.is_empty());
+
+    // Persistent ERROR_ACCESS_DENIED stops after STAGE_RENAME_TRIES and caps each sleep at 250 ms.
+    attempts = 0;
+    sleeps.clear();
+    let err = super::rename_staged_with_retry(
+        || {
+            attempts += 1;
+            Err(Error::from_raw_os_error(5))
+        },
+        |d| sleeps.push(d),
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(5));
+    assert_eq!(attempts, super::STAGE_RENAME_TRIES);
+    assert_eq!(sleeps.len(), super::STAGE_RENAME_TRIES - 1);
+    assert!(sleeps.iter().all(|&d| d <= Duration::from_millis(250)));
+    assert_eq!(sleeps.last().copied(), Some(Duration::from_millis(250)));
+}

@@ -26,6 +26,27 @@ use super::{
     first_start, flush, log, plain, receipt, stamp, sweep, verify_publisher_policy_supported,
 };
 
+/// Maximum attempts for the final staging-to-ready directory rename on Windows, covering brief
+/// `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, and `ERROR_LOCK_VIOLATION` holds left behind
+/// by extraction, verification, or filesystem scanners.
+const STAGE_RENAME_TRIES: usize = 12;
+
+fn rename_staged_with_retry(
+    op: impl FnMut() -> std::io::Result<()>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    let mut backoff_ms = 25u64;
+    crate::tx::windows::retry_transient(
+        STAGE_RENAME_TRIES,
+        crate::tx::windows::is_transient_restore_err,
+        op,
+        |_| {
+            sleep(std::time::Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(250);
+        },
+    )
+}
+
 pub(super) fn build_inner(
     exe: &Path,
     config: UpdaterConfig,
@@ -327,7 +348,7 @@ impl WindowsPlatform {
                 dest.display()
             )));
         }
-        std::fs::rename(&app, &dest)
+        rename_staged_with_retry(|| std::fs::rename(&app, &dest), std::thread::sleep)
             .map_err(|e| UpdateError::io(format!("could not stage the update: {e}")))?;
         let stage_channel = if cand.channel.trim().is_empty() {
             self.engine.feed_channel()
