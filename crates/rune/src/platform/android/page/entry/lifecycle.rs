@@ -392,13 +392,25 @@ impl TypedPage {
         }
     }
 
-    pub(in super::super) fn drain_shared_inner(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests {
-        if !self.state.is_started() && !self.state.has_shared_updates() {
+    pub(in super::super) fn drain_shared_inner(
+        &mut self,
+        env: StackEnv,
+        wake: &Waker,
+        visible: bool,
+    ) -> WindowRequests {
+        let was_started = self.state.is_started();
+        if !was_started && !self.state.has_shared_updates() {
             return self.state.take_shared_window_requests();
         }
         self.ensure_runtime_inner(env, wake);
         if !self.state.is_started() {
             return self.state.take_shared_window_requests();
+        }
+        if !was_started {
+            // A fresh runtime starts live-visible; apply the slot's real visibility before
+            // draining queued updates or running its first background poll.
+            self.state.set_shared_visible(visible);
+            self.state.with_driver(&mut |core, app| core.set_live_visible(app, visible));
         }
         #[cfg(target_os = "android")]
         if let Some(core) = self.state.core_mut() {
@@ -410,39 +422,6 @@ impl TypedPage {
             self.clipboard.flush_core(core);
         }
         batch
-    }
-
-    pub(in super::super) fn poll_wake_after_secs_inner(&self) -> Option<f64> {
-        let core = self.state.core()?;
-        core.next_wake_duration(core.poll_wake_deadline())
-            .map(|d| d.as_secs_f64())
-    }
-
-    /// Runs a non-drawing background turn (`poll_hidden`, plus clipboard drain/flush on Android)
-    /// without touching any surface, renderer, or layout. Returns `(dirty, wake_after_secs)`
-    /// reflecting only `poll_wake_deadline`.
-    pub(in super::super) fn background_tick_inner(&mut self) -> (bool, Option<f64>) {
-        if !self.state.is_started() {
-            return (false, None);
-        }
-        let mut dirty = false;
-        #[cfg(target_os = "android")]
-        if let Some(core) = self.state.core_mut() {
-            dirty |= self.clipboard.receive_core(core);
-            dirty |= self.frame_capture.receive_core(core);
-        }
-        self.state.with_driver(&mut |core, app| {
-            dirty |= core.poll_hidden(app);
-        });
-        let wake_after_secs = if let Some(core) = self.state.core_mut() {
-            #[cfg(target_os = "android")]
-            self.clipboard.flush_core(core);
-            core.next_wake_duration(core.poll_wake_deadline())
-                .map(|d| d.as_secs_f64())
-        } else {
-            None
-        };
-        (dirty, wake_after_secs)
     }
 
     pub(in super::super) fn has_pending_shared_windows_inner(&self) -> bool {

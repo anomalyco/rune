@@ -373,20 +373,43 @@ fn page_stack_background_tick_drains_shared_updates_and_polls_without_layout() {
     let handle = app.handle();
 
     // Also register a secondary hidden window that is never opened/started to confirm
-    // background_tick skips unstarted slots instead of lazily instantiating them.
+    // background_tick skips unstarted slots without pending work, and marks a newly started
+    // secondary runtime hidden before draining a queued AppHandle::update or polling it.
+    struct SecondaryState {
+        polls: Arc<AtomicUsize>,
+        updates: Arc<AtomicUsize>,
+        views: Arc<AtomicUsize>,
+        visible_in_update: Arc<AtomicBool>,
+        visible_in_poll: Arc<AtomicBool>,
+    }
     let secondary_polls = Arc::new(AtomicUsize::new(0));
-    let secondary_polls_c = Arc::clone(&secondary_polls);
+    let secondary_updates = Arc::new(AtomicUsize::new(0));
+    let secondary_views = Arc::new(AtomicUsize::new(0));
+    let secondary_vis_update = Arc::new(AtomicBool::new(true));
+    let secondary_vis_poll = Arc::new(AtomicBool::new(true));
     let mut secondary_spec = AppSpec::new(
         "Secondary",
         (360.0, 800.0),
         || unreachable!("state supplied via App::with_state"),
-        |_s: &Arc<AtomicUsize>, _cx| el().size(360.0, 800.0),
+        |s: &SecondaryState, _cx| {
+            s.views.fetch_add(1, Ordering::Relaxed);
+            el().size(360.0, 800.0)
+        },
     );
-    secondary_spec.poll = Some(|s, _clock, _tx| {
-        s.fetch_add(1, Ordering::Relaxed);
+    secondary_spec.poll = Some(|s, _clock, tx| {
+        s.polls.fetch_add(1, Ordering::Relaxed);
+        s.visible_in_poll.store(tx.window_visible(), Ordering::Relaxed);
         false
     });
-    let secondary = WindowSpec::from_app("secondary", App::new(secondary_spec).with_state(secondary_polls_c))
+    let secondary_app = App::new(secondary_spec).with_state(SecondaryState {
+        polls: Arc::clone(&secondary_polls),
+        updates: Arc::clone(&secondary_updates),
+        views: Arc::clone(&secondary_views),
+        visible_in_update: Arc::clone(&secondary_vis_update),
+        visible_in_poll: Arc::clone(&secondary_vis_poll),
+    });
+    let secondary_handle = secondary_app.handle();
+    let secondary = WindowSpec::from_app("secondary", secondary_app)
         .options(WindowOptions::default().visible(false));
 
     let hits = Arc::clone(&waker_hits);
@@ -451,6 +474,31 @@ fn page_stack_background_tick_drains_shared_updates_and_polls_without_layout() {
     let (dirty_idle, wake_idle) = stack.background_tick();
     assert!(!dirty_idle, "idle poll returning false must not mark dirty");
     assert_eq!(wake_idle, None, "idle poll must clear wake_after_secs to None");
+    assert_eq!(
+        stack.top_runtime_core().expect("root runtime").commit_generation(),
+        commits_before_lock,
+    );
+
+    // Queueing an AppHandle::update on the never-shown secondary page while stopped starts its
+    // runtime to deliver the update, and both the update and its first poll must observe
+    // window_visible() == false without running view/layout.
+    secondary_handle.update(|s, tx| {
+        s.updates.fetch_add(1, Ordering::Relaxed);
+        s.visible_in_update.store(tx.window_visible(), Ordering::Relaxed);
+    });
+    let (sec_dirty, _sec_wake) = stack.background_tick();
+    assert!(sec_dirty, "secondary AppHandle::update must mark background_tick dirty");
+    assert_eq!(secondary_updates.load(Ordering::Relaxed), 1);
+    assert!(
+        !secondary_vis_update.load(Ordering::Relaxed),
+        "secondary AppHandle::update must observe window_visible() == false while locked",
+    );
+    assert_eq!(secondary_polls.load(Ordering::Relaxed), 1);
+    assert!(
+        !secondary_vis_poll.load(Ordering::Relaxed),
+        "secondary first poll must observe window_visible() == false while locked",
+    );
+    assert_eq!(secondary_views.load(Ordering::Relaxed), 0, "secondary page must not render");
     assert_eq!(
         stack.top_runtime_core().expect("root runtime").commit_generation(),
         commits_before_lock,

@@ -73,7 +73,7 @@ pub(super) trait AndroidPage {
     fn set_host_visible(&mut self, visible: bool);
     fn set_host_focused(&mut self, focused: bool);
     fn mark_closed(&mut self);
-    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests;
+    fn drain_shared(&mut self, env: StackEnv, wake: &Waker, visible: bool) -> WindowRequests;
     fn background_tick(&mut self) -> (bool, Option<f64>);
     fn poll_wake_after_secs(&self) -> Option<f64>;
     fn has_pending_shared_windows(&self) -> bool;
@@ -258,7 +258,7 @@ impl AndroidPage for TypedPage {
     fn set_host_visible(&mut self, visible: bool) { self.set_host_visible_inner(visible); }
     fn set_host_focused(&mut self, focused: bool) { self.set_host_focused_inner(focused); }
     fn mark_closed(&mut self) { self.mark_closed_inner(); }
-    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests { self.drain_shared_inner(env, wake) }
+    fn drain_shared(&mut self, env: StackEnv, wake: &Waker, visible: bool) -> WindowRequests { self.drain_shared_inner(env, wake, visible) }
     fn background_tick(&mut self) -> (bool, Option<f64>) { self.background_tick_inner() }
     fn poll_wake_after_secs(&self) -> Option<f64> { self.poll_wake_after_secs_inner() }
     fn has_pending_shared_windows(&self) -> bool { self.has_pending_shared_windows_inner() }

@@ -310,8 +310,9 @@ impl PageStack {
         while slot < self.slots.len() {
             let env = self.env.clone();
             let wake = self.waker.clone();
+            let visible = self.host_visible && self.visible_stack.last().copied() == Some(slot);
             let batch = match self.slots[slot].as_mut() {
-                Some(page) => page.drain_shared(env, &wake),
+                Some(page) => page.drain_shared(env, &wake, visible),
                 None => {
                     slot += 1;
                     continue;
