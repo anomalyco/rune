@@ -305,7 +305,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
             {
                 if let (Some(m), Some(ws)) = (staged, wrap_stage.as_deref_mut()) { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
                 Some(res)
-            } else if printable != Some(false) && let Some((h, w)) = if require_exact_width { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
+            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs_dir(words, r.max_width, floor, printable == Some(true), active_pairs, require_exact_width, flow == Flow::Ltr) {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
                     && !fw.wrap_anywhere

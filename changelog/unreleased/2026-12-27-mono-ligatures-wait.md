@@ -1,0 +1,1 @@
+- **rune-text:** Allowed off-screen LTR lines with advance-preserving contextual ligatures (such as `calt` in fixed-pitch code fonts) to stay deferred in `El::by_line` when `AdvanceBounds` proves every printable ASCII glyph keeps its own advance with no ligature merges or kerning; RTL lines still check `can_shape` (#12217).
