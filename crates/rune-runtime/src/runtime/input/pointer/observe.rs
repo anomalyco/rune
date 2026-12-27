@@ -75,6 +75,7 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         | Action::ScrimWheelDismiss(p) => (PointerHandled::BuiltIn, false, Some(p.as_str())),
         Action::HandleDrag(..)
         | Action::TextDrag(..)
+        | Action::PrimaryRepost(_)
         | Action::SecondaryRepost { .. }
         | Action::WheelRepost(..) => (PointerHandled::BuiltIn, false, None),
         _ => (PointerHandled::None, false, None),

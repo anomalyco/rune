@@ -79,6 +79,7 @@ impl RuntimeCore {
             Action::Press(p, ..) => ("on_press", 3, Some(p)),
             Action::DoublePress(p, ..) => ("on_double_press", 3, Some(p)),
             Action::SecondaryPress(p, ..) => ("on_secondary_press", 3, Some(p)),
+            Action::PrimaryRepost(_) => ("on_press", 3, None),
             Action::SecondaryRepost { .. } => ("on_secondary_press", 3, None),
             Action::MiddlePress(p, ..) => ("on_middle_press", 3, Some(p)),
             Action::ModifiedPress(p, ..) => ("on_press_with", 3, Some(p)),

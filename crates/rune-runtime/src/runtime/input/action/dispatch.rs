@@ -31,7 +31,7 @@ impl RuntimeCore {
                 | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
                 | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::PressWithin(..) | Action::Link(..)
                 | Action::LinkSecondary(_, _, _, true, _) | Action::SecondaryPress(..)
-                | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..)
+                | Action::PrimaryRepost(_) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..)
                 | Action::EdgeDrag(..) | Action::LongPress(..) | Action::LongPressDrag(..)
                 | Action::DragStart(_) | Action::DragEnd(..) | Action::Wheel(_)
                 | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(_)
@@ -386,6 +386,7 @@ impl RuntimeCore {
                     self.open_image_menu_at(app, &path, point.window_x, point.window_y)
                 }
             }
+            Action::PrimaryRepost(repost) => self.run_primary_repost(app, *repost),
             Action::SecondaryRepost { inner } => self.run_secondary_repost(app, *inner, one),
             Action::Drag(path, d, button) => self.dispatch_drag(app, &path, d, button, false, one),
             Action::DragRepeat(path, d, button) => {

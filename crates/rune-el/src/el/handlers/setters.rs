@@ -465,6 +465,7 @@ impl El {
         self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
+            primary_repost: false,
             secondary_repost: None,
             scope: None,
             accessories: Vec::new(),

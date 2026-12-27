@@ -1,0 +1,1 @@
+- Added `El::modal_primary_repost(bool)` (default `false`) so a primary press outside a dismissible modal dismisses it and replays to the control underneath once dismissal commits, skipping repost when the modal stays open, is replaced, or the press lands on its `El::anchored` target (#11406).

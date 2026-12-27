@@ -248,6 +248,7 @@ impl Action {
             | Action::LinkHover(..)
             | Action::TextHoverOffset(..)
             | Action::SecondaryPress(..)
+            | Action::PrimaryRepost(_)
             | Action::SecondaryRepost { .. }
             | Action::Drag(..)
             | Action::DragRepeat(..)
@@ -327,6 +328,20 @@ impl ActionQueue {
             a11y_fence: Some(fence),
             mods_snapshot: None,
         });
+    }
+    /// Attaches a same-frame primary release position to the most recent pending
+    /// [`Action::PrimaryRepost`] that has not yet seen its release.
+    #[doc(hidden)] pub fn attach_primary_repost_up(&mut self, up: (f32, f32)) -> bool {
+        for q in self.items.iter_mut().rev() {
+            if let Action::PrimaryRepost(repost) = &mut q.action {
+                if repost.up.is_none() {
+                    repost.up = Some(up);
+                    return true;
+                }
+                break;
+            }
+        }
+        false
     }
     /// Marks only an outstanding (not yet followed by Space key-up) queued Space key-down as
     /// superseded by a subsequent pointer or touch press, preserving any already-completed
