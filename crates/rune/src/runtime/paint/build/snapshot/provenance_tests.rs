@@ -855,7 +855,10 @@ fn custom_measurer_text_decoration_preserves_color_thickness_offset_and_updates(
     assert_eq!(styled_style, Some(DecorationStyle::Solid));
     assert!((styled_rect[2] - 30.0).abs() < 1e-3, "width={}", styled_rect[2]);
     assert!((styled_rect[3] - 2.0).abs() < 1e-3, "thickness={}", styled_rect[3]);
-    assert!((styled_rect[1] - (base_rect[1] + 3.0)).abs() < 1e-3, "y={} vs base={}", styled_rect[1], base_rect[1]);
+    // Baseline is line_h * 0.8 = 16.0; auto offset is 1.0 (y = 17.0), explicit offset(3.0) is
+    // measured from the baseline (y = 19.0).
+    assert!((base_rect[1] - 17.0).abs() < 1e-3, "base y={}", base_rect[1]);
+    assert!((styled_rect[1] - 19.0).abs() < 1e-3, "styled y={} vs base={}", styled_rect[1], base_rect[1]);
 
     rt.update(|c, _| *c = BLUE);
     let out1 = rt.frame_snapshot(1.0 / 60.0);

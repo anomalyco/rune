@@ -31,8 +31,8 @@ fn non_neg_finite(v: f32) -> f32 {
 #[derive(Clone, Copy)]
 struct RunMetrics {
     baseline: f32,
+    font_size: f32,
     ascent: f32,
-    underline_offset: f32,
     underline_size: f32,
     strike_offset: f32,
     strike_size: f32,
@@ -58,8 +58,8 @@ fn best_run_metrics(line: &LineView<'_>, a: usize, b: usize, bx0: f32, bx1: f32)
                 overlap,
                 RunMetrics {
                     baseline: gr.baseline(),
+                    font_size: run.font_size(),
                     ascent: fm.ascent,
-                    underline_offset: fm.underline_offset,
                     underline_size: fm.underline_size,
                     strike_offset: fm.strikethrough_offset,
                     strike_size: fm.strikethrough_size,
@@ -99,8 +99,8 @@ impl StyledLine {
             let fm = run.font_metrics();
             let metrics = RunMetrics {
                 baseline: gr.baseline(),
+                font_size: run.font_size(),
                 ascent: fm.ascent,
-                underline_offset: fm.underline_offset,
                 underline_size: fm.underline_size,
                 strike_offset: fm.strikethrough_offset,
                 strike_size: fm.strikethrough_size,
@@ -170,11 +170,12 @@ impl StyledLineCache {
 fn emit_styled_box(
     deco: &TextDecoration,
     rm: RunMetrics,
+    skip_line: Option<&LineView<'_>>,
     x0: f32,
     w: f32,
     color: Color,
     scale: f32,
-    origin_y: f32,
+    origin: [f32; 2],
     byte: u32,
     text_range: (u32, u32),
     line_idx: u32,
@@ -184,22 +185,40 @@ fn emit_styled_box(
     let custom_h = deco.decoration_thickness().map(|pt| (pt * scale).max(0.5));
     let extra_off = deco.decoration_offset().unwrap_or(0.0) * scale;
     let line = deco.decoration_line();
+    let origin_y = origin[1];
 
-    let raw_size = match line {
-        DecorationLine::Underline | DecorationLine::Overline => rm.underline_size,
-        DecorationLine::Strikethrough => rm.strike_size,
+    let (h, gap, geom_h, ul_off) = if line == DecorationLine::Underline {
+        let (off, uh) = super::super::underline::underline_metrics(
+            rm.font_size,
+            scale,
+            deco.decoration_thickness(),
+            deco.decoration_offset(),
+        );
+        let eff_size = if rm.font_size.is_finite() && rm.font_size > 0.0 {
+            rm.font_size
+        } else {
+            10.0 * scale.max(1.0)
+        };
+        let gh = custom_h.unwrap_or_else(|| super::super::underline::auto_underline_thickness_raw(eff_size));
+        let g = if style == DecorationStyle::Double { uh.max(scale.round()).max(1.0) } else { 0.0 };
+        (uh, g, gh, off)
+    } else {
+        let raw_size = match line {
+            DecorationLine::Overline | DecorationLine::Underline => rm.underline_size,
+            DecorationLine::Strikethrough => rm.strike_size,
+        };
+        let (lh, g) = match (style, custom_h) {
+            (DecorationStyle::Double, Some(ch)) => (ch, ch.max(scale.round()).max(1.0)),
+            (DecorationStyle::Double, None) => double_stroke_and_gap(raw_size, scale),
+            (_, Some(ch)) => (ch, 0.0),
+            (_, None) => {
+                let base = if raw_size > 0.0 { raw_size } else { scale };
+                (base.max(scale).round().max(1.0), 0.0)
+            }
+        };
+        let gh = custom_h.unwrap_or_else(|| (if raw_size > 0.0 { raw_size } else { scale }).max(scale).max(1.0));
+        (lh, g, gh, 0.0)
     };
-
-    let (h, gap) = match (style, custom_h) {
-        (DecorationStyle::Double, Some(ch)) => (ch, ch.max(scale.round()).max(1.0)),
-        (DecorationStyle::Double, None) => double_stroke_and_gap(raw_size, scale),
-        (_, Some(ch)) => (ch, 0.0),
-        (_, None) => {
-            let base = if raw_size > 0.0 { raw_size } else { scale };
-            (base.max(scale).round().max(1.0), 0.0)
-        }
-    };
-    let geom_h = custom_h.unwrap_or_else(|| (if raw_size > 0.0 { raw_size } else { scale }).max(scale).max(1.0));
 
     let (quad_h, pattern) = match style {
         DecorationStyle::Solid => (h, None),
@@ -224,10 +243,7 @@ fn emit_styled_box(
     };
 
     let y = match line {
-        DecorationLine::Underline => {
-            let off = if rm.underline_offset < 0.0 { rm.underline_offset.min(-1.0) } else { -2.0 * scale };
-            (origin_y + rm.baseline - off + extra_off).round()
-        }
+        DecorationLine::Underline => (origin_y + rm.baseline + ul_off).round(),
         DecorationLine::Strikethrough => {
             let raw_off = if rm.strike_offset != 0.0 { rm.strike_offset } else { rm.ascent * 0.32 };
             let default_size = if rm.strike_size > 0.0 { rm.strike_size } else { scale };
@@ -246,12 +262,37 @@ fn emit_styled_box(
     };
 
     let (fs, fe) = text_range;
+    let x1 = x0 + w;
+    let skip_view = skip_line.filter(|_| deco.skips_ink());
     if let Some(pat) = pattern {
-        out.push(PaintedDeco::with_pattern(Deco { rect: [x0, y, w, quad_h], color, radius: 0.0 }, pat, byte).with_text_range(fs, fe).with_line(line_idx));
+        let mut emit = |sx0: f32, sx1: f32| {
+            let sw = if sx0 == x0 && sx1 == x1 { w } else { sx1 - sx0 };
+            let mut seg_pat = pat;
+            if sx0 != x0 && pat.period > 0.0 {
+                seg_pat.phase = (pat.phase + (sx0 - x0)).rem_euclid(pat.period);
+            }
+            out.push(PaintedDeco::with_pattern(Deco { rect: [sx0, y, sw, quad_h], color, radius: 0.0 }, seg_pat, byte).with_text_range(fs, fe).with_line(line_idx));
+        };
+        if let Some(lv) = skip_view {
+            super::skip_ink::for_each_skip_ink_segment(lv, origin, x0, x1, y, quad_h, pat.thickness, scale, emit);
+        } else {
+            emit(x0, x1);
+        }
     } else {
-        out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx).as_line());
+        let mut push_row = |ry: f32| {
+            let mut emit = |sx0: f32, sx1: f32| {
+                let sw = if sx0 == x0 && sx1 == x1 { w } else { sx1 - sx0 };
+                out.push(PaintedDeco::new(Deco { rect: [sx0, ry, sw, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx).as_line());
+            };
+            if let Some(lv) = skip_view {
+                super::skip_ink::for_each_skip_ink_segment(lv, origin, x0, x1, ry, h, h, scale, emit);
+            } else {
+                emit(x0, x1);
+            }
+        };
+        push_row(y);
         if style == DecorationStyle::Double {
-            out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx).as_line());
+            push_row(y + h + gap);
         }
     }
 }
@@ -393,8 +434,8 @@ impl TextSystem {
                     }
                     .unwrap_or(RunMetrics {
                         baseline: m.baseline,
+                        font_size: 0.0,
                         ascent: m.line_height * 0.8,
-                        underline_offset: -2.0 * scale,
                         underline_size: 0.0,
                         strike_offset: m.line_height * 0.25,
                         strike_size: 0.0,
@@ -406,7 +447,7 @@ impl TextSystem {
                         .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
                         .flatten()
                         .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
-                    emit_styled_box(deco, rm, origin[0] + bb.x0, w, color, scale, origin[1], byte, text_range, line_idx as u32, out);
+                    emit_styled_box(deco, rm, Some(&line), origin[0] + bb.x0, w, color, scale, origin, byte, text_range, line_idx as u32, out);
                 }
             }
         });
@@ -466,8 +507,8 @@ impl TextSystem {
                     };
                     let rm = RunMetrics {
                         baseline: base_px,
+                        font_size: 0.0,
                         ascent,
-                        underline_offset: -2.0 * scale,
                         underline_size: 0.0,
                         strike_offset: line_h_px * 0.25,
                         strike_size: 0.0,
@@ -484,11 +525,12 @@ impl TextSystem {
                     emit_styled_box(
                         deco,
                         rm,
+                        None,
                         origin[0] + bb.x0,
                         w,
                         color,
                         scale,
-                        origin[1],
+                        origin,
                         byte,
                         text_range,
                         line_idx as u32,

@@ -417,14 +417,15 @@ fn link_fx_decos_scans_each_lines_end_once_and_matches_underline_edges() {
 
     // Every underline rect must match the per-box underline_edges calculation identically.
     let line = layout.get(0).unwrap();
-    let y = (origin[1] + line.metrics().baseline + 2.0 * scale).round();
-    let expected: Vec<_> = boxes(&layout, src.len(), 0, src.len() as u32)
-        .into_iter()
-        .map(|(bb, _)| {
-            let (x0, x1) = crate::text::underline_edges(&line, origin[0], bb.x0, bb.x1);
-            ([x0, y, x1 - x0, scale.max(1.0)], Color::BLACK, 0.0f32)
-        })
-        .collect();
+    let (off, h) = crate::text::underline_metrics(14.0 * scale, scale, None, None);
+    let y = (origin[1] + line.metrics().baseline + off).round();
+    let mut expected = Vec::new();
+    for (bb, _) in boxes(&layout, src.len(), 0, src.len() as u32) {
+        let (x0, x1) = crate::text::underline_edges(&line, origin[0], bb.x0, bb.x1);
+        crate::text::for_each_skip_ink_segment(&line, origin, x0, x1, y, h, h, scale, |sx0, sx1| {
+            expected.push(([sx0, y, sx1 - sx0, h], Color::BLACK, 0.0f32));
+        });
+    }
     let got: Vec<_> = actual.iter().map(|d| (d.rect, d.color, d.radius)).collect();
     assert_eq!(got, expected, "LinkFx::decos underlines must match underline_edges identically");
 }
@@ -506,25 +507,46 @@ fn reference_link_decos(
                 }
             }
             if let (Some(c), Some(l)) = (p.underline, &l) {
-                let y = (origin[1] + l.metrics().baseline + 2.0 * s).round();
+                let line_base = l.metrics().baseline;
+                let mut best_run: Option<(f32, f32, f32)> = None;
+                for item in l.items() {
+                    let crate::text::PositionedItem::GlyphRun(gr) = item else { continue };
+                    let sz = gr.run().font_size();
+                    if crate::text::is_hidden_size(sz) { continue; }
+                    let ov = (gr.offset() + gr.advance()).min(bb.x1) - gr.offset().max(bb.x0);
+                    if best_run.is_none_or(|(prev, _, _)| ov > prev) {
+                        best_run = Some((ov, gr.baseline(), sz));
+                    }
+                }
+                let (run_base, font_size) = best_run.map_or((line_base, 0.0), |(_, b, sz)| (b, sz));
+                let (off, h) = crate::text::underline_metrics(font_size, s, p.underline_thickness, p.underline_offset);
+                let y = (origin[1] + run_base + off).round();
                 let (x0, x1) = crate::text::underline_edges(l, origin[0], bb.x0, bb.x1);
-                let w = x1 - x0;
-                if let Some(d) = out.iter_mut().find(|d| {
-                    d.is_line()
-                        && (d.rect[0] - x0).abs() < 1.5
-                        && (d.rect[2] - w).abs() < 1.5
-                        && (d.rect[1] - y).abs() < 1.5
-                }) {
-                    d.color = c;
+                let mut apply = |sx0: f32, sx1: f32| {
+                    let w = sx1 - sx0;
+                    if let Some(d) = out.iter_mut().find(|d| {
+                        d.is_line()
+                            && (d.rect[0] - sx0).abs() < 1.5
+                            && (d.rect[2] - w).abs() < 1.5
+                            && (d.rect[1] - y).abs() < 1.5
+                    }) {
+                        d.color = c;
+                        d.rect[3] = h;
+                    } else {
+                        out.push(PaintedDeco {
+                            deco: Deco { rect: [sx0, y, w, h], color: c, radius: 0.0 },
+                            ring: None,
+                            ring_sides: None,
+                            corners: None,
+                            pattern: None,
+                            byte, start_byte: a, end_byte: b, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line,
+                        });
+                    }
+                };
+                if p.underline_skip_ink.unwrap_or(true) {
+                    crate::text::for_each_skip_ink_segment(l, origin, x0, x1, y, h, h, s, apply);
                 } else {
-                    out.push(PaintedDeco {
-                        deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 },
-                        ring: None,
-                        ring_sides: None,
-                        corners: None,
-                        pattern: None,
-                        byte, start_byte: a, end_byte: b, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line,
-                    });
+                    apply(x0, x1);
                 }
             }
         }

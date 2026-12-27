@@ -129,8 +129,8 @@ fn underlined_long_line_scans_items_once_and_matches_underline_edges() {
     );
 
     // Every underline rect must match the per-run `underline_edges` calculation exactly.
-    let y = (origin[1] + line.metrics().baseline + 2.0 * scale).round();
-    let h = scale.max(1.0);
+    let (off, h) = super::super::underline::underline_metrics(14.0 * scale, scale, None, None);
+    let y = (origin[1] + line.metrics().baseline + off).round();
     let mut expected = Vec::new();
     for item in line.items() {
         let PositionedItem::GlyphRun(gr) = item else { continue };
@@ -161,13 +161,20 @@ fn underline_and_strikethrough_preserve_positions_and_thickness() {
     ];
     let layout = ts.layout_rich(text, &spans, TextStyle::new(14.0, 400.0), scale, None);
     let line = layout.get(0).expect("single line");
-    let y_ul = (origin[1] + line.metrics().baseline + 2.0 * scale).round();
 
     let mut decos = Vec::new();
     ts.decorations(&layout, &spans, scale, origin, &mut decos);
     let mut expected_ul = Vec::new();
     for item in line.items() {
         let PositionedItem::GlyphRun(gr) = item else { continue };
+        let (off, h_ul) = super::super::underline::underline_metrics(gr.font_size(), scale, None, None);
+        let y_ul = (origin[1] + gr.baseline() + off).round();
+        let mut push_ul = |sx: f32, sw: f32, c: Color| {
+            let (l, r) = underline_edges(&line, origin[0], sx, sx + sw);
+            super::skip_ink::for_each_skip_ink_segment(&line, origin, l, r, y_ul, h_ul, h_ul, scale, |a, b| {
+                expected_ul.push(([a, y_ul, b - a, h_ul], c));
+            });
+        };
         let mut cx = gr.offset();
         let (mut cur, mut sx, mut sw) = (None::<Color>, 0.0f32, 0.0f32);
         for cl in gr.visual_clusters() {
@@ -175,12 +182,12 @@ fn underline_and_strikethrough_preserve_positions_and_thickness() {
             let uc = spans.iter().rev().find(|s| s.start <= b && b < s.end && s.affects_layout()).and_then(|s| s.underline);
             let adv = cl.advance();
             if uc == cur { sw += adv; } else {
-                if let Some(c) = cur { let (l, r) = underline_edges(&line, origin[0], sx, sx + sw); expected_ul.push(([l, y_ul, r - l, scale.max(1.0)], c)); }
+                if let Some(c) = cur { push_ul(sx, sw, c); }
                 (cur, sx, sw) = (uc, cx, adv);
             }
             cx += adv;
         }
-        if let Some(c) = cur { let (l, r) = underline_edges(&line, origin[0], sx, sx + sw); expected_ul.push(([l, y_ul, r - l, scale.max(1.0)], c)); }
+        if let Some(c) = cur { push_ul(sx, sw, c); }
     }
     let actual_ul: Vec<_> = decos.iter().map(|d| (d.rect, d.color)).collect();
     assert_eq!(actual_ul, expected_ul);
@@ -308,11 +315,14 @@ fn reference_decorations_with_rings(
                     }
                 }
                 if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
-                    let y = (origin[1] + m.baseline + 2.0 * scale).round();
+                    let (off, h) = super::super::underline::underline_metrics(gr.font_size(), scale, None, None);
+                    let y = (origin[1] + m.baseline + off).round();
                     let end = *line_end.get_or_insert_with(|| super::super::underline::line_end(&line));
                     let (l, r) = super::super::underline::underline_edges_with_end(end, origin[0], sub_off, sub_off + w);
                     let byte = seg_e.min(s.end).saturating_sub(1);
-                    out.push(PaintedDeco::new(Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 }, None, byte).as_line());
+                    super::skip_ink::for_each_skip_ink_segment(&line, origin, l, r, y, h, h, scale, |sx0, sx1| {
+                        out.push(PaintedDeco::new(Deco { rect: [sx0, y, sx1 - sx0, h], color: uc, radius: 0.0 }, None, byte).as_line());
+                    });
                 }
             }
         }

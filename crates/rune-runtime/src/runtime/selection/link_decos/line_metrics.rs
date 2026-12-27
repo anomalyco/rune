@@ -2,38 +2,55 @@
 
 use super::*;
 
-#[doc(hidden)] pub fn collect_shifted_baselines(line: &crate::text::LineView<'_>, line_base: f32) -> Vec<(f32, f32, f32)> {
+/// Collects the line's default visible font size (device px) and any runs whose baseline or font
+/// size differs from `(line_base, default_size)`. Uniform lines allocate nothing.
+#[doc(hidden)] pub fn collect_underline_runs(
+    line: &crate::text::LineView<'_>,
+    line_base: f32,
+) -> (f32, Vec<(f32, f32, f32, f32)>) {
+    let mut default_size = 0.0f32;
     let mut out = Vec::new();
     for item in line.items() {
         let crate::text::PositionedItem::GlyphRun(gr) = item else { continue };
-        if crate::text::is_hidden_size(gr.run().font_size()) { continue; }
+        let size = gr.run().font_size();
+        if crate::text::is_hidden_size(size) { continue; }
+        if default_size == 0.0 {
+            default_size = size;
+        }
         let base = gr.baseline();
-        if base != line_base && gr.advance() > 0.0 {
-            out.push((gr.offset(), gr.offset() + gr.advance(), base));
+        if (base != line_base || size != default_size) && gr.advance() > 0.0 {
+            out.push((gr.offset(), gr.offset() + gr.advance(), base, size));
         }
     }
-    out
+    (default_size, out)
 }
 
-#[doc(hidden)] pub fn dominant_baseline(shifted: &[(f32, f32, f32)], line_base: f32, bx0: f32, bx1: f32) -> f32 {
-    if shifted.is_empty() || bx1 <= bx0 {
-        return line_base;
+/// Dominant `(baseline, font_size_px)` across `bx0..bx1` from [`collect_underline_runs`].
+#[doc(hidden)] pub fn dominant_underline_run(
+    runs: &[(f32, f32, f32, f32)],
+    line_base: f32,
+    default_size: f32,
+    bx0: f32,
+    bx1: f32,
+) -> (f32, f32) {
+    if runs.is_empty() || bx1 <= bx0 {
+        return (line_base, default_size);
     }
-    let mut total_shifted = 0.0f32;
-    let mut best: Option<(f32, f32)> = None;
-    for &(rx0, rx1, base) in shifted {
+    let mut total_var = 0.0f32;
+    let mut best: Option<(f32, f32, f32)> = None;
+    for &(rx0, rx1, base, size) in runs {
         let ov = rx1.min(bx1) - rx0.max(bx0);
         if ov > 0.0 {
-            total_shifted += ov;
-            if best.is_none_or(|(prev, _)| ov > prev) {
-                best = Some((ov, base));
+            total_var += ov;
+            if best.is_none_or(|(prev, _, _)| ov > prev) {
+                best = Some((ov, base, size));
             }
         }
     }
-    let unshifted = (bx1 - bx0 - total_shifted).max(0.0);
+    let rest = (bx1 - bx0 - total_var).max(0.0);
     match best {
-        Some((ov, base)) if ov > unshifted => base,
-        _ => line_base,
+        Some((ov, base, size)) if ov > rest => (base, size),
+        _ => (line_base, default_size),
     }
 }
 

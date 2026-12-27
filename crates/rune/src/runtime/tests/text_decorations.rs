@@ -367,6 +367,7 @@ fn styled_strikethrough_copies_as_s_tag_and_exports_css_text_decoration() {
     assert!(line_html.contains("text-decoration-style:wavy;"), "{line_html}");
     assert!(line_html.contains("text-decoration-thickness:1.5px;"), "{line_html}");
     assert!(line_html.contains("text-underline-offset:2px"), "{line_html}");
+    assert!(line_html.contains("text-decoration-skip-ink:none"), "{line_html}");
 
     // Smoke-check full-frame CPU render does not fail with mixed solid/wavy/dashed quads.
     let px = render_cpu(&rt, 300, 100);
@@ -385,8 +386,8 @@ fn link_paint_decoration_replaces_and_clears_resting_without_rebuild() {
             rich("alpha beta gamma", vec![Span::new(6, 10).underline(GREEN)])
                 .font(TextStyle::new(14.0, 400.0).lh(22.0))
                 .color(Color::WHITE)
-                .text_decoration(TextDecoration::underline(0..5).dotted().color(BLUE))
-                .text_decoration(TextDecoration::underline(11..16).dotted().color(BLUE))
+                .text_decoration(TextDecoration::underline(0..5).dotted().skip_ink(false).color(BLUE))
+                .text_decoration(TextDecoration::underline(11..16).dotted().skip_ink(false).color(BLUE))
                 .link(
                     Link::new(0..5, "a").hover(
                         // Own range (99..100) is ignored; the link's 0..5 range is used.
@@ -435,6 +436,57 @@ fn link_paint_decoration_replaces_and_clears_resting_without_rebuild() {
     rt.frame(0.0);
     assert_eq!(rt.state.builds.get(), builds_after_init, "pointer leave must not rebuild");
     assert!(has_rect(&rt, GREEN), "resting Span::underline returns on leave");
+}
+
+#[test]
+fn link_paint_underline_matches_skip_ink_and_custom_offset_thickness() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().padding(8.0).gap(8.0)
+            .child(
+                rich("aa g aa", vec![Span::new(0, 7).underline(GREEN)])
+                    .font(TextStyle::new(24.0, 400.0).lh(36.0))
+                    .color(Color::WHITE)
+                    .link(Link::new(0..7, "same").hover(LinkPaint::new().underline(AMBER))),
+            )
+            .child(
+                text("aa g aa")
+                    .font(TextStyle::new(24.0, 400.0).lh(36.0))
+                    .color(Color::WHITE)
+                    .link(
+                        Link::new(0..7, "custom").hover(
+                            LinkPaint::new()
+                                .underline(RED)
+                                .underline_offset(5.0)
+                                .underline_thickness(3.0)
+                                .underline_skip_ink(false),
+                        ),
+                    ),
+            )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let rects = |rt: &Runtime<()>, c: Color| -> Vec<[f32; 4]> {
+        rt.instances
+            .iter()
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, c))
+            .map(|q| q.rect)
+            .collect()
+    };
+    let rest = rects(&rt, GREEN);
+    assert!(rest.len() >= 2, "resting Span::underline should skip 'g', got {rest:?}");
+
+    let (sx, sy) = rt.find("same").expect("link same");
+    rt.pointer_move(sx, sy);
+    rt.frame(0.0);
+    assert!(rects(&rt, GREEN).is_empty(), "hover must recolor every resting skip-ink segment");
+    assert_eq!(rects(&rt, AMBER), rest, "hover underline must match resting geometry identically");
+
+    let (cx, cy) = rt.find("custom").expect("link custom");
+    rt.pointer_move(cx, cy);
+    rt.frame(0.0);
+    let custom = rects(&rt, RED);
+    assert_eq!(custom.len(), 1, "underline_skip_ink(false) keeps hover line whole");
+    assert!((custom[0][3] - 3.0).abs() < 1e-3, "custom thickness 3pt, got {}", custom[0][3]);
 }
 
 #[test]

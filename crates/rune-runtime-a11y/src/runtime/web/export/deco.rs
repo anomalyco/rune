@@ -29,6 +29,7 @@ use crate::text::{DecorationLine, DecorationStyle};
     let mut last_color: Option<Color> = span_underline;
     let mut last_thickness: Option<f32> = None;
     let mut last_under_offset: Option<f32> = None;
+    let mut last_skip_ink: Option<bool> = None;
     let mut any_styled = false;
     for d in &spec.cold.text_decorations {
         if (d.start as usize) <= a && b <= d.end as usize {
@@ -39,9 +40,13 @@ use crate::text::{DecorationLine, DecorationStyle};
                     if let Some(off) = d.decoration_offset() {
                         last_under_offset = Some(off);
                     }
+                    last_skip_ink = Some(d.skips_ink());
                 }
                 DecorationLine::Strikethrough => has_strike = true,
-                DecorationLine::Overline => has_over = true,
+                DecorationLine::Overline => {
+                    has_over = true;
+                    last_skip_ink = Some(d.skips_ink());
+                }
             }
             last_style = Some(d.decoration_style());
             if let Some(c) = d.decoration_color() {
@@ -98,5 +103,8 @@ use crate::text::{DecorationLine, DecorationStyle};
         style.push_str("text-underline-offset:");
         write_px(style, off);
         style.push(';');
+    }
+    if last_skip_ink == Some(false) {
+        style.push_str("text-decoration-skip-ink:none;");
     }
 }

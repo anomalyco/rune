@@ -120,6 +120,12 @@ pub struct LinkPaint {
     pub ring: Option<(Color, f32)>,
     #[doc(hidden)]
     pub underline: Option<Color>,
+    #[doc(hidden)]
+    pub underline_offset: Option<f32>,
+    #[doc(hidden)]
+    pub underline_thickness: Option<f32>,
+    #[doc(hidden)]
+    pub underline_skip_ink: Option<bool>,
     decoration: Option<LinkDecoration>,
 }
 
@@ -148,6 +154,24 @@ impl LinkPaint {
     pub fn underline(mut self, c: Color) -> Self {
         self.underline = Some(c);
         self.decoration = None;
+        self
+    }
+    /// Vertical offset in logical points from the alphabetic baseline to the top edge of
+    /// [`Self::underline`], positive downward (matching CSS `text-underline-offset` and
+    /// [`TextDecoration::offset`]). Non-finite values reset to the automatic size-based offset.
+    pub fn underline_offset(mut self, pt: f32) -> Self {
+        self.underline_offset = pt.is_finite().then_some(if pt == 0.0 { 0.0 } else { pt });
+        self
+    }
+    /// Stroke thickness in logical points for [`Self::underline`]. Non-positive or non-finite
+    /// values reset to the automatic size-based thickness.
+    pub fn underline_thickness(mut self, pt: f32) -> Self {
+        self.underline_thickness = (pt > 0.0 && pt.is_finite()).then_some(pt);
+        self
+    }
+    /// Whether [`Self::underline`] breaks around intersecting glyph ink (`true` by default).
+    pub fn underline_skip_ink(mut self, skip: bool) -> Self {
+        self.underline_skip_ink = Some(skip);
         self
     }
     /// Replaces all resting line decorations (`Span::underline`, strikes, overlines, double lines,

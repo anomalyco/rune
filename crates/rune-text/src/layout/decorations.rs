@@ -16,6 +16,7 @@ pub struct Deco {
 
 mod highlight;
 mod range;
+pub(crate) mod skip_ink;
 mod styled;
 
 #[doc(hidden)]
@@ -302,11 +303,14 @@ impl TextSystem {
                         }
                     }
                     if let Some(uc) = s.underline.filter(|c| c.a > 0.0) {
-                        let y = (origin[1] + run_base + 2.0 * scale).round();
+                        let (off, h) = super::underline::underline_metrics(gr.font_size(), scale, None, None);
+                        let y = (origin[1] + run_base + off).round();
                         let lend = *line_end.get_or_insert_with(|| super::underline::line_end(&line));
                         let (l, r) = super::underline::underline_edges_with_end(lend, origin[0], sub_off, sub_off + w);
-                        let deco = Deco { rect: [l, y, r - l, scale.max(1.0)], color: uc, radius: 0.0 };
-                        match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_line_on_line(deco, byte, start, end, li as u32)) }
+                        skip_ink::for_each_skip_ink_segment(&line, origin, l, r, y, h, h, scale, |sx0, sx1| {
+                            let deco = Deco { rect: [sx0, y, sx1 - sx0, h], color: uc, radius: 0.0 };
+                            match &mut out { DecoSink::Plain(v) => v.push(deco), DecoSink::Painted(v) => v.push(PaintedDeco::new_line_on_line(deco, byte, start, end, li as u32)) }
+                        });
                     }
                 };
                 if window.len() == 1 && window[0].0 <= gr_s && gr_e <= window[0].1 {
@@ -410,8 +414,8 @@ impl TextSystem {
                     LineDecoKind::Strike => (m.line_height * 0.25, scale.round().max(1.0), 0.0),
                     LineDecoKind::Overline => (m.line_height * 0.8, scale.round().max(1.0), 0.0),
                     LineDecoKind::DoubleUnderline => {
-                        let (h, gap) = double_stroke_and_gap(0.0, scale);
-                        (-2.0 * scale, h, gap)
+                        let (off, h) = super::underline::underline_metrics(0.0, scale, None, None);
+                        (-off, h, h.max(scale.round()).max(1.0))
                     }
                     LineDecoKind::DoubleStrike => {
                         let (h, gap) = double_stroke_and_gap(0.0, scale);
@@ -429,10 +433,17 @@ impl TextSystem {
                     .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
                     .flatten()
                     .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
-                out.push(PaintedDeco::new(Deco { rect: [x0, y, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx as u32).as_line());
-                if gap > 0.0 {
-                    out.push(PaintedDeco::new(Deco { rect: [x0, y + h + gap, w, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx as u32).as_line());
-                }
+                let skip = matches!(kind, LineDecoKind::DoubleUnderline | LineDecoKind::Overline);
+                let mut push_row = |ry: f32| {
+                    let x1 = x0 + w;
+                    let mut emit = |sx0: f32, sx1: f32| {
+                        let sw = if sx0 == x0 && sx1 == x1 { w } else { sx1 - sx0 };
+                        out.push(PaintedDeco::new(Deco { rect: [sx0, ry, sw, h], color, radius: 0.0 }, None, byte).with_text_range(fs, fe).with_line(line_idx as u32).as_line());
+                    };
+                    if skip { skip_ink::for_each_skip_ink_segment(&line, origin, x0, x1, ry, h, h, scale, emit); } else { emit(x0, x1); }
+                };
+                push_row(y);
+                if gap > 0.0 { push_row(y + h + gap); }
             }
         }
     }
@@ -590,7 +601,7 @@ fn double_stroke_and_gap(raw_size: f32, scale: f32) -> (f32, f32) {
 
 /// Returns `(offset_above_baseline, stroke_height, gap)` in device px (`gap == 0.0` for single
 /// strokes; `gap >= 1.0` emits a second parallel stroke at `y + stroke_height + gap`).
-fn line_deco_metrics(fm: &crate::engine::FontMetrics, scale: f32, kind: LineDecoKind) -> (f32, f32, f32) {
+fn line_deco_metrics(fm: &crate::engine::FontMetrics, font_size_px: f32, scale: f32, kind: LineDecoKind) -> (f32, f32, f32) {
     match kind {
         LineDecoKind::Strike => {
             let off = if fm.strikethrough_offset != 0.0 { fm.strikethrough_offset } else { fm.ascent * 0.32 };
@@ -600,15 +611,12 @@ fn line_deco_metrics(fm: &crate::engine::FontMetrics, scale: f32, kind: LineDeco
             let raw_off = if fm.strikethrough_offset != 0.0 { fm.strikethrough_offset } else { fm.ascent * 0.32 };
             let raw_size = if fm.strikethrough_size > 0.0 { fm.strikethrough_size } else { scale };
             let (h, gap) = double_stroke_and_gap(fm.strikethrough_size, scale);
-            // Center the two-stroke band on the single strikethrough's vertical midpoint.
             let top_off = raw_off - raw_size * 0.5 + (2.0 * h + gap) * 0.5;
             (top_off, h, gap)
         }
         LineDecoKind::DoubleUnderline => {
-            // OpenType/Parley `underline_offset` is negative below the baseline; keep at least 1 px clear.
-            let off = if fm.underline_offset < 0.0 { fm.underline_offset.min(-1.0) } else { -2.0 * scale };
-            let (h, gap) = double_stroke_and_gap(fm.underline_size, scale);
-            (off, h, gap)
+            let (off, h) = super::underline::underline_metrics(font_size_px, scale, None, None);
+            (-off, h, h.max(scale.round()).max(1.0))
         }
         LineDecoKind::Overline => {
             let h = if fm.underline_size > 0.0 { fm.underline_size } else { scale };
@@ -624,12 +632,13 @@ fn scan_line_deco(line: &LineView<'_>, a: usize, b: usize, bx0: f32, bx1: f32, s
     for item in line.items() {
         count_visit(Visit::StrikeItem);
         let PositionedItem::GlyphRun(gr) = item else { continue };
-        if is_hidden_size(gr.run().font_size()) { continue; }
+        let fs = gr.run().font_size();
+        if is_hidden_size(fs) { continue; }
         let run = gr.run().text_range();
         if run.end <= a || b <= run.start { continue; }
         let overlap = (gr.offset() + gr.advance()).min(bx1) - gr.offset().max(bx0);
         if best.is_none_or(|(prev, _)| overlap > prev) {
-            best = Some((overlap, (gr.baseline(), line_deco_metrics(&gr.run().font_metrics(), scale, kind))));
+            best = Some((overlap, (gr.baseline(), line_deco_metrics(&gr.run().font_metrics(), fs, scale, kind))));
         }
     }
     best.map(|(_, hit)| hit)
@@ -650,7 +659,7 @@ impl StrikeLine {
             let (x0, x1) = (gr.offset(), gr.offset() + gr.advance());
             if x0 < prev_x0 { sorted = false; }
             prev_x0 = x0;
-            let (strike_off, h, gap) = line_deco_metrics(&gr.run().font_metrics(), scale, kind);
+            let (strike_off, h, gap) = line_deco_metrics(&gr.run().font_metrics(), gr.run().font_size(), scale, kind);
             runs.push((StrikeRun { order, start: r.start, end: r.end, x0, x1, baseline: gr.baseline(), strike_off, h, gap }, x1));
         }
         Self {
@@ -1020,22 +1029,22 @@ mod deco_index_tests {
         // Underline on `0..4` must include orphaned cont `2..4` (x=10..16), not drop it.
         ts.decorations(&layout, &[Span::new(0, 4).underline(c1)], 1.0, [0.0, 0.0], &mut out);
         let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
-        assert_eq!(rects, vec![([10.0, 14.0, 6.0, 1.0], c1), ([16.0, 14.0, 8.0, 1.0], c1)]);
+        assert_eq!(rects, vec![([10.0, 13.0, 6.0, 1.0], c1), ([16.0, 13.0, 8.0, 1.0], c1)]);
 
         // Underline on `4..6` must stay on `4..6` (x=0..10) and not bleed onto orphaned cont `2..4`.
         out.clear();
         ts.decorations(&layout, &[Span::new(4, 6).underline(c1)], 1.0, [0.0, 0.0], &mut out);
         let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
-        assert_eq!(rects, vec![([0.0, 14.0, 10.0, 1.0], c1)]);
+        assert_eq!(rects, vec![([0.0, 13.0, 10.0, 1.0], c1)]);
 
         // Distinct spans on `0..4` and `4..6` keep separate colors and boundaries.
         out.clear();
         ts.decorations(&layout, &[Span::new(0, 4).underline(c1), Span::new(4, 6).underline(c2)], 1.0, [0.0, 0.0], &mut out);
         let rects: Vec<_> = out.iter().map(|d| (d.rect, d.color)).collect();
         assert_eq!(rects, vec![
-            ([0.0, 14.0, 10.0, 1.0], c2),
-            ([10.0, 14.0, 6.0, 1.0], c1),
-            ([16.0, 14.0, 8.0, 1.0], c1),
+            ([0.0, 13.0, 10.0, 1.0], c2),
+            ([10.0, 13.0, 6.0, 1.0], c1),
+            ([16.0, 13.0, 8.0, 1.0], c1),
         ]);
     }
 }
