@@ -83,6 +83,7 @@ impl Clone for VisualRareExtra {
             grid_caret_color: self.grid_caret_color,
             grid_color: self.grid_color,
             dot_cycle: self.dot_cycle.clone(),
+            glyph_run: self.glyph_run.clone(),
             pixels: self.pixels.clone(),
             pixels_fit: self.pixels_fit,
             pixels_wrap: self.pixels_wrap,

@@ -706,7 +706,7 @@ impl RuntimeCore {
             }
         }
         if n.vis.has_surface()
-            || cold.is_some_and(|c| c.web_image.is_some() || c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some() || c.grid.is_some() || !c.blend_mode.is_normal())
+            || cold.is_some_and(|c| c.web_image.is_some() || c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some() || c.grid.is_some() || c.glyph_run.is_some() || !c.blend_mode.is_normal())
             || n.vis.effect.is_some()
         {
             has_non_uniform = true;

@@ -81,6 +81,8 @@ mod whitespace;
 #[cfg(feature = "text-full")]
 pub use exports::*;
 #[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalFont;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
 pub use external_run::ExternalGlyph;
 #[cfg(any(feature = "text-full", feature = "lite-api"))]
 pub use rune_text_types::unicode;

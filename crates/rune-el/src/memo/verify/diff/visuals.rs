@@ -150,6 +150,7 @@ fn diff_visual_rare_extra(
         grid_caret_color,
         grid_color,
         dot_cycle,
+        glyph_run,
         pixels,
         pixels_fit,
         pixels_wrap,
@@ -267,6 +268,7 @@ fn diff_visual_rare_extra(
     cmp_opt_eq!(a.grid_caret_color, grid_caret_color, "grid_caret_color");
     cmp_opt_eq!(a.grid_color, grid_color, "grid_color");
     cmp_opt_box!(a.dot_cycle, dot_cycle, "dot_cycle");
+    cmp_opt_box!(a.glyph_run, glyph_run, "glyph_run");
     let same_pixels = match (&a.pixels, pixels) {
         (None, None) => true,
         (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),

@@ -2,6 +2,7 @@
 //! use, and the quads that sample them.
 
 #[doc(hidden)] pub mod cache_gauge;
+#[doc(hidden)] pub mod external;
 #[doc(hidden)] pub mod fill;
 #[doc(hidden)]
 pub mod fill_bench;

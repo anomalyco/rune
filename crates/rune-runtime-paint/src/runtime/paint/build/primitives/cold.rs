@@ -546,7 +546,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             && n.vis.backdrop_blur == 0.0
             && n.material.is_none()
             && n.native_view.is_none()
-            && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none())
+            && n.vis.cold.get().is_none_or(|c| c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.glyph_run.is_none())
             && !n.vis_flags.cache()
             && n.vis.shadows.is_empty()
             && !self.motion.has_retreating_shadows(n.id)

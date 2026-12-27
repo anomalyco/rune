@@ -72,7 +72,7 @@ impl VisualRareExtra {
             #[cfg(feature = "media")] surface,
             surface_place, border_bottom, border_linear, border_dash, border_dash_phase,
             blur_motion, clip_corners, cutouts, icon_stroke_scale, icon_anim_rate, icon_playback,
-            offset_motion, outline, shape, shape_builder, grid, grid_caret_color, grid_color, dot_cycle,
+            offset_motion, outline, shape, shape_builder, grid, grid_caret_color, grid_color, dot_cycle, glyph_run,
             pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu,
             effect, shader, backdrop_blur, backdrop_color_matrix, hover_within, group_fill,
             group_border, hover_share, group_focus, group_motion, cache_key, scale_motion,
@@ -100,7 +100,7 @@ impl VisualRareExtra {
             && *icon_anim_rate == crate::AnimRate::ICON_DEFAULT
             && *icon_playback == crate::AnimPlayback::AUTO && offset_motion.is_none()
             && outline.is_none() && shape.is_none() && shape_builder.is_none() && grid.is_none()
-            && grid_caret_color.is_none() && grid_color.is_none() && dot_cycle.is_none()
+            && grid_caret_color.is_none() && grid_color.is_none() && dot_cycle.is_none() && glyph_run.is_none()
             && pixels.is_none() && pixels_fit.is_none() && pixels_wrap.is_none()
             && pixels_tint.is_none() && web_image.is_none()
             && *image_filter == crate::ImageFilter::Linear && image_menu.is_none()
@@ -165,6 +165,7 @@ impl VisualRareExtra {
             .saturating_add(builder_bytes)
             .saturating_add(grid_bytes)
             .saturating_add(opt_box_bytes(&self.dot_cycle))
+            .saturating_add(opt_box_bytes(&self.glyph_run))
             .saturating_add(opt_box_bytes(&self.reflow_turn))
             .saturating_add(opt_box_bytes(&self.scale_motion))
             .saturating_add(opt_box_bytes(&self.text_color_motion))

@@ -4,27 +4,20 @@
 #![forbid(unsafe_code)]
 
 use crate::FontBlob;
+pub use rune_text_types::{ExternalFont, ExternalGlyph};
 
 /// Maximum synthetic oblique skew angle (in whole degrees) supported by Rune's packed glyph key.
 pub(crate) const MAX_EXTERNAL_SKEW_DEGREES: u8 = 63;
 
-/// One pre-shaped glyph ID and its baseline pen position in device pixels, for
-/// [`crate::TextSystem::glyphs_for_external_run`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ExternalGlyph {
-    /// Font-local glyph ID (for example from HarfBuzz, HarfRust, or `SkTextBlob`).
-    pub glyph_id: u16,
-    /// Baseline pen position `[x, y]` in device pixels, relative to the `origin` passed to
-    /// [`crate::TextSystem::glyphs_for_external_run`].
-    pub pos: [f32; 2],
-}
+/// Maximum finite `|skew_x|` tangent accepted by [`ExternalGlyphRun::skew_x`].
+pub const MAX_EXTERNAL_SKEW_X: f32 = 4.0;
 
 /// A run of externally shaped, positioned glyphs referencing a caller-supplied [`FontBlob`].
 ///
 /// Construct with [`ExternalGlyphRun::new`] and configure optional collection face index,
-/// normalized OpenType variation coordinates, synthetic bold, and oblique skew via builder
-/// methods. Reuse the same [`FontBlob`] across frames so its stable [`FontBlob::id`] hits the
-/// glyph atlas cache.
+/// normalized OpenType variation coordinates, synthetic bold, oblique skew, unhinted
+/// rasterization, and quarter-pixel Y positioning via builder methods. Reuse the same [`FontBlob`]
+/// across frames so its stable [`FontBlob::id`] hits the glyph atlas cache.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct ExternalGlyphRun<'a> {
@@ -38,10 +31,23 @@ pub struct ExternalGlyphRun<'a> {
     pub normalized_coords: &'a [i16],
     /// Positioned glyphs in visual draw order.
     pub glyphs: &'a [ExternalGlyph],
-    /// Whether to apply synthetic (fake) bold emboldening.
+    /// Whether to apply synthetic (fake) bold emboldening (uses symmetric Skia
+    /// `kStdFakeBoldInterpKeys` stroking on the unhinted path).
     pub fake_bold: bool,
-    /// Synthetic oblique lean in whole degrees, clamped to `0..=63`.
+    /// Synthetic oblique lean in whole degrees, clamped to `0..=63` (used when `skew_x` is `None`).
     pub skew_degrees: u8,
+    /// Optional signed horizontal skew tangent in Skia's `SkFont::setSkewX` Y-down convention
+    /// (negative leans right, e.g. `-0.25`), clamped to `[-4.0, 4.0]`. Setting this routes the
+    /// run through the unhinted analytic-AA rasterizer and stores the exact `f32` bits inside the
+    /// existing 32-byte glyph atlas key.
+    pub skew_x: Option<f32>,
+    /// Disables TrueType/CJK hinting, CoreGraphics autohinting, and host-OS mask gamma, using
+    /// unhinted analytic-AA outline coverage with quarter-pixel X positioning and symmetric Skia
+    /// fake bold.
+    pub unhinted: bool,
+    /// Quantizes vertical pen positions to quarter pixels (`0, 0.25, 0.5, 0.75`) instead of
+    /// rounding to whole pixels (takes effect on the unhinted path, which it also enables).
+    pub subpixel_y: bool,
 }
 
 impl<'a> ExternalGlyphRun<'a> {
@@ -56,6 +62,9 @@ impl<'a> ExternalGlyphRun<'a> {
             glyphs,
             fake_bold: false,
             skew_degrees: 0,
+            skew_x: None,
+            unhinted: false,
+            subpixel_y: false,
         }
     }
 
@@ -88,6 +97,34 @@ impl<'a> ExternalGlyphRun<'a> {
         } else {
             degrees
         };
+        self
+    }
+
+    /// Sets a signed horizontal skew tangent matching Skia's `SkFont::setSkewX` (negative leans
+    /// right, e.g. `-0.25`). Non-finite values become `0.0`; finite values clamp to `[-4.0, 4.0]`.
+    #[inline]
+    pub fn skew_x(mut self, skew_x: f32) -> Self {
+        self.skew_x = Some(if skew_x.is_finite() {
+            skew_x.clamp(-MAX_EXTERNAL_SKEW_X, MAX_EXTERNAL_SKEW_X) + 0.0
+        } else {
+            0.0
+        });
+        self
+    }
+
+    /// Enables or disables dedicated unhinted analytic-AA rasterization with quarter-pixel X
+    /// positioning and symmetric Skia fake bold.
+    #[inline]
+    pub const fn unhinted(mut self, enabled: bool) -> Self {
+        self.unhinted = enabled;
+        self
+    }
+
+    /// Enables or disables quarter-pixel Y subpixel positioning (also routes through the unhinted
+    /// rasterizer).
+    #[inline]
+    pub const fn subpixel_y(mut self, enabled: bool) -> Self {
+        self.subpixel_y = enabled;
         self
     }
 }
