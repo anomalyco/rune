@@ -1,20 +1,73 @@
 //! Composable headless [`Listbox`] and [`Menu`] primitives with full ARIA roles, disabled-aware
 //! roving keyboard navigation, type-ahead, and render-prop / slot-based custom visuals.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
-use rune::{El, HasPopup, KeyHandler, Orientation, Tx, TxHandler, col, el, row};
+use rune::{El, HasPopup, Key, KeyHandler, Mods, Orientation, Tx, TxHandler, col, el, row};
 
-use super::floating::FloatingPlacement;
-use super::popover::{
-    Popover, apply_opt, builder_setters, delegate_builder_methods, floating_builder_setters,
-    handler_pair_setters, tx_handler_setters,
-};
-use super::roving::RovingOutcome;
-use super::tabs::{NavMeta, focused_nav_index, orientation_to_axis, run_roving_key};
-use crate::{ItemHandler, Notify, Placement, StrHandler, nonblank};
+use super::list_nav::{TypeAhead, allows_list_mods};
+use super::menu::{MenuEntry, is_submenu_close_key, submenu_arrows};
+use super::popover::{apply_opt, builder_setters, handler_pair_setters};
+use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
+use super::tabs::{NavMeta, focused_nav_index, orientation_to_axis};
+use crate::{ItemHandler, Notify, StrHandler, nonblank};
+
+pub use crate::menu::Menu;
 
 type RenderItem = Box<dyn Fn(ListboxItemState<'_>) -> El>;
+pub(crate) type RenderSeparator = Box<dyn Fn() -> El>;
+pub(crate) type RenderLabel = Box<dyn Fn(&str) -> El>;
+
+const MAX_TRACKED_TYPE_AHEAD_SLOTS: usize = 64;
+
+struct TypeAheadStore {
+    slots: HashMap<String, Weak<RefCell<TypeAhead>>>,
+    prune_at: usize,
+}
+
+impl Default for TypeAheadStore {
+    fn default() -> Self {
+        Self { slots: HashMap::new(), prune_at: MAX_TRACKED_TYPE_AHEAD_SLOTS }
+    }
+}
+
+impl TypeAheadStore {
+    fn sweep_dead(&mut self) {
+        self.slots.retain(|_, slot| slot.strong_count() > 0);
+        self.prune_at = self.slots.len().saturating_mul(2).max(MAX_TRACKED_TYPE_AHEAD_SLOTS);
+    }
+}
+
+fn rest_type_ahead_store(store: &mut TypeAheadStore, _commit_gen: u64) {
+    store.sweep_dead();
+    if store.slots.is_empty() {
+        store.slots.shrink_to_fit();
+    } else {
+        let cap = store.slots.len().saturating_mul(2).max(8);
+        if store.slots.capacity() > cap {
+            store.slots.shrink_to(cap);
+        }
+    }
+}
+
+fn type_ahead_slot(key: &str) -> Rc<RefCell<TypeAhead>> {
+    if key.is_empty() {
+        return Rc::new(RefCell::new(TypeAhead::default()));
+    }
+    let store = rune::runtime_slot(TypeAheadStore::default, Some(rest_type_ahead_store));
+    let mut store = store.borrow_mut();
+    if let Some(existing) = store.slots.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if store.slots.len() >= store.prune_at {
+        store.sweep_dead();
+    }
+    let created = Rc::new(RefCell::new(TypeAhead::default()));
+    store.slots.insert(key.to_owned(), Rc::downgrade(&created));
+    created
+}
 
 enum ActiveTarget {
     Index(usize),
@@ -285,7 +338,7 @@ impl ListboxItem {
 /// Composable headless listbox (`role="listbox"` / `role="option"`) or menu (`role="menu"` /
 /// `role="menuitem"`) builder with zero prescribed visual chrome.
 pub struct Listbox {
-    key: String,
+    pub(crate) key: String,
     container_role: &'static str,
     item_role: &'static str,
     label: Option<String>,
@@ -297,13 +350,17 @@ pub struct Listbox {
     emit_orientation: bool,
     emit_position_in_set: bool,
     active: Option<ActiveTarget>,
-    items: Vec<ListboxItem>,
+    entries: Vec<MenuEntry<ListboxItem>>,
     container: Option<El>,
     render_item: Option<RenderItem>,
+    pub(crate) render_separator: Option<RenderSeparator>,
+    pub(crate) render_label: Option<RenderLabel>,
     on_active: Option<Notify<usize>>,
     on_active_id: Option<StrHandler>,
     on_choose: Option<ItemHandler>,
     on_escape: Option<TxHandler>,
+    pub(crate) on_open_submenu: Option<ItemHandler>,
+    pub(crate) on_close_submenu: Option<TxHandler>,
 }
 
 impl Listbox {
@@ -316,7 +373,7 @@ impl Listbox {
         Self::new_inner(key.into())
     }
 
-    fn new_inner(key: String) -> Self {
+    pub(crate) fn new_inner(key: String) -> Self {
         Self {
             key,
             container_role: "listbox",
@@ -330,13 +387,17 @@ impl Listbox {
             emit_orientation: true,
             emit_position_in_set: true,
             active: None,
-            items: Vec::new(),
+            entries: Vec::new(),
             container: None,
             render_item: None,
+            render_separator: None,
+            render_label: None,
             on_active: None,
             on_active_id: None,
             on_choose: None,
             on_escape: None,
+            on_open_submenu: None,
+            on_close_submenu: None,
         }
     }
 
@@ -369,7 +430,6 @@ impl Listbox {
         (set(Orientation): orientation)
         (nonblank: label)
         (some(El): container)
-        (push: item, items => items: ListboxItem)
         (some:
             on_active_handler => on_active: Notify<usize>,
             on_active_id_handler => on_active_id: StrHandler,
@@ -378,6 +438,31 @@ impl Listbox {
         )
         (boxed: render_item: impl Fn(ListboxItemState<'_>) -> El + 'static)
     );
+
+    /// Appends one item to the listbox.
+    pub fn item(mut self, item: ListboxItem) -> Self {
+        self.entries.push(MenuEntry::item(item));
+        self
+    }
+
+    /// Appends multiple items to the listbox.
+    pub fn items(mut self, items: impl IntoIterator<Item = ListboxItem>) -> Self {
+        self.entries.extend(items.into_iter().map(MenuEntry::item));
+        self
+    }
+
+    pub(crate) fn push_entry(mut self, entry: MenuEntry<ListboxItem>) -> Self {
+        self.entries.push(entry);
+        self
+    }
+
+    pub(crate) fn extend_entries(
+        mut self,
+        entries: impl IntoIterator<Item = MenuEntry<ListboxItem>>,
+    ) -> Self {
+        self.entries.extend(entries);
+        self
+    }
 
     /// Sets the currently active (highlighted / focused) item index.
     pub fn active(mut self, index: Option<usize>) -> Self {
@@ -408,24 +493,52 @@ impl Listbox {
 
     /// Builds the headless listbox or menu element.
     pub fn build(self) -> El {
-        let count = self.items.len();
+        let mut meta_vec = Vec::new();
+        let mut blocked_vec = Vec::new();
+        let mut submenu_vec = Vec::new();
+        let mut first_selected = None;
+        let mut first_interactive = None;
+        let mut first_enabled = None;
+        for entry in &self.entries {
+            let MenuEntry::Item(it) = entry else {
+                continue;
+            };
+            let idx = meta_vec.len();
+            if !it.disabled {
+                if first_enabled.is_none() {
+                    first_enabled = Some(idx);
+                }
+                if !it.aria_disabled && first_interactive.is_none() {
+                    first_interactive = Some(idx);
+                }
+                if (it.selected || it.checked == Some(true)) && first_selected.is_none() {
+                    first_selected = Some(idx);
+                }
+            }
+            meta_vec.push(NavMeta {
+                id: it.id.clone(),
+                key: item_key(&self.key, &it.id),
+                label: it.label.clone(),
+                disabled: it.disabled,
+                pinned: false,
+            });
+            blocked_vec.push(it.disabled || it.aria_disabled);
+            submenu_vec.push(it.has_popup == Some(HasPopup::Menu));
+        }
+        let count = meta_vec.len();
         let controlled_active = Self::clamp_active(
             match self.active {
                 Some(ActiveTarget::Index(i)) => Some(i),
-                Some(ActiveTarget::Id(ref id)) => self.items.iter().position(|it| it.id == *id),
+                Some(ActiveTarget::Id(ref id)) => meta_vec.iter().position(|m| m.id == *id),
                 None => None,
             },
             count,
-            |i| self.items[i].disabled,
+            |i| meta_vec[i].disabled,
         );
         let active_idx = controlled_active
-            .or_else(|| {
-                self.items
-                    .iter()
-                    .position(|it| (it.selected || it.checked == Some(true)) && !it.disabled)
-            })
-            .or_else(|| self.items.iter().position(|it| !it.disabled && !it.aria_disabled))
-            .or_else(|| self.items.iter().position(|it| !it.disabled));
+            .or(first_selected)
+            .or(first_interactive)
+            .or(first_enabled);
 
         let mut root = self.container.unwrap_or_else(|| match self.orientation {
             Orientation::Horizontal => row(),
@@ -443,32 +556,20 @@ impl Listbox {
         }
         apply_opt!(root;
             self.label => label,
-            active_idx.map(|i| item_key(&self.key, &self.items[i].id)) => active_descendant,
+            active_idx.map(|i| meta_vec[i].key.clone()) => active_descendant,
         );
 
-        let nav_meta: Rc<[NavMeta]> = self
-            .items
-            .iter()
-            .map(|it| NavMeta {
-                id: it.id.clone(),
-                key: item_key(&self.key, &it.id),
-                label: it.label.clone(),
-                disabled: it.disabled,
-                pinned: false,
-            })
-            .collect();
-
-        let blocked: Rc<[bool]> = self
-            .items
-            .iter()
-            .map(|it| it.disabled || it.aria_disabled)
-            .collect();
+        let nav_meta: Rc<[NavMeta]> = meta_vec.into();
+        let blocked: Rc<[bool]> = blocked_vec.into();
+        let has_submenu: Rc<[bool]> = submenu_vec.into();
 
         let has_callbacks = self.on_active.is_some()
             || self.on_active_id.is_some()
             || self.on_choose.is_some()
-            || self.on_escape.is_some();
-        if has_callbacks || (!self.items.is_empty() && !self.key.is_empty()) {
+            || self.on_escape.is_some()
+            || self.on_open_submenu.is_some()
+            || self.on_close_submenu.is_some();
+        if has_callbacks || (count > 0 && !self.key.is_empty()) {
             let axis = orientation_to_axis(self.orientation);
             let wrap = self.wrap;
             let space_activates = self.space_activates;
@@ -476,19 +577,66 @@ impl Listbox {
             let on_active_id = self.on_active_id.clone();
             let on_choose = self.on_choose.clone();
             let on_escape = self.on_escape.clone();
+            let on_open_submenu = self.on_open_submenu.clone();
+            let on_close_submenu = self.on_close_submenu.clone();
+            let ta_slot = (count > 0).then(|| type_ahead_slot(&self.key));
 
             let handler = KeyHandler::from_erased(move |mut s, ev, tx| -> bool {
                 let current = controlled_active.or_else(|| focused_nav_index(&nav_meta, tx));
-                match run_roving_key(
-                    &nav_meta,
-                    current,
-                    axis,
-                    wrap,
-                    space_activates,
-                    true,
+                let dir = tx.key_direction();
+
+                if let Some(cb) = &on_close_submenu
+                    && (axis == RovingAxis::Vertical || ev.key == Key::Escape)
+                    && is_submenu_close_key(ev, dir)
+                {
+                    if let Some(slot) = &ta_slot {
+                        slot.borrow_mut().reset();
+                    }
+                    cb.call(s, tx);
+                    return true;
+                }
+
+                if let Some(cb) = &on_open_submenu
+                    && axis == RovingAxis::Vertical
+                    && ev.mods == Mods::default()
+                    && ev.key == submenu_arrows(dir).0
+                    && let Some(idx) = current
+                    && !blocked[idx]
+                    && has_submenu[idx]
+                {
+                    if let Some(slot) = &ta_slot {
+                        slot.borrow_mut().reset();
+                    }
+                    cb(s, idx, &nav_meta[idx].id, tx);
+                    return true;
+                }
+
+                let now = tx.clock();
+                let prior_ta = ta_slot
+                    .as_ref()
+                    .map(|slot| std::mem::take(&mut *slot.borrow_mut()))
+                    .unwrap_or_default();
+                let was_typing = prior_ta.is_active(now);
+                let mut roving = RovingFocus::new()
+                    .axis(axis)
+                    .wrap(wrap)
+                    .space_activates(space_activates)
+                    .type_ahead_enabled(true)
+                    .active(current)
+                    .with_type_ahead(prior_ta);
+                let outcome = roving.handle_key(
                     ev,
-                    tx,
-                ) {
+                    dir,
+                    now,
+                    nav_meta.len(),
+                    |i| nav_meta[i].label.as_str(),
+                    |i| nav_meta[i].disabled,
+                );
+                if let Some(slot) = &ta_slot {
+                    *slot.borrow_mut() = roving.into_type_ahead();
+                }
+
+                match outcome {
                     RovingOutcome::Moved(idx) => {
                         let key = nav_meta[idx].key.clone();
                         tx.focus(key.clone(), true);
@@ -503,6 +651,11 @@ impl Listbox {
                     }
                     RovingOutcome::Activate(idx) => {
                         if blocked[idx] {
+                            true
+                        } else if has_submenu[idx]
+                            && let Some(cb) = &on_open_submenu
+                        {
+                            cb(s, idx, &nav_meta[idx].id, tx);
                             true
                         } else if let Some(cb) = &on_choose {
                             cb(s, idx, &nav_meta[idx].id, tx);
@@ -519,147 +672,125 @@ impl Listbox {
                             false
                         }
                     }
-                    RovingOutcome::Ignored => false,
+                    RovingOutcome::Ignored => {
+                        // Swallow unmatched continuations (including Space) while a prefix is live
+                        // so the enclosing focus_group neither activates the focused row on Space
+                        // nor restarts single-letter type-select on the trailing character.
+                        let consumed_typing = was_typing
+                            && allows_list_mods(ev.mods)
+                            && !ev.mods.cmd
+                            && matches!(&ev.key, Key::Text(t) if !t.trim().is_empty() || t == " ");
+                        if consumed_typing {
+                            tx.live_only();
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             });
             root = root.on_key_handler(handler);
         }
 
-        for (i, mut item) in self.items.into_iter().enumerate() {
-            let is_active = active_idx == Some(i);
-            let visual = if let Some(render) = &self.render_item {
-                render(ListboxItemState {
-                    index: i,
-                    id: &item.id,
-                    label: &item.label,
-                    active: is_active,
-                    selected: item.selected,
-                    disabled: item.disabled || item.aria_disabled,
-                })
-            } else {
-                item.visual.take().unwrap_or_else(el)
-            };
+        // Defer `role("group")` until an item follows so empty labels never emit empty groups.
+        enum PendingGroup {
+            Label(usize, String, El),
+            Active(El),
+        }
+        let flush = |root: El, pending: Option<PendingGroup>| match pending {
+            Some(PendingGroup::Label(_, _, label_row)) => root.child(label_row),
+            Some(PendingGroup::Active(g)) => root.child(g),
+            None => root,
+        };
 
-            let id = item.id.clone();
-            let inactive = item.disabled || item.aria_disabled;
-            let mut row_el = item.apply_to(
-                visual,
-                ItemWire {
-                    default_role: self.item_role,
-                    key: Some(item_key(&self.key, &id)),
-                    position: self.emit_position_in_set.then_some((i, count)),
-                    focusable: true,
-                    active: is_active,
-                    emit_aria_selected: true,
-                    preserve_blank_label: false,
-                },
-            );
-            if !inactive && let Some(on_choose) = &self.on_choose {
-                let cb = on_choose.clone();
-                row_el = row_el.chain_on_press(TxHandler::from_erased(move |s, tx| {
-                    cb(s, i, &id, tx);
-                }));
+        let mut group: Option<PendingGroup> = None;
+        let mut item_idx = 0usize;
+        for (entry_idx, entry) in self.entries.into_iter().enumerate() {
+            match entry {
+                MenuEntry::Item(mut item) => {
+                    let i = item_idx;
+                    item_idx += 1;
+                    let is_active = active_idx == Some(i);
+                    let visual = if let Some(render) = &self.render_item {
+                        render(ListboxItemState {
+                            index: i,
+                            id: &item.id,
+                            label: &item.label,
+                            active: is_active,
+                            selected: item.selected,
+                            disabled: item.disabled || item.aria_disabled,
+                        })
+                    } else {
+                        item.visual.take().unwrap_or_else(el)
+                    };
+
+                    let id = item.id.clone();
+                    let inactive = item.disabled || item.aria_disabled;
+                    let is_submenu = item.has_popup == Some(HasPopup::Menu);
+                    let mut row_el = item.apply_to(
+                        visual,
+                        ItemWire {
+                            default_role: self.item_role,
+                            key: Some(item_key(&self.key, &id)),
+                            position: self.emit_position_in_set.then_some((i, count)),
+                            focusable: true,
+                            active: is_active,
+                            emit_aria_selected: true,
+                            preserve_blank_label: false,
+                        },
+                    );
+                    if !inactive {
+                        let press_cb = if is_submenu {
+                            self.on_open_submenu.as_ref().or(self.on_choose.as_ref())
+                        } else {
+                            self.on_choose.as_ref()
+                        };
+                        if let Some(cb) = press_cb {
+                            let cb = cb.clone();
+                            row_el = row_el.chain_on_press(TxHandler::from_erased(move |s, tx| {
+                                cb(s, i, &id, tx);
+                            }));
+                        }
+                    }
+                    match group.take() {
+                        Some(PendingGroup::Label(label_idx, name, label_row)) => {
+                            let g = match self.orientation {
+                                Orientation::Horizontal => row(),
+                                Orientation::Vertical => col(),
+                            }
+                            .key(format!("{}-group-{label_idx}", self.key))
+                            .role("group")
+                            .label(name);
+                            group = Some(PendingGroup::Active(g.child(label_row).child(row_el)));
+                        }
+                        Some(PendingGroup::Active(g)) => {
+                            group = Some(PendingGroup::Active(g.child(row_el)));
+                        }
+                        None => root = root.child(row_el),
+                    }
+                }
+                MenuEntry::Separator => {
+                    root = flush(root, group.take());
+                    let mut sep = self.render_separator.as_ref().map_or_else(el, |r| r());
+                    if sep.key_ref().is_none() {
+                        sep = sep.key(format!("{}-sep-{entry_idx}", self.key));
+                    }
+                    root = root.child(sep.role("separator"));
+                }
+                MenuEntry::Label(label) => {
+                    root = flush(root, group.take());
+                    let mut label_row = self.render_label.as_ref().map_or_else(el, |r| r(&label));
+                    if label_row.key_ref().is_none() {
+                        label_row = label_row.key(format!("{}-label-{entry_idx}", self.key));
+                    }
+                    group = Some(PendingGroup::Label(entry_idx, label, label_row.a11y_hidden()));
+                }
+                MenuEntry::Custom(custom) => {
+                    root = flush(root, group.take());
+                    root = root.child(custom);
+                }
             }
-            root = root.child(row_el);
         }
-
-        root
-    }
-}
-
-/// Composable headless menu (`role="menu"` / `role="menuitem"`) that can be rendered inline via
-/// [`Menu::build`] or mounted as an anchored dropdown overlay via [`Menu::build_anchored`].
-pub struct Menu {
-    key: String,
-    listbox: Listbox,
-    trigger: Option<El>,
-    open: bool,
-    floating: FloatingPlacement,
-    close: Option<TxHandler>,
-}
-
-impl Menu {
-    /// Creates a headless menu keyed `key`.
-    ///
-    /// Inline menus key options as `{key}-menu-item-{id}` and anchored menus as
-    /// `{key}-content-item-{id}`; item ids must be unique within the menu.
-    #[inline]
-    pub fn new(key: impl Into<String>) -> Self {
-        Self::new_inner(key.into())
-    }
-
-    fn new_inner(key: String) -> Self {
-        Self {
-            listbox: Listbox::new_inner([key.as_str(), "-menu"].concat()).as_menu(),
-            key,
-            trigger: None,
-            open: false,
-            floating: FloatingPlacement::new(Placement::BottomStart),
-            close: None,
-        }
-    }
-
-    delegate_builder_methods!(
-        listbox => "Listbox";
-        ((bool): wrap, emit_orientation, emit_position_in_set)
-        (label(label: impl Into<String>))
-        (active(index: Option<usize>))
-        (active_id(id: Option<&str>))
-        (item(item: MenuItem))
-        (items(items: impl IntoIterator<Item = MenuItem>))
-        (container(container: El))
-        (render_item(render: impl Fn(ListboxItemState<'_>) -> El + 'static))
-        (on_active<S: 'static>(f: impl Fn(&mut S, usize) + 'static))
-        (on_active_tx<S: 'static>(f: impl Fn(&mut S, usize, &mut Tx) + 'static))
-        (on_active_handler(handler: Notify<usize>))
-        (on_active_id<S: 'static>(f: impl Fn(&mut S, &str) + 'static))
-        (on_active_id_tx<S: 'static>(f: impl Fn(&mut S, &str, &mut Tx) + 'static))
-        (on_active_id_handler(handler: StrHandler))
-        (on_choose<S: 'static>(f: impl Fn(&mut S, usize, &str) + 'static))
-        (on_choose_tx<S: 'static>(f: impl Fn(&mut S, usize, &str, &mut Tx) + 'static))
-        (on_choose_handler(handler: ItemHandler))
-        (on_escape_handler(handler: TxHandler))
-        (build() -> El)
-    );
-
-    floating_builder_setters!(trigger: trigger);
-    floating_builder_setters!(placement: floating);
-    builder_setters!((set(bool): open) (some: on_close_handler => close: TxHandler));
-    tx_handler_setters!(
-        on_close,
-        on_close_tx,
-        on_close_handler,
-        "Called when the anchored menu is dismissed via Escape or outside press."
-    );
-
-    /// Wires `expanded`, `has_popup(Menu)`, and (while `open` is `true`) `controls` onto a menu
-    /// trigger element.
-    ///
-    /// Keeps `self.listbox.key` (`{key}-menu` by default) for inline menus and split-overlay
-    /// callers such as `rune-kit-core`. When passed to [`Self::build_anchored`], `Popover`
-    /// replaces `controls` (single `Option<Box<str>>`) with `{key}-content` while open.
-    pub fn wire_trigger(&self, trigger: El) -> El {
-        let t = trigger
-            .expanded(self.open)
-            .has_popup(HasPopup::Menu)
-            .press_on_return();
-        if self.open { t.controls(self.listbox.key.clone()) } else { t }
-    }
-
-    /// Builds the trigger in place and mounts the menu as an anchored modal overlay in `layer`
-    /// while `open` is true.
-    pub fn build_anchored(mut self, layer: &mut Vec<El>) -> El {
-        self.listbox.key = crate::content_key(&self.key);
-        let mut pop = Popover::new(self.key)
-            .open(self.open)
-            .floating(self.floating)
-            .role("menu")
-            .has_popup(Some(HasPopup::Menu))
-            .modal(true);
-        apply_opt!(pop; self.trigger => trigger, self.close => on_close_handler);
-        if self.open {
-            pop = pop.content(self.listbox.build());
-        }
-        pop.build(layer)
+        flush(root, group)
     }
 }

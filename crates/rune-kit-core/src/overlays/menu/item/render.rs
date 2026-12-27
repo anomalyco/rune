@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{
-    BoolHandler, Color, Direction, El, Key, KeyHandler, Spring, TextStyle, TxHandler, col, el,
+    BoolHandler, Color, Direction, El, KeyHandler, Spring, TextStyle, TxHandler, col, el,
     icon, row, spacer, text,
 };
 
@@ -15,7 +15,6 @@ use super::super::access_key::access_key_text;
 use super::super::state::{MenuCloser, run_item_select};
 use super::super::wiring::{
     Closers, MenuStyle, RowHover, SUBMENU_HOVER_DELAY, SUBMENU_SWITCH_DELAY, close_other_submenus,
-    plain, submenu_arrows,
 };
 use super::super::super::popover::anchored;
 use crate::{Keybind, Kit, State, headless};
@@ -271,11 +270,7 @@ impl MenuItem {
             let sub_menu = [key.as_str(), "-sub-menu"].concat();
             let siblings = siblings.clone();
             e = e.chain_on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
-                if !plain(ev)
-                    || !(ev.key == submenu_arrows(tx).0
-                        || ev.key == Key::Enter
-                        || matches!(&ev.key, Key::Text(t) if t == " "))
-                {
+                if !headless::is_submenu_open_key(ev, tx.key_direction()) {
                     return false;
                 }
                 if let Some((index, closers)) = &siblings {
@@ -347,7 +342,7 @@ impl MenuItem {
                 if let Some(set) = &toggle {
                     let (set, row_key) = (set.clone(), key.clone());
                     surface = surface.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                        if !plain(ev) || !(ev.key == submenu_arrows(tx).1 || ev.key == Key::Escape) {
+                        if !headless::is_submenu_close_key(ev, tx.key_direction()) {
                             return false;
                         }
                         tx.focus(row_key.clone(), true);

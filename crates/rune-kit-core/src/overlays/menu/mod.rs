@@ -63,20 +63,8 @@ pub fn context_menu(key: impl Into<String>, trigger: El, point: Option<PointerPr
     }
 }
 
-pub enum MenuEntry {
-    Item(Box<MenuItem>),
-    Separator,
-    Label(String),
-    /// Arbitrary row content rendered directly inside the menu's row column (for example a live
-    /// progress indicator or read-only status prompt).
-    Custom(El),
-}
-
-impl MenuEntry {
-    pub fn item(i: MenuItem) -> MenuEntry {
-        MenuEntry::Item(Box::new(i))
-    }
-}
+/// One entry in a [`Menu`], backed by [`headless::MenuEntry`].
+pub type MenuEntry = headless::MenuEntry<MenuItem>;
 
 /// A dropdown menu: `Menu::new("file").trigger(button).item(..).open(s.open).build(&kit, &mut layer)`.
 pub struct Menu {

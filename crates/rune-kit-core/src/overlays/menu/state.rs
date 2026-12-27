@@ -12,137 +12,7 @@ use super::super::overlay::Modal;
 use super::wiring::{Closers, SetOpen, close_submenus};
 use super::{Menu, MenuEntry, MenuItem};
 use crate::headless::Lens;
-
-/// Phase of a [`MenuState`] open/close machine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MenuPhase {
-    #[default]
-    Closed,
-    Open,
-}
-
-/// Events accepted by [`MenuState::step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MenuEvent {
-    /// Open the menu if closed.
-    Open,
-    /// Flip between closed and open (trigger press).
-    Toggle,
-    /// Close the menu (Escape, press outside, or picking an item).
-    Close,
-}
-
-/// App-owned open and nested-submenu state for a [`Menu`] (`MenuState::default()`), following
-/// [`crate::SelectState`] and [`crate::ComboboxState`].
-///
-/// Store one `MenuState` in app state (or on each dynamic list row) and bind it via
-/// [`Menu::open_state`] (or [`Menu::open_state_lens`]). Pressing the trigger toggles the menu,
-/// `Escape` and outside presses dismiss it, picking an enabled non-submenu item closes it before
-/// running [`MenuItem::on_select`] (unless [`MenuItem::close_on_select`] is `false`), and nested
-/// submenus declared with [`MenuItem::submenu_entries`] track their open path automatically.
-///
-/// ```
-/// use rune_kit_core::{MenuEvent, MenuPhase, MenuState};
-///
-/// let mut state = MenuState::new();
-/// assert!(!state.is_open());
-/// state.toggle();
-/// assert_eq!(state.phase(), MenuPhase::Open);
-/// state.step(MenuEvent::Close);
-/// assert!(!state.is_open());
-/// assert!(state.open_submenu_path().is_empty());
-/// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct MenuState {
-    phase: MenuPhase,
-    open_submenu: Vec<String>,
-}
-
-impl MenuState {
-    /// Creates a menu state starting closed.
-    pub const fn new() -> Self {
-        Self { phase: MenuPhase::Closed, open_submenu: Vec::new() }
-    }
-
-    /// Creates a menu state starting in `open`.
-    pub const fn with_open(open: bool) -> Self {
-        Self {
-            phase: if open { MenuPhase::Open } else { MenuPhase::Closed },
-            open_submenu: Vec::new(),
-        }
-    }
-
-    /// Returns whether the menu is currently open.
-    pub const fn is_open(&self) -> bool {
-        matches!(self.phase, MenuPhase::Open)
-    }
-
-    /// Returns the current [`MenuPhase`].
-    pub const fn phase(&self) -> MenuPhase {
-        self.phase
-    }
-
-    /// Returns the currently open nested submenu path (resolved row keys from outermost to
-    /// innermost). Empty while closed or when no [`MenuItem::submenu_entries`] submenu is open.
-    pub fn open_submenu_path(&self) -> &[String] {
-        &self.open_submenu
-    }
-
-    /// Transitions to [`MenuPhase::Open`].
-    pub fn open(&mut self) {
-        self.step(MenuEvent::Open);
-    }
-
-    /// Transitions to [`MenuPhase::Closed`] and clears any open submenu path.
-    pub fn close(&mut self) {
-        self.step(MenuEvent::Close);
-    }
-
-    /// Flips between [`MenuPhase::Closed`] and [`MenuPhase::Open`], clearing any open submenu path.
-    pub fn toggle(&mut self) {
-        self.step(MenuEvent::Toggle);
-    }
-
-    /// Advances the menu state machine. Closing or transitioning from [`MenuPhase::Closed`] to
-    /// [`MenuPhase::Open`] clears any open submenu path so the menu always reopens cleanly.
-    pub fn step(&mut self, event: MenuEvent) {
-        let next = match (self.phase, event) {
-            (_, MenuEvent::Open) | (MenuPhase::Closed, MenuEvent::Toggle) => MenuPhase::Open,
-            (_, MenuEvent::Close) | (MenuPhase::Open, MenuEvent::Toggle) => MenuPhase::Closed,
-        };
-        let clear_subs = matches!(next, MenuPhase::Closed)
-            || (matches!(self.phase, MenuPhase::Closed) && matches!(next, MenuPhase::Open));
-        self.phase = next;
-        if clear_subs {
-            self.open_submenu.clear();
-        }
-    }
-
-    /// Opens or closes the submenu at `full_path` (resolved row keys from outermost to leaf),
-    /// returning whether `open_submenu` changed.
-    pub(super) fn set_submenu_open(&mut self, full_path: &[String], open: bool) -> bool {
-        let Some((leaf, parents)) = full_path.split_last() else {
-            return false;
-        };
-        if open {
-            if self.open_submenu.as_slice() == full_path {
-                return false;
-            }
-            self.open_submenu.clear();
-            self.open_submenu.extend(parents.iter().cloned());
-            self.open_submenu.push(leaf.clone());
-            true
-        } else if self.open_submenu.len() > parents.len()
-            && self.open_submenu[..parents.len()] == *parents
-            && self.open_submenu[parents.len()] == *leaf
-        {
-            self.open_submenu.truncate(parents.len());
-            true
-        } else {
-            false
-        }
-    }
-}
+pub use crate::headless::{MenuEvent, MenuPhase, MenuState};
 
 pub(super) fn pin_lens<T, F: for<'a> Fn(StateAccess<'a>) -> &'a mut T + 'static>(f: F) -> F {
     f
@@ -189,7 +59,7 @@ impl Menu {
     /// `<S: 'static>` through caller signatures.
     pub fn open_state_lens(mut self, state: &MenuState, lens: Lens<MenuState>) -> Self {
         self.open = state.is_open();
-        self.open_submenu = if state.is_open() { state.open_submenu.clone() } else { Vec::new() };
+        self.open_submenu = if state.is_open() { state.open_submenu_path().to_vec() } else { Vec::new() };
         self.state_lens = Some(lens);
         self
     }
@@ -257,9 +127,9 @@ pub(super) fn compose_toggle(
     Some(TxHandler::from_erased(move |mut s, tx| {
         let changed = {
             let st = lens(s.reborrow());
-            let before = (st.phase, st.open_submenu.len());
+            let before = (st.phase(), st.open_submenu_path().len());
             st.step(MenuEvent::Toggle);
-            (st.phase, st.open_submenu.len()) != before
+            (st.phase(), st.open_submenu_path().len()) != before
         };
         if let Some(cb) = &user {
             if changed {
@@ -282,7 +152,7 @@ pub(super) fn compose_dismiss(
     Some(TxHandler::from_erased(move |mut s, tx| {
         let will_change = lens.as_ref().is_some_and(|lens| {
             let st = lens(s.reborrow());
-            st.is_open() || !st.open_submenu.is_empty()
+            st.is_open() || !st.open_submenu_path().is_empty()
         });
         if will_change {
             tx.chain_step(|tx| close_submenus(&tree, s.reborrow(), tx));
@@ -306,7 +176,7 @@ pub(super) fn state_closer(lens: Option<&Lens<MenuState>>) -> Option<MenuCloser>
     lens.cloned().map(|lens| -> MenuCloser {
         Rc::new(move |s| {
             let st = lens(s);
-            let changed = st.is_open() || !st.open_submenu.is_empty();
+            let changed = st.is_open() || !st.open_submenu_path().is_empty();
             st.close();
             changed
         })

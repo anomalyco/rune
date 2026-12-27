@@ -179,6 +179,19 @@ impl TypeAhead {
         }
     }
 
+    /// Returns whether a non-empty prefix is still live at clock time `now` (within `TYPE_PAUSE`).
+    pub fn is_active(&self, now: f64) -> bool {
+        matches!(
+            self,
+            TypeAhead::Typing { prefix, at }
+                if !prefix.is_empty()
+                    && now.is_finite()
+                    && at.is_finite()
+                    && now >= *at
+                    && now - *at <= TYPE_PAUSE
+        )
+    }
+
     /// Resets any accumulated prefix back to [`TypeAhead::Idle`].
     pub fn reset(&mut self) {
         *self = TypeAhead::Idle;
