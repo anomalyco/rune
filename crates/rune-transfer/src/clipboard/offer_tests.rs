@@ -665,3 +665,41 @@ fn assemble_offered_content_falls_back_across_offered_text_aliases() {
         Some(b"ok".as_slice()),
     );
 }
+
+#[test]
+fn clear_offer_withdraws_owned_offer_and_spares_peer_or_plain_or_secret() {
+    let board = memory();
+
+    // 1. Owned offer is cleared and `on_lost` fires exactly once.
+    let lost = Arc::new(AtomicUsize::new(0));
+    let lost_cb = Arc::clone(&lost);
+    let offer = ClipboardOffer::new()
+        .mime("x-special/gnome-copied-files", b"cut\nfile:///a".to_vec())
+        .text("/a")
+        .on_lost(move || { lost_cb.fetch_add(1, Ordering::SeqCst); });
+    board.handle(Request::Write(ClipboardWrite::offer(offer), None));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/a"));
+    board.handle(Request::ClearOffer);
+    assert!(board.content().is_none(), "withdrawn offer must leave clipboard empty");
+    assert_eq!(lost.load(Ordering::SeqCst), 1);
+    // Repeated withdraw is a no-op.
+    board.handle(Request::ClearOffer);
+    assert_eq!(lost.load(Ordering::SeqCst), 1);
+
+    // 2. Peer takeover is never cleared.
+    let lost2 = Arc::new(AtomicUsize::new(0));
+    let lost2_cb = Arc::clone(&lost2);
+    let offer2 = ClipboardOffer::new()
+        .text("/b")
+        .on_lost(move || { lost2_cb.fetch_add(1, Ordering::SeqCst); });
+    board.handle(Request::Write(ClipboardWrite::offer(offer2), None));
+    board.set_text("peer");
+    board.handle(Request::ClearOffer);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("peer"));
+    assert_eq!(lost2.load(Ordering::SeqCst), 1);
+
+    // 3. Plain text copy is not cleared by `ClearOffer`.
+    board.handle(Request::Write(ClipboardWrite::new(ClipboardContent::new("plain")), None));
+    board.handle(Request::ClearOffer);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("plain"));
+}

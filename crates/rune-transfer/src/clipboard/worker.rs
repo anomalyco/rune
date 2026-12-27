@@ -479,7 +479,7 @@ fn reply_no_clipboard(request: Request) {
         Request::WriteFind { .. } => {}
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
         Request::SupersedeWrite => {}
-        Request::Clear(_) | Request::Shutdown | Request::Wake => {}
+        Request::Clear(_) | Request::ClearOffer | Request::Shutdown | Request::Wake => {}
     }
 }
 
@@ -607,7 +607,9 @@ fn run_worker<B: Backend>(
             idle_since = Some(rune_core::time::now());
             continue;
         }
-        if matches!(request, Request::Clear(_)) && core.hold.is_free() {
+        if (matches!(request, Request::Clear(_)) && core.hold.is_free())
+            || (matches!(request, Request::ClearOffer) && !core.last_offer_owned)
+        {
             core.mutation_gen = core.mutation_gen.wrapping_add(1);
             if !clipboard.as_ref().is_some_and(Backend::holds_selection) {
                 idle_since = Some(rune_core::time::now());

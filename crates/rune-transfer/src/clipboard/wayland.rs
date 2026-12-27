@@ -39,6 +39,8 @@ pub enum WaylandClipboardCmd {
     Read { mime: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
     /// Gives up the selection (a secret's time ran out).
     Clear { reply: mpsc::Sender<Result<(), String>> },
+    /// Gives up the selection only if this window currently owns a non-secret offer.
+    ClearIfOwned { reply: mpsc::Sender<Result<bool, String>> },
 }
 
 /// Host-provided seat/window `wl_data_device` hooks on Wayland, keeping seat ownership inside `rune`.
@@ -383,6 +385,19 @@ impl Backend for DataControlBoard {
             return Err("Wayland clipboard worker stopped".into());
         }
         rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| Err("Wayland clipboard clear timed out".into()))
+    }
+
+    fn clear_if_owned(&mut self) -> Result<bool, String> {
+        if self.worker.is_none() {
+            return Self::ask(|reply| ClipboardCmd::ClearIfOwned { reply })
+                .unwrap_or_else(|| Err("Wayland clipboard clear timed out".into()));
+        }
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::ClearIfOwned { reply }) {
+            return Err("Wayland clipboard worker stopped".into());
+        }
+        rx.recv_timeout(READ_TIMEOUT)
+            .unwrap_or_else(|_| Err("Wayland clipboard clear timed out".into()))
     }
 
     fn handles_own_lost_notice(&self) -> bool {

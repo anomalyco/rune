@@ -65,7 +65,7 @@ impl Client {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(m) = &self.memory { return flush_to_memory(rt, m); }
         let pending = rt.take_clipboard_requests();
-        let _ = pending.clear_secret;
+        let _ = (pending.clear_secret, pending.clear_offer);
         if let Some(copy) = rt.copy_request.take() {
             if copy.is_secret() {
                 if let Some(slot) = copy.slot() {

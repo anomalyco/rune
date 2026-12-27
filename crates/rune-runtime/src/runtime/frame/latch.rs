@@ -352,6 +352,14 @@ impl RuntimeCore {
             self.edit.pill_copy = None;
             self.edit.clear_single_caret_cache();
         }
+        if tx.take_cold(|cold| &mut cold.clear_offer) {
+            if self.copy_request.as_ref().is_some_and(|c| !c.is_secret() && c.clipboard_offer().is_some())
+                && let Some(old) = self.copy_request.take()
+            {
+                old.fire_lost();
+            }
+            self.edit.clear_offer_request = true;
+        }
         for superseded in tx.take_cold(|cold| &mut cold.superseded_copy_images).into_iter().filter_map(|cb| cb.take()) {
             self.edit.next_clipboard_read += 1;
             let id = self.edit.next_clipboard_read;

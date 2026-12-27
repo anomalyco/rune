@@ -177,6 +177,7 @@ struct Core {
     alarm: Option<Alarm>,
     own_pills: Option<OwnPills>,
     last_own_revision: Option<u64>,
+    last_offer_owned: bool,
     active_lost: Option<(Option<u64>, LostNotice)>,
     #[cfg(not(target_arch = "wasm32"))]
     mutation_gen: u64,
@@ -223,6 +224,7 @@ impl Core {
                         self.apply(cb, HoldEvent::Lost);
                         let rev = cb.revision();
                         self.last_own_revision = rev;
+                        self.last_offer_owned = true;
                         self.own_pills = None;
                         if let Some(n) = notice { self.active_lost = Some((rev, n)); }
                         reply.send(Ok(())).ok();
@@ -239,6 +241,13 @@ impl Core {
                     self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 }
                 self.clear(cb, which.as_ref());
+            }
+            Request::ClearOffer => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                }
+                self.clear_offer(cb);
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Read { purpose, reply, wake } => {
@@ -293,6 +302,7 @@ impl Core {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
+                self.last_offer_owned = false;
                 self.own_pills = None;
             }
         }
@@ -394,6 +404,7 @@ impl Core {
         self.apply(cb, HoldEvent::Lost);
         let rev = cb.revision();
         self.last_own_revision = rev;
+        self.last_offer_owned = copy.clear_after.is_none() && copy.offer.is_some();
         if let Some(n) = managed_lost { self.active_lost = Some((rev, n)); }
         self.own_pills = copy
             .clear_after
@@ -438,6 +449,7 @@ impl Core {
                 HoldEffect::Wipe => {
                     let ok = cb.clear().is_ok();
                     if ok { self.last_own_revision = cb.revision(); }
+                    self.last_offer_owned = false;
                     self.own_pills = None;
                     answer = Some(HoldEvent::Swept { ok });
                 }
@@ -460,6 +472,30 @@ impl Core {
         if which.is_some_and(|s| s.failed()) { return self.recover(cb); }
         let ours = self.unchanged(cb);
         self.apply(cb, HoldEvent::Clear { ours });
+    }
+
+    /// Withdraws the last non-secret [`ClipboardOffer`] written by this process only while the
+    /// clipboard still holds it, leaving secrets and any peer's newer selection untouched.
+    fn clear_offer<B: Backend>(&mut self, cb: &mut B) {
+        if !self.last_offer_owned { return; }
+        self.last_offer_owned = false;
+        if cb.handles_own_lost_notice() {
+            if cb.clear_if_owned().unwrap_or(false) {
+                self.last_own_revision = cb.revision();
+                self.own_pills = None;
+            }
+            return;
+        }
+        let Some(rev) = self.last_own_revision else { return; };
+        if cb.revision() != Some(rev) {
+            self.fire_active_lost();
+            return;
+        }
+        if cb.clear().is_ok() {
+            self.last_own_revision = cb.revision();
+            self.own_pills = None;
+            self.fire_active_lost();
+        }
     }
 
     /// Clears what a failed replay left held. Anything short of a confirmed wipe keeps the hold,

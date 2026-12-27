@@ -397,6 +397,7 @@ tx_cold_fields! {
             /// Number of `Tx::history_back` calls queued in this transaction (saturating).
             history_backs: u32,
             clear_secret: bool,
+            clear_offer: bool,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
             shell: Option<Shell>,

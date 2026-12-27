@@ -490,6 +490,10 @@ impl Client {
         if pending.clear_secret {
             rune_transfer::clipboard::native::send_if_running(Request::Clear(None));
         }
+        if pending.clear_offer {
+            rune_transfer::clipboard::native::clear_wayland_focused_offer();
+            rune_transfer::clipboard::native::send_if_running(Request::ClearOffer);
+        }
         if let Some(mut copy) = rt.copy_request.take() {
             if rune_transfer::clipboard::native::try_write_wayland_focused(&copy) {
                 #[cfg(all(

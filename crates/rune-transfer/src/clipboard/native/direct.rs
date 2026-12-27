@@ -12,6 +12,10 @@ use crate::clipboard::{ClipboardOffer, ClipboardWrite, CopyError, Request, is_va
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+static FOCUSED_OFFER_OWNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Attempts to write `copy` directly through winit's Wayland `wl_data_device` when focused,
 /// avoiding spawning the clipboard worker or opening a second data-control connection.
 #[doc(hidden)]
@@ -21,16 +25,34 @@ pub fn try_write_wayland_focused(copy: &ClipboardWrite) -> bool {
         if copy.is_secret() || copy.has_pending_image() || copy.has_own_pills() {
             return false;
         }
+        let is_offer = copy.clipboard_offer().is_some();
         let offer = match copy.clipboard_offer() {
             Some(offer) => offer.clone(),
             None => ClipboardOffer::from_content(copy.content()),
         };
-        wayland::try_write_focused(&offer, false)
+        let ok = wayland::try_write_focused(&offer, false);
+        if ok {
+            FOCUSED_OFFER_OWNED.store(is_offer, std::sync::atomic::Ordering::Release);
+        }
+        ok
     }
     #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
     {
         let _ = copy;
         false
+    }
+}
+
+/// Withdraws a non-secret [`ClipboardOffer`] written via [`try_write_wayland_focused`] if the
+/// window's `wl_data_device` still owns it.
+#[doc(hidden)]
+pub fn clear_wayland_focused_offer() {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    if FOCUSED_OFFER_OWNED.swap(false, std::sync::atomic::Ordering::AcqRel)
+        && wayland::owns_clipboard()
+    {
+        let (reply, _rx) = mpsc::channel();
+        let _ = wayland::send_clipboard(wayland::WaylandClipboardCmd::ClearIfOwned { reply });
     }
 }
 
@@ -62,6 +84,7 @@ pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
     }
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
     if wayland::try_write_focused(&offer, false) {
+        FOCUSED_OFFER_OWNED.store(true, std::sync::atomic::Ordering::Release);
         if let Some(slot) = WORKER.get() {
             slot.note_external_write();
         }

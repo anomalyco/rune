@@ -13,7 +13,7 @@ pub use direct::{
     clipboard_write_formats,
 };
 #[doc(hidden)]
-pub use direct::try_write_wayland_focused;
+pub use direct::{clear_wayland_focused_offer, try_write_wayland_focused};
 
 /// Host hooks for the Linux primary-selection worker (owned by `rune`).
 #[cfg(target_os = "linux")]
