@@ -254,8 +254,14 @@ impl D3d12Lib {
         // SAFETY: owned `ID3DBlob` returned by `D3D12SerializeRootSignature`.
         let blob = unsafe { ID3DBlob::from_raw(blob_raw) };
         // SAFETY: contiguous byte slice inside `ID3DBlob`.
-        let bytes = unsafe { crate::dx12::blob::blob_bytes(&blob) }.to_vec();
-        Ok(bytes)
+        let bytes = unsafe { crate::dx12::blob::blob_bytes(&blob) };
+        if bytes.is_empty() {
+            return Err(Dx12Error::HResult {
+                context: "D3D12SerializeRootSignature",
+                message: "returned null or empty root signature blob".to_owned(),
+            });
+        }
+        Ok(bytes.to_vec())
     }
 }
 

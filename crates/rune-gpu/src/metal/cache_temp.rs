@@ -26,8 +26,9 @@ fn next_dir_name(pid: u32, attempt: usize) -> String {
     hasher.update(&pid.to_le_bytes());
     hasher.update(&seq.to_le_bytes());
     hasher.update(&(attempt as u64).to_le_bytes());
-    // Two independent `RandomState` seeds draw fresh OS entropy (`getrandom` / `arc4random`)
-    // per attempt so directory names are unpredictable even across shared `/tmp`.
+    // `RandomState::new()` is seeded from OS entropy once per thread in thread-local state and
+    // incremented by a counter per call; mixing two hashes with `pid`, `seq`, and `attempt` keeps
+    // directory names unpredictable across shared `/tmp`.
     hasher.update(&RandomState::new().hash_one(seq).to_le_bytes());
     hasher.update(&RandomState::new().hash_one(attempt).to_le_bytes());
     let hex = hasher.finalize().to_hex();
