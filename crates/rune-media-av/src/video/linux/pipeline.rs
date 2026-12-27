@@ -3,6 +3,7 @@
 //! Contains zero `unsafe` code: all FFI calls and GObject / `GstMiniObject` reference counts are
 //! managed by RAII wrappers in [`super::ffi`].
 
+mod preroll;
 mod worker;
 
 use super::super::phases::Item;
@@ -11,8 +12,7 @@ use super::abi::{GstApi, GstState, GstStateChange};
 use super::audio_sink::{normalize_gst_audio_device, select_gst_audio_sink_with};
 use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
-use super::gpu::prefers_playbin;
-use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
+use super::lifecycle::{DmabufLifecycle, MediaStreamSlot, PlaybinChoice, should_use_playbin};
 use crate::frame::plane_pool::PlaneBufferPool;
 use super::state::{
     DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time,
@@ -78,6 +78,7 @@ pub(super) struct GstPipeline {
     /// missing `libgstallocators`).
     pub(super) import_formats: Vec<(u32, u64)>,
     pub(super) dmabuf_disabled: bool,
+    pub(super) used_playbin3: bool,
     pub(super) dmabuf_lifecycle: Arc<DmabufLifecycle<GstSampleRef>>,
     pub(super) plane_pool: PlaneBufferPool,
 }
@@ -163,8 +164,11 @@ impl GstPipeline {
         headers: &[(String, String)],
         kind: Kind,
         headless: bool,
+        playbin_choice: PlaybinChoice,
     ) -> Result<Self, String> {
-        Self::build_with_dmabuf(api, source, headers, kind, headless, false, !headless, None)
+        Self::build_with_dmabuf(
+            api, source, headers, kind, headless, false, !headless, None, playbin_choice,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -178,6 +182,7 @@ impl GstPipeline {
         volume: f32,
         allow_dmabuf: bool,
         output_device: Option<&str>,
+        playbin_choice: PlaybinChoice,
     ) -> Result<Self, String> {
         let mut pipe = Self::build_with_dmabuf(
             api,
@@ -188,6 +193,7 @@ impl GstPipeline {
             video_only,
             allow_dmabuf,
             output_device,
+            playbin_choice,
         )?;
         pipe.playbin().set_bool_prop(c"mute", muted || video_only);
         pipe.playbin().set_double_prop(c"volume", f64::from(volume.clamp(0.0, 1.0)));
@@ -215,20 +221,27 @@ impl GstPipeline {
         video_only: bool,
         allow_dmabuf_hint: bool,
         output_device: Option<&str>,
+        playbin_choice: PlaybinChoice,
     ) -> Result<Self, String> {
         let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
         let skip_audio = kind == Kind::Video && video_only;
         // Prefer `playbin` (`uridecodebin` / `decodebin`, which exposes per-pipeline
         // `autoplug-sort` and `autoplug-continue` across all GStreamer 1.x versions) on recognized
-        // NVIDIA/Intel/AMD GPUs and for `video_only` playback so decoder preference and audio
-        // autoplug suppression stay scoped strictly to this pipeline with zero global rank edits.
-        let playbin = if prefers_playbin(gpu.as_ref(), skip_audio) {
-            GstElementRef::make(api, c"playbin")
-                .or_else(|_| GstElementRef::make(api, c"playbin3"))?
-        } else {
-            GstElementRef::make(api, c"playbin3")
-                .or_else(|_| GstElementRef::make(api, c"playbin"))?
-        };
+        // NVIDIA/Intel/AMD GPUs, for `video_only` playback, and when retrying a stalled local
+        // preroll (`PlaybinChoice::PreferPlaybin`) so decoder preference, audio autoplug
+        // suppression, and `playbin3` stall recovery stay scoped strictly to this pipeline.
+        let (playbin, used_playbin3) =
+            if should_use_playbin(playbin_choice, gpu.as_ref(), skip_audio) {
+                match GstElementRef::make(api, c"playbin") {
+                    Ok(el) => (el, false),
+                    Err(_) => (GstElementRef::make(api, c"playbin3")?, true),
+                }
+            } else {
+                match GstElementRef::make(api, c"playbin3") {
+                    Ok(el) => (el, true),
+                    Err(_) => (GstElementRef::make(api, c"playbin")?, false),
+                }
+            };
         if let Some(gpu) = gpu {
             playbin.connect_gpu_decoder_sort(gpu);
         }
@@ -308,6 +321,7 @@ impl GstPipeline {
             stream_slot,
             import_formats,
             dmabuf_disabled,
+            used_playbin3,
             dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),
             plane_pool: PlaneBufferPool::new(),
         })
