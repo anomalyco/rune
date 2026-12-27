@@ -74,6 +74,7 @@ impl RuntimeCore {
         if reqs.is_empty() {
             return (false, false);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let _guard = rune_core::offscreen_latch::suppress_offscreen_dialogs();
         let (mut ran, mut shared) = (false, false);
         for req in reqs {

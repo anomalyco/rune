@@ -14,7 +14,6 @@ use super::state::{
     GST_SECOND, normalize_duration_ns, resolve_source_for_open, sanitize_time, secs_to_gst_ns,
 };
 use crate::native_surface::ByteFrame;
-use std::time::Duration;
 
 /// Maximum frames scanned forward in headless `decode_at` before stopping.
 const MAX_STILL_SCAN: usize = 512;

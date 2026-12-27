@@ -409,7 +409,7 @@ impl RuntimeCore {
         }
         self.pointer.note_button_up(crate::PointerButton::Primary);
         self.pointer_leave();
-        self.pointer.app_drag.fallbacks.push(&path, on_start, on_end);
+        self.pointer.app_drag.push_handoff_fallbacks(&path, on_start, on_end);
         log_event!(self, "drag-out {path}");
         self.drop_drag_out_request();
         self.frame.queue.push_press(Action::DragStart(node_path), activation);
