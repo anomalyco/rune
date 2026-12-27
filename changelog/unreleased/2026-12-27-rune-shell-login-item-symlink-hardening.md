@@ -1,0 +1,1 @@
+- `rune-shell`: harden Linux XDG autostart `login_item` lock files, atomic temp-file writes, and `.desktop` reads with `O_NOFOLLOW`/`O_NONBLOCK`, `0o600` modes, `create_new` unique temp names, regular-file checks, symlink-target rejection, and a 64 KiB read cap.

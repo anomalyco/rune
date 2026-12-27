@@ -274,20 +274,129 @@ fn parse_desktop_entry(contents: &str) -> DesktopEntryInfo<'_> {
     parse_desktop_entry(contents).status()
 }
 
+/// Maximum byte size read from an XDG autostart `.desktop` file (64 KiB).
+const MAX_DESKTOP_FILE_BYTES: u64 = 64 * 1024;
+const MAX_TMP_ATTEMPTS: u32 = 16;
+
+/// Reads a regular, non-symlink UTF-8 `.desktop` file up to [`MAX_DESKTOP_FILE_BYTES`].
+fn read_desktop_file_safe(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            f
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            std::fs::File::open(path)?
+        }
+    };
+    let mut buf = Vec::new();
+    file.by_ref().take(MAX_DESKTOP_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_DESKTOP_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Acquires an exclusive advisory lock on a dotfile beside `file_name` inside `dir`
 /// (`<dir>/.<file_name>.lock`, ignored by XDG autostart scanners which only read `*.desktop`).
 /// Keeping the lock in `dir` guarantees all processes targeting the same autostart directory share
 /// the exact same lock regardless of `$TMPDIR`.
 fn open_autostart_lock(dir: &Path, file_name: &str) -> std::io::Result<std::fs::File> {
     let lock_path = dir.join(format!(".{file_name}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)?;
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink lock file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "lock path is not a regular file",
+        ));
+    }
     file.lock()?;
     Ok(file)
+}
+
+fn write_autostart_atomic(
+    dir: &Path,
+    file_name: &str,
+    target: &Path,
+    contents: &str,
+) -> Result<(), LoginItemError> {
+    use std::hash::{BuildHasher as _, RandomState};
+    use std::io::Write as _;
+    if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(failed("install autostart file", &"refusing to overwrite symlink"));
+    }
+    let pid = std::process::id();
+    for _ in 0..MAX_TMP_ATTEMPTS {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = RandomState::new().hash_one((pid, seq));
+        let tmp = dir.join(format!(".{file_name}.{pid}.{seq}.{nonce:016x}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(failed("write autostart file", &e)),
+        };
+        if let Err(e) = file.write_all(contents.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
+            std::fs::remove_file(&tmp).ok();
+            return Err(failed("write autostart file", &e));
+        }
+        file.sync_all().ok();
+        drop(file);
+        if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+            std::fs::remove_file(&tmp).ok();
+            return Err(failed("install autostart file", &"refusing to overwrite symlink"));
+        }
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            std::fs::remove_file(&tmp).ok();
+            return Err(failed("install autostart file", &e));
+        }
+        return Ok(());
+    }
+    Err(failed("write autostart file", &"could not create unique temporary file"))
 }
 
 fn legacy_entry_matches(
@@ -311,7 +420,7 @@ fn matches_legacy_file(
     current_exe: Option<&str>,
     expected_args: &[String],
 ) -> Option<LoginItemStatus> {
-    let contents = std::fs::read_to_string(legacy_path).ok()?;
+    let contents = read_desktop_file_safe(legacy_path).ok()?;
     let info = parse_desktop_entry(&contents);
     legacy_entry_matches(&info, app_id, current_exe, expected_args).then(|| info.status())
 }
@@ -323,7 +432,7 @@ fn matches_legacy_file(
     expected_args: &[String],
 ) -> LoginItemStatus {
     let path = dir.join(desktop_filename(app_id));
-    if let Ok(contents) = std::fs::read_to_string(&path)
+    if let Ok(contents) = read_desktop_file_safe(&path)
         && parse_desktop_entry_status(&contents) == LoginItemStatus::Enabled
     {
         return LoginItemStatus::Enabled;
@@ -351,17 +460,8 @@ fn matches_legacy_file(
     {
         let _target_lock =
             open_autostart_lock(dir, &file).map_err(|e| failed("lock autostart file", &e))?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".{file}.{}.{seq}.tmp", std::process::id()));
         let contents = format_desktop_entry_for_app(app_id, display_name, exe, args);
-        if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
-            std::fs::remove_file(&tmp).ok();
-            return Err(failed("write autostart file", &e));
-        }
-        if let Err(e) = std::fs::rename(&tmp, &target) {
-            std::fs::remove_file(&tmp).ok();
-            return Err(failed("install autostart file", &e));
-        }
+        write_autostart_atomic(dir, &file, &target, &contents)?;
     }
     // Best-effort cleanup of the pre-fix legacy file now that `<app-id>.desktop` is installed;
     // never check or remove it without holding its lock.
@@ -596,5 +696,55 @@ fn matches_legacy_file(
         Err(LoginItemError::Unsupported(
             "Flatpak login items require Rune's `dbus` feature".into(),
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use super::*;
+
+    #[test]
+    fn autostart_refuses_symlinks_and_oversized_reads() {
+        let base = std::env::temp_dir().join(format!("rune-login-item-sec-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("autostart");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = base.join("victim");
+        std::fs::write(&victim, b"[Desktop Entry]\nExec=/bin/true\n").unwrap();
+
+        // Symlinked lock file is rejected without touching the victim.
+        let lock_link = dir.join(".app.locktest.desktop.lock");
+        symlink(&victim, &lock_link).unwrap();
+        assert!(enable_in_dir(&dir, "app.locktest", "App", "/bin/app", &[]).is_err());
+
+        // Symlinked target is rejected and ignored by status_in_dir.
+        let target_link = dir.join("app.sym.desktop");
+        symlink(&victim, &target_link).unwrap();
+        assert_eq!(status_in_dir(&dir, "app.sym", None, &[]), LoginItemStatus::Disabled);
+        assert!(enable_in_dir(&dir, "app.sym", "App", "/bin/app", &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "[Desktop Entry]\nExec=/bin/true\n");
+
+        // Oversized .desktop file is ignored by bounded read.
+        let big = format!("[Desktop Entry]\nExec=/bin/true\n#{}\n", "x".repeat(70_000));
+        std::fs::write(dir.join("app.big.desktop"), big).unwrap();
+        assert_eq!(status_in_dir(&dir, "app.big", None, &[]), LoginItemStatus::Disabled);
+
+        // Normal enable creates 0600 entry and lock, leaving predictable .tmp symlink untouched.
+        let pred_tmp = dir.join(format!(".app.ok.desktop.{}.1.tmp", std::process::id()));
+        symlink(&victim, &pred_tmp).unwrap();
+        assert_eq!(
+            enable_in_dir(&dir, "app.ok", "App", "/bin/app", &[]).unwrap(),
+            LoginItemStatus::Enabled
+        );
+        let entry_mode = std::fs::symlink_metadata(dir.join("app.ok.desktop")).unwrap().permissions().mode() & 0o777;
+        let lock_mode = std::fs::symlink_metadata(dir.join(".app.ok.desktop.lock")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(entry_mode, 0o600);
+        assert_eq!(lock_mode, 0o600);
+        assert_eq!(status_in_dir(&dir, "app.ok", None, &[]), LoginItemStatus::Enabled);
+        assert_eq!(disable_in_dir(&dir, "app.ok", None, &[]).unwrap(), LoginItemStatus::Disabled);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "[Desktop Entry]\nExec=/bin/true\n");
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
