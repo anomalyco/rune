@@ -31,9 +31,24 @@ pub const ENTRY_TSX: &str = "init.tsx";
 /// The fallback JSX entry file used when `init.js`, `init.ts`, and `init.tsx` are absent.
 pub const ENTRY_JSX: &str = "init.jsx";
 
-/// Maximum module source size accepted when compiling plugin modules (2 MiB).
-#[cfg(feature = "compiler")]
+/// Maximum module source size accepted when reading or compiling plugin modules (2 MiB).
+#[cfg(any(
+    feature = "compiler",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum subdirectory nesting depth traversed by [`Sources::from_dir`].
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_DIR_DEPTH: usize = 32;
+
+/// Maximum number of script and JSON files loaded by [`Sources::from_dir`].
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_DIR_FILES: usize = 4_096;
+
+/// Maximum cumulative UTF-8 bytes loaded by [`Sources::from_dir`] (32 MiB).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_DIR_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Stored precompiled `.psbc` bytecode: zero-copy for `&'static [u8]` (e.g. `include_bytes!`),
 /// reference-counted for owned `Vec<u8>` so [`Sources::clone`] stays O(1).
@@ -237,62 +252,116 @@ impl Sources {
         self
     }
 
-    /// Reads every `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` file under `dir`, recursively.
+    /// Reads every regular `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` file under
+    /// `dir`, iteratively.
+    ///
+    /// Refuses symlinks (and Windows reparse points), non-regular script/JSON files such as FIFOs,
+    /// and directories exceeding built-in depth (32), file count (4,096), per-file size (2 MiB),
+    /// or total loaded size (32 MiB) limits.
     #[inline]
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn from_dir(dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
-        Self::from_dir_inner(dir.as_ref())
+        Self::from_dir_with_limits(dir.as_ref(), DirLimits::DEFAULT)
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    fn from_dir_inner(dir: &std::path::Path) -> std::io::Result<Self> {
-        fn walk(
-            dir: &std::path::Path,
-            prefix: &mut String,
-            out: &mut Sources,
-        ) -> std::io::Result<()> {
-            let base_len = prefix.len();
-            for entry in std::fs::read_dir(dir)? {
+    fn from_dir_with_limits(dir: &std::path::Path, limits: DirLimits) -> std::io::Result<Self> {
+        let root_meta = std::fs::symlink_metadata(dir)?;
+        if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("script root must be a non-symlink directory: {}", dir.display()),
+            ));
+        }
+
+        let mut out = Sources::new();
+        out.folder = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut stack = vec![(dir.to_path_buf(), String::new(), 0usize)];
+        let mut file_count = 0usize;
+        let mut total_bytes = 0usize;
+
+        while let Some((cur_dir, prefix, depth)) = stack.pop() {
+            for entry in std::fs::read_dir(&cur_dir)? {
                 let entry = entry?;
+                let file_type = entry.file_type()?;
                 let path = entry.path();
-                let is_dir = match entry.file_type() {
-                    Ok(ft) if ft.is_dir() => true,
-                    Ok(ft) if ft.is_symlink() => path.is_dir(),
-                    Ok(_) => false,
-                    Err(_) => path.is_dir(),
-                };
-                if is_dir {
-                    if let Some(file_name) = path.file_name() {
-                        if !prefix.is_empty() {
-                            prefix.push('/');
-                        }
-                        prefix.push_str(&file_name.to_string_lossy());
+                if file_type.is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink in script directory: {}", path.display()),
+                    ));
+                }
+                if file_type.is_dir() {
+                    #[cfg(windows)]
+                    if is_symlink_or_reparse(&std::fs::symlink_metadata(&path)?) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing reparse point in script directory: {}",
+                                path.display()
+                            ),
+                        ));
                     }
-                    let res = walk(&path, prefix, out);
-                    prefix.truncate(base_len);
-                    res?;
+                    if depth >= limits.max_depth {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "script directory exceeds maximum depth ({})",
+                                limits.max_depth
+                            ),
+                        ));
+                    }
+                    let mut next_prefix = prefix.clone();
+                    if let Some(file_name) = path.file_name() {
+                        if !next_prefix.is_empty() {
+                            next_prefix.push('/');
+                        }
+                        next_prefix.push_str(&file_name.to_string_lossy());
+                    }
+                    stack.push((path, next_prefix, depth + 1));
                 } else {
                     let name = path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or_default();
-                    if is_script_path(name) || name.ends_with(".json") {
-                        if !prefix.is_empty() {
-                            prefix.push('/');
-                        }
-                        prefix.push_str(name);
-                        let source = std::fs::read_to_string(&path)?;
-                        out.insert(prefix.as_str(), source);
-                        prefix.truncate(base_len);
+                    if !is_script_path(name) && !name.ends_with(".json") {
+                        continue;
                     }
+                    if !file_type.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing non-regular file in script directory: {}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    if file_count >= limits.max_files {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "script directory exceeds maximum file count ({})",
+                                limits.max_files
+                            ),
+                        ));
+                    }
+                    let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
+                    let source =
+                        read_regular_utf8_bounded(&path, limits.max_file_bytes, remaining)?;
+                    total_bytes = total_bytes.saturating_add(source.len());
+                    file_count += 1;
+                    let mut key = String::with_capacity(
+                        prefix.len() + usize::from(!prefix.is_empty()) + name.len(),
+                    );
+                    if !prefix.is_empty() {
+                        key.push_str(&prefix);
+                        key.push('/');
+                    }
+                    key.push_str(name);
+                    out.insert(key, source);
                 }
             }
-            Ok(())
         }
-        let mut out = Sources::new();
-        out.folder = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-        let mut prefix = String::new();
-        walk(dir, &mut prefix, &mut out)?;
         Ok(out)
     }
 
@@ -486,6 +555,163 @@ pub(crate) fn normalize(path: &str) -> String {
         .to_owned()
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Clone, Copy)]
+struct DirLimits {
+    max_depth: usize,
+    max_files: usize,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl DirLimits {
+    const DEFAULT: Self = Self {
+        max_depth: MAX_DIR_DEPTH,
+        max_files: MAX_DIR_FILES,
+        max_file_bytes: MAX_MODULE_BYTES,
+        max_total_bytes: MAX_DIR_TOTAL_BYTES,
+    };
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+const fn unix_nofollow_nonblock() -> Option<i32> {
+    if cfg!(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )) {
+        // BSD / Darwin ABI: O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004).
+        Some(0x0100 | 0x0004)
+    } else if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64"),
+    )) {
+        // Linux / Android (x86, x86_64, riscv64): O_NOFOLLOW (0x0002_0000) | O_NONBLOCK (0x0800).
+        Some(0x0002_0000 | 0x0800)
+    } else if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "arm", target_arch = "aarch64"),
+    )) {
+        // Linux / Android (arm, aarch64): O_NOFOLLOW (0x8000) | O_NONBLOCK (0x0800).
+        Some(0x8000 | 0x0800)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn read_regular_utf8_bounded(
+    path: &std::path::Path,
+    max_file_bytes: usize,
+    remaining_total_bytes: usize,
+) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    let has_nofollow = if let Some(flags) = unix_nofollow_nonblock() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(flags);
+        true
+    } else {
+        false
+    };
+    #[cfg(windows)]
+    let has_nofollow = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        true
+    };
+    #[cfg(not(any(unix, windows)))]
+    let has_nofollow = false;
+
+    if !has_nofollow {
+        let meta = std::fs::symlink_metadata(path)?;
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular file in script directory: {}", path.display()),
+            ));
+        }
+    }
+
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file in script directory: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_file_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "script file exceeds maximum size ({max_file_bytes} bytes): {}",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > remaining_total_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "script directory exceeds maximum total size while reading {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let cap = max_file_bytes.min(remaining_total_bytes);
+    let prealloc = usize::try_from(meta.len()).unwrap_or(0).min(cap);
+    let mut buf = Vec::with_capacity(prealloc);
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_file_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "script file exceeds maximum size ({max_file_bytes} bytes): {}",
+                path.display()
+            ),
+        ));
+    }
+    if buf.len() > remaining_total_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "script directory exceeds maximum total size while reading {}",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod from_dir_tests;
 #[cfg(test)]
 #[path = "sources_tests.rs"]
 mod tests;
