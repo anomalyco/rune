@@ -418,6 +418,86 @@ fn no_proxy_rejects_malformed_and_non_ipv6_brackets() {
 }
 
 #[test]
+fn no_proxy_canonicalizes_ipv4_mapped_ipv6_exact_and_cidr_rules() {
+    // Exact IPv4 rules match IPv4-mapped IPv6 hosts in dotted, hex, expanded, and bracketed forms.
+    assert!(matches_no_proxy("127.0.0.1", "::ffff:127.0.0.1", 80));
+    assert!(matches_no_proxy("127.0.0.1", "[::ffff:127.0.0.1]", 80));
+    assert!(matches_no_proxy("127.0.0.1", "::FFFF:7f00:1", 80));
+    assert!(matches_no_proxy("127.0.0.1", "0:0:0:0:0:ffff:127.0.0.1", 80));
+    assert!(matches_no_proxy("127.0.0.1:8080", "::ffff:127.0.0.1", 8080));
+    assert!(!matches_no_proxy("127.0.0.1:8080", "::ffff:127.0.0.1", 80));
+    assert!(!matches_no_proxy("127.0.0.1", "::ffff:127.0.0.2", 80));
+
+    // Exact IPv4-mapped IPv6 rules match IPv4 and IPv4-mapped IPv6 hosts.
+    assert!(matches_no_proxy("::ffff:127.0.0.1", "127.0.0.1", 80));
+    assert!(matches_no_proxy("[::ffff:127.0.0.1]", "127.0.0.1", 80));
+    assert!(matches_no_proxy("[::ffff:127.0.0.1]:8080", "127.0.0.1", 8080));
+    assert!(!matches_no_proxy("[::ffff:127.0.0.1]:8080", "127.0.0.1", 80));
+    assert!(matches_no_proxy("::ffff:7f00:1", "127.0.0.1", 80));
+    assert!(matches_no_proxy("::ffff:127.0.0.1", "::ffff:7f00:1", 80));
+
+    // IPv4 CIDR rules match IPv4-mapped IPv6 hosts.
+    assert!(matches_no_proxy("10.0.0.0/8", "::ffff:10.0.0.1", 443));
+    assert!(matches_no_proxy("10.0.0.0/8", "[::ffff:10.25.3.4]", 443));
+    assert!(!matches_no_proxy("10.0.0.0/8", "::ffff:11.0.0.1", 443));
+    assert!(matches_no_proxy("0.0.0.0/0", "::ffff:203.0.113.5", 443));
+    assert!(!matches_no_proxy("10.0.0.0/33", "::ffff:10.0.0.1", 443));
+
+    // IPv4-mapped IPv6 CIDR rules (`::ffff:0:0/96`+) match IPv4 and IPv4-mapped IPv6 hosts.
+    assert!(matches_no_proxy("::ffff:10.0.0.0/104", "10.0.0.1", 443));
+    assert!(matches_no_proxy("[::ffff:10.0.0.0]/104", "10.25.3.4", 443));
+    assert!(!matches_no_proxy("::ffff:10.0.0.0/104", "11.0.0.1", 443));
+    assert!(matches_no_proxy("::ffff:0:0/96", "203.0.113.5", 443));
+    assert!(matches_no_proxy("::ffff:10.0.0.1/128", "10.0.0.1", 443));
+    assert!(!matches_no_proxy("::ffff:10.0.0.1/128", "10.0.0.2", 443));
+    assert!(!matches_no_proxy("::ffff:10.0.0.0/129", "10.0.0.1", 443));
+    assert!(matches_no_proxy("::ffff:10.0.0.0/104", "::ffff:10.0.0.1", 443));
+    assert!(!matches_no_proxy("::ffff:0:0/96", "::1", 443));
+
+    // IPv6 CIDRs shorter than /96 covering `::ffff:0:0/96` keep matching IPv4-mapped hosts
+    // (preserving existing `dev` behaviour) and match IPv4 hosts via IPv4-mapped IPv6 comparison
+    // (matching Chromium's `net::IPAddressMatchesPrefix`).
+    assert!(matches_no_proxy("::/0", "::ffff:10.0.0.1", 443));
+    assert!(matches_no_proxy("::ffff:0:0/80", "::ffff:10.0.0.1", 443));
+    assert!(matches_no_proxy("::/64", "::ffff:10.0.0.1", 443));
+    assert!(matches_no_proxy("::ffff:10.0.0.0/95", "::ffff:10.0.0.1", 443));
+    assert!(matches_no_proxy("::/0", "10.0.0.1", 443));
+    assert!(matches_no_proxy("::ffff:0:0/80", "10.0.0.1", 443));
+    assert!(matches_no_proxy("::ffff:10.0.0.0/95", "10.0.0.1", 443));
+
+    // Non-mapped IPv6 addresses and non-covering IPv6 CIDRs remain distinct from IPv4.
+    assert!(!matches_no_proxy("127.0.0.1", "::1", 80));
+    assert!(!matches_no_proxy("127.0.0.1", "::127.0.0.1", 80));
+    assert!(!matches_no_proxy("10.0.0.0/8", "::10.0.0.1", 443));
+    assert!(!matches_no_proxy("0.0.0.0/0", "::1", 443));
+    assert!(!matches_no_proxy("fc00::/7", "10.0.0.1", 443));
+    assert!(!matches_no_proxy("fc00::/7", "::ffff:10.0.0.1", 443));
+    assert!(!matches_no_proxy("::10.0.0.0/104", "10.0.0.1", 443));
+    assert!(!matches_no_proxy(".::ffff:127.0.0.1", "127.0.0.1", 80));
+    assert!(!matches_no_proxy("127.0.0.1", "[127.0.0.1]", 80));
+
+    // `resolve_proxy_with` bypasses the proxy for URLs with IPv4-mapped IPv6 literals.
+    let env = lookup_from(&[
+        ("HTTP_PROXY", "http://proxy.example:8080"),
+        ("HTTPS_PROXY", "http://proxy.example:8080"),
+        ("NO_PROXY", "127.0.0.1,10.0.0.0/8"),
+    ]);
+    let loopback_mapped = Url::parse("http://[::ffff:127.0.0.1]/health").expect("url");
+    assert!(resolve_proxy_with(&ProxyConfig::FromEnv, &loopback_mapped, &env).expect("resolve").is_none());
+    let cidr_mapped = Url::parse("https://[::ffff:10.0.0.1]/api").expect("url");
+    assert!(resolve_proxy_with(&ProxyConfig::FromEnv, &cidr_mapped, &env).expect("resolve").is_none());
+    let outside_mapped = Url::parse("https://[::ffff:198.51.100.1]/api").expect("url");
+    assert!(resolve_proxy_with(&ProxyConfig::FromEnv, &outside_mapped, &env).expect("resolve").is_some());
+
+    let mapped_env = lookup_from(&[
+        ("HTTPS_PROXY", "http://proxy.example:8080"),
+        ("NO_PROXY", "::ffff:10.0.0.0/104"),
+    ]);
+    let ipv4_target = Url::parse("https://10.0.0.1/api").expect("url");
+    assert!(resolve_proxy_with(&ProxyConfig::FromEnv, &ipv4_target, &mapped_env).expect("resolve").is_none());
+}
+
+#[test]
 fn connect_tunnel_enforces_header_count_and_size_limits() {
     let target = Url::parse("https://target.example:443/").expect("url");
 

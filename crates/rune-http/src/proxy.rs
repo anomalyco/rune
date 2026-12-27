@@ -1,6 +1,6 @@
 //! HTTP proxy resolution (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) and `CONNECT` tunnel handshake.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::error::{Error, Result};
 use crate::headers::validate_header_value;
@@ -58,7 +58,10 @@ pub(crate) struct ProxyEndpoint {
 /// Supports `*`, exact hostnames, domain suffixes (`example.com` and `.example.com` both match
 /// `example.com` and `sub.example.com`, never `notexample.com`), exact IPv4/IPv6 literals, CIDR
 /// prefixes (for example `10.0.0.0/8`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`, `::1/128`), and
-/// optional `:port` qualifiers (including bracketed `[::1]:8080`).
+/// optional `:port` qualifiers (including bracketed `[::1]:8080`). Exact IP matches canonicalize
+/// IPv4-mapped IPv6 literals via [`IpAddr::to_canonical`]; mixed IPv4/IPv6 CIDR comparisons map
+/// the IPv4 side into `::ffff:0:0/96` (adding 96 to an IPv4 prefix) and compare as IPv6, matching
+/// Chromium's `net::IPAddressMatchesPrefix`.
 pub fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
     let bare_host = if host.contains(['[', ']']) {
         let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
@@ -92,7 +95,9 @@ pub fn matches_no_proxy(no_proxy: &str, host: &str, port: u16) -> bool {
             continue;
         }
         if let Some(ip) = host_ip {
-            if rule_host.parse::<IpAddr>().is_ok_and(|rule_ip| rule_ip == ip)
+            if rule_host
+                .parse::<IpAddr>()
+                .is_ok_and(|rule_ip| rule_ip.to_canonical() == ip.to_canonical())
                 || matches_cidr(ip, rule_host)
             {
                 return true;
@@ -143,28 +148,40 @@ fn matches_cidr(ip: IpAddr, rule: &str) -> bool {
         return false;
     }
     match (ip, net) {
-        (IpAddr::V4(host_v4), IpAddr::V4(net_v4)) => {
+        (IpAddr::V4(host_v4), IpAddr::V4(net_v4)) => matches_v4_cidr(host_v4, net_v4, prefix),
+        (IpAddr::V6(host_v6), IpAddr::V6(net_v6)) => matches_v6_cidr(host_v6, net_v6, prefix),
+        (IpAddr::V6(host_v6), IpAddr::V4(net_v4)) => {
             if prefix > 32 {
                 return false;
             }
-            if prefix == 0 {
-                return true;
-            }
-            let mask = u32::MAX << (32 - prefix);
-            (u32::from(host_v4) & mask) == (u32::from(net_v4) & mask)
+            matches_v6_cidr(host_v6, net_v4.to_ipv6_mapped(), prefix + 96)
         }
-        (IpAddr::V6(host_v6), IpAddr::V6(net_v6)) => {
-            if prefix > 128 {
-                return false;
-            }
-            if prefix == 0 {
-                return true;
-            }
-            let mask = u128::MAX << (128 - prefix);
-            (u128::from(host_v6) & mask) == (u128::from(net_v6) & mask)
+        (IpAddr::V4(host_v4), IpAddr::V6(net_v6)) => {
+            matches_v6_cidr(host_v4.to_ipv6_mapped(), net_v6, prefix)
         }
-        _ => false,
     }
+}
+
+fn matches_v4_cidr(host: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
+    if prefix > 32 {
+        return false;
+    }
+    if prefix == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    (u32::from(host) & mask) == (u32::from(net) & mask)
+}
+
+fn matches_v6_cidr(host: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
+    if prefix > 128 {
+        return false;
+    }
+    if prefix == 0 {
+        return true;
+    }
+    let mask = u128::MAX << (128 - prefix);
+    (u128::from(host) & mask) == (u128::from(net) & mask)
 }
 
 fn parse_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
