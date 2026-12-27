@@ -39,6 +39,7 @@ const TTC_V1_HEADER_LEN: usize = 12;
 const TTC_V2_TRAILER_LEN: usize = 12;
 const SFNT_HEADER_LEN: usize = 12;
 const TABLE_RECORD_LEN: usize = 16;
+const MAX_TTC_FACES: u32 = 1024;
 
 #[inline]
 const fn is_sfnt_version(version: u32) -> bool {
@@ -67,9 +68,7 @@ pub fn face_count(data: &[u8]) -> Result<u32, FontError> {
     if count == 0 {
         return Err(FontError::InvalidSignature);
     }
-    let table_bytes = (count as usize)
-        .checked_mul(4)
-        .ok_or(FontError::Overflow)?;
+    let table_bytes = (count as usize).checked_mul(4).ok_or(FontError::Overflow)?;
     let required = TTC_V1_HEADER_LEN
         .checked_add(table_bytes)
         .and_then(|n| n.checked_add(trailer))
@@ -77,7 +76,7 @@ pub fn face_count(data: &[u8]) -> Result<u32, FontError> {
     if required > data.len() {
         return Err(FontError::UnexpectedEof);
     }
-    Ok(count)
+    Ok(count.min(MAX_TTC_FACES))
 }
 
 /// Single entry in an SFNT table directory.

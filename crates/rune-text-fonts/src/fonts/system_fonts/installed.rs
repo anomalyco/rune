@@ -269,7 +269,7 @@ pub fn select_family_face_from_paths(
         let Ok(count) = face_count(data) else {
             continue;
         };
-        for index in 0..count {
+        for index in crate::fonts::collection::scan::unique_face_indices(data, count) {
             let Ok(face) = FontRef::from_index(data, index) else { continue };
             let name_matches = face.name().ok().is_some_and(|names| {
                 [name_id::TYPO_FAMILY, name_id::FAMILY].into_iter().any(|id| {
