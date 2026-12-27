@@ -345,7 +345,20 @@ fn word_and_line_break_css_vectors() {
     assert_eq!(seg("『한글』은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["『한글』은"]);
     assert_eq!(seg("‘한글’은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["‘한글’은"]);
     assert_eq!(seg("『한글』 은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["『한글』 ", "은"]);
+    assert_eq!(seg("韓國은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["韓", "國은"]);
+    assert_eq!(seg("韓國은", LineBreakStrictness::Strict, LineBreakWordOption::Normal, false), vec!["韓", "國", "은"]);
+    assert_eq!(seg("韓國 은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["韓", "國 ", "은"]);
+    assert_eq!(seg("韓國\u{200b}은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["韓", "國\u{200b}", "은"]);
+    assert_eq!(seg("한글韓國", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["한글", "韓", "國"]);
     assert_eq!(seg("韓。한글", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["韓。", "한글"]);
+    assert_eq!(
+        seg("이 문서에서 \u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}는", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false),
+        vec!["이 ", "문서에서 ", "\u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}는"],
+    );
+    assert_eq!(
+        seg("이 문서에서 \u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}\u{200b}는", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false),
+        vec!["이 ", "문서에서 ", "\u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}\u{200b}", "는"],
+    );
     assert_eq!(seg("가나-다라", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["가나-", "다라"]);
     assert_eq!(seg("가나/다라", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["가나/", "다라"]);
     assert_eq!(seg("XX\u{2060}XX", LineBreakStrictness::Anywhere, LineBreakWordOption::Normal, false), vec!["X", "X", "\u{2060}", "X", "X"]);

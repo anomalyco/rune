@@ -2,7 +2,7 @@
 
 use crate::grapheme::{GraphemeBoundaries, grapheme_boundaries};
 use crate::tables::lb::LB_PAIR_TABLE;
-use crate::{GeneralCategory as Gc, LineBreakClass as Lb, lookup};
+use crate::{GeneralCategory as Gc, LineBreakClass as Lb, Script, lookup};
 
 /// CSS Text 3 `line-break` strictness level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -21,9 +21,9 @@ pub enum LineBreakWordOption {
     Normal,
     BreakAll,
     KeepAll,
-    /// Keeps Hangul words (and particles immediately following closing brackets or closing
-    /// quotation marks) together per the UAX #14 LB27 note without changing Chinese or Japanese
-    /// line breaks.
+    /// Keeps Hangul words (and particles immediately following closing brackets, closing
+    /// quotation marks, or Han/Hanja ideographs) together per the UAX #14 LB27 note without
+    /// changing Chinese or Japanese line breaks.
     KeepHangul,
 }
 
@@ -43,6 +43,7 @@ struct Tok {
     is_pi: bool,
     is_pf: bool,
     is_pe: bool,
+    is_han: bool,
     is_hangul: bool,
     is_dotted: bool,
     is_ext_pict_cn: bool,
@@ -97,6 +98,7 @@ fn resolve_tok(ch: char, opts: LineBreakOptions) -> Tok {
         is_pi: gc == Gc::InitialPunctuation,
         is_pf: gc == Gc::FinalPunctuation,
         is_pe: gc == Gc::ClosePunctuation,
+        is_han: raw == Lb::ID && p.script() == Script::Han,
         is_hangul,
         is_dotted: ch == '\u{25CC}',
         is_ext_pict_cn: p.is_extended_pictographic() && gc == Gc::Unassigned,
@@ -630,7 +632,7 @@ impl Iterator for LineBreakBoundaries<'_> {
                             && state.prev.is_keep_all
                             && right.is_keep_all)
                         || (o.word_option == LineBreakWordOption::KeepHangul
-                            && (state.prev.is_pe || state.prev.is_pf)
+                            && (state.prev.is_pe || state.prev.is_pf || state.prev.is_han)
                             && right.is_hangul)
                     {
                         false // LB8a (ZWJ ×), non-tailorable LB11 (WJ), or CSS keep-all

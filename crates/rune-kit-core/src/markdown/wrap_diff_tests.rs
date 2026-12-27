@@ -741,3 +741,59 @@ fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_cl
         }
     }
 }
+
+#[test]
+fn inline_code_and_hanja_keep_following_hangul_particles_attached() {
+    let parse_para = |src: &str| {
+        let blocks = parse(src);
+        let Block::Para(p) = &blocks[0] else { panic!("expected para for {src:?}") };
+        p.clone()
+    };
+
+    // Hangul directly after inline code gets no synthetic U+200B; Chinese/Japanese and
+    // Hangul-before-code still receive their break opportunity, and explicit U+200B is kept.
+    let code_ko = parse_para("이 문서에서 `file.rs`는");
+    assert!(!code_ko.text.contains('\u{200b}'), "unexpected U+200B before Hangul particle: {:?}", code_ko.text);
+    assert_eq!(unpadded(&code_ko.text), "이 문서에서 file.rs는");
+
+    let code_zh = parse_para("`file.rs`和");
+    assert!(code_zh.text.contains("\u{200b}和"), "expected U+200B before Han: {:?}", code_zh.text);
+    let code_ja = parse_para("`file.rs`は");
+    assert!(code_ja.text.contains("\u{200b}は"), "expected U+200B before Kana: {:?}", code_ja.text);
+
+    let code_chain = parse_para("`a`와`b`");
+    assert!(!code_chain.text.contains("\u{200b}와"), "particle must stay attached to `a`: {:?}", code_chain.text);
+    assert!(code_chain.text.contains("와\u{200b}"), "break opportunity must remain before `b`: {:?}", code_chain.text);
+
+    let code_zwsp = parse_para("이 문서에서 `file.rs`\u{200b}는");
+    assert_eq!(code_zwsp.text.matches('\u{200b}').count(), 1, "explicit U+200B must be preserved once: {:?}", code_zwsp.text);
+
+    let style = MarkdownStyle::neutral(true).body_text_style();
+    let opts = rune::text::RichLayoutOptions::default().word_break(rune::WordBreak::KeepHangul);
+    let wrap_before_last = |text: &str, particle: &str| -> Vec<String> {
+        let full_w = rune::text::measure(text, &[], style, None).0;
+        let particle_w = rune::text::measure(particle, &[], style, None).0;
+        assert!(particle_w > 2.0, "expected non-zero width for {particle:?}, got {particle_w}");
+        let width = full_w - particle_w * 0.5;
+        rune::text::measure_line_metrics_with(text, style, Some(width), opts)
+            .into_iter()
+            .map(|l| text[l.range].to_owned())
+            .collect()
+    };
+
+    let code_lines = wrap_before_last(&code_ko.text, "는");
+    assert_eq!(
+        code_lines,
+        vec!["이 문서에서 ", "\u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}는"],
+    );
+
+    let zwsp_lines = wrap_before_last(&code_zwsp.text, "는");
+    assert_eq!(
+        zwsp_lines,
+        vec!["이 문서에서 \u{202f}\u{202f}\u{2066}file.rs\u{2069}\u{202f}\u{202f}\u{200b}", "는"],
+    );
+
+    let hanja = parse_para("이 문서에서 韓國은");
+    let hanja_lines = wrap_before_last(&hanja.text, "은");
+    assert_eq!(hanja_lines, vec!["이 문서에서 韓", "國은"]);
+}
