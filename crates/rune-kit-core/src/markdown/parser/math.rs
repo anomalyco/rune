@@ -506,8 +506,9 @@ fn paren_at(s: &[u8], i: usize, end: usize) -> Result<Option<usize>, usize> {
     Err(j.min(end))
 }
 
-/// `\[…\]` at `i`, on one line and not empty: its end. `Err(stop)` when no `\]` follows before
-/// the line or `end` does, `stop` being where the search ended. A later `\[` at `k` with
+/// `\[…\]` at `i`, on one line and containing math content (not empty and not a plain numeric
+/// citation like `\[1\]` or `\[1, 2\]`): its end. `Err(stop)` when no `\]` follows before the
+/// line or `end` does, `stop` being where the search ended. A later `\[` at `k` with
 /// `k + 2 <= stop` has none either: this search passes through `k + 2` (it steps onto the `\` or
 /// over it as an escaped character, then onto the `[`), so a search from there sees the same bytes.
 fn bracket_at(s: &[u8], i: usize, end: usize) -> Result<Option<usize>, usize> {
@@ -521,7 +522,10 @@ fn bracket_at(s: &[u8], i: usize, end: usize) -> Result<Option<usize>, usize> {
             b'\n' => return Err(j),
             b'\\' if j + 1 < end && s[j + 1] == b'\n' => return Err(j + 1),
             b'\\' if j + 1 < end && s[j + 1] == b']' => {
-                return Ok(s[i + 2..j].iter().any(|c| !c.is_ascii_whitespace()).then_some(j + 2));
+                let has_math = s[i + 2..j]
+                    .iter()
+                    .any(|&c| !c.is_ascii_whitespace() && !c.is_ascii_digit() && c != b',');
+                return Ok(has_math.then_some(j + 2));
             }
             b'\\' => j += 2,
             _ => j += 1,
@@ -589,6 +593,10 @@ fn inline_at(s: &[u8], i: usize, end: usize, allow_suffix: bool) -> Option<usize
     }
     None
 }
+
+#[cfg(test)]
+#[path = "math/bracket_tests.rs"]
+mod bracket_tests;
 
 #[cfg(test)]
 #[path = "math_tests.rs"]
