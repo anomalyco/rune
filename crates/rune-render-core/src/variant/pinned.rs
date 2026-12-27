@@ -607,6 +607,14 @@ fn make_pinned_windows(
             rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         )
     };
+    // Let any in-flight Windfoil atlas fill-pipeline warmup finish before this below-normal
+    // thread contends on `DX12_PSO_LOCK` for the optional pinned PSOs.
+    if let Some(c) = super::super::pipelines::cache::for_device(device) {
+        let key = super::super::pipelines::cache::UberKey::Windfoil {
+            precompiled: super::super::pipelines::cache::windfoil_precompiled(),
+        };
+        let _ = c.join_fill_pipeline(key);
+    }
     make_pinned(device, layout, format, cancel)
 }
 

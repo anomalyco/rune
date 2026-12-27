@@ -1,0 +1,1 @@
+- `rune-render-core`: warm the Windfoil `R8Unorm` atlas fill pipeline asynchronously on hardware Windows DX12 when Windfoil is adopted, and wait for any in-flight fill warmup in `make_pinned_windows` before compiling optional pinned PSOs under `DX12_PSO_LOCK` (#12048).

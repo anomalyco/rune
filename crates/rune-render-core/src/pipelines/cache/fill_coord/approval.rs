@@ -12,9 +12,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 use super::super::{DevicePipelineCache, types::UberKey};
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 use super::{FillPublishOutcome, FillWork};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +229,45 @@ fn build_vulkan_fill_pipeline(
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Whether Windfoil's `R8Unorm` atlas fill pipeline should warm asynchronously in the background
+/// when Windfoil is adopted on this adapter (hardware Vulkan on Linux/Android, hardware DX12 on
+/// Windows; skipped on CPU/software rasterizers).
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+pub(crate) const fn should_warm_fill_pipeline(
+    backend: rune_gpu::Backend,
+    device_type: rune_gpu::DeviceType,
+) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        crate::variant::should_build_vulkan_pinned(backend, device_type)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        matches!(backend, rune_gpu::Backend::Dx12)
+            && !matches!(device_type, rune_gpu::DeviceType::Cpu)
+    }
+}
+
+/// Compiles the Windfoil `R8Unorm` atlas fill pipeline on Windows DX12 via
+/// `FillPass::build_pipeline` (which prefers the precompiled `Kind::Glyph`-pinned DXBC fragment
+/// when fresh and falls back to `shader`), honoring `cancel` before acquiring `DX12_PSO_LOCK`.
+#[cfg(target_os = "windows")]
+fn build_windows_fill_pipeline(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    shader: &crate::dxbc::Shaders,
+    cancel: &AtomicBool,
+) -> Option<rune_gpu::RenderPipeline> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    crate::shader_check::checked_sync(device, || {
+        crate::fill::FillPass::build_pipeline(device, layout, shader)
+    })
+    .ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 fn make_fill_warmup_work(
     weak_cache: std::sync::Weak<DevicePipelineCache>,
     key: UberKey,
@@ -240,7 +278,14 @@ fn make_fill_warmup_work(
     let device_flush = device.clone();
     FillWork {
         build: Box::new(move |cancel| {
-            build_vulkan_fill_pipeline(&device, &layout, &shader, cancel)
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                build_vulkan_fill_pipeline(&device, &layout, &shader, cancel)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                build_windows_fill_pipeline(&device, &layout, &shader, cancel)
+            }
         }),
         publish: Box::new(move |pipeline| match weak_cache.upgrade() {
             Some(c) => c.put_fill_pipeline_returning_displaced(key, pipeline),
@@ -252,7 +297,7 @@ fn make_fill_warmup_work(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 impl DevicePipelineCache {
     /// Inserts a compiled fill pipeline into `store.fill_pipelines`, distinguishing concurrent
     /// eviction (`FillPublishOutcome::Rejected`) from a live write
@@ -300,6 +345,7 @@ impl DevicePipelineCache {
     /// Returns `Some(FillApprovalGuard)` when a new job was enqueued; the worker compiles in
     /// parallel immediately but publishes only after [`FillApprovalGuard::approve`]. Returns
     /// `None` when `key` is already cached, already in flight, shut down, or spawning failed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn submit_fill_pipeline_warmup_early(
         self: &Arc<Self>,
         key: UberKey,
