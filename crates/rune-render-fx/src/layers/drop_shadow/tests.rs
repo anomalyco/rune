@@ -951,3 +951,24 @@ fn inline_cutout_upload_defers_shrink_while_in_flight() {
     pipes.upload_with_shrink(&device, &staging, &big[..16], ctx, &mut commit, true);
     assert_eq!((pipes.capacity(), pipes.shrink_pending()), (32, false));
 }
+
+#[test]
+fn build_gaussian_uniforms_clamps_extreme_and_non_finite_sigma() {
+    let max_u = super::build_gaussian_uniforms(super::MAX_DROP_SHADOW_SIGMA);
+    let min_u = super::build_gaussian_uniforms(0.001);
+    for sigma in [f32::INFINITY, 1e30, f32::MAX] {
+        let u = super::build_gaussian_uniforms(sigma);
+        assert_eq!(u.config[3], max_u.config[3]);
+        assert_eq!(u.taps[0], max_u.taps[0]);
+    }
+    for sigma in [f32::NEG_INFINITY, f32::NAN, -5.0, 0.0] {
+        let u = super::build_gaussian_uniforms(sigma);
+        let count = u.config[3] as usize;
+        assert!((1..=super::BLUR_TAPS).contains(&count));
+        assert_eq!(u.config[3], min_u.config[3]);
+        assert_eq!(u.taps[0], min_u.taps[0]);
+        for tap in &u.taps[..count] {
+            assert!(tap[0].is_finite() && tap[1].is_finite());
+        }
+    }
+}
