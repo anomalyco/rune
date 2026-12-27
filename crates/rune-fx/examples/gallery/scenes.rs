@@ -240,7 +240,7 @@ pub(super) fn scene(name: &str, b: &mut B) {
             b.rect(Rect::new(56.0, 304.0, 120.0, 14.0), 3.0, col(0x22c55e, 1.0), col(0x16a34a, 1.0), [0.0; 4], 0.0);
             b.text(330.0, 300.0, "Chromatic", 40.0, 2, col(0xf3f4f6, 1.0));
             // Lens: capsule + a droplet pulling away.
-            let lx = if b.reduced { 380.0 } else { 352.0 + 70.0 * (0.5 - 0.5 * (t * 2.2).cos()) };
+            let lx = if b.reduced { 352.0 } else { 352.0 + 70.0 * (0.5 - 0.5 * (t * 2.2).cos()) };
             b.backdrop();
             b.fx(Fx::lens(LensParams { second: Some(Shape::circle(lx, 116.0, 30.0)), union_k: 26.0, ..Default::default() })
                 .on(Shape::capsule(140.0, 84.0, 200.0, 64.0)));
