@@ -3,7 +3,7 @@ use crate::{Key, KeyEvent, KeyPlatform, MenuItem, Mods, PhysicalKeyCode, Shortcu
 use super::{
     COMMAND_BASE, COMMAND_MAX, CommandTable, EntryPlan, FLAG_CHECKED, FLAG_GRAYED, FLAG_POPUP,
     FLAG_STRING, MAX_SUBMENU_DEPTH, action_flags, escape_title, find_accelerator, format_item_label,
-    menu_command_id, plan_menu_bar, submenu_flags, top_menu_flags,
+    menu_command_id, plan_menu_bar, plan_menu_bar_from, submenu_flags, top_menu_flags,
 };
 use crate::native_menu::Description;
 
@@ -535,4 +535,47 @@ fn submenu_nesting_is_bounded_by_max_depth() {
     let plan = plan_menu_bar(&split_items(vec![item.menu("File")]), None, str::to_owned);
     assert!(plan.accelerators.is_empty(), "descendants deeper than MAX_SUBMENU_DEPTH must be omitted");
     assert_eq!(plan.commands.lookup(1), None);
+}
+#[test]
+fn command_table_rotates_and_wraps_without_colliding_with_previous_bar() {
+    let before = split_items(vec![
+        MenuItem::new("Close", |_, _| {}).id("close").menu("File"),
+        MenuItem::new("Undo", |_, _| {}).id("undo").menu("Edit"),
+        MenuItem::new("Redo", |_, _| {}).id("redo").menu("Edit"),
+    ]);
+    let after = split_items(vec![
+        MenuItem::new("Reopen", |_, _| {}).id("reopen").menu("File"),
+        MenuItem::new("Close", |_, _| {}).id("close").menu("File"),
+        MenuItem::new("Undo", |_, _| {}).id("undo").menu("Edit"),
+        MenuItem::new("Redo", |_, _| {}).id("redo").menu("Edit"),
+    ]);
+
+    let first = plan_menu_bar(&before, None, str::to_owned);
+    let second = plan_menu_bar_from(&after, None, first.commands.next_start(), str::to_owned);
+
+    // Old Redo id resolves to Redo in the previous table and never maps to Undo in the new table.
+    let old_redo_id = COMMAND_BASE + 2;
+    assert_eq!(first.commands.lookup(old_redo_id), Some("redo"));
+    assert_eq!(second.commands.lookup(old_redo_id), None);
+    assert!(second.commands.has_enabled("redo"));
+    assert!(!second.commands.has_enabled("missing"));
+    assert_eq!(second.commands.lookup(COMMAND_BASE + 3), Some("reopen"));
+    assert_eq!(second.commands.lookup(COMMAND_BASE + 6), Some("redo"));
+
+    // Wrapping past COMMAND_MAX returns cleanly to COMMAND_BASE and rejects out-of-range ids.
+    let mut wrapped = CommandTable::with_start(COMMAND_MAX - COMMAND_BASE);
+    let last = wrapped.alloc("last".into(), true);
+    let first_wrapped = wrapped.alloc("wrapped".into(), true);
+    let disabled = wrapped.alloc("disabled".into(), false);
+    assert_eq!(last, Some(COMMAND_MAX));
+    assert_eq!(first_wrapped, Some(COMMAND_BASE));
+    assert_eq!(disabled, Some(COMMAND_BASE + 1));
+    assert_eq!(wrapped.lookup(COMMAND_MAX), Some("last"));
+    assert_eq!(wrapped.lookup(COMMAND_BASE), Some("wrapped"));
+    assert_eq!(wrapped.lookup(COMMAND_BASE + 1), None);
+    assert_eq!(wrapped.lookup(COMMAND_BASE + 2), None);
+    assert_eq!(wrapped.lookup(COMMAND_BASE - 1), None);
+    assert_eq!(wrapped.lookup(COMMAND_MAX + 1), None);
+    assert!(!wrapped.has_enabled("disabled"));
+    assert_eq!(wrapped.next_start(), 2);
 }

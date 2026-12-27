@@ -41,6 +41,7 @@ const _: () = {
 #[doc(hidden)] pub const COMMAND_BASE: u16 = 0x1000;
 /// Last Win32 `WM_COMMAND` id assigned to a menu item (inclusive).
 #[doc(hidden)] pub const COMMAND_MAX: u16 = 0xEFFF;
+const COMMAND_SPAN: usize = (COMMAND_MAX - COMMAND_BASE) as usize + 1;
 
 /// Escapes a title so Windows shows it literally: `&` would underline the next character as a
 /// mnemonic and a tab would start the right-aligned shortcut column. Shared with `popup_menu::win32`.
@@ -190,24 +191,50 @@ const _: () = {
 /// Maps 16-bit Win32 `WM_COMMAND` ids (`COMMAND_BASE..=COMMAND_MAX`) back to Rune menu item ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub struct CommandTable {
+    start: u16,
     #[doc(hidden)] pub entries: Vec<CommandEntry>,
 }
 
 impl CommandTable {
-    /// Allocates the next Win32 command id for `id`, or `None` once `COMMAND_MAX` is exhausted.
+    /// Creates an empty table whose first allocated id sits at `start` slots past `COMMAND_BASE`
+    /// (wrapped within `COMMAND_BASE..=COMMAND_MAX`), so successive menu bars receive disjoint
+    /// command ids while an earlier menu's `WM_COMMAND` may still be in flight.
+    #[doc(hidden)] pub fn with_start(start: u16) -> Self {
+        Self {
+            start: (usize::from(start) % COMMAND_SPAN) as u16,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Slot offset immediately after this table's last allocated id, wrapped into the id span.
+    #[doc(hidden)] pub fn next_start(&self) -> u16 {
+        ((usize::from(self.start) + self.entries.len()) % COMMAND_SPAN) as u16
+    }
+
+    /// Whether `id` is present and enabled in this table.
+    #[doc(hidden)] pub fn has_enabled(&self, id: &str) -> bool {
+        self.entries.iter().any(|entry| entry.enabled && entry.id == id)
+    }
+
+    /// Allocates the next Win32 command id for `id`, or `None` once the full
+    /// `COMMAND_BASE..=COMMAND_MAX` range is exhausted.
     #[doc(hidden)] pub fn alloc(&mut self, id: String, enabled: bool) -> Option<u16> {
-        let offset = u16::try_from(self.entries.len()).ok()?;
-        let cmd_id = COMMAND_BASE.checked_add(offset)?;
-        if cmd_id > COMMAND_MAX {
+        if self.entries.len() >= COMMAND_SPAN {
             return None;
         }
+        let slot = (usize::from(self.start) + self.entries.len()) % COMMAND_SPAN;
+        let cmd_id = COMMAND_BASE + slot as u16;
         self.entries.push(CommandEntry { id, enabled });
         Some(cmd_id)
     }
 
     /// Resolves a `WM_COMMAND` id to an enabled item's id, refusing disabled or out-of-range ids.
     #[doc(hidden)] pub fn lookup(&self, command_id: u16) -> Option<&str> {
-        let index = usize::from(command_id.checked_sub(COMMAND_BASE)?);
+        if !(COMMAND_BASE..=COMMAND_MAX).contains(&command_id) {
+            return None;
+        }
+        let slot = usize::from(command_id - COMMAND_BASE);
+        let index = (slot + COMMAND_SPAN - usize::from(self.start)) % COMMAND_SPAN;
         let entry = self.entries.get(index)?;
         entry.enabled.then_some(entry.id.as_str())
     }
@@ -323,14 +350,35 @@ fn plan_entries_depth(
     plan_menu_bar_dyn(descriptions, app_menu_title, &label_menu)
 }
 
+/// Like [`plan_menu_bar`], starting command-id allocation at `start_offset` slots past
+/// `COMMAND_BASE` (wrapping within `COMMAND_BASE..=COMMAND_MAX`).
+#[inline]
+#[doc(hidden)] pub fn plan_menu_bar_from(
+    descriptions: &[Description],
+    app_menu_title: Option<&str>,
+    start_offset: u16,
+    label_menu: impl Fn(&str) -> String,
+) -> BarPlan {
+    plan_menu_bar_from_dyn(descriptions, app_menu_title, start_offset, &label_menu)
+}
+
 /// Non-generic body of [`plan_menu_bar`], compiled once for every `label_menu` closure.
 #[doc(hidden)] pub fn plan_menu_bar_dyn(
     descriptions: &[Description],
     app_menu_title: Option<&str>,
     label_menu: &dyn Fn(&str) -> String,
 ) -> BarPlan {
+    plan_menu_bar_from_dyn(descriptions, app_menu_title, 0, label_menu)
+}
+
+fn plan_menu_bar_from_dyn(
+    descriptions: &[Description],
+    app_menu_title: Option<&str>,
+    start_offset: u16,
+    label_menu: &dyn Fn(&str) -> String,
+) -> BarPlan {
     let groups = group_named_menus(descriptions, app_menu_title);
-    let mut commands = CommandTable::default();
+    let mut commands = CommandTable::with_start(start_offset);
     let mut accelerators = Vec::new();
     let tops = groups
         .into_iter()
