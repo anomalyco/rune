@@ -1,0 +1,1 @@
+- Add repeatable `--jni-libs <dir>` (and `jni_libs = [...]` in `[android]` / `[package.metadata.rune.android]`) to `rune android build` and `rune android run` to package Gradle-style `<dir>/<abi>/*.so` extra shared libraries into `lib/<abi>/` with matching strip, compression, and 16 KiB alignment, and resolve them during `.so` `DT_NEEDED` verification alongside the NDK sysroot.

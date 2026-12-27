@@ -148,7 +148,11 @@ compact = true
 # minify = true
 # keep_debug_symbols = true
 proguard_rules = ["android/proguard-rules.pro"]
+# Optional Gradle-style extra shared libraries (`<dir>/<abi>/*.so`):
+# jni_libs = ["android/jniLibs"]
 ```
+
+Pass repeatable `--jni-libs <dir>` (or `jni_libs = [...]` in `[android]` / `[package.metadata.rune.android]`) to package extra native `.so` libraries laid out like Gradle's `jniLibs` (`<dir>/<abi>/*.so`). They are resolved during `.so` `DT_NEEDED` verification alongside the NDK sysroot, staged with the same `--strip` mode (without mutating the originals), and packed into `lib/<abi>/` with the same compression and 16 KiB alignment as the main library.
 
 ## Writing an Android Rune app
 
