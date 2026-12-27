@@ -661,8 +661,8 @@ fn parse_map_group(raw: &str, line: usize) -> Result<Box<[Box<str>]>, HunspellEr
 }
 
 #[inline]
-fn is_compound_meta(ch: char) -> bool {
-    matches!(ch, '(' | ')' | '*' | '?')
+fn is_compound_meta(ch: char, grouped: bool) -> bool {
+    matches!(ch, '*' | '?') || (grouped && matches!(ch, '(' | ')'))
 }
 
 fn push_compound_rule(
@@ -676,6 +676,8 @@ fn push_compound_rule(
     if rules.len() >= MAX_COMPOUND_RULES {
         return Err(HunspellError::LimitExceeded);
     }
+    // Match Hunspell's `parse_defcpdtable`: parentheses are grouping syntax only when `(` appears.
+    let grouped = raw.contains('(');
     let start = atoms.len();
     let mut rest = raw;
     let mut count = 0usize;
@@ -692,7 +694,7 @@ fn push_compound_rule(
         } else {
             let mut chars = rest.chars();
             let first = chars.next().ok_or(HunspellError::InvalidDirective { line })?;
-            if is_compound_meta(first) {
+            if is_compound_meta(first, grouped) {
                 return Err(HunspellError::InvalidDirective { line });
             }
             match mode {
@@ -703,7 +705,7 @@ fn push_compound_rule(
                 }
                 FlagMode::Long => {
                     let second = chars.next().ok_or(HunspellError::InvalidFlag { line })?;
-                    if is_compound_meta(second) {
+                    if is_compound_meta(second, grouped) {
                         return Err(HunspellError::InvalidDirective { line });
                     }
                     let (tok, after) = rest.split_at(first.len_utf8() + second.len_utf8());

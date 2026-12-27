@@ -178,8 +178,26 @@ COMPOUNDRULE (DD)(EE)
 }
 
 #[test]
+fn compoundrule_allows_closing_paren_flag_without_grouping() {
+    let aff = "SET UTF-8\nCOMPOUNDMIN 1\nCOMPOUNDRULE 2\nCOMPOUNDRULE )k\nCOMPOUNDRULE a)*\n";
+    let dic = "3\nfoo/)\nbar/k\nbaz/a\n";
+    let dict = Dictionary::new(aff, dic).expect("parse COMPOUNDRULE with ')' flag");
+    assert!(dict.check("foobar"));
+    assert!(dict.check("foo"));
+    assert!(dict.check("bazfoo"));
+    assert!(dict.check("bazfoofoo"));
+    assert!(!dict.check("barfoo"));
+
+    let long_aff = "FLAG long\nCOMPOUNDMIN 1\nCOMPOUNDRULE 1\nCOMPOUNDRULE a)bb\n";
+    let long_dic = "2\nfoo/a)\nbar/bb\n";
+    let long_dict = Dictionary::new(long_aff, long_dic).expect("parse long ')' flag");
+    assert!(long_dict.check("foobar"));
+    assert!(!long_dict.check("barfoo"));
+}
+
+#[test]
 fn compoundrule_malformed_patterns_and_bounds() {
-    for pat in ["(a", "a)", ")", "*a", "?a", "a**", "a*?", "a??"] {
+    for pat in ["(a", "(a))", ")(a)", "*a", "?a", "a**", "a*?", "a??"] {
         let aff = format!("COMPOUNDRULE 1\nCOMPOUNDRULE {pat}\n");
         assert!(
             matches!(Dictionary::new(&aff, "0\n"), Err(HunspellError::InvalidDirective { line: 2 })),
