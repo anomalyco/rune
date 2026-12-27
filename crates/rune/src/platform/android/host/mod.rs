@@ -173,6 +173,7 @@ impl ViewBridge {
             if !request_spell_check.is_null() {
                 super::spell_jni::set_spell_target(env, view, request_spell_check);
             }
+            bridge::capture_application_context(env, view);
             super::dirs::capture_from_view(env, view);
             let global = new_global(env, view);
             if global.is_null() {

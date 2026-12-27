@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod attach;
+mod context;
+pub use context::{application_context, java_vm};
+pub(super) use context::capture_application_context;
 #[cfg(test)]
 pub(super) mod thread_name;
 
