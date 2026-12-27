@@ -423,9 +423,9 @@ impl RuntimeCore {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.clear_axis(false); }
                 raw_offset
             } else {
-                let eff_margin = g.margin.min(((g.vis_viewport - g.height) / 2.0).max(0.0));
-                let vis_lo = g.top + g.height + eff_margin - g.vis_viewport;
-                let vis_hi = g.top - eff_margin;
+                let (ms, me) = scroll_edge::clamp_reveal_margins(g.margin, g.height, g.vis_viewport);
+                let vis_lo = g.top + g.height + me - g.vis_viewport;
+                let vis_hi = g.top - ms;
                 self.snap_reveal_target(g.s_idx, false, raw_offset, (vis_lo, vis_hi), g.max)
             };
             let effects = self.scroll.requests.step_glide_reveal(GlideRevealEvent::Refined {
