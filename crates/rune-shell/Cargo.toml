@@ -49,7 +49,7 @@ rune-staging = { workspace = true }
 rune-transfer = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 rune-rand = { workspace = true, default-features = false }

@@ -9,7 +9,7 @@ description = "Rune's minimal synchronous D-Bus wire codec, SASL transport, sign
 rune-core = { workspace = true }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

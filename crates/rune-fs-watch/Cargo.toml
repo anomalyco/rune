@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true }

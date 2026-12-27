@@ -119,7 +119,7 @@ rune-transfer = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune-json = { workspace = true }

@@ -32,7 +32,7 @@ rune = { workspace = true, default-features = true }
 rune-fx = { workspace = true }
 rune-gpu = { workspace = true, features = ["test-shader-archives"] }
 rune-core = { workspace = true }
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, features = ["hlsl", "msl", "spv"] }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rune-window = { workspace = true, features = ["macos"] }
 

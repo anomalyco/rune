@@ -59,7 +59,7 @@ rune-win32 = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 # Raw Vulkan external memory/semaphore interop (`native_surface::linux` dmabufs and
 # `native_surface::android` AHardwareBuffer import) via `rune_gpu::vk`.
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

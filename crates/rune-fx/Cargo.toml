@@ -30,7 +30,7 @@ rune = { workspace = true, default-features = true }
 rune-font = { workspace = true }
 rune-gpu = { workspace = true, features = ["test-shader-archives"] }
 rune-svg = { workspace = true }
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, features = ["hlsl", "msl", "spv"] }
 rune-codecs = { workspace = true, default-features = false }
 
 [[test]]
