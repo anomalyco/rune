@@ -1,0 +1,1 @@
+- Linux / X11 (`rune-window`): select XInput2 `HIERARCHY | DEVICE_CHANGED` on the root window during `X11EventLoopCore` initialization (before reading initial valuators, and without opting into global raw input events) so scroll wheels keep working when a mouse is connected after launch or reconnects under a new XInput device ID.

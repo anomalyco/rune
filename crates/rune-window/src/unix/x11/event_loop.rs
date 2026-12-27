@@ -149,22 +149,29 @@ pub(crate) struct X11ActiveLoop {
     exiting: Rc<Cell<bool>>,
 }
 
+/// Returns the XInput2 event mask selected on the root window for `XIAllDevices`.
+///
+/// `HIERARCHY` and `DEVICE_CHANGED` are always included so scroll valuators stay current across
+/// device hotplug and reconnects; raw input events are added only when `raw` is enabled.
+#[inline]
+pub(super) fn root_xinput_event_mask(raw: bool) -> xinput::XIEventMask {
+    let base = xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED;
+    if raw {
+        base | xinput::XIEventMask::RAW_MOTION
+            | xinput::XIEventMask::RAW_BUTTON_PRESS
+            | xinput::XIEventMask::RAW_BUTTON_RELEASE
+            | xinput::XIEventMask::RAW_KEY_PRESS
+            | xinput::XIEventMask::RAW_KEY_RELEASE
+    } else {
+        base
+    }
+}
+
 impl X11ActiveLoop {
     fn update_raw_device_events(&self) {
         let allow = matches!(self.device_events.get(), DeviceEvents::Always | DeviceEvents::WhenFocused);
-        let mask = if allow {
-            xinput::XIEventMask::RAW_MOTION
-                | xinput::XIEventMask::RAW_BUTTON_PRESS
-                | xinput::XIEventMask::RAW_BUTTON_RELEASE
-                | xinput::XIEventMask::RAW_KEY_PRESS
-                | xinput::XIEventMask::RAW_KEY_RELEASE
-                | xinput::XIEventMask::HIERARCHY
-                | xinput::XIEventMask::DEVICE_CHANGED
-        } else {
-            xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED
-        };
         let root = self.xconn.default_root().root;
-        self.xconn.select_xinput_events(root, 0 /* XIAllDevices */, mask);
+        self.xconn.select_xinput_events(root, 0 /* XIAllDevices */, root_xinput_event_mask(allow));
     }
 
     pub(crate) fn read_activation_token_from_env(&self) -> Option<ActivationToken> {
@@ -318,6 +325,10 @@ impl X11EventLoopCore {
                     | randr::NotifyMask::OUTPUT_CHANGE,
             ).ok();
         }
+        // Subscribe to XInput2 hierarchy and device-change notifications before reading initial
+        // valuators so hotplugged or reconnected pointers with new device IDs refresh even when
+        // the host never calls `listen_device_events`, without enabling global raw input events.
+        xconn.select_xinput_events(root, 0 /* XIAllDevices */, root_xinput_event_mask(false));
 
         let cursor_cache = Arc::new(X11CursorCache::new(&xconn));
         let xim = XimManager::new();
