@@ -9,6 +9,11 @@
 use std::rc::Rc;
 
 use super::*;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_map, map_cap_bytes, rest_slot, take_slot,
+    trim_slot, vec_cap_bytes,
+};
+use crate::runtime::rest::shrink_clear;
 
 #[doc(hidden)] pub mod handler_eq;
 #[doc(hidden)] pub mod text_eq;
@@ -272,11 +277,58 @@ fn is_line_widget_parent(n: &Node) -> bool {
     n.text().is_some_and(|t| !t.cold.line_widgets.is_empty())
 }
 
+#[derive(Default)]
+struct KeepEpochScratch {
+    candidates: Vec<usize>,
+    preserved: Vec<(usize, u32)>,
+    old_by_id: HashMap<NodeId, usize>,
+}
+
+impl ScratchBuf for KeepEpochScratch {
+    fn clear(&mut self) {
+        self.candidates.clear();
+        self.preserved.clear();
+        self.old_by_id.clear();
+    }
+    fn cap(&mut self) {
+        shrink_clear(&mut self.candidates, 1024);
+        shrink_clear(&mut self.preserved, 1024);
+        clear_shrink_map(&mut self.old_by_id, 1024);
+    }
+    fn trim(&mut self) {
+        shrink_clear(&mut self.candidates, 64);
+        shrink_clear(&mut self.preserved, 64);
+        clear_shrink_map(&mut self.old_by_id, 64);
+    }
+    fn retained_bytes(&self) -> usize {
+        vec_cap_bytes(&self.candidates)
+            .saturating_add(vec_cap_bytes(&self.preserved))
+            .saturating_add(map_cap_bytes(&self.old_by_id))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static KEEP_EPOCH_SCRATCH: std::cell::RefCell<ScratchSlot<KeepEpochScratch>> =
+        const { std::cell::RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_keep_epoch_scratch() { rest_slot(&KEEP_EPOCH_SCRATCH); }
+fn trim_keep_epoch_scratch() { trim_slot(&KEEP_EPOCH_SCRATCH); }
+
+#[inline]
+fn take_keep_epoch_scratch() -> ScratchGuard<KeepEpochScratch> {
+    take_slot(&KEEP_EPOCH_SCRATCH, rest_keep_epoch_scratch, trim_keep_epoch_scratch)
+}
+
 #[cold]
 #[inline(never)]
-fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo) -> HashMap<NodeId, usize> {
-    let mut map: HashMap<NodeId, usize> =
-        HashMap::with_capacity_and_hasher(undo.updated_nodes.len() + undo.removed.len(), Default::default());
+fn fill_old_id_map(
+    old_view: &types::OldTreeView<'_>,
+    undo: &types::CommitUndo,
+    map: &mut HashMap<NodeId, usize>,
+) {
+    map.clear();
+    map.reserve(undo.updated_nodes.len() + undo.removed.len());
     for (s, _) in &undo.updated_nodes {
         if let Some(n) = old_view.old_node(*s) {
             map.entry(n.id).or_insert(*s);
@@ -287,7 +339,6 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
             map.entry(n.id).or_insert(*s);
         }
     }
-    map
 }
 
 /// Gives each rebuilt node in `delta.updated ∪ delta.inserted` the previous commit's `epoch` when
@@ -310,13 +361,14 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
     if delta.updated.is_empty() && delta.inserted.is_empty() {
         return;
     }
-    let mut candidates: rune_core::SmallVec<usize, 16> = rune_core::SmallVec::new();
+    let mut ks = take_keep_epoch_scratch();
+    let KeepEpochScratch { candidates, preserved, old_by_id } = &mut *ks;
+    candidates.reserve(delta.updated.len() + delta.inserted.len());
     candidates.extend_from_slice(&delta.updated);
     candidates.extend_from_slice(&delta.inserted);
     if candidates.len() > 1 {
         candidates.sort_unstable();
     }
-    let mut preserved: rune_core::SmallVec<(usize, u32), 16> = rune_core::SmallVec::new();
     {
         let old_view = tree.old_tree_view(old_scratch, undo);
         let old_geom = tree.prev_geom(taffy);
@@ -328,7 +380,7 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
             &tree.root_origins,
         );
         let undo_entries = undo.removed.len().saturating_add(undo.updated_nodes.len());
-        let mut old_by_id: Option<HashMap<NodeId, usize>> = None;
+        let mut old_by_id_built = false;
         let mut prev_slot: Option<usize> = None;
         for &s in candidates.as_slice() {
             if prev_slot == Some(s) {
@@ -342,8 +394,11 @@ fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo)
             let oi = if old_view.old_node(s).is_some_and(|n| n.id == new_n.id) {
                 s
             } else if candidates.len().saturating_mul(undo_entries) > 4096 {
-                let map = old_by_id.get_or_insert_with(|| build_old_id_map(&old_view, undo));
-                let Some(&oi) = map.get(&new_n.id) else {
+                if !old_by_id_built {
+                    fill_old_id_map(&old_view, undo, old_by_id);
+                    old_by_id_built = true;
+                }
+                let Some(&oi) = old_by_id.get(&new_n.id) else {
                     continue;
                 };
                 oi

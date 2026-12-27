@@ -1,0 +1,1 @@
+- **Reuse apply and layout-arena scratch buffers during list churn:** Pooled per-commit scratch in `retire_removed_nodes`, `preserve_unchanged_epochs`, and implicit-static scene materialization via `ScratchSlot`, and double-buffered `LayoutStore::compact_children_arena` through `child_scratch` with shrink hysteresis (#12331).

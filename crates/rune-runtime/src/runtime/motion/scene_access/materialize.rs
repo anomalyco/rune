@@ -138,16 +138,39 @@ pub fn ensure_scene_mounted_in_apply(tree: &mut TreeState, scene: &mut Scene, ta
     ensure_scene_mounted_in_apply_cold(tree, scene, taffy, old_scratch, undo, slot, already_applied);
 }
 
+#[derive(Default)]
+struct ApplySeedsScratch(Vec<ApplySeed>);
+
+impl crate::runtime::commit::measure::scratch::ScratchBuf for ApplySeedsScratch {
+    fn clear(&mut self) { self.0.clear(); }
+    fn cap(&mut self) { crate::runtime::rest::shrink_clear(&mut self.0, 64); }
+    fn trim(&mut self) { crate::runtime::rest::shrink_clear(&mut self.0, 16); }
+    fn retained_bytes(&self) -> usize { crate::runtime::commit::measure::scratch::vec_cap_bytes(&self.0) }
+}
+
+rune_core::tls::thread_local! {
+    static APPLY_SEEDS_SCRATCH: std::cell::RefCell<crate::runtime::commit::measure::scratch::ScratchSlot<ApplySeedsScratch>> =
+        const { std::cell::RefCell::new(crate::runtime::commit::measure::scratch::ScratchSlot::new()) };
+}
+
+fn rest_apply_seeds_scratch() { crate::runtime::commit::measure::scratch::rest_slot(&APPLY_SEEDS_SCRATCH); }
+fn trim_apply_seeds_scratch() { crate::runtime::commit::measure::scratch::trim_slot(&APPLY_SEEDS_SCRATCH); }
+
+#[inline]
+fn take_apply_seeds_scratch() -> crate::runtime::commit::measure::scratch::ScratchGuard<ApplySeedsScratch> {
+    crate::runtime::commit::measure::scratch::take_slot(&APPLY_SEEDS_SCRATCH, rest_apply_seeds_scratch, trim_apply_seeds_scratch)
+}
+
 #[cold]
 #[inline(never)]
 fn ensure_scene_mounted_in_apply_cold(tree: &mut TreeState, scene: &mut Scene, taffy: &LayoutEngine, old_scratch: &OldTreeScratch, undo: &CommitUndo, slot: usize, already_applied: bool) {
-    let mut seeds = Vec::new();
+    let mut seeds = take_apply_seeds_scratch();
     {
         let old_view = tree.old_tree_view(old_scratch, undo);
-        collect_apply_seeds(tree, taffy, &old_view, scene, slot, already_applied, &mut seeds);
+        collect_apply_seeds(tree, taffy, &old_view, scene, slot, already_applied, &mut seeds.0);
     }
-    apply_seeds(scene, &seeds);
-    for seed in seeds {
+    apply_seeds(scene, &seeds.0);
+    for seed in seeds.0.iter() {
         tree.set_implicit_static(seed.slot, false);
         tree.clear_implicit_unpresented(seed.slot);
     }
@@ -160,10 +183,10 @@ fn ensure_scene_mounted_in_apply_cold(tree: &mut TreeState, scene: &mut Scene, t
 #[doc(hidden)]
 pub fn mount_implicit_present_in_retire(tree: &TreeState, scene: &mut Scene, taffy: &LayoutEngine, old_view: &OldTreeView<'_>, slot: usize, cleared_slots: &mut Vec<usize>) {
     if !tree.is_implicit_static(slot) || scene.contains(tree.node(slot).id) { return; }
-    let mut seeds = Vec::new();
-    collect_apply_seeds(tree, taffy, old_view, scene, slot, true, &mut seeds);
-    apply_seeds(scene, &seeds);
-    cleared_slots.extend(seeds.iter().map(|s| s.slot));
+    let mut seeds = take_apply_seeds_scratch();
+    collect_apply_seeds(tree, taffy, old_view, scene, slot, true, &mut seeds.0);
+    apply_seeds(scene, &seeds.0);
+    cleared_slots.extend(seeds.0.iter().map(|s| s.slot));
 }
 
 /// Materializes an implicit-static slot using an explicit `seed_rect` (used by `live_size` where
