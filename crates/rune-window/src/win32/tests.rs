@@ -741,7 +741,7 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
     use crate::event::{ElementState, WindowEvent};
     use crate::window::WindowAttributes;
 
-    use super::keyboard::layout::{LayoutCache, layout_cache};
+    use super::keyboard::layout::{LayoutCache, layout_cache_held_by_current_thread};
     use super::keyboard::warm_keyboard_layout;
 
     // SAFETY: `GetCurrentThreadId` takes no arguments.
@@ -751,9 +751,9 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
     let second = LayoutCache::current_layout();
     assert_ne!(first.hkl, 0);
     assert!(Arc::ptr_eq(&first, &second));
-    assert!(layout_cache().try_lock().is_ok());
+    assert!(!layout_cache_held_by_current_thread());
     super::ignore(LayoutCache::current_mods());
-    assert!(layout_cache().try_lock().is_ok());
+    assert!(!layout_cache_held_by_current_thread());
 
     let mut lp = TestWin32Loop::new();
     let win = lp.create_window(WindowAttributes::default());
@@ -769,7 +769,7 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
             } = event
             {
                 assert!(
-                    layout_cache().try_lock().is_ok(),
+                    !layout_cache_held_by_current_thread(),
                     "layout_cache must never be held during KeyboardInput dispatch"
                 );
                 assert_ne!(LayoutCache::current_layout().hkl, 0);
@@ -812,7 +812,7 @@ fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_
 
     assert!(states.borrow().contains(&ElementState::Pressed));
     assert!(states.borrow().contains(&ElementState::Released));
-    assert!(layout_cache().try_lock().is_ok());
+    assert!(!layout_cache_held_by_current_thread());
 }
 
 #[test]

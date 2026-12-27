@@ -27,7 +27,8 @@ use crate::keyboard::{
 
 use super::layout::{
     Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, cached_alt_graph, decode_dead_key,
-    hkl_from_u64, preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
+    hkl_from_u64, layout_cache_held_by_current_thread, lock_layout_cache,
+    preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
 };
 use super::super::encode_wide;
 use super::super::hooks::{create_standalone_hwnd, destroy_standalone_hwnd};
@@ -707,4 +708,64 @@ fn current_mods_uses_and_invalidates_thread_local_alt_graph_cache() {
         synth.get_key(WindowsModifiers::FLAGS_END, false, VK_A, &PhysicalKey::Code(key_a)),
         Key::Unidentified(NativeKey::Windows(VK_A)),
     );
+}
+
+#[test]
+fn layout_cache_lock_tracking_is_per_thread_and_clears_on_drop_and_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc;
+    use std::thread;
+
+    assert!(!layout_cache_held_by_current_thread());
+
+    // 1. Holding the lock on this thread sets the thread-local flag and catches re-entry /
+    //    holding across Win32 layout calls, then clears cleanly on drop.
+    {
+        let _guard = lock_layout_cache();
+        assert!(layout_cache_held_by_current_thread());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ignore(lock_layout_cache());
+        }))
+        .is_err());
+        assert!(layout_cache_held_by_current_thread());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ignore(LayoutCache::prepare_layout(0));
+        }))
+        .is_err());
+        assert!(layout_cache_held_by_current_thread());
+    }
+    assert!(!layout_cache_held_by_current_thread());
+
+    // 2. Unwinding while holding the lock clears the thread-local flag and leaves the mutex
+    //    recoverable for subsequent callers.
+    assert!(catch_unwind(|| {
+        let _guard = lock_layout_cache();
+        assert!(layout_cache_held_by_current_thread());
+        panic!("simulated panic while holding layout_cache");
+    })
+    .is_err());
+    assert!(!layout_cache_held_by_current_thread());
+    {
+        let _guard = lock_layout_cache();
+        assert!(layout_cache_held_by_current_thread());
+    }
+    assert!(!layout_cache_held_by_current_thread());
+
+    // 3. Another thread holding `layout_cache` must never report held on the calling thread.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        let _guard = lock_layout_cache();
+        assert!(layout_cache_held_by_current_thread());
+        ignore(locked_tx.send(()));
+        ignore(release_rx.recv());
+    });
+    locked_rx.recv().expect("holder thread acquired layout_cache");
+    assert!(
+        !layout_cache_held_by_current_thread(),
+        "sibling thread holding layout_cache must not report held on this thread"
+    );
+    ignore(release_tx.send(()));
+    holder.join().expect("holder thread panicked");
+    assert!(!layout_cache_held_by_current_thread());
 }
