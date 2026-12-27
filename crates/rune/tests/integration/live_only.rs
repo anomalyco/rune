@@ -348,3 +348,67 @@ fn a_live_only_on_layout_tx_follows_a_scroll_without_re_running_the_view() {
     let (commits, heard, _) = follow(false);
     assert!(commits >= 30 && heard >= 30, "without live_only each report re-runs the view: {commits}");
 }
+
+#[test]
+fn capture_and_after_presented_callbacks_honor_live_only() {
+    #[derive(Default)]
+    struct Cap {
+        frame_done: usize,
+        subtree_done: usize,
+        presented_done: usize,
+    }
+    fn view(_: &Cap, _: &mut Cx<Cap>) -> El {
+        el().key("root").size(40.0, 40.0)
+    }
+
+    for live in [true, false] {
+        let mut rt = Runtime::new(Cap::default(), view, (40.0, 40.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        rt.frame(0.0);
+
+        rt.update(|_, tx| {
+            tx.capture_frame(move |s: &mut Cap, _, tx| {
+                s.frame_done += 1;
+                if live { tx.live_only(); }
+            });
+            tx.capture_subtree("root", move |s: &mut Cap, _, tx| {
+                s.subtree_done += 1;
+                if live { tx.live_only(); }
+            });
+            tx.after_presented(move |s: &mut Cap, _, tx| {
+                s.presented_done += 1;
+                if live { tx.live_only(); }
+            });
+        });
+
+        let frames = rt.core_mut().take_frame_captures();
+        let subtrees = rt.core_mut().take_subtree_captures();
+        let presented = rt.core_mut().take_after_presented();
+        assert_eq!((frames.len(), subtrees.len(), presented.len()), (1, 1, 1));
+        rt.frame(1.0 / 120.0);
+
+        let expected_commits = u64::from(!live);
+        let expected_live = u64::from(live);
+
+        let (c0, l0) = (rt.stats.commits, rt.live_only_events());
+        rt.core_mut().answer_frame_capture(frames[0].id, Err(rune::CaptureError::EmptyRect));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.state.frame_done, 1);
+        assert_eq!(rt.stats.commits - c0, expected_commits, "capture_frame live={live}");
+        assert_eq!(rt.live_only_events() - l0, expected_live, "capture_frame live={live}");
+
+        let (c1, l1) = (rt.stats.commits, rt.live_only_events());
+        rt.core_mut().resolve_subtree_capture(subtrees[0].0, Err("skipped".into()));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.state.subtree_done, 1);
+        assert_eq!(rt.stats.commits - c1, expected_commits, "capture_subtree live={live}");
+        assert_eq!(rt.live_only_events() - l1, expected_live, "capture_subtree live={live}");
+
+        let (c2, l2) = (rt.stats.commits, rt.live_only_events());
+        rt.core_mut().answer_after_presented(presented[0], rune::PresentedOutcome::Presented(None));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.state.presented_done, 1);
+        assert_eq!(rt.stats.commits - c2, expected_commits, "after_presented live={live}");
+        assert_eq!(rt.live_only_events() - l2, expected_live, "after_presented live={live}");
+    }
+}
