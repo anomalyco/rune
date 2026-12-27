@@ -1,0 +1,1 @@
+- Windows: CPU-to-GPU DirectComposition handover now only pauses on pending input (including immediate keyboard and pointer dispatch) when a GPU handover frame is already in flight, and unpauses as soon as pending input and font redraws are drained even while animations continue, preventing continuous startup input from stranding the window on the CPU renderer.
