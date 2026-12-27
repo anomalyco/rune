@@ -60,27 +60,25 @@ rune_core::tls::thread_local! {
     found
 }
 
-fn scan_portal_flags_into(el: &El, found: &mut (bool, bool)) {
-    if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
-        if !p.portals.is_empty() {
-            found.0 = true;
+fn scan_portal_flags_into(root: &El, found: &mut (bool, bool)) {
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        if let Some(p) = el.cold.get().and_then(|c| c.portal.as_deref()) {
+            if !p.portals.is_empty() {
+                found.0 = true;
+            }
+            if p.overlay_target.is_some() {
+                found.1 = true;
+            }
         }
-        if p.overlay_target.is_some() {
-            found.1 = true;
+        if let Some(m) = el.memo_children() {
+            found.0 |= m.has_portal;
+            found.1 |= m.has_overlay_target;
         }
-    }
-    if let Some(m) = el.memo_children() {
-        found.0 |= m.has_portal;
-        found.1 |= m.has_overlay_target;
-    }
-    if found.0 && found.1 {
-        return;
-    }
-    for child in &el.children {
-        scan_portal_flags_into(child, found);
         if found.0 && found.1 {
             return;
         }
+        stack.extend(el.children.iter().rev());
     }
 }
 
