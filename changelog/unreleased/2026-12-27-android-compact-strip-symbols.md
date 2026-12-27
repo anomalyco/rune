@@ -1,0 +1,1 @@
+- Android CLI: `rune android build --compact` (and `compact = true`) now defaults staged `.so` stripping to `symbols` (`llvm-strip --strip-all`) when neither `--strip` nor `--keep-debug-symbols` is set, removing `.symtab`/`.strtab` from packaged APKs while leaving `target/` unstripped for symbolication (#10306).

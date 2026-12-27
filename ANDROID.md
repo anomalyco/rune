@@ -101,7 +101,8 @@ By default—for both debug and `--release` builds—`rune android build`/`run` 
 | Mode | APK packaging | `target/` `.so` (host symbolication) | Tradeoff |
 | --- | --- | --- | --- |
 | Default | Staged `llvm-strip --strip-debug`, uncompressed 16 KiB-aligned `.so`, `d8` | Untouched (full symbols) | Small APK and small installed footprint; direct `mmap` from APK; full host symbolication |
-| `--compact` | Staged `llvm-strip --strip-debug`, level-9 deflated `.so` + R8 DEX, `extractNativeLibs="true"` | Untouched (full symbols) | Smallest APK download; Android extracts `.so` to app storage at install time |
+| `--compact` | Staged `llvm-strip --strip-all` (`--strip symbols`), level-9 deflated `.so` + R8 DEX, `extractNativeLibs="true"` | Untouched (full symbols) | Smallest APK download; Android extracts `.so` to app storage at install time (pass `--strip debuginfo` to keep `.symtab` for on-device tombstones) |
+| `--minify --strip symbols` | Staged `llvm-strip --strip-all`, uncompressed 16 KiB-aligned `.so` + R8 DEX, `extractNativeLibs="false"` | Untouched (full symbols) | Smallest installed footprint; avoids storing a second extracted `.so` copy on device |
 | `--keep-debug-symbols` | Unstripped `.so` in APK (can add ~800+ MiB of DWARF on untrimmed dev builds) | Untouched (full symbols) | Keeps DWARF inside the APK; silences the oversized `.so` build note |
 
 #### Cutting `target/` disk usage and link time on dev builds
@@ -124,8 +125,11 @@ When minimizing APK download size matters more than direct-from-APK mapping, opt
 
 - `--compress-native-libs` (`compress_native_libs = true`): deflates `lib/<abi>/*.so` and `classes*.dex` at maximum compression (level 9) and stages a copy of `AndroidManifest.xml` with `android:extractNativeLibs="true"` on `<application>` if omitted. If `AndroidManifest.xml` explicitly sets `android:extractNativeLibs="false"`, packaging stops with an error rather than overriding your manifest decision. Compressed libraries reduce `.apk` download size substantially, but Android extracts them into app storage at install time (increasing installed disk footprint and install time instead of `mmap`ing directly from the APK).
 - `--minify` (`minify = true`) + repeatable `--proguard-rules <file>` (`proguard_rules = [...]`): shrinks and optimizes `classes*.dex` with R8 (`com.android.tools.r8.R8` from `build-tools/lib/d8.jar`, warning and falling back to `d8` if R8 or `java` is unavailable), combining `aapt2 link --proguard` manifest rules, Rune's shipped `crates/rune/android/proguard-rules.pro` (keeping `dev.rune.**` for JNI/callbacks and suppressing compile-only `org.jetbrains.annotations.**` warnings), and any consumer rules. Shrinking DEX does not change native-library extraction or `mmap` behavior.
-- `--compact` (`compact = true`): shorthand enabling both `--compress-native-libs` and `--minify` (independent of `--keep-debug-symbols`).
-- `--keep-debug-symbols` (`keep_debug_symbols = true`): skip staged `llvm-strip --strip-debug` and package the unstripped `.so`.
+- `--strip <none|debuginfo|symbols>` (`strip = "..."`): choose staged `.so` stripping (`debuginfo` runs `llvm-strip --strip-debug`; `symbols` runs `llvm-strip --strip-all` to also drop `.symtab`/`.strtab` while preserving `.dynsym` and keeping `target/` unstripped for host symbolication).
+- `--compact` (`compact = true`): shorthand enabling `--compress-native-libs`, `--minify`, and defaulting `strip` to `symbols` when neither `--strip` nor `--keep-debug-symbols` is set.
+- `--keep-debug-symbols` (`keep_debug_symbols = true`): shorthand for `--strip none`; skip staged stripping and package the unstripped `.so`.
+
+To shrink the compiled `.so` itself on release builds, opt out of unused `rune` features with `default-features = false` (for example enabling `direct-vulkan` while omitting `wgsl-compiler`, `cpu-boot`, `desktop-shell`, and `devtools` when not needed), and consider `panic = "abort"` with `-C force-unwind-tables=no` in your release profile to drop `.eh_frame` / `.gcc_except_table` unwind tables (the panic hook still logs to logcat before aborting; internal `catch_unwind` boundaries become process aborts).
 
 ```sh
 # Cross-platform CLI (`rune android build`)

@@ -27,7 +27,8 @@ Build options (shared by `build` and `run`):
                                   android:extractNativeLibs=\"true\" if omitted (opt-in)
   --minify                        Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
   --proguard-rules <file>         Extra R8/ProGuard keep rules file (repeatable)
-  --compact                       Shorthand enabling --compress-native-libs and --minify
+  --compact                       Shorthand enabling --compress-native-libs, --minify, and
+                                  defaulting --strip to `symbols` (unless overridden)
   --abi <abi>                     Target ABI: arm64-v8a, armeabi-v7a, x86_64, x86
                                   (repeatable or comma-separated; multiple ABIs pack into
                                   one universal APK by default)

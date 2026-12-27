@@ -343,6 +343,23 @@ fn config_resolves_strip_precedence_conflicts_and_compact_orthogonality() {
     assert_eq!(cfg.strip, StripMode::Debuginfo);
     assert!(!cfg.keep_debug_symbols);
 
+    // `--compact` defaults `strip` to `Symbols` when not explicitly set, while explicit `--strip` wins.
+    let cfg_compact_default = resolve_android_config_with_env(
+        &AndroidBuildArgs { compact: true, ..AndroidBuildArgs::default() },
+        &app,
+        &SigningEnv::default(),
+    )
+    .unwrap();
+    assert_eq!(cfg_compact_default.strip, StripMode::Symbols);
+    assert!(!cfg_compact_default.keep_debug_symbols);
+    let cfg_compact_dbg = resolve_android_config_with_env(
+        &AndroidBuildArgs { compact: true, strip: Some(StripMode::Debuginfo), ..AndroidBuildArgs::default() },
+        &app,
+        &SigningEnv::default(),
+    )
+    .unwrap();
+    assert_eq!(cfg_compact_dbg.strip, StripMode::Debuginfo);
+
     // Cargo.toml `keep_debug_symbols = true` overridden by rune.toml `strip = "symbols"`.
     fs::write(
         app.join("Cargo.toml"),
