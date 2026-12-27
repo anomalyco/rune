@@ -15,8 +15,10 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.PlaybackParams
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.util.Locale
@@ -52,7 +54,7 @@ class RuneMediaPlayer private constructor(
 
     private var activeExtractor: MediaExtractor? = null
     private var activePfd: ParcelFileDescriptor? = null
-    private var activeDataSource: NativeStreamDataSource? = null
+    private var activeDataSource: Closeable? = null
     private var activeVideoCodec: MediaCodec? = null
     private var activeAudioCodec: MediaCodec? = null
     private var activeImageReader: ImageReader? = null
@@ -86,7 +88,7 @@ class RuneMediaPlayer private constructor(
     @Volatile private var latestFrame: Array<Any>? = null
 
     private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private var focusRequest: Any? = null
     private var hasAudioFocus = false
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (closed.get()) return@OnAudioFocusChangeListener
@@ -493,7 +495,7 @@ class RuneMediaPlayer private constructor(
         val reader: ImageReader?
         val ext: MediaExtractor?
         val fd: ParcelFileDescriptor?
-        val ds: NativeStreamDataSource?
+        val ds: Closeable?
         synchronized(resourceLock) {
             if (!resourcesReleased.compareAndSet(false, true)) {
                 return
@@ -538,7 +540,7 @@ class RuneMediaPlayer private constructor(
     private fun requestAudioFocusIfNeeded() {
         if (closed.get() || resourcesReleased.get() || !hasAudioTrack || muted) return
         val ctx = appContext ?: return
-        var staleReq: AudioFocusRequest? = null
+        var staleReq: Any? = null
         val am = synchronized(resourceLock) {
             if (hasAudioFocus || closed.get() || resourcesReleased.get()) return
             staleReq = focusRequest
@@ -547,24 +549,33 @@ class RuneMediaPlayer private constructor(
                 audioManager = it
             }
         } ?: return
-        staleReq?.let { old ->
-            try {
-                am.abandonAudioFocusRequest(old)
-            } catch (_: Throwable) {
-                // Ignore stale focus request teardown errors.
+        if (Build.VERSION.SDK_INT >= 26) {
+            (staleReq as? AudioFocusRequest)?.let { old ->
+                try {
+                    am.abandonAudioFocusRequest(old)
+                } catch (_: Throwable) {
+                    // Ignore stale focus request teardown errors.
+                }
             }
         }
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-            .build()
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attrs)
-            .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener(focusListener)
-            .build()
+        var req: Any? = null
         val result = try {
-            am.requestAudioFocus(req)
+            if (Build.VERSION.SDK_INT >= 26) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+                val built = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+                req = built
+                am.requestAudioFocus(built)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
         } catch (_: Throwable) {
             AudioManager.AUDIOFOCUS_REQUEST_FAILED
         }
@@ -580,7 +591,12 @@ class RuneMediaPlayer private constructor(
             }
             if (!keep) {
                 try {
-                    am.abandonAudioFocusRequest(req)
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.abandonAudioFocus(focusListener)
+                    }
                 } catch (_: Throwable) {
                     // Ignore teardown races.
                 }
@@ -590,16 +606,23 @@ class RuneMediaPlayer private constructor(
 
     private fun abandonAudioFocus() {
         val am: AudioManager?
-        val req: AudioFocusRequest?
+        val req: Any?
+        val hadFocus: Boolean
         synchronized(resourceLock) {
             am = audioManager
             req = focusRequest
+            hadFocus = hasAudioFocus
             hasAudioFocus = false
             focusRequest = null
         }
-        if (am != null && req != null) {
+        if (am != null) {
             try {
-                am.abandonAudioFocusRequest(req)
+                if (Build.VERSION.SDK_INT >= 26) {
+                    (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                } else if (hadFocus) {
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(focusListener)
+                }
             } catch (_: Throwable) {
                 // Ignore teardown races.
             }
@@ -1099,7 +1122,7 @@ class RuneMediaPlayer private constructor(
     private class OpenedExtractor(
         val extractor: MediaExtractor,
         val pfd: ParcelFileDescriptor?,
-        val dataSource: NativeStreamDataSource?,
+        val dataSource: Closeable?,
     )
 
     private class TrackSelection(
@@ -1423,7 +1446,7 @@ class RuneMediaPlayer private constructor(
         ): OpenedExtractor? {
             var extractor: MediaExtractor? = null
             var pfd: ParcelFileDescriptor? = null
-            var dataSource: NativeStreamDataSource? = null
+            var dataSource: Closeable? = null
             var registered = false
             try {
                 var isHttp = false
@@ -1459,6 +1482,9 @@ class RuneMediaPlayer private constructor(
                         }
                     }
                     SOURCE_STREAM -> {
+                        if (Build.VERSION.SDK_INT < 23) {
+                            throw IOException("in-memory media streams require Android 6.0 (API 23) or newer")
+                        }
                         if (streamHandle == 0L) {
                             throw IOException("invalid native media stream handle")
                         }
@@ -1483,7 +1509,7 @@ class RuneMediaPlayer private constructor(
                 when {
                     localPfd != null -> createdExtractor.setDataSource(localPfd.fileDescriptor)
                     isHttp -> createdExtractor.setDataSource(source, headers)
-                    localDataSource != null -> createdExtractor.setDataSource(localDataSource)
+                    localDataSource != null && Build.VERSION.SDK_INT >= 23 -> createdExtractor.setDataSource(localDataSource as MediaDataSource)
                     else -> throw IOException("no media data source configured")
                 }
                 return opened
@@ -1591,15 +1617,25 @@ class RuneMediaPlayer private constructor(
                 .setEncoding(pcmEncoding)
                 .setChannelMask(channelMask)
                 .build()
-            return AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
+            if (Build.VERSION.SDK_INT >= 23) {
+                return AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }
+            return AudioTrack(
+                attrs,
+                audioFormat,
+                bufferBytes,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE,
+            )
         }
 
         private fun applyAudioSpeed(track: AudioTrack, speed: Float) {
+            if (Build.VERSION.SDK_INT < 23) return
             try {
                 val params = PlaybackParams().setSpeed(speed.coerceIn(0.25f, 4.0f))
                 track.playbackParams = params

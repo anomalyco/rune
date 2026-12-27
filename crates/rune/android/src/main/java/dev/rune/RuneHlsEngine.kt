@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.media.ImageReader
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import java.io.ByteArrayOutputStream
@@ -84,7 +85,7 @@ internal class RuneHlsEngine(
     private var positionTickScheduled = false
 
     private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private var focusRequest: Any? = null
     private var hasAudioFocus = false
     @Volatile private var audioFocusState: Long = RuneMediaPlayer.FOCUS_ACTIVE
     private var resumeRateOnFocusGain: Float = 0f
@@ -571,9 +572,13 @@ internal class RuneHlsEngine(
         seeking = true
         positionUs = targetUs
         val targetMs = targetUs / 1_000L
-        val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_PREVIOUS_SYNC
         try {
-            mp.seekTo(targetMs, mode)
+            if (Build.VERSION.SDK_INT >= 26) {
+                val mode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_PREVIOUS_SYNC
+                mp.seekTo(targetMs, mode)
+            } else {
+                mp.seekTo(targetMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+            }
         } catch (_: Throwable) {
             seekInFlight = false
             seeking = false
@@ -642,7 +647,7 @@ internal class RuneHlsEngine(
             }
             // Apply PlaybackParams strictly while playing with positive rate (never 0f / paused).
             val isPlaying = playbackStarted || (try { mp.isPlaying } catch (_: Throwable) { false })
-            if (isPlaying && targetRate > 0f && !ended && appliedSpeed != desiredRate) {
+            if (Build.VERSION.SDK_INT >= 23 && isPlaying && targetRate > 0f && !ended && appliedSpeed != desiredRate) {
                 val clamped = desiredRate.coerceIn(0.25f, 4.0f)
                 try {
                     val params = mp.playbackParams
@@ -697,7 +702,7 @@ internal class RuneHlsEngine(
     private fun requestAudioFocusIfNeeded() {
         if (closed.get() || !hasAudioTrack || muted) return
         val ctx = appContext ?: return
-        var staleReq: AudioFocusRequest? = null
+        var staleReq: Any? = null
         val am = synchronized(focusLock) {
             if (hasAudioFocus || closed.get()) return
             staleReq = focusRequest
@@ -706,16 +711,25 @@ internal class RuneHlsEngine(
                 audioManager = it
             }
         } ?: return
-        staleReq?.let { old ->
-            try { am.abandonAudioFocusRequest(old) } catch (_: Throwable) {}
+        if (Build.VERSION.SDK_INT >= 26) {
+            (staleReq as? AudioFocusRequest)?.let { old ->
+                try { am.abandonAudioFocusRequest(old) } catch (_: Throwable) {}
+            }
         }
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(buildAudioAttributes())
-            .setWillPauseWhenDucked(false)
-            .setOnAudioFocusChangeListener(focusListener)
-            .build()
+        var req: Any? = null
         val result = try {
-            am.requestAudioFocus(req)
+            if (Build.VERSION.SDK_INT >= 26) {
+                val built = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(buildAudioAttributes())
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+                req = built
+                am.requestAudioFocus(built)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
         } catch (_: Throwable) {
             AudioManager.AUDIOFOCUS_REQUEST_FAILED
         }
@@ -730,22 +744,38 @@ internal class RuneHlsEngine(
                 }
             }
             if (!keep) {
-                try { am.abandonAudioFocusRequest(req) } catch (_: Throwable) {}
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.abandonAudioFocus(focusListener)
+                    }
+                } catch (_: Throwable) {}
             }
         }
     }
 
     private fun abandonAudioFocus() {
         val am: AudioManager?
-        val req: AudioFocusRequest?
+        val req: Any?
+        val hadFocus: Boolean
         synchronized(focusLock) {
             am = audioManager
             req = focusRequest
+            hadFocus = hasAudioFocus
             hasAudioFocus = false
             focusRequest = null
         }
-        if (am != null && req != null) {
-            try { am.abandonAudioFocusRequest(req) } catch (_: Throwable) {}
+        if (am != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                } else if (hadFocus) {
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(focusListener)
+                }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -1144,10 +1174,18 @@ internal class RuneHlsEngine(
                                 }
                             }
                             try {
-                                player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
+                                if (Build.VERSION.SDK_INT >= 26) {
+                                    player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST)
+                                } else {
+                                    player.seekTo(targetMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+                                }
                             } catch (_: Throwable) {
                                 try {
-                                    player.seekTo(targetMs, MediaPlayer.SEEK_PREVIOUS_SYNC)
+                                    if (Build.VERSION.SDK_INT >= 26) {
+                                        player.seekTo(targetMs, MediaPlayer.SEEK_PREVIOUS_SYNC)
+                                    } else {
+                                        player.seekTo(targetMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+                                    }
                                 } catch (seekErr: Throwable) {
                                     errorRef.compareAndSet(
                                         null,

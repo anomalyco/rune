@@ -237,6 +237,9 @@ fn b64url_value(byte: u8) -> Option<u8> {
 
 /// Maps a tagged error string returned by `dev.rune.RuneCredentials` into [`CredentialError`].
 #[doc(hidden)] pub fn parse_error_tag(tag: &str) -> CredentialError {
+    if tag.strip_prefix("unsupported:").is_some() {
+        return CredentialError::Unsupported;
+    }
     if tag.strip_prefix("denied:").is_some() {
         return CredentialError::Denied;
     }
