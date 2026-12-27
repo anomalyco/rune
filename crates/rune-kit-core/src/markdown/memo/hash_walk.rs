@@ -518,6 +518,7 @@ impl Renderer<'_> {
         (
             inline_code_key,
             self.s.linked_code_chip.is_some(),
+            self.s.link_icon.map(|[s, g]| [f32_bits(s), f32_bits(g)]),
             metrics,
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
             cap.to_bits(),
@@ -544,6 +545,7 @@ impl Renderer<'_> {
             fkey,
             inline_code_key,
             self.s.linked_code_chip.is_some(),
+            self.s.link_icon.map(|[s, g]| [f32_bits(s), f32_bits(g)]),
             metrics,
             cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),

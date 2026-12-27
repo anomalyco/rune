@@ -1,0 +1,1 @@
+- **Count inline link icons in Markdown table column widths (`rune-kit-core`, #11849).** Add `link_icon_content_widths` alongside `link_pill_content_widths` during table cell measurement (and include `MarkdownStyle::link_icon` in table width cache keys) so short external links such as `#36474` reserve room for their icon and gap instead of wrapping unexpectedly.

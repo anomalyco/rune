@@ -135,4 +135,63 @@ impl Renderer<'_> {
         }
         e
     }
+
+    /// Adjusts table cell `(min, max)` content widths for inline icons placed ahead of external
+    /// links by [`Self::link_icons`].
+    pub(super) fn link_icon_content_widths(
+        &self,
+        resolved: &Inline,
+        spans: &[Span],
+        link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+        font: TextStyle,
+        (min, max): (f32, f32),
+    ) -> (f32, f32) {
+        let Some([size, gap]) = self.s.link_icon else { return (min, max) };
+        let extra = size + gap;
+        if resolved.links.is_empty() || !(extra > 0.0 && extra.is_finite()) {
+            return (min, max);
+        }
+        let code_spans = CodeSpans::from_inline(resolved);
+        let mut max = max;
+        let mut widest = 0.0f32;
+        for (a, b, url) in &resolved.links {
+            if code_spans.contains(*a, *b) || links::is_link_pill(link_pills, *a, *b) {
+                continue;
+            }
+            if link_host(url).is_none() {
+                continue;
+            }
+            let Some(label) = resolved.text.get(*a..*b) else { continue };
+            if label.trim().is_empty() {
+                continue;
+            }
+            max += extra;
+            // The icon stays attached to the link's opening word so it is never orphaned alone;
+            // widen `min` to fit the icon and gap alongside that first token's minimum width.
+            let first_end = label
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(label.len(), |(idx, _)| idx);
+            let first = &label[..first_end];
+            let first_w = if first.is_empty() {
+                0.0
+            } else {
+                let (rs, re) = (*a as u32, (*a + first_end) as u32);
+                let sub: Vec<Span> = spans
+                    .iter()
+                    .filter(|sp| sp.start < re && rs < sp.end)
+                    .map(|sp| Span {
+                        start: sp.start.max(rs) - rs,
+                        end: sp.end.min(re) - rs,
+                        ..sp.clone()
+                    })
+                    .collect();
+                let w = rune::text::content_widths(first, &sub, font).0;
+                if w.is_finite() { w.max(0.0) } else { 0.0 }
+            };
+            widest = widest.max(first_w + extra);
+        }
+        let max = max.max(widest);
+        (min.min(max).max(widest), max)
+    }
 }
