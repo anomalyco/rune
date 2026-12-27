@@ -55,6 +55,9 @@ impl Layers {
         if let Some(c) = &mut self.cutout {
             c.forget_descriptors();
         }
+        if let Some(d) = &mut self.difference {
+            d.clear_bindings();
+        }
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
             if let Some((_, cached)) = &mut t.composite_globals {
                 *cached = [u32::MAX; 8];

@@ -1,0 +1,346 @@
+//! Lazy runtime-WGSL GPU composite pipeline for [`BlendMode::Difference`] on plain, untransformed
+//! isolated layers.
+//!
+//! Kept separate from the uber shader and `layers::affine::WGSL` (following `layers::filter`) so
+//! precompiled `.dxbc`, `.spv`, and `.metallib` archives stay untouched. When a pass cannot split,
+//! runtime WGSL compilation is unavailable, or a layer uses a specialized composite path, callers
+//! fall back to the fixed-function exclusion preset in `blend_mode_state(BlendMode::Difference)`.
+
+use super::*;
+
+const WGSL: &str = r#"
+struct Globals {
+    viewport: vec2<f32>,
+    pad: vec2<f32>,
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(2) var images: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> projection: vec4<f32>;
+@group(1) @binding(0) var backdrop: texture_2d<f32>;
+
+struct In {
+    @builtin(vertex_index) vi: u32,
+    @location(0) rect: vec4<f32>,
+    @location(1) radii: vec4<f32>,
+    @location(2) fill: vec4<f32>,
+    @location(3) border: vec4<f32>,
+    @location(4) params: vec4<f32>,
+    @location(5) uv: vec4<f32>,
+    @location(6) clip: vec4<f32>,
+    @location(7) fade: vec4<u32>,
+};
+
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) rect: vec4<f32>,
+    @location(1) @interpolate(flat) radii: vec4<f32>,
+    @location(2) @interpolate(flat) fill: vec4<f32>,
+    @location(3) @interpolate(flat) uv: vec4<f32>,
+    @location(4) @interpolate(flat) clip: vec4<f32>,
+    @location(5) @interpolate(flat) fade: vec4<u32>,
+};
+
+@vertex
+fn vs(i: In) -> Out {
+    let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
+    let p = select(i.rect.xy, i.rect.xy + i.rect.zw, corner > vec2<f32>(0.5));
+    let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
+    let local = p - projection.xy;
+    var o: Out;
+    o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
+    o.rect = i.rect;
+    o.radii = i.radii;
+    o.fill = i.fill;
+    o.uv = i.uv;
+    o.clip = i.clip;
+    o.fade = i.fade;
+    return o;
+}
+
+fn diff_hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {
+    if (h.w <= 0.0) {
+        return 1.0;
+    }
+    return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
+}
+
+@fragment
+fn fs(i: Out) -> @location(0) vec4<f32> {
+    let screen = i.pos.xy + projection.xy;
+    var p = screen - i.rect.xy;
+    let scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;
+    let span = select(i.rect.zw, i.uv.zw, scaled);
+    if (scaled) {
+        p = p * span / i.rect.zw;
+    }
+    let src_dims = vec2<i32>(textureDimensions(images, 0));
+    let t = vec2<i32>(floor(p));
+    if (any(t < vec2<i32>(0)) || any(t >= min(src_dims, vec2<i32>(ceil(span))))) {
+        discard;
+    }
+    let cov = i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * diff_hole_alpha(screen, i.radii);
+    let src = textureLoad(images, t, 0) * cov;
+    if (src.a <= 0.0 && all(src.rgb == vec3<f32>(0.0))) {
+        discard;
+    }
+    let bd_dims = vec2<i32>(textureDimensions(backdrop, 0));
+    let bd_coord = clamp(vec2<i32>(floor(screen)), vec2<i32>(0), max(bd_dims - vec2<i32>(1), vec2<i32>(0)));
+    let dst = textureLoad(backdrop, bd_coord, 0);
+    let rgb = src.rgb + dst.rgb - 2.0 * min(src.rgb * dst.a, dst.rgb * src.a);
+    let a = src.a + dst.a * (1.0 - src.a);
+    return vec4<f32>(rgb, a);
+}
+"#;
+
+/// Lazily compiled per-format [`BlendMode::Difference`] composite pipelines and per-frame
+/// backdrop `BindGroup`s.
+pub struct DifferencePipelines {
+    bd_layout: Option<rune_gpu::BindGroupLayout>,
+    layout: Option<rune_gpu::PipelineLayout>,
+    shader: Option<crate::dxbc::Shaders>,
+    entries: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    bindings: Vec<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>,
+    unavailable: bool,
+}
+
+impl DifferencePipelines {
+    pub fn new(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout) -> Self {
+        let bd_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+            label: Some("difference backdrop bind layout"),
+            entries: &[rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("difference layer composite"),
+            bind_group_layouts: &[Some(bind_layout), Some(&bd_layout)],
+            immediate_size: 0,
+        });
+        Self {
+            bd_layout: Some(bd_layout),
+            layout: Some(layout),
+            shader: None,
+            entries: Vec::new(),
+            bindings: Vec::new(),
+            unavailable: false,
+        }
+    }
+
+    #[inline]
+    pub fn drop_shader_module(&mut self) {
+        self.shader = None;
+    }
+
+    #[inline]
+    pub fn clear_bindings(&mut self) {
+        self.bindings.clear();
+    }
+
+    fn ensure(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> bool {
+        if self.unavailable {
+            return false;
+        }
+        if self.entries.iter().any(|(f, _)| *f == format) {
+            return true;
+        }
+        if self.shader.is_none() && !super::filter::can_compile_runtime_wgsl(device) {
+            self.unavailable = true;
+            return false;
+        }
+        let Some(layout) = self.layout.as_ref() else {
+            self.unavailable = true;
+            return false;
+        };
+        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
+        let built = crate::shader_check::checked_sync(device, || {
+            let shaders = match &self.shader {
+                Some(existing) => existing.clone(),
+                None => {
+                    let wgsl = [crate::CLIP_WGSL, "\n", WGSL].concat();
+                    crate::dxbc::Shaders::from_flat_wgsl(
+                        device,
+                        Some("difference layer composite"),
+                        &wgsl,
+                    )
+                }
+            };
+            let pipeline = shaders.create_render_pipeline(
+                device,
+                &crate::dxbc::RenderPipelineSpec {
+                    label: Some("difference layer composite"),
+                    layout: Some(layout),
+                    vertex_entry: Some("vs"),
+                    vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+                    primitive: super::super::metallib::uber_primitive(),
+                    fragment_entry: Some("fs"),
+                    fragment_constants: &[],
+                    targets: &[Some(rune_gpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: rune_gpu::ColorWrites::ALL,
+                    })],
+                    cache: pipeline_cache.as_deref(),
+                },
+            );
+            (shaders, pipeline)
+        });
+        match built {
+            Ok((shaders, pipeline)) => {
+                if self.shader.is_none() {
+                    self.shader = Some(shaders);
+                }
+                self.entries.push((format, pipeline));
+                true
+            }
+            Err(_) => {
+                self.unavailable = true;
+                self.shader = None;
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn pipeline(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
+        self.entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
+    }
+
+    #[inline]
+    fn binding(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::BindGroup> {
+        self.bindings.iter().find(|(f, _)| *f == format).map(|(_, b)| b)
+    }
+}
+
+/// Returns `(main_used, layer_used)` for visible plain layers whose [`BlendMode`] reads the
+/// backdrop.
+pub(super) fn backdrop_usage(r: &Renderer) -> (bool, bool) {
+    let Some(fx) = r.layers.fx.layers_ref() else {
+        return (false, false);
+    };
+    let (mut main_used, mut layer_used) = (false, false);
+    for (idx, l) in fx.plan.iter().enumerate() {
+        if !l.blend_mode.reads_backdrop()
+            || l.turn.is_some()
+            || l.drop_shadow.is_some()
+            || l.motion_blur.is_some()
+            || l.mask.is_some()
+            || l.uses_filtered_composite()
+        {
+            continue;
+        }
+        if !matches!(
+            fx.planner.dispositions.get(idx),
+            Some(Disposition::Render { .. } | Disposition::Cached { .. })
+        ) {
+            continue;
+        }
+        let mut cur = l.parent;
+        let mut in_layer = false;
+        while let Some(p) = cur {
+            if matches!(fx.planner.dispositions.get(p), Some(Disposition::Render { .. })) {
+                in_layer = true;
+                break;
+            }
+            cur = fx.plan.get(p).and_then(|pl| pl.parent);
+        }
+        if in_layer {
+            layer_used = true;
+        } else {
+            main_used = true;
+        }
+        if main_used && layer_used {
+            break;
+        }
+    }
+    (main_used, layer_used)
+}
+
+#[inline]
+pub(super) fn has_backdrop_blend(r: &Renderer) -> bool {
+    let (m, l) = backdrop_usage(r);
+    m || l
+}
+
+/// Ensures `DifferencePipelines` and refreshes per-format backdrop `BindGroup`s after
+/// `prepare_backdrops` finishes pooling/evicting `r.backdrops`.
+pub(super) fn sync_after_prepare(r: &mut Renderer, device: &rune_gpu::Device, active: bool) {
+    if !active {
+        if let Some(d) = r.layers.fx.layers_mut().and_then(|fx| fx.difference.as_mut()) {
+            d.clear_bindings();
+        }
+        return;
+    }
+    let (bind_layout, backdrops, layers) = (&r.bind_layout, &r.backdrops, &mut r.layers);
+    let Some(fx) = layers.fx.layers_mut() else {
+        return;
+    };
+    let diff = fx
+        .difference
+        .get_or_insert_with(|| DifferencePipelines::new(device, bind_layout));
+    diff.bindings.clear();
+    if diff.unavailable {
+        return;
+    }
+    for bd in backdrops {
+        if bd.origin != [0, 0] || !diff.ensure(device, bd.format) {
+            continue;
+        }
+        if let Some(bd_layout) = diff.bd_layout.as_ref() {
+            let bg = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+                label: Some("difference backdrop"),
+                layout: bd_layout,
+                entries: &[rune_gpu::BindGroupEntry {
+                    binding: 0,
+                    resource: rune_gpu::BindingResource::TextureView(&bd.view),
+                }],
+            });
+            diff.bindings.push((bd.format, bg));
+        }
+    }
+}
+
+/// Splits `pass` to copy `rect` of the active target into the pooled backdrop and draws the layer
+/// with exact W3C premultiplied difference. Returns `false` if the caller should fall back to the
+/// fixed-function exclusion pipeline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_draw(
+    renderer: &Renderer,
+    fx: &Layers,
+    pass: &mut ActivePass<'_, '_>,
+    format: rune_gpu::TextureFormat,
+    target: Option<usize>,
+    rect: [f32; 4],
+    t: &Target,
+) -> bool {
+    let Some(diff) = fx.difference.as_ref() else { return false };
+    let Some(pipeline) = diff.pipeline(format) else { return false };
+    let Some(bd_bg) = diff.binding(format) else { return false };
+    let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) else { return false };
+    if !renderer.backdrops.iter().any(|b| b.format == format && b.origin == [0, 0]) {
+        return false;
+    }
+    let (origin, size) = renderer.target_frame(target);
+    let copy = [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]];
+    if pass
+        .split_raw(renderer, format, origin, size, target.is_some(), Some(&[copy]), |_, _| {})
+        .is_none()
+    {
+        return false;
+    }
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &t.composite, &[]);
+    pass.set_bind_group(1, bd_bg, &[]);
+    pass.set_vertex_buffer(0, quad);
+    renderer.frame_draw_counters.add_draws(1);
+    pass.draw(0..4, 0..1);
+    true
+}
