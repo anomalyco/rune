@@ -25,6 +25,7 @@ unsafe extern "C" {
 
     pub static NSFontTextStyleBody: *const AnyObject;
 
+    pub static NSPasteboardNameFind: *const AnyObject;
     pub static NSPasteboardTypeFileURL: *const AnyObject;
     pub static NSPasteboardTypeHTML: *const AnyObject;
     pub static NSPasteboardTypePNG: *const AnyObject;

@@ -68,6 +68,7 @@ impl std::fmt::Debug for ClipboardFormatRead {
     Format { mime: String, cb: ClipboardFormatRead },
     PrimarySelection(PrimarySelectionRead),
     PrimarySelectionFormat { mime: String, cb: ClipboardFormatRead },
+    Find(PrimarySelectionRead),
 }
 
 /// A `Tx::copy_image_then` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
@@ -462,6 +463,19 @@ impl Tx {
         });
     }
 
+    #[inline(never)]
+    fn push_read_find(&mut self, f: PrimaryReadFn) {
+        self.push_clipboard_read(PendingClipboardRead::Find(
+            PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
+    }
+
+    #[inline(never)]
+    fn copy_find_inner(&mut self, text: String) {
+        crate::el::used::mark_clipboard();
+        self.cold_mut().find_copy = Some(text);
+    }
+
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
     /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
     /// nothing readable. HTML is sanitised, and on macOS made from RTF when that's all there
@@ -602,6 +616,39 @@ impl Tx {
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
         self.push_read_primary_format(mime.into(), Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx)));
+    }
+
+    /// Writes plain UTF-8 text to the macOS shared Find pasteboard (`NSPasteboardNameFind`, used
+    /// by `Cmd+E` "Use Selection for Find" and `Cmd+G` across native macOS apps) off the event
+    /// thread. Does not touch the standard clipboard.
+    ///
+    /// Clean no-op on platforms without a dedicated Find pasteboard (Windows, Linux, web, iOS,
+    /// Android).
+    pub fn copy_find(&mut self, text: impl Into<String>) {
+        self.copy_find_inner(text.into());
+    }
+
+    /// Reads plain UTF-8 text from the macOS shared Find pasteboard (`NSPasteboardNameFind`) off
+    /// the event thread and delivers `Some(text)` (or `None` when empty or on non-macOS platforms)
+    /// to `f` on a later frame. Never falls back to the standard clipboard.
+    pub fn read_find<S: 'static>(
+        &mut self,
+        f: impl FnOnce(&mut S, Option<String>, &mut Tx) + 'static,
+    ) {
+        self.push_read_find(Box::new(move |s, text, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, text, tx); }
+        }));
+    }
+
+    /// [`Self::read_find`] delivering the active state via [`StateAccess`] so non-generic handlers
+    /// can read the macOS Find pasteboard without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_find_erased(
+        &mut self,
+        f: impl FnOnce(StateAccess<'_>, Option<String>, &mut Tx) + 'static,
+    ) {
+        self.push_read_find(Box::new(move |s, text, tx| f(StateAccess::new(s), text, tx)));
     }
 
     /// Queues a plain-text clipboard write only when `CLIPBOARD_HOOK` is already registered,

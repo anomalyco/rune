@@ -140,6 +140,7 @@ struct SingleCaretEntry {
     #[doc(hidden)] pub pill_copy: Option<(rune_core::zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     #[doc(hidden)] pub next_clipboard_read: u64,
     #[doc(hidden)] pub clear_secret_request: bool,
+    #[doc(hidden)] pub find_copy_request: Option<String>,
     /// Per-runtime kill buffer populated by platform line/word kill commands (`Ctrl+K`, `Ctrl+W`,
     /// `Option+D`, `deleteToEndOfLine:`, etc.) and inserted by `yank:` (`Ctrl+Y`). Yanking into a
     /// secure field inserts the buffer (matching paste), while deletions in a secure field never
@@ -221,6 +222,7 @@ impl TextInputState {
             pill_copy: None,
             next_clipboard_read: 0,
             clear_secret_request: false,
+            find_copy_request: None,
             kill_buffer: rune_core::zeroize::Zeroizing::new(String::new()),
             key_cause_override: None,
             pending_period_space: None,
@@ -709,6 +711,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn has_pending_clipboard(&self) -> bool {
         self.copy_request.is_some()
             || self.edit.clear_secret_request
+            || self.edit.find_copy_request.is_some()
             || !self.edit.clipboard_read_requests.is_empty()
             || self.edit.paste_queue.has_pending()
             || !self.edit.clipboard_reads.is_empty()
@@ -730,6 +733,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
         PendingClipboardRequests {
             clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
+            find_copy: self.edit.find_copy_request.take(),
             pastes: self.edit.paste_queue.take_outbound(),
             reads: self.take_clipboard_read_requests(),
         }
@@ -751,6 +755,7 @@ impl RuntimeCore {
 /// Pending clipboard clear and read requests drained by a clipboard backend in one step.
 #[doc(hidden)] pub struct PendingClipboardRequests {
     #[doc(hidden)] pub clear_secret: bool,
+    #[doc(hidden)] pub find_copy: Option<String>,
     #[doc(hidden)] pub pastes: Vec<crate::runtime::input::paste::PasteRequest>,
     #[doc(hidden)] pub reads: Vec<crate::ClipboardReadRequest>,
 }

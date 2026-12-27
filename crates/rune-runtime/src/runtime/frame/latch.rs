@@ -391,81 +391,10 @@ impl RuntimeCore {
         if let Some(provider) = primary { self.offer_primary(app, provider); }
         #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
         let _ = primary;
-        let clipboard_reads = tx.take_cold(|cold| &mut cold.clipboard_reads);
-        if !clipboard_reads.is_empty() {
-            #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
-            let mut own_primary: Option<Option<Option<String>>> = None;
-            #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
-            let own_primary: Option<Option<String>> = None;
-            for pending in clipboard_reads {
-                match pending {
-                    crate::el::PendingClipboardRead::Content(read) => {
-                        if let Some(read) = read.take() {
-                            self.edit.next_clipboard_read += 1;
-                            let id = self.edit.next_clipboard_read;
-                            self.edit.clipboard_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Content));
-                        }
-                    }
-                    crate::el::PendingClipboardRead::Formats(read) => {
-                        if let Some(read) = read.take() {
-                            self.edit.next_clipboard_read += 1;
-                            let id = self.edit.next_clipboard_read;
-                            self.edit.clipboard_formats_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Formats));
-                        }
-                    }
-                    crate::el::PendingClipboardRead::Format { mime, cb } => {
-                        if let Some(read) = cb.take() {
-                            self.edit.next_clipboard_read += 1;
-                            let id = self.edit.next_clipboard_read;
-                            self.edit.clipboard_format_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Format { mime }));
-                        }
-                    }
-                    crate::el::PendingClipboardRead::PrimarySelection(read) => {
-                        if let Some(read) = read.take() {
-                            self.edit.next_clipboard_read += 1;
-                            let id = self.edit.next_clipboard_read;
-                            self.edit.primary_reads.push((id, false, read));
-                            #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
-                            let own = own_primary.get_or_insert_with(|| {
-                                self.owns_in_process_primary().then(|| self.owned_primary_text(app))
-                            });
-                            #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
-                            let own = &own_primary;
-                            if let Some(text) = own {
-                                let _ = self.primary_read_result(id, text.clone());
-                            } else {
-                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::PrimarySelection));
-                            }
-                        }
-                    }
-                    crate::el::PendingClipboardRead::PrimarySelectionFormat { mime, cb } => {
-                        if let Some(read) = cb.take() {
-                            self.edit.next_clipboard_read += 1;
-                            let id = self.edit.next_clipboard_read;
-                            self.edit.clipboard_format_reads.push((id, false, read));
-                            #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
-                            let own = own_primary.get_or_insert_with(|| {
-                                self.owns_in_process_primary().then(|| self.owned_primary_text(app))
-                            });
-                            #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
-                            let own = &own_primary;
-                            if let Some(text) = own {
-                                let bytes = (crate::clipboard::is_valid_mime(&mime)
-                                    && crate::clipboard::is_plain_text_mime(&mime))
-                                    .then(|| text.as_ref().map(|t| t.as_bytes().to_vec()))
-                                    .flatten();
-                                let _ = self.format_read_result(id, bytes);
-                            } else {
-                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::PrimarySelectionFormat { mime }));
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(text) = tx.take_cold(|cold| &mut cold.find_copy) {
+            self.edit.find_copy_request = Some(text);
         }
+        self.latch_clipboard_reads(app, tx);
         self.latch_popups(app, tx);
         for request in tx.take_cold(|cold| &mut cold.file_dialogs).into_iter().filter_map(|call| call.take()) {
             self.request_file_dialog(request);

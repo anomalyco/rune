@@ -49,6 +49,13 @@ pub enum ClipboardReadKind {
         /// Requested MIME type string (for example `"text/plain;charset=utf-8"`).
         mime: String,
     },
+    /// macOS shared Find pasteboard (`NSPasteboardNameFind`) plain-text read queued by
+    /// [`Tx::read_find`](crate::Tx::read_find) or
+    /// [`Tx::read_find_erased`](crate::Tx::read_find_erased).
+    ///
+    /// Settle with [`Runtime::complete_find_read`](crate::Runtime::complete_find_read) (or
+    /// [`Runtime::complete_clipboard_read_empty`](crate::Runtime::complete_clipboard_read_empty)).
+    Find,
 }
 
 /// One outbound clipboard or Linux primary-selection read request queued by a handler on

@@ -37,6 +37,18 @@ impl NSPasteboard {
             .expect("+[NSPasteboard generalPasteboard] returned NULL")
     }
 
+    /// Returns the pasteboard registered under `name` (`pasteboardWithName:`), or `None` when no
+    /// window server session is available.
+    #[inline]
+    pub fn with_name(name: &NSString) -> Option<Retained<Self>> {
+        let cls = class!(NSPasteboard);
+        // SAFETY: `+[NSPasteboard pasteboardWithName:]` accepts a valid `NSString *` and returns
+        // the named pasteboard (+0) or nil.
+        let raw: *mut Self = unsafe { msg_send![cls, pasteboardWithName: name.as_objc_ptr()] };
+        // SAFETY: Retains `raw` if non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
     /// Creates a private pasteboard with a unique name (`pasteboardWithUniqueName`).
     #[inline]
     pub fn with_unique_name() -> Retained<Self> {

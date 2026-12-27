@@ -143,3 +143,35 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
         None
     }
 }
+
+/// Reads plain UTF-8 text from the macOS shared Find pasteboard (`NSPasteboardNameFind`) through
+/// the shared clipboard worker. Returns `None` when empty or on non-macOS platforms. Prefer
+/// `Tx::read_find` inside UI handlers so the event thread never waits on OS pasteboard I/O.
+pub fn clipboard_read_find() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (reply, rx) = mpsc::channel();
+        if !send_request(Request::ReadFindDirect { reply }) {
+            return None;
+        }
+        direct_wait(&rx).ok().flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Writes plain UTF-8 text to the macOS shared Find pasteboard (`NSPasteboardNameFind`) through
+/// the shared clipboard worker. No-op on non-macOS platforms. Prefer `Tx::copy_find` inside UI
+/// handlers.
+pub fn clipboard_write_find(text: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        send_request(Request::WriteFind { text: text.to_owned() });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+    }
+}

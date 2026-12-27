@@ -469,6 +469,14 @@ fn reply_no_clipboard(request: Request) {
         }
         #[cfg(any(target_os = "linux", test))]
         Request::ReadPrimaryDirect { reply } => { reply.send(None).ok(); }
+        #[cfg(any(target_os = "macos", test))]
+        Request::ReadFind { id, reply, wake } => {
+            if reply.send(Reply::PrimaryText { id, text: None }).is_ok() { wake(); }
+        }
+        #[cfg(any(target_os = "macos", test))]
+        Request::ReadFindDirect { reply } => { reply.send(None).ok(); }
+        #[cfg(any(target_os = "macos", test))]
+        Request::WriteFind { .. } => {}
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
         Request::SupersedeWrite => {}
         Request::Clear(_) | Request::Shutdown | Request::Wake => {}

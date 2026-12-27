@@ -97,8 +97,9 @@ pub use offer::is_plain_text_mime;
 pub use offer::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
-    clipboard_read_primary_format, clipboard_write_formats, keep_alive, set_keep_alive,
+    clipboard_available_formats, clipboard_read_find, clipboard_read_format,
+    clipboard_read_primary, clipboard_read_primary_format, clipboard_write_find,
+    clipboard_write_formats, keep_alive, set_keep_alive,
 };
 #[cfg(target_os = "ios")]
 #[doc(hidden)]
@@ -275,6 +276,14 @@ impl Core {
             }
             #[cfg(any(target_os = "linux", test))]
             Request::ReadPrimaryFormatDirect { mime, reply } => { reply.send(cb.read_primary_format(&mime)).ok(); }
+            #[cfg(any(target_os = "macos", test))]
+            Request::ReadFind { id, reply, wake } => {
+                if reply.send(Reply::PrimaryText { id, text: cb.find_text() }).is_ok() { wake(); }
+            }
+            #[cfg(any(target_os = "macos", test))]
+            Request::ReadFindDirect { reply } => { reply.send(cb.find_text()).ok(); }
+            #[cfg(any(target_os = "macos", test))]
+            Request::WriteFind { text } => cb.write_find_text(&text),
             #[cfg(not(target_arch = "wasm32"))]
             Request::Shutdown => self.fire_active_lost(),
             #[cfg(not(target_arch = "wasm32"))]
