@@ -388,11 +388,7 @@ fn retained_damage_volatile_tracking_skips_resident_promote_and_wires_focus_and_
         fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&rune_gpu::Device)) { f(&self.0); }
     }
 
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
-    let Some((device, _queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
-    }) else {
+    let Some((device, _queue)) = crate::test_gpu::real_device_and_queue() else {
         return;
     };
 

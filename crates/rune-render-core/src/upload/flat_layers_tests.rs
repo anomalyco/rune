@@ -509,33 +509,7 @@ mod gpu {
     const BLACK_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
     fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-        let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
-        #[cfg(target_os = "windows")]
-        {
-            desc.backends = rune_gpu::Backends::DX12;
-        }
-        desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-        let instance = rune_gpu::Instance::new(desc);
-        let pick = match rune_gpu::pick::pick(&instance, None, false) {
-            Ok(pick) => pick,
-            Err(err) => {
-                rune_gpu::skip_test_without_gpu(&err);
-                return None;
-            }
-        };
-        let limits = rune_gpu::Limits::downlevel_defaults()
-            .using_resolution(pick.adapter.limits())
-            .using_alignment(pick.adapter.limits());
-        let (device, queue) =
-            rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
-                label: Some("rune-render-flat-layers-test"),
-                required_features: rune_gpu::backend::free_features(&pick.adapter),
-                required_limits: limits,
-                memory_hints: rune_gpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            }))
-            .expect("request_device failed for flat_layers GPU test");
-        Some((device, queue))
+        crate::test_gpu::picked_device_and_queue()
     }
 
     fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {

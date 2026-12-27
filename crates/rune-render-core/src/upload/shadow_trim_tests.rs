@@ -553,29 +553,7 @@ mod flat_shadows_tests {
     mod flat_shadows;
 
     pub(super) fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-        let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-        if let Ok(adapter) =
-            rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-            && let Ok(pair) =
-                rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
-        {
-            return Some(pair);
-        }
-        #[cfg(feature = "test-gpu-noop")]
-        {
-            let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-            descriptor.backends = rune_gpu::Backends::NOOP;
-            descriptor.backend_options.noop.enable = true;
-            let instance = rune_gpu::Instance::new(descriptor);
-            let adapter =
-                rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-                    .ok()?;
-            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
-        }
-        #[cfg(not(feature = "test-gpu-noop"))]
-        {
-            None
-        }
+        crate::test_gpu::default_device_and_queue()
     }
 
     fn shadow_inst(x: f32) -> Instance {

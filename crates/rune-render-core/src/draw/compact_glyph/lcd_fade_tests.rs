@@ -453,35 +453,7 @@ fn unfaded_run_tracking_and_standalone_wgsl_validation() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn test_adapter_device_and_queue() -> Option<(rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue)> {
-    let request = |adapter: rune_gpu::Adapter| {
-        let required_features = adapter.features() & rune_gpu::Features::DUAL_SOURCE_BLENDING;
-        let desc = rune_gpu::DeviceDescriptor { required_features, ..Default::default() };
-        let (device, queue) = rune_core::task::block_on(adapter.request_device(&desc)).ok()?;
-        Some((adapter, device, queue))
-    };
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    if let Ok(adapter) = rune_core::task::block_on(
-        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-    ) && let Some(triple) = request(adapter)
-    {
-        return Some(triple);
-    }
-    #[cfg(feature = "test-gpu-noop")]
-    {
-        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = rune_gpu::Backends::NOOP;
-        descriptor.backend_options.noop.enable = true;
-        let instance = rune_gpu::Instance::new(descriptor);
-        let adapter = rune_core::task::block_on(
-            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-        )
-        .ok()?;
-        request(adapter)
-    }
-    #[cfg(not(feature = "test-gpu-noop"))]
-    {
-        None
-    }
+    crate::test_gpu::adapter_device_with_optional_features(rune_gpu::Features::DUAL_SOURCE_BLENDING)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

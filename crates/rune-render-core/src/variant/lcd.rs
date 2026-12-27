@@ -745,20 +745,9 @@ mod diagnostic_tests {
             assert!(building.is_building());
             assert!(!building.warp_avoid_spatial_uber());
 
-            #[cfg_attr(not(feature = "test-gpu-noop"), allow(unused_mut))]
-            let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
-            #[cfg(feature = "test-gpu-noop")]
-            {
-                desc.backends = rune_gpu::Backends::NOOP;
-                desc.backend_options.noop.enable = true;
-            }
-            let instance = rune_gpu::Instance::new(desc);
-            if let Ok(adapter) = rune_core::task::block_on(
-                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-            ) && let Ok((device, _queue)) = rune_core::task::block_on(
-                adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
-            ) && let Ok(mut renderer) =
-                Renderer::try_create(&device, rune_gpu::TextureFormat::Bgra8Unorm, false)
+            if let Some(device) = crate::test_gpu::noop_or_real_device()
+                && let Ok(mut renderer) =
+                    Renderer::try_create(&device, rune_gpu::TextureFormat::Bgra8Unorm, false)
             {
                 assert!(!renderer.async_pipelines_pending());
                 renderer.lcd = building;
