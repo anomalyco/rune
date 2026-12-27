@@ -850,5 +850,61 @@ class WasmSizeReportPyTests(unittest.TestCase):
                 rc, _, err = run_cli(malformed_args)
                 self.assertEqual(rc, 1, f"expected rc=1 for {malformed_args}, got {rc} ({err})")
 
+    def test_all_crates_panic_fmt_and_source_paths(self) -> None:
+        self.assertEqual(mod.classify_panic_fmt_symbol("core::panicking::panic_fmt"), "panic")
+        self.assertEqual(mod.classify_panic_fmt_symbol("rune::platform::web::panic_hook::install"), "panic")
+        self.assertEqual(mod.classify_panic_fmt_symbol("<rune_text::Layout as core::fmt::Debug>::fmt"), "debug_fmt")
+        self.assertEqual(mod.classify_panic_fmt_symbol("core::fmt::write"), "fmt")
+        self.assertIsNone(mod.classify_panic_fmt_symbol("rune::runtime::paint::draw"))
+
+        p1 = "crates/rune/src/lib.rs"
+        p2 = "crates/rune-runtime/src/paint.rs"
+        p3 = "/rustc/abc/library/core/src/panicking.rs"
+        p4 = "my_app/src/main.rs"
+        packed = f"value{p1}{p2}\x00{p3}\x00{p4}\x00bare.rs\x00{p1}".encode("ascii")
+
+        names = [
+            "core::panicking::panic_fmt",
+            "rune::platform::web::panic_hook::install",
+            "<rune_text::Layout as core::fmt::Debug>::fmt",
+            "core::fmt::write",
+        ] + [f"extra_{i:02d}::run" for i in range(22)]
+        sizes = [50, 30, 40, 60] + [10] * 22
+        code = bytearray(encode_u32(len(sizes)))
+        for sz in sizes:
+            code += encode_u32(sz) + bytes([0x01]) * sz
+        wasm = (
+            HEADER
+            + encode_section(10, bytes(code))
+            + encode_section(11, packed)
+            + encode_name_section(list(enumerate(names)))
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            wpath = Path(tmp) / "app_bg.wasm"
+            wpath.write_bytes(wasm)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = mod.main(["--wasm", str(wpath), "--no-manifest", "--no-twiggy", "--json"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out.getvalue())
+            self.assertEqual(len(rep["crates"]), 20)
+            self.assertEqual(len(rep["all_crates"]), 25)
+            self.assertEqual(rep["panic_fmt"]["panic"]["bytes"], 82)
+            self.assertEqual(rep["panic_fmt"]["debug_fmt"]["bytes"], 41)
+            self.assertEqual(rep["panic_fmt"]["fmt"]["bytes"], 102)
+            self.assertEqual(rep["panic_fmt"]["total"]["bytes"], 184)
+            self.assertEqual(rep["source_paths"]["count"], 5)
+            self.assertEqual(rep["source_paths"]["unique_count"], 4)
+            self.assertEqual(rep["source_paths"]["rune_count"], 3)
+            self.assertEqual(rep["source_paths"]["rune_bytes"], len(p1) * 2 + len(p2))
+
+            tout = io.StringIO()
+            with contextlib.redirect_stdout(tout):
+                rc = mod.main(["--wasm", str(wpath), "--no-manifest", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Panic/fmt: 184 bytes", tout.getvalue())
+            self.assertIn("in 5 .rs paths", tout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

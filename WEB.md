@@ -43,7 +43,9 @@ A release build drops the wasm's function-name section, so a panic's stack shows
 instead of Rust names; `--names` keeps it for profiling, and `--dev` builds always keep it.
 `--size-report` (or `--report`, and `--report-json` for machine-readable output) keeps the
 function-name section on a temporary copy while still stripping the shipped `app_bg.wasm`, then
-prints raw, gzip, and Brotli sizes, a per-section breakdown, per-crate code bytes (including a
+prints raw, gzip, and Brotli sizes, shallow panic/formatting code bytes (`panic_fmt`), embedded
+`.rs` source-path strings in the `data` section (`source_paths`), a per-section breakdown,
+per-crate code bytes (`crates` capped to the top 20, plus uncapped `all_crates` in JSON, and a
 rolled-up `text-full` subtotal across `rune_font`, `rune_justify`, `rune_text`, `rune_text_fonts`,
 `rune_text_raster`, `rune_text_types`, and `rune_unicode`, exposed as `text_full` in JSON), and top
 functions (plus `twiggy top`/`dominators` when `twiggy` is installed). Without `--size-report`,
@@ -63,6 +65,82 @@ the local target folder afterwards. Set `CARGO` to pick the cargo binary.
 
 The example is a scrollable message list with a composer, Send and Copy last. Its title
 opens an external link. Refreshing resets the in-memory messages.
+
+### Per-crate size ratchet
+
+`scripts/check-wasm-size-ratchet.mjs` compares a `--report-json` report (single-module or
+`--split` with `main`, `shared`, and lazy chunks) against a checked-in baseline JSON
+(`perf/wasm-size-baseline.json` by default). It reads the uncapped `all_crates` list and fails when
+any module (`raw` or `brotli`) or crate (`code` bytes) grows by more than `max(2%, 16 KiB)`, naming
+each entry and its delta. Reports without a wasm name section fail closed when the baseline tracks
+crates, and shrinks past the threshold are reported (pass `--require-tighten` to require lowering
+the baseline in the same change).
+
+```sh
+scripts/web-build.sh kit-gallery --size --no-html --report-json --out target/kit-gallery-web > target/kit-gallery-report.json
+node scripts/check-wasm-size-ratchet.mjs --report target/kit-gallery-report.json --baseline perf/wasm-size-baseline.json
+# Seed or intentionally update the baseline:
+node scripts/check-wasm-size-ratchet.mjs --report target/kit-gallery-report.json --baseline perf/wasm-size-baseline.json --package kit-gallery --update
+```
+
+In CI, `.github/workflows/wasm-size.yml` runs this check on `examples/kit-gallery` on a SHA-gated
+6-hourly schedule on `dev`, on manual `workflow_dispatch`, and on pull requests labeled
+`wasm-size` (keeping fat-LTO builds off ordinary PR checks). Each run uploads the JSON report and
+`wasm-size-baseline.candidate.json` as the `wasm-size-kit-gallery` artifact, and passes
+`--allow-missing-baseline` until `perf/wasm-size-baseline.json` is seeded.
+
+### Panic strings and formatting code (stable vs nightly)
+
+Use `--size-report` / `--report-json` to measure what panic, formatting, and source-location data
+cost in your build before changing toolchains:
+
+- **`Panic/fmt` (`panic_fmt`)** sums shallow code bytes of named functions in panic/abort/unwind
+  machinery (`panic`) and `core::fmt`/`alloc::fmt`/`std::fmt` machinery (`fmt`, with `debug_fmt`
+  broken out for `Debug` impls and `core::fmt::builders::Debug*`). Because this is shallow
+  symbol attribution, inlined formatting stays in its caller and transitive-only callees are not
+  included; install `twiggy` to inspect retained dominators.
+- **`Paths` (`source_paths`)** scans the shipped `data` section for embedded `.rs` path strings
+  (including packed, non-NUL-terminated Rust `&'static str` literals) and reports total and
+  Rune-attributed counts and bytes.
+
+On **stable Rust** (this repo pins `1.99.1`), panic strings and `.rs` paths cannot be completely
+removed from a `wasm32` release build:
+
+- `-C panic=immediate-abort` ([`rust-lang/rust#147286`](https://github.com/rust-lang/rust/issues/147286),
+  which also requires `-Z build-std`), `-Z location-detail=none`
+  ([`rust-lang/cargo#14511`](https://github.com/rust-lang/cargo/issues/14511)), and
+  `-Z fmt-debug=none|shallow` ([`rust-lang/rust#129709`](https://github.com/rust-lang/rust/issues/129709))
+  are all still nightly-only.
+- Even without explicit `panic!` or `expect` calls, stable `rustc` emits `core::panic::Location`
+  (file, line, column) at every `#[track_caller]` call into `core`/`std` (slice/`Vec` indexing,
+  `RefCell::borrow`, division, `Option::unwrap`). `scripts/web-build.sh` passes
+  `--remap-path-prefix` for `$HOME` and `$CARGO_HOME` to keep local builder directories out of
+  those paths (Cargo's `profile.trim-paths`, stabilized in Rust `1.101.0`, likewise sanitizes path
+  prefixes rather than removing `Location` entries).
+- Trapping directly via `core::arch::wasm32::unreachable()` would bypass `std::panic::set_hook`
+  and disable `crates/rune/src/platform/web/panic_hook.rs` (`runepanic` DOM events,
+  `data-rune-panicked`, observer/listener/timer teardown, `App::on_panic`, and
+  `App::recover_panics`).
+
+To minimize `core::fmt` and diagnostic strings on **stable**:
+
+- **Drop unused default features** with `default-features = false` on `rune`, especially
+  `devtools`, `tooling`, `hot` (motion gate, playground, and rewind in `crates/rune-devtools`),
+  `memory-inspect`, and `json` when unused. Omit `a11y-tree`/`accessibility` only if the app does
+  not need accessibility.
+- **Strip release logs at compile time** by enabling `rune-log/release_max_level_off` (or
+  `release_max_level_error` / `release_max_level_warn`) so disabled log levels and their format
+  strings compile away when `debug_assertions` is off.
+- **Main remaining `core::fmt` call sites** in web builds are `crates/rune/src/platform/web/`
+  (GPU, handover, health, recovery, and `cpu_canvas` diagnostics plus `panic_hook`),
+  `crates/rune-runtime-a11y` (audit, actions, and web mirror), `crates/rune-runtime` (commit and
+  layout diagnostics), and `Debug`/`Display` impls reachable from error and panic paths.
+
+Apps that can ship from a **nightly** toolchain with `rust-src` can pass
+`scripts/web-build.sh <pkg> --size --build-std`, which enables `-Z build-std=std,panic_abort`,
+`-Z build-std-features=optimize_for_size`, `-C panic=immediate-abort`, and
+`-Z location-detail=none` (note that `panic=immediate-abort` skips the panic hook and therefore
+does not dispatch `runepanic`).
 
 ## Edit and reload
 

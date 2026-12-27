@@ -1,0 +1,114 @@
+name: wasm size
+
+# Per-crate and per-module WebAssembly size ratchet on `examples/kit-gallery`
+# (`scripts/web-build.sh kit-gallery --size --no-html --report-json`).
+#
+# Because fat-LTO `codegen-units=1` + `wasm-opt` is much heavier than the fast PR compile checks
+# in `check.yml`, this workflow runs on a SHA-gated 6-hourly schedule on `dev`, on manual
+# `workflow_dispatch`, and on pull requests carrying the `wasm-size` label. When
+# `perf/wasm-size-baseline.json` is not yet committed, it skips enforcement cleanly and uploads
+# `wasm-size-baseline.candidate.json` as an artifact so the baseline can be seeded from CI.
+on:
+  schedule:
+    - cron: "30 */6 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: wasm-size-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  BINARYEN_VERSION: "133"
+
+jobs:
+  gate:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'wasm-size')
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [ "$EVENT" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last=$(gh api "repos/$REPO/actions/workflows/wasm-size.yml/runs?branch=dev&per_page=30" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
+          if [ "$last" = "$SHA" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "dev is still at ${SHA:0:9}, which the last wasm-size run measured." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  ratchet:
+    name: kit-gallery wasm size ratchet
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - name: wasm-bindgen version from Cargo.lock
+        id: bindgen
+        run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
+      - uses: actions/cache@v4
+        id: binaryen
+        with:
+          path: ~/.binaryen
+          key: binaryen-${{ env.BINARYEN_VERSION }}
+      - name: Install binaryen
+        if: steps.binaryen.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.binaryen
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-x86_64-linux.tar.gz" \
+            | tar -xz -C ~/.binaryen --strip-components=1
+      - run: echo "$HOME/.binaryen/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm-size-kit-gallery
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      - name: Build kit-gallery (--size --report-json)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wasm-size"
+          bash scripts/web-build.sh kit-gallery --size --no-html --report-json \
+            --out "$RUNNER_TEMP/kit-gallery-web" \
+            > "$RUNNER_TEMP/wasm-size/kit-gallery-report.json"
+      - name: Check per-crate and per-module wasm size ratchet
+        run: |
+          node scripts/check-wasm-size-ratchet.mjs \
+            --report "$RUNNER_TEMP/wasm-size/kit-gallery-report.json" \
+            --baseline perf/wasm-size-baseline.json \
+            --package kit-gallery \
+            --allow-missing-baseline \
+            --write-candidate "$RUNNER_TEMP/wasm-size/wasm-size-baseline.candidate.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload wasm size report and candidate baseline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-size-kit-gallery
+          path: ${{ runner.temp }}/wasm-size
+          if-no-files-found: ignore
+          retention-days: 14
