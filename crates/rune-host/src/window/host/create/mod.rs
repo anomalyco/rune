@@ -184,7 +184,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         let cpu_first = cpu_frame::can_open_on_cpu(cfg!(feature = "cpu-boot"), launcher, self.is_terminal_gpu_policy()) && cpu_frame::opens_on_cpu(self);
         #[cfg(target_os = "windows")]
-        if visible && !cpu_first {
+        if visible && !cpu_first && cfg!(feature = "dx12-backend") {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() { cloak.hold_fullscreen(&window, until, focus); } else if self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }

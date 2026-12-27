@@ -6,7 +6,9 @@ license.workspace = true
 description = "Video and audio playback, color grading, remote streaming, thumbnails, voice, and audio recording for Rune."
 
 [features]
-default = ["ios-media", "macos-media", "metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "windows-media", "rune-media-surface/default"]
+default = ["dx12-backend", "ios-media", "macos-media", "metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "windows-media", "rune-media-surface/default"]
+# Windows: interoperate with Rune's direct native DX12 backend and embed `grade_dx12.dxbc`.
+dx12-backend = ["rune-media-surface/dx12-backend", "rune-gpu/dx12-backend"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio` (with OS-native fallback for ALAC and
 # HE-AAC on Apple and Windows). Off by default so minimal windows avoid compiling the audio codec

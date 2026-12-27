@@ -660,7 +660,7 @@ fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
     use rune_gpu::win_com::{

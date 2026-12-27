@@ -353,7 +353,13 @@ impl crate::Renderer {
         if self.pinned_building.warp.force_no_wgsl_compiler {
             return false;
         }
-        if rune_gpu::dx12::shader::wgsl_compiler().is_none() {
+        let has_compiler = {
+            #[cfg(feature = "dx12-backend")]
+            { rune_gpu::dx12::shader::wgsl_compiler().is_some() }
+            #[cfg(not(feature = "dx12-backend"))]
+            { false }
+        };
+        if !has_compiler {
             return false;
         }
         let classic = crate::uber_wgsl::classic();

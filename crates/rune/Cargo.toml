@@ -8,7 +8,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, rune-lay
 autotests = false
 
 [features]
-default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "eager-scroll-cull", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "retained-region", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "dx12-backend", "eager-scroll-cull", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "retained-region", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -484,9 +484,15 @@ metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", 
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
 direct-metal = ["metal-backend", "rune-render-core?/direct-metal", "rune-render-fx?/direct-metal"]
-# Windows: opt-in direct DX12 backend forwarder (`rune-gpu/direct-dx12`,
-# `rune-render/direct-dx12`).
-direct-dx12 = ["rune-gpu/direct-dx12", "rune-render-core?/direct-dx12", "rune-render-fx?/direct-dx12"]
+# Windows: Rune's direct native DX12 backend and precompiled `.dxbc` shader archives. Enabled by
+# `default`; `default-features = false` leaves it off so library crates stay backend-neutral and
+# strictly CPU-rendered Windows apps (with `cpu-boot`) omit DX12 and `.dxbc` bytecode. Windows GPU
+# apps using `default-features = false` must enable `dx12-backend` (or `direct-dx12`). Does not
+# imply `uber-shaders` or `full-runtime`. No effect on other platforms.
+dx12-backend = ["rune-gpu/dx12-backend", "rune-media-surface?/dx12-backend", "rune-media-av?/dx12-backend", "rune-render-core?/dx12-backend", "rune-render-fx?/dx12-backend", "rune-host?/dx12-backend"]
+# Windows: opt-in direct DX12 backend forwarder (implies `dx12-backend`, `rune-gpu/direct-dx12`,
+# and `rune-render-*/direct-dx12`).
+direct-dx12 = ["dx12-backend", "rune-gpu/direct-dx12", "rune-render-core?/direct-dx12", "rune-render-fx?/direct-dx12"]
 # Linux and Android: opt-in direct Vulkan backend forwarder (`rune-gpu/direct-vulkan`,
 # `rune-render/direct-vulkan`).
 direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render-core?/direct-vulkan", "rune-render-fx?/direct-vulkan"]
@@ -684,7 +690,7 @@ required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "regen_dxbc"
-required-features = ["media"]
+required-features = ["dx12-backend", "media"]
 
 [[example]]
 name = "rewind_cost"

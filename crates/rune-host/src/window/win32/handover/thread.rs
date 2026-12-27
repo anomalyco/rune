@@ -266,6 +266,9 @@ fn prepare_warp_hwnd(
 #[allow(unsafe_code)]
 #[doc(hidden)] pub fn warm_gpu_cache() -> Result<(), String> {
     use rune_win32::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    if let Some(err) = crate::render::surface_setup::windows_unavailable_backend_error() {
+        return Err(err.message);
+    }
     // `"STATIC\0"` as UTF-16, a `static` so it needs no allocation and outlives the call.
     static CLASS: [u16; 7] = [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
     let class = &CLASS;

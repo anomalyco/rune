@@ -492,7 +492,7 @@ macro_rules! match_backend {
         {
             $m
         }
-        #[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+        #[cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
         {
             $d
         }
@@ -512,6 +512,7 @@ macro_rules! match_backend {
             any(
                 feature = "test-gpu-noop",
                 all(target_vendor = "apple", not(feature = "metal-backend")),
+                all(target_os = "windows", not(feature = "dx12-backend")),
                 not(any(
                     target_vendor = "apple",
                     target_os = "windows",

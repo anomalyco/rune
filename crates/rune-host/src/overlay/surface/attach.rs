@@ -13,6 +13,20 @@ impl OverlayCore {
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn attach(&mut self, app: &mut dyn OverlayApp, #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_mut))] mut backing: Backing, scale: f32) -> Option<Live> {
         if self.poll_terminal_gpu_loss(app) { return None; }
+        #[cfg(target_os = "windows")]
+        if let Some(err) = crate::render::surface_setup::windows_overlay_unavailable_backend_error_for(
+            true,
+            cfg!(feature = "dx12-backend"),
+            cfg!(feature = "cpu-boot"),
+            app.has_compositor(),
+        ) {
+            if self.is_terminal_gpu_policy() {
+                self.latch_terminal_loss_latch(app, crate::render::loss_latch::GpuFailureKind::InitFailed, err.message);
+            } else {
+                self.fail(app, err.message);
+            }
+            return None;
+        }
         app.rt_mut().a11y_deactivate();
         // First, before the surface binds the view (macOS may observe it).
         let a11y = if crate::a11y::env_a11y_disabled() {

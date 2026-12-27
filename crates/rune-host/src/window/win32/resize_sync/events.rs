@@ -144,7 +144,7 @@ impl Host {
         scale: f32,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        if !self.resize_sync_enabled() {
+        if !cfg!(feature = "dx12-backend") || !self.resize_sync_enabled() {
             return false;
         }
         // A new size step is already in hand, so skip pre-priming at the old size to avoid
@@ -196,7 +196,7 @@ impl Host {
     /// texture ring and presents on the D3D11 copy-model swap chain with zero presents to the
     /// hidden D3D12 swap chain. Always returns `false` when `RUNE_RESIZE_SYNC` is off.
     #[doc(hidden)] pub fn try_draw_drag_resize(&mut self) -> bool {
-        if !self.resize_sync_enabled() {
+        if !cfg!(feature = "dx12-backend") || !self.resize_sync_enabled() {
             return false;
         }
         if self.sync_resize_signals_with(true) {

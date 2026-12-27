@@ -593,9 +593,10 @@ impl Host {
                     last_frame: CpuLastFrame::None,
                     needs_gpu_log: NeedsGpuLogGate::default(),
                 },
-                job: GpuJob::Waiting {
-                    tries: 0,
-                    retry_at: None,
+                job: if cfg!(feature = "dx12-backend") {
+                    GpuJob::Waiting { tries: 0, retry_at: None }
+                } else {
+                    GpuJob::Failed
                 },
             };
             let aspect_ratio = self
@@ -641,7 +642,7 @@ impl Host {
             visible,
             settle_reveal: self.shown && !built,
             launcher: false,
-            render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, true),
+            render_tier: initial_cpu_render_tier(self.effective_cpu_first(), !cfg!(feature = "dx12-backend"), cfg!(feature = "dx12-backend")),
         };
         install_cpu_win(self, window, a11y, native, init);
         self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();

@@ -568,9 +568,9 @@ impl GlassRenderer {
                 cache: None,
             })
         };
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
         let warp_fs = crate::dxbc::warp_glass_fs_module(device);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "dx12-backend")))]
         let warp_fs: Option<rune_gpu::ShaderModule> = None;
         let pipe = pipeline("glass", section("glass"), "vs", "fs", warp_fs.as_ref(), &bgl, format);
         let down_bgl = crate::layout(device, "glass down", &[crate::bgl::f2(0, f), crate::bgl::sampler(1, f)]);

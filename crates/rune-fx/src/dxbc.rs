@@ -3,11 +3,11 @@
 //! Registered lazily on `FxRenderer` / fire-sim pipeline initialization so binaries that never
 //! link or construct `rune-fx` dead-strip its `.dxbc` bytes completely under Thin LTO.
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "dx12-backend"), test))]
 #[path = "dxbc_table.rs"]
 pub(crate) mod table;
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "dx12-backend"), test))]
 pub(crate) static LIBRARY: &[u8] = include_bytes!("shaders/fx_dx12.dxbc");
 
 /// Registers `rune-fx`'s precompiled DXBC SM 5.1 shader archive with `rune-gpu`.
@@ -15,7 +15,7 @@ pub(crate) static LIBRARY: &[u8] = include_bytes!("shaders/fx_dx12.dxbc");
 /// Idempotent and zero-cost after the first call; no-op on non-Windows targets.
 #[inline]
 pub(crate) fn register_builtin_library() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {

@@ -107,6 +107,24 @@ impl Host {
         stage: CreateStage,
         srgb_blend: bool,
     ) -> Result<Option<GpuParts>, String> {
+        #[cfg(target_os = "windows")]
+        if let Some(mut err) = crate::render::surface_setup::windows_unavailable_backend_error() {
+            let reason = if !cfg!(feature = "cpu-boot") {
+                "the `cpu-boot` feature is disabled"
+            } else if self.options.transparent {
+                "transparent windows require GPU rendering"
+            } else if stage.launcher {
+                "hidden launcher windows require GPU rendering"
+            } else if self.is_terminal_gpu_policy() {
+                "terminal GPU loss policy requires GPU rendering"
+            } else if self.effective_cpu_first() == crate::CpuFirst::Off {
+                "CPU-first rendering is disabled (`CpuFirst::Off` / `RUNE_CPU_FIRST=off`)"
+            } else {
+                "this window requires GPU rendering"
+            };
+            err.message = format!("{}: {reason}", err.message);
+            return Err(format_window_setup_error(err));
+        }
         crate::marks::mark("gpu.begin");
         #[cfg(target_os = "windows")]
         let CreateStage { built, visible, launcher } = stage;

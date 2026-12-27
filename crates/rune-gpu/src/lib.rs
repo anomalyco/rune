@@ -20,9 +20,9 @@ pub mod configure;
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod direct;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 pub mod dx12;
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(all(test, not(all(target_os = "windows", feature = "dx12-backend"))))]
 #[path = "dx12/blob.rs"]
 mod dx12_blob;
 #[cfg(target_os = "windows")]
@@ -40,7 +40,7 @@ mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;
-#[cfg(any(test, target_os = "windows", all(target_vendor = "apple", feature = "metal-backend")))]
+#[cfg(any(test, all(target_os = "windows", feature = "dx12-backend"), all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
 pub mod limits;
 pub mod memory;
@@ -76,7 +76,7 @@ pub mod purgeable;
 mod query_check;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod render_pass_check;
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
+#[cfg(any(all(target_os = "windows", feature = "dx12-backend"), target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
 mod retire;
 pub mod selector;
 mod shader_hash;
@@ -90,6 +90,7 @@ mod texture_clear;
     test,
     feature = "test-gpu-noop",
     all(target_vendor = "apple", not(feature = "metal-backend")),
+    all(target_os = "windows", not(feature = "dx12-backend")),
     not(any(
         target_vendor = "apple",
         target_os = "windows",
@@ -103,6 +104,7 @@ pub mod noop;
     test,
     feature = "test-gpu-noop",
     all(target_vendor = "apple", not(feature = "metal-backend")),
+    all(target_os = "windows", not(feature = "dx12-backend")),
     not(any(
         target_vendor = "apple",
         target_os = "windows",
@@ -158,9 +160,9 @@ pub type RequestAdapterOptions<'a, 'b> = types::RequestAdapterOptions<&'a Surfac
 pub use metal::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 pub use metal::exports::*;
-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#[cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 pub use dx12::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#[cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 pub use dx12::exports::*;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
@@ -174,9 +176,9 @@ pub use vulkan::exports::{
 pub use webgpu::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use webgpu::exports::*;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), all(target_os = "windows", not(feature = "dx12-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
 pub use noop::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), all(target_os = "windows", not(feature = "dx12-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android")))))]
 pub use noop::exports::*;
 
 /// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):
@@ -219,7 +221,7 @@ pub fn register_builtin_metal_library(
 /// (where macOS already keeps `uber*_native.metallib` separate from `builtin_native.metallib`).
 #[inline]
 pub fn register_uber_shader_library() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     builtin_dxbc::register_uber_dxbc_library();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     builtin_spv::register_uber_spv_library();
@@ -237,7 +239,7 @@ pub fn register_uber_shader_library() {
 pub fn register_effects_metallib() {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     metal::register_effects_metallib();
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     builtin_dxbc::register_effects_dxbc_library();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     builtin_spv::register_effects_spv_library();
@@ -276,7 +278,7 @@ pub fn register_wgsl_compiler() {
         let _installed = wgsl_hooks_tests::install_test_wgsl_hooks();
     }
     register_metal_wgsl_compiler();
-    #[cfg(all(target_os = "windows", feature = "wgsl-compiler"))]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend", feature = "wgsl-compiler"))]
     if wgsl_hooks::get().is_some() {
         let _installed = dx12::shader::install_hook_bridge();
     }

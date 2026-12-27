@@ -49,14 +49,14 @@ pub fn removed(device: &crate::Device) -> bool {
     if device.is_lost() {
         return true;
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     {
         device
             .try_raw_d3d12_device()
             // SAFETY: plain status query on the live `ID3D12Device`.
             .is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(all(target_os = "windows", feature = "dx12-backend")))]
     {
         false
     }
@@ -129,18 +129,18 @@ fn lost_or_resume(panic: Box<dyn std::any::Any + Send>) -> Result<crate::PollSta
 /// call on D3D12 (`GetDeviceRemovedReason` is most of it), while this reads a fence of its own,
 /// never signalled, which D3D12 sets to `u64::MAX` when it removes the device.
 pub struct Removal {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     fence: Option<RemovalFence>,
 }
 
 /// D3D12 fences are free-threaded.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 struct RemovalFence(crate::win_com::ID3D12Fence);
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 // SAFETY: ID3D12Fence is free-threaded; it is only read.
 #[allow(unsafe_code)]
 unsafe impl Send for RemovalFence {}
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 // SAFETY: as for Send.
 #[allow(unsafe_code)]
 unsafe impl Sync for RemovalFence {}
@@ -149,7 +149,7 @@ impl Removal {
     /// Watches `device`; on other backends, and if the fence can't be made, it never reads removed.
     #[allow(unsafe_code)]
     pub fn watch(device: &crate::Device) -> Removal {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
         {
             // SAFETY: a fence made on the device's D3D12 interface, only ever read.
             let fence = device
@@ -158,7 +158,7 @@ impl Removal {
                 .map(RemovalFence);
             Removal { fence }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "dx12-backend")))]
         {
             let _ = device;
             Removal {}
@@ -167,12 +167,12 @@ impl Removal {
 
     #[allow(unsafe_code)]
     pub fn removed(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
         {
             // SAFETY: a plain read of a live fence.
             self.fence.as_ref().is_some_and(|f| unsafe { f.0.GetCompletedValue() } == u64::MAX)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "dx12-backend")))]
         false
     }
 }
@@ -186,14 +186,14 @@ impl Removal {
 #[allow(unsafe_code)]
 pub fn instance_is_current(instance: &crate::Instance) -> bool {
     #[cfg(all(
-        any(target_os = "windows", target_os = "linux", target_os = "android"),
+        any(all(target_os = "windows", feature = "dx12-backend"), target_os = "linux", target_os = "android"),
         not(feature = "test-gpu-noop"),
     ))]
     {
         instance.is_current()
     }
     #[cfg(not(all(
-        any(target_os = "windows", target_os = "linux", target_os = "android"),
+        any(all(target_os = "windows", feature = "dx12-backend"), target_os = "linux", target_os = "android"),
         not(feature = "test-gpu-noop"),
     )))]
     {

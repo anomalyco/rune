@@ -6,7 +6,9 @@ license.workspace = true
 description = "Zero-copy native video surfaces (IOSurface, D3D shared textures, Linux dmabufs, AHardwareBuffer, web external textures), refcounted video frame handles, and rational time primitives for Rune."
 
 [features]
-default = ["metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "rune-gpu/default"]
+default = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "web-video", "wgsl-compiler", "rune-gpu/default"]
+# Windows: interoperate with Rune's direct native DX12 backend and embed `surface_dx12.dxbc`.
+dx12-backend = ["rune-gpu/dx12-backend"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # Web (`wasm32-unknown-unknown`): compile `SurfaceRenderer`, `SurfaceImporter`, `ExternalSurface`,

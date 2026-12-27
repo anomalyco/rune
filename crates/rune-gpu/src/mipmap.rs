@@ -681,22 +681,22 @@ pub fn generate_mipmaps(
 fn texture_is_valid(t: &Texture) -> bool { cfg!(feature = "test-gpu-noop") || crate::metal::texture_is_valid(t) }
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 fn texture_is_valid(t: &Texture) -> bool { t.raw_vulkan().is_some() }
-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#[cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 fn texture_is_valid(t: &Texture) -> bool { t.raw_dx12().is_some() }
-#[cfg(not(any(all(target_vendor = "apple", feature = "metal-backend"), all(any(target_os = "linux", target_os = "android", target_os = "windows"), not(feature = "test-gpu-noop")))))]
+#[cfg(not(any(all(target_vendor = "apple", feature = "metal-backend"), all(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "dx12-backend")), not(feature = "test-gpu-noop")))))]
 fn texture_is_valid(_t: &Texture) -> bool { true }
 
 #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 fn view_is_valid(v: &TextureView) -> bool { crate::metal::view_is_valid(v) }
 #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
 fn bind_group_is_valid(g: &BindGroup) -> bool { crate::metal::bind_group_is_valid(g) }
-#[cfg(all(any(target_os = "linux", target_os = "android", target_os = "windows"), not(feature = "test-gpu-noop")))]
+#[cfg(all(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "dx12-backend")), not(feature = "test-gpu-noop")))]
 fn view_is_valid(v: &TextureView) -> bool { v.raw.is_some() }
-#[cfg(all(any(target_os = "linux", target_os = "android", target_os = "windows"), not(feature = "test-gpu-noop")))]
+#[cfg(all(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "dx12-backend")), not(feature = "test-gpu-noop")))]
 fn bind_group_is_valid(g: &BindGroup) -> bool { g.raw.is_some() }
-#[cfg(not(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")), all(any(target_os = "linux", target_os = "android", target_os = "windows"), not(feature = "test-gpu-noop")))))]
+#[cfg(not(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")), all(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "dx12-backend")), not(feature = "test-gpu-noop")))))]
 fn view_is_valid(_v: &TextureView) -> bool { true }
-#[cfg(not(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")), all(any(target_os = "linux", target_os = "android", target_os = "windows"), not(feature = "test-gpu-noop")))))]
+#[cfg(not(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")), all(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "dx12-backend")), not(feature = "test-gpu-noop")))))]
 fn bind_group_is_valid(_g: &BindGroup) -> bool { true }
 
 fn is_native_metal_device(
@@ -806,7 +806,7 @@ mod chain_tests {
         assert!(!super::bind_group_is_valid(&super::BindGroup { raw: None }));
     }
 
-    #[cfg(all(any(target_os = "linux", target_os = "android", target_os = "windows"), not(feature = "test-gpu-noop")))]
+    #[cfg(all(any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "dx12-backend")), not(feature = "test-gpu-noop")))]
     #[test]
     fn generate_cached_rejects_invalid_handles_and_recovers() {
         use super::{

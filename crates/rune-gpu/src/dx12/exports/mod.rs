@@ -760,20 +760,6 @@ impl Device {
 }
 
 
-// Windows `test-gpu-noop` parity for `Device::create_shader_dxbc_static` without touching `noop_interop.rs`.
-#[cfg(any(test, feature = "test-gpu-noop"))]
-impl crate::noop::NoopDevice {
-    #[doc(hidden)]
-    #[must_use]
-    pub fn create_shader_dxbc_static(
-        &self,
-        label: Label<'_>,
-        bytecode: &'static [u8],
-    ) -> crate::noop::resources::NoopShaderModule {
-        self.create_shader_dxbc(label, bytecode)
-    }
-}
-
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]

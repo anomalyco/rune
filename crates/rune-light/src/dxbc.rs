@@ -10,11 +10,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "dx12-backend"), test))]
 #[path = "dxbc_table.rs"]
 pub(crate) mod table;
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "dx12-backend"), test))]
 pub(crate) static LIBRARY: &[u8] = include_bytes!("shaders/light_dx12.dxbc");
 
 /// Registers `rune-light`'s precompiled DXBC SM 5.1 shader archive with `rune-gpu`.
@@ -22,7 +22,7 @@ pub(crate) static LIBRARY: &[u8] = include_bytes!("shaders/light_dx12.dxbc");
 /// Idempotent and zero-cost after the first call; no-op on non-Windows targets.
 #[inline]
 pub(crate) fn register_builtin_library() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -38,7 +38,7 @@ pub(crate) fn register_builtin_library() {
 /// Returns `None` on hardware DX12 GPUs (so `d3dcompiler_47.dll` is never loaded and hardware
 /// adapters remain on `light_dx12.dxbc`) or if FXC compilation fails, letting the caller fall
 /// back cleanly to `shaders/glass.wgsl` / `light_dx12.dxbc`.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 pub(crate) fn warp_glass_fs_module(device: &rune_gpu::Device) -> Option<rune_gpu::ShaderModule> {
     if !rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()) {
         return None;
@@ -66,7 +66,7 @@ pub(crate) fn warp_glass_fs_module(device: &rune_gpu::Device) -> Option<rune_gpu
 /// - Input: `SV_Position` (`xy`); output: `SV_Target0` (`xyzw`).
 ///
 /// Keep in sync with `crates/rune-light/src/shaders/glass.wgsl` and `crates/rune-light/src/glass.rs`.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 const WARP_GLASS_FS_HLSL: &str = r#"
 struct GlassU { float4 size; float4 misc; float4 shadow; };
 struct GlassSlab { float4 a; float4 b; float4 r; float4 p0; float4 p1; float4 tint; };

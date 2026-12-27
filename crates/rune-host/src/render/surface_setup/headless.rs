@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
-use super::apple_unavailable_backend_error;
+use super::unavailable_backend_error;
 use crate::render::Gpu;
 
 #[cfg(target_arch = "wasm32")]
@@ -59,7 +59,7 @@ impl Gpu {
         allow_software_gl: bool,
         setup: &mut dyn FnMut(&Gpu) -> Result<(), SurfaceSetupError>,
     ) -> Result<Arc<Gpu>, SurfaceSetupError> {
-        if let Some(err) = apple_unavailable_backend_error() {
+        if let Some(err) = unavailable_backend_error() {
             return Err(err);
         }
         #[cfg(any(test, feature = "test-hooks"))]

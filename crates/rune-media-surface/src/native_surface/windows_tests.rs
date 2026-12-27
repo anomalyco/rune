@@ -808,6 +808,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
     );
 }
 
+#[cfg(feature = "dx12-backend")]
 #[test]
 fn import_decoded_tracks_combined_shader_resource_state() {
     use rune_gpu::win_com::{

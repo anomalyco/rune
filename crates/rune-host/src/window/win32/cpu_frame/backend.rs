@@ -404,12 +404,17 @@ impl CpuFrameBackend for Win32CpuFrame {
                         }
                     }
                     if gpu_unavailable && !first_frame_ready {
-                        let msg = if gpu_failed {
-                            "the window needs a GPU to draw, and none could be made"
+                        let msg = if !cfg!(feature = "dx12-backend") {
+                            format!(
+                                "the window needs a GPU to draw ({}), and Rune's `dx12-backend` feature is disabled",
+                                why.name()
+                            )
+                        } else if gpu_failed {
+                            "the window needs a GPU to draw, and none could be made".into()
                         } else {
-                            "the window needs a GPU to draw, and GPU handover is disabled"
+                            "the window needs a GPU to draw, and GPU handover is disabled".into()
                         };
-                        host.give_up_surface(msg.into());
+                        host.give_up_surface(msg);
                         return RenderPrep::Abort;
                     }
                     if !gpu_unavailable && waits_for_gpu {

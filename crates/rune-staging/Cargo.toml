@@ -13,5 +13,8 @@ rune-gpu = { workspace = true }
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 rune-gpu = { workspace = true, features = ["metal-backend"] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rune-gpu = { workspace = true, features = ["dx12-backend"] }
+
 [lints]
 workspace = true

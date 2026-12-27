@@ -136,6 +136,10 @@ impl Host {
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
         self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        if let Some(err) = crate::render::surface_setup::windows_unavailable_backend_error() {
+            return Err(ReattachError::other(err.message));
+        }
         if self.is_terminal_gpu_policy() {
             return Err(ReattachError::other("terminal GPU loss policy refuses device replacement"));
         }

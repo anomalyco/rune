@@ -7,7 +7,9 @@ description = "Real-time lighting for Rune UIs: SDF soft shadows, bevel normals,
 autotests = false
 
 [features]
-default = ["metal-backend", "metal-wgsl-compiler", "wgsl-compiler"]
+default = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"]
+# Windows: interoperate with Rune's direct native DX12 backend and embed `light_dx12.dxbc`.
+dx12-backend = ["rune-gpu/dx12-backend"]
 # macOS and iOS: interoperate with Rune's native Metal backend.
 metal-backend = ["rune-gpu/metal-backend"]
 # Runtime WGSL shader compiler support on direct native backends. Off (`default-features = false`),

@@ -319,7 +319,7 @@ impl DeviceMipmapCache {
 
     #[cfg(all(
         test,
-        any(target_os = "linux", target_os = "android", target_os = "windows"),
+        any(target_os = "linux", target_os = "android", all(target_os = "windows", feature = "dx12-backend")),
         not(feature = "test-gpu-noop"),
     ))]
     pub(super) fn replace_sampler_for_test(&self, sampler: Sampler) -> u64 {
@@ -357,7 +357,7 @@ impl DeviceMipmapCache {
 #[cfg(all(
     any(
         all(target_vendor = "apple", feature = "metal-backend"),
-        target_os = "windows",
+        all(target_os = "windows", feature = "dx12-backend"),
         target_os = "linux",
         target_os = "android",
     ),
@@ -370,7 +370,7 @@ fn pipeline_is_valid(pipeline: &RenderPipeline) -> bool {
 #[cfg(not(all(
     any(
         all(target_vendor = "apple", feature = "metal-backend"),
-        target_os = "windows",
+        all(target_os = "windows", feature = "dx12-backend"),
         target_os = "linux",
         target_os = "android",
     ),
@@ -388,7 +388,7 @@ fn core_is_valid(core: &DownsampleCore) -> bool {
         && core.pipeline_layout.raw.is_some()
 }
 
-#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#[cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 fn core_is_valid(core: &DownsampleCore) -> bool {
     core.shader.raw.is_some() && core.sampler.raw.is_some() && core.pipeline_layout.raw.is_some()
 }
@@ -403,7 +403,7 @@ fn core_is_valid(core: &DownsampleCore) -> bool {
 #[cfg(not(all(
     any(
         all(target_vendor = "apple", feature = "metal-backend"),
-        target_os = "windows",
+        all(target_os = "windows", feature = "dx12-backend"),
         target_os = "linux",
         target_os = "android",
     ),

@@ -273,7 +273,7 @@ fn invalid_core_and_pipeline_are_not_cached_and_recover() {
 #[cfg(all(
     any(
         all(target_vendor = "apple", feature = "metal-backend"),
-        target_os = "windows",
+        all(target_os = "windows", feature = "dx12-backend"),
         target_os = "linux",
         target_os = "android",
     ),
