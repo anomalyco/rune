@@ -1,0 +1,1 @@
+- Add `ShownLink`, `Runtime::links`, `Tx::find_links`, and `Tx::find_links_erased` to list reachable inline text links from the last presented frame with one clipped `[x, y, w, h]` box per line, omitting lines clipped away, covered by a press target, or blocked by a modal, `El::inert`, `El::disabled`, zero opacity, or `El::secure` (#12944).

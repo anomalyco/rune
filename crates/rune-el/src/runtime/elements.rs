@@ -19,6 +19,21 @@ pub struct ResolvedTextStyle {
     pub italic: bool,
 }
 
+/// A reachable inline text link from the last presented frame
+/// ([`Runtime::links`](crate::Runtime::links), [`Tx::find_links`](crate::Tx::find_links)).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownLink {
+    /// The link identifier reported to [`El::on_link`](crate::El::on_link).
+    pub id: String,
+    /// One `[x, y, w, h]` box per reachable visual line the link spans, in window points,
+    /// clipped to enclosing clips and the window viewport.
+    pub lines: Vec<[f32; 4]>,
+    /// Whether the pointer currently hovers this link.
+    pub hovered: bool,
+    /// Whether this link currently holds focus.
+    pub focused: bool,
+}
+
 /// What tools see of one element.
 #[derive(Clone, Debug)]
 pub struct ElementInfo {

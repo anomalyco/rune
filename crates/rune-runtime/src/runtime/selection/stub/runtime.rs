@@ -228,6 +228,11 @@ impl RuntimeCore {
         }
     }
 
+    #[inline]
+    pub fn links(&self, _prefix: &str) -> Vec<crate::runtime::ShownLink> {
+        Vec::new()
+    }
+
     stub_fns! {
         #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 3] = [None, None, None];
         #[doc(hidden)] pub fn ancestor_has_secondary_press(&self, _i: usize) -> bool = false;

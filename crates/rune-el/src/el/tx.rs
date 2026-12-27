@@ -47,7 +47,7 @@ pub use commit::{Commit, MotionSource};
 #[doc(hidden)] pub use elements::GpuResourcesRead;
 pub use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 #[doc(hidden)] pub use pick::{
-    ElementsReadFn, FrameDamageReadFn, LayoutReadFn,
+    ElementsReadFn, FrameDamageReadFn, LayoutReadFn, LinksReadFn,
     PickRead, PresentedReadFn,
 };
 #[doc(hidden)] pub use hover::{HoverSnapshot, innermost_key as innermost_hover_key};

@@ -21,3 +21,4 @@ mod wrap_zoom;
 mod modal_autofocus;
 mod modal_focus_recovery;
 mod modal_blur_close;
+mod shown_links;
