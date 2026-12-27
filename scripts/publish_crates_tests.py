@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -379,6 +380,54 @@ class PublishCratesTests(unittest.TestCase):
         res_miss = run_publish(missing_script, self.tmp_dir / "stage-missing", self.bin_dir, self.log_path)
         self.assertNotEqual(res_miss.returncode, 0)
         self.assertIn("unlisted workspace crate `rune-headless`", res_miss.stderr)
+
+
+class PublishCratesShellCompatTests(unittest.TestCase):
+    def test_patched_vendor_crates_loop_guards_empty_array(self) -> None:
+        text = PUBLISH_SCRIPT.read_text(encoding="utf-8")
+        # Under bash < 4.4 (macOS /bin/bash 3.2) with `set -u`, expanding an empty
+        # array via bare `"${arr[@]}"` aborts with "unbound variable".
+        self.assertIsNone(
+            re.search(r'(?<!\+)\"\$\{PATCHED_VENDOR_CRATES\[@\]\}\"', text),
+            'found unguarded "${PATCHED_VENDOR_CRATES[@]}" expansion in scripts/publish-crates.sh',
+        )
+
+        match = re.search(
+            r"(?ms)^  for v in [^\n]*PATCHED_VENDOR_CRATES[^\n]*; do\n.*?^  done$",
+            text,
+        )
+        self.assertIsNotNone(match, "missing PATCHED_VENDOR_CRATES loop in scripts/publish-crates.sh")
+        loop_snippet = match.group(0)
+
+        bash = find_bash()
+        empty_run = subprocess.run(
+            [bash, "-c", f"set -euo pipefail\nPATCHED_VENDOR_CRATES=()\n{loop_snippet}\n"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(empty_run.returncode, 0, empty_run.stderr)
+        self.assertEqual(empty_run.stdout, "")
+
+        populated_run = subprocess.run(
+            [
+                bash,
+                "-c",
+                (
+                    "set -euo pipefail\n"
+                    'PATCHED_VENDOR_CRATES=("foo|vendor/foo" "bar|vendor/bar dir")\n'
+                    f"{loop_snippet}\n"
+                ),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(populated_run.returncode, 0, populated_run.stderr)
+        self.assertEqual(
+            populated_run.stdout,
+            'foo = { path = "../../src/vendor/foo" }\nbar = { path = "../../src/vendor/bar dir" }\n',
+        )
 
 
 if __name__ == "__main__":

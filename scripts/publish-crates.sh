@@ -859,7 +859,8 @@ EOF
     IFS='|' read -r _dir _repo_pkg pub_name _lib_name _lic <<< "$entry"
     printf '%s = { path = "../unpacked/%s-%s" }\n' "$pub_name" "$pub_name" "$VERSION"
   done
-  for v in "${PATCHED_VENDOR_CRATES[@]}"; do
+  # Guard empty-array expansion for bash 3.2 (macOS /bin/bash) under set -u.
+  for v in ${PATCHED_VENDOR_CRATES[@]+"${PATCHED_VENDOR_CRATES[@]}"}; do
     IFS='|' read -r patch_crate patch_path <<< "$v"
     printf '%s = { path = "../../src/%s" }\n' "$patch_crate" "$patch_path"
   done
