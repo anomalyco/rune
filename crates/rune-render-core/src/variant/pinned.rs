@@ -710,6 +710,7 @@ fn make_pinned(
 fn builds_vulkan_pinned(device: &rune_gpu::Device) -> bool {
     let info = device.adapter_info();
     should_build_vulkan_pinned(info.backend, info.device_type)
+        && !crate::pipelines::vulkan_cache::is_slow_embedded_vulkan_adapter(info.backend, &info.name)
 }
 
 /// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,

@@ -403,6 +403,15 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// built under the previous setting; live devices keep their current cache state. Ignored on
 /// backends without `wgpu::Features::PIPELINE_CACHE` (such as WARP) and the web.
 ///
+/// On desktop targets (Linux, macOS, Windows), set `RUNE_PIPELINE_CACHE_DIR` to an absolute path
+/// to override the cache directory (for example, to ship a prebuilt cache in an appliance image),
+/// and set `RUNE_PIPELINE_CACHE_APP_ID` to a stable non-empty identifier to decouple the cache key
+/// from the canonicalized executable path. Cache files remain keyed on adapter/driver IDs,
+/// `pipeline_cache_uuid`, pointer width, crate version, and shader fingerprints. On Raspberry Pi 4
+/// / CM4 (`V3D 4.x`), Rune starts on the `Classic` shader and skips eager background pinned
+/// Vulkan pipeline builds; set `V3D_DEBUG=opt_compile_time` when generating a cold Mesa V3DV cache
+/// and ship `MESA_SHADER_CACHE_DIR` alongside `RUNE_PIPELINE_CACHE_DIR`.
+///
 /// # Example
 ///
 /// ```no_run

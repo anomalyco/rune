@@ -42,6 +42,18 @@ pub fn default_srgb_blend(format: rune_gpu::TextureFormat) -> bool {
     matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm)
 }
 
+/// Whether a newly created renderer starts on the lighter `Classic` uber shader instead of
+/// compiling Windfoil (`outline.wgsl`) up front.
+#[inline]
+pub(crate) fn starts_classic(device: &rune_gpu::Device) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    { let _ = device; true }
+    #[cfg(target_os = "linux")]
+    { let info = device.adapter_info(); vulkan_cache::is_slow_embedded_vulkan_adapter(info.backend, &info.name) }
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "linux")))]
+    { let _ = device; false }
+}
+
 impl Renderer {
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fn new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> WarmRenderer {
@@ -53,7 +65,7 @@ impl Renderer {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_new_warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<WarmRenderer, ShaderError> {
-        Self::try_create_warm(device, format, cfg!(any(target_os = "macos", target_os = "android")))
+        Self::try_create_warm(device, format, starts_classic(device))
     }
 
     pub fn try_create(
