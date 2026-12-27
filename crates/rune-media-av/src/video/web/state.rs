@@ -53,6 +53,11 @@ impl FrameUploadTracker {
         self.rvfc_supported
     }
 
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")), allow(dead_code))]
+    pub(super) fn has_uploaded(&self) -> bool {
+        self.uploaded_once
+    }
+
     /// Returns `Some(pts)` when the current video frame should be pushed to `NativeSurface` and
     /// uploaded to the GPU texture, or `None` when the cached texture is still up to date.
     pub(super) fn should_upload(&self, sample: FrameSample) -> Option<f64> {
@@ -83,6 +88,16 @@ impl FrameUploadTracker {
         self.last_uploaded_time = Some(sanitize_time(pts));
         self.uploaded_once = true;
     }
+}
+
+/// Whether pausing playback (`rate == 0.0`) should cancel a pending `requestVideoFrameCallback`.
+///
+/// Keeps a one-shot callback armed while the element is still waiting on its initial frame or an
+/// in-flight seek so the browser populates the video frame backing resource; once that single
+/// callback fires while paused, it clears its handle without re-arming.
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")), allow(dead_code))]
+pub(super) const fn should_cancel_rvfc_on_pause(has_uploaded: bool, seeking: bool) -> bool {
+    has_uploaded && !seeking
 }
 
 pub(super) fn sanitize_time(t: f64) -> f64 {

@@ -7,7 +7,7 @@ use super::Native;
 use super::custom::{DeferredCustomHooks, PendingAttach, create_for_custom};
 use super::element::{WebElement, WebSource, set_playback_rate, set_sink_id};
 #[cfg(feature = "web-video")]
-use super::state::FrameSample;
+use super::state::{FrameSample, should_cancel_rvfc_on_pause};
 use super::state::{
     HAVE_METADATA, WebMediaHost, effective_duration, item_from_dom, parse_metadata, sanitize_time,
 };
@@ -308,6 +308,8 @@ impl WebMediaHost for DomMediaHost<'_> {
         if el.is_live_stream() {
             return;
         }
+        #[cfg(feature = "web-video")]
+        el.arm_rvfc();
         let at = sanitize_time(at);
         if !exact
             && el.media.ready_state() >= HAVE_METADATA
@@ -337,7 +339,9 @@ impl WebMediaHost for DomMediaHost<'_> {
             el.play_gen.set(el.play_gen.get().wrapping_add(1));
             el.primed_play = false;
             #[cfg(feature = "web-video")]
-            el.cancel_rvfc();
+            if should_cancel_rvfc_on_pause(el.tracker.has_uploaded(), el.media.seeking()) {
+                el.cancel_rvfc();
+            }
             if !el.media.paused() {
                 el.media.pause().ok();
             }

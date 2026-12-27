@@ -403,9 +403,6 @@ mod dom {
             &JsValue::TRUE,
         )
         .ok();
-        js_sys::Reflect::set(media.as_ref(), &JsValue::from_str("srcObject"), &stream).map_err(
-            |_| ScreenCaptureError::Backend("couldn't bind MediaStream to <video>".into()),
-        )?;
 
         let detached = Rc::new(Cell::new(false));
         let rvfc_handle = Rc::new(Cell::new(None));
@@ -525,6 +522,14 @@ mod dom {
         };
 
         // Dropping `active` on error cleans up callbacks, listeners, `srcObject`, and tracks.
+        js_sys::Reflect::set(
+            active.media.as_ref(),
+            &JsValue::from_str("srcObject"),
+            &active.stream,
+        )
+        .map_err(|_| {
+            ScreenCaptureError::Backend("couldn't bind MediaStream to <video>".into())
+        })?;
         let play_promise = active.media.play().map_err(|err| {
             let msg = js_prop_str(&err, "message");
             ScreenCaptureError::Backend(format_dom_error(

@@ -273,6 +273,14 @@ impl WebElement {
             })
         });
 
+        // Arm a one-shot frame callback before binding `src` / `srcObject` (or handing the
+        // element to `Player::web_custom`) so Chrome populates the first frame's GPU backing
+        // resource even for a paused, detached `<video>` loaded from cache.
+        #[cfg(feature = "web-video")]
+        if let (Some(video), Some(cb)) = (&video, &rvfc_cb) {
+            arm_video_rvfc(video, cb, &rvfc_handle);
+        }
+
         #[cfg(feature = "web-video")]
         let mut live_stream = None;
         let object_url = match source {
@@ -283,6 +291,9 @@ impl WebElement {
             #[cfg(feature = "web-video")]
             WebSource::MediaStream(stream) => {
                 if let Err(err) = media_stream::bind_src_object(&media, &stream) {
+                    if let Some(video) = &video {
+                        cancel_video_rvfc(video, &rvfc_handle);
+                    }
                     detach_media_listeners(&media, events, &on_event, on_pip.as_ref());
                     return Err(err);
                 }
@@ -397,41 +408,15 @@ impl WebElement {
 
     #[cfg(feature = "web-video")]
     pub(super) fn arm_rvfc(&self) {
-        if self.rvfc_handle.get().is_some() {
-            return;
-        }
-        let (Some(video), Some(cb)) = (&self.video, &self.rvfc_cb) else {
-            return;
-        };
-        let Ok(func) = js_sys::Reflect::get(
-            video.as_ref(),
-            &JsValue::from_str("requestVideoFrameCallback"),
-        ) else {
-            return;
-        };
-        let Ok(func) = func.dyn_into::<js_sys::Function>() else {
-            return;
-        };
-        if let Ok(id) = func.call1(video.as_ref(), cb.as_ref())
-            && let Some(id) = id.as_f64()
-        {
-            self.rvfc_handle.set(Some(id as u32));
+        if let (Some(video), Some(cb)) = (&self.video, &self.rvfc_cb) {
+            arm_video_rvfc(video, cb, &self.rvfc_handle);
         }
     }
 
     #[cfg(feature = "web-video")]
     pub(super) fn cancel_rvfc(&self) {
-        let Some(id) = self.rvfc_handle.take() else {
-            return;
-        };
-        let Some(video) = &self.video else { return };
-        if let Ok(func) = js_sys::Reflect::get(
-            video.as_ref(),
-            &JsValue::from_str("cancelVideoFrameCallback"),
-        ) && let Ok(func) = func.dyn_into::<js_sys::Function>()
-        {
-            func.call1(video.as_ref(), &JsValue::from_f64(f64::from(id)))
-                .ok();
+        if let Some(video) = &self.video {
+            cancel_video_rvfc(video, &self.rvfc_handle);
         }
     }
 
@@ -570,6 +555,46 @@ pub(in crate::video) fn supports_sink_id() -> bool {
         return false;
     };
     js_sys::Reflect::get(&proto, &JsValue::from_str("setSinkId")).is_ok_and(|v| v.is_function())
+}
+
+#[cfg(feature = "web-video")]
+fn arm_video_rvfc(
+    video: &web_sys::HtmlVideoElement,
+    cb: &Closure<dyn FnMut(f64, JsValue)>,
+    handle: &Cell<Option<u32>>,
+) {
+    if handle.get().is_some() {
+        return;
+    }
+    let Ok(func) = js_sys::Reflect::get(
+        video.as_ref(),
+        &JsValue::from_str("requestVideoFrameCallback"),
+    ) else {
+        return;
+    };
+    let Ok(func) = func.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    if let Ok(id) = func.call1(video.as_ref(), cb.as_ref())
+        && let Some(id) = id.as_f64()
+    {
+        handle.set(Some(id as u32));
+    }
+}
+
+#[cfg(feature = "web-video")]
+fn cancel_video_rvfc(video: &web_sys::HtmlVideoElement, handle: &Cell<Option<u32>>) {
+    let Some(id) = handle.take() else {
+        return;
+    };
+    if let Ok(func) = js_sys::Reflect::get(
+        video.as_ref(),
+        &JsValue::from_str("cancelVideoFrameCallback"),
+    ) && let Ok(func) = func.dyn_into::<js_sys::Function>()
+    {
+        func.call1(video.as_ref(), &JsValue::from_f64(f64::from(id)))
+            .ok();
+    }
 }
 
 #[cfg(feature = "web-video")]

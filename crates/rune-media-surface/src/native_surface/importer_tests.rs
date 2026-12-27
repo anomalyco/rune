@@ -793,3 +793,72 @@ fn copy_slot_bytes_deduplicates_single_plane_and_counts_1x1_textures() {
     let uv = make(64, 32, rune_gpu::TextureFormat::Rg8Unorm);
     assert_eq!(pipeline::copy_slot_bytes(&[y, uv]), (128 * 64 + 64 * 32 * 2, 2));
 }
+
+#[test]
+fn keep_previous_import_preserves_last_good_frame_and_retries_next_frame() {
+    let mut _gpu_guard = None;
+    let (device, queue) = {
+        let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = rune_gpu::Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        let instance = rune_gpu::Instance::new(desc);
+        if let Ok(adapter) = rune_core::task::block_on(
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+        ) && let Ok(pair) =
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+        {
+            pair
+        } else {
+            let Some(gpu) = Gpu::headless_wgpu() else { return };
+            let pair = (gpu.device.clone(), gpu.queue.clone());
+            _gpu_guard = Some(gpu);
+            pair
+        }
+    };
+    let mut importer = SurfaceImporter::new(&device);
+    let surface = NativeSurface::new();
+
+    // 1. Initial copy failure with no cached frame records the error and caches nothing blank.
+    surface.push_bytes(bgra_frame(8, 6, [0, 0, 255, 255]), 1).unwrap();
+    let (frame1, _, rev1) = surface.latest_snapshot().expect("frame 1");
+    let no_back = "copyExternalImageToTexture failed: no back resource".to_owned();
+    let initial = importer
+        .apply_keep_previous_for_draw(&surface, &frame1, rev1, no_back.clone())
+        .expect("keep-previous draw fallback must not error");
+    assert!(initial.is_none(), "initial failure must not fabricate a blank cached frame");
+    assert_eq!(importer.cached_len(), 0);
+    assert_eq!(surface.last_error().as_deref(), Some(no_back.as_str()));
+
+    // 2. Retrying frame 1 succeeds, caches it, and clears last_error.
+    let landed1 = importer.import(&queue, &surface).unwrap().expect("frame 1 imported");
+    assert_eq!(landed1.frame_id(), 1);
+    assert_eq!(landed1.revision(), rev1);
+    assert_eq!(importer.cached_len(), 1);
+    assert_eq!(surface.last_error(), None);
+
+    // 3. Subsequent copy failure on frame 2 keeps frame 1 and its earlier revision on draw,
+    //    and returns Err on direct import without evicting the cached texture.
+    surface.push_bytes(bgra_frame(8, 6, [0, 255, 0, 255]), 2).unwrap();
+    let (frame2, mirrored2, rev2) = surface.latest_snapshot().expect("frame 2");
+    assert!(rev2 > rev1);
+    let (kept_frame_id, kept_rev) = importer
+        .apply_keep_previous_for_draw(&surface, &frame2, rev2, no_back.clone())
+        .unwrap()
+        .expect("draw fallback must keep last good cached frame");
+    assert_eq!(kept_frame_id, 1, "must keep frame 1 rather than frame 2");
+    assert_eq!(kept_rev, rev1, "must preserve frame 1 revision until frame 2 lands");
+    assert_eq!(importer.cached_len(), 1);
+    assert_eq!(surface.last_error().as_deref(), Some(no_back.as_str()));
+
+    let direct_err = importer
+        .apply_keep_previous_direct(&queue, &surface, &frame2, mirrored2, rev2, no_back.clone())
+        .unwrap_err();
+    assert_eq!(direct_err, no_back);
+    assert_eq!(importer.cached_len(), 1, "direct keep-previous error must not evict cache");
+
+    // 4. Next import retries frame 2 (not hitting frame 1's cache entry) and clears last_error.
+    let landed2 = importer.import(&queue, &surface).unwrap().expect("frame 2 imported");
+    assert_eq!(landed2.frame_id(), 2);
+    assert_eq!(landed2.revision(), rev2);
+    assert_eq!(surface.last_error(), None);
+}
