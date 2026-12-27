@@ -74,7 +74,8 @@ impl Finder {
         )
     }
 
-    /// Resolves `id` in a pre-commit [`types::OldTreeView`] without building a map.
+    /// Resolves `id` in a pre-commit [`types::OldTreeView`], checking `hint` in O(1) and lazily
+    /// indexing the undo journal on the first miss so replacing a long list stays linear.
     #[inline]
     #[doc(hidden)] pub fn find_old(
         &mut self,
@@ -82,7 +83,68 @@ impl Finder {
         hint: Option<usize>,
         id: NodeId,
     ) -> Option<usize> {
-        old.old_slot_by_id(id, hint)
+        if let Some(s) = hint
+            && old.old_node(s).is_some_and(|n| n.id == id)
+        {
+            return Some(s);
+        }
+        let undo = old.undo();
+        let undo_len = undo
+            .removed
+            .len()
+            .saturating_add(undo.updated_nodes.len())
+            .saturating_add(undo.parked_staged.len());
+        if !self.built {
+            if undo_len <= 8 {
+                return old.old_slot_by_id(id, None);
+            }
+            self.build_old_map(old, undo, undo_len);
+        } else {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                undo_len == self.old_len
+                    && (undo_len == 0 || std::ptr::from_ref(undo).addr() == self.old_ptr),
+                "Finder reused across distinct OldTreeView journals without reset()",
+            );
+        }
+        self.map.get(&id).copied()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_old_map(
+        &mut self,
+        old: &types::OldTreeView<'_>,
+        undo: &types::CommitUndo,
+        undo_len: usize,
+    ) {
+        self.map.clear();
+        let sparse = undo_len.saturating_mul(4).max(128);
+        if self.map.capacity() > sparse {
+            self.map.shrink_to(undo_len.max(64));
+        }
+        self.map.reserve(undo_len);
+        let slots = undo
+            .removed
+            .iter()
+            .map(|r| r.0)
+            .chain(undo.updated_nodes.iter().map(|u| u.0))
+            .chain(undo.parked_staged.iter().copied());
+        for s in slots {
+            if let Some(n) = old.old_node(s) {
+                self.map.entry(n.id).or_insert(s);
+                #[cfg(any(test, feature = "test-helpers"))]
+                { self.indexed += 1; }
+            }
+        }
+        self.built = true;
+        #[cfg(debug_assertions)]
+        {
+            self.old_ptr = std::ptr::from_ref(undo).addr();
+            self.old_len = undo_len;
+        }
+        #[cfg(any(test, feature = "test-helpers"))]
+        { self.builds += 1; }
     }
 
     #[inline]

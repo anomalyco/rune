@@ -257,6 +257,26 @@ fn apply_reuses_shared_old_finder_across_two_out_of_step_commits() {
 }
 
 #[test]
+fn replacing_long_list_indexes_old_finder_once() {
+    use crate::{col, el};
+    struct ListState { page: u32 }
+    fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
+        col().w_full().h_full().children((0..64u32).map(|k| {
+            el().key(format!("p{}-row-{k}", s.page)).w_full().h(12.0).fill(Color::WHITE)
+        }))
+    }
+    let mut rt = Runtime::new(ListState { page: 0 }, list_view, (300.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 120.0) {}
+
+    let before = rt.commit.apply_scratch.old_finder.map_builds();
+    rt.update(|s, _| s.page = 1);
+    rt.frame(1.0 / 120.0);
+    let after = rt.commit.apply_scratch.old_finder.map_builds();
+    assert_eq!(after - before, 1, "replacing 64 rows should build the undo lookup map once");
+}
+
+#[test]
 fn exit_delay_preserves_sizes_cold_alloc_memo_hold_layout_and_exit_slots() {
     use crate::{col, el};
     #[cfg(target_pointer_width = "64")]
