@@ -1,0 +1,1 @@
+- Web (`"Rune Platform"`): non-positive and non-finite font sizes (such as size-0 `U+202F` pads under `MarkdownStyle::inline_code_pad(0.0)`) now return zero-advance blank glyphs from `shape_with` without falling back to `14px` browser measurement, and `platform_face::image` / `rasterize_batch` return `None` for non-positive or non-finite sizes. (#11919)

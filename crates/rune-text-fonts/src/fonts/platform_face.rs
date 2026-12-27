@@ -205,6 +205,9 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
 /// A glyph's image at `size` device px, its pen `phase` px right of a whole pixel: `None` for
 /// one that draws nothing. Text is a coverage mask; colour (emoji) premultiplied RGBA.
 pub fn image(glyph: u32, size: f32, phase: f32) -> Option<Image> {
+    if !(size.is_finite() && size > 0.0) {
+        return None;
+    }
     let unit = UNITS.with_borrow(|u| u.get(glyph).cloned())?;
     let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
     let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase));
@@ -223,6 +226,9 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
     let resolved: Vec<Option<(String, Unit, f64)>> = UNITS.with_borrow(|u| {
         reqs.iter()
             .map(|&(glyph, size, phase)| {
+                if !(size.is_finite() && size > 0.0) {
+                    return None;
+                }
                 let unit = u.get(glyph)?.clone();
                 let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
                 Some((font, unit, f64::from(phase)))

@@ -902,3 +902,46 @@ fn ascii_fast_path_and_monotonic_cursor_handle_edges() {
     assert_eq!(cache.fonts[0].0.font.as_ptr(), font_ptr);
     assert_eq!(out, dup_glyphs);
 }
+
+#[test]
+fn non_positive_and_non_finite_sizes_emit_zero_advance_blanks_without_measuring() {
+    let pad = "\u{202F}\u{202F}";
+    let pad_graphemes = [0u32, "\u{202F}".len() as u32];
+    let blank = PlatformGlyph { id: BLANK, advance: 0.0, x_offset: 0.0 };
+    let cases: &[(&str, &[u32], &[u32], usize)] = &[
+        (pad, &[0], &pad_graphemes, 2),
+        ("abc", &[0], &[0, 1, 2], 3),
+        ("中文", &[0], &[0, "中".len() as u32], 2),
+        ("abcdefgh", &[3, 6], &[0, 1, 2, 3, 4, 5, 6, 7], 5),
+        ("AV To", &[0, 2, 2], &[0, 1, 2, 3, 4], 5),
+        ("abc", &[], &[0, 1, 2], 0),
+        ("abc", &[3], &[0, 1, 2], 0),
+    ];
+    let (mut cache, mut units, mut scratch) = (WidthCache::default(), Units::default(), ShapeScratch::default());
+
+    for size in [0.0_f32, -0.0, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for &(text, unit_starts, graphemes, expected_len) in cases {
+            let run = PlatformText { text, size, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: unit_starts, graphemes };
+            let mut out = Vec::new();
+            let mut store = DirectStore { cache: &mut cache, units: &mut units };
+            shape_with(&run, "ui-monospace, monospace", 0, &mut scratch, &mut store, |font, _, _| panic!("size {size:?} must not measure (got font {font:?})"), &mut out);
+            assert_eq!(out, vec![blank; expected_len], "size={size:?} text={text:?}");
+        }
+    }
+
+    // Multi-chunk `shape_with_families` at size 0 also emits zero-advance blanks without measuring.
+    let run = PlatformText { text: "ab", size: 0.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &[0, 1] };
+    let chunks = [(0..1, "sans-serif".to_owned()), (1..2, "ui-monospace, monospace".to_owned())];
+    let (mut out, mut store) = (Vec::new(), DirectStore { cache: &mut cache, units: &mut units });
+    shape_with_families(&run, "sans-serif", Some(&chunks), 0, &mut scratch, &mut store, |font, _, _, _| panic!("size-0 chunk must not measure (got font {font:?})"), &mut out);
+    assert_eq!(out, vec![blank, blank]);
+    assert_eq!((cache.entries, cache.total_prefixes, units.len()), (0, 0, 0));
+
+    // Positive sizes keep measuring and caching normally.
+    let pos_run = PlatformText { text: pad, size: 14.0, weight: 400.0, italic: false, rtl: false, language: Some("en"), units: &[0], graphemes: &pad_graphemes };
+    let (mut measured_font, mut pos_out) = (None, Vec::new());
+    let mut store = DirectStore { cache: &mut cache, units: &mut units };
+    shape_with(&pos_run, "ui-monospace, monospace", 0, &mut scratch, &mut store, |font, _, ends| { measured_font = Some(font.to_owned()); vec![2.1; ends.len()] }, &mut pos_out);
+    assert_eq!(measured_font.as_deref(), Some("400 14px ui-monospace, monospace"));
+    assert_eq!(pos_out, vec![PlatformGlyph { id: BLANK, advance: 2.1, x_offset: 0.0 }; 2]);
+}
