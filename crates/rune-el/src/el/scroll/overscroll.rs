@@ -150,5 +150,23 @@ impl El {
                 e.cold_mut().scroll_edges.always_bounce = next;
             }
         };
+        /// Keeps direct touch-scroll deceleration coast, elastic edge rebound, and touch
+        /// scroll-snap flings active when Reduce Motion is enabled, matching `UIScrollView` and
+        /// mirroring [`crate::ScrollFling::keep_under_reduced_motion`]. Defaults to `false` so
+        /// touch scrolling stops and snaps to the edge on release under Reduce Motion.
+        ///
+        /// Applies only to direct touch gestures on this viewport; decorative animations,
+        /// transitions, and programmatic scrolls remain instant under Reduce Motion.
+        [fn(e)] scroll_keep_under_reduced_motion / set_scroll_keep_under_reduced_motion(on: bool) => {
+            let cur = e.cold.scroll_edges.always_bounce;
+            let next = if on {
+                cur | ScrollEdges::KEEP_UNDER_REDUCED_MOTION
+            } else {
+                cur & !ScrollEdges::KEEP_UNDER_REDUCED_MOTION
+            };
+            if cur != next {
+                e.cold_mut().scroll_edges.always_bounce = next;
+            }
+        };
     }
 }

@@ -543,7 +543,8 @@ impl ScrollSpec {
     /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
     #[doc(hidden)] pub keyboard_dismiss: KeyboardDismissMode,
     /// Packed bitmask: bits `0..=1` allow bounce when content fits (`bit 0 = X`, `bit 1 = Y`,
-    /// `El::always_bounce*`); bits `4..=6` store the allowed drag-to-scroll `PointerKind` mask
+    /// `El::always_bounce*`); bit `2` keeps direct touch momentum/rebound under Reduce Motion
+    /// (`El::scroll_keep_under_reduced_motion`); bits `4..=6` store the allowed drag-to-scroll `PointerKind` mask
     /// XOR'd with `DRAG_KINDS_DEFAULT` (`Touch`) so `0` remains the default
     /// (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
     #[doc(hidden)] pub always_bounce: u8,
@@ -560,6 +561,8 @@ impl ScrollEdges {
     #[doc(hidden)] pub const ALWAYS_BOUNCE_Y: u8 = 1 << 1;
     /// Both axes bitmask for `always_bounce`.
     #[doc(hidden)] pub const ALWAYS_BOUNCE_BOTH: u8 = Self::ALWAYS_BOUNCE_X | Self::ALWAYS_BOUNCE_Y;
+    /// Bit in `always_bounce` keeping direct touch coast/rebound under Reduce Motion.
+    #[doc(hidden)] pub const KEEP_UNDER_REDUCED_MOTION: u8 = 1 << 2;
     /// Mouse bit for scroll-drag pointer kinds (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
     #[doc(hidden)] pub const DRAG_KIND_MOUSE: u8 = 1 << 0;
     /// Touch bit for scroll-drag pointer kinds (enabled by default).
@@ -600,6 +603,12 @@ impl ScrollEdges {
     #[doc(hidden)] pub const fn always_bounce(&self, horizontal: bool) -> bool {
         let bit = if horizontal { Self::ALWAYS_BOUNCE_X } else { Self::ALWAYS_BOUNCE_Y };
         (self.always_bounce & bit) != 0
+    }
+
+    /// Whether direct touch coast, rebound, and snap flings remain active under Reduce Motion.
+    #[inline]
+    #[doc(hidden)] pub const fn keep_under_reduced_motion(&self) -> bool {
+        (self.always_bounce & Self::KEEP_UNDER_REDUCED_MOTION) != 0
     }
 
     #[inline]

@@ -746,11 +746,11 @@ fn step_single_end(
     effects.push(TouchEffect::CancelHold);
     let velocity = match f.mode {
         Mode::Pan { origin: PanOrigin::Caught(boost), .. } if !cancelled => {
-            let release = clamp_touch_fling_velocity(f.vel.release_velocity(time));
+            let release = clamp_touch_fling_velocity(f.vel.touch_fling_velocity(time));
             apply_fling_boost(release, boost, time)
         }
         Mode::Pan { origin: PanOrigin::Pressed, .. } if !cancelled => {
-            clamp_touch_fling_velocity(f.vel.release_velocity(time))
+            clamp_touch_fling_velocity(f.vel.touch_fling_velocity(time))
         }
         _ => 0.0,
     };
