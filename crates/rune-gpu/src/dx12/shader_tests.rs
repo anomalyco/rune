@@ -95,7 +95,7 @@ fn rdef_guard_checks_sampler_index_buffers_and_srv_overlaps() {
     assert_eq!(dxbc_mod.try_resolve_precompiled("fs", &bindings, &[]), Some(windfoil.as_slice()));
     let wgsl_mod = Dx12ShaderModule::from_wgsl(None, "");
     assert!(matches!(
-        wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil), None, &crate::Dx12Compiler::Fxc),
+        wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil), None, &crate::Dx12Compiler::Fxc, false),
         Ok(std::borrow::Cow::Borrowed(b)) if b == windfoil.as_slice(),
     ));
 }
@@ -133,17 +133,17 @@ fn shader_ref_static_dxbc_borrows_without_cloning_and_preserves_public_layout() 
     assert_eq!(pre.as_ptr(), VALID.as_ptr());
     assert_eq!(pre.len(), VALID.len());
     assert!(matches!(
-        static_ref.resolve_bytecode("cs", ShaderStageKind::Compute, &bindings, &[], &crate::Dx12Compiler::Fxc),
+        static_ref.resolve_bytecode("cs", ShaderStageKind::Compute, &bindings, &[], &crate::Dx12Compiler::Fxc, false),
         Ok(std::borrow::Cow::Borrowed(b)) if b.as_ptr() == VALID.as_ptr() && b.len() == VALID.len()
     ));
     assert!(matches!(
-        static_ref.resolve_bytecode_with_precompiled("vs", ShaderStageKind::Vertex, &bindings, &[], None, None, &crate::Dx12Compiler::Fxc),
+        static_ref.resolve_bytecode_with_precompiled("vs", ShaderStageKind::Vertex, &bindings, &[], None, None, &crate::Dx12Compiler::Fxc, true),
         Ok(std::borrow::Cow::Borrowed(b)) if b.as_ptr() == VALID.as_ptr() && b.len() == VALID.len()
     ));
 
     let owned = Dx12ShaderModule::from_dxbc(Some("owned"), &VALID).expect("owned dxbc");
     assert!(matches!(
-        Dx12ShaderRef::Module(&owned).resolve_bytecode("vs", ShaderStageKind::Vertex, &bindings, &[], &crate::Dx12Compiler::Fxc),
+        Dx12ShaderRef::Module(&owned).resolve_bytecode("vs", ShaderStageKind::Vertex, &bindings, &[], &crate::Dx12Compiler::Fxc, false),
         Ok(std::borrow::Cow::Borrowed(b)) if b == VALID
     ));
 
@@ -158,4 +158,10 @@ fn shader_ref_static_dxbc_borrows_without_cloning_and_preserves_public_layout() 
         Dx12ShaderBinary::Dxbc(v) => assert!(v.is_empty()),
         Dx12ShaderBinary::Dxil(_) | Dx12ShaderBinary::Wgsl(_) => panic!("unexpected variant"),
     }
+}
+
+#[test]
+fn fxc_compile_flags_skips_optimization_only_on_software_adapters() {
+    assert_eq!(fxc_compile_flags(false), D3DCOMPILE_OPTIMIZATION_LEVEL3);
+    assert_eq!(fxc_compile_flags(true), D3DCOMPILE_SKIP_OPTIMIZATION);
 }

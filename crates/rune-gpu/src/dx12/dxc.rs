@@ -19,7 +19,10 @@ use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_FLAGS, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
-use crate::dx12::shader::{ShaderError, ShaderStageKind, compile_hlsl_fxc, validate_dxbc_container};
+use crate::dx12::shader::{
+    ShaderError, ShaderStageKind, compile_hlsl_fxc_with_flags, fxc_compile_flags,
+    validate_dxbc_container,
+};
 use crate::win_com::{DxWrapper, Guid, HResult, ID3DBlob, IUnknownVtbl};
 
 /// Win32 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` (`0x0000_0100`): searches the directory containing the
@@ -390,6 +393,7 @@ pub(crate) fn compile_hlsl_for_stage(
     entry_point: &str,
     stage: ShaderStageKind,
     compiler: &crate::Dx12Compiler,
+    is_software: bool,
 ) -> Result<Vec<u8>, ShaderError> {
     let picked;
     let effective = match compiler {
@@ -409,7 +413,12 @@ pub(crate) fn compile_hlsl_for_stage(
             Err(err) => return Err(err),
         }
     }
-    compile_hlsl_fxc(hlsl, entry_point, fxc_profile(stage))
+    compile_hlsl_fxc_with_flags(
+        hlsl,
+        entry_point,
+        fxc_profile(stage),
+        fxc_compile_flags(is_software),
+    )
 }
 
 #[cfg(test)]
