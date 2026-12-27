@@ -410,7 +410,8 @@ impl PaintBuildCoreExt for RuntimeCore {
                 && implicit_pose.is_none_or(|ip| ip.anc_moving);
             let opens_snap_layer = !screen_cancel && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
             let steps = pinh.snap_steps() || vre.is_some_and(|e| e.motion_snaps);
-            let rest = if snaps && animating && !steps {
+            let in_offset_rigid = self.paint.spatial.active_rigid_sid().is_some_and(|sid| self.paint.spatial.rigid.is_offset_scope(sid));
+            let rest = if snaps && animating && !steps && !in_offset_rigid {
                 match implicit_pose {
                     Some(ip) => {
                         let in_scroll = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh)).in_scroll;
@@ -460,7 +461,9 @@ impl PaintBuildCoreExt for RuntimeCore {
             let no_off_snap = vr.is_some_and(|r| r.no_offset_snap)
                 && can_snap && !is_flight && unscaled && pc_snap_layer == 0 && (cur_pinh_scale - 1.0).abs() <= 1e-5 && pc_anchor_eq;
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree, &self.motion, self.reduced_motion, i);
-            if !self_contained && !no_off_snap && can_snap && !is_flight
+            if in_offset_rigid && self.paint.spatial.is_owner_of_top(i) {
+                own_offset_snapped = true;
+            } else if !self_contained && !no_off_snap && can_snap && !is_flight
                 && unscaled
                 && pc_snap_layer == 0
                 && (cur_pinh_scale - 1.0).abs() <= 1e-5

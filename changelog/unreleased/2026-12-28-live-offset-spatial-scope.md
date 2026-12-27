@@ -1,0 +1,1 @@
+- Promote constant-size `live_offset` / `prop::OFFSET` subtrees (4+ nodes) into `SpatialKind::RigidTranslate` scopes, gliding with fractional offsets in outline-text modes and stepping whole pixels on direct drags or `.motion_snaps()` while leaving atlas-mask text glides on the per-phase path (#11598).
