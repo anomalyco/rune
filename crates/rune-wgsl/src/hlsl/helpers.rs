@@ -149,6 +149,13 @@ pub(super) fn assign_to_bin_op(op: AssignOp) -> BinOp {
     }
 }
 
+/// FXC miscompiles `-2147483648` to `0x7fffffff`; emit `(-2147483647 - 1)` instead.
+pub(super) const HLSL_I32_MIN: &str = "(-2147483647 - 1)";
+
+pub(super) fn format_hlsl_i32(v: i32) -> String {
+    if v == i32::MIN { HLSL_I32_MIN.to_owned() } else { v.to_string() }
+}
+
 pub(super) fn format_hlsl_f32(v: f64) -> String {
     if v.is_nan() {
         return "0.0".to_owned();

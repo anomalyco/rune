@@ -1,0 +1,1 @@
+- `rune-wgsl`: emit `(-2147483647 - 1)` instead of `-2147483648` for `i32::MIN` literals (`-2147483648`, `-0x80000000`) and specialized `i32` overrides in both the HLSL and MSL backends, preventing FXC from compiling `i32::MIN` to `0x7fffffff` on DX12 and preventing MSL from promoting `-2147483648` to 64-bit `long` (#12041).
