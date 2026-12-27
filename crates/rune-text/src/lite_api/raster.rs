@@ -1,7 +1,23 @@
 //! Rasterization mode, subpixel order, glyph effect, and Apple pipeline metadata types.
 
 pub use rune_paint::atlas::{note_dual_source, with_dual_source_for_test};
-pub use rune_text_types::raster::{ApplePipeline, GlyphEffect, SmoothingSupport};
+pub use rune_text_types::raster::{
+    ApplePipeline, GlyphEffect, MaskPlacement, SmoothingInk, SmoothingSupport,
+};
+
+/// Inert stub when `text-full` is disabled; always returns `None`.
+#[inline]
+pub fn smoothed_glyph(
+    _font_data: &[u8],
+    _font_index: u32,
+    _coords: &[i16],
+    _glyph: u16,
+    _ppem: f32,
+    _phase_x: f32,
+    _ink: SmoothingInk,
+) -> Option<(Vec<u8>, MaskPlacement)> {
+    None
+}
 
 #[doc(hidden)]
 pub mod coretext_match {

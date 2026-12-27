@@ -201,6 +201,67 @@ impl MeasuredLayout {
         }
         vec![([0.0, 0.0, self.size.0, self.size.1], self.size.1 * 0.8)]
     }
+
+    #[inline]
+    pub fn is_rtl(&self) -> bool {
+        false
+    }
+
+    pub fn move_visually(
+        &self,
+        _byte: usize,
+        _affinity: rune_core::Affinity,
+        _right: bool,
+        _word: bool,
+    ) -> Option<(usize, rune_core::Affinity)> {
+        None
+    }
+
+    pub fn glyph_runs(&self) -> impl Iterator<Item = MeasuredGlyphRun<'_>> + '_ {
+        std::iter::empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeasuredGlyph {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub advance: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredGlyphRun<'a> {
+    font: &'a crate::FontBlob,
+}
+
+impl<'a> MeasuredGlyphRun<'a> {
+    #[inline]
+    pub fn line(self) -> usize { 0 }
+    #[inline]
+    pub fn font(self) -> &'a crate::FontBlob { self.font }
+    #[inline]
+    pub fn font_data(self) -> &'a [u8] { &[] }
+    #[inline]
+    pub fn font_index(self) -> u32 { 0 }
+    #[inline]
+    pub fn font_size(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn normalized_coords(self) -> &'a [i16] { &[] }
+    #[inline]
+    pub fn text_range(self) -> Range<usize> { 0..0 }
+    #[inline]
+    pub fn offset(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn baseline(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn advance(self) -> f32 { 0.0 }
+    #[inline]
+    pub fn is_rtl(self) -> bool { false }
+    #[inline]
+    pub fn glyphs(self) -> impl Iterator<Item = MeasuredGlyph> + 'a {
+        std::iter::empty()
+    }
 }
 
 pub fn layout(
@@ -226,6 +287,18 @@ pub fn layout_styled(
     text: &str,
     spans: &[Span],
     span_styles: &[SpanStyle],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> MeasuredLayout {
+    layout_styled_no_wrap(text, spans, span_styles, &[], style, max_width, options)
+}
+
+pub fn layout_styled_no_wrap(
+    text: &str,
+    spans: &[Span],
+    span_styles: &[SpanStyle],
+    _no_wrap_ranges: &[Range<usize>],
     style: TextStyle,
     max_width: Option<f32>,
     options: RichLayoutOptions,

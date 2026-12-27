@@ -587,3 +587,48 @@ impl SubpixelOrder {
         }
     }
 }
+
+/// The bucket (`q * 4`, `0..=4`) of a linear-sRGB colour: Rec. 709 luminance rounded to quarters,
+/// half away from zero. Alpha and the background play no part.
+#[doc(hidden)]
+#[inline]
+pub fn luminance_bucket([r, g, b]: [f64; 3]) -> u8 {
+    let y = b.mul_add(0.0722, r.mul_add(0.2126, g * 0.7152));
+    (y * 4.0).round().clamp(0.0, 4.0) as u8
+}
+
+/// How heavily macOS font smoothing thickens glyphs of one text colour.
+///
+/// Glyphs whose [`SmoothingInk`] values are equal share a mask at the same font, size, and
+/// subpixel phase, so this can be stored directly in a glyph atlas key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SmoothingInk(u8);
+
+impl SmoothingInk {
+    /// Returns the smoothing luminance bucket for a linear-sRGB `color`. Alpha is ignored.
+    #[inline]
+    pub fn of(color: rune_core::color::Color) -> Self {
+        Self(luminance_bucket([color.r, color.g, color.b].map(f64::from)))
+    }
+
+    /// Raw luminance bucket (`0..=4`).
+    #[doc(hidden)]
+    #[inline]
+    pub const fn bucket(self) -> u8 {
+        self.0
+    }
+}
+
+/// Tight integer bounding box of a rasterized glyph coverage mask in device pixels, relative to
+/// the glyph's pen origin on the baseline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MaskPlacement {
+    /// Horizontal offset in device pixels from the floored pen x to the mask's left edge.
+    pub left: i32,
+    /// Vertical offset in device pixels above the baseline to the mask's top edge.
+    pub top: i32,
+    /// Mask width in device pixels (row stride of the returned 8-bit alpha buffer).
+    pub width: u32,
+    /// Mask height in device pixels.
+    pub height: u32,
+}
