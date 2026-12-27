@@ -734,7 +734,7 @@ impl RuntimeCore {
         }
     }
 
-    fn recycle_action_vec(&mut self, mut buf: Vec<Queued>) {
+    pub(crate) fn recycle_action_vec(&mut self, mut buf: Vec<Queued>) {
         buf.clear();
         if buf.capacity() == 0 {
             return;

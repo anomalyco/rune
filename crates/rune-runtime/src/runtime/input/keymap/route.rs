@@ -252,7 +252,7 @@ impl RuntimeCore {
         sub.by_keys = true;
         sub.clock = one.clock;
         let app_first = self.kbd.focus.path().is_none();
-        let prev_visual = sub.replace_input_visual(self.focused_input_visual_for(None));
+        let visual_guard = crate::Tx::scope_input_visual(self.focused_input_visual_for(None));
         let outcome = if from_window_fallback {
             self.route_key_after_window_fallback(app, &bk.ev, false, &mut sub, app_first)
         } else {
@@ -261,7 +261,7 @@ impl RuntimeCore {
             let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
             self.route_key_after_keymap(app, &bk.ev, false, &mut sub, layer_scope, shown, app_first)
         };
-        sub.replace_input_visual(prev_visual);
+        drop(visual_guard);
         if outcome.consumed() {
             fold_handler_tx(one, sub, *first);
             *first = false;
@@ -346,7 +346,7 @@ impl RuntimeCore {
         sub.input_time = one.input_time;
         sub.clock = one.clock;
         let fresh_layer = self.active_layer_scope();
-        let prev_visual = sub.replace_input_visual(self.focused_input_visual_for(None));
+        let visual_guard = crate::Tx::scope_input_visual(self.focused_input_visual_for(None));
         let mut tried_actions = TriedKeymapHandlers::new();
         let outcome = if try_keymap
             && let Some(o) = self.route_keymap_idle(
@@ -375,7 +375,7 @@ impl RuntimeCore {
                 &mut tried_actions,
             )
         };
-        sub.replace_input_visual(prev_visual);
+        drop(visual_guard);
         if outcome.consumed() {
             fold_handler_tx(one, sub, *first);
             *first = false;

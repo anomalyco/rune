@@ -189,3 +189,29 @@ fn action_queue_recycle_preserves_capacity_and_caps_at_64() {
     assert!(rt.core().frame.queue.is_empty());
     assert!(rt.core().frame.queue.capacity() <= 64, "recycled queue capacity must cap at 64");
 }
+
+#[test]
+fn action_queue_preserves_capacity_across_timer_catch_up_and_prequeued_input() {
+    use super::Action;
+    use crate::{Cx, El, Env, Runtime, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().size(40.0, 40.0) }
+    let mut rt = Runtime::new((), view, (40.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.core_mut().frame.queue.push(Action::Blur);
+    let cap0 = rt.core().frame.queue.capacity();
+    assert!(cap0 > 0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().frame.queue.capacity(), cap0);
+
+    // Schedule an intermediate timer wake and pre-queue input before advancing past it.
+    rt.update(|_, tx| tx.wake_after(std::time::Duration::from_millis(5)));
+    rt.core_mut().frame.queue.push(Action::Blur);
+    rt.frame(0.02);
+    assert!(rt.core().frame.queue.is_empty());
+    assert!(
+        rt.core().frame.queue.capacity() >= cap0,
+        "timer catch-up must retain pre-queued ActionQueue capacity",
+    );
+}

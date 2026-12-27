@@ -167,7 +167,7 @@ impl TxCold {
             wheel_forward_event, wheel_forward_curve, wheel_forward_keep_handler,
             link_rect, shortcut_activation_token,
             // Read-only context snapshots populated by dispatch / transaction construction.
-            app_drag_pointer: _, input_visual: _, virtual_selection: _, keymap_snapshot: _,
+            app_drag_pointer: _, virtual_selection: _, keymap_snapshot: _,
             retained_only, copy_writes,
         } = local;
         drop_op_set.is_none()

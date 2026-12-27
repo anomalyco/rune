@@ -71,11 +71,11 @@ impl RuntimeCore {
         commands: &crate::edit::KeyCommands,
         one: &mut Tx,
     ) -> input::KeyOutcome {
-        let prev_visual = one.replace_input_visual(self.focused_input_visual_for(None));
+        let visual_guard = crate::Tx::scope_input_visual(self.focused_input_visual_for(None));
         let before_period = self.edit.pending_period_space;
         let outcome = self.route_key_inner(app, ev, repeat, commands, one);
         smart_period::clear_if_unconsumed(&mut self.edit.pending_period_space, before_period);
-        one.replace_input_visual(prev_visual);
+        drop(visual_guard);
         outcome
     }
 
@@ -577,9 +577,9 @@ impl RuntimeCore {
                 (before, self.focused_input_visual_for(None))
             }
         };
-        let prev_visual = one.replace_input_visual(visual);
+        let visual_guard = crate::Tx::scope_input_visual(visual);
         let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
-            let Some(edit) = access(app.states()) else { one.replace_input_visual(prev_visual); return false; };
+            let Some(edit) = access(app.states()) else { return false; };
             let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
             let saved = selection::click::SavedEditOverrides::apply(edit, overrides);
             let guard = selection::click::StateOverrideGuard::new(app, access, saved);
@@ -587,7 +587,7 @@ impl RuntimeCore {
         } else {
             Tx::took(f(app.states(), ev, one), one)
         };
-        one.replace_input_visual(prev_visual);
+        drop(visual_guard);
         if !took {
             return false;
         }
