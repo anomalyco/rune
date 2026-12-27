@@ -13,10 +13,12 @@ use winit::platform::windows::{
 
 use super::{
     PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PromotedSource, RawPenInfo, RawTouchInfo,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, POINTER_DEVICE_PRODUCT_STRING_MAX,
+    POINTER_DEVICE_TYPE_TOUCH, PointerDeviceInfo, PromotedSource, RawPenInfo, RawTouchInfo,
     SystemTouchMetrics, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE, classify_extra_info,
-    current_touch_telemetry, has_touch_digitizer, is_tablet_posture, is_tablet_setting_change_area,
-    pen_info_to_telemetry, touch_info_to_telemetry,
+    current_touch_telemetry, has_only_virtual_touch_devices, has_touch_digitizer,
+    is_tablet_posture, is_tablet_posture_with_devices, is_tablet_setting_change_area,
+    is_virtual_digitizer_product, pen_info_to_telemetry, touch_info_to_telemetry,
 };
 use crate::runtime::PrimaryPointer;
 use crate::{Cx, El, Env, Runtime, col, el, text};
@@ -89,6 +91,103 @@ fn system_touch_metrics_classify_digitizer_and_tablet_posture() {
     };
     assert!(has_touch_digitizer(touch_only_kiosk));
     assert!(is_tablet_posture(touch_only_kiosk));
+}
+
+fn pointer_device(pointer_device_type: i32, product: &str) -> PointerDeviceInfo {
+    let mut product_string = [0u16; POINTER_DEVICE_PRODUCT_STRING_MAX];
+    for (dst, unit) in product_string.iter_mut().zip(product.encode_utf16()) {
+        *dst = unit;
+    }
+    PointerDeviceInfo {
+        pointer_device_type,
+        max_active_contacts: 2,
+        product_string,
+        ..PointerDeviceInfo::default()
+    }
+}
+
+#[test]
+fn virtual_digitizer_product_matches_nt_and_win32_paths_case_insensitively() {
+    for name in [
+        r"\??\VIRTUAL_DIGITIZER",
+        r"\??\virtual_digitizer",
+        r"\??\Virtual_Digitizer",
+        r"\\?\VIRTUAL_DIGITIZER",
+        r"\\?\virtual_digitizer",
+    ] {
+        let dev = pointer_device(POINTER_DEVICE_TYPE_TOUCH, name);
+        assert!(is_virtual_digitizer_product(&dev.product_string), "{name}");
+    }
+
+    // Trailing bytes after the first NUL terminator are ignored.
+    let mut with_trailing = pointer_device(POINTER_DEVICE_TYPE_TOUCH, r"\??\VIRTUAL_DIGITIZER");
+    with_trailing.product_string[30] = b'X' as u16;
+    assert!(is_virtual_digitizer_product(&with_trailing.product_string));
+
+    for name in [
+        "",
+        "HID-compliant touch screen",
+        r"\\?\HID#VID_04F3&PID_2A10#0",
+        r"\??\VIRTUAL_DIGITIZER_EXTRA",
+        "VIRTUAL_DIGITIZER",
+    ] {
+        let dev = pointer_device(POINTER_DEVICE_TYPE_TOUCH, name);
+        assert!(!is_virtual_digitizer_product(&dev.product_string), "{name}");
+    }
+
+    // Unterminated full buffer is handled without panicking.
+    let full = [b'A' as u16; POINTER_DEVICE_PRODUCT_STRING_MAX];
+    assert!(!is_virtual_digitizer_product(&full));
+}
+
+#[test]
+fn tablet_posture_ignores_injection_only_virtual_digitizers() {
+    const POINTER_DEVICE_TYPE_INTEGRATED_PEN: i32 = 1;
+    const POINTER_DEVICE_TYPE_TOUCH_PAD: i32 = 4;
+
+    // Desktop PC with a mouse and an active touch-injection companion (SM_DIGITIZER = 0xC1,
+    // SM_MAXIMUMTOUCHES = 2, SM_CONVERTIBLESLATEMODE = 0).
+    let injected_desktop = SystemTouchMetrics {
+        max_touches: 2,
+        digitizer: NID_READY | NID_MULTI_INPUT | NID_INTEGRATED_TOUCH,
+        slate_mode: 0,
+        mouse_present: 1,
+    };
+    assert!(is_tablet_posture(injected_desktop));
+
+    let nt_virtual = pointer_device(POINTER_DEVICE_TYPE_TOUCH, r"\??\VIRTUAL_DIGITIZER");
+    let win32_virtual = pointer_device(POINTER_DEVICE_TYPE_TOUCH, r"\\?\virtual_digitizer");
+    let real_touch = pointer_device(POINTER_DEVICE_TYPE_TOUCH, r"\\?\HID#VID_045E&PID_0C1A#0");
+    let unnamed_panel = pointer_device(POINTER_DEVICE_TYPE_TOUCH, "");
+    let pen = pointer_device(POINTER_DEVICE_TYPE_INTEGRATED_PEN, "Surface Pen");
+    let touchpad = pointer_device(POINTER_DEVICE_TYPE_TOUCH_PAD, "Precision Touchpad");
+
+    assert!(has_only_virtual_touch_devices(&[nt_virtual]));
+    assert!(has_only_virtual_touch_devices(&[nt_virtual, win32_virtual, pen, touchpad]));
+    assert!(!is_tablet_posture_with_devices(injected_desktop, Some(&[nt_virtual])));
+    assert!(!is_tablet_posture_with_devices(
+        injected_desktop,
+        Some(&[nt_virtual, win32_virtual, pen]),
+    ));
+
+    // Real hardware and unnamed (iProduct == 0) touch panels remain in tablet posture.
+    assert!(!has_only_virtual_touch_devices(&[nt_virtual, real_touch]));
+    assert!(is_tablet_posture_with_devices(injected_desktop, Some(&[nt_virtual, real_touch])));
+    assert!(!has_only_virtual_touch_devices(&[unnamed_panel]));
+    assert!(is_tablet_posture_with_devices(injected_desktop, Some(&[unnamed_panel])));
+    assert!(is_tablet_posture_with_devices(injected_desktop, Some(&[nt_virtual, unnamed_panel])));
+
+    // Unavailable API, empty device list, or non-touch-only list preserves the metrics result.
+    assert!(!has_only_virtual_touch_devices(&[]));
+    assert!(!has_only_virtual_touch_devices(&[pen, touchpad]));
+    assert!(is_tablet_posture_with_devices(injected_desktop, None));
+    assert!(is_tablet_posture_with_devices(injected_desktop, Some(&[])));
+    assert!(is_tablet_posture_with_devices(injected_desktop, Some(&[pen, touchpad])));
+
+    // Non-tablet metrics short-circuit to false even with real touch hardware attached.
+    let clamshell = SystemTouchMetrics { slate_mode: 1, ..injected_desktop };
+    assert!(!is_tablet_posture_with_devices(clamshell, Some(&[real_touch])));
+    assert!(!is_tablet_posture_with_devices(clamshell, None));
 }
 
 #[test]

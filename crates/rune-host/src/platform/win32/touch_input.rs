@@ -60,9 +60,161 @@ static TABLET_SETTING_GEN: AtomicU64 = AtomicU64::new(0);
     }
 }
 
+/// Maximum UTF-16 code units in Win32 `POINTER_DEVICE_INFO::productString` (`winuser.h`).
+#[doc(hidden)] pub const POINTER_DEVICE_PRODUCT_STRING_MAX: usize = 520;
+
+/// Win32 `POINTER_DEVICE_TYPE_TOUCH` (`winuser.h`).
+#[doc(hidden)] pub const POINTER_DEVICE_TYPE_TOUCH: i32 = 3;
+
+/// ABI-matched mirror of Win32 `POINTER_DEVICE_INFO` (`winuser.h`) for `GetPointerDevices`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct PointerDeviceInfo {
+    pub display_orientation: u32,
+    pub device: *mut std::ffi::c_void,
+    pub pointer_device_type: i32,
+    pub monitor: *mut std::ffi::c_void,
+    pub starting_cursor_id: u32,
+    pub max_active_contacts: u16,
+    pub product_string: [u16; POINTER_DEVICE_PRODUCT_STRING_MAX],
+}
+
+impl Default for PointerDeviceInfo {
+    fn default() -> Self {
+        Self {
+            display_orientation: 0,
+            device: std::ptr::null_mut(),
+            pointer_device_type: 0,
+            monitor: std::ptr::null_mut(),
+            starting_cursor_id: 0,
+            max_active_contacts: 0,
+            product_string: [0; POINTER_DEVICE_PRODUCT_STRING_MAX],
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<PointerDeviceInfo>() == 1080);
+    assert!(std::mem::align_of::<PointerDeviceInfo>() == 8);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, display_orientation) == 0);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, device) == 8);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, pointer_device_type) == 16);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, monitor) == 24);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, starting_cursor_id) == 32);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, max_active_contacts) == 36);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, product_string) == 38);
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(std::mem::size_of::<PointerDeviceInfo>() == 1064);
+    assert!(std::mem::align_of::<PointerDeviceInfo>() == 4);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, display_orientation) == 0);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, device) == 4);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, pointer_device_type) == 8);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, monitor) == 12);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, starting_cursor_id) == 16);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, max_active_contacts) == 20);
+    assert!(std::mem::offset_of!(PointerDeviceInfo, product_string) == 22);
+};
+
+fn utf16_eq_ignore_ascii_case(units: &[u16], ascii: &[u8]) -> bool {
+    units.len() == ascii.len()
+        && units
+            .iter()
+            .zip(ascii)
+            .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+}
+
+/// Whether a NUL-terminated UTF-16 `POINTER_DEVICE_INFO::productString` names Windows'
+/// injection-only virtual digitizer (`\??\VIRTUAL_DIGITIZER` or `\\?\VIRTUAL_DIGITIZER`,
+/// ASCII case-insensitive). Empty product strings (`iProduct == 0` panels) return `false`.
+#[doc(hidden)] pub fn is_virtual_digitizer_product(product_utf16: &[u16]) -> bool {
+    let end = product_utf16.iter().position(|&u| u == 0).unwrap_or(product_utf16.len());
+    let units = &product_utf16[..end];
+    utf16_eq_ignore_ascii_case(units, br"\??\VIRTUAL_DIGITIZER")
+        || utf16_eq_ignore_ascii_case(units, br"\\?\VIRTUAL_DIGITIZER")
+}
+
+/// Whether `devices` reports at least one `POINTER_DEVICE_TYPE_TOUCH` entry and every such entry
+/// is an injection-only virtual digitizer.
+#[doc(hidden)] pub fn has_only_virtual_touch_devices(devices: &[PointerDeviceInfo]) -> bool {
+    let mut saw_touch = false;
+    for device in devices {
+        if device.pointer_device_type != POINTER_DEVICE_TYPE_TOUCH {
+            continue;
+        }
+        saw_touch = true;
+        if !is_virtual_digitizer_product(&device.product_string) {
+            return false;
+        }
+    }
+    saw_touch
+}
+
+/// Evaluates tablet posture using `GetSystemMetrics` and, when available, `GetPointerDevices`.
+///
+/// Short-circuits to `false` when `!is_tablet_posture(m)`. When `devices` is `None` (the API is
+/// unavailable or failed) or lists no touch devices, the metrics result is preserved.
+#[doc(hidden)] pub fn is_tablet_posture_with_devices(
+    m: SystemTouchMetrics,
+    devices: Option<&[PointerDeviceInfo]>,
+) -> bool {
+    if !is_tablet_posture(m) {
+        return false;
+    }
+    !devices.is_some_and(has_only_virtual_touch_devices)
+}
+
+/// Queries `user32!GetPointerDevices` dynamically, returning `None` if unavailable or on failure.
+fn query_pointer_devices() -> Option<Vec<PointerDeviceInfo>> {
+    type GetPointerDevicesFn =
+        unsafe extern "system" fn(*mut u32, *mut PointerDeviceInfo) -> i32;
+    const MAX_POINTER_DEVICES: u32 = 1024;
+    static FN: OnceLock<Option<GetPointerDevicesFn>> = OnceLock::new();
+    let f = (*FN.get_or_init(|| {
+        load_user32_proc(c"GetPointerDevices").map(|p| {
+            // SAFETY: `GetPointerDevices` has signature
+            // `BOOL GetPointerDevices(UINT32 *, POINTER_DEVICE_INFO *)`.
+            unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetPointerDevicesFn>(p)
+            }
+        })
+    }))?;
+    let mut count: u32 = 0;
+    // SAFETY: `count` is a valid, aligned out-parameter and a null buffer queries only the count.
+    let count_ok = unsafe { f(&mut count, std::ptr::null_mut()) };
+    if count_ok == 0 || count > MAX_POINTER_DEVICES {
+        return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let mut devices = vec![PointerDeviceInfo::default(); count as usize];
+    // SAFETY: `count` equals `devices.len()`, and `devices` provides writable, aligned storage
+    // for `count` `POINTER_DEVICE_INFO` entries.
+    let read_ok = unsafe { f(&mut count, devices.as_mut_ptr()) };
+    if read_ok == 0 {
+        return None;
+    }
+    devices.truncate(count as usize);
+    Some(devices)
+}
+
 /// Whether the live Windows host is currently in a touch-first tablet posture.
+///
+/// Injection-only virtual digitizers (registered by remote-desktop, streaming, or emulation tools)
+/// make `GetSystemMetrics` report ready touch hardware on non-touch desktops, so they are filtered
+/// out via `GetPointerDevices` when the metrics indicate tablet posture. Live `WM_POINTER*` input
+/// still switches the active pointer modality directly.
 #[doc(hidden)] pub fn system_tablet_mode() -> bool {
-    is_tablet_posture(read_system_metrics())
+    let metrics = read_system_metrics();
+    if !is_tablet_posture(metrics) {
+        return false;
+    }
+    let devices = query_pointer_devices();
+    is_tablet_posture_with_devices(metrics, devices.as_deref())
 }
 
 /// Current `WM_SETTINGCHANGE` generation for tablet/slate-mode transitions.
