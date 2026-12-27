@@ -23,9 +23,14 @@ use super::abi::{
 };
 use super::guard::ScopedHandle;
 use super::{
-    HeifError, checked_handle_dims, checked_plane_len, copy_strided_rgb_to_rgba, copy_strided_rgba,
+    HeifError, checked_handle_dims, checked_plane_len, checked_rgba_bytes_with,
+    copy_rgb_rows_to_rgba, copy_rgba_rows,
 };
 use crate::{ColorGamut, ImageLimits, icc};
+
+#[cfg(test)]
+#[path = "codec_tests.rs"]
+mod tests;
 
 /// Decodes the primary still image of a HEIF/HEIC container into straight-alpha RGBA8 under `limits`.
 pub(super) fn decode_heif(
@@ -163,29 +168,67 @@ pub(super) fn decode_heif(
     let (w, h, _total_bytes) = checked_handle_dims(dec_w, dec_h, limits)?;
 
     let mut raw_stride: c_int = 0;
-    // SAFETY: `*img.get()` is live and `&mut raw_stride` is valid writable storage.
-    let plane_ptr =
-        unsafe { (lib.image_get_plane_readonly)(*img.get(), HEIF_CHANNEL_INTERLEAVED, &mut raw_stride) };
+    // SAFETY: `*img.get()` is live and `&raw mut raw_stride` is valid writable storage.
+    let plane_ptr = unsafe {
+        (lib.image_get_plane_readonly)(*img.get(), HEIF_CHANNEL_INTERLEAVED, &raw mut raw_stride)
+    };
     if plane_ptr.is_null() || raw_stride <= 0 {
         return Err(HeifError::DecodeFailed("missing interleaved RGB/RGBA plane".into()));
     }
     let stride = raw_stride as usize;
-    let bpp = if has_alpha { 4usize } else { 3usize };
-    let (_row_bytes, plane_len) = checked_plane_len(w, h, stride, bpp)?;
 
     // SAFETY: `plane_ptr` is non-null, belongs to `*img.get()` (alive until `img` drops), and
-    // `libheif` backs every row `0..h` with `stride >= width * bpp` readable bytes, so
-    // `(h - 1) * stride + width * bpp` bytes are valid to read.
-    let plane = unsafe { std::slice::from_raw_parts(plane_ptr, plane_len) };
-
-    let mut rgba = if has_alpha {
-        copy_strided_rgba(plane, w, h, stride, premultiplied, limits)?
-    } else {
-        copy_strided_rgb_to_rgba(plane, w, h, stride, limits)?
+    // `libheif` initializes the active `0..w * bpp` bytes of every row `0..h` at stride `stride`
+    // (inter-row padding is never sliced).
+    let mut rgba = unsafe {
+        copy_strided_plane_ptr(plane_ptr, w, h, stride, has_alpha, premultiplied, limits)?
     };
 
     let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp_gamut, &mut rgba);
     Ok((w, h, rgba, gamut))
+}
+
+/// Unpacks a strided interleaved RGB8 or RGBA8 plane from `plane_ptr` into tightly packed
+/// straight-alpha RGBA8 under `limits`, slicing each row `0..h` individually so uninitialized
+/// inter-row stride padding is never turned into a `&[u8]`.
+///
+/// # Safety
+/// - `plane_ptr` must be valid for reads of `width * bpp` initialized bytes at
+///   `plane_ptr.add(row * stride)` for every `row in 0..height`, where `bpp` is `4` when
+///   `has_alpha` is `true` and `3` otherwise.
+/// - The backing plane memory must not be mutated for the duration of this call.
+pub(super) unsafe fn copy_strided_plane_ptr(
+    plane_ptr: *const u8,
+    width: u32,
+    height: u32,
+    stride: usize,
+    has_alpha: bool,
+    premultiplied: bool,
+    limits: ImageLimits,
+) -> Result<Vec<u8>, HeifError> {
+    if plane_ptr.is_null() {
+        return Err(HeifError::DecodeFailed("missing interleaved RGB/RGBA plane".into()));
+    }
+    let (w, h, _total_bytes) = checked_rgba_bytes_with(width, height, limits)?;
+    let bpp = if has_alpha { 4usize } else { 3usize };
+    let (row_bytes, plane_len) = checked_plane_len(w, h, stride, bpp)?;
+    if plane_ptr.addr().checked_add(plane_len).is_none() {
+        return Err(HeifError::InvalidInput("plane pointer address overflow".into()));
+    }
+
+    // SAFETY: Caller guarantees `plane_ptr` is non-null, immutable for this call, and has
+    // `row_bytes` initialized bytes at `plane_ptr.add(row * stride)` for every `row in 0..h`.
+    // `checked_plane_len` verified `row * stride + row_bytes <= plane_len <= isize::MAX`, and
+    // `plane_ptr.addr().checked_add(plane_len)` verified no address wraparound; inter-row
+    // stride padding is never sliced.
+    let row_at =
+        |row: usize| unsafe { std::slice::from_raw_parts(plane_ptr.add(row * stride), row_bytes) };
+
+    if has_alpha {
+        copy_rgba_rows(w, h, premultiplied, limits, row_at)
+    } else {
+        copy_rgb_rows_to_rgba(w, h, limits, row_at)
+    }
 }
 
 /// Reads optional embedded ICC (`rICC`/`prof`) or `nclx` colour metadata from `handle`.

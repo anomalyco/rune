@@ -182,7 +182,8 @@ pub(crate) fn checked_handle_dims(
 }
 
 /// Computes the exact minimum readable byte span `(height - 1) * stride + row_bytes` for a
-/// strided interleaved plane with `bpp` bytes per pixel.
+/// strided interleaved plane with `bpp` bytes per pixel, ensuring both `stride` and the span fit
+/// within `isize::MAX` for safe pointer arithmetic.
 #[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
 pub(crate) fn checked_plane_len(
     width: u32,
@@ -197,6 +198,9 @@ pub(crate) fn checked_plane_len(
     if stride < row_bytes {
         return Err(HeifError::InvalidInput("plane stride smaller than row width".into()));
     }
+    if stride > isize::MAX as usize {
+        return Err(HeifError::InvalidInput("plane byte length overflow".into()));
+    }
     let rows = usize::try_from(height)
         .ok()
         .filter(|&h| h > 0)
@@ -204,32 +208,35 @@ pub(crate) fn checked_plane_len(
     let plane_len = (rows - 1)
         .checked_mul(stride)
         .and_then(|n| n.checked_add(row_bytes))
+        .filter(|&n| n <= isize::MAX as usize)
         .ok_or_else(|| HeifError::InvalidInput("plane byte length overflow".into()))?;
     Ok((row_bytes, plane_len))
 }
 
-/// Copies a strided RGBA8 plane into a tightly packed straight-alpha RGBA8 buffer under `limits`.
+/// Copies `height` active RGBA8 rows (each `width * 4` bytes) into a tightly packed straight-alpha
+/// RGBA8 buffer under `limits`.
+///
+/// Callers supply each row slice individually so inter-row FFI stride padding is never sliced.
 #[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
-pub(crate) fn copy_strided_rgba(
-    src: &[u8],
+pub(crate) fn copy_rgba_rows<'a>(
     width: u32,
     height: u32,
-    stride: usize,
     premultiplied: bool,
     limits: ImageLimits,
+    mut row_at: impl FnMut(usize) -> &'a [u8],
 ) -> Result<Vec<u8>, HeifError> {
     let (w, h, total_bytes) = checked_rgba_bytes_with(width, height, limits)?;
-    let (row_bytes, needed) = checked_plane_len(w, h, stride, 4)?;
-    if src.len() < needed {
-        return Err(HeifError::InvalidInput("truncated RGBA plane buffer".into()));
-    }
+    let row_bytes = (w as usize) * 4;
     let mut out = Vec::new();
     out.try_reserve_exact(total_bytes)
         .map_err(|_| HeifError::OverBudget { width: w, height: h })?;
     for row in 0..h as usize {
-        let start = row * stride;
+        let src_row = row_at(row);
+        if src_row.len() < row_bytes {
+            return Err(HeifError::InvalidInput("truncated RGBA plane row".into()));
+        }
         let dst_start = out.len();
-        out.extend_from_slice(&src[start..start + row_bytes]);
+        out.extend_from_slice(&src_row[..row_bytes]);
         if premultiplied {
             unpremultiply_row(&mut out[dst_start..]);
         }
@@ -237,26 +244,28 @@ pub(crate) fn copy_strided_rgba(
     Ok(out)
 }
 
-/// Expands a strided opaque RGB8 plane into a tightly packed RGBA8 buffer (`a = 255`) under `limits`.
+/// Expands `height` active opaque RGB8 rows (each `width * 3` bytes) into a tightly packed RGBA8
+/// buffer (`a = 255`) under `limits`.
+///
+/// Callers supply each row slice individually so inter-row FFI stride padding is never sliced.
 #[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
-pub(crate) fn copy_strided_rgb_to_rgba(
-    src: &[u8],
+pub(crate) fn copy_rgb_rows_to_rgba<'a>(
     width: u32,
     height: u32,
-    stride: usize,
     limits: ImageLimits,
+    mut row_at: impl FnMut(usize) -> &'a [u8],
 ) -> Result<Vec<u8>, HeifError> {
     let (w, h, total_bytes) = checked_rgba_bytes_with(width, height, limits)?;
-    let (row_bytes, needed) = checked_plane_len(w, h, stride, 3)?;
-    if src.len() < needed {
-        return Err(HeifError::InvalidInput("truncated RGB plane buffer".into()));
-    }
+    let row_bytes = (w as usize) * 3;
     let mut out = Vec::new();
     out.try_reserve_exact(total_bytes)
         .map_err(|_| HeifError::OverBudget { width: w, height: h })?;
     for row in 0..h as usize {
-        let start = row * stride;
-        for rgb in src[start..start + row_bytes].as_chunks::<3>().0 {
+        let src_row = row_at(row);
+        if src_row.len() < row_bytes {
+            return Err(HeifError::InvalidInput("truncated RGB plane row".into()));
+        }
+        for rgb in src_row[..row_bytes].as_chunks::<3>().0 {
             out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
         }
     }

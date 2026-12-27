@@ -9,8 +9,8 @@ use crate::header::bmff::{
 };
 use super::{
     HeifError, MAX_COMPATIBLE_BRANDS, checked_handle_dims, checked_plane_len,
-    checked_rgba_bytes_with, copy_strided_rgb_to_rgba, copy_strided_rgba, heif_available,
-    heif_release, is_heif, rgba_with_limits,
+    checked_rgba_bytes_with, copy_rgb_rows_to_rgba, copy_rgba_rows, heif_available, heif_release,
+    is_heif, rgba_with_limits,
 };
 use crate::{
     ImageError, ImageLimits, MAX_SIDE, RasterFormat, RasterInfo, probe_raster,
@@ -282,12 +282,13 @@ fn dimension_and_byte_budget_checks_enforce_limits_before_allocation() {
 fn strided_plane_copies_strip_padding_expand_rgb_and_unpremultiply_alpha() {
     let limits = ImageLimits::new();
 
-    // 2x2 RGBA with 12-byte stride (4 bytes padding per row); last row has no trailing padding.
+    // 2x2 RGBA with 12-byte stride (4 bytes padding per row); each row is sliced individually.
     let strided_rgba = [
         10, 20, 30, 255, 40, 50, 60, 128, 0xaa, 0xbb, 0xcc, 0xdd, // row 0 + pad
         70, 80, 90, 64, 100, 110, 120, 0, // row 1 (exact 8 bytes)
     ];
-    let copied = copy_strided_rgba(&strided_rgba, 2, 2, 12, false, limits).unwrap();
+    let copied =
+        copy_rgba_rows(2, 2, false, limits, |row| &strided_rgba[row * 12..row * 12 + 8]).unwrap();
     assert_eq!(
         copied,
         vec![
@@ -303,7 +304,7 @@ fn strided_plane_copies_strip_padding_expand_rgb_and_unpremultiply_alpha() {
         200, 150, 100, 255, // opaque -> unchanged
         255, 255, 255, 128, // out-of-range premul clamps to 255
     ];
-    let straight = copy_strided_rgba(&premul, 2, 2, 8, true, limits).unwrap();
+    let straight = copy_rgba_rows(2, 2, true, limits, |row| &premul[row * 8..row * 8 + 8]).unwrap();
     assert_eq!(&straight[0..4], &[128, 64, 0, 128]);
     assert_eq!(&straight[4..8], &[0, 0, 0, 0]);
     assert_eq!(&straight[8..12], &[200, 150, 100, 255]);
@@ -314,7 +315,8 @@ fn strided_plane_copies_strip_padding_expand_rgb_and_unpremultiply_alpha() {
         1, 2, 3, 4, 5, 6, 0xee, 0xff, // row 0 + pad
         7, 8, 9, 10, 11, 12, // row 1 (exact 6 bytes)
     ];
-    let expanded = copy_strided_rgb_to_rgba(&strided_rgb, 2, 2, 8, limits).unwrap();
+    let expanded =
+        copy_rgb_rows_to_rgba(2, 2, limits, |row| &strided_rgb[row * 8..row * 8 + 6]).unwrap();
     assert_eq!(
         expanded,
         vec![
@@ -323,22 +325,27 @@ fn strided_plane_copies_strip_padding_expand_rgb_and_unpremultiply_alpha() {
         ]
     );
 
-    // Stride smaller than row width, truncated plane, and over-budget copy all fail cleanly.
+    // Invalid stride, isize::MAX span overflow, truncated rows, and over-budget copy fail cleanly.
+    assert!(matches!(checked_plane_len(4, 2, 15, 4), Err(HeifError::InvalidInput(_))));
     assert!(matches!(
-        checked_plane_len(4, 2, 15, 4),
+        checked_plane_len(1, 2, isize::MAX as usize, 4),
         Err(HeifError::InvalidInput(_))
     ));
     assert!(matches!(
-        copy_strided_rgba(&[0u8; 10], 2, 2, 8, false, limits),
+        checked_plane_len(1, 1, (isize::MAX as usize) + 1, 4),
         Err(HeifError::InvalidInput(_))
     ));
     assert!(matches!(
-        copy_strided_rgb_to_rgba(&[0u8; 10], 2, 2, 6, limits),
+        copy_rgba_rows(2, 2, false, limits, |_| &[0u8; 7]),
+        Err(HeifError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        copy_rgb_rows_to_rgba(2, 2, limits, |_| &[0u8; 5]),
         Err(HeifError::InvalidInput(_))
     ));
     let tiny = ImageLimits::new().with_max_side(1);
     assert_eq!(
-        copy_strided_rgba(&strided_rgba, 2, 2, 12, false, tiny),
+        copy_rgba_rows(2, 2, false, tiny, |_| &[]),
         Err(HeifError::OverBudget { width: 2, height: 2 })
     );
 }
