@@ -348,7 +348,7 @@ impl Win {
                 return;
             }
         }
-        self.cursor.reassert();
+        self.cursor.reassert(&self.window);
     }
 
     /// Unconditionally resets the window's cursor during window hide, close, recreation, or

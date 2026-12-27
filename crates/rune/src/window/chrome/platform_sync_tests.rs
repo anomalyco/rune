@@ -263,6 +263,13 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
             .contains("winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other))"),
         "platform::macos::cursor must delegate standard icons to rune-window's ns_cursor_for_icon",
     );
+    assert!(
+        macos_cursor.contains("rects.step_window_cursor(")
+            && macos_cursor.contains("rects.step_reassert(")
+            && os_cursor.contains("window_cursor(window, &mut self.macos_rects, next)")
+            && os_cursor.contains("reassert(window, &mut self.macos_rects, image)"),
+        "macOS cursor rects must be gated on per-window MacosCursorRects ownership instead of re-enabling external disableCursorRects",
+    );
     let rw_macos_platform = read("../rune-window/src/platform/macos.rs");
     assert!(
         rw_macos_platform.contains("crate::macos::cursor::cursor_from_icon(icon)"),

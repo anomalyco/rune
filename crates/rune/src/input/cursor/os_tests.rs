@@ -230,3 +230,143 @@ fn resize_cursors_resolve_inherit_hold_during_drag_and_respect_inert() {
     rt.pointer_leave();
     assert_eq!(rt.cursor(), Cursor::Default);
 }
+
+#[test]
+fn macos_cursor_rects_leaves_external_disable_untouched_on_standard_transitions_and_leave() {
+    let win = 0x1000usize;
+    let mut applied = (false, Cursor::Default);
+    let mut rects = MacosCursorRects::default();
+
+    // Pointer enters the window with default cursor; rects stay Idle without querying AppKit.
+    let next_enter = next(&mut applied, Cursor::Default, true).expect("entering claims cursor");
+    assert_eq!(
+        rects.step_window_cursor(win, next_enter, false, || panic!("must not query while Idle on standard cursor")),
+        MacosCursorAction::ApplyStandard(Cursor::Default),
+    );
+    assert_eq!(rects, MacosCursorRects::Idle);
+
+    // App calls `-[NSWindow disableCursorRects]`. Standard cursor transitions and pointer leave
+    // must never turn cursor rects back on or set NSCursor directly.
+    for (want, active, expected) in [
+        (Cursor::Text, true, Cursor::Text),
+        (Cursor::Pointer, true, Cursor::Pointer),
+        (Cursor::Pointer, false, Cursor::Default),
+    ] {
+        let next_cursor = next(&mut applied, want, active).expect("transition produces cursor");
+        assert_eq!(
+            rects.step_window_cursor(win, next_cursor, false, || panic!("must not query while Idle")),
+            MacosCursorAction::ApplyStandard(expected),
+        );
+        assert_eq!(rects, MacosCursorRects::Idle);
+    }
+
+    // Re-enter with Default, disable externally, then leave directly (exact #12865 sequence).
+    let enter_again = next(&mut applied, Cursor::Default, true).unwrap();
+    assert_eq!(
+        rects.step_window_cursor(win, enter_again, false, || false),
+        MacosCursorAction::ApplyStandard(Cursor::Default),
+    );
+    let leave_again = next(&mut applied, Cursor::Default, false).unwrap();
+    assert_eq!(
+        rects.step_window_cursor(win, leave_again, false, || false),
+        MacosCursorAction::ApplyStandard(Cursor::Default),
+    );
+    assert_eq!(rects, MacosCursorRects::Idle);
+}
+
+#[test]
+fn macos_cursor_rects_disables_and_restores_only_what_rune_turned_off_for_image_cursors() {
+    static PNG_A: [u8; 4] = [1, 2, 3, 4];
+    static PNG_B: [u8; 4] = [5, 6, 7, 8];
+    let img_a = Cursor::Image(crate::cursor::CursorImage::png(&PNG_A, [0.0, 0.0]));
+    let img_b = Cursor::Image(crate::cursor::CursorImage::png(&PNG_B, [0.0, 0.0]));
+    let win = 0x2000usize;
+    let mut rects = MacosCursorRects::Idle;
+
+    // Entering a decoded image cursor when rects are enabled disables them and records ownership.
+    assert_eq!(
+        rects.step_window_cursor(win, img_a, true, || true),
+        MacosCursorAction::SetImage { disable_rects: true },
+    );
+    assert_eq!(rects, MacosCursorRects::DisabledByRune(win));
+
+    // Periodic reassert and switching to another decoded image keep ownership without toggling.
+    assert_eq!(rects.step_reassert(win, || false), MacosImageReassert::Set { disable_rects: false });
+    assert_eq!(
+        rects.step_window_cursor(win, img_b, true, || false),
+        MacosCursorAction::SetImage { disable_rects: false },
+    );
+    assert_eq!(rects, MacosCursorRects::DisabledByRune(win));
+
+    // Leaving the image cursor restores rects and clears the image cursor.
+    assert_eq!(
+        rects.step_window_cursor(win, Cursor::Default, false, || false),
+        MacosCursorAction::RestoreAndApply { enable_rects: true, cursor: Cursor::Default },
+    );
+    assert_eq!(rects, MacosCursorRects::Idle);
+
+    // Failed image decode while Rune owns disabled rects restores rects and falls back to arrow.
+    assert_eq!(
+        rects.step_window_cursor(win, img_a, true, || true),
+        MacosCursorAction::SetImage { disable_rects: true },
+    );
+    assert_eq!(
+        rects.step_window_cursor(win, img_b, false, || false),
+        MacosCursorAction::RestoreAndApply { enable_rects: true, cursor: Cursor::Default },
+    );
+    assert_eq!(rects, MacosCursorRects::Idle);
+
+    // If the app already re-enabled rects while Rune held an image cursor, leaving skips a
+    // redundant `enableCursorRects` while still clearing the image cursor.
+    assert_eq!(
+        rects.step_window_cursor(win, img_a, true, || true),
+        MacosCursorAction::SetImage { disable_rects: true },
+    );
+    assert_eq!(
+        rects.step_window_cursor(win, Cursor::Pointer, false, || true),
+        MacosCursorAction::RestoreAndApply { enable_rects: false, cursor: Cursor::Pointer },
+    );
+    assert_eq!(rects, MacosCursorRects::Idle);
+}
+
+#[test]
+fn macos_cursor_rects_respects_external_disable_for_image_cursors_and_window_changes() {
+    static PNG: [u8; 4] = [9, 8, 7, 6];
+    let img = Cursor::Image(crate::cursor::CursorImage::png(&PNG, [0.0, 0.0]));
+    let win_a = 0x3000usize;
+    let win_b = 0x4000usize;
+    let mut rects = MacosCursorRects::Idle;
+
+    // App already disabled cursor rects before Rune enters an image cursor: skip setting and do
+    // not claim ownership, so reasserts and leave both leave cursor rects disabled.
+    assert_eq!(rects.step_window_cursor(win_a, img, true, || false), MacosCursorAction::SkipImage);
+    assert_eq!(rects, MacosCursorRects::Idle);
+    assert_eq!(rects.step_reassert(win_a, || false), MacosImageReassert::Skip);
+    assert_eq!(rects, MacosCursorRects::Idle);
+    assert_eq!(
+        rects.step_window_cursor(win_a, Cursor::Default, false, || false),
+        MacosCursorAction::ApplyStandard(Cursor::Default),
+    );
+    assert_eq!(rects, MacosCursorRects::Idle);
+
+    // Once the app re-enables cursor rects while the image cursor is still held, reassert claims
+    // them and leaving restores them cleanly.
+    assert_eq!(rects.step_window_cursor(win_a, img, true, || false), MacosCursorAction::SkipImage);
+    assert_eq!(rects.step_reassert(win_a, || true), MacosImageReassert::Set { disable_rects: true });
+    assert_eq!(rects, MacosCursorRects::DisabledByRune(win_a));
+    assert_eq!(
+        rects.step_window_cursor(win_a, Cursor::Default, false, || false),
+        MacosCursorAction::RestoreAndApply { enable_rects: true, cursor: Cursor::Default },
+    );
+
+    // Ownership on `win_a` never re-enables cursor rects on a different `NSWindow` (`win_b`).
+    assert_eq!(
+        rects.step_window_cursor(win_a, img, true, || true),
+        MacosCursorAction::SetImage { disable_rects: true },
+    );
+    assert_eq!(
+        rects.step_window_cursor(win_b, Cursor::Default, false, || false),
+        MacosCursorAction::ApplyStandard(Cursor::Default),
+    );
+    assert_eq!(rects, MacosCursorRects::Idle);
+}

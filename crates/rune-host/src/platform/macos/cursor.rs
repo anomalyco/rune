@@ -10,6 +10,7 @@ use std::cell::RefCell;
 
 use rune_objc::app_kit::{
     NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSDeviceRGBColorSpace, NSImage,
+    NSWindow,
 };
 use rune_objc::foundation::NSThread;
 use rune_objc::{
@@ -19,6 +20,7 @@ use rune_objc::{
 
 use crate::cursor::CursorImage;
 use crate::cursor::image::{Decoded, ImageCursors, SOURCE_SCALE};
+use crate::cursor::os::{MacosCursorAction, MacosCursorRects, MacosImageReassert};
 use crate::el::Cursor;
 
 thread_local! {
@@ -30,48 +32,94 @@ fn native(image: CursorImage) -> Option<Retained<NSCursor>> {
     IMAGES.with(|c| c.borrow_mut().get(image, SOURCE_SCALE, build_ns_cursor))
 }
 
-/// Sets an image cursor on `window` itself, with the window's cursor rects off so AppKit doesn't
-/// put the window cursor back on entering, focus or a rect rebuild. Turns cursor rects back on
-/// for any other cursor. Returns `None` when the image is set; otherwise the cursor to apply
-/// (falling back to the arrow if an image didn't decode).
-#[doc(hidden)] pub fn window_cursor(window: &winit::window::Window, next: Cursor) -> Option<Cursor> {
-    let Some(ns_window) = super::geometry::rune_ns_window(window) else { return Some(next) };
-    if let Cursor::Image(image) = next
-        && let Some(cursor) = native(image)
-    {
-        // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
-        unsafe {
-            let _: () = msg_send![&*ns_window, disableCursorRects];
-        }
-        cursor.set();
-        return None;
-    }
-    let next = if matches!(next, Cursor::Image(_)) { Cursor::Default } else { next };
+fn are_cursor_rects_enabled(ns_window: &NSWindow) -> bool {
     // SAFETY: `ns_window` is a live `NSWindow` on the main thread; returns `BOOL`.
-    let enabled: BOOL = unsafe { msg_send![&*ns_window, areCursorRectsEnabled] };
-    if !from_objc_bool(enabled) {
-        // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
-        unsafe {
-            let _: () = msg_send![&*ns_window, enableCursorRects];
-        }
-        if let Some(view) = super::geometry::rune_content_view(window) {
-            // SAFETY: `ns_window` and `view` are live AppKit objects on the main thread.
-            unsafe {
-                let _: () = msg_send![&*ns_window, invalidateCursorRectsForView: view.as_ptr()];
+    let enabled: BOOL = unsafe { msg_send![ns_window, areCursorRectsEnabled] };
+    from_objc_bool(enabled)
+}
+
+/// Sets an image cursor on `window` itself, turning the window's cursor rects off so AppKit
+/// doesn't put the window cursor back on entering, focus or a rect rebuild. Turns cursor rects
+/// back on only when Rune itself disabled them (recorded in `rects`), leaving app-managed
+/// `disableCursorRects` state untouched. Returns `None` when the image path handled the cursor;
+/// otherwise the cursor to apply (falling back to the arrow if an image didn't decode).
+#[doc(hidden)]
+pub fn window_cursor(
+    window: &winit::window::Window,
+    rects: &mut MacosCursorRects,
+    next: Cursor,
+) -> Option<Cursor> {
+    let Some(ns_window) = super::geometry::rune_ns_window(window) else { return Some(next) };
+    let window_id = ns_window.as_ptr().addr();
+    let image_cursor = match next {
+        Cursor::Image(image) => native(image),
+        _ => None,
+    };
+    match rects.step_window_cursor(window_id, next, image_cursor.is_some(), || {
+        are_cursor_rects_enabled(&ns_window)
+    }) {
+        MacosCursorAction::SetImage { disable_rects } => {
+            if disable_rects {
+                // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
+                unsafe {
+                    let _: () = msg_send![&*ns_window, disableCursorRects];
+                }
             }
+            if let Some(cursor) = image_cursor {
+                cursor.set();
+            }
+            None
         }
-        // The rects come back on AppKit's next pass, and not at all once the pointer has
-        // left: the image mustn't stay until then.
-        set_ns_cursor(next);
+        MacosCursorAction::SkipImage => None,
+        MacosCursorAction::RestoreAndApply { enable_rects, cursor } => {
+            if enable_rects {
+                // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
+                unsafe {
+                    let _: () = msg_send![&*ns_window, enableCursorRects];
+                }
+            }
+            if let Some(view) = super::geometry::rune_content_view(window) {
+                // SAFETY: `ns_window` and `view` are live AppKit objects on the main thread.
+                unsafe {
+                    let _: () =
+                        msg_send![&*ns_window, invalidateCursorRectsForView: view.as_ptr()];
+                }
+            }
+            // The rects come back on AppKit's next pass, and not at all once the pointer has
+            // left: the image mustn't stay until then.
+            set_ns_cursor(cursor);
+            Some(cursor)
+        }
+        MacosCursorAction::ApplyStandard(cursor) => Some(cursor),
     }
-    Some(next)
 }
 
 /// Sets an image cursor again while it holds the pointer: the system may have shown another
-/// on the way (a window edge's resize arrows), and the window's rects are off.
-#[doc(hidden)] pub fn reassert(image: CursorImage) {
-    let Some(Some(cursor)) = IMAGES.with(|c| c.borrow_mut().cached(image, SOURCE_SCALE)) else { return };
-    cursor.set();
+/// on the way (a window edge's resize arrows), and the window's rects are off. Leaves the cursor
+/// alone when the host app disabled cursor rects itself.
+#[doc(hidden)]
+pub fn reassert(
+    window: &winit::window::Window,
+    rects: &mut MacosCursorRects,
+    image: CursorImage,
+) {
+    let Some(Some(cursor)) = IMAGES.with(|c| c.borrow_mut().cached(image, SOURCE_SCALE)) else {
+        return;
+    };
+    let Some(ns_window) = super::geometry::rune_ns_window(window) else { return };
+    let window_id = ns_window.as_ptr().addr();
+    match rects.step_reassert(window_id, || are_cursor_rects_enabled(&ns_window)) {
+        MacosImageReassert::Set { disable_rects } => {
+            if disable_rects {
+                // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
+                unsafe {
+                    let _: () = msg_send![&*ns_window, disableCursorRects];
+                }
+            }
+            cursor.set();
+        }
+        MacosImageReassert::Skip => {}
+    }
 }
 
 fn build_ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {

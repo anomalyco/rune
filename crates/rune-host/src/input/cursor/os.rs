@@ -31,11 +31,18 @@ use crate::el::Cursor;
     /// The scale an image cursor was last made at: a window moving to a display with another
     /// scale makes it again.
     scale: f32,
+    #[cfg(target_os = "macos")]
+    macos_rects: MacosCursorRects,
 }
 
 impl OsCursor {
     #[doc(hidden)] pub fn new() -> Self {
-        OsCursor { applied: (false, Cursor::Default), scale: 0.0 }
+        OsCursor {
+            applied: (false, Cursor::Default),
+            scale: 0.0,
+            #[cfg(target_os = "macos")]
+            macos_rects: MacosCursorRects::Idle,
+        }
     }
 
     /// Applies `want` while the host is `active` (the pointer is over its window or its hit
@@ -46,11 +53,11 @@ impl OsCursor {
         let rescaled =
             active && os_image(want).is_some() && std::mem::replace(&mut self.scale, scale) != scale;
         let Some(next) = next(&mut self.applied, want, active).or(rescaled.then_some(want)) else {
-            self.reassert();
+            self.reassert(window);
             return;
         };
         #[cfg(target_os = "macos")]
-        let Some(next) = crate::platform::macos::cursor::window_cursor(window, next) else { return };
+        let Some(next) = crate::platform::macos::cursor::window_cursor(window, &mut self.macos_rects, next) else { return };
         #[cfg(target_arch = "wasm32")]
         {
             images::forget(window);
@@ -92,10 +99,122 @@ impl OsCursor {
     }
 
     /// Sets the image cursor again, if one holds the pointer.
-    #[doc(hidden)] pub fn reassert(&self) {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    #[doc(hidden)] pub fn reassert(&mut self, window: &Window) {
         #[cfg(target_os = "macos")]
         if let (true, Cursor::Image(image)) = self.applied {
-            crate::platform::macos::cursor::reassert(image);
+            crate::platform::macos::cursor::reassert(window, &mut self.macos_rects, image);
+        }
+    }
+}
+
+/// Per-window ownership of AppKit's `NSWindow` cursor-rect toggle (`disableCursorRects` /
+/// `enableCursorRects`) for custom `Cursor::Image` cursors on macOS.
+///
+/// AppKit tracks cursor-rect enablement as a single boolean flag on `NSWindow` with no nesting
+/// counter. An embedding app may disable cursor rects itself (for example while a native sibling
+/// window sits over Rune's window and owns the pointer). Rune therefore records the `NSWindow`
+/// address only when Rune itself disabled cursor rects for a `Cursor::Image`, and only re-enables
+/// them (or resets `NSCursor` directly) when leaving that state on the same `NSWindow`.
+#[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum MacosCursorRects {
+    /// Rune has not disabled cursor rects on the current window.
+    #[default]
+    Idle,
+    /// Rune disabled cursor rects on the `NSWindow` at this raw pointer address for an active
+    /// `Cursor::Image`.
+    DisabledByRune(usize),
+}
+
+/// AppKit action returned by [`MacosCursorRects::step_window_cursor`].
+#[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum MacosCursorAction {
+    /// Disable cursor rects (when `disable_rects` is true) and call `-[NSCursor set]` with the
+    /// decoded image cursor; `OsCursor::apply` returns without calling `window.set_cursor`.
+    SetImage { disable_rects: bool },
+    /// The host app already disabled cursor rects itself; leave cursor rects and `NSCursor`
+    /// untouched and skip `window.set_cursor`.
+    SkipImage,
+    /// Rune had disabled cursor rects on this window: re-enable them (when `enable_rects` is
+    /// true), invalidate the content view's cursor rects, call `set_ns_cursor(cursor)` so the
+    /// image cursor does not linger, and then apply `cursor` via `window.set_cursor`.
+    RestoreAndApply { enable_rects: bool, cursor: Cursor },
+    /// Leave cursor-rect enablement and `NSCursor` untouched and apply `cursor` via
+    /// `window.set_cursor` (where `rune-window` respects `areCursorRectsEnabled`).
+    ApplyStandard(Cursor),
+}
+
+/// AppKit action returned by [`MacosCursorRects::step_reassert`].
+#[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum MacosImageReassert {
+    /// Disable cursor rects (when `disable_rects` is true) and call `-[NSCursor set]`.
+    Set { disable_rects: bool },
+    /// The host app owns disabled cursor rects; leave cursor rects and `NSCursor` untouched.
+    Skip,
+}
+
+#[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
+impl MacosCursorRects {
+    /// Evaluates a macOS cursor transition for `window_id` and returns the AppKit action to run.
+    ///
+    /// `rects_enabled` queries `-[NSWindow areCursorRectsEnabled]` lazily so steady-state standard
+    /// cursor transitions while `Idle` perform no AppKit query.
+    #[doc(hidden)]
+    pub fn step_window_cursor(
+        &mut self,
+        window_id: usize,
+        next: Cursor,
+        image_decoded: bool,
+        rects_enabled: impl FnOnce() -> bool,
+    ) -> MacosCursorAction {
+        if matches!(next, Cursor::Image(_)) && image_decoded {
+            let owned_here = *self == Self::DisabledByRune(window_id);
+            let enabled = rects_enabled();
+            if owned_here {
+                return MacosCursorAction::SetImage { disable_rects: enabled };
+            }
+            if enabled {
+                *self = Self::DisabledByRune(window_id);
+                return MacosCursorAction::SetImage { disable_rects: true };
+            }
+            *self = Self::Idle;
+            return MacosCursorAction::SkipImage;
+        }
+
+        let fallback = if matches!(next, Cursor::Image(_)) { Cursor::Default } else { next };
+        let owned_here = *self == Self::DisabledByRune(window_id);
+        *self = Self::Idle;
+        if owned_here {
+            let enabled = rects_enabled();
+            MacosCursorAction::RestoreAndApply { enable_rects: !enabled, cursor: fallback }
+        } else {
+            MacosCursorAction::ApplyStandard(fallback)
+        }
+    }
+
+    /// Evaluates a periodic `Cursor::Image` reassert for `window_id`.
+    #[doc(hidden)]
+    pub fn step_reassert(
+        &mut self,
+        window_id: usize,
+        rects_enabled: impl FnOnce() -> bool,
+    ) -> MacosImageReassert {
+        let owned_here = *self == Self::DisabledByRune(window_id);
+        let enabled = rects_enabled();
+        if owned_here {
+            MacosImageReassert::Set { disable_rects: enabled }
+        } else if enabled {
+            *self = Self::DisabledByRune(window_id);
+            MacosImageReassert::Set { disable_rects: true }
+        } else {
+            *self = Self::Idle;
+            MacosImageReassert::Skip
         }
     }
 }
