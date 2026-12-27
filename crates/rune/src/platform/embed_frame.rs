@@ -5,6 +5,8 @@
 mod inner;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod obs;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod subtree;
 #[allow(unused_imports)]
 pub(crate) use self::inner::*;
 #[allow(unused_imports)]

@@ -678,6 +678,8 @@ impl AndroidSurface {
     pub(crate) fn generation(&self) -> u64 { self.generation }
     pub(crate) fn gpu_generation(&self) -> u64 { self.gpu_generation }
     pub(crate) fn gpu(&self) -> &Gpu { &self.gpu }
+    pub(crate) fn gpu_arc(&self) -> &Arc<Gpu> { &self.gpu }
+    pub(crate) fn flush_present_for_capture(&mut self) { drop(self.wait_present()); }
     pub(crate) fn invalidate_cached_gpu(&self) { super::prewarm::invalidate_gpu(&self.gpu); }
 
     /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment.

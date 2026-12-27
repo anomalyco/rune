@@ -221,14 +221,32 @@ impl ErasedLayerHost {
         }
         _ = self.receive_clipboard(core_rt);
         _ = self.receive_frame_captures(core_rt);
+        {
+            let c = &mut *self.core;
+            _ = embed_frame::subtree::poll(core_rt, &mut c.subtree_readbacks, Some(&c.gpu));
+        }
         let suspended = self.core.suspended
             || self.core.surface.as_ref().is_none_or(|a| a.config.width == 0 || a.config.height == 0);
         let obs = self.observability.begin(suspended);
-        let out = embed_frame::run_embed_frame_in_scope(
+        let mut out = embed_frame::run_embed_frame_in_scope(
             &mut ErasedFrameSurface { host: self, rt },
             Some(at),
         );
         self.observability.finish(obs, &out, Some(at), rt.core());
+        {
+            let c = &mut *self.core;
+            let can_submit = !c.suspended
+                && c.surface.as_ref().is_some_and(|a| a.config.width > 0 && a.config.height > 0);
+            embed_frame::subtree::after_frame(
+                rt.core_mut(),
+                &mut c.subtree_readbacks,
+                &c.gpu,
+                &mut c.renderer,
+                &self.wake,
+                can_submit,
+                &mut out.animating,
+            );
+        }
         self.flush_clipboard(rt.core_mut());
         out
     }

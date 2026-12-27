@@ -294,16 +294,15 @@ impl AndroidSurface {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_and_present(
-        &mut self,
-        renderer: &mut Renderer,
-        prepared: PreparedPageFrame,
+        &mut self, renderer: &mut Renderer, prepared: PreparedPageFrame,
         capture_sink: crate::frame::capture::ReplySink,
         frame_reports: &FrameReports,
         encoded: &mut Option<Instant>,
-        present_returned: &mut Option<Instant>,
+        present_returned: &mut Option<Instant>, force_inline: bool,
     ) -> (Instant, bool) {
-        let offload = prepared.capture.is_none()
+        let offload = !force_inline && prepared.capture.is_none()
             && can_offload_surface_present(
                 if self.is_vulkan { rune_gpu::Backend::Vulkan } else { rune_gpu::Backend::Noop },
                 renderer.submits_plainly(),
@@ -419,7 +418,7 @@ impl PageDraw<'_> {
     fn keep_ticking(&self, animating: bool, comp: bool) -> bool {
         let rt = self.page.core();
         animating || comp || rt.tooltip_fading() || rt.stale() || rt.has_pending_input()
-            || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready()
+            || rt.has_pending_frame_captures() || rt.has_pending_subtree_captures() || rt.live_pending() || rt.text.async_fallbacks_ready()
     }
 }
 
@@ -720,8 +719,8 @@ impl FrameHost for PageDraw<'_> {
             prepared,
             self.capture_sink.clone(),
             self.frame_reports,
-            &mut self.encoded,
-            &mut self.present_returned,
+            &mut self.encoded, &mut self.present_returned,
+            self.page.core().has_pending_subtree_captures(),
         );
         self.offloaded_present = offloaded;
         #[cfg(feature = "native-surface")]
