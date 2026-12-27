@@ -85,7 +85,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         source, live, live_reflow,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, link_cursor, helps, on_link_hover, on_link_focus, on_hover_offset, advance_in,
+        positioned, link_cursor, helps, on_link_hover, on_link_focus, on_hover_offset, word_at, advance_in,
         caret, caret_style, selection_style, rings,
         hanging_indent, line_layouts, middle_truncate, middle_truncate_options, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, case_ranges, concealed, replacements,
@@ -110,6 +110,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.on_link_hover.is_some() == on_link_hover.is_some()
         && a.on_link_focus.is_some() == on_link_focus.is_some()
         && a.on_hover_offset.is_some() == on_hover_offset.is_some()
+        && a.word_at.is_some() == word_at.is_some()
         && a.caret == *caret
         && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection_style == *selection_style

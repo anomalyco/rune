@@ -166,7 +166,7 @@ impl Renderer<'_> {
                 row().role("image").label(alt).w_full().gap(6.0).cursor(Cursor::ZoomIn).child(glyph).child(alt_el.shrink())
             }
             MissingImage::AltText => {
-                let alt_el = if self.selectable { alt_el.selectable(true).selection_color(self.s.selection) } else { alt_el };
+                let alt_el = self.select(alt_el);
                 row().role("image").label(alt).w_full().child(alt_el.shrink())
             }
             MissingImage::Hidden => unreachable!(),

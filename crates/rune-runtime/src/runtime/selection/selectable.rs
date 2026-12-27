@@ -239,9 +239,9 @@ impl RuntimeCore {
 
     /// The range of `unit` at byte `at` of node `i`'s text, a word without uncopied ends.
     #[doc(hidden)] pub fn unit_in(&self, i: usize, at: usize, unit: Unit) -> (usize, usize) {
-        let content = self.content_of(i);
-        let r = unit_at(content, at, unit);
-        match (unit, self.tree.node(i).text()) {
+        let (content, spec) = (self.content_of(i), self.tree.node(i).text());
+        let r = units::unit_at_with(content, at, unit, spec.and_then(|t| t.cold.word_at.as_deref()));
+        match (unit, spec) {
             (Unit::Word, Some(t)) if !t.cold.uncopied.is_empty() => trim_uncopied_in(content, &t.cold.uncopied, r),
             _ => r,
         }

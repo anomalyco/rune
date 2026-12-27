@@ -1,0 +1,1 @@
+- Selection: added `El::word_at` (and `Markdown::word_at` in `rune-kit`) so selectable text can define custom double-click and word-drag boundaries for app tokens like `TLY-1432`, falling back to Rune's built-in Unicode word rule when returning `None` (#11056).

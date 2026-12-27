@@ -69,6 +69,7 @@ impl Markdown {
             on_task: None,
             tasks_read_only: false,
             selectable: false,
+            word_at: None,
             copy_source: false,
             copy_html: true,
             mono_tab_columns: rune::text::DEFAULT_MONO_TAB_COLUMNS,
@@ -104,6 +105,27 @@ impl Markdown {
             heading_level_offset: 0,
             preserve_list_numbers: false,
         }
+    }
+
+    /// Overrides what counts as a word when double-clicking or word-dragging in selectable
+    /// Markdown text (forwarded to [`El::word_at`](rune::El::word_at)). Returning `None` falls
+    /// back to Rune's built-in Unicode word boundary rule.
+    pub fn word_at<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str, usize) -> Option<Range<usize>> + 'static,
+    {
+        let type_id = std::any::TypeId::of::<F>();
+        let captures = std::mem::size_of::<F>() != 0;
+        let f = Rc::new(f);
+        self.word_at = Some(LinkWire {
+            wire: Rc::new(move |e: El| {
+                let f = f.clone();
+                e.word_at(move |s, at| f(s, at))
+            }),
+            type_id,
+            captures,
+        });
+        self
     }
 
     /// Highlight UTF-8 byte ranges of the Markdown source string (see [`find`]).
@@ -503,6 +525,7 @@ impl Markdown {
             inline_text,
             inline_text_key,
             selectable,
+            word_at,
             copy_source,
             copy_html,
             mono_tab_columns,
@@ -572,6 +595,7 @@ impl Markdown {
             inline_text: inline_text.clone(),
             inline_text_key: *inline_text_key,
             selectable: *selectable,
+            word_at: word_at.clone(),
             copy_source: *copy_source,
             copy_html: *copy_html,
             mono_tab_columns: *mono_tab_columns,
