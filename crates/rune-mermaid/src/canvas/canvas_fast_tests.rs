@@ -362,3 +362,22 @@ fn svg_render_borrows_title_with_code_and_escapes_xml() {
     }
     assert!(framed.contains("<rect ") && !bare.contains("<rect "));
 }
+
+#[test]
+fn sanitize_font_clamps_tracking_and_measure_balanced_terminates() {
+    use super::super::measure_balanced;
+    use super::super::model::sanitize_font;
+
+    let base = TextStyle::new(13.0, 400.0);
+    assert_eq!(sanitize_font(base.tracking(1e37)).tracking, 1024.0);
+    assert_eq!(sanitize_font(base.tracking(-1e37)).tracking, -1024.0);
+    assert_eq!(sanitize_font(base.tracking(f32::INFINITY)).tracking, 0.0);
+    assert_eq!(sanitize_font(base.tracking(f32::NEG_INFINITY)).tracking, 0.0);
+    assert_eq!(sanitize_font(base.tracking(f32::NAN)).tracking, 0.0);
+    assert_eq!(sanitize_font(base.tracking(0.5)).tracking, 0.5);
+
+    for tracking in [1e37, -1e37, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let m = measure_balanced("hello world from mermaid", base.tracking(tracking));
+        assert!(m.size[0].is_finite() && m.size[1].is_finite(), "tracking={tracking}: {:?}", m.size);
+    }
+}

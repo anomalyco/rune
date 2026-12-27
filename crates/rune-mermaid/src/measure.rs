@@ -124,13 +124,13 @@ pub(crate) fn measure_queries_on_main_thread(
 ) -> Vec<SuppliedMeasure> {
     let mut out = Vec::with_capacity(queries.len());
     for q in queries {
-        let font = TextStyle {
+        let font = crate::canvas::model::sanitize_font(TextStyle {
             size: f32::from_bits(q.font.size),
             weight: f32::from_bits(q.font.weight),
             line_height: f32::from_bits(q.font.line_height).max(0.0),
             italic: q.font.italic,
             ..base_font
-        };
+        });
         let answer = match q.role {
             MEASURE_ROLE_PLAIN => {
                 let spans = decode_spans(&q.text, &q.spans);
@@ -173,14 +173,18 @@ pub(crate) fn measure_queries_on_main_thread(
                 } else {
                     let (mut bw, bh) = rune::text::measure(&q.text, &spans, font, Some(max_w));
                     let (mut lo, mut hi) = (0.0f32, bw);
-                    while hi - lo > 1.0 {
-                        let mid = (lo + hi) * 0.5;
-                        let (mw, mh) = rune::text::measure(&q.text, &spans, font, Some(mid));
-                        if mh > bh + 0.5 {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                            bw = mw;
+                    if hi.is_finite() {
+                        let mut iters = 0u8;
+                        while hi - lo > 1.0 && iters < 32 {
+                            iters += 1;
+                            let mid = lo + (hi - lo) * 0.5;
+                            let (mw, mh) = rune::text::measure(&q.text, &spans, font, Some(mid));
+                            if mh > bh + 0.5 {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                                bw = mw;
+                            }
                         }
                     }
                     MeasureAnswer::Size {

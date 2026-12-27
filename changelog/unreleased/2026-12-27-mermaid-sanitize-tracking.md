@@ -1,0 +1,1 @@
+- **Mermaid: sanitize `TextStyle::tracking` and bound balanced-wrap search (#12078).** Clamp finite `font.tracking` to `-1024.0..=1024.0` (resetting non-finite values to `0.0`) in `sanitize_font`, sanitize fonts in `measure_queries_on_main_thread`, and guard both `measure_balanced` binary searches against non-finite upper bounds with a 32-iteration cap.
