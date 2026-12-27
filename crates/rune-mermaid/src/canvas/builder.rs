@@ -118,10 +118,15 @@ pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
         if !m.wrap || m.code.whole {
             return m;
         }
-        let spans = m.code.spans(font, None);
         let (mut lo, mut hi) = (0.0, m.size[0]);
-        while hi - lo > 1.0 {
-            let mid = (lo + hi) / 2.0;
+        if !hi.is_finite() {
+            return m;
+        }
+        let spans = m.code.spans(font, None);
+        let mut iters = 0u8;
+        while hi - lo > 1.0 && iters < 32 {
+            iters += 1;
+            let mid = lo + (hi - lo) * 0.5;
             let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
             if h > m.size[1] + 0.5 {
                 lo = mid;

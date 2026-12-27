@@ -39,10 +39,16 @@ pub(crate) fn sanitize_font(font: TextStyle) -> TextStyle {
     } else {
         0.0
     };
+    let tracking = if font.tracking.is_finite() {
+        font.tracking.clamp(-1024.0, 1024.0)
+    } else {
+        0.0
+    };
     TextStyle {
         size,
         weight,
         line_height,
+        tracking,
         ..font
     }
 }
