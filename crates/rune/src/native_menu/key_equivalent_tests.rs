@@ -93,6 +93,110 @@ fn label_key_translation_never_affects_native_key_equivalents() {
     assert_eq!(equivalent("f5"), eq("\u{f708}", 0));
 }
 
+#[test]
+fn disabled_keys_first_item_passes_matching_keys_to_window() {
+    let press = |chars, unshifted, flags, repeat| KeyPress { chars, unshifted, flags, repeat };
+    // Initial press and repeat of a disabled `keys_first` printable shortcut reach the window.
+    assert_eq!(
+        classify_keys_first(false, false, "j", COMMAND, press("j", None, COMMAND, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "j", COMMAND, press("j", None, COMMAND, true)),
+        KeysFirstAction::PassToWindow,
+    );
+    // Caps Lock (1 << 16) does not turn ⌘J into ⇧⌘J.
+    const CAPS_LOCK: usize = 1 << 16;
+    assert_eq!(
+        classify_keys_first(false, false, "j", COMMAND, press("J", None, COMMAND | CAPS_LOCK, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    // Shift + letter and uppercase `item_key` (which implies Shift in AppKit).
+    assert_eq!(
+        classify_keys_first(false, false, "j", SHIFT | COMMAND, press("J", None, SHIFT | COMMAND, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "J", COMMAND, press("J", None, SHIFT | COMMAND, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "J", COMMAND, press("j", None, COMMAND, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+    // Shifted punctuation matches via `unshifted` only when Shift is held.
+    assert_eq!(
+        classify_keys_first(false, false, "=", SHIFT | COMMAND, press("+", Some("="), SHIFT | COMMAND, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "=", COMMAND, press("+", Some("="), COMMAND, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+    // AppKit's NSBackTabCharacter, NSDeleteCharacter, and extra arrow-key modifier bits normalize.
+    const NUMERIC_PAD: usize = 1 << 21;
+    const FUNCTION: usize = 1 << 23;
+    assert_eq!(
+        classify_keys_first(false, false, "\t", SHIFT | CONTROL, press("\u{19}", None, SHIFT | CONTROL, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "\u{8}", COMMAND, press("\u{7f}", None, COMMAND, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "\u{f701}", OPTION, press("\u{f701}", None, OPTION | NUMERIC_PAD | FUNCTION, false)),
+        KeysFirstAction::PassToWindow,
+    );
+    // Non-matching keys, mismatched modifiers, and empty equivalents stay with AppKit.
+    assert_eq!(
+        classify_keys_first(false, false, "j", COMMAND, press("k", None, COMMAND, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "j", COMMAND, press("J", None, SHIFT | COMMAND, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "", COMMAND, press("", None, COMMAND, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+    assert_eq!(
+        classify_keys_first(false, false, "j", COMMAND, press("", None, COMMAND, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+}
+
+#[test]
+fn enabled_keys_first_item_only_intercepts_repeated_navigation_keys() {
+    let press = |chars, flags, repeat| KeyPress { chars, unshifted: None, flags, repeat };
+    assert_eq!(
+        classify_keys_first(true, false, "j", COMMAND, press("j", COMMAND, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+    assert_eq!(
+        classify_keys_first(true, false, "j", COMMAND, press("j", COMMAND, true)),
+        KeysFirstAction::PassToAppKit,
+    );
+    assert_eq!(
+        classify_keys_first(true, false, "\u{f701}", OPTION, press("\u{f701}", OPTION, false)),
+        KeysFirstAction::PassToAppKit,
+    );
+    assert_eq!(
+        classify_keys_first(true, false, "\u{f701}", OPTION, press("\u{f701}", OPTION, true)),
+        KeysFirstAction::DeferWithFallback,
+    );
+    assert_eq!(
+        classify_keys_first(true, false, "\t", SHIFT | CONTROL, press("\u{19}", SHIFT | CONTROL, true)),
+        KeysFirstAction::DeferWithFallback,
+    );
+    // System Settings overrides on enabled items stay with AppKit.
+    assert_eq!(
+        classify_keys_first(true, true, "\u{f701}", OPTION, press("\u{f701}", OPTION, true)),
+        KeysFirstAction::PassToAppKit,
+    );
+}
+
 /// Dvorak's characters at QWERTY positions, by Carbon key code, under any modifiers.
 #[cfg(target_os = "macos")]
 fn dvorak(key: u32, _modifiers: u32) -> Option<String> {
