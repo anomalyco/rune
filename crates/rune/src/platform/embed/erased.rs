@@ -103,6 +103,20 @@ impl ErasedLayerHost {
         self.core.detach_surface();
     }
 
+    pub(crate) fn set_prewarm(
+        &mut self,
+        effects: crate::PrewarmEffects,
+        shaders: &[crate::ShaderSpec],
+    ) {
+        let resolved = if matches!(self.core.gpu.adapter.get_info().device_type, rune_gpu::DeviceType::Cpu) {
+            crate::PrewarmEffects::NONE
+        } else {
+            effects
+        };
+        self.core.renderer.core.set_prewarm_effects_if_hooked(resolved);
+        crate::render::runtime_hooks::set_prewarm_shaders(&mut self.core.renderer, shaders);
+    }
+
     pub(crate) fn enable_system_clipboard(&mut self) {
         let mut client = crate::clipboard::Client::default();
         client.connect(self.wake.clone());

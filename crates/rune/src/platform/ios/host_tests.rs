@@ -182,6 +182,7 @@ fn ios_surface_config_propagates_frame_latency_and_wide_color_from_app_spec() {
     assert!(!default_cfg.wide_color);
     assert_eq!(default_cfg.wide_color_blend, WideColorBlend::Linear);
     assert_eq!(default_cfg.wide_color_depth, WideColorDepth::Float16);
+    assert_eq!(default_cfg.prewarm_effects, crate::PrewarmEffects::NONE);
 
     // Explicit requests clamp to 1..=2 and propagate alongside wide-color settings.
     for (input, expected) in [(0, 1), (1, 1), (2, 2), (3, 2), (u32::MAX, 2)] {
@@ -196,6 +197,10 @@ fn ios_surface_config_propagates_frame_latency_and_wide_color_from_app_spec() {
         assert_eq!(cfg.wide_color_blend, WideColorBlend::Srgb);
         assert_eq!(cfg.wide_color_depth, WideColorDepth::Compact);
     }
+
+    let wanted = crate::PrewarmEffects::ALL.with(crate::PrewarmEffects::SECONDARY);
+    let warm_cfg = IosSurfaceConfig::from_app(&App::new(make_spec()).prewarm_effects(wanted));
+    assert_eq!(warm_cfg.prewarm_effects, wanted);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

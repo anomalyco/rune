@@ -57,6 +57,7 @@ pub(super) struct BoxedApp {
     pending_observability: Option<WindowObservability>,
     pub(super) color_scheme: ColorScheme,
     surface_config: super::host::IosSurfaceConfig,
+    prewarm_shaders: Vec<crate::ShaderSpec>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
@@ -109,6 +110,7 @@ impl BoxedApp {
             wide_color_blend: prepared.wide_color_blend,
             wide_color_depth: prepared.wide_color_depth,
             frame_latency: prepared.frame_latency,
+            prewarm_effects: prepared.prewarm_effects,
         };
         let handle = {
             let h = WindowHandle::new(&prepared.window_key);
@@ -123,6 +125,7 @@ impl BoxedApp {
             host: None,
             color_scheme: prepared.color_scheme,
             surface_config,
+            prewarm_shaders: prepared.prewarm_shaders,
             on_window: prepared.on_window,
             on_window_released: prepared.on_window_released,
             on_ready: prepared.on_ready,
@@ -333,6 +336,7 @@ impl IosApp for BoxedApp {
                 self.surface_config.frame_latency,
             )
         }?;
+        host.set_prewarm(self.surface_config.prewarm_effects, &self.prewarm_shaders);
         host.enable_system_clipboard();
         if let Some(observability) = self.pending_observability.take() {
             host.set_observability(observability, Some(self.handle.key()));

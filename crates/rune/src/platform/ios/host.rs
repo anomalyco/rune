@@ -79,6 +79,7 @@ pub(super) struct IosSurfaceConfig {
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) frame_latency: Option<u32>,
+    pub(super) prewarm_effects: crate::PrewarmEffects,
 }
 
 impl IosSurfaceConfig {
@@ -89,6 +90,7 @@ impl IosSurfaceConfig {
             wide_color_blend: app.wide_color_blend,
             wide_color_depth: app.wide_color_depth,
             frame_latency: app.frame_latency,
+            prewarm_effects: app.prewarm_effects,
         }
     }
 
