@@ -1,0 +1,1 @@
+- Focus and scroll: added `Tx::focus_and_reveal` and `Tx::focus_in_and_reveal` (plus `FocusKind::FocusAndReveal`) to move focus and scroll the target into view across enclosing viewports on both axes with focus-ring clearance as Tab does, yielding to same-handler scrolls, deferring to `El::reveal_caret_on_focus`, and stopping at out-of-flow anchored overlays.

@@ -485,8 +485,7 @@ impl RuntimeCore {
             self.apply_keeps(app);
             self.finish_deferred_field_menu(app, ctx.tx, None);
             self.finish_deferred_popup_menu(app, ctx.tx, None);
-            let pending_reveals = self.frame.pending.take_cold(|c| &mut c.scroll_to);
-            if !pending_reveals.is_empty() { ctx.tx.cold_mut().scroll_to.extend(pending_reveals); }
+            self.take_pending_reveals(ctx.tx);
             *ctx.ran = false;
         }
         if flags.split {

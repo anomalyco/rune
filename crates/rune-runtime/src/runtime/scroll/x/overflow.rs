@@ -247,13 +247,9 @@ impl RuntimeCore {
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
                     target_idx = Some(i);
-                    let v = std::iter::successors(self.tree.node(i).parent(), |&p| {
-                        self.tree.node(p).parent()
-                    })
-                    .take_while(|&p| in_scope(&self.tree.node(p).path, scope))
-                    .find(|&p| {
-                        self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.x()
-                    })?;
+                    let v = self
+                        .scroll_viewport_x(i)
+                        .filter(|&p| in_scope(&self.tree.node(p).path, scope))?;
                     let view = self.tree.node(v);
                     let vt = self.node_target(v);
                     let start = match view.flow() {
@@ -309,6 +305,8 @@ impl RuntimeCore {
                     scroll_edge::reveal_margins_x(self.tree.node(v)),
                     target_idx,
                     v,
+                    true,
+                    viewport - width,
                     focus_ring,
                 ),
                 self.tree.node(v).id,
