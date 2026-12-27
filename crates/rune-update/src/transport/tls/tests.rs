@@ -139,3 +139,82 @@ fn windows_map_io_or_tls_preserves_raw_network_errors() {
     let other = map_io_or_tls(io::Error::other("bad cert"), "TLS handshake failed");
     assert!(is_tls_error(&other));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_streaming_eof_without_close_notify_returns_unexpected_eof() {
+    use std::io::ErrorKind;
+
+    use super::{map_stream_io_err, windows::on_streaming_eof};
+
+    let boundary = on_streaming_eof(true)
+        .expect_err("TCP EOF at a TLS record boundary without close_notify must fail");
+    assert_eq!(boundary.kind(), ErrorKind::UnexpectedEof);
+    assert!(boundary.to_string().contains("close_notify"));
+    let mapped_boundary = map_stream_io_err(boundary, "TLS read failed");
+    assert_eq!(mapped_boundary.kind(), ErrorKind::UnexpectedEof);
+
+    let mid_record = on_streaming_eof(false).expect_err("TCP EOF inside a TLS record must fail");
+    assert_eq!(mid_record.kind(), ErrorKind::UnexpectedEof);
+    let mapped_mid = map_stream_io_err(mid_record, "TLS read failed");
+    assert_eq!(mapped_mid.kind(), ErrorKind::UnexpectedEof);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_read_close_requires_graceful_close_notify() {
+    use std::io::{self, ErrorKind};
+
+    use super::macos::{
+        errSSLClosedAbort, errSSLClosedGraceful, errSSLClosedNoNotify, errSSLPeerAuthCompleted,
+        errSecIO, map_read_close_status, translate_err,
+    };
+    use super::map_stream_io_err;
+
+    assert_eq!(
+        map_read_close_status(errSSLClosedGraceful, || None)
+            .expect("graceful close handled")
+            .expect("authenticated close_notify maps to clean EOF"),
+        0
+    );
+
+    let graceful_with_err = map_read_close_status(errSSLClosedGraceful, || {
+        Some(io::Error::new(ErrorKind::ConnectionReset, "reset"))
+    })
+    .expect("graceful close handled")
+    .expect_err("captured transport error must not become clean EOF");
+    assert_eq!(graceful_with_err.kind(), ErrorKind::ConnectionReset);
+
+    for status in [errSSLClosedNoNotify, errSSLClosedAbort] {
+        let err = map_read_close_status(status, || None)
+            .expect("unauthenticated close handled")
+            .expect_err("unauthenticated close without close_notify must fail");
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(err.to_string().contains("close_notify"));
+        let mapped = map_stream_io_err(err, "TLS read failed");
+        assert_eq!(mapped.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    let abort_with_reset = map_read_close_status(errSSLClosedAbort, || {
+        Some(io::Error::new(ErrorKind::ConnectionReset, "peer reset"))
+    })
+    .expect("abort close handled")
+    .expect_err("abort with captured reset must return reset");
+    assert_eq!(abort_with_reset.kind(), ErrorKind::ConnectionReset);
+
+    for status in [errSecIO, errSSLPeerAuthCompleted] {
+        assert!(
+            map_read_close_status(status, || panic!("non-close status must not take conn.err"))
+                .is_none()
+        );
+    }
+
+    assert_eq!(
+        translate_err(&io::Error::new(ErrorKind::NotFound, "not found")),
+        errSecIO
+    );
+    assert_eq!(
+        translate_err(&io::Error::new(ErrorKind::ConnectionReset, "reset")),
+        errSSLClosedAbort
+    );
+}

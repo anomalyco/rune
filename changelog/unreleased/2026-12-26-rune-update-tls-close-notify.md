@@ -1,0 +1,1 @@
+- **rune-update: require authenticated TLS `close_notify` on macOS and Windows (#12092).** Reject unauthenticated TCP EOF/abort (`errSSLClosedNoNotify`, `errSSLClosedAbort`, and Schannel EOF before `SEC_I_CONTEXT_EXPIRED`) with `io::ErrorKind::UnexpectedEof` instead of clean `Ok(0)`, matching Linux OpenSSL and preventing truncation of close-delimited HTTPS responses.
