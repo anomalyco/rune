@@ -509,6 +509,14 @@ impl El {
     /// When shaders cannot run (on `CpuPainter`, when layer isolation is unavailable, or if WGSL
     /// compilation/validation fails), Rune draws the element unshaded without panicking.
     ///
+    /// **Driver note (NVIDIA Tegra X1 Vulkan):** A vector `select` choosing between a constant
+    /// `pow` and a constant division (such as a hand-written sRGB-to-linear helper called on a
+    /// literal color) can evaluate the wrong branch on Tegra X1's shader compiler and render
+    /// near-black. The prelude's `rune_srgb_to_linear`, `rune_linear_to_srgb`, and
+    /// `rune_from_srgb` avoid this with per-component `if` branches; in custom WGSL, prefer those
+    /// helpers, precompute constant linear colors, pass colors through uniforms, or branch per
+    /// component.
+    ///
     /// ```
     /// use rune::{Color, ElementShader, ShaderSpec, el};
     ///
