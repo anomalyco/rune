@@ -161,8 +161,9 @@ impl ImageAtlas {
         self.layout_gen
     }
 
-    /// Records still `Pixels` referenced by a painted or elided `El::cache` for the current frame
-    /// and refreshes `last_frame` on any resident slots so shelf grace eviction keeps them warm.
+    /// Records still `Pixels` referenced by a painted or elided `El::cache` for the current frame,
+    /// refreshing `last_frame` on resident slots and keeping matching standalone GPU slots touched
+    /// and pinned across elided frames and idle rest.
     #[doc(hidden)]
     #[inline]
     pub fn note_cached_pixels(&mut self, pixels: &[(Pixels, u64)]) {
@@ -177,8 +178,15 @@ impl ImageAtlas {
         let frame = self.frame;
         for (px, generation) in pixels {
             for level in 0..16 {
-                if let Some(slot) = self.slots.get_mut(&(px.id, level)) {
+                let current_page = self.slots.get_mut(&(px.id, level)).and_then(|slot| {
                     slot.last_frame = frame;
+                    (slot.generation == *generation).then_some(slot.page)
+                });
+                if let Some(page) = current_page
+                    && self.pages.get(page).is_some_and(|p| p.is_standalone_image())
+                    && let Some(touched_page) = self.touch_slot_key((px.id, level))
+                {
+                    self.pin_page_gpu_slot(touched_page);
                 }
             }
             if self.touched_cached_index.is_empty() && self.touched_cached.len() < 16 {
