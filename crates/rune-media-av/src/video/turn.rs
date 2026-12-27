@@ -31,6 +31,12 @@ pub(super) trait Port {
     fn set_muted(&mut self, muted: bool);
     fn set_volume(&mut self, volume: f32);
     fn set_output_device(&mut self, uid: Option<&str>);
+    /// Syncs native gapless looping (such as `AVPlayerLooper`) with the handle's `looping` flag.
+    fn set_looping(&mut self, _looping: bool) {}
+    /// Whether the backend currently loops natively without needing `Effect::Restart`.
+    fn native_looping(&self) -> bool { false }
+    /// Returns `true` once when a native loop wrapped back to the start since the last turn.
+    fn take_loop_wrap(&mut self) -> bool { false }
     fn seek_to(&mut self, at: f64, exact: bool);
     /// Starts a zero-tolerance seek to the presented frame's exact native timestamp before
     /// stepping by `frames`, delivering `Event::SnapDone { attempt, finished }` when done.
@@ -112,6 +118,9 @@ fn send(c: &mut Control, port: &mut impl Port, event: Event) {
 /// Bring the player in line with the handle.
 pub(super) fn reconcile(c: &mut Control, port: &mut impl Port, now: Instant) {
     if port.alive() {
+        if c.stage.ready() {
+            port.set_looping(c.looping && !c.live_stream);
+        }
         send(c, port, Event::Reconcile { now });
     }
 }
@@ -133,6 +142,20 @@ fn take_poster(c: &mut Control, port: &mut impl Port) {
 fn follow(c: &mut Control, port: &mut impl Port, frame_time: Option<f64>, now: Instant) {
     let current = port.current();
     let stopped = c.stage.running() && port.stopped();
+    if port.take_loop_wrap() {
+        // A loop is news for anything showing play counts or progress from zero.
+        c.generation += 1;
+    }
+    let current = if c.looping && !stopped && port.native_looping() {
+        // Keep `current` below `phases::follow`'s `duration - 1e-3` end threshold while the native
+        // looper owns the seam so a pull in the final millisecond does not emit a pause-and-seek
+        // `Effect::Restart`.
+        c.duration
+            .filter(|d| d.is_finite() && *d > 2e-3)
+            .map_or(current, |d| current.min(d - 2e-3))
+    } else {
+        current
+    };
     send(c, port, Event::Follow { current, stopped, frame_time, now });
 }
 

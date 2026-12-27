@@ -259,7 +259,7 @@ fn core_media_core_video_sample_buffer_roundtrip() {
 #[test]
 fn av_foundation_abi_and_live_objects() {
     #[cfg(not(target_os = "watchos"))]
-    use rune_objc::av_foundation::AVPlayerLayer;
+    use rune_objc::av_foundation::{AVPlayerLayer, AVPlayerLooper};
     #[cfg(target_os = "macos")]
     use rune_objc::av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
     use rune_objc::av_foundation::{
@@ -276,8 +276,8 @@ fn av_foundation_abi_and_live_objects() {
         AVMediaTypeSubtitle, AVMediaTypeText, AVMediaTypeVideo, AVNumberOfChannelsKey, AVPlayer,
         AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemDidPlayToEndTimeNotification,
         AVPlayerItemFailedToPlayToEndTimeErrorKey, AVPlayerItemFailedToPlayToEndTimeNotification,
-        AVPlayerItemOutput, AVPlayerItemStatus, AVPlayerItemVideoOutput, AVPlayerStatus,
-        AVPlayerTimeControlStatus, AVSampleRateKey, AVURLAsset,
+        AVPlayerItemOutput, AVPlayerItemStatus, AVPlayerItemVideoOutput, AVPlayerLooperStatus,
+        AVPlayerStatus, AVPlayerTimeControlStatus, AVQueuePlayer, AVSampleRateKey, AVURLAsset,
         AVURLAssetPreferPreciseDurationAndTimingKey, AVURLAssetReferenceRestrictionsKey,
     };
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -304,11 +304,15 @@ fn av_foundation_abi_and_live_objects() {
     assert_ref_type::<AVAssetResourceLoadingContentInformationRequest>();
     assert_ref_type::<AVAssetResourceLoadingDataRequest>();
     assert_ref_type::<AVPlayer>();
+    assert_ref_type::<AVQueuePlayer>();
     assert_ref_type::<AVPlayerItem>();
     assert_ref_type::<AVPlayerItemOutput>();
     assert_ref_type::<AVPlayerItemVideoOutput>();
     #[cfg(not(target_os = "watchos"))]
-    assert_ref_type::<AVPlayerLayer>();
+    {
+        assert_ref_type::<AVPlayerLayer>();
+        assert_ref_type::<AVPlayerLooper>();
+    }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         assert_ref_type::<AVCaptureDevice>();
@@ -329,6 +333,10 @@ fn av_foundation_abi_and_live_objects() {
     assert_eq!(AVPlayerTimeControlStatus::Playing.0, 2);
     assert_eq!(AVPlayerActionAtItemEnd::Pause.0, 1);
     assert_eq!(AVPlayerItemStatus::Failed.0, 2);
+    assert_eq!(AVPlayerLooperStatus::Unknown.0, 0);
+    assert_eq!(AVPlayerLooperStatus::Ready.0, 1);
+    assert_eq!(AVPlayerLooperStatus::Failed.0, 2);
+    assert_eq!(AVPlayerLooperStatus::Cancelled.0, 3);
     assert_eq!(AVAuthorizationStatus::Authorized.0, 3);
     assert_eq!(AVAudioQuality::High.0, 0x60);
     assert_eq!(
@@ -400,10 +408,18 @@ fn av_foundation_abi_and_live_objects() {
     let _: unsafe fn(&AVPlayer) -> Option<Retained<AVPlayerItem>> = AVPlayer::current_item;
     let _: unsafe fn(&AVAssetResourceLoadingRequest) =
         AVAssetResourceLoadingRequest::finish_loading;
+    let _: unsafe fn() -> Option<Retained<AVQueuePlayer>> = AVQueuePlayer::new;
+    let _: unsafe fn(&AVQueuePlayer, &AVPlayerItem, Option<&AVPlayerItem>) -> bool =
+        AVQueuePlayer::can_insert_item;
+    let _: unsafe fn(&AVQueuePlayer, &AVPlayerItem, Option<&AVPlayerItem>) =
+        AVQueuePlayer::insert_item;
+    let _: unsafe fn(&AVQueuePlayer) = AVQueuePlayer::remove_all_items;
     #[cfg(not(target_os = "watchos"))]
     {
         let _: unsafe fn(Option<&AVPlayer>) -> Retained<AVPlayerLayer> = AVPlayerLayer::with_player;
         let _: unsafe fn(&AVPlayerLayer) -> Option<Retained<AVPlayer>> = AVPlayerLayer::player;
+        let _: unsafe fn(&AVQueuePlayer, &AVPlayerItem) -> Option<Retained<AVPlayerLooper>> =
+            AVPlayerLooper::with_player_template_item;
     }
 
     autoreleasepool(|| {

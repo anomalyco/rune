@@ -34,6 +34,8 @@ impl Av<'_> {
     pub(super) fn playback_stopped(&mut self) -> bool {
         let now = rune_core::time::now();
         self.expire_seek_if_due(now);
+        let is_video = self.shared.kind == Kind::Video;
+        super::looper::sync_looper(self.player(), is_video, now);
         if self.native.player.as_ref().is_some_and(|p| p.pending_seek.is_some()) {
             return false;
         }
@@ -54,7 +56,6 @@ impl Av<'_> {
                 duration,
             )
         };
-        let is_video = self.shared.kind == Kind::Video;
         let pip_active = self.native.pip.suppresses_stall_recovery();
         match playback::classify_playback(waiting, paused, rate, ended, current, duration) {
             PlaybackCheck::Running => {

@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+mod looper;
 mod player;
 mod status;
 
@@ -124,14 +125,28 @@ impl Port for Av<'_> {
     }
 
     fn item(&self) -> Item {
-        let item = &self.objects().item;
+        let o = self.objects();
+        let item = &o.item;
         let status = item.status();
         if status == AVPlayerItemStatus::Failed {
-            Item::Failed(
+            return Item::Failed(
                 item.error()
                     .map_or_else(|| "playback failed".into(), |e| e.localized_description().to_string()),
-            )
-        } else if status == AVPlayerItemStatus::ReadyToPlay {
+            );
+        }
+        if o.looper.is_some() {
+            // Surface replica failures without downgrading an already-ready player back to
+            // `Item::Loading` (which would trip `LOAD_PATIENCE` on long-lived players).
+            let active = looper::active_item(o);
+            if active.status() == AVPlayerItemStatus::Failed {
+                return Item::Failed(
+                    active
+                        .error()
+                        .map_or_else(|| "playback failed".into(), |e| e.localized_description().to_string()),
+                );
+            }
+        }
+        if status == AVPlayerItemStatus::ReadyToPlay {
             Item::Ready
         } else {
             Item::Loading
@@ -184,6 +199,49 @@ impl Port for Av<'_> {
         let _ = uid;
     }
 
+    fn set_looping(&mut self, looping: bool) {
+        let is_video = self.shared.kind == Kind::Video;
+        let Some(p) = self.native.player.as_mut() else { return };
+        p.want_looping = looping;
+        let Some(o) = p.objects.as_mut() else { return };
+        let already_active = o.looper.as_ref().is_some_and(|l| l.active);
+        if !looping {
+            if already_active {
+                looper::disable_looper(o);
+            }
+            return;
+        }
+        let raw_cur = o.player.current_time();
+        let current = if asset::is_numeric(raw_cur) { asset::seconds(raw_cur) } else { 0.0 };
+        if playback::should_attach_looper_now(
+            looping,
+            already_active,
+            p.looper_failed,
+            p.desired_rate,
+            p.pending_seek.is_some(),
+            current,
+        ) && !looper::enable_looper(o, is_video)
+        {
+            p.looper_failed = true;
+        }
+    }
+
+    fn native_looping(&self) -> bool {
+        self.native
+            .player
+            .as_ref()
+            .and_then(|p| p.objects.as_ref())
+            .and_then(|o| o.looper.as_ref())
+            .is_some_and(|l| l.active)
+    }
+
+    fn take_loop_wrap(&mut self) -> bool {
+        self.native
+            .player
+            .as_mut()
+            .is_some_and(|p| std::mem::replace(&mut p.loop_wrapped, false))
+    }
+
     fn seek_to(&mut self, at: f64, exact: bool) {
         let now = rune_core::time::now();
         let seq = {
@@ -218,7 +276,7 @@ impl Port for Av<'_> {
         let Some(target) = self.native.player.as_ref().and_then(|p| p.shown_cm) else {
             return false;
         };
-        if !can_step(&self.objects().item, frames) {
+        if !can_step(&looper::active_item(self.objects()), frames) {
             return false;
         }
         {
@@ -255,7 +313,8 @@ impl Port for Av<'_> {
         if frames == 0 {
             return true;
         }
-        if !can_step(&self.objects().item, frames) {
+        let active = looper::active_item(self.objects());
+        if !can_step(&active, frames) {
             return false;
         }
         {
@@ -267,9 +326,8 @@ impl Port for Av<'_> {
             p.last_raw_item_time = None;
             p.last_seek_from_play = false;
         }
-        let o = self.objects();
-        o.ended.store(false, Ordering::Release);
-        o.item.step_by_count(frames as isize);
+        self.objects().ended.store(false, Ordering::Release);
+        active.step_by_count(frames as isize);
         true
     }
 
@@ -325,6 +383,43 @@ impl Port for Av<'_> {
     fn restart(&mut self, rate: f32) {
         let now = rune_core::time::now();
         let clamped = rate.max(0.0);
+        let is_video = self.shared.kind == Kind::Video;
+        let promoted = {
+            let p = self.player();
+            let already_active =
+                p.objects.as_ref().and_then(|o| o.looper.as_ref()).is_some_and(|l| l.active);
+            if p.want_looping && !p.looper_failed && !already_active {
+                if p.objects.as_mut().is_some_and(|o| looper::enable_looper(o, is_video)) {
+                    p.desired_rate = clamped;
+                    p.suppress_cm = None;
+                    p.playback_floor = None;
+                    p.shown_since_seek = None;
+                    p.last_raw_item_time = None;
+                    p.seek_seq = p.seek_seq.wrapping_add(1);
+                    p.pending_seek = None;
+                    p.last_seek_from_play = clamped > 0.0;
+                    if clamped > 0.0 {
+                        p.last_resume = Some(now);
+                        p.stalls.note_start(0.0, now);
+                    } else {
+                        p.last_resume = None;
+                        p.stalls.note_paused();
+                    }
+                    Some(p.is_local)
+                } else {
+                    p.looper_failed = true;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(is_local) = promoted {
+            if clamped > 0.0 {
+                start_native_playback(&self.objects().player, clamped, is_local);
+            }
+            return;
+        }
         let seq = {
             let p = self.player();
             p.desired_rate = clamped;
@@ -366,8 +461,11 @@ impl Port for Av<'_> {
         let mut clear_recreates = false;
         let (item_secs, landed) = {
             let p = self.native.player.as_mut().unwrap();
+            looper::sync_looper(p, true, now);
             let o = p.objects.as_ref().unwrap();
-            let output = o.output.as_ref().unwrap();
+            let Some(output) = looper::active_output(o) else {
+                return (asset::seconds(o.player.current_time()), Ok(None));
+            };
             let (raw_cm, cur_cm) = (
                 output.item_time_for_host_time(host_seconds(target)),
                 o.player.current_time(),

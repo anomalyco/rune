@@ -133,6 +133,15 @@ define_objc_type! {
     pub struct AVPlayer;
 }
 define_objc_type! {
+    /// Opaque `AVQueuePlayer` instance (subclass of [`AVPlayer`]; access on the main thread).
+    pub struct AVQueuePlayer;
+}
+#[cfg(not(target_os = "watchos"))]
+define_objc_type! {
+    /// Opaque `AVPlayerLooper` instance (access on the main thread; unavailable on `watchos`).
+    pub struct AVPlayerLooper;
+}
+define_objc_type! {
     /// Opaque `AVPlayerItem` instance (access on the main thread).
     pub struct AVPlayerItem;
 }
@@ -172,6 +181,7 @@ define_objc_type! {
 
 impl_objc_deref!(AVURLAsset => AVAsset);
 impl_objc_deref!(AVAssetReaderTrackOutput => AVAssetReaderOutput);
+impl_objc_deref!(AVQueuePlayer => AVPlayer);
 impl_objc_deref!(AVPlayerItemVideoOutput => AVPlayerItemOutput);
 #[cfg(all(feature = "quartz-core", not(target_os = "watchos")))]
 impl_objc_deref!(AVPlayerLayer => CALayer);
@@ -196,6 +206,8 @@ impl_objc_deref!(AVAssetResourceLoadingContentInformationRequest => NSObject);
 impl_objc_deref!(AVAssetResourceLoadingDataRequest => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVPlayer => NSObject);
+#[cfg(all(feature = "foundation", not(target_os = "watchos")))]
+impl_objc_deref!(AVPlayerLooper => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVPlayerItem => NSObject);
 #[cfg(feature = "foundation")]

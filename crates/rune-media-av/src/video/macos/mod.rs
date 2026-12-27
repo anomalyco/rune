@@ -70,7 +70,9 @@ use super::turn::{self, Turn};
 use super::{Control, Kind, Shared, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::{NativeSurface, Orient};
-use rune_objc::av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
+use rune_objc::av_foundation::{
+    AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput, AVPlayerLooper, AVQueuePlayer,
+};
 use rune_objc::core_media::CMTime;
 use rune_objc::{AnyObject, Retained};
 use port::Av;
@@ -162,12 +164,37 @@ pub(super) struct Player {
     pub(super) last_raw_item_time: Option<f64>,
     /// Tracks silent local-video stalls where `currentTime()` stays frozen past startup.
     pub(super) stalls: playback::StallTracker,
+    /// Latest `looping` intent synced from `Control` once the item is ready.
+    pub(super) want_looping: bool,
+    /// Set when `AVPlayerLooper` is ineligible or failed, falling back to seek-to-zero restarts.
+    pub(super) looper_failed: bool,
+    /// Latched when `AVPlayerLooper` advances across a loop seam; drained by `Port::take_loop_wrap`.
+    pub(super) loop_wrapped: bool,
 }
+
+/// Active (or draining-after-disable) `AVPlayerLooper` and its per-replica video outputs.
+pub(super) struct LooperState {
+    pub(super) looper: Retained<AVPlayerLooper>,
+    /// One `AVPlayerItemVideoOutput` per replica in `looper.loopingPlayerItems` (empty for audio).
+    pub(super) outputs: Vec<(Retained<AVPlayerItem>, Retained<AVPlayerItemVideoOutput>)>,
+    /// Last observed (or item-transition-projected) `AVPlayerLooper.loopCount`.
+    pub(super) loop_count: isize,
+    /// Raw pointer address of the last observed `currentItem` replica (`0` before first read).
+    pub(super) active_item: usize,
+    /// `false` once `disableLooping` has been called; kept alive until teardown or replacement so
+    /// the in-flight replica finishes cleanly instead of being evicted on `dealloc`.
+    pub(super) active: bool,
+}
+
 pub(super) struct Objects {
+    /// Same underlying `AVQueuePlayer` instance as `queue`, typed as `AVPlayer` for shared callers.
     pub(super) player: Retained<AVPlayer>,
+    pub(super) queue: Retained<AVQueuePlayer>,
     pub(super) item: Retained<AVPlayerItem>,
     /// None for audio.
     pub(super) output: Option<Retained<AVPlayerItemVideoOutput>>,
+    /// Gapless native looper when `set_looping(true)` is active (or draining after disable).
+    pub(super) looper: Option<LooperState>,
     /// `NSNotificationCenter` token for `AVPlayerItemDidPlayToEndTimeNotification`, removed on drop.
     pub(super) end_observer: Option<Retained<AnyObject>>,
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
@@ -194,6 +221,9 @@ impl Player {
             shown_since_seek: None,
             last_raw_item_time: None,
             stalls: playback::StallTracker::default(),
+            want_looping: false,
+            looper_failed: false,
+            loop_wrapped: false,
         }
     }
 }
