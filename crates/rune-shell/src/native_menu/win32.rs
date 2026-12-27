@@ -331,7 +331,10 @@ fn plan_entries_depth(
                 }
                 out.push(EntryPlan::Action {
                     command_id,
-                    label: format_item_label_with_hint(&d.meta.title, d.meta.access_key, d.meta.equivalent.as_ref(), d.meta.shortcut_hint.as_deref()),
+                    label: append_badge_label(
+                        format_item_label_with_hint(&d.meta.title, d.meta.access_key, d.meta.equivalent.as_ref(), d.meta.shortcut_hint.as_deref()),
+                        d.meta.badge.as_deref(),
+                    ),
                     flags: action_flags(effective_enabled, d.meta.checked),
                 });
             }
@@ -344,7 +347,10 @@ fn plan_entries_depth(
                     Vec::new()
                 };
                 out.push(EntryPlan::Submenu {
-                    label: format_title_with_access_key(&d.meta.title, d.meta.access_key),
+                    label: append_badge_label(
+                        format_title_with_access_key(&d.meta.title, d.meta.access_key),
+                        d.meta.badge.as_deref(),
+                    ),
                     flags: submenu_flags(effective_enabled, d.meta.checked),
                     children: planned_children,
                 });
@@ -352,6 +358,15 @@ fn plan_entries_depth(
         }
     }
     out
+}
+
+fn append_badge_label(mut label: String, badge: Option<&str>) -> String {
+    if let Some(badge) = badge.filter(|b| !b.is_empty()) {
+        let suffix = format!(" ({})", escape_title(badge));
+        let at = label.find('\t').unwrap_or(label.len());
+        label.insert_str(at, &suffix);
+    }
+    label
 }
 
 /// Plans a Win32 menu bar from `descriptions`, turning each distinct `Location::Named` group into

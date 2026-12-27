@@ -1,0 +1,1 @@
+- Added `PopupMenu::badge` / `badge_text` for popup submenu rows and `MenuItem::badge` / `badge_text` for native menu leaves and submenus, forwarded across macOS (`NSMenuItemBadge` on 14+ with title fallback), Windows, Linux `dbusmenu`, iOS, web, JSON, `Menu::from_popup_menu`, and `Menubar::from_menu_items` (#12018).

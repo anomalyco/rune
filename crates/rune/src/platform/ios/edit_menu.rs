@@ -179,7 +179,7 @@ fn plan_edit_sections(
                     plan_edit_sections(child_menu, can_select_all, effective_enabled);
                 if !child_sections.is_empty() {
                     current.push(EditMenuNode::Submenu {
-                        title: title.clone(),
+                        title: crate::popup_menu::format_title_with_badge(title, child_menu.badge_text()).into_owned(),
                         enabled: effective_enabled,
                         sections: child_sections,
                     });

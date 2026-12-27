@@ -38,6 +38,7 @@ fn map_entries<S: 'static>(
         title: &'a str,
         enabled: bool,
         access_key: Option<char>,
+        badge: Option<&'a str>,
         is_open: bool,
     }
     struct Frame<'a> {
@@ -71,6 +72,9 @@ fn map_entries<S: 'static>(
                 .disabled(!sub.enabled);
             if let Some(key) = sub.access_key {
                 row = row.access_key(key);
+            }
+            if let Some(badge) = sub.badge {
+                row = row.badge(badge);
             }
             let row = row
                 .submenu(frame.out, sub.is_open)
@@ -140,6 +144,7 @@ fn map_entries<S: 'static>(
                         title,
                         enabled: *enabled,
                         access_key: menu.access_key_char(),
+                        badge: menu.badge_text(),
                         is_open,
                     }),
                 });

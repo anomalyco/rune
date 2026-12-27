@@ -191,7 +191,7 @@ impl WindowBusStatus {
                 }
                 out.push(LinuxEntry::Action {
                     id: d.meta.id.clone(),
-                    label: format_dbusmenu_label(&d.meta.title, d.meta.access_key),
+                    label: format_dbusmenu_label_with_badge(&d.meta.title, d.meta.access_key, d.meta.badge.as_deref()),
                     enabled: effective_enabled,
                     checkable: d.meta.checkable,
                     checked: d.meta.checked,
@@ -208,7 +208,7 @@ impl WindowBusStatus {
                 };
                 out.push(LinuxEntry::Submenu {
                     id: d.meta.id.clone(),
-                    label: format_dbusmenu_label(&d.meta.title, d.meta.access_key),
+                    label: format_dbusmenu_label_with_badge(&d.meta.title, d.meta.access_key, d.meta.badge.as_deref()),
                     enabled: effective_enabled,
                     children: planned_children,
                 });
@@ -216,6 +216,16 @@ impl WindowBusStatus {
         }
     }
     out
+}
+
+fn format_dbusmenu_label_with_badge(title: &str, access_key: Option<char>, badge: Option<&str>) -> String {
+    let mut label = format_dbusmenu_label(title, access_key);
+    if let Some(badge) = badge.filter(|b| !b.is_empty()) {
+        label.push_str(" (");
+        label.push_str(&format_dbusmenu_label(badge, None));
+        label.push(')');
+    }
+    label
 }
 
 /// Plans a Linux global menu bar from `descriptions`, turning each distinct `Location::Named`

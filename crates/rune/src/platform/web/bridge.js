@@ -4348,7 +4348,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
             }
             const descParts = [];
             if (rawHint) descParts.push(rawHint);
-            if (!sub && typeof entry.badge === 'string' && entry.badge.length > 0) {
+            if (typeof entry.badge === 'string' && entry.badge.length > 0) {
                 const badge = document.createElement('span');
                 badge.setAttribute('data-rune-menu-badge', '');
                 badge.setAttribute('aria-hidden', 'true');

@@ -566,6 +566,7 @@ unsafe fn build_item(
                 let (): () = msg_send![&item, setAlternate: objc_bool(d.meta.alternate)];
             }
             super::set_key_equivalent(&item, d.meta.equivalent.as_ref());
+            apply_badge(&item, &d.meta.title, d.meta.badge.as_deref());
             targets.push(target);
             item
         }
@@ -606,8 +607,21 @@ unsafe fn build_item(
             unsafe {
                 let (): () = msg_send![&item, setAlternate: objc_bool(d.meta.alternate)];
             }
+            apply_badge(&item, &d.meta.title, d.meta.badge.as_deref());
             item
         }
+    }
+}
+
+fn apply_badge(item: &NSMenuItem, title: &str, badge: Option<&str>) {
+    let Some(badge) = badge.filter(|b| !b.is_empty()) else { return };
+    #[cfg(feature = "desktop-shell")]
+    let applied = crate::popup_menu::macos::set_badge(item, badge);
+    #[cfg(not(feature = "desktop-shell"))]
+    let applied = false;
+    if !applied {
+        let fallback = crate::popup_menu::format_title_with_badge(title, Some(badge));
+        item.set_title(&NSString::from_str(&fallback));
     }
 }
 
