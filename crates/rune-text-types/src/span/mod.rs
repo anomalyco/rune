@@ -28,7 +28,7 @@ pub use proof::{
     is_slice_sorted_disjoint, record_layout_spans_allocated, record_spans_classified,
     record_spans_scanned, resolve_layout_spans,
 };
-pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
+pub use style::{LineHeightMode, SpanFamily, SpanStyle, WordBreak, parse_css_features, push_feature};
 #[doc(hidden)]
 pub use style::{flatten_span_styles, merge_features};
 

@@ -107,6 +107,7 @@ fn make_stream_input<'a>(
     TextInput {
         mono_tab_columns: options.mono_tab_columns_value(),
         line_height_mode: options.line_height_mode_value(),
+        word_break: options.word_break_value(),
         wrap_anywhere: options.is_wrap_anywhere(),
         dir: options.text_dir_value(),
         language: options.language_value(),
@@ -490,7 +491,7 @@ fn stream_line_metrics_inner(
     }
     let bytes = text.as_bytes();
     with_text(|t| {
-        if t.has_measurer() && options.language_value().is_none() && options.text_dir_value() != TextDir::Fixed(Flow::Rtl) {
+        if t.has_measurer() && options.language_value().is_none() && options.word_break_value() == crate::WordBreak::Normal && options.text_dir_value() != TextDir::Fixed(Flow::Rtl) {
             let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
             if let Some(m) = t.try_measure_custom(
                 text,
@@ -526,7 +527,7 @@ fn stream_line_metrics_inner(
         let fast_plan = if !secure
             && !t.has_measurer()
             && options.line_height_mode_value() == LineHeightMode::Relative
-            && options.language_value().is_none()
+            && options.language_value().is_none() && options.word_break_value() == crate::WordBreak::Normal
             && options.text_dir_value() != TextDir::Fixed(Flow::Rtl)
             && max_width.is_none_or(|w| w.is_finite() && w > 0.0)
             && style.size.is_finite()

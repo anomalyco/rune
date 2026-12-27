@@ -176,6 +176,7 @@ pub fn layout_styled(
             && span_styles.is_empty()
             && t.has_measurer()
             && options.language_value().is_none()
+            && options.word_break_value() == crate::WordBreak::Normal
             && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl)
         {
             let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());

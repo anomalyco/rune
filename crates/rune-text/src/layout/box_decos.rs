@@ -747,7 +747,7 @@ mod cull_tests {
             pretty: false,
             total_fit: false,
             redacted: false,
-            masked_display: false,
+            masked_display: false, word_break: crate::WordBreak::Normal,
             by_line: false,
             by_paragraph: false,
             dir,

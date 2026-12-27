@@ -194,7 +194,7 @@ pub use hash::{
     HangingIndent, LineLayout, Source as CaseSource, TextCase, byte_ordered, directed, elide_key,
     last_line_fill, layout_height, layout_height_with_mode, mix_element_features,
     mix_family_features, mix_inline_boxes, mix_language, mix_line_height_mode, mix_line_layouts,
-    mix_line_widgets, mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles,
+    mix_line_widgets, mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, mix_word_break,
     pretty_wrap, set_pretty_wrap, shape_key, shape_key_certified, spec_height,
     spec_height_with_mode, stream_height_lag, text_hash, text_hash_certified, text_width,
     trim_line_layouts,
@@ -207,7 +207,7 @@ pub use icon::{
 };
 pub use layout::{
     CachedElision, ColumnLayout, ColumnPolicy, ColumnSlice, DEFAULT_MONO_TAB_COLUMNS, Keep,
-    LayoutId, RichLayoutOptions, Run, RunLayout, TabularGlyphs, TextColumns, TextInput,
+    LayoutId, RichLayoutOptions, Run, RunLayout, TabularGlyphs, TextColumns, TextInput, WordBreak,
 };
 pub use locales::{GenericFamily, Language, Script, Synthesis};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

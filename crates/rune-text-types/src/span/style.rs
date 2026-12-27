@@ -61,6 +61,20 @@ pub enum LineHeightMode {
     TopAligned,
 }
 
+/// Word-breaking mode for wrapped text (`El::word_break`, `RichLayoutOptions::word_break`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WordBreak {
+    /// Default UAX #14 line breaking (allows breaks between Hangul syllables as well as CJK
+    /// ideographs).
+    #[default]
+    Normal,
+    /// Keeps Hangul words together (treating Hangul as alphabetic per the UAX #14 LB27 note and
+    /// keeping particles attached after closing brackets and closing quotation marks) without
+    /// changing Chinese or Japanese line breaks.
+    KeepHangul,
+}
+
 impl LineHeightMode {
     /// Whether a non-empty layout with this paragraph mode skips the `style.line_px()` height
     /// floor in `layout_height_with_mode` / `spec_height_with_mode`.

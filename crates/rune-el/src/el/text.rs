@@ -432,6 +432,30 @@ impl El {
                 t.clear_shape();
             }
         };
+        /// Sets the word-breaking mode for this text element (default
+        /// [`WordBreak::Normal`](crate::text::WordBreak::Normal)).
+        ///
+        /// [`WordBreak::KeepHangul`](crate::text::WordBreak::KeepHangul) keeps Hangul words (and
+        /// particles immediately following closing brackets or closing quotation marks) together
+        /// without changing Chinese or Japanese line breaks. Passing `Normal` avoids allocating
+        /// cold text state on plain text.
+        [fn(e)] word_break / set_word_break(mode: crate::text::WordBreak) => {
+            if let Some(t) = &mut e.text && t.cold.word_break != mode {
+                if mode == crate::text::WordBreak::Normal {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.word_break = mode;
+                    }
+                } else {
+                    t.cold.word_break = mode;
+                }
+                t.clear_shape();
+            }
+        };
         /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
         /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
         /// each other's fills and thin strokes stay crisp.

@@ -337,6 +337,17 @@ fn word_and_line_break_css_vectors() {
     assert_eq!(seg("latin", LineBreakStrictness::Strict, LineBreakWordOption::BreakAll, false), vec!["l", "a", "t", "i", "n"]);
     assert_eq!(seg("日本語", LineBreakStrictness::Strict, LineBreakWordOption::KeepAll, false), vec!["日本語"]);
     assert_eq!(seg("しょう。", LineBreakStrictness::Strict, LineBreakWordOption::KeepAll, false), vec!["しょう。"]);
+    assert_eq!(
+        seg("한글 단어 日本語 中文", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false),
+        vec!["한글 ", "단어 ", "日", "本", "語 ", "中", "文"],
+    );
+    assert_eq!(seg("100%가", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["100%가"]);
+    assert_eq!(seg("『한글』은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["『한글』은"]);
+    assert_eq!(seg("‘한글’은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["‘한글’은"]);
+    assert_eq!(seg("『한글』 은", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["『한글』 ", "은"]);
+    assert_eq!(seg("韓。한글", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["韓。", "한글"]);
+    assert_eq!(seg("가나-다라", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["가나-", "다라"]);
+    assert_eq!(seg("가나/다라", LineBreakStrictness::Strict, LineBreakWordOption::KeepHangul, false), vec!["가나/", "다라"]);
     assert_eq!(seg("XX\u{2060}XX", LineBreakStrictness::Anywhere, LineBreakWordOption::Normal, false), vec!["X", "X", "\u{2060}", "X", "X"]);
 }
 

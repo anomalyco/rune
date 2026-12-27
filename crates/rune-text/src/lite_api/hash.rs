@@ -10,7 +10,7 @@ pub use rune_text_types::case::{Source, TextCase};
 pub use rune_text_types::hash::{
     byte_ordered, directed, elide_key, mix_element_features, mix_family_features,
     mix_inline_boxes, mix_language, mix_line_height_mode, mix_line_layouts, mix_line_widgets,
-    mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, text_hash,
+    mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, mix_word_break, text_hash,
     text_hash_certified,
 };
 pub use rune_text_types::spec::{

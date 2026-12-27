@@ -278,6 +278,7 @@ impl TextSystem {
 
         let can_record_incr = keep != Keep::Secret
             && !spec.redacted
+            && spec.word_break == crate::WordBreak::Normal
             && stamp_id
             && text.len() >= incremental::MIN_INCR_TEXT_BYTES
             && text.len() <= incremental::MAX_INCR_TEXT_BYTES
@@ -351,7 +352,7 @@ impl TextSystem {
             text,
             base,
             analysis_mode,
-            LINE_BREAK_CONFIG,
+            line_break_config(spec.word_break),
             &scratch.no_wrap,
             Some(prepare::TextScanFlags { first_tab: None, ..scan }.analysis_hint().with_compact(inline_boxes.is_empty() && !no_wrap_analysis && (byte_order || base != BaseDirection::Rtl))),
             &mut es.analysis,

@@ -5,7 +5,7 @@
 use std::hash::{Hash, Hasher};
 
 use crate::{
-    CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle,
+    CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle, WordBreak,
 };
 use rune_core::tok::{OpticalSize, TextStyle};
 
@@ -466,6 +466,18 @@ pub fn mix_line_height_mode(key: u64, mode: LineHeightMode) -> u64 {
     }
     let mut h = KeyHasher::default();
     (key, 0x6c69_6e65_686d_6f64u64, mode as u8).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes a non-default [`WordBreak`] into a [`shape_key`]. Returns `key` unchanged when
+/// `mode` is [`WordBreak::Normal`], keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_word_break(key: u64, mode: WordBreak) -> u64 {
+    if mode == WordBreak::Normal {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x776f_7264_6272_6b01u64, mode as u8).hash(&mut h);
     h.finish()
 }
 

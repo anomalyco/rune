@@ -300,7 +300,7 @@ impl TextSystem {
         let style_key = {
             let mut h = hash::KeyHasher::default();
             (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order(), forced).hash(&mut h);
-            hash::mix_language(h.finish(), spec.language)
+            hash::mix_word_break(hash::mix_language(h.finish(), spec.language), spec.word_break)
         };
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
         // touched: those before it and after it keep their keys (`reuse_keys`), so a keystroke or
@@ -315,7 +315,7 @@ impl TextSystem {
         let keyed_hint = valid_hint.map(|(h, _)| h);
         let rebreak = prev_rc.as_deref().is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
-        let can_defer = no_pills_or_blocks && spec.language.is_none() && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
+        let can_defer = no_pills_or_blocks && spec.language.is_none() && spec.line_height_mode == crate::LineHeightMode::Relative && spec.word_break == crate::WordBreak::Normal && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
         let take_owned_key = match take_prev { TakePrev::EditSplice(k) => Some(k), _ => None };
         let mut reject_two = false;

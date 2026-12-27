@@ -460,6 +460,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.span_styles == rb.span_styles
         && ra.font_features == rb.font_features
         && ra.line_height_mode == rb.line_height_mode
+        && ra.word_break == rb.word_break
         && ra.text_columns == rb.text_columns
         && ra.inline_boxes == rb.inline_boxes
         && ra.inline_anchors == rb.inline_anchors

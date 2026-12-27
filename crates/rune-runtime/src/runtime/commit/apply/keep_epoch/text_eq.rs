@@ -90,7 +90,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         hanging_indent, line_layouts, middle_truncate, middle_truncate_options, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
-        font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
+        font_features, line_height_mode, word_break, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         line_fills, blocks, soft_breaks, pills, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, text_path, copy_edit, grid_cell_extras,
     } = &**b;
@@ -134,6 +134,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.source_a11y_replacements == *source_a11y_replacements
         && a.font_features == *font_features
         && a.line_height_mode == *line_height_mode
+        && a.word_break == *word_break
         && a.text_columns.hash_bits() == text_columns.hash_bits()
         && a.inline_boxes == *inline_boxes
         && a.inline_anchors == *inline_anchors

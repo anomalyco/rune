@@ -515,6 +515,7 @@ impl TextSpec {
                     out.line_widgets = &extra.line_widgets;
                     out.element_features = &extra.font_features;
                     out.line_height_mode = extra.line_height_mode;
+                    out.word_break = extra.word_break;
                     out.hanging_indent = extra.hanging_indent;
                     out.line_layouts = &extra.line_layouts;
                 }
@@ -658,6 +659,7 @@ impl TextSpec {
             if let Some(e) = extra && !e.font_features.is_empty() { key = crate::text::mix_element_features(key, &e.font_features); }
             if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS { key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns); }
             if let Some(e) = extra && e.line_height_mode != crate::text::LineHeightMode::Relative { key = crate::text::mix_line_height_mode(key, e.line_height_mode); }
+            if let Some(e) = extra && e.word_break != crate::text::WordBreak::Normal { key = crate::text::mix_word_break(key, e.word_break); }
             if cold.lang.is_some() { key = crate::text::mix_language(key, cold.lang); }
         }
         if self.total_fit() { key ^= 0x7475_7466_6974_0001; }
