@@ -524,56 +524,52 @@ fn shared_children(el: &El) -> &[El] {
     el.memo_children().map_or(&[], |m| &m.children)
 }
 
-#[inline(always)]
-fn clean_one(c: &El, seen: &mut SeenHashes) -> bool {
-    match check_shallow(c) {
-        Shallow::Clean => true,
-        Shallow::Dup => false,
-        Shallow::Deep => clean_with(c, seen),
-    }
-}
-
-#[inline(always)]
-fn clean_children(kids: &[El], seen: &mut SeenHashes) -> bool {
-    kids.iter().all(|c| clean_one(c, seen))
-}
-
-fn check_slice_fused(kids: &[El], seen: &mut SeenHashes) -> bool {
-    let stamp = seen.begin();
-    let Some(first_deep) = seen.check_slice_fused_stamped(stamp, 0, kids) else { return false };
-    first_deep == kids.len() || clean_children(&kids[first_deep..], seen)
-}
-
-#[cold]
-#[inline(never)]
-fn clean_with_cold(el: &El, seen: &mut SeenHashes) -> bool {
-    let memo = el.memo_children();
-    if memo.is_some_and(|m| m.duplicate_keys) {
-        return false;
-    }
-    if el.cold.virtual_estimate.is_none() && (memo.is_none() || !el.children.is_empty()) {
-        let shared: &[El] = memo.map_or(&[], |m| &m.children);
-        if shared.len() + el.children.len() >= 2 && !unique_with(shared, &el.children, Some(seen)) {
-            return false;
-        }
-    }
-    clean_children(&el.children, seen)
-}
-
-fn clean_with(el: &El, seen: &mut SeenHashes) -> bool {
+fn clean_with_step<'a>(el: &'a El, seen: &mut SeenHashes) -> Option<&'a [El]> {
     if !el.cold.is_none() {
-        return clean_with_cold(el, seen);
+        let memo = el.memo_children();
+        if memo.is_some_and(|m| m.duplicate_keys) { return None; }
+        if el.cold.virtual_estimate.is_none() && (memo.is_none() || !el.children.is_empty()) {
+            let shared: &[El] = memo.map_or(&[], |m| &m.children);
+            if shared.len() + el.children.len() >= 2 && !unique_with(shared, &el.children, Some(seen)) {
+                return None;
+            }
+        }
+        return Some(&el.children);
     }
     match el.children.as_slice() {
-        [] => true,
-        [only] => clean_one(only, seen),
-        [a, b] => !keys_equal(a, b) && clean_one(a, seen) && clean_one(b, seen),
-        kids => {
-            if kids.len() > 8 && kids[0].key.is_some() && kids[1].key.is_some() {
-                return check_slice_fused(kids, seen);
-            }
-            unique_slice(kids, Some(seen)) && clean_children(kids, seen)
+        [] => Some(&[]),
+        [only] => Some(std::slice::from_ref(only)),
+        [a, b] => (!keys_equal(a, b)).then_some(el.children.as_slice()),
+        kids if kids.len() > 8 && kids[0].key.is_some() && kids[1].key.is_some() => {
+            let stamp = seen.begin();
+            let first_deep = seen.check_slice_fused_stamped(stamp, 0, kids)?;
+            Some(&kids[first_deep..])
         }
+        kids => unique_slice(kids, Some(seen)).then_some(kids),
+    }
+}
+
+fn clean_with(root: &El, seen: &mut SeenHashes) -> bool {
+    let mut inline: [&[El]; 32] = [&[]; 32];
+    let (mut n, mut spill) = (0usize, Vec::<&[El]>::new());
+    let mut kids = std::slice::from_ref(root);
+    loop {
+        while let Some((c, rest)) = kids.split_first() {
+            kids = rest;
+            match check_shallow(c) {
+                Shallow::Clean => continue,
+                Shallow::Dup => return false,
+                Shallow::Deep => {}
+            }
+            let Some(sub) = clean_with_step(c, seen) else { return false };
+            if !kids.is_empty() {
+                if spill.is_empty() && n < inline.len() { inline[n] = kids; n += 1; } else { spill.push(kids); }
+            }
+            kids = sub;
+        }
+        if let Some(s) = spill.pop() { kids = s; }
+        else if n > 0 { n -= 1; kids = inline[n]; }
+        else { return true; }
     }
 }
 
@@ -611,7 +607,21 @@ fn clean_with(el: &El, seen: &mut SeenHashes) -> bool {
 /// The duplicates under `root`, with messages naming both call sites. Only for trees [`clean`]
 /// rejected: paths are built only down to the duplicates.
 fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
-    fn walk(el: &El, path: &str, seen_table: &mut SeenHashes, out: &mut Vec<DuplicateKey>) {
+    enum Step<'a> { Enter(&'a El, Option<usize>), Pop(usize) }
+    let mut out = Vec::new();
+    let mut path_buf = path.to_owned();
+    let mut stack = vec![Step::Enter(root, None)];
+    while let Some(step) = stack.pop() {
+        let (el, idx) = match step {
+            Step::Enter(el, idx) => (el, idx),
+            Step::Pop(len) => { path_buf.truncate(len); continue; }
+        };
+        if let Some(index) = idx {
+            stack.push(Step::Pop(path_buf.len()));
+            path_buf.push('/');
+            if let Some(k) = el.key.as_deref() { path_buf.push_str(k); }
+            else { path_buf.push('#'); path_buf.push_str(&index.to_string()); }
+        }
         let shared = el.memo_children().is_some_and(|m| m.duplicate_keys);
         if checks_siblings(el) || (shared && el.cold.virtual_estimate.is_none()) {
             let mut seen: HashMap<&str, &El> = HashMap::default();
@@ -619,24 +629,19 @@ fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
             let start = out.len();
             for child in el.all_children() {
                 sibling_count += 1;
-                let Some(key) = child.key.as_deref() else {
-                    continue;
-                };
+                let Some(key) = child.key.as_deref() else { continue };
                 // Single probe per keyed sibling (`entry` instead of `get` + `insert`).
                 let first = match seen.entry(key) {
                     Entry::Occupied(e) => *e.get(),
-                    Entry::Vacant(e) => {
-                        e.insert(child);
-                        continue;
-                    }
+                    Entry::Vacant(e) => { e.insert(child); continue; }
                 };
                 out.push(DuplicateKey {
                     key: key.to_owned(),
-                    parent_path: path.to_owned(),
+                    parent_path: path_buf.clone(),
                     sibling_count: 0,
                     message: format!(
-                        "duplicate sibling key {key:?} under {path:?}: first at {}, again at {}; give siblings unique keys",
-                        first.key_location(), child.key_location(),
+                        "duplicate sibling key {key:?} under {:?}: first at {}, again at {}; give siblings unique keys",
+                        path_buf.as_str(), first.key_location(), child.key_location(),
                     ),
                 });
             }
@@ -644,19 +649,15 @@ fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
                 dup.sibling_count = sibling_count;
             }
         }
+        let (shared_len, mark) = (shared_children(el).len(), stack.len());
         for (index, child) in el.all_children().enumerate() {
-            if clean_with(child, seen_table) {
+            if (index < shared_len && !shared) || matches!(check_shallow(child), Shallow::Clean) {
                 continue;
             }
-            let segment = child
-                .key
-                .as_deref()
-                .map_or_else(|| format!("#{index}"), str::to_owned);
-            walk(child, &format!("{path}/{segment}"), seen_table, out);
+            stack.push(Step::Enter(child, Some(index)));
         }
+        stack[mark..].reverse();
     }
-    let mut out = Vec::new();
-    walk(root, path, &mut SeenHashes::default(), &mut out);
     out
 }
 
@@ -729,10 +730,12 @@ fn root_path(root: &El) -> &str {
         return found;
     }
     // Only memos on the way to a duplicate are copied out of the cache.
-    fn walk(el: &mut El, seen: &mut SeenHashes) {
+    let mut seen = SeenHashes::default();
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
         let shared = el.memo_children().is_some_and(|m| m.duplicate_keys);
         let siblings =
-            checks_siblings(el) && !unique_with(shared_children(el), &el.children, Some(seen));
+            checks_siblings(el) && !unique_with(shared_children(el), &el.children, Some(&mut seen));
         if shared || siblings {
             el.expand_memo();
         }
@@ -748,13 +751,12 @@ fn root_path(root: &El) -> &str {
                 el.children[*child_i].key.set_text(std::mem::take(new_key));
             }
         }
-        for child in &mut el.children {
-            if !clean_with(child, seen) {
-                walk(child, seen);
+        for child in el.children.iter_mut().rev() {
+            if !matches!(check_shallow(child), Shallow::Clean) {
+                stack.push(child);
             }
         }
     }
-    walk(root, &mut SeenHashes::default());
     found
 }
 
