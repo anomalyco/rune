@@ -107,6 +107,11 @@ pub struct Shaders {
     pub vertex: rune_gpu::ShaderModule,
     pub fragment: rune_gpu::ShaderModule,
     #[doc(hidden)] pub precompiled: bool,
+    /// Bypasses `rune_gpu::builtin_dxbc` archive lookups when creating pipelines from this WGSL
+    /// module so Windows DX12 WARP compiles Windfoil `uber` at runtime on every format/blend build.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub bypass_dxbc_archive: bool,
 }
 
 impl Shaders {
@@ -115,6 +120,8 @@ impl Shaders {
             vertex: module.clone(),
             fragment: module,
             precompiled: true,
+            #[cfg(target_os = "windows")]
+            bypass_dxbc_archive: false,
         }
     }
 
@@ -125,7 +132,20 @@ impl Shaders {
             vertex: module.clone(),
             fragment: module,
             precompiled: false,
+            #[cfg(target_os = "windows")]
+            bypass_dxbc_archive: false,
         }
+    }
+
+    /// Creates a Windfoil uber WGSL `ShaderModule` pair, bypassing the precompiled DXBC archive
+    /// on Windows DX12 WARP when runtime WGSL compilation is available.
+    #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+    pub(crate) fn from_windfoil_wgsl(device: &rune_gpu::Device, wgsl: &str) -> Self {
+        #[cfg(target_os = "windows")]
+        if super::skips_precompiled_uber(device) {
+            return super::windfoil_wgsl_for_warp(device, wgsl);
+        }
+        Self::from_wgsl(device, Some("uber"), wgsl)
     }
 
     /// Creates a single flat-core WGSL `ShaderModule` for both stages without registering
@@ -136,6 +156,8 @@ impl Shaders {
             vertex: module.clone(),
             fragment: module,
             precompiled: false,
+            #[cfg(target_os = "windows")]
+            bypass_dxbc_archive: false,
         }
     }
 
@@ -159,8 +181,30 @@ impl Shaders {
         device: &rune_gpu::Device,
         spec: &RenderPipelineSpec<'_>,
     ) -> rune_gpu::RenderPipeline {
+        #[cfg(target_os = "windows")]
+        if self.bypass_dxbc_archive {
+            return rune_gpu::builtin_dxbc::with_enabled(false, || {
+                create_render_pipeline_pair(device, &self.vertex, &self.fragment, self.precompiled, spec)
+            });
+        }
         create_render_pipeline_pair(device, &self.vertex, &self.fragment, self.precompiled, spec)
     }
+}
+
+/// Compiles Windfoil's WGSL module and pipeline inside a synchronous GPU error scope, bypassing
+/// `rune_gpu::builtin_dxbc` on Windows DX12 WARP when runtime WGSL compilation is available.
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+pub(crate) fn compile_windfoil(
+    device: &rune_gpu::Device,
+    wgsl: &str,
+    make_pipeline: impl FnOnce(&Shaders) -> rune_gpu::RenderPipeline,
+) -> Result<(Shaders, rune_gpu::RenderPipeline), String> {
+    crate::shader_check::checked_sync(device, || {
+        let shader = Shaders::from_windfoil_wgsl(device, wgsl);
+        let pipeline = make_pipeline(&shader);
+        (shader, pipeline)
+    })
+    .map_err(Into::into)
 }
 
 /// Maps a runtime pinned pipeline slot (`variant::PINNED_SLOT_*`) to its index in `DXBC_PINNED`,
