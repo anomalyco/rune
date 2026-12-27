@@ -521,7 +521,7 @@ impl super::view::RuneView {
     }
 
     pub(crate) fn record_fn_flags_changed(&self, event: &NSEvent) {
-        if self.view_state().fn_tracking_enabled.get() && event.key_code() == 0x3f {
+        if self.view_state().fn_tracking_enabled.get() && event.key_code() == Some(0x3f) {
             let pressed = event.modifier_flags().contains(NSEventModifierFlags::Function);
             self.view_state().fn_transitions.borrow_mut().push(pressed);
         }
@@ -618,7 +618,8 @@ impl super::view::RuneView {
 
     pub(crate) fn mouse_click(&self, event: &NSEvent, state: crate::event::ElementState) {
         use crate::event::{MouseButton, WindowEvent};
-        let button = match event.button_number() {
+        let Some(button_num) = event.button_number() else { return };
+        let button = match button_num {
             0 => MouseButton::Left,
             1 => MouseButton::Right,
             2 => MouseButton::Middle,

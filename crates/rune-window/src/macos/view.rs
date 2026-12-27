@@ -382,10 +382,10 @@ unsafe extern "C-unwind" fn imp_magnify(this: *mut AnyObject, _cmd: Sel, ev: *mu
     if let (Some(v), Some(ev)) = (v, ev) {
         v.mouse_motion_if_changed(ev);
         v.update_modifiers(ev, false);
-        if let Some(phase) = gesture_phase(ev.phase()) {
+        if let (Some(phase), Some(delta)) = (ev.phase().and_then(gesture_phase), ev.magnification()) {
             v.queue_event(WindowEvent::PinchGesture {
                 device_id: DEVICE_ID,
-                delta: ev.magnification(),
+                delta,
                 phase,
             });
         }
@@ -408,10 +408,10 @@ unsafe extern "C-unwind" fn imp_rotate(this: *mut AnyObject, _cmd: Sel, ev: *mut
     if let (Some(v), Some(ev)) = (v, ev) {
         v.mouse_motion_if_changed(ev);
         v.update_modifiers(ev, false);
-        if let Some(phase) = gesture_phase(ev.phase()) {
+        if let (Some(phase), Some(delta)) = (ev.phase().and_then(gesture_phase), ev.rotation()) {
             v.queue_event(WindowEvent::RotationGesture {
                 device_id: DEVICE_ID,
-                delta: ev.rotation(),
+                delta,
                 phase,
             });
         }
@@ -759,8 +759,9 @@ impl RuneView {
         // SAFETY: AppKit invokes `cancelOperation:` on the main thread.
         let app = unsafe { NSApplication::shared_application() };
         let Some(event) = app.current_event() else { return };
+        let Some(is_repeat) = event.is_a_repeat() else { return };
         self.update_modifiers(&event, false);
-        let key_event = create_key_event(&event, true, event.is_a_repeat());
+        let key_event = create_key_event(&event, true, is_repeat);
         self.queue_event(WindowEvent::KeyboardInput {
             device_id: DEVICE_ID,
             event: key_event,
@@ -770,14 +771,14 @@ impl RuneView {
 
     fn handle_scroll_wheel(&self, event: &NSEvent) {
         self.mouse_motion_if_changed(event);
-        let (x, y) = (event.scrolling_delta_x(), event.scrolling_delta_y());
-        let delta = if event.has_precise_scrolling_deltas() {
+        let (Some(x), Some(y)) = (event.scrolling_delta_x(), event.scrolling_delta_y()) else { return };
+        let delta = if event.has_precise_scrolling_deltas().unwrap_or(false) {
             let Some(scale) = self.scale_factor() else { return };
             MouseScrollDelta::PixelDelta(LogicalPosition::new(x, y).to_physical(scale))
         } else {
             MouseScrollDelta::LineDelta(x as f32, y as f32)
         };
-        let phase = scroll_wheel_phase(event.momentum_phase(), event.phase());
+        let phase = scroll_wheel_phase(event.momentum_phase().unwrap_or(NSEventPhase::None), event.phase().unwrap_or(NSEventPhase::None));
         self.update_modifiers(event, false);
         if self.ivars().app_delegate.allows_device_events() {
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
@@ -797,7 +798,7 @@ impl RuneView {
         };
         // SAFETY: `event` is a live `NSEvent`; `deltaX`/`deltaY` return `CGFloat` (`f64`).
         let (dx, dy): (f64, f64) = unsafe { (msg_send![event, deltaX], msg_send![event, deltaY]) };
-        let Some(button) = swipe_button(dx, dy, event.phase().0 as u64) else { return };
+        let Some(button) = swipe_button(dx, dy, event.phase().unwrap_or(NSEventPhase::None).0 as u64) else { return };
         self.mouse_motion_if_changed(event);
         self.update_modifiers(event, false);
         self.queue_event(WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Pressed, button });

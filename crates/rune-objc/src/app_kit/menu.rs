@@ -120,12 +120,21 @@ impl NSMenu {
     }
 
     /// Appends `item` to the end of the menu (`addItem:`).
+    ///
+    /// Returns `false` without modifying the menu if `item` already belongs to
+    /// an `NSMenu` (avoiding AppKit's `NSInternalInconsistencyException`).
     #[inline]
-    pub fn add_item(&self, item: &NSMenuItem) {
-        // SAFETY: Both `self` and `item` are valid.
+    pub fn add_item(&self, item: &NSMenuItem) -> bool {
+        // SAFETY: `item` is a valid `NSMenuItem`; `menu` returns a borrowed nullable `NSMenu *`.
+        let existing: *mut NSMenu = unsafe { msg_send![item.as_objc_ptr(), menu] };
+        if !existing.is_null() {
+            return false;
+        }
+        // SAFETY: Both `self` and `item` are valid, and `item` is not attached to any `NSMenu`.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), addItem: item.as_ptr()];
         }
+        true
     }
 
     /// Inserts `item` at `index` (`insertItem:atIndex:`).

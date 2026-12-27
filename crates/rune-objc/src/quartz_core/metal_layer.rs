@@ -13,6 +13,37 @@ use crate::{msg_send, sel};
 
 use super::sys::{CAEDRMetadata, CAMetalDrawable, CAMetalLayer};
 
+#[cfg(feature = "metal")]
+#[inline]
+fn is_supported_metal_layer_pixel_format(format: MTLPixelFormat) -> bool {
+    if matches!(
+        format,
+        MTLPixelFormat::BGRA8Unorm
+            | MTLPixelFormat::BGRA8Unorm_sRGB
+            | MTLPixelFormat::RGBA16Float
+            | MTLPixelFormat::RGB10A2Unorm
+            | MTLPixelFormat::BGR10A2Unorm
+    ) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos",
+        all(target_os = "macos", target_arch = "aarch64"),
+    ))]
+    if matches!(
+        format,
+        MTLPixelFormat::BGRA10_XR
+            | MTLPixelFormat::BGRA10_XR_sRGB
+            | MTLPixelFormat::BGR10_XR
+            | MTLPixelFormat::BGR10_XR_sRGB
+    ) {
+        return true;
+    }
+    false
+}
+
 impl CAMetalLayer {
     /// Returns the assigned Metal device, if set (requires `metal`).
     #[cfg(feature = "metal")]
@@ -53,13 +84,21 @@ impl CAMetalLayer {
     }
 
     /// Sets the layer's Metal pixel format (requires `metal`).
+    ///
+    /// Returns `false` without mutating the layer if `format` is not one of
+    /// QuartzCore's supported `CAMetalLayer` drawable formats (avoiding
+    /// `CAMetalLayerInvalid`).
     #[cfg(feature = "metal")]
     #[inline]
-    pub fn set_pixel_format(&self, format: MTLPixelFormat) {
-        // SAFETY: `self` is a valid `CAMetalLayer`.
+    pub fn set_pixel_format(&self, format: MTLPixelFormat) -> bool {
+        if !is_supported_metal_layer_pixel_format(format) {
+            return false;
+        }
+        // SAFETY: `self` is a valid `CAMetalLayer` and `format` is a supported drawable format.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setPixelFormat: format];
         }
+        true
     }
 
     /// Returns whether drawable textures are restricted to render-target attachment use.
@@ -111,10 +150,11 @@ impl CAMetalLayer {
         unsafe { msg_send![self.as_objc_ptr(), maximumDrawableCount] }
     }
 
-    /// Sets `maximumDrawableCount` (`2` or `3`).
+    /// Sets `maximumDrawableCount`, clamped to QuartzCore's valid range `2..=3`.
     #[inline]
     pub fn set_maximum_drawable_count(&self, count: NSUInteger) {
-        // SAFETY: `self` is a valid `CAMetalLayer`.
+        let count = count.clamp(2, 3);
+        // SAFETY: `self` is a valid `CAMetalLayer` and `count` is in `2..=3`.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setMaximumDrawableCount: count];
         }

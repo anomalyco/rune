@@ -466,7 +466,7 @@ impl RuneView {
         let mut handled_by_ime = false;
         if self.ivars().ime.get().should_route_key_down_to_ime(
             self.ivars().ime_allowed.get(),
-            event.is_a_repeat(),
+            event.is_a_repeat().unwrap_or(false),
             self.ime_has_marked_text(),
         ) {
             if let Some(ctx) = self.input_context() {
@@ -505,7 +505,7 @@ impl RuneView {
         }
         let frame = guard.frame.take().unwrap_or(key_down_frame);
         if self.with_ime(|ime| ime.finish_key_down(frame, handled_by_ime)) {
-            let key_event = create_key_event(&event, true, event.is_a_repeat());
+            let key_event = create_key_event(&event, true, event.is_a_repeat().unwrap_or(false));
             self.dispatch_keyboard_event(
                 WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
