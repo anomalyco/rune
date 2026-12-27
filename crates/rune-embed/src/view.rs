@@ -15,6 +15,8 @@ use crate::types::{
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const DEFAULT_FONT_WEIGHT: f32 = 400.0;
+/// Hard stack-safety ceiling for recursive view building even when `Limits::max_depth` is larger.
+const MAX_VIEW_DEPTH: usize = 128;
 
 #[inline]
 fn sanitize_coord(v: f32) -> f32 {
@@ -64,7 +66,7 @@ pub(crate) fn flush_tx_cmds(cmds: impl IntoIterator<Item = TxCmd>, tx: &mut Tx) 
 }
 
 fn build_node(store: &TreeStore, id: NodeId, depth: usize) -> El {
-    if depth > store.limits().max_depth {
+    if depth > store.limits().max_depth.min(MAX_VIEW_DEPTH) {
         return el().key(id.element_key());
     }
     let Some(node) = store.node(id) else {
@@ -79,7 +81,8 @@ fn build_node(store: &TreeStore, id: NodeId, depth: usize) -> El {
     }
 }
 
-fn build_node_inner(store: &TreeStore, id: NodeId, node: &RetainedNode, depth: usize) -> El {
+#[inline(never)]
+fn build_node_shell(store: &TreeStore, id: NodeId, node: &RetainedNode) -> El {
     let props = &node.props;
     let mut out = match node.kind {
         NodeKind::Box => el(),
@@ -112,8 +115,11 @@ fn build_node_inner(store: &TreeStore, id: NodeId, node: &RetainedNode, depth: u
     out = out.key(id.element_key());
     out = apply_layout_props(out, props);
     out = apply_visual_props(out, props);
-    out = apply_event_and_a11y_props(out, id, node.kind, props, store.wants_rect(id));
+    apply_event_and_a11y_props(out, id, node.kind, props, store.wants_rect(id))
+}
 
+fn build_node_inner(store: &TreeStore, id: NodeId, node: &RetainedNode, depth: usize) -> El {
+    let mut out = build_node_shell(store, id, node);
     if node.kind.is_container() && !node.children.is_empty() {
         let next_depth = depth.saturating_add(1);
         out = out.children(
