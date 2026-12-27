@@ -166,6 +166,25 @@ pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, Sca
 /// `Role::TextRun` / `SetTextSelection` publication (AT-SPI, UI Automation, NSAccessibility), and
 /// positioned web DOM mirror runs.
 ///
+/// # Accessibility-only layer over an app-drawn editor
+///
+/// When a surface draws its own caret and selection, call `.selectable(false)` to turn off Rune's
+/// selection, copy, and synthesized [`Cursor::Text`] (inline [`Link`] spans still handle pointer
+/// presses when attached; without links or handlers, pointer input passes through to the surface
+/// underneath).
+///
+/// On AccessKit, `.selectable(false)` drops `Role::TextRun` children by default while keeping the
+/// node in the tree with its plain text value. To keep `Role::TextRun` geometry (for non-empty,
+/// non-secure, non-redacted text up to 64 KiB when a screen reader or text-pattern client enables
+/// static text-run expansion) without competing selection, wrap the layer in an ancestor with
+/// `.role("document")` outside leaf controls, text inputs, and terminals. On the web DOM mirror,
+/// per-line positioned runs remain published with `.selectable(false)`.
+///
+/// Alternatively, leaving `selectable(true)` and adding [`El::inert`] passes all pointer and
+/// keyboard input (including inline links) through while keeping `Role::TextRun` children, at the
+/// cost of reporting the node as disabled/inert and omitting accessibility actions such as
+/// `SetTextSelection` and `Focus`.
+///
 /// ```
 /// use rune::{PositionedText, col, el, positioned_text};
 ///
