@@ -806,10 +806,11 @@ impl RuntimeCore {
                     if tracing && !first && (out_of_sight || instant_changes) {
                         self.note_landed_visuals_at(i, out_of_sight, riding, joins);
                     }
-                    let (radii, opacity, opacity_motion) = {
+                    let (radii, opacity, opacity_motion, opacity_unprompted) = {
                         let n = self.tree.node(i);
-                        (n.vis.radii(), n.vis.opacity, n.opacity_motion())
+                        (n.vis.radii(), n.vis.opacity, n.opacity_motion(), n.opacity_in_unprompted)
                     };
+                    let unprompted_fade = opacity_unprompted && tx.commit == Commit::Unprompted && !first && !concealing && !instant_changes && !out_of_sight && !hidden_snap;
                     self.set_or_anim(id, prop::RADIUS, Corners(radii), spring_l, (lands && !riding && !joins) || out_of_sight || hidden_snap);
                     if has_live_opacity {
                         // The live source owns this property, including across unrelated commits.
@@ -817,7 +818,7 @@ impl RuntimeCore {
                         && self.scene.store().target(id, prop::OPACITY) == Some(opacity)
                     {
                         // This commit didn't change the running fade.
-                    } else if !quiet && let Some(anim) = opacity_motion {
+                    } else if (!quiet || unprompted_fade) && let Some(anim) = opacity_motion {
                         let rest = self.scene.store().target(id, prop::OPACITY).or_else(|| self.scene.get(id, prop::OPACITY));
                         if rest != Some(opacity) {
                             self.scene.animate(id, prop::OPACITY, opacity, anim);
@@ -849,9 +850,10 @@ impl RuntimeCore {
                     &mut slid,
                 );
                 let fade = {
-                    let Self { tree, scene, .. } = self;
+                    let Self { tree, scene, reduced_motion, .. } = self;
                     let n = tree.node(i);
-                    set_group_rest(scene, id, n.vis.group_opacity, n.opacity_motion(), spring_l, rest_quiet, keep_flight)
+                    let group_quiet = rest_quiet && !(n.opacity_in_unprompted && n.opacity_motion().is_some() && tx.commit == Commit::Unprompted && !first && !concealing && !instant_changes && !hidden_snap && was_present && !was_exiting && !*reduced_motion);
+                    set_group_rest(scene, id, n.vis.group_opacity, n.opacity_motion(), spring_l, group_quiet, keep_flight)
                 };
                 if self.tree.node(i).group_fade() != fade {
                     self.tree.node_mut(i).set_group_fade(fade);

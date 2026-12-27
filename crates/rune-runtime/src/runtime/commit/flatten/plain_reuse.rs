@@ -262,6 +262,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.transition_motion.is_none()
         && r.transition_opacity_motion.is_none()
         && !r.enter_in_instant
+        && !r.opacity_in_unprompted
         && r.matched.is_none()
         && r.matched_motion.is_none()
         && r.wheel_scrolls.is_none()

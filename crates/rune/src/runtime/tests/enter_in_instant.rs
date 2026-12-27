@@ -353,3 +353,78 @@ fn settle_keep_scroll_lands_enter_in_instant_and_preserves_scrolled_up_virtual_a
     let y_settled = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r-0-20")).unwrap().rect[1];
     assert!((y_settled - y_before).abs() <= 0.5, "held row stayed within <= 0.5 px after fill: {y_before} -> {y_settled}");
 }
+
+#[test]
+fn opacity_in_unprompted_fades_only_opted_in_element() {
+    #[derive(Default)]
+    struct FadeApp {
+        ready: bool,
+    }
+    fn view(s: &FadeApp, _: &mut Cx<FadeApp>) -> El {
+        let target = if s.ready { 1.0 } else { 0.0 };
+        let mut root = col()
+            .key("root")
+            .size(400.0, 300.0)
+            .child(
+                el().key("opted")
+                    .size(80.0, 40.0)
+                    .fill(Color::WHITE)
+                    .opacity(target)
+                    .opacity_motion(Curve::tween(0.3, Easing::EASE_OUT))
+                    .opacity_in_unprompted(),
+            )
+            .child(
+                el().key("plain")
+                    .size(80.0, 40.0)
+                    .fill(Color::WHITE)
+                    .opacity(target)
+                    .opacity_motion(Curve::tween(0.3, Easing::EASE_OUT)),
+            )
+            .child(
+                el().key("mover")
+                    .absolute(if s.ready { 160.0 } else { 20.0 }, 120.0)
+                    .size(60.0, 30.0)
+                    .fill(Color::WHITE),
+            );
+        if s.ready {
+            root = root.child(
+                el().key("mounted")
+                    .size(80.0, 40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity()),
+            );
+        }
+        root
+    }
+    let op = |rt: &Runtime<FadeApp>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.opacity)
+    };
+    let mut rt = Runtime::new(FadeApp::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(op(&rt, "opted"), Some(0.0));
+
+    // Unprompted commit: only `opted` fades; `plain`, `mover`, and `mounted` land immediately.
+    rt.update(|s, tx| {
+        tx.commit = crate::el::Commit::Unprompted;
+        tx.unprompted = true;
+        s.ready = true;
+    });
+    rt.frame(1.0 / 120.0);
+    let opted = op(&rt, "opted").expect("opted present");
+    assert!(opted < 0.9, "opted element should animate opacity in unprompted commit, got {opted}");
+    assert_eq!(op(&rt, "plain"), Some(1.0), "plain opacity_motion stays landed in unprompted commit");
+    assert_eq!(op(&rt, "mounted"), Some(1.0), "new mounts stay landed in unprompted commit");
+    let mover_x = rt.presented("mover").expect("mover present").0[0];
+    assert!((mover_x - 160.0).abs() < 1e-3, "sibling layout must snap in unprompted commit, got {mover_x}");
+
+    while rt.frame(1.0 / 60.0) {}
+    assert_eq!(op(&rt, "opted"), Some(1.0));
+
+    // Explicit Tx::instant() still lands `opted` immediately.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.ready = false;
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(op(&rt, "opted"), Some(0.0), "Tx::instant must still land opacity_in_unprompted");
+}

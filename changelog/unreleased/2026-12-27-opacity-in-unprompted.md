@@ -1,0 +1,1 @@
+- **Per-element unprompted opacity fades**: Added `El::opacity_in_unprompted()` so an element with `El::opacity_motion` can fade during an unprompted commit (such as a `poll` applying a background worker result) while keeping sibling layout shifts, other `opacity_motion` elements, and new mounts/unmounts landed immediately.

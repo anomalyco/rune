@@ -56,6 +56,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.transition_motion.is_some()
         || r.transition_opacity_motion.is_some()
         || r.enter_in_instant
+        || r.opacity_in_unprompted
         || r.mount_whole
         || r.modal_exempt
         || r.matched.is_some()
@@ -109,6 +110,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             transition_motion: None,
             transition_opacity_motion: None,
             enter_in_instant: false,
+            opacity_in_unprompted: false,
             mount_whole: false,
             modal_exempt: false,
             matched: None,
@@ -241,6 +243,7 @@ macro_rules! build_node_rare {
             transition_motion: take_field!($mode, $r.transition_motion),
             transition_opacity_motion: take_field!($mode, $r.transition_opacity_motion),
             enter_in_instant: $r.enter_in_instant,
+            opacity_in_unprompted: $r.opacity_in_unprompted,
             mount_whole: $r.mount_whole,
             modal_exempt: $r.modal_exempt,
             matched,

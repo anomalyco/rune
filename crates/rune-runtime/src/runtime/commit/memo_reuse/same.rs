@@ -390,6 +390,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         transition_motion,
         transition_opacity_motion,
         enter_in_instant,
+        opacity_in_unprompted,
         matched,
         matched_motion,
         sticky,
@@ -475,6 +476,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && opt_box_eq(&a.transition_motion, transition_motion)
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
+        && a.opacity_in_unprompted == *opacity_in_unprompted
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
         && opt_box_eq(&a.sticky, sticky)

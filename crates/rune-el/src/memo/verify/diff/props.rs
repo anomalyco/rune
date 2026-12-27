@@ -82,6 +82,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         transition_motion,
         transition_opacity_motion,
         enter_in_instant,
+        opacity_in_unprompted,
         matched,
         matched_motion,
         sticky,
@@ -168,6 +169,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         "transition_opacity_motion"
     );
     cmp_eq!(a.enter_in_instant, enter_in_instant, "enter_in_instant");
+    cmp_eq!(a.opacity_in_unprompted, opacity_in_unprompted, "opacity_in_unprompted");
     cmp_opt_str!(a.matched, matched, "matched", is_secure);
     cmp_opt_box!(a.matched_motion, matched_motion, "matched_motion");
     cmp_opt_box!(a.sticky, sticky, "sticky");
