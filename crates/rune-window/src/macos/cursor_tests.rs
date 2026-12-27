@@ -1,9 +1,12 @@
 //! Unit tests for macOS cursor-rect insets and immediate `NSCursor::set` gating.
 
+use std::collections::VecDeque;
+
 use rune_objc::app_kit::NSWindowStyleMask;
 use rune_objc::{NSPoint, NSRect, NSSize};
 
-use super::cursor::should_set_cursor_immediately;
+use super::cursor::{set_pending_view_in, should_set_cursor_immediately};
+use super::drag::{FallbackDrag, FallbackDragAction, step_fallback_drag};
 use super::gestures::{
     CursorRectKind, MACOS_RESIZE_EDGE_INSET, cursor_rect_action, cursor_rect_inset_flags,
 };
@@ -139,4 +142,73 @@ fn visible_cursor_rect_insets_all_visible_cursors_and_drops_collapsed_bounds() {
         cursor_rect_inset_flags(NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView),
         (false, false),
     );
+}
+
+#[test]
+fn pending_cursor_view_list_deduplicates_removes_and_bounds_capacity() {
+    let mut list = VecDeque::new();
+    set_pending_view_in(&mut list, 10, true);
+    set_pending_view_in(&mut list, 10, true);
+    set_pending_view_in(&mut list, 20, true);
+    assert_eq!(list.iter().copied().collect::<Vec<_>>(), vec![10, 20]);
+
+    set_pending_view_in(&mut list, 10, false);
+    assert_eq!(list.iter().copied().collect::<Vec<_>>(), vec![20]);
+    set_pending_view_in(&mut list, 99, false);
+    assert_eq!(list.iter().copied().collect::<Vec<_>>(), vec![20]);
+
+    list.clear();
+    for i in 0..80 {
+        set_pending_view_in(&mut list, i, true);
+    }
+    assert_eq!(list.len(), 64);
+    assert!(!list.contains(&0));
+    assert!(list.contains(&79));
+}
+
+#[test]
+fn fallback_window_drag_takes_over_only_when_native_drag_stays_stationary() {
+    let start = FallbackDrag::AwaitingNative {
+        view_addr: 1,
+        start_mouse: (800.0, 900.0),
+        start_origin: (100.0, 200.0),
+        drags: 0,
+    };
+
+    // Events for another view are ignored without changing state.
+    let (s, act) = step_fallback_drag(start, 2, (800.0, 700.0), (100.0, 200.0));
+    assert_eq!((s, act), (start, FallbackDragAction::Ignore));
+
+    // First two drag events are consumed while giving WindowServer a chance to start moving.
+    let (s, act) = step_fallback_drag(start, 1, (800.0, 880.0), (100.0, 200.0));
+    assert_eq!(act, FallbackDragAction::Consume);
+    let (s, act) = step_fallback_drag(s, 1, (800.0, 850.0), (100.0, 200.0));
+    assert_eq!(act, FallbackDragAction::Consume);
+
+    // Third drag past the 3 pt slop with an unchanged origin takes over manually.
+    let (s, act) = step_fallback_drag(s, 1, (820.0, 750.0), (100.0, 200.0));
+    assert_eq!(act, FallbackDragAction::MoveTo(120.0, 50.0));
+
+    // Subsequent drags keep following the pointer delta from the initial press.
+    let (s, act) = step_fallback_drag(s, 1, (830.0, 740.0), (120.0, 50.0));
+    assert_eq!(act, FallbackDragAction::MoveTo(130.0, 40.0));
+
+    // If WindowServer begins moving the window late, yield immediately.
+    let (s, act) = step_fallback_drag(s, 1, (840.0, 730.0), (160.0, 10.0));
+    assert_eq!(s, FallbackDrag::NativeOwned { view_addr: 1 });
+    assert_eq!(act, FallbackDragAction::Consume);
+
+    // When WindowServer moves the window while awaiting native, never enter manual mode.
+    let (s, act) = step_fallback_drag(start, 1, (800.0, 890.0), (100.0, 190.0));
+    assert_eq!(s, FallbackDrag::NativeOwned { view_addr: 1 });
+    assert_eq!(act, FallbackDragAction::Consume);
+
+    // Small jitter inside the 3 pt slop stays in AwaitingNative even after 3 events.
+    let mut jitter = start;
+    for _ in 0..4 {
+        let (next, act) = step_fallback_drag(jitter, 1, (801.0, 899.0), (100.0, 200.0));
+        assert_eq!(act, FallbackDragAction::Consume);
+        jitter = next;
+    }
+    assert!(matches!(jitter, FallbackDrag::AwaitingNative { .. }));
 }

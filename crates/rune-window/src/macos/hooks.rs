@@ -627,6 +627,12 @@ impl super::view::RuneView {
             4 => MouseButton::Forward,
             n => MouseButton::Other(n as u16),
         };
+        if button == MouseButton::Left {
+            match state {
+                crate::event::ElementState::Pressed => super::drag::note_left_mouse_down(event),
+                crate::event::ElementState::Released => super::drag::note_left_mouse_up(),
+            }
+        }
         self.update_modifiers(event, false);
         self.queue_event(WindowEvent::MouseInput { device_id: super::DEVICE_ID, state, button });
     }
@@ -636,6 +642,9 @@ impl super::view::RuneView {
     }
 
     pub(crate) fn mouse_motion_inner(&self, event: &NSEvent, dedup: bool) {
+        if !dedup && super::drag::handle_window_drag_motion(self, event) {
+            return;
+        }
         let window_point = event.location_in_window();
         let view_point = self.convert_point_from_view(window_point, None);
         let frame = self.frame();
@@ -669,5 +678,6 @@ impl super::view::RuneView {
             device_id: super::DEVICE_ID,
             position,
         });
+        super::cursor::retry_pending_cursor(self);
     }
 }

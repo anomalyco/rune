@@ -6,14 +6,15 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::c_uchar;
 use std::ptr;
 use std::slice;
 
 use rune_objc::app_kit::{
-    NSApplication, NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections,
-    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSImage, NSView, NSWindow,
+    NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition,
+    NSDeviceRGBColorSpace, NSImage, NSView, NSWindow,
 };
 use rune_objc::core_graphics::{
     CGError, CGWarpMouseCursorPosition, associate_mouse_and_cursor,
@@ -378,26 +379,74 @@ fn root_hit_test_is_view(view: &RuneView, win_pt: NSPoint) -> bool {
     ptr::eq(hit, view.as_ptr().cast::<NSView>())
 }
 
-fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) {
+const MAX_PENDING_CURSOR_VIEWS: usize = 64;
+
+thread_local! {
+    /// Main-thread `RuneView` addresses whose last `apply_cursor_immediately` call was skipped by
+    /// a transient guard (non-key window, live resize, disabled cursor rects, z-order, or hit-test).
+    /// Keyed by raw address with no retained pointer; an address-reuse collision only triggers one
+    /// harmless guarded retry.
+    static PENDING_CURSOR_APPLY: RefCell<VecDeque<usize>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+pub(crate) fn set_pending_view_in(list: &mut VecDeque<usize>, key: usize, pending: bool) {
+    if pending {
+        if !list.contains(&key) {
+            if list.len() >= MAX_PENDING_CURSOR_VIEWS {
+                list.pop_front();
+            }
+            list.push_back(key);
+        }
+    } else {
+        list.retain(|&entry| entry != key);
+    }
+}
+
+fn is_cursor_apply_pending(view: &RuneView) -> bool {
+    let key = view.as_ptr().addr();
+    PENDING_CURSOR_APPLY.with(|cell| cell.borrow().contains(&key))
+}
+
+fn set_cursor_apply_pending(view: &RuneView, pending: bool) {
+    let key = view.as_ptr().addr();
+    PENDING_CURSOR_APPLY.with(|cell| set_pending_view_in(&mut cell.borrow_mut(), key, pending));
+}
+
+/// Retries a previously skipped `apply_cursor_immediately` call on `view` (no-op in the steady
+/// state when no cursor update is pending).
+pub(crate) fn retry_pending_cursor(view: &RuneView) {
+    if !is_cursor_apply_pending(view) {
+        return;
+    }
+    let Some(win) = NSView::window(view) else {
+        return;
+    };
+    if apply_cursor_immediately(&win, view) {
+        set_cursor_apply_pending(view, false);
+    }
+}
+
+fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) -> bool {
     let is_key_window = win.is_key_window() && win.is_visible() && !win.is_miniaturized();
     if !is_key_window {
-        return;
+        return false;
     }
     let in_live_resize = win.in_live_resize();
     if in_live_resize {
-        return;
+        return false;
     }
     // SAFETY: `win` is a live main-thread `NSWindow`; `areCursorRectsEnabled` returns `BOOL`.
     let enabled: BOOL = unsafe { msg_send![win, areCursorRectsEnabled] };
     let cursor_rects_enabled = from_objc_bool(enabled);
     if !cursor_rects_enabled {
-        return;
+        return false;
     }
     let Some(host_win) = NSView::window(view) else {
-        return;
+        return false;
     };
     if !ptr::eq(host_win.as_objc_ptr(), win.as_objc_ptr()) {
-        return;
+        return false;
     }
     // Release the `cursor_state` borrow before querying AppKit or invoking `hitTest:` / `set`.
     let (visible, cursor) = {
@@ -422,14 +471,14 @@ fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) {
         true,
         true,
     ) {
-        return;
+        return false;
     }
     let is_topmost_window = is_topmost_window_at_point(win, win_pt);
     if !is_topmost_window {
-        return;
+        return false;
     }
     let hit_is_self = root_hit_test_is_view(view, win_pt);
-    if should_set_cursor_immediately(
+    if !should_set_cursor_immediately(
         is_key_window,
         in_live_resize,
         cursor_rects_enabled,
@@ -438,12 +487,14 @@ fn apply_cursor_immediately(win: &NSWindow, view: &RuneView) {
         is_topmost_window,
         hit_is_self,
     ) {
-        if visible {
-            cursor.set();
-        } else {
-            invisible_cursor().set();
-        }
+        return false;
     }
+    if visible {
+        cursor.set();
+    } else {
+        invisible_cursor().set();
+    }
+    true
 }
 
 fn refresh_cursor(win: &NSWindow, view: &RuneView) {
@@ -451,7 +502,8 @@ fn refresh_cursor(win: &NSWindow, view: &RuneView) {
     unsafe {
         let (): () = msg_send![win, invalidateCursorRectsForView: view.as_ptr()];
     }
-    apply_cursor_immediately(win, view);
+    let applied = apply_cursor_immediately(win, view);
+    set_cursor_apply_pending(view, !applied);
 }
 
 impl RuneView {
@@ -478,6 +530,12 @@ impl RuneView {
                 }
             }
         }
+        if let Some(win) = window.as_deref()
+            && is_cursor_apply_pending(self)
+            && apply_cursor_immediately(win, self)
+        {
+            set_cursor_apply_pending(self, false);
+        }
     }
 }
 
@@ -489,6 +547,11 @@ impl RuneWindowDelegate {
             Cursor::Custom(custom) => cursor_from_custom(custom.source()),
         };
         if view.cursor_icon().is_equal(Some(ns_cursor.as_any_object())) {
+            if is_cursor_apply_pending(&view) {
+                let win = self.effective_window();
+                let applied = apply_cursor_immediately(&win, &view);
+                set_cursor_apply_pending(&view, !applied);
+            }
             return;
         }
         view.set_cursor_icon(ns_cursor);
@@ -501,6 +564,10 @@ impl RuneWindowDelegate {
         if view.set_cursor_visible(visible) {
             let win = self.effective_window();
             refresh_cursor(&win, &view);
+        } else if is_cursor_apply_pending(&view) {
+            let win = self.effective_window();
+            let applied = apply_cursor_immediately(&win, &view);
+            set_cursor_apply_pending(&view, !applied);
         }
     }
 
@@ -532,18 +599,6 @@ impl RuneWindowDelegate {
         let s2 = associate_mouse_and_cursor(true);
         if s2 != CGError::Success {
             return Err(ExternalError::Os(OsError::new(format!("CGError({s2:?})"))));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn drag_window(&self) -> Result<(), ExternalError> {
-        // SAFETY: `RuneWindowDelegate` methods run exclusively on the AppKit main thread.
-        let app = unsafe { NSApplication::shared_application() };
-        let event = app.current_event().ok_or(ExternalError::Ignored)?;
-        let win = self.geometry_window();
-        // SAFETY: `win` and `event` are live AppKit objects on the main thread.
-        unsafe {
-            let (): () = msg_send![&*win, performWindowDragWithEvent: event.as_ptr()];
         }
         Ok(())
     }
