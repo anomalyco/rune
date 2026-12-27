@@ -110,6 +110,7 @@ pub struct FileBundleConfig {
     pub min_macos: Option<String>,
     pub entitlements: Option<PathBuf>,
     pub signing: crate::bundle::nested_sign::FileNestedSignConfig,
+    pub dmg: crate::bundle::dmg::FileDmgConfig,
     pub usage_descriptions: BTreeMap<String, String>,
     pub mic: Option<bool>,
     pub camera: Option<bool>,
@@ -151,6 +152,7 @@ pub struct ResolvedBundleConfig {
     pub min_macos: String,
     pub entitlements: Option<PathBuf>,
     pub signing: crate::bundle::nested_sign::NestedSignConfig,
+    pub dmg: crate::bundle::dmg::DmgConfig,
     pub usage_descriptions: BTreeMap<String, String>,
     pub formats: Vec<BundleFormat>,
     pub sign_identity: Option<String>,
@@ -338,6 +340,7 @@ pub fn resolve_bundle_config_with_env(
         min_macos: args.min_macos.clone().or(merged.min_macos).unwrap_or_else(|| DEFAULT_MIN_MACOS.to_string()),
         entitlements: args.entitlements.as_deref().map(|p| resolve_relative(cwd, p)).or(merged.entitlements),
         signing: merged.signing.resolve(),
+        dmg: merged.dmg.resolve(),
         usage_descriptions,
         formats,
         sign_identity: args.sign_identity.clone().or_else(|| env.apple_sign_identity.clone()).or(merged.sign_identity),
@@ -694,6 +697,7 @@ fn parse_bundle_table(table: &Value, path: &Path, base_dir: &Path) -> Result<Fil
     cfg.min_macos = get_str("min_macos")?;
     cfg.entitlements = get_str("entitlements")?.map(|s| resolve_relative(base_dir, Path::new(&s)));
     cfg.signing = crate::bundle::nested_sign::FileNestedSignConfig::parse(table, path, base_dir)?;
+    cfg.dmg = crate::bundle::dmg::FileDmgConfig::parse(table, path, base_dir)?;
     if let Some(item) = table.get("usage") {
         let sub = item.as_table().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
         for (k, v) in sub {
@@ -727,6 +731,7 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     ov!(sign); ov!(publisher); ov!(shortcut_basename);
     for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
     base.signing.apply_overlay(o.signing);
+    base.dmg.apply_overlay(o.dmg);
 }
 
 /// Detects Unix absolute paths as well as Windows drive-letter (`C:\...`, `C:/...`) and UNC (`\\...`)
