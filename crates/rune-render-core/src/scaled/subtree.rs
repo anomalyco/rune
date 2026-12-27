@@ -132,9 +132,10 @@ impl Renderer {
         let max_dim = self.max_texture_dim().max(1);
         let viewport = (slices.size.0.clamp(1, max_dim), slices.size.1.clamp(1, max_dim));
         let srgb_blend = slices.srgb_blend;
+        let wait = surfaces.iter().any(|d| d.surface.has_latest_frame());
         let mut prepare = |r: &mut Self, d: &rune_gpu::Device, q: &rune_gpu::Queue| {
             r.prepare_surfaces_for_format_generic(
-                d, q, surfaces, viewport, target_format, srgb_blend, r.uploads.edr_headroom,
+                d, q, surfaces, viewport, target_format, srgb_blend, r.uploads.edr_headroom, wait,
             );
         };
         self.render_subtree_to_readback_inner(
@@ -165,9 +166,10 @@ impl Renderer {
         let target_format = self.subtree_target_format(slices.srgb_blend);
         let viewport = slices.size;
         let srgb_blend = slices.srgb_blend;
+        let wait = surfaces.iter().any(|d| d.surface.has_latest_frame());
         let mut prepare = |r: &mut Self, d: &rune_gpu::Device, q: &rune_gpu::Queue| {
             r.prepare_surfaces_for_format_generic(
-                d, q, surfaces, viewport, target_format, srgb_blend, r.uploads.edr_headroom,
+                d, q, surfaces, viewport, target_format, srgb_blend, r.uploads.edr_headroom, wait,
             );
         };
         self.capture_prepared_subtree_pixels_inner(

@@ -137,8 +137,22 @@ impl SurfaceRenderer {
     /// start or exited before sending compiles here.
     #[doc(hidden)]
     pub fn finish(device: &rune_gpu::Device, building: &Building) -> Option<Self> {
+        Self::finish_inner(device, building, false)
+    }
+
+    /// Waits for `building`'s primary and extra pipelines to finish compiling on its worker
+    /// thread, falling back to compiling on the caller if the worker could not start or exited
+    /// before sending. Used by one-shot captures that have no follow-up frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn wait_finish(device: &rune_gpu::Device, building: &Building) -> Option<Self> {
+        Self::finish_inner(device, building, true)
+    }
+
+    fn finish_inner(device: &rune_gpu::Device, building: &Building, wait: bool) -> Option<Self> {
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = wait;
             let mut renderer = Self::new(device, building.format);
             for &format in &building.extra_formats {
                 renderer.ensure_format(device, format);
@@ -158,14 +172,21 @@ impl SurfaceRenderer {
                 )
             };
             let (pipeline, extra, worker_live) = match &building.built {
-                Some(built) => match built.try_recv() {
-                    Ok((pipeline, extra)) => (pipeline, extra, true),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let (pipeline, extra) = build_sync();
-                        (pipeline, extra, false)
+                Some(built) => {
+                    let recv = if wait {
+                        built.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
+                    } else {
+                        built.try_recv()
+                    };
+                    match recv {
+                        Ok((pipeline, extra)) => (pipeline, extra, true),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            let (pipeline, extra) = build_sync();
+                            (pipeline, extra, false)
+                        }
                     }
-                },
+                }
                 None => {
                     let (pipeline, extra) = build_sync();
                     (pipeline, extra, false)
