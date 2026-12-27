@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 
 use super::MslWriter;
 use super::bindings::alloc_helper_name;
-use super::ext_sizes::{ScalarClass, preferred_scalar, scalar_of_type};
+use super::ext_sizes::{ScalarClass, merge_scalar_class, preferred_scalar, scalar_of_type};
 use super::helpers::msl_scalar;
-use crate::ast::Expr;
+use crate::ast::{BinOp, Expr, UnOp};
 use crate::check::{Scalar, Type};
 
 const BIT_FIRST_LEADING: u8 = 1 << 0;
@@ -38,36 +38,117 @@ impl MslBitHelperNames {
     }
 }
 
+fn int_expected(expected: Option<Scalar>) -> Option<Scalar> {
+    expected.filter(|s| matches!(s, Scalar::I32 | Scalar::U32))
+}
+
+fn type_to_bit_shape(ty: Option<&Type>) -> (ScalarClass, Option<u8>) {
+    let Some(mut ty) = ty else {
+        return (ScalarClass::Unknown, None);
+    };
+    while let Type::Ptr { inner, .. } = ty {
+        ty = inner;
+    }
+    let cls = scalar_of_type(ty).map_or(ScalarClass::Unknown, ScalarClass::Concrete);
+    let width = match ty {
+        Type::Vec(n, _) => Some(*n),
+        _ => None,
+    };
+    (cls, width)
+}
+
 impl MslWriter<'_> {
+    fn is_shadowed_bit_builtin(&self, callee: &str) -> bool {
+        self.fn_by_name.contains_key(callee)
+            || self.struct_names.contains(callee)
+            || self.module.aliases.contains_key(callee)
+    }
+
+    fn bit_builtin_value_args<'b>(&self, callee: &str, args: &'b [Expr]) -> Option<&'b [Expr]> {
+        if self.is_shadowed_bit_builtin(callee) {
+            return None;
+        }
+        match callee {
+            "countOneBits" | "reverseBits" | "countLeadingZeros" | "countTrailingZeros"
+            | "firstLeadingBit" | "firstTrailingBit"
+                if args.len() == 1 =>
+            {
+                Some(&args[..1])
+            }
+            "extractBits" if args.len() == 3 => Some(&args[..1]),
+            "insertBits" if args.len() == 4 => Some(&args[..2]),
+            _ => None,
+        }
+    }
+
+    /// Resolves an operand's scalar class and optional vector width in a single traversal so
+    /// deeply nested bit-builtin calls do not re-enter type inference once per query.
+    fn resolve_bit_operand(&self, expr: &Expr) -> (ScalarClass, Option<u8>) {
+        match expr {
+            Expr::Call { callee, template_args, args } => {
+                if let Some(value_args) = self.bit_builtin_value_args(callee, args) {
+                    return self.resolve_bit_value_args(value_args);
+                }
+                if template_args.is_empty() && matches!(callee.as_str(), "vec2" | "vec3" | "vec4") {
+                    let width = callee.as_bytes()[3] - b'0';
+                    let (cls, _) = self.resolve_bit_value_args(args);
+                    return (cls, Some(width));
+                }
+                type_to_bit_shape(self.resolve_msl_expr_type(expr, None).as_ref())
+            }
+            Expr::Lit(_) => (self.msl_expr_scalar_class(expr), None),
+            Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr: inner } => {
+                self.resolve_bit_operand(inner)
+            }
+            Expr::Binary { op, left, right } => match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                | BinOp::LogAnd | BinOp::LogOr => (ScalarClass::Concrete(Scalar::Bool), None),
+                BinOp::Shl | BinOp::Shr => self.resolve_bit_operand(left),
+                _ => {
+                    let (lc, lw) = self.resolve_bit_operand(left);
+                    let (rc, rw) = self.resolve_bit_operand(right);
+                    (merge_scalar_class(lc, rc), lw.or(rw))
+                }
+            },
+            Expr::Ident(_) => {
+                let cls = self.msl_expr_scalar_class(expr);
+                let width = match self.resolve_expr_type(expr) {
+                    Some(Type::Vec(n, _)) => Some(n),
+                    _ => None,
+                };
+                (cls, width)
+            }
+            _ => type_to_bit_shape(self.resolve_msl_expr_type(expr, None).as_ref()),
+        }
+    }
+
+    fn resolve_bit_value_args(&self, value_args: &[Expr]) -> (ScalarClass, Option<u8>) {
+        let mut cls = ScalarClass::Unknown;
+        let mut width = None;
+        for arg in value_args {
+            let (arg_cls, arg_width) = self.resolve_bit_operand(arg);
+            cls = merge_scalar_class(cls, arg_cls);
+            if width.is_none() {
+                width = arg_width;
+            }
+        }
+        (cls, width)
+    }
+
     pub(super) fn resolve_bit_builtin_type(
         &self,
         callee: &str,
         args: &[Expr],
         expected: Option<Scalar>,
     ) -> Option<Type> {
-        let value_args = match callee {
-            "countOneBits" | "reverseBits" | "countLeadingZeros" | "countTrailingZeros"
-            | "firstLeadingBit" | "firstTrailingBit"
-                if args.len() == 1 =>
-            {
-                &args[..1]
-            }
-            "extractBits" if args.len() == 3 => &args[..1],
-            "insertBits" if args.len() == 4 => &args[..2],
-            _ => return None,
-        };
-        let s = preferred_scalar(self.args_scalar_class(value_args), expected);
-        let width = value_args.iter().find_map(|a| match self.resolve_msl_expr_type(a, s) {
-            Some(Type::Vec(n, _)) => Some(n),
-            _ => None,
-        });
-        let scalar = s.or_else(|| {
-            value_args
-                .iter()
-                .find_map(|a| self.resolve_msl_expr_type(a, None))
-                .as_ref()
-                .and_then(scalar_of_type)
-        })?;
+        let value_args = self.bit_builtin_value_args(callee, args)?;
+        let expected = int_expected(expected);
+        let (cls, width) = self.resolve_bit_value_args(value_args);
+        let scalar = match cls {
+            ScalarClass::Concrete(s) => Some(s),
+            ScalarClass::AbstractInt => Some(expected.unwrap_or(Scalar::I32)),
+            ScalarClass::AbstractFloat | ScalarClass::Unknown => expected,
+        }?;
         Some(width.map_or(Type::Scalar(scalar), |n| Type::Vec(n, scalar)))
     }
 
@@ -78,18 +159,28 @@ impl MslWriter<'_> {
         idx: usize,
         expected: Option<Scalar>,
     ) -> Option<Option<Scalar>> {
+        if self.is_shadowed_bit_builtin(callee) {
+            return None;
+        }
+        let expected = int_expected(expected);
         match callee {
             "countOneBits" | "reverseBits" | "countLeadingZeros" | "countTrailingZeros"
             | "firstLeadingBit" | "firstTrailingBit" => {
-                Some(preferred_scalar(self.args_scalar_class(args), expected))
+                Some(preferred_scalar(self.resolve_bit_value_args(args).0, expected))
             }
             "extractBits" => Some(if idx == 0 {
-                preferred_scalar(self.args_scalar_class(&args[..args.len().min(1)]), expected)
+                preferred_scalar(
+                    self.resolve_bit_value_args(&args[..args.len().min(1)]).0,
+                    expected,
+                )
             } else {
                 Some(Scalar::U32)
             }),
             "insertBits" => Some(if idx < 2 {
-                preferred_scalar(self.args_scalar_class(&args[..args.len().min(2)]), expected)
+                preferred_scalar(
+                    self.resolve_bit_value_args(&args[..args.len().min(2)]).0,
+                    expected,
+                )
             } else {
                 Some(Scalar::U32)
             }),
@@ -124,9 +215,8 @@ impl MslWriter<'_> {
         if unwrap_packed_vec3 && let Some(s) = self.packed_int_vec3_scalar(arg) {
             return format!("{}3({emitted})", msl_scalar(s));
         }
-        if self.msl_expr_scalar_class(arg) == ScalarClass::AbstractInt
-            && !matches!(self.resolve_msl_expr_type(arg, target), Some(Type::Vec(..)))
-        {
+        let (cls, width) = self.resolve_bit_operand(arg);
+        if cls == ScalarClass::AbstractInt && width.is_none() {
             let ty = if target == Some(Scalar::U32) { "uint" } else { "int" };
             return format!("{ty}({emitted})");
         }
@@ -140,29 +230,33 @@ impl MslWriter<'_> {
         a: &[String],
         expected: Option<Scalar>,
     ) -> Option<String> {
+        if self.is_shadowed_bit_builtin(callee) {
+            return None;
+        }
+        let expected = int_expected(expected);
         Some(match callee {
             "countOneBits" if a.len() == 1 => {
-                let target = preferred_scalar(self.args_scalar_class(args), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(args).0, expected);
                 format!("metal::popcount({})", self.msl_bit_int_arg(&args[0], &a[0], target, true))
             }
             "reverseBits" if a.len() == 1 => {
-                let target = preferred_scalar(self.args_scalar_class(args), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(args).0, expected);
                 format!(
                     "metal::reverse_bits({})",
                     self.msl_bit_int_arg(&args[0], &a[0], target, true)
                 )
             }
             "countLeadingZeros" if a.len() == 1 => {
-                let target = preferred_scalar(self.args_scalar_class(args), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(args).0, expected);
                 format!("metal::clz({})", self.msl_bit_int_arg(&args[0], &a[0], target, true))
             }
             "countTrailingZeros" if a.len() == 1 => {
-                let target = preferred_scalar(self.args_scalar_class(args), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(args).0, expected);
                 format!("metal::ctz({})", self.msl_bit_int_arg(&args[0], &a[0], target, true))
             }
             "firstLeadingBit" if a.len() == 1 => {
                 self.need_bit_helpers.set(self.need_bit_helpers.get() | BIT_FIRST_LEADING);
-                let target = preferred_scalar(self.args_scalar_class(args), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(args).0, expected);
                 format!(
                     "{}({})",
                     self.names.bit.first_leading,
@@ -171,7 +265,7 @@ impl MslWriter<'_> {
             }
             "firstTrailingBit" if a.len() == 1 => {
                 self.need_bit_helpers.set(self.need_bit_helpers.get() | BIT_FIRST_TRAILING);
-                let target = preferred_scalar(self.args_scalar_class(args), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(args).0, expected);
                 format!(
                     "{}({})",
                     self.names.bit.first_trailing,
@@ -180,7 +274,7 @@ impl MslWriter<'_> {
             }
             "extractBits" if a.len() == 3 => {
                 self.need_bit_helpers.set(self.need_bit_helpers.get() | BIT_EXTRACT);
-                let target = preferred_scalar(self.args_scalar_class(&args[..1]), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(&args[..1]).0, expected);
                 let e = self.msl_bit_int_arg(&args[0], &a[0], target, false);
                 let o = self.msl_bit_int_arg(&args[1], &a[1], Some(Scalar::U32), false);
                 let c = self.msl_bit_int_arg(&args[2], &a[2], Some(Scalar::U32), false);
@@ -188,7 +282,7 @@ impl MslWriter<'_> {
             }
             "insertBits" if a.len() == 4 => {
                 self.need_bit_helpers.set(self.need_bit_helpers.get() | BIT_INSERT);
-                let target = preferred_scalar(self.args_scalar_class(&args[..2]), expected);
+                let target = preferred_scalar(self.resolve_bit_value_args(&args[..2]).0, expected);
                 let e = self.msl_bit_int_arg(&args[0], &a[0], target, false);
                 let n = self.msl_bit_int_arg(&args[1], &a[1], target, false);
                 let o = self.msl_bit_int_arg(&args[2], &a[2], Some(Scalar::U32), false);

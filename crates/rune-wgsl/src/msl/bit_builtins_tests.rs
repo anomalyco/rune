@@ -227,3 +227,86 @@ fn fs_flb(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
         flb_only.source
     );
 }
+
+#[test]
+fn user_declarations_shadow_bit_builtins() {
+    let src = r#"
+fn countOneBits(x: u32) -> u32 { return x; }
+fn firstLeadingBit(x: f32) -> f32 { return x; }
+struct reverseBits { x: u32 }
+alias countLeadingZeros = u32;
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let a = countOneBits(7u);
+    let b = firstLeadingBit(1.5);
+    let s = reverseBits(7u);
+    let c = countLeadingZeros(7u);
+    let v = vec2(b, 0);
+    return vec4<f32>(f32(a + s.x + c), v.x, v.y, 1.0);
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile shadowed bit builtins");
+    for forbidden in ["metal::popcount", "metal::reverse_bits", "metal::clz", "_rune_first_leading_bit"] {
+        assert!(
+            !out.source.contains(forbidden),
+            "shadowed bit builtin must not emit `{forbidden}`:\n{}",
+            out.source
+        );
+    }
+    for expected in ["countOneBits(7u)", "firstLeadingBit(1.5", "reverseBits{7u}", "uint(7u)"] {
+        assert!(
+            out.source.contains(expected),
+            "missing `{expected}` in MSL:\n{}",
+            out.source
+        );
+    }
+}
+
+#[test]
+fn outer_float_conversion_keeps_bit_builtin_operands_integer() {
+    let src = r#"
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let vf = vec2<f32>(countOneBits(vec2(7, 8)));
+    let sf = f32(countOneBits(7));
+    let ef = vec2<f32>(extractBits(vec2(7, 8), 0, 2));
+    let inf = vec2<f32>(insertBits(vec2(7, 8), vec2(1, 2), 0, 2));
+    return vec4<f32>(vf.x + ef.x + inf.x, vf.y + ef.y + inf.y, sf, 1.0);
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile float-wrapped bit builtins");
+    assert!(
+        !out.source.contains("metal::popcount(float2"),
+        "float expected scalar leaked into popcount operand:\n{}",
+        out.source
+    );
+    for expected in [
+        "float2(metal::popcount(int2(7, 8)))",
+        "float(metal::popcount(int(7)))",
+        "_rune_extract_bits(int2(7, 8), uint(0), uint(2))",
+        "_rune_insert_bits(int2(7, 8), int2(1, 2), uint(0), uint(2))",
+    ] {
+        assert!(
+            out.source.contains(expected),
+            "missing `{expected}` in MSL:\n{}",
+            out.source
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_bit_builtins_infer_without_exponential_recursion() {
+    let mut expr = "u".to_owned();
+    for i in 0..32 {
+        let name = if i % 2 == 0 { "countOneBits" } else { "reverseBits" };
+        expr = format!("{name}({expr})");
+    }
+    let src = format!(
+        "@fragment\nfn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {{\n    let u = u32(p.x);\n    let r = {expr};\n    let v = vec2(r, 0);\n    return vec4<f32>(f32(v.x + v.y));\n}}\n"
+    );
+    let out = compile_to_msl(&src, &MslOptions::default()).expect("compile nested bit builtins");
+    assert!(out.source.contains("const auto v = uint2(r, 0);"), "{}", out.source);
+    assert_eq!(out.source.matches("metal::popcount(").count(), 16, "{}", out.source);
+    assert_eq!(out.source.matches("metal::reverse_bits(").count(), 16, "{}", out.source);
+}

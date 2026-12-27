@@ -109,7 +109,7 @@ fn resolved_scalar_class(ty: Option<Type>) -> ScalarClass {
     ty.as_ref().and_then(scalar_of_type).map_or(ScalarClass::Unknown, ScalarClass::Concrete)
 }
 
-fn merge_scalar_class(a: ScalarClass, b: ScalarClass) -> ScalarClass {
+pub(super) fn merge_scalar_class(a: ScalarClass, b: ScalarClass) -> ScalarClass {
     match (a, b) {
         (ScalarClass::Concrete(s), _) | (_, ScalarClass::Concrete(s)) => ScalarClass::Concrete(s),
         (ScalarClass::AbstractFloat, _) | (_, ScalarClass::AbstractFloat) => {
@@ -318,7 +318,7 @@ impl<'a> MslWriter<'a> {
         }
     }
 
-    pub(super) fn args_scalar_class(&self, args: &[Expr]) -> ScalarClass {
+    fn args_scalar_class(&self, args: &[Expr]) -> ScalarClass {
         args.iter().fold(ScalarClass::Unknown, |acc, a| {
             merge_scalar_class(acc, self.msl_expr_scalar_class(a))
         })
