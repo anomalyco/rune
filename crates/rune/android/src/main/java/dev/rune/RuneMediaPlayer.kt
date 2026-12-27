@@ -699,6 +699,7 @@ class RuneMediaPlayer private constructor(
             var videoEos = videoCodec == null
             var audioEos = audioCodec == null
             var audioPlaying = false
+            var framesWritten = 0L
             var appliedSpeed = 1f
             var clockAnchorWallMs = SystemClock.elapsedRealtime()
             var clockAnchorMediaUs = 0L
@@ -738,6 +739,7 @@ class RuneMediaPlayer private constructor(
                         audioPlaying = false
                     }
                     audioTrack?.flush()
+                    framesWritten = 0L
                     val mode = if (seekExact) {
                         MediaExtractor.SEEK_TO_PREVIOUS_SYNC
                     } else {
@@ -901,6 +903,7 @@ class RuneMediaPlayer private constructor(
                         val newFmt = audioCodec.outputFormat
                         replaceAudioTrack(null)
                         audioTrack = replaceAudioTrack(buildAudioTrack(newFmt))
+                        framesWritten = 0L
                         audioPlaying = false
                         stateLock.withLock {
                             audioDirty = true
@@ -917,7 +920,14 @@ class RuneMediaPlayer private constructor(
                                 outBuf.limit(audioInfo.offset + audioInfo.size)
                                 val pcm = ByteArray(audioInfo.size)
                                 outBuf.get(pcm)
-                                track.write(pcm, 0, pcm.size)
+                                val wrote = track.write(pcm, 0, pcm.size).coerceAtLeast(0)
+                                val bytesPerSample = when (track.audioFormat) {
+                                    AudioFormat.ENCODING_PCM_8BIT -> 1
+                                    AudioFormat.ENCODING_PCM_FLOAT -> 4
+                                    else -> 2
+                                }
+                                val frameSize = (track.channelCount.coerceAtLeast(1) * bytesPerSample).coerceAtLeast(1)
+                                framesWritten += wrote / frameSize
                                 if (videoCodec == null) {
                                     stateLock.withLock {
                                         if (pendingSeekUs < 0L && !pendingRestart) {
@@ -1018,10 +1028,36 @@ class RuneMediaPlayer private constructor(
                 }
 
                 if (videoEos && audioEos) {
-                    if (audioPlaying) {
-                        audioTrack?.pause()
+                    val track = audioTrack
+                    if (audioPlaying && track != null) {
+                        // pause() drops buffered PCM not yet played; stop() lets the tail drain.
+                        val played = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                        val left = (framesWritten - played).coerceAtLeast(0L)
+                        track.stop()
+                        audioPlaying = false
+                        val rate = track.sampleRate.coerceAtLeast(1) * appliedSpeed.coerceIn(0.25f, 4f)
+                        var waitNs = ((left * 1_000_000_000.0) / rate).toLong().coerceIn(0L, 2_000_000_000L)
+                        var interrupted = false
+                        stateLock.withLock {
+                            while (waitNs > 0L && !closed.get() && targetRate > 0f &&
+                                pendingSeekUs < 0L && !pendingRestart
+                            ) {
+                                try {
+                                    waitNs = stateChanged.awaitNanos(waitNs)
+                                } catch (_: InterruptedException) {
+                                    interrupted = true
+                                    break
+                                }
+                            }
+                        }
+                        if (interrupted) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    } else if (audioPlaying) {
                         audioPlaying = false
                     }
+                    if (closed.get()) break
                     // Finalize EOS under stateLock so a seek/restart queued since this round
                     // began is never overwritten by the old stream end. Clear targetRate to match
                     // Rust's zeroed rate on EOS so a subsequent paused seek stays silent until an
