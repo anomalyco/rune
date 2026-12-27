@@ -32,6 +32,65 @@ use super::super::wndproc::WindowData;
 use super::super::{DEVICE_ID, hwnd_to_window_id, loword};
 
 const INLINE_POINTER_BATCH: usize = 8;
+/// Hard upper bound on `entries * pointers` records allocated for a single `WM_POINTER*` frame
+/// history batch; larger histories are capped by keeping the newest rows that fit.
+const MAX_POINTER_HISTORY: usize = 4096;
+
+/// Plans `(requested_rows, total_records)` for `GetPointerFrameInfoHistory`, rejecting zero
+/// dimensions or a single frame wider than `max_records` and capping the row count to keep the
+/// newest rows within `max_records`.
+#[inline]
+fn plan_pointer_history_batch(
+    entries: u32,
+    pointers: u32,
+    max_records: usize,
+) -> Option<(u32, usize)> {
+    let entries = usize::try_from(entries).ok()?;
+    let pointers = usize::try_from(pointers).ok()?;
+    if entries == 0 || pointers == 0 || pointers > max_records {
+        return None;
+    }
+    let rows = entries.min(max_records / pointers);
+    let total = rows.checked_mul(pointers)?;
+    let rows_u32 = u32::try_from(rows).ok()?;
+    Some((rows_u32, total))
+}
+
+/// Queries and fills a `GetPointerFrameInfoHistory`-style two-call buffer, capping oversized
+/// histories to the newest rows that fit in [`MAX_POINTER_HISTORY`] and truncating the returned
+/// slice to the rows actually written into the buffer.
+fn read_pointer_frame_history<'a, T, F>(
+    stack: &'a mut [T; INLINE_POINTER_BATCH],
+    heap: &'a mut Vec<T>,
+    mut fetch: F,
+) -> Option<(&'a [T], usize)>
+where
+    T: Copy + Default,
+    F: FnMut(&mut u32, &mut u32, Option<&mut [T]>) -> bool,
+{
+    let mut entries = 0u32;
+    let mut pointers = 0u32;
+    if !fetch(&mut entries, &mut pointers, None) {
+        return None;
+    }
+    let (requested_rows, total) =
+        plan_pointer_history_batch(entries, pointers, MAX_POINTER_HISTORY)?;
+    let requested_pointers = pointers;
+    entries = requested_rows;
+    let infos = inline_or_heap(stack, heap, total);
+    if !fetch(&mut entries, &mut pointers, Some(infos)) {
+        return None;
+    }
+    if entries == 0 || pointers == 0 || pointers > requested_pointers {
+        return None;
+    }
+    let written_rows = usize::try_from(entries.min(requested_rows)).ok()?;
+    let pointers_per_frame = usize::try_from(pointers).ok()?;
+    let written = written_rows
+        .checked_mul(pointers_per_frame)
+        .filter(|&n| (1..=infos.len()).contains(&n))?;
+    Some((&infos[..written], pointers_per_frame))
+}
 
 #[inline]
 pub(super) fn inline_or_heap<'a, T: Copy + Default, const N: usize>(
@@ -378,26 +437,24 @@ pub(super) unsafe fn handle_wm_pointer(
         return false;
     };
     let pointer_id = u32::from(loword(wparam as u32));
-    let mut entries = 0u32;
-    let mut pointers = 0u32;
-    // SAFETY: queries frame history dimensions.
-    if unsafe { get_history(pointer_id, &mut entries, &mut pointers, ptr::null_mut()) } == 0 {
-        return false;
-    }
-    let total = (entries as usize).saturating_mul(pointers as usize);
     let mut stack_infos = [POINTER_INFO::default(); INLINE_POINTER_BATCH];
     let mut heap_infos = Vec::new();
-    let infos = inline_or_heap(&mut stack_infos, &mut heap_infos, total);
-    // SAFETY: fills `infos` with `entries * pointers` pointer records.
-    if unsafe { get_history(pointer_id, &mut entries, &mut pointers, infos.as_mut_ptr()) } == 0 {
+    let Some((infos, pointers_per_frame)) =
+        read_pointer_frame_history(&mut stack_infos, &mut heap_infos, |entries, pointers, buf| {
+            let out = buf.map_or(ptr::null_mut(), |slice| slice.as_mut_ptr());
+            // SAFETY: when `out` is null this queries frame history dimensions; otherwise `out`
+            // points to a writable `POINTER_INFO` slice sized for `*entries * *pointers`.
+            unsafe { get_history(pointer_id, entries, pointers, out) != 0 }
+        })
+    else {
         return false;
-    }
+    };
 
     dispatch_pointer_sample_batch(
         hwnd_to_window_id(window),
         PointerFrame {
             infos,
-            pointers_per_frame: pointers as usize,
+            pointers_per_frame,
             pointer_id,
             is_pointer_down,
         },
@@ -511,3 +568,7 @@ fn resolve_pointer_capture_info(
 fn normalize_pressure(pressure: u32) -> Option<Force> {
     (1..=1024).contains(&pressure).then(|| Force::Normalized(f64::from(pressure) / 1024.0))
 }
+
+#[cfg(test)]
+#[path = "wm_pointer_tests.rs"]
+mod tests;
