@@ -266,7 +266,7 @@ fn real_edits_focus_changes_ime_and_dynamic_overrides_still_sync_and_bump_tracke
     }
     assert_eq!(Tracked::version(&rt.state.edit), v3, "no further writes after dynamic overrides sync");
 
-    // IME preedit while unfocused is still cancelled on blur.
+    // IME preedit is still ended (finished) on blur.
     rt.update(|s, _| {
         *s.secure = false;
         s.edit.set_secure(false);
@@ -544,4 +544,86 @@ fn two_fields_over_one_editor_keep_focus_and_hide_unfocused_caret() {
         rt.frame(0.0);
     }
     assert_eq!(rt.state.text.text, "abc");
+}
+
+#[test]
+fn unfocused_sync_and_unmount_preserve_ime_composition_and_reset_ime() {
+    struct App {
+        composer: TextEdit,
+        readonly: TextEdit,
+        dock_open: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let mut root = col().size(400.0, 240.0);
+        if s.dock_open {
+            root = root.child(text("dock").key("dock"));
+        } else {
+            root = root.child(
+                text_input(&s.composer, style)
+                    .key("composer")
+                    .size(200.0, 40.0)
+                    .on_edit(|s: &mut App| &mut s.composer),
+            );
+        }
+        root.child(
+            text_input(&s.readonly, style)
+                .key("readonly")
+                .size(200.0, 40.0)
+                .read_only(true)
+                .on_edit(|s: &mut App| &mut s.readonly),
+        )
+    }
+
+    let mut composer = TextEdit::new("안녕하세");
+    composer.focused = true;
+    let mut rt = Runtime::new(
+        App { composer, readonly: TextEdit::new("keep"), dock_open: false },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.ime(crate::Ime::Preedit("요".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.composer.is_composing());
+
+    // Replacing/unmounting the focused composing field requests a platform IME reset.
+    rt.edit.ime_reset = false;
+    let gen0 = rt.edit.composition_gen;
+    rt.update(|s, _| {
+        s.composer.focused = false;
+        s.dock_open = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.edit.ime_reset, "unmounting a composing field must request a platform IME reset");
+    assert_ne!(rt.edit.composition_gen, gen0);
+
+    // Remounting unfocused finishes the pending composition instead of discarding it.
+    rt.edit.ime_reset = false;
+    let gen1 = rt.edit.composition_gen;
+    rt.update(|s, _| s.dock_open = false);
+    rt.frame(0.0);
+    assert!(!rt.state.composer.focused);
+    assert!(!rt.state.composer.is_composing());
+    assert_eq!(rt.state.composer.text, "안녕하세요");
+    assert!(rt.edit.ime_reset, "finishing composition on unfocused sync must reset IME");
+    assert_ne!(rt.edit.composition_gen, gen1);
+
+    // Subsequent clear-preedit + commit appends cleanly without losing the last syllable.
+    rt.update(|s, _| s.composer.focused = true);
+    rt.frame(0.0);
+    rt.ime(crate::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.ime(crate::Ime::Commit("!".into()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "안녕하세요!");
+
+    // Read-only fields still cancel rather than committing marked text on unfocused sync.
+    rt.update(|s, _| {
+        let _ = s.readonly.ime(&crate::Ime::Preedit("요".into(), None, Vec::new()));
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.readonly.is_composing());
+    assert_eq!(rt.state.readonly.text, "keep");
 }

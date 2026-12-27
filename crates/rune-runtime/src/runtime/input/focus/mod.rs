@@ -357,7 +357,7 @@ fn input_needs_sync(input: &crate::el::InputSpec, focused: bool, sync_single_lin
 /// Pushes focus (and a secure flag) into an input's app-owned editor and mirrors it back.
 /// When `select_all` is true and no IME composition is active, selects the entire buffer.
 /// Returns `None` when a fallible edit lens declines (target `TextEdit` is gone).
-fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<bool> {
+fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut crate::cold::SharedBox<crate::el::TextSpec>>, states: crate::states::States<'_>, focused: bool, select_all: bool) -> Option<(bool, bool)> {
     let Some(access) = &input.access else {
         if input.edit.focused != focused {
             input.edit.focused = focused;
@@ -369,10 +369,10 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
             }
         }
         input.model_flags.focused = focused;
-        return Some(false);
+        return Some((false, false));
     };
     let edit = access(states)?;
-    let mut changed = false;
+    let (mut changed, mut finished_ime) = (false, false);
     if input.edit.is_secure() && !edit.is_secure() {
         edit.set_secure(true);
         changed = true;
@@ -395,7 +395,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
     }
     if edit.focused != focused || (!focused && edit.is_composing()) {
         edit.focused = focused;
-        if !focused { edit.cancel_composition(); }
+        if !focused { if input.read_only { edit.cancel_composition(); } else { finished_ime = edit.finish_composition(); } }
         edit.break_history_group();
         changed = true;
     }
@@ -461,7 +461,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         // snapshot and immediately overwriting it.
         input.edit = crate::cold::SharedBox::new(edit.clone());
     }
-    Some(changed)
+    Some((changed, finished_ime))
 }
 
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.

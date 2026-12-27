@@ -530,6 +530,7 @@ impl RuntimeCore {
                 || input_needs_sync(input, focused, focused || input.edit.is_secure());
             do_sync.then_some((desired, flags_need_sync, select_now))
         };
+        let mut finished_ime = false;
         let mut apply_sync = |synced_inputs: &mut rune_core::fx::FxHashMap<
             String,
             (focus_machine::SyncedInputFlags, u64),
@@ -542,10 +543,10 @@ impl RuntimeCore {
                               flags_need_sync: bool,
                               select_now: bool|
          -> bool {
-            let Some(did) = sync_input_focus(input, text_spec, app.states(), focused, select_now)
-            else {
+            let Some((did, fin)) = sync_input_focus(input, text_spec, app.states(), focused, select_now) else {
                 return false;
             };
+            finished_ime |= fin;
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;
@@ -710,8 +711,15 @@ impl RuntimeCore {
         if saw_newly_secured {
             self.note_in_place_secure_transition();
         }
+        drop(apply_sync);
         if reveal_caret {
             self.edit.caret_follow = true;
+        }
+        if finished_ime {
+            self.edit.ime_empty_preedit = false;
+            self.kbd.clear_ime_key_up();
+            self.edit.ime_reset = true;
+            self.edit.composition_gen = self.edit.composition_gen.wrapping_add(1);
         }
         let shown = (self.kbd.focus.keyboard(), self.kbd.focus.shown());
         if !keep_entry {
