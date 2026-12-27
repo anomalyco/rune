@@ -1,0 +1,1 @@
+- CPU boot / slant: guard non-positive, non-finite, and overflowing aspect ratios before `f32::clamp(-max_t, max_t)` in `sd_slanted` (`rune-cpu-boot`, `rune-ref`), `slant_contains` (`rune-runtime`), and slanted outline expansion (`rune-runtime-paint`), preventing release panics on negative-width or infinite-dimension slanted instances (#12280).

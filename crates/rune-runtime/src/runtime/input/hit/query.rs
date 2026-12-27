@@ -750,10 +750,15 @@ impl RuntimeCore {
 /// the lean to the box's width, matching `clip.wgsl` `sd_slanted`).
 #[inline]
 fn slant_contains(box_edges: [f32; 4], slant: f32, x: f32, y: f32) -> bool {
-    if slant == 0.0 { return true; }
+    if slant == 0.0 || !slant.is_finite() { return true; }
     let (hx, hy) = ((box_edges[2] - box_edges[0]) * 0.5, (box_edges[3] - box_edges[1]) * 0.5);
-    if hx <= 0.0 || hy <= 0.0 { return false; }
-    let t = slant.clamp(-(hx / hy), hx / hy);
+    if !hx.is_finite() || !hy.is_finite() || hx <= 0.0 || hy <= 0.0 { return false; }
+    let max_t = hx / hy;
+    let t = if max_t.is_finite() && max_t > 0.0 { slant.clamp(-max_t, max_t) } else { 0.0 };
     let inner_hx = (hx - t.abs() * hy).max(0.0);
     ((x - (box_edges[0] + hx)) + t * (y - (box_edges[1] + hy))).abs() <= inner_hx
 }
+
+#[cfg(test)]
+#[path = "query/slant_tests.rs"]
+mod slant_tests;

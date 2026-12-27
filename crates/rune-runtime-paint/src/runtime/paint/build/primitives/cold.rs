@@ -602,8 +602,13 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             _ => radii.map(|v| if v != 0.0 { v + g.copysign(v) } else { 0.0 }),
         };
         if c.a > 0.0 && ol.width > 0.0 {
-            let (gx, ol_uv) = if slant != 0.0 && h > 0.0 {
-                let t = slant.clamp(-(w / h), w / h);
+            let max_t = if slant != 0.0 && slant.is_finite() && w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+                w / h
+            } else {
+                0.0
+            };
+            let (gx, ol_uv) = if max_t.is_finite() && max_t > 0.0 {
+                let t = slant.clamp(-max_t, max_t);
                 (g * ((1.0 + t * t).sqrt() + t.abs()), [t, 0.0, 0.0, -1.0])
             } else {
                 (g, [0.0; 4])

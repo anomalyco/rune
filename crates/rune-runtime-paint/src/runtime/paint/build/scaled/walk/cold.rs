@@ -551,8 +551,13 @@ pub(super) fn isolated_outline_margin_cold(
     };
     let ow = pixel_snap::line_width(ol.width * target_s) * stroke_user_sc;
     let g = (pixel_snap::line_width(ol.offset * target_s) * stroke_user_sc + ow).max(0.0);
-    if slant != 0.0 && h > 0.0 {
-        let t = slant.clamp(-(w / h), w / h);
+    let max_t = if slant != 0.0 && slant.is_finite() && w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+        w / h
+    } else {
+        0.0
+    };
+    if max_t.is_finite() && max_t > 0.0 {
+        let t = slant.clamp(-max_t, max_t);
         (g * ((1.0 + t * t).sqrt() + t.abs())).max(g)
     } else {
         g
