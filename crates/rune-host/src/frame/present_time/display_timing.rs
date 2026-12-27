@@ -15,7 +15,11 @@
 
 use rune_gpu::PastPresentationTiming;
 
-use crate::frame::stage::{CompletedPresentTime, PendingTouchPresent, ResolvedTouchPresent};
+use std::time::Duration;
+
+use crate::frame::stage::{
+    CompletedPresentTime, PendingTouchPresent, PresentMarginTiming, ResolvedTouchPresent,
+};
 use crate::time::Instant;
 
 /// Fixed ring capacity for in-flight `(present_id, owner_id, frame_seq, target_ns)` entries.
@@ -258,6 +262,24 @@ impl DisplayTimingTracker {
         samples: &[PastPresentationTiming],
         now_ns: u64,
         mut deliver: impl FnMut(u64, u64, CompletedPresentTime),
+        deliver_touch: impl FnMut(u64, ResolvedTouchPresent),
+    ) {
+        self.ingest_with_margin(
+            samples,
+            now_ns,
+            |owner, gate_epoch, pt, _margin| deliver(owner, gate_epoch, pt),
+            deliver_touch,
+        );
+    }
+
+    /// Like [`Self::ingest`], also yielding each valid sample's [`PresentMarginTiming`]
+    /// (`present_margin` and `earliest_to_actual`) derived from `VK_GOOGLE_display_timing`.
+    #[doc(hidden)]
+    pub fn ingest_with_margin(
+        &mut self,
+        samples: &[PastPresentationTiming],
+        now_ns: u64,
+        mut deliver: impl FnMut(u64, u64, CompletedPresentTime, PresentMarginTiming),
         mut deliver_touch: impl FnMut(u64, ResolvedTouchPresent),
     ) {
         for sample in samples {
@@ -296,6 +318,14 @@ impl DisplayTimingTracker {
                 let diff_us = (i128::from(actual) - i128::from(t_ns)) / 1_000;
                 diff_us.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
             });
+            let earliest_to_actual = (sample.earliest_present_time_ns > 0
+                && sample.earliest_present_time_ns <= actual)
+                .then(|| Duration::from_nanos(actual - sample.earliest_present_time_ns));
+            let margin = PresentMarginTiming::new(
+                entry.frame_seq,
+                Some(Duration::from_nanos(sample.present_margin_ns)),
+                earliest_to_actual,
+            );
             deliver(
                 entry.owner_id,
                 entry.gate_epoch,
@@ -304,6 +334,7 @@ impl DisplayTimingTracker {
                     present_dt_us,
                     target_lag_us,
                 },
+                margin,
             );
             if let Some(touch) = entry.touch {
                 deliver_touch(
@@ -315,5 +346,70 @@ impl DisplayTimingTracker {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod margin_tests {
+    use super::*;
+
+    #[test]
+    fn computes_present_margin_and_earliest_to_actual_validity() {
+        let mut tracker = DisplayTimingTracker::new();
+        let now = crate::time::now();
+        let base_ns = 1_000_000_000u64;
+        let (id1, _) = tracker.alloc_and_record(1, 7, 10, None, now, base_ns);
+        let (id2, _) = tracker.alloc_and_record(1, 7, 11, None, now, base_ns);
+        let (id3, _) = tracker.alloc_and_record(1, 7, 12, None, now, base_ns);
+        let (id4, _) = tracker.alloc_and_record(1, 7, 13, None, now, base_ns);
+
+        let samples = [
+            PastPresentationTiming {
+                present_id: id1,
+                desired_present_time_ns: 0,
+                actual_present_time_ns: base_ns + 16_000_000,
+                earliest_present_time_ns: base_ns + 8_000_000,
+                present_margin_ns: 2_500_000,
+            },
+            PastPresentationTiming {
+                present_id: id2,
+                desired_present_time_ns: 0,
+                actual_present_time_ns: base_ns + 24_000_000,
+                earliest_present_time_ns: 0,
+                present_margin_ns: 0,
+            },
+            PastPresentationTiming {
+                present_id: id3,
+                desired_present_time_ns: 0,
+                actual_present_time_ns: base_ns + 32_000_000,
+                earliest_present_time_ns: base_ns + 40_000_000,
+                present_margin_ns: 123,
+            },
+            PastPresentationTiming {
+                present_id: id4,
+                desired_present_time_ns: 0,
+                actual_present_time_ns: 0,
+                earliest_present_time_ns: base_ns,
+                present_margin_ns: 500,
+            },
+        ];
+
+        let mut margins = Vec::new();
+        tracker.ingest_with_margin(
+            &samples,
+            base_ns + 40_000_000,
+            |_, _, _, m| margins.push(m),
+            |_, _| {},
+        );
+        assert_eq!(margins.len(), 3);
+        assert_eq!(margins[0].seq, 10);
+        assert_eq!(margins[0].present_margin, Some(Duration::from_nanos(2_500_000)));
+        assert_eq!(margins[0].earliest_to_actual, Some(Duration::from_nanos(8_000_000)));
+        assert_eq!(margins[1].seq, 11);
+        assert_eq!(margins[1].present_margin, Some(Duration::ZERO));
+        assert_eq!(margins[1].earliest_to_actual, None);
+        assert_eq!(margins[2].seq, 12);
+        assert_eq!(margins[2].present_margin, Some(Duration::from_nanos(123)));
+        assert_eq!(margins[2].earliest_to_actual, None);
     }
 }

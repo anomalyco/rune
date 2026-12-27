@@ -27,7 +27,7 @@ pub use timing::build::{
 };
 pub use timing::encoded::{
     CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
-    FramePacingCode, FrameSkip, NativeSurfaceId, SampledSurfaceFrame,
+    FramePacingCode, FrameSkip, NativeSurfaceId, PresentMarginTiming, SampledSurfaceFrame,
 };
 pub use timing::fast_paths::CrossBoundaryCounts;
 pub use timing::fast_paths::FrameFastPaths;

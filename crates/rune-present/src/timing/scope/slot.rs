@@ -9,7 +9,7 @@ use crate::timing::build::{
     PresentWorkerTiming, drain_background_pipeline_builds_for,
     has_pending_background_pipeline_builds, register_observer,
 };
-use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
+use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, PresentMarginTiming};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use crate::timing::stage::{
@@ -135,6 +135,19 @@ impl ObservationSlot {
     ) {
         if self.gate.state() == (true, expected_epoch) {
             self.deliver_with(FrameObservation::PresentedTime(completed), true);
+        }
+    }
+
+    /// Delivers `FrameObservation::PresentMargin(timing)` outside any `RefCell` borrow only when
+    /// the live `FrameGate` is still enabled at `expected_epoch`.
+    #[inline]
+    pub fn deliver_present_margin_for_epoch(
+        &self,
+        expected_epoch: u64,
+        timing: &PresentMarginTiming,
+    ) {
+        if self.gate.state() == (true, expected_epoch) {
+            self.deliver_with(FrameObservation::PresentMargin(timing), true);
         }
     }
 

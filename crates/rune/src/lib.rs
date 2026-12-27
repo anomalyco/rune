@@ -429,6 +429,8 @@ pub use frame::stage::ObservationSpan;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::PipelineBuildEvent;
 #[cfg(feature = "full-runtime")]
+pub use frame::stage::PresentMarginTiming;
+#[cfg(feature = "full-runtime")]
 pub use frame::stage::PresentWorkerTiming;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::RemountBlockerCounts;

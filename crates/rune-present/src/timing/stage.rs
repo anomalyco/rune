@@ -15,7 +15,7 @@ use crate::timing::build::{
     FrameAcquireTiming, LayerTargetAllocEvent, PipelineBuildEvent, PresentWorkerTiming,
     clear_background_pipeline_builds, clear_background_present_workers,
 };
-use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
+use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, PresentMarginTiming};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use crate::timing::touch::{TouchEncodedTiming, TouchPresentTiming};
@@ -207,6 +207,9 @@ pub enum FrameObservation<'a> {
     GpuMeta(&'a GpuMeta),
     /// An asynchronously completed display scanout/present timing sample correlated to `seq`.
     PresentedTime(CompletedPresentTime),
+    /// Asynchronously completed presentation margin and earliest-to-actual delay from
+    /// `VK_GOOGLE_display_timing` (currently Android Vulkan), correlated to `seq`.
+    PresentMargin(&'a PresentMarginTiming),
     /// A pacing gate-skip classification emitted when a frame tick was skipped before drawing.
     GateSkip(FramePacingCode),
     /// A GPU render pipeline compilation recorded on a pipeline-cache miss, element-shader build,
