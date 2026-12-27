@@ -1,0 +1,1 @@
+- **Motion: avoid allocating `AnimationStore` tracks on instant visual snaps (#12330).** `Scene::snap` and `Scene::set` now write untracked `OPACITY`, `RADIUS`, and `FILL` updates directly to the node's base storage (snapshotting the prior presented visual until the next frame) instead of allocating persistent store tracks.

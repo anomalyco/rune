@@ -450,9 +450,9 @@ fn remove_track_then_snap_or_set_to_base_re_presents_with_matching_dirty_scope()
         false,
         0.0,
     );
-    s.set(n1, prop::OPACITY, 0.5);
-    s.set(n2, prop::OPACITY, 0.4);
-    s.set(parent, prop::FILL, Color::rgba(0.8, 0.1, 0.1, 1.0));
+    s.seed_track(n1, prop::OPACITY, 0.5);
+    s.seed_track(n2, prop::OPACITY, 0.4);
+    s.seed_track(parent, prop::FILL, Color::rgba(0.8, 0.1, 0.1, 1.0));
     s.frame_at(0.0);
     assert!((s.presented(n1).unwrap().opacity - 0.5).abs() < 1e-6);
     assert!((s.presented(n2).unwrap().opacity - 0.4).abs() < 1e-6);
@@ -647,7 +647,7 @@ fn replaced_store_colliding_track_id_invalidates_cache_for_different_owner() {
     // Same node, different property reusing the same (index, generation) is also rejected.
     let mut s3 = Scene::new();
     s3.insert(a, NodeSpec::new(r), Mount::Initial);
-    s3.set(a, prop::OPACITY, 0.5);
+    s3.seed_track(a, prop::OPACITY, 0.5);
     let old3 = s3.store().track_id(a, prop::OPACITY).unwrap();
     *s3.store_mut() = AnimationStore::new();
     let collide3 = s3.store_mut().set(a, prop::SCALE, 1.5);

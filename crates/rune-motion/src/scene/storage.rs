@@ -734,4 +734,32 @@ impl Scene {
         self.presented_extras.insert(i as u32, extra);
         self.nodes[i].last.set_has_extra();
     }
+
+    pub(super) fn snapshot_visual_before_change(
+        &mut self,
+        i: usize,
+        next_radius: Corners,
+        next_fill: Color,
+    ) {
+        let (cur_radius, cur_fill) = self.node_visual(i);
+        let n = &self.nodes[i];
+        if !n.last.is_presented()
+            || n.last.has_extra()
+            || (arr4_bits_eq(cur_radius.0, next_radius.0) && color_bits_eq(cur_fill, next_fill))
+        {
+            return;
+        }
+        let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
+        let cur_anchor = self.node_anchor(i);
+        let anchor = Vec2::new(shown.x + cur_anchor.x * shown.w, shown.y + cur_anchor.y * shown.h);
+        let extra = PresentedExtra {
+            radius: cur_radius,
+            fill: cur_fill,
+            mask: Mask::default(),
+            anchor,
+            exiting_gen: 0,
+        };
+        self.presented_extras.insert(i as u32, extra);
+        self.nodes[i].last.set_has_extra();
+    }
 }
