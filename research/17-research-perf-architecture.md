@@ -1,5 +1,11 @@
 # 17. Performance architecture: cutting-edge tricks for Rune
 
+> **Status: Historical (2026-10-21) — partially landed / superseded on `dev`.** See [`research/README.md`](README.md), [`ARCHITECTURE.md`](../ARCHITECTURE.md), and [`docs/memory.md`](../docs/memory.md) for current `dev`.
+>
+> - **Landed:** Per-node/subtree caching and early cutoffs (`PaintKeep`, `rune::memo`, `CommitKind::Relayout`), per-row `[w_lo, w_hi)` wrap-interval caching for deferred wrapped runs (`#8399`, `crates/rune-text/src/paragraphs/lazy/wrap_cache.rs`), Apple Silicon direct CPU writes (`crates/rune-gpu/src/direct.rs`), cross-platform partial-damage tracking (`crates/rune-host/src/window/surface/damage/`), `procwatch` counting allocator gates, and desktop `rune dev` hot-patching (`crates/rune-devtools/src/hot.rs`).
+> - **Superseded / retired:** The opt-in GPU-evaluated spring pipeline was retired (`#4773`), and `wgpu`, Taffy, and Parley were replaced by first-party `crates/rune-gpu`, `crates/rune-layout`, and `crates/rune-text`.
+> - **Remaining:** General multi-line `[w_min, w_max]` wrap-interval caching in `TextSystem` (`#10231`), a general two-thread render thread (`PLAN.md` §3; opt-in `ThreadedPresenter` and macOS Metal `PoseOnly` lease live in `crates/rune-present`), and rope/`SumTree` backing for `TextEdit`.
+
 Scope: UI-engine performance architecture, incremental computation, dirty tracking, render-thread handoff, GPU upload,
 Rust compile speed, hot patching, PGO/BOLT. Written 2026-10-21 for tenet 7 (agents maintain the code, so fast-path +
 reference-path and differential testing make "ugly but fast" safe).

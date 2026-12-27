@@ -1,5 +1,7 @@
 # 14. Determinism, verification and testing: cutting-edge ideas for Rune
 
+> **Status: Historical / partially landed (2026-10-21).** Deterministic headless verification and the `crates/rune-ref` CPU reference differential oracle shipped. See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Scope: tenet 7 (fast path + reference path, exact counters, instant checks) and §6b (same pixels everywhere,
 bug reports are replays, every pixel traces to code). Written 2026-10-21.
 

@@ -1,5 +1,7 @@
 # 13 – Startup and input-to-photon latency tricks for Rune
 
+> **Status: Historical / partially landed (2026-10).** `CpuFirst` startup (`crates/rune-cpu-boot`), precompiled shaders, and presentation pacing (`crates/rune-present`) shipped; build-time pixel snapshots remain **Target**. See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Written from existing knowledge of the sources below; no web crawl this pass and nothing was built or benchmarked. Numbers are from the cited sources unless marked *(estimate)*. Verify each link before relying on it.
 
 ## Summary

@@ -1,5 +1,7 @@
 # 12. Rendering research and tricks for Rune (2D/UI GPU rendering, 2023-2026)
 
+> **Status: Historical pre-build research (2026-10-21).** See [`research/README.md`](README.md), [`ARCHITECTURE.md`](../ARCHITECTURE.md), and `crates/rune-render-core` / `crates/rune-render-fx` / `crates/rune-gpu` for current `dev`.
+
 Scope: analytic AA and coverage, sparse strips, Slug, Rive feathering, blur and backdrop, glass lensing, SDF shapes,
 GPU-driven UI, Apple TBDR, damage tracking, HDR, dithering, colour. Written 2026-10-21. Sources were fetched via search
 snippets and (where quoted) real source; items marked *(from memory)* or *(estimate)* were not re-verified. Nothing was

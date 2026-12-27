@@ -1,5 +1,10 @@
 # Scroll-frame CPU
 
+> **Status: Historical benchmark snapshot.** Subsequent scroll, paint, and interaction fast paths
+> (`PaintKeep`, `InteractionStamp`, `VirtualList` partial remount, `rune-layout` scroll culling)
+> are documented in [`ARCHITECTURE.md`](../ARCHITECTURE.md) and [`docs/memory.md`](../docs/memory.md).
+> See [`research/README.md`](README.md).
+
 Fixtures: 1,000 plain rows, a long Markdown document, 40 sticky sidebar sections,
 and a 1,000-row growth timeline receiving a row every 12 frames. Each drives
 480 wheel deltas at virtual 120 Hz, reversing halfway, with the pointer inside.

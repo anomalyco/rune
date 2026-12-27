@@ -1,5 +1,7 @@
 # 11 — Platform Shells & Platform Order
 
+> **Status: Historical / superseded (2026-10).** First-party cross-platform windowing now lives in `crates/rune-window` (replacing vendored `winit`), with native material bridges in `crates/rune-shell`. See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Research for **Rune** (working title), an experimental Rust UI & animation framework for macOS, iOS, web, Windows, Linux, and Android.
 Checked October 2026 against local checkouts of `winit` (`0.31.0-beta.3`), Zed's `gpui` (`gpui_macos`, `gpui_ios`, `gpui_web`, `gpui_windows`, `gpui_linux`), `makepad`, `flutter/engine`, and Kit's production apps (`scrawl`, `hex`, a private Mac launcher and a private iOS client).
 

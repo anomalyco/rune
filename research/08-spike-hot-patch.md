@@ -1,8 +1,9 @@
 # 08. Standalone Rust hot-patching with Subsecond
 
-Spike S1 from [`PLAN.md`](../PLAN.md). Production integration now lives in
-[`crates/rune/src/hot.rs`](../crates/rune/src/hot.rs) behind the opt-in `hot` feature, driven by
-`rune dev` (`crates/rune-cli`) and `scripts/rune-dev`.
+> **Status: Shipped.** Spike S1 from [`PLAN.md`](../PLAN.md). Production integration now lives in
+> [`crates/rune-devtools/src/hot.rs`](../crates/rune-devtools/src/hot.rs) (re-exported via
+> [`crates/rune/src/hot.rs`](../crates/rune/src/hot.rs)) behind the opt-in `hot` feature, driven by
+> `rune dev` (`crates/rune-cli`) and `scripts/rune-dev`. See [`research/README.md`](README.md).
 
 ## Summary
 

@@ -1,5 +1,7 @@
 # Hot reload: keep the native host, reload the view and small handlers
 
+> **Status: Historical / partially landed (2026-10-21).** Desktop Subsecond hot-patching (`crates/rune-devtools/src/hot.rs`, `rune dev`) and `crates/rune-psychoscript` shipped; iOS split-process reload remains **Target** in [`PLAN.md`](../PLAN.md). See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Research date: 2026-10-21. This report supports the choice of Rune's reload architecture. It is source research, not a completed benchmark; the practical spike is separate.
 
 ## Summary

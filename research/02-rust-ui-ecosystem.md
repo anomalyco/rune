@@ -1,5 +1,7 @@
 # 02 — Rust UI Ecosystem & Shared Foundation Survey (2025–2026)
 
+> **Status: Historical / superseded pre-build survey (2026-10).** `wgpu`, Taffy, Parley, `winit`, and AccessKit were later replaced by first-party `rune-gpu`, `rune-layout`, `rune-text`, `rune-window`, and `rune-a11y`. See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 ## Executive Summary
 
 - **The Rust UI ecosystem has split cleanly into a shared low-level foundation and diverging high-level paradigms.** Across otherwise competing frameworks, text, layout, geometry, and accessibility have converged onto the same crates: `taffy` (layout), `parley` + `fontique` + `harfrust` + `skrifa` (text discovery, shaping, metrics/outlines), `kurbo` + `peniko` + `color` (2D geometry and styling), and `accesskit` (platform accessibility). Even `egui` 0.37 migrated `epaint` onto `fontique` + `harfrust` + `skrifa` + `vello_cpu` (`egui/crates/epaint/Cargo.toml:88-100`).

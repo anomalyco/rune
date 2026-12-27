@@ -1,5 +1,10 @@
 # Syntax highlighting in Markdown code fences
 
+> **Status: Historical / superseded (updated in `2026-11` section below).** The initial hand-written
+> scanners described in the top half were replaced by `crates/rune-highlights` (80 translated lexers;
+> `#403`), documented in the `2026-11` section at the bottom of this note. See
+> [`research/README.md`](README.md).
+
 How rune-kit colours fenced code, and why it uses hand-written scanners instead of a grammar
 engine.
 

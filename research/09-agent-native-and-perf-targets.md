@@ -1,5 +1,7 @@
 # Agent-native tooling and performance targets for Rune
 
+> **Status: Historical / partially landed (2026-10-21).** Headless `--snap`/`--tree`/`--script`/`--trace` tooling (`crates/rune-devtools`) and `crates/procwatch` shipped; remaining targets live in [`PLAN.md`](../PLAN.md). See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md) for current `dev`.
+
 Research date: 2026-10-21. Reader: Kit and the Rune architecture team. This report supports a decision about the first tooling interfaces and the workloads that should define “fast.” All Rune interfaces and budgets below are proposals, not implemented features or measured results.
 
 ## Summary

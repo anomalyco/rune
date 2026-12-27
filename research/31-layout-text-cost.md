@@ -1,5 +1,9 @@
 # 31. Where a frame goes: Taffy, Parley and Rune
 
+> **Status: Superseded on `dev` (historical benchmark snapshot).** Both Taffy and Parley were later
+> retired (`#8272`, `#7854`) in favor of first-party `crates/rune-layout` and `crates/rune-text`.
+> See [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Reader: someone deciding whether to replace Taffy or Parley with engines built for Rune, or
 looking for the next big CPU or memory win in a frame. Re-run the bench below before and after
 a change to layout, text or the commit path.

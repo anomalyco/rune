@@ -1,5 +1,9 @@
 # 24. Reference renderer and differential testing
 
+> **Status: Reference / shipped.** `crates/rune-ref` remains the scalar CPU differential oracle.
+> References to `wgpu` below predate `#8098`; GPU comparisons now run against Rune's direct
+> backends in `crates/rune-gpu`. See [`research/README.md`](README.md).
+
 Reader: the next agent changing Rune's renderer. Run the commands
 below before changing a tolerance or a shader formula.
 

@@ -1,5 +1,10 @@
 # 35. What wgpu costs a Rune frame on Vulkan and DX12
 
+> **Status: Superseded on `dev` (historical benchmark snapshot).** Rune has since retired `wgpu`,
+> `wgpu-hal`, and `naga` (`#8098`) and owns direct Metal, DX12, Vulkan, WebGPU, and Noop backends
+> in `crates/rune-gpu`. `research/gpu-floor/` is kept as a historical probe. See
+> [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Reader: someone deciding whether Rune should own its Vulkan and DX12 backends, as
 [34](34-own-gpu-plan.md) decided for Metal. Question: per frame, what does `wgpu` 30.0.1 cost on
 Linux (Vulkan) and Windows (DX12) compared with the same frame written against the raw API, and how

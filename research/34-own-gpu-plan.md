@@ -1,5 +1,12 @@
 # 34. Native Apple Metal backend (`crates/rune-gpu/src/metal/`)
 
+> **Status: Shipped / superseded on `dev`.** The native Apple Metal backend shipped in
+> [`crates/rune-gpu/src/metal/`](../crates/rune-gpu/src/metal/mod.rs), and `#8098` later retired
+> `wgpu`, `wgpu-hal`, and `naga` across all platforms. `crates/rune-gpu` now ships first-party
+> direct Metal, DX12, Vulkan, WebGPU, and Noop backends (with `GpuBackend::Wgpu` kept only as a
+> legacy compatibility variant). See [`research/README.md`](README.md) and
+> [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Follows [`30-overlay-gpu-cost.md`](30-overlay-gpu-cost.md) and
 [`35-wgpu-vulkan-dx12-cost.md`](35-wgpu-vulkan-dx12-cost.md). Shipped in
 [`crates/rune-gpu/src/metal/`](../crates/rune-gpu/src/metal/mod.rs) behind the default

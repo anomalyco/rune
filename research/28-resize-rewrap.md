@@ -1,5 +1,10 @@
 # 28. Resizing a window with a long Markdown note
 
+> **Status: Superseded / mostly landed on `dev` (historical benchmark snapshot).** See [`research/README.md`](README.md), [`ARCHITECTURE.md`](../ARCHITECTURE.md), and [`docs/memory.md`](../docs/memory.md) for current `dev`.
+>
+> - **Landed:** Vendored Parley and Taffy were retired (`#7854`, `#8272`) in favor of first-party `crates/rune-text` and `crates/rune-layout`. `TextSystem::try_rebreak_cached` (`crates/rune-text/src/layout/shape.rs`) shares `Arc<ShapedParagraph>` and re-breaks `BrokenParagraph` in place rather than cloning Parley layouts; `prepare_text` (`crates/rune-runtime/src/runtime/commit/flatten/text_prep.rs`) precomputes shape keys once per flatten rather than re-hashing full strings in measure callbacks; viewport-only resizes skip view rebuild and flatten on unread axes via `CommitKind::Relayout` (`crates/rune-runtime/src/runtime/commit/relayout.rs`); long Markdown documents can opt into block/table virtualization via `Markdown::windowed(true)` (`crates/rune-kit-core/src/markdown/builder.rs`, backed by `El::virtual_rows_erased`); and single-line widening (`fits_single_line`) plus deferred wrapped `ParagraphLayout` rows (`#8399`, `crates/rune-text/src/paragraphs/lazy/wrap_cache.rs`) reuse across widths.
+> - **Remaining:** General multi-line `[w_min, w_max]` wrap-interval caching for non-deferred `BrokenParagraph` entries in `TextSystem` (tracked in `#10231`).
+
 Reader: someone changing text layout or its cache, or deciding how a notes app shows a long
 note. Re-run the bench below before and after changing either.
 
