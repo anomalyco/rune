@@ -429,9 +429,10 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
             {
                 let flow = laid.view();
                 let e = &inp.edit;
-                let display_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
-                leaf.caret = Some(Self::caret_rect_for_flow(
-                    flow, spec, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+                let content = spec.display_str(Some(inp));
+                let display_byte = e.display_index(byte).min(content.len());
+                leaf.caret = Some(super::caret_shape::caret_rect_for_content(
+                    flow, spec, content, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
                 ));
             }
         }
@@ -493,9 +494,10 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 continue;
             };
             let style = helpers::highlight_caret_style(h);
-            let rect = Self::caret_rect_for_flow(
+            let rect = super::caret_shape::caret_rect_for_content(
                 flow,
                 spec,
+                content,
                 drawn_byte,
                 h.caret_affinity(),
                 Some(style),

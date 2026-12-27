@@ -400,13 +400,12 @@ fn opacity_in_unprompted_fades_only_opted_in_element() {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.opacity)
     };
     let mut rt = Runtime::new(FadeApp::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
     rt.frame(0.0);
     assert_eq!(op(&rt, "opted"), Some(0.0));
 
     // Unprompted commit: only `opted` fades; `plain`, `mover`, and `mounted` land immediately.
-    rt.update(|s, tx| {
-        tx.commit = crate::el::Commit::Unprompted;
-        tx.unprompted = true;
+    rt.update(|s, _| {
         s.ready = true;
     });
     rt.frame(1.0 / 120.0);

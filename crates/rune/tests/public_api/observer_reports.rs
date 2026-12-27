@@ -57,8 +57,8 @@ fn reports_follow_an_element_in_through_changes_and_out() {
         "layout [0.0, 0.0, 100.0, 40.0]; visible true; drawn [0.0, 0.0, 100.0, 40.0]",
         // A transition changes no rect.
         "",
-        // Fading out: an exiting element hears nothing.
-        "",
+        // Fading out while visible: reports leaving visibility, with no layout or drawn updates.
+        "visible false",
         "layout [0.0, 0.0, 100.0, 40.0]; visible true; drawn [0.0, 0.0, 100.0, 40.0]",
     ]);
 }
