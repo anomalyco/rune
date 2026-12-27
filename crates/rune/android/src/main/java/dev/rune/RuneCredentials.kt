@@ -2,6 +2,7 @@ package dev.rune
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.security.keystore.KeyExpiredException
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyNotYetValidException
@@ -52,6 +53,9 @@ class RuneCredentials private constructor(appContext: Context) {
         secret: ByteArray,
         replacePrefix: String?,
     ): String? {
+        if (Build.VERSION.SDK_INT < 23) {
+            return "unsupported:Android Keystore AES-GCM requires API 23+"
+        }
         if (storageKey.isEmpty()) {
             return "invalid:empty credential storage key"
         }
@@ -146,6 +150,9 @@ class RuneCredentials private constructor(appContext: Context) {
      * - `["denied:...", null]` / `["invalid:...", null]` / `["failed:...", null]` on error.
      */
     fun get(storageKey: String, aad: ByteArray): Array<Any?> {
+        if (Build.VERSION.SDK_INT < 23) {
+            return arrayOf<Any?>("unsupported:Android Keystore AES-GCM requires API 23+", null)
+        }
         if (storageKey.isEmpty()) {
             return arrayOf<Any?>("invalid:empty credential storage key", null)
         }
@@ -231,6 +238,9 @@ class RuneCredentials private constructor(appContext: Context) {
      * Returns `"ok:1"` if an entry existed and was deleted, `"ok:0"` if absent, or a tagged error.
      */
     fun delete(storageKey: String): String {
+        if (Build.VERSION.SDK_INT < 23) {
+            return "unsupported:Android Keystore AES-GCM requires API 23+"
+        }
         if (storageKey.isEmpty()) {
             return "invalid:empty credential storage key"
         }
@@ -259,6 +269,9 @@ class RuneCredentials private constructor(appContext: Context) {
      * or a tagged error.
      */
     fun deletePrefix(servicePrefix: String): String {
+        if (Build.VERSION.SDK_INT < 23) {
+            return "unsupported:Android Keystore AES-GCM requires API 23+"
+        }
         if (servicePrefix.isEmpty()) {
             return "invalid:empty credential service prefix"
         }
@@ -296,6 +309,9 @@ class RuneCredentials private constructor(appContext: Context) {
      * Returns `["ok", Array<String>]` on success, or `["invalid:..." | "failed:...", null]`.
      */
     fun list(servicePrefix: String): Array<Any?> {
+        if (Build.VERSION.SDK_INT < 23) {
+            return arrayOf<Any?>("unsupported:Android Keystore AES-GCM requires API 23+", null)
+        }
         if (servicePrefix.isEmpty()) {
             return arrayOf<Any?>("invalid:empty credential service prefix", null)
         }

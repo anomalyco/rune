@@ -245,7 +245,7 @@ if [ -z "$NDK_BIN" ]; then
   exit 1
 fi
 
-MIN_API=26
+MIN_API="${MIN_API:-26}"
 CC_PATH=""
 if [ -x "$NDK_BIN/${NDK_CLANG_PREFIX}${MIN_API}-clang" ]; then
   CC_PATH="$NDK_BIN/${NDK_CLANG_PREFIX}${MIN_API}-clang"
@@ -389,7 +389,7 @@ if [ "$MINIFY" -eq 1 ]; then
     "$JAVA_BIN" -cp "$D8_JAR" com.android.tools.r8.R8 \
       --release \
       --lib "$ANDROID_JAR" \
-      --min-api 26 \
+      --min-api "$MIN_API" \
       --output "$OUT/dex" \
       "${R8_PG_ARGS[@]}" \
       "${D8_INPUTS[@]}"
@@ -400,7 +400,7 @@ if [ "$MINIFY" -eq 1 ]; then
 fi
 
 if [ "$USED_R8" -eq 0 ]; then
-  "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "${D8_INPUTS[@]}"
+  "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api "$MIN_API" --output "$OUT/dex" "${D8_INPUTS[@]}"
 fi
 
 echo "Packaging APK..."

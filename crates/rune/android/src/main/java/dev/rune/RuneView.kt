@@ -116,8 +116,11 @@ open class RuneView @JvmOverloads constructor(
     private var autofillVirtualId: Int = 0
     private var nextAutofillVirtualId: Int = 1
     private val autofillFieldBounds = Rect()
-    private val autofillManager: AutofillManager? =
+    private val autofillManager: Any? = if (Build.VERSION.SDK_INT >= 26) {
         context.getSystemService(AutofillManager::class.java)
+    } else {
+        null
+    }
     private val wakeRunnable = Runnable { if (!detached) nativeWake() }
     private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
     private val showSoftInputRunnable = Runnable {
@@ -129,8 +132,8 @@ open class RuneView @JvmOverloads constructor(
             }
             imm.restartInput(this)
             imm.showSoftInput(this, 0)
-            if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
-                autofillManager?.notifyViewEntered(
+            if (Build.VERSION.SDK_INT >= 26 && autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
+                (autofillManager as? AutofillManager)?.notifyViewEntered(
                     this,
                     autofillVirtualId,
                     resolveAutofillScreenBounds(),
@@ -151,7 +154,7 @@ open class RuneView @JvmOverloads constructor(
     private var destroyed = false
     private var componentCallbacks: ComponentCallbacks2? = null
     private var clockReceiver: BroadcastReceiver? = null
-    private var crossWindowBlurListener: Consumer<Boolean>? = null
+    private var crossWindowBlurListener: Any? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetwork: Network? = null
@@ -762,7 +765,9 @@ open class RuneView @JvmOverloads constructor(
         val prev = autofillVirtualId
         if (prev != 0) {
             autofillVirtualId = 0
-            autofillManager?.notifyViewExited(this, prev)
+            if (Build.VERSION.SDK_INT >= 26) {
+                (autofillManager as? AutofillManager)?.notifyViewExited(this, prev)
+            }
         }
     }
 
@@ -774,6 +779,7 @@ open class RuneView @JvmOverloads constructor(
         autofillHint: String?,
         autofillOff: Boolean,
     ) {
+        if (Build.VERSION.SDK_INT < 26) return
         if (!enabled || autofillOff || autofillHint == null) {
             exitAutofillSession()
             if (enabled && autofillOff) {
@@ -796,7 +802,7 @@ open class RuneView @JvmOverloads constructor(
             autofillVirtualId = id
         }
         if (windowToken != null) {
-            autofillManager?.notifyViewEntered(this, autofillVirtualId, resolveAutofillScreenBounds())
+            (autofillManager as? AutofillManager)?.notifyViewEntered(this, autofillVirtualId, resolveAutofillScreenBounds())
         }
     }
 
@@ -1151,8 +1157,10 @@ open class RuneView @JvmOverloads constructor(
         crossWindowBlurListener = null
         if (Build.VERSION.SDK_INT < 31) return
         val wm = context.getSystemService(WindowManager::class.java) ?: return
+        @Suppress("UNCHECKED_CAST")
+        val consumer = listener as? Consumer<Boolean> ?: return
         try {
-            wm.removeCrossWindowBlurEnabledListener(listener)
+            wm.removeCrossWindowBlurEnabledListener(consumer)
         } catch (_: Throwable) {
             // Ignore teardown races.
         }
@@ -1299,7 +1307,7 @@ open class RuneView @JvmOverloads constructor(
         linkPropertiesOverride: LinkProperties? = null,
         isLost: Boolean = false,
     ) {
-        if (detached || destroyed) return
+        if (detached || destroyed || Build.VERSION.SDK_INT < 23) return
         try {
             val currentNetwork = cm.activeNetwork
             // Drop queued callbacks from superseded networks so stale capabilities/LinkProperties
@@ -1952,6 +1960,7 @@ open class RuneView @JvmOverloads constructor(
         val d = activeDisplay() ?: return 0f
         val fallback = d.refreshRate
         var best = if (fallback.isFinite() && fallback > 0f) fallback else 0f
+        if (Build.VERSION.SDK_INT < 23) return best
         try {
             val current = d.mode
             val w = current.physicalWidth
@@ -3766,7 +3775,13 @@ open class RuneView @JvmOverloads constructor(
         }
 
         internal fun resolveLocaleTags(context: Context, config: Configuration): String {
-            return mergeLocaleTags(applicationLocaleTags(context), config.locales.toLanguageTags())
+            val systemTags = if (Build.VERSION.SDK_INT >= 24) {
+                config.locales.toLanguageTags()
+            } else {
+                @Suppress("DEPRECATION")
+                config.locale?.toLanguageTag() ?: ""
+            }
+            return mergeLocaleTags(applicationLocaleTags(context), systemTags)
         }
 
         @JvmStatic
