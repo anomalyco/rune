@@ -891,3 +891,46 @@ fn import_decoded_tracks_combined_shader_resource_state() {
         "expected release fence >= 1, got {completed}"
     );
 }
+
+#[test]
+fn from_raw_nt_handle_preserves_caller_handle_on_error() {
+    use rune_win32::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    assert!(
+        // SAFETY: null is explicitly rejected without closing.
+        unsafe { SharedTexture::from_raw_nt_handle(std::ptr::null_mut(), 16, 16, Format::Bgra) }
+            .is_err()
+    );
+    assert!(
+        // SAFETY: INVALID_HANDLE_VALUE is explicitly rejected without closing.
+        unsafe {
+            SharedTexture::from_raw_nt_handle(
+                std::ptr::without_provenance_mut((-1_isize) as usize),
+                16,
+                16,
+                Format::Bgra,
+            )
+        }
+        .is_err()
+    );
+
+    // SAFETY: creates a live unnamed Win32 event handle uniquely owned by this test.
+    let raw_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    assert!(!raw_ev.is_null(), "CreateEventW returned null");
+
+    for cpu_only in [Format::Rgbx, Format::Bgrx] {
+        // SAFETY: `raw_ev` is a live uniquely owned Win32 handle; `Err` must leave it open.
+        let err = unsafe { SharedTexture::from_raw_nt_handle(raw_ev, 16, 16, cpu_only) }.unwrap_err();
+        assert!(err.contains("CPU ByteFrame"), "{cpu_only:?}: {err}");
+    }
+    // SAFETY: `raw_ev` is still a live uniquely owned Win32 handle; `Err` must leave it open.
+    assert!(unsafe { SharedTexture::from_raw_nt_handle(raw_ev, 0, 16, Format::Bgra) }.is_err());
+    // SAFETY: `raw_ev` is still a live uniquely owned Win32 handle; `Err` must leave it open.
+    assert!(unsafe { SharedTexture::from_raw_nt_handle(raw_ev, 15, 16, Format::Nv12Video) }.is_err());
+
+    // Proves `from_raw_nt_handle` did not close `raw_ev` on any of the `Err` paths above.
+    // SAFETY: `raw_ev` remains live and uniquely owned by this test until `CloseHandle` below.
+    assert_ne!(unsafe { SetEvent(raw_ev) }, 0, "handle must remain open after Err returns");
+    // SAFETY: closes the still-owned event handle once.
+    assert_ne!(unsafe { CloseHandle(raw_ev) }, 0, "caller CloseHandle must succeed once");
+}

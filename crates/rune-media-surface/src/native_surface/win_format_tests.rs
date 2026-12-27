@@ -8,7 +8,8 @@ use win_format::{
     DXGI_FMT_B8G8R8A8_UNORM, DXGI_FMT_NV12, DXGI_FMT_P010, DXGI_FMT_R16G16B16A16_FLOAT,
     MAX_SHARED_DIM, copy_plane_formats, d3d11_mip0_subresource, default_color, dxgi_format_label,
     expected_dxgi_format, format_from_dxgi, is_valid_win_handle_raw, validate_crop_rect,
-    validate_dimensions, validate_shared_resource_desc, validate_source_desc, with_full_range,
+    validate_dimensions, validate_nt_handle_texture, validate_shared_resource_desc,
+    validate_source_desc, with_full_range,
 };
 
 #[test]
@@ -221,4 +222,48 @@ fn shared_resource_and_source_descriptor_validation() {
     assert_eq!(d3d11_mip0_subresource(5, 1), Ok(5));
     assert_eq!(d3d11_mip0_subresource(5, 3), Ok(15));
     assert!(d3d11_mip0_subresource(u32::MAX, 2).is_err());
+}
+
+#[test]
+fn nt_handle_texture_validation_rejects_cpu_only_formats_before_wrap() {
+    let valid_handle = std::ptr::without_provenance_mut(0x1234);
+
+    for bad_handle in [
+        std::ptr::null_mut(),
+        std::ptr::without_provenance_mut((-1_isize) as usize),
+    ] {
+        assert_eq!(
+            validate_nt_handle_texture(bad_handle, [16, 16], Format::Bgra).unwrap_err(),
+            "invalid D3D12 shared texture handle"
+        );
+    }
+
+    // CPU-only opaque formats must be rejected before `OwnedHandle::from_raw_handle` is called.
+    for cpu_only in [Format::Rgbx, Format::Bgrx] {
+        let err = validate_nt_handle_texture(valid_handle, [16, 16], cpu_only).unwrap_err();
+        assert!(err.contains("CPU ByteFrame"), "{cpu_only:?}: {err}");
+    }
+
+    assert_eq!(
+        validate_nt_handle_texture(valid_handle, [0, 16], Format::Bgra).unwrap_err(),
+        "video size must be 1..16384"
+    );
+    assert_eq!(
+        validate_nt_handle_texture(valid_handle, [15, 16], Format::Nv12Video).unwrap_err(),
+        "NV12/P010 requires even dimensions"
+    );
+
+    for supported in [
+        Format::Bgra,
+        Format::Rgba16Float,
+        Format::Nv12Video,
+        Format::Nv12Full,
+        Format::P010Video,
+        Format::P010Full,
+    ] {
+        assert!(
+            validate_nt_handle_texture(valid_handle, [16, 16], supported).is_ok(),
+            "{supported:?} should be accepted"
+        );
+    }
 }

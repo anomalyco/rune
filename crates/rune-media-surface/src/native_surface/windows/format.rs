@@ -143,6 +143,28 @@ pub(crate) fn is_valid_win_handle_raw(raw: *mut std::ffi::c_void) -> bool {
     !raw.is_null() && raw.addr() != (-1_isize) as usize
 }
 
+/// Validates a Win32 raw kernel `HANDLE` pointer, pixel [`Format`], and `[width, height]` before
+/// taking ownership of `raw` in `OwnedHandle`.
+///
+/// Rejects null / `INVALID_HANDLE_VALUE`, CPU-only opaque formats (`Format::Rgbx` / `Format::Bgrx`),
+/// and invalid dimensions (`1..=16384`, even for `NV12`/`P010`).
+pub(crate) fn validate_nt_handle_texture(
+    raw: *mut std::ffi::c_void,
+    size: [u32; 2],
+    format: Format,
+) -> Result<(), String> {
+    if !is_valid_win_handle_raw(raw) {
+        return Err("invalid D3D12 shared texture handle".into());
+    }
+    if matches!(format, Format::Rgbx | Format::Bgrx) {
+        return Err(format!(
+            "shared texture format {} is only supported for CPU ByteFrame uploads",
+            dxgi_format_label(format)
+        ));
+    }
+    validate_dimensions(size, format)
+}
+
 /// Validates an opened D3D12 resource's descriptor against the caller's declared dimensions,
 /// [`Format`], and `array_slice`.
 #[allow(clippy::too_many_arguments)]
