@@ -3,11 +3,13 @@
 
 pub mod command;
 pub mod descriptors;
+mod external_sync;
 pub mod resources;
 pub(crate) mod scratch;
 mod shader;
 pub mod surface;
 
+pub use external_sync::{VkExternalSignal, VkExternalWait, VkSubmitError};
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 
 use core::fmt;

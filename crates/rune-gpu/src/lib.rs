@@ -166,6 +166,8 @@ pub use dx12::exports::*;
 pub use vulkan::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
 pub use vulkan::exports::*;
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "test-gpu-noop"))]
+pub use vulkan::exports::{VkExternalSignal, VkExternalWait, VkSubmitError};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use webgpu::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
