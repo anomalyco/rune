@@ -151,12 +151,27 @@ pub use content::ContentSizing;
     pointer: Option<(f32, f32)>,
     policy: crate::PointerEdgePolicy,
 ) -> [f32; 4] {
+    local_rect_for_pointer_with_policy_and_insets(at, placement, area, sizing, pointer, policy, [0.0; 4])
+}
+
+/// Like [`local_rect_for_pointer_with_policy`], applying CSS-order `[top, right, bottom, left]`
+/// `insets` to pointer-anchored clamping and flipping.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub fn local_rect_for_pointer_with_policy_and_insets(
+    at: crate::overlay::Placement,
+    placement: Option<OverlayPlacement>,
+    area: (f32, f32),
+    sizing: ContentSizing,
+    pointer: Option<(f32, f32)>,
+    policy: crate::PointerEdgePolicy,
+    insets: [f32; 4],
+) -> [f32; 4] {
     if let Some(OverlayPlacement::Rect { x, y, width, height }) = placement {
         let w = sanitize_dim(if sizing.fits_width() { at.size.0 } else { width });
         let h = sanitize_dim(if sizing.fits_height() { at.size.1 } else { height });
         return [sanitize_coord(x), sanitize_coord(y), w, h];
     }
-    crate::overlay::options::local_rect_with_pointer_policy(at, placement, area, pointer, policy)
+    crate::overlay::options::local_rect_with_pointer_policy_and_insets(at, placement, area, pointer, policy, insets)
 }
 
 /// Like `overlay::options::local_rect_with_pointer`, preserving `(x, y)` on

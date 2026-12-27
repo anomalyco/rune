@@ -25,6 +25,16 @@ impl LayerSurface {
         self.pointer_edge = policy;
     }
 
+    pub fn set_pointer_insets(&mut self, insets: [f32; 4]) {
+        self.options.pointer_insets = insets;
+    }
+
+    /// Latest staged or flushed display-local surface origin and pointer anchor.
+    pub fn resolved_placement(&self) -> Option<((f32, f32), Option<(f32, f32)>)> {
+        let origin = self.staged.placement.and_then(|g| g.origin).or(self.state.surface_origin)?;
+        Some((origin, self.pointer_anchor))
+    }
+
     /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
     pub fn supports_set_layer(&self) -> bool {
         self.role.layer().is_some_and(|layer| placement_machine::supports_live_layer_change(layer.version()))
@@ -58,13 +68,14 @@ impl LayerSurface {
     /// requests until [`Self::flush_staged`] or [`Self::commit`].
     pub fn place(&mut self, at: Placement) {
         if self.role.layer().is_none() { return; }
-        self.staged.placement = Some(placement_machine::compute_with_policy(
+        self.staged.placement = Some(placement_machine::compute_with_policy_and_insets(
             at,
             self.options.placement,
             self.layer_config,
             self.output_area,
             self.pointer_anchor,
             self.pointer_edge,
+            self.options.pointer_insets,
         ));
     }
 

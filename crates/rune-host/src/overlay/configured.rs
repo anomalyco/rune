@@ -37,9 +37,9 @@ impl<T: 'static> OverlaySpec<T> {
             frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true, present_mode: None, retain_large_damage: false,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None, rest_after: crate::window::rest::REST_AFTER,
-            renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
+            renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), pointer_insets: [0.0; 4], sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None,
-            outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None, on_displays: None, on_active_space: None, on_frame_encoded: None, on_frame_drawn: None,
+            outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None, on_outside_press_detail: None, on_placement: None, on_displays: None, on_active_space: None, on_frame_encoded: None, on_frame_drawn: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
             prewarm_shaders: None,
@@ -686,6 +686,35 @@ impl<T: 'static> OverlaySpec<T> {
     pub fn outside(mut self, namespace: impl Into<String>, on_press: fn(&mut T, crate::PointerButton, &mut crate::Tx)) -> Self {
         self.outside_namespace = Some(namespace.into());
         self.on_outside_press = Some(on_press);
+        self
+    }
+
+    /// Like [`Self::outside`], passing an [`OutsidePress`](crate::OutsidePress) with the button,
+    /// catcher-local logical release position, and display (`NativeDisplayId::Wayland(output)` on
+    /// Wayland).
+    pub fn outside_detail(mut self, namespace: impl Into<String>, on_press: fn(&mut T, crate::OutsidePress, &mut crate::Tx)) -> Self {
+        self.outside_namespace = Some(namespace.into());
+        self.on_outside_press_detail = Some(on_press);
+        self
+    }
+
+    /// Per-edge CSS `[top, right, bottom, left]` logical insets (in points) used by
+    /// [`PointerEdgePolicy::Clamp`] and [`PointerEdgePolicy::Flip`] for `AtPointer` and
+    /// `FollowPointer`, so transparent shadow margins may extend past the display edge.
+    /// Non-finite or negative values clamp to `0.0`. Update live with
+    /// [`OverlayHandle::set_pointer_insets`](crate::OverlayHandle::set_pointer_insets).
+    pub fn pointer_insets(mut self, insets: [f32; 4]) -> Self {
+        self.pointer_insets = super::options::sanitize_pointer_insets(insets);
+        self
+    }
+
+    /// Reports the overlay's resolved display-local [`ResolvedPlacement`](crate::ResolvedPlacement)
+    /// before building the first visible frame and whenever `origin` or `size` changes (skipping
+    /// plain same-size `FollowPointer` pointer moves). Delivered on Wayland layer-shell, web, and
+    /// headless overlays; on Wayland `origin` is in the clear area unless `exclusive_zone`
+    /// resolves to `-1`, while `pointer` is on the full output.
+    pub fn on_placement(mut self, on_placement: fn(&mut T, crate::ResolvedPlacement, &mut crate::Tx)) -> Self {
+        self.on_placement = Some(on_placement);
         self
     }
 

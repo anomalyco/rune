@@ -403,7 +403,13 @@ impl OverlayCore {
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             if policy_changed && let Some(layer) = self.active_layer_mut() { layer.set_pointer_edge(policy); }
         }
-        let reposition_policy = policy_changed
+        let insets_changed = requests.pointer_insets.is_some_and(|ins| ins != self.options.pointer_insets);
+        if let Some(insets) = requests.pointer_insets {
+            self.options.pointer_insets = insets;
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            if insets_changed && let Some(layer) = self.active_layer_mut() { layer.set_pointer_insets(insets); }
+        }
+        let reposition_policy = (policy_changed || insets_changed)
             && self.position_owner.is_managed()
             && self.options.placement.is_some_and(|p| p.pointer_offset().is_some());
         let policy_bounds_changed = cfg!(target_os = "windows")
@@ -421,6 +427,7 @@ impl OverlayCore {
         if requests.follow_pointer.is_some()
             || options_changed
             || policy_changed
+            || insets_changed
             || requests.refollow
             || reset_position
         {

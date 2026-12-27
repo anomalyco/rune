@@ -7,7 +7,7 @@ use crate::app::config::CoreConfig;
 use crate::el::Tx;
 use crate::overlay::{
     Availability, KeyRequest, OverlayHandle, OverlaySpec, Placement, Shared, SharedCore, Visibility,
-    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer_policy},
+    options::{OverlayCapabilities, OverlayCreated, local_rect_with_pointer_policy_and_insets},
 };
 use crate::runtime::shared_state::SplitRuntime;
 use crate::runtime::{AppDriver, RuntimeCore};
@@ -104,11 +104,14 @@ impl PendingWebOverlay {
         rt.configure(spec.runtime);
         rt.on_key = spec.on_key;
         rt.poll = spec.poll;
+        let mut options = spec.options;
+        options.pointer_insets = spec.pointer_insets;
         init_overlay_core(rt.core_mut(), &shared.core, spec.name, spec.pointer_edge);
+        shared.core.init_pointer_insets(options.pointer_insets);
         Self(Box::new(TypedInCanvasOverlay {
             state: OverlayState::new(
                 spec.name,
-                spec.options,
+                options,
                 spec.pointer_edge,
                 spec.interactive,
                 at,
@@ -117,6 +120,9 @@ impl PendingWebOverlay {
             shared,
             on_availability: spec.on_availability,
             on_outside_press: spec.on_outside_press,
+            on_outside_press_detail: spec.on_outside_press_detail,
+            on_placement: spec.on_placement,
+            last_reported_placement: None,
             setup: spec.setup,
             rt,
             pending_presented: Vec::new(),
@@ -322,12 +328,13 @@ impl OverlayState {
         pointer: Option<(f32, f32)>,
         scale: f32,
     ) -> bool {
-        let next = local_rect_with_pointer_policy(
+        let next = local_rect_with_pointer_policy_and_insets(
             self.at,
             self.options.placement,
             canvas,
             pointer,
             self.pointer_edge,
+            self.options.pointer_insets,
         );
         let next = [
             sanitize_coord(next[0]),
@@ -448,6 +455,10 @@ impl OverlayState {
             self.pointer_edge = policy;
             geometry_dirty = true;
         }
+        if let Some(insets) = req.pointer_insets {
+            self.options.pointer_insets = insets;
+            geometry_dirty = true;
+        }
         if let Some(edge) = req.edge {
             self.at.edge = edge;
             geometry_dirty = true;
@@ -547,6 +558,9 @@ struct TypedInCanvasOverlay<T: 'static> {
     shared: Arc<Shared<T>>,
     on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     on_outside_press: Option<fn(&mut T, PointerButton, &mut Tx)>,
+    on_outside_press_detail: Option<fn(&mut T, crate::OutsidePress, &mut Tx)>,
+    on_placement: Option<fn(&mut T, crate::ResolvedPlacement, &mut Tx)>,
+    last_reported_placement: Option<((f32, f32), (f32, f32))>,
     setup: Option<fn(&mut T, Waker)>,
     rt: SplitRuntime<T>,
     pending_presented: Vec<crate::overlay::AfterPresented<T>>,
@@ -555,7 +569,30 @@ struct TypedInCanvasOverlay<T: 'static> {
 
 impl<T: 'static> TypedInCanvasOverlay<T> {
     fn sync_rect(&mut self, canvas: (f32, f32), pointer: Option<(f32, f32)>, scale: f32) -> bool {
-        self.state.sync_rect(self.rt.core_mut(), canvas, pointer, scale)
+        let moved = self.state.sync_rect(self.rt.core_mut(), canvas, pointer, scale);
+        if let Some(hook) = self.on_placement {
+            let r = self.state.rect;
+            let key = ((r[0], r[1]), (r[2], r[3]));
+            let skip = match self.last_reported_placement {
+                Some(prev) if prev == key => true,
+                Some((_, prev_size)) => {
+                    matches!(self.state.options.placement, Some(crate::OverlayPlacement::FollowPointer { .. }))
+                        && prev_size == key.1
+                }
+                None => false,
+            };
+            self.last_reported_placement = Some(key);
+            if !skip {
+                let ptr = if self.state.options.placement.is_some_and(|p| p.pointer_offset().is_some()) {
+                    pointer.filter(|(x, y)| x.is_finite() && y.is_finite())
+                } else {
+                    None
+                };
+                let placed = crate::ResolvedPlacement { origin: key.0, size: key.1, pointer: ptr };
+                self.rt.update(|s, tx| hook(s, placed, tx));
+            }
+        }
+        moved
     }
 
     fn close_queues(&mut self) {
@@ -678,11 +715,16 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
     }
 
     fn fire_outside_press(&mut self, button: PointerButton) -> bool {
-        let Some(hook) = self.on_outside_press else { return false };
-        if !self.state.visible {
+        if !self.state.visible || (self.on_outside_press.is_none() && self.on_outside_press_detail.is_none()) {
             return false;
         }
-        self.rt.update(|s, tx| hook(s, button, tx));
+        if let Some(hook) = self.on_outside_press {
+            self.rt.update(|s, tx| hook(s, button, tx));
+        }
+        if let Some(hook) = self.on_outside_press_detail {
+            let press = crate::OutsidePress { button, position: (0.0, 0.0), display: None };
+            self.rt.update(|s, tx| hook(s, press, tx));
+        }
         true
     }
 

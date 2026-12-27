@@ -673,8 +673,8 @@ pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
 #[cfg(feature = "full-runtime")]
 pub use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
-    OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
+    OutsidePress, OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, ResolvedPlacement, WaylandSurface,
 };
 #[cfg(feature = "full-runtime")]
 pub use overlay::sizing::ContentSizing;

@@ -26,7 +26,7 @@ use super::presence::Presence;
 use super::requests::{KeyRequest, Visibility};
 use super::sizing::{
     DEFAULT_MAX_PHYS_DIM, ceil_logical_to_pixels, effective_bounds,
-    local_rect_for_pointer_with_policy,
+    local_rect_for_pointer_with_policy_and_insets,
 };
 use super::{Availability, Placement};
 
@@ -405,13 +405,8 @@ impl HeadlessOverlay {
             };
             at.size = (next_w, next_h);
         }
-        let local = local_rect_for_pointer_with_policy(
-            at,
-            core.options.placement,
-            area,
-            mode,
-            local_pointer,
-            core.pointer_edge,
+        let local = local_rect_for_pointer_with_policy_and_insets(
+            at, core.options.placement, area, mode, local_pointer, core.pointer_edge, core.options.pointer_insets,
         );
         let frame = [
             clamp_f32(f64::from(sanitize_coord(origin.0)) + f64::from(sanitize_coord(local[0]))),
@@ -433,6 +428,7 @@ impl HeadlessOverlay {
             rt.set_window_pixels(Some(phys_origin));
         }
         *crate::sync::lock_unpoisoned(&core.shared.screen_transform) = Some((phys_origin, scale));
+        core.report_placement(&mut *self.host.app, (local[0], local[1]), (frame[2], frame[3]), local_pointer);
         self.placed = Some(json!({
             "t": self.virtual_t,
             "window": core.name,
@@ -575,6 +571,10 @@ impl HeadlessOverlay {
         }
         if let Some(policy) = req.pointer_edge {
             self.host.core.pointer_edge = policy;
+            self.placement_dirty = true;
+        }
+        if let Some(insets) = req.pointer_insets {
+            self.host.core.options.pointer_insets = insets;
             self.placement_dirty = true;
         }
         if let Some(display) = req.display {

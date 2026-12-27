@@ -70,7 +70,7 @@ use keymap::feed_compose;
     Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
     KeyModifierState(crate::KeyModifierState),
     Ime(crate::Ime),
-    OutsidePress(crate::PointerButton),
+    OutsidePress(crate::OutsidePress),
     FileDrop(crate::window::FileStep),
 }
 

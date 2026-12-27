@@ -40,6 +40,7 @@ impl OverlayCore {
             }
         }
         shared.init_pointer_edge(pointer_edge);
+        shared.init_pointer_insets(options.pointer_insets);
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         let accent_dark = crate::platform::accent::initial_dark(None);
@@ -61,6 +62,7 @@ impl OverlayCore {
             animate_reveal,
             options,
             pointer_edge,
+            last_reported_placement: None,
             canvas_size: at.size,
             name,
             at,
@@ -259,7 +261,25 @@ impl OverlayCore {
         app: &mut dyn OverlayApp,
         button: crate::PointerButton,
     ) {
-        if !app.notify_outside_press(button) {
+        self.deliver_outside_press_detail(
+            app,
+            crate::OutsidePress { button, position: (0.0, 0.0), display: None },
+        );
+    }
+
+    #[cfg_attr(
+        not(any(
+            test, feature = "test-hooks",
+            all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))
+        )),
+        allow(dead_code)
+    )]
+    #[doc(hidden)] pub fn deliver_outside_press_detail(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        press: crate::OutsidePress,
+    ) {
+        if !app.notify_outside_press_detail(press) {
             return;
         }
         let close = matches!(
@@ -277,5 +297,51 @@ impl OverlayCore {
         }
         self.dirty = true;
         self.release_frame_hold();
+    }
+
+    /// Delivers [`OverlaySpec::on_placement`] when `(origin, size)` changed, skipping plain
+    /// same-size `FollowPointer` pointer moves so they remain zero-rebuild.
+    #[doc(hidden)] pub fn report_placement(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        origin: (f32, f32),
+        size: (f32, f32),
+        pointer: Option<(f32, f32)>,
+    ) {
+        if !app.has_on_placement() {
+            return;
+        }
+        let key = (origin, size);
+        if let Some((_, prev_size)) = self.last_reported_placement {
+            if self.last_reported_placement == Some(key) {
+                return;
+            }
+            if matches!(self.options.placement, Some(crate::OverlayPlacement::FollowPointer { .. }))
+                && prev_size == size
+            {
+                self.last_reported_placement = Some(key);
+                return;
+            }
+        }
+        self.last_reported_placement = Some(key);
+        let ptr = if self.options.placement.is_some_and(|p| p.pointer_offset().is_some()) {
+            pointer.filter(|(x, y)| x.is_finite() && y.is_finite())
+        } else {
+            None
+        };
+        if app.notify_placement(crate::ResolvedPlacement { origin, size, pointer: ptr }) {
+            self.dirty = true;
+        }
+    }
+
+    /// Flushes any pending resolved placement notification before stepping a visible frame.
+    #[doc(hidden)] pub fn flush_placement(&mut self, app: &mut dyn OverlayApp) {
+        if !app.has_on_placement() || !self.presence.shown() {
+            return;
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        if let Some((origin, ptr)) = self.active_layer().and_then(|l| l.resolved_placement()) {
+            self.report_placement(app, origin, self.at.size, ptr);
+        }
     }
 }

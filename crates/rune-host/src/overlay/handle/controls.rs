@@ -26,6 +26,21 @@ impl SharedCore {
     fn pointer_edge(&self) -> crate::PointerEdgePolicy {
         crate::PointerEdgePolicy::from_u8(self.pointer_edge.load(Ordering::Acquire))
     }
+    fn set_pointer_insets(&self, insets: [f32; 4]) {
+        if self.is_closed() {
+            return;
+        }
+        let insets = crate::overlay::options::sanitize_pointer_insets(insets);
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            q.pointer_insets = Some(insets);
+            *crate::sync::lock_unpoisoned(&self.pointer_insets) = insets;
+        }
+        self.wake();
+    }
+    fn pointer_insets(&self) -> [f32; 4] {
+        *crate::sync::lock_unpoisoned(&self.pointer_insets)
+    }
     fn set_display(&self, display: DisplayTarget) { self.request(|q| q.display = Some(display)); }
     fn request_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Take)); }
     fn release_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Release)); }
@@ -152,6 +167,17 @@ impl<T: 'static> OverlayHandle<T> {
     #[inline(always)]
     pub fn pointer_edge(&self) -> crate::PointerEdgePolicy {
         self.shared.core.pointer_edge()
+    }
+    /// Changes [`OverlaySpec::pointer_insets`](crate::OverlaySpec::pointer_insets) (CSS-order
+    /// `[top, right, bottom, left]` in logical points) for `AtPointer` and `FollowPointer`.
+    #[inline(always)]
+    pub fn set_pointer_insets(&self, insets: [f32; 4]) {
+        self.shared.core.set_pointer_insets(insets);
+    }
+    /// The pointer-clamping insets currently requested (CSS-order `[top, right, bottom, left]`).
+    #[inline(always)]
+    pub fn pointer_insets(&self) -> [f32; 4] {
+        self.shared.core.pointer_insets()
     }
     #[inline(always)]
     pub fn set_display(&self, display: DisplayTarget) { self.shared.core.set_display(display); }

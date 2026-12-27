@@ -498,6 +498,16 @@ fn switch_output(state: &mut LifecycleState, out: u32, protocols_available: bool
 }
 
 impl GestureState {
+    /// Catcher-local logical release position for the currently armed contact (call before
+    /// [`step_gesture`] clears the contact on release).
+    #[doc(hidden)] pub fn release_pos(&self) -> (f32, f32) {
+        match &self.contact {
+            Contact::PointerArmed { pos, .. } => self.hover.unwrap_or(*pos),
+            Contact::TouchArmed { pos, .. } => *pos,
+            Contact::Idle | Contact::Cancelled { .. } => self.hover.unwrap_or((0.0, 0.0)),
+        }
+    }
+
     /// True when `id` belongs to a touch contact that started on the catcher surface.
     #[doc(hidden)] pub fn owns_touch(&self, id: i32) -> bool {
         match &self.contact {

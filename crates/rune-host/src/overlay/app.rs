@@ -41,6 +41,11 @@ use crate::window::DriverBridge;
         allow(dead_code)
     )]
     fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool;
+    fn notify_outside_press_detail(&mut self, press: crate::OutsidePress) -> bool {
+        self.notify_outside_press(press.button)
+    }
+    fn has_on_placement(&self) -> bool { false }
+    fn notify_placement(&mut self, _placement: crate::ResolvedPlacement) -> bool { false }
     fn has_on_displays(&self) -> bool;
     fn notify_displays(&mut self, event: &crate::DisplayEvent, displays: &[crate::Display]) -> bool;
     fn has_on_active_space(&self) -> bool;
@@ -411,6 +416,20 @@ macro_rules! impl_overlay_app {
                 notify_callback(&mut $($deref)? self.rt, self.on_outside_press, button)
             }
 
+            fn notify_outside_press_detail(&mut self, press: $crate::overlay::options::OutsidePress) -> bool {
+                let a = notify_callback(&mut $($deref)? self.rt, self.on_outside_press, press.button);
+                let b = notify_callback(&mut $($deref)? self.rt, self.on_outside_press_detail, press);
+                a || b
+            }
+
+            fn has_on_placement(&self) -> bool {
+                self.on_placement.is_some()
+            }
+
+            fn notify_placement(&mut self, placement: $crate::overlay::options::ResolvedPlacement) -> bool {
+                notify_callback(&mut $($deref)? self.rt, self.on_placement, placement)
+            }
+
             fn has_on_displays(&self) -> bool {
                 self.on_displays.is_some()
             }
@@ -581,6 +600,8 @@ pub use crate::impl_overlay_app;
     #[doc(hidden)] pub setup: Option<fn(&mut T, Waker)>,
     #[doc(hidden)] pub on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     #[doc(hidden)] pub on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
+    #[doc(hidden)] pub on_outside_press_detail: Option<fn(&mut T, crate::OutsidePress, &mut Tx)>,
+    #[doc(hidden)] pub on_placement: Option<fn(&mut T, crate::ResolvedPlacement, &mut Tx)>,
     #[doc(hidden)] pub on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
     #[doc(hidden)] pub on_active_space: Option<fn(&mut T, &mut Tx)>,
     #[doc(hidden)] pub on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<T>>,

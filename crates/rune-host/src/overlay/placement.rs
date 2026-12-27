@@ -51,7 +51,7 @@ use crate::{DisplayTarget, OverlayOptions, OverlayPlacement};
     } else {
         None
     };
-    let pos = position_on_monitor(&monitor, at, options.placement, pointer, policy);
+    let pos = position_on_monitor_with_insets(&monitor, at, options.placement, pointer, policy, options.pointer_insets);
     Some((pos, monitor))
 }
 
@@ -80,7 +80,7 @@ use crate::{DisplayTarget, OverlayOptions, OverlayPlacement};
             .or_else(|| window.current_monitor());
         if let Some(monitor) = monitor {
             let pointer = sampled.or_else(|| sample_pointer(event_loop));
-            let pos = position_on_monitor(&monitor, at, options.placement, pointer, policy);
+            let pos = position_on_monitor_with_insets(&monitor, at, options.placement, pointer, policy, options.pointer_insets);
             return Some((pos, monitor));
         }
     }
@@ -95,6 +95,17 @@ use crate::{DisplayTarget, OverlayOptions, OverlayPlacement};
     pointer: Option<(i32, i32)>,
     policy: crate::PointerEdgePolicy,
 ) -> PhysicalPosition<i32> {
+    position_on_monitor_with_insets(monitor, at, placement, pointer, policy, [0.0; 4])
+}
+
+fn position_on_monitor_with_insets(
+    monitor: &winit::monitor::MonitorHandle,
+    at: Placement,
+    placement: Option<OverlayPlacement>,
+    pointer: Option<(i32, i32)>,
+    policy: crate::PointerEdgePolicy,
+    insets: [f32; 4],
+) -> PhysicalPosition<i32> {
     let scale = monitor.scale_factor();
     let (origin, area) = (monitor.position(), monitor.size());
     let display = ((origin.x, origin.y), (area.width, area.height));
@@ -103,7 +114,7 @@ use crate::{DisplayTarget, OverlayOptions, OverlayPlacement};
     let work = crate::platform::win32::work_area(monitor).unwrap_or(display);
     #[cfg(not(target_os = "windows"))]
     let work = display;
-    position_in_with_pointer_policy(display, work, scale, at, placement, pointer, policy)
+    position_in_with_pointer_policy_and_insets(display, work, scale, at, placement, pointer, policy, insets)
 }
 
 /// The pointer in physical desktop pixels, read now, on hosts where overlays can sample it.
@@ -227,6 +238,20 @@ fn clamp_i32(v: i64) -> i32 {
     pointer: Option<(i32, i32)>,
     policy: crate::PointerEdgePolicy,
 ) -> PhysicalPosition<i32> {
+    position_in_with_pointer_policy_and_insets(display, work_area, scale, at, placement, pointer, policy, [0.0; 4])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn position_in_with_pointer_policy_and_insets(
+    display: ((i32, i32), (u32, u32)),
+    work_area: ((i32, i32), (u32, u32)),
+    scale: f64,
+    at: Placement,
+    placement: Option<OverlayPlacement>,
+    pointer: Option<(i32, i32)>,
+    policy: crate::PointerEdgePolicy,
+    insets: [f32; 4],
+) -> PhysicalPosition<i32> {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let px = |v: f32| {
         let scaled = f64::from(options::sanitize_coord(v)) * scale;
@@ -259,7 +284,7 @@ fn clamp_i32(v: i64) -> i32 {
             } else {
                 pointer_in_work_area(display, bounds, scale, pointer)
             };
-            let (lx, ly) = options::place_at_pointer(at.size, offset, local_ptr, area, policy);
+            let (lx, ly) = options::place_at_pointer_with_insets(at.size, offset, local_ptr, area, policy, insets);
             return PhysicalPosition::new(
                 clamp_i32(i64::from(bx).saturating_add(px(lx))),
                 clamp_i32(i64::from(by).saturating_add(px(ly))),

@@ -186,13 +186,14 @@ fn unique_rect_match(monitors: &[RandrMonitor], target: [f64; 4], tol: f64) -> O
     let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
     let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
     let area = (mon_w / scale, mon_h / scale);
-    let r = crate::overlay::sizing::local_rect_for_pointer_with_policy(
+    let r = crate::overlay::sizing::local_rect_for_pointer_with_policy_and_insets(
         at,
         options.placement,
         area,
         sizing,
         pointer,
         policy,
+        options.pointer_insets,
     );
     let px = |v: f32| (v * scale).round();
     let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;

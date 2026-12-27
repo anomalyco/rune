@@ -317,7 +317,7 @@ fn build_overlay_core(
         inset,
         interactive,
         view,
-        options,
+        mut options,
         on_key,
         on_created,
         on_availability,
@@ -350,6 +350,7 @@ fn build_overlay_core(
         rest_after,
         renderer,
         pointer_edge,
+        pointer_insets,
         sizing,
         min_size,
         max_size,
@@ -358,6 +359,8 @@ fn build_overlay_core(
         outside_layer,
         outside_hole_frame,
         on_outside_press,
+        on_outside_press_detail,
+        on_placement,
         on_displays,
         on_active_space,
         on_frame_encoded,
@@ -367,6 +370,7 @@ fn build_overlay_core(
         prewarm_shaders,
         scenes,
     } = spec;
+    options.pointer_insets = pointer_insets;
     let (inherited, text) = prepare_overlay_runtime(
         &mut runtime.core,
         OverlayRuntimeOverrides {
@@ -445,6 +449,8 @@ fn build_overlay_core(
         setup,
         on_availability,
         on_outside_press,
+        on_outside_press_detail,
+        on_placement,
         on_displays,
         on_active_space,
         on_frame_drawn,

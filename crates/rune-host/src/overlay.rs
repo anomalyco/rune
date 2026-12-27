@@ -412,6 +412,8 @@ impl Backing {
     #[doc(hidden)] pub animate_reveal: bool, // `OverlaySpec::animate_reveal`
     #[doc(hidden)] pub options: OverlayOptions,
     #[doc(hidden)] pub pointer_edge: crate::PointerEdgePolicy,
+    /// Last `(origin, size)` delivered to `OverlaySpec::on_placement`.
+    #[doc(hidden)] pub last_reported_placement: Option<((f32, f32), (f32, f32))>,
     #[doc(hidden)] pub canvas_size: (f32, f32),
     #[doc(hidden)] pub name: &'static str,
     #[doc(hidden)] pub at: Placement,

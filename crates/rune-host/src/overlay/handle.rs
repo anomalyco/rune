@@ -37,6 +37,8 @@ use super::*;
     /// Latest requested `pointer_edge` policy (`OverlaySpec::pointer_edge` or the most recent
     /// `OverlayHandle::set_pointer_edge`), readable immediately before the event loop applies it.
     #[doc(hidden)] pub pointer_edge: AtomicU8,
+    /// Latest requested CSS-order `[top, right, bottom, left]` `pointer_insets`.
+    #[doc(hidden)] pub pointer_insets: Mutex<[f32; 4]>,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
     /// Live Wayland `zwlr_layer_surface_v1` popup-parent snapshot for `PopupHost::bind_overlay`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -72,6 +74,13 @@ impl SharedCore {
         let q = crate::sync::lock_unpoisoned(&self.requests);
         if q.pointer_edge.is_none() {
             self.pointer_edge.store(policy.to_u8(), Ordering::Release);
+        }
+    }
+
+    #[doc(hidden)] pub fn init_pointer_insets(&self, insets: [f32; 4]) {
+        let q = crate::sync::lock_unpoisoned(&self.requests);
+        if q.pointer_insets.is_none() {
+            *crate::sync::lock_unpoisoned(&self.pointer_insets) = insets;
         }
     }
 

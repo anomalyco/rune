@@ -408,16 +408,28 @@ fn display_auxiliary_area(id: u32, read: fn(&NSScreen) -> Option<NSRect>) -> Opt
     pt: NSPoint,
     policy: crate::PointerEdgePolicy,
 ) -> NSRect {
+    follow_rect_in_appkit_screen_with_insets(screen_frame, size, offset, pt, policy, [0.0; 4])
+}
+
+#[doc(hidden)] pub fn follow_rect_in_appkit_screen_with_insets(
+    screen_frame: NSRect,
+    size: NSSize,
+    offset: (f32, f32),
+    pt: NSPoint,
+    policy: crate::PointerEdgePolicy,
+    insets: [f32; 4],
+) -> NSRect {
     let local = (
         (pt.x - screen_frame.origin.x) as f32,
         (screen_frame.origin.y + screen_frame.size.height - pt.y) as f32,
     );
-    let (lx, ly) = crate::overlay::options::place_at_pointer(
+    let (lx, ly) = crate::overlay::options::place_at_pointer_with_insets(
         (size.width as f32, size.height as f32),
         offset,
         Some(local),
         (screen_frame.size.width as f32, screen_frame.size.height as f32),
         policy,
+        insets,
     );
     NSRect::new(
         NSPoint::new(
@@ -512,13 +524,14 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>, prefer_previou
         }
         _ => None,
     };
-    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer_with_policy(
+    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer_with_policy_and_insets(
         at,
         options.placement,
         (frame.size.width as f32, frame.size.height as f32),
         sizing,
         pointer,
         policy,
+        options.pointer_insets,
     );
     Some((NSRect::new(NSPoint::new(frame.origin.x + x as f64, frame.origin.y + frame.size.height - (y + h) as f64), NSSize::new(w as f64, h as f64)), sid))
 }
