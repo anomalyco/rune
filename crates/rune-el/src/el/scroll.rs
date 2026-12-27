@@ -13,6 +13,10 @@ impl El {
         x: rune_layout::prelude::Overflow,
         y: rune_layout::prelude::Overflow,
     ) {
+        let mut spec = spec;
+        if axes.y() && self.cold.maintain_visible.and_then(|m| m.threshold()).is_some() {
+            spec.stick_bottom = true;
+        }
         let cold = self.cold_mut();
         cold.scroll = Some(spec);
         cold.scroll_axes = axes;
@@ -673,6 +677,9 @@ mod drag_pointer_kinds;
 
 mod keyboard_dismiss;
 pub use keyboard_dismiss::KeyboardDismissMode;
+
+mod maintain;
+pub use maintain::MaintainVisibleContentPosition;
 
 mod offset_chain;
 mod overscroll;

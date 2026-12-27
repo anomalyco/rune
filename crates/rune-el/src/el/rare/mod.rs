@@ -142,6 +142,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub wheel_scrolls: Option<Box<str>>,
     /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard for `stick_bottom`.
     #[doc(hidden)] pub stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// `El::maintain_visible_content_position` configuration.
+    #[doc(hidden)] pub maintain_visible: Option<crate::el::MaintainVisibleContentPosition>,
     /// Cold CSS Scroll Snap viewport and/or child configuration (`El::scroll_snap_*`, `scroll_padding*`).
     #[doc(hidden)] pub scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.

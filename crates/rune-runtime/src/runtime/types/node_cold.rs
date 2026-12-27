@@ -123,6 +123,8 @@ impl NodeCold {
     /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
     /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
     #[doc(hidden)] pub stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// `El::maintain_visible_content_position` configuration.
+    #[doc(hidden)] pub maintain_visible: Option<crate::el::MaintainVisibleContentPosition>,
     /// Cold CSS Scroll Snap viewport and/or item spec (`El::scroll_snap_*`, `scroll_padding*`).
     #[doc(hidden)] pub scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
@@ -398,6 +400,7 @@ impl crate::cold::Empty for NodeRare {
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,
+        maintain_visible: None,
         scroll_snap: None,
         sticky: None,
         growth: None,

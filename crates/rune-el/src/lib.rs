@@ -242,7 +242,7 @@ pub use el::{
     InputPasteHandler, InputPress, InputPressHandler, IntoPressHandler, IntoTextStr, JustifyItems,
     JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayoutHandler, LineFill,
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
-    MagicTapHandler, MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget,
+    MagicTapHandler, MagnifyHandler, MaintainVisibleContentPosition, OptionAsAlt, Orientation, Outline, OverlayTarget,
     OverscrollBehavior, PasteContentHandler, PasteHandler, PayloadDragEndHandler,
     PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler,
     PillPressHandler, PillStyle, PointerEvent, PointerHandler, PointerKind, PointerLockHandler,

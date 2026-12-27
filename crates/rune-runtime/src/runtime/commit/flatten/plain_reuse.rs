@@ -267,6 +267,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.matched_motion.is_none()
         && r.wheel_scrolls.is_none()
         && r.stick_bottom_stop.is_none()
+        && r.maintain_visible.is_none()
         && r.scroll_snap.is_none()
         && r.on_path.is_none()
         && r.sticky.is_none()
