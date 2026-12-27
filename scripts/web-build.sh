@@ -1120,7 +1120,7 @@ INTERNAL_SPLIT_PREFIXES = (
     "__rune_gen_",
     "__rune_split_guard_",
 )
-INTERNAL_RUNTIME_EXPORTS = frozenset({"__indirect_function_table", "__stack_pointer"})
+INTERNAL_RUNTIME_EXPORTS = frozenset({"__indirect_function_table", "__stack_pointer", "__rune_split_loader_slot"})
 INIT_OUTPUT_START_RE = re.compile(r"^\s*export\s+interface\s+InitOutput\s*\{")
 READONLY_DECL_RE = re.compile(
     r"^\s*readonly\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s?:]+))\s*[?:]"

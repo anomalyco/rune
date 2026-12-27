@@ -19,6 +19,7 @@ pub mod manifest;
 pub mod names;
 pub mod patch;
 pub mod plan;
+pub mod profile;
 pub mod reloc;
 mod shared_guard;
 mod shared_prune;
@@ -57,6 +58,11 @@ use crate::split::manifest::{
     resolve_manifest_path, try_run_parallel_lpt, validate_chunk_tag,
 };
 use crate::split::plan::ModulePlan;
+use crate::split::profile::{
+    ProfileOptions, ProfileSpec, build_profile_split_plan, compute_profile_module_hash,
+    inject_placeholder_stubs, instrument_wasm_file, remap_hot_after_icf, resolve_hot_funcs,
+    warn_oversized_sync_chunks,
+};
 use crate::split::reloc::parse_wasm_module_owned;
 
 /// Help text for `rune split`.
@@ -64,10 +70,18 @@ pub const SPLIT_HELP: &str = "Split a `--emit-relocs` WebAssembly module into ma
 
 Usage:
   rune split <input.wasm> --out-dir <dir> [--pre-opt] [--manifest <path>] [--chunk-tag <tag>]
+  rune split <input.wasm> --out-dir <dir> --profile <path>... [--keep <glob>...] [--no-default-keep] [--max-chunk-bytes <n>] [--pre-opt] [--manifest <path>] [--chunk-tag <tag>]
+  rune split --instrument <input.wasm> -o <out.wasm>
   rune split --finalize-manifest <dir> [--manifest <path>] [--chunk-tag <tag>]
 
 Options:
-  -o, --out-dir <dir>         Output directory for emitted .wasm files and manifest
+  -o, --out-dir <dir>         Output directory for emitted .wasm files and manifest (or output file with --instrument)
+  --out <file>                Output .wasm file for --instrument
+  --instrument                Instrument a pre-wasm-bindgen .wasm to record executed functions (no Binaryen needed)
+  --profile <path>            Keep functions recorded in a startup profile in main (repeatable; RPROF v1 or text)
+  --keep <glob>               Extra function-name glob (*, ?) to keep in main with --profile (repeatable)
+  --no-default-keep           Disable default idle/cleanup keep rules (shrink_*, compact_*, rest) with --profile
+  --max-chunk-bytes <n>       Target max bytes (code + constants) per cold chunk with --profile (default: 6291456)
   --pre-opt                   Emit pre-optimization chunks and manifest before `wasm-opt`
   --manifest <path>           Override manifest path (default: <out-dir>/split-manifest.json)
   --chunk-tag <tag>           Tag chunk filenames as <name>.<tag>.<hash12>.wasm ([a-z0-9][a-z0-9_-]*)
@@ -92,6 +106,17 @@ pub enum SplitMode {
     FinalizeManifest {
         dir: PathBuf,
     },
+    SplitProfile {
+        input: PathBuf,
+        out_dir: PathBuf,
+        pre_opt: bool,
+        chunk_tag: Option<String>,
+        profile: ProfileOptions,
+    },
+    Instrument {
+        input: PathBuf,
+        output: PathBuf,
+    },
     FinalizeManifestTagged {
         dir: PathBuf,
         chunk_tag: String,
@@ -109,7 +134,10 @@ impl SplitArgs {
     /// Returns the optional `--chunk-tag` configured on this split command.
     pub fn chunk_tag(&self) -> Option<&str> {
         match &self.mode {
-            SplitMode::Split { .. } | SplitMode::FinalizeManifest { .. } => None,
+            SplitMode::Split { .. }
+            | SplitMode::Instrument { .. }
+            | SplitMode::FinalizeManifest { .. } => None,
+            SplitMode::SplitProfile { chunk_tag, .. } => chunk_tag.as_deref(),
             SplitMode::SplitTagged { chunk_tag, .. }
             | SplitMode::FinalizeManifestTagged { chunk_tag, .. } => Some(chunk_tag.as_str()),
         }
@@ -156,6 +184,43 @@ pub fn run(args: &SplitArgs) -> Result<(), CliError> {
                 chunk_tag,
                 manifest.chunks.len(),
                 if manifest.shared.is_some() { ", shared=yes" } else { "" },
+            );
+            Ok(())
+        }
+        SplitMode::SplitProfile { input, out_dir, pre_opt, chunk_tag, profile } => {
+            let manifest = split_wasm_file_with_profile(
+                input,
+                out_dir,
+                *pre_opt,
+                args.manifest.as_deref(),
+                chunk_tag.as_deref(),
+                profile,
+            )?;
+            warn_oversized_sync_chunks(
+                manifest.shared.as_ref().map(|s| (s.name.as_str(), s.raw_bytes)),
+                manifest.chunks.iter().map(|c| (c.name.as_str(), c.raw_bytes)),
+                out_dir,
+            );
+            println!(
+                "split {} -> {} (build_id={}, profile=yes, chunks={}{})",
+                input.display(),
+                out_dir.display(),
+                manifest.build_id,
+                manifest.chunks.len(),
+                if manifest.shared.is_some() { ", shared=yes" } else { "" },
+            );
+            Ok(())
+        }
+        SplitMode::Instrument { input, output } => {
+            let summary = instrument_wasm_file(input, output)?;
+            println!(
+                "instrumented {} -> {} (hash={:016x}, funcs={}/{}, words={})",
+                input.display(),
+                output.display(),
+                summary.module_hash,
+                summary.instrumented_funcs,
+                summary.defined_funcs,
+                summary.bitset_words,
             );
             Ok(())
         }
@@ -209,18 +274,52 @@ pub fn split_wasm_bytes_with_tag(
     split_wasm_owned_with_tag(bytes.to_vec(), pre_opt, chunk_tag)
 }
 
+/// Splits an in-memory WebAssembly module using one or more recorded startup profiles.
+pub fn split_wasm_bytes_with_profile(
+    bytes: &[u8],
+    pre_opt: bool,
+    chunk_tag: Option<&str>,
+    spec: &ProfileSpec,
+) -> Result<SplitOutput, CliError> {
+    if let Some(tag) = chunk_tag {
+        validate_chunk_tag(tag)?;
+    }
+    split_wasm_owned_inner(bytes.to_vec(), pre_opt, chunk_tag, Some(spec))
+}
+
 /// Splits an owned WebAssembly binary without copying `bytes` into `ParsedModule::raw`.
 fn split_wasm_owned_with_tag(
     bytes: Vec<u8>,
     pre_opt: bool,
     chunk_tag: Option<&str>,
 ) -> Result<SplitOutput, CliError> {
+    split_wasm_owned_inner(bytes, pre_opt, chunk_tag, None)
+}
+
+fn split_wasm_owned_inner(
+    bytes: Vec<u8>,
+    pre_opt: bool,
+    chunk_tag: Option<&str>,
+    profile: Option<&ProfileSpec>,
+) -> Result<SplitOutput, CliError> {
     if let Some(tag) = chunk_tag {
         validate_chunk_tag(tag)?;
     }
+    let module_hash = profile.map(|_| compute_profile_module_hash(&bytes));
     let mut parsed = parse_wasm_module_owned(bytes)?;
+    let mut hot_from_profile = match (profile, module_hash) {
+        (Some(spec), Some(hash)) => Some(resolve_hot_funcs(&parsed, hash, spec)?),
+        _ => None,
+    };
     icf::fold_identical_funcs(&mut parsed)?;
-    let plan = build_split_plan(&parsed)?;
+    let (plan, profile_stubs, profile_loader_slot) = match (profile, hot_from_profile.as_mut()) {
+        (Some(spec), Some(hot)) => {
+            remap_hot_after_icf(&parsed, hot);
+            let p = build_profile_split_plan(&parsed, hot, spec.max_chunk_bytes)?;
+            (p.plan, p.stubs, p.loader_slot)
+        }
+        _ => (build_split_plan(&parsed)?, Vec::new(), None),
+    };
 
     // 1. Emit, validate, and hash modules in parallel (most defined functions first), keeping
     // `[main, shared?, ..chunks]` slots so output order and lowest-index errors stay identical.
@@ -236,9 +335,16 @@ fn split_wasm_owned_with_tag(
     let weights: Vec<u64> = tasks.iter().map(|(_, p)| p.defined_funcs.len() as u64).collect();
     let parsed_ref = &parsed;
     let tasks_ref = tasks.as_slice();
+    let stubs_ref = profile_stubs.as_slice();
     let emitted = try_run_parallel_lpt(&weights, |idx| {
         let (name, module_plan) = tasks_ref[idx];
-        let bytes = emit_module_with_names(parsed_ref, module_plan, pre_opt)?;
+        let mut bytes = emit_module_with_names(parsed_ref, module_plan, pre_opt)?;
+        if idx == 0
+            && let Some(loader_slot) = profile_loader_slot
+            && !stubs_ref.is_empty()
+        {
+            bytes = inject_placeholder_stubs(&bytes, parsed_ref, stubs_ref, loader_slot)?;
+        }
         let hash = chunk_hash_hex(name, &bytes);
         Ok((bytes, hash))
     })?;
@@ -366,7 +472,32 @@ pub fn split_wasm_file_with_tag(
         ))
     })?;
     let output = split_wasm_owned_with_tag(bytes, pre_opt, chunk_tag)?;
+    write_split_output(output, out_dir, manifest_override)
+}
 
+/// Reads `input`, splits it using recorded startup profile(s), and writes all `.wasm` files and
+/// the JSON manifest to `out_dir`.
+pub fn split_wasm_file_with_profile(
+    input: &Path,
+    out_dir: &Path,
+    pre_opt: bool,
+    manifest_override: Option<&Path>,
+    chunk_tag: Option<&str>,
+    profile: &ProfileOptions,
+) -> Result<SplitManifest, CliError> {
+    let spec = profile.load()?;
+    let bytes = fs::read(input).map_err(|err| {
+        error_fmt(format_args!("failed to read input wasm {}: {err}", input.display()))
+    })?;
+    let output = split_wasm_owned_inner(bytes, pre_opt, chunk_tag, Some(&spec))?;
+    write_split_output(output, out_dir, manifest_override)
+}
+
+fn write_split_output(
+    output: SplitOutput,
+    out_dir: &Path,
+    manifest_override: Option<&Path>,
+) -> Result<SplitManifest, CliError> {
     fs::create_dir_all(out_dir).map_err(|err| {
         error_fmt(format_args!(
             "failed to create output directory {}: {err}",
