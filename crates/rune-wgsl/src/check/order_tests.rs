@@ -444,3 +444,58 @@ fn rejects_cyclic_and_duplicate_declarations() {
         );
     }
 }
+
+#[test]
+fn struct_nesting_depth_enforces_max_type_depth() {
+    use std::fmt::Write as _;
+
+    let build_structs = |depth: usize, reverse: bool| {
+        let mut src = String::new();
+        if reverse {
+            for i in (2..=depth).rev() {
+                writeln!(src, "struct S{i} {{ a: S{}, p: f32 }}", i - 1).ok();
+            }
+            src.push_str("struct S1 { x: f32 }\n");
+        } else {
+            src.push_str("struct S1 { x: f32 }\n");
+            for i in 2..=depth {
+                writeln!(src, "struct S{i} {{ a: S{}, p: f32 }}", i - 1).ok();
+            }
+        }
+        src.push_str("@compute @workgroup_size(1) fn cs_main() {}\n");
+        src
+    };
+
+    assert!(
+        parse_and_validate(&build_structs(super::MAX_TYPE_DEPTH, false)).is_ok(),
+        "struct chain at MAX_TYPE_DEPTH should succeed"
+    );
+    for (label, depth, reverse) in [
+        ("just over limit", super::MAX_TYPE_DEPTH + 1, false),
+        ("200-level forward", 200, false),
+        ("200-level reverse", 200, true),
+    ] {
+        let Err(err) = parse_and_validate(&build_structs(depth, reverse)) else {
+            panic!("{label}: expected depth error");
+        };
+        assert!(err.message.contains("depth"), "{label}: got `{}`", err.message);
+    }
+
+    let mut arr_src = build_structs(super::MAX_TYPE_DEPTH, false);
+    writeln!(arr_src, "alias Wrap = array<S{}, 1>;", super::MAX_TYPE_DEPTH).ok();
+    let Err(err) = parse_and_validate(&arr_src) else {
+        panic!("array wrapping MAX_TYPE_DEPTH struct: expected depth error");
+    };
+    assert!(err.message.contains("depth"), "expected `depth`, got `{}`", err.message);
+
+    let mut wrap_src = String::from("alias A0 = u32;\n");
+    for i in 1..=super::MAX_TYPE_DEPTH {
+        writeln!(wrap_src, "alias A{i} = array<A{}, 1>;", i - 1).ok();
+    }
+    writeln!(wrap_src, "struct Wrap {{ a: A{} }}", super::MAX_TYPE_DEPTH).ok();
+    wrap_src.push_str("@compute @workgroup_size(1) fn cs_main() {}\n");
+    let Err(err) = parse_and_validate(&wrap_src) else {
+        panic!("struct wrapping MAX_TYPE_DEPTH alias: expected depth error");
+    };
+    assert!(err.message.contains("depth"), "expected `depth`, got `{}`", err.message);
+}

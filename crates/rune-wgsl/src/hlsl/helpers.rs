@@ -29,18 +29,19 @@ pub(super) fn collect_hlsl_buffer_structs(
     module: &ValidatedModule,
     out: &mut HashSet<String>,
 ) {
-    match ty {
-        Type::Struct(name) => {
-            if out.insert(name.clone())
-                && let Some(sl) = module.struct_layout(name)
-            {
-                for f in &sl.fields {
-                    collect_hlsl_buffer_structs(&f.ty, module, out);
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::Struct(name) => {
+                if out.insert(name.clone())
+                    && let Some(sl) = module.struct_layout(name)
+                {
+                    stack.extend(sl.fields.iter().map(|f| &f.ty));
                 }
             }
+            Type::Array { elem, .. } => stack.push(elem),
+            _ => {}
         }
-        Type::Array { elem, .. } => collect_hlsl_buffer_structs(elem, module, out),
-        _ => {}
     }
 }
 

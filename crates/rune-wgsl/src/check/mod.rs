@@ -299,6 +299,7 @@ pub fn validate_module(
     let mut ctx = CheckCtx {
         aliases: HashMap::new(),
         alias_depths: HashMap::new(),
+        struct_depths: HashMap::new(),
         structs: BTreeMap::new(),
         uniform_structs: BTreeMap::new(),
         consts: BTreeMap::new(),
@@ -497,6 +498,7 @@ const MAX_TYPE_DEPTH: usize = 64;
 pub(super) struct CheckCtx {
     pub(super) aliases: HashMap<String, Type>,
     pub(super) alias_depths: HashMap<String, usize>,
+    pub(super) struct_depths: HashMap<String, usize>,
     pub(super) structs: BTreeMap<String, StructLayout>,
     pub(super) uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
@@ -521,13 +523,15 @@ impl CheckCtx {
         Ok(None)
     }
 
-    pub(super) fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {
+    pub(super) fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<(StructLayout, usize), WgslError> {
         let mut fields = Vec::with_capacity(decl.fields.len());
         let mut offset = 0u32;
         let mut max_align = 1u32;
+        let mut max_field_depth = 0usize;
 
         for (idx, f) in decl.fields.iter().enumerate() {
-            let ty = self.resolve_type_with_uniform(&f.ty, f.span, in_uniform)?;
+            let (ty, field_depth) = self.resolve_type_at_depth(&f.ty, f.span, in_uniform, 1)?;
+            max_field_depth = max_field_depth.max(field_depth);
             let has_rta = matrix::contains_runtime_sized_array(&self.structs, &ty);
             if has_rta && idx + 1 != decl.fields.len() {
                 return Err(WgslError::at(f.span, format!("runtime-sized array field '{}' must be the last field of struct '{}'", f.name, decl.name)));
@@ -548,7 +552,7 @@ impl CheckCtx {
             offset = offset.checked_add(size).ok_or_else(|| WgslError::at(f.span, "struct size overflowed u32"))?;
         }
         let total_size = checked_round_up(offset, max_align)?;
-        Ok(StructLayout { name: decl.name.clone(), size: total_size, align: max_align, fields })
+        Ok((StructLayout { name: decl.name.clone(), size: total_size, align: max_align, fields }, max_field_depth.saturating_add(1)))
     }
 
     pub(crate) fn size_and_align_for(&self, ty: &Type, in_uniform: bool) -> Result<(u32, u32), WgslError> {
@@ -623,7 +627,11 @@ impl CheckCtx {
                     return Ok((ty, alias_depth));
                 }
                 if self.structs.contains_key(name) {
-                    return Ok((Type::Struct(name.clone()), 0));
+                    let struct_depth = self.struct_depths.get(name).copied().unwrap_or(1);
+                    if depth.saturating_add(struct_depth) > MAX_TYPE_DEPTH {
+                        return Err(WgslError::at(span, "type nesting exceeds maximum depth"));
+                    }
+                    return Ok((Type::Struct(name.clone()), struct_depth));
                 }
                 let ty = match name.as_str() {
                     "bool" => Type::Scalar(Scalar::Bool),

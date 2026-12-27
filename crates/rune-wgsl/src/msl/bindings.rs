@@ -338,14 +338,20 @@ fn target_uses_buffer(target: &MslBindTarget, slot: u8) -> bool {
 
 /// Returns `true` when `ty` is a runtime-sized array or a struct ending in one.
 fn type_is_runtime_sized(ty: &Type, module: &ValidatedModule) -> bool {
-    match ty {
-        Type::Array { len: None, .. } => true,
-        Type::Array { elem, .. } => type_is_runtime_sized(elem, module),
-        Type::Struct(sn) => module
-            .struct_layout(sn)
-            .and_then(|sl| sl.fields.last())
-            .is_some_and(|f| type_is_runtime_sized(&f.ty, module)),
-        _ => false,
+    let mut cur = ty;
+    let mut seen = HashSet::<&str>::new();
+    loop {
+        match cur {
+            Type::Array { len: None, .. } => return true,
+            Type::Array { elem, .. } => cur = elem,
+            Type::Struct(sn) if seen.insert(sn.as_str()) => {
+                let Some(last) = module.struct_layout(sn).and_then(|sl| sl.fields.last()) else {
+                    return false;
+                };
+                cur = &last.ty;
+            }
+            _ => return false,
+        }
     }
 }
 
