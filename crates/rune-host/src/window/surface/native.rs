@@ -5,11 +5,22 @@
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
+/// Per-report wheel metadata carried alongside buffered macOS momentum deltas.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)] pub struct MomentumWheelMeta {
+    #[doc(hidden)] pub source: winit::event::MouseScrollSource,
+    #[doc(hidden)] pub inverted: Option<bool>,
+    #[doc(hidden)] pub mods: winit::keyboard::ModifiersState,
+}
+
 /// Dropped before the surface and the window, so its AppKit observers and views go while both
 /// still exist.
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub struct Native {
     #[doc(hidden)] pub pacing: Option<crate::platform::display_link::DisplayLink>,
+    /// Display-aligned resampling queue for post-lift AppKit trackpad momentum reports.
+    #[doc(hidden)] pub momentum_pace: crate::input::momentum_pace::MomentumPacer<MomentumWheelMeta>,
     /// Reports when each drawable reached the screen, while tracing or for `shadow`.
     #[doc(hidden)] pub present: Option<crate::frame::present_time::metal::LayerHook>,
     /// The log `present` and `shadow` report to (traced, or an untraced one that only re-samples

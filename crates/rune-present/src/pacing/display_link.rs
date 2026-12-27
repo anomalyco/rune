@@ -70,6 +70,8 @@ pub struct DisplayLinkCore {
     precise_scroll_until: Option<Instant>,
     /// Short pacing-only grace hold after an unphased continuous (`PixelDelta`) wheel event.
     unphased_scroll_hold_until: Option<Instant>,
+    /// True while a display-paced trackpad momentum glide is active, deferring `PresentDrain` skips.
+    momentum_glide: bool,
     period: Duration,
     capped: bool,
     thermal: ThermalState,
@@ -97,6 +99,7 @@ impl DisplayLinkCore {
             fixed_refresh: false,
             precise_scroll_until: None,
             unphased_scroll_hold_until: None,
+            momentum_glide: false,
             period,
             capped: false,
             thermal: ThermalState::Nominal,
@@ -253,6 +256,12 @@ impl DisplayLinkCore {
         }
     }
 
+    /// Marks whether a display-paced trackpad momentum glide is active so `PresentDrain` defers
+    /// lag-recovery frame skips until the glide ends (without discarding an armed skip).
+    pub fn set_momentum_glide(&mut self, active: bool) {
+        self.momentum_glide = active;
+    }
+
     /// Extends the pacing-only grace window after an unphased continuous (`PixelDelta`) wheel
     /// event at `at` (3 hardware refreshes, clamped to 24–50 ms).
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
@@ -366,6 +375,7 @@ impl DisplayLinkCore {
         }
         self.precise_scroll_until = None;
         self.unphased_scroll_hold_until = None;
+        self.momentum_glide = false;
         self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }
@@ -530,7 +540,7 @@ impl DisplayLinkCore {
                     target,
                     self.period,
                     was_rested,
-                    urgent,
+                    urgent || self.momentum_glide,
                     interactive,
                 ) {
                     TickDecision::Draw => (Opportunity::Tick(target), None),

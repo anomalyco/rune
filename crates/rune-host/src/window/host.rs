@@ -579,7 +579,7 @@ impl Host {
         { false }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[inline]
     #[doc(hidden)] pub fn has_window_script(&self) -> bool {
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]

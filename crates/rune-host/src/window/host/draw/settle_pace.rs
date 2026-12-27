@@ -733,6 +733,8 @@ impl WindowFrame<'_> {
             if self.state.hidden || self.state.live_resize { return false; }
             let Some(l) = self.host.win.as_ref() else { return false; };
             #[cfg(target_os = "macos")]
+            if l.native.momentum_pace.has_pending() { return l.native.pacing.is_some(); }
+            #[cfg(target_os = "macos")]
             let unphased_scroll = l.native.pacing.as_ref().is_some_and(|p| p.unphased_scroll_hold_deadline(at).is_some());
             #[cfg(not(target_os = "macos"))]
             let unphased_scroll = false;

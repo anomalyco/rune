@@ -135,6 +135,8 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         if !focused { self.cancel_direct_manipulation(); }
+        #[cfg(target_os = "macos")]
+        if !focused { self.drain_momentum_pace(); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let keep_app_drag = !focused
             && self.wayland

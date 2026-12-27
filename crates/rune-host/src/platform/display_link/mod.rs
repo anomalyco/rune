@@ -511,6 +511,12 @@ impl DisplayLink {
         self.core.note_precise_scroll(at, active);
     }
 
+    /// Marks whether a display-paced trackpad momentum glide is active so `PresentDrain` defers
+    /// lag-recovery frame skips until the glide ends.
+    #[doc(hidden)] pub fn set_momentum_glide(&mut self, active: bool) {
+        self.core.set_momentum_glide(active);
+    }
+
     #[doc(hidden)] pub fn note_unphased_precise_scroll(&mut self, at: Instant) {
         self.sync_period();
         self.core.note_unphased_precise_scroll(at);
