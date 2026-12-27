@@ -394,7 +394,7 @@ impl ScrollPlanContext {
                 && let Some(r) = clamp_blit_dst(clipped, dx, dy, size)
             {
                 acc = Some(acc.map_or(r, |a| join(a, r)));
-                votes += 1;
+                votes = votes.saturating_add(scroll_vote_weight(&new[nj], r, size));
             }
             oi += 1;
             nj += 1;
@@ -630,4 +630,42 @@ pub(super) fn append_matching_edge_voters(
                 || existing_rect_area.saturating_mul(5) > viewport_area
         }
     }
+}
+
+/// Returns `true` when `r` alone covers at least `MIN_BLIT_PCT_NUM / MIN_BLIT_PCT_DEN` of `size`
+/// and meets `MIN_BLIT_DIM` on both axes.
+#[inline]
+fn is_large_blit_rect(r: [u32; 4], size: (u32, u32)) -> bool {
+    let min_area_scaled =
+        u128::from(size.0) * u128::from(size.1) * u128::from(super::MIN_BLIT_PCT_NUM);
+    r[2] > r[0]
+        && r[3] > r[1]
+        && r[2] - r[0] >= super::MIN_BLIT_DIM
+        && r[3] - r[1] >= super::MIN_BLIT_DIM
+        && u128::from(area_u64(r)) * u128::from(super::MIN_BLIT_PCT_DEN) >= min_area_scaled
+}
+
+/// Vote weight of a matched scrolling instance covering clamped blit rect `r`.
+///
+/// A single page-sized `Kind::Image` covering at least `1/6` of the viewport carries a full
+/// [`MIN_SCROLL_VOTES`] quorum so scrolling one or two large images qualifies for a GPU scroll
+/// blit without splitting them into strips.
+#[inline]
+pub(super) fn scroll_vote_weight(inst: &Instance, r: [u32; 4], size: (u32, u32)) -> u32 {
+    if inst.kind() == Some(Kind::Image) && is_large_blit_rect(r, size) {
+        MIN_SCROLL_VOTES
+    } else {
+        1
+    }
+}
+
+/// Returns `true` when `instances` can reach [`MIN_SCROLL_VOTES`], either by count or because it
+/// contains a single `Kind::Image` covering at least `1/6` of `size`.
+#[inline]
+pub(super) fn has_voter_quorum(instances: &[Instance], size: (u32, u32)) -> bool {
+    instances.len() >= MIN_SCROLL_VOTES as usize
+        || instances.iter().any(|i| {
+            i.kind() == Some(Kind::Image)
+                && bounds(i, size).is_some_and(|b| is_large_blit_rect(b, size))
+        })
 }

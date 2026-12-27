@@ -42,7 +42,7 @@ use occlude::{collect_stationary_occluders, subtract_later_occluders};
     detect_fast_scroll_delta_probe, prefer_scroll_over_area, should_fast_accept_scroll,
     worth_trying_scroll,
 };
-use hint::{append_matching_edge_voters, collect_hinted_vote_rect};
+use hint::{append_matching_edge_voters, collect_hinted_vote_rect, has_voter_quorum, scroll_vote_weight};
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -168,15 +168,13 @@ fn vote_axis(
     #[cfg(any(test, feature = "test-hooks"))]
     { s.vote_axis_calls += 1; }
     let (old_mid, new_mid) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
-    if old.len() < MIN_SCROLL_VOTES as usize || new_mid.len() < MIN_SCROLL_VOTES as usize {
-        return None;
-    }
+    if !has_voter_quorum(old, size) || !has_voter_quorum(new_mid, size) { return None; }
     s.by_exact.clear();
     s.by_exact.extend(
         new_mid.iter().enumerate().filter(|(_, i)| is_scroll_voter(i))
             .map(|(m, i)| (vote_key(i, axis), (prefix + m) as u32)),
     );
-    if s.by_exact.len() < MIN_SCROLL_VOTES as usize { return None; }
+    if s.by_exact.len() < MIN_SCROLL_VOTES as usize && !s.by_exact.iter().any(|&(_, idx)| has_voter_quorum(std::slice::from_ref(&new[idx as usize]), size)) { return None; }
     s.by_key.clear();
     s.by_key.extend(
         old_mid.iter().enumerate().filter(|(_, i)| is_scroll_voter(i))
@@ -248,13 +246,10 @@ fn vote_axis(
         let Some(sc) = safe_clip_rect(o, i, dx, dy, size) else { continue };
         let Some(clipped) = intersect_rect(nb, sc) else { continue };
         let Some(r) = clamp_blit_dst(clipped, dx, dy, size) else { continue };
-        s.votes
-            .entry((dx, dy))
-            .and_modify(|(acc, count)| {
-                *acc = join(*acc, r);
-                *count += 1;
-            })
-            .or_insert((r, 1));
+        let w = scroll_vote_weight(i, r, size);
+        s.votes.entry((dx, dy))
+            .and_modify(|(acc, count)| { *acc = join(*acc, r); *count = count.saturating_add(w); })
+            .or_insert((r, w));
     }
     let min_area_scaled = u128::from(size.0) * u128::from(size.1) * u128::from(MIN_BLIT_PCT_NUM);
     s.votes.iter().filter_map(|(&(dx, dy), &(rect, count))| {
@@ -287,8 +282,8 @@ pub(super) fn plan_scroll_hinted_with_context(
     size: (u32, u32), extra_dirty: &[[u32; 4]], ctx: &mut ScrollPlanContext, s: &mut ScrollScratch,
 ) -> HintedScrollOutcome {
     s.idle_frames = 0;
-    if size.0 < 64 || size.1 < 64 || old.len() < MIN_SCROLL_VOTES as usize
-        || new.len() < MIN_SCROLL_VOTES as usize || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
+    if size.0 < 64 || size.1 < 64 || !has_voter_quorum(old, size)
+        || !has_voter_quorum(new, size) || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     {
         return HintedScrollOutcome::NoCandidate;
     }
@@ -340,8 +335,8 @@ pub(super) fn plan_scroll_with_context_and_edges_tracked(
     let (prefix, suffix) = edges;
     let shared = old.len().min(new.len());
     if size.0 < 64 || size.1 < 64 || prefix > shared || suffix > shared - prefix
-        || old.len() < MIN_SCROLL_VOTES as usize
-        || new.len() - prefix - suffix < MIN_SCROLL_VOTES as usize
+        || !has_voter_quorum(old, size)
+        || !has_voter_quorum(&new[prefix..new.len() - suffix], size)
         || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
     { return (None, false); }
     let Some((ol, oh)) = ctx.validate_old(old, size) else { return (None, false); };

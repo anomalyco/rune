@@ -1,0 +1,1 @@
+- **GPU scroll blit for page-sized images:** A single `Kind::Image` covering at least one-sixth of the viewport now satisfies `ScrollBlit`'s voter quorum (`MIN_SCROLL_VOTES`) in `rune-host`'s scroll-damage planner, so scrolling one or two full-page `Pixels` images reuses the shifted frame instead of redrawing the entire viewport every frame (#11858).
