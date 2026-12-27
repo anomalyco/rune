@@ -229,6 +229,7 @@ impl GlideTo {
     #[doc(hidden)] pub chrome_watch: super::scroll_watch::ChromeWatch,
     /// The spring `Tx::scroll_to_with` gave the running glide, on both axes; `GLIDE` when none.
     #[doc(hidden)] pub spring: Option<rune_motion::Spring>,
+    #[doc(hidden)] pub tween: [Option<scroll_offset::GlideTween>; 2],
     /// An app's instant scroll (`Tx::scroll_to_instant` and the like) landed less than
     /// `scroll_nudge::NUDGE_HOLD` ago, so content moved under a still pointer and hover waits
     /// for it to pass while the app steps its own glide frame by frame

@@ -303,6 +303,8 @@ impl HandlersRare {
         count_opt_rc(&self.on_unmount, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_scroll_offset, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_scroll_offset_tx, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_scroll_end, seen, &mut sealed_bytes, &mut sealed_count);
+        count_opt_rc(&self.on_scroll_end_tx, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.selection_copy, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.selection_copy_html, seen, &mut sealed_bytes, &mut sealed_count);
         count_opt_rc(&self.on_selection_change, seen, &mut sealed_bytes, &mut sealed_count);

@@ -1,5 +1,5 @@
 /// One `Tx::scroll_into_view`, `Tx::scroll_center` or `Tx::scroll_center_highlight_*` request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub struct ScrollReveal {
     pub scope: Option<String>,
     pub key: String,
@@ -7,6 +7,10 @@
     pub highlight: Option<String>,
     /// Centre the target vertically rather than scroll it just into view.
     pub center: bool,
+    /// Explicit alignment from `Tx::scroll_key_glide`, overriding `center` when set.
+    pub align: Option<crate::ScrollAlign>,
+    /// Explicit glide options from `Tx::scroll_key_glide`.
+    pub glide: Option<crate::ScrollGlide>,
     /// Skip vertical scrolling when the target is already fully visible inside the viewport.
     pub unless_visible: bool,
     /// Glide there on the scroll spring rather than jump.
@@ -19,30 +23,36 @@
 
 impl ScrollReveal {
     pub fn into_view(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: false, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: false, focus_ring: false }
     }
 
     pub fn into_view_all(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: false, all_ancestors: true, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: true, focus_ring: false }
     }
 
     pub fn for_focus(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: false, all_ancestors: true, focus_ring: true }
+        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: true, focus_ring: true }
     }
 
     pub fn center(scope: Option<String>, key: String, animated: bool) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: false, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: true, align: None, glide: None, unless_visible: false, animated, all_ancestors: false, focus_ring: false }
     }
 
     pub fn center_unless_visible(scope: Option<String>, key: String, animated: bool) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: true, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: true, align: None, glide: None, unless_visible: true, animated, all_ancestors: false, focus_ring: false }
     }
 
     pub fn center_highlight(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: false, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, align: None, glide: None, unless_visible: false, animated, all_ancestors: false, focus_ring: false }
     }
 
     pub fn center_highlight_unless_visible(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: true, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, align: None, glide: None, unless_visible: true, animated, all_ancestors: false, focus_ring: false }
+    }
+
+    pub fn aligned(scope: Option<String>, key: String, align: crate::ScrollAlign, glide: crate::ScrollGlide) -> Self {
+        let center = matches!(align, crate::ScrollAlign::Center);
+        let animated = !glide.motion_curve().is_instant();
+        ScrollReveal { scope, key, highlight: None, center, align: Some(align), glide: Some(glide), unless_visible: false, animated, all_ancestors: false, focus_ring: false }
     }
 }

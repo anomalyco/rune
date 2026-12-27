@@ -284,7 +284,7 @@ impl NodeLists {
                 put(6, i);
                 put_scroll_offset = true;
             }
-            if h.on_scroll_offset_tx.is_some() {
+            if h.on_scroll_offset_tx.is_some() || h.on_scroll_end.is_some() || h.on_scroll_end_tx.is_some() {
                 put(14, i);
             }
             if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some()

@@ -9,64 +9,8 @@
 use crate::El;
 use crate::Tx;
 
-/// Options for [`Tx::scroll_to_glide`].
-///
-/// Fields are private so options can be added without breaking callers.
-/// `ScrollGlide::default()` (and [`ScrollGlide::new`]) matches [`Tx::scroll_to`]: glides on
-/// [`crate::tok::motion::GLIDE`], reports [`crate::ScrollSource::Programmatic`], and clamps
-/// distant trips to within two viewports of the target before starting the spring.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScrollGlide {
-    spring: crate::Spring,
-    hand: bool,
-    pre_jump: bool,
-}
-
-impl Default for ScrollGlide {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ScrollGlide {
-    /// Default glide options: [`crate::tok::motion::GLIDE`], programmatic source, and the
-    /// two-viewport pre-jump clamp enabled (matching [`Tx::scroll_to`]).
-    pub const fn new() -> Self {
-        Self {
-            spring: crate::tok::motion::GLIDE,
-            hand: false,
-            pre_jump: true,
-        }
-    }
-
-    /// Glides on `spring` instead of [`crate::tok::motion::GLIDE`] (matching
-    /// [`Tx::scroll_to_with`]).
-    pub const fn spring(mut self, spring: crate::Spring) -> Self {
-        self.spring = spring;
-        self
-    }
-
-    /// Treats the glide as hand-driven input when `on` is `true` (matching
-    /// [`Tx::scroll_to_with_hand`]): reports [`crate::ScrollSource::Direct`] in
-    /// [`El::on_scroll_offset`], releases hover hold mid-glide, dismisses open help tooltips,
-    /// and cancels any held press inside the scrolled viewport.
-    pub const fn hand(mut self, on: bool) -> Self {
-        self.hand = on;
-        self
-    }
-
-    /// Whether distant targets first cut to within two viewports of the target before starting
-    /// the spring (`true` by default, matching [`Tx::scroll_to`]).
-    ///
-    /// Pass `false` to glide continuously from the currently displayed offset on both axes,
-    /// leaving the offset unchanged on `frame(0.0)` and animating from there on subsequent
-    /// timed frames. Reduced motion, [`Tx::instant`], and settled frames still jump directly
-    /// to the target.
-    pub const fn pre_jump(mut self, on: bool) -> Self {
-        self.pre_jump = on;
-        self
-    }
-}
+mod glide;
+pub use glide::{ScrollAlign, ScrollGlide};
 
 /// Options for [`Tx::fling_with`].
 ///
@@ -331,8 +275,8 @@ impl Tx {
         self.push_scroll_bottom(key.into(), false);
     }
     /// Page the scroll viewport keyed `key` (or the one containing it) by `pages` pages, down
-    /// for positive, as Page Up and Page Down do: a page is 90% of its height, the move is
-    /// instant and clamped, and a `stick_bottom` viewport that lands on its end follows it
+    /// for positive, as Page Up and Page Down do. Follows the viewport's [`crate::KeyScroll`]
+    /// (by default 90% of its height and instant), clamped; a `stick_bottom` viewport that lands on its end follows it
     /// again. An app routes the page keys itself with it, e.g. from a composer's
     /// `on_input_key` to the message list.
     #[inline] pub fn scroll_page(&mut self, key: impl Into<String>, pages: i32) {
@@ -434,8 +378,10 @@ impl Tx {
     }
     #[inline(never)] fn push_scroll_glide(&mut self, key: String, x: f32, y: f32, options: ScrollGlide) {
         let mut req = crate::runtime::ScrollRequest::to(key, Some(f64::from(x)), Some(f64::from(y)))
-            .glide(options.spring).pre_jump(options.pre_jump);
-        if options.hand { req = req.source(crate::ScrollSource::Direct).by_hand(); }
+            .pre_jump(options.uses_pre_jump());
+        let curve = options.motion_curve();
+        if !curve.is_instant() { req = req.glide_curve(curve); }
+        if options.is_hand() { req = req.source(crate::ScrollSource::Direct).by_hand(); }
         self.cold_mut().scroll_offsets.push(req);
     }
     /// Turns mouse-wheel notch easing on or off for this window from now on, as

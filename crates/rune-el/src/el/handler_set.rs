@@ -312,7 +312,7 @@ impl DerefMut for HandlersMid {
     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
     pub reveal_caret: Option<crate::Live<[f32; 4]>>,
     pub on_scroll_offset: Option<ScrollOffsetFn>,
-    pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>,
+    pub on_scroll_offset_tx: Option<ScrollOffsetTxFn>, pub on_scroll_end: Option<ScrollOffsetFn>, pub on_scroll_end_tx: Option<ScrollOffsetTxFn>,
     pub selection_copy: Option<SelectionCopy>,
     pub selection_copy_html: Option<SelectionCopy>,
     pub virtual_document_copy: Option<VirtualDocumentCopy>,
@@ -773,7 +773,7 @@ impl Empty for HandlersRare {
         drawn_layout_width: None,
         reveal_caret: None,
         on_scroll_offset: None,
-        on_scroll_offset_tx: None,
+        on_scroll_offset_tx: None, on_scroll_end: None, on_scroll_end_tx: None,
         selection_copy: None,
         selection_copy_html: None,
         virtual_document_copy: None,

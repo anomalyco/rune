@@ -228,6 +228,18 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Sets the default keyboard scrolling and [`Tx::scroll_page`](crate::Tx::scroll_page)
+    /// settings (arrow-key line step, page step, and optional glide curve) for this app's windows
+    /// (including shared secondary windows).
+    ///
+    /// Individual scroll viewports can override this with [`El::key_scroll`](crate::El::key_scroll),
+    /// and [`Tx::set_key_scroll`](crate::Tx::set_key_scroll) updates it while running.
+    #[inline]
+    pub fn key_scroll(mut self, spec: crate::KeyScroll) -> Self {
+        self.runtime.key_scroll = spec;
+        self
+    }
+
     /// Sets the easing curve whole mouse-wheel notches use when [`Self::wheel_glide`] is enabled
     /// for this app's window and overlays (default [`crate::WheelCurve::Chromium`]).
     ///

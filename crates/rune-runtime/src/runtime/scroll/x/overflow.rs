@@ -45,6 +45,8 @@ impl requests::ScrollTables {
         let stepped = if elastic {
             let brake = scroll_fling::CoastBrake::from_decel(st.coast_decel[0], shared_t_stop);
             st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant, brake)
+        } else if let Some(stepped) = scroll_offset::step_x_tween(st, max, dt, settled) {
+            stepped
         } else {
             let frame = mode::XFrame {
                 spring: st.spring,

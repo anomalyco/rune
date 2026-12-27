@@ -85,6 +85,8 @@ impl Keep {
     pub highlight: Option<String>,
     pub viewport: String,
     pub center: bool,
+    /// Explicit alignment from `Tx::scroll_key_glide`, overriding `center` when set.
+    pub align: Option<crate::ScrollAlign>,
     /// Keep a `stick_bottom` viewport detached even when landing clamps to its bottom.
     pub detach: bool,
     /// Whether this reveal lands at the bottom of a `stick_bottom` viewport.
@@ -498,7 +500,7 @@ impl RuntimeCore {
             };
             let scale = self.paint.drawn_scale_at(s);
             if scale <= 1e-4 { continue; }
-            let Some(cover) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue };
+            let cover = if matches!(r.align, Some(crate::ScrollAlign::Start(_) | crate::ScrollAlign::End(_))) { 0.0 } else { let Some(c) = self.stuck_cover_for(&r.viewport, r.scope.as_deref(), &r.key, r.highlight.as_deref()) else { continue }; c };
             let scale_f64 = f64::from(scale);
             let cover = cover / scale_f64;
             let (top_inset, vis_h) = self.visible_viewport_band(f64::from(ds[1]), f64::from(ds[3]));
@@ -514,7 +516,7 @@ impl RuntimeCore {
             let sid = self.tree.node(s).id;
             let Some((cur, max)) = self.scroll.scrolls.get(&sid).map(|st| (st.offset, super::super::snap::clamp_max(st.max))) else { continue };
             let top = cur + rel_top;
-            let raw_to = scroll_offset::clamp_axis_offset(reveal::place(r.center, cur, top, height, viewport, margin), max);
+            let raw_to = scroll_offset::clamp_axis_offset(scroll_offset::place_aligned(r.align, r.center, cur, top, height, viewport, margin), max);
             let (to, snap_hit) = if snap_active {
                 let (ms, me) = super::super::edge::clamp_reveal_margins(margin, height, viewport);
                 let vis_lo = top + height + me - viewport;
@@ -535,7 +537,7 @@ impl RuntimeCore {
                         GlideTo::OffsetDetached(_) => GlideTo::OffsetDetached(to),
                         GlideTo::Offset(_) | GlideTo::Snap(_) | GlideTo::Bottom => if r.detach { GlideTo::OffsetDetached(to) } else { GlideTo::Offset(to) },
                     };
-                    st.mode = st.mode.to_glide_with(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim, direct);
+                    scroll_offset::retarget_glide_y(st, aim, to, v, direct);
                 }
                 continue;
             }

@@ -46,6 +46,11 @@ impl PhysicsState {
     }
 
     #[inline]
+    pub(crate) fn active_key(&self) -> Option<(NodeId, bool)> {
+        self.active.as_ref().map(|a| (a.id, a.horizontal))
+    }
+
+    #[inline]
     pub(crate) fn clear_for(&mut self, id: NodeId, horizontal: bool) {
         if self.active.as_ref().is_some_and(|a| a.id == id && a.horizontal == horizontal) {
             self.active = None;

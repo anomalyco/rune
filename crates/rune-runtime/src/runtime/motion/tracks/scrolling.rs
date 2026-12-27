@@ -577,7 +577,7 @@ impl RuntimeCore {
                             });
                         if animate_jump {
                             st.mode = st.mode.to_glide(0.0, GlideTo::Bottom);
-                            st.spring = None;
+                            st.spring = None; st.tween[1] = None;
                             st.frame_scroll_motion = true;
                             stepped_motion = true;
                             moving |= scroll_bottom::glide(st, dt);
@@ -594,8 +594,8 @@ impl RuntimeCore {
                         stepped_motion = true;
                         let snap_hand = !direct && matches!(to, GlideTo::Snap(_)) && st.hand_at(now);
                         let before = st.offset;
-                        if self.settled && let GlideTo::Snap(aim) = to {
-                            st.offset = aim.clamp(0.0, st.max);
+                        if self.settled && (matches!(to, GlideTo::Snap(_)) || st.tween[1].is_some()) {
+                            st.offset = to.offset().unwrap_or(st.max).clamp(0.0, st.max);
                             st.land(sp.stick_bottom);
                         } else if !catch_up
                             && self

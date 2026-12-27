@@ -171,8 +171,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn reveal_row_resolved(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId], exact_virtual: Option<(&str, &str)>) {
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
-        let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
-        if glide && self.try_begin_glide_reveal(app, r, released) {
+        let glide = scroll_offset::reveal_glide_curve(r, !instant && !self.reduced_motion && !self.settled).is_some();
+        if glide && r.glide.is_none_or(|g| g.uses_pre_jump() && !g.is_hand()) && self.try_begin_glide_reveal(app, r, released) {
             return;
         }
         let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, !glide, released, exact_virtual);
@@ -185,17 +185,8 @@ impl RuntimeCore {
                 && let Some(st) = self.scroll.scrolls.get_mut(&id)
                 && (st.offset - start).abs() > 0.5
             {
-                // A long trip cuts to a couple of viewports out first, as `Tx::scroll_to` does.
-                let end = scroll_offset::clamp_axis_offset(st.offset, st.max);
-                st.drop_slack_away_from_end(end);
-                let reach = scroll_bottom::GLIDE_REACH * viewport;
-                let before = st.offset;
-                st.offset = if !start.is_finite() { end } else if reach.is_finite() && reach > 0.0 { start.clamp(end - reach, end + reach) } else { start };
-                let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
-                st.mode = st.mode.to_glide(scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v.unwrap_or(0.0), end), aim);
-                st.spring = None;
-                st.moved();
-                if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                let hand = scroll_offset::launch_reveal_glide(st, r, start, viewport, v.unwrap_or(0.0), released.contains(&id));
+                if hand { self.scroll_input_begins(); self.scroll_cancels_press(id); }
                 let needs_window = if self.has_unhydrated_virtual_prefix() {
                     self.virtual_viewport_uncovered()
                 } else {
@@ -311,14 +302,14 @@ impl RuntimeCore {
             return false;
         };
         let reach = scroll_bottom::GLIDE_REACH * g.viewport;
-        let est_end = place(r.center, start, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
+        let est_end = scroll_offset::place_aligned(r.align, r.center, start, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
         if !start.is_finite() || !est_end.is_finite() || (est_end - start).abs() <= reach || (est_end - start).abs() <= 0.5 {
             return false;
         }
         let detach = g.stick && released.contains(&g.id);
         let detached = released.contains(&g.id);
         let laid_max = super::snap::clamp_max(g.laid_end - g.viewport);
-        let laid_to = place(r.center, start, g.laid_top, g.laid_h, g.vis_viewport, g.margin).clamp(0.0, laid_max);
+        let laid_to = scroll_offset::place_aligned(r.align, r.center, start, g.laid_top, g.laid_h, g.vis_viewport, g.margin).clamp(0.0, laid_max);
         let at_end = !detach && g.stick && (pinned || est_end >= g.max - 0.5) && laid_to >= laid_max - 0.5;
         let launch = start.clamp(est_end - reach, est_end + reach).clamp(0.0, g.max);
 
@@ -331,6 +322,7 @@ impl RuntimeCore {
             highlight: r.highlight.clone(),
             viewport: g.path.clone(),
             center: r.center,
+            align: r.align,
             detach,
             at_end,
         })));
@@ -352,11 +344,8 @@ impl RuntimeCore {
             st.drop_slack_away_from_end(estimated_end.min(launch));
             st.offset = launch;
             let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
-            st.mode = st.mode.to_glide(
-                scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v0.unwrap_or(0.0), estimated_end),
-                aim,
-            );
-            st.spring = None;
+            let curve = scroll_offset::reveal_glide_curve(r, true).unwrap_or(scroll_offset::GlideCurve::Spring(crate::tok::motion::GLIDE));
+            scroll_offset::start_glide_y(st, curve, aim, estimated_end, v0.unwrap_or(0.0), false);
             st.moved();
             if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
         }
@@ -372,11 +361,7 @@ impl RuntimeCore {
                         && aim > max
                     {
                         let new_to = if detached { GlideTo::OffsetDetached(max) } else { GlideTo::Offset(max) };
-                        st.mode = st.mode.to_glide_with(
-                            scroll_offset::retarget_v(st.glide_spring(), st.offset, v, max),
-                            new_to,
-                            direct,
-                        );
+                        scroll_offset::retarget_glide_y(st, new_to, max, v, direct);
                     }
                 }
                 let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::ClampEstimate { max });
@@ -418,7 +403,7 @@ impl RuntimeCore {
                 _ => None,
             };
             let gliding = mode.glide().is_some();
-            let raw_offset = place(reveal.center, cur, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
+            let raw_offset = scroll_offset::place_aligned(reveal.align, reveal.center, cur, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
             let target_offset = if g.estimated {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.clear_axis(false); }
                 raw_offset
@@ -441,11 +426,7 @@ impl RuntimeCore {
                 match effect {
                     GlideRevealEffect::Retarget { target_offset, detached } => {
                         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                            st.drop_slack_away_from_end(target_offset);
-                            let v0 = st.glide().unwrap_or(0.0);
-                            let aim = if detached { GlideTo::OffsetDetached(target_offset) } else { GlideTo::Offset(target_offset) };
-                            st.mode = st.mode.to_glide(scroll_offset::retarget_v(st.glide_spring(), st.offset, v0, target_offset), aim);
-                            st.spring = None;
+                            scroll_offset::retarget_reveal_glide(st, &reveal, target_offset, detached);
                             armed = true;
                         }
                     }
@@ -553,7 +534,7 @@ impl RuntimeCore {
         });
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;
         // Stuck headers cover the viewport's top: land the row below them.
-        let cover = self.stuck_cover_for(&path, scope, key, highlight)?;
+        let cover = if matches!(r.align, Some(crate::ScrollAlign::Start(_) | crate::ScrollAlign::End(_))) { 0.0 } else { self.stuck_cover_for(&path, scope, key, highlight)? };
         let &id = self.tree.path_ids.get(path.as_str())?;
         let s_idx = self.tree.slot_of_id(id)?;
         if self.tree.node(s_idx).hidden() { return None; }
@@ -623,7 +604,7 @@ impl RuntimeCore {
         if first && r.unless_visible {
             self.scroll.cancel_viewport(&g.path, Some(g.id));
         }
-        let raw_offset = place(center, cur, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
+        let raw_offset = scroll_offset::place_aligned(r.align, center, cur, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
         let offset = if g.estimated {
             if let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) {
                 scroll.snap.clear_axis(false);
@@ -638,10 +619,11 @@ impl RuntimeCore {
             cur
         };
         let laid_max = super::snap::clamp_max(g.laid_end - g.viewport);
-        let laid_to = place(center, cur, g.laid_top, g.laid_h, g.vis_viewport, g.margin).clamp(0.0, laid_max);
+        let laid_to = scroll_offset::place_aligned(r.align, center, cur, g.laid_top, g.laid_h, g.vis_viewport, g.margin).clamp(0.0, laid_max);
         let at_end = !detach && g.stick && (pinned || offset >= g.max - 0.5) && laid_to >= laid_max - 0.5;
         let effects = self.scroll.requests.step(requests::Event::Place { first, scope, key, highlight,
             viewport: &g.path, center, detach, at_end, from: cur, to: offset });
+        if first && r.align.is_some() { self.scroll.requests.set_reveal_align(&g.path, r.align); }
         let Some(effect) = effects.into_iter().next() else { return (false, was) };
         let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) else { return (false, was) };
         match effect {

@@ -150,8 +150,10 @@ use crate::runtime::scroll_touch::DEFAULT_END_COAST_VEL;
 #[doc(hidden)] pub fn glide_axis_snap(st: &mut ScrollState, h: bool, v0: f32, aim: f64) {
     st.spring = Some(crate::tok::motion::GLIDE);
     if h {
+        st.tween[0] = None;
         st.x.motion = XMotion::Glide { v: v0, aim, direct: false, snap: true };
     } else {
+        st.tween[1] = None;
         st.mode = st.mode.to_glide_with(v0, GlideTo::Snap(aim), false);
     }
 }

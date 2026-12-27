@@ -37,6 +37,8 @@ pub mod runtime {
         mod end_padding_tests;
         #[path = "scroll/overscroll_tests.rs"]
         mod overscroll_tests;
+        #[path = "scroll/glide_keys_pos_tests.rs"]
+        mod glide_keys_pos_tests;
         #[path = "scroll/physics_tests.rs"]
         mod physics_tests;
         #[path = "scroll/web_phase_tests.rs"]

@@ -1,4 +1,4 @@
-use rune_motion::Spring;
+use rune_motion::{Curve, Spring};
 
 /// How a keyed scroll request anchors its target within the viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,8 +23,8 @@ use rune_motion::Spring;
     pub y: Option<f64>,
     /// When true, `x`/`y` are signed deltas applied from each axis's current target.
     pub relative: bool,
-    /// The spring it glides on, or None to jump.
-    pub glide: Option<Spring>,
+    /// The curve it glides on, or None to jump.
+    pub glide: Option<Curve>,
     pub anchor: ScrollKeyAnchor,
     pub source: crate::ScrollSource,
     /// True for hand-driven glides (`Tx::scroll_to_with_hand` or `ScrollGlide::hand(true)`):
@@ -55,7 +55,13 @@ impl ScrollRequest {
 
     /// The same request gliding on `spring` instead of jumping.
     #[doc(hidden)] pub fn glide(mut self, spring: Spring) -> Self {
-        self.glide = Some(spring);
+        self.glide = Some(Curve::Spring(spring));
+        self
+    }
+
+    /// The same request gliding on `curve` instead of jumping.
+    #[doc(hidden)] pub fn glide_curve(mut self, curve: Curve) -> Self {
+        self.glide = Some(curve);
         self
     }
 

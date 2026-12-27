@@ -48,6 +48,7 @@ fn clamp_0_max(v: f64, max: f64) -> f64 {
         id: NodeId,
         horizontal: bool,
         lift_velocity: f32,
+        velocity: f32,
         last_at: Option<f64>,
         edge_excess: f64,
     },
@@ -131,6 +132,7 @@ impl HostOverscroll {
                     id,
                     horizontal,
                     lift_velocity,
+                    velocity: lift_velocity,
                     last_at: Some(now),
                     edge_excess: 0.0,
                 };
@@ -680,7 +682,7 @@ impl RuntimeCore {
         }
         let prev_host = *self.scroll.trackpad_state().host();
         let (lift_velocity, prev_at, mut edge_excess) = match prev_host {
-            HostOverscroll::Momentum { id: mid, horizontal: mh, lift_velocity, last_at, edge_excess }
+            HostOverscroll::Momentum { id: mid, horizontal: mh, lift_velocity, last_at, edge_excess, .. }
                 if mid == id && mh == horizontal =>
             {
                 (lift_velocity, last_at, edge_excess)
@@ -693,16 +695,17 @@ impl RuntimeCore {
             _ => (0.0, None, 0.0),
         };
         let dt = prev_at.map(|prev| input_now - prev);
+        let velocity = momentum_impact_velocity(offset_delta, dt, lift_velocity);
         let candidate = before + offset_delta;
         if candidate >= 0.0 && candidate <= max {
             *self.scroll.trackpad_mut().host_mut() =
-                HostOverscroll::Momentum { id, horizontal, lift_velocity, last_at: Some(input_now), edge_excess: 0.0 };
+                HostOverscroll::Momentum { id, horizontal, lift_velocity, velocity, last_at: Some(input_now), edge_excess: 0.0 };
             return (candidate, false, false, candidate);
         }
         let edge = clamp_0_max(candidate, max);
         if !allow_rubber {
             *self.scroll.trackpad_mut().host_mut() =
-                HostOverscroll::Momentum { id, horizontal, lift_velocity, last_at: Some(input_now), edge_excess: 0.0 };
+                HostOverscroll::Momentum { id, horizontal, lift_velocity, velocity: 0.0, last_at: Some(input_now), edge_excess: 0.0 };
             return (edge, false, false, edge);
         }
         let excess = candidate - edge;
@@ -719,7 +722,7 @@ impl RuntimeCore {
             }
         }
         *self.scroll.trackpad_mut().host_mut() =
-            HostOverscroll::Momentum { id, horizontal, lift_velocity, last_at: Some(input_now), edge_excess };
+            HostOverscroll::Momentum { id, horizontal, lift_velocity, velocity, last_at: Some(input_now), edge_excess };
         (edge, false, false, edge)
     }
 
