@@ -22,9 +22,11 @@ pub struct Dialect {
     pub(super) autolink_code: bool,
     pub(super) hard_breaks: bool,
     pub(super) html_as_text: bool,
+    pub(super) html_breaks: bool,
     pub(super) math_allow_suffix: bool,
     pub(super) alerts: bool,
     pub(super) details: bool,
+    pub(super) footnotes: bool,
 }
 
 impl Default for Dialect {
@@ -42,9 +44,11 @@ impl Dialect {
             autolink_code: false,
             hard_breaks: false,
             html_as_text: false,
+            html_breaks: false,
             math_allow_suffix: false,
             alerts: false,
             details: false,
+            footnotes: false,
         }
     }
 
@@ -96,6 +100,22 @@ impl Dialect {
     /// [`Self::html_as_text`] is also enabled.
     pub const fn details(mut self, on: bool) -> Self {
         self.details = on;
+        self
+    }
+
+    /// Whether inline HTML `<br>`, `<br/>`, and `<br />` tags (in any ASCII case) break the line
+    /// (`false` by default; see [`Markdown::html_breaks`]). Other raw HTML stays dropped unless
+    /// [`Self::html_as_text`] is also enabled.
+    pub const fn html_breaks(mut self, on: bool) -> Self {
+        self.html_breaks = on;
+        self
+    }
+
+    /// Whether footnote references (`[^label]`) and definitions (`[^label]: …`) are parsed,
+    /// numbered in superscript in order of first use, and listed under a trailing rule (`false` by
+    /// default; see [`Markdown::footnotes`]).
+    pub const fn footnotes(mut self, on: bool) -> Self {
+        self.footnotes = on;
         self
     }
 }
@@ -199,6 +219,28 @@ impl Markdown {
     /// colour (`false` by default; see [`MarkdownStyle::alert_colors`](super::MarkdownStyle::alert_colors)).
     pub fn alerts(mut self, on: bool) -> Self {
         self.dialect.alerts = on;
+        self
+    }
+
+    /// Renders inline HTML `<br>`, `<br/>`, and `<br />` tags (in any ASCII case) as line breaks
+    /// (`'\n'`) in paragraphs, headings, list items, and table cells (`false` by default).
+    ///
+    /// Code spans and code blocks stay literal. When [`Self::html_as_text`] is also enabled,
+    /// `<br>` breaks the line while other raw HTML tags draw as literal text.
+    pub fn html_breaks(mut self, on: bool) -> Self {
+        self.dialect.html_breaks = on;
+        self
+    }
+
+    /// Parses and draws footnote references (`[^label]`) and definitions (`[^label]: …`)
+    /// (`false` by default).
+    ///
+    /// References with a matching definition are numbered from 1 in order of first use as Unicode
+    /// superscript digits (repeated references keep their number; undefined references stay as
+    /// written). Definitions are collected under a trailing rule as an ordered list in that order,
+    /// followed by any unreferenced definitions in source order.
+    pub fn footnotes(mut self, on: bool) -> Self {
+        self.dialect.footnotes = on;
         self
     }
 }

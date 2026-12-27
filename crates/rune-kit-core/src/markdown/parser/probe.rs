@@ -174,7 +174,12 @@ fn fallback_probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, O
 /// [`parse_doc_tail`] without building `Block`s, `String`s, or `SpanMap`s; returns `Some(doc)`
 /// only when a fallback full parse ran (math or deep nesting) so callers reuse it without reparsing.
 pub(in crate::markdown) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
-    if super::super::renderers::may_have_inline_math(src) || (dialect.details && src.contains('<')) { return fallback_probe_doc_tail(src, dialect); }
+    if super::super::renderers::may_have_inline_math(src)
+        || (dialect.details && src.contains('<'))
+        || (dialect.footnotes && super::footnote::may_have_footnote_def(src))
+    {
+        return fallback_probe_doc_tail(src, dialect);
+    }
     let mut opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     if dialect.alerts { opts |= Options::ENABLE_ALERTS; }
     let parser = parser_ext(src, opts);
@@ -254,6 +259,7 @@ pub(in crate::markdown) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail,
                     _ => {}
                 },
                 Event::Text(t) => p.mark_non_ws(&t),
+                Event::InlineHtml(ref t) if dialect.html_breaks && super::text::is_html_break(t) => {}
                 Event::InlineHtml(t) | Event::Html(t) if dialect.html_as_text => p.mark_non_ws(&t),
                 Event::Code(_) if p.stack.is_empty() => p.ensure_inline().1 = true,
                 Event::Rule => { p.flush(); if p.stack.is_empty() { p.root_last = RootLast::Other; } }

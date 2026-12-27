@@ -1,0 +1,1 @@
+- `rune-kit`: added opt-in `Dialect::html_breaks(bool)` and `Markdown::html_breaks(bool)` so inline `<br>`, `<br/>`, and `<br />` tags (any ASCII case) break the line in paragraphs, headings, list items, and table cells while keeping source offsets intact and leaving other raw HTML governed by `html_as_text` (Closes #12702).

@@ -1,0 +1,1 @@
+- `rune-kit` & `rune-markdown`: added opt-in `Dialect::footnotes(bool)` and `Markdown::footnotes(bool)` (plus public `rune_markdown::normalize_label`) to number `[^label]` references in superscript in order of first use and render `[^label]:` definitions as an ordered list under a trailing rule with intact source maps, task callbacks, and frame indices (Closes #12701).

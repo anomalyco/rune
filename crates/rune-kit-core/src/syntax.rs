@@ -392,7 +392,7 @@ pub(crate) struct VerifiedSyntaxStream {
     pub(crate) source_id: u64,
     pub(crate) epoch: u64,
     pub(crate) src_start: u32,
-    pub(crate) flags: u8,
+    pub(crate) flags: u16,
 }
 
 #[derive(Clone)]

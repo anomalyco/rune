@@ -456,7 +456,7 @@ impl Markdown {
             || self.link_help.is_some()
             || self.link_favicon.is_some()
             || self.word_at.is_some();
-        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix, alerts, details } = self.dialect;
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, html_breaks, math_allow_suffix, alerts, details, footnotes } = self.dialect;
         let reveal_unit = match self.reveal_unit {
             rune::RevealUnit::Word => 0u32,
             rune::RevealUnit::Grapheme => 1u32,
@@ -503,7 +503,7 @@ impl Markdown {
             style_digest.1,
             renderer_gen,
             (u64::from(self.reveal.to_bits()) << 32) | u64::from(flags),
-            u64::from(alerts) | (u64::from(details) << 1),
+            u64::from(alerts) | (u64::from(details) << 1) | (u64::from(html_breaks) << 2) | (u64::from(footnotes) << 3),
         ];
         let mut buf = [0u8; 64];
         for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {

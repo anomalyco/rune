@@ -5,6 +5,7 @@ use super::*;
 
 mod builder;
 mod details;
+mod footnote;
 mod map;
 mod math;
 mod probe;
@@ -15,7 +16,7 @@ mod text;
 use builder::{Builder, Container, ListSlot, MAX_FLATTENED_TAIL_ITEMS};
 use map::{code_span_content_range, map_code_span};
 use table::pending_table;
-use text::{push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
+use text::{is_html_break, push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
 
 pub(super) use builder::{MAX_TABLE_COLUMNS, MAX_TABLE_PARSED_CELLS, build_deep_tail, line_indent_cols};
 pub(super) use map::{BlockMap, DetailsMeta, QuoteMeta, SpanMap};
@@ -255,43 +256,54 @@ impl SkipMode {
     }
 }
 
-/// [`parse_doc_with`], what the source ends inside, and whether `rune-markdown` registered any
-/// link reference definition.
-pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) {
-    #[cfg(test)]
-    PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
-    let mut b = Builder::new(dialect.autolink, dialect.autolink_code);
-    let mut opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    if dialect.alerts { opts |= Options::ENABLE_ALERTS; }
-    let (parse_src, mut math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
-    let parse_src: &str = &parse_src;
-    let parser = parser_ext(parse_src, opts);
-    let has_ref_def = parser.reference_definitions().iter().next().is_some();
-    let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
-    let mut skip: Option<SkipMode> = None;
-    let mut top_list_cut: Option<usize> = None;
-    let mut top_list_loose = false;
-    while let Some((ev, range)) = events.next() {
-        if let Some(mode) = &mut skip {
+struct Walk<'a> {
+    b: &'a mut Builder,
+    math: &'a mut math::Math,
+    src: &'a str,
+    parse_src: &'a str,
+    dialect: Dialect,
+    skip: Option<SkipMode>,
+    top_list_cut: Option<usize>,
+    top_list_loose: bool,
+    footnotes: Option<&'a footnote::FootnoteNumbers>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(
+        b: &'a mut Builder,
+        math: &'a mut math::Math,
+        src: &'a str,
+        parse_src: &'a str,
+        dialect: Dialect,
+        footnotes: Option<&'a footnote::FootnoteNumbers>,
+    ) -> Self {
+        Self { b, math, src, parse_src, dialect, skip: None, top_list_cut: None, top_list_loose: false, footnotes }
+    }
+
+    fn step(&mut self, ev: Event<'_>, range: Range<usize>, made: bool) {
+        let Self { b, math, src, parse_src, dialect, skip, top_list_cut, top_list_loose, footnotes } = self;
+        let (b, math) = (&mut **b, &mut **math);
+        let (src, parse_src, dialect, footnotes) = (*src, *parse_src, *dialect, *footnotes);
+        if let Some(mode) = skip.as_mut() {
             if mode.advance(&ev) {
                 let cs = mode.start();
-                skip = None;
+                *skip = None;
                 b.past_bound_items = 0;
                 b.tail = Tail::None;
                 b.emit_deep_tail(src, cs..range.end);
             }
-            continue;
+            return;
         }
         if b.skip_cell {
             match ev {
                 Event::End(TagEnd::TableCell) => {
                     b.skip_cell = false;
-                    continue;
+                    return;
                 }
                 Event::End(TagEnd::TableHead | TagEnd::TableRow | TagEnd::Table) => {
                     b.skip_cell = false;
                 }
-                _ => continue,
+                _ => return,
             }
         }
         let starts_block = matches!(
@@ -308,12 +320,12 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             let hold_cut = math.holds_cut(at)
                 || (matches!(ev, Event::Start(Tag::Table(_)))
                     && unclosed_interrupting_table(src, at));
-            top_list_cut = None;
-            top_list_loose = false;
-            if !events.made() && !hold_cut {
+            *top_list_cut = None;
+            *top_list_loose = false;
+            if !made && !hold_cut {
                 let is_list = matches!(ev, Event::Start(Tag::List(_)));
                 if is_list {
-                    top_list_cut = Some(b.cuts.len());
+                    *top_list_cut = Some(b.cuts.len());
                 }
                 b.cuts.push(Cut {
                     at,
@@ -330,10 +342,10 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             && b.code.is_none()
             && matches!(b.stack[1].0, Container::List { .. })
             && matches!(b.stack[2].0, Container::Item(_))
-            && !top_list_loose
+            && !*top_list_loose
         {
-            top_list_loose = true;
-            if let Some(first) = top_list_cut {
+            *top_list_loose = true;
+            if let Some(first) = *top_list_cut {
                 for c in &mut b.cuts[first..] {
                     c.list_tight = false;
                 }
@@ -352,14 +364,14 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
             let (indent_cols, _, _) = line_indent_cols(&src.as_bytes()[at..range.start]);
             let prev_cut_at = b.cuts.last().map_or(0, |c| c.at);
-            if !events.made() && !math.holds_cut(at) && indent_cols <= 3 && at > prev_cut_at {
+            if !made && !math.holds_cut(at) && indent_cols <= 3 && at > prev_cut_at {
                 b.cuts.push(Cut {
                     at,
                     blocks: b.stack[0].1.len(),
                     sources: b.sources.len(),
                     tasks: b.tasks.len(),
                     list_items: Some(items.len()),
-                    list_tight: !top_list_loose,
+                    list_tight: !*top_list_loose,
                 });
             }
         }
@@ -377,9 +389,9 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 if b.past_bound_items > MAX_FLATTENED_TAIL_ITEMS {
                     let open = b.unwind_merged_quote(q_idx, stack_len, list_slots_len);
                     let cs = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
-                    skip = Some(SkipMode::ExtraQuotes { start: cs, open });
+                    *skip = Some(SkipMode::ExtraQuotes { start: cs, open });
                     b.tail = Tail::None;
-                    continue;
+                    return;
                 }
             }
         }
@@ -396,16 +408,16 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
             _ => b.tail,
         };
-        if b.code.is_none() && math.claim(&mut b, src, parse_src, &ev, &range) {
-            continue;
+        if b.code.is_none() && math.claim(b, src, parse_src, &ev, &range) {
+            return;
         }
         match ev {
-            Event::Start(tag) => tags::start(&mut b, tag, range, src, dialect, &mut skip),
-            Event::End(tag) => tags::end(&mut b, tag, dialect),
+            Event::Start(tag) => tags::start(b, tag, range, src, dialect, skip),
+            Event::End(tag) => tags::end(b, tag, dialect),
             Event::Text(t) => {
                 // The `[~]` box is the item's marker, not its text.
                 let (range, t) = match b.past_active(&range) {
-                    None => continue,
+                    None => return,
                     Some(0) => (range, &*t),
                     Some(cut) => (range.start + cut..range.end, &t[cut..]),
                 };
@@ -421,25 +433,54 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 } else if let Some(buf) = b.in_summary.as_mut() {
                     buf.push_str(t);
                 } else {
-                    push_plain_inline_text(&mut b, src, t, range);
+                    push_plain_inline_text(b, src, t, range);
                 }
             }
-            Event::InlineHtml(ref t) if dialect.details && b.code.is_none() && details::handle_html(&mut b, t) => {}
+            Event::InlineHtml(ref t) if dialect.details && b.code.is_none() && details::handle_html(b, t) => {}
+            Event::InlineHtml(ref t) if dialect.html_breaks && b.code.is_none() && is_html_break(t) => {
+                let range = match b.past_active(&range) {
+                    None => return,
+                    Some(0) => range,
+                    Some(cut) => range.start + cut..range.end,
+                };
+                if let Some(buf) = b.in_summary.as_mut() {
+                    buf.push('\n');
+                } else {
+                    let inl = b.inline();
+                    let start = inl.1.text.len();
+                    inl.1.text.push('\n');
+                    inl.3.push_checked(range, start..inl.1.text.len(), src.as_bytes(), inl.1.text.as_bytes());
+                }
+            }
             Event::InlineHtml(t) if dialect.html_as_text => {
                 let (range, t) = match b.past_active(&range) {
-                    None => continue,
+                    None => return,
                     Some(0) => (range, &*t),
                     Some(cut) => (range.start + cut..range.end, &t[cut..]),
                 };
                 if b.code.is_none() {
-                    push_inline_html(&mut b, src, t, range, dialect.hard_breaks);
+                    push_inline_html(b, src, t, range, dialect.hard_breaks);
                 }
             }
-            Event::Html(ref t) if dialect.details && b.code.is_none() && details::handle_html(&mut b, t) => {}
+            Event::Html(ref t) if dialect.details && b.code.is_none() && details::handle_html(b, t) => {}
             Event::Html(t) if dialect.html_as_text => {
                 if b.code.is_none() {
                     let inl = b.inline();
                     push_html_text(src, &mut inl.1.text, &mut inl.3, &t, range, '\n');
+                }
+            }
+            Event::FootnoteReference(label) if dialect.footnotes && b.code.is_none() => {
+                if let Some(num) = footnotes.and_then(|nums| nums.get(&label)) {
+                    if let Some(buf) = b.in_summary.as_mut() {
+                        footnote::push_superscript(buf, num);
+                    } else {
+                        let inl = b.inline();
+                        let start = inl.1.text.len();
+                        footnote::push_superscript(&mut inl.1.text, num);
+                        inl.3.push_raw(range, start..inl.1.text.len());
+                    }
+                } else if let Some(raw) = src.get(range.clone()) {
+                    push_plain_inline_text(b, src, raw, range);
                 }
             }
             Event::Code(t) => {
@@ -465,7 +506,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 let inl = b.inline();
                 // The line after an image starts the paragraph that follows it.
                 if inl.1.text.is_empty() {
-                    continue;
+                    return;
                 }
                 let start = inl.1.text.len();
                 inl.1.text.push(' ');
@@ -475,7 +516,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 let inl = b.inline();
                 // The line after an image starts the paragraph that follows it.
                 if matches!(ev, Event::SoftBreak) && inl.1.text.is_empty() {
-                    continue;
+                    return;
                 }
                 let start = inl.1.text.len();
                 inl.1.text.push('\n');
@@ -493,32 +534,149 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             _ => {}
         }
     }
-    if let Some(SkipMode::SiblingLists { start, .. } | SkipMode::ExtraQuotes { start, .. }) = skip.take() {
-        b.emit_deep_tail(src, start..src.len());
-    }
-    b.flush_inline();
-    if let Some((text, fence, map, verbatim)) = b.code.take() {
-        b.push_code(text, fence, map, true, verbatim);
-    }
-    // Unwind containers left open by a partial stream.
-    details::finish_summary(&mut b);
-    while b.stack.len() > 1 {
-        if let Some((Container::Quote(QuoteMeta::Details(d)), _, _)) = b.stack.last_mut() {
-            d.unclosed = true;
+
+    fn finish_to_depth(&mut self, base_depth: usize, end: usize) {
+        if let Some(SkipMode::SiblingLists { start, .. } | SkipMode::ExtraQuotes { start, .. }) = self.skip.take() {
+            self.b.emit_deep_tail(self.src, start..end);
         }
-        b.pop_container();
+        self.b.flush_inline();
+        if let Some((text, fence, map, verbatim)) = self.b.code.take() {
+            self.b.push_code(text, fence, map, true, verbatim);
+        }
+        // Unwind containers left open by a partial stream.
+        details::finish_summary(self.b);
+        while self.b.stack.len() > base_depth {
+            if let Some((Container::Quote(QuoteMeta::Details(d)), _, _)) = self.b.stack.last_mut() {
+                d.unclosed = true;
+            }
+            self.b.pop_container();
+        }
+    }
+}
+
+fn append_footnotes(
+    b: &mut Builder,
+    math: &mut math::Math,
+    src: &str,
+    parse_src: &str,
+    dialect: Dialect,
+    plan: footnote::FootnotePlan<'_>,
+) {
+    let last_body_start = b.block_starts.last().copied().unwrap_or(0);
+    let footer_start = plan.footer_start(last_body_start, src.len());
+    let footnote::FootnotePlan { ordered, numbers, orig_tail, .. } = plan;
+    b.quote_slots.clear();
+    b.list_slots.clear();
+    b.skip_cell = false;
+    b.past_bound_items = 0;
+    b.drop_active();
+    b.root_start = footer_start;
+    b.push(Block::Rule, BlockMap::None);
+    b.list_slots.push(ListSlot::Nested);
+    b.stack.push((
+        Container::List {
+            ordered: true,
+            start: 1,
+            items: Vec::with_capacity(ordered.len()),
+            item_maps: Vec::with_capacity(ordered.len()),
+        },
+        Vec::new(),
+        Vec::new(),
+    ));
+    for def in ordered {
+        let idx = b.tasks.len();
+        b.tasks.push(None);
+        b.stack.push((Container::Item(idx), Vec::new(), Vec::new()));
+        let base_depth = b.stack.len();
+        {
+            let mut walk = Walk::new(b, math, src, parse_src, dialect, Some(&numbers));
+            for (ev, range) in def.events {
+                walk.step(ev, range, false);
+            }
+            walk.finish_to_depth(base_depth, def.end);
+        }
+        b.quote_slots.clear();
+        b.list_slots.truncate(1);
+        b.skip_cell = false;
+        b.past_bound_items = 0;
+        b.drop_active();
+        if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
+            b.pop_container();
+        }
+    }
+    b.list_slots.pop();
+    b.root_start = footer_start;
+    b.pop_container();
+    b.cuts.clear();
+    b.tail = orig_tail;
+}
+
+/// [`parse_doc_with`], what the source ends inside, and whether `rune-markdown` registered any
+/// link reference definition (or footnote definition, when `dialect.footnotes` is enabled).
+pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, bool) {
+    #[cfg(test)]
+    PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
+    let mut b = Builder::new(dialect.autolink, dialect.autolink_code);
+    let mut opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    if dialect.alerts { opts |= Options::ENABLE_ALERTS; }
+    if dialect.footnotes { opts |= Options::ENABLE_FOOTNOTES; }
+    let (parse_src, mut math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
+    let parse_src: &str = &parse_src;
+    let parser = parser_ext(parse_src, opts);
+    let mut has_ref_def = parser.reference_definitions().iter().next().is_some();
+    let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
+    let mut footnote_plan = None;
+    if dialect.footnotes && footnote::may_have_footnote_def(parse_src) {
+        let mut raw = Vec::new();
+        while let Some((ev, range)) = events.next() {
+            raw.push((ev, range, events.made()));
+        }
+        match footnote::plan_events(src, raw) {
+            footnote::Planned::Plain(raw) => {
+                let mut walk = Walk::new(&mut b, &mut math, src, parse_src, dialect, None);
+                for (ev, range, made) in raw {
+                    walk.step(ev, range, made);
+                }
+                walk.finish_to_depth(1, src.len());
+            }
+            footnote::Planned::Footnotes(mut plan) => {
+                let body = std::mem::take(&mut plan.body);
+                {
+                    let mut walk = Walk::new(&mut b, &mut math, src, parse_src, dialect, Some(&plan.numbers));
+                    for (ev, range) in body {
+                        walk.step(ev, range, false);
+                    }
+                    walk.finish_to_depth(1, src.len());
+                }
+                footnote_plan = Some(plan);
+            }
+        }
+    } else {
+        let mut walk = Walk::new(&mut b, &mut math, src, parse_src, dialect, None);
+        while let Some((ev, range)) = events.next() {
+            let made = events.made();
+            walk.step(ev, range, made);
+        }
+        walk.finish_to_depth(1, src.len());
     }
     if dialect.details && b.next_details > 0 {
         b.cuts.clear();
     }
     let last_para = b.last_root_para.take();
-    let (_, mut blocks, mut maps) = b.stack.pop().unwrap();
-    if let (Some(Block::Para(_)), Some(range)) = (blocks.last(), last_para)
+    if let Some(range) = last_para
+        && let Some((_, root_blocks, root_maps)) = b.stack.first_mut()
+        && matches!(root_blocks.last(), Some(Block::Para(_)))
         && let Some((t, map)) = pending_table(&src[range.start..], range.start, dialect)
+        && let (Some(last_b), Some(last_m)) = (root_blocks.last_mut(), root_maps.last_mut())
     {
-        *blocks.last_mut().unwrap() = Block::Table(t);
-        *maps.last_mut().unwrap() = map;
+        *last_b = Block::Table(t);
+        *last_m = map;
     }
+    if let Some(plan) = footnote_plan {
+        append_footnotes(&mut b, &mut math, src, parse_src, dialect, plan);
+        has_ref_def = true;
+    }
+    let (_, blocks, maps) = b.stack.pop().unwrap();
     ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail, has_ref_def)
 }
 
@@ -541,11 +699,40 @@ pub(super) fn has_ordered_list(blocks: &[Block]) -> bool {
 pub(super) fn written_list_numbers(src: &str, dialect: Dialect) -> Vec<Option<u64>> {
     let mut opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     if dialect.alerts { opts |= Options::ENABLE_ALERTS; }
+    if dialect.footnotes { opts |= Options::ENABLE_FOOTNOTES; }
     let (parse_src, _math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
     let parse_src: &str = &parse_src;
     let parser = parser_ext(parse_src, opts);
-    let events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
+    let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
     let mut out = Vec::new();
+    if dialect.footnotes && footnote::may_have_footnote_def(parse_src) {
+        let mut raw = Vec::new();
+        while let Some((ev, range)) = events.next() {
+            raw.push((ev, range, events.made()));
+        }
+        match footnote::plan_events(src, raw) {
+            footnote::Planned::Plain(raw) => {
+                collect_written_list_numbers(parse_src, raw.into_iter().map(|(ev, r, _)| (ev, r)), &mut out);
+            }
+            footnote::Planned::Footnotes(plan) => {
+                collect_written_list_numbers(parse_src, plan.body.into_iter(), &mut out);
+                for def in plan.ordered {
+                    out.push(None);
+                    collect_written_list_numbers(parse_src, def.events.into_iter(), &mut out);
+                }
+            }
+        }
+    } else {
+        collect_written_list_numbers(parse_src, events, &mut out);
+    }
+    out
+}
+
+fn collect_written_list_numbers<'a>(
+    parse_src: &str,
+    events: impl Iterator<Item = (Event<'a>, Range<usize>)>,
+    out: &mut Vec<Option<u64>>,
+) {
     let mut list_ordered: Vec<bool> = Vec::new();
     for (ev, range) in events {
         match ev {
@@ -564,7 +751,6 @@ pub(super) fn written_list_numbers(src: &str, dialect: Dialect) -> Vec<Option<u6
             _ => {}
         }
     }
-    out
 }
 
 fn parse_written_list_number(src: &str, at: usize) -> Option<u64> {
