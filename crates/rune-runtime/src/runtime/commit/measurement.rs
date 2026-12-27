@@ -189,6 +189,9 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub delta: types::CommitDelta,
     #[doc(hidden)] pub undo: types::CommitUndo,
     #[doc(hidden)] pub committing: bool,
+    /// True when `take_or_alloc_layout` rehydrated an empty `LayoutEngine` (after `release_hidden`)
+    /// to match `self.tree`'s existing stable slots; aborts restore an empty `LayoutEngine`.
+    #[doc(hidden)] pub rehydrated_layout: bool,
     #[doc(hidden)] pub layout: &'a mut LayoutEngine,
     #[doc(hidden)] pub spare_layout: &'a mut Option<LayoutEngine>,
     #[doc(hidden)] pub memo: &'a mut crate::memo::MemoCache,
@@ -308,7 +311,11 @@ impl Measurement<'_> {
     #[inline]
     pub(super) fn take_or_alloc_layout(&mut self) -> LayoutEngine {
         if self.committing {
-            return std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+            let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+            if taffy.slot_len() == 0 && !self.tree.is_empty() {
+                self.rehydrate_layout_from_tree(&mut taffy);
+            }
+            return taffy;
         }
         let cap = self.tree.slot_cap().max(32);
         match self.spare_layout.take() {
@@ -319,6 +326,28 @@ impl Measurement<'_> {
             }
             None => LayoutEngine::with_capacity(cap),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rehydrate_layout_from_tree(&mut self, taffy: &mut LayoutEngine) {
+        debug_assert_eq!(self.tree.parked_count(), 0);
+        let slot_cap = self.tree.slot_cap();
+        let tree = &*self.tree;
+        taffy.rehydrate_slots(slot_cap, |s| {
+            if !tree.is_alive(s) {
+                rune_layout::RehydrateSlot::Free
+            } else {
+                let n = tree.node(s);
+                debug_assert_eq!(n.taffy, SlotId(s as u32));
+                if n.geom_flags.is_exiting() {
+                    rune_layout::RehydrateSlot::Exiting(n.id.0)
+                } else {
+                    rune_layout::RehydrateSlot::Mounted(n.id.0)
+                }
+            }
+        });
+        self.rehydrated_layout = true;
     }
 
     /// Removes unvisited slots staged by `taffy.stage_unvisited_retire()` (detaching any exiting
@@ -548,7 +577,11 @@ impl CommitState {
             self.retained.note_fallback(retained_reason);
         }
         if measured.owns_layout {
-            self.layout = measured.layout;
+            self.layout = if measured.rehydrated_layout {
+                LayoutEngine::with_capacity(0)
+            } else {
+                measured.layout
+            };
         } else {
             measured.layout.clear();
             self.spare_layout = Some(measured.layout);

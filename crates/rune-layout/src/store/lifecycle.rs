@@ -15,6 +15,19 @@ use super::{
     is_valid_node_idx,
 };
 
+/// Initial slot state passed to [`LayoutStore::rehydrate_slots`] when rebuilding an empty store
+/// to match an already-populated stable-`SlotId` tree (e.g. first commit after `release_hidden`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RehydrateSlot {
+    /// Unowned dead slot (added to the free list).
+    Free,
+    /// Present node that was live before `LayoutStore` was released (`STATE_MOUNTED` + `MUTATED_BIT`).
+    Mounted(u64),
+    /// Exiting node still alive in `TreeState` (`STATE_EXITING`).
+    Exiting(u64),
+}
+
 impl LayoutStore {
     /// Total length of the parallel SoA slot arrays (including live, detached, and free slots).
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -713,6 +726,75 @@ impl LayoutStore {
         self.prev_live = 0;
         self.visited_existing = 0;
         self.phase = CommitPhase::BetweenCommits;
+        self.debug_assert_soa_len();
+    }
+
+    /// Rebuilds slot indices, key bindings, `mounted_bits`, `exiting_count`, and the free list on
+    /// an empty store so the next commit allocates and retires against an existing stable-`SlotId`
+    /// tree (such as after `RuntimeCore::release_hidden` replaced `LayoutStore` with capacity 0).
+    ///
+    /// Rehydrated mounted slots start with `MUTATED_BIT` and empty caches so `can_reuse` returns
+    /// `false` and `sync_node` always re-syncs their style, children, and layout boxes.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)]
+    pub fn rehydrate_slots(
+        &mut self,
+        slot_len: usize,
+        mut slot_at: impl FnMut(usize) -> RehydrateSlot,
+    ) {
+        debug_assert!(self.meta.is_empty(), "rehydrate_slots requires an empty LayoutStore");
+        debug_assert_eq!(self.phase, CommitPhase::BetweenCommits);
+        if slot_len == 0 || !self.meta.is_empty() {
+            return;
+        }
+        self.reserve(slot_len);
+        self.mounted_bits.resize(slot_len.div_ceil(64), 0);
+        for idx in 0..slot_len {
+            let s = idx as u32;
+            debug_assert!(is_valid_node_idx(s));
+            self.styles.push(LayoutStyle::default());
+            self.caches.push(CompactCache::new());
+            self.boxes.push(BoxLayout::ZERO);
+            self.leaf_hashes.push(0);
+            self.cache_overflow.push(NO_OVERFLOW);
+            self.born_commit.push(0);
+            self.parents.push(UNMOUNTED);
+            match slot_at(idx) {
+                RehydrateSlot::Free => {
+                    self.meta.push(SlotMeta::EMPTY);
+                    self.slot_state.push(STATE_UNMOUNTED);
+                    self.slot_keys.push(0);
+                    self.free.push(s);
+                }
+                RehydrateSlot::Mounted(key) => {
+                    self.meta.push(SlotMeta {
+                        child_start: 0,
+                        len_and_flags: MUTATED_BIT | DEFAULT_STYLE_FLAGS,
+                    });
+                    self.slot_state.push(STATE_MOUNTED);
+                    self.mounted_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    self.slot_keys.push(key);
+                    self.mutated_slots.push(s);
+                    self.key_insert(key, s);
+                    if key == 0 {
+                        self.zero_key_slot = Some(s);
+                    }
+                }
+                RehydrateSlot::Exiting(key) => {
+                    self.meta.push(SlotMeta::EMPTY);
+                    self.slot_state.push(STATE_EXITING);
+                    self.exiting_count += 1;
+                    self.slot_keys.push(key);
+                    self.key_insert(key, s);
+                    if key == 0 {
+                        self.zero_key_slot = Some(s);
+                    }
+                }
+            }
+        }
+        self.free.reverse();
+        self.committed_free_len = self.free.len();
         self.debug_assert_soa_len();
     }
 }

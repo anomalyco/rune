@@ -303,6 +303,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
+            rehydrated_layout: false,
             delta: self.delta,
             undo: self.undo,
             commit_phase,
