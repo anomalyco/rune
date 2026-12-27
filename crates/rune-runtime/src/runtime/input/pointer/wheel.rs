@@ -620,6 +620,9 @@ impl RuntimeCore {
         let was = self.scroll.trackpad_momentum();
         self.scroll.set_trackpad_momentum(on);
         self.scroll.physics.set_trackpad_disabled(!on);
+        if !on {
+            self.scroll.web_wheel_phase.reset();
+        }
         if !on && (was || self.scroll.trackpad_state().is_active()) {
             self.cancel_trackpad_pan_clamped();
         }

@@ -593,6 +593,7 @@ impl RuntimeCore {
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.
     #[doc(hidden)] pub fn wheel_lost(&mut self) {
+        self.scroll.web_wheel_phase.reset();
         let pending = self.wheel_pending();
         self.scroll.wheel_lost(pending);
         self.finish_phased_wheel_snaps();

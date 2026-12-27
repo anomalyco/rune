@@ -128,6 +128,7 @@ impl RuntimeCore {
             wheel_line,
             trackpad_momentum,
             scroll_physics,
+            web_trackpad_bounce,
             test_id_attribute,
             dev_stats,
             scene_setup,
@@ -170,6 +171,7 @@ impl RuntimeCore {
             self.set_trackpad_momentum(on);
         }
         self.set_scroll_physics(scroll_physics);
+        self.scroll.web_wheel_phase.set_requested(web_trackpad_bounce);
         self.host.test_id_attribute = test_id_attribute;
         self.host.set_app_stats(dev_stats);
         if let Some(setup) = scene_setup {

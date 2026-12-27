@@ -79,6 +79,7 @@ impl RuntimeCore {
         self.fire_mouse_long_press();
         self.fire_keymap_timeout();
         self.fire_paste_timeout();
+        self.fire_web_wheel_phase_timeout();
         let (wake, spell_marked) =
             hooks::spell_pause_tick(&mut self.edit.spell_watch, self.clock);
         if let Some(at) = wake

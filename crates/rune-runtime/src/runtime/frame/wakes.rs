@@ -551,6 +551,7 @@ impl RuntimeCore {
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
             .chain(self.edit.paste_queue.pending_deadline())
+            .chain(self.scroll.web_wheel_phase.deadline())
             .chain(self.covered_a11y_deadline())
             .min_by(f64::total_cmp)
     }

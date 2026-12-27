@@ -39,6 +39,8 @@ pub mod runtime {
         mod overscroll_tests;
         #[path = "scroll/physics_tests.rs"]
         mod physics_tests;
+        #[path = "scroll/web_phase_tests.rs"]
+        mod web_phase_tests;
         #[path = "scroll/mouse_drag_tests.rs"]
         mod mouse_drag_tests;
         #[path = "scroll/touch_bounce_tests.rs"]

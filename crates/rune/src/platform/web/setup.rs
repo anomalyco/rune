@@ -470,6 +470,10 @@ impl Browser {
                 preserve_host_focus: self.preserve_host_focus,
             },
         );
+        app.rt_mut().apply_web_trackpad_bounce(
+            !self.embedded && !fit_height && !document,
+            input.is_mac,
+        );
         let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
         let nv_proxy = self.proxy.clone();
         native_views.set_wake(std::rc::Rc::new(move || {
