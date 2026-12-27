@@ -934,13 +934,16 @@ class RuneMediaPlayer private constructor(
                         audioPlaying = false
                     }
                     // Finalize EOS under stateLock so a seek/restart queued since this round
-                    // began is never overwritten by the old stream end.
+                    // began is never overwritten by the old stream end. Clear targetRate to match
+                    // Rust's zeroed rate on EOS so a subsequent paused seek stays silent until an
+                    // explicit setRate(> 0) or restart().
                     val overtaken = stateLock.withLock {
                         val waiting = pendingSeekUs >= 0L || pendingRestart
                         if (!waiting) {
                             if (durationUs > 0L) {
                                 positionUs = durationUs
                             }
+                            targetRate = 0f
                             seeking = false
                             ended = true
                         }
