@@ -194,7 +194,9 @@ fn linux_mock_unix_listener_speech_dispatcher_round_trip() {
     let engine = SpeechEngine::new(None, move |sink| {
         LinuxBackend::with_endpoint(SsipEndpoint::Unix(sock_str), sink)
     });
+    assert!(!engine.voices_loaded());
     assert!(engine.is_available());
+    assert!(engine.voices_loaded());
     let voices = engine.voices();
     assert_eq!(voices.len(), 1);
     assert_eq!(voices[0].id, "MockVoice");

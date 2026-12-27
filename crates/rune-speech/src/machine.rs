@@ -22,6 +22,9 @@ pub(crate) const MAX_EVENTS: usize = 256;
 pub(crate) trait SpeechBackend: Send + Sync {
     fn is_available(&self) -> bool;
     fn voices(&self) -> Arc<[SpeechVoice]>;
+    fn voices_loaded(&self) -> bool {
+        true
+    }
     fn refresh_voices(&self);
     fn speak_utterance(
         &self,
@@ -214,6 +217,10 @@ impl SpeechEngine {
 
     pub(crate) fn voices(&self) -> Arc<[SpeechVoice]> {
         self.backend().map_or_else(|| Arc::from([]), |b| b.voices())
+    }
+
+    pub(crate) fn voices_loaded(&self) -> bool {
+        self.backend().is_some_and(|b| b.voices_loaded())
     }
 
     pub(crate) fn refresh_voices(&self) {
