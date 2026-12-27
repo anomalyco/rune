@@ -11,8 +11,9 @@ use crate::store::{SlotId, SlotMeta};
 use crate::style::LayoutStyle;
 use crate::types::{AlignSelf, BoxGenerationMode, GridAutoFlow};
 
+use super::occupancy::Occupancy;
+
 const MAX_GRID_TRACKS_I32: i32 = MAX_GRID_TRACKS as i32;
-const MAX_OCC_WORDS: usize = (MAX_GRID_TRACKS * MAX_GRID_TRACKS).div_ceil(64);
 
 /// Borrowed or lazily repeated explicit track sequence for one grid axis (zero heap allocation).
 #[derive(Clone, Copy)]
@@ -173,230 +174,6 @@ fn span_of(p: Line<GridPlacement>) -> usize {
             usize::from(n).clamp(1, MAX_GRID_TRACKS)
         }
         _ => 1,
-    }
-}
-
-/// Dynamic 2D occupancy grid stored in `scratch.grid_occ` (`primary` = row when row-flow, col when col-flow).
-pub(crate) struct Occupancy<'a> {
-    bits: &'a mut Vec<u64>,
-    stride: usize,
-    rows: usize,
-}
-
-fn reserve_occ_words(bits: &mut Vec<u64>, words: usize) {
-    let cap = bits.capacity();
-    if words > cap {
-        let target = words.max(cap.saturating_mul(2)).min(MAX_OCC_WORDS);
-        bits.reserve_exact(target - bits.len());
-    }
-}
-
-/// Returns `(w0, w1, first_mask, last_mask)` for `start..end` (`start < end <= bits.len() * 64`).
-/// Shift counts remain in `0..=63`.
-#[inline]
-fn range_masks(start: usize, end: usize) -> (usize, usize, u64, u64) {
-    let last = end - 1;
-    (start >> 6, last >> 6, !0u64 << (start & 63), !0u64 >> (63 - (last & 63)))
-}
-
-#[inline]
-fn range_is_clear(bits: &[u64], start: usize, end: usize) -> bool {
-    let (w0, w1, first, last) = range_masks(start, end);
-    if w0 == w1 {
-        return (bits[w0] & first & last) == 0;
-    }
-    (bits[w0] & first) == 0 && (bits[w1] & last) == 0 && bits[w0 + 1..w1].iter().all(|&w| w == 0)
-}
-
-#[inline]
-fn range_set(bits: &mut [u64], start: usize, end: usize) {
-    let (w0, w1, first, last) = range_masks(start, end);
-    if w0 == w1 {
-        bits[w0] |= first & last;
-        return;
-    }
-    bits[w0] |= first;
-    bits[w0 + 1..w1].fill(!0u64);
-    bits[w1] |= last;
-}
-
-#[inline]
-fn range_is_full(bits: &[u64], start: usize, end: usize) -> bool {
-    let (w0, w1, first, last) = range_masks(start, end);
-    if w0 == w1 {
-        let mask = first & last;
-        return (bits[w0] & mask) == mask;
-    }
-    // Check the trailing word first so left-to-right fills reject in one word until complete.
-    (bits[w1] & last) == last
-        && (bits[w0] & first) == first
-        && bits[w0 + 1..w1].iter().all(|&w| w == !0u64)
-}
-
-impl<'a> Occupancy<'a> {
-    pub(crate) fn new(bits: &'a mut Vec<u64>, cols: usize, rows: usize) -> Self {
-        bits.clear();
-        let stride = cols.clamp(1, MAX_GRID_TRACKS);
-        let rows = rows.min(MAX_GRID_TRACKS);
-        let words = stride.saturating_mul(rows).div_ceil(64);
-        if bits.capacity() > MAX_OCC_WORDS {
-            *bits = Vec::new();
-        }
-        reserve_occ_words(bits, words);
-        bits.resize(words, 0);
-        Self { bits, stride, rows }
-    }
-
-    pub(crate) fn ensure(&mut self, need_cols: usize, need_rows: usize) {
-        let (need_cols, need_rows) = (need_cols.min(MAX_GRID_TRACKS), need_rows.min(MAX_GRID_TRACKS));
-        if need_cols > self.stride {
-            let (old_stride, old_rows) = (self.stride, self.rows);
-            let new_stride = need_cols.max(old_stride.saturating_mul(2)).min(MAX_GRID_TRACKS);
-            let new_rows = old_rows.max(need_rows);
-            let new_words = new_stride.saturating_mul(new_rows).div_ceil(64);
-            debug_assert!(new_stride > old_stride);
-            if new_words > self.bits.len() {
-                reserve_occ_words(self.bits, new_words);
-                self.bits.resize(new_words, 0);
-            }
-            // Row 0 keeps identical indices; for `r >= 1`, `ni > oi`, so clearing each masked word
-            // and scattering set bits in reverse word and bit order preserves unread source bits.
-            if old_rows > 1 {
-                let (w0, w1, first, last) = range_masks(old_stride, old_rows * old_stride);
-                let delta = new_stride - old_stride;
-                for w in (w0..=w1).rev() {
-                    let mut mask = if w == w0 { first } else { !0u64 };
-                    if w == w1 { mask &= last; }
-                    let mut word = self.bits[w] & mask;
-                    if word == 0 { continue; }
-                    self.bits[w] &= !word;
-                    while word != 0 {
-                        let bit = 63 - word.leading_zeros() as usize;
-                        word &= !(1u64 << bit);
-                        let oi = (w << 6) + bit;
-                        let ni = oi + (oi / old_stride) * delta;
-                        self.bits[ni >> 6] |= 1u64 << (ni & 63);
-                    }
-                }
-            }
-            (self.stride, self.rows) = (new_stride, new_rows);
-        } else if need_rows > self.rows {
-            self.rows = need_rows;
-            let words = self.stride.saturating_mul(self.rows).div_ceil(64);
-            if words > self.bits.len() {
-                reserve_occ_words(self.bits, words);
-                self.bits.resize(words, 0);
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_free(&self, c0: usize, c1: usize, r0: usize, r1: usize) -> bool {
-        let (c_end, r_end) = (c1.min(self.stride), r1.min(self.rows));
-        c0 >= c_end
-            || r0 >= r_end
-            || (r0..r_end)
-                .all(|r| range_is_clear(self.bits, r * self.stride + c0, r * self.stride + c_end))
-    }
-
-    #[inline]
-    pub(crate) fn mark(&mut self, c0: usize, c1: usize, r0: usize, r1: usize) {
-        if c0 >= c1 || r0 >= r1 {
-            return;
-        }
-        self.ensure(c1, r1);
-        let (c_end, r_end) = (c1.min(self.stride), r1.min(self.rows));
-        if c0 < c_end {
-            for r in r0..r_end {
-                range_set(self.bits, r * self.stride + c0, r * self.stride + c_end);
-            }
-        }
-    }
-
-    /// Smallest free column in `start_c..limit_c` for row `r` (or `limit_c` if all are occupied;
-    /// `start_c` when `r >= self.rows` or `start_c >= self.stride` and `start_c < limit_c`).
-    #[inline]
-    fn next_free_in_row(&self, r: usize, start_c: usize, limit_c: usize) -> usize {
-        if start_c >= limit_c || r >= self.rows || start_c >= self.stride {
-            return start_c.min(limit_c);
-        }
-        let base = r * self.stride;
-        let (start, end) = (base + start_c, base + limit_c.min(self.stride));
-        let (mut w, end_w, mut mask) = (start >> 6, (end - 1) >> 6, !0u64 << (start & 63));
-        while w <= end_w {
-            let free = (!self.bits[w]) & mask;
-            if free != 0 {
-                return ((w << 6) + free.trailing_zeros() as usize).min(end) - base;
-            }
-            w += 1;
-            mask = !0u64;
-        }
-        end - base
-    }
-
-    #[inline]
-    fn find_free_col(&self, mut c: usize, max_c: usize, sp_c: usize, r0: usize, r1: usize) -> usize {
-        while c < max_c {
-            c = self.next_free_in_row(r0, c, max_c);
-            if c >= max_c || (sp_c == 1 && r1 == r0 + 1) || self.is_free(c, c + sp_c, r0, r1) {
-                break;
-            }
-            c += 1;
-        }
-        c
-    }
-
-    #[inline]
-    fn is_row_full(&self, r: usize, limit_c: usize) -> bool {
-        limit_c == 0
-            || (r < self.rows
-                && limit_c <= self.stride
-                && range_is_full(self.bits, r * self.stride, r * self.stride + limit_c))
-    }
-
-    /// Advances `col_first_free` after marking `(cols, rows)`; skips `r0 > col_first_free[c]`
-    /// so interior holes left by multi-track spans remain reachable.
-    #[inline]
-    fn advance_col_free(&self, cf: &mut Vec<usize>, cols: (usize, usize), rows: (usize, usize)) {
-        let (c0, c_end) = (cols.0, cols.1.min(self.stride));
-        let (r0, r_end) = (rows.0, rows.1.min(self.rows));
-        if c0 >= c_end || r0 >= r_end { return; }
-        if r0 == 0 && cf.len() < c_end { cf.resize(c_end, 0); }
-        for c in c0..c_end.min(cf.len()) {
-            if r0 > cf[c] { continue; }
-            let mut r = cf[c].max(r_end);
-            let mut idx = r * self.stride + c;
-            while r < self.rows && (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
-                (r, idx) = (r + 1, idx + self.stride);
-            }
-            cf[c] = r;
-        }
-    }
-
-    #[inline]
-    fn sync_open(&self, cur: &mut usize, lim: &mut usize, target: usize, span: (usize, usize), cf: Option<&[usize]>) {
-        if target > *lim { (*cur, *lim) = (0, target); }
-        let pos = *cur;
-        if !(span.0..span.1).contains(&pos) { return; }
-        let cap = if cf.is_some() { self.stride } else { self.rows };
-        while *cur < cap && cf.map_or_else(|| self.is_row_full(*cur, *lim), |s| s.get(*cur).copied().unwrap_or(0) >= *lim) {
-            *cur += 1;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stride(&self) -> usize {
-        self.stride
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rows(&self) -> usize {
-        self.rows
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bits(&self) -> &[u64] {
-        self.bits
     }
 }
 
@@ -613,10 +390,12 @@ pub(super) fn collect_and_place(
     let (mut cur_r, mut cur_c) = (0usize, 0usize);
     let (mut first_open_row, mut row_limit) = (0usize, totals.0);
     let (mut first_open_col, mut col_limit) = (0usize, totals.1);
+    // Monotonic `(sp_c, sp_r, minor_limit, placed_col)` lower bound for repeated dense column spans.
+    let mut last_dense_col = (0usize, 0usize, 0usize, 0usize);
     if is_dense && is_row {
-        occ.sync_open(&mut first_open_row, &mut row_limit, totals.0, (0, occ.rows), None);
+        occ.sync_open(&mut first_open_row, &mut row_limit, totals.0, (0, occ.row_count()), None);
     } else if is_dense {
-        occ.sync_open(&mut first_open_col, &mut col_limit, totals.1, (0, occ.stride), Some(cursors.as_slice()));
+        occ.sync_open(&mut first_open_col, &mut col_limit, totals.1, (0, occ.col_stride()), Some(cursors.as_slice()));
     }
     for k in 0..items.len() {
         if items[k].col_start != u16::MAX {
@@ -682,7 +461,14 @@ pub(super) fn collect_and_place(
                 cur_r = r1;
             } else {
                 if is_dense {
-                    (cur_r, cur_c) = (0, if minor_limit <= col_limit { first_open_col } else { 0 });
+                    let mut start_c = if minor_limit <= col_limit { first_open_col } else { 0 };
+                    if last_dense_col.2 == minor_limit
+                        && sp_c >= last_dense_col.0
+                        && sp_r >= last_dense_col.1
+                    {
+                        start_c = start_c.max(last_dense_col.3);
+                    }
+                    (cur_r, cur_c) = (0, start_c);
                 }
                 let max_r_start = minor_limit - sp_r;
                 loop {
@@ -693,14 +479,33 @@ pub(super) fn collect_and_place(
                         (cur_c, cur_r) = (max_c_pos, 0);
                         break;
                     }
+                    if max_r_start == 0 && sp_r >= occ.row_count() {
+                        cur_c = occ.next_empty_col(cur_c, max_c_pos + 1);
+                        if cur_c > max_c_pos {
+                            (cur_c, cur_r) = (max_c_pos, 0);
+                            break;
+                        }
+                        if sp_c == 1 || occ.is_free(cur_c, cur_c + sp_c, 0, sp_r) {
+                            break;
+                        }
+                        cur_c += 1;
+                        continue;
+                    }
                     if is_dense && cur_r == 0 {
                         cur_r = col_floor(cursors, cur_c, cur_c + sp_c);
                         if cur_r > max_r_start { continue; }
                     }
-                    if (is_dense && sp_c == 1 && sp_r == 1) || occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
+                    if is_dense && sp_c == 1 && sp_r == 1 {
                         break;
                     }
-                    cur_r += 1;
+                    if let Some(hit_r) = occ.last_occupied_row(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
+                        cur_r = hit_r + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if is_dense {
+                    last_dense_col = (sp_c, sp_r, minor_limit, cur_c);
                 }
                 place_item(&mut occ, cursors, is_dense, &mut items[k], &mut totals, (cur_c, cur_c + sp_c), (cur_r, cur_r + sp_r));
                 cur_r += sp_r;
@@ -978,6 +783,32 @@ mod tests {
             ),
             [(0, 1, 1, 2), (0, 1, 2, 4), (0, 1, 4, 5)],
         );
+    }
+
+    #[test]
+    fn column_dense_skips_bottom_blocked_columns_and_backfills_holes() {
+        let auto = Line::new(GridPlacement::Auto, GridPlacement::Auto);
+        let c = |a: i16, b: i16| Line::new(line(a), line(b));
+        let r_span = |n: u16| Line::new(GridPlacement::Auto, span(n));
+        let t = 68u16;
+        let mut specs = Vec::new();
+        for col in 0..(t - 1) {
+            specs.push((c(col as i16 + 1, col as i16 + 2), c(t as i16, t as i16 + 1)));
+        }
+        // Full-height spans must skip every bottom-blocked column (crossing a 64-bit word edge).
+        for _ in 0..4 {
+            specs.push((auto, r_span(t)));
+        }
+        // A 1x1 item and a (t - 1)-tall item still backfill the open tops of columns 0 and 1.
+        specs.push((auto, auto));
+        specs.push((auto, r_span(t - 1)));
+        let placed = place_grid(1, t as usize, GridAutoFlow::ColumnDense, &specs);
+        let base = (t - 1) as usize;
+        for i in 0..4u16 {
+            assert_eq!(placed[base + i as usize], (t - 1 + i, t + i, 0, t));
+        }
+        assert_eq!(placed[base + 4], (0, 1, 0, 1));
+        assert_eq!(placed[base + 5], (1, 2, 0, t - 1));
     }
 
     #[test]

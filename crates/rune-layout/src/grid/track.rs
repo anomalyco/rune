@@ -1,21 +1,34 @@
 //! Iterative CSS Grid §11 track sizing algorithm (`Fixed`, `Percent`, `Auto`, `MinContent`,
-//! `MaxContent`, `FitContent`, `Fr`, multi-span intrinsic distribution, `auto-fit` collapse,
-//! and track alignment).
+//! `MaxContent`, `FitContent`, `Fr`, and multi-span intrinsic distribution).
 
 use crate::geom::{AbstractAxis, AvailableSpace, Size};
 use crate::length::{CompactLength, MAX_GRID_TRACKS};
-use crate::scratch::{
-    GridItemState, GridTrackState, apply_alignment_fallback, compute_alignment_offset,
-};
+use crate::scratch::{GridTrackState, SolverScratch};
 use crate::solver::LayoutSolver;
-use crate::types::{AlignContent, AlignContentKeyword};
+use crate::types::AlignContent;
 
+pub(super) use super::finalize::align_tracks;
+use super::finalize::{
+    collapse_empty_auto_fit, expand_flexible_tracks, maximize_tracks, stretch_auto_tracks,
+};
 use super::measure::{MeasureKind, MeasureRequest, ensure_measured, span_other_size};
+use super::occupancy::range_is_clear;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackStage {
     Init,
-    Intrinsic { span: u16, substep: u8, flex_phase: bool, cursor: u32 },
+    Intrinsic {
+        order_base: u32,
+        order_end: u32,
+        group_start: u32,
+        group_end: u32,
+        cursor: u32,
+        substep: u8,
+        /// Bits `0..5`: non-flex substeps `0..=4`; bits `5..8`: flex substeps `0..=2`.
+        affected_mask: u8,
+        flex_phase: bool,
+        any_planned: bool,
+    },
     MeasureFlex { cursor: u32 },
     Finalize,
 }
@@ -39,13 +52,13 @@ fn definite_finite(raw: CompactLength, parent: Option<f32>) -> Option<f32> {
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
-fn finite_flex(t: &GridTrackState) -> f32 {
+pub(super) fn finite_flex(t: &GridTrackState) -> f32 {
     let f = t.flex_factor();
     if f.is_finite() && f > 0.0 { f } else { 0.0 }
 }
 
 fn split_tracks(
-    sc: &mut crate::scratch::SolverScratch, axis: AbstractAxis, cb: usize, ce: usize, rb: usize, re: usize,
+    sc: &mut SolverScratch, axis: AbstractAxis, cb: usize, ce: usize, rb: usize, re: usize,
 ) -> (&mut [GridTrackState], &[GridTrackState]) {
     match axis {
         AbstractAxis::Inline => (&mut sc.grid_cols[cb..ce], &sc.grid_rows[rb..re]),
@@ -112,12 +125,17 @@ pub(super) fn step_size_tracks(
                                 && (t.min.uses_percentage() || t.max.uses_percentage())))
                 });
                 *stage = if has_intrinsic {
-                    next_intrinsic_stage(&solver.store.scratch, axis, col_range, row_range, item_range, 0)
+                    build_intrinsic_stage(
+                        &mut solver.store.scratch, axis, col_range, row_range, item_range, axis_inner,
+                    )
                 } else {
                     TrackStage::MeasureFlex { cursor: ib as u32 }
                 };
             }
-            TrackStage::Intrinsic { span, substep, flex_phase, cursor } => {
+            TrackStage::Intrinsic {
+                order_base, order_end, group_start, group_end, cursor,
+                substep, affected_mask, flex_phase, any_planned,
+            } => {
                 // substep: 0=minimum->min, 1=min_content->min, 2=max_content->min, 3=min_content->max, 4=max_content->max
                 // CSS Grid §11.5: commit non-flex items by increasing span first, then all flex-spanning items together.
                 let kind = match substep {
@@ -126,19 +144,20 @@ pub(super) fn step_size_tracks(
                     _ => MeasureKind::MaxContent,
                 };
                 let updates_max = substep >= 3;
-                let mut cur = cursor as usize;
-                while cur < ie {
+                let bit = 1u8 << (if flex_phase { 5 + substep } else { substep });
+                let mut pos = if (affected_mask & bit) != 0 { cursor } else { group_end };
+                let mut planned = any_planned;
+                while pos < group_end {
+                    let cur = solver.store.scratch.grid_span_order[pos as usize].1 as usize;
                     let (item_span, c0, c1, oc0, oc1, item_is_scroll) = {
                         let it = &solver.store.scratch.grid_items[cur];
                         let (a0, a1) = it.cell_range(axis);
                         let (b0, b1) = it.cell_range(axis.other());
                         (it.span_on(axis), a0, a1, b0, b1, it.overflow.get(axis).is_scroll_container())
                     };
-                    if !flex_phase && item_span != span { cur += 1; continue; }
                     let (other_sz, spans_auto_min, any_affected, fixed_limit, full_limit) = {
                         let sc = &mut solver.store.scratch;
                         let (tracks, other_tracks) = split_tracks(sc, axis, cb, ce, rb, re);
-                        if item_spans_flex(tracks, c0, c1) != flex_phase { cur += 1; continue; }
                         let osz = span_other_size(other_tracks, oc0, oc1, use_other_base, other_inner);
                         let sam = (c0..c1).any(|c| {
                             let t = &tracks[2 * c + 1];
@@ -156,17 +175,21 @@ pub(super) fn step_size_tracks(
                         } else { (None, None) };
                         (osz, sam, affected, fix_l, full_l)
                     };
-                    if !any_affected { cur += 1; continue; }
+                    if !any_affected { pos += 1; continue; }
                     let auto_min_is_content = spans_auto_min && (item_span == 1 || !flex_phase);
                     // CSS Grid §11.5: sized-axis percentages behave as `auto` until spanned tracks are sized.
                     let area = Size::from_axes(axis, None, other_sz);
+                    let save_stage = |cursor: u32, any_planned: bool| TrackStage::Intrinsic {
+                        order_base, order_end, group_start, group_end, cursor,
+                        substep, affected_mask, flex_phase, any_planned,
+                    };
                     let contrib = if substep == 0 {
                         let min_c = match ensure_measured(
                             solver, cur, axis, kind, other_sz, area, auto_min_is_content, fixed_limit,
                         ) {
                             Ok(v) => v,
                             Err(req) => {
-                                *stage = TrackStage::Intrinsic { span, substep, flex_phase, cursor: cur as u32 };
+                                *stage = save_stage(pos, planned);
                                 return Err(req);
                             }
                         };
@@ -178,7 +201,7 @@ pub(super) fn step_size_tracks(
                             ) {
                                 Ok(v) => v,
                                 Err(req) => {
-                                    *stage = TrackStage::Intrinsic { span, substep, flex_phase, cursor: cur as u32 };
+                                    *stage = save_stage(pos, planned);
                                     return Err(req);
                                 }
                             };
@@ -206,7 +229,7 @@ pub(super) fn step_size_tracks(
                         match ensure_measured(solver, cur, axis, kind, other_sz, area, false, None) {
                             Ok(v) => v,
                             Err(req) => {
-                                *stage = TrackStage::Intrinsic { span, substep, flex_phase, cursor: cur as u32 };
+                                *stage = save_stage(pos, planned);
                                 return Err(req);
                             }
                         }
@@ -235,11 +258,12 @@ pub(super) fn step_size_tracks(
                         distribute_extra(
                             tracks, c0, c1, substep, extra, updates_max, axis_inner, flex_phase, item_is_scroll,
                         );
+                        planned = true;
                     }
-                    cur += 1;
+                    pos += 1;
                 }
                 // Commit planned increases for this (phase, span, substep).
-                {
+                if planned || (substep == 4 && (affected_mask & (1u8 << 3)) != 0) {
                     let (tracks, _) = split_tracks(&mut solver.store.scratch, axis, cb, ce, rb, re);
                     for t in tracks.iter_mut() {
                         if updates_max {
@@ -264,11 +288,14 @@ pub(super) fn step_size_tracks(
                 }
                 let max_substep = if flex_phase { 2 } else { 4 };
                 *stage = if substep < max_substep {
-                    TrackStage::Intrinsic { span, substep: substep + 1, flex_phase, cursor: ib as u32 }
-                } else if !flex_phase {
-                    next_intrinsic_stage(&solver.store.scratch, axis, col_range, row_range, item_range, span)
+                    TrackStage::Intrinsic {
+                        order_base, order_end, group_start, group_end, cursor: group_start,
+                        substep: substep + 1, affected_mask, flex_phase, any_planned: false,
+                    }
                 } else {
-                    TrackStage::MeasureFlex { cursor: ib as u32 }
+                    advance_intrinsic_group(
+                        &mut solver.store.scratch, order_base, order_end, group_end, affected_mask, ib as u32,
+                    )
                 };
             }
             TrackStage::MeasureFlex { cursor } => {
@@ -306,10 +333,11 @@ pub(super) fn step_size_tracks(
             TrackStage::Finalize => {
                 // Copy base_size into infinite growth_limits for non-flex tracks before maximizing.
                 let sc = &mut solver.store.scratch;
-                let (tracks, frozen, items) = match axis {
-                    AbstractAxis::Inline => (&mut sc.grid_cols[cb..ce], &mut sc.grid_frozen, &sc.grid_items[ib..ie]),
-                    AbstractAxis::Block => (&mut sc.grid_rows[rb..re], &mut sc.grid_frozen, &sc.grid_items[ib..ie]),
+                let tracks = match axis {
+                    AbstractAxis::Inline => &mut sc.grid_cols[cb..ce],
+                    AbstractAxis::Block => &mut sc.grid_rows[rb..re],
                 };
+                let items = &sc.grid_items[ib..ie];
                 if let Some(ref range) = auto_fit_range {
                     collapse_empty_auto_fit(tracks, items, axis, range.clone());
                 }
@@ -318,8 +346,19 @@ pub(super) fn step_size_tracks(
                         t.growth_limit = t.base_size;
                     }
                 }
-                maximize_tracks(tracks, axis_avail, frozen);
-                expand_flexible_tracks(tracks, items, axis, expand_avail, axis_min_size, axis_max_size, frozen);
+                maximize_tracks(tracks, axis_avail, &mut sc.grid_frozen);
+                expand_flexible_tracks(
+                    tracks,
+                    items,
+                    axis,
+                    expand_avail,
+                    axis_min_size,
+                    axis_max_size,
+                    &mut sc.order_keys,
+                    &mut sc.peak_order_keys,
+                    &mut sc.grid_span_order,
+                    &mut sc.peak_grid_span_order,
+                );
                 stretch_auto_tracks(tracks, axis_min_size, expand_avail, content_align);
                 return Ok(());
             }
@@ -332,32 +371,95 @@ fn item_spans_flex(tracks: &[GridTrackState], c0: usize, c1: usize) -> bool {
     (c0..c1).any(|c| { let t = &tracks[2 * c + 1]; !t.is_collapsed && !t.is_gutter && t.is_flexible() })
 }
 
-fn next_intrinsic_stage(
-    sc: &crate::scratch::SolverScratch, axis: AbstractAxis,
-    (cb, ce): (usize, usize), (rb, re): (usize, usize), (ib, ie): (usize, usize), after_span: u16,
+/// Groups non-flex items by ascending `span_on(axis)` (followed by one trailing flex-spanning
+/// group) in `O(N log N)` on the LIFO `sc.grid_span_order` stack, preserving original item order
+/// within each group and avoiding `O(K * N)` rescans per distinct span.
+fn build_intrinsic_stage(
+    sc: &mut SolverScratch,
+    axis: AbstractAxis,
+    (cb, ce): (usize, usize),
+    (rb, re): (usize, usize),
+    (ib, ie): (usize, usize),
+    axis_inner: Option<f32>,
 ) -> TrackStage {
+    if ib >= ie {
+        return TrackStage::MeasureFlex { cursor: ib as u32 };
+    }
     let tracks = match axis {
         AbstractAxis::Inline => &sc.grid_cols[cb..ce],
         AbstractAxis::Block => &sc.grid_rows[rb..re],
     };
-    let has_flex = tracks.iter().any(|t| !t.is_collapsed && !t.is_gutter && t.is_flexible());
-    let (mut best, mut any_flex) = (None::<u16>, false);
-    for it in &sc.grid_items[ib..ie] {
-        let (c0, c1) = it.cell_range(axis);
-        if has_flex && item_spans_flex(tracks, c0, c1) {
-            any_flex = true;
-        } else {
-            let s = it.span_on(axis);
-            if s > after_span && best.is_none_or(|b| s < b) { best = Some(s); }
+    let cell_count = (tracks.len() / 2).min(MAX_GRID_TRACKS);
+    let mut flex_bits = [0u64; MAX_GRID_TRACKS.div_ceil(64)];
+    let mut has_flex = false;
+    let mut affected_mask = 0u8;
+    for c in 0..cell_count {
+        let t = &tracks[2 * c + 1];
+        if t.is_collapsed || t.is_gutter {
+            continue;
+        }
+        if t.is_flexible() {
+            flex_bits[c >> 6] |= 1u64 << (c & 63);
+            has_flex = true;
+            for sub in 0..=2u8 {
+                if track_affected(t, sub, axis_inner, true) {
+                    affected_mask |= 1u8 << (5 + sub);
+                }
+            }
+        }
+        for sub in 0..=4u8 {
+            if track_affected(t, sub, axis_inner, false) {
+                affected_mask |= 1u8 << sub;
+            }
         }
     }
-    let cursor = ib as u32;
-    if let Some(span) = best {
-        TrackStage::Intrinsic { span, substep: 0, flex_phase: false, cursor }
-    } else if any_flex {
-        TrackStage::Intrinsic { span: 0, substep: 0, flex_phase: true, cursor }
-    } else {
-        TrackStage::MeasureFlex { cursor }
+    if affected_mask == 0 {
+        return TrackStage::MeasureFlex { cursor: ib as u32 };
+    }
+    let order_base = sc.grid_span_order.len();
+    sc.grid_span_order.reserve(ie - ib);
+    for idx in ib..ie {
+        let it = &sc.grid_items[idx];
+        let (c0, c1) = it.cell_range(axis);
+        let c1 = c1.min(cell_count);
+        let is_flex = has_flex && c0 < c1 && !range_is_clear(&flex_bits, c0, c1);
+        let key = if is_flex { 1u64 << 48 } else { u64::from(it.span_on(axis)) << 32 };
+        sc.grid_span_order.push((key, idx as u32));
+    }
+    let order_end = sc.grid_span_order.len();
+    sc.peak_grid_span_order = sc.peak_grid_span_order.max(order_end);
+    crate::flex::sort_u64_u32_pairs(&mut sc.grid_span_order[order_base..order_end]);
+    advance_intrinsic_group(sc, order_base as u32, order_end as u32, order_base as u32, affected_mask, ib as u32)
+}
+
+fn advance_intrinsic_group(
+    sc: &mut SolverScratch,
+    order_base: u32,
+    order_end: u32,
+    start: u32,
+    affected_mask: u8,
+    ib: u32,
+) -> TrackStage {
+    if start >= order_end {
+        sc.grid_span_order.truncate(order_base as usize);
+        return TrackStage::MeasureFlex { cursor: ib };
+    }
+    let key = sc.grid_span_order[start as usize].0;
+    let flex_phase = (key >> 48) != 0;
+    let mut end = start + 1;
+    while end < order_end && sc.grid_span_order[end as usize].0 == key {
+        end += 1;
+    }
+    TrackStage::Intrinsic {
+        order_base,
+        order_end,
+        group_start: start,
+        group_end: end,
+        cursor: start,
+        substep: 0,
+        affected_mask,
+        flex_phase,
+        any_planned: false,
     }
 }
 
@@ -412,6 +514,7 @@ fn track_affected(t: &GridTrackState, substep: u8, axis_inner: Option<f32>, span
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn distribute_extra(
     tracks: &mut [GridTrackState], c0: usize, c1: usize, substep: u8, mut remaining: f32,
     updates_max: bool, axis_inner: Option<f32>, spans_flex: bool, item_is_scroll: bool,
@@ -453,6 +556,7 @@ fn distribute_extra(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn distribute_pass<F: FnMut(&GridTrackState) -> bool>(
     tracks: &mut [GridTrackState], c0: usize, c1: usize, remaining: &mut f32, substep: u8,
     updates_max: bool, axis_inner: Option<f32>, spans_flex: bool, item_is_scroll: bool,
@@ -528,265 +632,5 @@ fn track_headroom(
             scroll_cap
         };
         cap.map_or(f32::INFINITY, |lim| (lim - t.base_size).max(0.0))
-    }
-}
-
-fn maximize_tracks(tracks: &mut [GridTrackState], avail: AvailableSpace, frozen: &mut Vec<u8>) {
-    let used: f32 = tracks.iter().map(|t| t.base_size).sum();
-    let mut free = avail.compute_free_space(used);
-    if free == f32::INFINITY {
-        for t in tracks.iter_mut() {
-            if !t.is_gutter && !t.is_collapsed && t.growth_limit.is_finite() {
-                t.base_size = t.growth_limit;
-            }
-        }
-        return;
-    }
-    if !free.is_finite() || free <= 0.0 {
-        return;
-    }
-    frozen.clear();
-    frozen.resize(tracks.len(), 0);
-    loop {
-        let mut count = 0usize;
-        for (i, t) in tracks.iter().enumerate() {
-            if !t.is_gutter && !t.is_collapsed && !t.is_flexible() && frozen[i] == 0 && t.growth_limit > t.base_size + 1e-4 {
-                count += 1;
-            }
-        }
-        if count == 0 || free <= 1e-4 {
-            break;
-        }
-        let share = free / count as f32;
-        let mut any_clamped = false;
-        let mut spent = 0.0;
-        for (i, t) in tracks.iter_mut().enumerate() {
-            if !t.is_gutter && !t.is_collapsed && !t.is_flexible() && frozen[i] == 0 && t.growth_limit > t.base_size + 1e-4 {
-                let cap = t.growth_limit - t.base_size;
-                if share >= cap {
-                    t.base_size = t.growth_limit;
-                    frozen[i] = 1;
-                    spent += cap;
-                    any_clamped = true;
-                } else {
-                    t.base_size += share;
-                    spent += share;
-                }
-            }
-        }
-        free -= spent;
-        if !any_clamped {
-            break;
-        }
-    }
-}
-
-fn expand_flexible_tracks(
-    tracks: &mut [GridTrackState],
-    items: &[GridItemState],
-    axis: AbstractAxis,
-    avail: AvailableSpace,
-    axis_min_size: Option<f32>,
-    axis_max_size: Option<f32>,
-    frozen: &mut Vec<u8>,
-) {
-    if !tracks.iter().any(|t| !t.is_gutter && !t.is_collapsed && t.is_flexible()) {
-        return;
-    }
-    let fr_size = match avail {
-        AvailableSpace::Definite(avail_px) => {
-            if !avail_px.is_finite() {
-                0.0
-            } else {
-                let used: f32 = tracks.iter().map(|t| t.base_size).sum();
-                if avail_px - used <= 0.0 { 0.0 } else { find_fr_size(tracks, avail_px, frozen) }
-            }
-        }
-        AvailableSpace::MinContent => 0.0,
-        AvailableSpace::MaxContent => {
-            let mut fr = tracks
-                .iter()
-                .filter(|t| !t.is_gutter && !t.is_collapsed && t.is_flexible())
-                .map(|t| {
-                    let f = finite_flex(t);
-                    if f > 1.0 { t.base_size / f } else { t.base_size }
-                })
-                .max_by(|a, b| a.total_cmp(b))
-                .unwrap_or(0.0);
-            for it in items {
-                let (c0, c1) = it.cell_range(axis);
-                let span_slice = &tracks[(2 * c0 + 1)..=(2 * c1 - 1)];
-                if !span_slice.iter().any(|t| !t.is_gutter && !t.is_collapsed && t.is_flexible()) {
-                    continue;
-                }
-                if let Some(max_c) = it.max_content_cache.get(axis) {
-                    fr = fr.max(find_fr_size(span_slice, max_c, frozen));
-                }
-            }
-            let hyp: f32 = tracks
-                .iter()
-                .map(|t| {
-                    if !t.is_gutter && !t.is_collapsed && t.is_flexible() {
-                        t.base_size.max(finite_flex(t) * fr)
-                    } else {
-                        t.base_size
-                    }
-                })
-                .sum();
-            let min_s = axis_min_size.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
-            let max_s = axis_max_size.filter(|v| v.is_finite()).map_or(f32::INFINITY, |m| m.max(min_s));
-            if hyp < min_s {
-                find_fr_size(tracks, min_s, frozen)
-            } else if hyp > max_s {
-                find_fr_size(tracks, max_s, frozen)
-            } else {
-                fr
-            }
-        }
-    };
-    for t in tracks.iter_mut() {
-        if !t.is_gutter && !t.is_collapsed && t.is_flexible() {
-            let grown = finite_flex(t) * fr_size;
-            if grown.is_finite() {
-                t.base_size = t.base_size.max(grown);
-            }
-            t.growth_limit = t.base_size;
-        }
-    }
-}
-
-/// CSS Grid §11.7.1: `Find the Size of an fr`.
-fn find_fr_size(tracks: &[GridTrackState], space: f32, frozen: &mut Vec<u8>) -> f32 {
-    if !space.is_finite() || space <= 0.0 {
-        return 0.0;
-    }
-    frozen.clear();
-    frozen.resize(tracks.len(), 0);
-    for (i, t) in tracks.iter().enumerate() {
-        if t.is_gutter || t.is_collapsed || !t.is_flexible() || finite_flex(t) == 0.0 {
-            frozen[i] = 1;
-        }
-    }
-    loop {
-        let mut leftover = space;
-        let mut flex_sum = 0.0f32;
-        for (i, t) in tracks.iter().enumerate() {
-            if frozen[i] != 0 {
-                leftover -= t.base_size;
-            } else {
-                flex_sum += finite_flex(t);
-            }
-        }
-        if !flex_sum.is_finite() || flex_sum <= 0.0 || !leftover.is_finite() || leftover <= 0.0 {
-            return 0.0;
-        }
-        let hyp = leftover / flex_sum.max(1.0);
-        if !hyp.is_finite() || hyp <= 0.0 {
-            return 0.0;
-        }
-        let mut any_new = false;
-        for (i, t) in tracks.iter().enumerate() {
-            if frozen[i] == 0 && finite_flex(t) * hyp < t.base_size {
-                frozen[i] = 1;
-                any_new = true;
-            }
-        }
-        if !any_new {
-            return hyp;
-        }
-    }
-}
-
-fn stretch_auto_tracks(tracks: &mut [GridTrackState], axis_min_size: Option<f32>, expand_avail: AvailableSpace, align: AlignContent) {
-    if !matches!(align.keyword(), AlignContentKeyword::Normal | AlignContentKeyword::Stretch) { return; }
-    let used: f32 = tracks.iter().map(|t| t.base_size).sum();
-    let free = if expand_avail.is_definite() {
-        expand_avail.compute_free_space(used)
-    } else {
-        axis_min_size.map_or(0.0, |min_s| min_s - used)
-    };
-    if !free.is_finite() || free <= 0.0 { return; }
-    let count = tracks.iter().filter(|t| !t.is_gutter && !t.is_collapsed && t.max.is_auto()).count();
-    if count == 0 { return; }
-    let add = free / count as f32;
-    for t in tracks.iter_mut() {
-        if !t.is_gutter && !t.is_collapsed && t.max.is_auto() {
-            t.base_size += add;
-            t.growth_limit = t.base_size;
-        }
-    }
-}
-
-/// Collapses empty `auto-fit` tracks inside `range` (never implicit tracks outside `range`).
-pub(super) fn collapse_empty_auto_fit(
-    tracks: &mut [GridTrackState],
-    items: &[GridItemState],
-    axis: AbstractAxis,
-    range: core::ops::Range<usize>,
-) {
-    let count = (tracks.len() / 2).min(MAX_GRID_TRACKS);
-    let r_start = range.start.min(count);
-    let r_end = range.end.min(count);
-    if r_start >= r_end {
-        return;
-    }
-    let mut occupied = [0u64; MAX_GRID_TRACKS.div_ceil(64)];
-    for it in items {
-        let (s, e) = it.cell_range(axis);
-        for c in s..e.min(count) {
-            occupied[c >> 6] |= 1u64 << (c & 63);
-        }
-    }
-    let mut seen_kept = r_start > 0;
-    for c in r_start..r_end {
-        if (occupied[c >> 6] >> (c & 63)) & 1 == 0 {
-            tracks[2 * c + 1].is_collapsed = true;
-            tracks[2 * c + 1].base_size = 0.0;
-            tracks[2 * c + 1].growth_limit = 0.0;
-            let g_idx = if !seen_kept { 2 * c + 2 } else { 2 * c };
-            tracks[g_idx].is_collapsed = true;
-            tracks[g_idx].base_size = 0.0;
-            tracks[g_idx].growth_limit = 0.0;
-        } else {
-            seen_kept = true;
-        }
-    }
-}
-
-/// Computes `offset` for every track entry using `align` (`justify-content` / `align-content`).
-pub(super) fn align_tracks(
-    tracks: &mut [GridTrackState],
-    origin: f32,
-    inner_size: f32,
-    align: AlignContent,
-) {
-    let total_used: f32 = tracks.iter().map(|t| t.base_size).sum();
-    let raw_free = inner_size - total_used;
-    let free = if raw_free.is_finite() { raw_free } else { 0.0 };
-    let non_collapsed = tracks.iter().filter(|t| !t.is_gutter && !t.is_collapsed).count();
-    let eff = match align.keyword() {
-        AlignContentKeyword::Normal => AlignContent::START,
-        _ => align,
-    };
-    let mode = apply_alignment_fallback(free, non_collapsed, eff);
-    let mut pos = if origin.is_finite() { origin } else { 0.0 };
-    let mut content_idx = 0usize;
-    let mut pending_gap = 0.0f32;
-    for t in tracks.iter_mut() {
-        if t.is_collapsed {
-            t.offset = pos;
-            continue;
-        }
-        if t.is_gutter {
-            t.offset = pos;
-            pending_gap += t.base_size;
-        } else {
-            let delta = compute_alignment_offset(free, non_collapsed, pending_gap, mode, false, content_idx == 0);
-            pos += delta;
-            t.offset = pos;
-            pos += t.base_size;
-            pending_gap = 0.0;
-            content_idx += 1;
-        }
     }
 }

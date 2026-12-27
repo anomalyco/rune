@@ -1,14 +1,16 @@
 //! Lazy-hooked iterative CSS Grid solver (`UniformGrid` fast path -> general unnamed CSS Grid).
 
 mod auto_place;
+mod finalize;
 mod measure;
+mod occupancy;
 mod place;
 mod setup;
 mod track;
 mod uniform;
 
 #[cfg(test)]
-pub(crate) use auto_place::Occupancy;
+pub(crate) use occupancy::Occupancy;
 pub(crate) use setup::enter_grid;
 
 use crate::geom::{AbstractAxis, AvailableSpace, Line, MaybeMath, Point, Rect, Size};
