@@ -37,7 +37,7 @@ pub(crate) use pending_writes::{
     flush_pending_writes_shared, lock_submit_after_pending_flush, resolve_wait_target,
 };
 pub(crate) use submit::submit_empty_drain;
-pub use submit::{VulkanQueue, VulkanQueueWait};
+pub use submit::{VkExternalSignal, VkExternalWait, VkSubmitError, VulkanQueue, VulkanQueueWait};
 
 /// Cycle-free raw GPU handle kept alive until its submission serial finishes on the GPU (P1-4).
 ///

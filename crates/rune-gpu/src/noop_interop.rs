@@ -17,7 +17,9 @@ mod vulkan_stubs {
 
     use crate::noop::command::NoopCommandEncoder;
     use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
-    use crate::noop::exports::{Texture, TextureDescriptor};
+    use crate::noop::exports::{CommandBuffer, Texture, TextureDescriptor};
+    use crate::types::SubmissionIndex;
+    use crate::vulkan::exports::{VkExternalSignal, VkExternalWait, VkSubmitError};
 
     impl NoopInstance {
         #[must_use]
@@ -78,6 +80,36 @@ mod vulkan_stubs {
             _value: Option<u64>,
             _stage_mask: vk::PipelineStageFlags,
         ) {
+        }
+
+        /// # Safety
+        /// No-op stub; rejects non-empty external Vulkan sync handles and forwards empty-sync
+        /// submissions to [`Self::submit`].
+        pub unsafe fn submit_with_vk_sync<I>(
+            &self,
+            command_buffers: I,
+            waits: &[VkExternalWait],
+            signals: &[VkExternalSignal],
+            fence_raw: Option<u64>,
+        ) -> Result<SubmissionIndex, VkSubmitError>
+        where
+            I: IntoIterator<Item = CommandBuffer>,
+        {
+            if !waits.is_empty() || !signals.is_empty() || fence_raw.is_some() {
+                return Err(VkSubmitError::PreSubmitRejected(
+                    "external Vulkan sync is unavailable on the noop backend".to_owned(),
+                ));
+            }
+            Ok(self.submit(command_buffers))
+        }
+
+        pub fn wait_idle(&self) -> Result<(), VkSubmitError> {
+            Ok(())
+        }
+
+        #[must_use]
+        pub const fn submitted_batch_count(&self) -> u64 {
+            0
         }
     }
 
