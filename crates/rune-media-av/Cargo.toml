@@ -92,7 +92,7 @@ rune-objc = { workspace = true, features = ["core-graphics", "core-video", "foun
 rune-win32 = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Wayland `org.freedesktop.portal.ScreenCast` session handshake and PipeWire FD passing on a

@@ -10,7 +10,7 @@ default = []
 x11 = []
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

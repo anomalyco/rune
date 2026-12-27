@@ -79,7 +79,7 @@ web-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-libc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true, features = ["std"] }
 rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -90,11 +90,11 @@ rune-win32 = { workspace = true }
 rune-wayland = { workspace = true, features = ["wayland"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 rune-vk-ffi = { workspace = true }
 
 [dev-dependencies]
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, features = ["hlsl", "msl", "spv"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-staging = { workspace = true }

@@ -144,7 +144,7 @@ rune-webp = { workspace = true, default-features = false, optional = true }
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 rune-exr = { workspace = true, default-features = false, optional = true }
 jxl-oxide = { version = "0.12", default-features = false, optional = true }
-libc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true, features = ["std"] }
 
 [target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
 rune-avif-parse = { workspace = true, optional = true }

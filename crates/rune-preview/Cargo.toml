@@ -12,7 +12,7 @@ hot = []
 rune-json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

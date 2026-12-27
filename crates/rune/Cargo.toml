@@ -2,6 +2,7 @@
 name = "rune"
 version = "0.0.1"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs, and headless tooling."
 autotests = false
@@ -554,7 +555,7 @@ rune-codecs = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 
@@ -587,7 +588,7 @@ rune-win32 = { workspace = true }
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 rune-dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -597,7 +598,7 @@ rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-render-fx = { workspace = true, features = ["test-hooks"] }
-rune-wgsl = { workspace = true }
+rune-wgsl = { workspace = true, features = ["hlsl", "msl", "spv"] }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
 rune-cpu-boot = { workspace = true, features = ["test-hooks"] }

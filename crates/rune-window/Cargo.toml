@@ -39,7 +39,7 @@ rune-alloc = { workspace = true }
 rune-core = { workspace = true }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox"))))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 rune-unix = { workspace = true, optional = true }
 rune-wayland = { workspace = true, optional = true }
 rune-x11 = { workspace = true, optional = true }

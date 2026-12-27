@@ -10,7 +10,7 @@ description = "The motion bento's shared parts: the seeded chaos schedule, the t
 procwatch = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 rune-win32 = { workspace = true }
