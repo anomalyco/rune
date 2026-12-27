@@ -148,7 +148,7 @@ fn run_lcd_worker_inner(job: LcdBuildJob) {
             .map_err(String::from)
         } else {
             match dual_wgsl() {
-                Some(wgsl) => compile(&job.device, &wgsl, |shader| {
+                Some(wgsl) => dxbc::compile_windfoil(&job.device, &wgsl, |shader| {
                     lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shader)
                 })
                 .map(|(shaders, pipeline)| (Some(shaders), pipeline)),
@@ -535,7 +535,7 @@ impl Renderer {
     pub fn compile_subpixel_now(&mut self, device: &rune_gpu::Device) -> Result<(), String> {
         let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
-        let (_, uber) = compile(device, &wgsl, |shader| {
+        let (_, uber) = dxbc::compile_windfoil(device, &wgsl, |shader| {
             lcd_pipeline(device, &layout, format, entry, shader)
         })?;
         let warp_avoid_spatial_uber = self.warp_avoid_spatial_uber_for(device);

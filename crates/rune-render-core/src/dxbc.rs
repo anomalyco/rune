@@ -212,9 +212,10 @@ pub fn uber<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -
     load(device, (vertex()?, fragment()?), "uber", uber_fresh, WGSL, make_pipeline)
 }
 
-/// [`uber`] for the subpixel variant.
+/// [`uber`] for the subpixel variant (also skipped on WARP when runtime WGSL compilation is
+/// available; see [`skips_precompiled_uber`]).
 pub fn uber_dual<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
-    if !enabled() {
+    if !enabled() || skips_precompiled_uber(device) {
         return None;
     }
     load(device, (vertex_dual()?, fragment_dual()?), "subpixel uber", uber_fresh, WGSL, make_pipeline)

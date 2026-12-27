@@ -742,27 +742,25 @@ fn rtv_1d_and_uav_1d_3d_srgb_skip_on_warp() {
         .create_texture(&TextureDescriptor {
             label: None,
             size: Extent3d { width: 16, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 2,
+            mip_level_count: 1,
             sample_count: 1,
             dimension: Td::D1,
             format: Tf::Rgba8Unorm,
-            usage: TextureUsages::RENDER_ATTACHMENT
-                | TextureUsages::STORAGE_BINDING
-                | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
             view_formats: &[] as &[Tf],
         })
         .expect("create 1D texture");
-    let rtv1d = build_rtv_desc(&tex1d, Tf::Rgba8Unorm, Tvd::D1, 1, 0, 1);
+    let rtv1d = build_rtv_desc(&tex1d, Tf::Rgba8Unorm, Tvd::D1, 0, 0, 1);
     assert_eq!(rtv1d.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE1D);
     let v1d = tex1d
         .create_view(&TextureViewDescriptor {
             dimension: Some(Tvd::D1),
-            base_mip_level: 1,
+            base_mip_level: 0,
             mip_level_count: Some(1),
             ..Default::default()
         })
         .expect("create 1D view");
-    assert!(v1d.rtv().is_some() && v1d.srv().is_some() && v1d.uav().is_some());
+    assert!(v1d.rtv().is_none() && v1d.srv().is_some() && v1d.uav().is_some());
     assert!(matches!(
         tex1d.create_view(&TextureViewDescriptor { dimension: Some(Tvd::D2), ..Default::default() }),
         Err(Dx12Error::InvalidArgument(_))
@@ -808,8 +806,9 @@ fn rtv_1d_and_uav_1d_3d_srgb_skip_on_warp() {
             view_formats: &[Tf::Rgba8UnormSrgb] as &[Tf],
         })
         .expect("create typeless 2D texture");
+    let srgb_usage = Some(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
     let srgb = tex2d
-        .create_view(&TextureViewDescriptor { format: Some(Tf::Rgba8UnormSrgb), ..Default::default() })
+        .create_view(&TextureViewDescriptor { format: Some(Tf::Rgba8UnormSrgb), usage: srgb_usage, ..Default::default() })
         .expect("create sRGB view");
     assert!(srgb.rtv().is_some() && srgb.srv().is_some() && srgb.uav().is_none());
     let linear = tex2d

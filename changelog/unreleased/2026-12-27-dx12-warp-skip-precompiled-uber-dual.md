@@ -1,0 +1,1 @@
+- Windows (DX12 WARP): skip the shipped monolithic subpixel Windfoil `uber.fs-dual` DXBC and bypass `builtin_dxbc` lookups when compiling it from WGSL at runtime (matching `uber` in #12353, while keeping `glyph_lcd_atlas` and other precompiled DXBC shaders enabled) to avoid `d3d10warp.dll`'s `0xC0000005` shader-JIT crash (#12343).

@@ -819,7 +819,6 @@ fn settle_ready_bounds_per_frame_timeout_for_frames_and_skips_without_flag() {
             handle.update(|s, _| s.frame2_ready = true);
         }
     });
-    let started = crate::time::now();
     crate::tooling::headless(app, crate::tooling::Args::parse_from(vec![
         "--frames".into(), "3".into(),
         "--fps".into(), "10".into(),
@@ -827,15 +826,16 @@ fn settle_ready_bounds_per_frame_timeout_for_frames_and_skips_without_flag() {
         "--clip-out".into(), clip.to_string_lossy().into_owned(),
         "--settle".into(),
     ]));
-    let elapsed = started.elapsed();
     worker.join().unwrap();
 
     let meta: Value = rune_json::parse_owned(&std::fs::read_to_string(&clip).unwrap()).unwrap();
     assert_eq!(meta["settle"]["frames"].as_u64(), Some(3));
     assert_eq!(meta["settle"]["timeouts"].as_u64(), Some(1));
-    assert!(meta["settle"]["maxWaitMs"].as_f64().unwrap_or(0.0) >= 30.0);
+    let max_wait_ms = meta["settle"]["maxWaitMs"].as_f64().unwrap_or(0.0);
+    let total_wait_ms = meta["settle"]["totalWaitMs"].as_f64().unwrap_or(f64::INFINITY);
+    assert!(max_wait_ms >= 30.0, "expected frame 1 timeout wait >= 30 ms, got {max_wait_ms}");
     assert!(frame2_settled.load(Ordering::SeqCst), "frame 2 still waited for settle_ready after frame 1 timed out");
-    assert!(elapsed < std::time::Duration::from_secs(2), "per-frame timeout must bound wait: {elapsed:?}");
+    assert!(total_wait_ms < 2_000.0, "per-frame timeout must bound settle wait: {total_wait_ms} ms");
 
     // 2. Without --settle: settle_ready is never invoked and clip sidecar omits settle summary.
     let raw_out = dir.join("raw");

@@ -499,10 +499,13 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
 #[test]
 fn wayland_self_clipped_keeps_partial_clip_visible_and_clips_input_region() {
     let slot = NativeView::new();
+    let was_backed = slot.is_backed();
+    #[cfg(target_os = "linux")]
+    assert!(!was_backed, "Linux NativeView backing is lazy until attached to a window");
     assert!(!slot.is_self_clipped());
     slot.set_self_clipped(true);
     assert!(slot.is_self_clipped());
-    assert!(!slot.is_backed(), "set_self_clipped must not fabricate a backing handle");
+    assert_eq!(slot.is_backed(), was_backed, "set_self_clipped must not fabricate a backing handle");
 
     // Partial clip on top/left/right/bottom at 2x scale stays mapped at the visible clip origin
     // with a matching surface-local input region `(0, 0, w, h)`.

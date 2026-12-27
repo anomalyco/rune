@@ -505,7 +505,8 @@ fn active_space_watch_and_overlay_display_hooks_wire_and_deliver() {
         &app_spec,
         AppOverlayDefaults::default(),
     );
-    assert!(!plain_host.wants_display_watch());
+    // Windows overlays always watch display changes so idle overlays rescale and re-place (#11882).
+    assert_eq!(plain_host.wants_display_watch(), cfg!(target_os = "windows"));
     assert!(!plain_host.wants_active_space_watch());
     assert!(watched_host.wants_display_watch());
     assert!(watched_host.wants_active_space_watch());
