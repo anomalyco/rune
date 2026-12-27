@@ -759,7 +759,8 @@ impl MetalPass {
         }
         let Some(enc) = &self.raw else { return };
         if self.dynamic.set_scissor(x, y, width, height) {
-            enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
+            // SAFETY: `validate_scissor_rect` verified no overflow and bounds within `self.rt_extent`; `enc` is active.
+            unsafe { enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize }) };
             self.graphics_clean = false;
         }
     }
@@ -772,10 +773,11 @@ impl MetalPass {
         }
         let Some(enc) = &self.raw else { return };
         if self.dynamic.set_viewport(x, y, width, height, min_depth, max_depth) {
-            enc.set_viewport(MTLViewport {
+            // SAFETY: `validate_viewport` verified finite coords, non-negative size, and `0 <= min <= max <= 1`; `enc` is active.
+            unsafe { enc.set_viewport(MTLViewport {
                 originX: f64::from(x), originY: f64::from(y), width: f64::from(width), height: f64::from(height),
                 znear: f64::from(min_depth), zfar: f64::from(max_depth),
-            });
+            }) };
             self.graphics_clean = false;
         }
     }

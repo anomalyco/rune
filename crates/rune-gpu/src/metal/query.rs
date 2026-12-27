@@ -606,7 +606,9 @@ pub(super) fn encode_write_timestamp_direct(
         blit.set_label(Some(&NSString::from_str("rune metal timestamp blit")));
         // Apple Silicon elides empty blit passes (leaving sample = 0); a 4-byte fill into our
         // tracked scratch buffer forces execution and orders consecutive `write_timestamp` calls.
-        blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1);
+        // SAFETY: `scratch.0` was allocated on `shared.device` with `TIMESTAMP_SCRATCH_BYTES` (16)
+        // bytes, `0..4` is non-empty and in bounds, and `blit` is an active encoder.
+        unsafe { blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1) };
         // SAFETY: `blit` was created above and is ended once here.
         unsafe { blit.end_encoding() };
         rec.keep.push(raw_arc);

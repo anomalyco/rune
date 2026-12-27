@@ -192,18 +192,29 @@ impl MTLRenderCommandEncoder {
     }
 
     /// Sets the render viewport.
+    ///
+    /// # Safety
+    ///
+    /// `viewport` must have finite coordinates with non-negative `width` and `height`
+    /// and `znear`/`zfar` within `0.0..=1.0`, and encoding must still be active.
     #[inline]
-    pub fn set_viewport(&self, viewport: MTLViewport) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_viewport(&self, viewport: MTLViewport) {
+        // SAFETY: `self` is valid; caller guarantees valid `viewport` bounds and active encoding.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setViewport: viewport];
         }
     }
 
     /// Sets the scissor rectangle.
+    ///
+    /// # Safety
+    ///
+    /// `rect.x + rect.width` and `rect.y + rect.height` must not overflow and
+    /// must be within the render pass target dimensions, and encoding must still
+    /// be active.
     #[inline]
-    pub fn set_scissor_rect(&self, rect: MTLScissorRect) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_scissor_rect(&self, rect: MTLScissorRect) {
+        // SAFETY: `self` is valid; caller guarantees `rect` fits within the render pass target and active encoding.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setScissorRect: rect];
         }

@@ -71,6 +71,8 @@ pub(crate) struct Shared {
     pub(super) sample_counts: crate::features::SampleCounts,
     /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
     pub(super) supports_indirect: bool,
+    /// Active per-device maximum compute workgroups per dispatch dimension.
+    pub(super) max_compute_workgroups_per_dimension: u32,
     /// Whether `device` and OS support 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB`
     /// drawables and render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
     pub(super) supports_bgr10_xr: bool,

@@ -456,10 +456,26 @@ impl MetalComputePass {
     }
 
     pub(super) fn dispatch_workgroups_direct(&mut self, x: u32, y: u32, z: u32) {
-        if x == 0 || y == 0 || z == 0 || !self.ensure_dispatch_ready() { return }
+        if self.raw.is_none() || x == 0 || y == 0 || z == 0 { return }
+        let shared = self.rec.lock().shared_arc();
+        let max_groups = shared.max_compute_workgroups_per_dimension;
+        if x > max_groups || y > max_groups || z > max_groups {
+            shared.report(
+                crate::types::ErrorFilter::Validation,
+                format!(
+                    "ComputePass::dispatch_workgroups: workgroup count ({x}, {y}, {z}) exceeds device limit {max_groups}"
+                ),
+            );
+            return;
+        }
+        drop(shared);
+        if !self.ensure_dispatch_ready() { return }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
         let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
-        enc.dispatch_threadgroups(groups, pipeline.workgroup);
+        // SAFETY: `x`/`y`/`z` are non-zero and within `max_compute_workgroups_per_dimension`,
+        // `ensure_dispatch_ready` verified an active compute pipeline and flushed all bound
+        // resources, and `pipeline.workgroup` is the compiled shader's validated threadgroup size.
+        unsafe { enc.dispatch_threadgroups(groups, pipeline.workgroup) };
     }
 
     pub(super) fn dispatch_workgroups_indirect_direct(&mut self, buffer: &MetalBuffer, indirect_offset: crate::types::BufferAddress) {
