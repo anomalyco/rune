@@ -746,6 +746,8 @@ pub mod runtime {
                 pub use rune_runtime::runtime::paint::state::layer_order::*;
                 #[path = "paint/state/layer_order_tests.rs"]
                 mod tests;
+                #[path = "paint/state/layer_order_sticky_tests.rs"]
+                mod sticky_tests;
             }
         }
         #[doc(hidden)]

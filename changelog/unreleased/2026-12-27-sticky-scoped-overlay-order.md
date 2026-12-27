@@ -1,0 +1,1 @@
+- Runtime / paint: only lift anchored overlays, modals, and portals above sticky siblings within the same parent and `El::paint_order` band in `PaintState::update_layer_paint_order`, so a sticky element elsewhere in the window no longer reorders unrelated overlapping siblings (#12923).
