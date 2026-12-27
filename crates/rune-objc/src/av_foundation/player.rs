@@ -1,23 +1,30 @@
-//! Objective-C wrappers for [`AVPlayer`] and (outside `watchos`) `AVPlayerLayer`.
+//! Objective-C wrappers for [`AVPlayer`], [`AVQueuePlayer`], and (outside
+//! `watchos`) `AVPlayerLooper` and `AVPlayerLayer`.
 
 #[cfg(not(target_os = "watchos"))]
 use crate::cf::NSString;
 #[cfg(feature = "core-media")]
 use crate::core_media::CMTime;
+#[cfg(all(feature = "foundation", not(target_os = "watchos")))]
+use crate::foundation::NSArray;
 #[cfg(feature = "foundation")]
 use crate::foundation::{NSError, NSURL};
 #[cfg(target_os = "macos")]
 use crate::macros::opt_ns_str;
 use crate::macros::opt_ptr;
 use crate::retained::Retained;
+#[cfg(not(target_os = "watchos"))]
+use crate::runtime::NSInteger;
 use crate::runtime::{AnyObject, BOOL, from_objc_bool, objc_bool};
 use crate::{class, msg_send};
 
 #[cfg(not(target_os = "watchos"))]
-use super::sys::AVPlayerLayer;
-use super::sys::{AVPlayer, AVPlayerItem};
+use super::sys::{AVPlayerLayer, AVPlayerLooper};
+use super::sys::{AVPlayer, AVPlayerItem, AVQueuePlayer};
 #[cfg(feature = "core-media")]
 use super::types::AVBoolCompletionBlock;
+#[cfg(not(target_os = "watchos"))]
+use super::types::AVPlayerLooperStatus;
 use super::types::{AVPlayerActionAtItemEnd, AVPlayerStatus, AVPlayerTimeControlStatus};
 
 impl AVPlayer {
@@ -386,6 +393,159 @@ impl AVPlayer {
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), cancelPendingPrerolls];
         }
+    }
+}
+
+impl AVQueuePlayer {
+    /// Allocates and initializes an empty `AVQueuePlayer` (`+[AVQueuePlayer new]`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called on the main thread (`AVQueuePlayer` is main-thread-only in
+    /// AVFoundation).
+    #[inline]
+    pub unsafe fn new() -> Option<Retained<Self>> {
+        let cls = class!(AVQueuePlayer);
+        // SAFETY: Caller guarantees the main thread; `+new` returns a `+1` instance.
+        let raw: *mut Self = unsafe { msg_send![cls, new] };
+        // SAFETY: `raw` is null or `+1` retained per the `new` method family.
+        unsafe { Retained::from_retained(raw) }
+    }
+
+    /// Returns `true` if `item` can be inserted after `after_item` (or at the
+    /// end of the queue when `None`) (`-[AVQueuePlayer canInsertItem:afterItem:]`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called on the main thread.
+    #[inline]
+    pub unsafe fn can_insert_item(
+        &self,
+        item: &AVPlayerItem,
+        after_item: Option<&AVPlayerItem>,
+    ) -> bool {
+        // SAFETY: `self` and `item` are valid; caller guarantees the main thread.
+        let ok: BOOL = unsafe {
+            msg_send![
+                self.as_objc_ptr(),
+                canInsertItem: item.as_ptr(),
+                afterItem: opt_ptr(after_item)
+            ]
+        };
+        from_objc_bool(ok)
+    }
+
+    /// Inserts `item` after `after_item` (or appends it when `None`)
+    /// (`-[AVQueuePlayer insertItem:afterItem:]`).
+    ///
+    /// # Safety
+    ///
+    /// - Must be called on the main thread.
+    /// - `item` must not already be in this queue or associated with another
+    ///   `AVPlayer`, and `after_item` (if `Some`) must currently be in this
+    ///   queue; otherwise AVFoundation throws `NSInvalidArgumentException`.
+    /// - Must not be called while an active `AVPlayerLooper` owns this queue.
+    #[inline]
+    pub unsafe fn insert_item(&self, item: &AVPlayerItem, after_item: Option<&AVPlayerItem>) {
+        // SAFETY: Forwarded from caller.
+        unsafe {
+            let (): () = msg_send![
+                self.as_objc_ptr(),
+                insertItem: item.as_ptr(),
+                afterItem: opt_ptr(after_item)
+            ];
+        }
+    }
+
+    /// Removes every item from the queue (`-[AVQueuePlayer removeAllItems]`).
+    ///
+    /// # Safety
+    ///
+    /// Must be called on the main thread, and not while an active
+    /// `AVPlayerLooper` owns this queue.
+    #[inline]
+    pub unsafe fn remove_all_items(&self) {
+        // SAFETY: `self` is a valid `AVQueuePlayer`; caller guarantees the main thread.
+        unsafe {
+            let (): () = msg_send![self.as_objc_ptr(), removeAllItems];
+        }
+    }
+}
+
+#[cfg(not(target_os = "watchos"))]
+impl AVPlayerLooper {
+    /// Creates an `AVPlayerLooper` that continuously loops `template_item` on
+    /// `player` (`+[AVPlayerLooper playerLooperWithPlayer:templateItem:]`).
+    ///
+    /// # Safety
+    ///
+    /// - Must be called on the main thread.
+    /// - `template_item` must not have a duration of `0`; otherwise
+    ///   AVFoundation throws `NSInvalidArgumentException`.
+    /// - The caller must not modify `player`'s queue while looping is active.
+    #[inline]
+    pub unsafe fn with_player_template_item(
+        player: &AVQueuePlayer,
+        template_item: &AVPlayerItem,
+    ) -> Option<Retained<Self>> {
+        let cls = class!(AVPlayerLooper);
+        // SAFETY: Forwarded from caller; `+playerLooperWithPlayer:templateItem:`
+        // returns a `+0` autoreleased `AVPlayerLooper *`.
+        let raw: *mut Self = unsafe {
+            msg_send![
+                cls,
+                playerLooperWithPlayer: player.as_ptr(),
+                templateItem: template_item.as_ptr()
+            ]
+        };
+        // SAFETY: Retains `raw` if non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
+    /// Returns the looper's status (`-[AVPlayerLooper status]`).
+    #[inline]
+    pub fn status(&self) -> AVPlayerLooperStatus {
+        // SAFETY: `self` is a valid `AVPlayerLooper`.
+        unsafe { msg_send![self.as_objc_ptr(), status] }
+    }
+
+    /// Returns the failure error when `status() == AVPlayerLooperStatus::Failed`
+    /// (`-[AVPlayerLooper error]`; requires `foundation`).
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub fn error(&self) -> Option<Retained<NSError>> {
+        // SAFETY: `self` is a valid `AVPlayerLooper`.
+        let raw: *mut NSError = unsafe { msg_send![self.as_objc_ptr(), error] };
+        // SAFETY: Retains `raw` if non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
+    /// Stops looping and lets the current replica play to completion
+    /// (`-[AVPlayerLooper disableLooping]`).
+    #[inline]
+    pub fn disable_looping(&self) {
+        // SAFETY: `self` is a valid `AVPlayerLooper`.
+        unsafe {
+            let (): () = msg_send![self.as_objc_ptr(), disableLooping];
+        }
+    }
+
+    /// Returns the number of completed loop iterations (`-[AVPlayerLooper loopCount]`).
+    #[inline]
+    pub fn loop_count(&self) -> NSInteger {
+        // SAFETY: `self` is a valid `AVPlayerLooper`.
+        unsafe { msg_send![self.as_objc_ptr(), loopCount] }
+    }
+
+    /// Returns the `NSArray` of replica [`AVPlayerItem`]s managed by this looper
+    /// (`-[AVPlayerLooper loopingPlayerItems]`; requires `foundation`).
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub fn looping_player_items(&self) -> Option<Retained<NSArray>> {
+        // SAFETY: `self` is a valid `AVPlayerLooper`.
+        let raw: *mut NSArray = unsafe { msg_send![self.as_objc_ptr(), loopingPlayerItems] };
+        // SAFETY: Retains `raw` if non-null.
+        unsafe { Retained::retain_raw(raw) }
     }
 }
 

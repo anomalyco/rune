@@ -82,6 +82,16 @@ define_enum! {
 }
 
 define_enum! {
+    /// Readiness and lifecycle status of an `AVPlayerLooper` (`AVPlayerLooperStatus`).
+    pub struct AVPlayerLooperStatus(NSInteger) {
+        const Unknown = 0;
+        const Ready = 1;
+        const Failed = 2;
+        const Cancelled = 3;
+    }
+}
+
+define_enum! {
     /// Capture device hardware authorization state (`AVAuthorizationStatus`).
     pub struct AVAuthorizationStatus(NSInteger) {
         const NotDetermined = 0;

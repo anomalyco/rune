@@ -24,6 +24,11 @@ pub(in crate::video::macos) fn attach_to_objects(
     match PipController::attach(shared, slot, &objects.player, objects.output.as_deref(), size, mtm)
     {
         Some((pip, effects)) => {
+            if let Some(looper) = objects.looper.as_ref() {
+                for (_, out) in &looper.outputs {
+                    out.set_suppresses_player_rendering(false);
+                }
+            }
             objects.pip = Some(pip);
             effects
         }

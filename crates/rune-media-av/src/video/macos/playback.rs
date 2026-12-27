@@ -532,6 +532,63 @@ impl StallTracker {
     }
 }
 
+/// Minimum finite clip duration (seconds) eligible for `AVPlayerLooper`. Guards against
+/// AVFoundation's `NSInvalidArgumentException` on zero-duration templates, indefinite live
+/// streams, and degenerate ultra-short clips that would spawn many replicas.
+pub(in crate::video) const MIN_LOOPER_DURATION: f64 = 0.05;
+
+/// Whether a ready item's asset and item durations (with non-finite `CMTime` mapped to `0.0`) are
+/// safe to pass to `AVPlayerLooper`.
+pub(in crate::video) fn can_use_native_looper(asset_duration: f64, item_duration: f64) -> bool {
+    asset_duration.is_finite()
+        && asset_duration > MIN_LOOPER_DURATION
+        && (item_duration <= 0.0 || (item_duration.is_finite() && item_duration > MIN_LOOPER_DURATION))
+}
+
+/// Whether `AVPlayerLooper` should be attached immediately during `reconcile` (before playback
+/// starts from zero) rather than deferred until the next `restart()` so toggling `set_looping`
+/// mid-playback never interrupts the current pass.
+pub(in crate::video) fn should_attach_looper_now(
+    want_looping: bool,
+    already_active: bool,
+    looper_failed: bool,
+    desired_rate: f32,
+    has_pending_seek: bool,
+    current: f64,
+) -> bool {
+    want_looping
+        && !already_active
+        && !looper_failed
+        && desired_rate <= 0.0
+        && !has_pending_seek
+        && (!current.is_finite() || current <= 1e-3)
+}
+
+/// Advances the tracked `(active_item_addr, loop_count)` cursor for an `AVPlayerLooper`, returning
+/// `true` once per observed loop wrap. Projects `prev_count` forward on a replica pointer change so
+/// a `loopCount` update arriving one frame later does not report the same seam twice.
+pub(in crate::video) fn advance_loop_cursor(
+    prev_item: &mut usize,
+    prev_count: &mut isize,
+    cur_item: usize,
+    cur_count: isize,
+) -> bool {
+    let item_changed = *prev_item != 0 && cur_item != 0 && cur_item != *prev_item;
+    let count_advanced = cur_count > *prev_count;
+    if cur_item != 0 {
+        *prev_item = cur_item;
+    }
+    if item_changed {
+        *prev_count = cur_count.max(prev_count.saturating_add(1));
+    } else if count_advanced {
+        *prev_count = cur_count;
+    }
+    item_changed || count_advanced
+}
+
+#[cfg(test)]
+#[path = "looper_tests.rs"]
+mod looper_tests;
 #[cfg(test)]
 #[path = "playback_tests.rs"]
 mod tests;
