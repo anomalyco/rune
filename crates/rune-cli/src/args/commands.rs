@@ -205,6 +205,8 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
         rune_manifest: None,
         wasm_bindgen_cli: None,
         pins_only: false,
+        a11y: false,
+        base: None,
         cargo_args: Vec::new(),
     };
 
@@ -235,6 +237,15 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
                 opts.wasm_bindgen_cli = Some(v.to_string());
             }
             "--pins-only" => opts.pins_only = true,
+            "--a11y" => opts.a11y = true,
+            "--base" => {
+                let v = value_or_next(args, &mut i, "--base", inline)?;
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err(CliError::usage("--base requires a valid git revision"));
+                }
+                opts.base = Some(trimmed.to_string());
+            }
             other => {
                 return Err(usage_fmt(format_args!(
                     "unknown argument for `rune check`: {other} (pass extra cargo flags after `--`)"
@@ -244,6 +255,9 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
         i += 1;
     }
 
+    if opts.base.is_some() && !opts.a11y {
+        return Err(CliError::usage("--base requires --a11y"));
+    }
     Ok(Command::Check(opts))
 }
 

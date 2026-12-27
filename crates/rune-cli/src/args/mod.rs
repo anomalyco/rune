@@ -98,6 +98,8 @@ pub struct CheckArgs {
     pub rune_manifest: Option<PathBuf>,
     pub wasm_bindgen_cli: Option<String>,
     pub pins_only: bool,
+    pub a11y: bool,
+    pub base: Option<String>,
     pub cargo_args: Vec<String>,
 }
 
