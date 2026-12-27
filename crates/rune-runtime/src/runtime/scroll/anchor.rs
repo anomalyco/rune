@@ -50,8 +50,19 @@ impl requests::ScrollTables {
 
     fn anchor_holds_node(&self, n: &Node) -> bool {
         if self.requests.owns(&n.path) { return false; }
+        let maintain = n.maintain_visible;
         self.scrolls.get(&n.id).is_some_and(|st| {
-            st.offset > 0.5 && !st.pinned() && !st.scrolling() && !st.direct() && st.coast() == 0.0 && !st.coast_elastic[1] && st.glide().is_none()
+            let in_follow_band = maintain
+                .and_then(|m| m.threshold())
+                .is_some_and(|t| !st.let_down && st.max - st.offset <= f64::from(t));
+            (maintain.is_some() || st.offset > 0.5)
+                && !in_follow_band
+                && !st.pinned()
+                && !st.scrolling()
+                && !st.direct()
+                && st.coast() == 0.0
+                && !st.coast_elastic[1]
+                && st.glide().is_none()
         })
     }
 

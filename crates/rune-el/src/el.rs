@@ -131,7 +131,7 @@ pub use rare::AsHostedNativeView;
 #[doc(hidden)] pub use rare::{HostedNativeView, HostedNativeViewSlot};
 #[doc(hidden)] pub use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
+pub use scroll::{DragAutoScroll, KeyboardDismissMode, MaintainVisibleContentPosition, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
 #[doc(hidden)] pub use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsDetailFn, VisibleRowsFn};
 pub use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};

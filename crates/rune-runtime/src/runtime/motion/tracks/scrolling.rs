@@ -442,6 +442,9 @@ impl RuntimeCore {
             } else {
                 None
             };
+            let maintain = if axes.y() { self.tree.node(i).maintain_visible } else { None };
+            let has_growth_stack =
+                maintain.is_some_and(|m| m.is_animated()) && self.scroll_stack(i).is_some();
             let has_stop =
                 sp.stick_bottom && axes.y() && self.tree.node(i).stick_bottom_stop.is_some();
             let mut scrolled_motion = false;
@@ -458,7 +461,22 @@ impl RuntimeCore {
                     let prev_max = st.max;
                     st.max = overflow.max(0.0);
                     let was_pinned = st.pinned();
-                    (was_pinned, was_direct, prev_max, was_pinned && has_stop)
+                    let caught_up = !was_pinned
+                        && sp.stick_bottom
+                        && !was_direct
+                        && !held
+                        && !st.let_down
+                        && !st.defer_upper_clamp[1]
+                        && !st.coast_elastic[1]
+                        && matches!(st.mode, ScrollMode::Rest(_))
+                        && st.max > prev_max + 1e-6
+                        && maintain
+                            .and_then(|m| m.threshold())
+                            .is_some_and(|t| prev_max - st.offset <= f64::from(t));
+                    if caught_up {
+                        st.pin();
+                    }
+                    (was_pinned, was_direct, prev_max, (was_pinned || caught_up) && has_stop)
                 })
             else {
                 continue;
@@ -545,11 +563,29 @@ impl RuntimeCore {
                     ScrollMode::Pinned(_) if sp.stick_bottom && !handled_stop => {
                         let before = st.offset;
                         // A reader stuck on a shrinking stack's end doesn't rise with its rows' last fraction.
-                        st.offset = st
+                        let target = st
                             .collapse_tail_end(laid, stack_growing)
                             .map_or(st.max, |end| st.max.min(end));
-                        if (st.offset - before).abs() > 1e-6 {
-                            clamped_offset = true;
+                        let animate_jump = prev_max > 0.0
+                            && !was_direct
+                            && !catch_up
+                            && !has_growth_stack
+                            && !self.reduced_motion
+                            && !self.settled
+                            && maintain.is_some_and(|m| {
+                                m.is_animated() && target - before > f64::from(m.animate_above_pts())
+                            });
+                        if animate_jump {
+                            st.mode = st.mode.to_glide(0.0, GlideTo::Bottom);
+                            st.spring = None;
+                            st.frame_scroll_motion = true;
+                            stepped_motion = true;
+                            moving |= scroll_bottom::glide(st, dt);
+                        } else {
+                            st.offset = target;
+                            if (st.offset - before).abs() > 1e-6 {
+                                clamped_offset = true;
+                            }
                         }
                         note_offset_source(st, before, crate::ScrollSource::Programmatic);
                     }
@@ -708,7 +744,8 @@ impl RuntimeCore {
                 }
             }
             let wheel_released = st.mode.wheel().is_some_and(|c| c.was_released());
-            if !wheel_released && (!matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5) {
+            let release_band = maintain.and_then(|m| m.threshold()).map_or(0.5, |t| f64::from(t).max(0.5));
+            if !wheel_released && (!matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - release_band) {
                 st.let_down = false;
             }
             // Landed on a shrinking stack's new end: stick once its rows are within half a point

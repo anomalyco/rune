@@ -354,7 +354,7 @@ pub use el::{
     JustifySelf, KeyHandler, KeyboardDismissMode, LargeContentSpec, LayerFilter, LayoutHandler, LineFill,
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, LiveRegion,
     MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, MagicTapHandler,
-    MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior,
+    MagnifyHandler, MaintainVisibleContentPosition, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PillStyle, PointerEvent, PointerHandler, PointerKind, PointerLockHandler, PointerMetrics,

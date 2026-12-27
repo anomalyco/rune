@@ -432,6 +432,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         list_disc,
         wheel_scrolls,
         stick_bottom_stop,
+        maintain_visible,
         scroll_snap,
         on_path,
         data,
@@ -535,6 +536,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.aspect_fit == *aspect_fit
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop
+        && a.maintain_visible == *maintain_visible
         && a.scroll_snap == *scroll_snap
         && opt_rc_eq(&a.on_path, on_path)
         && crate::el::data::same_el_data(&a.data, data)

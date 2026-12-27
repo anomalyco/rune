@@ -68,6 +68,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.scroll_edges != crate::el::ScrollEdges::default()
         || r.wheel_scrolls.is_some()
         || r.stick_bottom_stop.is_some()
+        || r.maintain_visible.is_some()
         || r.scroll_snap.is_some()
         || r.sticky.is_some()
         || r.growth.is_some()
@@ -123,6 +124,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             scroll_edges: crate::el::ScrollEdges::default(),
             wheel_scrolls: None,
             stick_bottom_stop: None,
+            maintain_visible: None,
             scroll_snap: None,
             sticky: None,
             growth: None,
@@ -256,6 +258,7 @@ macro_rules! build_node_rare {
             scroll_edges: $r.scroll_edges,
             wheel_scrolls: take_field!($mode, $r.wheel_scrolls),
             stick_bottom_stop: take_field!($mode, $r.stick_bottom_stop),
+            maintain_visible: $r.maintain_visible,
             scroll_snap: take_field!($mode, $r.scroll_snap),
             sticky,
             growth: take_field!($mode, $r.growth),
