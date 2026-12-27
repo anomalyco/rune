@@ -1,3 +1,4 @@
+use super::lex::{Delim, MAX_DELIM_DEPTH, Token, lex};
 use crate::guard::{GuardOutcome, check_edit, check_edit_in_crate, contract};
 
 #[test]
@@ -259,4 +260,116 @@ fn destructuring_and_deref_control_flow_assignments_allow_eq_while_bare_eq_rejec
             "expected SyntaxError for: {bad}"
         );
     }
+}
+
+#[test]
+fn delimiter_nesting_depth_cap_and_iterative_token_drop_prevent_stack_overflow() {
+    assert_eq!(MAX_DELIM_DEPTH, 128);
+
+    std::thread::Builder::new()
+        .name("guard-delim-depth".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            // Exact boundary: 128 nested delimiters succeed in `lex`, 129 fail with depth_limit.
+            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+                let at_limit = format!(
+                    "{}{}",
+                    open.to_string().repeat(MAX_DELIM_DEPTH),
+                    close.to_string().repeat(MAX_DELIM_DEPTH)
+                );
+                assert!(lex(&at_limit).is_ok(), "depth {MAX_DELIM_DEPTH} for {open}{close}");
+
+                let over_limit = format!(
+                    "{}{}",
+                    open.to_string().repeat(MAX_DELIM_DEPTH + 1),
+                    close.to_string().repeat(MAX_DELIM_DEPTH + 1)
+                );
+                let err = lex(&over_limit).expect_err("depth MAX_DELIM_DEPTH + 1 must fail");
+                assert!(err.is_depth_limit(), "expected depth-limit error, got: {err}");
+            }
+
+            // Valid Rust function at exact total depth 128 (`{` + 127 nested parens) still patches,
+            // while 128 inner parens (total depth 129) triggers conservative RestartNeeded.
+            let body_128_a = format!(
+                "fn f() -> i32 {{ {}1{} }}",
+                "(".repeat(MAX_DELIM_DEPTH - 1),
+                ")".repeat(MAX_DELIM_DEPTH - 1)
+            );
+            let body_128_b = format!(
+                "fn f() -> i32 {{ {}2{} }}",
+                "(".repeat(MAX_DELIM_DEPTH - 1),
+                ")".repeat(MAX_DELIM_DEPTH - 1)
+            );
+            assert_eq!(check_edit(&body_128_a, &body_128_b), GuardOutcome::Compatible);
+
+            let body_129 = format!(
+                "fn f() -> i32 {{ {}1{} }}",
+                "(".repeat(MAX_DELIM_DEPTH),
+                ")".repeat(MAX_DELIM_DEPTH)
+            );
+            let err = contract(&body_129).expect_err("depth 129 must error");
+            assert!(err.is_depth_limit(), "expected depth-limit error, got: {err}");
+            assert_eq!(check_edit(&body_128_a, &body_129), GuardOutcome::RestartNeeded);
+            assert_eq!(check_edit(&body_129, &body_128_a), GuardOutcome::RestartNeeded);
+
+            // Real syntax error on either side still reports SyntaxError even beside depth limit.
+            assert!(matches!(
+                check_edit(&body_129, "fn f() { let = ; }"),
+                GuardOutcome::SyntaxError(_)
+            ));
+            assert!(matches!(
+                check_edit("fn f() { let = ; }", &body_129),
+                GuardOutcome::SyntaxError(_)
+            ));
+
+            // Wide sequential sibling groups at shallow depth are unaffected by the depth cap.
+            let wide_a = format!("fn f() {{ {} }}", "let _ = (1); ".repeat(512));
+            let wide_b = format!("fn f() {{ {} }}", "let _ = (2); ".repeat(512));
+            assert_eq!(check_edit(&wide_a, &wide_b), GuardOutcome::Compatible);
+
+            // Pathological 40,000-level nesting across all delimiter forms must never overflow.
+            let deep_parens = format!("{}{}", "(".repeat(40_000), ")".repeat(40_000));
+            let deep_brackets = format!("{}{}", "[".repeat(40_000), "]".repeat(40_000));
+            let deep_braces = format!("{}{}", "{".repeat(40_000), "}".repeat(40_000));
+            let deep_mixed = format!("{}{}", "([{".repeat(15_000), "}])".repeat(15_000));
+            let deep_use = format!(
+                "use a::{}b as c{};",
+                "{a::".repeat(20_000),
+                "}".repeat(20_000)
+            );
+            for input in [
+                &deep_parens,
+                &deep_brackets,
+                &deep_braces,
+                &deep_mixed,
+                &deep_use,
+            ] {
+                let err = contract(input).expect_err("deep nesting must fail cleanly");
+                assert!(err.is_depth_limit(), "expected depth-limit error, got: {err}");
+                assert_eq!(
+                    check_edit("fn ok() {}", input),
+                    GuardOutcome::RestartNeeded
+                );
+            }
+
+            // A deeply nested sibling file in `check_edit_in_crate` degrades cleanly without abort.
+            assert_eq!(
+                check_edit_in_crate(
+                    "pub const N: usize = 1;",
+                    "pub const N: usize = 2;",
+                    [deep_parens.as_str()],
+                ),
+                GuardOutcome::RestartNeeded
+            );
+
+            // Iterative `Drop for Token` handles arbitrarily deep synthetic `Token::Group` trees.
+            let mut tok = Token::Ident("leaf".to_owned());
+            for _ in 0..50_000 {
+                tok = Token::Group(Delim::Paren, vec![tok]);
+            }
+            drop(tok);
+        })
+        .expect("spawn guard depth thread")
+        .join()
+        .expect("guard depth thread panicked");
 }

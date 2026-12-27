@@ -885,3 +885,35 @@ fn sync_mirror_and_classify_change_match_between_snapshot_and_arc_snapshot() {
         fs::read(solo_ws_arc.join("Cargo.lock")).unwrap()
     );
 }
+
+#[test]
+fn classify_change_restarts_on_deep_delimiter_nesting_but_waits_on_real_syntax_error() {
+    let deep = format!(
+        "fn view() -> i32 {{ {}1{} }}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    let before = snap(&[("src/main.rs", "fn view() -> i32 { 1 }")]);
+    let after = snap(&[("src/main.rs", &deep)]);
+    match classify_change("", &svec(&["src/**/*.rs"]), &before, &after) {
+        Some(ChangeDecision::Restart { reason }) => {
+            assert!(reason.contains("src/main.rs"), "{reason}");
+            assert!(reason.contains("maximum depth"), "{reason}");
+        }
+        other => panic!("expected Restart on deep delimiter nesting, got {other:?}"),
+    }
+
+    // If a second modified file has a real syntax error, WaitForSyntax still wins.
+    let before_two = snap(&[
+        ("src/a.rs", "fn a() -> i32 { 1 }"),
+        ("src/b.rs", "fn b() -> i32 { 1 }"),
+    ]);
+    let after_two = snap(&[
+        ("src/a.rs", &deep),
+        ("src/b.rs", "fn b() { let = ; }"),
+    ]);
+    assert!(matches!(
+        classify_change("", &svec(&["src/**/*.rs"]), &before_two, &after_two),
+        Some(ChangeDecision::WaitForSyntax { file, .. }) if file == "src/b.rs"
+    ));
+}
