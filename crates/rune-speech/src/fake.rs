@@ -210,6 +210,25 @@ impl FakeSpeech {
         Some(range)
     }
 
+    /// Simulates an OS audio-session interruption on the active utterance, transitioning it to
+    /// [`SpeechState::Interrupted`](crate::SpeechState::Interrupted) and emitting
+    /// [`SpeechEvent::Interrupted`](crate::SpeechEvent::Interrupted) when currently speaking.
+    pub fn interrupt_active(&self) -> bool {
+        let sink = {
+            let g = self.lock();
+            if g.active.is_none() {
+                return false;
+            }
+            g.sink.clone()
+        };
+        if let Some(sink) = sink {
+            sink.on_interrupted();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Completes the active utterance by emitting [`SpeechEvent::Finished`](crate::SpeechEvent::Finished),
     /// which advances the FIFO queue to the next utterance if one is waiting.
     pub fn finish_active(&self) -> bool {

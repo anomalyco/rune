@@ -32,6 +32,7 @@ pub(crate) trait SpeechBackend: Send + Sync {
     fn pause(&self) -> Result<(), SpeechError>;
     fn resume(&self) -> Result<(), SpeechError>;
     fn stop(&self);
+    fn on_idle(&self) {}
     fn shutdown(&self) {
         self.stop();
     }
@@ -60,6 +61,7 @@ enum BackendOp {
     Speak(QueuedUtterance),
     Pause,
     Resume,
+    Idle,
     Shutdown,
 }
 
@@ -328,7 +330,10 @@ impl SpeechEngine {
     pub(crate) fn resume(&self) {
         let should_drain = {
             let mut st = self.lock_state();
-            if st.shut_down || st.state != SpeechState::Paused || st.active.is_none() {
+            if st.shut_down
+                || !matches!(st.state, SpeechState::Paused | SpeechState::Interrupted)
+                || st.active.is_none()
+            {
                 false
             } else {
                 st.enqueue_op(BackendOp::Resume)
@@ -464,6 +469,7 @@ impl SpeechEngine {
                 BackendOp::Resume => {
                     let _ok = b.resume().is_ok();
                 }
+                BackendOp::Idle => b.on_idle(),
                 BackendOp::Shutdown => b.shutdown(),
                 BackendOp::Speak(next) => {
                     let still_active = {
@@ -478,8 +484,11 @@ impl SpeechEngine {
                         if !st.shut_down && st.active.as_ref().is_some_and(|a| a.id == next.id) {
                             st.active = None;
                             st.push_event(SpeechEvent::Failed { id: next.id, error: err });
-                            if let Some(following) = st.advance_queue() {
-                                st.pending_ops.push_back(BackendOp::Speak(following));
+                            match st.advance_queue() {
+                                Some(following) => {
+                                    st.pending_ops.push_back(BackendOp::Speak(following));
+                                }
+                                None => st.pending_ops.push_back(BackendOp::Idle),
                             }
                             if deferred_wake.is_none() {
                                 deferred_wake = st.waker.clone();
@@ -571,7 +580,7 @@ impl SpeechEngine {
     fn handle_paused(&self, id: UtteranceId) {
         let waker = {
             let mut st = self.lock_state();
-            if st.shut_down || st.state == SpeechState::Paused {
+            if st.shut_down || matches!(st.state, SpeechState::Paused | SpeechState::Interrupted) {
                 return;
             }
             if st.active.as_ref().is_none_or(|a| a.id != id) {
@@ -584,10 +593,27 @@ impl SpeechEngine {
         invoke_waker(waker);
     }
 
+    fn handle_interrupted(&self) {
+        let waker = {
+            let mut st = self.lock_state();
+            if st.shut_down || st.state != SpeechState::Speaking {
+                return;
+            }
+            let Some(active) = st.active.as_ref() else {
+                return;
+            };
+            let id = active.id;
+            st.state = SpeechState::Interrupted;
+            st.push_event(SpeechEvent::Interrupted { id });
+            st.waker.clone()
+        };
+        invoke_waker(waker);
+    }
+
     fn handle_resumed(&self, id: UtteranceId) {
         let waker = {
             let mut st = self.lock_state();
-            if st.shut_down || st.state != SpeechState::Paused {
+            if st.shut_down || !matches!(st.state, SpeechState::Paused | SpeechState::Interrupted) {
                 return;
             }
             if st.active.as_ref().is_none_or(|a| a.id != id) {
@@ -611,7 +637,10 @@ impl SpeechEngine {
             }
             st.active = None;
             st.push_event(event);
-            let drain = st.advance_queue().is_some_and(|next| st.enqueue_op(BackendOp::Speak(next)));
+            let drain = match st.advance_queue() {
+                Some(next) => st.enqueue_op(BackendOp::Speak(next)),
+                None => st.enqueue_op(BackendOp::Idle),
+            };
             (drain, st.waker.clone())
         };
         let extra_wake = if should_drain { self.drain_backend_ops() } else { None };
@@ -659,6 +688,12 @@ impl SpeechSink {
     pub(crate) fn on_paused(&self, id: UtteranceId) {
         if let Some(e) = self.engine.upgrade() {
             e.handle_paused(id);
+        }
+    }
+
+    pub(crate) fn on_interrupted(&self) {
+        if let Some(e) = self.engine.upgrade() {
+            e.handle_interrupted();
         }
     }
 

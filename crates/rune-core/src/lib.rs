@@ -69,6 +69,9 @@ pub mod hosted_surface;
 pub mod hour_cycle;
 #[doc(hidden)]
 pub mod input_scope;
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub mod ios_audio_session;
 pub mod key_code;
 pub mod keys;
 #[doc(hidden)]

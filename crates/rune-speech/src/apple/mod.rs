@@ -3,6 +3,8 @@
 #![allow(unsafe_code)]
 
 mod delegate;
+#[cfg(target_os = "ios")]
+mod session;
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -58,6 +60,8 @@ pub(crate) struct AppleBackend {
     slot: Arc<SynthSlot>,
     sink: SpeechSink,
     voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
+    #[cfg(target_os = "ios")]
+    session: Arc<session::IosSessionController>,
     available: bool,
 }
 
@@ -90,7 +94,43 @@ impl AppleBackend {
             });
         }
 
-        Arc::new(Self { slot, sink, voices, available })
+        #[cfg(target_os = "ios")]
+        let session = Arc::new(session::IosSessionController::new());
+        #[cfg(target_os = "ios")]
+        if available {
+            let int_slot = slot.clone();
+            let int_sink = sink.clone();
+            let int_session = session.clone();
+            session.install_interruption_observer(move || {
+                if int_slot.shut_down.load(Ordering::Acquire) {
+                    return;
+                }
+                int_sink.on_interrupted();
+                int_session.release();
+                let slot = int_slot.clone();
+                run_on_main_or_inline(move || {
+                    let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let Some(pair) = pair else {
+                        return;
+                    };
+                    autoreleasepool(|| {
+                        // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
+                        let _: BOOL = unsafe {
+                            msg_send![&*pair.synth, pauseSpeakingAtBoundary: AV_SPEECH_BOUNDARY_IMMEDIATE]
+                        };
+                    });
+                });
+            });
+        }
+
+        Arc::new(Self {
+            slot,
+            sink,
+            voices,
+            #[cfg(target_os = "ios")]
+            session,
+            available,
+        })
     }
 }
 
@@ -137,6 +177,32 @@ impl SpeechBackend for AppleBackend {
         let sink = self.sink.clone();
         let text_owned = text.to_owned();
         let opts = options.clone();
+        #[cfg(target_os = "ios")]
+        {
+            let session = self.session.clone();
+            let policy = opts.audio_session_policy();
+            self.session.acquire_then(policy, move |token| {
+                if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                    return;
+                }
+                run_on_main_or_inline(move || {
+                    if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                        return;
+                    }
+                    let Some(pair) = ensure_synth_on_main(&slot, &sink) else {
+                        sink.on_failed(
+                            id,
+                            SpeechError::Unavailable("AVSpeechSynthesizer initialization failed".into()),
+                        );
+                        return;
+                    };
+                    if let Err(err) = speak_on_synth(&pair, id, &text_owned, &opts) {
+                        sink.on_failed(id, err);
+                    }
+                });
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
         run_on_main_or_inline(move || {
             if slot.shut_down.load(Ordering::Acquire) {
                 return;
@@ -174,6 +240,8 @@ impl SpeechBackend for AppleBackend {
                 };
             });
         });
+        #[cfg(target_os = "ios")]
+        self.session.release();
         Ok(())
     }
 
@@ -184,6 +252,29 @@ impl SpeechBackend for AppleBackend {
             ));
         }
         let slot = self.slot.clone();
+        #[cfg(target_os = "ios")]
+        {
+            let session = self.session.clone();
+            self.session.reacquire_then(move |token| {
+                if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                    return;
+                }
+                run_on_main_or_inline(move || {
+                    if slot.shut_down.load(Ordering::Acquire) || !session.is_current(token) {
+                        return;
+                    }
+                    let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let Some(pair) = pair else {
+                        return;
+                    };
+                    autoreleasepool(|| {
+                        // SAFETY: Running on the main thread; `pair.synth` is a live `AVSpeechSynthesizer`.
+                        let _: BOOL = unsafe { msg_send![&*pair.synth, continueSpeaking] };
+                    });
+                });
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
         run_on_main_or_inline(move || {
             let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let Some(pair) = pair else {
@@ -201,6 +292,8 @@ impl SpeechBackend for AppleBackend {
         if !self.available {
             return;
         }
+        #[cfg(target_os = "ios")]
+        self.session.release();
         let slot = self.slot.clone();
         run_on_main_or_inline(move || {
             let pair = slot.pair.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -217,8 +310,15 @@ impl SpeechBackend for AppleBackend {
         });
     }
 
+    fn on_idle(&self) {
+        #[cfg(target_os = "ios")]
+        self.session.release();
+    }
+
     fn shutdown(&self) {
         self.slot.shut_down.store(true, Ordering::Release);
+        #[cfg(target_os = "ios")]
+        self.session.shutdown();
         let dptr = self.slot.delegate_ptr.swap(0, Ordering::AcqRel);
         if dptr != 0 {
             delegate::unregister_delegate(dptr);

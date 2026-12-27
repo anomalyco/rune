@@ -930,7 +930,8 @@ pub mod speech {
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "speech")]
 pub use rune_speech::{
-    FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechError, SpeechEvent,
+    FakeSpeech, FakeUtterance, MAX_UTTERANCE_BYTES, Speech, SpeechAudioSession, SpeechError,
+    SpeechEvent,
     SpeechOptions, SpeechState, SpeechVoice, SpeechVoiceQuality, UtteranceId,
 };
 #[cfg(feature = "full-runtime")]

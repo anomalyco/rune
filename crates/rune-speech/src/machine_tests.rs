@@ -274,3 +274,56 @@ fn concurrent_speak_and_stop_keep_backend_serialized_with_state() {
     assert_eq!(speech.active_utterance(), None);
     assert_eq!(speech.queued_count(), 0);
 }
+
+#[test]
+fn audio_session_option_defaults_to_duck_others_and_round_trips() {
+    use crate::SpeechAudioSession;
+
+    let def = SpeechOptions::new();
+    assert_eq!(def.audio_session_policy(), SpeechAudioSession::DuckOthers);
+    for policy in [
+        SpeechAudioSession::DuckOthers,
+        SpeechAudioSession::MixWithOthers,
+        SpeechAudioSession::InterruptSpokenAudio,
+        SpeechAudioSession::Exclusive,
+        SpeechAudioSession::Unmanaged,
+    ] {
+        let opts = SpeechOptions::new().audio_session(policy);
+        assert_eq!(opts.audio_session_policy(), policy);
+    }
+}
+
+#[test]
+fn interruption_stays_interrupted_until_explicit_resume() {
+    let fake = FakeSpeech::new();
+    let speech = Speech::fake(&fake);
+    assert!(!fake.interrupt_active());
+
+    let id = speech.speak("hello world", &SpeechOptions::new());
+    assert!(fake.emit_started());
+    assert_eq!(speech.state(), SpeechState::Speaking);
+
+    assert!(fake.interrupt_active());
+    assert_eq!(speech.state(), SpeechState::Interrupted);
+    assert!(speech.is_interrupted());
+    assert!(!speech.is_paused());
+    assert!(speech.is_active());
+
+    // Duplicate interruption does not emit a second event, and a pause does not overwrite it.
+    assert!(fake.interrupt_active());
+    speech.pause();
+    assert_eq!(speech.state(), SpeechState::Interrupted);
+
+    speech.resume();
+    assert_eq!(speech.state(), SpeechState::Speaking);
+    assert!(!speech.is_interrupted());
+
+    assert_eq!(
+        speech.take_events(),
+        vec![
+            SpeechEvent::Started { id },
+            SpeechEvent::Interrupted { id },
+            SpeechEvent::Resumed { id },
+        ],
+    );
+}
