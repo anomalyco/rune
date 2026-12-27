@@ -624,7 +624,7 @@ def scan_source_paths(data_payloads: list[bytes], data_bytes: int = 0) -> dict:
             end = i + 3
             cand = chunk[start:end].decode("ascii", "replace")
             norm = cand.replace("\\", "/") if "\\" in cand else cand
-            if not norm.startswith(("/", "./", "../")):
+            if not norm.startswith(("/", "./", "../")) and not norm.startswith(_SOURCE_PATH_ROOT_PREFIXES):
                 first_slash = norm.find("/")
                 trim_at = -1
                 for prefix in _SOURCE_PATH_ROOT_PREFIXES:

@@ -799,7 +799,12 @@ export function scanSourcePaths(dataPayloads, dataBytes = 0) {
             const end = i + 3;
             let cand = utf8Decoder.decode(chunk.subarray(start, end));
             let norm = cand.includes('\\') ? cand.replaceAll('\\', '/') : cand;
-            if (!norm.startsWith('/') && !norm.startsWith('./') && !norm.startsWith('../')) {
+            if (
+                !norm.startsWith('/')
+                && !norm.startsWith('./')
+                && !norm.startsWith('../')
+                && !SOURCE_PATH_ROOT_PREFIXES.some((p) => norm.startsWith(p))
+            ) {
                 const firstSlash = norm.indexOf('/');
                 let trimAt = -1;
                 for (const prefix of SOURCE_PATH_ROOT_PREFIXES) {
