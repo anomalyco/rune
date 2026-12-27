@@ -220,6 +220,7 @@ impl WebAppLauncher {
     #[doc(hidden)] pub font_urls: Vec<String>,
     #[doc(hidden)] pub late_font_urls: Vec<String>,
     #[doc(hidden)] pub on_demand_fonts: Vec<crate::text::LazyFont>,
+    #[doc(hidden)] pub css_font_urls: Vec<(String, String, String, String)>,
     #[doc(hidden)] pub on_ready: Option<OnWindow>,
     #[doc(hidden)] pub on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     #[doc(hidden)] pub same_tab_router: Option<Box<dyn Fn(&str) -> bool>>,
@@ -276,6 +277,7 @@ impl ErasedWebApp {
         let font_urls = std::mem::take(&mut app.font_urls);
         let late_font_urls = std::mem::take(&mut app.late_font_urls);
         let on_demand_fonts = std::mem::take(&mut app.on_demand_fonts);
+        let css_font_urls = std::mem::take(&mut app.css_font_urls);
         let on_ready = app.on_ready.take();
         let on_frame_encoded = app.on_frame_encoded.take();
         let same_tab_router = app.same_tab_router.take();
@@ -311,6 +313,7 @@ impl ErasedWebApp {
             font_urls,
             late_font_urls,
             on_demand_fonts,
+            css_font_urls,
             on_ready,
             on_frame_encoded,
             same_tab_router,

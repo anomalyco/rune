@@ -426,6 +426,14 @@ impl FontState {
 /// The OpenType family name of the first visible shaped run in `layout` (`TypographicFamily`,
 /// falling back to `Family`), or `None` when `layout` has no visible glyph runs.
 pub fn layout_resolved_family(layout: &impl ShapedLayoutRuns) -> Option<String> {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        let mut any = false;
+        layout.for_each_visible_run(|_, _, _, _| {
+            any = true;
+            ControlFlow::Break(())
+        });
+        return any.then(|| super::web_fallback::PLATFORM_FAMILY_NAME.to_owned());
+    }
     let mut resolved = None;
     layout.for_each_visible_run(|_, _, blob, index| {
         if let Some(name) = FontRef::from_index(blob.as_ref(), index).ok().and_then(|f| font_family_name(&f)) {

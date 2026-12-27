@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "embedded-sans")]
+#[cfg(all(feature = "embedded-sans", not(feature = "web-platform-text")))]
 use wasm_bindgen::prelude::*;
 
-#[cfg(feature = "embedded-sans")]
+#[cfg(all(feature = "embedded-sans", not(feature = "web-platform-text")))]
 #[wasm_bindgen]
 extern "C" {
     /// The URL of the app's `app.js`, which a web build serves the faces beside.
@@ -19,11 +19,11 @@ extern "C" {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static ON_DEMAND_INSTALLED: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "embedded-sans")]
+#[cfg(all(feature = "embedded-sans", not(feature = "web-platform-text")))]
 static INTER_FETCHED: AtomicBool = AtomicBool::new(false);
 
 /// Starts the all-or-none full Inter fetch batch at most once per page.
-#[cfg(feature = "embedded-sans")]
+#[cfg(all(feature = "embedded-sans", not(feature = "web-platform-text")))]
 fn start_embedded_inter_fetch(
     base: &str,
     window_key: Option<String>,
@@ -43,7 +43,7 @@ fn start_embedded_inter_fetch(
 /// after frame 1. Fetches once when a shaped run references `family`, installs the decoded face
 /// via `add_font`, advances `font_epoch()`, and wakes active windows.
 pub fn register_lazy_font(family: &str, url: &str) {
-    crate::text::register_lazy_font(family, url);
+    register_lazy_font_with(crate::text::LazyFont::for_family(family, url));
 }
 
 /// Registers a Unicode-range fallback font at `url` for on-demand fetching on web the first
@@ -55,6 +55,10 @@ pub fn register_lazy_font_for(url: &str, ranges: &[std::ops::RangeInclusive<u32>
 /// Registers a configured [`LazyFont`](crate::LazyFont) descriptor (family, URL, optional weight,
 /// italic, and Unicode-range predicates) for on-demand fetching on web.
 pub fn register_lazy_font_with(font: crate::text::LazyFont) {
+    #[cfg(feature = "web-platform-text")]
+    if super::page_fonts::register_lazy_as_css_font(&font) {
+        return;
+    }
     crate::text::register_lazy_font_with(font);
 }
 
@@ -133,7 +137,7 @@ pub(super) fn fetch(
         return;
     }
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-    #[cfg(feature = "embedded-sans")]
+    #[cfg(all(feature = "embedded-sans", not(feature = "web-platform-text")))]
     {
         let base = MODULE_URL.with(String::clone);
         let fetch_key = window_key.clone();
@@ -249,12 +253,14 @@ fn load(
                     ) else {
                         continue;
                     };
-                    if share {
+                    if share || cfg!(feature = "web-platform-text") {
                         super::page_fonts::share_with_meta(decoded.wire_bytes(), &decoded.sfnt);
                     }
-                    let (_, added) = crate::text::full_faces::arrive_one(decoded.into_sfnt());
-                    if added {
-                        wake();
+                    if !cfg!(feature = "web-platform-text") {
+                        let (_, added) = crate::text::full_faces::arrive_one(decoded.into_sfnt());
+                        if added {
+                            wake();
+                        }
                     }
                 }
                 Err(e) => {

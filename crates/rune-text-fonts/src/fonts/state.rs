@@ -550,15 +550,18 @@ impl FontState {
         if let Some(axes) = self.primary_axes.get(&key) {
             return axes.clone();
         }
-        let font = self.primary_font(slot, family, weight, italic);
-        let axes: Rc<[Variation]> = font
-            .and_then(|f| {
+        let axes: Rc<[Variation]> = if crate::fonts::WEB_PLATFORM_TEXT {
+            Rc::from([])
+        } else {
+            let font = self.primary_font(slot, family, weight, italic);
+            font.and_then(|f| {
                 rune_font::FontRef::from_index(f.face.blob().as_ref(), f.face.index())
                     .ok()
                     .map(|r| hidden_axes(&r, weight))
             })
             .unwrap_or_default()
-            .into();
+            .into()
+        };
         insert_primary(&mut self.primary_axes, key, axes.clone());
         axes
     }
@@ -613,11 +616,15 @@ impl FontState {
         }
         #[cfg(any(test, feature = "test-hooks"))]
         { self.primary_extents_misses = self.primary_extents_misses.saturating_add(1); }
-        let extents = self.primary_font(slot, family, weight, italic).and_then(|font| {
-            let face = rune_font::FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
-            let m = face.scaled_metrics(None, &[]);
-            Some((m.ascent / f32::from(m.units_per_em.max(1)), -m.descent / f32::from(m.units_per_em.max(1))))
-        });
+        let extents = if crate::fonts::WEB_PLATFORM_TEXT {
+            Some((15872.0 / 16384.0, 3968.0 / 16384.0))
+        } else {
+            self.primary_font(slot, family, weight, italic).and_then(|font| {
+                let face = rune_font::FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
+                let m = face.scaled_metrics(None, &[]);
+                Some((m.ascent / f32::from(m.units_per_em.max(1)), -m.descent / f32::from(m.units_per_em.max(1))))
+            })
+        };
         after_probe();
         if self.fonts.cache_identity() == identity
             && self.primary_extents_stamp(identity) == stamp

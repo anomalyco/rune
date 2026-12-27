@@ -159,10 +159,14 @@ impl Traks {
         let resolved = if let Some(cached) = self.map.get(&key) {
             cached.clone()
         } else {
-            let parsed = FontRef::from_index(data.blob_bytes(), index)
-                .ok()
-                .and_then(|f| Trak::of(&f))
-                .map(Rc::new);
+            let parsed = if crate::fonts::WEB_PLATFORM_TEXT {
+                None
+            } else {
+                FontRef::from_index(data.blob_bytes(), index)
+                    .ok()
+                    .and_then(|f| Trak::of(&f))
+                    .map(Rc::new)
+            };
             self.map.insert(key, parsed.clone());
             parsed
         };

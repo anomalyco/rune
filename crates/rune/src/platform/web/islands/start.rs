@@ -94,6 +94,7 @@ impl IslandManager {
             if pending.independent_shared {
                 pending.shared.connect(wake);
             }
+            super::super::page_fonts::register_css_font_urls(&pending.css_font_urls);
             let fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>> = Rc::default();
             if pending.font_urls.is_empty() {
                 *fonts.borrow_mut() = Some(Vec::new());
@@ -114,7 +115,9 @@ impl IslandManager {
                                 if cancelled() { return; }
                                 if let Some(decoded) = super::super::page_fonts::decode_fetched_font_keep_wire(&url, js_sys::Uint8Array::new(&bytes).to_vec(), Some(font_key.as_str())) {
                                     if !cancelled() { super::super::page_fonts::share_with_meta(decoded.wire_bytes(), &decoded.sfnt); }
-                                    loaded.push(decoded.into_sfnt());
+                                    if !cfg!(feature = "web-platform-text") {
+                                        loaded.push(decoded.into_sfnt());
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -442,7 +445,7 @@ impl IslandManager {
             let on_frame_encoded = pending.on_frame_encoded.take();
             let late_fonts = std::mem::take(&mut pending.late_font_urls);
             for font in std::mem::take(&mut pending.on_demand_fonts) {
-                crate::text::register_lazy_font_with(font);
+                super::super::full_faces::register_lazy_font_with(font);
             }
             let on_demand_proxy = proxy.clone();
             super::super::full_faces::install_on_demand(true, Some(window_key.clone()), move || {

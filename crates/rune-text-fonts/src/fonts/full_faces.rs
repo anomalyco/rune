@@ -382,6 +382,7 @@ fn add_sfnt_arc_into(registry: &Mutex<Registry>, count: &AtomicUsize, bytes: Arc
 /// Registers an SFNT/TTC buffer using an append-only snapshot loop so all byte comparisons,
 /// SipHash-1-3 digests, and metadata extraction execute strictly outside `registry`'s mutex.
 fn register_sfnt_into<B: AsRef<[u8]>>(registry: &Mutex<Registry>, count: &AtomicUsize, raw: B, mode: RegisterMode, ranges: FaceRanges, to_blob: fn(B) -> Blob) -> (Vec<String>, bool) {
+    if crate::fonts::WEB_PLATFORM_TEXT { return (Vec::new(), false); }
     if rune_font::face_count(raw.as_ref()).is_err() { return (Vec::new(), false); }
     let (mut seen, mut hash, mut backfill, mut families) = (SeenReg::default(), None, Vec::new(), None);
     loop {
@@ -460,6 +461,7 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
 }
 
 fn arrive_into(registry: &Mutex<Registry>, count: &AtomicUsize, faces: Vec<Vec<u8>>) -> Vec<String> {
+    if crate::fonts::WEB_PLATFORM_TEXT { return Vec::new(); }
     let (mut staged, mut names, mut backfill): (Vec<StagedFace>, Vec<String>, Vec<(u64, u64)>) =
         (Vec::with_capacity(faces.len()), Vec::new(), Vec::new());
     for raw in faces {

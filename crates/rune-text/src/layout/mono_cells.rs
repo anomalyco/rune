@@ -335,7 +335,7 @@ impl TextSystem {
     ) -> Option<f32> {
         let font = self.primary_font(family, weight, italic)?;
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        if crate::fonts::platform_face::is_blob(font.face.blob().id()) {
+        if crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is_blob(font.face.blob().id()) {
             return self.platform_mono_cell_px(family, font_px, weight, italic);
         }
         let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;

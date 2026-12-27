@@ -204,6 +204,7 @@ pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, pri
     if ascii_fast {
         return true;
     }
+    if crate::fonts::WEB_PLATFORM_TEXT { return false; }
     let Some((blob, index)) = non_ascii_font else { return false };
     let Ok(face) = rune_font::FontRef::from_index(blob.as_ref(), index) else { return false };
     let Ok(charmap) = face.cmap() else { return false };

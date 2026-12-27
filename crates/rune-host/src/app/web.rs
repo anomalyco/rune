@@ -467,6 +467,46 @@ impl<S: 'static> App<S> {
         }
     }
 
+    /// Registers a web font by CSS family name and URL directly with the browser's
+    /// `document.fonts` (`new FontFace(family, "url(...)")`) without fetching or decoding font
+    /// bytes in WebAssembly (so WOFF2 works without enabling Rune's `woff2` feature).
+    ///
+    /// This is the recommended way to load app fonts under the opt-in `web-platform-text` feature,
+    /// alongside host-page `@font-face` rules. Once the browser finishes loading the face, Rune's
+    /// `document.fonts` watcher invalidates platform-face caches and redraws. Use
+    /// [`Self::css_font_url_with`] to pass CSS `weight` and `style` descriptors. On native it
+    /// behaves like [`Self::font_url`].
+    pub fn css_font_url(self, family: &str, url: &str) -> Self {
+        self.css_font_url_with(family, url, "", "")
+    }
+
+    /// [`Self::css_font_url`] with explicit CSS `FontFace` `weight` (for example `"400"` or
+    /// `"100 900"`) and `style` (for example `"normal"` or `"italic"`) descriptors. Empty strings
+    /// omit the descriptor so the browser uses its default. On native it behaves like
+    /// [`Self::font_url`].
+    pub fn css_font_url_with(self, family: &str, url: &str, weight: &str, style: &str) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut app = self;
+            let family = family.trim();
+            let url = url.trim();
+            if !family.is_empty() && !url.is_empty() {
+                app.css_font_urls.push((
+                    family.to_owned(),
+                    url.to_owned(),
+                    weight.trim().to_owned(),
+                    style.trim().to_owned(),
+                ));
+            }
+            app
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (family, weight, style);
+            self.font_url(url)
+        }
+    }
+
     /// On web, routes [`Tx::open_url_same_tab`] links inside a single-page app: `route` gets the
     /// absolute URL of each link on the page's own origin and returns true when it handled it
     /// (`history.pushState` and a render), or false to let the browser load it with

@@ -377,6 +377,7 @@ impl AsciiFallbackFace {
         if let Some(cached) = table.advance_bounds_state() {
             return cached;
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         table.advance_bounds_with(&font_ref)
     }
@@ -388,6 +389,7 @@ impl AsciiFallbackFace {
         if let Some(cached) = table.advance_bounds().and_then(crate::engine::ascii_table::AdvanceBounds::exact_masks_if_init) {
             return Some(cached);
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         let out = table.exact_masks(&font_ref, &self.features);
         if out.is_some() {
@@ -400,6 +402,7 @@ impl AsciiFallbackFace {
         &self,
         plan: &AsciiShapePlan,
     ) -> Option<crate::engine::ascii_table::Latin1Table> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         let data = self
             .shaper_data

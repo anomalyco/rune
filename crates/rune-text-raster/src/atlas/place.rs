@@ -61,7 +61,7 @@ impl crate::raster::RasterState {
         out: &mut Vec<GlyphQuad>,
     ) -> Placed {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        if crate::fonts::platform_face::is(&face.font) {
+        if crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is(&face.font) {
             if let Some(effect) = self.glyph_effect {
                 return self.push_platform_effect_glyph(atlas, face, glyph, at, k, ink, byte, effect, out);
             }
@@ -110,6 +110,9 @@ impl crate::raster::RasterState {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn push_glyph_atlas_run(&mut self, atlas: &mut Atlas, run: &mut ResolvedAtlasRun, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], pen: ([f32; 2], [u8; 2]), ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
+        if crate::fonts::WEB_PLATFORM_TEXT {
+            return Placed::Empty(pen.1);
+        }
         let [gx, gy] = at;
         let ([fx, fy], [subpx, subpy]) = pen;
         let glide = self.glide;

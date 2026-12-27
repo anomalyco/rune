@@ -551,6 +551,9 @@ impl crate::raster::RasterState {
                 FxHashMap::with_capacity_and_hasher(wanted_records.len(), Default::default());
             for rec in wanted_records {
                 let key = keys.get(&rec).copied()?;
+                if crate::fonts::WEB_PLATFORM_TEXT {
+                    return None;
+                }
                 let blob = self.mask_font_blob(fonts, key.font)?;
                 let font_ref = rune_font::FontRef::from_index(blob.as_ref(), key.index).ok()?;
                 let coords: &[i16] = self

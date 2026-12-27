@@ -505,7 +505,8 @@ fn font_identity(bytes: &[u8]) -> u64 {
     h.write_usize(bytes.len());
     h.write(&bytes[..bytes.len().min(EDGE)]);
     h.write(&bytes[bytes.len().saturating_sub(EDGE)..]);
-    if let Ok(font) = FontRef::from_index(bytes, 0)
+    if !crate::fonts::WEB_PLATFORM_TEXT
+        && let Ok(font) = FontRef::from_index(bytes, 0)
         && let Some(head) = font.table_data(tags::HEAD)
     {
         h.write(head);

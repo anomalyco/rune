@@ -259,7 +259,7 @@ fn resolve_face_family_features(
     blob: &(impl BlobBytes + ?Sized),
     index: u32,
 ) -> Option<Rc<[([u8; 4], u16)]>> {
-    if map.is_empty() {
+    if crate::fonts::WEB_PLATFORM_TEXT || map.is_empty() {
         return None;
     }
     let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;

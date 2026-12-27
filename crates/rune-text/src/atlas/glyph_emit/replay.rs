@@ -264,7 +264,7 @@ impl TextSystem {
                     let meta = runs[rm_idx as usize];
                     let srun = &shaped.runs[meta.run_index as usize];
                     let sf = &shaped.faces[srun.face_id as usize];
-                    if crate::fonts::platform_face::is_blob(sf.blob.id()) {
+                    if crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is_blob(sf.blob.id()) {
                         let face = Face {
                             font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index),
                             size: srun.font_size,
@@ -366,7 +366,7 @@ impl TextSystem {
                     let font = crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index);
                     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
                     {
-                        cur_platform = crate::fonts::platform_face::is(&font);
+                        cur_platform = crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is(&font);
                     }
                     Face {
                         font,

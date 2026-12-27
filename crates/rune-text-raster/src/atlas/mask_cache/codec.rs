@@ -138,6 +138,7 @@ impl Snapshot {
             }
             outline::with_texel_scratch(|texel_scratch| {
                 for (old_rec, key) in rebuild.records {
+                    if crate::fonts::WEB_PLATFORM_TEXT { continue; }
                     let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
                     let Ok(font_ref) = FontRef::from_index(blob.as_ref(), key.index) else { continue };
                     let coords: &[i16] = rebuild

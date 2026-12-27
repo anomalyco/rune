@@ -42,6 +42,10 @@ pub use rune_text_types::locale;
 pub mod on_demand;
 #[doc(hidden)]
 pub mod optical_scale;
+/// Whether the opt-in browser-only `web-platform-text` mode is active on this target.
+#[doc(hidden)]
+pub const WEB_PLATFORM_TEXT: bool =
+    cfg!(all(target_arch = "wasm32", target_os = "unknown", feature = "web-platform-text"));
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 #[doc(hidden)]
 pub mod platform_face;

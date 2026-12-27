@@ -236,6 +236,7 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
             for item in line.items() {
                 let PositionedItem::GlyphRun(run) = item else { continue };
                 let face = crate::atlas::glyph_emit::face_of(&run, &mut coords);
+                if crate::fonts::WEB_PLATFORM_TEXT { continue; }
                 let shift_x = run.mono_shift_px();
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let Ok(head) = font.head() else { continue };

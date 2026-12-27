@@ -100,7 +100,7 @@ impl NormalizedCoords {
     ) -> Self {
         let mut out = Self { inline: [F2Dot14::ZERO; INLINE_VAR_COORDS], heap: Vec::new(), len: 0 };
         let total = synth.len() + vars.len();
-        if total == 0 {
+        if crate::fonts::WEB_PLATFORM_TEXT || total == 0 {
             return out;
         }
         let Some(font) = font else {
@@ -493,6 +493,9 @@ pub(super) fn resolve_metrics_in(
 ) -> (usize, FontMetrics, f32) {
     let key = MetricsKeyRef { blob_id: blob.id(), index, size_bits: font_size.to_bits(), coords };
     let (slot, val, inserted, evicted) = cache.get_or_insert_with_slot(key, || {
+        if crate::fonts::WEB_PLATFORM_TEXT {
+            return (super::super::platform_font_metrics(font_size), 16384.0);
+        }
         let Ok(fr) = FontRef::from_index(blob.data(), index) else {
             return (FontMetrics::fallback(font_size), 1000.0);
         };

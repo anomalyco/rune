@@ -123,6 +123,7 @@ const DEFAULT_FONTS_CAPACITY: usize =
     feature = "embedded-sans",
     all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"),
 ))]
+#[allow(unused_macros)]
 macro_rules! static_bytes {
     ($name:ident, $bytes:expr) => {
         static $name: [u8; $bytes.len()] = *$bytes;
@@ -172,27 +173,31 @@ pub const DEFAULT_FONTS: &[&[u8]] = &[
 // with Rune's own pipeline, which reads neither. Cut to Latin, Greek and Cyrillic text, under
 // half the full faces, which the app fetches on demand once shaped text actually uses them
 // (`full_faces`).
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
 static_bytes!(EMBEDDED_INTER_REGULAR, include_bytes!("../../assets/web/first/Inter-Regular.ttf"));
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
 static_bytes!(EMBEDDED_INTER_MEDIUM, include_bytes!("../../assets/web/first/Inter-Medium.ttf"));
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
 static_bytes!(EMBEDDED_INTER_SEMIBOLD, include_bytes!("../../assets/web/first/Inter-SemiBold.ttf"));
 
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"), any(test, feature = "test-hooks")))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
 static EMBEDDED_INTER_BYTES: [&[u8]; EMBEDDED_INTER_COUNT] = [
     &EMBEDDED_INTER_REGULAR,
     &EMBEDDED_INTER_MEDIUM,
     &EMBEDDED_INTER_SEMIBOLD,
 ];
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans", feature = "web-platform-text", not(any(test, feature = "test-hooks"))))]
+static EMBEDDED_INTER_BYTES: [&[u8]; EMBEDDED_INTER_COUNT] = [&[], &[], &[]];
 
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"), any(test, feature = "test-hooks")))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
 static_bytes!(EMBEDDED_MONO_REGULAR, include_bytes!("../../assets/IBMPlexMono-Regular.ttf"));
 
 /// Bundled web monospace face (`IBMPlexMono-Regular.ttf`, ~152 KiB), gated on `embedded-mono` so
 /// web apps using bundled Inter with a custom or browser monospace font omit these bytes.
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono"), any(test, feature = "test-hooks")))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono", not(feature = "web-platform-text")), any(test, feature = "test-hooks")))]
 static EMBEDDED_MONO_BYTES: &[u8] = &EMBEDDED_MONO_REGULAR;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-mono", feature = "web-platform-text", not(any(test, feature = "test-hooks"))))]
+static EMBEDDED_MONO_BYTES: &[u8] = &[];
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", any(test, feature = "test-hooks")))]
 pub const DEFAULT_FONTS: &[&[u8]] = &[
@@ -321,6 +326,9 @@ pub fn register_web_boot_fonts_with(
     embed_inter: bool,
     embed_mono: bool,
 ) -> (Vec<FamilyId>, bool) {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return (Vec::new(), false);
+    }
     let mut registered = Vec::with_capacity(if fonts.is_empty() {
         (if embed_inter { 3 } else { 0 }) + (if embed_mono { 1 } else { 0 })
     } else {

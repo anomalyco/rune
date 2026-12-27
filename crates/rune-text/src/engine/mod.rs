@@ -131,6 +131,24 @@ fn estimate_face_and_metric_counts(flattened: &spans::FlattenedSpans<'_, '_>) ->
     (faces.min(8), metrics.min(8))
 }
 
+/// Scaled metrics matching the synthetic `"Rune Platform"` face (`platform_face::font`) without
+/// parsing SFNT tables via `rune_font` (Inter-derived metrics at 16,384 UPEM).
+#[inline]
+pub(crate) fn platform_font_metrics(font_size: f32) -> FontMetrics {
+    let s = font_size * (1.0 / 16384.0);
+    FontMetrics {
+        ascent: 15872.0 * s,
+        descent: 3968.0 * s,
+        leading: 0.0,
+        underline_offset: -1638.0 * s,
+        underline_size: 819.0 * s,
+        strikethrough_offset: 4096.0 * s,
+        strikethrough_size: 819.0 * s,
+        cap_height: Some(11469.0 * s),
+        x_height: Some(8192.0 * s),
+    }
+}
+
 /// Extracts scaled metrics from `rune_font::ScaledMetrics` matching HarfBuzz / Parley defaults.
 pub(crate) fn font_metrics_from_scaled(metrics: &rune_font::ScaledMetrics, font_size: f32) -> FontMetrics {
     let fallback_size = font_size / 18.0;

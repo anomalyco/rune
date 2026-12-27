@@ -265,6 +265,9 @@ fn resolve_cluster_ink<'r>(
         ClusterInk::Empty => return None,
         ClusterInk::Unresolved => {}
     }
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return None;
+    }
     let font_entry = &mut run_fonts[raw.run_idx];
     if matches!(font_entry, LazyRunXFont::Unloaded) {
         let run = &runs[raw.run_idx];
@@ -664,6 +667,7 @@ impl<'a> RunMarkY<'a> {
 
     #[cold]
     fn next_y_slow(&mut self, glyph_run: &'a GlyphRunView<'_>, g: Glyph) -> f32 {
+        if crate::fonts::WEB_PLATFORM_TEXT { return g.y; }
         let Some(base) = self.last_base else {
             return g.y;
         };
@@ -752,6 +756,7 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRunView<'_>) -> Option<Vec<f32
         if last_empty_gid == Some(g.id) {
             continue;
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { continue; }
         if matches!(font, MarkYFont::Unloaded) {
             let run_font = run.font();
             font = match FontRef::from_index(run_font.blob.as_ref(), run_font.index) {

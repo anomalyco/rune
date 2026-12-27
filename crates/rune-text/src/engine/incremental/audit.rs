@@ -24,6 +24,9 @@ pub(crate) struct VerifiedFace {
 
 /// Audits `(blob_data, face_index)` fail-closed via `rune_font::FontRef`.
 pub(crate) fn face_is_window_safe(blob_data: &[u8], face_index: u32) -> bool {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return false;
+    }
     let Ok(font) = FontRef::from_index(blob_data, face_index) else {
         return false;
     };

@@ -34,6 +34,9 @@ pub(super) fn verify_run_tables(
     observed_digits: &[[u32; 10]],
     observed_fixed: &[(usize, u32)],
 ) -> bool {
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return false;
+    }
     let Ok(font) = FontRef::from_index(font_data, font_index) else {
         return false;
     };

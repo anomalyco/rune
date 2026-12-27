@@ -129,6 +129,9 @@ pub(super) fn run_x_limit_meta(
 #[inline(never)]
 fn parse_run_x_limit_entry(blob_id: u64, index: u32, bytes: &[u8]) -> RunXLimitEntry {
     let ineligible = RunXLimitEntry { blob_id, index, valid: true, ..RunXLimitEntry::EMPTY };
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return ineligible;
+    }
     let Ok(font_ref) = FontRef::from_index(bytes, index) else {
         return ineligible;
     };
@@ -360,7 +363,7 @@ impl TextSystem {
                     certified_run_x_limits(&glyph_run, k, fx_pad + glide[0].abs(), xb)
                 });
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                let platform = crate::fonts::platform_face::is(&face.font);
+                let platform = crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is(&face.font);
                 let pen_x = |rel: f32, x: f32| {
                     if k == 1.0 { origin[0] + (rel + (x + shift_x)) } else { origin[0] + (rel + (x + shift_x)) * k }
                 };

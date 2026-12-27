@@ -262,6 +262,9 @@ fn family_covers_cjk(collection: &Collection, id: FamilyId) -> bool {
     else {
         return false;
     };
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return false;
+    }
     let data: &[u8] = font.blob().as_ref();
     let Ok(face) = rune_font::FontRef::from_index(data, font.index()) else {
         return false;

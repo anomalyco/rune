@@ -73,7 +73,14 @@ pub fn generation() -> u32 {
 }
 
 fn blob() -> FontBlob {
-    BLOB.get_or_init(|| FontBlob::from_vec(font())).clone()
+    BLOB.get_or_init(|| {
+        if super::WEB_PLATFORM_TEXT {
+            FontBlob::from_static(b"RUNE-PLATFORM")
+        } else {
+            FontBlob::from_vec(font())
+        }
+    })
+    .clone()
 }
 
 /// Adds the face to `collection` and gives Parley its shaper.

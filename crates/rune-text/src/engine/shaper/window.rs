@@ -330,7 +330,7 @@ impl Shaper {
         edit: Option<(usize, usize, usize)>,
         old_certified: Option<NonZeroU64>,
     ) -> AsciiCert {
-        if !self.ascii_fast_path {
+        if crate::fonts::WEB_PLATFORM_TEXT || !self.ascii_fast_path {
             return AsciiCert::Rejected;
         }
         let old_bytes = old_text.as_bytes();
