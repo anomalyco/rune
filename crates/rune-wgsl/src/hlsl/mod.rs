@@ -329,7 +329,7 @@ impl<'a> HlslWriter<'a> {
         let param_prologue = self.emit_fn_params(f, stage, ep);
         writeln!(self.out, "){ret_sem} {{").ok();
         for stmt in &param_prologue { writeln!(self.out, "    {stmt}").ok(); }
-        self.emit_vertex_index_offsets(stage, ep, &f.params);
+        self.emit_entry_input_prologue(stage, ep, &f.params);
         self.in_function_body = true;
         for stmt in &f.body {
             self.write_stmt(stmt, 1)?;

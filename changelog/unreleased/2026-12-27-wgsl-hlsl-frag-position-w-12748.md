@@ -1,0 +1,1 @@
+- Fix DX12 HLSL fragment `@builtin(position).w` returning `w` instead of WGSL's interpolated `1 / w` (`#12748`): emit a fragment entry-point prologue replacing `SV_Position.w` with `1.0 / w` for standalone parameters, struct fields (including aliases and flattened paired inputs), and `@invariant` positions, matching Metal and Vulkan.
