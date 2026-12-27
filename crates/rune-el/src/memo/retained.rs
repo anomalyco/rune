@@ -2,8 +2,9 @@
 //!
 //! A `RetainedRegion` owns an explicit generation-fenced mount handle (`Send + Sync`, unique owner)
 //! and mounts an **owned repeatable builder** (`'static` closure/fn taking fresh read-only `&S` and
-//! `&mut Cx<S>` — never a render-stack borrow) onto a keyed container element via
-//! [`RetainedRegion::view`], [`RetainedRegion::view_from`], or [`El::retained`].
+//! `&mut Cx<S>`, or type-erased [`StateRef`] and `&mut Cx<()>` — never a render-stack borrow) onto
+//! a keyed container element via [`RetainedRegion::view`], [`RetainedRegion::view_from`],
+//! [`RetainedRegion::view_erased`], [`El::retained`], or [`El::retained_erased`].
 //!
 //! When an isolated invalidation marks only fixed-footprint `RetainedRegion`(s) dirty (and no root
 //! state, environment, layout-read, focus/IME, exit, or structural change is pending), the runtime
@@ -24,6 +25,7 @@ use std::sync::{Arc, Weak};
 
 use crate::El;
 use crate::machine::Effects;
+use crate::memo::IntoMemoKey;
 use crate::runtime::{Cx, CxCore, ScopeNode, capture_provided};
 
 mod hub;
@@ -33,7 +35,7 @@ mod registry;
 #[doc(hidden)] pub use hub::MAX_CLEANUPS_PER_MOUNT;
 pub use hub::RegionHub;
 #[doc(hidden)] pub use registry::{EnvStamp, RetainedNodeFlags, RetainedRegistry, StagedRegion};
-use crate::states::{StatesRef, downcast_ref};
+use crate::states::{StateRef, StatesRef, downcast_ref};
 
 #[doc(hidden)] pub static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -300,10 +302,10 @@ impl fmt::Debug for RegionToken {
 /// Unique owner handle of an opt-in keyed retained reactive boundary (`Send + Sync`).
 ///
 /// Store one `RetainedRegion` on app state (for example `status_region: RetainedRegion`) and mount
-/// it inside `view()` via [`view`](Self::view), [`view_from`](Self::view_from), or
-/// [`El::retained`]. Dropping the `RetainedRegion`
-/// immediately disconnects its sink and executes any attached [`on_unmount`](Self::on_unmount)
-/// cleanups without waiting for the next commit.
+/// it inside `view()` via [`view`](Self::view), [`view_from`](Self::view_from),
+/// [`view_erased`](Self::view_erased), [`El::retained`], or [`El::retained_erased`]. Dropping the
+/// `RetainedRegion` immediately disconnects its sink and executes any attached
+/// [`on_unmount`](Self::on_unmount) cleanups without waiting for the next commit.
 pub struct RetainedRegion {
     hub: Arc<RegionHub>,
 }
@@ -440,10 +442,29 @@ impl RetainedRegion {
             (el, cx.core)
         });
         let key: String = key.into();
-        let mut el = crate::el().key(key);
-        el.cold_mut().retained = Some(self.make_spec(builder));
-        el.flags.set(crate::el::ElFlags::HAS_RETAINED, true);
-        el
+        crate::el().key(key).attach_retained(self, builder)
+    }
+
+    /// Type-erased counterpart to [`view`](Self::view), delivering the active window's state via
+    /// [`StateRef`] and an erased [`Cx<()>`](crate::Cx) so non-generic component builders can
+    /// mount a [`RetainedRegion`] without naming `S`.
+    ///
+    /// Accepts any [`IntoMemoKey`] (including `&str`, `String`, `Cow<'_, str>`, and `Rc<str>`) so
+    /// short keys stay inline with zero heap allocation, and shares the exact same `RetainedSpec`
+    /// storage, `Provided` scope capture, `USED_RETAINED_REGION` latch, and `CommitKind::Retained`
+    /// isolated-splice fast path as [`view`](Self::view). Call [`StateRef::cast`] inside `build`
+    /// to handle a dropped playground stage without panicking, or [`StateRef::downcast`] to
+    /// require `S`.
+    ///
+    /// Chain fixed-footprint sizing (such as `.size(w, h)` or `.w_full().h(32.0)`) on the returned
+    /// [`El`] so isolated updates keep stable outer layout bounds and skip root `view()`.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn view_erased(
+        &self,
+        key: impl IntoMemoKey,
+        build: impl Fn(StateRef<'_>, &mut Cx<()>) -> El + 'static,
+    ) -> El {
+        crate::el().key(key).retained_erased(self, build)
     }
 
     fn make_spec(&self, builder: RetainedBuilderFn) -> Rc<RetainedSpec> {
@@ -459,15 +480,22 @@ impl RetainedRegion {
 }
 
 impl El {
+    fn attach_retained(mut self, region: &RetainedRegion, builder: RetainedBuilderFn) -> Self {
+        self.cold_mut().retained = Some(region.make_spec(builder));
+        self.flags.set(crate::el::ElFlags::HAS_RETAINED, true);
+        self
+    }
+
     /// Marks this element as the keyed host container of `region`, whose child is built by the
     /// owned repeatable builder `build` on both full rebuilds and isolated region splices.
     ///
     /// Use this when you need a specific host container (such as `row()` or `col()`); otherwise
-    /// prefer [`RetainedRegion::view`] or [`RetainedRegion::view_from`]. Do not add separate
-    /// static `.child(...)` items on the same container; containers with extra static children
-    /// automatically fall back to full `view()` rebuilds.
+    /// prefer [`RetainedRegion::view`], [`RetainedRegion::view_from`], or
+    /// [`RetainedRegion::view_erased`]. Do not add separate static `.child(...)` items on the same
+    /// container; containers with extra static children automatically fall back to full `view()`
+    /// rebuilds.
     pub fn retained<S: 'static>(
-        mut self,
+        self,
         region: &RetainedRegion,
         build: impl Fn(&S, &mut Cx<S>) -> El + 'static,
     ) -> Self {
@@ -477,8 +505,28 @@ impl El {
             let el = build(state, &mut cx);
             (el, cx.core)
         });
-        self.cold_mut().retained = Some(region.make_spec(builder));
-        self.flags.set(crate::el::ElFlags::HAS_RETAINED, true);
-        self
+        self.attach_retained(region, builder)
+    }
+
+    /// Type-erased counterpart to [`El::retained`], delivering the active window's state via
+    /// [`StateRef`] and an erased [`Cx<()>`](crate::Cx) so non-generic component builders can
+    /// mount a [`RetainedRegion`] on a custom host container without naming `S`.
+    ///
+    /// Shares the exact same `RetainedSpec` storage, `Provided` scope capture,
+    /// `USED_RETAINED_REGION` latch, and `CommitKind::Retained` isolated-splice fast path as
+    /// [`El::retained`], with zero extra `Rc` wrapping. Call [`StateRef::cast`] inside `build`
+    /// to handle a dropped playground stage without panicking, or [`StateRef::downcast`] to
+    /// require `S`.
+    pub fn retained_erased(
+        self,
+        region: &RetainedRegion,
+        build: impl Fn(StateRef<'_>, &mut Cx<()>) -> El + 'static,
+    ) -> Self {
+        let builder: RetainedBuilderFn = Rc::new(move |states, core| {
+            let mut cx = Cx::<()>::from_core(core);
+            let el = build(StateRef::new(states), &mut cx);
+            (el, cx.core)
+        });
+        self.attach_retained(region, builder)
     }
 }
