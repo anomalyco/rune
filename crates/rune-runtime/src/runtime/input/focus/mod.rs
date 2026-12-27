@@ -543,7 +543,7 @@ fn resolve_modal_host(tree: &types::TreeState, modal: usize, key: &str, key_inde
             None => tree.walk_nodes().find_map(|(j, n)| (n.path == key && ok(j)).then_some(j)),
         };
         return match (by_key, by_path) {
-            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), Some(b)) => Some(if cmp_preorder(tree, a, b).is_le() { a } else { b }),
             (a, b) => a.or(b),
         };
     }
@@ -603,7 +603,7 @@ fn modal_logically_inside(tree: &types::TreeState, candidate: usize, outer: usiz
 fn modal_beats(tree: &types::TreeState, candidate: usize, current: usize, key_index: Option<&crate::runtime::key_index::KeyIndex>, paint_pos: &dyn Fn(usize) -> usize, is_exiting: &dyn Fn(usize) -> bool, is_unmounted: &dyn Fn(usize) -> bool) -> bool {
     let cand_in_cur = modal_logically_inside(tree, candidate, current, key_index, is_exiting, is_unmounted);
     let cur_in_cand = modal_logically_inside(tree, current, candidate, key_index, is_exiting, is_unmounted);
-    if cand_in_cur && !cur_in_cand { true } else if cur_in_cand && !cand_in_cur { false } else { paint_pos(candidate) >= paint_pos(current) }
+    if cand_in_cur && !cur_in_cand { true } else if cur_in_cand && !cand_in_cur { false } else { paint_pos(candidate).cmp(&paint_pos(current)).then_with(|| cmp_preorder(tree, candidate, current)).is_ge() }
 }
 
 /// Selects the topmost whole-window modal using [`modal_beats`] (logical nesting, then paint order).
@@ -679,23 +679,9 @@ impl ModalScope {
             all.push((i, host));
         }
         if all.is_empty() { return None; }
-        let mut paint_ranks: HashMap<usize, usize> = HashMap::default();
-        if all.len() >= 2 && !paint_order.is_empty() {
-            paint_ranks.reserve(all.len());
-            for &(idx, _) in &all {
-                paint_ranks.entry(idx).or_insert(usize::MAX);
-            }
-            let mut remaining = paint_ranks.len();
-            for (pos, &p) in paint_order.iter().enumerate() {
-                if let Some(slot) = paint_ranks.get_mut(&(p as usize)) && *slot == usize::MAX {
-                    *slot = pos;
-                    remaining -= 1;
-                    if remaining == 0 { break; }
-                }
-            }
-        }
+        let paint_ranks = query::modal_paint_ranks(tree, &all, paint_order);
         let paint_pos = |idx: usize| -> usize {
-            paint_ranks.get(&idx).copied().filter(|&pos| pos != usize::MAX).unwrap_or(idx)
+            paint_ranks.get(&idx).copied().filter(|&pos| pos != usize::MAX).unwrap_or(0)
         };
         let ctx = ModalBuildCtx::new(tree, key_index, summary, fresh_indices, is_exiting, is_unmounted, is_self_exiting, is_self_unmounted);
         let window_modal = pick_top_window_modal(tree, &all, key_index, &paint_pos, is_exiting, is_unmounted);

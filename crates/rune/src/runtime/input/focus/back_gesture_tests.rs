@@ -313,3 +313,103 @@ fn predictive_back_respects_live_only_reentrancy_and_keeps_el_node_sizes_packed(
     rt.frame(0.0);
     assert_eq!(rt.core().commit_generation(), gen_before);
 }
+
+#[test]
+fn later_sibling_modal_with_recycled_lower_slot_takes_back_gesture() {
+    #[derive(Default)]
+    struct State {
+        rows: usize,
+        sheet: bool,
+        picker: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(400.0, 600.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(100.0, 20.0))),
+        );
+        if s.sheet {
+            root = root.child(
+                el().key("sheet")
+                    .absolute(0.0, 0.0)
+                    .size(400.0, 400.0)
+                    .role("dialog")
+                    .label("Sheet")
+                    .modal(false, |st: &mut State| st.sheet = false)
+                    .on_back_gesture(|st: &mut State, ev, _| {
+                        if ev == BackGestureEvent::Committed {
+                            st.log.push("sheet");
+                            st.sheet = false;
+                            return true;
+                        }
+                        false
+                    }),
+            );
+        }
+        if s.picker {
+            root = root.child(
+                el().key("picker")
+                    .absolute(40.0, 40.0)
+                    .size(200.0, 200.0)
+                    .role("dialog")
+                    .label("Picker")
+                    .modal(false, |st: &mut State| st.picker = false)
+                    .on_back_gesture(|st: &mut State, ev, _| {
+                        if ev == BackGestureEvent::Committed {
+                            st.log.push("picker");
+                            st.picker = false;
+                            return true;
+                        }
+                        false
+                    }),
+            );
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<State>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    let mut rt = Runtime::new(
+        State { rows: 20, ..State::default() },
+        view,
+        (400.0, 600.0),
+        Env::default(),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| s.sheet = true);
+    settle(&mut rt);
+    rt.update(|s, _| s.rows = 2);
+    settle(&mut rt);
+    rt.update(|s, _| s.picker = true);
+    settle(&mut rt);
+
+    let sheet_slot = slot_of(&rt, "sheet");
+    let picker_slot = slot_of(&rt, "picker");
+    assert!(
+        picker_slot < sheet_slot,
+        "expected picker ({picker_slot}) to recycle a lower slot than sheet ({sheet_slot})"
+    );
+    assert_eq!(rt.core().active_modal(), Some(picker_slot));
+
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    settle(&mut rt);
+    assert_eq!(rt.state.log, ["picker"]);
+    assert!(rt.state.sheet && !rt.state.picker);
+
+    assert!(rt.back_gesture(BackGestureEvent::Committed));
+    settle(&mut rt);
+    assert_eq!(rt.state.log, ["picker", "sheet"]);
+    assert!(!rt.state.sheet);
+}

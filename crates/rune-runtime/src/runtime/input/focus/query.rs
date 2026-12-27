@@ -23,8 +23,43 @@ pub(crate) fn resolve_modals_by_host_indexed(tree: &types::TreeState, modals: &[
             by_host.push((h, m));
         }
     }
-    rune_core::sort::small_sort_unstable_by(&mut by_host, |a, b| a.0 < b.0);
+    rune_core::sort::small_sort_unstable_by(&mut by_host, |a, b| cmp_preorder(tree, a.0, b.0).is_lt());
     by_host
+}
+
+/// Maps each candidate modal slot in `all` to its position in `paint_order`, falling back to
+/// `tree.walk_nodes()` DFS pre-order for any slot absent from a non-empty `paint_order`.
+/// Returns an empty map when fewer than two modals are present or `paint_order` is empty (so
+/// `modal_beats` ranks candidates directly via [`cmp_preorder`] without scanning the tree).
+pub(super) fn modal_paint_ranks(
+    tree: &types::TreeState,
+    all: &[(usize, Option<usize>)],
+    paint_order: &[u32],
+) -> HashMap<usize, usize> {
+    let mut ranks: HashMap<usize, usize> = HashMap::default();
+    if all.len() < 2 || paint_order.is_empty() {
+        return ranks;
+    }
+    ranks.reserve(all.len());
+    for &(idx, _) in all {
+        ranks.entry(idx).or_insert(usize::MAX);
+    }
+    let mut remaining = ranks.len();
+    for (pos, &p) in paint_order.iter().enumerate() {
+        if let Some(slot) = ranks.get_mut(&(p as usize)) && *slot == usize::MAX {
+            *slot = pos;
+            remaining -= 1;
+            if remaining == 0 { return ranks; }
+        }
+    }
+    for (pos, (idx, _)) in tree.walk_nodes().enumerate() {
+        if let Some(slot) = ranks.get_mut(&idx) && *slot == usize::MAX {
+            *slot = pos;
+            remaining -= 1;
+            if remaining == 0 { break; }
+        }
+    }
+    ranks
 }
 
 /// Resolves anchored node `overlay`'s live modal-scope target using anchor resolution, excluding

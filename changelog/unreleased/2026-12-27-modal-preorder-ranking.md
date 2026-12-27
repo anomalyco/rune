@@ -1,0 +1,1 @@
+- Fix stacked modal, scoped-modal host, `El::on_escape`, `El::on_back_gesture`, and `El::raise` stacking to rank by DFS pre-order instead of recycled node slot IDs, so Back, Escape, focus, and clicks always target the topmost open modal (#11879, #12020).
