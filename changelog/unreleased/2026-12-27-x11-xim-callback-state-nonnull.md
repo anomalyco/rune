@@ -1,0 +1,1 @@
+- **`rune-window`: own X11 XIM `XimCallbackState` via `NonNull` instead of `Box` (#12245).** Allocate the callback state with `Box::into_raw` and reclaim it with `Box::from_raw` after `XCloseDisplay` so moving `XimInner` / `XimManager` after registering Xlib IM callbacks does not invalidate the exported `client_data` pointer under Rust aliasing rules.
