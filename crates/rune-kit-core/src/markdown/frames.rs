@@ -13,6 +13,14 @@ pub(super) type CodeFrameFn = Rc<dyn Fn(El, &CodeFrame<'_>) -> El>;
 pub(super) type DiffFrameFn = Rc<dyn Fn(El, &DiffFrame<'_>) -> El>;
 pub(super) type CodeWrapFn = Rc<dyn Fn(usize, &str) -> bool>;
 pub(super) type QuoteWire = Rc<dyn Fn(El, &QuoteFrame<'_>) -> El>;
+pub(super) type DetailsOpenFn = Rc<dyn Fn(usize, bool) -> bool>;
+pub(super) type DetailsToggleWire = Rc<dyn Fn(El, usize, bool) -> El>;
+
+#[derive(Clone)]
+pub(super) struct DetailsWire {
+    pub(super) open: DetailsOpenFn,
+    pub(super) toggle: DetailsToggleWire,
+}
 pub(super) type TableFrameFn = Rc<dyn Fn(El, &TableFrame<'_>) -> El>;
 pub(super) type TableHeaderCellFn = Rc<dyn Fn(El, &TableHeaderCell<'_>) -> El>;
 pub(super) type TableCollapsedFn = Rc<dyn Fn(&str, usize) -> bool>;

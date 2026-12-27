@@ -24,6 +24,7 @@ pub struct Dialect {
     pub(super) html_as_text: bool,
     pub(super) math_allow_suffix: bool,
     pub(super) alerts: bool,
+    pub(super) details: bool,
 }
 
 impl Default for Dialect {
@@ -43,6 +44,7 @@ impl Dialect {
             html_as_text: false,
             math_allow_suffix: false,
             alerts: false,
+            details: false,
         }
     }
 
@@ -86,6 +88,14 @@ impl Dialect {
     /// (`false` by default; see [`Markdown::alerts`]).
     pub const fn alerts(mut self, on: bool) -> Self {
         self.alerts = on;
+        self
+    }
+
+    /// Whether HTML `<details>`/`<summary>` blocks are parsed as collapsible Markdown sections
+    /// (`false` by default; see [`Markdown::details`]). Other raw HTML stays dropped unless
+    /// [`Self::html_as_text`] is also enabled.
+    pub const fn details(mut self, on: bool) -> Self {
+        self.details = on;
         self
     }
 }

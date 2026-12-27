@@ -54,8 +54,8 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
                         stack.push(Step::Len(item.len()));
                     }
                 }
-                BlockMap::Quote(inner, alert) => {
-                    (4u8, *alert, inner.len()).hash(h);
+                BlockMap::Quote(inner, meta) => {
+                    (4u8, meta, inner.len()).hash(h);
                     for b in inner.iter().rev() { stack.push(Step::Map(b)); }
                 }
                 BlockMap::Table(t) => {
@@ -104,7 +104,7 @@ impl Renderer<'_> {
             if !self.highlighter.is_builtin() { return false; }
         }
         if flags & HAS_IMAGE != 0 && (self.images.is_some() || self.on_image.is_some()) { return false; }
-        if flags & HAS_QUOTE != 0 && self.quote_frame.is_some() { return false; }
+        if flags & HAS_QUOTE != 0 && (self.quote_frame.is_some() || self.details.is_some()) { return false; }
         if flags & HAS_DIFF != 0 && self.diff_frame.is_some() { return false; }
         if flags & HAS_OPEN_TABLE != 0 && self.streaming { return false; }
         true

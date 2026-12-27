@@ -2,6 +2,7 @@
 //! leaf block dispatch.
 
 mod copy;
+mod details;
 mod estimate;
 mod list_chunks;
 mod stack;

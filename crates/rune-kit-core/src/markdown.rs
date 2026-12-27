@@ -143,7 +143,7 @@ use cache::{
 };
 pub(super) use frames::CodeWire;
 use frames::FrameWire;
-use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TableCollapsedFn, TableColumnHiddenFn, TableFrameFn, TableHeaderCellFn, TaskWire};
+use frames::{CodeFrameFn, CodeWrapFn, DetailsWire, DiffFrameFn, QuoteWire, TableCollapsedFn, TableColumnHiddenFn, TableFrameFn, TableHeaderCellFn, TaskWire};
 #[cfg(test)]
 use parser::parse_doc;
 #[cfg(test)]
@@ -278,6 +278,7 @@ pub struct Markdown {
     code_wrap: Option<CodeWrapFn>,
     code_wrap_key: Option<u64>,
     quote_frame: Option<QuoteWire>,
+    details: Option<DetailsWire>,
     table_frame: Option<TableFrameFn>,
     table_header_cell: Option<TableHeaderCellFn>,
     table_frame_key: Option<u64>,
@@ -351,6 +352,7 @@ impl Markdown {
             && self.diff_frame.is_none()
             && (self.code_wrap.is_none() || self.code_wrap_key.is_some())
             && self.quote_frame.is_none()
+            && self.details.is_none()
             && ((self.table_frame.is_none() && self.table_header_cell.is_none()) || self.table_frame_key.is_some())
             && ((self.table_collapsed.is_none() && self.table_column_hidden.is_none()) || self.table_state_key.is_some())
             && (self.link_favicon.is_none() || self.link_keys.link_favicon.is_some())
@@ -454,7 +456,7 @@ impl Markdown {
             || self.link_help.is_some()
             || self.link_favicon.is_some()
             || self.word_at.is_some();
-        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix, alerts } = self.dialect;
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix, alerts, details } = self.dialect;
         let reveal_unit = match self.reveal_unit {
             rune::RevealUnit::Word => 0u32,
             rune::RevealUnit::Grapheme => 1u32,
@@ -501,7 +503,7 @@ impl Markdown {
             style_digest.1,
             renderer_gen,
             (u64::from(self.reveal.to_bits()) << 32) | u64::from(flags),
-            u64::from(alerts),
+            u64::from(alerts) | (u64::from(details) << 1),
         ];
         let mut buf = [0u8; 64];
         for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
