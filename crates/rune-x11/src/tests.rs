@@ -502,6 +502,23 @@ fn properties_and_resource_db_and_hostname_work() {
     let trailing = resource_manager::Database::new_from_data(b"Xft*: 99\n");
     assert_eq!(trailing.get_string("Xft.dpi", ""), None);
 
+    // Loose wildcard matching chooses the earliest feasible position (highest lexicographic rank)
+    // and respects tight suffixes without exponential backtracking.
+    let multi = resource_manager::Database::new_from_data(b"*a*b: loose\n*a.b: tight\n");
+    assert_eq!(multi.get_string("a.a.b", "A.A.B"), Some("loose"));
+    let tight_only = resource_manager::Database::new_from_data(b"*a.b: tight\n");
+    assert_eq!(tight_only.get_string("a.a.b", "A.A.B"), Some("tight"));
+
+    let adversarial = format!("{}*c: 1\n", "*a".repeat(20));
+    let adv_db = resource_manager::Database::new_from_data(adversarial.as_bytes());
+    let long_name = vec!["a"; 40].join(".");
+    let long_class = vec!["A"; 40].join(".");
+    assert_eq!(adv_db.get_string(&long_name, &long_class), None);
+
+    let adv_match = format!("{}*a: hit\n", "*a".repeat(20));
+    let adv_match_db = resource_manager::Database::new_from_data(adv_match.as_bytes());
+    assert_eq!(adv_match_db.get_string(&long_name, &long_class), Some("hit"));
+
     assert!(local_hostname().is_some_and(|h| !h.is_empty()));
 }
 

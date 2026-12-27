@@ -316,10 +316,7 @@ pub mod resource_manager {
         if tokens.is_empty() || loose {
             return None;
         }
-        let mut cur = vec![0u8; name.len()];
-        let mut best: Option<Vec<u8>> = None;
-        match_rec(&tokens, name, class, 0, 0, &mut cur, &mut best);
-        best
+        best_xrm_rank(&tokens, name, class)
     }
 
     #[inline]
@@ -336,36 +333,78 @@ pub mod resource_manager {
         Some(if loose { base } else { base + 3 })
     }
 
-    fn match_rec(
-        tokens: &[(bool, &str)],
-        name: &[&str],
-        class: &[&str],
-        ti: usize,
-        ni: usize,
-        cur: &mut [u8],
-        best: &mut Option<Vec<u8>>,
-    ) {
-        if ti == tokens.len() {
-            if ni == name.len() && best.as_deref().is_none_or(|b| &*cur > b) {
-                *best = Some(cur.to_vec());
-            }
-            return;
+    /// Computes the lexicographically largest Xrm specificity rank in `O(tokens * name)` time
+    /// without recursive backtracking.
+    fn best_xrm_rank(tokens: &[(bool, &str)], name: &[&str], class: &[&str]) -> Option<Vec<u8>> {
+        const MAX_XRM_DP_CELLS: usize = 4 * 1024 * 1024;
+        let m = tokens.len();
+        let n = name.len();
+        if m > n {
+            return None;
         }
-        let (loose, comp) = tokens[ti];
-        if loose {
-            for k in ni..name.len() {
-                if let Some(score) = component_rank(true, comp, name, class, k) {
-                    cur[ni..k].fill(0);
-                    cur[k] = score;
-                    match_rec(tokens, name, class, ti + 1, k + 1, cur, best);
+        let stride = n + 1;
+        let cells = (m + 1).checked_mul(stride)?;
+        if cells > MAX_XRM_DP_CELLS {
+            return None;
+        }
+        // `can_match[ti * stride + ni]` is true iff `tokens[ti..]` can match `name[ni..]`.
+        let mut can_match = vec![false; cells];
+        can_match[m * stride + n] = true;
+        for ti in (0..m).rev() {
+            let (loose, comp) = tokens[ti];
+            let row = ti * stride;
+            let next_row = (ti + 1) * stride;
+            let max_ni = n - (m - ti);
+            if loose {
+                for ni in (0..=max_ni).rev() {
+                    if can_match[next_row + ni + 1]
+                        && component_rank(true, comp, name, class, ni).is_some()
+                    {
+                        can_match[row..=row + ni].fill(true);
+                        break;
+                    }
+                }
+            } else {
+                for ni in 0..=max_ni {
+                    if can_match[next_row + ni + 1]
+                        && component_rank(false, comp, name, class, ni).is_some()
+                    {
+                        can_match[row + ni] = true;
+                    }
                 }
             }
-        } else if ni < name.len()
-            && let Some(score) = component_rank(false, comp, name, class, ni)
-        {
-            cur[ni] = score;
-            match_rec(tokens, name, class, ti + 1, ni + 1, cur, best);
         }
+        if !can_match[0] {
+            return None;
+        }
+        // Every matched component scores >= 1 while skipped components score 0, so taking the
+        // earliest feasible position for each loose token yields the lexicographically largest rank.
+        let mut best = vec![0u8; n];
+        let mut ni = 0;
+        for (ti, &(loose, comp)) in tokens.iter().enumerate() {
+            let next_row = (ti + 1) * stride;
+            if loose {
+                let max_k = n - (m - ti);
+                let mut matched = false;
+                for k in ni..=max_k {
+                    if can_match[next_row + k + 1]
+                        && let Some(score) = component_rank(true, comp, name, class, k)
+                    {
+                        best[k] = score;
+                        ni = k + 1;
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return None;
+                }
+            } else {
+                best[ni] = component_rank(false, comp, name, class, ni)?;
+                ni += 1;
+            }
+        }
+        Some(best)
     }
 
     pub(crate) fn load_default_sources(

@@ -1,0 +1,1 @@
+- `rune-x11`: replace recursive backtracking in `resource_manager::Database::get_string` with bounded `O(tokens * name)` dynamic programming and iterative rank reconstruction, preventing hangs on repeated loose `*` patterns.
