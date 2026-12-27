@@ -404,13 +404,38 @@ fn push_changed_node(
     let fail = |why| (FrameDamageHints::full(prev_gen, frame_gen, size, stamp, why), Some(size));
     let (prev_chunks, cur_chunks, len) = (&sp.prev_draw_chunks_scratch, &sp.draw_chunks, sp.entries.len());
     if let Some(why) = if is_snapshot { Some("spatial snapshot") } else if !sp.prev_had_spatial || prev_gen == 0 { Some("first spatial") } else if sp.retry_count != 0 { Some("spatial retry") } else if sp.has_layer_effects_in_chunks { Some("spatial layer") } else if !sp.is_chunks_valid_for(inst_stamp) || prev_chunks.is_empty() { Some("spatial chunks") } else if sp.prev_vp_size != Some(size) { Some("spatial size") } else if len <= 1 || len > MAX_SPATIAL_NODES || sp.nodes.len() != len || sp.prev_nodes.len() != len || !same_topology(&sp.entries, &sp.prev_scopes) { Some("spatial topology") } else if prev_chunks.len() > MAX_TRACKED_CHUNKS || cur_chunks.len() > MAX_TRACKED_CHUNKS { Some("many chunks") } else { None } { return fail(why); }
-    let (mut matched, mut next_min_pi, mut rects) = ([0u64; 4], 0usize, HintRects::default());
-    for cur in cur_chunks {
-        let Some(cn) = sp.nodes.get(usize::from(cur.spatial_id)) else { return fail("spatial topology"); };
-        if let Some((pi, prev)) = prev_chunks.iter().enumerate().find(|&(pi, p)| ((matched[pi / 64] >> (pi % 64)) & 1) == 0 && p.chunk_id == cur.chunk_id && p.spatial_id == cur.spatial_id) {
+    let (mut matched, mut cur_to_prev, mut next_min_pi) = ([0u64; 4], [u16::MAX; MAX_TRACKED_CHUNKS], 0usize);
+    for (ci, cur) in cur_chunks.iter().enumerate() {
+        if usize::from(cur.spatial_id) >= sp.nodes.len() { return fail("spatial topology"); }
+        if let Some((pi, _)) = prev_chunks.iter().enumerate().find(|&(pi, p)| ((matched[pi / 64] >> (pi % 64)) & 1) == 0 && p.chunk_id == cur.chunk_id && p.spatial_id == cur.spatial_id) {
             matched[pi / 64] |= 1u64 << (pi % 64);
             if pi < next_min_pi { return fail("spatial reorder"); }
             next_min_pi = pi + 1;
+            cur_to_prev[ci] = pi as u16;
+        }
+    }
+    let (mut moved, mut cand) = (0usize, 0usize);
+    for sid in 1..len {
+        if !node_eq_bits(sp.prev_nodes[sid], sp.nodes[sid]) {
+            let e = sp.entries[sid];
+            if e.is_scroll() && !scroll_comoves_with_parent(sid, e.parent, &sp.prev_nodes, &sp.nodes, &sp.entries) {
+                moved += 1;
+                cand = sid;
+            }
+        }
+    }
+    if moved == 1
+        && !(1..len).any(|s| sp.entries[s].is_sticky() && sp.entries[s].parent != cand as u16 && !node_eq_bits(sp.prev_nodes[s], sp.nodes[s]))
+        && let Some((blit, rects)) = try_build_full_scroll_blit(cand, sp, prev_chunks, cur_chunks, &cur_to_prev, matched, size)
+    {
+        return (FrameDamageHints::new(rects.items, rects.len, Some(blit), None, size, prev_gen, frame_gen, stamp), Some(size));
+    }
+    let mut rects = HintRects::default();
+    for (ci, cur) in cur_chunks.iter().enumerate() {
+        let cn = &sp.nodes[usize::from(cur.spatial_id)];
+        let pi_raw = cur_to_prev[ci];
+        if pi_raw != u16::MAX {
+            let prev = &prev_chunks[usize::from(pi_raw)];
             if prev.revision == cur.revision { continue; }
             let Some(pn) = sp.prev_nodes.get(usize::from(prev.spatial_id)) else { return fail("spatial topology"); };
             if let Err(why) = push_world(&mut rects, prev.local_bounds, pn, size).and_then(|()| push_world(&mut rects, cur.local_bounds, cn, size)) { return fail(why); }
@@ -427,4 +452,93 @@ fn push_changed_node(
         { return fail(why); }
     }
     (FrameDamageHints::new(rects.items, rects.len, None, None, size, prev_gen, frame_gen, stamp), Some(size))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_prev_after_scroll(
+    rects: &mut HintRects, entries: &[SpatialEntry], sid: u16, root: u16,
+    r: [u32; 4], src_rect: [u32; 4], dx: i32, dy: i32, clip_u: [u32; 4],
+) -> bool {
+    if is_sticky_child_of(entries, sid, root) || is_live_or_rigid(entries, sid) {
+        return push_shifted_in_clip(rects, r, src_rect, dx, dy, clip_u);
+    }
+    if let Some(ov) = intersect_u32(r, clip_u) {
+        let touches = ov[0] == clip_u[0] || ov[1] == clip_u[1] || ov[2] == clip_u[2] || ov[3] == clip_u[3];
+        if !touches || (ov[2] - ov[0] > 2 && ov[3] - ov[1] > 2) { return false; }
+        return push_shifted_in_clip(rects, r, src_rect, dx, dy, clip_u);
+    }
+    rects.push(r)
+}
+
+#[inline]
+fn push_prev_comoving(rects: &mut HintRects, r: [u32; 4], src_rect: [u32; 4], dx: i32, dy: i32, clip_u: [u32; 4]) -> bool {
+    if r[0] < clip_u[0] || r[1] < clip_u[1] || r[2] > clip_u[2] || r[3] > clip_u[3] { return false; }
+    intersect_u32(r, src_rect).is_none_or(|s| rects.push_opt(shift_rect_clamped(s, dx, dy, clip_u)))
+}
+
+/// Extends [`try_build_scroll_blit`] to full spatial builds where one scrollport moved alongside
+/// small chunk edits (such as a flipping status indicator, sibling widget, or off-screen chunk
+/// churn). Fails closed if any chunk behind the scrollport changes and overlaps its clip, or if a
+/// removed/changed overlay overlaps the scrollport beyond 2 px edge-touching AA bleed.
+#[allow(clippy::too_many_arguments)]
+fn try_build_full_scroll_blit(
+    cand: usize, sp: &SpatialTree, prev_chunks: &[PrevDrawChunk], cur_chunks: &[DrawChunk],
+    cur_to_prev: &[u16; MAX_TRACKED_CHUNKS], matched: [u64; 4], size: (u32, u32),
+) -> Option<(SpatialScrollBlitHint, HintRects)> {
+    let (prev_nodes, cur_nodes, entries) = (&sp.prev_nodes, &sp.nodes, &sp.entries);
+    let (hint, mut rects) = try_build_scroll_blit(cand, prev_nodes, cur_nodes, entries, cur_chunks, sp.scroll_bg_safe_mask, size)?;
+    let (src_rect, dst_rect) = hint.to_src_dst()?;
+    let (clip_u, [dx, dy], sid_u16) = (hint.rect, hint.delta, cand as u16);
+    let (p_clip, c_clip) = (prev_nodes[cand].clip, cur_nodes[cand].clip);
+    let belongs = |sid: u16| {
+        is_scroll_descendant_of(entries, sid, sid_u16)
+            || is_sticky_child_of(entries, sid, sid_u16)
+            || is_comoving_rigid_child(entries, prev_nodes, cur_nodes, sid, sid_u16, p_clip, c_clip, dx, dy)
+    };
+    let comoves = |sid: u16| {
+        sid == sid_u16
+            || is_comoving_rigid_child(entries, prev_nodes, cur_nodes, sid, sid_u16, p_clip, c_clip, dx, dy)
+            || is_comoving_scroll_descendant(entries, prev_nodes, cur_nodes, sid, sid_u16, p_clip, dx, dy)
+    };
+    let cur_first = cur_chunks.iter().position(|ch| belongs(ch.spatial_id))?;
+    let prev_first = prev_chunks.iter().position(|ch| belongs(ch.spatial_id))?;
+    for (ci, cur) in cur_chunks.iter().enumerate() {
+        let si = usize::from(cur.spatial_id);
+        let pi_raw = cur_to_prev[ci];
+        if pi_raw != u16::MAX {
+            let pi = usize::from(pi_raw);
+            let prev = &prev_chunks[pi];
+            if (pi < prev_first) != (ci < cur_first) { return None; }
+            if prev.revision == cur.revision { continue; }
+            let pw = try_chunk_world_rect(prev.local_bounds, prev_nodes.get(si)?, size)?;
+            let cw = try_chunk_world_rect(cur.local_bounds, cur_nodes.get(si)?, size)?;
+            if comoves(cur.spatial_id) {
+                if pw.is_some_and(|r| !push_prev_comoving(&mut rects, r, src_rect, dx, dy, clip_u)) || !rects.push_opt(cw) { return None; }
+            } else if ci < cur_first {
+                if pw.is_some_and(|r| intersect_u32(r, clip_u).is_some()) || cw.is_some_and(|r| intersect_u32(r, clip_u).is_some())
+                    || !rects.push_opt(pw) || !rects.push_opt(cw)
+                { return None; }
+            } else if pw.is_some_and(|r| !push_prev_after_scroll(&mut rects, entries, cur.spatial_id, sid_u16, r, src_rect, dx, dy, clip_u))
+                || !rects.push_opt(cw)
+            { return None; }
+        } else {
+            let cw = try_chunk_world_rect(cur.local_bounds, cur_nodes.get(si)?, size)?;
+            if !comoves(cur.spatial_id) && ci < cur_first && cw.is_some_and(|r| intersect_u32(r, clip_u).is_some()) { return None; }
+            if !rects.push_opt(cw) { return None; }
+        }
+    }
+    for (pi, prev) in prev_chunks.iter().enumerate() {
+        if ((matched[pi / 64] >> (pi % 64)) & 1) != 0 { continue; }
+        let si = usize::from(prev.spatial_id);
+        let Some(r) = try_chunk_world_rect(prev.local_bounds, prev_nodes.get(si)?, size)? else { continue; };
+        if comoves(prev.spatial_id) {
+            if !push_prev_comoving(&mut rects, r, src_rect, dx, dy, clip_u) { return None; }
+        } else if pi < prev_first {
+            if intersect_u32(r, clip_u).is_some() || !rects.push(r) { return None; }
+        } else if !push_prev_after_scroll(&mut rects, entries, prev.spatial_id, sid_u16, r, src_rect, dx, dy, clip_u) {
+            return None;
+        }
+    }
+    (rects.total_area() < area_u32(dst_rect)).then_some((hint, rects))
 }
