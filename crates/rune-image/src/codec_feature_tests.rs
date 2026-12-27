@@ -429,6 +429,113 @@ fn png_rgba8_with_options_skips_cicp_even_without_icc_feature() {
     assert_eq!(preserved.as_raw(), &raw);
 }
 
+#[cfg(feature = "png")]
+#[test]
+fn png_rgba8_with_options_combines_limits_and_color_space_opt_out() {
+    let raw: Vec<u8> = [
+        [200u8, 120, 60, 255],
+        [200, 120, 60, 128],
+        [200, 120, 60, 64],
+        [200, 120, 60, 0],
+        [30, 200, 220, 200],
+        [240, 40, 90, 17],
+        [10, 250, 100, 254],
+        [180, 90, 45, 1],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let untagged_png = crate::encode_png_rgba8(4, 2, &raw).expect("encode untagged 4x2 PNG");
+    let enc_opts = rune_codecs::png::EncodeOptions {
+        cicp: Some(rune_codecs::png::Cicp {
+            color_primaries: 12,
+            transfer_characteristics: 13,
+            matrix_coefficients: 0,
+            video_full_range: true,
+        }),
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    let cicp_p3_png = rune_codecs::png::encode_rgba8_with_options(4, 2, &raw, &enc_opts)
+        .expect("encode Display P3 cICP 4x2 PNG");
+
+    assert_eq!(crate::PngDecodeOptions::new().limits(), None);
+    assert_eq!(crate::PngDecodeOptions::default().limits(), None);
+
+    let exact = crate::ImageLimits::new()
+        .with_max_side(4)
+        .with_max_pixels(8)
+        .with_max_alloc(32)
+        .with_max_encoded_bytes(cicp_p3_png.len() as u64);
+    let preserve_exact = crate::PngDecodeOptions::new()
+        .with_color_space_conversion(crate::ColorSpaceConversion::None)
+        .with_limits(exact);
+    assert_eq!(preserve_exact.limits(), Some(exact));
+    assert_eq!(preserve_exact.color_space_conversion(), crate::ColorSpaceConversion::None);
+
+    // Generous/exact budget preserves straight-alpha Display P3 bytes identically to untagged PNG.
+    let untagged = crate::png_rgba8(&untagged_png).expect("decode untagged PNG");
+    let preserved = crate::png_rgba8_with_options(&cicp_p3_png, preserve_exact)
+        .expect("decode Display P3 PNG with exact limits and no conversion");
+    assert_eq!(preserved, untagged);
+    assert_eq!(preserved.as_raw(), raw.as_slice());
+
+    // Default conversion stays intact when limits are supplied via PngDecodeOptions.
+    let converted = crate::png_rgba8_with_options(
+        &cicp_p3_png,
+        crate::PngDecodeOptions::new().with_limits(exact),
+    )
+    .expect("decode Display P3 PNG with exact limits and default conversion");
+    assert_eq!(converted, crate::png_rgba8(&cicp_p3_png).expect("default png_rgba8"));
+    assert_ne!(converted.as_raw(), raw.as_slice());
+
+    // Tighter side, pixel, allocation, and encoded-byte budgets reject instead of resizing.
+    for tight in [
+        exact.with_max_side(3),
+        exact.with_max_pixels(7),
+        exact.with_max_alloc(31),
+    ] {
+        let err = crate::png_rgba8_with_options(&cicp_p3_png, preserve_exact.with_limits(tight))
+            .expect_err("over-budget PNG must be rejected in preserve mode");
+        assert!(err.0.contains("budget"), "unexpected budget error: {err}");
+    }
+    let err_enc = crate::png_rgba8_with_options(
+        &cicp_p3_png,
+        preserve_exact.with_limits(exact.with_max_encoded_bytes((cicp_p3_png.len() - 1) as u64)),
+    )
+    .expect_err("PNG exceeding max_encoded_bytes must be rejected in preserve mode");
+    assert!(err_enc.0.contains("byte limit"), "unexpected encoded limit error: {err_enc}");
+
+    // CRC validation stays active under combined options.
+    let mut bad_crc = cicp_p3_png.clone();
+    *bad_crc.last_mut().expect("non-empty PNG") ^= 0xff;
+    assert!(
+        crate::png_rgba8_with_options(&bad_crc, preserve_exact).is_err(),
+        "corrupted PNG CRC must still fail under combined options"
+    );
+
+    // Unset limits keep png_rgba8's default behaviour on wide strips; explicit ImageLimits retain
+    // Rune's hard MAX_SIDE ceiling even when callers request larger output or source limits.
+    let wide_raw = [200u8, 120, 60, 128].repeat(8193);
+    let wide_png = crate::encode_png_rgba8(8193, 1, &wide_raw).expect("encode 8193x1 PNG");
+    let preserve_default = crate::PngDecodeOptions::new()
+        .with_color_space_conversion(crate::ColorSpaceConversion::None);
+    assert_eq!(
+        crate::png_rgba8_with_options(&wide_png, preserve_default)
+            .expect("default options keep 8193x1 strip")
+            .dimensions(),
+        (8193, 1)
+    );
+    let maxed = crate::ImageLimits::new()
+        .with_max_side(u32::MAX)
+        .with_max_pixels(u64::MAX)
+        .with_max_alloc(u64::MAX)
+        .with_max_source_side(16_384);
+    assert!(
+        crate::png_rgba8_with_options(&wide_png, preserve_default.with_limits(maxed)).is_err(),
+        "caller cannot lift ImageLimits hard ceiling via PngDecodeOptions::with_limits"
+    );
+}
+
 #[cfg(not(feature = "png"))]
 #[test]
 fn disabled_png_encode_reports_feature_name() {
