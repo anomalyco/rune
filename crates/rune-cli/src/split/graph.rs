@@ -76,6 +76,11 @@ pub(super) fn func_slot(num_imported_funcs: u32, slots: &[OwnerSlot], func_idx: 
 
 /// Builds the whole-module reachability graph and partitions functions, data, and table slots.
 pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
+    build_split_plan_with_options(module, false)
+}
+
+/// Like [`build_split_plan`], optionally using symbol-hashed `--stable-names` bridge exports.
+pub fn build_split_plan_with_options(module: &ParsedModule, stable_names: bool) -> Result<SplitPlan, CliError> {
     let total_funcs = module.total_funcs() as usize;
     let split_entries = module.resolve_split_entries()?;
     let mut split_func_set = DenseBitSet::with_capacity_bits(total_funcs);
@@ -135,7 +140,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
 
     let export_maps = plan_cross_module_exports(
         module, &split_func_set, &wbg, &func_slots,
-        &shared_funcs, &func_off, &chunk_funcs, &shared_data, &data_off, &chunk_data,
+        &shared_funcs, &func_off, &chunk_funcs, &shared_data, &data_off, &chunk_data, stable_names,
     )?;
     let main = build_main_plan(
         module,
@@ -149,6 +154,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         &func_slots,
         &dispatch_slots,
         table_type,
+        stable_names,
     )?;
 
     let shared_indirect = collect_shared_indirect_guard(
@@ -170,6 +176,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         main_global_exports: &export_maps.main_global_names,
         shared_func_exports: &empty_shared,
         table_type,
+        stable_names,
     };
     let shared = (!shared_funcs.is_empty() || !shared_data.is_empty())
         .then(|| {

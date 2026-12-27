@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { inputSmoke, RUNE_CANVAS_SELECTOR } from './web-input-smoke.mjs';
 import { clockSmoke, cpuClickClockSmoke } from './web-clock-smoke.mjs';
+import { SPLIT_SYNC_LOADS_GLOBAL, assertNoSyncLoads } from './web-chunk-loader.mjs';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const CHANNELS_BY_COLOR_TYPE = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
@@ -176,11 +177,27 @@ export function assertRenderedPng(png, label = 'screenshot') {
     );
 }
 
+/**
+ * Reads `window.__runeSplitSyncLoads()` from a Playwright `page` and fails if any synchronous
+ * early-call chunk load exceeded `options.maxSyncLoads` (default `0`).
+ */
+export async function checkPageSyncLoads(page, options = {}) {
+    const records = await page.evaluate((globalName) => {
+        const fn = window[globalName];
+        return typeof fn === 'function' ? fn() : [];
+    }, SPLIT_SYNC_LOADS_GLOBAL);
+    assertNoSyncLoads(records, options);
+    return records;
+}
+
 async function main() {
     const { chromium, webkit } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const engine = process.env.WEB_ENGINE || 'chromium';
-    const root = resolve(process.argv[2] || 'target/web');
-    const output = resolve(process.argv[3] || 'target/web-proof');
+    const rawArgs = process.argv.slice(2);
+    const noSyncLoads = rawArgs.includes('--no-sync-loads') || process.env.WEB_NO_SYNC_LOADS === '1';
+    const positional = rawArgs.filter((arg) => arg !== '--no-sync-loads');
+    const root = resolve(positional[0] || 'target/web');
+    const output = resolve(positional[1] || 'target/web-proof');
     await mkdir(output, { recursive: true });
     const server = createServer(async (request, response) => {
         const path = resolve(root, '.' + new URL(request.url, 'http://localhost').pathname.replace(/\/$/, '/index.html'));
@@ -228,6 +245,7 @@ async function main() {
         } else {
         if (!process.env.WEB_INPUT_ONLY) {
         await page.waitForFunction(() => window.__proof?.submits > 0, { timeout: 30000 });
+        if (noSyncLoads) await checkPageSyncLoads(page, { label: 'web-smoke startup' });
         await page.waitForTimeout(1000); // Let the initial appearance finish before measuring idle.
         assert.deepEqual(await page.locator(RUNE_CANVAS_SELECTOR).evaluate(c => [c.width, c.height]), [1170, 2280]);
         const beforeIdle = await page.evaluate(() => window.__proof.submits);

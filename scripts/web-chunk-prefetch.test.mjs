@@ -11,8 +11,12 @@ import {
     SPLIT_CHUNKS_GLOBAL,
     SPLIT_LOAD_GLOBAL,
     SPLIT_PREFETCH_GLOBAL,
+    SPLIT_SYNC_LOADS_GLOBAL,
     SplitLoadError,
+    assertNoSyncLoads,
     createSplitLoader,
+    formatSyncLoadReport,
+    readSlotFunctionNameFromBytes,
 } from './web-chunk-loader.mjs';
 
 const encodeU32 = (n) => {
@@ -1990,4 +1994,96 @@ test('inherited mainBytes on options prototype is stripped for verifyChunk and m
     } finally {
         onceLoader.destroy();
     }
+});
+
+test('loadSync records synchronous early-call loads, resolves slot function names, emits performance.measure, and cleans up (#12818)', () => {
+    // Chunk with 1 defined fn (idx 0) placed at Table(0)[2] and named `web_split::cold_fn`.
+    const nameSub = [1, 0, ...encodeStr('web_split::cold_fn')];
+    const coldWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [
+            1,
+            ...encodeStr(MAIN_IMPORT_MODULE), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 3,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        // Active element segment: Table(0) offset i32.const 2 -> [func 0]
+        ...encodeSec(9, [1, 0x00, 0x41, 2, 0x0b, 1, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 42, 0x0b]),
+        ...encodeSec(0, [...encodeStr('name'), 0x01, ...encodeU32(nameSub.length), ...nameSub]),
+    ]);
+    assert.equal(readSlotFunctionNameFromBytes(coldWasm, 2), 'web_split::cold_fn');
+    assert.equal(readSlotFunctionNameFromBytes(coldWasm, 1), null);
+
+    const coldHash = sha256Hex(coldWasm);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm', hash: '0'.repeat(64), raw_bytes: 8, brotli_bytes: null },
+        shared: null,
+        chunks: [{
+            name: 'cold-0',
+            file: 'cold-0.aaaaaaaaaaaa.wasm',
+            hash: 'a'.repeat(64),
+            sha256: coldHash,
+            raw_bytes: coldWasm.length,
+            brotli_bytes: null,
+            imports: ['main'],
+            split_points: [],
+        }],
+    };
+
+    const fakeGlobal = {};
+    const measures = [];
+    let clock = 100;
+    const fakePerf = {
+        now: () => { clock += 5; return clock; },
+        measure: (name, opts) => { measures.push({ name, opts }); },
+    };
+    const table = new WebAssembly.Table({ initial: 4, element: 'anyfunc' });
+    const loader = createSplitLoader({
+        global: fakeGlobal,
+        manifest,
+        mainBuildId: MAIN_BUILD_ID,
+        baseUrl: 'https://example.test/app',
+        performance: fakePerf,
+        syncFetch: (url) => (url.endsWith('cold-0.aaaaaaaaaaaa.wasm')
+            ? { ok: true, status: 200, bytes: coldWasm }
+            : { ok: false, status: 404, bytes: null }),
+    });
+    try {
+        assert.equal(SPLIT_SYNC_LOADS_GLOBAL, '__runeSplitSyncLoads');
+        assert.equal(typeof fakeGlobal.__runeSplitSyncLoads, 'function');
+        assert.deepEqual(fakeGlobal.__runeSplitSyncLoads(), []);
+
+        loader.bindMain({
+            __indirect_function_table: table,
+            __rune_split_loader_slot: () => 3,
+        });
+        // Invoke the 48-byte Wasm bridge stored at Table(0)[3] with (chunk_idx=0, table_slot=2).
+        table.get(3)(0, 2);
+        assert.equal(table.get(2)(), 42);
+
+        const records = fakeGlobal.__runeSplitSyncLoads();
+        assert.equal(records.length, 1);
+        assert.equal(records[0].chunk, 'cold-0');
+        assert.equal(records[0].bytes, coldWasm.length);
+        assert.equal(records[0].slot, 2);
+        assert.equal(records[0].function, 'web_split::cold_fn');
+        assert.ok(records[0].fetchMs >= 0 && records[0].compileMs >= 0);
+
+        // Subsequent loadSync for the same chunk is cached and does not record again.
+        loader.loadSync(0, { slot: 2 });
+        assert.equal(loader.syncLoads().length, 1);
+
+        assert.equal(measures.length, 1);
+        assert.equal(measures[0].name, 'rune:split:sync-load:cold-0:web_split::cold_fn');
+        assert.equal(measures[0].opts.detail.chunk, 'cold-0');
+
+        assert.match(formatSyncLoadReport(records), /cold-0: web_split::cold_fn/);
+        assert.throws(() => assertNoSyncLoads(records), /web_split::cold_fn/);
+        assert.doesNotThrow(() => assertNoSyncLoads(records, { maxSyncLoads: 1 }));
+    } finally {
+        loader.destroy();
+    }
+    assert.equal('__runeSplitSyncLoads' in fakeGlobal, false);
 });

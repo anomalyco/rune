@@ -185,7 +185,7 @@ pub fn inject_placeholder_stubs(
         .ok_or_else(|| CliError::new("function index overflow injecting placeholder stubs"))?;
 
     let mut type_pool = TypeAppender::new(&meta.types);
-    let ty_loader = type_pool.intern(&FuncType::new([ValType::I32], []))?;
+    let ty_loader = type_pool.intern(&FuncType::new([ValType::I32, ValType::I32], []))?;
     let ty_void_to_i32 = type_pool.intern(&FuncType::new([], [ValType::I32]))?;
 
     let mut added_funcs = Vec::with_capacity(stubs.len() * 2 + 4);
@@ -409,9 +409,11 @@ fn emit_placeholder_stub_body(
 ) {
     buf.clear();
     buf.push(0x00); // 0 locals
-    // Call host synchronous chunk loader: Table(0)[loader_slot](chunk_idx)
+    // Call host synchronous chunk loader: Table(0)[loader_slot](chunk_idx, target_slot)
     buf.push(0x41);
     write_sleb128_i64(i64::from(chunk_idx as i32), buf);
+    buf.push(0x41);
+    write_sleb128_i64(i64::from(target_slot as i32), buf);
     buf.push(0x41);
     write_sleb128_i64(i64::from(loader_slot as i32), buf);
     buf.push(0x11); // call_indirect

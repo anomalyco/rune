@@ -37,6 +37,8 @@ mod reachability_tests;
 #[cfg(test)]
 mod shared_prune_tests;
 #[cfg(test)]
+mod stable_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod variant_tests;
@@ -51,7 +53,7 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::{MAIN_MODULE_NAME, SHARED_CHUNK_NAME};
 use crate::split::emit::{append_build_id_validated_in_place, emit_module_with_names};
-use crate::split::graph::build_split_plan;
+use crate::split::graph::build_split_plan_with_options;
 use crate::split::manifest::{
     ChunkArtifact, MainArtifact, SplitManifest, chunk_hash_hex, compute_build_id_with_tag,
     finalize_manifest_dir_with_tag, format_chunk_filename, measure_brotli_bytes_batch,
@@ -59,9 +61,9 @@ use crate::split::manifest::{
 };
 use crate::split::plan::ModulePlan;
 use crate::split::profile::{
-    ProfileOptions, ProfileSpec, build_profile_split_plan, compute_profile_module_hash,
-    inject_placeholder_stubs, instrument_wasm_file, remap_hot_after_icf, resolve_hot_funcs,
-    warn_oversized_sync_chunks,
+    ProfileOptions, ProfileSpec, build_profile_split_plan_with_options,
+    compute_profile_module_hash, format_cold_layout, inject_placeholder_stubs,
+    instrument_wasm_file, remap_hot_after_icf, resolve_hot_funcs, warn_oversized_sync_chunks,
 };
 use crate::split::reloc::parse_wasm_module_owned;
 
@@ -69,8 +71,8 @@ use crate::split::reloc::parse_wasm_module_owned;
 pub const SPLIT_HELP: &str = "Split a `--emit-relocs` WebAssembly module into main, shared, and feature chunks.
 
 Usage:
-  rune split <input.wasm> --out-dir <dir> [--pre-opt] [--manifest <path>] [--chunk-tag <tag>]
-  rune split <input.wasm> --out-dir <dir> --profile <path>... [--keep <glob>...] [--no-default-keep] [--max-chunk-bytes <n>] [--pre-opt] [--manifest <path>] [--chunk-tag <tag>]
+  rune split <input.wasm> --out-dir <dir> [--pre-opt] [--stable-names] [--manifest <path>] [--chunk-tag <tag>]
+  rune split <input.wasm> --out-dir <dir> --profile <path>... [--keep <glob>...] [--no-default-keep] [--max-chunk-bytes <n>] [--previous-layout <path>] [--layout-out <path>] [--pre-opt] [--stable-names] [--manifest <path>] [--chunk-tag <tag>]
   rune split --instrument <input.wasm> -o <out.wasm>
   rune split --finalize-manifest <dir> [--manifest <path>] [--chunk-tag <tag>]
 
@@ -82,6 +84,9 @@ Options:
   --keep <glob>               Extra function-name glob (*, ?) to keep in main with --profile (repeatable)
   --no-default-keep           Disable default idle/cleanup keep rules (shrink_*, compact_*, rest) with --profile
   --max-chunk-bytes <n>       Target max bytes (code + constants) per cold chunk with --profile (default: 6291456)
+  --previous-layout <path>    Keep cold functions in their prior cold-N chunk when they still fit (with --profile)
+  --layout-out <path>         Write build-only cold-N symbol layout sidecar for future --previous-layout runs
+  --stable-names              Hash bridge export names from symbols instead of importer rank (less churn on redeploy)
   --pre-opt                   Emit pre-optimization chunks and manifest before `wasm-opt`
   --manifest <path>           Override manifest path (default: <out-dir>/split-manifest.json)
   --chunk-tag <tag>           Tag chunk filenames as <name>.<tag>.<hash12>.wasm ([a-z0-9][a-z0-9_-]*)
@@ -128,6 +133,15 @@ pub enum SplitMode {
 pub struct SplitArgs {
     pub mode: SplitMode,
     pub manifest: Option<PathBuf>,
+    pub stable_names: bool,
+}
+
+/// Options controlling in-memory WebAssembly splitting via [`split_wasm_bytes_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitOptions {
+    pub pre_opt: bool,
+    pub chunk_tag: Option<String>,
+    pub stable_names: bool,
 }
 
 impl SplitArgs {
@@ -156,8 +170,9 @@ pub struct SplitOutput {
 pub fn run(args: &SplitArgs) -> Result<(), CliError> {
     match &args.mode {
         SplitMode::Split { input, out_dir, pre_opt } => {
-            let manifest =
-                split_wasm_file_with_tag(input, out_dir, *pre_opt, args.manifest.as_deref(), None)?;
+            let manifest = split_wasm_file_inner(
+                input, out_dir, *pre_opt, args.manifest.as_deref(), None, args.stable_names, None,
+            )?;
             println!(
                 "split {} -> {} (build_id={}, chunks={}{})",
                 input.display(),
@@ -169,12 +184,14 @@ pub fn run(args: &SplitArgs) -> Result<(), CliError> {
             Ok(())
         }
         SplitMode::SplitTagged { input, out_dir, pre_opt, chunk_tag } => {
-            let manifest = split_wasm_file_with_tag(
+            let manifest = split_wasm_file_inner(
                 input,
                 out_dir,
                 *pre_opt,
                 args.manifest.as_deref(),
                 Some(chunk_tag.as_str()),
+                args.stable_names,
+                None,
             )?;
             println!(
                 "split {} -> {} (build_id={}, tag={}, chunks={}{})",
@@ -188,13 +205,14 @@ pub fn run(args: &SplitArgs) -> Result<(), CliError> {
             Ok(())
         }
         SplitMode::SplitProfile { input, out_dir, pre_opt, chunk_tag, profile } => {
-            let manifest = split_wasm_file_with_profile(
+            let manifest = split_wasm_file_inner(
                 input,
                 out_dir,
                 *pre_opt,
                 args.manifest.as_deref(),
                 chunk_tag.as_deref(),
-                profile,
+                args.stable_names,
+                Some(profile),
             )?;
             warn_oversized_sync_chunks(
                 manifest.shared.as_ref().map(|s| (s.name.as_str(), s.raw_bytes)),
@@ -284,7 +302,27 @@ pub fn split_wasm_bytes_with_profile(
     if let Some(tag) = chunk_tag {
         validate_chunk_tag(tag)?;
     }
-    split_wasm_owned_inner(bytes.to_vec(), pre_opt, chunk_tag, Some(spec))
+    Ok(split_wasm_owned_inner(bytes.to_vec(), pre_opt, chunk_tag, false, Some(spec))?.0)
+}
+
+/// Splits an in-memory WebAssembly module with explicit [`SplitOptions`] and optional startup
+/// profile configuration.
+pub fn split_wasm_bytes_with_options(
+    bytes: &[u8],
+    options: &SplitOptions,
+    profile: Option<&ProfileSpec>,
+) -> Result<SplitOutput, CliError> {
+    if let Some(tag) = options.chunk_tag.as_deref() {
+        validate_chunk_tag(tag)?;
+    }
+    Ok(split_wasm_owned_inner(
+        bytes.to_vec(),
+        options.pre_opt,
+        options.chunk_tag.as_deref(),
+        options.stable_names,
+        profile,
+    )?
+    .0)
 }
 
 /// Splits an owned WebAssembly binary without copying `bytes` into `ParsedModule::raw`.
@@ -293,15 +331,16 @@ fn split_wasm_owned_with_tag(
     pre_opt: bool,
     chunk_tag: Option<&str>,
 ) -> Result<SplitOutput, CliError> {
-    split_wasm_owned_inner(bytes, pre_opt, chunk_tag, None)
+    Ok(split_wasm_owned_inner(bytes, pre_opt, chunk_tag, false, None)?.0)
 }
 
 fn split_wasm_owned_inner(
     bytes: Vec<u8>,
     pre_opt: bool,
     chunk_tag: Option<&str>,
+    stable_names: bool,
     profile: Option<&ProfileSpec>,
-) -> Result<SplitOutput, CliError> {
+) -> Result<(SplitOutput, Vec<(String, Vec<String>)>), CliError> {
     if let Some(tag) = chunk_tag {
         validate_chunk_tag(tag)?;
     }
@@ -312,14 +351,21 @@ fn split_wasm_owned_inner(
         _ => None,
     };
     icf::fold_identical_funcs(&mut parsed)?;
-    let (plan, profile_stubs, profile_loader_slot) = match (profile, hot_from_profile.as_mut()) {
-        (Some(spec), Some(hot)) => {
-            remap_hot_after_icf(&parsed, hot);
-            let p = build_profile_split_plan(&parsed, hot, spec.max_chunk_bytes)?;
-            (p.plan, p.stubs, p.loader_slot)
-        }
-        _ => (build_split_plan(&parsed)?, Vec::new(), None),
-    };
+    let (plan, profile_stubs, profile_loader_slot, cold_layout) =
+        match (profile, hot_from_profile.as_mut()) {
+            (Some(spec), Some(hot)) => {
+                remap_hot_after_icf(&parsed, hot);
+                let p = build_profile_split_plan_with_options(
+                    &parsed,
+                    hot,
+                    spec.max_chunk_bytes,
+                    stable_names,
+                    spec.previous_layout.as_ref(),
+                )?;
+                (p.plan, p.stubs, p.loader_slot, p.cold_layout)
+            }
+            _ => (build_split_plan_with_options(&parsed, stable_names)?, Vec::new(), None, Vec::new()),
+        };
 
     // 1. Emit, validate, and hash modules in parallel (most defined functions first), keeping
     // `[main, shared?, ..chunks]` slots so output order and lowest-index errors stay identical.
@@ -443,7 +489,7 @@ fn split_wasm_owned_inner(
         shared: shared_artifact,
         chunks: chunk_artifacts,
     };
-    Ok(SplitOutput { manifest, files })
+    Ok((SplitOutput { manifest, files }, cold_layout))
 }
 
 /// Reads `input`, splits it, and writes all `.wasm` files and the JSON manifest to `out_dir`.
@@ -485,12 +531,42 @@ pub fn split_wasm_file_with_profile(
     chunk_tag: Option<&str>,
     profile: &ProfileOptions,
 ) -> Result<SplitManifest, CliError> {
-    let spec = profile.load()?;
+    split_wasm_file_inner(input, out_dir, pre_opt, manifest_override, chunk_tag, false, Some(profile))
+}
+
+fn split_wasm_file_inner(
+    input: &Path,
+    out_dir: &Path,
+    pre_opt: bool,
+    manifest_override: Option<&Path>,
+    chunk_tag: Option<&str>,
+    stable_names: bool,
+    profile: Option<&ProfileOptions>,
+) -> Result<SplitManifest, CliError> {
+    let spec = profile.map(ProfileOptions::load).transpose()?;
     let bytes = fs::read(input).map_err(|err| {
         error_fmt(format_args!("failed to read input wasm {}: {err}", input.display()))
     })?;
-    let output = split_wasm_owned_inner(bytes, pre_opt, chunk_tag, Some(&spec))?;
-    write_split_output(output, out_dir, manifest_override)
+    let (output, cold_layout) =
+        split_wasm_owned_inner(bytes, pre_opt, chunk_tag, stable_names, spec.as_ref())?;
+    let manifest = write_split_output(output, out_dir, manifest_override)?;
+    if let Some(layout_path) = profile.and_then(|p| p.layout_out.as_deref()) {
+        if let Some(parent) = layout_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to create layout directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::write(layout_path, format_cold_layout(&cold_layout)).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to write split layout {}: {err}",
+                layout_path.display()
+            ))
+        })?;
+    }
+    Ok(manifest)
 }
 
 fn write_split_output(

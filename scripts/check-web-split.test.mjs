@@ -9,7 +9,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
     isSplitCallerStub,
+    verifyChunkStability,
     verifyDeterminism,
+    verifyNoSyncLoads,
     verifySplitBuild,
 } from './check-web-split.mjs';
 
@@ -508,5 +510,54 @@ test('CLI runs when invoked through a symlinked path without firing on import (#
         );
         const importOut = execFileSync(process.execPath, [importerPath], { encoding: 'utf8' });
         assert.match(importOut, /^budget:\d+\n$/);
+    });
+});
+test('verifyChunkStability checks untouched chunks stay byte-identical across builds (#12816)', () => {
+    withTempDir((dirA) => {
+        withTempDir((dirB) => {
+            writeSplitFixture(dirA, { buildId: '0123456789abcdef' });
+            writeSplitFixture(dirB, {
+                buildId: 'fedcba9876543210',
+                settingsOpts: { definedTypes: [0, 0] },
+            });
+            const ok = verifyChunkStability(dirA, dirB, {
+                changedChunks: ['settings'],
+                requireChanged: true,
+            });
+            assert.equal(ok.ok, true, ok.errors.join('; '));
+
+            const fail = verifyChunkStability(dirA, dirB);
+            assert.equal(fail.ok, false);
+            assert.ok(fail.errors.some((e) => e.includes('"settings"')));
+        });
+    });
+});
+
+test('verifyNoSyncLoads fails on unexpected loads and resolves stripped slots from namesDir (#12818)', () => {
+    assert.equal(verifyNoSyncLoads([]).ok, true);
+    withTempDir((namesDir) => {
+        const nameSub = [1, 0, ...encodeStr('web_split::settings::cold_init')];
+        const coldBytes = Buffer.from([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSection(1, [1, 0x60, 0, 0]),
+            ...encodeSection(3, [1, 0]),
+            ...encodeSection(9, [1, 0x00, 0x41, 5, 0x0b, 1, 0]),
+            ...encodeSection(10, [1, 2, 0, 0x0b]),
+            ...encodeCustomSection('name', [0x01, ...uleb(nameSub.length), ...nameSub]),
+        ]);
+        const file = 'cold-0.123456789abc.wasm';
+        writeFileSync(join(namesDir, file), coldBytes);
+        writeFileSync(join(namesDir, 'split-manifest.json'), JSON.stringify({
+            build_id: '0123456789abcdef',
+            chunks: [{ name: 'cold-0', file }],
+        }));
+
+        const res = verifyNoSyncLoads(
+            [{ chunk: 'cold-0', bytes: 128, fetchMs: 1.2, compileMs: 3.4, slot: 5, function: null }],
+            { namesDir },
+        );
+        assert.equal(res.ok, false);
+        assert.equal(res.records[0].function, 'web_split::settings::cold_init');
+        assert.match(res.errors[0], /web_split::settings::cold_init/);
     });
 });

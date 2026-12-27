@@ -7,8 +7,8 @@ use super::prefetch::{
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::prefetch::{
-    chunk_state, is_chunk_loaded, manifest_chunks, prefetch, prefetch_idle, prefetch_idle_cancel,
-    prefetch_idle_with, prefetch_idle_with_policy,
+    chunk_state, is_chunk_loaded, is_chunk_loaded_sync, manifest_chunks, prefetch, prefetch_idle,
+    prefetch_idle_cancel, prefetch_idle_with, prefetch_idle_with_policy, sync_loads,
 };
 
 const MAIN_BUILD: &str = "0123456789abcdef";
@@ -144,6 +144,8 @@ fn idle_prefetch_policy_global_getter_setter_and_native_helpers() {
         assert!(!is_chunk_loaded(""));
         assert_eq!(chunk_state("inspector"), ChunkState::Loaded);
         assert!(is_chunk_loaded("inspector"));
+        assert!(!is_chunk_loaded_sync("inspector"));
+        assert!(sync_loads().is_empty());
     }
 }
 
@@ -192,4 +194,59 @@ fn idle_prefetch_queue_preserves_per_chunk_policy_and_promotes_only_same_chunk()
     // On slow-2g, remaining "third" (RespectSaveData) is skipped.
     assert_eq!(queue.pop_next_eligible(&loader, false, Some("slow-2g")), None);
     assert!(queue.is_empty());
+}
+
+#[test]
+fn mark_loaded_sync_updates_state_resolves_waiters_and_preserves_async_provenance() {
+    let mut loader = SplitLoader::new(MAIN_BUILD);
+    assert!(loader.mark_loaded_sync("").is_empty());
+    assert_eq!(loader.state(""), ChunkState::Unloaded);
+
+    // Unloaded -> Loaded (sync).
+    assert!(loader.mark_loaded_sync("cold-0").is_empty());
+    assert_eq!(loader.state("cold-0"), ChunkState::Loaded);
+    assert!(loader.is_loaded("cold-0"));
+    assert!(loader.is_loaded_sync("cold-0"));
+    let mut queue = IdlePrefetchQueue::new();
+    assert!(!queue.enqueue("cold-0", &loader));
+
+    // In-flight async load overtaken by a synchronous early call resolves waiters with Ok(()).
+    let c1 = loader.next_caller();
+    let c2 = loader.next_caller();
+    let started = loader.request(c1, "cold-1", 1.0);
+    let attempt = started
+        .into_iter()
+        .find_map(|e| match e {
+            SplitEffect::StartFetch { attempt, .. } => Some(attempt),
+            _ => None,
+        })
+        .expect("start fetch");
+    assert!(loader.request(c2, "cold-1", 1.1).is_empty());
+    let resolved: Vec<_> = loader.mark_loaded_sync("cold-1").into_iter().collect();
+    assert_eq!(
+        resolved,
+        vec![
+            SplitEffect::Resolve { caller: c1, chunk: Box::from("cold-1"), result: Ok(()) },
+            SplitEffect::Resolve { caller: c2, chunk: Box::from("cold-1"), result: Ok(()) },
+        ]
+    );
+    assert!(loader.is_loaded_sync("cold-1"));
+    // Late async completion for the superseded attempt is a no-op.
+    assert!(loader.complete("cold-1", attempt, MAIN_BUILD).is_empty());
+
+    // Already async-loaded chunk keeps sync == false.
+    let c3 = loader.next_caller();
+    let async_attempt = loader
+        .request(c3, "settings", 2.0)
+        .into_iter()
+        .find_map(|e| match e {
+            SplitEffect::StartFetch { attempt, .. } => Some(attempt),
+            _ => None,
+        })
+        .expect("start fetch");
+    assert!(!loader.complete("settings", async_attempt, MAIN_BUILD).is_empty());
+    assert!(loader.is_loaded("settings"));
+    assert!(!loader.is_loaded_sync("settings"));
+    assert!(loader.mark_loaded_sync("settings").is_empty());
+    assert!(!loader.is_loaded_sync("settings"));
 }

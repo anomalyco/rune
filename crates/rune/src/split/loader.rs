@@ -146,7 +146,7 @@ enum ChunkPhase {
         deadline_at: f64,
         waiters: Vec<CallerId>,
     },
-    Loaded,
+    Loaded { sync: bool },
 }
 
 /// Inputs that advance [`SplitLoader`].
@@ -264,7 +264,7 @@ impl SplitLoader {
     pub fn state(&self, chunk: &str) -> ChunkState {
         match self.chunks.get(chunk) {
             None => ChunkState::Unloaded,
-            Some(ChunkPhase::Loaded) => ChunkState::Loaded,
+            Some(ChunkPhase::Loaded { .. }) => ChunkState::Loaded,
             Some(ChunkPhase::Loading {
                 attempt, waiters, ..
             }) => ChunkState::Loading {
@@ -276,14 +276,34 @@ impl SplitLoader {
 
     /// Returns `true` when `chunk` is already loaded and verified (O(1) cache lookup).
     pub fn is_loaded(&self, chunk: &str) -> bool {
-        matches!(self.chunks.get(chunk), Some(ChunkPhase::Loaded))
+        matches!(self.chunks.get(chunk), Some(ChunkPhase::Loaded { .. }))
+    }
+
+    /// Returns `true` when `chunk` was brought in by a synchronous early-call load.
+    pub fn is_loaded_sync(&self, chunk: &str) -> bool {
+        matches!(self.chunks.get(chunk), Some(ChunkPhase::Loaded { sync: true }))
+    }
+
+    /// Marks `chunk` as loaded after the host's synchronous early-call loader instantiated it.
+    ///
+    /// Resolves any in-flight async waiters for `chunk` with `Ok(())`. Safe no-op when `chunk` is
+    /// empty or already loaded.
+    pub fn mark_loaded_sync(&mut self, chunk: impl Into<Box<str>>) -> Effects<SplitEffect> {
+        let chunk = chunk.into();
+        if chunk.is_empty() || self.is_loaded(&chunk) {
+            return Effects::none();
+        }
+        match self.chunks.insert(chunk.clone(), ChunkPhase::Loaded { sync: true }) {
+            Some(ChunkPhase::Loading { waiters, .. }) => resolve_all(waiters, &chunk, Ok(())),
+            _ => Effects::none(),
+        }
     }
 
     /// Returns the number of chunks currently loaded and cached.
     pub fn loaded_count(&self) -> usize {
         self.chunks
             .values()
-            .filter(|phase| matches!(phase, ChunkPhase::Loaded))
+            .filter(|phase| matches!(phase, ChunkPhase::Loaded { .. }))
             .count()
     }
 
@@ -301,7 +321,7 @@ impl SplitLoader {
             .values()
             .filter_map(|phase| match phase {
                 ChunkPhase::Loading { deadline_at, .. } => Some(*deadline_at),
-                ChunkPhase::Loaded => None,
+                ChunkPhase::Loaded { .. } => None,
             })
             .reduce(f64::min)
     }
@@ -411,7 +431,7 @@ impl SplitLoader {
     ) -> Effects<SplitEffect> {
         if let Some(phase) = self.chunks.get_mut(chunk.as_ref()) {
             return match phase {
-                ChunkPhase::Loaded => Effects::one(SplitEffect::Resolve {
+                ChunkPhase::Loaded { .. } => Effects::one(SplitEffect::Resolve {
                     caller,
                     chunk,
                     result: Ok(()),
@@ -497,7 +517,7 @@ impl SplitLoader {
             && found_build_id.as_ref() == self.build_id.as_ref()
         {
             let Some(ChunkPhase::Loading { waiters, .. }) =
-                self.chunks.insert(chunk.clone(), ChunkPhase::Loaded)
+                self.chunks.insert(chunk.clone(), ChunkPhase::Loaded { sync: false })
             else {
                 return (Effects::none(), false);
             };
