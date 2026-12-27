@@ -299,6 +299,7 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
 #[doc(hidden)] pub const CLOCK_FORMAT_KEY: &str = "clock-format";
 #[doc(hidden)] pub const CURSOR_BLINK_KEY: &str = "cursor-blink";
 #[doc(hidden)] pub const CURSOR_BLINK_TIME_KEY: &str = "cursor-blink-time";
+#[doc(hidden)] pub const CURSOR_BLINK_TIMEOUT_KEY: &str = "cursor-blink-timeout";
 #[doc(hidden)] pub const OVERLAY_SCROLLING_KEY: &str = "overlay-scrolling";
 #[doc(hidden)] pub const MOUSE_NAMESPACE: &str = "org.gnome.desktop.peripherals.mouse";
 #[doc(hidden)] pub const DOUBLE_CLICK_KEY: &str = "double-click";
@@ -306,7 +307,7 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
 #[doc(hidden)] pub const BUTTON_LAYOUT_KEY: &str = "button-layout";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)] pub enum PortalKey { ColorScheme, AccentColor, Contrast, ReducedMotion, ReducedTransparency, ButtonPlacement, EnableAnimations, TextScalingFactor, ClockFormat, CursorBlink, CursorBlinkTime, OverlayScrolling, DoubleClick, ButtonLayout }
+#[doc(hidden)] pub enum PortalKey { ColorScheme, AccentColor, Contrast, ReducedMotion, ReducedTransparency, ButtonPlacement, EnableAnimations, TextScalingFactor, ClockFormat, CursorBlink, CursorBlinkTime, CursorBlinkTimeout, OverlayScrolling, DoubleClick, ButtonLayout }
 
 /// Maps a Settings portal `(namespace, key)` to the internal Rune preference it drives, returning
 /// `None` when `left_to_app` is enabled or for keys Rune does not track internally.
@@ -324,6 +325,7 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
         (GNOME_INTERFACE_NAMESPACE, CLOCK_FORMAT_KEY) => Some(PortalKey::ClockFormat),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY) => Some(PortalKey::CursorBlink),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY) => Some(PortalKey::CursorBlinkTime),
+        (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIMEOUT_KEY) => Some(PortalKey::CursorBlinkTimeout),
         (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY) => Some(PortalKey::OverlayScrolling),
         (MOUSE_NAMESPACE, DOUBLE_CLICK_KEY) => Some(PortalKey::DoubleClick),
         (WM_NAMESPACE, BUTTON_LAYOUT_KEY) => Some(PortalKey::ButtonLayout),
@@ -558,6 +560,8 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
     fn store_clock_format(value: &Value) { if let Some(s) = string_value(value) && record_clock_format(&CLOCK_FORMAT, s) { redraw_windows(); } }
     fn store_cursor_blink(value: &Value) { if let Some(on) = bool_value(value) && CURSOR_BLINK.record_portal_on(on) { redraw_windows(); } }
     fn store_cursor_blink_time(value: &Value) { if let Some(ms) = blink_time_value(value) && CURSOR_BLINK.record_portal_time(ms) { redraw_windows(); } }
+    fn sync_cursor_blink_timeout() { rune_core::runtime_pods::caret_blink::set_system_idle_timeout_secs(CURSOR_BLINK.resolved_timeout_secs().map(f64::from)); }
+    fn store_cursor_blink_timeout(value: &Value) { if let Some(secs) = millis_value(value) && CURSOR_BLINK.record_portal_timeout(secs) { sync_cursor_blink_timeout(); redraw_windows(); } }
     fn store_button_layout(value: &Value) { if let Some(l) = string_value(value) && crate::titlebar::linux::set_desktop_layout(l) { redraw_windows(); } }
 
     /// The caption buttons a window with Rune's own frame draws (`titlebar::linux`).
@@ -599,6 +603,7 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
         (GNOME_INTERFACE_NAMESPACE, CLOCK_FORMAT_KEY, store_clock_format),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, store_cursor_blink),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY, store_cursor_blink_time),
+        (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIMEOUT_KEY, store_cursor_blink_timeout),
         (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY, store_overlay_scrolling),
     ];
 
@@ -664,6 +669,7 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
                 PortalKey::ClockFormat => store_clock_format(value),
                 PortalKey::CursorBlink => store_cursor_blink(value),
                 PortalKey::CursorBlinkTime => store_cursor_blink_time(value),
+                PortalKey::CursorBlinkTimeout => store_cursor_blink_timeout(value),
                 PortalKey::OverlayScrolling => store_overlay_scrolling(value),
                 PortalKey::DoubleClick => store_double_click(value),
                 PortalKey::ButtonLayout => store_button_layout(value),
@@ -699,11 +705,12 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
                 && let Some(cycle) = crate::platform::hour_cycle::read_linux_fallback()
                 && record_fallback_clock_format(&CLOCK_FORMAT, cycle)
             { redraw_windows(); }
-            if !CURSOR_BLINK.has_portal_on() || !CURSOR_BLINK.has_portal_time() {
+            if !CURSOR_BLINK.has_portal_on() || !CURSOR_BLINK.has_portal_time() || !CURSOR_BLINK.has_portal_timeout() {
                 let fb = crate::platform::caret_blink::read_linux_fallback();
                 let mut changed = false;
                 if let Some(enabled) = fb.enabled { changed |= CURSOR_BLINK.record_fallback_on(enabled); }
                 if let Some(ms) = fb.cycle_ms { changed |= CURSOR_BLINK.record_fallback_time(ms); }
+                if let Some(secs) = fb.timeout_secs && CURSOR_BLINK.record_fallback_timeout(secs) { sync_cursor_blink_timeout(); changed = true; }
                 if changed { redraw_windows(); }
             }
             if !OVERLAY_SCROLLING.has_portal()

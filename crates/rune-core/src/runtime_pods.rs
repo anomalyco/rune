@@ -86,6 +86,61 @@ pub mod caret_blink {
     pub const MIN_BLINK_MS: f64 = 50.0;
     /// Maximum allowed on/off phase in milliseconds.
     pub const MAX_BLINK_MS: f64 = 60_000.0;
+    /// Default seconds of caret inactivity before blinking/pulsing rests solid when neither the
+    /// app nor the desktop sets a timeout (10 s on Linux to match GNOME/GTK, 60 s elsewhere).
+    pub const DEFAULT_IDLE_TIMEOUT_SECS: f64 = if cfg!(target_os = "linux") { 10.0 } else { 60.0 };
+
+    const TIMEOUT_UNSET: u64 = u64::MAX;
+    static APP_IDLE_TIMEOUT_BITS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(TIMEOUT_UNSET);
+    static SYSTEM_IDLE_TIMEOUT_BITS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(TIMEOUT_UNSET);
+
+    /// Converts a [`std::time::Duration`] caret blink timeout into seconds, mapping
+    /// [`std::time::Duration::MAX`] to [`f64::INFINITY`] (never rest).
+    #[inline]
+    pub fn duration_to_timeout_secs(timeout: std::time::Duration) -> f64 {
+        if timeout == std::time::Duration::MAX {
+            f64::INFINITY
+        } else {
+            timeout.as_secs_f64()
+        }
+    }
+
+    /// Sets how long an idle focused text caret blinks (or pulses) before resting solid, for the
+    /// whole process. Overrides the desktop setting (such as GNOME's `cursor-blink-timeout`) on
+    /// every platform, including when `leave_preferences_to_app` is active.
+    ///
+    /// Pass [`Duration::ZERO`](std::time::Duration::ZERO) to rest immediately with no blink wakes
+    /// (steady caret), or [`Duration::MAX`](std::time::Duration::MAX) to keep blinking without
+    /// resting. When unset, the timeout defaults to 10 s on Linux and 60 s on other platforms.
+    pub fn set_caret_blink_timeout(timeout: std::time::Duration) {
+        let secs = duration_to_timeout_secs(timeout);
+        APP_IDLE_TIMEOUT_BITS.store(secs.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records the desktop-reported caret blink idle timeout in seconds (or clears it on `None`).
+    #[doc(hidden)]
+    pub fn set_system_idle_timeout_secs(secs: Option<f64>) {
+        let bits = secs.filter(|s| *s >= 0.0).map_or(TIMEOUT_UNSET, f64::to_bits);
+        SYSTEM_IDLE_TIMEOUT_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Effective caret blink idle timeout in seconds: app override, then desktop setting, then
+    /// [`DEFAULT_IDLE_TIMEOUT_SECS`].
+    #[inline]
+    pub fn idle_timeout_secs() -> f64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let app = APP_IDLE_TIMEOUT_BITS.load(Relaxed);
+        if app != TIMEOUT_UNSET {
+            return f64::from_bits(app);
+        }
+        let sys = SYSTEM_IDLE_TIMEOUT_BITS.load(Relaxed);
+        if sys != TIMEOUT_UNSET {
+            return f64::from_bits(sys);
+        }
+        DEFAULT_IDLE_TIMEOUT_SECS
+    }
 
     /// System caret blink durations in seconds: visible (`on`) followed by hidden (`off`).
     /// `None` where `Option<CaretBlinkTiming>` is stored means the user disabled blinking (steady

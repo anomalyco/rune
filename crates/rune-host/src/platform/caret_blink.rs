@@ -110,6 +110,7 @@
 #[doc(hidden)] pub struct LinuxBlinkRaw {
     #[doc(hidden)] pub enabled: Option<bool>,
     #[doc(hidden)] pub cycle_ms: Option<u32>,
+    #[doc(hidden)] pub timeout_secs: Option<u32>,
 }
 
 #[cfg(target_os = "windows")]
@@ -150,6 +151,9 @@
         read_linux_fallback,
         super::preferences::redraw_fallback_windows,
     );
+    if let Some(secs) = raw.timeout_secs {
+        rune_core::runtime_pods::caret_blink::set_system_idle_timeout_secs(Some(f64::from(secs)));
+    }
     linux_caret_blink(raw.enabled, raw.cycle_ms)
 }
 
@@ -160,7 +164,7 @@
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
 static CACHED_LINUX_BLINK: super::preferences::CachedPref<LinuxBlinkRaw> =
-    super::preferences::CachedPref::new(LinuxBlinkRaw { enabled: None, cycle_ms: None });
+    super::preferences::CachedPref::new(LinuxBlinkRaw { enabled: None, cycle_ms: None, timeout_secs: None });
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
 #[doc(hidden)] pub fn linux_fallback_late_changed() -> bool {
@@ -178,7 +182,7 @@ static CACHED_LINUX_BLINK: super::preferences::CachedPref<LinuxBlinkRaw> =
     if super::preferences::is_kde_desktop()
         && let Some(ms) = super::preferences::read_kdeglobals().as_deref().and_then(parse_kdeglobals_cursor_blink_ms)
     {
-        return LinuxBlinkRaw { enabled: None, cycle_ms: Some(ms) };
+        return LinuxBlinkRaw { enabled: None, cycle_ms: Some(ms), timeout_secs: None };
     }
     // SAFETY: `gnome_cursor_blink` dynamically resolves GIO symbols, checks every pointer for
     // null, and releases each GLib object before returning.
@@ -187,7 +191,7 @@ static CACHED_LINUX_BLINK: super::preferences::CachedPref<LinuxBlinkRaw> =
         return gnome;
     }
     let kde = super::preferences::read_kdeglobals().as_deref().and_then(parse_kdeglobals_cursor_blink_ms);
-    LinuxBlinkRaw { enabled: None, cycle_ms: kde }
+    LinuxBlinkRaw { enabled: None, cycle_ms: kde, timeout_secs: gnome.timeout_secs }
 }
 
 #[cfg(target_os = "linux")]
@@ -208,7 +212,14 @@ unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
             Some(if ms <= 0 { 0 } else { clamp_linux_cycle_ms(ms as u32) })
         })
     };
-    LinuxBlinkRaw { enabled, cycle_ms }
+    // SAFETY: `g_settings_get_int` matches GIO's C ABI and `settings` is valid for the closure.
+    let timeout_secs = unsafe {
+        super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink-timeout", |gio, settings, key| {
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_int").ok()?;
+            u32::try_from(get(settings, key)).ok().filter(|&s| s > 0)
+        })
+    };
+    LinuxBlinkRaw { enabled, cycle_ms, timeout_secs }
 }
 
 
@@ -218,6 +229,7 @@ unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
 #[doc(hidden)] pub struct PortalCaretBlink {
     #[doc(hidden)] pub on: std::sync::atomic::AtomicU8,
     time: std::sync::atomic::AtomicU32,
+    timeout: std::sync::atomic::AtomicU32,
 }
 
 #[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
@@ -230,11 +242,15 @@ impl PortalCaretBlink {
     const TIME_DISABLED: u32 = 1;
     const PORTAL_TIME_BIT: u32 = 1 << 31;
     const TIME_MASK: u32 = !Self::PORTAL_TIME_BIT;
+    const TIMEOUT_UNKNOWN: u32 = 0;
+    const PORTAL_TIMEOUT_BIT: u32 = 1 << 31;
+    const TIMEOUT_MASK: u32 = !Self::PORTAL_TIMEOUT_BIT;
 
     #[doc(hidden)] pub const fn new() -> Self {
         Self {
             on: std::sync::atomic::AtomicU8::new(0),
             time: std::sync::atomic::AtomicU32::new(Self::TIME_UNKNOWN),
+            timeout: std::sync::atomic::AtomicU32::new(Self::TIMEOUT_UNKNOWN),
         }
     }
 
@@ -244,6 +260,37 @@ impl PortalCaretBlink {
 
     #[doc(hidden)] pub fn has_portal_time(&self) -> bool {
         self.time.load(std::sync::atomic::Ordering::Relaxed) & Self::PORTAL_TIME_BIT != 0
+    }
+
+    #[doc(hidden)] pub fn has_portal_timeout(&self) -> bool {
+        self.timeout.load(std::sync::atomic::Ordering::Relaxed) & Self::PORTAL_TIMEOUT_BIT != 0
+    }
+
+    #[doc(hidden)] pub fn resolved_timeout_secs(&self) -> Option<u32> {
+        let secs = self.timeout.load(std::sync::atomic::Ordering::Relaxed) & Self::TIMEOUT_MASK;
+        (secs != Self::TIMEOUT_UNKNOWN).then_some(secs)
+    }
+
+    #[doc(hidden)] pub fn record_portal_timeout(&self, secs: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if secs == 0 { return false; }
+        let next = secs.min(Self::TIMEOUT_MASK) | Self::PORTAL_TIMEOUT_BIT;
+        let prev = self.timeout.swap(next, Relaxed);
+        (prev & Self::TIMEOUT_MASK) != (next & Self::TIMEOUT_MASK)
+    }
+
+    #[doc(hidden)] pub fn record_fallback_timeout(&self, secs: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if secs == 0 { return false; }
+        let next = secs.min(Self::TIMEOUT_MASK);
+        let mut prev = self.timeout.load(Relaxed);
+        loop {
+            if prev & Self::PORTAL_TIMEOUT_BIT != 0 { return false; }
+            match self.timeout.compare_exchange_weak(prev, next, Relaxed, Relaxed) {
+                Ok(_) => return (prev & Self::TIMEOUT_MASK) != next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     fn encode_time(ms: u32) -> u32 {
