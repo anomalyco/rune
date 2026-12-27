@@ -24,15 +24,17 @@ impl CodeLayoutSnapshot {
         let starts = resolve_line_starts(source, opts.line_starts);
         let line_count = starts.len().max(1);
         let fold_map = FoldMap::new(line_count, folds);
-        Self::build_with_folds_inner(source, starts, fold_map, None, opts, true, false)
+        Self::build_with_folds_inner(source, starts, fold_map, None, opts, rune::WordBreak::Normal, true, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::code_editor) fn build_with_folds_inner(
         source: &str,
         starts: Vec<usize>,
         folds: FoldMap,
         byte_map: Option<FoldByteMap>,
         opts: CodeLayoutOptions<'_>,
+        word_break: rune::WordBreak,
         measure_rows: bool,
         secure: bool,
     ) -> Self {
@@ -60,8 +62,11 @@ impl CodeLayoutSnapshot {
         let mut line_row_spans: Vec<(u32, u32)> = Vec::new();
         if measure_rows && !display.is_empty() && vis_count > 0 {
             let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
-            if wrap_width.is_some() && opts.wrap_anywhere {
-                layout_opts = layout_opts.wrap_anywhere();
+            if wrap_width.is_some() {
+                if opts.wrap_anywhere {
+                    layout_opts = layout_opts.wrap_anywhere();
+                }
+                layout_opts = layout_opts.word_break(word_break);
             }
             let disp_bytes = display.as_bytes();
             let disp_starts: Vec<usize> = vis_sources

@@ -797,7 +797,7 @@ impl Renderer<'_> {
             spans.append(&mut d.spans);
             highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
         }
-        let mut e = rich(inl.text.clone(), spans).font(style).color(color).exact_lines();
+        let mut e = rich(inl.text.clone(), spans).font(style).color(color).exact_lines().word_break(self.word_break);
         if !span_styles.is_empty() {
             e = e.span_styles(span_styles);
         }

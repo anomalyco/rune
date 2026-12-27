@@ -764,6 +764,7 @@ impl<'a> LineNumberGutter<'a> {
                 wrap_width: self.wrap_width,
                 wrap_pending: false,
                 wrap_anywhere: self.wrap_anywhere,
+                word_break: rune::WordBreak::Normal,
                 line_starts,
                 format_numbers: true,
             },

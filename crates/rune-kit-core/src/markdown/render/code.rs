@@ -186,6 +186,7 @@ impl Renderer<'_> {
         .font(s.code_block)
         .color(ink)
         .mono_tab_columns(self.mono_tab_columns)
+        .word_break(self.word_break)
         .by_line();
         // Under `scroll_wide`, unwrapped code sits inside `scroll_x()` with unconstrained width
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
@@ -463,7 +464,7 @@ impl Renderer<'_> {
                     _ => context_style,
                 };
                 let shown = if line.is_empty() { " " } else { line };
-                let mut line_text = tabbed(self, shown, rune::text::CertifiedSpans::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
+                let mut line_text = tabbed(self, shown, rune::text::CertifiedSpans::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy().word_break(self.word_break);
                 if self.wrap_anywhere {
                     line_text = line_text.wrap_anywhere();
                 }
@@ -643,7 +644,7 @@ impl Renderer<'_> {
                 })
                 .collect();
             let is_last = end >= full.len();
-            let mut chunk_text = tabbed(self, slice, rune::text::CertifiedSpans::new(), chunk_hl, s.code_block).font(s.code_block).color(ink).wrap().wrap_greedy();
+            let mut chunk_text = tabbed(self, slice, rune::text::CertifiedSpans::new(), chunk_hl, s.code_block).font(s.code_block).color(ink).wrap().wrap_greedy().word_break(self.word_break);
             if self.wrap_anywhere {
                 chunk_text = chunk_text.wrap_anywhere();
             }

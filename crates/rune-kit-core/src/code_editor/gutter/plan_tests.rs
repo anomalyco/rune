@@ -22,6 +22,7 @@ fn opts(
         wrap_width,
         wrap_pending: false,
         wrap_anywhere: false,
+        word_break: rune::WordBreak::Normal,
         line_starts: None,
         format_numbers,
     }

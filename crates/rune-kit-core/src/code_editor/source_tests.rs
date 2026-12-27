@@ -123,6 +123,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             wrap_width: None,
             wrap_pending: false,
             wrap_anywhere: false,
+            word_break: rune::WordBreak::Normal,
             line_starts: None,
             format_numbers: true,
         },
@@ -143,6 +144,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             wrap_width: None,
             wrap_pending: false,
             wrap_anywhere: false,
+            word_break: rune::WordBreak::Normal,
             line_starts: None,
             format_numbers: true,
         },
@@ -165,6 +167,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             wrap_width: None,
             wrap_pending: false,
             wrap_anywhere: false,
+            word_break: rune::WordBreak::Normal,
             line_starts: None,
             format_numbers: true,
         },
@@ -184,6 +187,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
                 wrap_width: None,
                 wrap_pending: false,
                 wrap_anywhere: false,
+                word_break: rune::WordBreak::Normal,
                 line_starts: None,
                 format_numbers: true,
             },
@@ -204,6 +208,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             wrap_width: None,
             wrap_pending: false,
             wrap_anywhere: false,
+            word_break: rune::WordBreak::Normal,
             line_starts: None,
             format_numbers: true,
         },
@@ -904,4 +909,55 @@ fn code_view_shared_renders_identically_to_borrowed() {
     let c_gutter = find(&rt_c, "gutter-numbers").expect("static gutter");
     assert_eq!(a_gutter.rect, b_gutter.rect);
     assert_eq!(a_gutter.rect, c_gutter.rect);
+}
+
+#[test]
+fn code_view_word_break_updates_text_gutter_and_layout_snapshot() {
+    struct S {
+        src: String,
+        mode: rune::WordBreak,
+        handle: super::CodeLayoutHandle,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col().w(220.0).child(
+            CodeView::new(&s.src)
+                .width(Some(220.0))
+                .wrap(true)
+                .word_break(s.mode)
+                .layout_handle(&s.handle)
+                .build(&k)
+                .key("cv"),
+        )
+    }
+
+    let word = "가나다라마바사아자차카타파하".repeat(4);
+    let handle = super::CodeLayoutHandle::new();
+    let mut rt = Runtime::new(
+        S { src: format!("{word}\ntail"), mode: rune::WordBreak::Normal, handle: handle.clone() },
+        view,
+        (260.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let normal_gutter = find_text(&rt, "gutter-numbers");
+    assert!(normal_gutter.starts_with("1\n\n"), "Normal must wrap Hangul syllables: {normal_gutter:?}");
+    let normal_h = find(&rt, "code").expect("code").rect[3];
+    let normal_rows = handle.snapshot().expect("snapshot").visual_row_count();
+    assert!(normal_rows >= 3, "expected >= 3 visual rows under Normal, got {normal_rows}");
+
+    rt.update(|s, tx| { s.mode = rune::WordBreak::KeepHangul; tx.instant(); });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(find_text(&rt, "gutter-numbers"), "1\n2");
+    let keep_h = find(&rt, "code").expect("code").rect[3];
+    assert!(keep_h < normal_h, "KeepHangul must reduce wrapped height: normal={normal_h} keep={keep_h}");
+    assert_eq!(handle.snapshot().expect("snapshot").visual_row_count(), 2);
+
+    rt.update(|s, tx| { s.mode = rune::WordBreak::Normal; tx.instant(); });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(find_text(&rt, "gutter-numbers"), normal_gutter);
+    assert_eq!(handle.snapshot().expect("snapshot").visual_row_count(), normal_rows);
 }

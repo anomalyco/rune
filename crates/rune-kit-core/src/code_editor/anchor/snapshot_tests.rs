@@ -86,7 +86,7 @@ fn flat_measured_rows_cover_empty_wrapped_and_folded_lines() {
     let starts = resolve_line_starts(&mixed, None);
     let fold_map = FoldMap::new(starts.len(), &[FoldRange::collapsed(1, 3)]);
     let unmeasured = CodeLayoutSnapshot::build_with_folds_inner(
-        &mixed, starts, fold_map, None, wrap_opts, false, false,
+        &mixed, starts, fold_map, None, wrap_opts, rune::WordBreak::Normal, false, false,
     );
     assert_eq!(unmeasured.visible_line_count(), 4);
     assert_eq!(unmeasured.visual_row_count(), 4);

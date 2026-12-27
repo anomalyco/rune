@@ -509,6 +509,7 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("scroll_wide", |m| m.scroll_wide = !m.scroll_wide);
     flip("wrap_code", |m| m.wrap_code = !m.wrap_code);
     flip("wrap_anywhere", |m| m.wrap_anywhere = !m.wrap_anywhere);
+    flip("word_break", |m| m.word_break = rune::WordBreak::KeepHangul);
     flip("justify", |m| m.justify = !m.justify);
     flip("windowed", |m| m.windowed = !m.windowed);
     push("settled_greedy_tail", digest_of(&base_md, &style, 5, src_d, false, None, None, true, 0));

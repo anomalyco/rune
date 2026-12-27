@@ -327,7 +327,7 @@ impl Renderer<'_> {
                 let quote_dir = pb.map_or_else(|| dirs.of(b), |p| p.dir);
                 if let QuoteMeta::Details(d) = meta && !self.details_is_open(d) {
                     self.skip_block_counters(b, pb);
-                    return super::details::build_details(self.s, self.details.as_ref(), d, false, None, quote_dir);
+                    return super::details::build_details(self.s, self.details.as_ref(), d, false, None, quote_dir, self.word_break);
                 }
                 let q = self.s.quote;
                 let saved = self.flow.get();
@@ -497,7 +497,7 @@ impl Renderer<'_> {
                                 let (inner_maps, meta) = match map { BlockMap::Quote(m, qm) => (m.as_slice(), qm), _ => (&[][..], &QuoteMeta::PLAIN) };
                                 if let QuoteMeta::Details(d) = meta && !self.details_is_open(d) {
                                     self.skip_block_counters(b, pb);
-                                    let child_el = super::details::build_details(self.s, self.details.as_ref(), d, false, None, own);
+                                    let child_el = super::details::build_details(self.s, self.details.as_ref(), d, false, None, own, self.word_break);
                                     let drawn = finish_block_el(child_el, dir, self.s, cap_prose, is_prose_block(b), key, top);
                                     if own.is_some() { *last_dir = own; }
                                     push_child_hinted(cur_col, drawn, blocks_slice.len() - i);
@@ -566,7 +566,7 @@ impl Renderer<'_> {
                     self.flow.set(saved_flow);
                     let alert = match meta {
                         QuoteMeta::Details(d) => {
-                            ret = Some(super::details::build_details(self.s, self.details.as_ref(), d, true, Some(drawn), quote_dir));
+                            ret = Some(super::details::build_details(self.s, self.details.as_ref(), d, true, Some(drawn), quote_dir, self.word_break));
                             continue;
                         }
                         QuoteMeta::Alert(kind) => Some(*kind),

@@ -663,7 +663,7 @@ impl Renderer<'_> {
                 && self.emoji.is_none()
                 && inl.text.is_ascii()
             {
-                let mut cell_text = text(inl.text.clone()).wrap().font(font).color(color).align(align).wrap_greedy();
+                let mut cell_text = text(inl.text.clone()).wrap().font(font).color(color).align(align).wrap_greedy().word_break(self.word_break);
                 if self.wrap_anywhere {
                     cell_text = cell_text.wrap_anywhere();
                 }
@@ -695,7 +695,7 @@ impl Renderer<'_> {
                 let glide = live_cols && col_align == Align::Start && align == Align::Start
                     && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
                     && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
-                let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
+                let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy().word_break(self.word_break);
                 if !span_styles.is_empty() {
                     cell_text = cell_text.span_styles(span_styles);
                 }

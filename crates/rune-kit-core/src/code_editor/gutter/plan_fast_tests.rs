@@ -21,7 +21,7 @@ use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker, FoldRange, reso
 fn make_opts(active_line: Option<usize>, wrap_width: Option<f32>, line_starts: Option<&[usize]>, format_numbers: bool) -> GutterOptions<'_> {
     GutterOptions {
         first_line: 3, min_digits: Some(2), explicit_width: None, active_line,
-        wrap_width, wrap_pending: false, wrap_anywhere: false, line_starts, format_numbers,
+        wrap_width, wrap_pending: false, wrap_anywhere: false, word_break: rune::WordBreak::Normal, line_starts, format_numbers,
     }
 }
 

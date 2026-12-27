@@ -424,6 +424,7 @@ fn style_estimates_version(
         card,
         style.table_body.is_some(),
         cfg.wrap_anywhere,
+        cfg.word_break,
         style.table_flush_left,
         style.table_pad.map(f32::to_bits),
         font.size.to_bits(),
@@ -711,7 +712,7 @@ impl Renderer<'_> {
         let table_block_idx = self.current_top_block.get();
         let (math_scope, math_ver) = WindowMathScope::capture(table_has_math(t, pre_block));
         let snap = Rc::new(WindowedTable::new(self, t, pre_block, pre, row_maps, geom, top_level, card, math_scope));
-        let prefix_ver = (self.doc_id, table_block_idx, card, self.active_table_filter_hash(), snap.table.prefix_epoch, math_ver);
+        let prefix_ver = (self.doc_id, table_block_idx, card, self.active_table_filter_hash(), snap.table.prefix_epoch, math_ver, self.word_break);
         let geom_est_ver = snap.estimates_version();
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);

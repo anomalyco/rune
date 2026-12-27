@@ -351,7 +351,7 @@ impl View {
             t = t.text_highlights(highlights);
         }
         t = if st.wraps() {
-            let t = t.w_full();
+            let t = t.w_full().word_break(self.word_break);
             match self.wrap_indent {
                 Some(extra) => t.hanging_indent_leading_whitespace(extra),
                 None => t,
@@ -407,6 +407,13 @@ impl<S: 'static> DiffView<S> {
     /// to half the line width. Off by default.
     pub fn wrap_indent(mut self, chars: usize) -> Self {
         self.wrap_indent = Some(chars.min(usize::from(u8::MAX)) as u8);
+        self
+    }
+
+    /// Sets the word-breaking mode for wrapped diff lines (default [`WordBreak::Normal`]),
+    /// forwarded to [`El::word_break`].
+    pub fn word_break(mut self, mode: WordBreak) -> Self {
+        self.word_break = mode;
         self
     }
 

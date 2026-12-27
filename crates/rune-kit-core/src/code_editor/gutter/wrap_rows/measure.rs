@@ -52,10 +52,17 @@ impl LineRowMetrics {
 }
 
 #[inline]
-pub(super) fn layout_options(wrap_width: Option<f32>, wrap_anywhere: bool) -> RichLayoutOptions {
+pub(super) fn layout_options(
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    word_break: rune::WordBreak,
+) -> RichLayoutOptions {
     let mut opts = RichLayoutOptions::new().direction(Direction::Ltr);
-    if wrap_width.is_some() && wrap_anywhere {
-        opts = opts.wrap_anywhere();
+    if wrap_width.is_some() {
+        if wrap_anywhere {
+            opts = opts.wrap_anywhere();
+        }
+        opts = opts.word_break(word_break);
     }
     opts
 }

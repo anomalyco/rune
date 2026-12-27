@@ -530,6 +530,7 @@ impl Renderer<'_> {
             self.s.table_pad.map(f32::to_bits),
             head_pad.map(f32::to_bits),
             self.s.table_flush_left,
+            self.word_break,
         )
             .hash(&mut h);
         if self.inline_text.is_some() {
@@ -554,6 +555,7 @@ impl Renderer<'_> {
             metrics,
             cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+            self.word_break,
         )
             .hash(&mut h);
         if self.inline_text.is_some() {

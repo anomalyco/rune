@@ -9,7 +9,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use rune::text::TextMeasurer;
-use rune::{Family, OpticalSize, TextStyle, Tx};
+use rune::{Family, OpticalSize, TextStyle, Tx, WordBreak};
 
 use super::fold::{FoldByteMap, FoldMap, FoldRange};
 
@@ -317,6 +317,7 @@ pub(super) struct SnapshotCacheQuery<'a> {
     pub(super) source: &'a str,
     pub(super) text_probe: SnapshotTextProbe<'a>,
     pub(super) opts: CodeLayoutOptions<'a>,
+    pub(super) word_break: WordBreak,
     pub(super) folds: FoldMap,
     pub(super) measure_rows: bool,
     pub(super) secure: bool,
@@ -331,6 +332,7 @@ struct SnapshotCacheKey {
     pad_y_bits: u32,
     wrap_width_bits: Option<u32>,
     wrap_anywhere: bool,
+    word_break: WordBreak,
     measure_rows: bool,
     secure: bool,
     metrics: MetricsEnv,
@@ -458,6 +460,7 @@ impl CodeLayoutHandle {
         let first_line = query.opts.first_line.max(1);
         let pad_y_bits = normalize_pad_y(query.opts.pad_y).to_bits();
         let wrap_width_bits = normalize_wrap_width(query.opts.wrap_width).map(f32::to_bits);
+        let word_break = if wrap_width_bits.is_some() { query.word_break } else { WordBreak::Normal };
         let style = StyleKey::from_style(query.opts.style);
         let explicit_starts = query.opts.line_starts.filter(|s| !s.is_empty());
         let pre_metrics = MetricsEnv::current();
@@ -473,6 +476,7 @@ impl CodeLayoutHandle {
                 && key.pad_y_bits == pad_y_bits
                 && key.wrap_width_bits == wrap_width_bits
                 && key.wrap_anywhere == query.opts.wrap_anywhere
+                && key.word_break == word_break
                 && key.measure_rows == query.measure_rows
                 && key.secure == query.secure
                 && key.metrics == metrics
@@ -519,6 +523,7 @@ impl CodeLayoutHandle {
                     pad_y_bits,
                     wrap_width_bits,
                     wrap_anywhere,
+                    word_break,
                     measure_rows,
                     secure,
                     metrics: post,
@@ -822,6 +827,7 @@ mod cache_tests {
                 source: src,
                 text_probe: SnapshotTextProbe::Bytes,
                 opts,
+                word_break: rune::WordBreak::Normal,
                 folds,
                 measure_rows,
                 secure,
@@ -836,7 +842,7 @@ mod cache_tests {
                 handle.set_scroll_offset(prev_scroll);
                 assert_eq!(handle.scroll_offset(), prev_scroll);
                 assert_eq!(handle.snapshot().is_some(), n > 1);
-                CodeLayoutSnapshot::build_with_folds_inner(src, starts, folds, None, opts, measure_rows, secure)
+                CodeLayoutSnapshot::build_with_folds_inner(src, starts, folds, None, opts, rune::WordBreak::Normal, measure_rows, secure)
             })
         };
 

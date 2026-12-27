@@ -109,7 +109,7 @@ impl View {
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let mut field = text_input(edit, l.font);
         if st.wraps() {
-            field = field.wrap_anywhere();
+            field = field.wrap_anywhere().word_break(self.word_break);
         } else {
             field = field.single_line();
         }

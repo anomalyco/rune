@@ -529,6 +529,7 @@ fn folded_gutter_plan_cache_parity_across_nested_folds_width_drag_and_caret_move
                 wrap_width: Some(260.0),
                 wrap_pending: false,
                 wrap_anywhere: false,
+                word_break: rune::WordBreak::Normal,
                 line_starts: None,
                 format_numbers: true,
             },
@@ -555,6 +556,7 @@ fn folded_gutter_plan_cache_parity_across_nested_folds_width_drag_and_caret_move
                         wrap_width: w,
                         wrap_pending: false,
                         wrap_anywhere: false,
+                        word_break: rune::WordBreak::Normal,
                         line_starts: None,
                         format_numbers: true,
                     };

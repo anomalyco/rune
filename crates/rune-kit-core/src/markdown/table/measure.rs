@@ -364,6 +364,7 @@ impl Renderer<'_> {
                 self.s.table_pad.map(f32::to_bits),
                 head_pad.map(f32::to_bits),
                 self.s.table_flush_left,
+                self.word_break,
             )
                 .hash(&mut kh);
             if self.inline_text.is_some() {
