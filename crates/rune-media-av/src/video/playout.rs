@@ -4,6 +4,9 @@
 //! Kept platform-independent so pause/resume continuity, de-click smoothing, seek/flush eviction,
 //! device-reopen recovery, and drift estimation compile and test on every target.
 
+mod stretch;
+
+use self::stretch::{StretchStep, TimeStretch};
 use crate::audio::scrub::sanitize_sample;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -32,6 +35,20 @@ pub(super) const MAX_HEARD_WAIT_SECS: f64 = 3_600.0;
 pub(super) const MAX_LATENCY_WAIT_SECS: f64 = 86_400.0;
 /// Raised-cosine de-click ramp duration (~8 ms: 384 frames at 48 kHz).
 pub(super) const RAMP_DURATION: Duration = Duration::from_millis(8);
+/// Lowest playback speed multiplier rendered with audible pitch-preserved audio (1/16x).
+pub(super) const MIN_AUDIBLE_RATE: f64 = 0.0625;
+/// Highest playback speed multiplier rendered with audible pitch-preserved audio (4x).
+pub(super) const MAX_AUDIBLE_RATE: f64 = 4.0;
+
+/// Whether a playback speed multiplier is within the audible range rendered by Windows audio.
+pub(super) fn is_audible_rate(speed: f64) -> bool {
+    speed.is_finite() && (MIN_AUDIBLE_RATE..=MAX_AUDIBLE_RATE).contains(&speed)
+}
+
+/// Whether a playback speed multiplier uses the exact, unstretched 1x fast path.
+fn is_unity_rate(speed: f64) -> bool {
+    (speed - 1.0).abs() < 1e-6
+}
 
 /// Clamps a user gain into `[0.0, 1.0]`, sanitizing non-finite values to `0.0`.
 pub(super) fn sanitize_gain(gain: f32) -> f32 {
@@ -136,6 +153,8 @@ pub(super) struct Playout {
     xfade_len: usize,
     /// Whether the immediately preceding rendered frame was silent (before start or in underrun).
     in_silence: bool,
+    /// Lazily allocated WSOLA time stretcher for non-1x playback speeds (unused at 1x).
+    stretch: Option<Box<TimeStretch>>,
 }
 
 impl Playout {
@@ -149,6 +168,7 @@ impl Playout {
             xfade_pos: 0,
             xfade_len: 0,
             in_silence: true,
+            stretch: None,
         }
     }
 
@@ -161,6 +181,17 @@ impl Playout {
         self.xfade_pos = 0;
         self.xfade_len = 0;
         self.in_silence = true;
+        self.reset_stretch();
+    }
+
+    fn is_stretched(&self) -> bool {
+        self.stretch.as_ref().is_some_and(|s| s.is_primed())
+    }
+
+    fn reset_stretch(&mut self) {
+        if let Some(stretch) = self.stretch.as_mut() {
+            stretch.reset();
+        }
     }
 
     /// Arms a smooth crossfade (when already playing audio) or a zero-anchored fade-in (when
@@ -289,11 +320,13 @@ pub(super) struct Feed {
     pub(super) flush_gen: u64,
     /// Media time of the next sample the device gets, once it's writing in line with the clock.
     pub(super) cursor: Option<f64>,
+    /// Multiplier applied to [`AHEAD`] so fast playback (> 1x) keeps ~1 wall-clock second queued.
+    ahead_scale: f64,
 }
 
 impl Feed {
     pub(super) fn new() -> Self {
-        Self { gain: 1.0, ..Self::default() }
+        Self { gain: 1.0, ahead_scale: 1.0, ..Self::default() }
     }
 
     pub(super) fn push_pcm(
@@ -385,14 +418,90 @@ impl Feed {
     /// Whether enough future audio is buffered that the decoder may wait.
     pub(super) fn is_full(&self, channels: usize, rate: f64) -> bool {
         let per_second = rate * channels as f64;
-        per_second > 0.0 && self.ahead_samples(channels, rate) as f64 >= AHEAD * per_second
+        let ahead = AHEAD * self.ahead_scale.clamp(1.0, MAX_AUDIBLE_RATE);
+        per_second > 0.0 && self.ahead_samples(channels, rate) as f64 >= ahead * per_second
     }
 
-    /// Writes `out` with the sound from media time `want` on, applying `playout`'s smooth de-click
-    /// ramps and retaining chunks until they fall more than [`RETAIN_TAIL`] behind `heard_pos`.
-    /// Within [`SLOP`] of the last write's end, continues seamlessly and returns
-    /// `Some(cursor - want)`; further off (start, resume, seek, stall, device rebind),
-    /// jumps to `want` and returns `None`.
+    /// Returns the start PTS (clamped up to `from_pts`) of the earliest buffered chunk ending after
+    /// `from_pts`, or `None` when no buffered audio remains at or after `from_pts`.
+    fn next_audio_pts(&self, from_pts: f64, channels: usize, rate: f64) -> Option<f64> {
+        if channels == 0 || !rate.is_finite() || rate <= 0.0 || !from_pts.is_finite() {
+            return None;
+        }
+        for c in &self.chunks {
+            if !c.pts.is_finite() {
+                continue;
+            }
+            let frames = c.samples.len() / channels;
+            if frames == 0 {
+                continue;
+            }
+            let end = c.pts + frames as f64 / rate;
+            if end > from_pts + 0.5 / rate {
+                return Some(c.pts.max(from_pts));
+            }
+        }
+        None
+    }
+
+    /// Copies `dst.len() / channels` interleaved frames starting at `start_pts` into `dst`,
+    /// zero-filling any gaps or unbuffered regions. Returns `true` if at least one frame came from
+    /// a buffered chunk.
+    fn read_window(&self, start_pts: f64, dst: &mut [f32], channels: usize, rate: f64) -> bool {
+        dst.fill(0.0);
+        if channels == 0 || !rate.is_finite() || rate <= 0.0 || !start_pts.is_finite() {
+            return false;
+        }
+        let frames = dst.len() / channels;
+        let mut cursor = start_pts;
+        let mut written = 0usize;
+        let mut idx = 0usize;
+        let mut copied_any = false;
+        while written < frames {
+            while let Some(c) = self.chunks.get(idx) {
+                if c.pts.is_finite() {
+                    let end = c.pts + (c.samples.len() / channels) as f64 / rate;
+                    if end > cursor + 0.5 / rate {
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+            let Some(chunk) = self.chunks.get(idx) else {
+                break;
+            };
+            let delta_frames = (cursor - chunk.pts) * rate;
+            if !delta_frames.is_finite() {
+                break;
+            }
+            let start_f = delta_frames.round();
+            let n = if start_f < 0.0 {
+                let gap = (-start_f).min((frames - written) as f64) as usize;
+                gap.min(frames - written)
+            } else {
+                let chunk_frames = chunk.samples.len() / channels;
+                if start_f >= chunk_frames as f64 {
+                    idx += 1;
+                    continue;
+                }
+                let start = start_f as usize;
+                let n = (chunk_frames - start).min(frames - written);
+                let src = &chunk.samples[start * channels..(start + n) * channels];
+                dst[written * channels..(written + n) * channels].copy_from_slice(src);
+                copied_any |= n > 0;
+                n
+            };
+            if n == 0 {
+                break;
+            }
+            written += n;
+            cursor += n as f64 / rate;
+        }
+        copied_any
+    }
+
+    /// Convenience 1x wrapper around [`Self::fill_at_rate`] for unit tests.
+    #[cfg(test)]
     pub(super) fn fill(
         &mut self,
         playout: &mut Playout,
@@ -402,24 +511,83 @@ impl Feed {
         want: f64,
         heard_pos: f64,
     ) -> Option<f64> {
+        self.fill_at_rate(playout, out, channels, rate, want, heard_pos, 1.0)
+    }
+
+    /// Writes `out` with the sound from media time `want` on at playback multiplier `speed`,
+    /// applying `playout`'s smooth de-click ramps and retaining chunks until they fall more than
+    /// [`RETAIN_TAIL`] behind `heard_pos`. Non-1x speeds in
+    /// `MIN_AUDIBLE_RATE..=MAX_AUDIBLE_RATE` are pitch-preserved with WSOLA overlap-add.
+    ///
+    /// Within [`SLOP`] wall-clock seconds of the last write's end, continues seamlessly and
+    /// returns `Some((cursor - want) / speed)` (wall-clock seconds); further off (start, resume,
+    /// seek, stall, device rebind, or large speed jump), jumps to `want` and returns `None`.
+    pub(super) fn fill_at_rate(
+        &mut self,
+        playout: &mut Playout,
+        out: &mut [f32],
+        channels: usize,
+        rate: f64,
+        want: f64,
+        heard_pos: f64,
+        speed: f64,
+    ) -> Option<f64> {
         if channels == 0 || !rate.is_finite() || rate <= 0.0 {
             out.fill(0.0);
             return None;
         }
-        if !want.is_finite() {
-            let aligned = (out.len() / channels) * channels;
-            playout.write_silence(&mut out[..aligned]);
+        let frames = out.len() / channels;
+        if !want.is_finite() || !is_audible_rate(speed) {
+            playout.reset_stretch();
+            playout.write_silence(&mut out[..frames * channels]);
             return None;
         }
-        let (mut cursor, drift) = match self.cursor {
-            Some(c) if (c - want).abs() < SLOP => (c, Some(c - want)),
+        let unity = is_unity_rate(speed);
+        let speed = if unity { 1.0 } else { speed };
+        self.ahead_scale = speed.clamp(1.0, MAX_AUDIBLE_RATE);
+        let (cursor, drift) = match self.cursor {
+            Some(c) if c.is_finite() => {
+                let off_wall = (c - want) / speed;
+                if off_wall.is_finite() && off_wall.abs() < SLOP {
+                    (c, Some(off_wall))
+                } else {
+                    (want, None)
+                }
+            }
             _ => (want, None),
         };
         let start_pts = cursor;
-        if drift.is_none() {
+        if drift.is_none() || (unity && playout.is_stretched()) {
+            playout.reset_stretch();
             playout.arm_discontinuity();
         }
-        let frames = out.len() / channels;
+        let cursor = if unity {
+            self.fill_unity(playout, out, channels, rate, cursor, frames)
+        } else {
+            self.fill_stretched(playout, out, channels, rate, cursor, frames, speed)
+        };
+        if cursor.is_finite() {
+            self.cursor = Some(cursor);
+        }
+
+        // Only evict chunks safely behind what has actually been heard so pause/resume and
+        // mid-clip output-device switches can re-queue exact unheard samples without skipping.
+        let prune_before = heard_pos.min(start_pts) - RETAIN_TAIL;
+        if prune_before.is_finite() {
+            self.discard_before(prune_before, channels, rate);
+        }
+        drift
+    }
+
+    fn fill_unity(
+        &self,
+        playout: &mut Playout,
+        out: &mut [f32],
+        channels: usize,
+        rate: f64,
+        mut cursor: f64,
+        frames: usize,
+    ) -> f64 {
         let mut idx = 0usize;
         let mut written = 0usize;
         while written < frames {
@@ -462,17 +630,53 @@ impl Feed {
             written += n;
             cursor += n as f64 / rate;
         }
-        if cursor.is_finite() {
-            self.cursor = Some(cursor);
-        }
+        cursor
+    }
 
-        // Only evict chunks safely behind what has actually been heard so pause/resume and
-        // mid-clip output-device switches can re-queue exact unheard samples without skipping.
-        let prune_before = heard_pos.min(start_pts) - RETAIN_TAIL;
-        if prune_before.is_finite() {
-            self.discard_before(prune_before, channels, rate);
+    fn fill_stretched(
+        &self,
+        playout: &mut Playout,
+        out: &mut [f32],
+        channels: usize,
+        rate: f64,
+        mut cursor: f64,
+        frames: usize,
+        speed: f64,
+    ) -> f64 {
+        let mut stretch = match playout.stretch.take() {
+            Some(s) if s.matches(channels, rate) => s,
+            _ => Box::new(TimeStretch::new(channels, rate)),
+        };
+        let mut written = 0usize;
+        while written < frames {
+            let remaining = frames - written;
+            let n = match stretch.next_step(self, cursor, remaining, speed) {
+                StretchStep::Audio(src) => {
+                    let n = src.len() / channels;
+                    let dst = &mut out[written * channels..(written + n) * channels];
+                    playout.write_audio(dst, src, self.gain);
+                    n
+                }
+                StretchStep::Silence(n) => {
+                    let n = n.min(remaining);
+                    playout.write_silence(&mut out[written * channels..(written + n) * channels]);
+                    n
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            written += n;
+            cursor += (n as f64 * speed) / rate;
+            if !cursor.is_finite() {
+                if written < frames {
+                    playout.write_silence(&mut out[written * channels..frames * channels]);
+                }
+                break;
+            }
         }
-        drift
+        playout.stretch = Some(stretch);
+        cursor
     }
 }
 

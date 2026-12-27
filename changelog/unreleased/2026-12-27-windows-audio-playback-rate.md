@@ -1,0 +1,1 @@
+- **Windows video/audio playback: keep audio playing at non-1x speeds (#12866).** `Player::set_rate` now keeps WASAPI audio active across `0.0625x..=4.0x` using a lazily allocated, pitch-preserving pure-Rust WSOLA overlap-add time stretcher in `playout`, keeping the 1x path unchanged and scaling drift/slop and read-ahead buffering for the active playback rate.

@@ -27,7 +27,7 @@ use self::stream::{
     wait_control,
 };
 use super::super::pcm::decode_f32_samples;
-use super::super::playout::{Drift, Feed, Playout};
+use super::super::playout::{Drift, Feed, Playout, is_audible_rate};
 use super::machine::Anchor;
 use super::mf::Sound;
 use crate::audio::wasapi::{
@@ -359,7 +359,7 @@ impl WorkerState<'_> {
     fn clock_pos(&self, now: Instant) -> Option<f64> {
         self.clock
             .get()
-            .filter(|a| (a.rate - 1.0).abs() < 1e-6)
+            .filter(|a| is_audible_rate(a.rate))
             .map(|a| a.position(now))
     }
 
@@ -534,7 +534,7 @@ fn run_worker(
             }
         }
 
-        let anchor = state.clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6);
+        let anchor = state.clock.get().filter(|a| is_audible_rate(a.rate));
         let Some(anchor) = anchor else {
             let mut interrupted = false;
             let mut went_broken = false;
@@ -608,7 +608,7 @@ fn run_worker(
             if !still_alive || !same_flush || state.monitor.default_changed() {
                 continue;
             }
-            let Some(fresh) = state.clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6) else {
+            let Some(fresh) = state.clock.get().filter(|a| is_audible_rate(a.rate)) else {
                 continue;
             };
             fresh
@@ -688,13 +688,12 @@ fn run_worker(
                                 );
                                 let want = anchor.position(heard);
                                 let heard_pos = anchor.position(now);
-                                let off = guard.fill(
+                                let off = guard.fill_at_rate(
                                     &mut state.playout,
                                     &mut state.scratch,
                                     state.channels,
                                     state.rate,
-                                    want,
-                                    heard_pos,
+                                    want, heard_pos, anchor.rate,
                                 );
                                 FillOutcome::Filled(off)
                             }
@@ -786,7 +785,7 @@ fn run_worker(
             let since_start =
                 state.since.map(|t| rune_core::time::now().saturating_duration_since(t));
             if let Some(nudge) = state.drift.observe(off, since_start) {
-                state.clock.nudge(anchor, nudge);
+                state.clock.nudge(anchor, nudge * anchor.rate);
             }
         }
     }

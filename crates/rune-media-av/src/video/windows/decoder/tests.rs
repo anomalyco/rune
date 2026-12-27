@@ -736,9 +736,17 @@ fn midstream_format_change_drains_prewarms_survives_mute_and_reconciles_seek() {
     assert_eq!(pending_wake_at(5.8, true, true, true, Some(clock)), Some(t0 + Duration::from_millis(800)));
     assert_eq!(next_pending_action(5.8, false, true, true, Some(clock), expected_prewarm), PendingAction::Wait);
 
-    // Pausing (or leaving 1x rate) while pre-warmed requests DropPrewarm so the active output
-    // regains `Clock::wake`; once dropped, paused/stalled stays Wait with no wake_at.
+    // Audible non-1x rates (e.g. 2x) also pre-warm PREWARM_LEAD wall-clock ahead of drain_until.
+    let fast = Anchor { at: t0, pos: 5.0, rate: 2.0 };
+    let fast_prewarm = t0 + Duration::from_millis(400) - PREWARM_LEAD;
+    assert_eq!(pending_wake_at(5.8, false, false, true, Some(fast)), Some(fast_prewarm));
+    assert_eq!(next_pending_action(5.8, false, false, true, Some(fast), fast_prewarm), PendingAction::Prewarm);
+
+    // Pausing (or leaving the audible rate range) while pre-warmed requests DropPrewarm so the
+    // active output regains `Clock::wake`; once dropped, paused/stalled stays Wait with no wake_at.
     assert_eq!(next_pending_action(5.8, true, true, true, None, expected_prewarm), PendingAction::DropPrewarm);
+    let too_fast = Anchor { at: t0, pos: 5.0, rate: 16.0 };
+    assert_eq!(next_pending_action(5.8, true, true, true, Some(too_fast), t0), PendingAction::DropPrewarm);
     let stalled = Anchor { at: t0, pos: 5.0, rate: 0.0 };
     assert_eq!(next_pending_action(5.8, false, false, true, None, t0), PendingAction::Wait);
     assert_eq!(pending_wake_at(5.8, false, false, true, None), None);
