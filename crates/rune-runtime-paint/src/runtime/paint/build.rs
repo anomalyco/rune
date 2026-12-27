@@ -96,7 +96,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             if (lift || raised) && (self.paint.spatial.has_open() || self.paint.spatial.is_active_entries()) {
                 cold::close_spatial_scopes_lifted_cold(self, node_parent);
             } else if self.paint.spatial.has_open() { self.close_spatial_scopes_for_node(node_parent, false); }
-            if !tree_order && !self.paint.spatial.has_open() && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
+            if !tree_order && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
                 && let Some(len) = self.try_skip_deferred_cull_run(i, node_parent, vp, tree_order)
             {
                 if let Some(ref mut cur) = slots {

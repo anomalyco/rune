@@ -473,8 +473,11 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     ) -> Option<usize> {
         let parent = node_parent?;
         let n_nodes = self.tree.slot_cap();
+        let spatial_open = self.paint.spatial.has_open();
+        let cur_sid = if spatial_open { self.paint.spatial.cur_sid() } else { 0 };
         let k = self.paint.keep.or_init();
         if tree_order || self.paint.spatial.active_rigid_sid().is_some() || !k.recording || !k.on || k.in_lifted
+            || (k.swapped_from_bank && (spatial_open || self.paint.spatial.prev_had_spatial))
             || !k.last_same_topo || !k.both_dense_preorder() || !k.stepped_virtual_origins.is_empty() || parent >= n_nodes
             || k.prev.len() != n_nodes || k.prev_shift.len() != n_nodes || k.inh.len() != n_nodes || k.scan_flags.len() != n_nodes || k.drawn.len() != n_nodes
             || (!k.drawn_scale.is_empty() && k.drawn_scale.len() != n_nodes) || self.paint.drawn.len() != n_nodes
@@ -511,10 +514,29 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         { return None; }
         let has_sticky = self.tree.has_sticky;
         let expected_slot = 0;
-        let vis_clip = pinh_clips.1;
-        let active_vp = vp;
-        let eff_clip = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
-        if !eff_clip.iter().all(|v| v.is_finite()) { return None; }
+        let spatial_cull = if spatial_open {
+            if cur_sid == 0 { return None; }
+            let (pc, cc) = if self.paint.spatial.can_reuse_keep_node(i, i) {
+                let e = self.paint.spatial.entries.get(usize::from(cur_sid))?;
+                if !e.is_scroll() { return None; }
+                (e.cull_local_rect, e.cull_local_rect)
+            } else {
+                self.paint.spatial.keep_cull_shifted_rects(i, i)?
+            };
+            if !pc.iter().all(|v| v.is_finite()) || !cc.iter().all(|v| v.is_finite()) { return None; }
+            Some((pc, cc))
+        } else {
+            None
+        };
+        let eff_clip = if let Some((_, cc)) = spatial_cull {
+            cc
+        } else {
+            let vis_clip = pinh_clips.1;
+            let active_vp = vp;
+            let c = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
+            if !c.iter().all(|v| v.is_finite()) { return None; }
+            c
+        };
         let origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
         let origin_bits = origin.map(f32::to_bits);
         let (inh_i, inh_base_i) = {
@@ -537,6 +559,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let prev_list_rec_inh = k.prev[run_start].inh;
         let prev_list_inh_base = k.prev_shift[run_start].inh_base;
         let same_parent_inh = prev_list_rec_inh == inh_i && prev_list_inh_base == inh_base_i;
+        if spatial_open && !same_parent_inh {
+            return None;
+        }
         let prev_parent_inh = k.inh[parent];
         if !same_parent_inh
             && (prev_list_inh_base != inh_base_i
@@ -564,7 +589,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 valid_end = j;
             }
             if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
-                || (self.paint.spatial.prev_had_spatial && self.paint.spatial.prev_sid_of(j) != 0)
+                || ((self.paint.spatial.prev_had_spatial || spatial_open) && self.paint.spatial.prev_sid_of(j) != cur_sid)
+                || (spatial_open && self.paint.spatial.is_owner_of_top(j))
                 || (has_sticky
                     && (tree.node(j).sticky.is_some() || self.scroll.sticky_frame.is_ancestor(j)))
             {
@@ -607,7 +633,31 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 }
                 last_origin_id = ps.origin_id;
             }
-            if !(ps.cull[3] < eff_clip[1] - 4.0 || ps.cull[1] > eff_clip[3] + 4.0) {
+            if let Some((prev_cull, cur_cull)) = spatial_cull {
+                const SPATIAL_BLOCKED: u16 = shift::ANY_SEEN
+                    | shift::HAS_HIT
+                    | shift::CLIP_HIT
+                    | shift::HAS_LAYER
+                    | shift::HAS_UNBOXED_SHAPE
+                    | shift::HAS_NON_UNIFORM_SCROLL_CHILD
+                    | shift::HAS_ATLAS_GLYPH
+                    | shift::HAS_OUTLINE_GLYPH;
+                const SPATIAL_BLOCKED_EXTRA: u8 = shift::HAS_CLIPPED_SHADOW | shift::HAS_TRUE_OUTLINE;
+                let b = ps.bounds;
+                let y_out = |c: [f32; 4]| {
+                    (b[3] < c[1] - 4.0 || b[1] > c[3] + 4.0)
+                        && (ps.cull[3] < c[1] - 4.0 || ps.cull[1] > c[3] + 4.0)
+                };
+                if (ps.flags & SPATIAL_BLOCKED) != 0
+                    || (ps.extra_flags & SPATIAL_BLOCKED_EXTRA) != 0
+                    || !b.iter().all(|v| v.is_finite())
+                    || !y_out(prev_cull)
+                    || !y_out(cur_cull)
+                {
+                    failed = true;
+                    break;
+                }
+            } else if !(ps.cull[3] < eff_clip[1] - 4.0 || ps.cull[1] > eff_clip[3] + 4.0) {
                 failed = true;
                 break;
             }
