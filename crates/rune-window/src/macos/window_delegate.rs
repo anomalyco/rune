@@ -161,7 +161,7 @@ unsafe extern "C-unwind" fn imp_did_change_backing(this: *mut AnyObject, _cmd: S
 unsafe extern "C-unwind" fn imp_did_become_key(this: *mut AnyObject, _cmd: Sel, _: *mut NSNotification) {
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
     let d = unsafe { del_ref(this) };
-    if let Some(d) = d { d.queue_event(WindowEvent::Focused(true)); }
+    if let Some(d) = d { d.view().ime_activate_if_active(); d.queue_event(WindowEvent::Focused(true)); }
 }
 
 unsafe extern "C-unwind" fn imp_did_resign_key(this: *mut AnyObject, _cmd: Sel, _: *mut NSNotification) {

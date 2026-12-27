@@ -523,17 +523,6 @@ unsafe extern "C-unwind" fn imp_first_rect(
     v.map_or_else(NSRect::default, RuneView::ime_first_rect)
 }
 
-unsafe extern "C-unwind" fn imp_insert_text(
-    this: *mut AnyObject,
-    _cmd: Sel,
-    string: *const AnyObject,
-    rep_range: NSRange,
-) {
-    // SAFETY: Valid `RuneView` and text object pointers from `NSTextInputClient`.
-    let (v, s) = unsafe { (view_ref(this), string.as_ref()) };
-    if let (Some(v), Some(s)) = (v, s) { v.ime_insert_text(s, rep_range); }
-}
-
 unsafe extern "C-unwind" fn imp_do_command(this: *mut AnyObject, _cmd: Sel, command: Sel) {
     // SAFETY: Valid `RuneView` receiver on the main thread.
     let v = unsafe { view_ref(this) };
@@ -573,6 +562,7 @@ impl RuneView {
                 unsafe {
                     add_m!(b, sel!(isFlipped), imp_yes, FnB0, ENC_BOOL_0);
                     add_m!(b, sel!(acceptsFirstResponder), imp_yes, FnB0, ENC_BOOL_0);
+                    add_m!(b, sel!(becomeFirstResponder), super::view_ime::imp_become_first_responder, FnB0, ENC_BOOL_0);
                     add_m!(b, sel!(mouseDownCanMoveWindow), imp_mouse_down_can_move, FnB0, ENC_BOOL_0);
                     add_m!(b, sel!(hitTest:), imp_hit_test, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSPoint) -> *mut NSView, ENC_OBJ_PT);
                     add_m!(b, sel!(respondsToSelector:), imp_responds_to, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, Sel) -> BOOL, ENC_BOOL_SEL);
@@ -632,7 +622,8 @@ impl RuneView {
                     add_m!(b, sel!(attributedSubstringForProposedRange:actualRange:), imp_attr_substr, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRange, *mut NSRange) -> *mut NSAttributedString, ENC_OBJ_RANGE_RANGEPTR);
                     add_m!(b, sel!(characterIndexForPoint:), imp_zero_pt, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSPoint) -> NSUInteger, ENC_USIZE_PT);
                     add_m!(b, sel!(firstRectForCharacterRange:actualRange:), imp_first_rect, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRange, *mut NSRange) -> NSRect, ENC_RECT_RANGE_RANGEPTR);
-                    add_m!(b, sel!(insertText:replacementRange:), imp_insert_text, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject, NSRange), ENC_VOID_OBJ_RANGE);
+                    add_m!(b, sel!(insertText:), super::view_ime::imp_insert_text_plain, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
+                    add_m!(b, sel!(insertText:replacementRange:), super::view_ime::imp_insert_text, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject, NSRange), ENC_VOID_OBJ_RANGE);
                     add_m!(b, sel!(doCommandBySelector:), imp_do_command, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, Sel), ENC_VOID_SEL);
                     add_m!(b, sel!(dealloc), imp_dealloc, FnV0, ENC_VOID_0);
                 }

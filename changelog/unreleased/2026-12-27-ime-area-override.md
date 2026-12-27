@@ -1,0 +1,1 @@
+- Added `Tx::set_ime_area_override`, `Runtime::set_ime_area_override`, and `Runtime::ime_area_override` so off-screen-rendered hosts can override the active `El::ime_cursor` candidate-window rect in view points (yielding to focused `text_input` fields, suppressed on `El::secure` focus, and cleared automatically when focus moves). (#12936)

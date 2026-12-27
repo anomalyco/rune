@@ -361,6 +361,16 @@ impl<S: 'static> Runtime<S> {
         /// (`[x, y, width, height]`), converted via [`Self::to_window`], or `None` when
         /// [`Self::ime_area`] is `None`.
         core pub fn window_ime_area(&self) -> Option<[f32; 4]>;
+        /// Overrides the active [`El::ime_cursor`](crate::El::ime_cursor) cursor area in view
+        /// points (`[x, y, width, height]`), or clears the override when `None` (or non-finite).
+        ///
+        /// Applies only while an [`El::ime_cursor`](crate::El::ime_cursor) element is active and
+        /// no built-in `text_input` has focus, stays suppressed on
+        /// [`El::secure`](crate::El::secure) focus, clamps negative widths/heights to `0.0`, and
+        /// clears automatically when keyboard focus moves.
+        core_mut pub fn set_ime_area_override(&mut self, area: Option<[f32; 4]>);
+        /// The currently stored IME cursor area override in view points, if any.
+        core pub fn ime_area_override(&self) -> Option<[f32; 4]>;
         /// Whether the active [`El::ime_cursor`](crate::El::ime_cursor) asks for Option/Alt to act
         /// as Alt, or `OptionAsAlt::None` when none is active or focused IME is secure.
         core pub fn ime_option_as_alt(&self) -> crate::OptionAsAlt;
@@ -533,5 +543,51 @@ impl<S: 'static> Runtime<S> {
         driver #[doc(hidden)] pub fn physical_with_fallback(&mut self, event: PhysicalInput, key: Option<KeyEvent>) -> bool;
         driver #[doc(hidden)] pub fn physical_then(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>) -> bool;
         driver #[doc(hidden)] pub fn physical_observation(&mut self, event: PhysicalInput) -> bool;
+    }
+}
+
+/// Normalizes an app-supplied IME cursor area override (`[x, y, width, height]` in view points),
+/// dropping non-finite rectangles and clamping negative widths or heights to `0.0`.
+#[inline]
+pub(crate) fn sanitize_ime_area_override(area: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    let [x, y, w, h] = area?;
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    Some([x, y, w.max(0.0), h.max(0.0)])
+}
+
+impl RuntimeCore {
+    #[inline]
+    pub(crate) fn resolve_ime_area(&self) -> Option<[f32; 4]> {
+        if self.focused_ime_is_secure() {
+            return None;
+        }
+        if self.ime_area.is_some()
+            && self.focused_input().is_none()
+            && let Some(area) = self.edit.ime_area_override
+        {
+            return Some(area);
+        }
+        self.ime_area
+    }
+
+    /// Overrides the active [`El::ime_cursor`](crate::El::ime_cursor) cursor area in view points
+    /// (`[x, y, width, height]`), or clears the override when `None` (or non-finite).
+    #[inline]
+    #[doc(hidden)] pub fn set_ime_area_override(&mut self, area: Option<[f32; 4]>) {
+        self.edit.ime_area_override = sanitize_ime_area_override(area);
+    }
+
+    /// Returns the currently stored IME cursor area override in view points, if any.
+    #[inline]
+    #[doc(hidden)] pub fn ime_area_override(&self) -> Option<[f32; 4]> {
+        self.edit.ime_area_override
+    }
+
+    /// Whether applying `area` would change the stored IME cursor area override.
+    #[inline]
+    pub(crate) fn ime_area_override_changes(&self, area: Option<[f32; 4]>) -> bool {
+        sanitize_ime_area_override(area) != self.edit.ime_area_override
     }
 }

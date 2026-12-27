@@ -183,6 +183,7 @@ impl RuntimeCore {
             h.write_u32(c.to_bits());
         }
         self.kbd.focus.path().hash(&mut h);
+        self.kbd.focus_gen.hash(&mut h);
         self.kbd.armed_space.node().map(|id| id.0).hash(&mut h);
         (
             self.kbd.focus.keyboard(),

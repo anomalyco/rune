@@ -455,10 +455,7 @@ impl RuntimeCore {
     /// [`El::secure`](crate::El::secure) subtree.
     #[inline]
     #[doc(hidden)] pub fn ime_area(&self) -> Option<[f32; 4]> {
-        if self.focused_ime_is_secure() {
-            return None;
-        }
-        self.ime_area
+        self.resolve_ime_area()
     }
 
     /// The active input method's cursor or preedit area in window points

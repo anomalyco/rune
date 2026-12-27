@@ -37,6 +37,7 @@ mod icon_dynamic;
 mod icon_playback;
 mod icon_stroke_scale;
 mod id_pruning;
+mod ime_area_override;
 mod inline_box;
 mod input_clipboard;
 mod input_ctrl_insert;
