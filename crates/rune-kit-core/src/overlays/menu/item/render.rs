@@ -150,22 +150,24 @@ impl MenuItem {
         if let Some(h) = self.help.take() {
             h_item = h_item.help(h);
         }
-        let a11y_desc = self.a11y_description.as_deref().or(self.description.as_deref());
-        let mut desc_parts = [a11y_desc, self.display_shortcut.as_deref(), self.badge.as_deref()]
-            .into_iter()
-            .flatten();
-        if let Some(first) = desc_parts.next() {
-            if let Some(second) = desc_parts.next() {
-                let mut joined = String::from(first);
-                joined.push_str(", ");
-                joined.push_str(second);
-                for rest in desc_parts {
+        {
+            let a11y_desc = self.a11y_description.as_deref().or(self.description.as_deref());
+            let mut desc_parts = [a11y_desc, self.display_shortcut.as_deref(), self.badge.as_deref()]
+                .into_iter()
+                .flatten();
+            if let Some(first) = desc_parts.next() {
+                if let Some(second) = desc_parts.next() {
+                    let mut joined = String::from(first);
                     joined.push_str(", ");
-                    joined.push_str(rest);
+                    joined.push_str(second);
+                    for rest in desc_parts {
+                        joined.push_str(", ");
+                        joined.push_str(rest);
+                    }
+                    h_item = h_item.description(joined);
+                } else {
+                    h_item = h_item.description(first);
                 }
-                h_item = h_item.description(joined);
-            } else {
-                h_item = h_item.description(first);
             }
         }
         if let Some((_, open)) = &self.sub {
