@@ -1,8 +1,9 @@
 use super::*;
 use crate::Mark;
 
-const ALL_KNOWN_TAGS: [&str; 42] = [
+const ALL_KNOWN_TAGS: [&str; 46] = [
     "p", "div", "span", "br", "img", "hr", "ul", "ol", "li", "blockquote", "pre",
+    "table", "tr", "th", "td",
     "h1", "h2", "h3", "h4", "h5", "h6",
     "b", "strong", "i", "em", "u", "ins", "s", "del", "strike", "a", "code", "font",
     "script", "style", "head",
@@ -157,7 +158,7 @@ fn known_tag_classifies_all_variants_and_rejects_near_misses() {
         }
     }
     assert!(seen.iter().all(|&s| s));
-    assert_eq!((void_count, block_child_count, rawtext_count), (12, 14, 3));
+    assert_eq!((void_count, block_child_count, rawtext_count), (12, 18, 3));
 
     for bad in [
         "", "p1", "pp", "h0", "h7", "scripture", "stylex", "header",
@@ -372,4 +373,15 @@ fn parse_pre_newlines_interblock_ws_nbsp_and_deferred_br() {
     );
     assert_eq!(with_img.text, "hi pic bye");
     assert_eq!(marked(&with_img, &Mark::Pill("img:1".into())), vec!["pic"]);
+
+    let tbl = TextEdit::from_html(
+        "<table><tr><th>Item</th><th>Price</th></tr><tr><td>Chair</td><td>40</td></tr></table>",
+    );
+    assert_eq!(tbl.text, "Item\tPrice\nChair\t40");
+    assert_eq!(tbl.blocks(), &[Block::Paragraph, Block::Paragraph]);
+
+    let pretty = TextEdit::from_html(
+        "<p>Before</p>\n<table>\n  <tr>\n    <th>Item</th>\n    <th>Price</th>\n  </tr>\n  <tr>\n    <td>  Chair</td>\n    <td>40</td>\n  </tr>\n</table>\n<p>After</p>",
+    );
+    assert_eq!(pretty.text, "Before\nItem\tPrice\nChair\t40\nAfter");
 }

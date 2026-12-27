@@ -1,0 +1,1 @@
+- `rune-edit`: `TextEdit::from_html` now separates HTML table rows (`<tr>`) with newlines and cells (`<th>`/`<td>`) with tabs instead of concatenating all cell text together (#11725).
