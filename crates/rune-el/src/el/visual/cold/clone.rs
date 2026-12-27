@@ -132,6 +132,7 @@ impl Clone for VisualRareExtra {
             blend_mode: self.blend_mode,
             layer_filter: self.layer_filter,
             layer_mips: self.layer_mips,
+            layer_isolated: self.layer_isolated,
             paint_contain: self.paint_contain,
             motion_snaps: self.motion_snaps,
             reflow_motion: self.reflow_motion,

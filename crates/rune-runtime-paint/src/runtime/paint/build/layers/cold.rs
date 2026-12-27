@@ -69,6 +69,7 @@ fn round_layer(
     #[doc(hidden)] pub own_blend_mode: crate::render::BlendMode,
     #[doc(hidden)] pub own_layer_filter: crate::render::LayerFilter,
     #[doc(hidden)] pub own_layer_mips: bool,
+    #[doc(hidden)] pub own_layer_isolated: bool,
     #[doc(hidden)] pub ds_absorbs_opacity: bool,
     #[doc(hidden)] pub open_cache: bool,
 }
@@ -575,9 +576,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 clip_curve: crate::render::ClipCurve::Circular,
             },
         );
-        if a.blend_mode_isolate {
-            marker = marker.with_blend_mode(a.own_blend_mode);
-        }
+        if a.blend_mode_isolate { marker = marker.with_blend_mode(a.own_blend_mode); }
+        if a.own_layer_isolated { marker = marker.with_isolated(true); }
         if !a.own_layer_filter.is_linear() || a.own_layer_mips {
             marker = marker.with_layer_filter(a.own_layer_filter).with_layer_mips(a.own_layer_mips);
         }
@@ -589,7 +589,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             && !a.soft_fade_isolate
             && !a.text_fade_isolate
             && !a.shader_isolate
-            && !a.blend_mode_isolate
+            && !a.blend_mode_isolate && !a.own_layer_isolated
             && *fade == [0.0; 4]
             && n.vis.border_width() > 0.0
             && a.radii != [0.0; 4]
@@ -656,7 +656,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 || a.dissolve
                 || a.additive_parent
                 || a.shader_isolate
-                || a.blend_mode_isolate
+                || a.blend_mode_isolate || a.own_layer_isolated
                 || !a.own_layer_filter.is_linear()
                 || a.own_layer_mips
                 || a.is_flight

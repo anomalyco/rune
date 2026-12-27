@@ -269,7 +269,7 @@ fn node_gpu_presence_scale(
         || n.vis_flags.cache() || is_flight || pinh.in_cache() || pinh.skip_paint()
         || !p.mask.is_none() || p.transform.rotate != 0.0 || has_3d_turn || n.vis.has_layer_affine()
         || !n.vis.cutouts.is_empty() || !n.vis.blend_mode().is_normal()
-        || !n.vis.layer_filter().is_linear() || n.vis.layer_mips()
+        || !n.vis.layer_filter().is_linear() || n.vis.layer_mips() || n.vis.layer_isolated()
         || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
         || n.vis.resolve_screen_units(pcold.screen_units).any()
     {

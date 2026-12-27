@@ -300,6 +300,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub layer_filter: crate::LayerFilter,
     /// `El::layer_mips`: opt-in mip-chain generation for transformed or isolated layers (`false` by default).
     #[doc(hidden)] pub layer_mips: bool,
+    /// `El::layer_isolated`: explicit offscreen group isolation (`false` by default).
+    #[doc(hidden)] pub layer_isolated: bool,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
     #[doc(hidden)] pub paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
@@ -608,6 +610,7 @@ impl Empty for VisualRareExtra {
         blend_mode: crate::blend_mode::BlendMode::Normal,
         layer_filter: crate::LayerFilter::Linear,
         layer_mips: false,
+        layer_isolated: false,
         paint_contain: None,
         motion_snaps: false,
         reflow_motion: false,
@@ -910,6 +913,7 @@ mod pool_tests {
             .screen_box(false)
             .layer_filter(crate::LayerFilter::Linear)
             .layer_mips(false)
+            .layer_isolated(false)
             .blend_mode(crate::BlendMode::Normal)
             .blur(0.0)
             .rotate(0.0)
@@ -1070,6 +1074,7 @@ mod pool_tests {
         reject("blend_mode", |c| c.blend_mode = crate::blend_mode::BlendMode::Multiply);
         reject("layer_filter", |c| c.layer_filter = crate::LayerFilter::Nearest);
         reject("layer_mips", |c| c.layer_mips = true);
+        reject("layer_isolated", |c| c.layer_isolated = true);
         reject("cutouts", |c| c.cutouts.push([4.0, 4.0, 1.0, 2.0]));
         reject("motion_snaps", |c| c.motion_snaps = true);
         reject("reflow_motion", |c| c.reflow_motion = true);

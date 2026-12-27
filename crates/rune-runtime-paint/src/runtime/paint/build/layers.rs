@@ -404,20 +404,26 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             (false, false)
         };
         let n = self.tree.node(i);
-        let (own_blend_mode, iso_layer_filter, iso_layer_mips) = match n.vis.cold.rare_extra_get() {
-            Some(e) if turned_layer_idx.is_none() => (e.blend_mode, e.layer_filter, e.layer_mips),
-            Some(e) => (e.blend_mode, crate::render::LayerFilter::Linear, false),
-            None => (crate::render::BlendMode::Normal, crate::render::LayerFilter::Linear, false),
+        let (own_blend_mode, own_layer_isolated, iso_layer_filter, iso_layer_mips) = match n.vis.cold.rare_extra_get() {
+            Some(e) if turned_layer_idx.is_none() => (e.blend_mode, e.layer_isolated, e.layer_filter, e.layer_mips),
+            Some(e) => (e.blend_mode, e.layer_isolated, crate::render::LayerFilter::Linear, false),
+            None => (crate::render::BlendMode::Normal, false, crate::render::LayerFilter::Linear, false),
         };
-        let outer_node_layer = (!skip_paint && paint_visible_alpha && !own_blend_mode.is_normal())
+        let outer_node_layer = (!skip_paint && paint_visible_alpha && (!own_blend_mode.is_normal() || own_layer_isolated))
             .then(|| layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx))
             .flatten();
         if let Some(outer_idx) = outer_node_layer {
-            self.instances[outer_idx] = self.instances[outer_idx].with_blend_mode(own_blend_mode);
+            if !own_blend_mode.is_normal() {
+                self.instances[outer_idx] = self.instances[outer_idx].with_blend_mode(own_blend_mode);
+            }
+            if own_layer_isolated {
+                self.instances[outer_idx] = self.instances[outer_idx].with_isolated(true);
+            }
         }
         let blend_mode_isolate = !own_blend_mode.is_normal() && outer_node_layer.is_none();
+        let explicit_isolate = own_layer_isolated && outer_node_layer.is_none();
         let shader_isolate = has_own_shader && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
-        *isolate |= open_cache || rounded_isolate || shader_isolate || blend_mode_isolate;
+        *isolate |= open_cache || rounded_isolate || shader_isolate || blend_mode_isolate || explicit_isolate;
         let (soft_fade_isolate, text_fade_isolate) = if visible && effective_opacity > 0.001 {
             if spatial::has_nonzero_fade(*fade) {
                 self.check_soft_fade_isolate_cold(i, r, r_exact, w, h, sc, pmod.group, next, *clip, *fade, *fade_origin)
@@ -442,7 +448,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             (false, false)
         };
         *isolate |= soft_fade_isolate || text_fade_isolate;
-        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
+        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate || explicit_isolate;
         let mut effect_emitted = false;
         let n = self.tree.node(i);
         if !own_layer_is_non_opacity
@@ -459,7 +465,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
         let mut o = if *isolate { 1.0 } else { (paint_own * pmod.paint_opacity).clamp(0.0, 1.0) };
-        let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
+        let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate || explicit_isolate;
         let folded_turn = presence_blur::try_fold_turn_layer(
             &mut self.instances, layers, i, skip_paint, *isolate, gpu_presence_k, p.blur, p.blur * sc * s,
             paint_own * pmod.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
@@ -482,6 +488,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                     had_outer_round, own_round, hit_clip, rounded_isolate, soft_fade_isolate,
                     text_fade_isolate, shader_isolate, blend_mode_isolate, own_blend_mode,
                     own_layer_filter: iso_layer_filter, own_layer_mips: iso_layer_mips,
+                    own_layer_isolated: explicit_isolate,
                     ds_absorbs_opacity, open_cache,
                 },
                 clip, fade, fade_origin, rounded, &mut layer_round, &mut in_cache, &mut skip_paint,

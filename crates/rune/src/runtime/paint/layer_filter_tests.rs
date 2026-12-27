@@ -188,3 +188,57 @@ fn rotated_leaf_with_custom_filter_opens_layer_and_cache_sig_tracks_mips() {
     assert!(sig_on.0);
     assert_ne!(sig_off.1, sig_on.1, "toggling layer_mips must change cache signature");
 }
+
+#[test]
+fn layer_isolated_emits_isolated_layer_and_invalidates_paint_keep() {
+    assert!(!el().vis.layer_isolated());
+    let off = el().layer_isolated(false);
+    assert!(!off.vis.layer_isolated());
+    assert!(off.vis.cold.is_empty(), "layer_isolated(false) must not allocate cold storage");
+    let reset = el().layer_isolated(true).layer_isolated(false);
+    assert!(!reset.vis.layer_isolated());
+
+    assert!(same_visual(&el().vis, &el().layer_isolated(false).vis));
+    assert!(!same_visual(&el().vis, &el().layer_isolated(true).vis));
+    assert!(same_visual(&el().layer_isolated(true).vis, &el().layer_isolated(true).vis));
+
+    fn view(&isolated: &bool, _: &mut Cx<bool>) -> El {
+        el().size(64.0, 64.0).fill(Color::BLACK).child(
+            el().key("group")
+                .size(48.0, 48.0)
+                .layer_isolated(isolated)
+                .child(el().size(32.0, 32.0).fill(Color::WHITE))
+                .child(
+                    el().absolute(8.0, 8.0)
+                        .size(16.0, 16.0)
+                        .fill(Color::BLACK)
+                        .blend_mode(crate::BlendMode::DstOut),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(false, view, (64.0, 64.0), Env::new(true, 1.0));
+    enable_strict_keep(&mut rt);
+    for (step, isolated) in [false, true, false, true].into_iter().enumerate() {
+        if step > 0 {
+            rt.update(|s, tx| {
+                *s = isolated;
+                tx.instant();
+            });
+        }
+        rt.frame(step as f64 * 0.016);
+        assert_no_keep_mismatches(&rt);
+        let iso_layers: Vec<_> = rt
+            .instances
+            .iter()
+            .filter(|i| i.kind() == Some(crate::render::Kind::Layer) && i.layer_isolated())
+            .collect();
+        if isolated {
+            assert_eq!(iso_layers.len(), 1, "step {step}: expected one isolated group layer");
+            assert_eq!(iso_layers[0].fill[3], 1.0, "isolated layer keeps full opacity");
+            assert!(iso_layers[0].layer_blend_mode().is_normal());
+        } else {
+            assert!(iso_layers.is_empty(), "step {step}: expected no isolated group layer");
+        }
+    }
+}
