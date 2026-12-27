@@ -694,3 +694,25 @@ fn decode_policy_helpers_preserve_scheduling_and_drain_math() {
     assert!(superseded(6.2, 5.0, 1.0 / 60.0, Some(Duration::from_millis(249))));
     assert!(!superseded(6.2, 5.0, 1.0 / 60.0, Some(LAYER_STARVED)));
 }
+
+#[test]
+fn empty_audio_eos_fails_only_for_unstarted_audio_only_clips_before_end() {
+    // Audio-only clip ending at start with zero decoded samples fails (known, unknown, or missing duration).
+    assert!(empty_audio_eos(true, false, 0.0, 9.0));
+    assert!(empty_audio_eos(true, false, 0.0, 0.0));
+    assert!(empty_audio_eos(true, false, 0.0, f64::INFINITY));
+    assert!(empty_audio_eos(true, false, 0.0, 0.02));
+    // Mid-clip seek returning zero samples also fails.
+    assert!(empty_audio_eos(true, false, 2.0, 9.0));
+    assert!(empty_audio_eos(true, false, 2.0, f64::INFINITY));
+    // Once any sample was decoded, EOS is normal.
+    assert!(!empty_audio_eos(true, true, 0.0, 9.0));
+    assert!(!empty_audio_eos(true, true, 2.0, 9.0));
+    // Seeking to or within the final margin of a known clip end is normal EOS.
+    assert!(!empty_audio_eos(true, false, 9.0, 9.0));
+    assert!(!empty_audio_eos(true, false, 8.95, 9.0));
+    assert!(!empty_audio_eos(true, false, 10.0, 9.0));
+    assert!(!empty_audio_eos(true, false, 2.0, 0.0));
+    // Video clips keep playing their pictures even if an audio track ends immediately.
+    assert!(!empty_audio_eos(false, false, 0.0, 9.0));
+}

@@ -19,7 +19,7 @@ use super::machine::Anchor;
 use super::mf::{self, Decode, Picture, Sound};
 use super::state::{
     AudioSkip, EosEvent, LAYER_LEAD, Landing, LayerAction, LayerEvent, MUTE_MARGIN, Stream, StreamTrack,
-    clip_done, drain_end, muted_audio_target, muted_audio_want, next_loop_epoch, next_read, step_eos,
+    clip_done, drain_end, empty_audio_eos, muted_audio_target, muted_audio_want, next_loop_epoch, next_read, step_eos,
     step_layer, superseded,
 };
 #[cfg(test)]
@@ -332,6 +332,7 @@ impl Decoder {
         let mut epoch = 0.0;
         // Unwrapped timestamps of audio read/pushed and video kept since open, seek or loop.
         let mut audio_pts: Option<f64> = None;
+        let mut audio_start = job.start;
         let mut audio_end: Option<f64> = None;
         let mut last_video_pts: Option<f64> = None;
         // Unwrapped media time before which decoded audio samples are dropped on push.
@@ -360,6 +361,7 @@ impl Decoder {
                             landing = Landing::for_seek(ask.to, ask.exact);
                             epoch = 0.0;
                             audio_pts = None;
+                            audio_start = ask.to;
                             audio_end = None;
                             last_video_pts = None;
                             audio_skip = AudioSkip::for_seek(ask.to, ask.exact, self.video.is_present());
@@ -425,7 +427,7 @@ impl Decoder {
                         if s.looping && self.facts.meta.duration > 0.0 {
                             epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
                             landing = Landing::at(0.0);
-                            (audio_pts, audio_end, last_video_pts) = (None, None, None);
+                            (audio_pts, audio_end, last_video_pts, audio_start) = (None, None, None, 0.0);
                             audio_skip = AudioSkip::Before(epoch);
                             step_eos(&mut s.eos, EosEvent::Reset);
                             drop(s);
@@ -581,6 +583,9 @@ impl Decoder {
                     audio_pts = Some(pts);
                     self.push_audio_sample(&sample, pts, audio_skip.push_threshold(), &mut audio_end);
                 }
+            }
+            if !video && self.audio.is_ended() && empty_audio_eos(job.kind == Kind::Audio, audio_pts.is_some(), audio_start, self.facts.meta.duration) {
+                return Err("the audio stream ended before producing any samples".into());
             }
             // A seek past the last picture kept none: back for the last one, so the clip shows
             // it and ends (or holds) there.
