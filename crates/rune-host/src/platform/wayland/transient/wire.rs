@@ -651,7 +651,7 @@ fn with_live_controller(
         refresh_has_watchers(&map);
     }).ok();
     for cb in ready {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb)));
     }
 }
 

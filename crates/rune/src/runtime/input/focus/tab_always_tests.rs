@@ -488,7 +488,7 @@ fn claims_menu_keys_and_defer_to_menu_negotiate_with_menu_shortcuts() {
         crate::Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    rt.update(|_, tx| tx.focus("term"));
+    rt.update(|_, tx| tx.focus("term", true));
     rt.frame(0.0);
 
     let send = |rt: &mut crate::Runtime<S>| {

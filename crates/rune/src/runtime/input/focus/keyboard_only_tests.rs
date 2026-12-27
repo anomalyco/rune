@@ -702,7 +702,7 @@ fn cx_controls_preserve_focus_on_press_keeps_field_focus_and_respects_exceptions
     assert_eq!(focused_key(&rt), None);
 
     // Tx::focus and Tab still reach controls.
-    rt.update(|_, tx| tx.focus("toolbar"));
+    rt.update(|_, tx| tx.focus("toolbar", true));
     rt.frame(0.0);
     assert_eq!(focused_key(&rt).as_deref(), Some("toolbar"));
     send_key(&mut rt, Key::Tab);

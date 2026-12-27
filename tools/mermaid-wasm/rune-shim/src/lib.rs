@@ -8,6 +8,10 @@
 
 use std::hash::{Hash, Hasher};
 
+pub mod tls {
+    pub use std::thread_local;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Align {
     #[default]

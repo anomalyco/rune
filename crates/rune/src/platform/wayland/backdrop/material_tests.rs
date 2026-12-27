@@ -181,8 +181,8 @@ fn scale_invariance_fractional_inward_rounding_and_zoom_independence() {
             (862, 586),
         )
         .expect("visible at scale");
-        if let Some(prev) = expected_elem {
-            assert_eq!(elem, prev, "logical region must be scale-invariant at {scale}x");
+        if let Some(prev) = &expected_elem {
+            assert_eq!(&elem, prev, "logical region must be scale-invariant at {scale}x");
         } else {
             expected_elem = Some(elem);
         }

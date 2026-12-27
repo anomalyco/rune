@@ -282,8 +282,8 @@ fn list_nested_margin_and_marker_shapes_apply_by_depth() {
     let doc = "- One\n  - Nested\n    - Deeper\n- Two\n";
     let measure_nested_gap = |top: f32, bottom: f32| {
         let mut rt = Runtime::new(
-            (top, bottom),
-            move |&(t, b), _| {
+            (top, bottom, doc),
+            |&(t, b, doc), _| {
                 let s = MarkdownStyle::neutral(true)
                     .list_markers_outside(true)
                     .list_marker_shapes([Disc, Circle, Square])
@@ -309,8 +309,8 @@ fn preserve_list_numbers_keeps_written_ordinals_and_defaults_to_commonmark() {
     let doc = "1. Yes\n3. Yes, dark mode too\n5. No\n";
     let render = |preserve: bool, src: &'static str| {
         let mut rt = Runtime::new(
-            preserve,
-            move |&on, _| {
+            (preserve, src),
+            |&(on, src), _| {
                 let s = MarkdownStyle::neutral(true);
                 col().w(400.0).child(Markdown::new(src).preserve_list_numbers(on).render(&s))
             },
