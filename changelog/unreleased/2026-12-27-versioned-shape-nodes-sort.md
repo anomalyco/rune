@@ -1,0 +1,1 @@
+- Runtime: keep `versioned_shape_nodes` sorted in ascending slot order after appending exiting slots so newly mounted `LiveShape` and revisioned-shape elements keep updating while an older versioned shape exits instead of being copied stale by paint keep (#12005).

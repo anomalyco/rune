@@ -744,3 +744,67 @@ fn concurrent_background_writer_never_panics_keep_check_or_swallows_latest_rev()
     fresh.frame(0.0);
     assert_bit_identical(&rt, &fresh, "after concurrent writer settles");
 }
+
+#[test]
+fn live_shape_updates_while_previous_keyed_live_shape_exits() {
+    struct Pages {
+        second: bool,
+        a: LiveShape,
+        b: LiveShape,
+    }
+
+    fn bar(w: f32) -> Shape {
+        Shape::new().rect([0.0, 0.0, w, 10.0], BAR_A)
+    }
+
+    fn view(s: &Pages, _: &mut Cx<Pages>) -> El {
+        let page = if s.second {
+            col().key("b").child(canvas_live(&s.b).size(200.0, 10.0))
+        } else {
+            col().key("a").child(canvas_live(&s.a).size(200.0, 10.0))
+        };
+        col().child(page.children((0..8).map(|_| el().size(20.0, 4.0).fill(SIBLING))))
+    }
+
+    let make = |copies: bool| {
+        let a = LiveShape::new(bar(5.0));
+        let b = LiveShape::new(bar(20.0));
+        let handle = b.clone();
+        let mut rt = Runtime::new(
+            Pages { second: false, a, b },
+            view,
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_paint_keep_copies(copies);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.second = true);
+        rt.frame(1.0 / 60.0);
+        (rt, handle)
+    };
+
+    let (mut verify_rt, verify_b) = make(false);
+    let (mut copy_rt, copy_b) = make(true);
+
+    let from_summary = verify_rt.core().tree.versioned_shape_nodes.clone();
+    assert_eq!(from_summary.len(), 2, "both exiting and incoming live shapes must be tracked");
+    assert!(from_summary.is_sorted(), "summary versioned_shape_nodes must be sorted: {from_summary:?}");
+    verify_rt.core_mut().refresh_node_flags();
+    assert_eq!(
+        verify_rt.core().tree.versioned_shape_nodes, from_summary,
+        "full-scan refresh_node_flags must keep versioned_shape_nodes sorted identically"
+    );
+
+    for step in 1..=30 {
+        let want = 20.0 + step as f32;
+        verify_b.set(bar(want));
+        copy_b.set(bar(want));
+        verify_rt.frame(1.0 / 60.0);
+        copy_rt.frame(1.0 / 60.0);
+        assert!(verify_rt.core().tree.versioned_shape_nodes.is_sorted());
+        assert_eq!(verify_rt.paint_keep_mismatches(), 0, "step {step}: paint keep mismatch");
+        assert_bit_identical(&copy_rt, &verify_rt, &format!("live shape swap step {step}"));
+    }
+}
