@@ -539,6 +539,7 @@ function parseCliArgs(argv) {
         pkg: 'web-split',
         outRoot: null,
         dualGpu: false,
+        skipFast: false,
         skipRegression: false,
         keepTmp: false,
         maxMainRawBytes: DEFAULT_BUDGETS.maxMainRawBytes,
@@ -551,6 +552,7 @@ function parseCliArgs(argv) {
         else if (a === '--package') opts.pkg = argv[++i];
         else if (a === '--out-root') opts.outRoot = argv[++i];
         else if (a === '--dual-gpu') opts.dualGpu = true;
+        else if (a === '--skip-fast') opts.skipFast = true;
         else if (a === '--skip-regression') opts.skipRegression = true;
         else if (a === '--keep-tmp') opts.keepTmp = true;
         else if (a === '--max-main-raw') opts.maxMainRawBytes = Number(argv[++i]);
@@ -563,7 +565,7 @@ function parseCliArgs(argv) {
 function runCli() {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) {
-        console.log('Usage: node scripts/check-web-split.mjs [--package web-split] [--dual-gpu] [--out-root DIR] [--skip-regression] [--keep-tmp] [--max-main-raw BYTES] [--max-main-brotli BYTES]');
+        console.log('Usage: node scripts/check-web-split.mjs [--package web-split] [--dual-gpu] [--out-root DIR] [--skip-fast] [--skip-regression] [--keep-tmp] [--max-main-raw BYTES] [--max-main-brotli BYTES]');
         return;
     }
 
@@ -612,6 +614,19 @@ function runCli() {
             checkBudgets: false,
         });
         if (!named.ok) throw new Error(`named symbol-ownership check failed:\n- ${named.errors.join('\n- ')}`);
+
+        if (!opts.skipFast) {
+            const fastDir = join(workRoot, 'fast');
+            console.log(`[check-web-split] fast split preset build (${opts.pkg} --fast)...`);
+            runWebBuild(opts.pkg, ['--fast'], fastDir);
+            const fast = verifySplitBuild(fastDir, {
+                expectNames: false,
+                requireLoader: true,
+                requireUnstampedLoader: true,
+                checkBudgets: false,
+            });
+            if (!fast.ok) throw new Error(`fast split preset check failed:\n- ${fast.errors.join('\n- ')}`);
+        }
 
         if (!opts.skipRegression) {
             console.log(`[check-web-split] 3/3 planted-regression self-check (${opts.pkg} --features planted-regression)...`);

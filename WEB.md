@@ -257,25 +257,60 @@ Two patterns keep `main` decoupled from heavy feature code:
   format handlers once per page, call a `#[rune::split]` initializer that populates an app-defined
   `OnceLock` / `RefCell` registry and resolves `SplitSlot<()>` to `LazyState::Ready(())`.
 
+### Fast chunk checks (`--split --fast`)
+
+While iterating on `#[rune::split]` boundaries and chunk loading, pass `--fast` to skip fat LTO,
+single-CGU codegen, `wasm-opt`, `esbuild`, and manifest Brotli-11 measurement:
+
+```sh
+scripts/web-build.sh web-split --split --fast --out target/web-split-fast
+```
+
+`--split --fast` builds in its own `web-split-fast` Cargo profile (`inherits = "release"`,
+`opt-level = 1`, `lto = "thin"`, `codegen-units = 16`, `panic = "abort"`, `debug = 0`,
+`strip = "debuginfo"`) so it never invalidates your `release` cache and works in any workspace
+without editing `Cargo.toml`. It still runs `rune split` and `--finalize-manifest`, so emitted
+chunks load and pass the `rune_build_id` check. Pass `--opt`, `--opt-level`, or `--opt-by` to
+opt back into `wasm-opt`.
+
 ### Cutting by a recorded start (`--instrument` and `--profile`)
 
 When most of an app is statically reachable from the first screen (for example through vtables)
-even though startup executes only a fraction of it, `rune split` can partition directly from one
-or more recorded startup runs without Binaryen:
+even though startup executes only a fraction of it, `web-build.sh --split` can partition directly
+from one or more recorded startup runs without Binaryen:
 
-1. **Instrument** the pre-`wasm-bindgen` `--emit-relocs --no-merge-data-segments` module:
-   `rune split --instrument app.wasm -o app.inst.wasm`. This appends a mutable `i32` global bitset
-   (no new imports and no linear-memory changes), skips compile-time `wasm-bindgen` descriptors,
-   keys every function by its exact pre-`wasm-bindgen` defined-function index (avoiding duplicate
-   symbol-name collisions), and exports `__rune_profile_len`, `__rune_profile_word`,
-   `__rune_profile_hash_lo`, and `__rune_profile_hash_hi`.
-2. **Record** a startup run in your browser harness and dump an `RPROF` v1 binary profile with
-   `captureSplitProfile(mainExports)` from `chunk-loader.js` (`scripts/web-chunk-loader.mjs`).
-   Text profiles are also accepted (one `idx:<n>`, `def:<n>`, or `sym:<name>` per line, plus
-   optional `hash=<16hex>`; `sym:` keeps every defined function sharing that name).
-3. **Split** the original uninstrumented `app.wasm` (repeat `--profile` to union multiple runs):
-   `rune split app.wasm --out-dir out --profile start.prof --pre-opt`. Stale binary profiles whose
-   64-bit module hash or function count does not match `app.wasm` are rejected.
+```sh
+# 1. Build a servable instrumented bundle (same relocs Cargo build as step 3):
+scripts/web-build.sh my-app --split --instrument --out target/web-inst
+
+# 2. Record one or more cold starts in headless Chromium (requires Playwright):
+node scripts/record-split-profile.mjs target/web-inst --out start.prof --url / --url /?route=docs
+
+# 3. Split the matching uninstrumented module using the recorded profile:
+scripts/web-build.sh my-app --split --profile start.prof --out target/web
+```
+
+- **Instrument (`--split --instrument`):** Runs `rune split --instrument` on the
+  pre-`wasm-bindgen` `--emit-relocs --no-merge-data-segments` module, then runs `wasm-bindgen`
+  with `--keep-lld-exports` so `__rune_profile_len`, `__rune_profile_word`,
+  `__rune_profile_hash_lo`, and `__rune_profile_hash_hi` stay exported (no new imports and no
+  linear-memory changes; compile-time `wasm-bindgen` descriptors are skipped, and every function
+  is keyed by its exact pre-`wasm-bindgen` defined-function index). The generated `index.html`
+  exposes `window.__runeSplitProfile()`, returning `captureSplitProfile(mainExports)` (`RPROF` v1
+  bytes) from `chunk-loader.js`. Default `wasm-opt` and `esbuild` passes are skipped; pass
+  `--fast` to both step 1 and step 3 if you want a quick test run with matching module hashes.
+- **Record (`scripts/record-split-profile.mjs`):** Serves `<dir>` on `127.0.0.1`, launches headless
+  Chromium using the same `chromiumArgs()` / `PLAYWRIGHT_MODULE` / `CHROMIUM_PATH` setup as
+  `scripts/web-smoke.mjs`, waits for the first frame (or `--wait <selector>` / `--wait <ms>`), and
+  writes the `RPROF` v1 profile to `--out`. Repeat `--url <path>` to record several starts in fresh
+  browser contexts and bitwise-OR them into one union (failing if any module hash differs).
+  Text profiles are also accepted by `--profile` (one `idx:<n>`, `def:<n>`, or `sym:<name>` per
+  line, plus optional `hash=<16hex>`; `sym:` keeps every defined function sharing that name).
+- **Split (`--split --profile <file>`):** Repeatable; unions multiple recordings and forwards
+  `--keep <glob>` (repeatable), `--no-default-keep`, and `--max-chunk-bytes <n>` directly to
+  `rune split`. Stale binary profiles whose 64-bit module hash or function count does not match
+  the uninstrumented module are rejected. (You can also call `rune split --instrument app.wasm -o
+  app.inst.wasm` and `rune split app.wasm --out-dir out --profile start.prof --pre-opt` directly.)
 
 - **Keep rules:** By default `--profile` also keeps idle/between-frame cleanup functions
   (`shrink_*`, `compact_*`, `rest`, `on_rest`, `trim_unused`, `give_back`) that a single
@@ -292,6 +327,58 @@ or more recorded startup runs without Binaryen:
   asynchronously after the first frame with `rune::split::prefetch_idle()`.
 - **Composition:** When `.rune_split_points` is also present, explicit `#[rune::split]` chunks
   keep their own names and async-only boundaries while the remaining cold code goes into `cold-*`.
+
+## Pre-compression and offline caching (`--precompress` and `--sw`)
+
+For static-folder deploys, combine `--immutable`, `--precompress`, and `--sw`:
+
+```sh
+scripts/web-build.sh my-app --split --immutable --precompress --sw --out target/web
+```
+
+### Pre-compressed siblings (`--precompress[=br,gz]`)
+
+`--precompress` (default `br,gz`; or `--precompress=br` / `--precompress=gz`) writes deterministic
+`<file>.br` (Brotli quality 11, using the same encoder order as `--size-report` so `.wasm.br`
+matches the reported Brotli size) and `<file>.gz` (gzip level 9, `mtime=0`) beside every non-empty
+`.wasm` and every `.js` or `.json` asset of at least 1024 bytes (excluding `assets.json`, `sw.js`,
+and `reload.js`).
+
+- **`assets.json`:** Each compressed file's entry gains an `encodings` map (`br` and/or `gz`, each
+  with `path`, `bytes`, and `sha256`) instead of adding duplicate top-level `files` entries.
+- **`--immutable` and `--keep-releases`:** Hashed entry copies reuse the already-compressed
+  `.br`/`.gz` bytes without re-running Brotli-11, and siblings are retained and pruned together
+  with the release (or `--keep-chunks` generation) they belong to.
+- **Static host headers:** Serve the sibling only when the client's `Accept-Encoding` includes it,
+  keeping the original asset's `Content-Type` and adding `Vary: Accept-Encoding`:
+
+| File pattern | `Content-Type` | `Content-Encoding` | `Cache-Control` (with `--immutable`) |
+| --- | --- | --- | --- |
+| `*.wasm.br` / `*.wasm.gz` | `application/wasm` | `br` / `gzip` | `public, max-age=31536000, immutable` (hashed files) |
+| `*.js.br` / `*.js.gz` | `text/javascript; charset=utf-8` | `br` / `gzip` | `public, max-age=31536000, immutable` (hashed files) |
+| `*.json.br` / `*.json.gz` | `application/json; charset=utf-8` | `br` / `gzip` | `no-cache` (manifests) |
+| `index.html`, `sw.js`, `assets.json`, `split-manifest*.json` | (matching type) | (optional) | `no-cache` |
+
+(For `.gz` siblings, always send `Content-Encoding: gzip`, never `gz`.)
+
+### Generated service worker (`--sw`)
+
+`--sw` generates `sw.js` from `assets.json` and any `split-manifest*.json` (refusing to overwrite
+an untracked custom `sw.js`) and registers it from the generated `index.html` with
+`{ updateViaCache: 'none' }`. It cannot be combined with `--watch` or `--instrument`.
+
+- **Precache on install:** `main` (`app.js`, `app_bg.wasm`), loaders (`chunk-loader.js`,
+  `loader.js`), `snippets/`, and the versioned/hashed split manifest (plus `index.html` and
+  `assets.json` when present), matching the exact URLs `index.html` requests under both default
+  (`?v=<hash16>`) and `--immutable` (`<stem>.<hash16>.<ext>`) builds.
+- **Cache-first on fetch:** Precached entries/loaders/snippets and content-hashed split chunks,
+  side modules, `math/`, `i18n/`, and fonts are served from cache and cached when first fetched.
+- **Always revalidate:** Navigations, `index.html`, `assets.json`, and `split-manifest*.json` use
+  network-first with `cache: 'no-cache'`, falling back to the cached copy when offline.
+- **Updates:** Each build gets a content-derived `rune-web-<hash16>` cache name. A new worker stays
+  in `waiting` until it receives `{ type: 'SKIP_WAITING' }` (or `'SKIP_WAITING'`), so
+  `watchServiceWorkerUpdate` and `applyServiceWorkerUpdate` work unchanged; on `activate`, older
+  `rune-web-*` caches are deleted and `clients.claim()` runs.
 
 ## Your own page
 

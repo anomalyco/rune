@@ -49,6 +49,10 @@ jobs:
           python3 scripts/motion-audit/test_analyze.py
           python3 scripts/motion-audit/test_retargets.py
           python3 scripts/motion-audit/test_run.py
-          for s in scripts/app-audit scripts/motion-audit/gate scripts/motion-audit/run.sh; do
+          for s in scripts/app-audit scripts/motion-audit/gate scripts/motion-audit/run.sh scripts/web-build.sh; do
             bash -n "$s"
           done
+      - name: Check web-build split/deploy and profile-recorder tests
+        run: |
+          node --check scripts/check-web-split.mjs
+          node --test scripts/record-split-profile.test.mjs scripts/web-build-split-deploy.test.mjs
