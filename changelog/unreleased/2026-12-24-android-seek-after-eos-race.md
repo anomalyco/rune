@@ -1,0 +1,1 @@
+- Fix an Android playback race where `seek()` or `restart()` right after `PlayerState::Ended` could leave `Player` stuck back in `PlayerState::Ended` at `0.0` on `play()`; restarting from `PlayerState::Ended` also now reports position `0.0` immediately and an ended player idles instead of spinning its worker (#11947).
