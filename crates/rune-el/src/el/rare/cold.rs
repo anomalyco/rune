@@ -411,7 +411,7 @@ impl Empty for ElRare {
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
         animated_changes: false, unmirrored: false, lang: None, width_leads: false, instant_entrances: false, mount_whole: false, modal_exempt: false, option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal, window_drag_cold: WindowDrag::None, transition_motion: None,
-        transition_opacity_motion: None, enter_in_instant: false, matched: None,
+        transition_opacity_motion: None, enter_in_instant: false, opacity_in_unprompted: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
         on_path: None, sticky: None,
         scroll_edges: ScrollEdges {

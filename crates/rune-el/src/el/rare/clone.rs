@@ -62,6 +62,7 @@ impl Clone for ElRare {
             transition_motion: self.transition_motion.clone(),
             transition_opacity_motion: self.transition_opacity_motion.clone(),
             enter_in_instant: self.enter_in_instant,
+            opacity_in_unprompted: self.opacity_in_unprompted,
             matched: self.matched.clone(),
             matched_motion: self.matched_motion.clone(),
             wheel_scrolls: self.wheel_scrolls.clone(),

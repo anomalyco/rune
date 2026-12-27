@@ -134,6 +134,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub transition_opacity_motion: Option<Box<(Anim, Anim)>>,
     /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
     #[doc(hidden)] pub enter_in_instant: bool,
+    /// `El::opacity_in_unprompted`: animate `opacity_motion` in a `Commit::Unprompted` commit.
+    #[doc(hidden)] pub opacity_in_unprompted: bool,
     pub matched: Option<Rc<str>>,
     #[doc(hidden)] pub matched_motion: Option<Box<Anim>>,
     /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls.

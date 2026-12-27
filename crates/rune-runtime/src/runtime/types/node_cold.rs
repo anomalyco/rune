@@ -102,6 +102,8 @@ impl NodeCold {
     #[doc(hidden)] pub transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     #[doc(hidden)] pub transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     #[doc(hidden)] pub enter_in_instant: bool,
+    /// `El::opacity_in_unprompted`: animate `opacity_motion` in a `Commit::Unprompted` commit.
+    #[doc(hidden)] pub opacity_in_unprompted: bool,
     /// `El::mount_whole`: mount this subtree whole on its mounting commit only.
     #[doc(hidden)] pub mount_whole: bool,
     /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
@@ -370,6 +372,7 @@ impl crate::cold::Empty for NodeRare {
         transition_motion: None,
         transition_opacity_motion: None,
         enter_in_instant: false,
+        opacity_in_unprompted: false,
         mount_whole: false,
         modal_exempt: false,
         matched: None,
