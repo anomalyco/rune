@@ -5985,6 +5985,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn DiffView::on_visible_rows(self, f: impl Fn(&mut S, Range<usize>) -> bool + 'static) -> Self` [crates/rune-kit-core/src/diff/view/actions.rs]
 - `pub fn DiffView::scroll_bar(self, on: bool) -> Self` [crates/rune-kit-core/src/diff/view/actions.rs]
 - `pub fn DiffView::scroll_bar_styled(self, style: ScrollBarStyle) -> Self` [crates/rune-kit-core/src/diff/view/actions.rs]
+- `pub fn DiffView::select_by_numbers(self, on: bool) -> Self` [crates/rune-kit-core/src/diff/view/actions.rs]
 - `pub fn DiffView::sticky_annotation(st: &DiffState, el: El) -> El` [crates/rune-kit-core/src/diff/view/rows.rs]
 - `pub fn DiffView::sticky_headers(self, on: bool) -> Self` [crates/rune-kit-core/src/diff/view/chrome.rs]
 - `pub fn DiffView::text_highlights(self, f: impl Fn(&S, usize, LineRef) -> Vec<TextHighlight> + 'static) -> Self` [crates/rune-kit-core/src/diff/view/marks.rs]

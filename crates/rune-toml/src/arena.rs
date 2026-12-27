@@ -442,7 +442,7 @@ mod tests {
             writeln!(src, "k{i} = {i}").unwrap();
         }
         let parsed = parse(&src).unwrap();
-        let Value::Table(entries) = parsed else {
+        let Value::Table(entries) = &parsed else {
             panic!("expected root table");
         };
         assert_eq!(entries.len(), count);
@@ -466,7 +466,8 @@ mod tests {
             writeln!(src, "t{i}.a = {i}").unwrap();
         }
         src.push_str("t5.b = 1\nt90.b = 2\n");
-        let Value::Table(entries) = parse(&src).unwrap() else {
+        let parsed = parse(&src).unwrap();
+        let Value::Table(entries) = &parsed else {
             panic!("expected root table");
         };
         assert_eq!(entries.len(), 100);
