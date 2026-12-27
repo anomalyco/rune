@@ -647,7 +647,8 @@ fn commit_cold_paint_with_prev(
     let Some(o_idx) = old_slot else { return false };
     let Some(o) = old.old_node(o_idx) else { return false };
     let n = tree.node(i);
-    if o.deferred_offscreen() != n.deferred_offscreen() {
+    let same_ptr = std::ptr::eq(n, o);
+    if !same_ptr && o.deferred_offscreen() != n.deferred_offscreen() {
         return false;
     }
     let plain_cold = |nd: &Node| {
@@ -668,27 +669,27 @@ fn commit_cold_paint_with_prev(
                 })
             })
     };
-    new_geom.local_tree(tree, i) == old_geom.local_old(old, o_idx)
-        && n.hidden() == o.hidden()
+    let old_local = old_geom.local_old(old, o_idx);
+    new_geom.local_tree(tree, i) == old_local
+        && (same_ptr || n.hidden() == o.hidden())
         && !n.vis_flags.ride_trailing()
-        && !o.vis_flags.ride_trailing()
+        && (same_ptr || !o.vis_flags.ride_trailing())
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
         && n.parent().map(|p| tree.node(p).id) == o.parent().and_then(|p| old.old_node(p).map(|pn| pn.id))
         && plain_cold(n)
-        && plain_cold(o)
+        && (same_ptr || plain_cold(o))
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))
         && !motion.has_retreating_shadows(n.id)
         && (tree.aspect_snap.is_empty() || !tree.aspect_snap.contains(&n.id))
         && !parent_virtual.is_some_and(crate::el::virtual_list::VirtualList::replaced_view)
-        && memo_reuse::same_visual(&n.vis, &o.vis)
-        && text_color(n) == text_color(o)
+        && (same_ptr || (memo_reuse::same_visual(&n.vis, &o.vis) && text_color(n) == text_color(o)))
         && n.text().is_none_or(|t| {
             t.reveal < 0.0 || motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref()))
         })
         && if tree.is_implicit_static(i) && o.is_implicit_static() && !n.geom_flags.has_local_override() {
-            old_geom.local_old(old, o_idx) == scene_rect
+            old_local == scene_rect
                 && !scene.store().has_node_tracks(n.id)
                 && (scene.store().active_len() == 0 || !scene.store().is_node_animating(n.id))
         } else {

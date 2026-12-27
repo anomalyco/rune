@@ -614,7 +614,8 @@ impl LayoutStore {
             &mut self.uniform_grids,
             &mut self.full_undo.uniform_grid_undo,
         );
-        let mut dirty_slots: Vec<u32> = Vec::new();
+        let mut dirty_slots = core::mem::take(&mut self.child_scratch);
+        dirty_slots.clear();
         for (s, style) in self.full_undo.style_undo.drain(..).rev() {
             let idx = s as usize;
             if idx < saved_meta_len {
@@ -639,22 +640,17 @@ impl LayoutStore {
                 dirty_slots.push(u.slot);
             }
         }
-        for (m, st) in self.meta.iter_mut().zip(&self.styles) {
-            m.clear_hidden_cleared();
-            m.set_style_flags(encode_style_flags(st.compute_style_flags()));
+        for &s in &dirty_slots { self.meta[s as usize].set_style_flags(encode_style_flags(self.styles[s as usize].compute_style_flags())); }
+        if self.hidden_cleared_count != 0 {
+            for m in &mut self.meta { m.clear_hidden_cleared(); }
+            self.hidden_cleared_count = 0;
         }
-        self.hidden_cleared_count = 0;
         for (child, prev_parent) in self.full_undo.parent_undo.drain(..).rev() {
             if (child as usize) < saved_meta_len {
                 self.parents[child as usize] = prev_parent;
             }
         }
-        for &(s, _) in self.prev_boxes.get_mut().iter() {
-            if (s as usize) < saved_meta_len {
-                dirty_slots.push(s);
-            }
-        }
-        for s in dirty_slots {
+        for s in dirty_slots.drain(..) {
             let mut cur = s as usize;
             if cur >= saved_meta_len {
                 continue;
@@ -677,6 +673,8 @@ impl LayoutStore {
                 p = self.parents[cur];
             }
         }
+        self.child_scratch = dirty_slots;
+        self.clear_prev_box_finals(saved_meta_len);
         self.restore_prev_boxes();
 
         core::mem::swap(&mut self.prev_mounted_bits, &mut self.mounted_bits);

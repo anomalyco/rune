@@ -3,7 +3,7 @@
 use core::cell::{Cell, Ref, RefCell};
 
 use super::slot::{BoxLayout, SlotId};
-use super::{CommitPhase, LayoutStore};
+use super::{CommitPhase, LayoutStore, UNMOUNTED};
 
 /// Maximum `prev_boxes` length scanned linearly before populating `PrevBoxIndex`.
 const PREV_BOX_LINEAR_MAX: usize = 16;
@@ -247,6 +247,47 @@ impl LayoutStore {
         self.prev_box_index.get_mut().reset();
         self.retired_boxes.get_mut().clear();
         *self.retired_boxes_sorted.get_mut() = true;
+    }
+
+    /// Drops `PerformLayout` (`final_entry`) caches for every slot in `prev_boxes` (and its
+    /// ancestors) while preserving warm `ComputeSize` measure entries for slots whose style,
+    /// children, and leaf hash did not change. When clearing `final_entry` leaves a slot empty,
+    /// ancestors above it are cleared in full so a later `mark_dirty_and_ancestors` cannot stop
+    /// early on an `AlreadyEmpty` barrier.
+    pub(super) fn clear_prev_box_finals(&mut self, limit: usize) {
+        let prev_len = self.prev_boxes.get_mut().len();
+        for i in 0..prev_len {
+            let mut cur = self.prev_boxes.get_mut()[i].0 as usize;
+            if cur >= limit {
+                continue;
+            }
+            if self.caches[cur].has_final() {
+                self.caches[cur].clear_final(&mut self.cache_overflow[cur], &mut self.cache_overflows);
+            }
+            let mut full = self.caches[cur].is_empty();
+            let mut p = self.parents[cur];
+            for _ in 0..limit {
+                if p == UNMOUNTED || (p as usize) >= limit {
+                    break;
+                }
+                let pi = p as usize;
+                if full {
+                    if matches!(
+                        self.caches[pi].clear(&mut self.cache_overflow[pi], &mut self.cache_overflows),
+                        crate::types::ClearState::AlreadyEmpty
+                    ) {
+                        break;
+                    }
+                } else if self.caches[pi].has_final() {
+                    self.caches[pi].clear_final(&mut self.cache_overflow[pi], &mut self.cache_overflows);
+                    full = self.caches[pi].is_empty();
+                } else {
+                    break;
+                }
+                cur = pi;
+                p = self.parents[cur];
+            }
+        }
     }
 
     /// Restores every slot overwritten since the last `clear_box_written` back to its saved
