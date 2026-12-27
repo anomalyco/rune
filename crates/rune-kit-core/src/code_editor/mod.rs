@@ -41,6 +41,9 @@ mod highlight_large_tests;
 mod hover_offset_tests;
 #[cfg(test)]
 mod multi_caret_tests;
+mod rooms;
+#[cfg(test)]
+mod rooms_tests;
 mod source;
 #[cfg(test)]
 mod parity_and_layout_tests;
@@ -54,7 +57,7 @@ mod view;
 use std::panic::Location;
 
 use rune::{
-    BoolHandler, CaretStyle, ClipboardContent, Color, EditLens, FieldMenuBuildHandler, FieldMenuContext,
+    BoolHandler, CaretStyle, ClipboardContent, Color, EditLens, El, FieldMenuBuildHandler, FieldMenuContext,
     FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPress, InputPressHandler, KeyEvent, KeyHandler,
     MultiCaretClick, PointerHandler, PointerPress, PopupMenu, TextEdit, Tx, TxHandler,
 };
@@ -144,6 +147,7 @@ pub struct CodeEditor {
     pub(super) field_menu_disabled: bool,
     pub(super) on_blur: Option<TxHandler>,
     pub(super) on_focus_change: Option<BoolHandler>,
+    pub(super) rooms: self::rooms::LineOverlays,
 }
 
 impl CodeEditor {
@@ -195,10 +199,41 @@ impl CodeEditor {
             field_menu_disabled: false,
             on_blur: None,
             on_focus_change: None,
+            rooms: self::rooms::LineOverlays::default(),
         }
     }
 
     impl_code_surface_builders!();
+
+    /// Leaves `height` logical points under a 0-based source line and shows `child` there.
+    ///
+    /// Multiple rooms under the same line stack top-to-bottom in call order. Rooms with a
+    /// non-positive or non-finite `height`, on a secure buffer, past the last source line, or
+    /// under a line hidden inside a collapsed fold are omitted.
+    pub fn line_room(mut self, line: usize, height: f32, child: El) -> Self {
+        self.rooms.rooms.push(self::rooms::LineRoom { line, height, child });
+        self
+    }
+
+    /// Shows `child` at the first visual row of a 0-based source line, pinned over the trailing
+    /// end of its line number without widening the gutter.
+    ///
+    /// Omitted when line numbers are hidden, on a secure buffer, past the last source line, or on
+    /// a line hidden inside a collapsed fold.
+    pub fn line_button(mut self, line: usize, child: El) -> Self {
+        self.rooms.buttons.push(self::rooms::LineButton { line, child });
+        self
+    }
+
+    /// Reports the 0-based source line under the pointer across line numbers, text, and trailing
+    /// blank space, or `None` when the pointer leaves the editor's lines.
+    ///
+    /// A pointer beside or over a [`Self::line_room`] counts as the line above it. Consecutive
+    /// moves on the same line are deduplicated. Skipped when disabled.
+    pub fn on_line_hover<S: 'static>(mut self, f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static) -> Self {
+        self.rooms.on_hover = Some(self::rooms::erase_line_hover(f));
+        self
+    }
 
     /// Selects full logical lines on primary gutter press and drag (`true` by default).
     ///
