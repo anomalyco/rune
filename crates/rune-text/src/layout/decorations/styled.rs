@@ -383,6 +383,7 @@ impl TextSystem {
         let multi = decorations.len() > 1;
         scratch::with_styled_scratch(|scratch| {
             let mut span_index: Option<StrikeSpanIndex> = None;
+            let mut ul_bounds: FxHashMap<usize, super::super::underline::UnderlineBounds> = FxHashMap::default();
             for deco in decorations {
                 let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
                 if raw_a >= raw_b {
@@ -425,8 +426,14 @@ impl TextSystem {
                         continue;
                     }
                     let Some(line) = layout.get(line_idx) else { continue };
+                    let (bx0, bx1) = if deco.decoration_line() == DecorationLine::Underline {
+                        let Some(t) = super::super::underline::trim_wrapped_cached(&mut ul_bounds, line_idx, &line, bb.x0, bb.x1) else { continue };
+                        t
+                    } else {
+                        (bb.x0, bb.x1)
+                    };
+                    let w = bx1 - bx0;
                     let m = line.metrics();
-                    let (bx0, bx1) = (bb.x0, bb.x1);
                     let rm = if use_cache {
                         scratch.lines.best(line_idx, &line, a, b, bx0, bx1)
                     } else {
@@ -444,10 +451,10 @@ impl TextSystem {
                     let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
                     let multi_frag = (bi > 0 && scratch.rects[bi - 1].1 == line_idx) || (bi + 1 < scratch.rects.len() && scratch.rects[bi + 1].1 == line_idx);
                     let text_range = multi_frag
-                        .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
+                        .then(|| line_fragment_byte_range(layout, &line, a, b, bb.x0, bb.x1))
                         .flatten()
                         .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
-                    emit_styled_box(deco, rm, Some(&line), origin[0] + bb.x0, w, color, scale, origin, byte, text_range, line_idx as u32, out);
+                    emit_styled_box(deco, rm, Some(&line), origin[0] + bx0, w, color, scale, origin, byte, text_range, line_idx as u32, out);
                 }
             }
         });

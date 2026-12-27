@@ -228,6 +228,9 @@ impl<'a> LineView<'a> {
     #[inline] pub fn hanging_advance(self) -> f32 { self.extra().map_or(0.0, |e| e.hanging_advance) }
     #[inline] pub fn line_height(self) -> f32 { self.extra().map_or(self.bottom() - self.top(), |e| e.line_height) }
     #[inline] pub fn break_reason(self) -> BreakReason { self.record().break_reason() }
+    #[inline] pub(crate) fn is_rtl(self) -> bool {
+        self.broken.shaped.paragraph_level_at_byte(self.record().byte_start).is_rtl()
+    }
 
     pub fn metrics(self) -> LineMetrics {
         let rec = self.record();
