@@ -14,8 +14,18 @@
 
 use std::collections::HashSet;
 
+mod brace;
 #[cfg(feature = "runtime")]
 mod decimal_offset;
+
+#[cfg(feature = "runtime")]
+use brace::BraceCache;
+#[cfg(any(feature = "codegen", test))]
+pub(crate) use brace::find_matching_brace;
+pub(crate) use brace::find_matching_branch_brace;
+#[cfg(feature = "runtime")]
+use brace::is_syntax_char;
+use brace::{parse_double_brace, skip_apostrophe};
 
 #[cfg(feature = "runtime")]
 use crate::Decimal;
@@ -251,6 +261,7 @@ fn eval_into(
     }
     let in_plural = plural_hash.is_some();
     let bytes = src.as_bytes();
+    let mut brace_cache = BraceCache::default();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -269,9 +280,19 @@ fn eval_into(
                     i = next;
                     continue;
                 }
-                if let Some(next) = eval_brace_block(src, i, formats, args, plural_hash, depth, out) {
+                if let Some(next) = eval_brace_block(
+                    src,
+                    i,
+                    formats,
+                    args,
+                    plural_hash,
+                    depth,
+                    &mut brace_cache,
+                    out,
+                ) {
                     i = next;
                 } else {
+                    brace_cache.arm();
                     out.push('{');
                     i += 1;
                 }
@@ -299,6 +320,7 @@ fn eval_brace_block(
     args: &[(&str, Arg<'_>)],
     plural_hash: Option<&str>,
     depth: usize,
+    brace_cache: &mut BraceCache,
     out: &mut String,
 ) -> Option<usize> {
     let bytes = src.as_bytes();
@@ -388,7 +410,7 @@ fn eval_brace_block(
         if selector.is_empty() { return None; }
         pos = skip_ws(bytes, pos);
         if bytes.get(pos) != Some(&b'{') { return None; }
-        let close = find_matching_branch_brace(src, pos, child_in_plural)?;
+        let close = brace_cache.find_branch(src, pos, child_in_plural)?;
         let body = &src[pos + 1..close];
         if let Some((exact, category, _)) = &plural_plan {
             if exact_body.is_none() && matches_exact(*exact, selector) { exact_body = Some(body); }
@@ -589,54 +611,6 @@ fn emit_simple_arg(name: &str, formats: &Formats, args: &[(&str, Arg<'_>)], out:
     }
 }
 
-/// Checks if `&src[open..]` is a Rune `{{name}}` placeholder (whitespace-trimmed identifier with no
-/// nested braces or commas).
-fn parse_double_brace(src: &str, open: usize) -> Option<(&str, usize)> {
-    let rest = src.get(open..)?;
-    if !rest.starts_with("{{") {
-        return None;
-    }
-    let inner_start = open + 2;
-    let rel_close = src[inner_start..].find('}')?;
-    let close = inner_start + rel_close;
-    if !src[close..].starts_with("}}") {
-        return None;
-    }
-    let inner = &src[inner_start..close];
-    if inner.contains('{') || inner.contains(',') {
-        return None;
-    }
-    let name = inner.trim();
-    (!name.is_empty()).then_some((name, close + 2))
-}
-
-fn is_syntax_char(byte: u8, in_plural: bool) -> bool {
-    matches!(byte, b'{' | b'}') || (in_plural && byte == b'#')
-}
-
-/// Advances past an ICU `DOUBLE_OPTIONAL` apostrophe sequence starting at `i` (without emitting).
-fn skip_apostrophe(src: &str, i: usize, in_plural: bool) -> usize {
-    let bytes = src.as_bytes();
-    match bytes.get(i + 1).copied() {
-        Some(b'\'') => i + 2,
-        Some(next) if is_syntax_char(next, in_plural) => {
-            let mut j = i + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'\'' {
-                    if bytes.get(j + 1) == Some(&b'\'') {
-                        j += 2;
-                    } else {
-                        return j + 1;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            bytes.len()
-        }
-        _ => i + 1,
-    }
-}
 
 /// Emits an ICU `DOUBLE_OPTIONAL` apostrophe sequence starting at `i` into `out` and returns the
 /// next byte index.
@@ -675,104 +649,6 @@ fn emit_apostrophe(src: &str, i: usize, in_plural: bool, out: &mut String) -> us
     }
 }
 
-#[derive(Clone, Copy)]
-enum BraceKind {
-    BranchBody { in_plural: bool },
-    Arg { child_in_plural: Option<bool> },
-}
-
-fn parse_block_header(src: &str, open_brace: usize) -> Option<(BlockKind, usize)> {
-    let bytes = src.as_bytes();
-    if bytes.get(open_brace) != Some(&b'{') || bytes.get(open_brace + 1) == Some(&b'{') {
-        return None;
-    }
-    let mut pos = skip_ws(bytes, open_brace + 1);
-    let arg_start = pos;
-    while pos < bytes.len()
-        && !bytes[pos].is_ascii_whitespace()
-        && !matches!(bytes[pos], b',' | b'{' | b'}')
-    {
-        pos += 1;
-    }
-    if pos == arg_start {
-        return None;
-    }
-    pos = skip_ws(bytes, pos);
-    if bytes.get(pos) != Some(&b',') {
-        return None;
-    }
-    pos = skip_ws(bytes, pos + 1);
-    let kind_start = pos;
-    while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
-        pos += 1;
-    }
-    let kind = BlockKind::parse(&src[kind_start..pos])?;
-    pos = skip_ws(bytes, pos);
-    (bytes.get(pos) == Some(&b',')).then_some((kind, pos + 1))
-}
-
-/// Finds the `}` matching an ICU block `{` at `open_brace`.
-#[cfg(any(feature = "codegen", test))]
-pub(crate) fn find_matching_brace(src: &str, open_brace: usize, in_plural: bool) -> Option<usize> {
-    let (start, child_in_plural) = match parse_block_header(src, open_brace) {
-        Some((kind, body_start)) => (body_start, Some(kind.is_plural_like() || in_plural)),
-        None => (open_brace.checked_add(1)?, None),
-    };
-    find_matching_brace_from(src, open_brace, start, BraceKind::Arg { child_in_plural })
-}
-
-/// Finds the `}` matching a branch-body `{` at `open`.
-pub(crate) fn find_matching_branch_brace(src: &str, open: usize, in_plural: bool) -> Option<usize> {
-    let start = open.checked_add(1)?;
-    find_matching_brace_from(src, open, start, BraceKind::BranchBody { in_plural })
-}
-
-fn find_matching_brace_from(
-    src: &str,
-    open_brace: usize,
-    start: usize,
-    initial: BraceKind,
-) -> Option<usize> {
-    let bytes = src.as_bytes();
-    if bytes.get(open_brace) != Some(&b'{') {
-        return None;
-    }
-    let mut stack = vec![initial];
-    let mut i = start;
-    while i < bytes.len() {
-        match (bytes[i], *stack.last()?) {
-            (b'\'', BraceKind::BranchBody { in_plural }) => i = skip_apostrophe(src, i, in_plural),
-            (b'{', BraceKind::BranchBody { in_plural }) => {
-                if let Some((_, next)) = parse_double_brace(src, i) {
-                    i = next;
-                } else if let Some((kind, body_start)) = parse_block_header(src, i) {
-                    let child = Some(kind.is_plural_like() || in_plural);
-                    stack.push(BraceKind::Arg { child_in_plural: child });
-                    i = body_start;
-                } else {
-                    stack.push(BraceKind::Arg { child_in_plural: None });
-                    i += 1;
-                }
-            }
-            (b'{', BraceKind::Arg { child_in_plural }) => {
-                stack.push(match child_in_plural {
-                    Some(in_plural) => BraceKind::BranchBody { in_plural },
-                    None => BraceKind::Arg { child_in_plural: None },
-                });
-                i += 1;
-            }
-            (b'}', _) => {
-                stack.pop();
-                if stack.is_empty() {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {

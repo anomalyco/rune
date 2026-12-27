@@ -481,3 +481,25 @@ fn large_offset_plural_and_decimal_ordinal_reduction() {
         assert_eq!(super::reduce_integral_decimal_for_ordinal(bad), None, "bad={bad:?}");
     }
 }
+
+#[test]
+fn unclosed_braces_do_not_rescan_quadratically() {
+    let mut tpl = "{".repeat(20_000);
+    tpl.push('}');
+    assert_eq!(crate::render(&tpl, &[]), tpl);
+    assert_eq!(crate::render("{{a} {{b}} {{}}{{c}}", &[("b", &"B"), ("c", &"C")]), "{{a} B {{}}C");
+
+    let fmt = LocaleFormats::new("en");
+    let unclosed = "{a,select,x{".repeat(4_000);
+    assert_eq!(fmt.format_icu(&unclosed, &[]), unclosed);
+
+    let with_tail = format!("{unclosed}{{name}}");
+    let expected = format!("{unclosed}Ada");
+    assert_eq!(fmt.format_icu(&with_tail, &[("name", Arg::Text("Ada"))]), expected);
+
+    let with_single_close = format!("{unclosed}}}");
+    assert_eq!(fmt.format_icu(&with_single_close, &[]), with_single_close);
+
+    let many_open = format!("{}}}", "{".repeat(20_000));
+    assert_eq!(fmt.format_icu(&many_open, &[]), many_open);
+}
