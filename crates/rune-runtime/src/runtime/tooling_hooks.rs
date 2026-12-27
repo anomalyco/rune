@@ -275,7 +275,31 @@ impl Drop for FirstView {
 ) {
     if let Some(hooks) = get() {
         (hooks.virtual_list_feature_disabled)(path, site, lazy);
+        return;
     }
+    warn_virtual_list_disabled_once(path, lazy);
+}
+
+/// One-time stderr warning when a virtualized container runs with `virtual-list` disabled in a
+/// release build or in a debug build where `RuntimeToolingHooks` was never registered (such as a
+/// standalone headless `Runtime::new` binary whose linker omitted `rune`'s ctor object).
+#[cold]
+#[inline(never)]
+#[doc(hidden)] pub fn warn_virtual_list_disabled_once(path: &str, lazy: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let effect = if lazy {
+        "builds no rows or items"
+    } else {
+        "is not windowed and mounts every row"
+    };
+    eprintln!(
+        "rune: virtual list {path:?} {effect} because the `virtual-list` feature is disabled; \
+         enable `virtual-list` on `rune` (turned off by `default-features = false`)"
+    );
 }
 
 #[cfg(debug_assertions)]
