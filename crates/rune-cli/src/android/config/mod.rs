@@ -211,10 +211,12 @@ pub fn resolve_android_config_with_env(
             strip.as_str()
         )));
     }
+    let compact = args.compact || merged.compact.unwrap_or(false);
     let cli_strip = args
         .strip
         .or_else(|| args.keep_debug_symbols.then_some(StripMode::None));
-    let strip = cli_strip.or(file_strip).unwrap_or_default();
+    let default_strip = if compact { StripMode::Symbols } else { StripMode::default() };
+    let strip = cli_strip.or(file_strip).unwrap_or(default_strip);
     let keep_debug_symbols = strip == StripMode::None;
     let compress_native_libs =
         args.compress_native_libs || args.compact || merged.compress_native_libs.unwrap_or(false);
