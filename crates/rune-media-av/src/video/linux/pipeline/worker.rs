@@ -118,7 +118,7 @@ impl WorkerRun {
             let _ret = pipe.playbin().set_state(GstState::Paused);
             self.applied_playing = false;
         }
-        let ok = pipe.playbin().seek(f64::from(seek.rate), secs_to_gst_ns(seek.at), seek.exact);
+        let ok = pipe.seek(f64::from(seek.rate), secs_to_gst_ns(seek.at), seek.exact);
         if ok {
             self.applied_rate = seek.rate;
             self.seeking = true;
@@ -239,7 +239,7 @@ impl WorkerRun {
         pipe.downgrade_dmabuf();
         self.dmabuf_disabled = true;
         if !self.applied_playing
-            && !pipe.playbin().seek(f64::from(self.applied_rate), pos_ns, true)
+            && !pipe.seek(f64::from(self.applied_rate), pos_ns, true)
         {
             return Err("GStreamer failed to renegotiate system-memory video frame".into());
         }
@@ -272,7 +272,7 @@ impl WorkerRun {
                             ReplacementPullQueue::Preroll => s.appsink_try_pull_preroll(t),
                         })
                     },
-                    |c, sample| match sample.unpack_frame(&c.1.import_formats, &c.1.dmabuf_lifecycle, &c.1.plane_pool)? {
+                    |c, sample| match sample.unpack_frame(&c.1.import_formats, &c.1.dmabuf_lifecycle, &c.1.plane_pool, c.1.last_exact_seek())? {
                         SampleUnpack::Frame { frame, caps, pts } => Ok(Some((frame, caps, pts))),
                         SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
                     },
@@ -670,7 +670,7 @@ pub(super) fn run_worker(
                 }
                 if want_playing && (want_rate - run.applied_rate).abs() > 1e-4 {
                     let pos_ns = p.playbin().query_position_ns().unwrap_or(0);
-                    if p.playbin().seek(f64::from(want_rate), pos_ns, true) {
+                    if p.seek(f64::from(want_rate), pos_ns, true) {
                         run.applied_rate = want_rate;
                     }
                 }
@@ -707,7 +707,7 @@ pub(super) fn run_worker(
                 ReplacementPullQueue::Preroll => s.appsink_try_pull_preroll(POLL_NS),
             });
             if let Some(sample) = sample {
-                match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle, &p.plane_pool) {
+                match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle, &p.plane_pool, p.last_exact_seek()) {
                     Ok(SampleUnpack::Frame { frame, caps, pts }) => {
                         let prev_caps = run.video_caps;
                         let caps_changed = prev_caps != Some(caps);

@@ -81,6 +81,8 @@ pub(super) struct GstPipeline {
     pub(super) used_playbin3: bool,
     pub(super) dmabuf_lifecycle: Arc<DmabufLifecycle<GstSampleRef>>,
     pub(super) plane_pool: PlaneBufferPool,
+    /// Target of the last successful accurate seek in nanoseconds, or `GST_CLOCK_TIME_NONE`.
+    last_exact_seek_ns: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for GstPipeline {
@@ -90,6 +92,22 @@ impl Drop for GstPipeline {
 }
 
 impl GstPipeline {
+    /// Performs a flushing seek on `playbin` and records the target when `exact` succeeds so
+    /// segment-clipped CFR buffers can recover their unclipped frame start timestamp.
+    pub(super) fn seek(&self, rate: f64, at_ns: i64, exact: bool) -> bool {
+        let ok = self.playbin().seek(rate, at_ns, exact);
+        if ok {
+            let stored = if exact { at_ns.max(0) as u64 } else { super::state::GST_CLOCK_TIME_NONE };
+            self.last_exact_seek_ns.store(stored, std::sync::atomic::Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// Returns the target of the last successful accurate seek in seconds, if any.
+    pub(super) fn last_exact_seek(&self) -> Option<f64> {
+        super::state::gst_ns_to_secs(self.last_exact_seek_ns.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     pub(super) fn playbin(&self) -> &GstElementRef {
         self.playbin.as_ref().expect("GstPipeline used after teardown")
     }
@@ -324,6 +342,7 @@ impl GstPipeline {
             used_playbin3,
             dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),
             plane_pool: PlaneBufferPool::new(),
+            last_exact_seek_ns: std::sync::atomic::AtomicU64::new(super::state::GST_CLOCK_TIME_NONE),
         })
     }
 

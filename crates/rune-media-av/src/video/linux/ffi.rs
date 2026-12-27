@@ -8,6 +8,8 @@
 
 mod dmabuf;
 mod element;
+#[cfg(test)]
+mod seek_pts_tests;
 
 pub(crate) use element::GstElementRef;
 
@@ -235,6 +237,41 @@ enum ParsedSampleCaps {
     DowngradeDmabufAndSkip,
 }
 
+/// Tolerance matching a clipped GStreamer buffer's `pts` to the requested accurate-seek target,
+/// covering nanosecond and container-timescale rounding.
+const SEEK_CLIP_MATCH_TOLERANCE_SECS: f64 = 1e-3;
+
+/// Recovers a constant-frame-rate video frame's unclipped start timestamp after a GStreamer
+/// `GST_SEEK_FLAG_ACCURATE` seek.
+///
+/// GStreamer clips the first buffer crossing the seek segment start so `pts` advances to the seek
+/// target and `duration` shrinks to preserve the frame's true end (`pts + duration`). When a
+/// buffer matches `seek_target` and has a strictly shorter positive duration than the negotiated
+/// nominal `frame_duration`, the frame's own start is `(pts + duration) - frame_duration`, clamped
+/// to `>= 0.0`. Variable-frame-rate streams (`frame_duration == None`), unclipped buffers, and
+/// buffers away from `seek_target` are returned unchanged.
+pub(super) fn unclip_seek_pts(
+    pts: Option<f64>,
+    duration: Option<f64>,
+    frame_duration: Option<f64>,
+    seek_target: Option<f64>,
+) -> Option<f64> {
+    let pts = pts?;
+    let (Some(dur), Some(step), Some(target)) = (duration, frame_duration, seek_target) else {
+        return Some(pts);
+    };
+    if !pts.is_finite() || !dur.is_finite() || !step.is_finite() || !target.is_finite() {
+        return Some(pts);
+    }
+    if dur <= 0.0 || step <= 0.0 || dur >= step - 1e-6 {
+        return Some(pts);
+    }
+    if (pts - target).abs() > SEEK_CLIP_MATCH_TOLERANCE_SECS {
+        return Some(pts);
+    }
+    Some(((pts + dur) - step).max(0.0))
+}
+
 impl GstSampleRef {
     /// Extracts the decoded video frame as a zero-copy `Dmabuf` when the sample carries valid
     /// dmabuf planes matching `allowed_formats`, retaining `self` inside `Dmabuf::on_read` via
@@ -248,6 +285,7 @@ impl GstSampleRef {
         allowed_formats: &[(u32, u64)],
         lifecycle: &Arc<DmabufLifecycle<Self>>,
         plane_pool: &PlaneBufferPool,
+        seek_target: Option<f64>,
     ) -> Result<SampleUnpack, String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
         let ParsedSampleCaps::Ready { caps, drm, has_dmabuf, format_name } =
@@ -256,7 +294,11 @@ impl GstSampleRef {
             return Ok(SampleUnpack::DowngradeDmabufAndSkip);
         };
         // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
-        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+        let (raw_pts, raw_dur) = unsafe {
+            let buf = &*buf_ptr.cast::<GstBuffer>();
+            (buf.pts, buf.duration)
+        };
+        let pts = unclip_seek_pts(gst_ns_to_secs(raw_pts), gst_ns_to_secs(raw_dur), caps.frame_duration, seek_target);
 
         if let Some(drm) = drm
             && !allowed_formats.is_empty()
@@ -281,13 +323,17 @@ impl GstSampleRef {
 
     /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
     /// `StillDecoder`.
-    pub(super) fn unpack(&self) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
+    pub(super) fn unpack(&self, seek_target: Option<f64>) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
         let ParsedSampleCaps::Ready { caps, .. } = parse_caps(self.api, caps_ptr)? else {
             return Err("unexpected DMA_DRM caps on headless CPU decoder".into());
         };
         // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
-        let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
+        let (raw_pts, raw_dur) = unsafe {
+            let buf = &*buf_ptr.cast::<GstBuffer>();
+            (buf.pts, buf.duration)
+        };
+        let pts = unclip_seek_pts(gst_ns_to_secs(raw_pts), gst_ns_to_secs(raw_dur), caps.frame_duration, seek_target);
         let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
         Ok((frame, caps, pts))
     }

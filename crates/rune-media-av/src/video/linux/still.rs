@@ -109,7 +109,7 @@ impl StillDecoder {
         let sample = sink
             .appsink_try_pull_preroll(GST_SECOND)
             .ok_or_else(|| "GStreamer did not produce a preroll video frame".to_owned())?;
-        let (frame, caps, pts) = sample.unpack()?;
+        let (frame, caps, pts) = sample.unpack(None)?;
         let meta = Meta {
             duration,
             size: Some((caps.width, caps.height)),
@@ -129,7 +129,7 @@ impl StillDecoder {
         let shows = |t: f64| t <= at + 1e-6;
         let reads_on = self.current.as_ref().is_some_and(|(t, _)| shows(*t) && at - *t < 1.0);
         if !reads_on {
-            if !self.pipe.playbin().seek(1.0, secs_to_gst_ns(at), true) {
+            if !self.pipe.seek(1.0, secs_to_gst_ns(at), true) {
                 return Err("GStreamer seek failed".into());
             }
             self.wait_async_done()?;
@@ -150,7 +150,7 @@ impl StillDecoder {
             && let Some(sink) = &self.pipe.appsink
             && let Some(sample) = sink.appsink_try_pull_preroll(GST_SECOND)
         {
-            let (frame, _, pts) = sample.unpack()?;
+            let (frame, _, pts) = sample.unpack(self.pipe.last_exact_seek())?;
             self.current = Some((sanitize_time(pts.unwrap_or(at)), frame));
         }
         if self.current.as_ref().is_some_and(|(t, _)| shows(*t)) {
@@ -198,7 +198,7 @@ impl StillDecoder {
             let Some(sample) = sink.appsink_try_pull_sample(250_000_000) else {
                 break;
             };
-            let (frame, _, pts) = sample.unpack()?;
+            let (frame, _, pts) = sample.unpack(self.pipe.last_exact_seek())?;
             let t = sanitize_time(pts.unwrap_or(max_time));
             if !shows(t) && self.current.is_some() {
                 self.next = Some((t, frame));
