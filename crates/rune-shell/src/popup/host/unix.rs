@@ -96,6 +96,18 @@ impl PopupBackend for UnixDesktopBackend {
         self.active.as_mut().attach_parent(parent);
     }
 
+    fn attach_overlay(&mut self, overlay: std::sync::Arc<rune_host::overlay::SharedCore>) {
+        if matches!(self.active, UnixActiveBackend::X11(_)) {
+            self.active.as_mut().shutdown();
+            let mut wl = WaylandBackend::new(self.host_id);
+            if let Some(waker) = self.custom_waker.clone() {
+                wl.set_waker(None, Some(waker));
+            }
+            self.active = UnixActiveBackend::Wayland(wl);
+        }
+        self.active.as_mut().attach_overlay(overlay);
+    }
+
     fn release_serial_guard(&mut self) {
         self.active.as_mut().release_serial_guard();
     }

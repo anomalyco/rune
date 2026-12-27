@@ -286,6 +286,25 @@ impl PopupHost {
         self.parent = Some(parent);
     }
 
+    /// Binds (or rebinds) this host to a parent [`OverlayHandle`](rune_host::overlay::OverlayHandle)
+    /// (such as a Wayland `zwlr_layer_surface_v1` panel or bar), dismissing any popups belonging to
+    /// an earlier parent surface and invalidating stale input serials.
+    pub fn bind_overlay<T: 'static>(&mut self, parent: &rune_host::overlay::OverlayHandle<T>) {
+        if self.has_live_popups() {
+            self.dismiss_all(PopupDismissReason::ParentClosed);
+        }
+        self.serials.invalidate_all();
+        self.parent = None;
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(snap) = *crate::sync::lock_unpoisoned(&parent.shared.core.wayland_layer_popup) {
+            self.scale_factor = sanitize_scale_factor(snap.scale);
+        }
+        self.backend.as_mut().attach_overlay(std::sync::Arc::clone(&parent.shared.core));
+        if let Some(baseline) = self.backend.as_ref().peek_input_serial(None) {
+            self.last_observed_wire_serial = Some(baseline);
+        }
+    }
+
     /// Installs a custom UI-thread wake callback invoked whenever new backend popup events arrive
     /// during `ControlFlow::Wait`. When unset, the bound [`WindowHandle`] wakes its app directly.
     pub fn set_waker(&mut self, waker: impl Fn() + 'static) {

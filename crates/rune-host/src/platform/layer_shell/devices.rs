@@ -77,6 +77,7 @@ impl State {
                             self.reset_compose();
                             self.input.push(Input::Move(x, y));
                             self.input_serial_seat = Some(seat);
+                            self.last_press = Some((seat, serial, 0));
                         }
                         self.input_serial.step(activation_machine::InputEvent::PointerButton {
                             serial,
@@ -161,6 +162,7 @@ impl State {
                 self.record_overlay_pointer(x, y);
                 self.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
                 self.input_serial_seat = Some(seat);
+                self.last_press = Some((seat, serial, 1));
                 self.dnd.record_touch_down(serial, true);
                 self.apply_touch(seat, touch::Event::Down { id, x, y });
             }
@@ -292,6 +294,7 @@ impl State {
                             pressed: true,
                         });
                         self.input_serial_seat = Some(seat);
+                        self.last_press = Some((seat, serial, 2));
                         let emitted = self.emit_key(seat, key, true, false);
                         let kb = self.keyboards.entry(seat).or_default();
                         kb.seeded_entered.retain(|&(k, _, _)| k != key);
@@ -357,6 +360,9 @@ impl State {
                 if self.input_serial_seat == Some(seat) {
                     self.input_serial.step(activation_machine::InputEvent::Reset);
                     self.input_serial_seat = None;
+                }
+                if self.last_press.is_some_and(|(s, _, _)| s == seat) {
+                    self.last_press = None;
                 }
                 if !remaining_keyboard {
                     self.stop_surface_repeats();

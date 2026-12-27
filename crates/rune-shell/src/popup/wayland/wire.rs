@@ -368,6 +368,60 @@ thread_local! {
                 passive,
                 shadow_insets,
             },
+            None,
+            parent_surface_id,
+            SurfaceMode::Wgpu,
+        )
+    }
+}
+
+/// Opens a Wayland `xdg_popup` parented to a live `zwlr_layer_surface_v1` via
+/// `xdg_surface.get_popup(None, ...)` followed by `zwlr_layer_surface_v1.get_popup`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[doc(hidden)] pub fn open_for_layer_surface(
+    key: WirePopupKey,
+    parent: rune_host::platform::layer_shell::role::LayerPopupParent,
+    parent_popup: Option<PopupId>,
+    placement: &PopupPlacement,
+    scale_factor: f32,
+    grab: Option<WireGrabRequest>,
+    passive: bool,
+    shadow_insets: f32,
+) -> Result<OpenWireResult, PopupFallbackReason> {
+    verify_display_thread(parent.display_ptr, true)?;
+    if !surface::has_live_gpu() {
+        return Err(PopupFallbackReason::NoSurfaceRenderer);
+    }
+    let display_nn = NonNull::new(std::ptr::with_exposed_provenance_mut::<c_void>(parent.display_ptr))
+        .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_nn));
+    let (parent_layer_surface, parent_geometry, parent_surface_id) = if parent_popup.is_none() {
+        let layer_nn = NonNull::new(std::ptr::with_exposed_provenance_mut::<c_void>(parent.layer_surface_ptr))
+            .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let geom = ParentGeometry::zero_origin(parent.logical_size.0, parent.logical_size.1);
+        (Some(layer_nn), Some(geom), Some(parent.surface_id))
+    } else {
+        (None, None, None)
+    };
+    // SAFETY: `verify_display_thread` confirmed this thread owns `display`'s `wl_display`, and
+    // `LayerSurface::drop` clears the published `LayerPopupParent` slot and calls
+    // `destroy_for_parent_surface` on this same UI thread before destroying the
+    // `zwlr_layer_surface_v1` or `wl_surface`.
+    unsafe {
+        open_raw_inner(
+            display,
+            RawOpenParams {
+                key,
+                parent_xdg_surface: None,
+                parent_geometry,
+                parent_popup,
+                placement,
+                scale_factor,
+                grab,
+                passive,
+                shadow_insets,
+            },
+            parent_layer_surface,
             parent_surface_id,
             SurfaceMode::Wgpu,
         )
@@ -383,6 +437,7 @@ thread_local! {
 #[doc(hidden)] pub unsafe fn open_raw_inner(
     display: RawDisplayHandle,
     req: RawOpenParams<'_>,
+    parent_layer_surface: Option<NonNull<c_void>>,
     parent_surface_id: Option<u32>,
     surface_mode: SurfaceMode,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
@@ -405,7 +460,7 @@ thread_local! {
             ),
             // SAFETY: guaranteed by `open_raw_inner` caller contract.
             DisplaySlot::Live(controller) => unsafe {
-                controller.open_popup(req, parent_surface_id, surface_mode)
+                controller.open_popup(req, parent_layer_surface, parent_surface_id, surface_mode)
             },
         }
     });
@@ -424,7 +479,7 @@ thread_local! {
     req: RawOpenParams<'_>,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     // SAFETY: forwarded from caller.
-    unsafe { open_raw_inner(display, req, None, SurfaceMode::NoneForWireTest) }
+    unsafe { open_raw_inner(display, req, None, None, SurfaceMode::NoneForWireTest) }
 }
 
 /// Test-only raw socket entry point with an injected spy [`PopupSurfaceFactory`].
@@ -439,7 +494,7 @@ thread_local! {
     factory: PopupSurfaceFactory,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     // SAFETY: forwarded from caller.
-    unsafe { open_raw_inner(display, req, None, SurfaceMode::Factory(factory)) }
+    unsafe { open_raw_inner(display, req, None, None, SurfaceMode::Factory(factory)) }
 }
 
 #[doc(hidden)] pub fn commit_configured(
