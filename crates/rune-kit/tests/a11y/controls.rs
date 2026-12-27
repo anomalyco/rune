@@ -512,7 +512,7 @@ fn fields_name_their_editor_and_describe_their_help_and_errors() {
     let search = node(node(&tree, "search"), "input");
     assert_eq!(said(search), ("text-input", "Search files"), "the placeholder names an unlabelled field");
     assert!(can(search, "set-value") && can(search, "focus"));
-    assert_eq!(said(node(&tree, "action")), ("button", "Clear"));
+    assert!(find(node(&tree, "search"), "action").is_none(), "empty field hides its clear button");
     let email = node(node(&tree, "email"), "input");
     assert_eq!((said(email), email["placeholder"].as_str()), (("text-input", "Email"), Some("you@example.com")));
     assert!(has(email, "disabled") && !can(email, "set-value"));
@@ -527,7 +527,9 @@ fn fields_name_their_editor_and_describe_their_help_and_errors() {
     assert!(rt.accessibility_action("input", Action::SetValue, Some(rune::a11y::ActionData::Value("Ada".into()))));
     settle(&mut rt);
     assert_eq!(rt.state.edit.text, "Ada");
-    assert_eq!(node(node(&rt.accessibility_json(), "search"), "input")["value"], "Ada");
+    let filled = rt.accessibility_json();
+    assert_eq!(node(node(&filled, "search"), "input")["value"], "Ada");
+    assert_eq!(said(node(node(&filled, "search"), "action")), ("button", "Clear"));
 }
 
 #[test]

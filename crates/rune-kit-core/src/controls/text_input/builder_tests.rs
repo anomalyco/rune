@@ -426,6 +426,14 @@ fn text_input_clear_button_label_and_tooltip() {
     assert_eq!(copy.label.as_deref(), Some("Copy"), "clear_button_label does not affect copy_button");
     assert_eq!(copy.help, None);
 
+    // Clearing the field's text hides its clear button; non-empty text brings it back.
+    rt.update(|s, tx| { s.default_clear.replace_text(""); tx.instant(); });
+    rt.frame(0.0);
+    assert!(!rt.elements().iter().any(|e| e.path.ends_with("def/action")), "empty field hides clear button");
+    rt.update(|s, tx| { s.default_clear.replace_text("a"); tx.instant(); });
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|e| e.path.ends_with("def/action")), "non-empty field shows clear button");
+
     // Accessibility tree names the custom button without duplicating help as description.
     let tree = rt.accessibility_json();
     let custom_node = find_a11y(find_a11y(&tree, "custom").unwrap(), "action").unwrap();

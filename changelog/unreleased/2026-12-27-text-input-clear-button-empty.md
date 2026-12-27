@@ -1,0 +1,1 @@
+- **`rune-kit-core`: hide `TextInput::clear_button()` when empty (#11211).** Render the clear action button only when the field has non-empty text or active IME preedit.
