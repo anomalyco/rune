@@ -14,6 +14,19 @@ use super::*;
 #[doc(hidden)] pub struct ClaimAxis {
     #[doc(hidden)] pub node: NodeId,
     #[doc(hidden)] pub threshold: f32,
+    #[doc(hidden)] pub ratio: f32,
+}
+
+#[inline]
+pub(crate) fn meets_claim_ratio(dx: f32, dy: f32, horizontal: bool, ratio: f32) -> bool {
+    let (major, minor) = if horizontal { (dx.abs(), dy.abs()) } else { (dy.abs(), dx.abs()) };
+    if ratio <= 1.0 {
+        major > minor
+    } else if !ratio.is_finite() {
+        false
+    } else {
+        major >= ratio * minor
+    }
 }
 
 /// Undecided claiming ancestors discovered on the first displaced pointer move of a press.
@@ -72,7 +85,7 @@ use super::*;
             let ax = dx.abs();
             let ay = dy.abs();
             if let Some(h) = c.horizontal {
-                if ax > h.threshold && ax > ay {
+                if ax > h.threshold && meets_claim_ratio(dx, dy, true, h.ratio) {
                     *state = DragClaim::Settled;
                     return Effects::one(ClaimEffect::Claim { node: h.node, horizontal: true });
                 }
@@ -81,7 +94,7 @@ use super::*;
                 }
             }
             if let Some(v) = c.vertical {
-                if ay > v.threshold && ay > ax {
+                if ay > v.threshold && meets_claim_ratio(dx, dy, false, v.ratio) {
                     *state = DragClaim::Settled;
                     return Effects::one(ClaimEffect::Claim { node: v.node, horizontal: false });
                 }
@@ -191,7 +204,8 @@ impl RuntimeCore {
                         .handlers
                         .drag_threshold
                         .unwrap_or(crate::drag_out::DRAG_THRESHOLD);
-                    *slot = Some(ClaimAxis { node: self.tree.node(a).id, threshold });
+                    let ratio = self.tree.node(a).handlers.claims_drag_axis_ratio.unwrap_or(1.0);
+                    *slot = Some(ClaimAxis { node: self.tree.node(a).id, threshold, ratio });
                 }
                 if only_axis.is_some() || (candidates.horizontal.is_some() && candidates.vertical.is_some()) {
                     break;
@@ -217,16 +231,22 @@ impl RuntimeCore {
         &self,
         horizontal: bool,
         same_axis_scroll: Option<NodeId>,
+        delta: (f32, f32),
     ) -> Option<bool> {
         let axis = self.press_drag_axis()?;
         if axis == horizontal
-            && self.press_drag_source().is_some_and(|(h, app_drag)| {
-                !app_drag && h.claims_drag_axis == Some(horizontal)
-            })
-            && let Some(held_idx) = self.pointer.press.path().and_then(|p| self.live_index(p))
-            && self.encloses_scroll(held_idx, same_axis_scroll)
+            && let Some((h, app_drag)) = self.press_drag_source()
+            && !app_drag
+            && h.claims_drag_axis == Some(horizontal)
         {
-            return Some(!horizontal);
+            let fails_ratio = h.claims_drag_axis_ratio
+                .is_some_and(|r| !meets_claim_ratio(delta.0, delta.1, horizontal, r));
+            let encloses = self.pointer.press.path()
+                .and_then(|p| self.live_index(p))
+                .is_some_and(|held_idx| self.encloses_scroll(held_idx, same_axis_scroll));
+            if fails_ratio || encloses {
+                return Some(!horizontal);
+            }
         }
         Some(axis)
     }
@@ -277,6 +297,7 @@ impl RuntimeCore {
         start: usize,
         horizontal: bool,
         same_axis_scroll: Option<NodeId>,
+        delta: (f32, f32),
     ) -> Option<NodeId> {
         let mut p = self.tree.node(start).parent();
         while let Some(a) = p {
@@ -288,8 +309,14 @@ impl RuntimeCore {
                 && ah.claims_drag_axis == Some(horizontal)
                 && ah.touch_drag_axis.is_none_or(|t| t == horizontal)
             {
-                return (!self.encloses_scroll(a, same_axis_scroll))
-                    .then_some(self.tree.node(a).id);
+                if self.encloses_scroll(a, same_axis_scroll) {
+                    return None;
+                }
+                if ah.claims_drag_axis_ratio
+                    .is_none_or(|r| meets_claim_ratio(delta.0, delta.1, horizontal, r))
+                {
+                    return Some(self.tree.node(a).id);
+                }
             }
             p = self.tree.node(a).parent();
         }
@@ -304,6 +331,7 @@ impl RuntimeCore {
         &self,
         horizontal: bool,
         same_axis_scroll: Option<NodeId>,
+        delta: (f32, f32),
     ) -> Option<NodeId> {
         let held = self.pointer.press.held()?;
         if held.button != crate::PointerButton::Primary
@@ -323,7 +351,7 @@ impl RuntimeCore {
         {
             return None;
         }
-        self.claiming_ancestor(i, horizontal, same_axis_scroll)
+        self.claiming_ancestor(i, horizontal, same_axis_scroll, delta)
     }
 
     /// Like [`Self::touch_drag_claim`] for a `Mode::Caught` touch where `press_down` was skipped:
@@ -334,6 +362,7 @@ impl RuntimeCore {
         origin: (f32, f32),
         horizontal: bool,
         same_axis_scroll: Option<NodeId>,
+        delta: (f32, f32),
     ) -> Option<NodeId> {
         let start = match (self.primary_target(origin.0, origin.1), self.chain_start(origin.0, origin.1)) {
             (Some(ti), Some(cs)) if ti != cs && self.node_holds(ti, cs) => {
@@ -347,7 +376,7 @@ impl RuntimeCore {
                     if self.is_reclaimable_claims_ancestor(ti) && tn_axis == Some(horizontal) {
                         cs
                     } else if tn_axis == Some(!horizontal) {
-                        return self.claiming_ancestor(ti, horizontal, same_axis_scroll);
+                        return self.claiming_ancestor(ti, horizontal, same_axis_scroll, delta);
                     } else {
                         return None;
                     }
@@ -363,7 +392,7 @@ impl RuntimeCore {
         if self.drags_out(n) || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some() {
             return None;
         }
-        self.claiming_ancestor(start, horizontal, same_axis_scroll)
+        self.claiming_ancestor(start, horizontal, same_axis_scroll, delta)
     }
 
     /// Queues one cancelled `Phase::Up` for an active descendant `on_drag` without dropping the

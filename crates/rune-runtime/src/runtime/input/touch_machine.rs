@@ -614,9 +614,9 @@ fn step_single_move(
             f.mode = Mode::Drag;
         } else if res.press_drags {
             effects.push(TouchEffect::CancelDrag);
-            let pan = if horizontal_bias { res.across.map(|id| (id, true)) } else { scroll.map(|id| (id, false)) };
+            let pan = if horizontal_bias { res.across.map(|id| (id, true)).or_else(|| (dy != 0.0).then_some(scroll).flatten().map(|id| (id, false))) } else { scroll.map(|id| (id, false)) };
             if let Some((id, horizontal)) = pan {
-                effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal: horizontal_bias, vertical: scroll });
+                effects.push(TouchEffect::BeginPan { origin: f.origin, horizontal, vertical: scroll });
                 f.mode = Mode::Pan { scroll: id, horizontal, origin: PanOrigin::Pressed };
             } else {
                 effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });

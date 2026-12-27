@@ -97,6 +97,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
+        claims_drag_axis_ratio,
         edge_drags,
         long_press,
         system_context_menu,
@@ -190,6 +191,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
+        && a.claims_drag_axis_ratio.map(f32::to_bits) == claims_drag_axis_ratio.map(f32::to_bits)
         && match (&a.edge_drags, edge_drags) {
             (None, None) => true,
             (Some(ea), Some(eb)) => ea.same(eb),

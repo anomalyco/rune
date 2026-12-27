@@ -263,6 +263,8 @@ impl DerefMut for HandlersMid {
     pub touch_drag_axis: Option<bool>,
     /// `El::claims_drag_axis`: `Some(true)` claims horizontal drags from descendants, `Some(false)` vertical.
     pub claims_drag_axis: Option<bool>,
+    /// `El::claims_drag_axis_ratio`: minimum `|major| / |minor|` ratio for `claims_drag_axis` (`None` = `1.0`).
+    pub claims_drag_axis_ratio: Option<f32>,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` / `El::long_press_pointer_kinds` (boxed so elements without one pay 8 bytes).
@@ -741,7 +743,7 @@ impl Empty for HandlersRare {
         click_slop: None,
         touch_at_once: false,
         touch_drag_axis: None,
-        claims_drag_axis: None,
+        claims_drag_axis: None, claims_drag_axis_ratio: None,
         edge_drags: None,
         long_press: None,
         system_context_menu: None,
@@ -794,11 +796,9 @@ impl Empty for HandlersRare {
     const RECYCLES: bool = true;
     fn alloc_cold_rc() -> Rc<Self> { pop_cold_rc(&HANDLERS_RARE_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone())) }
     fn recycle_cold_rc(rc: Rc<Self>) { recycle_handler_tier(rc, &HANDLERS_RARE_POOL, MAX_HANDLERS_RARE_POOL_LEN, clear_handlers_rare_pool, trim_handlers_rare_pool); }
-    #[cold]
-    #[inline(never)]
+    #[cold] #[inline(never)]
     fn drop_cold_rc(rc: Rc<Self>) { if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 { Self::recycle_cold_rc(rc); } }
-    #[cold]
-    #[inline(never)]
+    #[cold] #[inline(never)]
     fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self { Rc::make_mut(rc) }
 }
 
