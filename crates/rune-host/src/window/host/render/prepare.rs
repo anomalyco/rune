@@ -274,14 +274,18 @@ fn arm_window_part_damage(
             let swap = l.swap_generation();
             let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
             let fade_stops = rt.fade_stops();
+            let scrolling = rt.scrolling();
+            let scroll_motion = scrolling
+                || rt.web_scroll_damage_active()
+                || spatial_hints.is_some_and(|h| h.scroll_blit.is_some());
             let allow_scroll = crate::render::damage_supports_scroll_blit(
                 l.config.usage,
                 gpu.backend(),
                 renderer.supports_first_instance(),
                 renderer.format(),
             ) && !compositor_active
-                && crate::render::scroll_blit_fits(size, l.config.format);
-            let scrolling = rt.scrolling();
+                && crate::render::scroll_blit_fits(size, l.config.format)
+                && scroll_motion;
             let suppressed_unfocused = renderer.core.is_damage_suppressed_unfocused();
             #[cfg(not(target_arch = "wasm32"))]
             let allow_unfocused_quiet_blit = UnfocusedQuietBlitProbe {

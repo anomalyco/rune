@@ -530,7 +530,11 @@ fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &
         for i in offset..chunk_end {
             if bytemuck::bytes_of(&old[i]) != bytemuck::bytes_of(&new[i]) {
                 if s.diffs.len() >= FAST_DIFF_MAX {
-                    return FastDiffOutcome::DelegateGeneral;
+                    return if proves_many_added_bloom(old, new) {
+                        FastDiffOutcome::BulkShifted
+                    } else {
+                        FastDiffOutcome::DelegateGeneral
+                    };
                 }
                 if matches!(old[i].kind(), Some(Kind::Layer | Kind::LayerEnd))
                     || matches!(new[i].kind(), Some(Kind::Layer | Kind::LayerEnd))
