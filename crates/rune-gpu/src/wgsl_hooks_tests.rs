@@ -235,7 +235,7 @@ fn vulkan_custom_hook_compiles_non_builtin_wgsl_with_overrides() {
     assert_eq!(resp.words.first().copied(), Some(SPIRV_MAGIC));
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn compile_to_hlsl_with_bindings_seeds_options() {
     use crate::dx12::shader::RootSignatureBindings;
@@ -274,7 +274,7 @@ fn fs() -> @location(0) vec4<f32> {
     assert_eq!(&bytes[..4], b"DXBC");
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn dx12_warp_matrix_execution_matches_cpu_reference() {
     use crate::dx12::{
@@ -642,7 +642,7 @@ fn cs_main() {
         assert!((g - e).abs() < 1e-5, "arr slot {idx}: got {g}, expected {e}");
     }
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn dx12_warp_draw_first_vertex_and_first_instance_offsets() {
     use std::borrow::Cow;

@@ -6,7 +6,13 @@ license.workspace = true
 description = "Direct GPU backends (Metal, DX12, Vulkan, WebGPU, Noop), adapter selection, and pure-data WGSL compiler hook table for Rune."
 
 [features]
-default = ["effects-shaders", "metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler"]
+default = ["dx12-backend", "effects-shaders", "metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler"]
+# Windows: Rune's direct native DX12 backend and precompiled `.dxbc` shader archives. Enabled by
+# `default`; `default-features = false` leaves it off so library crates stay backend-neutral and
+# strictly CPU-rendered Windows apps (with `cpu-boot`) omit DX12 and `.dxbc` bytecode. Windows GPU
+# apps using `default-features = false` must enable `dx12-backend` (or `direct-dx12`). No effect on
+# other platforms.
+dx12-backend = []
 # macOS and iOS: Rune's direct native Metal backend. Enabled by `default`; `default-features = false`
 # leaves it off so library crates stay backend-neutral, so Apple GPU apps must enable `metal-backend`
 # (there is no `wgpu` fallback after retiring `wgpu`, `wgpu-hal`, and `naga`; `wgpu-metal-fallback`
@@ -46,7 +52,7 @@ test-gpu-noop = []
 test-shader-archives = []
 # Deprecated no-op compatibility aliases kept so existing manifests and CI commands continue to build
 # cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
-direct-dx12 = []
+direct-dx12 = ["dx12-backend"]
 direct-vulkan = []
 direct-webgpu = []
 gles = []

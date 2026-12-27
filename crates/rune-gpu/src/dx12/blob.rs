@@ -25,7 +25,7 @@ pub(crate) unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] 
 /// `blob` must be a valid `ID3DBlob` COM object whose `GetBufferPointer()` exposes
 /// `GetBufferSize()` readable, initialized bytes for the duration of `&blob` whenever
 /// both are non-zero and non-null.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[inline]
 pub(crate) unsafe fn blob_bytes(blob: &crate::win_com::ID3DBlob) -> &[u8] {
     // SAFETY: `blob` is a live `ID3DBlob` COM interface; `raw_blob_bytes` returns `&[]` for

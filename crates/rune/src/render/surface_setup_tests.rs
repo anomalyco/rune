@@ -417,7 +417,7 @@ fn failed_adapter_picks_invoke_diagnostic_hook_outside_gpu_init_lock() {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[test]
 fn windows_dx12_instances_do_not_require_gpu_init_lock() {
     // Holding `GPU_INIT` on the current thread proves neither `Gpu::wgpu_instance` nor
@@ -702,6 +702,48 @@ fn apple_unavailable_backend_error_covers_feature_and_selection_matrix() {
     assert_eq!(super::apple_unavailable_backend_error(), Some(no_backend));
     #[cfg(not(target_vendor = "apple"))]
     assert_eq!(super::apple_unavailable_backend_error(), None);
+}
+
+#[test]
+fn windows_unavailable_backend_error_covers_feature_and_overlay_matrix() {
+    assert_eq!(super::windows_unavailable_backend_error_for(false, false, false), None);
+    assert_eq!(super::windows_unavailable_backend_error_for(true, true, false), None);
+    assert_eq!(super::windows_unavailable_backend_error_for(true, true, true), None);
+
+    let cpu_only = super::windows_unavailable_backend_error_for(true, false, true)
+        .expect("Windows without dx12-backend must return an error");
+    assert_eq!(cpu_only.kind, Failure::DeviceCreate);
+    assert!(cpu_only.message.contains("dx12-backend"), "got {}", cpu_only.message);
+    assert!(!cpu_only.message.contains("cpu-boot"), "got {}", cpu_only.message);
+
+    let neither = super::windows_unavailable_backend_error_for(true, false, false)
+        .expect("Windows without dx12-backend or cpu-boot must return an error");
+    assert_eq!(neither.kind, Failure::DeviceCreate);
+    assert!(neither.message.contains("dx12-backend"), "got {}", neither.message);
+    assert!(neither.message.contains("cpu-boot"), "got {}", neither.message);
+
+    let overlay_cpu = super::windows_overlay_unavailable_backend_error_for(true, false, true, false)
+        .expect("non-compositor overlay without dx12-backend must return an error");
+    assert!(overlay_cpu.message.contains("dx12-backend"), "got {}", overlay_cpu.message);
+    assert!(overlay_cpu.message.contains(".renderer(RendererKind::Cpu)"), "got {}", overlay_cpu.message);
+
+    let overlay_comp = super::windows_overlay_unavailable_backend_error_for(true, false, true, true)
+        .expect("compositor overlay without dx12-backend must return an error");
+    assert_eq!(overlay_comp, cpu_only);
+
+    let overlay_no_cpu = super::windows_overlay_unavailable_backend_error_for(true, false, false, false)
+        .expect("overlay without dx12-backend or cpu-boot must return an error");
+    assert_eq!(overlay_no_cpu, neither);
+
+    assert_eq!(super::windows_overlay_unavailable_backend_error_for(true, true, true, false), None);
+
+    #[cfg(all(target_os = "windows", not(feature = "dx12-backend")))]
+    assert_eq!(
+        super::windows_unavailable_backend_error(),
+        Some(if cfg!(feature = "cpu-boot") { cpu_only } else { neither }),
+    );
+    #[cfg(any(not(target_os = "windows"), feature = "dx12-backend"))]
+    assert_eq!(super::windows_unavailable_backend_error(), None);
 }
 
 #[cfg(not(target_os = "macos"))]

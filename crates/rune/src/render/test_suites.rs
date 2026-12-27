@@ -127,7 +127,7 @@ mod draw_suite {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[path = "."]
 mod dxbc_suite {
     use crate::render::*;

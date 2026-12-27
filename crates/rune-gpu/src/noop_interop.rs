@@ -177,6 +177,7 @@ mod dx12_stubs {
         #[must_use] pub const fn is_current(&self) -> bool { true }
         #[must_use] pub const fn raw_factory(&self) -> Option<&IDXGIFactory4> { None }
         #[must_use] pub fn expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Option<NoopAdapter> { None }
+        #[cfg(feature = "dx12-backend")]
         #[allow(dead_code)]
         pub(crate) fn try_expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Result<NoopAdapter, crate::dx12::Dx12Error> {
             Err(crate::dx12::Dx12Error::MissingLibrary("DX12 noop instance"))
@@ -185,6 +186,7 @@ mod dx12_stubs {
 
     impl NoopAdapter {
         #[must_use] pub const fn luid(&self) -> LUID { LUID { LowPart: 0, HighPart: 0 } }
+        #[cfg(feature = "dx12-backend")]
         #[allow(dead_code)]
         pub(crate) fn qualify_tier2(&self) -> Result<(), crate::dx12::Dx12Error> {
             Err(crate::dx12::Dx12Error::MissingLibrary("DX12 noop adapter"))
@@ -223,6 +225,12 @@ mod dx12_stubs {
                 source: crate::types::ShaderSource::Wgsl(std::borrow::Cow::Borrowed("")),
             })
         }
+
+        #[doc(hidden)]
+        #[must_use]
+        pub fn create_shader_dxbc_static(&self, label: Label<'_>, bytecode: &'static [u8]) -> NoopShaderModule {
+            self.create_shader_dxbc(label, bytecode)
+        }
     }
 
     impl NoopQueue {
@@ -248,6 +256,7 @@ mod dx12_stubs {
     }
 
     impl NoopTexture {
+        #[cfg(feature = "dx12-backend")]
         #[must_use]
         pub const fn raw_dx12(&self) -> Option<&crate::dx12::upload::Dx12Texture> {
             None

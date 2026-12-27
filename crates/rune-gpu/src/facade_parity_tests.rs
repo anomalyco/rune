@@ -218,7 +218,7 @@ facade_parity_suite!(
     )
 );
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 facade_parity_suite!(
     dx12_parity,
     crate::dx12::exports,

@@ -399,7 +399,7 @@ pub fn pick_quiet_with_requirement_and_choice(
     app_choice: Option<Option<usize>>,
 ) -> Result<Pick, PickError> {
     // DX12: the same order through DXGI's adapter list, probing only the chosen candidate.
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     if let Some((pick, adapters)) = dxgi::pick(instance, surface, presented, hardware_only, app_choice)? {
         if hardware_only && pick.reason != Reason::EnvName {
             let info = pick.adapter.get_info();
@@ -421,7 +421,7 @@ pub fn pick_quiet_with_requirement_and_choice(
         (None, Some(selector)) => AppSelector::Callback(selector),
         (None, None) => AppSelector::None,
     };
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     if env_name.is_none() && let Some((p, n)) = dxgi::pick_with_selector(instance, surface, presented, hardware_only, &app_selector, compositor.as_deref())? { return Ok(log(p, n)); }
     let mut request_probe_failed = false;
     let (adapter, reason, enumerated) = pick_with_selector_and_requirement(
@@ -470,7 +470,7 @@ pub fn pick_software_quiet(instance: &crate::Instance, surface: Option<&crate::S
     if env_policy() == crate::fallback::Policy::Pinned {
         return Err("software fallback is disabled while WGPU_ADAPTER_NAME is set".to_owned());
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     if let Some(picked) = dxgi::pick_software(instance, surface) {
         return Ok(log(picked?, None));
     }
@@ -568,7 +568,7 @@ fn by_pci(pci: &str, adapters: &[(crate::AdapterInfo, bool)]) -> Option<usize> {
     adapters.iter().position(|a| on(a) && a.0.backend == crate::Backend::Vulkan).or_else(|| adapters.iter().position(on))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "dx12-backend"))]
 #[allow(unsafe_code)]
 mod dxgi;
 
@@ -616,11 +616,16 @@ pub fn has_hardware_dxgi_in(adapters: &[(u32, u32, bool)]) -> bool {
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub fn dxgi_has_hardware_adapter() -> Option<bool> {
-    const PROBE: (&str, &str) = ("startup.dxgi_probe.begin", "startup.dxgi_probe.end");
-    let found = rune_core::marks::timed(PROBE, dxgi::has_hardware_adapter);
-    let kind = found.map(|hw| if hw { "hardware" } else { "software_only" });
-    rune_core::marks::span_note("startup.dxgi_probe", kind.unwrap_or("unavailable"));
-    found
+    #[cfg(feature = "dx12-backend")]
+    {
+        const PROBE: (&str, &str) = ("startup.dxgi_probe.begin", "startup.dxgi_probe.end");
+        let found = rune_core::marks::timed(PROBE, dxgi::has_hardware_adapter);
+        let kind = found.map(|hw| if hw { "hardware" } else { "software_only" });
+        rune_core::marks::span_note("startup.dxgi_probe", kind.unwrap_or("unavailable"));
+        found
+    }
+    #[cfg(not(feature = "dx12-backend"))]
+    { None }
 }
 
 /// Fallback policy for an optional user-supplied adapter name (`WGPU_ADAPTER_NAME`).

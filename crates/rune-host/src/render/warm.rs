@@ -348,7 +348,7 @@ fn make_owned(
         features,
         owner,
         hardware_only,
-        super::surface_setup::apple_unavailable_backend_error,
+        super::surface_setup::unavailable_backend_error,
     )
 }
 

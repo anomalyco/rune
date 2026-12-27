@@ -4,7 +4,7 @@
 //! Run on Windows with:
 //! `cargo test -p rune-gpu --test dx12_swapchain_resize`
 
-#![cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+#![cfg(all(target_os = "windows", feature = "dx12-backend", not(feature = "test-gpu-noop")))]
 #![allow(unsafe_code)]
 
 use core::ffi::c_void;

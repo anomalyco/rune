@@ -19,6 +19,7 @@ default = [
     "dbus",
     "desktop-shell",
     "devtools",
+    "dx12-backend",
     "headless",
     "json",
     "kde-blur",
@@ -51,6 +52,7 @@ cpu-boot = ["dep:rune-cpu-boot"]
 dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus"]
 desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+dx12-backend = ["rune-gpu/dx12-backend", "rune-media-surface?/dx12-backend", "rune-media-av?/dx12-backend", "rune-render-core/dx12-backend", "rune-render-fx?/dx12-backend"]
 frame-profile = ["dep:rune-json", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-runtime/frame-profile"]
 headless = ["rune-el/headless", "rune-runtime/headless"]
 hot = ["devtools", "rune-runtime/hot"]
