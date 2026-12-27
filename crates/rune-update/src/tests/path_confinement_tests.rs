@@ -157,3 +157,32 @@ fn delta_validate_on_disk_symlinks_rejects_dangling_escapes_and_allows_in_root()
     std::os::unix::fs::symlink("../future/missing", ok_dir.join("a/dangling_ok")).unwrap();
     validate_on_disk_symlinks(ok_dir.path(), &[("a/dangling_ok", "../future/missing")]).unwrap();
 }
+
+#[test]
+fn delta_manifest_rejects_overlong_and_overdeep_paths_before_ancestor_recording() {
+    use crate::delta::format::{
+        MAX_REL_PATH_BYTES, MAX_REL_PATH_DEPTH, RUNE_MAGIC, read_header_with_format,
+        validate_rel_path,
+    };
+
+    let at_depth = vec!["a"; MAX_REL_PATH_DEPTH].join("/");
+    validate_rel_path(&at_depth, "dir").expect("exact max depth should be accepted");
+
+    let over_depth = vec!["a"; MAX_REL_PATH_DEPTH + 1].join("/");
+    let err = validate_rel_path(&over_depth, "dir").expect_err("over-deep path must be rejected");
+    assert!(err.contains("max path depth"), "unexpected error: {err}");
+
+    let over_len = "a".repeat(MAX_REL_PATH_BYTES + 1);
+    let err = validate_rel_path(&over_len, "dir").expect_err("over-long path must be rejected");
+    assert!(err.contains("max path length"), "unexpected error: {err}");
+
+    let huge_deep = vec!["a"; 25_000].join("/");
+    let manifest_json = format!(r#"{{"format":"{RUNE_FORMAT_NAME}","dirs":["{huge_deep}"],"entries":[]}}"#);
+    let mut blob = Vec::with_capacity(12 + manifest_json.len());
+    blob.extend_from_slice(RUNE_MAGIC);
+    blob.extend_from_slice(&(manifest_json.len() as u32).to_le_bytes());
+    blob.extend_from_slice(manifest_json.as_bytes());
+    let mut reader = blob.as_slice();
+    let err = read_header_with_format(&mut reader).expect_err("huge deep manifest must fail");
+    assert!(err.contains("max path length"), "unexpected error: {err}");
+}

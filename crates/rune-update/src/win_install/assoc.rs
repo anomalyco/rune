@@ -39,25 +39,83 @@ fn is_valid_ext(ext: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
 }
 
-/// Returns `true` when a registered `shell\open\command` string invokes an executable located
-/// inside `root` (case-insensitive Windows path prefix check with a `\` boundary).
-pub fn command_points_inside(command: &str, root: &Path) -> bool {
-    let root_norm = root.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    if root_norm.is_empty() {
-        return false;
+/// Lexically normalizes an absolute Windows drive or UNC path into a lowercased `(prefix, parts)`
+/// pair, stripping verbatim `\\?\` / `\\?\UNC\` prefixes, folding `/` to `\`, and resolving `.` and
+/// `..` segments. Returns `None` for empty, relative, drive-relative, device-namespace, or
+/// root-escaping paths.
+fn normalize_win_path(raw: &str) -> Option<(String, Vec<String>)> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
     }
-    let lower = command.trim().to_lowercase();
-    let program = if let Some(rest) = lower.strip_prefix('"') {
+    let folded = raw.replace('/', "\\").to_lowercase();
+    let (prefix, rest) = if let Some(unc) = folded.strip_prefix(r"\\?\unc\") {
+        split_unc_prefix(unc)?
+    } else {
+        let stripped = folded.strip_prefix(r"\\?\").unwrap_or(&folded);
+        if let Some(unc) = stripped.strip_prefix(r"\\") {
+            split_unc_prefix(unc)?
+        } else {
+            let bytes = stripped.as_bytes();
+            if bytes.len() < 2
+                || !bytes[0].is_ascii_alphabetic()
+                || bytes[1] != b':'
+                || (bytes.len() > 2 && bytes[2] != b'\\')
+            {
+                return None;
+            }
+            (stripped[..2].to_owned(), &stripped[2..])
+        }
+    };
+    let mut parts = Vec::new();
+    for seg in rest.split('\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(seg.to_owned()),
+        }
+    }
+    Some((prefix, parts))
+}
+
+fn split_unc_prefix(after_slashes: &str) -> Option<(String, &str)> {
+    let (server, after_server) = after_slashes.split_once('\\')?;
+    let (share, rest) = after_server
+        .split_once('\\')
+        .unwrap_or((after_server, ""));
+    if server.is_empty()
+        || matches!(server, "." | ".." | "?")
+        || share.is_empty()
+        || matches!(share, "." | "..")
+    {
+        return None;
+    }
+    Some((format!(r"\\{server}\{share}"), rest))
+}
+
+/// Returns `true` when a registered `shell\open\command` string invokes an executable located
+/// strictly inside `root` after stripping verbatim `\\?\` prefixes, normalizing `/` to `\`, and
+/// lexically resolving `.` and `..` components case-insensitively.
+pub fn command_points_inside(command: &str, root: &Path) -> bool {
+    let Some((root_prefix, root_parts)) = normalize_win_path(&root.to_string_lossy()) else {
+        return false;
+    };
+    let trimmed = command.trim();
+    let program = if let Some(rest) = trimmed.strip_prefix('"') {
         match rest.split_once('"') {
             Some((prog, _)) => prog,
             None => return false,
         }
     } else {
-        lower.split_whitespace().next().unwrap_or("")
+        trimmed.split_whitespace().next().unwrap_or("")
     };
-    program
-        .strip_prefix(root_norm.as_str())
-        .is_some_and(|rest| rest.starts_with('\\'))
+    let Some((prog_prefix, prog_parts)) = normalize_win_path(program) else {
+        return false;
+    };
+    prog_prefix == root_prefix
+        && prog_parts.len() > root_parts.len()
+        && prog_parts[..root_parts.len()] == root_parts[..]
 }
 
 /// Registers a single `scheme://` URL protocol under `HKCU\<classes_base>\<scheme>`.
@@ -365,3 +423,7 @@ pub fn remove_all_if_ours_under(
     done.extend(remove_file_assocs_if_ours_under(classes_base, spec, root));
     done
 }
+
+#[cfg(test)]
+#[path = "assoc_tests.rs"]
+mod tests;

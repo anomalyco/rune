@@ -13,6 +13,7 @@ crate::link::link!("crypt32.dll" "system" {
     pub fn CertGetNameStringW(pcertcontext: *const CERT_CONTEXT, dwtype: u32, dwflags: u32, pvtypepara: *const ::core::ffi::c_void, psznamestring: crate::core::PWSTR, cchnamestring: u32) -> u32;
     pub fn CertGetSubjectCertificateFromStore(hcertstore: HCERTSTORE, dwcertencodingtype: CERT_QUERY_ENCODING_TYPE, pcertid: *const CERT_INFO) -> *mut CERT_CONTEXT;
     pub fn CryptMsgClose(hcryptmsg: *const ::core::ffi::c_void) -> crate::core::BOOL;
+    pub fn CryptMsgControl(hcryptmsg: *const ::core::ffi::c_void, dwflags: u32, dwctrltype: u32, pvctrlpara: *const ::core::ffi::c_void) -> crate::core::BOOL;
     pub fn CryptMsgGetParam(hcryptmsg: *const ::core::ffi::c_void, dwparamtype: u32, dwindex: u32, pvdata: *mut ::core::ffi::c_void, pcbdata: *mut u32) -> crate::core::BOOL;
     pub fn CryptQueryObject(dwobjecttype: CERT_QUERY_OBJECT_TYPE, pvobject: *const ::core::ffi::c_void, dwexpectedcontenttypeflags: CERT_QUERY_CONTENT_TYPE_FLAGS, dwexpectedformattypeflags: CERT_QUERY_FORMAT_TYPE_FLAGS, dwflags: u32, pdwmsgandcertencodingtype: *mut CERT_QUERY_ENCODING_TYPE, pdwcontenttype: *mut CERT_QUERY_CONTENT_TYPE, pdwformattype: *mut CERT_QUERY_FORMAT_TYPE, phcertstore: *mut HCERTSTORE, phmsg: *mut *mut ::core::ffi::c_void, ppvcontext: *mut *mut ::core::ffi::c_void) -> crate::core::BOOL;
 });
@@ -37,7 +38,9 @@ pub const CERT_TRUST_IS_NOT_TIME_NESTED: u32 = 2u32;
 pub const CERT_TRUST_IS_NOT_TIME_VALID: u32 = 1u32;
 pub const CERT_TRUST_IS_OFFLINE_REVOCATION: u32 = 16777216u32;
 pub const CERT_TRUST_REVOCATION_STATUS_UNKNOWN: u32 = 64u32;
+pub const CMSG_CTRL_VERIFY_SIGNATURE: u32 = 1u32;
 pub const CMSG_SIGNER_CERT_INFO_PARAM: u32 = 7u32;
+pub const USAGE_MATCH_TYPE_AND: u32 = 0u32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

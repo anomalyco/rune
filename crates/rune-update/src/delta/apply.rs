@@ -369,33 +369,31 @@ fn prepare_out_root(out_dir: &Path) -> Result<(), String> {
 }
 
 fn make_dir(path: &Path, root: &Path, made: &mut HashSet<PathBuf>) -> Result<(), String> {
-    if made.contains(path) {
-        return Ok(());
+    let mut pending = Vec::new();
+    let mut cur = path;
+    while !made.contains(cur) {
+        let Some(parent) = cur.parent() else {
+            return Err(failed(format_args!("directory {} has no parent", cur.display())));
+        };
+        if !parent.starts_with(root) {
+            return Err(failed(format_args!("directory {} escapes output root", cur.display())));
+        }
+        pending.push(cur);
+        cur = parent;
     }
-    let Some(parent) = path.parent() else {
-        return Err(failed(format_args!(
-            "directory {} has no parent",
-            path.display()
-        )));
-    };
-    if !parent.starts_with(root) {
-        return Err(failed(format_args!(
-            "directory {} escapes output root",
-            path.display()
-        )));
-    }
-    make_dir(parent, root, made)?;
     let mut builder = DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
         builder.mode(0o755);
     }
-    builder
-        .recursive(false)
-        .create(path)
-        .map_err(|e| format!("could not create dir {}: {e}", path.display()))?;
-    made.insert(path.to_path_buf());
+    for dir in pending.into_iter().rev() {
+        builder
+            .create(dir)
+            .map_err(|e| format!("could not create dir {}: {e}", dir.display()))?;
+        made.insert(dir.to_path_buf());
+    }
     Ok(())
 }
 

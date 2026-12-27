@@ -579,3 +579,21 @@ fn zip_preflight_validates_names_collisions_lfh_and_caps_before_creating_dest() 
 
     std::fs::remove_dir_all(&sb).ok();
 }
+
+#[test]
+fn zip_rejects_overlong_and_overdeep_paths() {
+    let sb = std::env::temp_dir().join(format!("rune-zip-bounds-{}", std::process::id()));
+    std::fs::remove_dir_all(&sb).ok();
+
+    let over_depth = vec!["a"; 65].join("/");
+    let deep_zip = build_test_zip(&[(&over_depth, b"x")]);
+    let err = extract_zip_bytes(&deep_zip, &sb.join("deep")).expect_err("over-deep zip path");
+    assert!(err.contains("max depth"), "unexpected error: {err}");
+
+    let over_len = "a".repeat(4_097);
+    let long_zip = build_test_zip(&[(&over_len, b"x")]);
+    let err = extract_zip_bytes(&long_zip, &sb.join("long")).expect_err("over-long zip path");
+    assert!(err.contains("4096 bytes"), "unexpected error: {err}");
+
+    std::fs::remove_dir_all(&sb).ok();
+}
