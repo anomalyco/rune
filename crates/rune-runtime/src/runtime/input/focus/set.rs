@@ -485,8 +485,15 @@ impl RuntimeCore {
                 app.notify_state_changed();
             }
         }
-        let prev = self.kbd.focus.path();
         let next = path.as_deref();
+        let focused_model = next.and_then(|np| {
+            self.node(np)
+                .and_then(|n| n.input.as_deref())
+                .or_else(|| self.commit.virtual_inputs.get(np).map(Box::as_ref))
+                .filter(|inp| inp.access.is_some())
+                .map(|inp| inp.edit.weak_history())
+        });
+        let prev = self.kbd.focus.path();
         if sync_all {
             self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1);
         }
@@ -573,6 +580,26 @@ impl RuntimeCore {
                 return;
             }
             let focused = next == Some(p);
+            if !focused
+                && input_ref.access.is_some()
+                && focused_model.as_ref().is_some_and(|m| input_ref.edit.matches_history(m))
+            {
+                if sync_all && let Some((_, seen_gen)) = synced_inputs.get_mut(p) {
+                    *seen_gen = synced_gen;
+                }
+                if input_ref.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
+                if input_ref.edit.focused
+                    && let Some(input) = n.cold.extra_mut()
+                        .and_then(|ex| ex.cold.get_mut_if_some())
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.input.as_deref_mut())
+                {
+                    input.edit.focused = false;
+                }
+                return;
+            }
             if moved && focused && input_ref.reveal_caret_on_focus {
                 reveal_caret = true;
             }
@@ -647,6 +674,18 @@ impl RuntimeCore {
         }
         for (p, input) in &mut self.commit.virtual_inputs {
             let focused = next == Some(p.as_str());
+            if !focused
+                && input.access.is_some()
+                && focused_model.as_ref().is_some_and(|m| input.edit.matches_history(m))
+            {
+                if sync_all && let Some((_, seen_gen)) = synced_inputs.get_mut(p.as_str()) {
+                    *seen_gen = synced_gen;
+                }
+                if input.edit.focused {
+                    input.edit.focused = false;
+                }
+                continue;
+            }
             if moved && focused && input.reveal_caret_on_focus {
                 reveal_caret = true;
             }
