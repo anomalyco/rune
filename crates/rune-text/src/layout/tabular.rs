@@ -33,7 +33,7 @@ use crate::{Keep, TextSystem};
 mod probe;
 mod tables;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use probe::*;
 
