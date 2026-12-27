@@ -98,6 +98,7 @@ use crate::states::{States, StatesRef};
     fn sync_primary_focus(self: Box<Self>, rt: &mut Runtime<S>, focused: bool);
     fn drain_shared_windows(self: Box<Self>, rt: &mut Runtime<S>);
     fn set_network_status_all(self: Box<Self>, rt: &mut Runtime<S>, status: NetworkStatus) -> bool;
+    fn set_input_source_all(self: Box<Self>, rt: &mut Runtime<S>, source: crate::InputSource) -> bool;
     fn notify_network_path_change_all(self: Box<Self>, rt: &mut Runtime<S>);
     fn notify_clock_change_all(self: Box<Self>, rt: &mut Runtime<S>, kind: ClockChangeKind);
     fn set_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, at: SystemTime);
@@ -158,6 +159,8 @@ use crate::states::{States, StatesRef};
     fn on_service_worker_update(&mut self, tx: &mut Tx);
     fn has_on_network_change(&self) -> bool;
     fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx);
+    fn has_on_input_source_change(&self) -> bool;
+    fn on_input_source_change(&mut self, source: crate::InputSource, tx: &mut Tx);
     fn has_on_clock_change(&self) -> bool;
     fn on_clock_change(&mut self, kind: crate::ClockChangeKind, tx: &mut Tx);
     fn has_on_file_drag(&self) -> bool;
@@ -223,6 +226,7 @@ type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
     #[doc(hidden)] pub on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
     #[doc(hidden)] pub on_service_worker_update: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    #[doc(hidden)] pub on_input_source_change: Option<fn(&mut S, crate::InputSource, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<crate::clock::OnClockChange<S>>,
     #[doc(hidden)] pub on_file_drag: Option<OnFileDrag<S>>,
     #[doc(hidden)] pub on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
@@ -260,6 +264,7 @@ impl<S: 'static> RuntimeHooks<S> {
             on_url_change: None,
             on_service_worker_update: None,
             on_network_change: None,
+            on_input_source_change: None,
             on_clock_change: None,
             on_file_drag: None,
             on_frame_landed: None,
@@ -544,6 +549,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_network_change {
             app_call!(f, self.state, status, tx);
+        }
+    }
+
+    fn has_on_input_source_change(&self) -> bool {
+        self.hooks.on_input_source_change.is_some()
+    }
+
+    fn on_input_source_change(&mut self, source: crate::InputSource, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_input_source_change {
+            app_call!(f, self.state, source, tx);
         }
     }
 

@@ -12,7 +12,7 @@ pub(super) struct HostReads {
     pub(super) window_size: Option<cx::WindowSizeRead>, pub(super) wm_state: Option<bool>,
     pub(super) window_focused: Option<bool>, pub(super) primary_pointer: Option<bool>,
     pub(super) edr_headroom: Option<bool>, pub(super) shader_status: Option<Vec<u64>>,
-    pub(super) shader_epoch: Option<measure::scratch::ScratchEpoch>, pub(super) network_status: Option<bool>,
+    pub(super) shader_epoch: Option<measure::scratch::ScratchEpoch>, pub(super) network_status: Option<bool>, pub(super) input_source: Option<bool>,
     pub(super) shortcuts_inhibit_status: Option<bool>, pub(super) blur_allowed: Option<bool>,
     pub(super) system_screen_reader: Option<bool>, pub(super) clock_generation: Option<bool>,
     pub(super) keyboard_inset: Option<bool>, pub(super) view_wall_wake: Option<Option<i128>>,
@@ -24,7 +24,7 @@ impl HostReads {
     pub(super) fn any(&self) -> bool {
         self.window_size.is_some() || self.wm_state.is_some() || self.window_focused.is_some()
             || self.primary_pointer.is_some() || self.edr_headroom.is_some() || self.shader_status.is_some()
-            || self.network_status.is_some() || self.shortcuts_inhibit_status.is_some() || self.blur_allowed.is_some()
+            || self.network_status.is_some() || self.input_source.is_some() || self.shortcuts_inhibit_status.is_some() || self.blur_allowed.is_some()
             || self.system_screen_reader.is_some() || self.clock_generation.is_some() || self.keyboard_inset.is_some()
             || self.view_wall_wake.is_some() || self.app_drag.is_some()
     }
@@ -356,7 +356,7 @@ impl RuntimeCore {
             let prev = std::mem::replace(&mut self.host.shader_status_reads, sr);
             if let Some(ep) = prev_ep { measure::scratch::recycle_shader_status_reads(prev, ep); }
         }
-        if let Some(read) = reads.network_status { self.host.network_status_read = read; } if let Some(read) = reads.shortcuts_inhibit_status { self.host.shortcuts_inhibit_status_read = read; }
+        if let Some(read) = reads.network_status { self.host.network_status_read = read; } if let Some(read) = reads.input_source { self.host.input_source_read = read; } if let Some(read) = reads.shortcuts_inhibit_status { self.host.shortcuts_inhibit_status_read = read; }
         if let Some(read) = reads.blur_allowed { self.host.blur_allowed_read = read; } if let Some(read) = reads.system_screen_reader { self.host.system_screen_reader_read = read; }
         if let Some(read) = reads.clock_generation { self.host.clock_generation_read = read; } if let Some(read) = reads.keyboard_inset { self.host.keyboard_inset_read = read; }
         if let Some(wake) = reads.view_wall_wake { self.host.base_view_wall_wake = wake; } if let Some(read) = reads.app_drag { self.pointer.app_drag.preview.note_view_commit(read.mask, read.drag); }

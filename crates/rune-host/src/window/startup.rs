@@ -221,6 +221,8 @@ fn reject_duplicate_window_key(spec: AnyWindowSpec) {
     #[doc(hidden)] pub memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch,
     /// Lazy desktop OS network reachability monitor driving `Cx::network_status` and `App::on_network_change`.
     #[doc(hidden)] pub network_watch: crate::platform::network::NetworkWatch,
+    /// Lazy desktop OS keyboard input source / IME monitor driving `Cx::input_source` and `App::on_input_source_change`.
+    #[doc(hidden)] pub input_source_watch: crate::platform::input_source::InputSourceWatch,
     /// Lazy zero-polling OS wall-clock and time-zone watcher driving `App::on_clock_change`,
     /// `Cx::clock_generation`, and wall-clock deadline re-evaluation.
     #[doc(hidden)] pub clock_watch: crate::clock::ClockWatch,
@@ -394,6 +396,8 @@ impl Windows {
             if let Some((status, watch_gen)) = self.network_watch.latest_snapshot() {
                 self.network_status(event_loop, status, watch_gen);
             }
+            self.input_source_watch.sync(&self.hosts, &self.proxy);
+            self.deliver_input_source(event_loop);
             self.active_space_watch.sync(&self.hosts, &self.proxy);
             self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }

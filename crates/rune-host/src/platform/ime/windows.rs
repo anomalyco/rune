@@ -27,7 +27,8 @@ use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
 use rune_win32::Win32::UI::Input::Ime::{
     ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
     GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IMECHARPOSITION, IMN_CHANGECANDIDATE,
-    IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED,
+    IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMN_SETCONVERSIONMODE, IMN_SETOPENSTATUS,
+    IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED,
     IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING, ImmAssociateContextEx, ImmGetCompositionStringW,
     ImmGetContext, ImmIsIME, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR, RECONVERTSTRING,
 };
@@ -167,6 +168,9 @@ fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
     WINDOWS.with_borrow_mut(|all| match all.entry(k) {
         Entry::Occupied(mut entry) => {
             let w = entry.get_mut();
+            if w.cursor_area.is_some() != area.is_some() {
+                crate::platform::input_source::mark_dirty_in_turn();
+            }
             w.cursor_area = area;
             if area.is_none() {
                 w.text = None;
@@ -181,6 +185,7 @@ fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
                 return;
             }
             slot.insert(Window::default()).cursor_area = area;
+            crate::platform::input_source::mark_dirty_in_turn();
         }
     });
 }
@@ -330,6 +335,7 @@ impl Win32ImeHook for ImeHook {
         let hwnd = raw_hwnd as HWND;
         match message {
             WM_INPUTLANGCHANGE => {
+                crate::platform::input_source::notify_windows_change();
                 let hkl = std::ptr::without_provenance_mut(lparam as usize);
                 // SAFETY: `hkl` is the Win32 `HKL` delivered in `WM_INPUTLANGCHANGE`'s `lParam`.
                 let is_ime = unsafe { ImmIsIME(hkl) } != 0
@@ -419,6 +425,11 @@ impl Win32ImeHook for ImeHook {
             }
             WM_IME_ENDCOMPOSITION => {
                 clear_composition(hwnd, true);
+            }
+            WM_IME_NOTIFY
+                if matches!(wparam as u32, IMN_SETCONVERSIONMODE | IMN_SETOPENSTATUS) =>
+            {
+                crate::platform::input_source::notify_windows_change();
             }
             WM_IME_NOTIFY
                 if matches!(wparam as u32, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE)

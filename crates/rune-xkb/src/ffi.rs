@@ -57,6 +57,8 @@ pub struct XkbCommon {
     pub xkb_keymap_led_get_index:
         unsafe extern "C" fn(*mut xkb_keymap, *const c_char) -> xkb_led_index_t,
     pub xkb_keymap_num_layouts: unsafe extern "C" fn(*mut xkb_keymap) -> xkb_layout_index_t,
+    pub xkb_keymap_layout_get_name:
+        unsafe extern "C" fn(*mut xkb_keymap, xkb_layout_index_t) -> *const c_char,
     pub xkb_state_new: unsafe extern "C" fn(*mut xkb_keymap) -> *mut xkb_state,
     pub xkb_state_unref: unsafe extern "C" fn(*mut xkb_state),
     pub xkb_state_update_mask: unsafe extern "C" fn(
@@ -168,6 +170,7 @@ unsafe fn resolve_xkbcommon(handle: *mut c_void) -> Option<XkbCommon> {
             xkb_keymap_mod_get_index: dlsym(handle, c"xkb_keymap_mod_get_index")?,
             xkb_keymap_led_get_index: dlsym(handle, c"xkb_keymap_led_get_index")?,
             xkb_keymap_num_layouts: dlsym(handle, c"xkb_keymap_num_layouts")?,
+            xkb_keymap_layout_get_name: dlsym(handle, c"xkb_keymap_layout_get_name")?,
             xkb_state_new: dlsym(handle, c"xkb_state_new")?,
             xkb_state_unref: dlsym(handle, c"xkb_state_unref")?,
             xkb_state_update_mask: dlsym(handle, c"xkb_state_update_mask")?,

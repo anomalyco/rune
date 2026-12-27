@@ -300,6 +300,19 @@ impl XkbKeymap {
         unsafe { (xkbh().xkb_keymap_num_layouts)(self.keymap.as_ptr()) }
     }
 
+    /// Returns the human-readable name of `layout` (for example `"English (US)"`), if defined.
+    pub(crate) fn layout_name(&self, layout: xkb_layout_index_t) -> Option<String> {
+        // SAFETY: `self.keymap` is a valid live `xkb_keymap`; the returned pointer is either null
+        // or a NUL-terminated string owned by `self.keymap` for the duration of this call.
+        let ptr = unsafe { (xkbh().xkb_keymap_layout_get_name)(self.keymap.as_ptr(), layout) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is non-null and NUL-terminated, owned by `self.keymap`.
+        let name = unsafe { CStr::from_ptr(ptr) }.to_str().ok()?;
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
     /// Returns whether `key` should repeat when held.
     pub fn key_repeats(&self, key: Keycode) -> bool {
         // SAFETY: `self.keymap` is a valid live `xkb_keymap`.

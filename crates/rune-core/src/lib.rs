@@ -69,6 +69,7 @@ pub mod hosted_surface;
 pub mod hour_cycle;
 #[doc(hidden)]
 pub mod input_scope;
+pub mod input_source;
 #[cfg(target_os = "ios")]
 #[doc(hidden)]
 pub mod ios_audio_session;
@@ -144,6 +145,7 @@ pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
 pub use hour_cycle::HourCycle;
+pub use input_source::{InputConversionMode, InputSource};
 pub use key_code::KeyCode;
 pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
 #[doc(hidden)]

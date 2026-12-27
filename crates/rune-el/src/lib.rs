@@ -155,10 +155,10 @@ pub mod live {
 pub use rune_core::{
     BackGestureEvent, BackSwipeEdge, BlendMode, BlurPolicy, Color, ColorMatrix, DateFieldFormat, DateOrder,
     DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
-    DiagnosticSubsystem, GpuResourceUsage, Gradient, HourCycle, NetworkKind, NetworkStatus,
+    DiagnosticSubsystem, GpuResourceUsage, Gradient, HourCycle, InputConversionMode, InputSource, NetworkKind, NetworkStatus,
     RenderTier, RendererKind, Selector, SelectorInvalidator, Waker, Weekday, back_gesture,
     blend_mode, color, color_matrix, diagnostic, dirs, env, gradient, growth, hex, hour_cycle,
-    latest, locale, machine, marks, network, oklch, oklch_mapped, oklch_wide, oklcha,
+    input_source, latest, locale, machine, marks, network, oklch, oklch_mapped, oklch_wide, oklcha,
     oklcha_mapped, oklcha_wide, prefs, selector, sync, task, theme, time, tok, tracked,
 };
 pub use rune_shape as shape;

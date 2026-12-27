@@ -41,6 +41,8 @@ fn layout1() {
     check_default::<rune_win32::Win32::UI::Input::Ime::COMPOSITIONFORM>();
     check_layout!(Win32::UI::Input::Ime::HIMC);
     check_layout!(Win32::UI::Input::Ime::IME_COMPOSITION_STRING);
+    check_layout!(Win32::UI::Input::Ime::IME_CONVERSION_MODE);
+    check_layout!(Win32::UI::Input::Ime::IME_SENTENCE_MODE);
     check_layout!(Win32::UI::Input::Ime::IMECHARPOSITION);
     check_offsets!(Win32::UI::Input::Ime::IMECHARPOSITION => dwSize, dwCharPos, pt, cLineHeight, rcDocument);
     check_default::<rune_win32::Win32::UI::Input::Ime::IMECHARPOSITION>();

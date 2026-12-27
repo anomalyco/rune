@@ -370,6 +370,19 @@ impl Windows {
         }
     }
 
+    /// Delivers the latest OS keyboard input source snapshot, if any, to every live host
+    /// (`Cx::input_source` and `App::on_input_source_change`).
+    #[doc(hidden)] pub fn deliver_input_source(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((source, watch_gen)) = self.input_source_watch.latest_snapshot() else {
+            return;
+        };
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.input_source_changed(event_loop, source, watch_gen);
+            }
+        }
+    }
+
     /// Marks every live window host's `on_placement` watcher dirty (e.g. after display changes).
     #[doc(hidden)] pub fn mark_placements_dirty(&mut self) {
         for host in self.hosts.iter_mut().flatten() {

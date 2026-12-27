@@ -121,6 +121,8 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     hooks.on_visibility = spec.on_visibility;
     hooks.on_network_change = spec.on_network_change;
     core.host.has_on_network_change = spec.on_network_change.is_some();
+    hooks.on_input_source_change = spec.on_input_source_change;
+    core.host.has_on_input_source_change = spec.on_input_source_change.is_some();
     hooks.on_clock_change = spec.on_clock_change;
     core.host.has_on_clock_change = spec.on_clock_change.is_some();
     hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {

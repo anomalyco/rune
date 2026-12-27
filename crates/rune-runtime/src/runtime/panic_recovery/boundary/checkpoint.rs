@@ -59,6 +59,7 @@ struct ReplayedCheckpoint {
     edr_headroom: bool,
     shader_statuses_len: usize,
     network_status: bool,
+    input_source: bool,
     shortcuts_inhibit_status: bool,
     blur_allowed: bool,
     clock_generation: bool,
@@ -81,6 +82,7 @@ impl ReplayedCheckpoint {
             edr_headroom,
             shader_statuses,
             network_status,
+            input_source,
             shortcuts_inhibit_status,
             blur_allowed,
             clock_generation,
@@ -99,6 +101,7 @@ impl ReplayedCheckpoint {
             edr_headroom: *edr_headroom,
             shader_statuses_len: shader_statuses.len(),
             network_status: *network_status,
+            input_source: *input_source,
             shortcuts_inhibit_status: *shortcuts_inhibit_status,
             blur_allowed: *blur_allowed,
             clock_generation: *clock_generation,
@@ -120,6 +123,7 @@ impl ReplayedCheckpoint {
             edr_headroom,
             shader_statuses,
             network_status,
+            input_source,
             shortcuts_inhibit_status,
             blur_allowed,
             clock_generation,
@@ -137,6 +141,7 @@ impl ReplayedCheckpoint {
         *edr_headroom = self.edr_headroom;
         shader_statuses.truncate(self.shader_statuses_len);
         *network_status = self.network_status;
+        *input_source = self.input_source;
         *shortcuts_inhibit_status = self.shortcuts_inhibit_status;
         *blur_allowed = self.blur_allowed;
         *clock_generation = self.clock_generation;

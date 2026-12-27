@@ -65,7 +65,7 @@ impl RuntimeCore {
             self.scroll.clear_scoped_anchor_skips();
         }
         let _apply_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: mut taffy, delta, undo, commit_phase, probe_tree, memo_reused_count, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, shader_reads_epoch, network_status_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: mut taffy, delta, undo, commit_phase, probe_tree, memo_reused_count, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, window_focused_read, primary_pointer_read, edr_headroom_read, shader_status_reads, shader_reads_epoch, network_status_read, input_source_read, shortcuts_inhibit_status_read, blur_allowed_read, system_screen_reader_read, clock_generation_read, keyboard_inset_read, view_wall_wake, app_drag_read, memo_flattened, above_fit_styles, root_authored_height, carried_non_reused, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         if !self.tree.topo_is_synced() { self.tree.mark_topo_synced(); }
         let prev_nodes_gen_before = self.tree.nodes_gen();
         let mut scratch = std::mem::take(&mut self.commit.apply_scratch);
@@ -118,7 +118,7 @@ impl RuntimeCore {
         self.edit.caret_watch = caret_read;
         let host_reads = cold::HostReads {
             window_size: window_size_read, wm_state: wm_state_read, window_focused: window_focused_read, primary_pointer: primary_pointer_read, edr_headroom: edr_headroom_read,
-            shader_status: shader_status_reads, shader_epoch: shader_reads_epoch, network_status: network_status_read, shortcuts_inhibit_status: shortcuts_inhibit_status_read,
+            shader_status: shader_status_reads, shader_epoch: shader_reads_epoch, network_status: network_status_read, input_source: input_source_read, shortcuts_inhibit_status: shortcuts_inhibit_status_read,
             blur_allowed: blur_allowed_read, system_screen_reader: system_screen_reader_read, clock_generation: clock_generation_read, keyboard_inset: keyboard_inset_read,
             view_wall_wake, app_drag: app_drag_read,
         };

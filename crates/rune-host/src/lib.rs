@@ -153,9 +153,9 @@ pub(crate) use rune_core::color::{
 pub(crate) use rune_core::{
     BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
     DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
-    DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
+    DiagnosticSubsystem, HourCycle, InputConversionMode, InputSource, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
     Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
-    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
+    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, input_source, latest, locale, machine,
     marks, network, on_diagnostic, prefs, selector, sync, tap_diagnostics, task, theme, time, tok,
     tracked,
 };
