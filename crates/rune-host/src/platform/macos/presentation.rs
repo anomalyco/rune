@@ -113,8 +113,15 @@ impl Panel {
 
     pub fn prewarm(&self) -> Prewarm {
         debug_assert!(self.options.prewarm);
+        let was_visible = self.panel.is_visible();
         let effects = step(&self.presence, Event::PrewarmBegins);
         carry_out(&self.panel, &self.presence, effects);
+        // Commit the alpha-zero order-in before `nextDrawable` runs so a hidden frame queued after
+        // `order_out` (such as closing a launcher panel) does not stall for the 1 s drawable
+        // timeout waiting on an uncommitted Core Animation transaction.
+        if !was_visible && self.panel.is_visible() {
+            super::flush_present_transaction();
+        }
         Prewarm { presence: self.presence.clone(), panel: self.panel.clone() }
     }
 

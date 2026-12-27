@@ -68,9 +68,10 @@ fn cursor_moved_and_left_sync_cursor_before_requesting_redraw() {
 
     let left_body = &src[left_start..cap_start];
     let leave_pos = left_body.find("pointer_leave()").expect("find pointer_leave");
+    let shown_guard = left_body.find("if !shown {").expect("find hidden-window guard");
     let apply_pos = left_body.find("apply_cursor_core(").expect("find apply_cursor_core");
     let redraw_pos = left_body.find("request_redraw()").expect("find request_redraw");
-    assert!(leave_pos < apply_pos && apply_pos < redraw_pos);
+    assert!(leave_pos < shown_guard && shown_guard < apply_pos && apply_pos < redraw_pos);
 
     let cap_body = &src[cap_start..touch_start];
     let cancel_pos = cap_body.find("cancel_pointer()").expect("find cancel_pointer");
