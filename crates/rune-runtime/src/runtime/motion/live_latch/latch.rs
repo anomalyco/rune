@@ -267,23 +267,23 @@ impl timer_wake::FrameState {
                 let Some(op) = op else { continue };
                 let no_anim = bound.enter.is_none() && bound.leave.is_none();
                 let mut is_direct_fill = false;
-                if bound.property == Property::Fill {
+                let direct_prop = match bound.property {
+                    Property::Fill => Some(P_FILL),
+                    Property::Border => Some(P_BORDER),
+                    Property::TextColor => Some(P_TEXT),
+                    _ => None,
+                };
+                if let Some(prop_key) = direct_prop {
                     let is_direct = only_direct_fills && is_present && no_anim && !active_now
                         && matches!(op, LatchOp::Set(_) | LatchOp::Snap(_))
                         && scene.contains(node_id)
                         && !(exiting_any && scene_access::is_exiting_phase_at(scene, i, node_id))
-                        && !scene.store().is_animating(node_id, P_FILL);
+                        && !scene.store().is_animating(node_id, prop_key);
                     if is_direct {
-                        if !self.last_latch_direct_fills.iter().any(|&(_, id)| id == node_id) {
-                            if self.last_latch_direct_fills.len() < timer_wake::MAX_DIRECT_FILL_PATCHES {
-                                self.last_latch_direct_fills.push((i, node_id));
-                                is_direct_fill = true;
-                            } else {
-                                only_direct_fills = false;
-                            }
-                        } else {
-                            is_direct_fill = true;
+                        if self.last_latch_direct_fills.last().is_none_or(|&(_, id)| id != node_id) {
+                            self.last_latch_direct_fills.push((i, node_id));
                         }
+                        is_direct_fill = true;
                     } else {
                         only_direct_fills = false;
                     }
@@ -315,7 +315,7 @@ impl timer_wake::FrameState {
                                 | Property::Shadow
                                 | Property::GradientTop
                                 | Property::GradientBottom
-                        ) {
+                        ) && (!is_direct_fill || Color::decode(cold::op_rest_bits(op)).a <= 0.0005) {
                             bump_epoch = true;
                         }
                         let target = cold::BoundTarget {
@@ -343,6 +343,9 @@ impl timer_wake::FrameState {
                 nodes[slot].epoch = crate::runtime::paint::state::next_epoch();
             }
             self.last_latch_direct_fills.clear();
+        } else if self.last_latch_direct_fills.len() > 1 {
+            self.last_latch_direct_fills.sort_unstable_by_key(|&(_, id)| id.0);
+            self.last_latch_direct_fills.dedup_by_key(|&mut (_, id)| id.0);
         }
         self.last_latch_only_quiet_tracks = only_quiet_tracks && (active || mutated)
             && !paint_text_changed && !inline_placed && no_reflow_or_size;
