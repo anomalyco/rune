@@ -1,0 +1,1 @@
+- Android: rename `RuneView`'s private `by lazy` clipboard, credentials, and AppWidget backing properties so their generated JVM getters no longer clash with the public `getClipboard()`, `getCredentials()`, and `getAppWidget()` JNI entry points (#12698).
