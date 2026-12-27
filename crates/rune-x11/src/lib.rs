@@ -42,7 +42,7 @@ pub mod xproto;
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))]
 pub use conn::{
     ExtensionInformation, ExtensionSet, FdReplyCookie, ReplyCookie, UncheckedVoidCookie,
-    VoidCookie, XcbConn,
+    VoidCookie, XcbConn, with_connect_lock,
 };
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))]
 pub use errors::{

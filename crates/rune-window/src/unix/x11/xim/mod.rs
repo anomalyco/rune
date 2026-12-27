@@ -447,7 +447,9 @@ impl XimManager {
                 }
             }
             (xlib.XSetErrorHandler)(Some(silent_x_error_handler));
-            (xlib.XOpenDisplay)(ptr::null())
+            // Serialize with `XcbConn::connect`: Xlib connects through `libxcb` and `libXau`'s
+            // unsynchronized `XauFileName` buffer when `XAUTHORITY` is unset.
+            rune_x11::with_connect_lock(|| (xlib.XOpenDisplay)(ptr::null()))
         };
         if display.is_null() {
             crate::diag_log!(warn, "X11 XIM disabled: XOpenDisplay failed");
