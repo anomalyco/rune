@@ -734,6 +734,8 @@ impl FrameHost for PageDraw<'_> {
                 let ps = PresentedSurface { swap: crate::window::surface_generation(&attached.surface), has_alpha: self.surface.alpha.is_some(), corners: 0.0 };
                 Presented::record_surface(&mut self.surface.presented, self.page.core(), &attached.config, ps, false);
             }
+            #[cfg(feature = "native-surface")]
+            if Presented::surface_revisions_advanced(self.page.core(), &pre_surface_revs) { self.surface.invalidate_presented(); }
         } else {
             self.surface.invalidate_presented();
         }
