@@ -507,6 +507,34 @@ pub(crate) fn restore_departing_glides(
     }
 }
 
+/// Clears `ComputeSize` caches retained by `LayoutStore::abort_full_commit` on deferred-offscreen
+/// nodes woken during a discarded full commit (and their cached ancestors, so the row root stays
+/// uncached and no `AlreadyEmpty` barrier is left behind).
+#[cold]
+#[inline(never)]
+fn clear_restored_deferred_caches(
+    tree: &types::TreeState,
+    slots: &[types::NodeSlot],
+    layout: &mut LayoutEngine,
+) {
+    for &s in slots {
+        let Some(n) = tree.get_node(s) else { continue };
+        if !n.deferred_offscreen() {
+            continue;
+        }
+        let mut cur = Some(s);
+        while let Some(cs) = cur {
+            let Some(cn) = tree.get_node(cs) else { break };
+            if layout.has_cached_layout(cn.taffy) {
+                layout.clear_slot_cache(cn.taffy);
+            } else if cs != s {
+                break;
+            }
+            cur = cn.parent();
+        }
+    }
+}
+
 impl CommitState {
     /// Rolls back tentative in-place commit mutations on `tree` (or returns a non-committing
     /// probe's scratch tree) and recycles `measured`'s buffers before a commit pass re-measures.
@@ -530,7 +558,18 @@ impl CommitState {
                     measured.layout.restore_and_clear_prev_boxes();
                 }
             }
+            let mut restored_deferred = Vec::new();
+            if matches!(measured.commit_phase, LayoutCommitPhase::Full) && measured.undo.saved_valid {
+                for &(s, ref prev) in &measured.undo.updated_nodes {
+                    if prev.deferred_offscreen() {
+                        restored_deferred.push(s);
+                    }
+                }
+            }
             tree.rollback_undo(&mut measured.undo);
+            if !restored_deferred.is_empty() {
+                clear_restored_deferred_caches(tree, &restored_deferred, &mut measured.layout);
+            }
             crate::runtime::commit::flatten::plain_reuse::restore_deferred_text_undo(
                 tree,
                 &mut self.memo_reuse.defer_patch_undo,

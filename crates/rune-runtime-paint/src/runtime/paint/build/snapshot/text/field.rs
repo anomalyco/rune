@@ -478,8 +478,8 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                     }
                 }
                 let masked_caret = || SnapshotCaret {
-                    rect: Self::caret_rect_for_flow(
-                        flow, spec, mask_len, crate::text::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
+                    rect: crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
+                        flow, spec, &m.text, mask_len, crate::text::Affinity::Downstream, inp.caret_style, origin, r[0], tk, s, gliding,
                     ),
                     line_index: Some(0),
                     byte_offset: Some(mask_len),
@@ -558,8 +558,8 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                         let secondary = if let Some(g) = inp.geometry.as_deref() {
                             geometry_snapshot_caret(g, content, drawn_byte, aff, None, inp.caret_style, r, tk, s, inv_s)
                         } else {
-                            let rect = Self::caret_rect_for_flow(
-                                flow, spec, drawn_byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
+                            let rect = crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
+                                flow, spec, content, drawn_byte, aff, inp.caret_style, origin, r[0], tk, s, gliding,
                             );
                             Some(flow_snapshot_caret(flow, rect, drawn_byte, aff, origin[0], tk, inv_s))
                         };
@@ -611,8 +611,8 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
             let drop_caret = if let Some(g) = inp.geometry.as_deref() {
                 geometry_snapshot_caret(g, content, drawn_byte, side, None, inp.caret_style, r, tk, s, inv_s)
             } else {
-                let rect = Self::caret_rect_for_flow(
-                    flow, spec, drawn_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+                let rect = crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
+                    flow, spec, content, drawn_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
                 );
                 Some(flow_snapshot_caret(flow, rect, drawn_byte, side, origin[0], tk, inv_s))
             };

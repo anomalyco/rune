@@ -110,9 +110,10 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
             };
             let style = crate::runtime::paint::helpers::highlight_caret_style(h);
             let affinity = h.caret_affinity();
-            let rect = Self::caret_rect_for_flow(
+            let rect = crate::runtime::paint::content::text::caret_shape::caret_rect_for_content(
                 flow,
                 spec,
+                content,
                 drawn_byte,
                 affinity,
                 Some(style),
