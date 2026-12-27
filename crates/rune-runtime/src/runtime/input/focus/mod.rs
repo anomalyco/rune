@@ -686,7 +686,7 @@ impl ModalScope {
         let ctx = ModalBuildCtx::new(tree, key_index, summary, fresh_indices, is_exiting, is_unmounted, is_self_exiting, is_self_unmounted);
         let window_modal = pick_top_window_modal(tree, &all, key_index, &paint_pos, is_exiting, is_unmounted);
         let by_host = query::resolve_modals_by_host_indexed(tree, &all, key_index, &paint_pos, is_exiting, is_unmounted);
-        let exempt = build_exempt_mask(&ctx);
+        let exempt = build_exempt_mask(&ctx, &query::collect_accessory_roots(tree, &all, key_index, is_exiting, is_unmounted));
         let ex_pair = exempt.as_ref().map(|(m, l)| (m.as_slice(), l.as_slice()));
         let cap = usize::from(window_modal.is_some()) + by_host.len();
         let mut layers = Vec::with_capacity(cap);

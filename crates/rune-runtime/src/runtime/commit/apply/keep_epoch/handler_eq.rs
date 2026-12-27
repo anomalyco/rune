@@ -121,12 +121,14 @@ fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>
                 wheel_outside,
                 secondary_repost,
                 scope,
+                accessories,
             } = y;
             x.dismiss.is_some() == dismiss.is_some()
                 && x.outside == *outside
                 && x.wheel_outside == *wheel_outside
                 && x.secondary_repost == *secondary_repost
                 && x.scope == *scope
+                && x.accessories == *accessories
         }
         _ => false,
     }

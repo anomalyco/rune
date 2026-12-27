@@ -413,6 +413,13 @@ fn diff_handlers_rare(
                 cmp_eq!(ma.wheel_outside, &mb.wheel_outside, "modal.wheel_outside");
                 cmp_opt_eq!(ma.secondary_repost, &mb.secondary_repost, "modal.secondary_repost");
                 cmp_opt_str!(ma.scope, &mb.scope, "modal.scope", secure);
+                if ma.accessories != mb.accessories {
+                    return Some(if secure {
+                        "modal.accessories changed".to_owned()
+                    } else {
+                        format!("modal.accessories {:?} -> {:?}", ma.accessories, mb.accessories)
+                    });
+                }
             }
             _ => return Some(field_opt_changed("modal", a.modal.is_some(), modal.is_some())),
         }
