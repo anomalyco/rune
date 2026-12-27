@@ -71,6 +71,7 @@ impl Markdown {
             selectable: false,
             word_at: None,
             copy_source: false,
+            copy_source_with: None,
             copy_html: true,
             mono_tab_columns: rune::text::DEFAULT_MONO_TAB_COLUMNS,
             scroll_wide: false,
@@ -318,6 +319,13 @@ impl Markdown {
         /// selection inside one block that leaves part of it out (a word, a line, one list item)
         /// still copies the text as drawn.
         [set] copy_source(on: bool) => copy_source;
+        /// With [`Self::selectable`], lets the app format copied selections using a
+        /// [`MarkdownSourceMap`] that maps each [`SelectedText`](rune::SelectedText)'s drawn byte
+        /// offsets back to the original Markdown source (including partial selections inside a
+        /// block or across blocks, with the exact `block_keys`, dialect, transform, chunked, and
+        /// windowed state). Returning `None` falls back to [`Self::copy_source`] (when enabled) or
+        /// the drawn text.
+        [rc] copy_source_with(f: impl Fn(&rune::TextSelection, &MarkdownSourceMap) -> Option<String> + 'static) => copy_source_with;
         /// With [`Self::selectable`], whether copying also writes a `text/html` clipboard flavor
         /// alongside plain text (`true` by default). Pass `false` for plain-text-only copy.
         [set] copy_html(on: bool) => copy_html;
@@ -527,6 +535,7 @@ impl Markdown {
             selectable,
             word_at,
             copy_source,
+            copy_source_with,
             copy_html,
             mono_tab_columns,
             scroll_wide,
@@ -597,6 +606,7 @@ impl Markdown {
             selectable: *selectable,
             word_at: word_at.clone(),
             copy_source: *copy_source,
+            copy_source_with: copy_source_with.clone(),
             copy_html: *copy_html,
             mono_tab_columns: *mono_tab_columns,
             scroll_wide: *scroll_wide,

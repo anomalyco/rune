@@ -146,3 +146,47 @@ fn inline_code_rule_and_crlf_blocks_copy_cleanly() {
     assert_eq!(copy(&mut rt, &clipboard, |tx| tx.select_all_text("note")), crlf);
     assert_eq!(rt.selected_text().as_deref(), Some("fn main() {}\n\n@@ -1 +1 @@\n-old\n+new"));
 }
+#[test]
+fn copy_source_with_and_source_map_resolve_partial_and_cross_block_offsets() {
+    use rune_kit::MarkdownSourceMap;
+
+    const DOC: &str = "## Next steps\n\n- Land **#276** first\n- Then run `task install-gui`\n\n| Key | Val |\n| --- | --- |\n| a | **b** |\n";
+    let map = MarkdownSourceMap::new(DOC);
+
+    // Heading "Next steps": drawn 5..10 -> "steps" in "## Next steps".
+    let steps = map.source_range("b0", 5..10).expect("heading range");
+    assert_eq!(&DOC[steps], "steps");
+
+    // List item 0 "Land #276 first": drawn 5..9 -> "#276" (inside "**#276**").
+    let issue = map.source_range("b1/i0/#1/b0", 5..9).expect("strong range");
+    assert_eq!(&DOC[issue.clone()], "#276");
+    assert_eq!(&DOC[issue.start - 2..issue.end + 2], "**#276**");
+
+    // Table body cell (r0, c1): drawn 0..1 -> "b" (inside "**b**").
+    let cell = map.source_range("b2/tb/tbc/r0/c1/#0", 0..1).expect("table cell range");
+    assert_eq!(&DOC[cell], "b");
+
+    // End-to-end via Markdown::copy_source_with across heading and first list item.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().padding(10.0).child(
+            Markdown::new(DOC)
+                .selectable(true)
+                .copy_source_with(|sel, smap| {
+                    let r = smap.selection_range(sel)?;
+                    Some(DOC[r].to_owned())
+                })
+                .build(&k)
+                .key("note"),
+        )
+    }
+    let mut rt = Runtime::new((), view, (480.0, 800.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    let got = copy(&mut rt, &clipboard, |tx| {
+        tx.select_text_span("note/b0", 5, "note/b1/i0/#1/b0", 15);
+    });
+    assert_eq!(got, "steps\n\n- Land **#276** first");
+}

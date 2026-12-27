@@ -1,0 +1,1 @@
+- Added `MarkdownSourceMap` (`new`, `new_with`, `new_with_transform`, `source_offset`, `source_range`, `selection_range`) and `Markdown::copy_source_with` in `rune-kit` so apps can map partial and cross-block selectable Markdown selections back to original source byte offsets while keeping `Markdown::copy_source(true)` unchanged (#11055).

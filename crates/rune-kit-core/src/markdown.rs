@@ -89,6 +89,7 @@ mod plain;
 mod render;
 mod renderers;
 mod shortcuts;
+mod source_map;
 mod stream;
 mod style;
 mod table;
@@ -98,6 +99,7 @@ mod transform;
 
 pub use bidi::{block_dir, inline_dir, prose_dir, table_dir};
 pub use dialect::Dialect;
+pub use source_map::MarkdownSourceMap;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
 pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame, TableFrame, TableHeaderCell};
 pub use image::{ImageFrame, MissingImage};
@@ -257,6 +259,7 @@ pub struct Markdown {
     selectable: bool,
     word_at: Option<LinkWire>,
     copy_source: bool,
+    copy_source_with: Option<source_map::CopySourceWithFn>,
     copy_html: bool,
     mono_tab_columns: std::num::NonZeroU8,
     scroll_wide: bool,
@@ -336,7 +339,7 @@ impl Markdown {
             && self.text_links.is_none()
             && self.inline_text.is_none()
             && self.on_task.is_none()
-            && !(self.selectable && (self.copy_source || !self.copy_html))
+            && !(self.selectable && (self.copy_source || self.copy_source_with.is_some() || !self.copy_html))
             && self.mono_tab_columns == rune::text::DEFAULT_MONO_TAB_COLUMNS
             && self.highlighter.is_builtin()
             && self.renderers.is_none()
@@ -651,24 +654,47 @@ impl Markdown {
         let plain_fallback = move |sel: &rune::TextSelection| {
             (!copy_html && (!sel.text().is_empty() || sel.truncated())).then(|| sel.text().to_owned())
         };
-        let root = if let Some(copy_src) = copy_src {
+        let copy_with = if self.selectable { self.copy_source_with.clone() } else { None };
+        let root = if copy_src.is_some() || copy_with.is_some() {
             let names = if chunked || (virtual_blocks && keys.is_empty()) {
                 Vec::new()
             } else {
                 rendered_keys(blocks.len(), &keys)
             };
+            let smap = copy_with.as_ref().map(|_| {
+                let map_rc = if virtual_blocks {
+                    Rc::new(maps.as_slice().to_vec())
+                } else {
+                    Rc::clone(&maps)
+                };
+                MarkdownSourceMap::from_parts(map_rc, names.clone(), chunked, virtual_blocks)
+            });
             if virtual_blocks {
                 // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
                 let starts_copy: Box<[usize]> = starts.as_slice().into();
                 root.selection_copy(move |sel| {
-                    copy_src
-                        .with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+                    copy_with
+                        .as_ref()
+                        .zip(smap.as_ref())
+                        .and_then(|(f, m)| f(sel, m))
+                        .or_else(|| {
+                            copy_src
+                                .as_ref()
+                                .and_then(|cs| cs.with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel)))
+                        })
                         .or_else(|| plain_fallback(sel))
                 })
             } else {
                 root.selection_copy(move |sel| {
-                    copy_src
-                        .with_str(|s| source_copy(s, &starts, &names, chunked, false, sel))
+                    copy_with
+                        .as_ref()
+                        .zip(smap.as_ref())
+                        .and_then(|(f, m)| f(sel, m))
+                        .or_else(|| {
+                            copy_src
+                                .as_ref()
+                                .and_then(|cs| cs.with_str(|s| source_copy(s, &starts, &names, chunked, false, sel)))
+                        })
                         .or_else(|| plain_fallback(sel))
                 })
             }
