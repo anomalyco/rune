@@ -368,6 +368,8 @@ tx_cold_fields! {
             keymap_op: Option<super::KeymapTxOp>,
             /// `Tx::handoff_drag_out`: explicitly hand off the active in-app payload drag to an OS `drag_out` session.
             handoff_drag_out: Option<crate::DragItem>,
+            /// `Tx::start_drag_out`: promote a held primary `on_drag` press to an OS `drag_out` session.
+            start_drag_out: Option<crate::DragItem>,
         }
 
         custom {

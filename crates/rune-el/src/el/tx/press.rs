@@ -347,4 +347,23 @@ impl Tx {
             self.cold_mut().handoff_drag_out = Some(item);
         }
     }
+
+    /// Start an OS [`El::drag_out`](crate::El::drag_out) session carrying `item` from the primary
+    /// pointer press currently owned by an [`El::on_drag`](crate::El::on_drag) handler, once this
+    /// handler finishes.
+    ///
+    /// Takes over the held press, delivers one final [`Phase::Up`](crate::Phase::Up) with
+    /// [`Drag::cancelled`](crate::Drag::cancelled) to the owning `on_drag` handler, suppresses any
+    /// remaining queued moves for that press, and queues the owning element's
+    /// [`El::on_drag_start`](crate::El::on_drag_start) / [`El::on_drag_end`](crate::El::on_drag_end)
+    /// callbacks for the OS session. Does nothing (leaving `on_drag` active) if `item` is empty,
+    /// no primary `on_drag` press is held, or the host does not support OS drags. If
+    /// [`Tx::cancel_pointer`] is also called in the same turn, cancellation wins.
+    pub fn start_drag_out(&mut self, item: crate::DragItem) {
+        if !item.is_empty() {
+            rune_core::render_used::mark_layer_isolation();
+            crate::el::used::mark_drag_out();
+            self.cold_mut().start_drag_out = Some(item);
+        }
+    }
 }

@@ -164,6 +164,12 @@ impl Host {
     /// Starts any armed OS drag-out session (from threshold crossing, window-exit handoff, or
     /// explicit [`Tx::handoff_drag_out`](crate::Tx::handoff_drag_out)) on this window.
     #[doc(hidden)] pub fn start_pending_drag_out(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.app.rt().has_active_drag_out()
+            && self.win.as_ref().is_some_and(|w| w.native.drop_target.is_none())
+        {
+            self.sync_wayland_drop();
+        }
         let Some(start) = self.app.rt_mut().take_drag_out() else { return };
         if let Some(l) = self.win.as_mut() {
             let scale = l.window.scale_factor() as f32;
