@@ -328,17 +328,19 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                 // Hover, press and link paint land without a commit (an instant track or a
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text().is_some_and(|t| !t.cold.links.is_empty());
+                let span_hovers = n.text().is_some_and(|t| !t.cold.span_hovers.is_empty());
                 let shape_rev = if self.tree.has_versioned_shapes() {
                     n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).filter(|sb| sb.is_versioned()).map(|sb| sb.effective_rev(self.paint.passive_shape_mode))
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.has_press_scale() || n.handlers.get().is_some_and(|h| h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.has_press_scale() || n.handlers.get().is_some_and(|h| h.press_offset.is_some()) || links || span_hovers || shape_rev.is_some() {
                     let raw = tagged_hash(CACHE_TAG_NODE, n.id.0, |ph| {
                         for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_SCALE_Y, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
                             ph.write_u32(self.scene_get(n.id, prop).unwrap_or(0.0).to_bits());
                         }
                         if links { self.link_states(i).hash(ph); }
+                        if span_hovers { self.span_hover_state(i).hash(ph); }
                         if let Some(rev) = shape_rev {
                             ph.write_u64(splitmix64(rev ^ n.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
                         }

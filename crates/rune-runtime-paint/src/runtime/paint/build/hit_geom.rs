@@ -461,7 +461,7 @@ fn hover_nodes_geom_changed_inner(
                 return true;
             }
         } else if !all_geom_same
-            && node.text_spec().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some())
+            && node.text_spec().is_some_and(|t| !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || t.cold.on_hover_offset.is_some())
             && ((!drawn_same && !same_f32_4(rt.paint.drawn[i], prev.drawn[i]))
                 || (!scale_same && rt.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits()))
         {

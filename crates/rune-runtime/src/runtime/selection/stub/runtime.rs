@@ -229,7 +229,7 @@ impl RuntimeCore {
     }
 
     stub_fns! {
-        #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 2] = [None, None];
+        #[doc(hidden)] pub fn active_link_nodes(&self) -> [Option<NodeId>; 3] = [None, None, None];
         #[doc(hidden)] pub fn ancestor_has_secondary_press(&self, _i: usize) -> bool = false;
         #[doc(hidden)] pub fn armed_marker_in_focused_caret_host(&self) -> bool = false;
         #[doc(hidden)] pub fn begin_selection_copy(&self) -> Option<SelectionCopyJob> = None;
@@ -290,6 +290,8 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn highlight_target_with(&self, _n: &[Node], _idx: Option<&KeyIndex>, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn highlight_target_with_tree(&self, _idx: Option<&KeyIndex>, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn hovered_link(&self) -> Option<(NodeId, usize)> = None;
+        #[doc(hidden)] pub fn hovered_span_hover(&self) -> Option<(NodeId, usize)> = None;
+        #[doc(hidden)] pub fn span_hover_state(&self, _i: usize) -> Option<usize> = None;
         #[doc(hidden)] pub fn input_at_visual_edge(&self, _key: &str, _top: bool) -> Option<bool> = None;
         #[doc(hidden)] pub fn input_caret(&self, _key: &str) -> Option<[f32; 4]> = None;
         #[doc(hidden)] pub fn input_drag_selects(&self, _i: usize, _from: (f32, f32), _to: (f32, f32)) -> bool = false;

@@ -168,7 +168,7 @@ impl RuntimeCore {
         // Keep its measured break even when the prefix is already gliding.
         let incoming = prefix || (label && frame.w < new_size.0 && spec.reveal >= 0.0
             && n.parent().is_some_and(|p| { let pn = tree.node(p); pn.vis.clip.is_some() && compatible(n, pn) })
-            && spec.cold.live.is_none() && spec.cold.links.is_empty() && !text_layout::needs_inline_placement(spec)
+            && spec.cold.live.is_none() && spec.cold.links.is_empty() && spec.cold.span_hovers.is_empty() && !text_layout::needs_inline_placement(spec)
             && old_node.filter(|o| o.input.is_none()).and_then(Node::text_spec).is_some_and(|s| !s.content_eq(spec)));
         if joined && !incoming && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == new_size.0)) { return; }
         let live = spec.cold.live.is_some() && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());

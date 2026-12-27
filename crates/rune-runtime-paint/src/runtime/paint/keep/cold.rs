@@ -16,7 +16,7 @@ pub(super) struct UnrecordedCtx<'a> {
     pub(super) prev_key: Option<u64>, pub(super) key: Option<u64>,
     pub(super) retry_stamp_ok: bool, pub(super) was_off_once: bool,
     pub(super) cur_focus: Option<&'a str>, pub(super) cur_focus_flags: (bool, bool, bool),
-    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 2],
+    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 3],
 }
 
 pub(super) struct BeginOffCtx {
@@ -27,7 +27,7 @@ pub(super) struct BeginOffCtx {
     pub(super) has_lifted: bool, pub(super) layer_order_gen: u64,
     pub(super) cur_epoch: u32, pub(super) text_fill_gen: u64,
     pub(super) cur_focus_flags: (bool, bool, bool),
-    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 2],
+    pub(super) cur_default_ring: Option<NodeId>, pub(super) cur_links: [Option<NodeId>; 3],
 }
 
 #[derive(Default)] pub(super) struct CleanStops { vs: usize, vl: usize, cache: usize, gd: usize, pgd: usize }

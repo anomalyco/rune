@@ -571,9 +571,10 @@ pub(super) fn try_spatial_pure_scroll_frame(rt: &mut RuntimeCore, s: f32) -> Opt
     let prev_hit = rt.tree.hit_geom_gen;
     let track_link = !rt.paint.is_snapshot() && rt.pointer.pos.is_some();
     let prev_link = track_link.then(|| rt.hovered_link()).flatten();
+    let prev_span_hover = track_link.then(|| rt.hovered_span_hover()).flatten();
     rt.try_spatial_pure_scroll(s).then(|| {
         let mut changed = rt.finish_spatial_pure_scroll_interaction(rt.tree.hit_geom_gen != prev_hit);
-        if track_link && rt.hovered_link() != prev_link {
+        if track_link && (rt.hovered_link() != prev_link || rt.hovered_span_hover() != prev_span_hover) {
             rt.paint.spatial.pure_scroll_stamp = None;
             rt.paint.repaint_pending = true;
             rt.paint.fast.or_insert().last_build_interaction = true;

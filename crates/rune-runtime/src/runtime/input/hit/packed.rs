@@ -297,7 +297,7 @@ impl RuntimeCore {
             && n.handlers.modal.is_none()
             && !self.is_line_widget_child(i)
             && n.text().is_some_and(|t| {
-                !t.selectable && !t.cold.links.is_empty() && t.cold.on_hover_offset.is_some()
+                !t.selectable && !t.cold.links.is_empty() && (t.cold.on_hover_offset.is_some() || !t.cold.span_hovers.is_empty())
             })
     }
 

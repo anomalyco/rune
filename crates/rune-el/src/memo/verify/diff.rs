@@ -430,6 +430,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.links == rb.links
         && ra.link_cursor == rb.link_cursor
         && ra.helps == rb.helps
+        && ra.span_hovers == rb.span_hovers
         && ra.on_link.is_some() == rb.on_link.is_some()
         && ra.on_link_secondary.is_some() == rb.on_link_secondary.is_some()
         && ra.on_link_hover.is_some() == rb.on_link_hover.is_some()

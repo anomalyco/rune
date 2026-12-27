@@ -530,6 +530,7 @@ impl TextCold {
         } else {
             e.helps.clear();
         }
+        e.span_hovers.clear();
         e.rings.clear();
         e.strikes.clear();
         e.double_strikes.clear();
@@ -603,6 +604,9 @@ impl TextSpec {
             let Some(extra) = rare.extra.get_mut_if_some() else { return };
             for help in &mut extra.helps {
                 (help.start, help.end) = map_range(help.start, help.end);
+            }
+            for r in &mut extra.span_hovers {
+                (r.0, r.1) = map_range(r.0, r.1);
             }
             for r in &mut extra.rings {
                 (r.0, r.1) = map_range(r.0, r.1);

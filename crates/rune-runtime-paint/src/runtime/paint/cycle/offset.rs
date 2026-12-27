@@ -184,7 +184,7 @@ impl OffsetTrackSlot {
         || m.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
         || m.handlers.get().is_some_and(|h| h.cursor.is_some() || h.takes_hit() || h.edge_drags.is_some() || h.drop.is_some() || h.app_drop.is_some())
         || m.text_spec().is_some_and(|t| t.selectable || t.cold.get().is_some_and(|tc| {
-            !tc.links.is_empty() || !tc.helps.is_empty() || tc.on_hover_offset.is_some()
+            !tc.links.is_empty() || !tc.span_hovers.is_empty() || !tc.helps.is_empty() || tc.on_hover_offset.is_some()
         }))
 }
 

@@ -122,6 +122,7 @@ impl RuntimeCore {
         let queued = self.frame.queue.len();
         let capture_inside = self.pointer.press_inside();
         let prev_link = self.hovered_link();
+        let prev_span_hover = self.hovered_span_hover();
         let prev_hovered = self.pointer.hovered.is_some();
         let prev_app_drag_hover = self.pointer.app_drag.has_hover();
         self.pointer_leave();
@@ -129,6 +130,7 @@ impl RuntimeCore {
             || self.frame.queue.len() != queued
             || self.pointer.press_inside() != capture_inside
             || self.hovered_link() != prev_link
+            || self.hovered_span_hover() != prev_span_hover
             || prev_hovered
             || prev_app_drag_hover
             || self.pointer.left() != was_left

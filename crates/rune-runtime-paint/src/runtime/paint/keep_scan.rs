@@ -688,7 +688,7 @@ fn node_may_read_modal(rt: &RuntimeCore, i: usize) -> bool {
         || n.text().is_some_and(|t| {
             (t.selectable && !t.redacted)
                 || t.cold.get().is_some_and(|c| {
-                    !c.links.is_empty()
+                    !c.links.is_empty() || !c.span_hovers.is_empty()
                         || c.on_hover_offset.is_some()
                         || (rt.tree.has_text_help && !c.helps.is_empty())
                         || (rt.tree.has_icon_help && !c.pills.is_empty())

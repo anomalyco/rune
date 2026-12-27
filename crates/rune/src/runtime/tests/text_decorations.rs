@@ -373,3 +373,131 @@ fn styled_strikethrough_copies_as_s_tag_and_exports_css_text_decoration() {
     assert!(px.iter().skip(3).step_by(4).any(|&a| a > 0));
     assert_eq!(DecorationLine::default(), DecorationLine::Underline);
 }
+
+#[test]
+fn link_paint_decoration_replaces_and_clears_resting_without_rebuild() {
+    struct S {
+        builds: std::cell::Cell<usize>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        col().padding(8.0).child(
+            rich("alpha beta gamma", vec![Span::new(6, 10).underline(GREEN)])
+                .font(TextStyle::new(14.0, 400.0).lh(22.0))
+                .color(Color::WHITE)
+                .text_decoration(TextDecoration::underline(0..5).dotted().color(BLUE))
+                .text_decoration(TextDecoration::underline(11..16).dotted().color(BLUE))
+                .link(
+                    Link::new(0..5, "a").hover(
+                        // Own range (99..100) is ignored; the link's 0..5 range is used.
+                        LinkPaint::new().decoration(TextDecoration::underline(99..100).solid().color(AMBER)),
+                    ),
+                )
+                .link(Link::new(6..10, "b").hover(LinkPaint::new().no_decoration())),
+        )
+    }
+    let mut rt = Runtime::new(S { builds: std::cell::Cell::new(0) }, view, (320.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let builds_after_init = rt.state.builds.get();
+    assert_eq!(builds_after_init, 1);
+
+    let count_blue_dotted = |rt: &Runtime<S>| {
+        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Dashed) && approx_color(&q.fill, BLUE)).count()
+    };
+    let has_rect = |rt: &Runtime<S>, c: Color| {
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, c))
+    };
+
+    assert_eq!(count_blue_dotted(&rt), 2, "both resting dotted underlines paint at rest");
+    assert!(has_rect(&rt, GREEN), "resting Span::underline paints at rest");
+    assert!(!has_rect(&rt, AMBER), "hover solid underline hidden at rest");
+
+    // Hover link "a": dotted underline on 0..5 becomes solid AMBER; 11..16 stays dotted.
+    let (ax, ay) = rt.find("a").expect("link a");
+    rt.pointer_move(ax, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "hover must not rebuild");
+    assert_eq!(count_blue_dotted(&rt), 1, "hovered link's resting dotted underline is replaced");
+    assert!(has_rect(&rt, AMBER), "hovered link paints solid replacement underline");
+    assert!(has_rect(&rt, GREEN), "sibling Span::underline stays intact");
+
+    // Hover link "b": no_decoration() removes its resting Span::underline without rebuilding.
+    let (bx, by) = rt.find("b").expect("link b");
+    rt.pointer_move(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "switching hover must not rebuild");
+    assert_eq!(count_blue_dotted(&rt), 2, "link a's dotted underline returns");
+    assert!(!has_rect(&rt, AMBER), "link a's hover underline clears");
+    assert!(!has_rect(&rt, GREEN), "no_decoration removes resting Span::underline");
+
+    // Leave: resting decorations return without rebuilding.
+    rt.pointer_leave();
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "pointer leave must not rebuild");
+    assert!(has_rect(&rt, GREEN), "resting Span::underline returns on leave");
+}
+
+#[test]
+fn span_hover_paints_strikethrough_without_link_or_rebuild() {
+    struct S {
+        builds: std::cell::Cell<usize>,
+        parent_presses: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        col()
+            .size(300.0, 80.0)
+            .padding(8.0)
+            .on_press(|s: &mut S| s.parent_presses += 1)
+            .child(
+                text("alpha beta")
+                    .font(TextStyle::new(14.0, 400.0).lh(22.0))
+                    .color(Color::WHITE)
+                    .span_hover(
+                        0..5,
+                        LinkPaint::new().decoration(TextDecoration::strikethrough(0..0).color(RED)),
+                    ),
+            )
+    }
+    let mut rt = Runtime::new(
+        S { builds: std::cell::Cell::new(0), parent_presses: 0 },
+        view,
+        (300.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let builds_after_init = rt.state.builds.get();
+    let has_red = |rt: &Runtime<S>| {
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && approx_color(&q.fill, RED))
+    };
+    assert!(!has_red(&rt), "strikethrough hidden at rest");
+
+    let text_i = rt.core().tree.walk_nodes().find(|(_, n)| n.text().is_some()).expect("text node").0;
+    assert!(!rt.core().tree.node(text_i).focus.enabled, "span_hover must not add a Tab stop");
+    let rect = rt.core().drawn_box(text_i);
+    let boxes = rt.core().span_boxes(rt.core().tree.node(text_i), rect, 1.0, [(0, 5), (6, 10)]);
+    let a = boxes.iter().find(|(k, _)| *k == 0).expect("alpha box").1;
+    let b = boxes.iter().find(|(k, _)| *k == 1).expect("beta box").1;
+    let (ax, ay) = ((a[0] + a[2]) * 0.5, (a[1] + a[3]) * 0.5);
+    let (bx, by) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+
+    // Hover "alpha": strikethrough appears with no rebuild and without becoming a hovered link.
+    rt.pointer_move(ax, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "span_hover enter must not rebuild");
+    assert_eq!(rt.core().hovered_link(), None, "span_hover is not a link");
+    assert!(has_red(&rt), "strikethrough paints while hovered");
+
+    // Move to "beta": strikethrough clears with no rebuild.
+    rt.pointer_move(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.state.builds.get(), builds_after_init, "span_hover leave must not rebuild");
+    assert!(!has_red(&rt), "strikethrough clears outside hovered range");
+
+    // Primary press over "alpha" still reaches the parent container.
+    rt.pointer_move(ax, ay);
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.parent_presses, 1, "span_hover must let primary presses pass through");
+}

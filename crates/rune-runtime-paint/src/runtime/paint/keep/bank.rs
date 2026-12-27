@@ -480,7 +480,7 @@ struct ParkedPaintFrame {
     prev_focus: Option<String>,
     prev_focus_flags: (bool, bool, bool),
     prev_default_ring: Option<NodeId>,
-    prev_link_nodes: [Option<NodeId>; 2],
+    prev_link_nodes: [Option<NodeId>; 3],
 
     prev: Vec<PaintRec>, prev_topo: Vec<SlotTopo>, prev_root_slot: Option<u32>, prev_dense_preorder: bool,
     prev_rec_extras: Vec<[u32; 2]>,
