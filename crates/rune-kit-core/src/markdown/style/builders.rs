@@ -173,6 +173,33 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::from_kit(&k).strong_weight(400.0).strong_color(k.c.text_accent);
         /// ```
         [some] strong_color(c: Color) => strong_color;
+        /// Emphasis (`*italic*`) text colour (the surrounding text's colour by default); links
+        /// inside or around emphasis spans keep their link colour, and [`Self::inline_code_text`]
+        /// or [`Markdown::code_link`] keep theirs.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{Kit, MarkdownStyle};
+        /// # let k = Kit::neutral(false);
+        /// let _s = MarkdownStyle::from_kit(&k).emphasis_color(k.c.text_accent);
+        /// ```
+        [some] emphasis_color(c: Color) => emphasis_color;
+        /// Unordered list bullet marker colour — both centred `•` markers and
+        /// [`Self::list_markers_outside`] discs ([`Self::muted`] by default).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{Kit, MarkdownStyle};
+        /// # let k = Kit::neutral(false);
+        /// let _s = MarkdownStyle::from_kit(&k).list_bullet_color(k.c.text_accent);
+        /// ```
+        [some] list_bullet_color(c: Color) => list_bullet_color;
+        /// Ordered list number marker colour ([`Self::muted`] by default).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::{Kit, MarkdownStyle};
+        /// # let k = Kit::neutral(false);
+        /// let _s = MarkdownStyle::from_kit(&k).list_number_color(k.c.text_accent);
+        /// ```
+        [some] list_number_color(c: Color) => list_number_color;
     }
     style_setters! {
         /// The width of the column the document lays out in, when the app knows it. With

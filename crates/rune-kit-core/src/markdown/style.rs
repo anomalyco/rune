@@ -67,6 +67,12 @@ pub struct MarkdownStyle {
     pub(super) strong_weight: f32,
     /// Strong (`**bold**`) text colour (the surrounding text's colour by default).
     pub(super) strong_color: Option<Color>,
+    /// Emphasis (`*italic*`) text colour (the surrounding text's colour by default).
+    pub(super) emphasis_color: Option<Color>,
+    /// Unordered list bullet marker colour ([`Self::muted`] by default).
+    pub(super) list_bullet_color: Option<Color>,
+    /// Ordered list number marker colour ([`Self::muted`] by default).
+    pub(super) list_number_color: Option<Color>,
     pub(super) table_outline: Option<Color>,
     pub(super) table_rule: Color,
     pub(super) table_col_rule: Option<Color>,
@@ -272,6 +278,9 @@ impl MarkdownStyle {
             list_gap: 4.0,
             strong_weight: 670.0,
             strong_color: None,
+            emphasis_color: None,
+            list_bullet_color: None,
+            list_number_color: None,
             table_outline: Some(c.border_muted),
             table_rule: c.border_muted,
             table_col_rule: None,

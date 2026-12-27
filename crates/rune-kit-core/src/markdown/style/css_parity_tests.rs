@@ -434,3 +434,134 @@ fn linked_code_chip_paints_behind_code_links_in_prose_and_tables_and_respects_pi
         .expect("find highlight painted");
     assert!(chip_pos < hl_pos, "find highlight must paint on top of linked_code_chip: chip={chip_pos} hl={hl_pos}");
 }
+
+#[test]
+fn emphasis_and_list_marker_colors_default_none_hash_and_respect_inline_precedence() {
+    let em_ink = Color { r: 0.2, g: 0.8, b: 0.9, a: 1.0 };
+    let strong_ink = Color { r: 0.95, g: 0.55, b: 0.1, a: 1.0 };
+    let bullet_ink = Color { r: 0.3, g: 0.85, b: 0.4, a: 1.0 };
+    let number_ink = Color { r: 0.85, g: 0.4, b: 0.9, a: 1.0 };
+    let code_ink = Color { r: 0.1, g: 0.8, b: 0.4, a: 1.0 };
+    let link_ink = Color { r: 0.3, g: 0.6, b: 1.0, a: 1.0 };
+    let code_link_ink = Color { r: 0.85, g: 0.2, b: 0.7, a: 1.0 };
+
+    let base = MarkdownStyle::neutral(true).link(link_ink);
+    assert_eq!(base.emphasis_color, None);
+    assert_eq!(base.list_bullet_color, None);
+    assert_eq!(base.list_number_color, None);
+
+    let with_em = base.clone().emphasis_color(em_ink);
+    let with_bullet = base.clone().list_bullet_color(bullet_ink);
+    let with_number = base.clone().list_number_color(number_ink);
+    assert_ne!(hash_of(&base), hash_of(&with_em), "emphasis_color must affect MarkdownStyle hash");
+    assert_ne!(hash_of(&base), hash_of(&with_bullet), "list_bullet_color must affect MarkdownStyle hash");
+    assert_ne!(hash_of(&base), hash_of(&with_number), "list_number_color must affect MarkdownStyle hash");
+
+    // Default emphasis span keeps color = None; custom emphasis_color sets Some(em_ink) and preserves italic.
+    let (blocks, sources, tasks, _, _) = doc_cached(
+        "Plain *italic* and [*inlink*](https://example.com) and *pre [nested](https://example.com) post* and *see https://example.com end*.",
+    );
+    let Block::Para(inl) = &blocks[0] else { panic!() };
+    let cfg = Markdown::new("");
+    let def_spans = test_renderer(&cfg, &base, sources.clone(), tasks.clone()).spans(inl, base.body);
+    let def_em = def_spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "italic").unwrap();
+    assert_eq!(def_em.color, None);
+    assert!(def_em.italic);
+
+    let spans = test_renderer(&cfg, &with_em, sources.clone(), tasks.clone()).spans(inl, with_em.body);
+    let plain_em = spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "italic").unwrap();
+    assert_eq!(plain_em.color, Some(em_ink));
+    assert!(plain_em.italic);
+
+    // Emphasis inside a coloured link keeps italic and emits no emphasis_color override.
+    let inlink_spans: Vec<_> = spans.iter().filter(|sp| &inl.text[sp.start as usize..sp.end as usize] == "inlink").collect();
+    assert!(inlink_spans.iter().any(|sp| sp.color == Some(link_ink)), "{inlink_spans:?}");
+    assert!(inlink_spans.iter().all(|sp| sp.color != Some(em_ink)), "{inlink_spans:?}");
+    assert!(inlink_spans.iter().any(|sp| sp.italic), "{inlink_spans:?}");
+
+    // Link inside emphasis (explicit link and bare GFM autolink): emphasis_color precedes the link span.
+    let pos_of = |pred: &dyn Fn(&Span) -> bool| spans.iter().position(pred).unwrap();
+    let nested_color_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "pre nested post" && sp.color == Some(em_ink));
+    let nested_link_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "nested" && sp.color == Some(link_ink));
+    assert!(nested_color_pos < nested_link_pos, "emphasis colour must precede nested link colour: {spans:?}");
+    let auto_color_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "see https://example.com end" && sp.color == Some(em_ink));
+    let auto_link_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "https://example.com" && sp.color == Some(link_ink));
+    assert!(auto_color_pos < auto_link_pos, "emphasis colour must precede bare autolink colour: {spans:?}");
+
+    // Inline code and code_link inside emphasis: code follows emphasis so inline_code_text and code_link win.
+    let (cblocks, csources, ctasks, _, _) = doc_cached("*em `inner` and `src/lib.rs`*");
+    let Block::Para(cinl) = &cblocks[0] else { panic!() };
+    let cl: CodeLink = (Rc::new(|code: &str| (code == "src/lib.rs").then(|| "file:src/lib.rs".into())), code_link_ink);
+    let cstyle = with_em.clone().inline_code_text(code_ink);
+    let mut cl_cfg = Markdown::new("");
+    cl_cfg.code_link = Some(cl);
+    let cspans = test_renderer(&cl_cfg, &cstyle, csources, ctasks).spans(cinl, with_em.body);
+    let em_c_pos = cspans.iter().position(|sp| sp.color == Some(em_ink)).unwrap();
+    let inner_c_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "inner" && sp.color == Some(code_ink)).unwrap();
+    let cl_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "src/lib.rs" && sp.color == Some(code_link_ink)).unwrap();
+    assert!(em_c_pos < inner_c_pos && em_c_pos < cl_pos, "{cspans:?}");
+
+    // Colourless link_style inside emphasis still inherits emphasis_color.
+    let (lblocks, lsources, ltasks, _, _) = doc_cached("[*badge*](pill:1)");
+    let Block::Para(linl) = &lblocks[0] else { panic!() };
+    let bg = Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+    let look: LinkLook = Rc::new(move |_| Some((Span::new(0, 0).bg(bg, 3.0), LinkPaint::new())));
+    let mut look_cfg = Markdown::new("");
+    look_cfg.link_look = Some(look);
+    let lspans = test_renderer(&look_cfg, &with_em, lsources, ltasks).spans(linl, with_em.body);
+    assert!(lspans.iter().any(|sp| sp.color == Some(em_ink)), "colourless link_style inherits emphasis_color: {lspans:?}");
+
+    // Nested strong + emphasis: inner span's colour wins over outer span's colour (matching CSS).
+    let both = base.clone().strong_color(strong_ink).emphasis_color(em_ink);
+    let color_of = |src: &str, needle: &str| {
+        let (bs, srcs, ts, _, _) = doc_cached(src);
+        let Block::Para(p) = &bs[0] else { panic!() };
+        let flat = rune::text::flatten_spans(&test_renderer(&cfg, &both, srcs, ts).spans(p, both.body));
+        let start = p.text.find(needle).unwrap() as u32;
+        let end = start + needle.len() as u32;
+        flat.iter()
+            .find(|sp| sp.start <= start && end <= sp.end)
+            .and_then(|sp| sp.color)
+    };
+    assert_eq!(color_of("**bold *em* tail**", "bold "), Some(strong_ink));
+    assert_eq!(color_of("**bold *em* tail**", "em"), Some(em_ink));
+    assert_eq!(color_of("**bold *em* tail**", " tail"), Some(strong_ink));
+    assert_eq!(color_of("*em **bold** tail*", "em "), Some(em_ink));
+    assert_eq!(color_of("*em **bold** tail*", "bold"), Some(strong_ink));
+    assert_eq!(color_of("*em **bold** tail*", " tail"), Some(em_ink));
+    assert_eq!(color_of("***both***", "both"), Some(strong_ink));
+    assert_eq!(color_of("**_both_**", "both"), Some(em_ink));
+
+    // Changing emphasis_color, list_bullet_color, or list_number_color invalidates Markdown's outer cache.
+    struct State {
+        em: Option<Color>,
+        bullet: Option<Color>,
+        number: Option<Color>,
+    }
+    let mut rt = Runtime::new(
+        State { em: None, bullet: None, number: None },
+        |s: &State, _: &mut Cx<State>| {
+            let mut st = MarkdownStyle::neutral(true);
+            if let Some(c) = s.em { st = st.emphasis_color(c); }
+            if let Some(c) = s.bullet { st = st.list_bullet_color(c); }
+            if let Some(c) = s.number { st = st.list_number_color(c); }
+            col().w(400.0).child(Markdown::new("Body *em*.\n\n- a\n\n1. b\n").render(&st).key("md"))
+        },
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let r0 = RENDERS.with(Cell::get);
+    rt.update(|s, _| s.em = Some(em_ink));
+    rt.frame(1.0 / 60.0);
+    let r1 = RENDERS.with(Cell::get);
+    assert!(r1 > r0, "emphasis_color change must invalidate Markdown cache");
+    rt.update(|s, _| s.bullet = Some(bullet_ink));
+    rt.frame(2.0 / 60.0);
+    let r2 = RENDERS.with(Cell::get);
+    assert!(r2 > r1, "list_bullet_color change must invalidate Markdown cache");
+    rt.update(|s, _| s.number = Some(number_ink));
+    rt.frame(3.0 / 60.0);
+    assert!(RENDERS.with(Cell::get) > r2, "list_number_color change must invalidate Markdown cache");
+}
