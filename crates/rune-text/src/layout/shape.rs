@@ -36,6 +36,8 @@ const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
 /// Indices of the sans and mono `Route::Emoji` stacks in [`ShapeScratch::stacks`].
 const ROUTE_EMOJI_SANS_STACK: usize = 2;
 const ROUTE_EMOJI_MONO_STACK: usize = ROUTE_EMOJI_SANS_STACK + 1;
+/// Index of the sans `Route::TextEmoji` stack in [`ShapeScratch::stacks`] (mono is `+ 1`).
+const ROUTE_TEXT_EMOJI_SANS_STACK: usize = 6;
 
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).

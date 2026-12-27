@@ -118,6 +118,7 @@ pub struct FontState {
     /// Opt-in app-preferred emoji family (`set_emoji_family`), tried ahead of selected
     /// active-stack colour fonts and the lazily loaded system `emoji` family on `Route::Emoji`.
     pub preferred_emoji: Option<String>,
+    pub text_emoji_fallback: super::fallback::TextEmojiFallback,
     /// Opt-in per-script fallback families (`set_script_fallback`, `set_script_fonts`),
     /// tried after a run's own families and before mono-script, symbol, math, and system fallbacks.
     pub script_fallbacks: ScriptFallbackMap,
@@ -233,6 +234,7 @@ impl FontState {
             symbol_families: Vec::new(),
             emoji: None,
             preferred_emoji: None,
+            text_emoji_fallback: super::fallback::TextEmojiFallback::Text,
             script_fallbacks: std::collections::BTreeMap::new(),
             script_fonts_epoch: 0,
             family_features: std::collections::BTreeMap::new(),

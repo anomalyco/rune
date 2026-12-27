@@ -15,6 +15,10 @@ pub enum Route {
     /// A grapheme that draws as an emoji (`is_emoji`: `U+FE0F`, or emoji by default) (`❤️`, `☀️`, `✔️`): the colour
     /// emoji font first, so a text font with a plain `❤` doesn't take it.
     Emoji,
+    /// A text-presentation emoji grapheme opted into colour-emoji fallback
+    /// ([`TextEmojiFallback`]): the active family first, then preferred/system colour emoji,
+    /// then the usual symbol tail.
+    TextEmoji,
     /// Dedicated keyboard modifier and key-symbol glyphs (`⌘`, `⇧`, `⌥`, `⌃`, `⏎`, `⌫`, `⎋`,
     /// `⇥`, `⇪`, ...): the platform's UI symbol face and proportional sans stack first, so inline
     /// code spans match prose and keycaps without shifting monospace/terminal grids or plain arrows.
@@ -163,7 +167,7 @@ pub fn is_collision_guarded_symbol(ch: char) -> bool {
     )
 }
 
-pub use rune_text_types::font_types::{is_keyboard_symbol, is_pictographic};
+pub use rune_text_types::font_types::{TextEmojiFallback, is_keyboard_symbol, is_pictographic};
 
 /// Whether grapheme `g` draws as an emoji: `U+FE0F`, a character emoji by default
 /// (`Emoji_Presentation`: ✅ ⚡ 🔥, not ☺ ✓ ©), a skin tone, a keycap, a flag or a tag
@@ -172,6 +176,36 @@ pub fn is_emoji(g: &str) -> bool {
     if g.contains('\u{FE0E}') { return false; }
     g.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
         || g.chars().next().is_some_and(rune_unicode::is_emoji_presentation)
+}
+
+#[inline]
+const fn is_emoji_component(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x23 | 0x2A
+            | 0x30..=0x39
+            | 0x200D
+            | 0x20E3
+            | 0xFE0F
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F3FB..=0x1F3FF
+            | 0x1F9B0..=0x1F9B3
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Whether grapheme `g` is a text-presentation emoji eligible for [`Route::TextEmoji`] under
+/// `mode` (its first scalar has Unicode `Emoji` and is not `Emoji_Component`, honoring `U+FE0E`
+/// unless `mode` is [`TextEmojiFallback::ColorIgnoreTextSelector`]).
+pub fn is_text_emoji(g: &str, mode: TextEmojiFallback) -> bool {
+    match mode {
+        TextEmojiFallback::Text => false,
+        TextEmojiFallback::Color if g.contains('\u{FE0E}') => false,
+        TextEmojiFallback::Color | TextEmojiFallback::ColorIgnoreTextSelector => g
+            .chars()
+            .next()
+            .is_some_and(|c| rune_unicode::is_emoji(c) && !is_emoji_component(c)),
+    }
 }
 
 /// Returns the byte index of the first non-ASCII byte (`>= 0x80`) in `bytes[from..]`,
@@ -211,6 +245,16 @@ fn find_non_ascii(bytes: &[u8], from: usize) -> usize {
 /// leading/trailing ASCII byte of context (preserving keycaps such as `1\u{FE0F}\u{20E3}`,
 /// `FE0E`/`FE0F` variation selectors, and `Prepend + ASCII + Extend`).
 pub fn routes_into(text: &str, out: &mut Vec<(Range<usize>, Route)>) {
+    routes_into_with(text, TextEmojiFallback::Text, out);
+}
+
+/// Like [`routes_into`], optionally routing text-presentation emoji graphemes to
+/// [`Route::TextEmoji`] according to `text_emoji`.
+pub fn routes_into_with(
+    text: &str,
+    text_emoji: TextEmojiFallback,
+    out: &mut Vec<(Range<usize>, Route)>,
+) {
     out.clear();
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -256,6 +300,10 @@ pub fn routes_into(text: &str, out: &mut Vec<(Range<usize>, Route)>) {
             }
             if g.chars().any(is_keyboard_symbol) {
                 push(start..start + g.len(), Route::Keyboard);
+                continue;
+            }
+            if is_text_emoji(g, text_emoji) {
+                push(start..start + g.len(), Route::TextEmoji);
                 continue;
             }
             for (j, ch) in g.char_indices() {

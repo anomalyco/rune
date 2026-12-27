@@ -1,5 +1,6 @@
 //! Shaped-layout epoch tracking, cache invalidation, and resolved family inspection.
 
+use crate::fonts::fallback::TextEmojiFallback;
 use crate::fonts::state::FontInvalidation;
 use crate::{TextLayout, TextSystem};
 
@@ -95,6 +96,25 @@ impl TextSystem {
         if !self.engine_scratch.set_per_glyph_letter_spacing(enabled) {
             return false;
         }
+        self.drop_shaped();
+        true
+    }
+
+    /// Returns the fallback policy for text-presentation emoji missing from the active font
+    /// family (see [`Self::set_text_emoji_fallback`]).
+    #[inline]
+    pub fn text_emoji_fallback(&self) -> TextEmojiFallback {
+        self.font_state.text_emoji_fallback
+    }
+
+    /// Sets the fallback policy for text-presentation emoji (such as `♥`, `☺`, `♠`, `©`) when
+    /// the active font family does not cover them. Defaults to [`TextEmojiFallback::Text`].
+    /// Returns `true` and drops cached shaped layouts when the setting changes.
+    pub fn set_text_emoji_fallback(&mut self, mode: TextEmojiFallback) -> bool {
+        if self.font_state.text_emoji_fallback == mode {
+            return false;
+        }
+        self.font_state.text_emoji_fallback = mode;
         self.drop_shaped();
         true
     }
