@@ -53,7 +53,7 @@ use crate::windows::OpenAs;
 /// Before the window has ever been shown, `open_as` holds the app's configured opening mode
 /// (`App::maximized`, `App::full_screen`). Once the window is live, observed state replaces that
 /// opening preference so the user's last state wins on recreation.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub struct ReopenState {
     #[doc(hidden)] pub open_as: OpenAs,
     #[doc(hidden)] pub full_screen_display: Option<crate::DisplayTarget>,

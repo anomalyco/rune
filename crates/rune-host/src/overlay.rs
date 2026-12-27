@@ -174,8 +174,10 @@ pub use handle::OverlayHandle;
 pub use options::OverlaySpec;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use placement::{monitor, position};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub use placement::monitor_at;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use placement::{monitor_at, pointer_in_work_area};
+#[doc(hidden)] pub use placement::pointer_in_work_area;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use presence::{Presence, Release};
 #[cfg_attr(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test, feature = "test-hooks")), allow(unused_imports))]

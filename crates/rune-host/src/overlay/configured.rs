@@ -704,7 +704,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// Non-finite or negative values clamp to `0.0`. Update live with
     /// [`OverlayHandle::set_pointer_insets`](crate::OverlayHandle::set_pointer_insets).
     pub fn pointer_insets(mut self, insets: [f32; 4]) -> Self {
-        self.pointer_insets = super::options::sanitize_pointer_insets(insets);
+        self.pointer_insets = super::sanitize_pointer_insets(insets);
         self
     }
 

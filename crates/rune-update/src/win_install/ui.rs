@@ -250,7 +250,7 @@ mod win32 {
     const COLOR_TRACK: u32 = 0x00DC_DCDC;
     const COLOR_ACCENT: u32 = 0x00D7_7800;
 
-    thread_local! {
+    rune_core::tls::thread_local! {
         static ACTIVE_UI: RefCell<Option<Arc<Mutex<UiState>>>> = const { RefCell::new(None) };
     }
 
