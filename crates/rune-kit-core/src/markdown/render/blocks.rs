@@ -187,10 +187,25 @@ impl Renderer<'_> {
         let s = &self.s;
         let body = s.list_body();
         let color = if start.is_some() { s.list_number_color } else { s.list_bullet_color }.unwrap_or(s.muted);
+        let depth = (self.flow.get().lists as usize).saturating_sub(1).min(2);
+        let shape = s.list_marker_shapes[depth];
         if start.is_none() && s.list_outside {
-            el().w(indent).h(body.line_px()).child(el().outside_list_disc(body).fill(color))
+            let glyph = el().outside_list_disc(body);
+            let glyph = match shape {
+                ListMarker::Disc => glyph.fill(color),
+                ListMarker::Circle => glyph.border(1.0, color),
+                ListMarker::Square => glyph.radius(0.0).fill(color),
+            };
+            el().w(indent).h(body.line_px()).child(glyph)
         } else {
-            let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num.saturating_add(k as u64)));
+            let words = start.map_or_else(
+                || match shape {
+                    ListMarker::Disc => "•",
+                    ListMarker::Circle => "◦",
+                    ListMarker::Square => "▪",
+                }.into(),
+                |num| format!("{}.", num.saturating_add(k as u64)),
+            );
             // CSS Lists Level 3 / Blink UA stylesheet sets `::marker { font-variant-numeric: tabular-nums; }`
             // so `1.` aligns with `2.` and `3.`.
             let font = if start.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };

@@ -480,6 +480,7 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
         style.table_margin.map(f32_bits),
         style.code_margin.map(f32_bits),
         style.block_margin.map(|m| m.map(f32_bits)),
+        style.list_nested_margin.map(f32_bits),
     )
         .hash(&mut h);
     (

@@ -286,7 +286,7 @@ pub(super) fn collapsed(b: &Block, s: &MarkdownStyle, i: usize, in_item: bool) -
 fn own_margins(b: &Block, s: &MarkdownStyle, i: usize, in_item: bool) -> (f32, f32) {
     match b {
         Block::Para(_) if in_item => (if i == 0 { 0.0 } else { 8.0 }, if i == 0 { 0.0 } else { 12.0 }),
-        Block::List { .. } if in_item => (4.0, 4.0),
+        Block::List { .. } if in_item => (s.list_nested_margin[0], s.list_nested_margin[1]),
         _ => margins(b, s),
     }
 }

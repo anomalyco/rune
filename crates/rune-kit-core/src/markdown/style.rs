@@ -10,6 +10,19 @@ use crate::tokens::palette::tint;
 mod builders;
 pub(in crate::markdown) mod hash;
 
+/// Bullet shape for an unordered list item at a given nesting level (see
+/// [`MarkdownStyle::list_marker_shapes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ListMarker {
+    /// A filled circle (default).
+    #[default]
+    Disc,
+    /// An outlined circle.
+    Circle,
+    /// A filled square.
+    Square,
+}
+
 /// How markdown looks. [`MarkdownStyle::from_kit`] takes every colour and font from the kit's
 /// tokens, [`MarkdownStyle::neutral`] needs no kit; each builder
 /// overrides one thing.
@@ -52,8 +65,12 @@ pub struct MarkdownStyle {
     pub(super) shell: Option<ShellLook>,
     pub(super) link_hover: Option<Color>,
     pub(super) list_outside: bool,
+    /// Unordered list bullet shapes for nesting levels 1, 2 and 3+.
+    pub(super) list_marker_shapes: [ListMarker; 3],
     /// Nested lists' indent: bullets, then numbers (`None`: [`MarkdownStyle::list`]'s).
     pub(super) list_nested: Option<[f32; 2]>,
+    /// Space above and below a list nested inside a list item.
+    pub(super) list_nested_margin: [f32; 2],
     pub(super) table_align: bool,
     pub(super) inline_code_scale: f32,
     pub(super) inline_code_weight: f32,
@@ -265,7 +282,9 @@ impl MarkdownStyle {
             shell: None,
             link_hover: None,
             list_outside: false,
+            list_marker_shapes: [ListMarker::Disc; 3],
             list_nested: None,
+            list_nested_margin: [4.0, 4.0],
             table_align: true,
             inline_code_scale: 0.9,
             inline_code_weight: 400.0,
