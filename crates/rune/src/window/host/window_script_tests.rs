@@ -118,7 +118,7 @@ fn a_relaunch_takes_the_real_pointer_again() {
     for flag in crate::app::RELAUNCH_DROPS {
         assert_eq!(strip(&["--size", "1280x800", *flag, "v"]), os(&["--size", "1280x800"]), "{flag} VALUE");
         assert_eq!(strip(&[format!("{flag}=v").as_str(), "--size", "1280x800"]), os(&["--size", "1280x800"]), "{flag}=VALUE");
-        assert_eq!(strip(&["--", *flag, "v"]), os(&["--"]), "{flag} after a bare --");
+        assert_eq!(strip(&["--", *flag, "v"]), os(&["--", *flag, "v"]), "{flag} after a bare -- stays for the app");
     }
 }
 

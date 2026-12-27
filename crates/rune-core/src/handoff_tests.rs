@@ -98,7 +98,12 @@ fn without_relaunch_drops_strips_input_drivers_and_preserves_order() {
         "--window-script=inline.txt",
         "--inspect-socket",
         "other.sock",
+        "--rune-window-script",
+        "prefixed.txt",
+        "--rune-inspect-socket=/tmp/prefixed.sock",
+        "--rune-inspect-background",
         "--",
+        "--window-script",
         "file.rs",
     ]));
     assert_eq!(
@@ -109,6 +114,7 @@ fn without_relaunch_drops_strips_input_drivers_and_preserves_order() {
             "--trace",
             "out.json",
             "--",
+            "--window-script",
             "file.rs"
         ])
     );

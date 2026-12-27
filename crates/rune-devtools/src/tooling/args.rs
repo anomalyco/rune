@@ -120,13 +120,17 @@ impl ArgsParseExt for Args {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let dev = dev_tooling_enabled();
-            let (mut args, extra) = Self::try_parse_process_argv(process_argv(), dev)?;
+            let argv = process_argv();
+            let (mut args, extra) = Self::try_parse_process_argv(argv.clone(), dev)?;
             apply_inspect_env(
                 &mut args,
                 dev,
                 std::env::var_os("RUNE_INSPECT_SOCKET").as_deref(),
                 std::env::var_os("RUNE_INSPECT_BACKGROUND").as_deref(),
             )?;
+            if dev && args.headless() {
+                note_unprefixed_headless_flag(&argv, &args);
+            }
             Ok((args, extra))
         }
     }
@@ -166,6 +170,10 @@ impl ArgsParseExt for Args {
         };
         use super::flags::{FlagId, lookup_flag};
         while i < argv.len() {
+            if argv[i] == "--" {
+                extra.extend_from_slice(&argv[i + 1..]);
+                break;
+            }
             let (flag, inline) = split_flag(argv[i].as_str());
             let val = |i: &mut usize| value_or_next(&argv, i, flag, inline);
             match lookup_flag(flag) {
@@ -342,7 +350,15 @@ impl ArgsParseExt for Args {
                 }
                 None => {
                     #[cfg(not(feature = "hot"))]
-                    if matches!(flag, "--hot" | "--snap-on-patch" | "--hot-control") {
+                    if matches!(
+                        flag,
+                        "--hot"
+                            | "--snap-on-patch"
+                            | "--hot-control"
+                            | "--rune-hot"
+                            | "--rune-snap-on-patch"
+                            | "--rune-hot-control"
+                    ) {
                         return Err(StartError::Headless("live editing requires the rune/hot feature; use scripts/rune-dev".into()));
                     }
                     extra.push(argv[i].clone());
@@ -466,3 +482,65 @@ fn no_value_err(flag: &str) -> StartError {
 #[doc(hidden)] pub use crate::app::die;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use crate::app::with_process_exit_allowed;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unprefixed_headless_trigger<'a>(argv: &'a [String], args: &Args) -> Option<&'a str> {
+    for raw in argv {
+        if raw == "--" {
+            break;
+        }
+        let (flag, _) = split_flag(raw.as_str());
+        if flag.starts_with("--rune-") {
+            continue;
+        }
+        let triggered = match flag {
+            "--snap" => args.snap.is_some(),
+            "--plan" => args.plan.is_some(),
+            "--tree" => args.tree.is_some(),
+            "--html" => args.html.is_some(),
+            "--script" => !args.native && args.script.is_some(),
+            "--trace" => !args.native && args.trace.is_some(),
+            "--frames" => !args.native && args.frames.is_some(),
+            "--duration" => !args.native && args.duration.is_some(),
+            "--out" => !args.native && args.out.is_some(),
+            "--video" => args.video.is_some(),
+            "--strip" => args.strip.is_some(),
+            "--list-scenes" => args.list_scenes,
+            "--list-stories" => args.list_stories.is_some(),
+            "--until-idle" => args.until_idle.is_some(),
+            "--max-duration" => args.max_duration.is_some(),
+            "--clip-out" => args.clip_out.is_some(),
+            "--first-pixels" => args.first_pixels,
+            "--list-windows" => args.list_windows,
+            "--desktop" => args.desktop.is_some(),
+            "--realtime" => args.inspect_socket.is_some() && args.realtime && !args.native,
+            #[cfg(feature = "hot")]
+            "--snap-on-patch" => args.snap_on_patch.is_some(),
+            _ => false,
+        };
+        if triggered {
+            return Some(flag);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn note_unprefixed_headless_flag(argv: &[String], args: &Args) {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    let Some(flag) = unprefixed_headless_trigger(argv, args) else {
+        return;
+    };
+    let stem = flag.strip_prefix("--").unwrap_or(flag);
+    NOTED.call_once(|| {
+        eprintln!(
+            "rune: running headless because tooling flag {flag} was consumed (pass app flags after --, or use --rune-{stem})"
+        );
+    });
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
+#[path = "args/tests.rs"]
+mod tests;
