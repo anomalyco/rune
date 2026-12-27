@@ -1,0 +1,1 @@
+- Runtime: when multiple `text_input` fields share one `TextEdit`, an explicit `Tx::focus` request now beats tree-order `edit.focused = true` on the same commit, completing automatic shared-editor focus handling without cloning `TextEdit` (#11910).
