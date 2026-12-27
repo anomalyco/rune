@@ -848,3 +848,112 @@ fn lang_split_of_over_255_char_line_preserves_labelled_pill_word_starts() {
     assert!(edge_runs[1].character_lengths().len() <= 255);
     assert_eq!(edge_runs[1].word_starts(), &[0, 5, 7]);
 }
+
+#[test]
+fn producers_skip_punctuation_word_starts_and_leading_punctuation_lines() {
+    use super::super::runs;
+    use crate::{InlineImage, Pixels, TextStyle};
+
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+
+    fn runs_for<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> Vec<&'a rune_a11y::Node> {
+        let (_, owner) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).unwrap();
+        owner
+            .children()
+            .iter()
+            .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+            .filter(|n| n.role() == Role::TextRun)
+            .collect()
+    }
+
+    const SAMPLE: &str = "hello, world!\n(alpha)\n---\n, beta";
+    let page = build_lines_page(
+        &[
+            ("hello, world!", 0.0, 0.0, 8.0, 14.0),
+            ("(alpha)", 0.0, 20.0, 8.0, 14.0),
+            ("---", 0.0, 40.0, 8.0, 14.0),
+            (", beta", 0.0, 60.0, 8.0, 14.0),
+        ],
+        false,
+    );
+    let mut rt = Runtime::with_text(
+        page,
+        |p: &PositionedText, _: &mut Cx<PositionedText>| {
+            col()
+                .size(600.0, 200.0)
+                .child(text(SAMPLE).key("shaped").selectable(true).font(TextStyle::new(14.0, 400.0).mono()))
+                .child(
+                    text("a  b")
+                        .key("pill-punct")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .inline_image(1..2, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("...")),
+                )
+                .child(text("foo bar, baz").key("unc-punct").selectable(true).uncopied(4..7))
+                .child(positioned_text(p).key("pos").size(400.0, 120.0))
+        },
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+    let tree = rt.accessibility_tree();
+
+    // Shaped runs skip punctuation stops and omit index 0 on leading-punctuation lines.
+    let shaped = runs_for(&tree, "shaped");
+    assert_eq!(shaped.len(), 4);
+    assert_eq!(shaped[0].word_starts(), &[7], "line 0: {:?}", shaped[0].value());
+    assert_eq!(shaped[1].word_starts(), &[1], "line 1: {:?}", shaped[1].value());
+    assert!(shaped[2].word_starts().is_empty(), "line 2: {:?}", shaped[2].value());
+    assert_eq!(shaped[3].word_starts(), &[2], "line 3: {:?}", shaped[3].value());
+
+    // Punctuation-only inline-image label ("a... b") does not add a stop on "...".
+    let pill = runs_for(&tree, "pill-punct");
+    assert_eq!(pill[0].value(), Some("a... b"));
+    assert_eq!(pill[0].word_starts(), &[5]);
+
+    // Stripping "bar" from "foo bar, baz" leaves "foo , baz": shifted start on "," is dropped.
+    let unc = runs_for(&tree, "unc-punct");
+    assert_eq!(unc[0].value(), Some("foo , baz"));
+    assert_eq!(unc[0].word_starts(), &[6]);
+
+    // PositionedText producer matches shaped on leading and interior punctuation.
+    let pos = runs_for(&tree, "pos");
+    assert_eq!(pos.len(), 4);
+    assert_eq!(pos[0].word_starts(), &[7]);
+    assert_eq!(pos[1].word_starts(), &[1]);
+    assert!(pos[2].word_starts().is_empty());
+    assert_eq!(pos[3].word_starts(), &[2]);
+
+    // Waiting (deferred by_line) Exact and Fast parity on leading/interior punctuation.
+    let doc: String = (0..220).map(|i| format!("({i:03}), word!")).collect::<Vec<_>>().join("\n");
+    let mut rt_w = Runtime::with_text(
+        doc.clone(),
+        |s: &String, _: &mut Cx<String>| {
+            col().size(400.0, 120.0).child(
+                text(s.as_str()).key("log").selectable(true).font(TextStyle::new(14.0, 400.0).mono()).w(360.0).by_line(),
+            )
+        },
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt_w.frame(0.0);
+    let pl = {
+        let n = rt_w.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("log")).unwrap();
+        let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().unwrap() else { panic!() };
+        pl.clone()
+    };
+    assert!(pl.waiting());
+    let flow = crate::text::TextFlow::Paragraphs(&pl);
+    let exact = runs::lines_with_waiting(flow, &doc, &[], 1.0, [0.0, 0.0], runs::WaitingShape::Exact);
+    let fast = runs::lines_with_waiting(flow, &doc, &[], 1.0, [0.0, 0.0], runs::WaitingShape::Fast);
+    for (a, b) in exact.iter().zip(&fast) {
+        assert_eq!(a.word_starts, b.word_starts);
+        assert_eq!(a.word_starts, vec![1, 7]);
+    }
+}

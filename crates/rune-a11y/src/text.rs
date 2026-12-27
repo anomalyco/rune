@@ -275,22 +275,7 @@ impl<'a> TextPosition<'a> {
         let Some(v) = node.data().value() else {
             return true;
         };
-        if first_len > 0
-            && let Some(&b) = v.as_bytes().first()
-            && b < 0x80
-            && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-        {
-            return true;
-        }
-        let end_char = self
-            .word_starts(node)
-            .iter()
-            .map(|&s| usize::from(s))
-            .filter(|&s| s > 0 && s < lengths.len())
-            .min()
-            .unwrap_or_else(|| lengths.len().min(256));
-        let end_byte: usize = lengths[..end_char].iter().map(|&n| usize::from(n)).sum();
-        v.get(..end_byte).is_some_and(rune_text_types::segmenter::is_word_segment)
+        first_len > 0 && rune_text_types::segmenter::first_segment_is_word(v)
     }
 
     #[inline]
@@ -783,3 +768,4 @@ mod tests;
 
 #[cfg(test)] #[path = "text_empty_doc_tests.rs"] mod empty_doc_tests;
 #[cfg(test)] #[path = "text_page_format_tests.rs"] mod page_format_tests;
+#[cfg(test)] #[path = "text_word_tests.rs"] mod word_tests;

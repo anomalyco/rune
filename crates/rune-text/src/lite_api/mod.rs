@@ -107,8 +107,8 @@ mod dir {
 pub mod segmenter {
     pub use rune_text_types::segmenter::{
         GraphemeIndices, Graphemes, WORD_WINDOW_HALF, WordBoundIndices, ceil_grapheme_boundary,
-        floor_grapheme_boundary, grapheme_indices, graphemes, is_word_segment,
-        next_grapheme_boundary, non_complex_word_starts, prev_grapheme_boundary,
+        first_segment_is_word, floor_grapheme_boundary, grapheme_indices, graphemes,
+        is_word_segment, next_grapheme_boundary, non_complex_word_starts, prev_grapheme_boundary,
         split_word_bound_indices, word_ends, word_starts_for_lengths, word_window, words,
     };
 
