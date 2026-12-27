@@ -828,7 +828,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 /// What a node's own fields say: paint reads nothing for it that changes without a new epoch
 /// or a scene value.
 #[inline]
-#[doc(hidden)] pub fn static_ok(n: &Node) -> bool { n.live.is_empty() && static_ok_ignoring_live(n) }
+#[doc(hidden)] pub fn static_ok(n: &Node) -> bool { invalidation::live_bindings_static_ok(n) && static_ok_ignoring_live(n) }
 /// Like [`static_ok`], omitting `n.live.is_empty()` for direct `live_fill` patch validation.
 #[doc(hidden)] pub fn static_ok_ignoring_live(n: &Node) -> bool {
     let node_cold_ok = n.cold.get().is_none_or(|c| {
