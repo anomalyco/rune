@@ -189,14 +189,24 @@ fn copy_follows_the_hovered_side_unless_a_press_holds_the_other() {
     let a = CompactDiffKey::new(0, DiffKeyKind::Old, 1, 0);
     let b = CompactDiffKey::new(0, DiffKeyKind::New, 2, 0);
     let c = CompactDiffKey::new(0, DiffKeyKind::New, 3, 0);
-    s.hover_text(Side::Old, a, true);
+    s.hover_text(Side::Old, a, true, false);
     assert_eq!(s.copy_side(), Side::Old);
     // A drag that started on the old side enters a new-side cell: the old one stays held.
-    s.hover_text(Side::New, b, true);
+    s.hover_text(Side::New, b, true, false);
     assert_eq!(s.copy_side(), Side::Old);
-    s.hover_text(Side::Old, a, false);
-    s.hover_text(Side::New, b, false);
-    s.hover_text(Side::New, c, true);
+    s.hover_text(Side::Old, a, false, false);
+    s.hover_text(Side::New, b, false, false);
+    // An active text selection keeps the side fixed when hovering the other side.
+    assert!(!s.hover_text(Side::New, c, true, true));
+    assert_eq!(s.copy_side(), Side::Old);
+    assert!(s.press_text(Side::New));
+    assert_eq!(s.copy_side(), Side::New);
+    assert!(!s.press_text(Side::New));
+    s.hover_text(Side::New, c, false, false);
+    assert!(s.hover_text(Side::Old, a, true, false));
+    assert_eq!(s.copy_side(), Side::Old);
+    s.hover_text(Side::Old, a, false, false);
+    assert!(s.hover_text(Side::New, c, true, false));
     assert_eq!(s.copy_side(), Side::New);
 }
 

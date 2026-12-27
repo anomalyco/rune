@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, WordBreak, col, memo, row};
+use rune::{Drag, El, GrowthSpec, Icon, PointerButton, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, WordBreak, col, memo, row};
 
 use super::state::{Annotation, CompactDiffKey, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
@@ -77,7 +77,7 @@ trait DiffBind {
     fn bind_list(&self, list: El, count: usize, view: Rc<View>) -> El;
     fn bind_number_drag(&self, el: El, drag: GutterDrag) -> El;
     fn bind_plus(&self, el: El, f: usize, at: LineRef) -> El;
-    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey) -> El;
+    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey, switch_on_press: bool) -> El;
     fn bind_code_tap(&self, el: El, f: usize, at: LineRef) -> El;
     fn bind_expand(&self, el: El, f: usize, gap: usize, how: Expand, shift_all: bool) -> El;
     fn bind_expand_both(&self, el: El, f: usize, gap: usize) -> El;
@@ -211,10 +211,20 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
             }
         })
     }
-    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey) -> El {
+    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey, switch_on_press: bool) -> El {
         let get = self.get_mut.clone();
-        el.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-            if !get(s).hover_text(side, cell, inside) {
+        let el = el.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+            let hold = tx.virtual_document_selection().is_some() || tx.text_selection().is_some();
+            if !get(s).hover_text(side, cell, inside, hold) {
+                tx.live_only();
+            }
+        });
+        if !switch_on_press {
+            return el;
+        }
+        let get = self.get_mut.clone();
+        el.on_press_within(move |s: &mut S, tx: &mut Tx| {
+            if tx.button() != PointerButton::Primary || tx.mods().shift || !get(s).press_text(side) {
                 tx.live_only();
             }
         })

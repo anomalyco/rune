@@ -11,7 +11,7 @@ use rune::{
 };
 
 use super::marks::clamp_char_range;
-use super::rows::{MAX_SHAPED_LINE_BYTES, truncate_shaped_line};
+use super::rows::{CodeSelect, MAX_SHAPED_LINE_BYTES, truncate_shaped_line};
 use super::spans::{LineSurface, layer, raw_byte_from_tabbed, tabbed};
 use super::{CODE_PAD, Cell, DiffHandlers, DiffView, Look, View};
 use crate::diff::edit::Keyed;
@@ -92,8 +92,11 @@ impl View {
             return self.edit_code(st, f, c, highlights, row_fill);
         }
         match new_line.filter(|_| st.edit_places(f)) {
-            Some(n) => self.bind.bind_place(self.code(st, f, c, false, side, row_key, highlights, row_fill), f, n, self.look.font),
-            None => self.code(st, f, c, copy, side, row_key, highlights, row_fill),
+            Some(n) => self.bind.bind_place(self.code(st, f, c, CodeSelect::Off, side, row_key, highlights, row_fill), f, n, self.look.font),
+            None => {
+                let select = if copy { CodeSelect::Active } else { CodeSelect::Isolated };
+                self.code(st, f, c, select, side, row_key, highlights, row_fill)
+            }
         }
     }
 
@@ -304,7 +307,10 @@ fn hit_test_line_byte(raw: &str, font: TextStyle, wrap: bool, avail_w: f32, lx: 
     if shown.is_empty() {
         return 0;
     }
-    let opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
+    let mut opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
+    if wrap {
+        opts = opts.wrap_anywhere();
+    }
     let max_w = (wrap && avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
     let metrics = rune::text::measure_line_metrics_with(shown, font, max_w, opts);
     let Some(first) = metrics.first() else { return 0 };

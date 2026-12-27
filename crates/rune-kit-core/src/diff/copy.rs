@@ -38,22 +38,23 @@ impl CopySide {
         }
     }
     /// The pointer entered (`inside`) the text of the line on `side`, keyed `cell`; returns
-    /// whether that changed the side a selection copies.
-    pub(super) fn step(&mut self, side: Side, cell: CompactDiffKey, inside: bool) -> bool {
+    /// whether that changed the side a selection copies. When `hold` is true (a text selection is
+    /// active), entered cells are still tracked while the copied side stays fixed.
+    pub(super) fn step(&mut self, side: Side, cell: CompactDiffKey, inside: bool, hold: bool) -> bool {
         let was = self.side();
         let entry = HoverCell(side, cell);
         let current = std::mem::replace(&mut *self, CopySide::Idle(side));
         *self = match (current, inside) {
-            (CopySide::Idle(_), true) => {
+            (CopySide::Idle(copy), true) => {
                 let mut cells = SmallVec::new();
                 cells.push(entry);
-                CopySide::Hovering { cells, side }
+                CopySide::Hovering { cells, side: if hold { copy } else { side } }
             }
             (CopySide::Hovering { mut cells, side: copy }, true) => {
                 if !cells.contains(&entry) {
                     cells.push(entry);
                 }
-                let copy = if cells.iter().all(|c| c.0 == side) { side } else { copy };
+                let copy = if !hold && cells.iter().all(|c| c.0 == side) { side } else { copy };
                 CopySide::Hovering { cells, side: copy }
             }
             (CopySide::Hovering { mut cells, side: copy }, false) => {
@@ -62,6 +63,16 @@ impl CopySide {
             }
             (idle @ CopySide::Idle(_), false) => idle,
         };
+        self.side() != was
+    }
+
+    /// A primary press started on a line's code on `side`; switches the copied side there and
+    /// returns whether it changed.
+    pub(super) fn press(&mut self, side: Side) -> bool {
+        let was = self.side();
+        match self {
+            CopySide::Idle(cur) | CopySide::Hovering { side: cur, .. } => *cur = side,
+        }
         self.side() != was
     }
 }
