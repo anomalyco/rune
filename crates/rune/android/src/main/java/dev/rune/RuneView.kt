@@ -27,6 +27,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
@@ -2612,18 +2613,23 @@ open class RuneView @JvmOverloads constructor(
     }
 
     /**
-     * Opens a SAF `content://` URI with [mode] (`"r"` or `"wt"`) and returns a detached POSIX
-     * file descriptor owned by the caller. Called by Rust from worker threads via JNI.
+     * Opens a SAF `content://` URI with [mode] (`"r"` or `"wt"`) and returns a live
+     * [ParcelFileDescriptor] owned by the caller.
+     *
+     * Keeping the [ParcelFileDescriptor] open until after the caller closes its file stream and
+     * then calling [ParcelFileDescriptor.close] preserves Android's provider close-notification
+     * channel (so MediaStore rescans written files after the last byte and cloud providers commit
+     * completed uploads), unlike [ParcelFileDescriptor.detachFd] which signals detachment
+     * immediately. Called by Rust from worker threads via JNI.
      */
-    fun openDocumentFd(uriString: String, mode: String): Int {
+    fun openDocument(uriString: String, mode: String): ParcelFileDescriptor {
         val uri = Uri.parse(uriString)
         val scheme = uri.scheme
         if (scheme == null || !scheme.equals("content", ignoreCase = true) || uri.authority.isNullOrEmpty()) {
             throw SecurityException("only content:// URIs are supported")
         }
-        val pfd = context.applicationContext.contentResolver.openFileDescriptor(uri, mode)
+        return context.applicationContext.contentResolver.openFileDescriptor(uri, mode)
             ?: throw IOException("ContentResolver returned null descriptor for $uriString")
-        return pfd.detachFd()
     }
 
     /** Forwards a raw [Activity.onActivityResult] from a document picker back to Rust. */

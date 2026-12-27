@@ -79,7 +79,7 @@ pub(super) struct ViewBridge {
     pub(super) start_photo_pick: jmethodID,
     pub(super) start_user_presence: jmethodID,
     pub(super) start_share: jmethodID,
-    pub(super) open_document_fd: jmethodID,
+    pub(super) open_document: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
     pub(super) set_exclude_from_capture: jmethodID,
@@ -123,8 +123,10 @@ impl ViewBridge {
                 c"startDocumentPick",
                 c"(JZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V",
             );
-            let open_document_fd =
-                get_method(c"openDocumentFd", c"(Ljava/lang/String;Ljava/lang/String;)I");
+            let open_document = get_method(
+                c"openDocument",
+                c"(Ljava/lang/String;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+            );
             if schedule_frame.is_null()
                 || cancel_frame.is_null()
                 || schedule_wake_after.is_null()
@@ -135,7 +137,7 @@ impl ViewBridge {
                 || schedule_a11y_wake_after.is_null()
                 || cancel_a11y_wake.is_null()
                 || start_document_pick.is_null()
-                || open_document_fd.is_null()
+                || open_document.is_null()
             {
                 if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
                 return None;
@@ -192,7 +194,7 @@ impl ViewBridge {
                 start_photo_pick,
                 start_user_presence,
                 start_share,
-                open_document_fd,
+                open_document,
                 update_selection_ui,
                 set_surface_translucent,
                 set_exclude_from_capture,
