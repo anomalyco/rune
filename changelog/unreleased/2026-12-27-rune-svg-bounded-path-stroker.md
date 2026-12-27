@@ -1,0 +1,1 @@
+- `rune-svg`: enforce a hard per-stroke curve-subdivision step budget in `PathStroker::stroke_into` (clearing and shrinking scratch on abort) and floor curve convergence tolerances by `64 * f32::EPSILON` times coordinate magnitude to prevent exponential recursion and unbounded allocation on huge coordinates.

@@ -22,6 +22,8 @@ use super::{MAX_RES_SCALE, MIN_RES_SCALE, PathBuf, PathBuilder, Segment, Segment
 
 /// Upper bound on finite stroke width to avoid `f32` overflow in offset and join geometry.
 pub(super) const MAX_STROKE_WIDTH: f32 = 1e12;
+/// Hard cap on curve-subdivision steps per `stroke_into` call (bounds CPU and scratch growth).
+pub(super) const MAX_STROKE_STEPS: usize = 131_072;
 
 /// Stroke style parameters using `crate::geom::{Cap, Join}` directly.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -45,30 +47,13 @@ impl Default for Stroke {
 
 impl Stroke {
     #[inline]
-    pub fn new(width: f32) -> Self {
-        Self {
-            width,
-            ..Self::default()
-        }
-    }
-
+    pub fn new(width: f32) -> Self { Self { width, ..Self::default() } }
     #[inline]
-    pub fn cap(&mut self, cap: Cap) -> &mut Self {
-        self.cap = cap;
-        self
-    }
-
+    pub fn cap(&mut self, cap: Cap) -> &mut Self { self.cap = cap; self }
     #[inline]
-    pub fn join(&mut self, join: Join) -> &mut Self {
-        self.join = join;
-        self
-    }
-
+    pub fn join(&mut self, join: Join) -> &mut Self { self.join = join; self }
     #[inline]
-    pub fn miter_limit(&mut self, miter_limit: f32) -> &mut Self {
-        self.miter_limit = miter_limit;
-        self
-    }
+    pub fn miter_limit(&mut self, miter_limit: f32) -> &mut Self { self.miter_limit = miter_limit; self }
 }
 
 struct SwappableBuilders<'a> {
@@ -121,6 +106,8 @@ pub struct PathStroker {
 
     pub(super) stroke_type: StrokeType,
     pub(super) recursion_depth: i32,
+    pub(super) remaining_steps: usize,
+    pub(super) budget_exceeded: bool,
     pub(super) found_tangents: bool,
     join_completed: bool,
 }
@@ -157,6 +144,8 @@ impl PathStroker {
             cusper: PathBuilder::new(),
             stroke_type: StrokeType::Outer,
             recursion_depth: 0,
+            remaining_steps: MAX_STROKE_STEPS,
+            budget_exceeded: false,
             found_tangents: false,
             join_completed: false,
         }
@@ -271,6 +260,8 @@ impl PathStroker {
 
         self.stroke_type = StrokeType::Outer;
         self.recursion_depth = 0;
+        self.remaining_steps = MAX_STROKE_STEPS;
+        self.budget_exceeded = false;
         self.found_tangents = false;
         self.join_completed = false;
 
@@ -295,6 +286,12 @@ impl PathStroker {
                     }
                     self.finish_contour(true);
                 }
+            }
+            if self.budget_exceeded {
+                self.clear_scratch();
+                self.shrink_scratch(4096);
+                out.clear();
+                return false;
             }
         }
 
