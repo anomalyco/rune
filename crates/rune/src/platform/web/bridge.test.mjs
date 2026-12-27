@@ -13206,7 +13206,8 @@ test('keydown defers preventDefault on unconsumed macOS Control chords in active
         // 4. Editing, delete, function, media, modifier, dead/IME, and Cmd+Ctrl chords stay prevented.
         for (const ev of [
             { key: 'Enter', code: 'Enter', ctrlKey: true },
-            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+            { key: 'ArrowUp', code: 'ArrowUp', ctrlKey: true },
+            { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true, altKey: true },
             { key: 'Backspace', code: 'Backspace', ctrlKey: true },
             { key: 'Delete', code: 'Delete', ctrlKey: true },
             { key: 'F1', code: 'F1', ctrlKey: true },
@@ -13300,6 +13301,82 @@ test('keydown defers preventDefault on unconsumed macOS Control chords in active
             assert.equal(dispatchKeydown(lin.h.textarea, { key: 'w', code: 'KeyW', ctrlKey: true }), true);
         } finally {
             Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        }
+    } finally {
+        bridge.destroy(lin.h);
+    }
+});
+
+test('macOS Ctrl+(Shift+)ArrowLeft/Right pass through to focused synced text proxies', () => {
+    const mountWith = platform => {
+        const { doc, body } = installDom({ platform });
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const events = [];
+        const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', false);
+        return { doc, canvas, events, h };
+    };
+    const chords = [
+        { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true },
+        { key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true },
+        { key: 'ArrowLeft', code: 'ArrowLeft', ctrlKey: true, shiftKey: true },
+        { key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true, shiftKey: true },
+    ];
+    const mac = mountWith('MacIntel');
+    try {
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        for (const ev of chords) {
+            assert.equal(dispatchKeydown(mac.h.textarea, ev), false, `${JSON.stringify(ev)} must pass through`);
+        }
+        assert.deepEqual(mac.events, [], 'pass-through chords must not send key events to Rune');
+
+        // Simulated native word-left movement and Shift selection flow back via selectionchange.
+        mac.h.textarea.selectionStart = 4;
+        mac.h.textarea.selectionEnd = 4;
+        mac.h.textarea.selectionDirection = 'forward';
+        mac.h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'selection', key: 'field', base: 0, expected: 'one two', anchor: 4, focus: 4,
+        });
+        mac.h.textarea.selectionStart = 0;
+        mac.h.textarea.selectionEnd = 4;
+        mac.h.textarea.selectionDirection = 'backward';
+        mac.h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(mac.events.at(-1), {
+            kind: 'selection', key: 'field', base: 0, expected: 'one two', anchor: 4, focus: 0,
+        });
+
+        // Single-line input shares the pass-through.
+        bridge.sync(mac.h, 'single', 'one two', 0, 0, 0, false, true, 'text', '');
+        bridge.activate(mac.h);
+        mac.events.length = 0;
+        assert.equal(dispatchKeydown(mac.h.input, chords[1]), false);
+        assert.deepEqual(mac.events, []);
+
+        // Clamped, unsynchronized, secure, and appIme proxies keep Rune navigation.
+        bridge.sync(mac.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(mac.h);
+        mac.h.clamped = true;
+        assert.equal(dispatchKeydown(mac.h.textarea, chords[0]), true);
+        mac.h.clamped = false;
+        mac.h.textarea.value = 'stale';
+        assert.equal(dispatchKeydown(mac.h.textarea, chords[0]), true);
+        bridge.sync(mac.h, 'secret', '', 0, 0, 0, true);
+        bridge.activate(mac.h);
+        assert.equal(dispatchKeydown(mac.h.password, chords[0]), true);
+        bridge.sync(mac.h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        assert.equal(dispatchKeydown(mac.h.textarea, chords[0]), true);
+    } finally {
+        bridge.destroy(mac.h);
+    }
+    const lin = mountWith('Linux x86_64');
+    try {
+        bridge.sync(lin.h, 'field', 'one two', 0, 7, 7, false);
+        bridge.activate(lin.h);
+        for (const ev of chords) {
+            assert.equal(dispatchKeydown(lin.h.textarea, ev), true);
         }
     } finally {
         bridge.destroy(lin.h);

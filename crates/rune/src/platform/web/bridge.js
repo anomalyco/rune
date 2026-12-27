@@ -392,6 +392,16 @@ function isMacFieldControlChord(event, inField) {
     return true;
 }
 
+// On macOS, let Ctrl+(Shift+)ArrowLeft/ArrowRight go straight to a focused, synchronized,
+// non-secure, unclamped DOM text proxy so native Cocoa `DefaultKeyBinding.dict` word-movement
+// and selection bindings update the proxy via `selectionchange` without Rune first moving the
+// caret by a single character.
+function isMacFieldControlArrow(event, inField) {
+    if (!inField || !isMac()) return false;
+    if (!event.ctrlKey || event.metaKey || event.altKey || event.getModifierState?.('AltGraph')) return false;
+    return event.key === 'ArrowLeft' || event.key === 'ArrowRight';
+}
+
 function appWindow() {
     return navigator.standalone === true
         || matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: minimal-ui)').matches;
@@ -2145,6 +2155,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
             if ((inField || appImeField) && isPasteKeyChord(event)) return;
+            if (isMacFieldControlArrow(event, inField) && !isSecure && !h.clamped
+                && field.value === h.domValue && activeElementIn(h) === field) return;
             // Browser-reserved chords and non-built-in macOS Control chords in active text fields
             // stay un-prevented unless a Rune handler consumes them synchronously (signaled via
             // `syncKey`), while other text-editing chords always preventDefault.
