@@ -512,3 +512,81 @@ fn window_and_ancestor_on_key_protect_unrelated_controls_while_allowing_unfocuse
     // Size invariant: Tx remains within its 400-byte budget.
     assert!(std::mem::size_of::<rune::Tx>() <= 400);
 }
+
+#[test]
+fn copy_prefers_active_text_selection_over_selected_lines_12883() {
+    struct App {
+        diff: DiffState,
+    }
+    fn view(s: &App, _: &mut rune::Cx<App>) -> rune::El {
+        let diff = crate::diff::DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+            .focusable(true)
+            .build(s, &crate::Kit::neutral(true));
+        rune::col().w_full().h_full().child(diff)
+    }
+    let find = |rt: &rune::Runtime<App>, end: &str| {
+        let suffix = format!("/{end}");
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.ends_with(&suffix) && !e.exiting)
+            .unwrap_or_else(|| panic!("no {end}"))
+    };
+    let copy_key = || rune::KeyEvent {
+        key: rune::Key::Command('c'),
+        mods: rune::Mods { cmd: true, ..rune::Mods::default() },
+    };
+
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "alpha beta\nold line\n", "alpha beta\nnew line\n")]);
+    diff.set_selection(Some(LineRange {
+        file: 0,
+        start: LineRef::new(Side::New, 1),
+        end: LineRef::new(Side::New, 2),
+    }));
+    let mut rt = rune::Runtime::new(App { diff }, view, (640.0, 320.0), rune::Env::new(true, 1.0));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.0);
+    settle_diff(&mut rt);
+
+    // Focus the diff root; with only lines selected, Cmd/Ctrl+C copies the selected lines.
+    rt.key(plain_key(rune::Key::Tab));
+    settle_diff(&mut rt);
+    assert_eq!(focused_el_key(&rt).as_deref(), Some("diff"));
+    rt.key(copy_key());
+    settle_diff(&mut rt);
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("alpha beta\nnew line"));
+
+    // Drag over code to select text while the line selection remains active.
+    let r = find(&rt, "df0.c1/code/text").rect;
+    let (x0, y0, x1) = (r[0] + 1.0, r[1] + 10.0, r[0] + 200.0);
+    rt.pointer_move(x0, y0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x0, y0);
+    rt.frame(1.0 / 60.0);
+    for i in 1..=6 {
+        let t = i as f32 / 6.0;
+        rt.pointer_move(x0 + (x1 - x0) * t, y0);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(x1, y0);
+    settle_diff(&mut rt);
+    assert_eq!(rt.selected_text().as_deref(), Some("alpha beta"));
+    assert!(rt.state.diff.selection().is_some(), "line selection stays active");
+    assert_eq!(focused_el_key(&rt).as_deref(), Some("diff"));
+
+    // Cmd/Ctrl+C yields to the runtime so the selected text is copied instead of the lines.
+    rt.key(copy_key());
+    settle_diff(&mut rt);
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("alpha beta"));
+
+    // Clearing the text selection with a single click restores copying the selected lines.
+    rt.frame(1.0);
+    rt.pointer_move(x0 + 4.0, y0);
+    rt.pointer_down(x0 + 4.0, y0);
+    rt.pointer_up(x0 + 4.0, y0);
+    settle_diff(&mut rt);
+    assert_eq!(rt.selected_text(), None);
+    rt.key(copy_key());
+    settle_diff(&mut rt);
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("alpha beta\nnew line"));
+}

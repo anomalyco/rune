@@ -1,0 +1,1 @@
+- **`rune-kit` `DiffView` copy prefers active text selection:** `DiffState::handle_key` now returns `DiffAction::Ignored` for `Cmd/Ctrl+C` (and `Ctrl+Insert` off macOS) when a selectable text selection is active, so the runtime copies the selected text instead of an earlier line-number selection (#12883).

@@ -661,7 +661,7 @@ impl View {
                 let version = (
                     (self.look.version, st.rev, split_w, self.labels_version, self.a11y_line_labels),
                     (st.row_selected(i, Some(Side::Old)), st.row_selected(i, Some(Side::New)), marked),
-                    (st.row_cursor(i), st.copy_side(), self.comment_sides(st, r)),
+                    (st.row_cursor(i), (!st.selects_both_sides()).then(|| st.copy_side()), self.comment_sides(st, r)),
                     (
                         self.trailing_space_on_double_click,
                         self.touch_select_code,

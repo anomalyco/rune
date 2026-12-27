@@ -83,10 +83,15 @@ impl DiffState {
     /// - `j` / `k`: next and previous hunk (also moving the cursor when one is active).
     /// - `]` / `[`: next and previous file (also moving the cursor when one is active).
     /// - `Escape`: clear the active line selection and return [`DiffAction::Select`] with `None`.
-    /// - `Cmd/Ctrl+C` (or `Ctrl+Insert` off macOS): copy [`DiffState::selected_text`].
+    /// - `Cmd/Ctrl+C` (or `Ctrl+Insert` off macOS): copy [`DiffState::selected_text`] when no
+    ///   selectable text selection is active (otherwise returns [`DiffAction::Ignored`] so the
+    ///   runtime copies the selected text).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> DiffAction {
         let ext_mod = { let ms = tx.key_modifier_state(); ms.hyper() || ms.xkb_meta() };
         if ev.is_command('c') || (!ext_mod && ev.edit_command_on(tx.key_platform()) == Some('c')) {
+            if tx.virtual_document_selection().is_some() || tx.text_selection().is_some() {
+                return DiffAction::Ignored;
+            }
             return match self.selected_text() {
                 Some(text) => {
                     tx.copy(text);
