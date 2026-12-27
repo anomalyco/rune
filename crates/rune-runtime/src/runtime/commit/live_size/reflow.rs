@@ -143,12 +143,33 @@ const fn is_baseline(a: AlignItems) -> bool {
 /// (`padding`, `border`, `margin`, `inset`, `gap`, `min_size`, `max_size`) are permitted here
 /// because they resolve against the real parent during full-tree layout while leaving a definite
 /// `BorderBox` outer size invariant.
+fn has_definite_width_chain(
+    taffy: &LayoutEngine,
+    tree: &types::TreeState,
+    mut cur: usize,
+    root_slot: usize,
+) -> bool {
+    for _ in 0..=tree.slot_cap() {
+        if !tree.is_present(cur) { return false; }
+        let n = tree.node(cur);
+        let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else { return false };
+        let w = st.size().width.into_raw();
+        if w.tag() == CompactLength::LENGTH_TAG && w.value().is_finite() { return true; }
+        if w.tag() != CompactLength::PERCENT_TAG || !w.value().is_finite() { return false; }
+        if cur == root_slot { return true; }
+        let Some(p) = n.parent().filter(|&p| p != cur) else { return false };
+        cur = p;
+    }
+    false
+}
+
 fn has_invariant_outer_box(
     taffy: &LayoutEngine,
     tree: &types::TreeState,
     idx: usize,
     n: &Node,
     st: &CompactStyle,
+    allow_auto_height_row: bool,
 ) -> bool {
     if n.virtual_list() || n.virtual_items() || n.deferred_offscreen() {
         return false;
@@ -181,12 +202,6 @@ fn has_invariant_outer_box(
     {
         return false;
     }
-    let bl = taffy.box_layout(n.taffy);
-    if !matches_definite_length(st.size().width, bl.w)
-        || !matches_definite_length(st.size().height, bl.h)
-    {
-        return false;
-    }
     let parent_st = match n.parent() {
         Some(p) => {
             if p == idx || !tree.is_present(p) {
@@ -200,6 +215,44 @@ fn has_invariant_outer_box(
         }
         None => None,
     };
+    let bl = taffy.box_layout(n.taffy);
+    let width_fixed = matches_definite_length(st.size().width, bl.w);
+    let height_fixed = matches_definite_length(st.size().height, bl.h);
+    let mut auto_height_row = false;
+    if !(width_fixed && height_fixed) {
+        let (rw, rh) = (st.size().width.into_raw(), st.size().height.into_raw());
+        let is_full_w = rw.tag() == CompactLength::PERCENT_TAG
+            && rw.value().is_finite()
+            && (rw.value() - 1.0).abs() < 1e-6;
+        let is_zero_lpa = |d: LengthPercentageAuto| {
+            let r = d.into_raw();
+            r.tag() == CompactLength::LENGTH_TAG && r.value() == 0.0
+        };
+        let margin = st.margin();
+        let (Some(root_slot), Some(p), Some(pst)) = (tree.root_slot(), n.parent(), parent_st) else {
+            return false;
+        };
+        // Speculative boundary for non-wrapping horizontal flex rows (e.g. `row().w_full()`)
+        // whose dirty live texts are all single-line; `try_run_reflow_subtree` checks
+        // `box_shifted` and falls back to full-root layout if the solved height/width changes.
+        if !(allow_auto_height_row
+            && (width_fixed || (is_full_w && has_definite_width_chain(taffy, tree, p, root_slot)))
+            && bl.w.is_finite() && bl.w > 0.0
+            && rh.tag() == CompactLength::AUTO_TAG
+            && st.display() == Display::Flex
+            && matches!(st.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
+            && st.flex_wrap() == FlexWrap::NoWrap
+            && st.flex_grow() == 0.0
+            && st.flex_basis().into_raw().tag() == CompactLength::AUTO_TAG
+            && is_zero_lpa(margin.left) && is_zero_lpa(margin.right)
+            && pst.display() == Display::Flex
+            && matches!(pst.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse)
+            && pst.flex_wrap() == FlexWrap::NoWrap)
+        {
+            return false;
+        }
+        auto_height_row = true;
+    }
     let basis = st.flex_basis().into_raw();
     if basis.tag() != CompactLength::AUTO_TAG {
         if basis.tag() != CompactLength::LENGTH_TAG || !basis.value().is_finite() {
@@ -217,7 +270,8 @@ fn has_invariant_outer_box(
     }
     // Under a flex parent, shrinking with an automatic (or cyclic percentage) minimum size on a
     // non-scroll axis queries `min-content`, so shrinking interior text can allow `idx` to shrink.
-    if st.flex_shrink() != 0.0
+    if !auto_height_row
+        && st.flex_shrink() != 0.0
         && let Some(pst) = parent_st
         && pst.display() == Display::Flex
     {
@@ -240,10 +294,15 @@ fn is_snap_boundary(taffy: &LayoutEngine, tree: &types::TreeState, idx: usize) -
     let Some(st) = taffy.mounted_style(n.id.0, n.taffy) else {
         return false;
     };
-    has_invariant_outer_box(taffy, tree, idx, n, st)
+    has_invariant_outer_box(taffy, tree, idx, n, st, false)
 }
 
-fn is_independent_ancestor(taffy: &LayoutEngine, tree: &types::TreeState, idx: usize) -> bool {
+fn is_independent_ancestor(
+    taffy: &LayoutEngine,
+    tree: &types::TreeState,
+    idx: usize,
+    allow_auto_height_row: bool,
+) -> bool {
     if !tree.is_present(idx) {
         return false;
     }
@@ -271,7 +330,7 @@ fn is_independent_ancestor(taffy: &LayoutEngine, tree: &types::TreeState, idx: u
     {
         return false;
     }
-    has_invariant_outer_box(taffy, tree, idx, n, st)
+    has_invariant_outer_box(taffy, tree, idx, n, st, allow_auto_height_row)
 }
 
 /// Returns `true` when external `El::span_y_of` node `i` (outside `cur`'s subtree) resolves its
@@ -461,6 +520,7 @@ fn subtree_has_escaping_fixed(taffy: &LayoutEngine, tree: &types::TreeState, cur
     let root_slot = tree.root_slot().filter(|&r| tree.is_present(r))?;
     let exiting_any = !scene.exiting().is_empty();
     let mut lca: Option<usize> = None;
+    let mut all_single_line = true;
     for r in reflows {
         if r.snap_only {
             continue;
@@ -474,6 +534,7 @@ fn subtree_has_escaping_fixed(taffy: &LayoutEngine, tree: &types::TreeState, cur
         {
             continue;
         }
+        all_single_line &= tree.node(idx).text_spec().is_some_and(|t| !t.wrap);
         lca = Some(match lca {
             None => idx,
             Some(mut cur) => {
@@ -492,7 +553,7 @@ fn subtree_has_escaping_fixed(taffy: &LayoutEngine, tree: &types::TreeState, cur
         if steps > limit {
             return None;
         }
-        if is_independent_ancestor(taffy, tree, cur) {
+        if is_independent_ancestor(taffy, tree, cur, all_single_line) {
             if subtree_has_layout_dependency(tree, input_indices, key_index, cur) {
                 return None;
             }
