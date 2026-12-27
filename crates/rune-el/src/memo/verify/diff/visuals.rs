@@ -176,6 +176,7 @@ fn diff_visual_rare_extra(
         child_exit,
         child_exit_motion,
         child_exit_opacity_motion,
+        keep_own_exit,
         enter_delay,
         exit_delay,
         flight_fit,
@@ -313,6 +314,7 @@ fn diff_visual_rare_extra(
         child_exit_opacity_motion,
         "child_exit_opacity_motion"
     );
+    cmp_eq!(a.keep_own_exit, keep_own_exit, "keep_own_exit");
     cmp_f32!(a.enter_delay, enter_delay, "enter_delay");
     cmp_f32!(a.exit_delay, exit_delay, "exit_delay");
     cmp_eq!(a.flight_fit, flight_fit, "flight_fit");

@@ -307,11 +307,9 @@ fn plan_hold_layout_collapses(
         } else if node_instant || tx.unprompted || old_n.vis.exit_delay > 0.0 {
             false
         } else {
-            let tr = parent_node
-                .vis
-                .child_exit
-                .as_deref()
-                .copied()
+            let tr = (!old_n.vis.keep_own_exit)
+                .then(|| parent_node.vis.child_exit.as_deref().copied())
+                .flatten()
                 .unwrap_or_else(|| effective_transition(old_n, default_transition));
             !tr.pop_layout
         };

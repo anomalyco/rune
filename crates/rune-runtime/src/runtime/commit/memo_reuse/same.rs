@@ -186,6 +186,7 @@ fn same_visual_rare_extra(
         child_exit,
         child_exit_motion,
         child_exit_opacity_motion,
+        keep_own_exit,
         enter_delay,
         exit_delay,
         flight_fit,
@@ -286,7 +287,7 @@ fn same_visual_rare_extra(
         && opt_box_eq(&a.scale_motion, scale_motion)
         && opt_box_eq(&a.text_color_motion, text_color_motion)
         && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion) && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
-        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.enter_delay == *enter_delay && a.exit_delay == *exit_delay
+        && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.keep_own_exit == *keep_own_exit && a.enter_delay == *enter_delay && a.exit_delay == *exit_delay
         && a.flight_fit == *flight_fit
         && a.flight_in_place == *flight_in_place
         && a.launch_fill == *launch_fill

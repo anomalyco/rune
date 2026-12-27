@@ -78,7 +78,7 @@ impl VisualRareExtra {
             group_border, hover_share, group_focus, group_motion, cache_key, scale_motion,
             text_color_motion,
             rotate_motion, rotate_y_motion, rotate_x_motion, child_exit, child_exit_motion,
-            child_exit_opacity_motion, enter_delay, exit_delay, flight_fit, flight_in_place,
+            child_exit_opacity_motion, keep_own_exit, enter_delay, exit_delay, flight_fit, flight_in_place,
             launch_fill, hold_landing, row_face, adaptive_stream, press_color, hover_border,
             press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale,
             hover_radius, group_radius, brightness_motion, color_matrix, ignores_invert_colors,
@@ -111,7 +111,7 @@ impl VisualRareExtra {
             && text_color_motion.is_none()
             && rotate_motion.is_none() && rotate_y_motion.is_none() && rotate_x_motion.is_none()
             && child_exit.is_none() && child_exit_motion.is_none()
-            && child_exit_opacity_motion.is_none() && *enter_delay == 0.0 && *exit_delay == 0.0
+            && child_exit_opacity_motion.is_none() && !*keep_own_exit && *enter_delay == 0.0 && *exit_delay == 0.0
             && *flight_fit == FlightFit::Cover && !*flight_in_place && launch_fill.is_none()
             && !*hold_landing && row_face.is_none() && adaptive_stream.is_none()
             && press_color.is_none() && hover_border.is_none() && press_border.is_none()

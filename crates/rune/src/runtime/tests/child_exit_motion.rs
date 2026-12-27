@@ -423,3 +423,129 @@ fn child_exit_motion_preserves_el_and_tx_sizes() {
     assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
+#[test]
+fn keep_own_exit_lets_none_child_leave_at_once_while_sibling_slides() {
+    fn page(shown: &bool, _: &mut Cx<bool>) -> El {
+        let mut parent = col().key("parent").size(200.0, 200.0);
+        if *shown {
+            parent = parent
+                .child(el().key("page").size(100.0, 40.0).fill(Color::WHITE))
+                .child(
+                    el().key("still")
+                        .size(100.0, 40.0)
+                        .fill(Color::WHITE)
+                        .transition(Transition::none())
+                        .keep_own_exit(),
+                );
+        }
+        parent
+            .child_exit(Transition::offset(-200.0, 0.0))
+            .child_exit_motion(Curve::linear(0.4))
+            .child_exit_opacity_motion(Curve::linear(0.4))
+    }
+
+    let mut rt = Runtime::new(true, page, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|shown, tx| {
+        *shown = false;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    assert!(find_item(&rt, "page").is_some_and(|e| e.exiting), "sibling slides out");
+    assert!(
+        find_item(&rt, "still").is_none_or(|e| e.opacity == 0.0),
+        "opted-out Transition::none child is gone on the removal frame"
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(find_item(&rt, "page").is_some_and(|e| e.exiting), "sibling still exiting");
+    assert!(find_item(&rt, "still").is_none(), "opted-out Transition::none child unmounted");
+}
+
+#[test]
+fn keep_own_exit_ignores_parent_exit_and_curve_overrides_and_respects_tx_instant() {
+    fn page(shown: &bool, _: &mut Cx<bool>) -> El {
+        let mut parent = col().key("parent").size(200.0, 200.0);
+        if *shown {
+            parent = parent
+                .child(
+                    el().key("own")
+                        .size(40.0, 40.0)
+                        .fill(Color::WHITE)
+                        .transition(Transition::offset(24.0, 0.0))
+                        .transition_motion(Anim::INSTANT, Curve::linear(0.40))
+                        .transition_opacity_motion(Anim::INSTANT, Curve::linear(0.20))
+                        .keep_own_exit(),
+                )
+                .child(
+                    el().key("sibling")
+                        .size(40.0, 40.0)
+                        .fill(Color::WHITE)
+                        .transition(Transition::offset(24.0, 0.0)),
+                );
+        } else {
+            parent = parent
+                .child_exit(Transition::offset(-200.0, 0.0))
+                .child_exit_motion(Anim::INSTANT)
+                .child_exit_opacity_motion(Anim::INSTANT);
+        }
+        parent
+    }
+
+    let mut rt = Runtime::new(true, page, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|shown, tx| {
+        *shown = false;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    rt.frame(0.10);
+    let own = find_item(&rt, "own").expect("opted-out child keeps its own exit curves");
+    assert!(own.exiting);
+    assert!((own.rect[0] - 6.0).abs() < 0.5, "own spatial curve (24 * 0.25 = 6): x={}", own.rect[0]);
+    assert!((own.opacity - 0.5).abs() < 2e-2, "own opacity curve (1 - 0.5 = 0.5): {}", own.opacity);
+    assert!(find_item(&rt, "sibling").is_none(), "sibling followed parent's instant exit");
+
+    // Parent child_exit(Transition::none()) also does not override keep_own_exit.
+    fn page_parent_none(shown: &bool, _: &mut Cx<bool>) -> El {
+        let parent = col().key("parent").size(200.0, 200.0).child_exit(Transition::none());
+        if *shown {
+            parent.child(
+                el().key("own")
+                    .size(40.0, 40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity())
+                    .transition_motion(Anim::INSTANT, Curve::linear(0.20))
+                    .keep_own_exit(),
+            )
+        } else {
+            parent
+        }
+    }
+    let mut rt_none = Runtime::new(true, page_parent_none, (200.0, 200.0), Env::new(true, 1.0));
+    rt_none.frame(0.0);
+    rt_none.update(|shown, tx| {
+        *shown = false;
+        tx.animated();
+    });
+    rt_none.frame(0.0);
+    rt_none.frame(0.10);
+    let fading = find_item(&rt_none, "own").expect("keeps own fade under child_exit(none)");
+    assert!((fading.opacity - 0.5).abs() < 2e-2, "opacity={}", fading.opacity);
+
+    // Tx::instant() still unmounts an opted-out child immediately.
+    let mut inst = Runtime::new(true, page, (200.0, 200.0), Env::new(true, 1.0));
+    inst.frame(0.0);
+    inst.update(|shown, tx| {
+        *shown = false;
+        tx.instant();
+    });
+    inst.frame(1.0 / 120.0);
+    assert!(find_item(&inst, "own").is_none(), "Tx::instant unmounts immediately");
+
+    // Memo reuse compares keep_own_exit.
+    let plain = el();
+    let kept_a = el().keep_own_exit();
+    let kept_b = el().keep_own_exit();
+    assert!(commit::memo_reuse::same_visual(&kept_a.vis, &kept_b.vis));
+    assert!(!commit::memo_reuse::same_visual(&plain.vis, &kept_a.vis));
+}

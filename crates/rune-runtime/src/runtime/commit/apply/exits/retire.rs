@@ -663,7 +663,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                         false, 0.0,
                     );
                 } else if !is_exiting { super::sync_default_exit_transition(scene, old_n, default_transition); }
-                if let Some(vis) = parent_node.map(|p| &p.vis)
+                if let Some(vis) = parent_node.map(|p| &p.vis) && !old_n.vis.keep_own_exit
                     && (vis.child_exit.is_some()
                         || (!is_exiting && (vis.child_exit_motion.is_some() || vis.child_exit_opacity_motion.is_some())))
                 {

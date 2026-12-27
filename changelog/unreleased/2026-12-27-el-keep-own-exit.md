@@ -1,0 +1,1 @@
+- **Added `El::keep_own_exit()`** so a child element can leave with its own transition and exit curves (such as `Transition::none()` to vanish at once) while ignoring its parent's `El::child_exit`, `El::child_exit_motion`, and `El::child_exit_opacity_motion`, without changing siblings or growing `El`/`Visual`/`Node` (#12848).
