@@ -27,14 +27,14 @@ fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
-pub(super) fn make_triple<S: Clone + 'static>(
+#[inline(never)] pub(super) fn make_triple<S: Clone + 'static>(
     state: S,
     view: fn(&S, &mut Cx<S>) -> El,
     vp: (f32, f32),
     scale: f32,
     outline_gliding: bool,
-) -> [Runtime<S>; 3] {
-    let mut rts = [(); 3].map(|_| Runtime::new(state.clone(), view, vp, Env::new(true, scale)));
+) -> [Box<Runtime<S>>; 3] {
+    let mut rts = [(); 3].map(|_| Box::new(Runtime::new(state.clone(), view, vp, Env::new(true, scale))));
     for r in &mut rts {
         r.set_system_reduced_motion(false);
         r.set_font_smoothing(FontSmoothing::WindfoilChromium);
@@ -49,7 +49,7 @@ pub(super) fn make_triple<S: Clone + 'static>(
     rts
 }
 
-pub(super) fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) -> bool {
+pub(super) fn step_triple<S: 'static>(rts: &mut [Box<Runtime<S>>; 3], dt: f64) -> bool {
     rts[0].frame(dt);
     let moving = rts[1].frame(dt);
     rts[2].paint.keep.or_insert().off_once = true;
@@ -61,7 +61,7 @@ fn rect_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
     a.map(f32::to_bits) == b.map(f32::to_bits)
 }
 
-pub(super) fn assert_triple_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+pub(super) fn assert_triple_parity<S: 'static>(rts: &[Box<Runtime<S>>; 3], label: &str) {
     let [strict, copied, fresh] = rts;
     assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
     let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);

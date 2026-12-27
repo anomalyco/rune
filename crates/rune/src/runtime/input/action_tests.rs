@@ -952,11 +952,13 @@ fn continuous_actions_share_node_path_allocation() {
         .collect();
     assert_eq!(vq, [(rptr, 2..12)]);
 
+    let orig_drawn = rt.paint.drawn[ti];
     let (r1, r2) = ([12.0, 16.0, 80.0, 20.0], [24.0, 16.0, 80.0, 20.0]);
     for rect in [r1, r2] {
         rt.paint.drawn[ti] = rect;
         assert!(rt.core_mut().report_drawn());
     }
+    rt.paint.drawn[ti] = orig_drawn;
     let dq: Vec<_> = rt
         .frame
         .queue

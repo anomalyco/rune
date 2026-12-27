@@ -135,11 +135,13 @@ impl Drop for WireShutdownGuard {
 }
 
 struct MockCompositor {
-    host: Connection,
-    host_queue: rune_wayland::EventQueue<HostState>,
-    host_globals: Option<rune_wayland::globals::GlobalList>,
-    compositor: Option<WlCompositor>,
+    // Drop wire state and child proxies before `host` so panic unwinds never touch a freed display.
+    _shutdown: WireShutdownGuard,
     surface: Option<WlSurface>,
+    compositor: Option<WlCompositor>,
+    host_globals: Option<rune_wayland::globals::GlobalList>,
+    host_queue: rune_wayland::EventQueue<HostState>,
+    host: Connection,
     surface_id: u32,
     display_ptr: usize,
     display: RawDisplayHandle,
@@ -150,7 +152,6 @@ struct MockCompositor {
     reqs: Arc<Mutex<Vec<WireReq>>>,
     req_rx: mpsc::Receiver<WireReq>,
     server_thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
-    _shutdown: WireShutdownGuard,
 }
 
 impl MockCompositor {
@@ -626,7 +627,8 @@ fn wayland_pointer_copy_replacement_destroys_old_source_and_ignores_stale_cancel
     assert_eq!(ser1, 88);
     assert_eq!(lost1.load(Ordering::Acquire), 0);
 
-    // Replace with second focused write on pointer release serial 89.
+    // Replace with second focused write after pointer release 89; selection writes prefer the
+    // most recent press serial (88) over a release serial (#11312).
     mock.send_pointer_button(89, false)?;
     host_read_once(&mock.host);
     let lost2 = Arc::new(AtomicUsize::new(0));
@@ -636,7 +638,7 @@ fn wayland_pointer_copy_replacement_destroys_old_source_and_ignores_stale_cancel
         .on_lost(move || { lost2_cb.fetch_add(1, Ordering::AcqRel); });
     assert!(drop_wire::try_write_focused(&offer2, false));
     let (src2, ser2) = mock.wait_set_selection();
-    assert_eq!(ser2, 89);
+    assert_eq!(ser2, 88);
     assert_ne!(src1, src2);
     mock.wait_destroy_source(src1);
     assert_eq!(lost1.load(Ordering::Acquire), 1, "superseded offer must fire on_lost once");

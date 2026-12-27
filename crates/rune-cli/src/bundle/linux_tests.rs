@@ -177,7 +177,7 @@ fn appimage_config_precedence_and_path_resolution() {
     )
     .expect("cargo opts");
     assert_eq!(c0.tool, None);
-    assert_eq!(c0.runtime_file, Some(td.path().join("cargo-rt")));
+    assert_eq!(c0.runtime_file, Some(cfg.crate_dir.join("cargo-rt")));
 
     // rune.toml overrides Cargo.toml; repo-committed TOML `appimagetool` is intentionally ignored.
     fs::write(
@@ -193,7 +193,7 @@ fn appimage_config_precedence_and_path_resolution() {
     )
     .expect("rune.toml opts");
     assert_eq!(c1.tool, None);
-    assert_eq!(c1.runtime_file, Some(td.path().join("toml-rt")));
+    assert_eq!(c1.runtime_file, Some(cfg.crate_dir.join("toml-rt")));
 
     // Env overrides rune.toml; bare tool names stay bare for PATH lookup.
     let env_bare = AppImageEnv {

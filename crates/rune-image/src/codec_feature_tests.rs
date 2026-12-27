@@ -565,7 +565,7 @@ fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
         }
     }
     module_sites.sort();
-    assert_eq!(module_sites, vec!["from_url.rs", "svg/header.rs", "transform/web.rs"]);
+    assert_eq!(module_sites, vec!["from_url.rs", "persistent/web.rs", "svg/header.rs", "transform/web.rs"]);
 }
 
 #[cfg(all(feature = "runtime", not(feature = "web-browser")))]

@@ -442,7 +442,7 @@ impl Context {
         if self.last_uia_query_ms.load(Ordering::SeqCst) != observed_ms {
             let woke_by_other = self.activity.compare_exchange(ACT_DORMANT, prev, Ordering::SeqCst, Ordering::SeqCst).is_err();
             if woke_by_other && prev == ACT_TEXT {
-                let _ = self.activity.compare_exchange(ACT_ACTIVE, ACT_TEXT, Ordering::SeqCst, Ordering::Relaxed);
+                self.activity.compare_exchange(ACT_ACTIVE, ACT_TEXT, Ordering::SeqCst, Ordering::Relaxed).ok();
             }
             if !woke_by_other && !prev_awaiting {
                 pending.awaiting_snapshot = false;

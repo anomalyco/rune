@@ -343,7 +343,7 @@ fn test_dot_spinner(key: &'static str) -> El {
         })
 }
 
-fn build_triple_non_commit<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) {
+fn build_triple_non_commit<S: 'static>(rts: &mut [Box<Runtime<S>>; 3], dt: f64) {
     for r in rts.iter_mut() {
         r.clock += dt;
         r.paint.keep.or_insert().frame += 1;
