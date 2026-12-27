@@ -218,3 +218,210 @@ fn rejects_malformed_spirv_and_word_count_overflow_safely() {
     let huge = make_module(&[entry_point(0, 1, "vs", &max_iface), fs]);
     assert!(rewrite_short_entry_points(&huge).is_none());
 }
+
+#[test]
+fn separate_entry_points_gate_targets_android_qualcomm_only() {
+    use super::spv_entry::needs_separate_entry_points_for;
+    assert!(needs_separate_entry_points_for(QUALCOMM_VENDOR_ID, true));
+    assert!(!needs_separate_entry_points_for(QUALCOMM_VENDOR_ID, false));
+    assert!(!needs_separate_entry_points_for(0x10DE, true));
+    assert!(!needs_separate_entry_points_for(0x13B5, true));
+}
+
+#[test]
+fn extract_single_entry_point_strips_other_stage_and_colliding_locations() {
+    use super::spv_entry::{
+        EXEC_MODEL_FRAGMENT, EXEC_MODEL_VERTEX, extract_single_entry_point,
+        has_multiple_entry_points,
+    };
+    const OP_TYPE_VOID: u16 = 19;
+    const OP_TYPE_FUNC: u16 = 33;
+    const OP_TYPE_FLOAT: u16 = 22;
+    const OP_TYPE_PTR: u16 = 32;
+    const OP_FUNCTION: u16 = 54;
+    const OP_FUNCTION_END: u16 = 56;
+    const OP_FUNCTION_CALL: u16 = 57;
+    const OP_VARIABLE: u16 = 59;
+    const OP_DECORATE: u16 = 71;
+    const OP_LABEL: u16 = 248;
+    const OP_RETURN: u16 = 253;
+    const DEC_LOCATION: u32 = 30;
+    const SC_INPUT: u32 = 1;
+    const SC_OUTPUT: u32 = 3;
+    const SC_UNIFORM: u32 = 2;
+
+    let inst = |op: u16, args: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(1 + args.len());
+        v.push((((1 + args.len()) as u32) << 16) | u32::from(op));
+        v.extend_from_slice(args);
+        v
+    };
+    let name_inst = |id: u32, s: &str| -> Vec<u32> {
+        let mut nw = Vec::new();
+        push_spv_str(&mut nw, s);
+        let mut v = Vec::with_capacity(2 + nw.len());
+        v.push((((2 + nw.len()) as u32) << 16) | u32::from(OP_NAME));
+        v.push(id);
+        v.extend_from_slice(&nw);
+        v
+    };
+
+    // IDs: 1=void, 2=fn()->void, 3=f32, 4=ptr(In,f32), 5=ptr(Out,f32), 6=ptr(Uniform,f32)
+    //      10=vs_in(loc 0), 11=vs_out(loc 0), 12=fs_in(loc 0), 13=fs_out(loc 0)
+    //      14=vs_ubo, 15=fs_ubo, 20=vs_fn, 21=fs_fn, 22=shared_helper, 23=fs_only_helper
+    let mut module = make_module(&[
+        entry_point(EXEC_MODEL_VERTEX, 20, "vs", &[10, 11]),
+        entry_point(EXEC_MODEL_FRAGMENT, 21, "fs", &[12, 13]),
+        inst(OP_EXECUTION_MODE, &[21, 7]), // OriginUpperLeft for fs only
+        name_inst(10, "vs_in"),
+        name_inst(12, "fs_in"),
+        name_inst(20, "vs"),
+        name_inst(21, "fs"),
+        name_inst(31, "fs_label"),
+        inst(OP_DECORATE, &[10, DEC_LOCATION, 0]),
+        inst(OP_DECORATE, &[11, DEC_LOCATION, 0]),
+        inst(OP_DECORATE, &[12, DEC_LOCATION, 0]),
+        inst(OP_DECORATE, &[13, DEC_LOCATION, 0]),
+        inst(OP_TYPE_VOID, &[1]),
+        inst(OP_TYPE_FUNC, &[2, 1]),
+        inst(OP_TYPE_FLOAT, &[3, 32]),
+        inst(OP_TYPE_PTR, &[4, SC_INPUT, 3]),
+        inst(OP_TYPE_PTR, &[5, SC_OUTPUT, 3]),
+        inst(OP_TYPE_PTR, &[6, SC_UNIFORM, 3]),
+        inst(OP_VARIABLE, &[4, 10, SC_INPUT]),
+        inst(OP_VARIABLE, &[5, 11, SC_OUTPUT]),
+        inst(OP_VARIABLE, &[4, 12, SC_INPUT]),
+        inst(OP_VARIABLE, &[5, 13, SC_OUTPUT]),
+        inst(OP_VARIABLE, &[6, 14, SC_UNIFORM]),
+        inst(OP_VARIABLE, &[6, 15, SC_UNIFORM]),
+        // shared_helper (22)
+        inst(OP_FUNCTION, &[1, 22, 0, 2]),
+        inst(OP_LABEL, &[32]),
+        inst(OP_RETURN, &[]),
+        inst(OP_FUNCTION_END, &[]),
+        // fs_only_helper (23) references fs_ubo (15) via OpNop-free operand (OpLoad = 61)
+        inst(OP_FUNCTION, &[1, 23, 0, 2]),
+        inst(OP_LABEL, &[33]),
+        inst(61, &[3, 40, 15]),
+        inst(OP_RETURN, &[]),
+        inst(OP_FUNCTION_END, &[]),
+        // vs (20) calls shared_helper (22) and loads vs_ubo (14)
+        inst(OP_FUNCTION, &[1, 20, 0, 2]),
+        inst(OP_LABEL, &[30]),
+        inst(61, &[3, 41, 14]),
+        inst(OP_FUNCTION_CALL, &[1, 42, 22]),
+        inst(OP_RETURN, &[]),
+        inst(OP_FUNCTION_END, &[]),
+        // fs (21) calls shared_helper (22) and fs_only_helper (23)
+        inst(OP_FUNCTION, &[1, 21, 0, 2]),
+        inst(OP_LABEL, &[31]),
+        inst(OP_FUNCTION_CALL, &[1, 43, 22]),
+        inst(OP_FUNCTION_CALL, &[1, 44, 23]),
+        inst(OP_RETURN, &[]),
+        inst(OP_FUNCTION_END, &[]),
+    ]);
+    module[3] = 64; // bound
+
+    assert!(has_multiple_entry_points(&module));
+
+    let (vs_words, vs_name) =
+        extract_single_entry_point(&module, EXEC_MODEL_VERTEX, None).expect("split vs");
+    assert_eq!(vs_name, "vs");
+    assert!(!has_multiple_entry_points(&vs_words));
+    assert!(extract_single_entry_point(&vs_words, EXEC_MODEL_VERTEX, Some("vs")).is_none());
+    let vs_entries = parse_entries(&vs_words);
+    assert_eq!(vs_entries, vec![(EXEC_MODEL_VERTEX, 20, "vs".to_owned(), vec![10, 11])]);
+
+    let collect = |words: &[u32]| {
+        let (mut vars, mut funcs, mut exec_modes, mut decs, mut names) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xFFFF) as u16;
+            match op {
+                OP_VARIABLE => vars.push(words[i + 2]),
+                OP_FUNCTION => funcs.push(words[i + 2]),
+                OP_EXECUTION_MODE => exec_modes.push(words[i + 1]),
+                OP_DECORATE => decs.push(words[i + 1]),
+                OP_NAME => names.push(words[i + 1]),
+                _ => {}
+            }
+            i += wc;
+        }
+        (vars, funcs, exec_modes, decs, names)
+    };
+
+    let (vars, funcs, exec_modes, decs, names) = collect(&vs_words);
+    assert_eq!(vars, vec![10, 11, 14]);
+    assert_eq!(funcs, vec![22, 20]);
+    assert!(exec_modes.is_empty());
+    assert_eq!(decs, vec![10, 11]);
+    assert_eq!(names, vec![10, 20]);
+
+    let (fs_words, fs_name) =
+        extract_single_entry_point(&module, EXEC_MODEL_FRAGMENT, Some("fs")).expect("split fs");
+    assert_eq!(fs_name, "fs");
+    let (vars, funcs, exec_modes, decs, names) = collect(&fs_words);
+    assert_eq!(vars, vec![12, 13, 15]);
+    assert_eq!(funcs, vec![22, 23, 21]);
+    assert_eq!(exec_modes, vec![21]);
+    assert_eq!(decs, vec![12, 13]);
+    assert_eq!(names, vec![12, 21]);
+}
+
+#[test]
+fn extract_single_entry_point_splits_builtin_flat_archive_without_location_collisions() {
+    use rune_core::{HashMap, HashSet};
+    use super::spv_entry::{extract_single_entry_point, has_multiple_entry_points};
+    use crate::builtin_spv::{lookup_builtin_spv_key, spv_table};
+
+    const OP_VARIABLE: u16 = 59;
+    const OP_DECORATE: u16 = 71;
+    const DEC_LOCATION: u32 = 30;
+    const DEC_INDEX: u32 = 32;
+
+    for entry in spv_table::FLAT_ENTRIES {
+        let words = lookup_builtin_spv_key(entry.key).expect("flat SPV entry must resolve");
+        assert!(has_multiple_entry_points(words), "expected multi-entry flat SPV {}", entry.key);
+        for (exec_model, _fid, name, _iface) in parse_entries(words) {
+            let (split, resolved) =
+                extract_single_entry_point(words, exec_model, Some(&name))
+                    .unwrap_or_else(|| panic!("failed to split {} ({name})", entry.key));
+            assert_eq!(resolved, name);
+            let parsed = parse_entries(&split);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].0, exec_model);
+            assert_eq!(parsed[0].2, name);
+
+            let mut locs: HashMap<u32, u32> = HashMap::default();
+            let mut idxs: HashMap<u32, u32> = HashMap::default();
+            let mut seen: HashSet<(u32, u32, u32)> = HashSet::default();
+            let mut i = 5;
+            while i < split.len() {
+                let wc = (split[i] >> 16) as usize;
+                let op = (split[i] & 0xFFFF) as u16;
+                if op == OP_DECORATE && wc >= 4 {
+                    if split[i + 2] == DEC_LOCATION {
+                        locs.insert(split[i + 1], split[i + 3]);
+                    } else if split[i + 2] == DEC_INDEX {
+                        idxs.insert(split[i + 1], split[i + 3]);
+                    }
+                } else if op == OP_VARIABLE && wc >= 4 {
+                    let (id, sc) = (split[i + 2], split[i + 3]);
+                    if (sc == 1 || sc == 3)
+                        && let Some(&loc) = locs.get(&id)
+                    {
+                        let idx = idxs.get(&id).copied().unwrap_or(0);
+                        assert!(
+                            seen.insert((sc, loc, idx)),
+                            "duplicate (sc={sc}, loc={loc}, idx={idx}) in {} ({name})",
+                            entry.key
+                        );
+                    }
+                }
+                i += wc;
+            }
+        }
+    }
+}
