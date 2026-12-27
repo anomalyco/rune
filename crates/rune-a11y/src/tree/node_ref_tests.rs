@@ -34,6 +34,45 @@ fn children_skips_missing_duplicate_and_non_canonical_edges() {
 }
 
 #[test]
+fn cmp_relative_order_matches_relative_index_path_on_deep_branching_tree() {
+    let mut nodes = Vec::new();
+    let depth = 80u64;
+    for i in 0..depth {
+        let mut n = Node::new(if i == 0 { Role::Document } else { Role::GenericContainer });
+        if i == 40 {
+            n.set_children([NodeId(i + 1), NodeId(200), NodeId(201)]);
+        } else {
+            n.set_children([NodeId(i + 1)]);
+        }
+        nodes.push((NodeId(i), n));
+    }
+    nodes.push((NodeId(depth), Node::new(Role::TextRun)));
+    let mut branch = Node::new(Role::GenericContainer);
+    branch.set_children([NodeId(202), NodeId(203)]);
+    nodes.push((NodeId(200), branch));
+    nodes.push((NodeId(201), Node::new(Role::Button)));
+    nodes.push((NodeId(202), Node::new(Role::TextRun)));
+    nodes.push((NodeId(203), Node::new(Role::TextRun)));
+    let tree = build_tree(nodes);
+
+    let sample = [0u64, 1, 40, 41, 79, 80, 200, 201, 202, 203];
+    for &anc in &[0u64, 40] {
+        let anc_id = NodeId(anc);
+        for &a in &sample {
+            if anc == 40 && a < 40 { continue; }
+            let na = tree.node_by_id(NodeId(a)).unwrap();
+            let pa = na.relative_index_path(anc_id);
+            for &b in &sample {
+                if anc == 40 && b < 40 { continue; }
+                let nb = tree.node_by_id(NodeId(b)).unwrap();
+                let pb = nb.relative_index_path(anc_id);
+                assert_eq!(na.cmp_relative_order(&nb, anc_id), pa.cmp(&pb), "anc={anc} a={a} b={b}");
+            }
+        }
+    }
+}
+
+#[test]
 fn label_from_contents_and_labelled_by_skip_empty_parts() {
     let mut root = Node::new(Role::Window);
     root.set_children([
