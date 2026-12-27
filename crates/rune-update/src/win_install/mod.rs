@@ -81,6 +81,8 @@ pub mod scheme;
 #[cfg(all(windows, feature = "win-install"))]
 pub mod shortcut;
 #[cfg(all(windows, feature = "win-install"))]
+pub mod ui;
+#[cfg(all(windows, feature = "win-install"))]
 mod uninstall;
 
 pub use product::{
@@ -92,7 +94,8 @@ pub use overlay::{
     MAX_SETUP_META_BYTES, OVERLAY_FOOTER_SIZE, OVERLAY_MAGIC, OverlayFooter, OverlayInfo,
     PeLayout, SetupMeta, append_overlay, extract_archive, extract_archive_bytes,
     extract_overlay_payload, parse_pe_layout_reader, read_overlay, read_overlay_from_bytes,
-    read_overlay_from_path, strip_pe_cert_table,
+    peek_overlay_from_path, read_overlay_from_path, strip_pe_cert_table,
+    verify_overlay_payload_at_path,
 };
 
 #[cfg(all(windows, feature = "win-install"))]
@@ -100,8 +103,10 @@ pub use assoc::{CLASSES_KEY, command_points_inside};
 #[cfg(all(windows, feature = "win-install"))]
 pub use cli::{
     InstallCliOptions, UninstallCleanupOptions, UninstallCliOptions, WIN_INSTALL_MARKER,
-    run_if_asked_with_product,
+    run_if_asked_with_product, run_if_asked_with_ui,
 };
+#[cfg(all(windows, feature = "win-install"))]
+pub use ui::{DEFAULT_ICON_RESOURCE_ID, InstallUiText};
 #[cfg(all(windows, feature = "win-install"))]
 pub use self::ops::{
     Identity, default_root, installed_root, other_installs, refresh, refresh_under, register,

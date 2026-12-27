@@ -19,6 +19,7 @@ use super::location::InstallLocation;
 use super::ops::{self, InstallTargets};
 use super::overlay::{self, OverlayInfo};
 use super::product::ProductSpec;
+use super::ui::{self, InstallUiText, ProgressWindow};
 use super::uninstall::{run_uninstall, run_uninstall_cleanup, validate_plain_filename};
 use super::{folders, receipt};
 
@@ -96,6 +97,17 @@ pub fn run_if_asked_with_product(
     make_product: impl FnOnce() -> Option<ProductSpec>,
     data_dir: impl FnOnce() -> Option<PathBuf>,
 ) {
+    run_if_asked_with_ui(make_product, data_dir, InstallUiText::default());
+}
+
+/// Like [`run_if_asked_with_product`], with host-supplied strings and icon resource ID for the
+/// interactive Win32 progress window and error dialog. `--quiet` suppresses all UI and keeps the
+/// exit code.
+pub fn run_if_asked_with_ui(
+    make_product: impl FnOnce() -> Option<ProductSpec>,
+    data_dir: impl FnOnce() -> Option<PathBuf>,
+    ui_text: InstallUiText,
+) {
     // Keep `WIN_INSTALL_MARKER` live in the final PE image across LTO/linker GC.
     let _ = std::hint::black_box(&WIN_INSTALL_MARKER);
 
@@ -114,69 +126,146 @@ pub fn run_if_asked_with_product(
             let Ok(exe) = std::env::current_exe() else {
                 return;
             };
-            let overlay = match overlay::read_overlay_from_path(&exe) {
+            let overlay = match overlay::peek_overlay_from_path(&exe) {
                 Ok(Some(info)) => info,
                 Ok(None) => return,
-                Err(msg) => exit_err(opts.quiet, &msg),
+                Err(msg) => exit_err(opts.quiet, true, &ui_text.resolved_error_title("Application"), &msg),
             };
+            let app_name = overlay.meta.name.clone();
+            let err_title = ui_text.resolved_error_title(&app_name);
+            let progress = ProgressWindow::open(
+                opts.quiet,
+                ui_text.resolved_title(&app_name),
+                ui_text.resolved_verifying(&app_name),
+                ui_text.resolved_icon_id(),
+            );
+            if let Err(msg) = overlay::verify_overlay_payload_at_path(&exe, &overlay) {
+                drop(progress);
+                exit_err(opts.quiet, true, &err_title, &msg);
+            }
             let targets = match active_targets() {
                 Ok(t) => t,
-                Err(msg) => exit_err(opts.quiet, &msg),
+                Err(msg) => {
+                    drop(progress);
+                    exit_err(opts.quiet, true, &err_title, &msg);
+                }
             };
             let host_spec = make_product();
-            match run_install_with_overlay(&exe, Some(overlay), host_spec, &opts, &targets) {
+            let res = run_install_with_overlay(
+                &exe,
+                Some(overlay),
+                host_spec,
+                &opts,
+                &targets,
+                progress.as_ref(),
+                &ui_text,
+            );
+            drop(progress);
+            match res {
                 Ok(()) => std::process::exit(0),
-                Err(msg) => exit_err(opts.quiet, &msg),
+                Err(msg) => exit_err(opts.quiet, true, &err_title, &msg),
             }
         }
         ParsedAction::Install(opts) => {
+            let fallback_title = ui_text.resolved_error_title("Application");
             let Ok(exe) = std::env::current_exe() else {
-                exit_err(opts.quiet, "could not locate current executable");
+                exit_err(opts.quiet, true, &fallback_title, "could not locate current executable");
             };
-            let overlay = match overlay::read_overlay_from_path(&exe) {
+            let overlay = match overlay::peek_overlay_from_path(&exe) {
                 Ok(info) => info,
-                Err(msg) => exit_err(opts.quiet, &msg),
-            };
-            let targets = match active_targets() {
-                Ok(t) => t,
-                Err(msg) => exit_err(opts.quiet, &msg),
+                Err(msg) => exit_err(opts.quiet, true, &fallback_title, &msg),
             };
             let host_spec = make_product();
-            match run_install_with_overlay(&exe, overlay, host_spec, &opts, &targets) {
+            let app_name = overlay
+                .as_ref()
+                .map(|o| o.meta.name.as_str())
+                .or_else(|| host_spec.as_ref().map(|s| s.name.as_str()))
+                .filter(|n| !n.is_empty())
+                .unwrap_or("Application")
+                .to_owned();
+            let err_title = ui_text.resolved_error_title(&app_name);
+            let progress = ProgressWindow::open(
+                opts.quiet,
+                ui_text.resolved_title(&app_name),
+                ui_text.resolved_verifying(&app_name),
+                ui_text.resolved_icon_id(),
+            );
+            if let Some(ref info) = overlay
+                && let Err(msg) = overlay::verify_overlay_payload_at_path(&exe, info)
+            {
+                drop(progress);
+                exit_err(opts.quiet, true, &err_title, &msg);
+            }
+            let targets = match active_targets() {
+                Ok(t) => t,
+                Err(msg) => {
+                    drop(progress);
+                    exit_err(opts.quiet, true, &err_title, &msg);
+                }
+            };
+            let res = run_install_with_overlay(
+                &exe,
+                overlay,
+                host_spec,
+                &opts,
+                &targets,
+                progress.as_ref(),
+                &ui_text,
+            );
+            drop(progress);
+            match res {
                 Ok(()) => std::process::exit(0),
-                Err(msg) => exit_err(opts.quiet, &msg),
+                Err(msg) => exit_err(opts.quiet, true, &err_title, &msg),
             }
         }
         ParsedAction::Uninstall(opts) => {
+            let host_spec = make_product();
+            let app_name = host_spec
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("Application")
+                .to_owned();
+            let err_title = ui_text.resolved_error_title(&app_name);
             let targets = match active_targets() {
                 Ok(t) => t,
-                Err(msg) => exit_err(opts.quiet, &msg),
+                Err(msg) => exit_err(opts.quiet, true, &err_title, &msg),
             };
-            let host_spec = make_product();
+            let progress = ProgressWindow::open(
+                opts.quiet,
+                ui_text.resolved_title(&app_name),
+                ui_text.resolved_uninstalling(&app_name),
+                ui_text.resolved_icon_id(),
+            );
             let user_data = if opts.purge { data_dir() } else { None };
-            match run_uninstall(host_spec, user_data.as_deref(), &opts, &targets) {
+            let res = run_uninstall(host_spec, user_data.as_deref(), &opts, &targets);
+            drop(progress);
+            match res {
                 Ok(()) => std::process::exit(0),
-                Err(msg) => exit_err(opts.quiet, &msg),
+                Err(msg) => exit_err(opts.quiet, true, &err_title, &msg),
             }
         }
         ParsedAction::UninstallCleanup(opts) => {
             let targets = match active_targets() {
                 Ok(t) => t,
-                Err(msg) => exit_err(false, &msg),
+                Err(msg) => exit_err(false, false, "", &msg),
             };
             let host_spec = make_product();
             let user_data = if opts.purge { data_dir() } else { None };
             match run_uninstall_cleanup(host_spec, user_data.as_deref(), &opts, &targets) {
                 Ok(()) => std::process::exit(0),
-                Err(msg) => exit_err(false, &msg),
+                Err(msg) => exit_err(false, false, "", &msg),
             }
         }
     }
 }
 
-fn exit_err(quiet: bool, msg: &str) -> ! {
+fn exit_err(quiet: bool, show_dialog: bool, title: &str, msg: &str) -> ! {
     if !quiet {
         eprintln!("error: {msg}");
+        if show_dialog {
+            ui::show_error_dialog(title, msg);
+        }
     }
     std::process::exit(1);
 }
@@ -302,6 +391,8 @@ pub(crate) fn run_install_with_overlay(
     host_spec: Option<ProductSpec>,
     opts: &InstallCliOptions,
     targets: &InstallTargets,
+    progress: Option<&ProgressWindow>,
+    ui_text: &InstallUiText,
 ) -> Result<(), String> {
     let spec = match (&overlay_info, host_spec) {
         (Some(info), Some(base)) => info.meta.merge_onto(&base),
@@ -331,6 +422,9 @@ pub(crate) fn run_install_with_overlay(
     fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
 
     location.revalidate_under(&targets.uninstall_key, &spec)?;
+    if let Some(p) = progress {
+        p.set_phase(ui_text.resolved_closing(&spec.name), Some(0.15));
+    }
     if !location.close_running(Duration::from_secs(10), true) {
         return Err(format!(
             "running {} processes under {} did not exit",
@@ -350,6 +444,9 @@ pub(crate) fn run_install_with_overlay(
     fs::create_dir(&stage_root)
         .map_err(|e| format!("creating staging dir {}: {e}", stage_root.display()))?;
 
+    if let Some(p) = progress {
+        p.set_phase(ui_text.resolved_extracting(&spec.name), None);
+    }
     if let Some(ref payload_path) = opts.payload {
         overlay::extract_archive(payload_path, &stage_root)?;
     } else if let Some(ref info) = overlay_info {
@@ -369,6 +466,9 @@ pub(crate) fn run_install_with_overlay(
 
     // Re-validate destination safety and channel ownership immediately before swapping.
     location.revalidate_under(&targets.uninstall_key, &spec)?;
+    if let Some(p) = progress {
+        p.set_phase(ui_text.resolved_installing(&spec.name), Some(0.8));
+    }
     let old_dir = parent.join(format!(".{folder_name}.install-old-{pid}-{seq}"));
     swap_staged_into_root(&root, &bundle_dir, &old_dir, &spec.exe)?;
     if bundle_dir == stage_root {

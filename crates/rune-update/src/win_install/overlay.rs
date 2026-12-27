@@ -530,7 +530,7 @@ pub fn read_overlay<R: Read + Seek>(reader: &mut R) -> Result<Option<OverlayInfo
 }
 
 #[inline(never)]
-fn read_overlay_inner(reader: &mut dyn ReadSeek) -> Result<Option<OverlayInfo>, String> {
+fn read_overlay_header_inner(reader: &mut dyn ReadSeek) -> Result<Option<OverlayInfo>, String> {
     let (layout, file_len) = parse_pe_layout_reader_inner(reader)?;
     let overlay_end = layout.overlay_end(file_len)?;
     if overlay_end < OVERLAY_FOOTER_SIZE as u64 {
@@ -580,16 +580,34 @@ fn read_overlay_inner(reader: &mut dyn ReadSeek) -> Result<Option<OverlayInfo>, 
     let meta: SetupMeta =
         crate::json::from_slice(&meta_buf).map_err(|e| format!("invalid SetupMeta JSON: {e}"))?;
 
-    let actual_sha = hash_range(reader, footer.payload_offset, footer.payload_len)?;
-    if actual_sha != footer.payload_sha256 {
+    Ok(Some(OverlayInfo { overlay_end, footer, meta }))
+}
+
+fn read_overlay_inner(reader: &mut dyn ReadSeek) -> Result<Option<OverlayInfo>, String> {
+    let Some(info) = read_overlay_header_inner(reader)? else { return Ok(None); };
+    verify_overlay_payload_inner(reader, &info)?;
+    Ok(Some(info))
+}
+
+fn verify_overlay_payload_inner(reader: &mut dyn ReadSeek, info: &OverlayInfo) -> Result<(), String> {
+    let actual_sha = hash_range(reader, info.footer.payload_offset, info.footer.payload_len)?;
+    if actual_sha != info.footer.payload_sha256 {
         return Err("setup overlay payload SHA-256 mismatch".to_owned());
     }
+    Ok(())
+}
 
-    Ok(Some(OverlayInfo {
-        overlay_end,
-        footer,
-        meta,
-    }))
+/// Reads and validates an overlay's footer and `SetupMeta` without hashing the payload yet, so
+/// interactive installers can display a progress window before verifying large payloads.
+pub fn peek_overlay_from_path(path: &Path) -> Result<Option<OverlayInfo>, String> {
+    let mut file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    read_overlay_header_inner(&mut file)
+}
+
+/// Verifies the SHA-256 digest of a previously peeked overlay payload on disk.
+pub fn verify_overlay_payload_at_path(path: &Path, info: &OverlayInfo) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    verify_overlay_payload_inner(&mut file, info)
 }
 
 /// Convenience wrapper reading and verifying an overlay from a file on disk.
