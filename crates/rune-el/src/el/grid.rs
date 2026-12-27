@@ -132,6 +132,10 @@ pub trait ErasedLaidRow: Any {
 impl GridRow {
     /// A row whose narrow cells read `text` (a space for each empty or pinned cell), styled by
     /// `spans` (colour, weight, italic, single underline) over `style`.
+    ///
+    /// `text` is shaped as a single line using the font's own glyph advances rather than
+    /// [`grid`]'s `cell_w`; match `style`'s advance plus `tracking` to `cell_w` so columns stay
+    /// aligned with [`Self::fill`], [`Self::cell`], and [`El::grid_caret`] (see [`grid`]).
     #[inline]
     pub fn new(text: impl super::IntoTextStr, spans: Vec<Span>, style: TextStyle) -> GridRow {
         Self::new_inner(text.into_text_str(), spans, style)
@@ -537,6 +541,24 @@ impl Grid {
 /// extents) and can be resized with [`El::size`], [`El::w`], [`El::h`], or flex sizing; rows past
 /// its height are clipped as any content is. Accessibility reads it as a terminal with a text line
 /// per row, each ending in a line break unless it [wraps](GridRow::wraps) on.
+///
+/// `cell_w` places [`GridRow::fill`] runs, pinned [`GridRow::cell`] entries, and
+/// [`El::grid_caret`] at `col * cell_w`, while each row's [`GridRow::new`] text is shaped as one
+/// line that advances by the font and ignores `cell_w`. When `cell_w` differs from the monospace
+/// face's advance (for example, after rounding to whole device pixels), row text drifts away from
+/// fills, pinned cells, and the caret across columns. Measure the face and add the difference as
+/// `tracking` to keep it on the columns (characters missing from the monospace face still need
+/// their own [`GridRow::cell`]):
+///
+/// ```
+/// # use rune::TextStyle;
+/// # let scale = 2.0_f32;
+/// let style = TextStyle::new(14.0, 400.0).mono();
+/// let advance = rune::text::advance("0", style);
+/// let cell_w = (advance * scale).round() / scale; // whole device pixels
+/// let style = TextStyle { tracking: cell_w - advance, ..style };
+/// # let _ = style;
+/// ```
 pub fn grid(cols: u16, cell_w: f32, cell_h: f32, rows: Vec<Rc<GridRow>>) -> El {
     crate::el::used::mark_grid();
     let raw_w = f32::from(cols) * cell_w;
