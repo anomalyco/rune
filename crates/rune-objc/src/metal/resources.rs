@@ -526,13 +526,13 @@ impl MTLCounterSampleBufferDescriptor {
 }
 
 impl MTLCounterSampleBuffer {
-    /// Returns the retained sample buffer label.
+    /// Returns the retained sample buffer label, if set.
     #[inline]
-    pub fn label(&self) -> NSString {
+    pub fn label(&self) -> Option<NSString> {
         // SAFETY: `self` is a valid `MTLCounterSampleBuffer`.
         let raw: *const AnyObject = unsafe { msg_send![self.as_objc_ptr(), label] };
-        // SAFETY: Retains the non-null toll-free bridged `NSString *`.
-        unsafe { NSString::retain_ptr(raw) }.expect("MTLCounterSampleBuffer.label returned NULL")
+        // SAFETY: Retains the toll-free bridged `NSString *` if non-null.
+        unsafe { NSString::retain_ptr(raw) }
     }
 
     /// Returns the number of samples held by this buffer.

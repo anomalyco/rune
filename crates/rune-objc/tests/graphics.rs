@@ -219,17 +219,21 @@ fn quartz_core_layers_and_transaction() {
 #[test]
 fn metal_abi_and_descriptors() {
     use core::mem::size_of;
-    use rune_objc::NSUInteger;
     use rune_objc::metal::{
         MTLClearColor, MTLColorWriteMask, MTLCommandBufferStatus, MTLCompareFunction,
-        MTLCounterDontSample, MTLCounterResultTimestamp, MTLDepthStencilDescriptor, MTLDevice,
-        MTLGPUFamily, MTLLanguageVersion, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLRegion,
+        MTLCounterDontSample, MTLCounterResultTimestamp, MTLCounterSampleBuffer,
+        MTLCounterSampleBufferDescriptor, MTLDepthStencilDescriptor, MTLDevice, MTLGPUFamily,
+        MTLLanguageVersion, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLRegion,
         MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLResourceOptions,
         MTLSamplerDescriptor, MTLScissorRect, MTLSize, MTLTextureDescriptor, MTLTextureUsage,
         MTLVertexDescriptor, MTLVertexFormat, MTLViewport,
     };
+    use rune_objc::{NSString, NSUInteger};
 
     assert_ref_type::<MTLDevice>();
+    let _: fn(&MTLCounterSampleBuffer) -> Option<NSString> = MTLCounterSampleBuffer::label;
+    let _: fn(&MTLCounterSampleBufferDescriptor) -> Option<NSString> =
+        MTLCounterSampleBufferDescriptor::label;
     assert_eq!(size_of::<MTLOrigin>(), 3 * size_of::<NSUInteger>());
     assert_eq!(size_of::<MTLSize>(), 3 * size_of::<NSUInteger>());
     assert_eq!(size_of::<MTLRegion>(), 6 * size_of::<NSUInteger>());
@@ -284,5 +288,50 @@ fn metal_device_enumeration() {
     if let Some(dev) = create_system_default_device() {
         assert!(!dev.name().to_string_utf8().is_empty());
         assert!(all.len() >= 1);
+    }
+}
+
+#[cfg(all(feature = "metal", feature = "core-graphics"))]
+#[test]
+fn metal_counter_sample_buffer_label_allows_default_nil() {
+    use rune_objc::NSString;
+    use rune_objc::metal::{
+        MTLCounterSampleBufferDescriptor, MTLCounterSet, MTLStorageMode,
+        create_system_default_device,
+    };
+
+    let Some(dev) = create_system_default_device() else {
+        return;
+    };
+    let Some(sets) = dev.counter_sets() else {
+        return;
+    };
+    let Some(first_raw) = sets.get_raw(0) else {
+        return;
+    };
+    if first_raw.is_null() {
+        return;
+    }
+    // SAFETY: `MTLDevice.counterSets` holds live `id<MTLCounterSet>` entries for the lifetime of `sets`.
+    let first_set: &MTLCounterSet = unsafe { &*first_raw.cast::<MTLCounterSet>() };
+
+    let desc = MTLCounterSampleBufferDescriptor::new();
+    assert!(desc.label().is_none());
+    desc.set_counter_set(Some(first_set));
+    desc.set_storage_mode(MTLStorageMode::Shared);
+    // SAFETY: 4 samples is within Metal counter sample buffer limits.
+    unsafe { desc.set_sample_count(4) };
+
+    if let Ok(buf) = dev.new_counter_sample_buffer(&desc) {
+        assert!(buf.label().is_none());
+    }
+
+    let expected = NSString::from_str("rune-objc-counter-label");
+    desc.set_label(Some(&expected));
+    if let Ok(buf) = dev.new_counter_sample_buffer(&desc) {
+        assert_eq!(
+            buf.label().map(|s| s.to_string_utf8()),
+            Some("rune-objc-counter-label".to_owned()),
+        );
     }
 }
