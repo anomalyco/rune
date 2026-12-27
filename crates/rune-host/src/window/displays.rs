@@ -413,13 +413,17 @@ fn display_from_monitor_id(
     source
         .monitors()
         .into_iter()
-        .map(|m| {
+        .filter_map(|m| {
             let id = crate::DisplayId::from_monitor(m.clone(), true);
             let raw = match id.native_id() {
-                Some(crate::NativeDisplayId::Wayland(output_id)) => wayland_outputs.get(&output_id),
+                // Skip outputs that have not received their first `wl_output.done` yet; the
+                // subsequent `done` bumps `outputs_generation` and triggers the next read.
+                Some(crate::NativeDisplayId::Wayland(output_id)) => {
+                    Some(wayland_outputs.get(&output_id)?)
+                }
                 _ => None,
             };
-            display_from_monitor_id(m, id, primary.as_ref(), raw)
+            Some(display_from_monitor_id(m, id, primary.as_ref(), raw))
         })
         .collect()
 }
