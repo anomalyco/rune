@@ -640,7 +640,13 @@ fn invalid_urls() {
     assert_eq!(Url::parse("http://foo%2Fbar/"), Err(ParseError::InvalidDomainCharacter));
     assert_eq!(Url::parse("http://foo%25bar/"), Err(ParseError::InvalidDomainCharacter));
     assert_eq!(Url::parse("foo://bad host/"), Err(ParseError::InvalidDomainCharacter));
+    #[cfg(not(feature = "idna"))]
     assert_eq!(Url::parse("http://caf\u{00e9}.example/"), Err(ParseError::IdnaError));
+    #[cfg(feature = "idna")]
+    assert_eq!(
+        Url::parse("http://caf\u{00e9}.example/").unwrap().as_str(),
+        "http://xn--caf-dma.example/"
+    );
     assert_eq!(Host::parse("bad host"), Err(ParseError::InvalidDomainCharacter));
     assert_eq!(Host::parse_opaque("ok%20host"), Ok(Host::Domain("ok%20host".to_owned())));
 }

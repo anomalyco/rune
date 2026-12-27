@@ -8,7 +8,10 @@
 //!   credentials (`username` / `password`), port parsing with default-port stripping, hierarchical
 //!   dot-segment normalization (`.`, `..`, and percent-encoded variants), opaque paths, query and
 //!   fragment encoding, and relative [`Url::join`] resolution.
-//! - **Host parsing ([`Host`]):** ASCII domain lowercasing with forbidden host/domain code-point
+//! - **Host parsing ([`Host`]):** WHATWG / UTS #46 internationalized domain name processing
+//!   (under the default `idna` feature, reusing `rune-unicode` with embedded Unicode 18.0.0
+//!   `Unicode-3.0` tables; disable via `default-features = false` for an ASCII-only build) and
+//!   ASCII domain lowercasing with forbidden host/domain code-point
 //!   checks, WHATWG IPv4 parsing (1–4 decimal, octal, or hexadecimal parts with optional trailing
 //!   dot), IPv6 `[...]` parsing with zero-run compression and embedded IPv4 tails (serialized per
 //!   WHATWG in lowercase hex), and opaque hosts for non-special schemes.
@@ -36,6 +39,8 @@ mod error;
 mod file_path;
 pub mod form;
 mod host;
+#[cfg(feature = "idna")]
+mod idna;
 mod mutate;
 mod parser;
 pub mod percent;

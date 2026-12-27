@@ -7,10 +7,13 @@ description = "Zero-dependency, pure-Rust #![no_std] WHATWG URL, percent-encodin
 publish = false
 
 [features]
-default = ["std"]
+default = ["std", "idna"]
 std = []
+# First-party WHATWG / UTS #46 internationalized domain name (IDNA) support backed by rune-unicode.
+idna = ["dep:rune-unicode"]
 
 [dependencies]
+rune-unicode = { workspace = true, optional = true }
 
 [lints]
 workspace = true

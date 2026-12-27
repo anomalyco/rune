@@ -2388,6 +2388,9 @@ dependencies = [
 [[package]]
 name = "rune-url"
 version = "0.1.0"
+dependencies = [
+ "rune-unicode",
+]
 
 [[package]]
 name = "rune-vector"
