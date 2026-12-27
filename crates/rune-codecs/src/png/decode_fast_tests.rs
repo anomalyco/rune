@@ -693,3 +693,49 @@ fn multi_idat_up_heavy_rgba8_and_adler32_verification() {
         Err(CodecError::Deflate(rune_deflate::DeflateError::ChecksumMismatch))
     );
 }
+
+#[test]
+fn unfilter_in_place_up_heavy_wide_page_matches_reference() {
+    // 1580 px RGBA8 scanlines (6,320 bytes; 6,320 % 32 == 16 so every row exercises both the
+    // 32-byte chunk loop and the 16-byte remainder) across shifts spanning < 64, == 64, and > 64,
+    // including wrapping 0xff -> 0x00 additions.
+    let row_bytes = 1580 * 4;
+    let height = 160usize;
+    let mut raw = prng_bytes(0x1283_5000_cafe_babe, row_bytes * height);
+    for (i, b) in raw.iter_mut().enumerate() {
+        if i % 97 == 0 {
+            *b = 0xff;
+        } else if i % 97 == 1 {
+            *b = 0x00;
+        }
+    }
+
+    let mut inflated = Vec::with_capacity(height * (row_bytes + 1));
+    let mut frow = vec![0u8; row_bytes];
+    for y in 0..height {
+        let rf = match y {
+            0 => RowFilter::None,
+            1 | 70 => RowFilter::Sub,
+            2 | 120 => RowFilter::Paeth,
+            _ => RowFilter::Up,
+        };
+        let prev = if y == 0 { &[][..] } else { &raw[(y - 1) * row_bytes..y * row_bytes] };
+        let cur = &raw[y * row_bytes..(y + 1) * row_bytes];
+        filter_row(rf, 4, prev, cur, &mut frow);
+        inflated.push(rf as u8);
+        inflated.extend_from_slice(&frow);
+    }
+    unfilter_in_place_rows(&mut inflated, height, row_bytes, 4).unwrap();
+    assert_eq!(&inflated[..row_bytes * height], raw.as_slice());
+
+    // Also verify large shifted Up rows matching the bottom of a 1580x1580 RGBA8 page.
+    let prev = prng_bytes(0xfeed_face_0001, row_bytes);
+    let src = prng_bytes(0xfeed_face_0002, row_bytes);
+    let expected = ref_unfilter_row(RowFilter::Up as u8, 4, &prev, &src);
+    for shift in [1usize, 63, 64, 65, 127, 128, 1579, 1580] {
+        let mut buf = vec![0x5au8; shift + row_bytes];
+        buf[shift..].copy_from_slice(&src);
+        unfilter_row_shifted(RowFilter::Up as u8, 4, &prev, &mut buf, row_bytes, shift).unwrap();
+        assert_eq!(&buf[..row_bytes], expected.as_slice(), "shift={shift}");
+    }
+}

@@ -219,10 +219,15 @@ fn unfilter_up_chunked(prev: &[u8], src: &[u8], dst: &mut [u8]) {
     let (pc, pr) = prev.as_chunks::<32>();
     let (sc, sr) = src.as_chunks::<32>();
     let (dc, dr) = dst.as_chunks_mut::<32>();
-    for ((p, s), d) in pc.iter().zip(sc).zip(dc) {
+    // Load each 32-byte chunk by value and store through a local array so LLVM keeps
+    // vectorizing when `src` and `dst` come from `split_at_mut` under multi-CGU / ThinLTO
+    // builds (where per-byte writes fall back to unrolled scalar byte ops).
+    for ((&p, &s), d) in pc.iter().zip(sc).zip(dc) {
+        let mut out = [0u8; 32];
         for k in 0..32 {
-            d[k] = s[k].wrapping_add(p[k]);
+            out[k] = s[k].wrapping_add(p[k]);
         }
+        *d = out;
     }
     for ((&p, &s), d) in pr.iter().zip(sr).zip(dr) {
         *d = s.wrapping_add(p);
@@ -233,10 +238,12 @@ fn unfilter_up_chunked(prev: &[u8], src: &[u8], dst: &mut [u8]) {
 fn unfilter_up_in_place(prev: &[u8], dst: &mut [u8]) {
     let (pc, pr) = prev.as_chunks::<32>();
     let (dc, dr) = dst.as_chunks_mut::<32>();
-    for (p, d) in pc.iter().zip(dc) {
+    for (&p, d) in pc.iter().zip(dc) {
+        let mut out = *d;
         for k in 0..32 {
-            d[k] = d[k].wrapping_add(p[k]);
+            out[k] = out[k].wrapping_add(p[k]);
         }
+        *d = out;
     }
     for (&p, d) in pr.iter().zip(dr) {
         *d = d.wrapping_add(p);
