@@ -95,6 +95,8 @@ EXPECTED_CRATES = [
         "MIT AND OFL-1.1 AND (MIT OR Apache-2.0) AND Unicode-3.0",
     ),
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
+    ("crates/rune-i18n", "rune-i18n", "rune-ui-i18n", "rune_i18n", "MIT AND Unicode-3.0"),
+    ("crates/rune-notify", "rune-notify", "rune-ui-notify", "rune_notify", "MIT"),
 ]
 
 COMPANIONS = EXPECTED_CRATES[65:]
@@ -219,10 +221,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_71_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_73_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 71)
+        self.assertEqual(len(expected_dirs), 73)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 
@@ -329,6 +331,9 @@ class PublishCratesTests(unittest.TestCase):
         self.assertEqual(deps["rune-ui-kit-core"]["features"], ["markdown", "mermaid", "math"])
         self.assertEqual(deps["rune-ui-kit"], f"={TEST_VERSION}")
         self.assertEqual(deps["rune-ui-register"], f"={TEST_VERSION}")
+        self.assertEqual(deps["rune-ui-i18n"]["version"], f"={TEST_VERSION}")
+        self.assertEqual(deps["rune-ui-i18n"]["features"], ["codegen"])
+        self.assertEqual(deps["rune-ui-notify"], f"={TEST_VERSION}")
 
         patches = consumer_toml["patch"]["crates-io"]
         for _folder, _repo_pkg, pub_name, _lib_name, _lic in EXPECTED_CRATES:

@@ -72,11 +72,12 @@ Install [MSYS2](https://www.msys2.org), run `pacman -S mingw-w64-ucrt-x86_64-bin
 ### Development builds on crates.io
 
 Pinning a `dev` git revision above remains the supported way to use Rune. Maintainers stage, verify,
-and publish 30-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
-eighteen `rune-ui-*` internal crates, five vendored forks, and six public companion crates:
+and publish 73-crate `0.0.0-dev.N` development snapshots under `rune-ui` (with `[lib] name = "rune"`,
+64 `rune-ui-*` internal crates, zero vendored forks, and 8 public companion crates:
 `rune-ui-register` / `rune_register`, `rune-ui-highlights` / `rune_highlights`,
 `rune-ui-headless` / `rune_headless`, `rune-ui-mermaid` / `rune_mermaid`,
-`rune-ui-kit-core` / `rune_kit_core`, and `rune-ui-kit` / `rune_kit`) using
+`rune-ui-kit-core` / `rune_kit_core`, `rune-ui-kit` / `rune_kit`,
+`rune-ui-i18n` / `rune_i18n`, and `rune-ui-notify` / `rune_notify`) using
 `scripts/publish-crates.sh --version <ver> --rev <rev>` (dry run by default; `--publish --wait`
 uploads in dependency order without modifying committed manifests). Consumers of `rune-ui` and its companion crates need no `[patch.crates-io]` entries.
 
