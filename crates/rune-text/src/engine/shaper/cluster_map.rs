@@ -201,6 +201,8 @@ pub fn emit_shaped_run(
     infos: &[CharInfo],
     char_style_indices: &[u32],
     style: &SpanInput<'_>,
+    letter_spacing: f32,
+    per_glyph_letter_spacing: bool,
     run_style_idx: u32,
     face_id: u32,
     metrics_index: u32,
@@ -237,6 +239,8 @@ pub fn emit_shaped_run(
         infos,
         char_style_indices,
         style,
+        letter_spacing,
+        per_glyph_letter_spacing,
         run_style_idx,
         scale,
         bidi_level.is_rtl(),
@@ -288,6 +292,8 @@ fn emit_shaped_slice(
     infos: &[CharInfo],
     char_style_indices: &[u32],
     style: &SpanInput<'_>,
+    letter_spacing: f32,
+    per_glyph_letter_spacing: bool,
     run_style_idx: u32,
     scale: f32,
     is_rtl: bool,
@@ -324,11 +330,12 @@ fn emit_shaped_slice(
             0.0
         } else {
             let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0
+            if letter_spacing != 0.0
                 && !is_zero_width_format_control(first_ch)
                 && !(lg_start == lg_end && is_default_ignorable(first_ch))
             {
-                extra += style.letter_spacing;
+                let count = if per_glyph_letter_spacing { (lg_end - lg_start) as f32 } else { 1.0 };
+                extra += letter_spacing * count;
             }
             if style.word_spacing != 0.0 && first_info.whitespace.is_space_or_nbsp() {
                 extra += style.word_spacing;
@@ -722,6 +729,8 @@ pub fn emit_segmented_ascii_run(
             infos,
             char_style_indices,
             style,
+            style.letter_spacing,
+            false,
             run_style_idx,
             scale,
             false,
