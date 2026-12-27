@@ -335,14 +335,15 @@ pub(super) fn resolve_module_declarations(
                 let s = &ast.structs[i];
                 let in_u = uniform_names.contains(&s.name);
                 let in_s = storage_names.contains(&s.name);
-                let std_layout = if in_u {
-                    let u_layout = ctx.layout_struct(s, true)?;
+                let (std_layout, struct_depth) = if in_u {
+                    let (u_layout, u_depth) = ctx.layout_struct(s, true)?;
                     ctx.uniform_structs.insert(s.name.clone(), u_layout.clone());
-                    if in_s { ctx.layout_struct(s, false)? } else { u_layout }
+                    if in_s { ctx.layout_struct(s, false)? } else { (u_layout, u_depth) }
                 } else {
                     ctx.layout_struct(s, false)?
                 };
                 ctx.structs.insert(s.name.clone(), std_layout);
+                ctx.struct_depths.insert(s.name.clone(), struct_depth);
                 struct_order.push(i);
             }
         }
