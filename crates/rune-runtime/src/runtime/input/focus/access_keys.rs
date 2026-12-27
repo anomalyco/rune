@@ -151,7 +151,8 @@ impl AccessKeyState {
         self.alt_tap_armed = false;
     }
 
-    /// Clears transient Alt/cue/saved-focus state (on window deactivation or focus loss).
+    /// Clears transient Alt/cue state (on window deactivation or focus loss) while keeping
+    /// saved menu-return focus so dismissing a still-focused menu bar restores the prior control.
     /// Returns whether [`Self::show_cues`] changed.
     #[inline]
     #[doc(hidden)] pub fn clear_transient(&mut self) -> bool {
@@ -160,7 +161,6 @@ impl AccessKeyState {
         self.alt_tap_armed = false;
         self.cues_latched = false;
         self.defer_alt_release = false;
-        self.saved_focus = None;
         self.show_cues() != before
     }
 

@@ -416,6 +416,49 @@ fn f10_activates_and_dismisses_while_shift_f10_stays_context_menu() {
 }
 
 #[test]
+fn menubar_escape_restores_saved_focus_after_window_blur_and_focus_lost() {
+    let mut rt = make_rt(Some(true));
+    rt.window_focus(true);
+    rt.update(|_, tx| tx.focus("editor", true));
+    settle(&mut rt);
+
+    // F10 moves focus to the menubar; losing and regaining window focus clears cues but keeps
+    // the saved return target so Escape returns to `editor` (#11685).
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    rt.window_focus(false);
+    settle(&mut rt);
+    assert!(!rt.keyboard_cues());
+    rt.window_focus(true);
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+
+    // Same across PhysicalInput::FocusLost.
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
+    rt.physical_input(PhysicalInput::FocusLost);
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+
+    // Leaving the bar for another control clears the old saved target.
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods::default() });
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("other-btn", true));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("file-button", true));
+    settle(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert_ne!(focused_key(&rt).as_deref(), Some("editor"));
+}
+
+#[test]
 fn alt_plus_access_key_opens_switches_and_ignores_disabled_or_unmatched() {
     let mut rt = make_rt(Some(true));
     rt.update(|_, tx| tx.focus("editor", true));
