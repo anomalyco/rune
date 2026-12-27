@@ -1,0 +1,1 @@
+- Fixed `rune_paint::backdrop_math::level_scissor` wrapping large or infinite blur regions to a 1x1 scissor rect and overflowing shifts for mip levels 31 and above. Fixes #12317.

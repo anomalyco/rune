@@ -1,5 +1,6 @@
 use crate::backdrop_math::{
-    EffectBackdropInput, GapSummary, LayerStep, gap_touches_region, plan_effect_backdrop_batches,
+    EffectBackdropInput, GapSummary, LayerStep, gap_touches_region, level_scissor,
+    plan_effect_backdrop_batches,
     summarize_gap,
 };
 use crate::{Instance, KIND_EFFECT, KIND_LAYER, NO_CLIP};
@@ -109,4 +110,24 @@ fn non_finite_composite_layer_bounds_act_as_barrier() {
         }),
         vec![vec![0, 1]],
     );
+}
+
+#[test]
+fn level_scissor_saturates_large_regions_and_high_mip_levels() {
+    assert_eq!(level_scissor([0.0, 0.0, 1e20, 1e20], [0.0, 0.0], [512, 512], 1), (0, 0, 256, 256));
+    assert_eq!(
+        level_scissor([0.0, 0.0, f32::INFINITY, f32::INFINITY], [0.0, 0.0], [512, 256], 0),
+        (0, 0, 512, 256)
+    );
+    assert_eq!(
+        level_scissor([0.0, 0.0, 100.0, 100.0], [0.0, 0.0], [u32::MAX, u32::MAX], 30),
+        (0, 0, 3, 3)
+    );
+    for m in [31, 32, 63, usize::MAX] {
+        assert_eq!(level_scissor([0.0, 0.0, 100.0, 100.0], [0.0, 0.0], [512, 512], m), (0, 0, 1, 1));
+        assert_eq!(
+            level_scissor([0.0, 0.0, 1e20, 1e20], [0.0, 0.0], [u32::MAX, u32::MAX], m),
+            (0, 0, 1, 1)
+        );
+    }
 }
