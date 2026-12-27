@@ -22,6 +22,9 @@ impl RuntimeCore {
                 let path = self.tree.node(i).path.clone();
                 self.select_step(phase::Event::Select(Selection::new(path.to_string(), content, (a, b), (a, b))));
             }
+            SelectRequest::Span { anchor_key, anchor_byte, focus_key, focus_byte } => {
+                self.select_span_request(app, &anchor_key, anchor_byte, &focus_key, focus_byte);
+            }
             SelectRequest::All(key) => {
                 let Some(i) = named(&key) else {
                     self.select_unmounted_request(app, &SelectRequest::All(key));
@@ -50,6 +53,119 @@ impl RuntimeCore {
         }
     }
 
+    fn select_span_request(
+        &mut self,
+        app: &dyn ViewDriver,
+        anchor_key: &str,
+        anchor_byte: usize,
+        focus_key: &str,
+        focus_byte: usize,
+    ) {
+        let Some((anchor_path, anchor_pin)) = self.find_selectable_endpoint(app, anchor_key) else {
+            return;
+        };
+        let (focus_path, focus_pin) = if focus_key == anchor_key {
+            (anchor_path.clone(), None)
+        } else {
+            let Some(found) = self.find_selectable_endpoint(app, focus_key) else {
+                return;
+            };
+            found
+        };
+        if let Some((lp, r)) = anchor_pin {
+            self.pin_offscreen_row(app, &lp, r);
+        }
+        if let Some((lp, r)) = focus_pin {
+            self.pin_offscreen_row(app, &lp, r);
+        }
+        let (Some(a_ref), Some(f_ref)) = (
+            self.resolve_end(&anchor_path, None),
+            self.resolve_end(&focus_path, None),
+        ) else {
+            self.sync_selection_pins();
+            return;
+        };
+        if a_ref != f_ref && !self.end_same_group(a_ref, f_ref) {
+            self.sync_selection_pins();
+            return;
+        }
+        let a_content = self.end_content(a_ref).to_owned();
+        let a = floor_boundary(&a_content, anchor_byte);
+        let anchor_end = self.virtual_end_of(a_ref, a);
+        let mut sel = if a_ref == f_ref {
+            let f = floor_boundary(&a_content, focus_byte);
+            Selection::new(anchor_path, a_content, (a, f), (a, a))
+        } else {
+            let f_content = self.end_content(f_ref).to_owned();
+            let f = floor_boundary(&f_content, focus_byte);
+            let focus_end = self.virtual_end_of(f_ref, f);
+            let mut sel = Selection::new(anchor_path, a_content, (a, f), (a, a));
+            sel.far = Some(phase::Far {
+                end: focus_end,
+                ..phase::Far::new(focus_path, f_content)
+            });
+            sel
+        };
+        sel.anchor_end = anchor_end;
+        self.select_step(phase::Event::Select(sel));
+    }
+
+    fn find_selectable_endpoint(
+        &mut self,
+        app: &dyn ViewDriver,
+        selector: &str,
+    ) -> Option<(String, Option<(String, usize)>)> {
+        if let Some(i) = self.tree.walk_present().find(|&i| {
+            self.tree.node(i).named(selector)
+                && !self.subtree_exiting(i)
+                && self.allowed(i)
+                && self.is_selectable(i)
+        }) {
+            return Some((self.tree.node(i).path.to_string(), None));
+        }
+        let lists: Vec<String> = self
+            .commit
+            .virtuals
+            .keys()
+            .filter(|lp| self.virtual_list_allowed(lp))
+            .cloned()
+            .collect();
+        for list_path in lists {
+            if self
+                .commit
+                .virtuals
+                .get(&list_path)
+                .is_some_and(|v| v.has_unhydrated_prefix())
+            {
+                self.hydrate_virtual_prefix_to(app, &list_path, usize::MAX);
+            }
+            let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
+            let count = v.keys.len();
+            let mut candidate_rows: Vec<usize> = (0..count)
+                .filter(|&r| !v.is_mounted(r))
+                .filter(|&r| {
+                    let rk = &v.keys[r];
+                    selector == rk
+                        || selector.strip_prefix(rk.as_str()).is_some_and(|s| s.starts_with('/'))
+                        || selector.rsplit('/').any(|seg| seg == rk)
+                })
+                .collect();
+            if candidate_rows.is_empty() {
+                candidate_rows.extend((0..count).filter(|&r| !v.is_mounted(r)).take(MAX_VIRTUAL_COPY_ROWS));
+            }
+            for r in candidate_rows {
+                let (mut texts, mut providers) = (Vec::new(), Vec::new());
+                self.build_unmounted_row(app, &list_path, r, &mut texts, &mut providers);
+                if let Some(t) = texts.iter().find(|t| {
+                    t.path == selector || crate::flight::selects(selector, &t.path, t.key.as_deref())
+                }) {
+                    return Some((t.path.clone(), Some((list_path, r))));
+                }
+            }
+        }
+        None
+    }
+
     /// `select_request`, recording what an `El::on_selection_change` callback changed as already
     /// heard so it doesn't fire again on its own request.
     #[doc(hidden)] pub fn apply_select_request_impl(&mut self, app: &dyn ViewDriver, request: SelectRequest, from_change: bool) {
@@ -67,7 +183,7 @@ impl RuntimeCore {
     /// unbuilt virtual row.
     #[doc(hidden)] pub fn select_unmounted_request(&mut self, app: &dyn ViewDriver, request: &SelectRequest) -> bool {
         let selector = match request {
-            SelectRequest::Clear => return false,
+            SelectRequest::Clear | SelectRequest::Span { .. } => return false,
             SelectRequest::Range(k, _) | SelectRequest::All(k) => k.as_str(),
         };
         let lists: Vec<String> = self.commit.virtuals.keys()
@@ -140,7 +256,7 @@ impl RuntimeCore {
                             return true;
                         }
                     }
-                    SelectRequest::Clear => {}
+                    SelectRequest::Clear | SelectRequest::Span { .. } => {}
                 }
             }
         }

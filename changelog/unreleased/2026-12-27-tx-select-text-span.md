@@ -1,0 +1,1 @@
+- Added `Tx::select_text_span(anchor_key, anchor_byte, focus_key, focus_byte)` to programmatically install or restore read-only `El::selectable` selections with explicit forward or backward direction, including spans across multiple texts in the same `El::selection_group` and unbuilt virtual-list rows (#10758).
