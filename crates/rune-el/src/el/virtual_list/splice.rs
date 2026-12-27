@@ -355,8 +355,14 @@ impl VirtualList {
         // Pure prepends shift every existing row intact without removing entries, so keep any
         // pending lazy reconciliation and height-layer stamps for `sync_extents_checked` (matching
         // `append_row_keys_inner`).
+        let splice_start = old_range.start;
+        let was_clean_for_splice = !self.heights_cache.is_pending()
+            && !self.extents.has_stale()
+            && self.heights_cache.pending_splice.is_none();
         if !pure_prepend {
             self.materialize_pending();
+        } else if self.heights_cache.pending_splice.is_some() {
+            self.heights_cache.clear_stamp();
         }
 
         let track_known = !self.known.is_empty();
@@ -558,8 +564,15 @@ impl VirtualList {
         self.keys_gen = self.keys_gen.wrapping_add(1);
         self.layout_gen = self.layout_gen.wrapping_add(1);
         if !pure_prepend {
-            self.heights_cache.clear_stamp();
             self.heights_cache.clear_reconcile();
+            if was_clean_for_splice
+                && (self.heights_cache.known.has_stamp() || self.heights_cache.estimates.has_stamp())
+            {
+                self.heights_cache.pending_splice =
+                    Some((old_len, splice_start, splice_start + new_mid));
+            } else {
+                self.heights_cache.clear_stamp();
+            }
             self.recount_height_layers();
         }
         self.clear_reported_visible();

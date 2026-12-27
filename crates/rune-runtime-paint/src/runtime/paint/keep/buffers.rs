@@ -447,15 +447,16 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         k.cur_virtual_origins.clear();
         k.stepped_virtual_origins.clear();
-        if !self.commit.virtuals.is_empty() && !self.motion.stacks.is_empty() {
-            for &cid in self.motion.stacks.keys() {
+        if !self.commit.virtuals.is_empty() {
+            for (path, v) in &self.commit.virtuals {
+                if !v.uses_growth_rows() { continue; }
+                let Some(&cid) = self.tree.path_ids.get(path.as_str()) else { continue };
                 let Some(ci) = self.tree.slot_of_id(cid) else { continue };
                 if ci >= n { continue; }
                 let cn = self.tree.node(ci);
                 if cn.virtual_list()
-                    && cn.growth.is_some()
-                    && let Some(v) = self.commit.virtuals.get(cn.path.as_str())
-                    && v.uses_growth_rows()
+                    && cn.path == path.as_str()
+                    && (cn.growth.is_none() || self.motion.stacks.contains_key(&cid))
                 {
                     k.cur_virtual_origins.push((cid, v.scene_origin()));
                 }

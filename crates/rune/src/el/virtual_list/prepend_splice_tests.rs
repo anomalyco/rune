@@ -523,3 +523,78 @@ fn append_only_prepend_with_duplicate_or_offscreen_mutation_falls_back_safely() 
     assert_eq!(v_mut.index_of("mutated-300"), Some(310));
     assert_eq!(v_mut.index_of("r300"), None);
 }
+
+#[test]
+fn vertical_virtual_rows_without_growth_mounts_and_splices_heights_incrementally() {
+    struct DocState {
+        keys: Vec<String>,
+        heights: Vec<f32>,
+        height_calls: Cell<usize>,
+        heights_version: u64,
+    }
+    fn view(s: &DocState, _: &mut Cx<DocState>) -> El {
+        col()
+            .key("scroll")
+            .size(360.0, 400.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .virtual_rows(
+                        s.keys.len(),
+                        32.0,
+                        |s: &DocState, i| Cow::Borrowed(s.keys[i].as_str()),
+                        |s: &DocState, i| el().w_full().h(s.heights[i]),
+                    )
+                    .virtual_row_heights(|s: &DocState, i| {
+                        s.height_calls.set(s.height_calls.get() + 1);
+                        Some(s.heights[i])
+                    })
+                    .virtual_row_heights_version(s.heights_version),
+            )
+    }
+
+    let state = DocState {
+        keys: (0..INITIAL).map(|i| format!("b{i}")).collect(),
+        heights: (0..INITIAL).map(|i| 28.0 + (i % 4) as f32 * 6.0).collect(),
+        height_calls: Cell::new(0),
+        heights_version: 1,
+    };
+    let mut rt = Runtime::new(state, view, (360.0, 400.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    assert!(rt.core().motion.stacks.is_empty(), "plain vertical virtual_rows must not allocate a GrowthStack");
+    let v0 = &rt.commit.virtuals()["scroll/rows"];
+    assert_eq!(v0.keys.len(), INITIAL);
+    assert!(v0.range.len() < INITIAL);
+
+    // Mid-list insert of 2 rows at index 50 with unchanged heights_version queries only the
+    // spliced span plus its 1-row neighbor seam (49..53 = 4 rows), not all 502 rows.
+    rt.state.height_calls.set(0);
+    rt.update(|s, _| {
+        s.keys.splice(50..50, ["ins0".to_owned(), "ins1".to_owned()]);
+        s.heights.splice(50..50, [64.0, 72.0]);
+    });
+    rt.frame(1.0 / 60.0);
+    let calls_ins = rt.state.height_calls.get();
+    assert!(calls_ins <= 4, "expected bounded mid-list insert height calls, got {calls_ins}");
+    let v1 = &rt.commit.virtuals()["scroll/rows"];
+    assert_eq!(v1.keys.len(), INITIAL + 2);
+    assert_eq!(v1.known_height(50), Some(64.0));
+    assert_eq!(v1.known_height(51), Some(72.0));
+    assert_eq!(v1.known_height(52), Some(28.0 + (50 % 4) as f32 * 6.0));
+
+    // Mid-list delete of 1 row at index 50 likewise stays bounded.
+    rt.state.height_calls.set(0);
+    rt.update(|s, _| {
+        s.keys.remove(50);
+        s.heights.remove(50);
+    });
+    rt.frame(1.0 / 60.0);
+    let calls_del = rt.state.height_calls.get();
+    assert!(calls_del <= 2, "expected bounded mid-list delete height calls, got {calls_del}");
+    let v2 = &rt.commit.virtuals()["scroll/rows"];
+    assert_eq!(v2.keys.len(), INITIAL + 1);
+    assert_eq!(v2.known_height(50), Some(72.0));
+}

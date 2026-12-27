@@ -38,6 +38,9 @@ pub use env::normalize_known_height;
     restored_check_cross: Option<u32>,
     /// `true` from `RecentVirtuals::take` until `commit_mounted()` runs inside `apply()`.
     restored_pending: bool,
+    /// Pending clean non-prepend splice `(prev_len, start, end)` recorded by
+    /// `VirtualList::try_splice_rekey` for the next `sync_extents_checked` call.
+    #[doc(hidden)] pub pending_splice: Option<(usize, usize, usize)>,
 }
 
 impl HeightsCache {
@@ -50,6 +53,7 @@ impl HeightsCache {
     #[doc(hidden)] pub fn clear_stamp(&mut self) {
         self.known.clear_stamp();
         self.estimates.clear_stamp();
+        self.pending_splice = None;
         if let super::reconcile::ReconcileState::Pending(p) = &mut self.reconcile {
             p.invalidate_keys();
         }
@@ -111,7 +115,10 @@ impl VirtualList {
         shared_scroll_cross_bound: Option<f32>,
         state_unchanged: bool,
     ) -> bool {
-        if self.heights_cache.is_pending() || self.extents.has_stale() {
+        if self.heights_cache.is_pending()
+            || self.extents.has_stale()
+            || self.heights_cache.pending_splice.is_some()
+        {
             return false;
         }
         let cross_bits = committed_cross

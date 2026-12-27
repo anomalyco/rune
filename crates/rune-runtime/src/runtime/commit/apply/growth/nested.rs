@@ -164,9 +164,10 @@ where
         motion,
         |node| {
             node.virtual_list()
-                && !virtuals
-                    .get(node.path.as_str())
-                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows)
+                && (node.growth.is_none()
+                    || !virtuals
+                        .get(node.path.as_str())
+                        .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows))
         },
         |node| is_exiting(node.id),
         |idx, stack| {
@@ -421,9 +422,10 @@ where
         motion,
         |node| {
             node.virtual_list()
-                && !virtuals
-                    .get(node.path.as_str())
-                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows)
+                && (node.growth.is_none()
+                    || !virtuals
+                        .get(node.path.as_str())
+                        .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows))
         },
         |node| is_exiting(node.id),
         |idx, stack| {
@@ -452,9 +454,10 @@ where
     }
     let is_non_growth_virtual = |node: &Node| {
         node.virtual_list()
-            && !virtuals
-                .get(node.path.as_str())
-                .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows)
+            && (node.growth.is_none()
+                || !virtuals
+                    .get(node.path.as_str())
+                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows))
     };
     let mut visited_ancestors = std::collections::HashSet::new();
     let mut ancestors: Vec<usize> = Vec::new();
