@@ -614,3 +614,45 @@ fn modal_open_with_full_and_overflow_extra_contacts_drains_until_primary_lifts()
     rt.touch(214, TouchPhase::Ended, 20.0, 10.0, 2.3);
     assert!(!rt.touching(), "lifting final overflow finger returns TouchState to Idle");
 }
+
+#[test]
+fn tap_while_native_text_menu_is_open_clears_selectable_text_selection() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 200.0).child(
+            crate::text("hello world here")
+                .font(TextStyle::new(14.0, 400.0))
+                .key("t")
+                .selectable(true),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().host.text_menus = true;
+    rt.frame(0.0);
+
+    let r = rt.presented("t").expect("selectable text").0;
+    let (wx, wy) = (r[0] + 10.0, r[1] + r[3] * 0.5);
+
+    // Long-press a word to select it and open the native text menu (as on iOS).
+    let t0 = rt.core().clock;
+    rt.touch(1, TouchPhase::Started, wx, wy, t0);
+    rt.frame(0.6);
+    rt.touch(1, TouchPhase::Ended, wx, wy, t0 + 0.6);
+    rt.frame(0.05);
+    assert_eq!(rt.selected_text().as_deref(), Some("hello"));
+    assert!(rt.core_mut().take_text_menu().is_some(), "native text menu opens");
+    assert!(rt.core().front_is_text_menu());
+
+    // Tap elsewhere and hold across frames (30-150 ms) while the text menu is still open.
+    let t1 = rt.core().clock;
+    rt.touch(2, TouchPhase::Started, 200.0, 150.0, t1);
+    rt.frame(0.05);
+    rt.frame(0.05);
+    assert!(rt.touching(), "open native text menu must not cancel the dismissing touch");
+
+    // Lifting the finger commits the tap and clears the selection when the menu dismisses.
+    rt.touch(2, TouchPhase::Ended, 200.0, 150.0, t1 + 0.1);
+    rt.resolve_popup(None).expect("dismiss text menu");
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "dismissing tap must clear the selection");
+}

@@ -1,0 +1,1 @@
+- Runtime / iOS: preserved active touch contacts in `release_pointer_for_popup` while a native host text menu is open so a tap that dismisses a selection's edit menu still reaches `commit_touch_tap` on lift and clears the selection (#11974).
