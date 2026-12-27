@@ -7,6 +7,7 @@ use super::super::mf::{self, Sound};
 use super::super::state::{EosEvent, StreamTrack, step_eos};
 use super::{Decoder, Job, log, logging};
 use crate::video::Kind;
+use crate::video::playout::is_audible_rate;
 use crate::win_com::mf::IMFSample;
 use rune_core::time::Instant;
 use std::sync::Arc;
@@ -50,17 +51,18 @@ pub(super) enum FormatSwap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PendingAction {
     Wait,
-    /// Playback paused or left 1x rate while a pre-warmed output was open: drop it and reopen the
-    /// active output so `Clock`'s single wake slot returns to the active output.
+    /// Playback paused or left an audible rate while a pre-warmed output was open: drop it and
+    /// reopen the active output so `Clock`'s single wake slot returns to the active output.
     DropPrewarm,
-    /// Within `PREWARM_LEAD` of `drain_until` while playing at 1x and unmuted: open `next` output.
+    /// Within `PREWARM_LEAD` of `drain_until` while playing at an audible rate and unmuted: open
+    /// `next` output.
     Prewarm,
     /// Playback clock reached `drain_until`: promote the staged queue (and pre-warmed output).
     Commit,
 }
 
 fn at_audio_rate(clock: Option<Anchor>) -> Option<Anchor> {
-    clock.filter(|a| (a.rate - 1.0).abs() < 1e-6)
+    clock.filter(|a| is_audible_rate(a.rate))
 }
 
 /// Decides whether switching audio formats should happen immediately or wait for `queued_end`.
