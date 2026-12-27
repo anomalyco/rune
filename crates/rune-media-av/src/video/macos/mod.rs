@@ -201,6 +201,9 @@ pub(super) struct Objects {
     pub(super) ended: Arc<AtomicBool>,
     /// Keeps an in-memory stream's loader delegate alive while the item can still load.
     pub(super) _stream: Option<stream::StreamHandle>,
+    /// Shared refcounted iOS `AVAudioSessionCategoryPlayback` lease held by `Player::audio`.
+    #[cfg(target_os = "ios")]
+    pub(super) _ios_session: Option<crate::audio::ios::IosSessionLease>,
     pip: Option<pip::PipController>,
 }
 

@@ -64,7 +64,7 @@ struct IosSessionInfo {
 /// RAII lease on an activated iOS playback `AVAudioSession`. Deactivates the shared session with
 /// `NotifyOthersOnDeactivation` when the final lease drops (including on `AudioQueue` open
 /// failure), unless an active voice session (`PlayAndRecord`) owns the category.
-struct IosSessionLease {
+pub(crate) struct IosSessionLease {
     _private: (),
 }
 
@@ -345,6 +345,51 @@ fn activate_and_query_session(
     *active += 1;
     drop(active);
     Ok((info, IosSessionLease { _private: () }))
+}
+
+/// Acquires a shared, reference-counted `AVAudioSessionCategoryPlayback` lease without
+/// downgrading an active `AVAudioSessionCategoryPlayAndRecord` voice session.
+pub(crate) fn acquire_playback_session() -> Result<IosSessionLease, String> {
+    let mut active = rune_core::ios_audio_session::lock();
+    autoreleasepool(|| {
+        let cls = lookup_class(c"AVAudioSession")
+            .ok_or_else(|| "AVAudioSession class is unavailable".to_owned())?;
+        // SAFETY: `AVAudioSession.sharedInstance` is a process-lifetime singleton and its
+        // category and activation selectors match AVFAudio's Objective-C signatures.
+        unsafe {
+            let raw: *mut AnyObject = msg_send![cls, sharedInstance];
+            let session = Retained::retain_raw(raw)
+                .ok_or_else(|| "AVAudioSession sharedInstance returned nil".to_owned())?;
+            if !is_play_and_record_category(&session) {
+                let mut err: *mut NSError = ptr::null_mut();
+                let ok: BOOL = msg_send![
+                    &session,
+                    setCategory: AVAudioSessionCategoryPlayback,
+                    mode: AVAudioSessionModeDefault,
+                    options: 0usize,
+                    error: &raw mut err
+                ];
+                if !from_objc_bool(ok) {
+                    return Err(format!(
+                        "AVAudioSession setCategory failed: {}",
+                        error_message(err)
+                    ));
+                }
+            }
+            let mut active_err: *mut NSError = ptr::null_mut();
+            let active_ok: BOOL = msg_send![&session, setActive: YES, error: &raw mut active_err];
+            if !from_objc_bool(active_ok) {
+                return Err(format!(
+                    "AVAudioSession setActive failed: {}",
+                    error_message(active_err)
+                ));
+            }
+            Ok(())
+        }
+    })?;
+    *active += 1;
+    drop(active);
+    Ok(IosSessionLease { _private: () })
 }
 
 /// Attempts to reactivate the shared iOS `AVAudioSession` after an interruption without tearing

@@ -9,6 +9,7 @@
 #![allow(unsafe_code)]
 
 mod marshal;
+mod session;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
@@ -205,6 +206,8 @@ unsafe fn static_method_id(env: *mut JNIEnv, cls: jclass, name: &CStr, sig: &CSt
 /// # Safety
 /// `env` must be a valid `JNIEnv*` on the thread running `JNI_OnLoad`.
 pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
+    // SAFETY: `env` is valid on the `JNI_OnLoad` thread; missing `RuneMediaSession` is non-fatal.
+    unsafe { session::register_media_session_natives(env) };
     let methods = [
         jni_method(c"nativeOnEvent", c"(J)V", native_on_event as *const () as *mut c_void),
         jni_method(c"nativeStreamSize", c"(J)J", native_stream_size as *const () as *mut c_void),
@@ -314,6 +317,7 @@ pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
 /// Installs this JNI media player factory into `rune-media-av`.
 pub(super) fn install() {
     install_android_player_factory(Arc::new(JniMediaFactory));
+    session::install();
 }
 
 unsafe extern "system" fn native_on_event(_env: *mut JNIEnv, _cls: jclass, wake_handle: jlong) {
