@@ -481,6 +481,7 @@ impl OverlayCore {
             return false;
         }
         self.take_window_requests(app.rt_mut());
+        self.begin_drag_out(app.rt_mut());
         if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
             crate::frame::host_step::watch_element_shaders(renderer, gpu, app.rt_mut());
         }

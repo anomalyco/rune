@@ -1,0 +1,1 @@
+- **Overlays (`rune-host`): start pending `Tx::handoff_drag_out` requests after steps and wakes (#12006).** Drain `begin_drag_out` after overlay wakes, commits, drawn and unchanged frames, and commit/present callbacks (matching the window host) so asynchronous drag-out handoffs are not dropped before the next frame.

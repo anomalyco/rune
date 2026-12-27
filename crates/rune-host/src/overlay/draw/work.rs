@@ -206,6 +206,7 @@ use crate::frame::host_step::{
         overlay.core.sync_window_backdrop(overlay.app.rt_mut(), false);
     }
     overlay.core.take_window_requests(overlay.app.rt_mut());
+    overlay.core.begin_drag_out(overlay.app.rt_mut());
     overlay.core.sync_drop_feedback(overlay.app.rt_mut());
     overlay.core.clipboard.flush_core(overlay.app.rt_mut());
     overlay.core.sync_ime(overlay.app);

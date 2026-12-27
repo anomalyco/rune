@@ -111,6 +111,7 @@ impl OverlayCore {
         if closed {
             return true;
         }
+        self.begin_drag_out(app.rt_mut());
         self.open_popup(app);
         self.open_file_dialog(app);
         let live = self.presence.shown() && !self.presence.occluded();
@@ -166,6 +167,7 @@ impl OverlayCore {
         if self.take_shell_close(app) {
             return;
         }
+        if queued || woken || pasted { self.begin_drag_out(app.rt_mut()); }
         let urgent = app.rt_mut().take_urgent_frame();
         let asked_hold = app.rt_mut().take_hold_frame();
         if !woken && !updated {
@@ -260,6 +262,7 @@ impl OverlayCore {
         if closed {
             return;
         }
+        self.begin_drag_out(app.rt_mut());
         self.open_popup(app);
         self.open_file_dialog(app);
         if self.presence.drawing() {
@@ -285,6 +288,7 @@ impl OverlayCore {
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if !closed {
+            self.begin_drag_out(app.rt_mut());
             self.open_popup(app);
             self.open_file_dialog(app);
         }
@@ -351,6 +355,7 @@ impl OverlayCore {
         self.turn_frame.step(frame::TurnEvent::FrameMissed);
         if stepped {
             self.take_window_requests(app.rt_mut());
+            self.begin_drag_out(app.rt_mut());
             self.clipboard.flush_core(app.rt_mut());
         } else {
             self.advance_at(app, now);
