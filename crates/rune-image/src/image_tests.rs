@@ -824,6 +824,43 @@ fn encoded_bytes_owned_borrows_without_copy_and_converts_lazily() {
 }
 
 #[test]
+fn read_with_prefix_handles_exact_short_grown_and_oversized_inputs() {
+    use super::file_buf::{ReadFileError, read_with_prefix};
+
+    let data = vec![0xA5u8; 1024 * 1024 + 37];
+    let prefix = &data[..12];
+    let mut exact = std::io::Cursor::new(&data[12..]);
+    let got = read_with_prefix(&mut exact, prefix, data.len() as u64, data.len() as u64)
+        .expect("exact read");
+    assert_eq!(&*got, data.as_slice());
+    #[cfg(target_vendor = "apple")]
+    assert!(matches!(got, super::EncodedBytes::Mapped(_)));
+    assert_eq!(got.into_arc().as_ref(), data.as_slice());
+
+    // File shrank after stat.
+    let mut short = std::io::Cursor::new(&data[12..100]);
+    let got_short = read_with_prefix(&mut short, prefix, data.len() as u64, data.len() as u64)
+        .expect("short read");
+    assert_eq!(&*got_short, &data[..100]);
+
+    // File grew within max_file_bytes.
+    let mut grown = std::io::Cursor::new(&data[12..]);
+    let got_grown = read_with_prefix(&mut grown, prefix, (data.len() - 5) as u64, data.len() as u64)
+        .expect("grown read");
+    assert_eq!(&*got_grown, data.as_slice());
+
+    // File grew past max_file_bytes.
+    let mut over = std::io::Cursor::new(&data[12..]);
+    let err = read_with_prefix(
+        &mut over,
+        prefix,
+        (data.len() - 1) as u64,
+        (data.len() - 1) as u64,
+    );
+    assert!(matches!(err, Err(ReadFileError::TooLarge)));
+}
+
+#[test]
 fn read_regular_file_checked_max_reads_large_file_and_rejects_invalid() {
     let dir = std::env::temp_dir().join(format!("rune-read-reg-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();

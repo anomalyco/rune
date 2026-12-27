@@ -1,0 +1,1 @@
+- macOS / iOS (`rune-image`): read encoded image files `>= 1 MiB` into an anonymous `mmap` buffer freed immediately via `munmap` on drop (and preallocate smaller/non-Apple file reads up to 16 MiB instead of doubling from 64 KiB), keeping transient screenshot/thumbnail file reads out of `libmalloc`'s large cache (#12072).

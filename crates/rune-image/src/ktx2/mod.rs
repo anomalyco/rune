@@ -505,7 +505,7 @@ pub(crate) enum Ktx2PreBodyDecision {
 pub(crate) enum FileOrKtx2 {
     Ktx2 { decoded: Decoded },
     Followed(Arc<crate::State>),
-    Bytes(Vec<u8>),
+    Bytes(crate::image::EncodedBytes),
 }
 
 /// Opens a regular file, sniffs its first 12 bytes for KTX2, and either reads ONLY the header,
@@ -588,26 +588,21 @@ pub(crate) fn read_file_or_ktx2_with_hook(
         }
     }
     if prefix_len < 12 || prefix != KTX2_IDENTIFIER {
-        if handle_meta.len() > max_file_bytes {
-            return Some(Err(DecodeFailure::from(ImageError(format!(
-                "{}: file is too large",
-                path.display()
-            )))));
-        }
-        let cap = handle_meta.len().min(max_file_bytes) as usize;
-        let mut out = Vec::with_capacity(cap.min(64 * 1024).max(prefix_len));
-        out.extend_from_slice(&prefix[..prefix_len]);
-        let rem_limit = max_file_bytes.saturating_sub(prefix_len as u64).saturating_add(1);
-        if let Err(e) = file.take(rem_limit).read_to_end(&mut out) {
-            return Some(Err(io_err(e)));
-        }
-        if out.len() as u64 > max_file_bytes {
-            return Some(Err(DecodeFailure::from(ImageError(format!(
-                "{}: file is too large",
-                path.display()
-            )))));
-        }
-        return Some(Ok(FileOrKtx2::Bytes(out)));
+        return match crate::image::file_buf::read_with_prefix(
+            &mut file,
+            &prefix[..prefix_len],
+            handle_meta.len(),
+            max_file_bytes,
+        ) {
+            Ok(bytes) => Some(Ok(FileOrKtx2::Bytes(bytes))),
+            Err(crate::image::file_buf::ReadFileError::Io(e)) => Some(Err(io_err(e))),
+            Err(crate::image::file_buf::ReadFileError::TooLarge) => {
+                Some(Err(DecodeFailure::from(ImageError(format!(
+                    "{}: file is too large",
+                    path.display()
+                )))))
+            }
+        };
     }
 
     // KTX2 path: read only the header, level index, DFD/KVD, and the required levels.
