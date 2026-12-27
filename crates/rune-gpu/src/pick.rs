@@ -690,7 +690,7 @@ fn log(pick: Pick, adapters: Option<usize>) -> Pick {
         let info = pick.adapter.get_info();
         let pci = if info.device_pci_bus_id.is_empty() { String::new() } else { [", ", info.device_pci_bus_id.as_str()].concat() };
         let compositor = pick.compositor.as_deref().map(|c| ["; compositor on ", c].concat()).unwrap_or_default();
-        eprintln!("rune: GPU {:?} ({}; {:?}, {:?}{pci}): {}{compositor}", info.name, crate::backend::label(&pick.adapter), info.backend, info.device_type, pick.reason.describe());
+        rune_core::eprintln_lossy!("rune: GPU {:?} ({}; {:?}, {:?}{pci}): {}{compositor}", info.name, crate::backend::label(&pick.adapter), info.backend, info.device_type, pick.reason.describe());
     }
     pick
 }
@@ -700,7 +700,7 @@ fn log(pick: Pick, adapters: Option<usize>) -> Pick {
 #[doc(hidden)]
 pub fn report_failure(error: &str) {
     let msg = ["no GPU: ", error].concat();
-    eprintln!("rune: {msg}");
+    rune_core::eprintln_lossy!("rune: {msg}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Gpu,
         rune_core::diagnostic::DiagnosticSeverity::Error,

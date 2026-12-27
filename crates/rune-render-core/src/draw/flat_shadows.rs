@@ -228,7 +228,7 @@ fn warn_unsupported_kind(kind: RunKind) {
         "Uber::FlatCore skipped unsupported primitive {kind:?} because `uber-shaders` is disabled; enable `uber-shaders` on `rune` to render non-flat primitives"
     );
     #[cfg(not(target_arch = "wasm32"))]
-    eprintln!("rune: {msg} (further warnings suppressed)");
+    rune_core::eprintln_lossy!("rune: {msg} (further warnings suppressed)");
     #[cfg(target_arch = "wasm32")]
     web_sys::console::warn_1(&format!("rune: {msg} (further warnings suppressed)").into());
     rune_core::diagnostic::emit(

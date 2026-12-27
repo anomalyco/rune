@@ -49,7 +49,7 @@ pub fn report_pinned() {
     if pinned_env {
         let [whole, split] =
             [0, 1].map(|i| PINNED_DRAWN[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-        eprintln!(
+        rune_core::eprintln_lossy!(
             "rune-pinned: {split} instances split into runs, {whole} drawn unsplit (frame {frame})"
         );
     }
@@ -60,7 +60,7 @@ pub fn report_pinned() {
             || snap.compact_upload_glyphs > 0
             || snap.compact_style_upload_bytes > 0
         {
-            eprintln!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
+            rune_core::eprintln_lossy!("rune-glyph-pack (frame {frame}): {}", snap.format_summary());
         }
     }
 }

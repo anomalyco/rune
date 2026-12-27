@@ -425,7 +425,7 @@ fn defaulted(env: Option<&str>, chosen: Option<GpuBackend>) -> bool {
 #[cold]
 #[inline(never)]
 fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &str) {
-    eprintln!("rune: {message}");
+    rune_core::eprintln_lossy!("rune: {message}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Gpu,
         rune_core::diagnostic::DiagnosticSeverity::Degraded,

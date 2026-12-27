@@ -153,7 +153,7 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
             let text = dump(rec, path, from, to);
             match &out {
                 Some(out) => std::fs::write([out.as_str(), ".dump"].concat(), text).unwrap(),
-                None => eprint!("{text}"),
+                None => { std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{text}")).ok(); }
             }
         }
     }
@@ -261,5 +261,5 @@ pub fn gate_rows(cells: Vec<(String, Job)>, allow: &[AllowRow]) {
         std::fs::write(path, &r.text).unwrap();
     }
     assert!(r.failing == 0, "{}", r.text);
-    eprint!("{}", r.summary);
+    std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}", r.summary)).ok();
 }

@@ -685,7 +685,7 @@ fn make_pinned(
         let made = started.elapsed();
         let checked = rune_core::time::now();
         let old: usize = DXBC_PINNED.iter().filter_map(|&spec| super::pinned_spec_wgsl_blake3(spec)).map(|h| h.len()).sum();
-        eprintln!(
+        rune_core::eprintln_lossy!(
             "rune-warm pinned pipelines: {:.0} us to make {} of {} on their thread (the run-time check they replace: {:.0} us, {old} hex)",
             made.as_secs_f64() * 1e6,
             pinned.iter().filter(|p| p.is_some()).count(),

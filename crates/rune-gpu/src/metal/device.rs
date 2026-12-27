@@ -370,7 +370,7 @@ impl Shared {
                 "Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
                 prev_lang.0, prev_lang.1, lang.0, lang.1,
             );
-            eprintln!("rune-gpu: {msg}");
+            rune_core::eprintln_lossy!("rune-gpu: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Shader,
                 rune_core::diagnostic::DiagnosticSeverity::Degraded,

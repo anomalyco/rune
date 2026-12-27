@@ -181,7 +181,7 @@ pub fn report_missing_backdrop_copy_usage(
     );
     if emit_console {
         #[cfg(not(target_arch = "wasm32"))]
-        eprintln!("rune: {msg} (further identical warnings suppressed)");
+        rune_core::eprintln_lossy!("rune: {msg} (further identical warnings suppressed)");
         #[cfg(target_arch = "wasm32")]
         web_sys::console::warn_1(
             &format!("rune: {msg} (further identical warnings suppressed)").into(),

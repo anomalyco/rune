@@ -178,7 +178,7 @@ extern "C-unwind" fn item_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if state_caught.is_err() {
-        eprintln!("rune: RuneIosLargeContentItem dealloc state drop panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosLargeContentItem dealloc state drop panicked");
     }
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
@@ -187,7 +187,7 @@ extern "C-unwind" fn item_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if super_caught.is_err() {
-        eprintln!("rune: RuneIosLargeContentItem super dealloc panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosLargeContentItem super dealloc panicked");
     }
 }
 
@@ -308,7 +308,7 @@ extern "C-unwind" fn lcv_item_at_point(
         lcv_item_at_point_inner(this, point)
     }))
     .unwrap_or_else(|_| {
-        eprintln!("rune: RuneIosLargeContentDelegate itemAtPoint: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosLargeContentDelegate itemAtPoint: panicked");
         ptr::null_mut()
     })
 }
@@ -382,7 +382,7 @@ extern "C-unwind" fn lcv_did_end_on_item(
         lcv_did_end_on_item_inner(this, item, point);
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneIosLargeContentDelegate didEndOnItem:atPoint: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosLargeContentDelegate didEndOnItem:atPoint: panicked");
     }
 }
 
@@ -447,7 +447,7 @@ extern "C-unwind" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if state_caught.is_err() {
-        eprintln!("rune: RuneIosLargeContentDelegate dealloc state drop panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosLargeContentDelegate dealloc state drop panicked");
     }
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
@@ -456,7 +456,7 @@ extern "C-unwind" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if super_caught.is_err() {
-        eprintln!("rune: RuneIosLargeContentDelegate super dealloc panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosLargeContentDelegate super dealloc panicked");
     }
 }
 

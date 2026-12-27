@@ -332,7 +332,7 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
             let msg = format!(
                 "the precompiled DX12 fragment pinned to {tag} (uber.fs-{tag}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
             );
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             emit_precompiled_fallback(&msg);
         }
     }
@@ -470,7 +470,7 @@ fn checked_inner(
         None => true,
         Some(error) => {
             let msg = format!("the precompiled {what} shader was refused ({error}); {otherwise}");
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             emit_precompiled_fallback(&msg);
             false
         }
@@ -512,7 +512,7 @@ pub fn stale() {
         };
         let msg = format!("the precompiled DX12 uber shader doesn't match this build: {why}. FXC compiles the WGSL instead, \
             which takes seconds on every launch; rebuild the bytecode with `cargo run -p rune --example regen_dxbc` on Windows");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         diag = Some(msg);
     });
     if let Some(msg) = diag {

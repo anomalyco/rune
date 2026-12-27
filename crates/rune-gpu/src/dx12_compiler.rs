@@ -140,7 +140,7 @@ pub(crate) fn format_fxc_fallback_message(dxc_path: &str) -> String {
 #[inline(never)]
 #[cfg_attr(not(any(target_os = "windows", all(test, not(target_arch = "wasm32")))), allow(dead_code))]
 pub(crate) fn emit_fxc_fallback_notice(message: &str) {
-    eprintln!("rune-gpu: {message}");
+    rune_core::eprintln_lossy!("rune-gpu: {message}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Shader,
         rune_core::diagnostic::DiagnosticSeverity::Degraded,

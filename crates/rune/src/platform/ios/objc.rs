@@ -240,7 +240,7 @@ extern "C" fn drop_boxed_on_main<T>(raw: *mut c_void) {
         unsafe { drop(Box::from_raw(raw.cast::<T>())) };
     }));
     if caught.is_err() {
-        eprintln!("rune: iOS boxed ivar drop on main queue panicked");
+        rune_core::eprintln_lossy!("rune: iOS boxed ivar drop on main queue panicked");
     }
 }
 

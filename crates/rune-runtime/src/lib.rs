@@ -5,6 +5,12 @@
 #![deny(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[doc(hidden)]
 pub mod a11y;
 pub mod runtime;

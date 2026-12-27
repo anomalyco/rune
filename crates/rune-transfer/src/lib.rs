@@ -7,6 +7,12 @@
 //! `wl_data_device`, Android JNI clipboard bridge, macOS `NSView`, Windows `HWND` drop-target
 //! muting, and `wasm32` browser file handles).
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 pub mod clipboard;
 pub mod drag_out;
 pub mod file_handle;

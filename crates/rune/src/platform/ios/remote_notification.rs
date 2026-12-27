@@ -120,7 +120,7 @@ mod native {
                     send_block.call(raw);
                 }));
                 if caught.is_err() {
-                    eprintln!("rune: remote notification fetchCompletionHandler panicked");
+                    rune_core::eprintln_lossy!("rune: remote notification fetchCompletionHandler panicked");
                 }
             } else {
                 main_queue::on_main(move || {

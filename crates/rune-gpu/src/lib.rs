@@ -574,7 +574,7 @@ pub fn skip_test_without_gpu(error: &str) -> bool {
 #[doc(hidden)]
 pub fn skip_test_without_gpu_with(allow: bool, error: &str) -> bool {
     if allow && is_missing_adapter_error(error) {
-        eprintln!("skipped: {error} ({ALLOW_NO_GPU_ENV}=1)");
+        rune_core::eprintln_lossy!("skipped: {error} ({ALLOW_NO_GPU_ENV}=1)");
         return true;
     }
     panic!("{error}");

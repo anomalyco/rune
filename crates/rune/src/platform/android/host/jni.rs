@@ -222,7 +222,7 @@ unsafe extern "system" fn native_init(
         }
         // SAFETY: `env` and `this` are valid JNI handles for `RuneView`.
         let Some(bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
-            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
+            rune_core::eprintln_lossy!("rune: failed to bind dev.rune.RuneView JNI callbacks");
             return;
         };
         // Apply this view's fresh merged locales before `PENDING_SPECS` / `APP_ENTRY` run so
@@ -294,7 +294,7 @@ unsafe extern "system" fn native_surface_created(
         let win = unsafe { rune_core::android_ffi::ANativeWindow_fromSurface(env, surface) };
         if win.is_null() {
             let msg = "ANativeWindow_fromSurface returned null";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
                 rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -618,7 +618,7 @@ unsafe extern "system" fn native_reattach(
         }
         // SAFETY: `env` and `this` are valid JNI handles for the recreated `RuneView`.
         let Some(new_bridge) = (unsafe { ViewBridge::bind(env, this) }) else {
-            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
+            rune_core::eprintln_lossy!("rune: failed to bind dev.rune.RuneView JNI callbacks on reattach");
             return JNI_FALSE;
         };
         let mut incoming = Some(new_bridge);

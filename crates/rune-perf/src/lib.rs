@@ -5,6 +5,20 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => {{
+        ::std::io::Write::write_all(&mut ::std::io::stderr(), b"\n").ok();
+    }};
+    ($($arg:tt)*) => {{
+        let mut __stderr = ::std::io::stderr().lock();
+        ::std::io::Write::write_fmt(&mut __stderr, ::core::format_args!($($arg)*))
+            .and_then(|()| ::std::io::Write::write_all(&mut __stderr, b"\n"))
+            .ok();
+    }};
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod incident;
 pub mod live;

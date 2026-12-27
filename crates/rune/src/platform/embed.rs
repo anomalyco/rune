@@ -243,7 +243,7 @@ impl LayerHostCore {
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         } else if !self.reblend(rt, &mut || {}) {
             let msg = "embedded layer surface could not follow the runtime's blend mode";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, rt.window_key(), msg);
         }
     }
@@ -300,7 +300,7 @@ impl LayerHostCore {
     }
 
     fn emit_configure_failed(rt: &RuntimeCore, msg: &str) {
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, rt.window_key(), msg);
     }
 

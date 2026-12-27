@@ -17,6 +17,20 @@
 //! - [`delta`] (desktop, `feature = "delta"`): dual-magic (`rnpatch-v1` + `ocpatch-v1`) binary delta engine.
 //! - [`packaging`] (desktop, `feature = "manifest-sign"` / `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => {{
+        ::std::io::Write::write_all(&mut ::std::io::stderr(), b"\n").ok();
+    }};
+    ($($arg:tt)*) => {{
+        let mut __stderr = ::std::io::stderr().lock();
+        ::std::io::Write::write_fmt(&mut __stderr, ::core::format_args!($($arg)*))
+            .and_then(|()| ::std::io::Write::write_all(&mut __stderr, b"\n"))
+            .ok();
+    }};
+}
+
 #[cfg(feature = "runtime")]
 pub mod config;
 #[cfg(feature = "runtime")]

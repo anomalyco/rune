@@ -94,7 +94,7 @@ extern "C-unwind" fn scroll_view_should_scroll_to_top(
         }
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneIosScrollToTopDelegate scrollViewShouldScrollToTop: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosScrollToTopDelegate scrollViewShouldScrollToTop: panicked");
     }
     if let Some(sv) = keep_scroll_view {
         // SAFETY: `sv` is a strongly retained live sentinel `UIScrollView` on the main

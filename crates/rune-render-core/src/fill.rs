@@ -692,7 +692,7 @@ impl Renderer {
         if cfg!(debug_assertions) && drift::fill_stats_enabled() && fills.iter().any(|(_, f)| !f.is_empty()) {
             let masks: usize = fills.iter().map(|(_, f)| f.len()).sum();
             let texels: u64 = fills.iter().flat_map(|(_, f)| f.iter().map(|q| u64::from(q.rect[2] * q.rect[3]))).sum();
-            eprintln!("rune: fill stats: {masks} masks, {texels} texels this frame");
+            rune_core::eprintln_lossy!("rune: fill stats: {masks} masks, {texels} texels this frame");
         }
         let max_page = self.atlas_pages.len();
         fills.retain(|(page, f)| !f.is_empty() && *page <= max_page);

@@ -1,6 +1,12 @@
 //! Media playback, zero-copy native video surfaces and audio recording for Rune. Apps normally
 //! reach these types through `rune`, which re-exports them.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 pub mod audio;
 pub mod camera;
 pub mod clock;

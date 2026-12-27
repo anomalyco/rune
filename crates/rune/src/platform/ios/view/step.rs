@@ -458,7 +458,7 @@ unsafe fn run_event(
                         )
                     } {
                         let msg = format!("iOS CAMetalLayer attach failed: {err}");
-                        eprintln!("rune: {msg}");
+                        rune_core::eprintln_lossy!("rune: {msg}");
                         rune_core::diagnostic::emit(
                             rune_core::diagnostic::DiagnosticSubsystem::Surface,
                             rune_core::diagnostic::DiagnosticSeverity::Error,

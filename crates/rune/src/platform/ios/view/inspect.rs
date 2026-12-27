@@ -63,7 +63,7 @@ mod active {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    eprintln!("rune: iOS inspect socket refused: {err}");
+                    rune_core::eprintln_lossy!("rune: iOS inspect socket refused: {err}");
                 }
             }
             ctrl
@@ -81,11 +81,11 @@ mod active {
                     let label = bridge
                         .bound_tcp_addr()
                         .map_or_else(|| endpoint.clone(), |a| format!("tcp://{a}"));
-                    eprintln!("rune: iOS inspect socket listening on {label}");
+                    rune_core::eprintln_lossy!("rune: iOS inspect socket listening on {label}");
                     self.bridge = Some(bridge);
                 }
                 Err(err) => {
-                    eprintln!("rune: iOS inspect socket failed to bind: {err}");
+                    rune_core::eprintln_lossy!("rune: iOS inspect socket failed to bind: {err}");
                 }
             }
         }

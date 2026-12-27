@@ -374,7 +374,7 @@ impl Renderer {
 
     fn emit_lcd_refused(why: &str) {
         let msg = format!("subpixel text can't blend by channel here ({why}); it draws grayscale");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Shader,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,

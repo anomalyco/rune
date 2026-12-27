@@ -49,6 +49,12 @@
 //! Notifications are silent by default; call `Notification::sound(true)` to opt into the
 //! system's default notification sound.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(any(target_os = "android", test))]
