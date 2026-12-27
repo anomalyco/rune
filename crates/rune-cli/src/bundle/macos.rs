@@ -566,7 +566,7 @@ pub fn package_macos(
             return Err(CliError::new("building `.dmg` images requires a macOS host with `hdiutil`"));
         }
         let dmg_path = planned_output_path(cfg, BundleFormat::Dmg);
-        run_command_spec(&build_hdiutil_command(&app_dir, &cfg.name, &dmg_path), "hdiutil")?;
+        crate::bundle::dmg::build_dmg(cfg, &app_dir, &dmg_path, sign_mode.as_ref())?;
         if let Some(auth) = &notary_auth {
             run_command_spec(&build_notarytool_command(&dmg_path, auth), "xcrun notarytool")?;
             run_command_spec(&build_stapler_command(&dmg_path), "xcrun stapler")?;
