@@ -55,6 +55,8 @@ pub mod resources;
 
 #[cfg(feature = "win-install")]
 pub mod overlay;
+#[cfg(all(feature = "win-install", any(windows, test)))]
+mod uninstall_temp;
 #[cfg(feature = "win-install")]
 mod zip;
 
