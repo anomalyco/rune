@@ -155,6 +155,10 @@ fn app_kit_abi_constants_statics_and_headless_objects() {
     assert_ref_type::<NSWorkspaceOpenConfiguration>();
 
     // ABI layout and key enum/bitflag/constant values.
+    assert_eq!(size_of::<NSColorType>(), size_of::<NSInteger>());
+    assert_eq!(NSColorType::ComponentBased.0, 0);
+    assert_eq!(NSColorType::Pattern.0, 1);
+    assert_eq!(NSColorType::Catalog.0, 2);
     assert_eq!(size_of::<NSEventSubtype>(), size_of::<c_short>());
     assert_eq!(size_of::<NSEventMask>(), size_of::<c_ulonglong>());
     assert_eq!(size_of::<NSWindowStyleMask>(), size_of::<NSUInteger>());
@@ -195,6 +199,8 @@ fn app_kit_abi_constants_statics_and_headless_objects() {
     );
 
     // Compile-time signature checks for review-hardened APIs (no WindowServer call).
+    let _: fn(&NSColor) -> Option<NSColorType> = NSColor::color_type;
+    let _: fn(&NSColor) -> Option<Retained<NSColorSpace>> = NSColor::color_space;
     let _: fn(&NSWindow, &NSString) = NSWindow::set_tabbing_identifier;
     let _: fn(&NSScreen) -> Option<rune_objc::CGFloat> =
         NSScreen::maximum_potential_edr_color_component_value;
@@ -341,9 +347,20 @@ fn app_kit_abi_constants_statics_and_headless_objects() {
             "unexpected NSRunningApplication pid: {pid} (expected {expected} or -1)",
         );
 
-        let _clear = NSColor::clear_color();
+        let clear = NSColor::clear_color();
+        let _ = clear.color_space();
         let color = NSColor::with_srgb(0.25, 0.5, 0.75, 1.0);
-        let _space = color.color_space();
+        assert_eq!(color.color_type(), Some(NSColorType::ComponentBased));
+        assert!(color.color_space().is_some());
+        let dev_color = NSColor::with_device_rgb(0.25, 0.5, 0.75, 1.0);
+        assert_eq!(dev_color.color_type(), Some(NSColorType::ComponentBased));
+        assert!(dev_color.color_space().is_some());
+        let label = NSColor::label_color();
+        assert_eq!(label.color_type(), Some(NSColorType::Catalog));
+        assert!(label.color_space().is_none());
+        let win_bg = NSColor::window_background_color();
+        assert_eq!(win_bg.color_type(), Some(NSColorType::Catalog));
+        assert!(win_bg.color_space().is_none());
         let _srgb = NSColorSpace::srgb();
         let _ext = NSColorSpace::extended_srgb();
         let _dev = NSColorSpace::device_rgb();

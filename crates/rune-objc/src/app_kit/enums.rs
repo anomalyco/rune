@@ -65,6 +65,15 @@ define_enum! {
 }
 
 define_enum! {
+    /// Representation kind of an `NSColor` (`NSColorType`, macOS 10.13+).
+    pub struct NSColorType(NSInteger) {
+        const ComponentBased = 0;
+        const Pattern = 1;
+        const Catalog = 2;
+    }
+}
+
+define_enum! {
     /// Edge or corner position for `NSCursor` frame-resize cursors (`NSCursorFrameResizePosition`).
     pub struct NSCursorFrameResizePosition(NSUInteger) {
         const Top = 1 << 0;
