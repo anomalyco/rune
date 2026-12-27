@@ -1,0 +1,1 @@
+- Wayland: subtract `El::cutout_circle` / `El::cutout_circles` holes conservatively from `El::system_material` compositor blur regions (preserving ancestor clips via `hit_clip`) so concave corner fillets and punched-out panels do not blur behind cut-out areas (#12121).

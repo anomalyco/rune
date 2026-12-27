@@ -10,6 +10,8 @@
 
 #[doc(hidden)] pub mod policy;
 #[doc(hidden)] pub mod region;
+#[cfg(test)]
+mod region_tests;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[doc(hidden)] pub mod wire;
 

@@ -121,7 +121,8 @@ use super::*;
         (Option<Color>, f32),
     ),
     o: f32,
-    (rect, clip): ([f32; 4], [f32; 4]),
+    (rect, clip, hit_clip): ([f32; 4], [f32; 4], [f32; 4]),
+    (cutouts, k_px, in_cache): (&[[f32; 4]], f32, bool),
 ) -> ((Color, f32), Option<f32>, Option<f32>) {
     if cand.native_hole.is_some() {
         return ((Color::TRANSPARENT, 0.0), None, None);
@@ -142,13 +143,37 @@ use super::*;
             // Wayland's blur region while opacity stays at or above the threshold.
             wayland_blur_hole = Some(hole_r);
             if material_opacity >= crate::system_material::WAYLAND_BLUR_MIN_OPACITY {
+                let mut blur_cutouts = Vec::new();
+                if !cutouts.is_empty() && k_px.is_finite() && k_px > 0.0 {
+                    for &c in cutouts {
+                        let outer = c[3].max(c[2]) * k_px;
+                        let cx = rect[0] + c[0] * k_px;
+                        let cy = rect[1] + c[1] * k_px;
+                        if cx.is_finite() && cy.is_finite() && outer.is_finite() && outer > 0.0 {
+                            blur_cutouts.push([cx, cy, outer]);
+                        }
+                    }
+                }
+                // `open_cutout_layers_cold` moves the ancestor clip onto the cutout layer marker
+                // and resets `clip` to `NO_CLIP`, so intersect `hit_clip` outside `El::cache()`.
+                let blur_clip = if !cutouts.is_empty() && !in_cache {
+                    [
+                        clip[0].max(hit_clip[0]),
+                        clip[1].max(hit_clip[1]),
+                        clip[2].min(hit_clip[2]),
+                        clip[3].min(hit_clip[3]),
+                    ]
+                } else {
+                    clip
+                };
                 paint
                     .wayland_material_blurs
                     .push(crate::system_material::WaylandMaterialBlur {
                         rect,
                         radius,
-                        clip,
+                        clip: blur_clip,
                         opacity: material_opacity,
+                        cutouts: blur_cutouts,
                     });
             }
         }
