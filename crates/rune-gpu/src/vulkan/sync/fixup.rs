@@ -40,6 +40,7 @@ pub(crate) struct FixupTransition {
     pub(crate) assumed_initial: ImageAccessState,
     pub(crate) final_state: ImageAccessState,
     pub(crate) first_use_barrier: bool,
+    pub(crate) skip_preamble_fixup: bool,
     pub(crate) required_aspects: vk::ImageAspectFlags,
     pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
 }
@@ -76,10 +77,10 @@ impl CbFixupPlan {
     }
 }
 
-/// Resolves a valid Vulkan `srcStageMask` for `access`, never pairing `TOP_OF_PIPE` with a
-/// non-empty access mask.
+/// Resolves a valid Vulkan `srcStageMask` for `access`, never pairing `TOP_OF_PIPE` or
+/// `BOTTOM_OF_PIPE` with a non-empty access mask (`VUID-vkCmdPipelineBarrier-srcAccessMask-02815`).
 #[inline]
-fn resolve_src_stage(
+pub(crate) fn resolve_src_stage(
     stage: vk::PipelineStageFlags,
     access: vk::AccessFlags,
 ) -> vk::PipelineStageFlags {
@@ -89,7 +90,11 @@ fn resolve_src_stage(
         } else {
             vk::PipelineStageFlags::ALL_COMMANDS
         }
-    } else if stage == vk::PipelineStageFlags::TOP_OF_PIPE && !access.is_empty() {
+    } else if matches!(
+        stage,
+        vk::PipelineStageFlags::TOP_OF_PIPE | vk::PipelineStageFlags::BOTTOM_OF_PIPE
+    ) && !access.is_empty()
+    {
         vk::PipelineStageFlags::ALL_COMMANDS
     } else {
         stage
@@ -218,6 +223,10 @@ where
 
             validate_transient_attachment_load(tr.required_aspects, cur.layout, cur_valid)?;
 
+            if tr.skip_preamble_fixup {
+                continue;
+            }
+
             if matches!(
                 tr.assumed_initial.layout,
                 vk::ImageLayout::UNDEFINED | vk::ImageLayout::PREINITIALIZED
@@ -336,6 +345,7 @@ fn subresource_to_fixup(tr: &SubresourceTransition) -> FixupTransition {
         assumed_initial: tr.assumed_initial,
         final_state: tr.final_state,
         first_use_barrier: tr.first_use_barrier,
+        skip_preamble_fixup: tr.skip_preamble_fixup,
         required_aspects: tr.required_aspects,
         final_valid_aspects: tr.final_valid_aspects,
     }

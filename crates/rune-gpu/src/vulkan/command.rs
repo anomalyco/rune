@@ -471,17 +471,17 @@ impl VulkanCommandEncoder {
                     Entry::Occupied(e) => (false, e.into_mut()),
                     Entry::Vacant(e) => {
                         if full_overwrite && !preserve_contents && !self.uses.has_raw_vk_cmd() && target.layout != vk::ImageLayout::UNDEFINED && tex.inner.is_pending_init_hint() {
-                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false, true)))
+                            (true, e.insert((tex.clone(), ImageAccessState::UNDEFINED, ImageAccessState::UNDEFINED, false, true, false)))
                         } else {
                             let snap = tex.inner.snapshot_subresource(mip, layer);
                             // Defer `UNDEFINED -> target` transitions for content-preserving loads
                             // (`LoadOp::Load`) to submit-time fixup so a separately recorded command
                             // buffer cannot bake in `oldLayout = UNDEFINED` and discard a prior `Store`.
                             if preserve_contents && snap.layout == vk::ImageLayout::UNDEFINED {
-                                e.insert((tex.clone(), target, target, false, false));
+                                e.insert((tex.clone(), target, target, false, false, false));
                                 continue;
                             }
-                            (true, e.insert((tex.clone(), snap, snap, false, false)))
+                            (true, e.insert((tex.clone(), snap, snap, false, false, false)))
                         }
                     }
                 };
@@ -744,14 +744,14 @@ impl VulkanCommandEncoder {
         if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
         let mut uses = core::mem::take(&mut self.uses);
         let has_raw = uses.has_raw_vk_cmd();
-        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full)) in self.local_images.drain() {
+        for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full, skip_preamble_fixup)) in self.local_images.drain() {
             let (required_aspects, final_valid_aspects) = match self.local_transient.remove(&(tex_key, mip, layer)) {
                 Some((req, valid)) => (req, Some(valid)),
                 None => (vk::ImageAspectFlags::empty(), None),
             };
             let first_use_full_overwrite = !has_raw && local_full;
             uses.image_transitions.push(SubresourceTransition {
-                texture, mip, layer, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, required_aspects, final_valid_aspects,
+                texture, mip, layer, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, skip_preamble_fixup, required_aspects, final_valid_aspects,
             });
         }
         self.local_transient.clear();

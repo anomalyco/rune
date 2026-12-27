@@ -185,7 +185,7 @@ pub(crate) fn validate_graphics_group_views(
         let (bm, mc, bl, lc) = view_subresource_range(view);
         for mip in bm..bm.saturating_add(mc) {
             for layer in bl..bl.saturating_add(lc) {
-                if let Some((_, _, current, _, _)) = encoder.local_images.get(&(key, mip, layer)) {
+                if let Some((_, _, current, _, _, _)) = encoder.local_images.get(&(key, mip, layer)) {
                     if current.layout != *req_layout {
                         return Err(VulkanError::InvalidArgument(
                             "bound texture subresource is in an incompatible layout for render pass",
@@ -227,7 +227,7 @@ pub(crate) fn record_graphics_view(
     for mip in range.0..range.0.saturating_add(range.1) {
         for layer in range.2..range.2.saturating_add(range.3) {
             let entry = encoder.local_images.entry((key, mip, layer))
-                .or_insert_with(|| (tex.clone(), req, req, false, false));
+                .or_insert_with(|| (tex.clone(), req, req, false, false, false));
             entry.2.stage |= req.stage;
             entry.2.access |= req.access;
         }

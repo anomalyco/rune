@@ -476,7 +476,7 @@ fn prepended_write_cb_preserves_full_overwrite_skip_and_fixup_ordering() {
         layer: 0,
         assumed_initial: ImageAccessState::UNDEFINED,
         final_state: xfer_dst,
-        first_use_barrier: true,
+        first_use_barrier: true, skip_preamble_fixup: false,
         required_aspects: vk::ImageAspectFlags::empty(),
         final_valid_aspects: None,
     };

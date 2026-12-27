@@ -35,7 +35,7 @@ fn make_transition(
         layer,
         assumed_initial,
         final_state,
-        first_use_barrier: false,
+        first_use_barrier: false, skip_preamble_fixup: false,
         required_aspects: vk::ImageAspectFlags::empty(),
         final_valid_aspects: None,
     }
@@ -525,7 +525,7 @@ fn make_transient_transition(
         layer: 0,
         assumed_initial,
         final_state,
-        first_use_barrier: false,
+        first_use_barrier: false, skip_preamble_fixup: false,
         required_aspects,
         final_valid_aspects: Some(final_valid_aspects),
     }
