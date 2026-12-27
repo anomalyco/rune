@@ -44,6 +44,7 @@ pub(super) struct LinkMemoKeys {
     pub(super) on_highlight: Option<u64>,
     pub(super) link_help: Option<u64>,
     pub(super) link_favicon: Option<u64>,
+    pub(super) link_mark: Option<u64>,
     pub(super) link_pill: Option<u64>,
 }
 
@@ -706,6 +707,7 @@ impl Renderer<'_> {
             || (self.s.link_icon.is_some()
                 && self.link_favicon.is_some()
                 && self.link_keys.link_favicon.is_none())
+            || (self.link_mark.is_some() && self.link_keys.link_mark.is_none())
             || (self.link_pill.is_some() && self.link_keys.link_pill.is_none())
     }
 
@@ -721,6 +723,9 @@ impl Renderer<'_> {
                 .link_icon
                 .and_then(|_| self.link_favicon.as_ref())
                 .map(|(_, tid)| self.link_keys.link_favicon.map(|k| (*tid, k))),
+            self.link_mark
+                .as_ref()
+                .map(|(_, tid)| self.link_keys.link_mark.map(|k| (*tid, k))),
             self.link_pill
                 .as_ref()
                 .map(|(_, tid)| self.link_keys.link_pill.map(|k| (*tid, k))),

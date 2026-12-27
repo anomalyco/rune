@@ -119,6 +119,10 @@ impl Renderer<'_> {
                 || self.link_keys.link_favicon.is_some()
                 || flags & HAS_INLINE_CODE == 0
                 || links.is_empty())
+            && (self.link_mark.is_none()
+                || self.link_keys.link_mark.is_some()
+                || flags & HAS_INLINE_CODE == 0
+                || links.is_empty())
     }
 
     fn hash_link_url(&self, url: &str, allow_icon: bool, h: &mut PairHasher) {
@@ -156,8 +160,28 @@ impl Renderer<'_> {
             if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
         }
         if self.link_keys.link_help.is_none() && let Some((help, _)) = &self.link_help { help(url).hash(h); }
+        let mark_matched = if allow_icon
+            && !pill_matched
+            && self.link_keys.link_mark.is_none()
+            && let Some((mark, _)) = &self.link_mark
+        {
+            match mark(url) {
+                None => {
+                    0u8.hash(h);
+                    false
+                }
+                Some(icon) => {
+                    1u8.hash(h);
+                    std::fmt::write(&mut HashFmt(h), format_args!("{icon:?}")).ok();
+                    true
+                }
+            }
+        } else {
+            false
+        };
         if allow_icon
             && !pill_matched
+            && !mark_matched
             && self.link_keys.link_favicon.is_none()
             && self.s.link_icon.is_some()
             && let Some(host) = link_icon::link_host(url)
@@ -474,7 +498,7 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    fn hash_link_look_width(&self, url: &str, h: &mut PairHasher) {
+    fn hash_link_look_width(&self, url: &str, allow_icon: bool, h: &mut PairHasher) {
         if self.link_keys.link_pill.is_none()
             && let Some((pill, _)) = &self.link_pill
         {
@@ -486,6 +510,12 @@ impl Renderer<'_> {
                     return;
                 }
             }
+        }
+        if allow_icon
+            && self.link_keys.link_mark.is_none()
+            && let Some((mark, _)) = &self.link_mark
+        {
+            mark(url).map(|icon| f32_bits(icon.extra_width())).hash(h);
         }
         if let Some(look) = &self.link_look {
             look(url).map(|(sp, _)| (sp.weight.map(f32::to_bits), sp.size.map(f32::to_bits), sp.mono, sp.italic)).hash(h);
@@ -514,7 +544,8 @@ impl Renderer<'_> {
         }
         if !links.is_empty()
             && (self.link_look.is_some()
-                || (self.link_pill.is_some() && self.link_keys.link_pill.is_none()))
+                || (self.link_pill.is_some() && self.link_keys.link_pill.is_none())
+                || (self.link_mark.is_some() && self.link_keys.link_mark.is_none()))
         {
             return None;
         }
@@ -526,6 +557,7 @@ impl Renderer<'_> {
             self.s.link_icon.map(|[s, g]| [f32_bits(s), f32_bits(g)]),
             metrics,
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+            self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
             cap.to_bits(),
             self.s.table_pad.map(f32::to_bits),
             head_pad.map(f32::to_bits),
@@ -555,6 +587,7 @@ impl Renderer<'_> {
             metrics,
             cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+            self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
             self.word_break,
         )
             .hash(&mut h);
@@ -566,14 +599,22 @@ impl Renderer<'_> {
         match pre.filter(|p| cells.len() <= n && self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
                 p.digest.hash(&mut h);
-                for url in &p.links { self.hash_link_look_width(url, &mut h); }
+                for url in &p.links { self.hash_link_look_width(url, true, &mut h); }
             }
             None => {
+                let check_code = self.link_mark.is_some() && self.link_keys.link_mark.is_none();
                 for inl in cells.iter().take(n) {
                     let (resolved, _) = self.resolve_links_with_code(inl);
                     resolved.hash(&mut h);
                     self.hash_emoji(inl, &mut h);
-                    for (_, _, url) in &resolved.links { self.hash_link_look_width(url, &mut h); }
+                    let code_spans = if check_code {
+                        link_icon::CodeSpans::from_inline(&resolved)
+                    } else {
+                        link_icon::CodeSpans::empty()
+                    };
+                    for (a, b, url) in &resolved.links {
+                        self.hash_link_look_width(url, !code_spans.contains(*a, *b), &mut h);
+                    }
                 }
             }
         }

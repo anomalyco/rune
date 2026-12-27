@@ -287,6 +287,7 @@ pub struct Markdown {
     table_column_hidden: Option<TableColumnHiddenFn>,
     table_state_key: Option<u64>,
     link_favicon: Option<link_icon::FaviconWire>,
+    link_mark: Option<link_icon::LinkMarkWire>,
     link_pill: Option<links::LinkPillWire>,
     emoji: Option<emoji::EmojiWire>,
     images: Option<image::ImageWire>,
@@ -357,6 +358,7 @@ impl Markdown {
             && ((self.table_frame.is_none() && self.table_header_cell.is_none()) || self.table_frame_key.is_some())
             && ((self.table_collapsed.is_none() && self.table_column_hidden.is_none()) || self.table_state_key.is_some())
             && (self.link_favicon.is_none() || self.link_keys.link_favicon.is_some())
+            && (self.link_mark.is_none() || self.link_keys.link_mark.is_some())
             && self.link_pill.is_none()
             && self.emoji.is_none()
             && self.images.is_none()
@@ -456,6 +458,7 @@ impl Markdown {
             || self.on_highlight.is_some()
             || self.link_help.is_some()
             || self.link_favicon.is_some()
+            || self.link_mark.is_some()
             || self.word_at.is_some();
         let Dialect { autolink, autolink_code, hard_breaks, html_as_text, html_breaks, math_allow_suffix, alerts, details, footnotes } = self.dialect;
         let reveal_unit = match self.reveal_unit {
@@ -535,6 +538,7 @@ impl Markdown {
                 self.on_highlight.as_ref().map(|w| (w.type_id, self.link_keys.on_highlight)),
                 self.link_help.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_help)),
                 self.link_favicon.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_favicon)),
+                self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
             );
             frame_keys.hash(&mut h);
             link_ident.hash(&mut h);

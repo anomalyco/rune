@@ -22,6 +22,9 @@ pub static GITHUB: Icon = Icon {
 /// What an app draws before an external link: the site's favicon, once it has it.
 pub(super) type FaviconWire = (Rc<dyn Fn(&str) -> Option<Pixels>>, std::any::TypeId);
 
+/// What an app draws before a link of any scheme, with its own glyph/image, colour, size and gap.
+pub(super) type LinkMarkWire = (Rc<dyn Fn(&str) -> Option<InlineIcon>>, std::any::TypeId);
+
 /// Sorted `(start, end)` byte ranges of every [`Style::Code`] span in an [`Inline`].
 ///
 /// Built once per [`Inline`] when links are present (allocating nothing when there are no code
@@ -103,18 +106,40 @@ impl Markdown {
         self.link_keys.link_favicon = Some(crate::syntax::hash_of(key));
         self
     }
+    /// An icon to draw before a link to `url`, of any scheme (such as an app's own `agent:id`
+    /// links). `None` leaves the link as it is, falling back to [`MarkdownStyle::link_icons`] and
+    /// [`Self::link_favicon`] on `http`/`https` links when enabled. `Some(icon)` draws `icon` with
+    /// or without [`MarkdownStyle::link_icons`], and in place of that icon on a web link (including
+    /// `github.com`). Links drawn as [`Self::link_pill`], links inside inline code, and links with
+    /// no visible text receive none.
+    ///
+    /// Pair with [`Self::link_mark_key`] when the closure captures changing state so settled
+    /// blocks, chunks and table widths stay memoised without re-querying every URL per frame.
+    pub fn link_mark(mut self, f: impl Fn(&str) -> Option<InlineIcon> + 'static) -> Self {
+        let tid = links::type_id_of(&f);
+        self.link_mark = Some((Rc::new(f), tid));
+        self
+    }
+    /// Cache key for [`Self::link_mark`]: pass everything the mark callback depends on beyond the
+    /// URL (such as a state revision counter) so settled blocks, chunks and table widths with
+    /// links stay memoised without re-querying every URL per frame, rebuilding only when the key
+    /// changes.
+    pub fn link_mark_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.link_mark = Some(crate::syntax::hash_of(key));
+        self
+    }
 }
 
 impl Renderer<'_> {
-    /// `e`, the text of `inl`, with an icon before each of its links to a web page.
+    /// `e`, the text of `inl`, with an icon before each link matched by [`Markdown::link_mark`] or
+    /// (for `http`/`https` links when enabled) [`MarkdownStyle::link_icons`].
     pub(super) fn link_icons(
         &self,
         mut e: El,
         inl: &Inline,
         link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
     ) -> El {
-        let Some([size, gap]) = self.s.link_icon else { return e };
-        if inl.links.is_empty() {
+        if (self.s.link_icon.is_none() && self.link_mark.is_none()) || inl.links.is_empty() {
             return e;
         }
         let code_spans = CodeSpans::from_inline(inl);
@@ -122,22 +147,28 @@ impl Renderer<'_> {
             if code_spans.contains(*a, *b) || links::is_link_pill(link_pills, *a, *b) {
                 continue;
             }
-            let Some(host) = link_host(url) else { continue };
             if inl.text.get(*a..*b).is_none_or(|t| t.trim().is_empty()) {
                 continue;
             }
-            let is_github = host.eq_ignore_ascii_case("github.com");
-            let icon = match self.link_favicon.as_ref().filter(|_| !is_github).and_then(|(f, _)| f(url)) {
-                Some(pixels) => InlineIcon::image(pixels).radius(2.0),
-                None => InlineIcon::glyph(if is_github { &GITHUB } else { &GLOBE }).color(self.s.accent),
+            let icon = if let Some(mark) = self.link_mark.as_ref().and_then(|(f, _)| f(url)) {
+                mark
+            } else {
+                let Some([size, gap]) = self.s.link_icon else { continue };
+                let Some(host) = link_host(url) else { continue };
+                let is_github = host.eq_ignore_ascii_case("github.com");
+                let icon = match self.link_favicon.as_ref().filter(|_| !is_github).and_then(|(f, _)| f(url)) {
+                    Some(pixels) => InlineIcon::image(pixels).radius(2.0),
+                    None => InlineIcon::glyph(if is_github { &GITHUB } else { &GLOBE }).color(self.s.accent),
+                };
+                icon.size(size).gap(gap)
             };
-            e = e.inline_icon(*a, icon.size(size).gap(gap));
+            e = e.inline_icon(*a, icon);
         }
         e
     }
 
-    /// Adjusts table cell `(min, max)` content widths for inline icons placed ahead of external
-    /// links by [`Self::link_icons`].
+    /// Adjusts table cell `(min, max)` content widths for inline icons placed ahead of links by
+    /// [`Self::link_icons`].
     pub(super) fn link_icon_content_widths(
         &self,
         resolved: &Inline,
@@ -146,9 +177,11 @@ impl Renderer<'_> {
         font: TextStyle,
         (min, max): (f32, f32),
     ) -> (f32, f32) {
-        let Some([size, gap]) = self.s.link_icon else { return (min, max) };
-        let extra = size + gap;
-        if resolved.links.is_empty() || !(extra > 0.0 && extra.is_finite()) {
+        if (self.s.link_icon.is_none() && self.link_mark.is_none()) || resolved.links.is_empty() {
+            return (min, max);
+        }
+        let default_extra = self.s.link_icon.map(|[size, gap]| size + gap);
+        if self.link_mark.is_none() && !default_extra.is_some_and(|x| x > 0.0 && x.is_finite()) {
             return (min, max);
         }
         let code_spans = CodeSpans::from_inline(resolved);
@@ -158,11 +191,20 @@ impl Renderer<'_> {
             if code_spans.contains(*a, *b) || links::is_link_pill(link_pills, *a, *b) {
                 continue;
             }
-            if link_host(url).is_none() {
-                continue;
-            }
             let Some(label) = resolved.text.get(*a..*b) else { continue };
             if label.trim().is_empty() {
+                continue;
+            }
+            let extra = if let Some(mark) = self.link_mark.as_ref().and_then(|(f, _)| f(url)) {
+                mark.extra_width()
+            } else {
+                let Some(extra) = default_extra else { continue };
+                if link_host(url).is_none() {
+                    continue;
+                }
+                extra
+            };
+            if !(extra > 0.0 && extra.is_finite()) {
                 continue;
             }
             max += extra;
@@ -195,3 +237,7 @@ impl Renderer<'_> {
         (min.min(max).max(widest), max)
     }
 }
+
+#[cfg(test)]
+#[path = "link_icon_tests.rs"]
+mod tests;
