@@ -450,4 +450,52 @@ impl Inner {
             |root| root.unwrap_or_else(|| (rune::el(), None)),
         )
     }
+
+    /// Dry-renders `name(view)` on an uncommitted candidate `vm` without mutating the live VM's
+    /// scroll queue, failure state, memo salt, or render metrics.
+    pub(crate) fn dry_render_surface(
+        &self,
+        vm: &Vm,
+        entry_path: &str,
+        name: &str,
+    ) -> Result<(), ScriptError> {
+        let Some(view_handle) = vm.view else {
+            return Err(ui_disabled());
+        };
+        let dark = self.dark.get();
+        let reduced_motion = self.effective_reduced_motion();
+        let prev_salt = self.salt.get();
+        self.salt.set(prev_salt.wrapping_add(1));
+        let env = self.env(vm, Rc::from(name), dark, reduced_motion, None);
+        self.salt.set(prev_salt);
+        let module = vm.module_handle();
+        with_frame(attach::<()>(), env, || {
+            let res = self.timed(vm, |vm, session| -> Result<(), ScriptError> {
+                session
+                    .with_ctx(|ctx| -> Result<(), ScriptError> {
+                        let view_val = ctx.get_val(view_handle);
+                        if vm.last_dark.get() != Some(dark) {
+                            ctx.obj_set_str(view_val, "dark", Val::bool(dark));
+                            vm.last_dark.set(Some(dark));
+                        }
+                        if vm.last_reduced_motion.get() != Some(reduced_motion) {
+                            ctx.obj_set_str(view_val, "reducedMotion", Val::bool(reduced_motion));
+                            vm.last_reduced_motion.set(Some(reduced_motion));
+                        }
+                        let render = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
+                            ScriptError::new(
+                                ErrorKind::Missing,
+                                format!("{entry_path} exports no {name} function"),
+                            )
+                        })?;
+                        let out = call_js_fn(ctx, render, &[view_val])?;
+                        let _ = take_root_opt(ctx, out)?;
+                        Ok(())
+                    })
+                    .map_err(ScriptError::from)?
+            });
+            let _ = take_placed_scrolls();
+            res
+        })
+    }
 }

@@ -288,7 +288,25 @@ impl Script {
         let mut report = self
             .inner
             .swap(compiled)
-            .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
+        report.compile = compile;
+        *self.inner.sources.borrow_mut() = sources;
+        self.inner.note_reload(report);
+        Ok(report)
+    }
+
+    /// Like [`Script::reload_compiled`], skipping `saveHotState()` and `loadHotState(state)` so
+    /// hosts can recover from incompatible hot state.
+    pub fn reload_compiled_cold(
+        &self,
+        sources: Sources,
+        compiled: Compiled,
+        compile: Duration,
+    ) -> Result<Reload, ScriptError> {
+        let mut report = self
+            .inner
+            .swap_with(compiled, false)
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
         report.compile = compile;
         *self.inner.sources.borrow_mut() = sources;
         self.inner.note_reload(report);
