@@ -674,6 +674,20 @@ impl Scene {
         self.node_track(i, prop::PRESENCE.id).and_then(|t| self.sample(t)).map_or(1.0, |(x, _)| x[0])
     }
 
+    fn scale_inherited_velocity(&self, track: Option<TrackId>, mut anim: Anim, scale: f32) -> Anim {
+        if scale == 1.0 || anim.velocity != crate::curve::Velocity::Inherit {
+            return anim;
+        }
+        let v = track.and_then(|t| self.sample(t)).map_or(0.0, |(_, v)| v[0]);
+        let scaled = v * scale;
+        anim.velocity = if scaled == 0.0 || !scaled.is_finite() {
+            crate::curve::Velocity::Zero
+        } else {
+            crate::curve::Velocity::Uniform(scaled)
+        };
+        anim
+    }
+
     /// Carries out what a phase change asked for, in order.
     pub(super) fn apply(&mut self, i: usize, acts: phase::Acts) {
         let id = self.nodes[i].id;
@@ -698,7 +712,15 @@ impl Scene {
                     }
                 }
                 Act::Run { target, anim } => self.track_animate(i, prop::PRESENCE, target, anim),
+                Act::RunScaled { target, anim, vel_scale } => {
+                    let anim = self.scale_inherited_velocity(self.node_track(i, prop::PRESENCE.id), anim, vel_scale);
+                    self.track_animate(i, prop::PRESENCE, target, anim);
+                }
                 Act::RunFx { target, anim } => self.track_animate(i, prop::PRESENCE_OPACITY, target, anim),
+                Act::RunFxScaled { target, anim, vel_scale } => {
+                    let anim = self.scale_inherited_velocity(self.presence_opacity_track(i), anim, vel_scale);
+                    self.track_animate(i, prop::PRESENCE_OPACITY, target, anim);
+                }
                 Act::Dirty => self.mark_dirty(i),
                 Act::Anchor(a) => {
                     self.snapshot_anchor_before_change(i, a);
