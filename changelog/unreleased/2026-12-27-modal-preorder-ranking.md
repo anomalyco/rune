@@ -1,0 +1,1 @@
+- Fix stacked modal, scoped-modal host, `El::on_escape`, `El::on_back_gesture`, and `El::focus_return` ordering to use DFS pre-order instead of recycled node slot IDs, so Back, Escape, focus restoration, and clicks always target the topmost or innermost element (#11879, #12020).

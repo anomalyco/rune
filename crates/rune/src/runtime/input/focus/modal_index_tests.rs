@@ -719,3 +719,247 @@ fn native_view_occupancy_partial_group_dedup_forced_ring_and_nan_opacity() {
     assert_eq!(keys_of(&rt, &full), vec!["plain", "b", "nv-a-last"]);
     assert_eq!(keys_of(&rt, &rt.core().filtered_tab_order(&clamp_ctx)), vec!["b"]);
 }
+
+fn settle_frames<S: 'static>(rt: &mut Runtime<S>) {
+    for _ in 0..40 {
+        rt.frame(0.016);
+    }
+}
+
+#[test]
+fn escape_and_click_target_later_sibling_modal_with_recycled_lower_slot() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        outer: bool,
+        inner: bool,
+        raised: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el().size(800.0, 600.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| row().key(format!("row-{i}")).size(100.0, 16.0))),
+        );
+        if s.outer {
+            let mut m = el()
+                .key("outer")
+                .absolute(0.0, 0.0)
+                .size(400.0, 400.0)
+                .role("dialog")
+                .label("Outer")
+                .modal(false, |st: &mut S| st.log.push("esc-outer"))
+                .child(
+                    el().key("outer-btn")
+                        .absolute(60.0, 60.0)
+                        .size(120.0, 40.0)
+                        .role("button")
+                        .label("Outer button")
+                        .on_press(|st: &mut S| st.log.push("click-outer")),
+                );
+            if s.raised {
+                m = m.raise();
+            }
+            root = root.child(m);
+        }
+        if s.inner {
+            let mut m = el()
+                .key("inner")
+                .absolute(50.0, 50.0)
+                .size(200.0, 200.0)
+                .role("alertdialog")
+                .label("Inner")
+                .modal(false, |st: &mut S| st.log.push("esc-inner"))
+                .child(
+                    el().key("inner-btn")
+                        .absolute(10.0, 10.0)
+                        .size(120.0, 40.0)
+                        .role("button")
+                        .label("Inner button")
+                        .on_press(|st: &mut S| st.log.push("click-inner")),
+                );
+            if s.raised {
+                m = m.raise();
+            }
+            root = root.child(m);
+        }
+        if s.raised {
+            // Keep a trailing non-raised sibling so `layer_paint_order` stays non-empty.
+            root = root.child(el().key("tail").size(10.0, 10.0));
+        }
+        root
+    }
+
+    for raised in [false, true] {
+        let mut rt = Runtime::new(
+            S { rows: 20, raised, ..S::default() },
+            view,
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        settle_frames(&mut rt);
+        rt.update(|s, _| s.outer = true);
+        settle_frames(&mut rt);
+        rt.update(|s, _| s.rows = 0);
+        settle_frames(&mut rt);
+        rt.update(|s, _| s.inner = true);
+        settle_frames(&mut rt);
+
+        let outer_slot = slot_of(&rt, "outer");
+        let inner_slot = slot_of(&rt, "inner");
+        assert!(
+            inner_slot < outer_slot,
+            "raised={raised}: expected inner ({inner_slot}) < outer ({outer_slot})"
+        );
+        if raised {
+            assert!(!rt.core().paint.layer_paint_order().is_empty());
+        }
+        assert_eq!(rt.core().active_modal(), Some(inner_slot), "raised={raised}");
+
+        rt.pointer_down(100.0, 80.0);
+        rt.pointer_up(100.0, 80.0);
+        settle_frames(&mut rt);
+        assert_eq!(rt.state.log, ["click-inner"], "raised={raised}");
+
+        send(&mut rt, Key::Escape);
+        assert_eq!(rt.state.log, ["click-inner", "esc-inner"], "raised={raised}");
+    }
+}
+
+#[test]
+fn scoped_modals_order_hosts_by_preorder_with_recycled_lower_slot() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        outer_host: bool,
+        inner_host: bool,
+        sibling_host: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el().size(800.0, 600.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+        );
+        if s.outer_host {
+            let mut host = el().key("outer-host").size(300.0, 300.0).child(
+                el().key("outer-m")
+                    .size(100.0, 100.0)
+                    .role("dialog")
+                    .label("Outer")
+                    .modal_trap()
+                    .modal_scope("outer-host"),
+            );
+            if s.inner_host {
+                host = host.child(
+                    el().key("inner-host").size(100.0, 100.0).child(
+                        el().key("inner-m")
+                            .size(60.0, 60.0)
+                            .role("dialog")
+                            .label("Inner")
+                            .modal_trap()
+                            .modal_scope("inner-host"),
+                    ),
+                );
+            }
+            root = root.child(host);
+        }
+        if s.sibling_host {
+            root = root.child(
+                el().key("sibling-host").size(300.0, 300.0).child(
+                    el().key("sibling-m")
+                        .size(100.0, 100.0)
+                        .role("dialog")
+                        .label("Sibling")
+                        .modal_trap()
+                        .modal_scope("sibling-host"),
+                ),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        S { rows: 20, ..S::default() },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.outer_host = true);
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.rows = 2);
+    settle_frames(&mut rt);
+    rt.update(|s, _| {
+        s.inner_host = true;
+        s.sibling_host = true;
+    });
+    settle_frames(&mut rt);
+
+    let outer_host = slot_of(&rt, "outer-host");
+    let inner_host = slot_of(&rt, "inner-host");
+    let sibling_host = slot_of(&rt, "sibling-host");
+    assert!(inner_host < outer_host, "expected inner-host ({inner_host}) < outer-host ({outer_host})");
+    assert!(sibling_host < outer_host, "expected sibling-host ({sibling_host}) < outer-host ({outer_host})");
+
+    // `outer-m` occludes nested `inner-host` (so `inner-m` is excluded), and `sibling-m` follows `outer-m`.
+    assert_eq!(
+        rt.core().active_modals(),
+        vec![slot_of(&rt, "outer-m"), slot_of(&rt, "sibling-m")]
+    );
+}
+
+#[test]
+fn escape_surface_picks_later_sibling_with_recycled_lower_slot() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        first: bool,
+        second: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el().size(600.0, 400.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+        );
+        if s.first {
+            root = root.child(
+                el().key("first")
+                    .size(100.0, 100.0)
+                    .on_escape(|st: &mut S, _| st.log.push("first")),
+            );
+        }
+        if s.second {
+            root = root.child(
+                el().key("second")
+                    .size(100.0, 100.0)
+                    .on_escape(|st: &mut S, _| st.log.push("second")),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        S { rows: 20, ..S::default() },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.first = true);
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.rows = 2);
+    settle_frames(&mut rt);
+    rt.update(|s, _| s.second = true);
+    settle_frames(&mut rt);
+
+    assert!(slot_of(&rt, "second") < slot_of(&rt, "first"));
+    send(&mut rt, Key::Escape);
+    assert_eq!(rt.state.log, ["second"]);
+}

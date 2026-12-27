@@ -95,7 +95,7 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         ev: crate::BackGestureEvent,
     ) -> bool {
-        let mut candidates: Vec<(usize, i32, usize, crate::el::BackGestureFn)> = Vec::new();
+        let mut candidates: Vec<(usize, i32, usize, usize, crate::el::BackGestureFn)> = Vec::new();
         {
             let order = self.paint.layer_paint_order();
             for (ord, i) in self.tree.walk_present().enumerate() {
@@ -121,13 +121,13 @@ impl RuntimeCore {
                 } else {
                     order.iter().position(|&idx| idx as usize == i).unwrap_or(ord)
                 };
-                candidates.push((i, rank, pos, handler));
+                candidates.push((i, rank, pos, ord, handler));
             }
         }
-        // Descending by `(rank, pos)`, breaking ties by ascending node index `c.0` (matching
+        // Descending by `(rank, pos)`, breaking ties by ascending DFS pre-order `ord` (matching
         // insertion order of a stable sort) without truncating `usize` `pos` on 64-bit targets.
         rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| {
-            (b.1, b.2, a.0) < (a.1, a.2, b.0)
+            (b.1, b.2, a.3) < (a.1, a.2, b.3)
         });
 
         let has_app = app.has_on_back_gesture();
@@ -137,7 +137,7 @@ impl RuntimeCore {
 
         let (mut one, stall) = self.begin_update(app);
         let mut handled = false;
-        for (idx, _, _, handler) in candidates {
+        for (idx, _, _, _, handler) in candidates {
             if Tx::took(handler(app.states(), ev, &mut one), &mut one) {
                 log_event!(self, "back_gesture {}", self.tree.node(idx).path);
                 if self.is_node_local_only(idx) {

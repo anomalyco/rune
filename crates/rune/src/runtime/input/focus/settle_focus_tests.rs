@@ -527,3 +527,83 @@ fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
     assert!(rt.core().kbd.swap_topo.is_empty());
     assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
 }
+
+#[test]
+fn focus_return_prefers_inner_container_with_recycled_lower_slot() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        outer: bool,
+        inner: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col()
+            .size(600.0, 400.0)
+            .child(btn("outer-trigger"))
+            .child(btn("inner-trigger"))
+            .child(
+                col()
+                    .key("list")
+                    .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+            );
+        if s.outer {
+            let mut outer = col()
+                .key("outer-pop")
+                .size(200.0, 200.0)
+                .focus_return("outer-trigger");
+            if s.inner {
+                outer = outer.child(
+                    col()
+                        .key("inner-pop")
+                        .size(120.0, 120.0)
+                        .focus_return("inner-trigger")
+                        .child(btn("inner-btn")),
+                );
+            }
+            root = root.child(outer);
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<S>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    let mut rt = Runtime::new(
+        S { rows: 20, ..S::default() },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| s.outer = true);
+    settle(&mut rt);
+    rt.update(|s, _| s.rows = 2);
+    settle(&mut rt);
+    rt.update(|s, tx| {
+        s.inner = true;
+        tx.focus("inner-btn", true);
+    });
+    settle(&mut rt);
+
+    let outer_slot = slot_of(&rt, "outer-pop");
+    let inner_slot = slot_of(&rt, "inner-pop");
+    assert!(inner_slot < outer_slot, "expected inner-pop ({inner_slot}) < outer-pop ({outer_slot})");
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-btn"));
+
+    rt.update(|s, _| {
+        s.outer = false;
+        s.inner = false;
+    });
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-trigger"));
+}
