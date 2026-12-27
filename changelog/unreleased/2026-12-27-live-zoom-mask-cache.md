@@ -1,0 +1,1 @@
+- Text: cache saved inline `PackedMask` slots per `(LayoutId, raster_scale)` (bounded to 1,024 entries / 2 MiB, cleared on mask release and idle rest) so live zoom no longer repeats glyph-atlas lookups for two frames when a new raster scale holds or reverses (#11829).

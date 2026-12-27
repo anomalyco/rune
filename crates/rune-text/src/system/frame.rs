@@ -14,6 +14,7 @@ impl TextSystem {
     /// glyph as a text seen for the first time would (`RUNE_RASTER_CHECK`).
     #[doc(hidden)]
     pub fn forget_raster_state(&mut self) {
+        self.zoom_masks.clear();
         self.raster.paths = Default::default();
         self.atlas.bump_global_clock();
     }
@@ -40,6 +41,7 @@ impl TextSystem {
     /// or slot matches again. Compiled icon animations and classifications stay.
     #[doc(hidden)]
     pub fn release_masks(&mut self) {
+        self.zoom_masks.clear();
         self.raster
             .release_masks_inner(&mut self.atlas, &mut self.font_state.fonts, true);
     }
@@ -48,6 +50,7 @@ impl TextSystem {
     /// windows purge stale-scale masks without reverting to flat CPU page shadows.
     #[doc(hidden)]
     pub fn release_masks_keeping_backing(&mut self) {
+        self.zoom_masks.clear();
         self.raster
             .release_masks_inner(&mut self.atlas, &mut self.font_state.fonts, false);
     }

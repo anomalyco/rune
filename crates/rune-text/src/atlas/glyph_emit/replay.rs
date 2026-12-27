@@ -6,6 +6,7 @@
 //! handles, and 0-ULP parity with [`TextSystem::glyphs_in_lines`].
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::first_line_in_band;
@@ -26,6 +27,89 @@ fn copy_page_gens(atlas: &Atlas) -> [u64; 8] {
     let cur = atlas.page_gens();
     out[..cur.len()].copy_from_slice(&cur);
     out
+}
+
+const ZOOM_MASK_MAX_ENTRIES: usize = 1024;
+const ZOOM_MASK_MAX_BYTES: usize = 2 * 1024 * 1024;
+const ZOOM_MASK_MAX_ENTRY_BYTES: usize = 64 * 1024;
+
+struct SavedZoomMasks {
+    stamp: MaskEpochStamp,
+    masks: Box<[PackedMask]>,
+    seq: u64,
+}
+
+#[inline]
+fn zoom_entry_bytes(len: usize) -> usize {
+    std::mem::size_of::<SavedZoomMasks>()
+        .saturating_add(len.saturating_mul(std::mem::size_of::<PackedMask>()))
+}
+
+/// Byte- and entry-bounded cache of inline [`PackedMask`] slices and their [`MaskEpochStamp`]s
+/// keyed by `(LayoutId, k_bits)` so live zoom switching between adjacent raster scales neither
+/// bypasses frame 1 nor re-probes `Atlas::map` on frame 2 or on reversal.
+#[derive(Default)]
+pub(crate) struct ZoomMaskCache {
+    entries: rune_core::HashMap<(u64, u32), SavedZoomMasks>,
+    order: VecDeque<((u64, u32), u64)>,
+    bytes: usize,
+    seq: u64,
+}
+
+impl ZoomMaskCache {
+    fn save(&mut self, layout_id: u64, stamp: MaskEpochStamp, masks: &[Cell<PackedMask>]) {
+        if masks.is_empty() {
+            return;
+        }
+        let cost = zoom_entry_bytes(masks.len());
+        if cost > ZOOM_MASK_MAX_ENTRY_BYTES {
+            return;
+        }
+        let key = (layout_id, stamp.k_bits);
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(zoom_entry_bytes(old.masks.len()));
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= ZOOM_MASK_MAX_ENTRIES
+                || self.bytes.saturating_add(cost) > ZOOM_MASK_MAX_BYTES)
+        {
+            let Some((ek, eseq)) = self.order.pop_front() else {
+                self.entries.clear();
+                self.bytes = 0;
+                break;
+            };
+            if self.entries.get(&ek).is_some_and(|e| e.seq == eseq)
+                && let Some(evicted) = self.entries.remove(&ek)
+            {
+                self.bytes = self.bytes.saturating_sub(zoom_entry_bytes(evicted.masks.len()));
+            }
+        }
+        if self.order.len() > ZOOM_MASK_MAX_ENTRIES * 2 {
+            let entries = &self.entries;
+            self.order.retain(|&(k, s)| entries.get(&k).is_some_and(|e| e.seq == s));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let boxed: Box<[PackedMask]> = masks.iter().map(Cell::get).collect();
+        self.entries.insert(key, SavedZoomMasks { stamp, masks: boxed, seq });
+        self.order.push_back((key, seq));
+        self.bytes = self.bytes.saturating_add(cost);
+    }
+
+    fn take(&mut self, layout_id: u64, k_bits: u32) -> Option<SavedZoomMasks> {
+        let entry = self.entries.remove(&(layout_id, k_bits))?;
+        self.bytes = self.bytes.saturating_sub(zoom_entry_bytes(entry.masks.len()));
+        Some(entry)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if self.entries.is_empty() && self.order.is_empty() {
+            return;
+        }
+        self.entries = rune_core::HashMap::default();
+        self.order = VecDeque::new();
+        self.bytes = 0;
+    }
 }
 
 impl TextSystem {
@@ -91,16 +175,33 @@ impl TextSystem {
         let frame = self.frame_counter;
 
         let mut stamp = inline.mask_stamp.get();
-        // A raster factor in motion changes every frame: stream directly until zoom rests,
-        // preserving existing resting masks without churn.
         if stamp.owner_id == owner_id
             && stamp.k_bits != 0
             && stamp.k_bits != k_bits
             && stamp.apple == apple
-            && frame.wrapping_sub(stamp.last_k_frame) <= 1
         {
-            drop(inline);
-            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+            // Two scales drawn in the same frame: keep the primary scale's inline slots intact.
+            if stamp.last_k_frame == frame {
+                drop(inline);
+                return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+            }
+            if let Some(lid) = crate::layout::id::of(layout) {
+                let slots = inline.glyph_masks.as_slice();
+                self.zoom_masks.save(lid, stamp, slots);
+                if let Some(saved) = self.zoom_masks.take(lid, k_bits)
+                    && saved.stamp.owner_id == owner_id
+                    && saved.stamp.apple == apple
+                    && saved.masks.len() == slots.len()
+                {
+                    for (dst, &src) in slots.iter().zip(saved.masks.iter()) {
+                        dst.set(src);
+                    }
+                    stamp = saved.stamp;
+                }
+            } else if frame.wrapping_sub(stamp.last_k_frame) <= 1 {
+                drop(inline);
+                return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+            }
         }
 
         let masks = inline.glyph_masks.as_slice();

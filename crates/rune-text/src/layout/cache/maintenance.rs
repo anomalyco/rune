@@ -219,6 +219,7 @@ impl TextSystem {
     /// in `end_commit` within `STALE_BYTES`; at rest only what redraws the current screen stays cached.
     #[doc(hidden)]
     pub fn rest(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::IdleRest)
     }
 
@@ -227,6 +228,7 @@ impl TextSystem {
     /// pre-elision layouts, and idle-deferred overscan layouts evict immediately.
     #[doc(hidden)]
     pub fn rest_held_only(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::IdleRestHeldOnly)
     }
 
@@ -257,6 +259,7 @@ impl TextSystem {
     /// caches without waiting for `REST_AFTER` or hitting `STALE_BYTES`.
     #[doc(hidden)]
     pub fn trim_after_view_close(&mut self) -> bool {
+        self.zoom_masks.clear();
         self.trim_caches(TrimMode::ColdTrim)
     }
 
