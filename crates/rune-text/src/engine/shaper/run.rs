@@ -338,9 +338,11 @@ impl Shaper {
             self.last_ascii_table = Some((Arc::clone(table), ctx.style.font_size / upem));
         }
         let metrics_index = builder.intern_metrics(metrics);
+        let letter_spacing = if super::is_cursive_script(ctx.script) { 0.0 } else { ctx.style.letter_spacing };
         emit_shaped_run(
             builder, ctx.text, ctx.byte_range.clone(), ctx.char_range.clone(),
             ctx.analysis.char_info(), ctx.flattened.char_style_indices, ctx.style,
+            letter_spacing, self.per_glyph_letter_spacing,
             ctx.run_style_idx, ctx.face_id, metrics_index, upem, ctx.bidi_level, ctx.is_emoji,
             gbuf.glyph_infos(), gbuf.glyph_positions(), coords, &mut self.char_bytes_scratch,
         );
@@ -386,6 +388,7 @@ fn emit_platform_run(
         style.locale.as_ref().map(|l| l.as_str()), &units, &graphemes,
     );
     let (cluster_start, glyph_start) = (builder.clusters.len() as u32, builder.glyphs.len() as u32);
+    let letter_spacing = if super::is_cursive_script(ctx.script) { 0.0 } else { style.letter_spacing };
     let (mut run_advance, mut run_multi_span) = (0.0_f32, false);
     for (gi, &g_rel) in graphemes.iter().enumerate() {
         let b_start = byte_range.start + g_rel as usize;
@@ -400,7 +403,7 @@ fn emit_platform_run(
         super::cluster_map::record_cluster_l1(builder, builder.clusters.len() as u32, info, first_ch);
         let spacing_extra = if is_nl { 0.0 } else {
             let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0 && !super::super::unicode::is_zero_width_format_control(first_ch) { extra += style.letter_spacing; }
+            if letter_spacing != 0.0 && !super::super::unicode::is_zero_width_format_control(first_ch) { extra += letter_spacing; }
             if style.word_spacing != 0.0 && info.whitespace.is_space_or_nbsp() { extra += style.word_spacing; }
             extra
         };

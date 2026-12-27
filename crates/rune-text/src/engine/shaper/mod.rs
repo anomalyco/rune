@@ -109,6 +109,7 @@ pub struct Shaper {
     peak_buffer_chars: usize,
     harf_bytes_submitted: usize,
     pub ascii_fast_path: bool,
+    pub per_glyph_letter_spacing: bool,
     pub ascii_font_hint: Option<AsciiFontHint>,
     pub ascii_hits: u64,
     last_ascii_table: Option<(Arc<AsciiShapeTable>, f32)>,
@@ -156,6 +157,7 @@ impl Shaper {
             peak_buffer_chars: 0,
             harf_bytes_submitted: 0,
             ascii_fast_path: true,
+            per_glyph_letter_spacing: false,
             ascii_font_hint: None,
             ascii_hits: 0,
             last_ascii_table: None,
@@ -423,7 +425,7 @@ impl Shaper {
         let hb_script = hb_non_latn.unwrap_or_else(|| script_to_opentype(script));
         let sel = selected.as_ref(self.face_buckets.first_face());
         let blob = sel.face.blob();
-        build_shaper_features(style, blob.data(), face_index, &mut self.features_scratch);
+        build_shaper_features(style, !is_cursive_script(script), blob.data(), face_index, &mut self.features_scratch);
         let font_ref = (!synth.is_empty() || !style.variations.is_empty())
             .then(|| FontRef::from_index(blob.data(), face_index).ok())
             .flatten();
@@ -544,14 +546,25 @@ fn face_has_stat_trak(blob_data: &[u8], face_index: u32) -> bool {
     })
 }
 
+/// Whether `script` is a joined/cursive script where letter spacing must not pull connected
+/// glyphs apart (CSS Text 3 and Skia `SkParagraph`).
+#[inline]
+pub(super) fn is_cursive_script(script: Script) -> bool {
+    matches!(
+        &script.to_bytes(),
+        b"Arab" | b"Rohg" | b"Mand" | b"Mong" | b"Nkoo" | b"Phag" | b"Syrc"
+    )
+}
+
 fn build_shaper_features(
     style: &SpanInput<'_>,
+    apply_letter_spacing: bool,
     blob_data: &[u8],
     face_index: u32,
     out: &mut Vec<FontFeature>,
 ) {
     out.clear();
-    if style.letter_spacing.abs() > 1e-6 {
+    if apply_letter_spacing && style.letter_spacing.abs() > 1e-6 {
         for tag in [*b"liga", *b"clig", *b"dlig", *b"hlig"] {
             out.push(FontFeature::new(Tag::new(tag), 0));
         }

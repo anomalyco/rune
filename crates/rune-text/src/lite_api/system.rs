@@ -120,6 +120,7 @@ pub struct TextSystem {
     apple_pipeline: ApplePipeline,
     outline_gliding: bool,
     respect_user_smoothing: bool,
+    per_glyph_letter_spacing: bool,
     emit: Emit,
     isolated: bool,
     system_fonts: Option<bool>,
@@ -156,6 +157,7 @@ impl TextSystem {
             apple_pipeline: ApplePipeline::UNSMOOTHED,
             outline_gliding: false,
             respect_user_smoothing: false,
+            per_glyph_letter_spacing: false,
             emit: Emit::Atlas,
             isolated: false,
             system_fonts: None,
@@ -207,6 +209,13 @@ impl TextSystem {
         self.sans.push_str(sans);
         self.mono.clear();
         self.mono.push_str(mono);
+        self.epoch = self.epoch.wrapping_add(1);
+        true
+    }
+    pub fn per_glyph_letter_spacing(&self) -> bool { self.per_glyph_letter_spacing }
+    pub fn set_per_glyph_letter_spacing(&mut self, enabled: bool) -> bool {
+        if self.per_glyph_letter_spacing == enabled { return false; }
+        self.per_glyph_letter_spacing = enabled;
         self.epoch = self.epoch.wrapping_add(1);
         true
     }

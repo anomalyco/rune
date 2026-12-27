@@ -269,6 +269,7 @@ impl TextSystem {
         self.font_state.language.hash(&mut h);
         self.font_state.faces_taken.hash(&mut h);
         has_embedded_inter.hash(&mut h);
+        self.per_glyph_letter_spacing().hash(&mut h);
         allows_system_fonts.hash(&mut h);
         unicode_line_breaks.hash(&mut h);
         lazy_pua_reg_epoch.hash(&mut h);

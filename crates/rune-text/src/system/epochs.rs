@@ -76,6 +76,29 @@ impl TextSystem {
         }
     }
 
+    /// Returns whether `letter_spacing` is added once per shaped glyph rather than once per
+    /// shaped cluster (see [`Self::set_per_glyph_letter_spacing`]).
+    #[inline]
+    pub fn per_glyph_letter_spacing(&self) -> bool {
+        self.engine_scratch.per_glyph_letter_spacing()
+    }
+
+    /// Controls whether `letter_spacing` is added once per shaped glyph (matching Skia's
+    /// `SkParagraph` on multi-glyph clusters such as Thai) instead of once per shaped cluster
+    /// (the default, matching CSS Text 3, Blink, and CoreText). Returns `true` and drops cached
+    /// shaped layouts when the setting changes.
+    ///
+    /// Joined/cursive scripts (`Arab`, `Rohg`, `Mand`, `Mong`, `Nkoo`, `Phag`, `Syrc`) suppress
+    /// `letter_spacing` regardless of this setting. On the `web-browser` platform-face path,
+    /// spacing remains per grapheme.
+    pub fn set_per_glyph_letter_spacing(&mut self, enabled: bool) -> bool {
+        if !self.engine_scratch.set_per_glyph_letter_spacing(enabled) {
+            return false;
+        }
+        self.drop_shaped();
+        true
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
