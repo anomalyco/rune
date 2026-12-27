@@ -728,3 +728,249 @@ fn compact_trim_at_rest_invalidates_active_opacity_cycle_and_remaps_pixel_probes
         .unwrap_or_else(|why| panic!("cycle should resume after rebuild: {why}"));
     assert!(!rt.core().instances.is_empty());
 }
+
+#[test]
+fn raised_siblings_stack_and_hit_test_in_tree_order_when_earlier_mounts_later() {
+    struct S {
+        show_first: bool,
+        with_trailing_plain: bool,
+        pressed: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(120.0, 120.0);
+        if s.show_first {
+            root = root.child(
+                box_el("first", 50.0)
+                    .raise()
+                    .on_press(|s: &mut S| s.pressed.push("first")),
+            );
+        }
+        root = root.child(
+            box_el("second", 60.0)
+                .raise()
+                .on_press(|s: &mut S| s.pressed.push("second")),
+        );
+        if s.with_trailing_plain {
+            root = root.child(
+                box_el("plain", 70.0).on_press(|s: &mut S| s.pressed.push("plain")),
+            );
+        }
+        root
+    }
+
+    for with_trailing_plain in [false, true] {
+        let mut rt = Runtime::new(
+            S { show_first: false, with_trailing_plain, pressed: Vec::new() },
+            view,
+            (120.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        // Mount `first` earlier in tree order after `second` already owns a lower stable SlotId.
+        rt.update(|s, tx| {
+            s.show_first = true;
+            tx.instant();
+        });
+        rt.frame(0.0);
+
+        let first_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("first")).expect("first slot");
+        let second_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("second")).expect("second slot");
+        assert!(
+            first_slot > second_slot,
+            "expected later-mounted earlier sibling to hold a higher slot ({first_slot} vs {second_slot})"
+        );
+
+        let expected_widths = if with_trailing_plain { vec![70, 50, 60] } else { vec![50, 60] };
+        assert_eq!(quad_widths(&rt), expected_widths, "with_trailing_plain={with_trailing_plain}");
+        assert_eq!(
+            rt.core().paint.layer_paint_order().is_empty(),
+            !with_trailing_plain,
+            "with_trailing_plain={with_trailing_plain}"
+        );
+        assert_eq!(
+            rt.element_at(10.0, 10.0).and_then(|p| p.key().map(str::to_owned)),
+            Some("second".into()),
+            "with_trailing_plain={with_trailing_plain}"
+        );
+        let top_keys: Vec<String> = rt
+            .elements_at(10.0, 10.0)
+            .into_iter()
+            .filter_map(|p| p.key().map(str::to_owned))
+            .collect();
+        let expected_keys: Vec<String> = if with_trailing_plain {
+            vec!["second".into(), "first".into(), "plain".into()]
+        } else {
+            vec!["second".into(), "first".into()]
+        };
+        assert_eq!(top_keys, expected_keys, "with_trailing_plain={with_trailing_plain}");
+
+        rt.pointer_move(10.0, 10.0);
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.pressed, vec!["second"], "with_trailing_plain={with_trailing_plain}");
+
+        // While exiting, `first` stays beneath `second` in its placed exit slot rather than
+        // jumping above `second` from the exiting tail.
+        rt.update(|s, _| s.show_first = false);
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert_eq!(quad_widths(&rt), expected_widths, "exiting with_trailing_plain={with_trailing_plain}");
+    }
+}
+
+#[test]
+fn raised_children_inside_lifted_anchor_keep_tree_order_when_earlier_mounts_later() {
+    struct S {
+        show_first: bool,
+        pressed: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut tip = el()
+            .key("tip")
+            .size(80.0, 60.0)
+            .fill(Color::WHITE)
+            .transition(Transition::none())
+            .anchored("anc", Side::Bottom, Align::Start, 0.0);
+        if s.show_first {
+            tip = tip.child(
+                el().key("first")
+                    .absolute(0.0, 0.0)
+                    .size(50.0, 40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::none())
+                    .raise()
+                    .on_press(|s: &mut S| s.pressed.push("first")),
+            );
+        }
+        tip = tip.child(
+            el().key("second")
+                .absolute(0.0, 0.0)
+                .size(60.0, 40.0)
+                .fill(Color::WHITE)
+                .transition(Transition::none())
+                .raise()
+                .on_press(|s: &mut S| s.pressed.push("second")),
+        );
+        // Place `tip` before `anc` so `tip` is lifted after `anc`, forcing its raised children to
+        // be bumped past their lifted ancestor in `update_layer_paint_order`.
+        col()
+            .size(120.0, 120.0)
+            .child(tip)
+            .child(
+                el().key("anc")
+                    .absolute(0.0, 0.0)
+                    .size(40.0, 20.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::none()),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { show_first: false, pressed: Vec::new() },
+        view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|s, tx| {
+        s.show_first = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+
+    let first_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("first")).expect("first slot");
+    let second_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("second")).expect("second slot");
+    assert!(
+        first_slot > second_slot,
+        "expected later-mounted earlier child to hold a higher slot ({first_slot} vs {second_slot})"
+    );
+    assert!(rt.core().paint.has_lifted_anchors(), "tip must be lifted after its anchor");
+    assert_eq!(quad_widths(&rt), vec![40, 80, 50, 60]);
+    assert_eq!(
+        rt.element_at(10.0, 30.0).and_then(|p| p.key().map(str::to_owned)),
+        Some("second".into()),
+    );
+    rt.pointer_move(10.0, 30.0);
+    rt.pointer_down(10.0, 30.0);
+    rt.pointer_up(10.0, 30.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, vec!["second"]);
+}
+
+#[test]
+fn raised_child_with_lower_slot_paints_after_raised_parent_without_overlays() {
+    struct S {
+        show_filler: bool,
+        show_child: bool,
+        pressed: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(120.0, 120.0);
+        if s.show_filler {
+            root = root.child(
+                el().key("filler").absolute(0.0, 0.0).size(20.0, 20.0).transition(Transition::none()),
+            );
+        }
+        let mut parent = el()
+            .key("parent")
+            .absolute(0.0, 0.0)
+            .size(60.0, 60.0)
+            .fill(Color::WHITE)
+            .transition(Transition::none())
+            .raise()
+            .on_press(|s: &mut S| s.pressed.push("parent"));
+        if s.show_child {
+            parent = parent.child(
+                el().key("child")
+                    .absolute(0.0, 0.0)
+                    .size(40.0, 40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::none())
+                    .raise()
+                    .on_press(|s: &mut S| s.pressed.push("child")),
+            );
+        }
+        root.child(parent).child(
+            el().key("plain")
+                .absolute(0.0, 0.0)
+                .size(70.0, 70.0)
+                .fill(Color::WHITE)
+                .transition(Transition::none())
+                .on_press(|s: &mut S| s.pressed.push("plain")),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        S { show_filler: true, show_child: false, pressed: Vec::new() },
+        view,
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Free `filler`'s lower slot, then mount `child` inside `parent` so `child` recycles it.
+    rt.update(|s, tx| { s.show_filler = false; tx.instant(); });
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| { s.show_child = true; tx.instant(); });
+    rt.frame(0.0);
+
+    assert!(!rt.core().tree.has_above && !rt.core().tree.has_portal);
+    let parent_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("parent")).expect("parent slot");
+    let child_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("child")).expect("child slot");
+    assert!(child_slot < parent_slot, "expected child to recycle lower slot ({child_slot} vs {parent_slot})");
+    assert_eq!(quad_widths(&rt), vec![70, 60, 40]);
+    assert_eq!(rt.element_at(10.0, 10.0).and_then(|p| p.key().map(str::to_owned)), Some("child".into()));
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, vec!["child"]);
+}
