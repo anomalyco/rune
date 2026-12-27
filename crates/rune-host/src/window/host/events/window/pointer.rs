@@ -188,6 +188,7 @@ impl Host {
 
     #[doc(hidden)] pub fn on_cursor_left(&mut self) {
         super::super::clear_suppressed_scroll_hover(self.app.rt().residency_window_id());
+        let shown = self.life.shown();
         let Some(l) = self.win.as_mut() else { return };
         drain_wayland_serial(self.wayland, &l.window);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -199,6 +200,12 @@ impl Host {
         let app = &mut *self.app;
         if !skip_leave {
             app.rt_mut().pointer_leave();
+        }
+        // A hidden macOS panel briefly ordered in/out at alpha zero for `Panel::prewarm` still
+        // receives `CursorLeft` from its tracking rect when the pointer rests inside its frame;
+        // clear hover without scheduling another hidden prewarm frame.
+        if !shown {
+            return;
         }
         let focused = l.window.has_focus();
         l.apply_cursor_core(app.rt(), focused);

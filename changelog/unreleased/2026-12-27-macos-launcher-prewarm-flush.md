@@ -1,0 +1,1 @@
+- macOS: flush the Core Animation transaction after `Panel::prewarm` orders a hidden panel in at alpha zero so post-close launcher prewarm frames no longer stall for ~1 s in `nextDrawable`, and skip requesting a redraw in `Host::on_cursor_left` while a window is hidden so tracking-rect `mouseExited:` events cannot loop hidden prewarm frames (#12342).
