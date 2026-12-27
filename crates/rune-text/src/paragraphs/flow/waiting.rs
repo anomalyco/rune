@@ -51,17 +51,13 @@ pub(super) const MAX_RANGE_SHAPED_LINES: usize = 64;
 /// Resolves single-line LTR selection endpoints in `f64` starting from `x0`, matching
 /// `layout::cursor::selection::range_boxes_unclamped` (full-line `f32` advance vs `f64` cluster sum).
 #[inline]
-fn ltr_span_x(pl: &ParagraphLayout, p: &Piece<'_>, ascii: &AsciiLine, bytes: &[u8], ra: usize, rb: usize, budget: &mut usize) -> (f32, f32) {
+fn ltr_span_x(pl: &ParagraphLayout, p: &Piece<'_>, ascii: &AsciiLine, bytes: &[u8], ra: usize, rb: usize, is_last: bool, budget: &mut usize) -> (f32, f32) {
     if !bytes.is_ascii() { return lazy::latin1_span_x(ascii, bytes, ra, rb, pl.newline, |la| line_x_offset(pl, p, bytes, ascii, la)); }
-    // Keep 1 slot reserved so a huge multi-line selection still shapes its trailing partial-line endpoint.
-    // Skip the fallback cache when this line's slot is exhausted so intervening caret/hit queries
+    // Keep 1 slot reserved so a huge multi-line selection still shapes its trailing endpoint row
+    // (partial or full). Skip the fallback cache when exhausted so intervening caret/hit queries
     // cannot alter selection geometry by warming or evicting `adv_cache`.
-    let partial = (ra > 0 || rb < bytes.len()) && ra < rb;
-    let shaped = if partial || *budget > 1 {
-        ascii.shaped_ltr_advances(bytes, Some(budget))
-    } else {
-        None
-    };
+    let endpoint = is_last || ((ra > 0 || rb < bytes.len()) && ra < rb);
+    let shaped = if endpoint || *budget > 1 { ascii.shaped_ltr_advances(bytes, Some(budget)) } else { None };
     let line_adv = shaped.as_ref().map_or_else(|| advance_range(ascii, bytes, 0, bytes.len()), |s| s.1);
     let x0 = line_x_offset(pl, p, bytes, ascii, line_adv);
     if ra >= rb { return trailing_newline_x(x0, line_adv, pl.newline); }
@@ -688,9 +684,7 @@ pub(super) fn push_range_boxes(
     line_tops: &mut Vec<f64>,
     shape_budget: &mut usize,
 ) {
-    if a >= b {
-        return;
-    }
+    if a >= b { return; }
     let Some(lazy) = pl.lazy.as_deref() else { return };
     let ascii = &lazy.ascii;
     let base_line = pl.paragraph_line_offset(p.index);
@@ -734,11 +728,12 @@ pub(super) fn push_range_boxes(
             }
             return;
         }
+        let is_last = b <= wl.end || (nl_selected && (b == wl.end + 1 || (b == wl.end + 2 && wl.end + 1 < lazy.content.len() && lazy.content.slice(wl.end..wl.end + 1) == "\r")));
         let (bx0, mut bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
-            let Some((x0, la, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes, shape_budget, &mut shaped_row) else { return };
+            let Some((x0, la, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes, is_last, shape_budget, &mut shaped_row) else { return };
             if sa < sb { (xa, xb) } else { trailing_newline_x(x0, la, pl.newline) }
         } else {
-            ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb.saturating_sub(wl.start), shape_budget)
+            ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb.saturating_sub(wl.start), is_last, shape_budget)
         };
         if sa < sb && nl_selected {
             bx1 += pl.newline;
@@ -789,11 +784,13 @@ pub(super) fn push_inline_boxes(
             }
             return;
         }
+        let has_nl = !wl.soft_wrap_end && wl.end < lazy.content.len();
+        let is_last = b <= wl.end || (has_nl && (b == wl.end + 1 || (b == wl.end + 2 && wl.end + 1 < lazy.content.len() && lazy.content.slice(wl.end..wl.end + 1) == "\r")));
         let (bx0, bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
-            let Some((_, _, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa, sb, line_bytes, shape_budget, &mut shaped_row) else { return };
+            let Some((_, _, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa, sb, line_bytes, is_last, shape_budget, &mut shaped_row) else { return };
             (xa, xb)
         } else {
-            ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb - wl.start, shape_budget)
+            ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb - wl.start, is_last, shape_budget)
         };
         if bx1 > bx0 {
             out.push(BoundingBox::new(bx0, y0, bx1, y1));

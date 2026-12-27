@@ -983,9 +983,9 @@ fn sixty_third_wrapped_row_reuses_shaped_cache_on_second_visual_line() {
     let _ = take_fallback_shape_calls();
     let all_boxes = flow.range_boxes(0, doc.len(), false);
     assert_eq!(all_boxes.len(), 600);
-    // 63 non-partial deferred rows consume slots 64 -> 1; slot 1 stays reserved and row 63's
-    // second visual line must hit ShapedRowCache without spending an extra slot.
-    assert_eq!(take_fallback_shape_calls(), 63);
+    // 63 non-endpoint deferred rows consume slots 64 -> 1; row 63's second visual line hits
+    // ShapedRowCache without spending an extra slot, and the trailing endpoint row uses slot 1.
+    assert_eq!(take_fallback_shape_calls(), 64);
 
     // Compare row 63's two visual lines against an unbudgeted single-row selection (including
     // trailing newline at `e63`), which must also hit the warm cache with 0 new shapes.
