@@ -700,14 +700,38 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                         [0.0, 0.0, 0.0, o]
                     }
                 };
+                let cx = crop[0] * iw;
+                let cy = crop[1] * ih;
+                let (border, wrap_param, uv) =
+                    if !is_wrap && ((cx - cx.round()).abs() > 1e-4 || (cy - cy.round()).abs() > 1e-4) {
+                        // Both the GPU shader and CPU painter truncate `uv.xy` to a whole texel.
+                        // Route sub-texel crops through `IMAGE_WRAP_EXTEND` with the full image's
+                        // placed rect in `border` so sampling starts at the exact fractional crop
+                        // origin while staying clamped to the image's own atlas slot.
+                        let bw = rect[2] / span[0];
+                        let bh = rect[3] / span[1];
+                        let bx = rect[0] - crop[0] * bw;
+                        let by = rect[1] - crop[1] * bh;
+                        if bw > 0.0 && bh > 0.0 && [bx, by, bw, bh].iter().all(|v| v.is_finite()) {
+                            (
+                                [bx, by, bw, bh],
+                                crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32,
+                                [x, y, iw, ih],
+                            )
+                        } else {
+                            (border, wrap_param, [x + cx.round(), y + cy.round(), span[0] * iw, span[1] * ih])
+                        }
+                    } else {
+                        // The shader samples from a whole-texel origin; the span may be fractional.
+                        (border, wrap_param, [x + cx.round(), y + cy.round(), span[0] * iw, span[1] * ih])
+                    };
                 self.instances.push(Instance {
                     rect,
                     radii: if fit_radii { radii.map(|v| v.min(half)) } else { radii },
                     fill,
                     border,
                     params: [image.page as f32, KIND_IMAGE, flags as f32, wrap_param],
-                    // The shader samples from a whole-texel origin; the span may be fractional.
-                    uv: [x + (crop[0] * iw).round(), y + (crop[1] * ih).round(), span[0] * iw, span[1] * ih],
+                    uv,
                     clip,
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
