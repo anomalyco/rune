@@ -1,0 +1,1 @@
+- **Expose why a frame stayed busy (`rune-runtime`):** Added `Runtime::animating_reasons(&self) -> Vec<&'static str>` returning the active `AnimSource` names (such as `"tracks"`, `"scroll"`, `"virtual-fill"`, and `"text-fill"`, plus `"scroll-tell"` and `"scroll-read"` for deferred scroll follow-ups) when `Runtime::animating()` is `true`, and an empty `Vec` when idle (Refs #9908).

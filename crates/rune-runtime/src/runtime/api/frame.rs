@@ -314,6 +314,25 @@ impl<S: 'static> Runtime<S> {
         self.core().animating
     }
 
+    /// Names of the active sources that kept the last [`Self::frame`] returning `true` (matching
+    /// trace tags such as `"tracks"`, `"scroll"`, `"virtual-fill"`, and `"text-fill"`, plus
+    /// `"scroll-tell"` and `"scroll-read"` for deferred scroll follow-ups). Empty when
+    /// [`Self::animating`] is `false`.
+    pub fn animating_reasons(&self) -> Vec<&'static str> {
+        let core = self.core();
+        if !core.animating {
+            return Vec::new();
+        }
+        let mut out = crate::runtime::types::AnimSource::names(core.anim_sources());
+        if core.scroll_tell_pending() {
+            out.push("scroll-tell");
+        }
+        if core.commit.layout_seen.pending_unprompted_scroll_read {
+            out.push("scroll-read");
+        }
+        out
+    }
+
     #[doc(hidden)]
     #[inline(always)]
     pub fn text_fill_only_animating(&self) -> bool {

@@ -15,7 +15,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(super) fn scroll_tell_pending(&self) -> bool {
+    pub(crate) fn scroll_tell_pending(&self) -> bool {
         self.scroll.tell_followups & SCROLL_TELL_PENDING != 0
     }
 
