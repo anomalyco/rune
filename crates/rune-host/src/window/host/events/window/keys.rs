@@ -241,6 +241,7 @@ impl Host {
             rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
         }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
+        rune_el::hooks::set_focus_claims_menu_keys(focused && rt.focus_claims_menu_keys());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
             self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
@@ -350,11 +351,13 @@ impl Host {
                 _ => None,
             };
             match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods, self.mods.alt_graph()) {
-                Some((run, false)) => {
+                Some((run, keys_first)) if keys_first || app.rt().focus_claims_menu_keys() => {
+                    Some(crate::runtime::Unhandled::Menu(run))
+                }
+                Some((run, _)) => {
                     run();
                     return;
                 }
-                Some((run, true)) => Some(crate::runtime::Unhandled::Menu(run)),
                 None => None,
             }
         } else {

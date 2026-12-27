@@ -140,7 +140,7 @@ impl RuntimeCore {
                 if self.is_node_local_only(j) { tx.local_only = true; }
                 took = true;
                 break;
-            }
+            } else if tx.cold().is_some_and(|c| c.defer_to_menu) { break; }
         }
         tx.key_on_focused = prev_on_focused;
         took

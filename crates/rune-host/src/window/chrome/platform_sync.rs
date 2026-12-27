@@ -25,6 +25,7 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
     ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme, sync_tooltip: bool) {
     let focused = l.window.has_focus();
     secure_input.set(rt.has_secure_focus() && focused);
+    if focused { rune_el::hooks::set_focus_claims_menu_keys(rt.focus_claims_menu_keys()); }
     l.apply_pointer_lock_core(rt, focused);
     #[cfg(target_os = "macos")]
     let in_live_resize = crate::platform::macos::in_live_resize(&l.window);
