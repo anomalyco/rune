@@ -1,0 +1,1 @@
+- Runtime / paint: sort `PaintKeep::virtual_list_nodes` in ascending slot order after the preorder `iter_all_slots` walk in `fill_fits`, preventing `fast_clean_own` from sweeping past lower-slot virtual lists when multiple virtual lists have non-monotonic slot indices (#11867).
