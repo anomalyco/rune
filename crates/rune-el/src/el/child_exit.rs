@@ -1,5 +1,6 @@
-//! `El::child_exit`, `El::child_exit_motion`, and `El::child_exit_opacity_motion`: children
-//! removed in a commit leave the way that commit says.
+//! `El::child_exit`, `El::child_exit_motion`, `El::child_exit_opacity_motion`, and
+//! `El::keep_own_exit`: children removed in a commit leave the way that commit says, unless a
+//! child opts out to keep its own exit.
 use rune_motion::{Anim, Transition};
 
 use crate::el::El;
@@ -13,7 +14,7 @@ impl El {
     /// A removed child that set [`El::transition_motion`] keeps its explicit exit curve unless
     /// this element also sets [`El::child_exit_motion`]; children without either curve override
     /// use `t.springs.exit`. Children still present, and those already leaving, keep their own
-    /// transitions.
+    /// transitions. A child can opt out with [`El::keep_own_exit`].
     pub fn child_exit(mut self, t: Transition) -> Self {
         if t.insertion.blur > 0.0 || t.removal.blur > 0.0 || t.insertion.scale != 1.0 || t.removal.scale != 1.0 { rune_core::render_used::mark_layer_effects(); } else { rune_core::render_used::mark_layer_isolation(); }
         self.vis.cold_mut().child_exit = Some(Box::new(t));
@@ -71,6 +72,18 @@ impl El {
     pub fn child_exit_opacity_motion(mut self, exit: impl Into<Anim>) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.vis.cold_mut().child_exit_opacity_motion = Some(Box::new(exit.into()));
+        self
+    }
+
+    /// Leave with this element's own transition and exit curves, even under a parent's
+    /// [`El::child_exit`], [`El::child_exit_motion`], or [`El::child_exit_opacity_motion`].
+    ///
+    /// Pair with [`Transition::none`] to disappear on the commit that removes this element while
+    /// siblings still follow the parent's exit, or with any other [`El::transition`] to keep that
+    /// exit (including when the parent sets `child_exit(Transition::none())`). Instant commits
+    /// (`Tx::instant`) and [`El::instant_changes`] still remove the element at once.
+    pub fn keep_own_exit(mut self) -> Self {
+        self.vis.cold_mut().keep_own_exit = true;
         self
     }
 }

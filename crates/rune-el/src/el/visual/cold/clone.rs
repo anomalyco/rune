@@ -109,6 +109,7 @@ impl Clone for VisualRareExtra {
             child_exit: self.child_exit.clone(),
             child_exit_motion: self.child_exit_motion.clone(),
             child_exit_opacity_motion: self.child_exit_opacity_motion.clone(),
+            keep_own_exit: self.keep_own_exit,
             enter_delay: self.enter_delay,
             exit_delay: self.exit_delay,
             flight_fit: self.flight_fit,
