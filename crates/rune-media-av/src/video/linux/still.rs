@@ -1,6 +1,8 @@
 //! Synchronous, silent GStreamer still-frame decoder for Linux headless (`Clock::Virtual`)
 //! `probe` and `decode`.
 
+use std::time::Duration;
+
 use super::super::{Kind, MediaSource, Meta};
 use super::abi::{GstState, GstStateChange, gst_api};
 use super::ffi::BusEvent;

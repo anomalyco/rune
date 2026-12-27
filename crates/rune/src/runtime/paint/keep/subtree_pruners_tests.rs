@@ -676,6 +676,7 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
 /// `fast_clean_own` repaints stop at newly virtualized slots and stay clean after reverting.
 #[test]
 fn fast_clean_own_tracks_virtual_list_toggle_on_dirty_fits() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         virtualized: bool,
     }
