@@ -511,7 +511,7 @@ pub(crate) fn draw(d: &StateDiagram, paint: &DiagramStyle, hover: Option<(Hover,
             }
         })
         .collect();
-    let clusters: Vec<ClusterSpec> = d.composites.iter().map(|c| ClusterSpec { title: c.title.clone(), parent: c.parent }).collect();
+    let clusters: Vec<ClusterSpec> = d.composites.iter().map(|c| ClusterSpec { title: c.title.clone(), parent: c.parent, dir: None }).collect();
     let names = Names::new(d.states.iter().map(|s| s.id.clone()).collect(), &d.edges, Vec::new());
     let mut c = layered_canvas(d.dir, &nodes, &names.nodes, &d.edges, &clusters, &SPACING, paint, hover)?;
     c.names = names;

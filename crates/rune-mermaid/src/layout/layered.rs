@@ -107,11 +107,20 @@ pub(super) struct LGraph<'a> {
 /// `None` when long edges would need more than [`MAX_DUMMIES`] points: such a chart is too
 /// tangled to read at markdown width, and every later step grows with that count.
 pub fn layout(g: &Graph, sp: &Spacing) -> Option<Placed> {
+    layout_keyed(g, sp, None)
+}
+
+/// [`layout`], keeping streaming memory under `key` when `Some` so isolated subgraphs retain
+/// their own positions independently of their parent and sibling groups.
+pub(crate) fn layout_keyed(g: &Graph, sp: &Spacing, key: Option<&str>) -> Option<Placed> {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     if rune::text::has_missing_measures() {
         return None;
     }
-    steady::layout(&g.ids, |held| place(g, sp, held))
+    match key {
+        Some(k) => steady::layout_keyed(k, &g.ids, |held| place(g, sp, held)),
+        None => steady::layout(&g.ids, |held| place(g, sp, held)),
+    }
 }
 
 /// [`layout`], holding to `held` while a diagram streams in (see [`steady`]).

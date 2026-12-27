@@ -429,7 +429,7 @@ const SPACING: Spacing = Spacing { node: 38.0, rank: 48.0, cluster: 16.0 };
 
 pub(crate) fn draw(d: &ClassDiagram, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
     let nodes: Vec<DrawNode> = d.classes.iter().map(|c| class_box(c.stereo.as_deref(), &c.label, &c.fields, &c.methods, c.namespace, c.style, paint)).collect();
-    let clusters: Vec<ClusterSpec> = d.namespaces.iter().map(|n| ClusterSpec { title: n.title.clone(), parent: None }).collect();
+    let clusters: Vec<ClusterSpec> = d.namespaces.iter().map(|n| ClusterSpec { title: n.title.clone(), parent: None, dir: None }).collect();
     draw_layered(d.dir, &nodes, &d.edges, &clusters, &SPACING, paint, hover)
 }
 

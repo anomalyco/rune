@@ -128,3 +128,44 @@ fn nodes_keep_their_places_by_name_when_one_before_them_becomes_a_subgraph() {
     let (back, which) = worst_reversal(&scenes.iter().map(|s| &**s).collect::<Vec<_>>());
     assert!(back <= 1.0, "no node doubles back more than a point: {back} at {which}");
 }
+
+#[test]
+fn streaming_subgraph_with_own_direction_keeps_boxes_steady() {
+    const SERVICE: &str = "flowchart TD\n\
+  U[Client] --> API\n\
+  subgraph API[Service]\n\
+    direction LR\n\
+    A[Gateway] --> B[Router]\n\
+    B --> C[Users]\n\
+    B --> D[Orders]\n\
+    B --> E[Billing]\n\
+  end\n\
+  API --> DB[(Database)]\n";
+    const TWO_GROUPS: &str = "flowchart TD\n\
+  U[Client] --> G1\n\
+  subgraph G1[First]\n\
+    direction LR\n\
+    A1[In] --> B1[Out]\n\
+  end\n\
+  G1 --> G2\n\
+  subgraph G2[Second]\n\
+    direction LR\n\
+    A2[Read] --> B2[Write]\n\
+    B2 --> C2[Ack]\n\
+  end\n";
+    let paint = DiagramStyle::neutral(true);
+    for src in [SERVICE, TWO_GROUPS] {
+        let before = scene(src, &paint, None).unwrap();
+        let scenes = stream(src);
+        let sizes: Vec<[f32; 2]> = scenes.iter().map(|s| s.size).collect();
+        assert!(
+            sizes.windows(2).all(|w| w[1][0] >= w[0][0] - 0.01 && w[1][1] >= w[0][1] - 0.01),
+            "it never shrinks: {sizes:?}\n{src}"
+        );
+        let (back, which) = worst_reversal(&scenes.iter().map(|s| &**s).collect::<Vec<_>>());
+        assert!(back <= 1.0, "no node doubles back more than a point: {back} at {which}\n{src}");
+        let after = scene(src, &paint, None).unwrap();
+        assert_eq!(centres(&before), centres(&after));
+        assert_eq!(before.size, after.size);
+    }
+}

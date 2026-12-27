@@ -81,16 +81,17 @@ const TURN_BELOW: f32 = 0.78;
 
 /// The least room around a subgraph's title, at its sides and above it. The title sits at the
 /// top left of its box.
-const TITLE_INSET: [f32; 2] = [12.0, 7.0];
+pub(super) const TITLE_INSET: [f32; 2] = [12.0, 7.0];
 /// Subgraph titles wider than this wrap; shorter ones keep one line and widen their box.
 const TITLE_WRAP: f32 = 420.0;
 /// Titled-cluster and segment counts at or below which [`CrossingsIndex`] scans linearly.
-const CROSSING_CLUSTER_THRESHOLD: usize = 3;
+pub(super) const CROSSING_CLUSTER_THRESHOLD: usize = 3;
 const CROSSING_SEG_THRESHOLD: usize = 32;
 
 pub(crate) struct ClusterSpec {
     pub title: String,
     pub parent: Option<usize>,
+    pub dir: Option<Dir>,
 }
 
 pub(crate) struct ClassBoxNode {
@@ -149,7 +150,7 @@ pub(crate) enum DrawNode {
 const _: () = assert!(std::mem::size_of::<DrawNode>() <= 176);
 
 impl DrawNode {
-    fn size(&self) -> [f32; 2] {
+    pub(super) fn size(&self) -> [f32; 2] {
         match self {
             DrawNode::Shape { size, .. } => *size,
             DrawNode::ClassBox(node) => node.size,
@@ -161,7 +162,7 @@ impl DrawNode {
         }
     }
 
-    fn shape(&self) -> NodeShape {
+    pub(super) fn shape(&self) -> NodeShape {
         match self {
             DrawNode::Shape { shape, .. } => *shape,
             DrawNode::Card(node) => node.shape,
@@ -170,7 +171,7 @@ impl DrawNode {
         }
     }
 
-    fn cluster(&self) -> Option<usize> {
+    pub(super) fn cluster(&self) -> Option<usize> {
         match self {
             DrawNode::Shape { cluster, .. }
             | DrawNode::Start { cluster }
@@ -245,22 +246,27 @@ pub(crate) fn layered_canvas_with_rect_radius(
     Some(canvas)
 }
 
-struct Parts<'a> {
-    nodes: &'a [DrawNode],
-    ids: &'a [String],
-    edges: &'a [Edge],
-    clusters: &'a [ClusterSpec],
-    labels: &'a [Option<Measured>],
-    titles: &'a [Measured],
-    edge_font: TextStyle,
-    title_font: TextStyle,
-    spacing: &'a Spacing,
-    paint: &'a DiagramStyle,
-    hover: Option<(Hover, Color)>,
-    rect_radius: f32,
+pub(super) struct Parts<'a> {
+    pub(super) nodes: &'a [DrawNode],
+    pub(super) ids: &'a [String],
+    pub(super) edges: &'a [Edge],
+    pub(super) clusters: &'a [ClusterSpec],
+    pub(super) labels: &'a [Option<Measured>],
+    pub(super) titles: &'a [Measured],
+    pub(super) edge_font: TextStyle,
+    pub(super) title_font: TextStyle,
+    pub(super) spacing: &'a Spacing,
+    pub(super) paint: &'a DiagramStyle,
+    pub(super) hover: Option<(Hover, Color)>,
+    pub(super) rect_radius: f32,
 }
 
 fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
+    if p.clusters.iter().any(|c| c.dir.is_some())
+        && let Some(res) = super::nested::try_draw(dir, p, turned)
+    {
+        return res;
+    }
     let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover, rect_radius } = *p;
     let across = matches!(dir, Dir::Right | Dir::Left);
     let ax = |s: [f32; 2]| if across { [s[1], s[0]] } else { s };
@@ -373,7 +379,7 @@ pub(crate) struct ClusterChains {
 }
 
 impl ClusterChains {
-    fn build(clusters: &[ClusterSpec]) -> Self {
+    pub(super) fn build(clusters: &[ClusterSpec]) -> Self {
         let len = clusters.len();
         if len == 0 {
             return Self { offsets: Vec::new(), items: Vec::new(), depths: Vec::new() };
@@ -438,12 +444,12 @@ impl ClusterChains {
         &self.items[self.offsets[c]..self.offsets[c + 1]]
     }
 
-    fn depth(&self, c: usize) -> usize {
+    pub(super) fn depth(&self, c: usize) -> usize {
         self.depths[c]
     }
 
     /// Number of shared outermost ancestors between clusters `a` and `b`.
-    fn common_depth(&self, clusters: &[ClusterSpec], a: Option<usize>, b: Option<usize>) -> usize {
+    pub(super) fn common_depth(&self, clusters: &[ClusterSpec], a: Option<usize>, b: Option<usize>) -> usize {
         let (Some(mut a), Some(mut b)) = (a, b) else { return 0 };
         if a == b {
             return self.depths[a];
@@ -479,7 +485,7 @@ impl ClusterChains {
 
 /// Spatial index over non-horizontal edge-path segments in screen axes, returning the exact same
 /// `f32::total_cmp`-sorted crossings as [`crossings`] for each cluster title band.
-struct CrossingsIndex<'a> {
+pub(super) struct CrossingsIndex<'a> {
     paths: &'a [Vec<[f32; 2]>],
     across: bool,
     segs: Vec<[f32; 4]>,
@@ -493,7 +499,7 @@ impl<'a> CrossingsIndex<'a> {
         Self { paths, across, segs: Vec::new(), grid: None, seen: Vec::new(), stamp: 0 }
     }
 
-    fn new(paths: &'a [Vec<[f32; 2]>], across: bool, enable: bool) -> Self {
+    pub(super) fn new(paths: &'a [Vec<[f32; 2]>], across: bool, enable: bool) -> Self {
         if !enable {
             return Self::linear(paths, across);
         }
@@ -524,7 +530,7 @@ impl<'a> CrossingsIndex<'a> {
         Self { paths, across, segs, grid: Some(grid), seen, stamp: 0 }
     }
 
-    fn query(&mut self, y: f32, x0: f32, x1: f32, xs: &mut Vec<f32>) {
+    pub(super) fn query(&mut self, y: f32, x0: f32, x1: f32, xs: &mut Vec<f32>) {
         let valid = y.is_finite() && x0.is_finite() && x1.is_finite() && x0 <= x1;
         if valid && let Some(grid) = &self.grid {
             let q = [x0, y, x1, y];
@@ -609,7 +615,7 @@ pub(crate) fn title_x(x0: f32, x1: f32, w: f32, edges: &[f32]) -> f32 {
     std::iter::once(lo).chain(edges.iter().map(|&e| e + AIR + 1.0)).chain([hi]).filter(|&x| x >= lo - 0.5 && x <= hi + 0.5).find(|&x| free(x)).unwrap_or(lo)
 }
 
-fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyle, rect_radius: f32) {
+pub(super) fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyle, rect_radius: f32) {
     match node {
         DrawNode::Start { .. } => c.fill(ellipse(ctr, 8.0, 8.0), paint.line),
         DrawNode::End { .. } => {
