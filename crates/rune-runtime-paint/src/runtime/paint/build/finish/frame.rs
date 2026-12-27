@@ -219,6 +219,8 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         self.prune_versioned_shape_slots();
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         self.prune_direct_fill_slots();
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        self.prune_live_text_slots();
         self.finish_versioned_shape_frame();
         if !self.paint.is_snapshot()
             && self.paint.tracks_native_materials()

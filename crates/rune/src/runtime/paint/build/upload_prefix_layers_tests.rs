@@ -166,6 +166,7 @@ fn interior_clean_spans_support_more_than_four_32_instance_spans() {
     for (k, m) in rt.state.markers.iter().enumerate() {
         m.set(format!("b{k}"));
     }
+    rt.core_mut().paint.fast.or_insert().clear_idle_stamp();
     rt.frame(1.0 / 60.0);
 
     let proof = rt.upload_prefix_proof().expect("multi-span proof");

@@ -193,7 +193,7 @@ fn runtime_certifies_prefix_up_to_raised_node_and_stops_cleanly() {
         rt_first.set_paint_keep_strict(true);
         rt_first.set_paint_keep_copies(copies_mode);
         rt_first.frame(0.0);
-        rt_first.state.tail.set("v1");
+        rt_first.state.tail.set("v1"); rt_first.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_first.frame(dt);
         assert_eq!(
             rt_first
@@ -217,7 +217,7 @@ fn runtime_certifies_prefix_up_to_raised_node_and_stops_cleanly() {
         rt_mid.set_paint_keep_copies(copies_mode);
         rt_mid.frame(0.0);
         let prev_mid = rt_mid.instances.clone();
-        rt_mid.state.tail.set("v1 streaming after middle raised");
+        rt_mid.state.tail.set("v1 streaming after middle raised"); rt_mid.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_mid.frame(dt);
         let p_mid = rt_mid.upload_prefix_proof().expect("middle raised proof");
         assert!(p_mid.prefix_len >= 2 * BLOCK, "got {}", p_mid.prefix_len);
@@ -240,7 +240,7 @@ fn runtime_certifies_prefix_up_to_raised_node_and_stops_cleanly() {
         rt_after.set_paint_keep_copies(copies_mode);
         rt_after.frame(0.0);
         let prev_after = rt_after.instances.clone();
-        rt_after.state.tail.set("v1 streaming with trailing raised");
+        rt_after.state.tail.set("v1 streaming with trailing raised"); rt_after.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_after.frame(dt);
         let p_after = rt_after
             .upload_prefix_proof()
@@ -705,7 +705,7 @@ fn runtime_paint_order_reordered_sibling_certifies_full_prefix_past_unchanged_su
         rt.state
             .composer_text
             .set("v1 streaming with paint_order(1) ahead");
-        rt.frame(dt);
+        rt.core_mut().paint.fast.or_insert().clear_idle_stamp(); rt.frame(dt);
         let proof = rt.upload_prefix_proof().expect("paint_order frame proof");
         assert!(
             proof.prefix_len >= 2 * BLOCK,
@@ -852,7 +852,7 @@ fn subtree_rejects_has_outline_glyph_landing_to_still_and_non_zero_capture_slot(
     rt.set_paint_keep_strict(true);
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
-    rt.state.tail.set("v1");
+    rt.state.tail.set("v1"); rt.core_mut().paint.fast.or_insert().clear_idle_stamp();
     rt.frame(1.0 / 60.0);
 
     let list_idx = rt

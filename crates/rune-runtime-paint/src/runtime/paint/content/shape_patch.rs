@@ -99,6 +99,10 @@ use super::*;
     /// `ShapeBuilder::cached` untouched until commit).
     #[doc(hidden)] pub staged_shape_spares: HashMap<NodeId, std::rc::Rc<crate::Shape>>,
     #[doc(hidden)] pub pending_shape_slot: Option<PendingShapeSlot>,
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub live_text_slots: HashMap<NodeId, super::live_text::LiveTextSlot>,
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub pending_live_text: Option<super::live_text::PendingLiveText>,
     #[doc(hidden)] pub node_unshiftable_shape: bool,
     #[doc(hidden)] pub node_clip_culled_shape: bool,
     #[doc(hidden)] pub retained_unshiftable_shape: bool,
@@ -157,6 +161,8 @@ use super::*;
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub active_shape_splices: u64,
     #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub live_text_splices: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub quiet_loop_patches: u64,
 }
 
@@ -188,6 +194,8 @@ impl PaintFastState {
     #[inline]
     #[doc(hidden)] pub fn begin_build(&mut self, tree_order: bool) {
         self.pending_shape_slot = None;
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        { self.pending_live_text = None; }
         self.node_unshiftable_shape = false;
         self.node_clip_culled_shape = false;
         self.retained_unshiftable_shape = false;

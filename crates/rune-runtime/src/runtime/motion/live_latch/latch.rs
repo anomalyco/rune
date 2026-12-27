@@ -84,9 +84,10 @@ impl timer_wake::FrameState {
         self.last_latch_direct_fills.clear();
         self.last_latch_only_quiet_tracks = false;
         self.last_latch_quiet_tracks.clear();
+        self.live.text_latch.clear();
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let (mut active, mut mutated) = (false, false);
-        let (mut only_direct_fills, mut only_quiet_tracks) = (true, true);
+        let (mut only_direct_fills, mut only_quiet_tracks, mut only_live_texts) = (true, true, true);
         let (mut text_changed, mut paint_text_changed, mut inline_placed) = (false, false, false);
         if !tree.topo_is_synced() {
             tree.sync_topo();
@@ -118,6 +119,7 @@ impl timer_wake::FrameState {
                     mutated = true;
                     only_direct_fills = false;
                     only_quiet_tracks = false;
+                    only_live_texts = false;
                     paint_text_changed = true;
                     text_changed |= a11y;
                 }
@@ -185,6 +187,17 @@ impl timer_wake::FrameState {
                         mutated = true;
                         only_direct_fills = false;
                         only_quiet_tracks = false;
+                        if only_live_texts
+                            && !deferred_reflow
+                            && !has_inline_boxes
+                            && !(exiting_any && scene_access::is_exiting_phase_at(scene, i, node_id))
+                        {
+                            if self.live.text_latch.nodes.last().is_none_or(|&(_, id)| id != node_id) {
+                                self.live.text_latch.nodes.push((i, node_id));
+                            }
+                        } else {
+                            only_live_texts = false;
+                        }
                         paint_text_changed = true;
                         node.epoch = crate::runtime::paint::state::next_epoch();
                         if !node.is_secure() && (node.is_implicit_static() || scene.contains(node_id)) { text_changed = true; }
@@ -218,6 +231,7 @@ impl timer_wake::FrameState {
                             active = true;
                             mutated = true;
                             only_direct_fills = false;
+                            only_live_texts = false;
                             if only_quiet_tracks
                                 && !is_quiet_live_track_bound(bound, is_present, exiting_any, scene, node.id)
                             {
@@ -253,6 +267,7 @@ impl timer_wake::FrameState {
                 active |= active_now;
                 mutated |= active_now || visual_op;
                 if active_now { only_direct_fills = false; }
+                if active_now || visual_op { only_live_texts = false; }
                 if (active_now || visual_op) && only_quiet_tracks {
                     if active_now && is_quiet_live_track_bound(bound, is_present, exiting_any, scene, node_id) {
                         if op.is_some() {
@@ -355,6 +370,14 @@ impl timer_wake::FrameState {
         self.last_latch_only_quiet_tracks = only_quiet_tracks && (active || mutated)
             && !paint_text_changed && !inline_placed && no_reflow_or_size;
         if !self.last_latch_only_quiet_tracks { self.last_latch_quiet_tracks.clear(); }
+        self.live.text_latch.only = only_live_texts && !active && paint_text_changed
+            && !inline_placed && no_reflow_or_size && !self.live.text_latch.nodes.is_empty();
+        if !self.live.text_latch.only {
+            self.live.text_latch.nodes.clear();
+        } else if self.live.text_latch.nodes.len() > 1 {
+            self.live.text_latch.nodes.sort_unstable_by_key(|&(_, id)| id.0);
+            self.live.text_latch.nodes.dedup_by_key(|&mut (_, id)| id.0);
+        }
         self.live.latch_end(active)
     }
 }

@@ -180,7 +180,7 @@ fn text_non_color_hash(slice: &[Instance]) -> u64 {
 }
 
 #[inline]
-fn presented_non_fill_hash(p: &rune_motion::Presented) -> u64 {
+pub(super) fn presented_non_fill_hash(p: &rune_motion::Presented) -> u64 {
     let mut h = rune_motion::Fx::default();
     retained_keep::bits(
         &mut h,

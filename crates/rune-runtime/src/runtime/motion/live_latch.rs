@@ -106,10 +106,39 @@ impl LiveWake {
     h ^ (h >> 32)
 }
 
+/// Fixed-box (zero-layout) `LiveText` mutations recorded by the latest `latch_live` pass so
+/// `try_skip_idle_build` can splice replacement glyph instances in place without `build()`.
+#[derive(Default)]
+#[doc(hidden)] pub struct LiveTextLatch {
+    /// True when every visual mutation in the latest `latch_live` was a fixed-box, non-reflowing
+    /// `LiveText` update on a present node without inline boxes.
+    #[doc(hidden)] pub only: bool,
+    /// True during `step_motion` when `frame_step` permits in-place `LiveText` splicing.
+    #[doc(hidden)] pub candidate: bool,
+    /// Distinct `(node_idx, node_id)` entries mutated by fixed-box `LiveText`, sorted by `NodeId`.
+    #[doc(hidden)] pub nodes: Vec<(usize, NodeId)>,
+}
+
+impl LiveTextLatch {
+    #[inline]
+    #[doc(hidden)] pub fn clear(&mut self) {
+        self.only = false;
+        self.candidate = false;
+        self.nodes.clear();
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn rest(&mut self) {
+        self.clear();
+        crate::runtime::rest::shrink_vec(&mut self.nodes, 8);
+    }
+}
+
 /// A window's live wake: the state above and the shared [`crate::live::Wake`] publishers notify.
 #[doc(hidden)] pub struct LiveLane {
     #[doc(hidden)] pub wake: Arc<crate::live::Wake>,
     #[doc(hidden)] pub state: LiveWake,
+    #[doc(hidden)] pub text_latch: LiveTextLatch,
     dirty_ranges: [NodeId; MAX_DIRTY_RANGE_NODES],
     dirty_range_len: u8,
     dirty_range_overflow: bool,
@@ -121,6 +150,7 @@ impl LiveLane {
         Self {
             wake: crate::live::Wake::new(waker),
             state: LiveWake::Idle,
+            text_latch: LiveTextLatch::default(),
             dirty_ranges: [NodeId(0); MAX_DIRTY_RANGE_NODES],
             dirty_range_len: 0,
             dirty_range_overflow: false,

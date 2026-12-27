@@ -64,8 +64,170 @@ impl PreparedSplice {
     }
 }
 
-fn shift_u32(v: u32, delta: isize) -> u32 {
+pub(in crate::runtime::paint::content) fn shift_u32(v: u32, delta: isize) -> u32 {
     (v as isize + delta) as u32
+}
+
+/// Returns `true` when replacing `base_start..base_end` with a different length would split an
+/// active uncaptured dot-cycle slot.
+pub(in crate::runtime::paint::content) fn splits_dot_cycle(
+    rt: &RuntimeCore,
+    base_start: usize,
+    base_end: usize,
+) -> bool {
+    let old_len = base_end - base_start;
+    let k = rt.paint.keep.or_init();
+    k.dot_cycles.iter().any(|kd| {
+        if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != 0) {
+            return false;
+        }
+        match &kd.kind {
+            KeptDotKind::Gpu(g) => {
+                let dc_start = g.slot.first_inst;
+                let dc_end = dc_start.saturating_add(g.slot.count);
+                if old_len == 0 {
+                    base_start > dc_start && base_start < dc_end
+                } else {
+                    base_start < dc_end && dc_start < base_end
+                }
+            }
+            KeptDotKind::Ca(cand) => {
+                old_len > 0 && base_start < cand.after_instance && cand.after_instance < base_end
+            }
+        }
+    })
+}
+
+/// Shifts instance-indexed side tables (surfaces, layer effects, selection rects, dot cycles, and
+/// `CyclePaint` slots) after a length-changing splice at `abs_end`. Returns `true` if `delta < 0`.
+pub(in crate::runtime::paint::content) fn shift_splice_tables(
+    rt: &mut RuntimeCore,
+    node_idx: usize,
+    old_len: usize,
+    base_end: usize,
+    abs_end: usize,
+    delta: isize,
+) -> bool {
+    #[cfg(feature = "media")]
+    for surface in &mut rt.surfaces {
+        if surface.before_instance as usize >= abs_end {
+            surface.before_instance = shift_u32(surface.before_instance, delta);
+        }
+    }
+    for draw in &mut rt.paint.element_shaders {
+        if draw.layer_instance as usize >= abs_end {
+            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+        }
+    }
+    for draw in &mut rt.paint.layer_masks {
+        if draw.layer_instance as usize >= abs_end {
+            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+        }
+    }
+    for draw in &mut rt.paint.layer_motion_blurs {
+        if draw.layer_instance as usize >= abs_end {
+            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+        }
+    }
+    for draw in &mut rt.paint.layer_scroll_fade_blurs {
+        if draw.layer_instance as usize >= abs_end {
+            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+        }
+        for ex in &mut draw.exempt_ranges {
+            if ex.start as usize >= abs_end {
+                ex.start = shift_u32(ex.start, delta);
+            }
+            if ex.end as usize >= abs_end {
+                ex.end = shift_u32(ex.end, delta);
+            }
+        }
+    }
+    for draw in &mut rt.paint.layer_drop_shadows {
+        if draw.layer_instance as usize >= abs_end {
+            draw.layer_instance = shift_u32(draw.layer_instance, delta);
+        }
+    }
+    for draw in &mut rt.paint.backdrop_filters {
+        if draw.instance as usize >= abs_end {
+            draw.instance = shift_u32(draw.instance, delta);
+        }
+    }
+    for draw in &mut rt.paint.effect_backdrops {
+        if draw.at as usize >= abs_end {
+            draw.at = shift_u32(draw.at, delta);
+        }
+    }
+    rt.paint.shift_selection_rect_indices_signed(abs_end, delta);
+    {
+        let k = rt.paint.keep.or_insert();
+        for kd in &mut k.dot_cycles {
+            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != 0) {
+                continue;
+            }
+            match &mut kd.kind {
+                KeptDotKind::Gpu(g) => {
+                    if g.slot.first_inst >= base_end {
+                        g.slot.first_inst = (g.slot.first_inst as isize + delta) as usize;
+                    }
+                }
+                KeptDotKind::Ca(cand) => {
+                    if cand.after_instance > base_end
+                        || (cand.after_instance == base_end && (old_len > 0 || kd.node > node_idx))
+                    {
+                        cand.after_instance = (cand.after_instance as isize + delta) as usize;
+                    }
+                }
+            }
+        }
+    }
+    if delta > 0 {
+        let d = delta as usize;
+        rt.paint.keep.or_insert().cycles.shift_after(abs_end, d);
+        if let Some(cp) = rt.paint.keep.or_insert().cycles.caret_pulse.as_mut() {
+            for (idx, _) in &mut cp.rects {
+                if *idx >= abs_end {
+                    *idx += d;
+                }
+            }
+        }
+        false
+    } else {
+        true
+    }
+}
+
+/// Shifts `PaintKeep` instance ranges after a length-changing splice of a non-empty leaf slice
+/// (`old_len > 0`), handling both storage order and `last_build_tree_order`.
+pub(in crate::runtime::paint::content) fn shift_keep_recs_nonempty(
+    rt: &mut RuntimeCore,
+    node_idx: usize,
+    base_end: usize,
+    delta: isize,
+) {
+    let be = base_end as u32;
+    let k = rt.paint.keep.or_insert();
+    for (idx, rec) in k.recs.iter_mut().enumerate() {
+        if !rt.tree.is_alive(idx) || rec.id == NodeId(u64::MAX) || rec.capture_slot() != 0 {
+            continue;
+        }
+        if rec.inst_start >= be {
+            rec.shift_inst(&mut k.rec_extras, delta);
+        }
+    }
+    let mut relocated = false;
+    let mut cur = Some(node_idx);
+    while let Some(idx) = cur {
+        if let Some(rec) = k.recs.get_mut(idx) {
+            if rec.capture_slot() == 0 && rec.inst_end(&k.rec_extras) >= be {
+                let new_end = shift_u32(rec.inst_end(&k.rec_extras), delta);
+                relocated |= rec.set_inst_end(&mut k.rec_extras, new_end);
+            }
+            if relocated {
+                rec.set_kept_copy(false);
+            }
+        }
+        cur = rt.tree.get_node(idx).and_then(|n| n.parent());
+    }
 }
 
 impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
@@ -328,34 +490,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     ok = false;
                     break;
                 }
-                let splits_dot_cycle = self.paint.keep.or_init().dot_cycles.iter().any(|kd| {
-                    if self
-                        .paint
-                        .keep.or_init()
-                        .recs
-                        .get(kd.node)
-                        .is_none_or(|r| r.capture_slot() != 0)
-                    {
-                        return false;
-                    }
-                    match &kd.kind {
-                        KeptDotKind::Gpu(g) => {
-                            let dc_start = g.slot.first_inst;
-                            let dc_end = dc_start.saturating_add(g.slot.count);
-                            if old_len == 0 {
-                                base_start > dc_start && base_start < dc_end
-                            } else {
-                                base_start < dc_end && dc_start < base_end
-                            }
-                        }
-                        KeptDotKind::Ca(cand) => {
-                            old_len > 0
-                                && base_start < cand.after_instance
-                                && cand.after_instance < base_end
-                        }
-                    }
-                });
-                if splits_dot_cycle {
+                if splits_dot_cycle(self, base_start, base_end) {
                     ok = false;
                     break;
                 }
@@ -485,97 +620,11 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                         self.marks
                             .splice(p.abs_start..p.abs_end, repeat_n(p.mark, new_len));
                     }
-                    #[cfg(feature = "media")]
-                    for surface in &mut self.surfaces {
-                        if surface.before_instance as usize >= p.abs_end {
-                            surface.before_instance = shift_u32(surface.before_instance, delta);
-                        }
-                    }
-                    for draw in &mut self.paint.element_shaders {
-                        if draw.layer_instance as usize >= p.abs_end {
-                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
-                        }
-                    }
-                    for draw in &mut self.paint.layer_masks {
-                        if draw.layer_instance as usize >= p.abs_end {
-                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
-                        }
-                    }
-                    for draw in &mut self.paint.layer_motion_blurs {
-                        if draw.layer_instance as usize >= p.abs_end {
-                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
-                        }
-                    }
-                    for draw in &mut self.paint.layer_scroll_fade_blurs {
-                        if draw.layer_instance as usize >= p.abs_end {
-                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
-                        }
-                        for ex in &mut draw.exempt_ranges {
-                            if ex.start as usize >= p.abs_end {
-                                ex.start = shift_u32(ex.start, delta);
-                            }
-                            if ex.end as usize >= p.abs_end {
-                                ex.end = shift_u32(ex.end, delta);
-                            }
-                        }
-                    }
-                    for draw in &mut self.paint.layer_drop_shadows {
-                        if draw.layer_instance as usize >= p.abs_end {
-                            draw.layer_instance = shift_u32(draw.layer_instance, delta);
-                        }
-                    }
-                    for draw in &mut self.paint.backdrop_filters {
-                        if draw.instance as usize >= p.abs_end {
-                            draw.instance = shift_u32(draw.instance, delta);
-                        }
-                    }
-                    for draw in &mut self.paint.effect_backdrops {
-                        if draw.at as usize >= p.abs_end {
-                            draw.at = shift_u32(draw.at, delta);
-                        }
-                    }
-                    self.paint
-                        .shift_selection_rect_indices_signed(p.abs_end, delta);
+                    any_neg_delta |= shift_splice_tables(
+                        self, p.node_idx, old_len, p.base_end, p.abs_end, delta,
+                    );
                     if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&p.node_id)) {
                         slot.rel_inst[1] = shift_u32(slot.rel_inst[1], delta);
-                    }
-                    {
-                        let k = self.paint.keep.or_insert();
-                        for kd in &mut k.dot_cycles {
-                            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != 0) {
-                                continue;
-                            }
-                            match &mut kd.kind {
-                                KeptDotKind::Gpu(g) => {
-                                    if g.slot.first_inst >= p.base_end {
-                                        g.slot.first_inst =
-                                            (g.slot.first_inst as isize + delta) as usize;
-                                    }
-                                }
-                                KeptDotKind::Ca(cand) => {
-                                    if cand.after_instance > p.base_end
-                                        || (cand.after_instance == p.base_end
-                                            && (old_len > 0 || kd.node > p.node_idx))
-                                    {
-                                        cand.after_instance =
-                                            (cand.after_instance as isize + delta) as usize;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if delta > 0 {
-                        let d = delta as usize;
-                        self.paint.keep.or_insert().cycles.shift_after(p.abs_end, d);
-                        if let Some(cp) = self.paint.keep.or_insert().cycles.caret_pulse.as_mut() {
-                            for (idx, _) in &mut cp.rects {
-                                if *idx >= p.abs_end {
-                                    *idx += d;
-                                }
-                            }
-                        }
-                    } else {
-                        any_neg_delta = true;
                     }
                 }
                 if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&p.node_id)) {
@@ -589,33 +638,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     self.paint.has_compositor_markers = true;
                 }
                 if delta != 0 && old_len > 0 {
-                    let be = p.base_end as u32;
-                    let k = self.paint.keep.or_insert();
-                    for (idx, rec) in k.recs.iter_mut().enumerate() {
-                        if !self.tree.is_alive(idx)
-                            || rec.id == NodeId(u64::MAX)
-                            || rec.capture_slot() != 0
-                        {
-                            continue;
-                        }
-                        if rec.inst_start >= be {
-                            rec.shift_inst(&mut k.rec_extras, delta);
-                        }
-                    }
-                    let mut relocated = false;
-                    let mut cur = Some(p.node_idx);
-                    while let Some(idx) = cur {
-                        if let Some(rec) = k.recs.get_mut(idx) {
-                            if rec.capture_slot() == 0 && rec.inst_end(&k.rec_extras) >= be {
-                                let new_end = shift_u32(rec.inst_end(&k.rec_extras), delta);
-                                relocated |= rec.set_inst_end(&mut k.rec_extras, new_end);
-                            }
-                            if relocated {
-                                rec.set_kept_copy(false);
-                            }
-                        }
-                        cur = self.tree.get_node(idx).and_then(|n| n.parent());
-                    }
+                    shift_keep_recs_nonempty(self, p.node_idx, p.base_end, delta);
                     self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
                 } else {
                     self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev, p.shape_flags);
