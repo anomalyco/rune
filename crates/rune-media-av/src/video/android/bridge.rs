@@ -166,10 +166,14 @@ pub fn pause_all_android_players() {
         let paused = {
             let native = lock(&shared.native);
             let mut ctl = lock(&shared.ctl);
-            if let Some(session) = native.session.as_ref() {
+            let live_position_us = native.session.as_ref().and_then(|session| {
+                let pos = (ctl.live() && !ctl.is_seeking()).then(|| session.status()).and_then(
+                    |status| (status.ready && !status.seeking).then_some(status.position_us),
+                );
                 session.pause_for_background();
-            }
-            super::state::apply_background_pause(&mut ctl)
+                pos
+            });
+            super::state::apply_background_pause(&mut ctl, live_position_us)
         };
         if paused {
             shared.settle(true);

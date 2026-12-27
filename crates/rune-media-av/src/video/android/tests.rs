@@ -888,22 +888,25 @@ fn background_pause_bumps_generation_resets_rate_and_play_resumes_audio_and_vide
         let (mut ctl, mut host, src, now) = start_playing_clip(kind, rate);
         let gen_before = ctl.generation;
 
-        // Mirrors pause_all_android_players on Activity.onStop: Kotlin sets targetRate = 0f.
+        // Advance the session ahead of the last turn so pause must preserve the live position.
+        assert_eq!(ctl.time, 0.0);
+        host.current_time = 4.12;
         host.rate = 0.0;
-        assert!(apply_background_pause(&mut ctl));
-        assert_eq!(ctl.state(), PlayerState::Ready);
-        assert!(!ctl.playing());
-        assert!(!ctl.live());
+        assert!(apply_background_pause(&mut ctl, Some(4_120_000)));
+        assert_eq!((ctl.state(), ctl.playing(), ctl.live()), (PlayerState::Ready, false, false));
+        assert!((ctl.time - 4.12).abs() < 1e-6);
         assert_eq!(ctl.generation, gen_before.wrapping_add(1));
 
-        // Second background pause while already paused is a no-op with no extra generation bump.
-        assert!(!apply_background_pause(&mut ctl));
+        // Second background pause while already paused keeps position and generation unchanged.
+        assert!(!apply_background_pause(&mut ctl, Some(0)));
+        assert!((ctl.time - 4.12).abs() < 1e-6);
         assert_eq!(ctl.generation, gen_before.wrapping_add(1));
 
         // Calling play() before any intervening player turn must still re-send SetRate(rate).
         step(&mut ctl, Event::Play);
         assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, kind == Kind::Video));
         assert_eq!((ctl.state(), host.rate, ctl.live()), (PlayerState::Playing, rate, true));
+        assert!((ctl.time - 4.12).abs() < 1e-6);
     }
 }
 
@@ -920,8 +923,8 @@ fn background_pause_handles_loading_unreconciled_pause_ended_and_failed_clips() 
     assert_eq!(loading_ctl.state(), PlayerState::Loading);
     assert!(loading_ctl.playing());
     let loading_gen = loading_ctl.generation;
-    assert!(apply_background_pause(&mut loading_ctl));
-    assert!(!loading_ctl.playing());
+    assert!(apply_background_pause(&mut loading_ctl, Some(2_000_000)));
+    assert_eq!((loading_ctl.playing(), loading_ctl.time), (false, 0.0));
     assert_eq!(loading_ctl.generation, loading_gen.wrapping_add(1));
     let status = AndroidSessionStatus {
         ready: true,
@@ -947,13 +950,26 @@ fn background_pause_handles_loading_unreconciled_pause_ended_and_failed_clips() 
     let (mut ctl, mut host, src, next_now) = start_playing_clip(Kind::Audio, 1.0);
     step(&mut ctl, Event::Pause);
     let gen_paused = ctl.generation;
+    host.current_time = 7.5;
     host.rate = 0.0;
-    assert!(!apply_background_pause(&mut ctl));
-    assert_eq!(ctl.generation, gen_paused);
-    assert!(!ctl.live());
+    assert!(!apply_background_pause(&mut ctl, Some(7_500_000)));
+    assert_eq!((ctl.generation, ctl.live(), ctl.time), (gen_paused, false, 7.5));
     step(&mut ctl, Event::Play);
     assert!(run_android_turn(&mut ctl, &src, &[], &mut host, next_now, false));
     assert_eq!((ctl.state(), host.rate), (PlayerState::Playing, 1.0));
+
+    // Pending seek keeps its target; negative timestamps are ignored; past-end clamps to duration.
+    let (mut seek_ctl, _, _, _) = start_playing_clip(Kind::Audio, 1.0);
+    step(&mut seek_ctl, Event::Seek { to: 12.0, exact: true });
+    assert!(apply_background_pause(&mut seek_ctl, Some(4_120_000)));
+    assert_eq!(seek_ctl.time, 12.0);
+    let (mut clamp_ctl, _, _, _) = start_playing_clip(Kind::Audio, 1.0);
+    assert!(apply_background_pause(&mut clamp_ctl, Some(45_000_000)));
+    assert_eq!(clamp_ctl.time, 30.0);
+    let (mut neg_ctl, _, _, _) = start_playing_clip(Kind::Audio, 1.0);
+    neg_ctl.time = 2.5;
+    assert!(apply_background_pause(&mut neg_ctl, Some(-1)));
+    assert_eq!(neg_ctl.time, 2.5);
 
     // 3. Ended and Failed clips are left untouched without bumping generation.
     host.ended = true;
@@ -968,12 +984,12 @@ fn background_pause_handles_loading_unreconciled_pause_ended_and_failed_clips() 
     ));
     assert_eq!(ctl.state(), PlayerState::Ended);
     let ended_gen = ctl.generation;
-    assert!(!apply_background_pause(&mut ctl));
-    assert_eq!((ctl.state(), ctl.generation), (PlayerState::Ended, ended_gen));
+    assert!(!apply_background_pause(&mut ctl, Some(1_000_000)));
+    assert_eq!((ctl.state(), ctl.generation, ctl.time), (PlayerState::Ended, ended_gen, 30.0));
 
     ctl.fail("decoder error".into());
     let failed_gen = ctl.generation;
-    assert!(!apply_background_pause(&mut ctl));
+    assert!(!apply_background_pause(&mut ctl, Some(1_000_000)));
     assert!(matches!(ctl.state(), PlayerState::Failed(_)));
-    assert_eq!(ctl.generation, failed_gen);
+    assert_eq!((ctl.generation, ctl.time), (failed_gen, 30.0));
 }

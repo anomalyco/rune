@@ -664,6 +664,9 @@ pub(crate) fn run_android_turn(
 /// Android session (`targetRate = 0f`).
 ///
 /// Mirrors `web::state::playback::apply_play_error`'s externally-triggered pause:
+/// - snapshots `live_position_us` into `Control.time` (clamped to `duration`) while live position
+///   reads are still active and no seek is pending, so `Player::time()` does not jump backwards
+///   once `Stage::Ready.rate` is cleared;
 /// - steps `Event::Pause` and bumps `Control.generation` when playback was active so
 ///   `Shared::settle(true)` notifies the app's waker and windows;
 /// - zeroes `Stage::Ready.rate` (even if `Run` was already `Paused` before a turn reconciled
@@ -671,7 +674,15 @@ pub(crate) fn run_android_turn(
 ///   instead of leaving the native session paused at `0f`.
 ///
 /// Returns `true` when playback transitioned from playing to paused.
-pub(crate) fn apply_background_pause(c: &mut Control) -> bool {
+pub(crate) fn apply_background_pause(c: &mut Control, live_position_us: Option<i64>) -> bool {
+    if c.live()
+        && !c.is_seeking()
+        && !c.failed()
+        && !c.ended()
+        && let Some(current) = live_position_us.and_then(us_to_secs)
+    {
+        c.time = clamp_pts(current, c.duration);
+    }
     let was_playing = c.playing();
     if was_playing {
         let _ = step(c, Event::Pause);
