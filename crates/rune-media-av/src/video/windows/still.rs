@@ -39,7 +39,10 @@ pub(super) fn open(source: &MediaSource, kind: Kind) -> Result<(Option<Still>, M
     let target = mf::Target::from_source(source)?;
     let _com = ComGuard::init_mta()?;
     let lib = mf::library()?;
-    let opened = mf::open(lib, lib.resolve(&target)?, kind, Decode::Cpu, false)?;
+    let opened = match kind {
+        Kind::Audio => mf::open_audio(lib, &target)?,
+        Kind::Video => mf::open(lib, lib.resolve(&target)?, kind, Decode::Cpu, false)?,
+    };
     let meta = Meta { duration: opened.duration, size: opened.picture.map(|p| p.natural), frame: opened.picture.and_then(|p| p.frame_duration), sound: opened.has_sound };
     let still = match (opened.video, opened.picture) {
         (Some(video), Some(picture)) => Some(Still { reader: Some(opened.reader), video, picture, current: None, next: None }),

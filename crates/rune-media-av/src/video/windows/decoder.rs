@@ -32,7 +32,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use super::still::ComGuard;
 use crate::win_com::mf::{
-    IMFDXGIBuffer, IMFMediaSource, IMFSample, MF_SOURCE_READER_ANY_STREAM,
+    IMFDXGIBuffer, IMFSample, MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
 };
@@ -246,31 +246,26 @@ impl Decoder {
         let t_mf = us(t0);
         rune_core::marks::mark("video.mf");
         let software = force_software_decode();
-        // The decoders' D3D11 device (made once per process) comes up on a thread of its own
-        // while this one resolves the source: the two don't depend on each other.
-        let (device, source, t_device) = std::thread::scope(|s| {
-            let device = (job.kind == Kind::Video).then(|| s.spawn(|| (rune_device(), us(t0))));
-            let source = lib.resolve(&target);
-            let (device, t_device) = device.and_then(|d| d.join().ok()).unwrap_or((None, 0));
-            (device, source, t_device)
-        });
-        struct SourceShutdownGuard(Option<IMFMediaSource>);
-        impl Drop for SourceShutdownGuard {
-            fn drop(&mut self) {
-                if let Some(s) = self.0.take() {
-                    // SAFETY: `s` is owned by this guard and was not transferred to `mf::open`.
-                    unsafe { s.Shutdown() }.ok();
-                }
-            }
-        }
-        let mut source = SourceShutdownGuard(Some(source?));
-        let t_source = us(t0);
-        rune_core::marks::mark("video.device");
-        // Software decoding still uploads its pictures from this thread, not the UI's.
-        let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
-        let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
-        let source = source.0.take().expect("source guard remains armed until mf::open");
-        let mut opened = mf::open(lib, source, job.kind, decode, true)?;
+        let (device, mut opened, t_device, t_source) = if job.kind == Kind::Audio {
+            let opened = mf::open_audio(lib, &target)?;
+            (None, opened, 0, us(t0))
+        } else {
+            // The decoders' D3D11 device (made once per process) comes up on a thread of its own
+            // while this one resolves the source: the two don't depend on each other.
+            let (device, source, t_device) = std::thread::scope(|s| {
+                let device = s.spawn(|| (rune_device(), us(t0)));
+                let source = lib.resolve(&target);
+                let (device, t_device) = device.join().ok().unwrap_or((None, 0));
+                (device, source, t_device)
+            });
+            let source = mf::SourceGuard::new(source?);
+            let t_source = us(t0);
+            rune_core::marks::mark("video.device");
+            // Software decoding still uploads its pictures from this thread, not the UI's.
+            let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
+            let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
+            (device, mf::open(lib, source.take()?, job.kind, decode, true)?, t_device, t_source)
+        };
         let t_reader = us(t0);
         let duration = opened.duration;
         let picture = opened.picture;

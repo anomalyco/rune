@@ -410,6 +410,8 @@ jobs:
           -p rune-time -p rune-toml -p rune-unicode -p rune-url -p rune-webp
           -p rune-zstd -p rune-win32 -p rune-win-com
           --features rune-a11y/windows
+      - name: Run rune-media-av ogg-audio tests
+        run: cargo nextest run --profile ci --no-fail-fast -p rune-media-av --features ogg-audio --lib --test media_stream_windows
 
   # Windows Shard 2 is split into three target-disjoint parallel jobs (2a, 2b, and 2c) covering all
   # 39 test binaries (7 `--lib` targets + 32 `[[test]]` targets declared in `crates/rune/Cargo.toml`,

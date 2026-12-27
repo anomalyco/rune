@@ -52,6 +52,7 @@ mod control;
     any(
         all(target_os = "macos", feature = "macos-media"),
         all(target_os = "ios", feature = "ios-media"),
+        all(target_os = "windows", feature = "windows-media"),
         all(test, not(target_family = "wasm")),
     ),
     feature = "ogg-audio"
@@ -60,6 +61,7 @@ mod control;
     not(any(
         all(target_os = "macos", feature = "macos-media"),
         all(target_os = "ios", feature = "ios-media"),
+        all(target_os = "windows", feature = "windows-media"),
     )),
     allow(dead_code)
 )]

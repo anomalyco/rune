@@ -187,4 +187,72 @@ fn main() {
     }
     assert_eq!(aac_clip.state(), PlayerState::Ended, "AAC ended: time {:.3}", aac_clip.time());
     assert!((aac_clip.time() - aac_dur).abs() < 0.08, "AAC ended at {:.3} of {aac_dur}", aac_clip.time());
+
+    #[cfg(feature = "ogg-audio")]
+    {
+        use std::path::Path;
+
+        fn decoded_audio_dirs() -> Vec<String> {
+            let prefix = format!("rune-audio-{}-", std::process::id());
+            let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+                return Vec::new();
+            };
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.starts_with(&prefix).then_some(name)
+                })
+                .collect();
+            names.sort();
+            names
+        }
+
+        let before = decoded_audio_dirs();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures");
+        for (name, mime, ext) in [
+            ("sine-opus.ogg", "audio/ogg", "ogg"),
+            ("sine-vorbis.ogg", "audio/ogg", "ogg"),
+            ("sine-opus.webm", "audio/webm", "webm"),
+        ] {
+            let path = fixtures.join(name);
+            let bytes: Arc<[u8]> = Arc::from(
+                std::fs::read(&path)
+                    .unwrap_or_else(|e| panic!("read {name}: {e}"))
+                    .into_boxed_slice(),
+            );
+            for (label, clip) in [
+                ("file", Player::audio(path)),
+                ("stream", Player::audio_stream(MediaStream::from_bytes(bytes, mime, ext))),
+            ] {
+                clip.play();
+                let start = rune_core::time::now();
+                while clip.state() == PlayerState::Loading && start.elapsed() < Duration::from_secs(10) {
+                    pump(0.01);
+                }
+                assert!(
+                    matches!(clip.state(), PlayerState::Playing | PlayerState::Ended),
+                    "{name} ({label}) after loading: {:?}",
+                    clip.state()
+                );
+                let dur = clip.duration().unwrap_or_else(|| panic!("{name} ({label}) duration"));
+                assert!((dur - 0.5).abs() < 0.05, "{name} ({label}) duration {dur}");
+                let start = rune_core::time::now();
+                while clip.state() != PlayerState::Ended && start.elapsed() < Duration::from_secs(10) {
+                    pump(0.01);
+                }
+                assert_eq!(
+                    clip.state(),
+                    PlayerState::Ended,
+                    "{name} ({label}) ended: time {:.3}",
+                    clip.time()
+                );
+            }
+        }
+        let start = rune_core::time::now();
+        while decoded_audio_dirs() != before && start.elapsed() < Duration::from_secs(5) {
+            pump(0.02);
+        }
+        assert_eq!(decoded_audio_dirs(), before, "decoded temp WAV dirs removed after drop");
+    }
 }

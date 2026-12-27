@@ -1,5 +1,5 @@
-//! Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read: decoded in Rust
-//! via `rune-audio` to 16-bit PCM, streamed to a temporary WAV file that AVPlayer then plays.
+//! Ogg (Vorbis, Opus) and WebM/Matroska audio that AVFoundation or Media Foundation can't read:
+//! decoded in Rust via `rune-audio` to 16-bit PCM in a temporary WAV file the platform plays.
 //! Only the compressed clip is held in memory while it decodes.
 
 use crate::audio::clip::decode::{CodecChannelOrder, reorder_to_smpte};
@@ -625,7 +625,7 @@ fn create_wav_file(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     ))
 }
 
-/// A decoded clip on disk for AVPlayer, removed (along with its private directory) when dropped.
+/// A decoded clip on disk for the platform player, removed (with its private dir) when dropped.
 pub(super) struct Wav {
     path: PathBuf,
     _dir: PrivateDir,
