@@ -4,6 +4,7 @@ mod parse;
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,6 +13,8 @@ use crate::condition::Condition;
 use crate::condition::ConditionPool;
 use crate::error::HunspellError;
 use crate::error::MAX_ARENA_BYTES;
+use crate::error::MAX_IGNORE_CHARS;
+use crate::error::MAX_TRY_CHARS;
 use crate::error::MAX_WORD_BYTES;
 use crate::flags::Flag;
 use crate::flags::FlagMode;
@@ -526,15 +529,57 @@ pub(crate) fn strip_ignored<'a>(word: &'a str, ignore: &[char]) -> Cow<'a, str> 
     Cow::Owned(word.chars().filter(|ch| !ignore.contains(ch)).collect())
 }
 
-/// Collects deduplicated Unicode scalars from an `IGNORE` directive token.
-pub(super) fn parse_ignore_chars(raw: &str) -> Box<[char]> {
-    let mut out = Vec::new();
+/// Deduplicates Unicode scalars from `raw` in first-seen order into `push`, returning
+/// [`HunspellError::LimitExceeded`] when more than `max_chars` distinct scalars appear.
+///
+/// ASCII scalars use an inline 128-bit bitmask (`O(1)`, zero heap allocation); non-ASCII scalars
+/// fall back to a temporary [`BTreeSet`] for worst-case `O(log K)` lookups.
+fn dedup_chars(
+    raw: &str,
+    max_chars: usize,
+    mut push: impl FnMut(char),
+) -> Result<(), HunspellError> {
+    let mut ascii_seen = [0u64; 2];
+    let mut non_ascii_seen: BTreeSet<char> = BTreeSet::new();
+    let mut count = 0usize;
     for ch in raw.chars() {
-        if !out.contains(&ch) {
-            out.push(ch);
+        let is_new = if ch.is_ascii() {
+            let b = ch as u8;
+            let word = &mut ascii_seen[(b >> 6) as usize];
+            let bit = 1u64 << (b & 63);
+            if (*word & bit) != 0 {
+                false
+            } else {
+                *word |= bit;
+                true
+            }
+        } else {
+            non_ascii_seen.insert(ch)
+        };
+        if is_new {
+            if count >= max_chars {
+                return Err(HunspellError::LimitExceeded);
+            }
+            count += 1;
+            push(ch);
         }
     }
-    out.into_boxed_slice()
+    Ok(())
+}
+
+/// Appends up to [`MAX_TRY_CHARS`] deduplicated Unicode scalars from a `TRY` directive token in
+/// first-seen order into `out`.
+pub(super) fn parse_try_chars(raw: &str, out: &mut String) -> Result<(), HunspellError> {
+    out.clear();
+    dedup_chars(raw, MAX_TRY_CHARS, |ch| out.push(ch))
+}
+
+/// Collects up to [`MAX_IGNORE_CHARS`] deduplicated Unicode scalars from an `IGNORE` directive
+/// token in first-seen order.
+pub(super) fn parse_ignore_chars(raw: &str) -> Result<Box<[char]>, HunspellError> {
+    let mut out = Vec::new();
+    dedup_chars(raw, MAX_IGNORE_CHARS, |ch| out.push(ch))?;
+    Ok(out.into_boxed_slice())
 }
 
 fn clean_span(
