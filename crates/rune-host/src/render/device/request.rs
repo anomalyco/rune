@@ -482,10 +482,9 @@ impl Gpu {
             required_features,
             required_limits,
             experimental_features,
-            // Defaults to `MemoryUsage` (4..8 MiB device, 4..4 MiB host blocks via `Manual`,
-            // tighter than wgpu's 8..64 MiB / 4..32 MiB preset and `Performance`'s 128..256 MiB /
-            // 64..128 MiB blocks). Callers can override at startup via `App::gpu_memory_policy`
-            // or `set_gpu_memory_policy`.
+            // Forwarded from `App::gpu_memory_policy` / `set_gpu_memory_policy` for descriptor
+            // compatibility; Rune's first-party DX12 and Vulkan backends currently ignore
+            // `memory_hints` and use fixed 4 MiB heaps/slabs (see `GpuMemoryPolicy`).
             memory_hints: crate::gpu::memory::wgpu_hints(),
             trace: Default::default(),
         }))
