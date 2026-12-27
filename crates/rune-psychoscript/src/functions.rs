@@ -128,6 +128,7 @@ impl Script {
         self.inner.dark.set(dark);
         self.inner
             .try_render_with_slice::<S>(Rc::from("fn"), dark, f, args)
+            .map(|opt| opt.map(|(el, _)| el))
     }
 
     /// Renders `f(view, ...args)` uncached with custom zero-copy JS argument construction.
@@ -141,6 +142,7 @@ impl Script {
         self.inner.dark.set(dark);
         self.inner
             .try_render_with_slice::<S>(Rc::from("fn"), dark, f, BuildArgs(build_args))
+            .map(|opt| opt.map(|(el, _)| el))
     }
 
     /// Builds Rune's standard error card (message, source snippet when located, and reload action)
@@ -294,7 +296,10 @@ impl Script {
     }
 }
 
-pub(crate) fn take_root_opt(ctx: &HostCtx<'_>, out: Val) -> Result<Option<El>, ScriptError> {
+pub(crate) fn take_root_opt(
+    ctx: &HostCtx<'_>,
+    out: Val,
+) -> Result<Option<(El, Option<u64>)>, ScriptError> {
     take_node_or_fragment_opt(ctx, out, "a render function")
         .map_err(|msg| ScriptError::new(ErrorKind::Runtime, msg))
 }

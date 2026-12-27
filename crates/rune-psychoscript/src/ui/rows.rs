@@ -9,10 +9,10 @@ use rune::{El, GrowthSpec, col};
 
 use super::props::{self, Atom, Props, Value};
 use super::view::{
-    MAX_LIST_VERSION_ITEMS, MemoKeyBuf, mix, mix_salt, prefixed_id, version_hash,
+    MAX_LIST_VERSION_ITEMS, MemoKeyBuf, mix, mix_salt, prefixed_id, prefixed_key, version_hash,
     version_hash_budget,
 };
-use super::{Callback, Event, top, wrap_handle};
+use super::{Callback, Event, StagedScrollKind, top, wrap_handle};
 use crate::script::Inner;
 
 const KEY_CACHE_CAP: usize = 65_536;
@@ -244,12 +244,29 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         env.list_seq.set(seq.wrapping_add(1));
         let key = key.unwrap_or_else(|| format!("{}:list:{seq}", env.surface));
 
-        // Handle optional 0-based `scrollToIndex` natively.
+        // Scope `scrollToIndex` deduplication by active memo (`view.Memo` / `ui.each`) or surface
+        // so sibling lists reusing a user key like `"list"` track independently.
+        let track_key = top(|f| {
+            let mut buf = if let Some(scope) = f.memo_scope.as_ref() {
+                let mut b = MemoKeyBuf::new();
+                b.push_str(scope.as_str());
+                b
+            } else {
+                prefixed_key(&env.surface, "", env.event_tag)
+            };
+            buf.push_str("\0");
+            buf.push_str(&key);
+            buf
+        })
+        .ok_or("ui nodes can only be built while rendering")?;
+
+        // Stage optional 0-based `scrollToIndex` natively; committed only if placed and built ok.
+        let mut staged_scroll = None;
         if let Some(script) = env.script.upgrade() {
             match scroll_to_index {
                 Some(Some(raw)) if raw >= 0 && count > 0 => {
                     let idx = usize::try_from(raw).unwrap_or(usize::MAX).min(count - 1);
-                    if script.should_scroll_to(&key, idx) {
+                    if script.should_scroll_to(track_key.as_str(), idx) {
                         let resolved_row_key = match row_key_val {
                             Some(f) => {
                                 match ctx.call_fn_val(f, Val::UNDEFINED, &[Val::from(idx)]) {
@@ -267,11 +284,24 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
                             }
                             None => idx.to_string(),
                         };
-                        script.queue_scroll_to(key.clone(), resolved_row_key, idx, !own);
+                        staged_scroll = Some(StagedScrollKind::Queue {
+                            id: script.alloc_scroll_to_id(),
+                            track_key: track_key.into_string(),
+                            list_key: key.clone(),
+                            row_key: resolved_row_key,
+                            idx,
+                            inline: !own,
+                        });
                     }
                 }
                 Some(_) | None => {
-                    script.clear_scroll_to(&key);
+                    if script.has_scroll_to(track_key.as_str())
+                        || top(|f| !f.staged_scrolls.is_empty()).unwrap_or(false)
+                    {
+                        staged_scroll = Some(StagedScrollKind::Clear {
+                            track_key: track_key.into_string(),
+                        });
+                    }
                 }
             }
         }
@@ -307,7 +337,7 @@ pub(crate) fn ui_virtual_list(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Re
         top(|frame| {
             p.finish(&mut list, &frame.env, false, None, frame.attach);
             let el = (frame.attach.rows)(list, spec);
-            frame.put(el)
+            frame.put_with_scroll_op(el, staged_scroll)
         })
         .ok_or("ui nodes can only be built while rendering")?
     })();
@@ -567,8 +597,14 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
                             .and_then(|vs| vs.get(i).copied())
                             .unwrap_or(rows.version);
                         let id = memo_id.as_str();
+                        let row_key = &id[rows.id.len() + 1..];
                         rune::memo::memo_with_hash(id, version, || {
-                            script.row::<S>(&rows, i).key(id)
+                            let (el, scroll_target) = script.row::<S>(&rows, i, id);
+                            // `virtual_rows` replaces the row root's key with `row_key`.
+                            if let Some(target_id) = scroll_target {
+                                script.rekey_scroll_to(target_id, row_key);
+                            }
+                            el.key(id)
                         })
                     })
                     .unwrap_or_else(rune::el)
