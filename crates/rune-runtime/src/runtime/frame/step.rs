@@ -75,6 +75,7 @@ impl RuntimeCore {
             .paint
             .take_cycle_check_clock()
             .unwrap_or_else(|| self.wall_clock().unwrap_or(self.clock + elapsed));
+        tx.clock = self.clock;
         if let Some(target_t) = check_t
             && self.time_scale > 0.0
         {

@@ -1,0 +1,1 @@
+- Runtime (`rune-runtime`): set `tx.clock = self.clock` in `frame_step` right after advancing the frame clock so `Tx::read_layout` and other read callbacks answered on the frame's `Tx` observe the frame's clock instead of `0.0` (#12017).

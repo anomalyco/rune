@@ -81,3 +81,31 @@ fn a_missing_key_reads_none() {
     assert_eq!(rt.state.layout, Some(None));
     assert_eq!(rt.state.presented, Some(None));
 }
+
+#[test]
+fn frame_answered_read_callbacks_see_the_frame_clock() {
+    #[derive(Default)]
+    struct State {
+        asked: f64,
+        layout_clock: Option<f64>,
+        presented_clock: Option<f64>,
+    }
+
+    fn box_view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("box").size(100.0, 20.0).on_press(|s: &mut State, tx: &mut crate::Tx| {
+            s.asked = tx.clock();
+            tx.read_layout("box", |s: &mut State, _, tx| s.layout_clock = Some(tx.clock()));
+            tx.read_presented("box", |s: &mut State, _, tx| s.presented_clock = Some(tx.clock()));
+        })
+    }
+
+    let mut rt = Runtime::new(State::default(), box_view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(60.0);
+    let (x, y) = rt.find("box").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.asked, 60.0);
+    assert_eq!(rt.state.layout_clock, Some(60.0));
+    assert_eq!(rt.state.presented_clock, Some(60.0));
+}
