@@ -2,7 +2,15 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { deflateSync } from 'node:zlib';
-import { chromiumArgs, inspectPngUniformity, assertRenderedPng } from './web-smoke.mjs';
+import {
+    SUPPORTED_WEB_ENGINES,
+    resolveWebEngine,
+    chromiumArgs,
+    launchConfig,
+    contextOptions,
+    inspectPngUniformity,
+    assertRenderedPng,
+} from './web-smoke.mjs';
 import { RUNE_CANVAS_SELECTOR } from './web-input-smoke.mjs';
 
 const CRC_TABLE = (() => {
@@ -212,6 +220,51 @@ test('inspectPngUniformity handles indexed, 1-bit, and 16-bit PNGs and rejects c
     });
 
     assert.throws(() => inspectPngUniformity(Buffer.from('not a png')));
+});
+
+test('resolveWebEngine accepts chromium, firefox, and webkit and rejects unknown engines', () => {
+    assert.deepEqual(SUPPORTED_WEB_ENGINES, ['chromium', 'firefox', 'webkit']);
+    assert.equal(resolveWebEngine(undefined), 'chromium');
+    assert.equal(resolveWebEngine(''), 'chromium');
+    assert.equal(resolveWebEngine('chromium'), 'chromium');
+    assert.equal(resolveWebEngine(' Firefox '), 'firefox');
+    assert.equal(resolveWebEngine('WEBKIT'), 'webkit');
+    assert.throws(() => resolveWebEngine('safari'), /unsupported WEB_ENGINE/);
+    assert.throws(() => resolveWebEngine('edge'), /unsupported WEB_ENGINE/);
+});
+
+test('launchConfig and contextOptions match Chromium, Firefox, and WebKit constraints', () => {
+    const env = {
+        CHROMIUM_PATH: '/opt/chromium',
+        FIREFOX_PATH: '/opt/firefox',
+        WEBKIT_PATH: '/opt/webkit',
+    };
+    assert.deepEqual(launchConfig('chromium', { platform: 'darwin', env }), {
+        headless: true,
+        executablePath: '/opt/chromium',
+        args: ['--enable-unsafe-webgpu', '--use-angle=metal'],
+    });
+    assert.deepEqual(launchConfig('firefox', { platform: 'linux', env }), {
+        headless: true,
+        executablePath: '/opt/firefox',
+    });
+    assert.deepEqual(launchConfig('webkit', { platform: 'darwin', env }), {
+        headless: true,
+        executablePath: '/opt/webkit',
+    });
+
+    const chromeCtx = contextOptions('chromium');
+    assert.equal(chromeCtx.isMobile, true);
+    assert.deepEqual(chromeCtx.permissions, ['clipboard-read', 'clipboard-write']);
+
+    const webkitCtx = contextOptions('webkit');
+    assert.equal(webkitCtx.isMobile, true);
+    assert.deepEqual(webkitCtx.permissions, []);
+
+    const firefoxCtx = contextOptions('firefox');
+    assert.equal('isMobile' in firefoxCtx, false, 'Playwright Firefox rejects isMobile');
+    assert.equal(firefoxCtx.hasTouch, true);
+    assert.deepEqual(firefoxCtx.permissions, []);
 });
 
 test('web smoke scripts select canvas[data-rune-canvas] instead of bare canvas', async () => {

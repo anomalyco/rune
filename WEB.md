@@ -147,9 +147,9 @@ validates and instantiates, and validate minimal probes for each required WebAss
   `#[wasm_bindgen(catch, suspending)]` import (via `js_sys::futures::jspi_block_on_promise`),
   causing `wasm-bindgen` to emit `new WebAssembly.Suspending(...)` in the generated JS glue and
   post-link `exnref` (`try_table`) instructions in the `.wasm` module (which are absent from the
-  pre-`wasm-bindgen` `target_features` custom section), so apps targeting browsers without JSPI or
-  `exnref` (such as Safari, Firefox, or Chromium < 137) must disable `jspi` with
-  `default-features = false` (see
+  pre-`wasm-bindgen` `target_features` custom section), so apps targeting older browsers without
+  JSPI or `exnref` (Chrome/Edge < 137, Firefox < 153, or Safari/iOS < 27) must disable
+  `jspi` with `default-features = false` (see
   [All browsers: `spawn_local` and `AppHandle::update`](#all-browsers-spawn_local-and-apphandleupdate)).
 - **Content Security Policy:** Sites serving a CSP header must include `script-src
   'wasm-unsafe-eval'`. If the browser blocks compiling the 8-byte probe, the check reports
@@ -929,10 +929,10 @@ cross-target example (`scripts/web-build.sh fetch --out target/web-fetch`); it s
 
 ### JSPI fibers: `rune::task` and `Latest`
 
-To share synchronous `Latest` or `rune::task::spawn` request code between native and
-Chromium-family browsers with WebAssembly JS Promise Integration (137+, `wasm-bindgen` 0.2.129),
-export a `#[wasm_bindgen(jspi)]` entry point and call `rune::task::start_runners()` before
-`app.run()`:
+To share synchronous `Latest` or `rune::task::spawn` request code between native and browsers
+with WebAssembly JS Promise Integration and `exnref` (Chrome/Edge 137+, Firefox 153+,
+Safari/iOS 27+; `wasm-bindgen` 0.2.129), export a `#[wasm_bindgen(jspi)]` entry point
+and call `rune::task::start_runners()` before `app.run()`:
 
 ```rust,ignore
 #[cfg(target_arch = "wasm32")]
@@ -950,9 +950,11 @@ pub fn start() {
 while that fiber waits. Without calling `start_runners()` (when task work runs on main-thread 8 ms
 timer slices instead of fibers) or outside task work (such as in `view`, handlers or `poll`),
 `can_wait()` returns `false` and `wait` returns `None`. Because `#[wasm_bindgen(jspi)]`, `wait`,
-and Rune's default `jspi` feature (on ordinary non-`atomics` wasm builds) require WebAssembly JSPI and `exnref` support in the browser,
-apps targeting all browsers must disable Rune's default `jspi` feature (`default-features = false`)
-in addition to skipping `#[wasm_bindgen(jspi)]` and `start_runners()`, and use the
+and Rune's default `jspi` feature (on ordinary non-`atomics` wasm builds) require WebAssembly JSPI
+and `exnref` support in the browser, apps targeting older browsers without JSPI or `exnref`
+(Chrome/Edge < 137, Firefox < 153, Safari/iOS < 27) must disable Rune's default `jspi`
+feature (`default-features = false`) in addition to skipping `#[wasm_bindgen(jspi)]` and
+`start_runners()`, and use the
 [`spawn_local` + `AppHandle::update`](#all-browsers-spawn_local-and-apphandleupdate) pattern above
 instead.
 
@@ -999,8 +1001,9 @@ node scripts/web-smoke.mjs target/web target/web-proof
 Tests of your own should locate the app with `canvas[data-rune-canvas]` (see
 [Two canvases while starting](#two-canvases-while-starting)).
 Install Playwright with its Chromium browser first. `PLAYWRIGHT_MODULE` and `CHROMIUM_PATH`
-can select an existing installation. `WEB_ENGINE=webkit` tries an installed Playwright WebKit
-and reports whether it has a WebGPU adapter. The proof checks GPU errors, idle rAF requests
+(or `FIREFOX_PATH` / `WEBKIT_PATH`) can select an existing installation. `WEB_ENGINE=firefox`
+and `WEB_ENGINE=webkit` try an installed Playwright Firefox or WebKit browser and report
+whether it has a WebGPU adapter and JSPI support. The proof checks GPU errors, idle rAF requests
 and submissions, touch
 focus and momentum, Unicode edits, a long sliding context, predictive replacement,
 composition, selection, paste, copied model text, link isolation, theme and viewport resize.

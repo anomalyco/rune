@@ -1,4 +1,4 @@
-// Functional browser proof for web-hello. Requires Playwright and its Chromium browser.
+// Functional browser proof for web-hello. Requires Playwright (Chromium by default; WEB_ENGINE=firefox|webkit optional).
 import assert from 'node:assert/strict';
 import { realpathSync } from 'node:fs';
 import { readFile, mkdir } from 'node:fs/promises';
@@ -20,11 +20,47 @@ const LINUX_WEBGPU_ARGS = [
     '--ignore-gpu-blocklist',
 ];
 
+export const SUPPORTED_WEB_ENGINES = Object.freeze(['chromium', 'firefox', 'webkit']);
+
+export function resolveWebEngine(raw = process.env.WEB_ENGINE) {
+    if (raw === undefined || raw === null || String(raw).trim() === '') return 'chromium';
+    const engine = String(raw).trim().toLowerCase();
+    if (!SUPPORTED_WEB_ENGINES.includes(engine)) {
+        throw new Error(`unsupported WEB_ENGINE: ${raw} (expected one of: ${SUPPORTED_WEB_ENGINES.join(', ')})`);
+    }
+    return engine;
+}
+
 export function chromiumArgs(platform = process.platform) {
     return [
         '--enable-unsafe-webgpu',
         ...(platform === 'darwin' ? ['--use-angle=metal'] : platform === 'linux' ? LINUX_WEBGPU_ARGS : []),
     ];
+}
+
+export function launchConfig(engine, { platform = process.platform, env = process.env } = {}) {
+    const resolved = resolveWebEngine(engine);
+    if (resolved === 'chromium') {
+        return { headless: true, executablePath: env.CHROMIUM_PATH, args: chromiumArgs(platform) };
+    }
+    if (resolved === 'firefox') {
+        return { headless: true, executablePath: env.FIREFOX_PATH };
+    }
+    return { headless: true, executablePath: env.WEBKIT_PATH };
+}
+
+export function contextOptions(engine) {
+    const resolved = resolveWebEngine(engine);
+    const options = {
+        viewport: { width: 390, height: 760 },
+        deviceScaleFactor: 3,
+        hasTouch: true,
+        permissions: resolved === 'chromium' ? ['clipboard-read', 'clipboard-write'] : [],
+        colorScheme: 'dark',
+    };
+    // Playwright Firefox rejects `isMobile: true`.
+    if (resolved !== 'firefox') options.isMobile = true;
+    return options;
 }
 
 function paethPredictor(a, b, c) {
@@ -177,8 +213,8 @@ export function assertRenderedPng(png, label = 'screenshot') {
 }
 
 async function main() {
-    const { chromium, webkit } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
-    const engine = process.env.WEB_ENGINE || 'chromium';
+    const { chromium, firefox, webkit } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
+    const engine = resolveWebEngine(process.env.WEB_ENGINE);
     const root = resolve(process.argv[2] || 'target/web');
     const output = resolve(process.argv[3] || 'target/web-proof');
     await mkdir(output, { recursive: true });
@@ -192,13 +228,11 @@ async function main() {
         } catch { response.writeHead(404).end(); }
     });
     await new Promise(done => server.listen(0, '127.0.0.1', done));
-    const browser = await (engine === 'webkit' ? webkit.launch({ headless: true }) :
-        chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH, args: chromiumArgs() }));
+    const launcher = { chromium, firefox, webkit }[engine];
+    const browser = await launcher.launch(launchConfig(engine));
     const errors = [];
     try {
-        const context = await browser.newContext({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 3,
-            hasTouch: true, isMobile: true,
-            permissions: engine === 'chromium' ? ['clipboard-read', 'clipboard-write'] : [], colorScheme: 'dark' });
+        const context = await browser.newContext(contextOptions(engine));
         const page = await context.newPage();
         page.on('pageerror', error => { errors.push(error.message); console.log(error.message); });
         page.on('console', message => { if (message.type() === 'error') { errors.push(message.text()); console.log(message.text()); } });
@@ -223,8 +257,9 @@ async function main() {
         }, process.platform === 'linux');
         const url = `http://127.0.0.1:${server.address().port}`;
         await page.goto(url);
-        if (engine === 'webkit' && !await page.evaluate(async () => !!(await navigator.gpu?.requestAdapter()))) {
-            console.log(JSON.stringify({ engine, available: false, reason: 'Headless WebKit has no WebGPU adapter' }));
+        const jspi = await page.evaluate(() => typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function');
+        if (engine !== 'chromium' && !await page.evaluate(async () => !!(await navigator.gpu?.requestAdapter()))) {
+            console.log(JSON.stringify({ engine, available: false, jspi, reason: `Headless ${engine === 'webkit' ? 'WebKit' : 'Firefox'} has no WebGPU adapter` }));
         } else {
         if (!process.env.WEB_INPUT_ONLY) {
         await page.waitForFunction(() => window.__proof?.submits > 0, { timeout: 30000 });
@@ -310,7 +345,7 @@ async function main() {
         const gpuErrors = await page.evaluate(() => window.__proof.gpuErrors);
         assert.deepEqual(gpuErrors, []);
         assert.deepEqual(errors.filter(e => !e.includes('404')), []);
-        console.log(JSON.stringify({ ok: true, engine, idleSubmits: 0, idleRafs: 0, dpr: 3, sizingPath: 'Safari fallback', checks: ['WebGPU render', 'idle', 'touch focus',
+        console.log(JSON.stringify({ ok: true, engine, jspi, idleSubmits: 0, idleRafs: 0, dpr: 3, sizingPath: 'Safari fallback', checks: ['WebGPU render', 'idle', 'touch focus',
             'touch momentum', 'Unicode input', 'send', 'clipboard copy', 'sliding context', 'predictive replacement',
             'composition', 'selection replacement', 'paste', 'noopener link', 'theme', 'resize'], gpuErrors }));
         }
@@ -339,7 +374,7 @@ async function main() {
         await page.waitForFunction(() => performance.getEntriesByType('resource').filter(e => /\/Inter-\w+\.ttf$/.test(e.name) && e.responseEnd > 0).length === 3);
         assert.deepEqual(await page.evaluate(() => performance.getEntriesByType('resource')
             .filter(e => /\/Inter-\w+\.ttf$/.test(e.name)).map(e => e.responseStatus ?? 200)), [200, 200, 200]);
-        console.log(JSON.stringify({ ok: true, checks: ['image bytes', 'image cursor', 'full Inter faces'] }));
+        console.log(JSON.stringify({ ok: true, engine, jspi, checks: ['image bytes', 'image cursor', 'full Inter faces'] }));
         assert.deepEqual(await page.evaluate(() => window.__proof.gpuErrors), []);
         assert.deepEqual(errors.filter(e => !e.includes('404')), []);
         if (engine === 'chromium') { await clockSmoke(browser, url); await cpuClickClockSmoke(browser, url); console.log(JSON.stringify({ ok: true, checks: ['page clock', 'cpu click page clock'] })); }
