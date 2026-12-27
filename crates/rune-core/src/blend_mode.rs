@@ -92,6 +92,16 @@ pub enum BlendMode {
     /// Component-wise premultiplied modulate (`S * D` on colour and alpha), matching Skia's
     /// `kModulate`.
     Modulate = 17,
+    /// W3C premultiplied difference (`S + D - 2 * min(S * Da, D * Sa)` on colour, source-over on
+    /// alpha), matching CSS `mix-blend-mode: difference` and Skia/Flutter `BlendMode.difference`.
+    ///
+    /// Exact on `cpu_boot` and on splittable, untransformed, unfiltered plain GPU layers (via a
+    /// bounded backdrop copy and lazily compiled runtime WGSL shader). When a GPU pass cannot be
+    /// split (such as a caller-borrowed render pass), runtime WGSL compilation is unavailable, or
+    /// the layer uses a specialized composite path (transformed, masked, filtered, motion-blurred,
+    /// or drop-shadowed), the GPU falls back to fixed-function exclusion (`S + D - 2 * S * D`),
+    /// which equals difference wherever either side is black or white.
+    Difference = 18,
 }
 
 const _: () = {
@@ -106,7 +116,7 @@ impl BlendMode {
     /// Alias for [`Self::PlusLighter`] (premultiplied additive blending).
     pub const ADD: Self = Self::PlusLighter;
     /// Total number of defined [`BlendMode`] variants.
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 19;
     /// All defined [`BlendMode`] variants in discriminant order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Normal,
@@ -127,6 +137,7 @@ impl BlendMode {
         Self::SrcOut,
         Self::DstAtop,
         Self::Modulate,
+        Self::Difference,
     ];
 
     /// Numeric discriminant (`0..Self::COUNT`).
@@ -157,6 +168,7 @@ impl BlendMode {
             15 => Some(Self::SrcOut),
             16 => Some(Self::DstAtop),
             17 => Some(Self::Modulate),
+            18 => Some(Self::Difference),
             _ => None,
         }
     }
@@ -165,6 +177,13 @@ impl BlendMode {
     #[inline]
     pub const fn is_normal(self) -> bool {
         matches!(self, Self::Normal)
+    }
+
+    /// Returns `true` when exact GPU compositing needs a copy of the backdrop behind the layer
+    /// (currently [`Self::Difference`]).
+    #[inline]
+    pub const fn reads_backdrop(self) -> bool {
+        matches!(self, Self::Difference)
     }
 
     /// Returns `true` when compositing a fully transparent source pixel (`[0, 0, 0, 0]`) always
@@ -211,6 +230,7 @@ impl BlendMode {
             Self::SrcOut => "src-out",
             Self::DstAtop => "dst-atop",
             Self::Modulate => "modulate",
+            Self::Difference => "difference",
         }
     }
 
@@ -276,6 +296,12 @@ impl BlendMode {
                 sa,
             ],
             Self::Modulate => [sr * dr, sg * dg, sb * db, sa * da],
+            Self::Difference => [
+                sr + dr - 2.0 * (sr * da).min(dr * sa),
+                sg + dg - 2.0 * (sg * da).min(dg * sa),
+                sb + db - 2.0 * (sb * da).min(db * sa),
+                sa + da * inv_sa,
+            ],
         }
     }
 
@@ -394,6 +420,13 @@ impl BlendMode {
                 for ch in 0..4 {
                     dst[ch] = quantize_u8(s[ch] * (d[ch] / 255.0));
                 }
+            }
+            Self::Difference => {
+                let sa_n = s[3] / 255.0;
+                for ch in 0..3 {
+                    dst[ch] = quantize_u8(s[ch] + d[ch] - 2.0 * (s[ch] * da_n).min(d[ch] * sa_n));
+                }
+                dst[3] = quantize_u8(s[3] + d[3] * inv_sa);
             }
         }
     }

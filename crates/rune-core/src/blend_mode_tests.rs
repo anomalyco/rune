@@ -88,6 +88,7 @@ fn premul_float_equations_match_exact_math_for_every_mode() {
     assert!(approx4(BlendMode::SrcOut.blend_premul_f32(s, d), [0.08, 0.04, 0.02, 0.10], 1e-6));
     assert!(approx4(BlendMode::DstAtop.blend_premul_f32(s, d), [0.18, 0.24, 0.32, 0.50], 1e-6));
     assert!(approx4(BlendMode::Modulate.blend_premul_f32(s, d), [0.08, 0.08, 0.06, 0.40], 1e-6));
+    assert!(approx4(BlendMode::Difference.blend_premul_f32(s, d), [0.40, 0.28, 0.54, 0.90], 1e-6));
 
     // Opaque Multiply and Screen match CSS sRGB channel formulas over opaque backdrop.
     let s_op = [0.6f32, 0.2, 0.8, 1.0];
@@ -108,6 +109,9 @@ fn premul_float_equations_match_exact_math_for_every_mode() {
     assert!(approx4(BlendMode::SrcOut.blend_premul_unorm(s_op, d_op), [0.0; 4], 1e-6));
     assert!(approx4(BlendMode::DstAtop.blend_premul_unorm(s_op, d_op), d_op, 1e-6));
     assert!(approx4(BlendMode::Modulate.blend_premul_unorm(s_op, d_op), [0.30, 0.10, 0.40, 1.0], 1e-6));
+    assert!(approx4(BlendMode::Difference.blend_premul_unorm(s_op, d_op), [0.10, 0.30, 0.30, 1.0], 1e-6));
+    assert!(BlendMode::Difference.reads_backdrop());
+    assert!(!BlendMode::Normal.reads_backdrop());
 
     // Semi-transparent gradient stop over solid white mask glyph: SrcIn produces exact src * mask.a
     // with zero white bleed (unlike SrcAtop), and DstIn masks a semi-transparent fill by glyph alpha.

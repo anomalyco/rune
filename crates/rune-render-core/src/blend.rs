@@ -163,6 +163,17 @@ pub fn blend_mode_state(mode: BlendMode) -> rune_gpu::BlendState {
                 operation: rune_gpu::BlendOperation::Add,
             },
         },
+        // Fixed-function exclusion fallback (`S + D - 2 * S * D`) used when a pass cannot split,
+        // runtime WGSL is unavailable, or a layer uses a specialized composite pipeline. Exact
+        // wherever either side is black or white; splittable plain layers use `layers::difference`.
+        BlendMode::Difference => rune_gpu::BlendState {
+            color: rune_gpu::BlendComponent {
+                src_factor: rune_gpu::BlendFactor::OneMinusDst,
+                dst_factor: rune_gpu::BlendFactor::OneMinusSrc,
+                operation: rune_gpu::BlendOperation::Add,
+            },
+            alpha: PREMUL_ALPHA_OVER,
+        },
     }
 }
 

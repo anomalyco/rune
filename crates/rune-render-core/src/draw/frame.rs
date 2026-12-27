@@ -344,7 +344,7 @@ impl Renderer {
             multiview_mask: None,
         });
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
-        if !blurs {
+        if !blurs && !self.backdrop_used {
             self.validate_layer_range(&range);
             let mut active = ActivePass::borrowed(&mut pass)
                 .with_opaque(load_is_opaque(&load))
@@ -359,8 +359,8 @@ impl Renderer {
         }
         // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
         let pass = pass.forget_lifetime();
-        let root_clear_bits = allow_cached_blur.then(|| self.root_pass_clear_bits(view, &load, &raw_range, unscaled)).flatten();
-        let cached_blur_epoch = allow_cached_blur.then(|| self.whole_pass_cached_blur_epoch(view, self.format, &load, &raw_range, unscaled)).flatten();
+        let root_clear_bits = (blurs && allow_cached_blur).then(|| self.root_pass_clear_bits(view, &load, &raw_range, unscaled)).flatten();
+        let cached_blur_epoch = (blurs && allow_cached_blur).then(|| self.whole_pass_cached_blur_epoch(view, self.format, &load, &raw_range, unscaled)).flatten();
         let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
             .with_opaque(load_is_opaque(&load))
             .with_unscaled_viewport(unscaled)

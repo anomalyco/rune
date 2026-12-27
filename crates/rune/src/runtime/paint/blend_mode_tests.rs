@@ -189,6 +189,21 @@ fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
             rune_gpu::BlendFactor::SrcAlpha,
             "{mode:?} alpha must use premultiplied One, not BlendComponent::OVER"
         );
+        if mode.reads_backdrop() {
+            // Fixed-function fallback is exclusion (S + D - 2*S*D), exact on black/white endpoints.
+            for &(src, dst) in &[
+                ([1.0, 1.0, 1.0, 1.0], [0.2, 0.5, 0.8, 1.0]),
+                ([0.0, 0.0, 0.0, 1.0], [0.2, 0.5, 0.8, 1.0]),
+                ([0.3, 0.6, 0.9, 1.0], [1.0, 1.0, 1.0, 1.0]),
+            ] {
+                let gpu_eval = eval_wgpu_blend_state(state, src, dst);
+                let cpu_eval = mode.blend_premul_f32(src, dst);
+                for ch in 0..4 {
+                    assert!((gpu_eval[ch] - cpu_eval[ch]).abs() <= 1e-6, "{mode:?} fallback ch={ch}");
+                }
+            }
+            continue;
+        }
         for &(src, dst) in test_pairs {
             let gpu_eval = eval_wgpu_blend_state(state, src, dst);
             let cpu_eval = mode.blend_premul_f32(src, dst);

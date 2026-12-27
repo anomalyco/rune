@@ -34,7 +34,12 @@ impl El {
             }
             return self;
         }
-        rune_core::render_used::mark_layer_isolation(); self.vis.cold_mut().blend_mode = mode;
+        if mode.reads_backdrop() {
+            rune_core::render_used::mark_layer_effects();
+        } else {
+            rune_core::render_used::mark_layer_isolation();
+        }
+        self.vis.cold_mut().blend_mode = mode;
         self
     }
 }
