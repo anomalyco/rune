@@ -31,11 +31,19 @@ use crate::el::Cursor;
     /// The scale an image cursor was last made at: a window moving to a display with another
     /// scale makes it again.
     scale: f32,
+    /// Whether Rune itself called `-[NSWindow disableCursorRects]` for a `Cursor::Image`.
+    #[cfg(target_os = "macos")]
+    cursor_rects_disabled: bool,
 }
 
 impl OsCursor {
     #[doc(hidden)] pub fn new() -> Self {
-        OsCursor { applied: (false, Cursor::Default), scale: 0.0 }
+        OsCursor {
+            applied: (false, Cursor::Default),
+            scale: 0.0,
+            #[cfg(target_os = "macos")]
+            cursor_rects_disabled: false,
+        }
     }
 
     /// Applies `want` while the host is `active` (the pointer is over its window or its hit
@@ -50,7 +58,13 @@ impl OsCursor {
             return;
         };
         #[cfg(target_os = "macos")]
-        let Some(next) = crate::platform::macos::cursor::window_cursor(window, next) else { return };
+        let Some(next) = crate::platform::macos::cursor::window_cursor(
+            window,
+            next,
+            &mut self.cursor_rects_disabled,
+        ) else {
+            return;
+        };
         #[cfg(target_arch = "wasm32")]
         {
             images::forget(window);
@@ -139,6 +153,43 @@ fn os_image(c: Cursor) -> Option<crate::cursor::CursorImage> {
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub fn holds_image(applied: (bool, Cursor)) -> bool {
     matches!(applied, (true, Cursor::Image(_)))
+}
+
+/// AppKit cursor-rect transition for a window's [`OsCursor`].
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum CursorRectsAction {
+    /// Leave the window's cursor rects untouched.
+    Keep,
+    /// Disable cursor rects because Rune is installing a custom image cursor.
+    Disable,
+    /// Re-enable and invalidate cursor rects that Rune previously disabled.
+    Restore,
+}
+
+/// Tracks whether Rune itself disabled a window's AppKit cursor rects for a `Cursor::Image`, so
+/// leaving an image cursor or switching standard cursors never overrides an app's own
+/// `-[NSWindow disableCursorRects]`.
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn step_cursor_rects(
+    disabled_by_rune: &mut bool,
+    wants_image: bool,
+    currently_enabled: bool,
+) -> CursorRectsAction {
+    if wants_image {
+        if currently_enabled {
+            *disabled_by_rune = true;
+            CursorRectsAction::Disable
+        } else {
+            CursorRectsAction::Keep
+        }
+    } else if std::mem::take(disabled_by_rune) && !currently_enabled {
+        CursorRectsAction::Restore
+    } else {
+        CursorRectsAction::Keep
+    }
 }
 
 /// Pixels per point in the OS cursors made for `window`.

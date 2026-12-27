@@ -155,6 +155,7 @@ impl Host {
                             ordered_in |= !self.life.shown() || !w.is_visible_native();
                             restored_hidden |= w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk;
                         }
+                        self.sync_macos_panel_input();
                     }
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

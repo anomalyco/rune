@@ -455,6 +455,16 @@ impl Host {
         );
     }
 
+    /// Keeps an adopted macOS non-activating panel's `PointerState` input mode aligned with the
+    /// window's current hit-test state so `Panel::show` does not undo `click_through(true)`.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn sync_macos_panel_input(&self) {
+        let Some(panel) = self.win.as_ref().and_then(|w| w.native.panel.as_ref()) else { return };
+        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
+        let hittest = self.native_handle.accepts_pointer_hittest_now(click_through);
+        panel.set_input(crate::window::spec::options::adopted_panel_input(hittest));
+    }
+
     #[doc(hidden)] pub fn set_click_through(&mut self, click_through: bool) {
         let Some(w) = &self.win else {
             self.options.click_through = self.native_handle.resolve_click_through(click_through);
@@ -467,6 +477,8 @@ impl Host {
                 self.report_click_through_unavailable(&error);
             }
         }
+        #[cfg(target_os = "macos")]
+        self.sync_macos_panel_input();
     }
 
     #[doc(hidden)] pub fn set_collection_behavior(&mut self, behavior: Option<usize>) {

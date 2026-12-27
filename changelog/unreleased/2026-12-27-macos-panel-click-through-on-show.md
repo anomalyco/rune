@@ -1,0 +1,1 @@
+- **macOS: keep `click_through(true)` on `nonactivating_panel` windows across show/hide (#12864).** Seed `Panel::adopt_window` from the window's resolved `click_through` state and sync the adopted panel's `OverlayInput` with live hit-test state on `set_click_through` and before every show.

@@ -276,6 +276,8 @@ impl Host {
     #[inline]
     #[doc(hidden)] pub fn inspect_show_and_focus(&mut self, event_loop: &ActiveEventLoop) {
         self.native_handle.clear_vanish_snapshot();
+        #[cfg(target_os = "macos")]
+        self.sync_macos_panel_input();
         if let Some(w) = &mut self.win {
             w.show(true);
         }

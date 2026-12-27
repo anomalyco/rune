@@ -238,9 +238,11 @@ impl Host {
         {
             mac_opts.restorable_state = initial_restorable_state;
         }
+        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
+        self.options.click_through = click_through;
         #[cfg(target_os = "macos")]
         let mut panel = if mac_opts.nonactivating_panel {
-            Some(crate::platform::macos::Panel::adopt_window(&window, size, &mac_opts, self.wide_color).ok_or("could not create nonactivating panel")?)
+            Some(crate::platform::macos::Panel::adopt_window(&window, size, &mac_opts, self.wide_color, click_through).ok_or("could not create nonactivating panel")?)
         } else { None };
         #[cfg(target_os = "macos")]
         if let Some(panel) = &panel {
@@ -253,8 +255,6 @@ impl Host {
             }
             crate::platform::macos::configure_window(&window, &mac_opts, self.wide_color);
         }
-        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
-        self.options.click_through = click_through;
         let mut applied_click_through = false;
         if click_through {
             match window.set_cursor_hittest(false) {
@@ -784,6 +784,8 @@ impl Host {
         self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
+        #[cfg(target_os = "macos")]
+        if visible { self.sync_macos_panel_input(); }
         #[cfg(target_os = "macos")]
         if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
         if !self.announce_created(true) {

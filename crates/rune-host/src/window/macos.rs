@@ -273,6 +273,7 @@ mod live {
             self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
+            if visible { self.sync_macos_panel_input(); }
             if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
             if !self.announce_created(false) {
                 self.finish_macos_post_frame_setup();
