@@ -409,7 +409,7 @@ fn icon_inst_mode(
 #[inline]
 fn scale_premul_brightness(c: &mut [f32; 4], brightness: f32, srgb: bool) {
     let a = c[3];
-    if a <= 1e-6 {
+    if !a.is_finite() || a <= 1e-6 || !brightness.is_finite() {
         return;
     }
     if brightness <= 0.0 {
@@ -565,5 +565,29 @@ fn map_instance_colors(instances: &mut [Instance], mut f: impl FnMut(&mut [f32; 
         uv: [0.0; 4],
         clip,
         fade: crate::render::pack_fade(fade, clip, clip),
+    }
+}
+
+#[cfg(test)]
+mod brightness_tests {
+    use super::scale_premul_brightness;
+
+    #[test]
+    fn scale_premul_brightness_ignores_non_finite_alpha_and_brightness() {
+        for srgb in [true, false] {
+            for a in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
+                let mut c = [0.5, 0.25, 0.1, a];
+                scale_premul_brightness(&mut c, 1.5, srgb);
+                assert_eq!(c[0..3], [0.5, 0.25, 0.1]);
+            }
+            for b in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut c = [0.5, 0.25, 0.1, 0.8];
+                scale_premul_brightness(&mut c, b, srgb);
+                assert_eq!(c, [0.5, 0.25, 0.1, 0.8]);
+            }
+        }
+        let mut ok = [0.5, 0.2, 0.0, 0.8];
+        scale_premul_brightness(&mut ok, 2.0, true);
+        assert_eq!(ok, [0.8, 0.4, 0.0, 0.8]);
     }
 }
