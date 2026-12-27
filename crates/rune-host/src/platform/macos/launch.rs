@@ -277,14 +277,29 @@ fn is_main_thread() -> bool {
 /// registered default: the user's own setting and that argument still win.
 /// `RUNE_APPKIT_RESTORES` keeps AppKit's order.
 #[doc(hidden)] pub fn ignore_saved_windows() {
+    if !ignores_saved_windows() { return; }
+    register_bool_default(IGNORE_SAVED_WINDOWS, true);
+}
+
+/// As the event loop starts, before `NSApplication.shared`. In apps built with the macOS 26 SDK or
+/// later, AppKit's update cycle holds input events until once per refresh of the main display and
+/// caps main-thread `CADisplayLink` callbacks to that same rate, so a window on a 120 Hz screen
+/// animates at 60 Hz when a 60 Hz external display is the main display. Registering
+/// `NSApplicationUpdateCycleEnabled` as `false` delivers events at once and lets each screen's
+/// display link tick at its own rate. Because it is a registered default, a user's or app's own
+/// setting (or `-NSApplicationUpdateCycleEnabled YES`) still wins.
+#[doc(hidden)] pub fn take_events_at_once() {
+    register_bool_default(UPDATE_CYCLE_ENABLED, false);
+}
+
+fn register_bool_default(name: &str, value: bool) {
     use rune_objc::foundation::{NSDictionary, NSNumber, NSUserDefaults};
     use rune_objc::{NSString, autoreleasepool};
-    if !ignores_saved_windows() { return; }
     autoreleasepool(|| {
-        let key = NSString::from_str(IGNORE_SAVED_WINDOWS);
-        let yes = NSNumber::new_bool(true);
-        // SAFETY: `key` is a non-null `NSString *` and `yes` is a non-null `NSNumber *`.
-        let values = unsafe { NSDictionary::from_pairs(&[key.as_objc_ptr()], &[yes.as_objc_ptr().cast_const()]) };
+        let key = NSString::from_str(name);
+        let val = NSNumber::new_bool(value);
+        // SAFETY: `key` is a non-null `NSString *` and `val` is a non-null `NSNumber *`.
+        let values = unsafe { NSDictionary::from_pairs(&[key.as_objc_ptr()], &[val.as_objc_ptr().cast_const()]) };
         // SAFETY: `registerDefaults:` wants a property-list dictionary: its one key is an
         // `NSString` and its one value an `NSNumber` (a Boolean), both property-list types. A
         // registered default is not written to the user's preferences.
@@ -300,6 +315,10 @@ fn is_main_thread() -> bool {
 
 /// The default AppKit reads before it looks for saved window state.
 #[doc(hidden)] pub const IGNORE_SAVED_WINDOWS: &str = "ApplePersistenceIgnoreState";
+
+/// The default AppKit reads to decide whether to batch events and main-thread display links onto
+/// the main display's update cycle.
+#[doc(hidden)] pub const UPDATE_CYCLE_ENABLED: &str = "NSApplicationUpdateCycleEnabled";
 
 fn perf_probe_cached() -> bool {
     *PERF_PROBE.get_or_init(|| perf_probe_enabled(rune_core::env::var("RUNE_PERF").as_deref()))
