@@ -250,8 +250,36 @@ impl RuntimeCore {
             if !touch { self.cancel_gesture_arena(); }
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
-            if self.tree.node(i).handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
-                self.frame.queue.push_press(Action::Dismiss(self.tree.node(i).path.to_string()), activation);
+            if let Some(m) = self.tree.node(i).handlers.modal.as_ref()
+                && m.outside
+                && m.dismiss.is_some()
+            {
+                let modal = self.tree.node(i).path.to_string();
+                let repost = m.primary_repost;
+                let outer = if repost { self.outer_modal_path(i) } else { None };
+                let anchor = if repost {
+                    self.tree.node(i).above.as_ref().filter(|a| !a.backdrop && !a.key.is_empty()).and_then(|a| {
+                        crate::runtime::anchor::scope_index_live_in_tree(&self.tree, None, i, a, |j| {
+                            self.subtree_exiting(j) || self.subtree_unmounted(j)
+                        })
+                    }).map(|j| self.tree.node(j).path.to_string())
+                } else {
+                    None
+                };
+                self.frame.queue.push_press(Action::Dismiss(modal.clone()), activation);
+                if repost {
+                    self.frame.queue.push_press(
+                        Action::PrimaryRepost(Box::new(crate::runtime::input::action::PrimaryRepost {
+                            modal,
+                            outer,
+                            anchor,
+                            down: (x, y),
+                            up: None,
+                            touch,
+                        })),
+                        activation,
+                    );
+                }
             }
             if can_catch_scroll_drag {
                 self.interrupt_scroll_coast(None);
@@ -457,6 +485,43 @@ impl RuntimeCore {
         true
     }
 
+    /// Replays an outside primary press (`El::modal_primary_repost`) after `Action::Dismiss`
+    /// commits so `ModalScope` and hit-testing reflect the post-dismiss tree.
+    #[doc(hidden)] pub fn run_primary_repost(
+        &mut self,
+        app: &mut dyn AppDriver,
+        repost: crate::runtime::input::action::PrimaryRepost,
+    ) -> bool {
+        let crate::runtime::input::action::PrimaryRepost { modal, outer, anchor, down, up, touch } = repost;
+        if !self.repost_allowed(&modal, outer.as_deref()) {
+            return false;
+        }
+        if !self.tree.built {
+            self.scene.present();
+            self.begin_exit_mask();
+            self.build();
+            self.end_exit_mask();
+        }
+        if let Some(anchor_path) = anchor.as_deref()
+            && let Some(anchor_idx) = self.tree.find_path(anchor_path, |j| !self.subtree_exiting(j) && !self.subtree_unmounted(j))
+            && let Some(hit) = self.top_hit(down.0, down.1)
+            && (hit == anchor_idx || self.node_holds(anchor_idx, hit))
+        {
+            return false;
+        }
+        // Keep the primary button marked down so the replayed press does not emit a second
+        // `on_any_press` for the same physical gesture.
+        self.pointer.note_primary_down(touch);
+        let reached = self.press_down(app, down.0, down.1, touch);
+        if let Some((ux, uy)) = up {
+            self.pointer_up_inner(app, ux, uy);
+            if touch {
+                self.pointer.note_primary_up(true);
+            }
+        }
+        reached
+    }
+
     #[doc(hidden)] pub fn pointer_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.observe_pointer_up(x, y, true, None, false, |rt| rt.pointer_up_inner(app, x, y));
     }
@@ -469,6 +534,10 @@ impl RuntimeCore {
         }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_primary_up(self.pointer.touch.in_touch);
+        if self.frame.queue.attach_primary_repost_up((x, y)) {
+            self.pointer.pos = Some((x, y));
+            return;
+        }
         if !self.pointer.is_touch_input() && self.pointer.gesture_arena.has_mouse_contact() {
             let left = self.pointer.left();
             let now = self.input_clock();

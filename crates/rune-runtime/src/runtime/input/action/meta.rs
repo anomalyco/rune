@@ -141,6 +141,7 @@ use super::*;
             "a focus change"
         }
         Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
+        Action::PrimaryRepost(_) => "a modal's primary repost",
         Action::SecondaryRepost { .. } => "a modal's secondary repost",
         Action::AtBottom(..) => "on_at_bottom",
         Action::ScrollSnap(..) => "on_scroll_snap",

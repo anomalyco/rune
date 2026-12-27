@@ -96,6 +96,9 @@ use queue::{handler_name_for, stall_path};
     /// whether any mouse button was held.
     TextHoverOffset(types::NodePath, Option<usize>, bool),
     SecondaryPress(String, PointerEvent, u32),
+    /// An outside primary press that dismissed a modal with `El::modal_primary_repost(true)` and
+    /// waits for dismissal to commit and rebuild hit-testing before replaying to what lies beneath.
+    PrimaryRepost(Box<PrimaryRepost>),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
     SecondaryRepost {
@@ -210,6 +213,16 @@ use queue::{handler_name_for, stall_path};
     HostBlur(Option<crate::FocusExit>),
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::runtime::semantic::A11yAct),
+}
+
+/// Boxed payload for [`Action::PrimaryRepost`].
+#[doc(hidden)] pub struct PrimaryRepost {
+    #[doc(hidden)] pub modal: String,
+    #[doc(hidden)] pub outer: Option<String>,
+    #[doc(hidden)] pub anchor: Option<String>,
+    #[doc(hidden)] pub down: (f32, f32),
+    #[doc(hidden)] pub up: Option<(f32, f32)>,
+    #[doc(hidden)] pub touch: bool,
 }
 
 /// Boxed payload for [`Action::SecondaryRepost`].

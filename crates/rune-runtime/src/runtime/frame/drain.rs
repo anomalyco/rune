@@ -267,7 +267,7 @@ impl RuntimeCore {
                 Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..)
                     | Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. }
                     | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) | Action::Paste(..)
-                    | Action::Files(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_)
+                    | Action::Files(_) | Action::PrimaryRepost(_) | Action::SecondaryRepost { .. } | Action::WheelRepost(_)
             );
             if routed { self.latch_routed_action(app, ctx.tx); }
             let retained_routed = routed && self.commit.retained.prune_and_has_live();
@@ -341,10 +341,16 @@ impl RuntimeCore {
                 let burst_res: Result<(ActionResult, TextActionKind, bool), Action> = Err(action);
                 let (res, input, text_kind) = match burst_res {
                     Ok((res, last_kind, burst_input)) => (res, burst_input, last_kind),
-                    Err(action) => (
-                        self.run_action(app, action, press_activation, mods_snapshot, ctx.tx),
-                        input, text_kind,
-                    ),
+                    Err(action) => {
+                        let is_primary_repost = matches!(action, Action::PrimaryRepost(_));
+                        let res = self.run_action(app, action, press_activation, mods_snapshot, ctx.tx);
+                        if is_primary_repost && !self.frame.queue.is_empty() {
+                            for item in std::mem::take(&mut self.frame.queue).into_deque().into_iter().rev() {
+                                pending_actions.push_front(item);
+                            }
+                        }
+                        (res, input, text_kind)
+                    }
                 };
                 self.record_action_result(res, input, true, ctx, #[cfg(debug_assertions)] checks);
                 ctx.deferred_text_edit = if text_kind == TextActionKind::None {

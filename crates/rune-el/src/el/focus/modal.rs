@@ -11,6 +11,7 @@ impl El {
         rune_core::render_used::mark_layer_isolation(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
+            primary_repost: false,
             secondary_repost: None,
             scope: None,
             accessories: Vec::new(),
@@ -204,6 +205,18 @@ impl El {
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         if let Some(m) = self.modal_mut() { m.wheel_outside = enabled; }
+        self
+    }
+    /// Whether a primary press outside this dismissible modal also reposts to what lies beneath
+    /// once the modal closes (`false` by default).
+    ///
+    /// Only applies when outside clicks can dismiss the modal ([`El::modal`] or [`El::modal_tx`]
+    /// with `click_outside == true`); ignored on [`El::modal_trap`], `click_outside == false`, and
+    /// non-modals. If the dismissal callback leaves the modal open or opens a different modal, the
+    /// reposted press is dropped. A press on the modal's own [`El::anchored`] target only
+    /// dismisses the modal so a toggle trigger does not close and immediately reopen it.
+    pub fn modal_primary_repost(mut self, repost: bool) -> Self {
+        if let Some(m) = self.modal_mut() { m.primary_repost = repost; }
         self
     }
     /// Override whether a secondary press (right-click) outside this dismissible modal reposts

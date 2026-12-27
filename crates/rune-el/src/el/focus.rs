@@ -213,6 +213,7 @@ impl crate::cold::Empty for FocusSpec {
     pub dismiss: Option<PressFn>,
     pub outside: bool,
     pub wheel_outside: bool,
+    pub primary_repost: bool,
     pub secondary_repost: Option<bool>,
     pub scope: Option<String>, pub accessories: Vec<String>,
 }

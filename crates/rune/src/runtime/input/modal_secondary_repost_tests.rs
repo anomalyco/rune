@@ -655,3 +655,69 @@ fn alertdialog_modal_with_direct_menu_child_is_not_classified_as_menu_modal() {
         .expect("missing alert node");
     assert!(!rt.core().is_menu_modal(alert));
 }
+
+#[test]
+fn modal_primary_repost_same_and_cross_frame_and_refuse_guard() {
+    struct S {
+        open: bool,
+        repost: bool,
+        refuse: bool,
+        closes: usize,
+        hits: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(400.0, 200.0).child(
+            el().key("btn")
+                .size(100.0, 60.0)
+                .on_press(|s: &mut S| s.hits += 1),
+        );
+        if s.open {
+            root = root.child(
+                el().key("pop")
+                    .absolute(200.0, 20.0)
+                    .size(120.0, 80.0)
+                    .modal(true, |s: &mut S| {
+                        s.closes += 1;
+                        if !s.refuse {
+                            s.open = false;
+                        }
+                    })
+                    .modal_primary_repost(s.repost),
+            );
+        }
+        root
+    }
+
+    // Default (false): outside press only dismisses.
+    let mut rt = Runtime::new(S { open: true, repost: false, refuse: false, closes: 0, hits: 0 }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.closes == 1 && rt.state.hits == 0);
+
+    // Same-frame click with repost(true): dismisses and presses button once.
+    rt.update(|s, _| { s.open = true; s.repost = true; });
+    rt.frame(0.016);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.closes == 2 && rt.state.hits == 1);
+
+    // Cross-frame click with repost(true): dismisses on down frame, presses on up frame.
+    rt.update(|s, _| { s.open = true; });
+    rt.frame(0.016);
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(0.016);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.closes == 3 && rt.state.hits == 2);
+
+    // Refused dismiss leaves modal open and drops the reposted press.
+    rt.update(|s, _| { s.open = true; s.refuse = true; });
+    rt.frame(0.016);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.closes == 4 && rt.state.hits == 2);
+}
