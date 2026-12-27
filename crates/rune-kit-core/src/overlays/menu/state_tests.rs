@@ -737,3 +737,27 @@ fn live_only_in_user_observers_does_not_suppress_menu_state_rebuilds() {
     assert!(!has_el(&rt, "live-menu"), "on_close_tx calling live_only must not skip unmount");
     assert_eq!(rt.state.closes, 1);
 }
+
+#[test]
+fn deep_menu_entry_drop_and_walkers_do_not_overflow_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let depth = 10_000usize;
+            let mut entry = MenuEntry::item(MenuItem::new("leaf").key("leaf"));
+            for _ in 0..depth {
+                entry = MenuEntry::item(
+                    MenuItem::new("sub").key("s").submenu(vec![entry], true),
+                );
+            }
+            let entries = vec![entry];
+            let mut closers = Vec::new();
+            super::wiring::open_submenus(&entries, &mut closers);
+            assert!(closers.is_empty());
+            let keys = super::state::open_menu_surface_keys("root", &entries);
+            assert_eq!(keys.len(), depth + 1);
+            drop(entries);
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

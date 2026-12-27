@@ -206,14 +206,19 @@ pub(super) fn close_other_submenus(
 
 /// Collects the closers of `entries`' open controlled submenus and of submenus open inside them.
 pub(super) fn open_submenus(entries: &[MenuEntry], out: &mut Vec<SetOpen>) {
-    for entry in entries {
+    let mut stack = vec![entries.iter()];
+    while let Some(iter) = stack.last_mut() {
+        let Some(entry) = iter.next() else {
+            stack.pop();
+            continue;
+        };
         if let MenuEntry::Item(item) = entry
             && let Some((sub, true)) = &item.sub
         {
             if let Some(toggle) = &item.sub_toggle {
                 out.push(toggle.clone());
             }
-            open_submenus(sub, out);
+            stack.push(sub.iter());
         }
     }
 }

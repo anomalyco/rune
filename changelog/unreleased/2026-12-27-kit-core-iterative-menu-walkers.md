@@ -1,0 +1,1 @@
+- **Kit core: make submenu walkers and `MenuItem` `Drop` iterative (#12130).** Implement explicit-stack `Drop` on `MenuItem` and convert `popup_menu::map_entries`, `menubar::native::map_entries`, `wiring::open_submenus`, `state::collect_surface_keys`, and `state::hydrate_entries` to iterative traversals so deeply nested submenus cannot overflow the stack.

@@ -469,3 +469,28 @@ impl MenuItem {
         u8::from(!check_leading && self.checked.is_some()) + u8::from(self.sub.is_some())
     }
 }
+
+impl Drop for MenuItem {
+    fn drop(&mut self) {
+        let Some((entries, _)) = self.sub.take() else {
+            return;
+        };
+        let mut stack = Vec::new();
+        for entry in entries {
+            if let MenuEntry::Item(mut item) = entry
+                && let Some((sub, _)) = item.sub.take()
+            {
+                stack.push(sub);
+            }
+        }
+        while let Some(entries) = stack.pop() {
+            for entry in entries {
+                if let MenuEntry::Item(mut item) = entry
+                    && let Some((sub, _)) = item.sub.take()
+                {
+                    stack.push(sub);
+                }
+            }
+        }
+    }
+}
