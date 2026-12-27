@@ -713,3 +713,47 @@ fn parse_xi_list_properties_valid_empty_and_truncated() {
     wr_u16(&mut overflow, 8, u16::MAX);
     assert_eq!(xinput::parse_xi_list_properties(&overflow), Err(ParseError::InsufficientData));
 }
+
+#[test]
+fn with_connect_lock_serializes_concurrent_callers_and_recovers_from_poison() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    const THREADS: usize = 8;
+    const ITERS: usize = 32;
+
+    let barrier = Barrier::new(THREADS);
+    let active = AtomicUsize::new(0);
+    let max_active = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..ITERS {
+                    let seen = super::with_connect_lock(|| {
+                        let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_active.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        cur
+                    });
+                    assert_eq!(seen, 1);
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    assert_eq!(max_active.load(Ordering::Acquire), 1);
+    assert_eq!(completed.load(Ordering::Relaxed), THREADS * ITERS);
+
+    let panicked: std::thread::Result<u32> = std::panic::catch_unwind(|| {
+        super::with_connect_lock(|| panic!("intentional panic to verify poison recovery"))
+    });
+    assert!(panicked.is_err());
+
+    let after_poison = super::with_connect_lock(|| 42u32);
+    assert_eq!(after_poison, 42);
+}

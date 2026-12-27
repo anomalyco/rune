@@ -9,6 +9,7 @@ use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Mutex, PoisonError};
 
 use self::ext_cache::ExtensionCache;
 
@@ -66,6 +67,21 @@ unsafe impl Send for XcbConn {}
 // SAFETY: See above.
 unsafe impl Sync for XcbConn {}
 
+/// Runs `f` while holding the process-wide X11 connection-open mutex.
+///
+/// `libxcb`'s `xcb_connect` (and `libX11`'s `XOpenDisplay`, which connects through `libxcb`)
+/// calls `libXau`'s `XauFileName` when `XAUTHORITY` is unset. `XauFileName` builds
+/// `$HOME/.Xauthority` in an unsynchronized static buffer, so concurrent calls can free and
+/// write the same allocation, corrupting the heap and aborting in `malloc`.
+///
+/// Callers opening a new X11 connection through `libxcb` or `libX11` must run the open call
+/// inside this helper. `f` must not re-enter `with_connect_lock` or call [`XcbConn::connect`].
+pub fn with_connect_lock<R>(f: impl FnOnce() -> R) -> R {
+    static CONNECT_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CONNECT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    f()
+}
+
 impl XcbConn {
     /// Connects to an X11 display (`None` uses `$DISPLAY`), returning `(conn, default_screen)`.
     pub fn connect(dpy_name: Option<&str>) -> Result<(Self, usize), ConnectError> {
@@ -76,8 +92,12 @@ impl XcbConn {
         };
         let mut screen: c_int = 0;
         let name_ptr = c_name.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-        // SAFETY: `name_ptr` is either NULL or valid NUL-terminated; `&mut screen` is writable.
-        let raw = unsafe { (lib.xcb_connect)(name_ptr, &mut screen) };
+        let raw = with_connect_lock(|| {
+            // SAFETY: `name_ptr` is either NULL or valid NUL-terminated; `&mut screen` is
+            // writable. `with_connect_lock` serializes `libXau`'s unsynchronized `XauFileName`
+            // static buffer across concurrent `xcb_connect` and `XOpenDisplay` calls.
+            unsafe { (lib.xcb_connect)(name_ptr, &mut screen) }
+        });
         let Some(ptr) = NonNull::new(raw) else {
             return Err(ConnectError::ConnectionFailed(-1));
         };
