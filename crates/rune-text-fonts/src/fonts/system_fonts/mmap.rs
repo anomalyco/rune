@@ -208,13 +208,22 @@ fn is_root_readonly_store_metadata(meta: &std::fs::Metadata) -> bool {
     is_root_readonly_store_meta(meta.uid(), meta.mode())
 }
 
-#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-fn is_immutable_unix_font(canonical: &Path, meta: &std::fs::Metadata) -> bool {
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32"))
+))]
+fn is_immutable_unix_font_meta(canonical: &Path, uid: u32, mode: u32) -> bool {
     match classify_unix_font_path(canonical) {
         Some(UnixFontPathKind::SystemDir) => true,
-        Some(UnixFontPathKind::PackageStore) => is_root_readonly_store_metadata(meta),
+        Some(UnixFontPathKind::PackageStore) => is_root_readonly_store_meta(uid, mode),
         None => false,
     }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+fn is_immutable_unix_font(canonical: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    is_immutable_unix_font_meta(canonical, meta.uid(), meta.mode())
 }
 
 /// Returns whether an already-canonicalized `canonical` path (no symlinks or `..`) lies inside an
