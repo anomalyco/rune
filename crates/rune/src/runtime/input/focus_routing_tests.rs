@@ -8,7 +8,7 @@ struct Keys {
 }
 
 #[derive(Default)]
-struct Menu { open: bool, checked: Option<usize>, picks: Vec<usize>, follows: bool, search: bool, field: crate::TextEdit }
+struct Menu { open: bool, checked: Option<usize>, picks: Vec<usize>, follows: bool, search: bool, field: crate::TextEdit, items: Option<&'static [&'static str]> }
 const ITEMS: [&str; 4] = ["Alpha", "Beta", "Bravo", "Charlie"];
 fn menu_view(s: &Menu, _: &mut Cx<Menu>) -> El {
     let mut root = col().key("root").size(300.0, 300.0)
@@ -21,7 +21,7 @@ fn menu_view(s: &Menu, _: &mut Cx<Menu>) -> El {
             .modal(true, |s: &mut Menu| s.open = false)
             .children(s.search.then(|| crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
                 .key("field").size(80.0, 20.0).on_edit(|s: &mut Menu| &mut s.field)))
-            .child(list.children(ITEMS.iter().enumerate().map(|(i, label)| {
+            .child(list.children(s.items.unwrap_or(&ITEMS).iter().enumerate().map(|(i, label)| {
                 el().key(*label).label(*label).size(80.0, 20.0).focusable(true)
                     .focus_selected(s.checked == Some(i)).focus_highlight(crate::Color::WHITE)
                     .on_press(move |s: &mut Menu| { s.picks.push(i); s.open = s.follows; })
@@ -85,6 +85,23 @@ fn type_select_matches_prefixes_and_cycles_a_repeated_letter() {
     press(&mut rt, Key::Text("b".into())); assert_eq!(focused(&rt), "Beta");
     press(&mut rt, Key::Enter);
     assert_eq!(rt.state.picks, [1]);
+    assert!(!rt.state.open);
+}
+
+#[test]
+fn type_select_includes_space_while_prefix_is_active() {
+    const OPTS: [&str; 3] = ["Pilates Basic", "Pilates Flow", "Pilates Sculpt"];
+    let mut rt = menu_runtime(Menu { open: true, items: Some(&OPTS), ..Default::default() });
+    for ch in "pilates sculpt".chars() {
+        press(&mut rt, Key::Text(ch.to_string()));
+    }
+    assert_eq!(focused(&rt), "Pilates Sculpt");
+    assert!(rt.state.open && rt.state.picks.is_empty(), "space inside active prefix must not choose");
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.open && rt.state.picks.is_empty(), "unmatched space inside active prefix must not choose");
+    rt.kbd.age_type_select(focus_machine::TYPE_SELECT_PAUSE + 0.1);
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.picks, [2], "space after pause chooses the highlighted option");
     assert!(!rt.state.open);
 }
 

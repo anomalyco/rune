@@ -593,9 +593,11 @@ impl RuntimeCore {
                         (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
                         (Some(pos), _) => (pos + 1) % items.len(),
                     })
-                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.node(g).role()) && !t.trim().is_empty() {
+                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.node(g).role()) && (!t.trim().is_empty() || (t == " " && self.kbd.type_select.is_active(self.now_clock()))) {
                     let now = self.now_clock();
-                    self.kbd.type_select(&self.tree, &items, pos, t, now)
+                    let hit = self.kbd.type_select(&self.tree, &items, pos, t, now);
+                    if hit.is_none() && t == " " { tx.local_only = true; return Local; }
+                    hit
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
