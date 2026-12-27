@@ -146,12 +146,10 @@ impl WheelEvent {
     /// A delta of (dx, dy) points. Hand it to [`crate::Runtime::wheel_event`] with
     /// [`WheelEvent::at`] in window points.
     pub fn new(dx: f32, dy: f32) -> Self { Self { dx, dy, ..Self::default() } }
-    /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
-    /// trackpad inertia, overriding timing-based momentum inference for both `true` and `false`.
+    /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), overriding timing inference.
     ///
     /// ```
     /// use rune::{GesturePhase, WheelEvent};
-    ///
     /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
     /// assert!(ev.momentum);
     /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
