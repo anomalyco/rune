@@ -14,7 +14,8 @@ use crate::El;
 fn text_extra_heap_bytes(ex: &crate::el::TextExtra) -> usize {
     let link_closures = usize::from(ex.on_link_hover.is_some())
         + usize::from(ex.on_link_focus.is_some())
-        + usize::from(ex.on_hover_offset.is_some());
+        + usize::from(ex.on_hover_offset.is_some())
+        + usize::from(ex.word_at.is_some());
     (2 * std::mem::size_of::<usize>())
         .saturating_add(ex.retained_bytes())
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))

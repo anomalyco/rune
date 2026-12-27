@@ -18,6 +18,37 @@
 /// The char boundary before byte `i` (a boundary) of `text`.
 fn prev_boundary(text: &str, i: usize) -> usize { floor_boundary(text, i.saturating_sub(1)) }
 
+/// Like [`unit_at`], consulting an optional per-element [`El::word_at`](crate::El::word_at) hook
+/// for [`Unit::Word`] before falling back to the built-in word boundary rule.
+#[doc(hidden)]
+pub fn unit_at_with(
+    text: &str,
+    i: usize,
+    unit: Unit,
+    word_at: Option<&dyn Fn(&str, usize) -> Option<std::ops::Range<usize>>>,
+) -> (usize, usize) {
+    if unit == Unit::Word && !text.is_empty() && let Some(f) = word_at {
+        let mut at = floor_boundary(text, i);
+        if at > 0 && at == text.len() {
+            at = prev_boundary(text, at);
+        }
+        if at > 0 && text[at..].starts_with(['\n', '\r']) && !text[..at].ends_with('\n') {
+            at = prev_boundary(text, at);
+            if text[at..].starts_with('\r') && at > 0 && !text[..at].ends_with('\n') {
+                at = prev_boundary(text, at);
+            }
+        }
+        if let Some(r) = f(text, at) {
+            let start = text.floor_char_boundary(r.start.min(text.len()));
+            let end = text.ceil_char_boundary(r.end.min(text.len()));
+            if start < end {
+                return (start, end);
+            }
+        }
+    }
+    unit_at(text, i, unit)
+}
+
 /// The range of `unit` at byte `i` of `text`: a word (or run of spaces or punctuation) by
 /// Unicode word boundaries, Chinese, Japanese, Thai, Lao, Khmer and Burmese words by ICU's
 /// dictionaries as a browser finds them, or a paragraph with its line break. Past the end of a
@@ -134,5 +165,50 @@ mod tests {
                 assert_eq!(unit_at(edge, i, Unit::Word), unwindowed_word_at(edge, i), "{edge:?}@{i}");
             }
         }
+    }
+
+    #[test]
+    fn unit_at_with_uses_custom_hook_and_falls_back() {
+        let ticket = |s: &str, at: usize| -> Option<std::ops::Range<usize>> {
+            let bytes = s.as_bytes();
+            let is_tok = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-';
+            if !bytes.get(at).copied().is_some_and(is_tok) {
+                return None;
+            }
+            let mut a = at;
+            while a > 0 && is_tok(bytes[a - 1]) {
+                a -= 1;
+            }
+            let mut b = at + 1;
+            while b < bytes.len() && is_tok(bytes[b]) {
+                b += 1;
+            }
+            let tok = &s[a..b];
+            let (prefix, num) = tok.split_once('-')?;
+            (!prefix.is_empty()
+                && prefix.bytes().all(|c| c.is_ascii_uppercase())
+                && !num.is_empty()
+                && num.bytes().all(|c| c.is_ascii_digit()))
+            .then_some(a..b)
+        };
+        let s = "Blocked on TLY-1432 well-known";
+        let hook: &dyn Fn(&str, usize) -> Option<std::ops::Range<usize>> = &ticket;
+        assert_eq!(unit_at_with(s, 11, Unit::Word, Some(hook)), (11, 19));
+        assert_eq!(unit_at_with(s, 14, Unit::Word, Some(hook)), (11, 19));
+        assert_eq!(unit_at_with(s, 17, Unit::Word, Some(hook)), (11, 19));
+        // Non-matching hyphenated prose still falls back to the built-in word rule.
+        assert_eq!(unit_at_with(s, 21, Unit::Word, Some(hook)), (20, 24));
+        // Paragraph (triple-click) ignores the hook.
+        assert_eq!(unit_at_with(s, 14, Unit::Paragraph, Some(hook)), (0, s.len()));
+        // Past-end and trailing newline step back into the final token.
+        let tail = "See TLY-9\n";
+        assert_eq!(unit_at_with(tail, tail.len(), Unit::Word, Some(hook)), (4, 9));
+        assert_eq!(unit_at_with(tail, 9, Unit::Word, Some(hook)), (4, 9));
+        // Empty or inverted ranges fall back; mid-codepoint ranges widen safely.
+        let empty = |_: &str, _: usize| Some(5..5);
+        assert_eq!(unit_at_with(s, 2, Unit::Word, Some(&empty)), unit_at(s, 2, Unit::Word));
+        let utf8 = "aébc";
+        let mid = |_: &str, _: usize| Some(2..2);
+        assert_eq!(unit_at_with(utf8, 1, Unit::Word, Some(&mid)), (1, 3));
     }
 }

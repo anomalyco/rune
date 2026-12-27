@@ -13,6 +13,24 @@ impl El {
         }
         self
     }
+    /// Overrides what counts as a word when double-clicking or word-dragging in
+    /// [`El::selectable`] text.
+    ///
+    /// Called with `(content, at)` where `at` is a UTF-8 character boundary in `content`
+    /// (stepped back from the end of `content` or a trailing line break, matching the built-in
+    /// word rule). Returning `Some(range)` selects `range` (clamped to `content.len()` and
+    /// widened to UTF-8 character boundaries; empty or inverted ranges fall back). Returning
+    /// `None` falls back to Rune's built-in Unicode word boundary rule. Triple-click and
+    /// non-text elements are unchanged.
+    pub fn word_at(
+        mut self,
+        f: impl Fn(&str, usize) -> Option<std::ops::Range<usize>> + 'static,
+    ) -> Self {
+        if let Some(t) = &mut self.text {
+            t.cold.word_at = Some(std::rc::Rc::new(f));
+        }
+        self
+    }
     /// Excludes authored UTF-8 byte `range` of a static [`text`](crate::text()), [`rich`], or
     /// [`positioned_text`](crate::positioned_text) element from assistive technology
     /// (`Role::TextRun` values and spoken text) while keeping its visual layout, selection,

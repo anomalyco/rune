@@ -255,6 +255,7 @@ pub struct Markdown {
     inline_text: Option<inline_text::InlineTextWire>,
     inline_text_key: Option<u64>,
     selectable: bool,
+    word_at: Option<LinkWire>,
     copy_source: bool,
     copy_html: bool,
     mono_tab_columns: std::num::NonZeroU8,
@@ -325,6 +326,7 @@ impl Markdown {
             && links::wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
             && links::wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
             && links::wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover)
+            && links::wire_memoable(self.word_at.as_ref(), None)
             && self.link_look.is_none()
             && (self.link_help.is_none() || self.link_keys.link_help.is_some())
             && self.link_ring.is_none()
@@ -443,7 +445,8 @@ impl Markdown {
             || self.on_link_secondary.is_some()
             || self.on_link_hover.is_some()
             || self.link_help.is_some()
-            || self.link_favicon.is_some();
+            || self.link_favicon.is_some()
+            || self.word_at.is_some();
         let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = self.dialect;
         let reveal_unit = match self.reveal_unit {
             rune::RevealUnit::Word => 0u32,
@@ -523,6 +526,7 @@ impl Markdown {
             );
             frame_keys.hash(&mut h);
             link_ident.hash(&mut h);
+            self.word_at.as_ref().map(|w| w.type_id).hash(&mut h);
             self.on_visible_blocks.as_ref().map(|w| (w.type_id, self.on_visible_blocks_key)).hash(&mut h);
         }
         h.finish128()
