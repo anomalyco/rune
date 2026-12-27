@@ -464,10 +464,10 @@ fn trim_uncopied_in_and_with_trailing_space_if_stay_on_utf8_char_boundaries() {
 
 #[test]
 fn select_text_span_restores_backward_and_cross_node_selections() {
-    let style = crate::TextStyle::new(14.0, 400.0);
     let mut rt = crate::Runtime::new(
         (),
-        move |_: &(), _| {
+        |_: &(), _| {
+            let style = crate::TextStyle::new(14.0, 400.0);
             crate::col()
                 .size(320.0, 160.0)
                 .child(
