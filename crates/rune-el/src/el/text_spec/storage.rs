@@ -48,8 +48,8 @@ use super::{LineFill, TextShadow, TextSpec, TextStroke};
     /// Set exclusively by [`TextSpec::conceal`] once `content` has been wiped and replaced with
     /// Rune's static bullet mask; cleared on any content replacement.
     #[doc(hidden)] pub secure_concealed: bool,
-    /// Preserves [`El::drag_selection`](crate::El::drag_selection)`(false)` when a read-only
-    /// selectable `text_input` is demoted to a selectable [`TextSpec`] leaf.
+    /// [`El::drag_selection`](crate::El::drag_selection)`(false)` on a read-only selectable
+    /// [`TextSpec`] (set directly or preserved when a read-only `text_input` is demoted).
     #[doc(hidden)] pub no_drag_selection: bool,
     /// Resolved non-secure content language stamped during flatten (`El::lang`).
     #[doc(hidden)] pub lang: Option<crate::text::Language>,
