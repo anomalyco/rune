@@ -304,3 +304,285 @@ fn _rune_first_vertex(@builtin(vertex_index) id: u32) -> @builtin(position) vec4
     assert_no_duplicate_registers(&ep_out.source);
     verify_hlsl_with_fxc("special_constants_ep_collision", &ep_out.source, &ep_out.entry_points);
 }
+
+fn hlsl_block<'a>(source: &'a str, marker: &str, end: char) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing `{marker}` in HLSL:\n{source}"));
+    let rest = &source[start..];
+    let stop = rest.find(end).unwrap_or(rest.len());
+    &rest[..stop]
+}
+
+fn assert_semantic_order(snippet: &str, semantics: &[&str]) {
+    let mut prev: Option<(usize, &str)> = None;
+    for &sem in semantics {
+        let pos = snippet
+            .find(sem)
+            .unwrap_or_else(|| panic!("missing `{sem}` in HLSL snippet:\n{snippet}"));
+        if let Some((prev_pos, prev_sem)) = prev {
+            assert!(
+                prev_pos < pos,
+                "expected `{prev_sem}` before `{sem}` in HLSL snippet:\n{snippet}"
+            );
+        }
+        prev = Some((pos, sem));
+    }
+}
+
+#[test]
+fn inter_stage_canonical_order_links_reordered_position_11851() {
+    let repro = r#"
+struct V { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return V(vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0), uv);
+}
+@fragment fn fs(@location(0) uv: vec2<f32>, @builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv, p.x * 0.001, 1.0);
+}
+"#;
+    let standalone = compile_to_hlsl(repro, &HlslOptions::default()).expect("standalone #11851");
+    assert_semantic_order(
+        hlsl_block(&standalone.source, "struct V {", '}'),
+        &["SV_Position;", "TEXCOORD0;"],
+    );
+    assert!(
+        standalone
+            .source
+            .contains("float4 fs(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {"),
+        "HLSL:\n{}",
+        standalone.source
+    );
+    verify_hlsl_with_fxc("issue_11851_standalone", &standalone.source, &standalone.entry_points);
+
+    let module = crate::parse_and_validate(repro).expect("validate #11851");
+    let vs_sig = super::vertex_output_signature(&module, "vs").expect("vs output signature");
+    let paired = compile_to_hlsl(
+        repro,
+        &HlslOptions {
+            entry_point: Some("fs".to_owned()),
+            vertex_outputs: Some(vs_sig),
+            ..Default::default()
+        },
+    )
+    .expect("paired #11851");
+    assert!(
+        paired
+            .source
+            .contains("float4 fs(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {"),
+        "HLSL:\n{}",
+        paired.source
+    );
+    verify_hlsl_with_fxc("issue_11851_paired", &paired.source, &paired.entry_points);
+
+    // Reversed inter-stage struct reorders fields canonically while preserving constructor
+    // argument order and leaving uniform, vertex-input, and fragment-output structs untouched.
+    let reversed = r#"
+struct Uniforms { second: vec4<f32>, first: vec4<f32> }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+struct VsIn { @builtin(vertex_index) vid: u32, @location(1) uv_in: vec2<f32>, @location(0) pos_in: vec2<f32> }
+struct VsOut { @location(1) col: vec3<f32>, @location(0) uv: vec2<f32>, @builtin(position) clip: vec4<f32> }
+struct FsOut { @builtin(frag_depth) depth: f32, @location(1) secondary: vec4<f32>, @location(0) primary: vec4<f32> }
+@vertex fn vs(i: VsIn) -> VsOut {
+    return VsOut(vec3<f32>(i.uv_in, u.second.x), i.uv_in, vec4<f32>(i.pos_in, f32(i.vid), 1.0) + u.first);
+}
+@fragment fn fs(
+    @location(0) uv: vec2<f32>,
+    @builtin(front_facing) ff: bool,
+    @location(1) col: vec3<f32>,
+    @builtin(position) p: vec4<f32>,
+) -> FsOut {
+    return FsOut(p.z, vec4<f32>(col, select(0.0, 1.0, ff)), vec4<f32>(uv, p.x, 1.0));
+}
+"#;
+    let out = compile_to_hlsl(reversed, &HlslOptions::default()).expect("reversed HLSL");
+    assert_semantic_order(
+        hlsl_block(&out.source, "struct VsOut {", '}'),
+        &["SV_Position;", "TEXCOORD0;", "TEXCOORD1;"],
+    );
+    assert!(
+        out.source.contains("VsOut _ctor_VsOut(float3 _a0, float2 _a1, float4 _a2)"),
+        "HLSL:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("    _r.col = _a0;\n    _r.uv = _a1;\n    _r.clip = _a2;\n"),
+        "HLSL:\n{}",
+        out.source
+    );
+    assert_semantic_order(
+        hlsl_block(&out.source, "struct VsIn {", '}'),
+        &["SV_VertexID;", "LOC1;", "LOC0;"],
+    );
+    assert_semantic_order(
+        hlsl_block(&out.source, "struct FsOut {", '}'),
+        &["SV_Depth;", "SV_Target1;", "SV_Target0;"],
+    );
+    assert_semantic_order(
+        hlsl_block(&out.source, "struct Uniforms {", '}'),
+        &["second;", "first;"],
+    );
+    assert_semantic_order(
+        hlsl_block(&out.source, "FsOut fs(", '{'),
+        &["SV_Position", "TEXCOORD0", "TEXCOORD1", "SV_IsFrontFace"],
+    );
+    verify_hlsl_with_fxc("issue_11851_reversed", &out.source, &out.entry_points);
+}
+
+#[test]
+fn paired_vertex_outputs_align_subset_and_sparse_fragment_inputs() {
+    let src = r#"
+const _rune_in_0: f32 = 1.0;
+
+struct V {
+    @location(1) @interpolate(flat) id: u32,
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+struct Partial {
+    @location(1) @interpolate(flat) id: u32,
+    @builtin(position) pos: vec4<f32>,
+}
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    return V(i, vec4<f32>(0.0, 0.0, 0.0, 1.0), vec2<f32>(0.5, 0.25));
+}
+
+@vertex fn vs_bare() -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment fn fs_pos(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return p;
+}
+
+@fragment fn fs_uv(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv, 0.0, 1.0);
+}
+
+@fragment fn fs_loc1(@location(1) @interpolate(flat) id: u32) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(id), 0.0, 0.0, 1.0);
+}
+
+@fragment fn fs_loc1_ff(
+    @builtin(front_facing) ff: bool,
+    @location(1) @interpolate(flat) id: u32,
+) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(id), select(0.0, 1.0, ff), 0.0, 1.0);
+}
+
+@fragment fn fs_ff(@builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
+    return vec4<f32>(select(0.0, 1.0, ff), 0.0, 0.0, 1.0);
+}
+
+@fragment fn fs_empty() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+
+@fragment fn fs_full(v: V) -> @location(0) vec4<f32> {
+    return vec4<f32>(v.uv, f32(v.id), v.pos.w);
+}
+
+@fragment fn fs_partial(p: Partial) -> @location(0) vec4<f32> {
+    return vec4<f32>(p.pos.xy, f32(p.id), _rune_in_0);
+}
+"#;
+    let module = crate::parse_and_validate(src).expect("validate paired module");
+    let vs_sig = super::vertex_output_signature(&module, "vs").expect("vs signature");
+    assert_eq!(vs_sig.len(), 3);
+    assert_eq!(
+        super::vertex_output_signature(&module, "vs_bare").expect("bare vs signature").len(),
+        1
+    );
+    assert!(super::vertex_output_signature(&module, "fs_pos").is_none());
+    assert!(super::vertex_output_signature(&module, "missing").is_none());
+
+    let cases = [
+        (
+            "fs_pos",
+            "float4 fs_pos(float4 p : SV_Position, float2 _rune_unused_0 : TEXCOORD0, nointerpolation uint _rune_unused_1 : TEXCOORD1) : SV_Target0 {",
+        ),
+        (
+            "fs_uv",
+            "float4 fs_uv(float4 _rune_unused_0 : SV_Position, float2 uv : TEXCOORD0, nointerpolation uint _rune_unused_1 : TEXCOORD1) : SV_Target0 {",
+        ),
+        (
+            "fs_loc1",
+            "float4 fs_loc1(float4 _rune_unused_0 : SV_Position, float2 _rune_unused_1 : TEXCOORD0, nointerpolation uint id : TEXCOORD1) : SV_Target0 {",
+        ),
+        (
+            "fs_loc1_ff",
+            "float4 fs_loc1_ff(float4 _rune_unused_0 : SV_Position, float2 _rune_unused_1 : TEXCOORD0, nointerpolation uint id : TEXCOORD1, bool ff : SV_IsFrontFace) : SV_Target0 {",
+        ),
+        (
+            "fs_ff",
+            "float4 fs_ff(float4 _rune_unused_0 : SV_Position, float2 _rune_unused_1 : TEXCOORD0, nointerpolation uint _rune_unused_2 : TEXCOORD1, bool ff : SV_IsFrontFace) : SV_Target0 {",
+        ),
+        ("fs_empty", "float4 fs_empty() : SV_Target0 {"),
+        ("fs_full", "float4 fs_full(V v) : SV_Target0 {"),
+    ];
+    for (ep, expected_sig) in cases {
+        let out = compile_to_hlsl(
+            src,
+            &HlslOptions {
+                entry_point: Some(ep.to_owned()),
+                vertex_outputs: Some(vs_sig.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{ep}: {e}"));
+        assert!(out.source.contains(expected_sig), "{ep} missing `{expected_sig}`:\n{}", out.source);
+        verify_hlsl_with_fxc(&format!("paired_{ep}"), &out.source, &out.entry_points);
+    }
+
+    let partial = compile_to_hlsl(
+        src,
+        &HlslOptions {
+            entry_point: Some("fs_partial".to_owned()),
+            vertex_outputs: Some(vs_sig),
+            ..Default::default()
+        },
+    )
+    .expect("fs_partial HLSL");
+    let sig = hlsl_block(&partial.source, "float4 fs_partial(", '{');
+    assert_semantic_order(sig, &["SV_Position", "TEXCOORD0", "TEXCOORD1"]);
+    assert!(!sig.contains("_rune_in_0"), "must avoid colliding with const _rune_in_0:\n{sig}");
+    for expected in [
+        "    Partial p = (Partial)0;",
+        "    p.id = _rune_in_1;",
+        "    p.pos = _rune_in_2;",
+    ] {
+        assert!(partial.source.contains(expected), "missing `{expected}`:\n{}", partial.source);
+    }
+    verify_hlsl_with_fxc("paired_fs_partial", &partial.source, &partial.entry_points);
+}
+
+#[test]
+fn inter_stage_standalone_flattens_interleaved_struct_params() {
+    let src = r#"
+struct Partial {
+    @location(0) a: vec2<f32>,
+    @location(2) c: vec2<f32>,
+}
+
+@fragment fn fs(
+    p: Partial,
+    @location(1) b: f32,
+    @builtin(position) pos: vec4<f32>,
+) -> @location(0) vec4<f32> {
+    return vec4<f32>(p.a + p.c, b, pos.w);
+}
+"#;
+    let out = compile_to_hlsl(
+        src,
+        &HlslOptions { entry_point: Some("fs".to_owned()), ..Default::default() },
+    )
+    .expect("interleaved standalone HLSL");
+    assert_semantic_order(
+        hlsl_block(&out.source, "float4 fs(", '{'),
+        &["SV_Position", "TEXCOORD0", "TEXCOORD1", "TEXCOORD2"],
+    );
+    verify_hlsl_with_fxc("standalone_interleaved_fs", &out.source, &out.entry_points);
+}

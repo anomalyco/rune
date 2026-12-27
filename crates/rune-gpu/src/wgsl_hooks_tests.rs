@@ -9,7 +9,7 @@ use crate::wgsl_hooks::{
 };
 use rune_wgsl::{
     HlslOptions, MslBindTarget, MslOptions, SpvOptions, ValidatedModule, WgslCapabilities,
-    WgslStage, compile_to_hlsl, msl, parse_and_validate_with_caps, spv,
+    WgslStage, hlsl, msl, parse_and_validate_with_caps, spv,
 };
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -84,24 +84,23 @@ fn emit_msl_hook(parsed: &ParsedWgsl, req: &MslEmitRequest<'_>) -> Result<MslEmi
 }
 
 fn emit_hlsl_hook(req: &HlslEmitRequest<'_>) -> Result<HlslEmitResponse, String> {
-    let mut opts = HlslOptions {
+    let parse = |s| parse_and_validate_with_caps(s, WgslCapabilities::all()).map_err(|e| e.to_string());
+    let module = parse(req.source)?;
+    let vertex_outputs = match req.paired_vertex {
+        Some((vs, ep)) if vs == req.source => hlsl::vertex_output_signature(&module, ep),
+        Some((vs, ep)) => hlsl::vertex_output_signature(&parse(vs)?, ep),
+        None => None,
+    };
+    let opts = HlslOptions {
         entry_point: req.entry_point.map(str::to_owned),
         immediates_register: req.immediates_register,
         special_constants_register: req.special_constants_register,
-        ..Default::default()
+        vertex_outputs,
+        overrides: req.constants.iter().map(|&(k, v)| (k.to_owned(), v)).collect(),
+        resource_map: req.resource_map.iter().copied().collect(),
+        sampler_index_buffers: req.sampler_index_buffers.iter().copied().collect(),
     };
-    for &(k, v) in req.constants {
-        opts.overrides.insert(k.to_owned(), v);
-    }
-    for &(gb, sr) in req.resource_map {
-        opts.resource_map.insert(gb, sr);
-    }
-    for &(g, sr) in req.sampler_index_buffers {
-        opts.sampler_index_buffers.insert(g, sr);
-    }
-    compile_to_hlsl(req.source, &opts)
-        .map(|out| HlslEmitResponse { source: out.source })
-        .map_err(|e| e.to_string())
+    hlsl::emit_hlsl(&module, &opts).map(|out| HlslEmitResponse { source: out.source }).map_err(|e| e.to_string())
 }
 
 fn emit_spv_hook(req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String> {
@@ -200,6 +199,7 @@ fn runtime_hooks_register_idempotently() {
         immediates_register: None,
         special_constants_register: None,
         constants: &[],
+        paired_vertex: None,
     };
     assert!(!(table.emit_hlsl)(&hlsl_req).expect("hook emit_hlsl").source.is_empty());
 
@@ -264,6 +264,7 @@ fn fs() -> @location(0) vec4<f32> {
         immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
         special_constants_register: bindings.special_constants,
         constants: &[("GAIN", 2.5)],
+        paired_vertex: None,
     };
     let out = (table.emit_hlsl)(&req).expect("emit_hlsl");
     assert!(out.source.contains("register(b3, space2)"), "HLSL:\n{}", out.source);

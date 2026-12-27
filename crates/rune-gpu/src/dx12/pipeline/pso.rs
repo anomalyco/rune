@@ -158,8 +158,11 @@ impl Dx12RenderPipeline {
                 &desc.layout.bindings,
                 desc.vertex.constants,
                 vs_pre.filter(|_| both_precompiled),
+                None,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
+        let paired_vertex =
+            desc.vertex.module.wgsl_source().map(|src| (src, desc.vertex.entry_point));
         let fs_bytes = match &desc.fragment {
             Some(frag) => Some(
                 frag.module
@@ -169,6 +172,7 @@ impl Dx12RenderPipeline {
                         &desc.layout.bindings,
                         frag.constants,
                         fs_pre.filter(|_| both_precompiled),
+                        paired_vertex,
                     )
                     .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?,
             ),
