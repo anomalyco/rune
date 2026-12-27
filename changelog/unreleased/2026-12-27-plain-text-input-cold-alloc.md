@@ -1,0 +1,1 @@
+- **Avoid cold text allocations on plain `text_input`:** `El::sync_input_rich` and `El::rich_style` now skip writing default `RichStyle` / `CodeBlockStyle` values and guard plain-field vector clears with `get_mut_if_some()`, keeping `TextCold`, `TextRare`, and `TextExtra` unallocated for plain fields (#12329).
