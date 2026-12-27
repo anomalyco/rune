@@ -41,6 +41,9 @@ pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
+#[cfg(all(test, not(all(target_vendor = "apple", feature = "metal-backend"))))]
+#[path = "metal/pipeline_check.rs"]
+mod metal_pipeline_check;
 pub mod mipmap;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod msl_version;

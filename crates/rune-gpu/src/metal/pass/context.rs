@@ -17,7 +17,8 @@ use super::super::shader::ResourceBinding;
 use super::super::submit::Keep;
 use super::super::Obj;
 
-pub(in crate::metal) const MAX_COLOR_ATTACHMENTS: usize = 8;
+pub(in crate::metal) const MAX_COLOR_ATTACHMENTS: usize =
+    super::super::pipeline_check::MAX_COLOR_ATTACHMENTS;
 
 /// Stack-allocated attachment compatibility signature shared by render passes and pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

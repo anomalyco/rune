@@ -704,6 +704,8 @@ impl Device {
 #[cfg(test)]
 mod bind_group_tests;
 #[cfg(test)]
+mod pipeline_direct_tests;
+#[cfg(test)]
 mod tests;
 
 /// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via

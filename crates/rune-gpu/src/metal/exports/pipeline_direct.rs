@@ -23,7 +23,10 @@ use super::super::layout::{
     BufferBind, COMPUTE, Counts, GroupRaw, LayoutRaw, PipelineLayout as RawPipelineLayout,
     STAGES, track_view, try_target,
 };
-use super::super::pipeline::{PipelineRaw, RenderPipeline as RawRenderPipeline, vertex_slot};
+use super::super::pipeline::{PipelineRaw, RenderPipeline as RawRenderPipeline};
+use super::super::pipeline_check::{
+    MAX_BUFFERS, MAX_COLOR_ATTACHMENTS, try_vertex_slot, validate_render_pipeline_bounds,
+};
 use super::super::resource::Live;
 use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct};
 use super::command::{
@@ -328,6 +331,16 @@ pub(super) fn create_render_pipeline_direct(
         Some(_) => return RenderPipeline::new(None, layouts),
         None => RawPipelineLayout::empty(),
     };
+    let color_target_count = desc.fragment.as_ref().map_or(0, |f| f.targets.len());
+    if let Err(msg) = validate_render_pipeline_bounds(
+        label,
+        color_target_count,
+        shared.max_color_attachments,
+        desc.vertex.buffers,
+    ) {
+        shared.report(crate::types::ErrorFilter::Validation, msg);
+        return RenderPipeline::new(None, layouts);
+    }
     let (class, primitive) = match desc.primitive.topology {
         types::PrimitiveTopology::PointList => (MTLPrimitiveTopologyClass::Point, MTLPrimitiveType::Point),
         types::PrimitiveTopology::LineList => (MTLPrimitiveTopologyClass::Line, MTLPrimitiveType::Line),
@@ -357,7 +370,7 @@ pub(super) fn create_render_pipeline_direct(
     let d = MTLRenderPipelineDescriptor::new();
     d.set_vertex_function(Some(&vs.function));
     let mut sized = [vs.sized, Vec::new()];
-    let mut color_buf = [None; super::super::pass::MAX_COLOR_ATTACHMENTS];
+    let mut color_buf = [None; MAX_COLOR_ATTACHMENTS];
     let mut color_len = 0usize;
     if let Some(frag) = &desc.fragment {
         match compile_direct(
@@ -381,12 +394,12 @@ pub(super) fn create_render_pipeline_direct(
                 return RenderPipeline::new(None, layouts);
             }
         }
-        color_len = frag.targets.len().min(super::super::pass::MAX_COLOR_ATTACHMENTS);
+        color_len = frag.targets.len();
         for (i, slot) in frag.targets.iter().enumerate() {
             let Some(target) = slot else { continue };
             let wf = target.format;
-            if i < color_buf.len() {
-                color_buf[i] = Some(wf);
+            if let Some(out) = color_buf.get_mut(i) {
+                *out = Some(wf);
             }
             if !is_color_renderable(wf, shared.device_features) {
                 shared.report(
@@ -399,7 +412,8 @@ pub(super) fn create_render_pipeline_direct(
                 shared.report(crate::types::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
                 return RenderPipeline::new(None, layouts);
             };
-            // SAFETY: `i < frag.targets.len() <= 8`.
+            // SAFETY: `validate_render_pipeline_bounds` verified
+            // `i < frag.targets.len() <= shared.max_color_attachments.min(MAX_COLOR_ATTACHMENTS) <= 8`.
             let att = unsafe { d.color_attachments().object_at_indexed_subscript(i) };
             att.set_pixel_format(mtl_fmt);
             let mut mask = MTLColorWriteMask::None;
@@ -424,20 +438,25 @@ pub(super) fn create_render_pipeline_direct(
         let vd = MTLVertexDescriptor::new();
         for (i, slot) in desc.vertex.buffers.iter().enumerate() {
             let Some(vb) = slot.as_ref() else { continue; };
-            if i < 32 {
-                required_vertex_slots |= 1u32 << i;
-            }
-            let slot = vertex_slot(i as u32);
-            // SAFETY: valid Metal vertex slot and attribute indices.
+            let Some(metal_slot) = try_vertex_slot(i as u32) else {
+                shared.report(
+                    crate::types::ErrorFilter::Validation,
+                    format!("{label}: vertex buffer slot {i} exceeds maximum {}", MAX_BUFFERS - 1),
+                );
+                return RenderPipeline::new(None, layouts);
+            };
+            required_vertex_slots |= 1u32 << i;
+            // SAFETY: `validate_render_pipeline_bounds` and `try_vertex_slot` verified
+            // `metal_slot < MAX_BUFFERS` (31) and every `a.shader_location < MAX_BUFFERS` (31).
             unsafe {
-                let vl = vd.layouts().object_at_indexed_subscript(slot);
+                let vl = vd.layouts().object_at_indexed_subscript(metal_slot);
                 vl.set_stride(vb.array_stride as usize);
                 vl.set_step_function(match vb.step_mode {
                     types::VertexStepMode::Vertex => MTLVertexStepFunction::PerVertex,
                     types::VertexStepMode::Instance => MTLVertexStepFunction::PerInstance,
                 });
                 for a in vb.attributes {
-                    let Some(fmt) = Some(a.format).and_then(try_vertex_format) else {
+                    let Some(fmt) = try_vertex_format(a.format) else {
                         shared.report(
                             crate::types::ErrorFilter::Validation,
                             format!("{label}: unsupported vertex attribute format {:?}", a.format),
@@ -446,7 +465,7 @@ pub(super) fn create_render_pipeline_direct(
                     };
                     let attr = vd.attributes().object_at_indexed_subscript(a.shader_location as usize);
                     attr.set_format(fmt);
-                    attr.set_buffer_index(slot);
+                    attr.set_buffer_index(metal_slot);
                     attr.set_offset(a.offset as usize);
                 }
             }
