@@ -735,6 +735,7 @@ impl crate::El {
     pub fn spans_certified(mut self, spans: CertifiedSpans) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.decorations = SharedSpans::from_certified(spans);
+            inp.decorations_with_preedit = false;
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             super::TextSpec::ensure_unsealed_isolates(t);
@@ -756,6 +757,7 @@ impl crate::El {
     pub fn color_spans_shared(mut self, spans: Rc<[ColorSpan]>) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.decorations = SharedSpans::from_color_shared(spans);
+            inp.decorations_with_preedit = false;
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             super::TextSpec::ensure_unsealed_isolates(t);

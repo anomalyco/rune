@@ -381,6 +381,26 @@ impl crate::TextEdit {
         self.composition.preedit()
     }
 
+    /// The field's text with any active IME preedit spliced in place of the current selection.
+    ///
+    /// Returns a borrowed view of [`Self::text`] with zero allocation when no preedit is active.
+    /// Concealed and replacement display transforms are not applied; byte offsets match
+    /// `El::spans_with_preedit`.
+    pub fn text_with_preedit(&self) -> std::borrow::Cow<'_, str> {
+        let Some((pre, _)) = self.preedit() else {
+            return std::borrow::Cow::Borrowed(&self.text);
+        };
+        let (a, b) = self.range();
+        if pre.is_empty() && a == b {
+            return std::borrow::Cow::Borrowed(&self.text);
+        }
+        let mut out = String::with_capacity((self.text.len() - (b - a)) + pre.len());
+        out.push_str(&self.text[..a]);
+        out.push_str(pre);
+        out.push_str(&self.text[b..]);
+        std::borrow::Cow::Owned(out)
+    }
+
     /// An input method is composing in this field.
     pub fn is_composing(&self) -> bool {
         self.composition != Composition::Idle

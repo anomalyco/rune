@@ -356,6 +356,8 @@ pub struct InputSpec {
     /// [`El::viewport_text_fill`]: override for viewport-bounded background shaping and off-screen eviction (`None` auto-enables at `>= 64 KiB`).
     #[doc(hidden)] pub viewport_text_fill: Option<bool>,
     pub decorations: SharedSpans,
+    /// Whether [`Self::decorations`] byte offsets index `TextEdit::text_with_preedit`.
+    #[doc(hidden)] pub decorations_with_preedit: bool,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     #[doc(hidden)] pub decoration_strikes: Vec<(u32, u32, Option<Color>)>,
     /// [`El::double_strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
@@ -636,6 +638,7 @@ impl InputSpec {
             byte_order_override: None,
             viewport_text_fill: None,
             decorations: SharedSpans::EMPTY,
+            decorations_with_preedit: false,
             decoration_strikes: Vec::new(),
             decoration_double_strikes: Vec::new(),
             decoration_double_underlines: Vec::new(),

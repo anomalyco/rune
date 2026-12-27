@@ -170,6 +170,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.byte_order_override != ib.byte_order_override
         || ia.viewport_text_fill != ib.viewport_text_fill
         || ia.decorations != ib.decorations
+        || ia.decorations_with_preedit != ib.decorations_with_preedit
         || ia.decoration_strikes != ib.decoration_strikes
         || ia.decoration_double_strikes != ib.decoration_double_strikes
         || ia.decoration_double_underlines != ib.decoration_double_underlines

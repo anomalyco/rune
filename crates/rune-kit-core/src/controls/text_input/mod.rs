@@ -120,6 +120,10 @@ pub(super) fn push_spans(edits: &mut EditActs, spans: Vec<rune::Span>) {
     edits.visual(move |e| e.spans(spans));
 }
 #[inline(never)]
+pub(super) fn push_spans_with_preedit(edits: &mut EditActs, spans: Vec<rune::Span>) {
+    edits.visual(move |e| e.spans_with_preedit(spans));
+}
+#[inline(never)]
 pub(super) fn push_replace_range(edits: &mut EditActs, range: std::ops::Range<usize>, replacement: String) {
     edits.visual(move |e| e.replace_range(range, replacement));
 }
@@ -330,6 +334,13 @@ macro_rules! rich_forwarders {
         #[inline]
         pub fn spans(mut self, spans: impl Into<Vec<Span>>) -> Self {
             super::push_spans(&mut self.edits, spans.into());
+            self
+        }
+        /// Like [`Self::spans`], taking byte offsets into `TextEdit::text_with_preedit` so an
+        /// active IME composition can be styled ([`El::spans_with_preedit`](rune::El::spans_with_preedit)).
+        #[inline]
+        pub fn spans_with_preedit(mut self, spans: impl Into<Vec<Span>>) -> Self {
+            super::push_spans_with_preedit(&mut self.edits, spans.into());
             self
         }
         #[inline]
