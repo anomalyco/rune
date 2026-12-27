@@ -20,7 +20,7 @@ use rune_core::com::{ComPtr, co_create};
 use rune_core::fx::FxHashMap;
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
-use rune_win32::Win32::UI::Shell::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG};
+use rune_win32::Win32::UI::Shell::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TBPFLAG};
 use rune_win32::Win32::UI::WindowsAndMessaging::HICON;
 
 use super::win_com::ComGuard;
@@ -228,17 +228,44 @@ fn apply(
     // SAFETY: shell calls about a window of this process (gone, they fail harmlessly).
     unsafe {
         if before.progress != state.progress {
-            let flag: TBPFLAG = match state.progress {
-                TaskbarProgress::None => TBPF_NOPROGRESS,
-                TaskbarProgress::Busy => TBPF_INDETERMINATE,
-                TaskbarProgress::Paused => TBPF_PAUSED,
-                TaskbarProgress::Error => TBPF_ERROR,
-            };
-            // A paused or failed bar shows its value: full.
-            if matches!(state.progress, TaskbarProgress::Paused | TaskbarProgress::Error) {
-                let _ = (list.vtbl().SetProgressValue)(list.as_raw(), hwnd, 1, 1);
+            const PROGRESS_TOTAL: u64 = 10_000;
+            match state.progress.normalized() {
+                TaskbarProgress::Value(v) => {
+                    let completed = (f64::from(v) * PROGRESS_TOTAL as f64).round() as u64;
+                    let prev_completed = match before.progress.normalized() {
+                        TaskbarProgress::Value(prev) => {
+                            Some((f64::from(prev) * PROGRESS_TOTAL as f64).round() as u64)
+                        }
+                        _ => None,
+                    };
+                    if prev_completed != Some(completed) {
+                        let _ = (list.vtbl().SetProgressValue)(
+                            list.as_raw(),
+                            hwnd,
+                            completed,
+                            PROGRESS_TOTAL,
+                        );
+                    }
+                    // Keep `TBPF_NORMAL` intact across value-only updates so the bar does not flicker.
+                    if prev_completed.is_none() {
+                        let _ = (list.vtbl().SetProgressState)(list.as_raw(), hwnd, TBPF_NORMAL);
+                    }
+                }
+                other => {
+                    let flag: TBPFLAG = match other {
+                        TaskbarProgress::None => TBPF_NOPROGRESS,
+                        TaskbarProgress::Busy => TBPF_INDETERMINATE,
+                        TaskbarProgress::Paused => TBPF_PAUSED,
+                        TaskbarProgress::Error => TBPF_ERROR,
+                        TaskbarProgress::Value(_) => TBPF_NORMAL,
+                    };
+                    // A paused or failed bar shows its value: full.
+                    if matches!(other, TaskbarProgress::Paused | TaskbarProgress::Error) {
+                        let _ = (list.vtbl().SetProgressValue)(list.as_raw(), hwnd, 1, 1);
+                    }
+                    let _ = (list.vtbl().SetProgressState)(list.as_raw(), hwnd, flag);
+                }
             }
-            let _ = (list.vtbl().SetProgressState)(list.as_raw(), hwnd, flag);
         }
         if before.badge != state.badge {
             let (kind, description) = overlay_payload(state);

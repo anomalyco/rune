@@ -1,0 +1,1 @@
+- **Taskbar: add determinate `TaskbarProgress::Value(f32)` (#11304).** Values clamp to `0.0..=1.0` (`NaN` and `-0.0` become `0.0`) with normalized `PartialEq`/`Eq` deduplication, driving `TBPF_NORMAL` + `SetProgressValue` without redundant state changes on Windows and Unity `LauncherEntry` `progress` (ranked with `Busy`) on Linux.
