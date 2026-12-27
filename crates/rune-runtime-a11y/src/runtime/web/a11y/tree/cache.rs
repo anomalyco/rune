@@ -459,6 +459,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     && ev.rect_bits == prev_r.rect_bits && ev.scroll_bits == prev_r.scroll_bits
                     && ev.geom_hash == prev_r.geom_hash
                     && prev_r.items_start != NONE && prev_r.own_kind != OWN_NONE
+                    && !(n.role() == "heading" && n.text_spec().is_none())
                     && prev_r.own_items_end > prev_r.items_start && prev_r.inh == entering
                 {
                     let (old_is, own_len) = (prev_r.items_start as usize, (prev_r.own_items_end - prev_r.items_start) as usize);

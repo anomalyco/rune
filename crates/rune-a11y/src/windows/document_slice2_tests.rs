@@ -719,3 +719,158 @@ fn get_text_keeps_inline_code_together_and_separates_code_blocks() {
     assert_eq!(range_text(&doc_range(&ctx, NodeId(1))), expected);
     assert_eq!(range_text(&doc_range(&ctx, NodeId(7))), "Use foo here");
 }
+
+#[test]
+fn button_wrapped_headings_expose_text_and_match_find_attribute() {
+    let rfc = |ctx: &Arc<Context>, tp: &ComPtr<ITextProvider>, id: u64| {
+        let el = simple_of(ctx, NodeId(id));
+        let mut raw = ptr::null_mut();
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { (tp.vtbl().RangeFromChild)(tp.as_raw(), el.as_raw(), &mut raw) }.ok().unwrap();
+        // SAFETY: `RangeFromChild` returned an owned `ITextRangeProvider`.
+        unsafe { ComPtr::<ITextRangeProvider>::from_raw(raw) }.unwrap()
+    };
+    let enclosing = |r: &ComPtr<ITextRangeProvider>| {
+        let mut raw = ptr::null_mut();
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { (r.vtbl().GetEnclosingElement)(r.as_raw(), &mut raw) }.ok().unwrap();
+        // SAFETY: `GetEnclosingElement` returned an owned `IRawElementProviderSimple`.
+        let el = unsafe { ComPtr::<IRawElementProviderSimple>::from_raw(raw) }.unwrap();
+        automation_id(&el)
+    };
+    let find_style = |r: &ComPtr<ITextRangeProvider>, style: i32, backward: bool| {
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe {
+            test_client::range_find_attribute(
+                r,
+                UIA_StyleIdAttributeId,
+                *Variant::from_i32(style).as_raw(),
+                backward,
+            )
+        }
+        .unwrap()
+    };
+    let labelled = |role: Role, key: &str, label: &str| {
+        let mut n = container(role, key, vec![]);
+        n.set_label(label);
+        n
+    };
+    let heading = |key: &str, level: usize, child: u64| {
+        let mut n = container(Role::Heading, key, vec![NodeId(child)]);
+        n.set_level(level);
+        n
+    };
+
+    // 1. Control-only RootWebArea (empty_runs == true): adjacent accordion-style headings,
+    //    standalone button, value-bearing checkbox inside a heading, and heading-label fallback.
+    let mut h_fallback = heading("h-fallback", 3, 9);
+    h_fallback.set_label("Fallback");
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            container(
+                Role::RootWebArea,
+                "doc",
+                vec![NodeId(2), NodeId(4), NodeId(6), NodeId(7), NodeId(8)],
+            ),
+        ),
+        (NodeId(2), heading("h-gen", 2, 3)),
+        (NodeId(3), labelled(Role::Button, "btn-gen", "General")),
+        (NodeId(4), heading("h-adv", 2, 5)),
+        (NodeId(5), labelled(Role::Button, "btn-adv", "Advanced")),
+        (NodeId(6), labelled(Role::Button, "btn-save", "Save")),
+        (NodeId(7), heading("h-chk", 1, 10)),
+        (NodeId(10), labelled(Role::CheckBox, "chk", "Enabled")),
+        (NodeId(8), h_fallback),
+        (NodeId(9), container(Role::Button, "btn-icon", vec![])),
+    ]);
+    let tp = text_provider_of(&ctx, NodeId(1));
+
+    let r_gen = rfc(&ctx, &tp, 2);
+    assert_eq!(range_text(&r_gen), "General");
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        assert_eq!(test_client::range_get_text(&r_gen, 0).unwrap().to_string_lossy(), "");
+        assert_eq!(test_client::range_get_text(&r_gen, 3).unwrap().to_string_lossy(), "Gen");
+    }
+    assert_eq!(enclosing(&r_gen), "btn-gen");
+    assert_eq!(attr_i32(&r_gen, UIA_StyleIdAttributeId), StyleId_Heading3);
+    // Collapsed endpoint inside a heading-wrapped button stays empty.
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &r_gen,
+            TextPatternRangeEndpoint_End,
+            &r_gen,
+            TextPatternRangeEndpoint_Start,
+        )
+        .unwrap();
+    }
+    assert_eq!(range_text(&r_gen), "");
+
+    assert_eq!(range_text(&rfc(&ctx, &tp, 8)), "Fallback");
+    assert_eq!(range_text(&rfc(&ctx, &tp, 6)), "", "non-heading button stays empty (no U+FFFC)");
+    assert_eq!(range_text(&rfc(&ctx, &tp, 7)), "", "value-bearing control stays empty");
+
+    let full = doc_range(&ctx, NodeId(1));
+    let first = find_style(&full, StyleId_Heading3, false).expect("first H3");
+    assert_eq!((range_text(&first).as_str(), enclosing(&first).as_str()), ("General", "btn-gen"));
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &full,
+            TextPatternRangeEndpoint_Start,
+            &first,
+            TextPatternRangeEndpoint_End,
+        )
+        .unwrap();
+    }
+    let second = find_style(&full, StyleId_Heading3, false).expect("second H3");
+    assert_eq!((range_text(&second).as_str(), enclosing(&second).as_str()), ("Advanced", "btn-adv"));
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &full,
+            TextPatternRangeEndpoint_Start,
+            &second,
+            TextPatternRangeEndpoint_End,
+        )
+        .unwrap();
+    }
+    assert!(find_style(&full, StyleId_Heading3, false).is_none());
+    let last = find_style(&doc_range(&ctx, NodeId(1)), StyleId_Heading3, true).expect("last H3");
+    assert_eq!(range_text(&last), "Advanced");
+
+    // 2. Interior button-wrapped heading between text runs (DocumentRange is State::Runs).
+    let ictx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(6)])),
+        (NodeId(2), container(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), text_run("Intro")),
+        (NodeId(4), heading("h-mid", 2, 5)),
+        (NodeId(5), labelled(Role::Button, "btn-mid", "Details")),
+        (NodeId(6), container(Role::Paragraph, "p2", vec![NodeId(7)])),
+        (NodeId(7), text_run("Outro")),
+    ]);
+    let ifull = doc_range(&ictx, NodeId(1));
+    assert_eq!(range_text(&find_style(&ifull, StyleId_Heading3, false).unwrap()), "Details");
+    assert_eq!(range_text(&find_style(&ifull, StyleId_Heading3, true).unwrap()), "Details");
+    assert_eq!(range_text(&find_style(&ifull, StyleId_Normal, false).unwrap()), "Intro");
+    assert_eq!(range_text(&find_style(&ifull, StyleId_Normal, true).unwrap()), "Outro");
+
+    // 3. Mixed document with leading button-wrapped heading and trailing text-run heading.
+    let mctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(6)])),
+        (NodeId(2), heading("h-first", 2, 3)),
+        (NodeId(3), labelled(Role::Button, "btn-first", "First")),
+        (NodeId(4), container(Role::Paragraph, "body", vec![NodeId(5)])),
+        (NodeId(5), text_run("Body")),
+        (NodeId(6), heading("h-second", 2, 7)),
+        (NodeId(7), text_run("Second")),
+    ]);
+    let mfull = doc_range(&mctx, NodeId(1));
+    assert_eq!(range_text(&find_style(&mfull, StyleId_Heading3, false).unwrap()), "First");
+    assert_eq!(range_text(&find_style(&mfull, StyleId_Heading3, true).unwrap()), "Second");
+}
