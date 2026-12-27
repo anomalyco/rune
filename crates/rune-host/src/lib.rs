@@ -237,7 +237,7 @@ pub(crate) use frame::stage::{
     CompletedGpuTime, CrossBoundaryCounts, DamageFastPathSnapshot, DamageWholeReasons,
     FrameAcquireTiming, FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage,
     FrameStageEvent, GpuMeta, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
-    PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
+    PresentMarginTiming, PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
     PointerHandled, UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
     WindowPointerEvent, WindowPointerKind, damage_area_pct,
 };

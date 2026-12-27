@@ -18,15 +18,16 @@ use rune_gpu::PastPresentationTiming;
 use crate::frame::present_time::DisplayTimingTracker;
 use crate::frame::present_time::display_timing::MAX_PENDING_PRESENTS;
 use crate::frame::stage::{
-    CompletedPresentTime, ObservationSlot, PendingTouchPresent, ResolvedTouchPresent,
+    CompletedPresentTime, ObservationSlot, PendingTouchPresent, PresentMarginTiming,
+    ResolvedTouchPresent,
 };
 use crate::time::Instant;
 
 const PENDING_CAP: usize = 64;
 const FLUSH_OWNER_CAP: usize = PENDING_CAP + MAX_PENDING_PRESENTS;
 
-type TaggedPresent = (u64, CompletedPresentTime);
-type ReadyPresent = Option<(ObservationSlot, u64, CompletedPresentTime)>;
+type TaggedPresent = (u64, CompletedPresentTime, PresentMarginTiming);
+type ReadyPresent = Option<(ObservationSlot, u64, CompletedPresentTime, PresentMarginTiming)>;
 type ReadyTouch = Option<(ObservationSlot, ResolvedTouchPresent)>;
 
 /// UI-thread shared handle to a surface's [`SharedDisplayTiming`] coordinator.
@@ -289,11 +290,11 @@ impl SharedDisplayTiming {
         let mut touch_buf: [Option<(u64, ResolvedTouchPresent)>; MAX_PENDING_PRESENTS] =
             [None; MAX_PENDING_PRESENTS];
         let mut touch_len = 0usize;
-        self.tracker.ingest(
+        self.tracker.ingest_with_margin(
             samples,
             now_ns,
-            |owner, gate_epoch, sample| {
-                push_ring(&mut buf, &mut len, (owner, (gate_epoch, sample)));
+            |owner, gate_epoch, sample, margin| {
+                push_ring(&mut buf, &mut len, (owner, (gate_epoch, sample, margin)));
             },
             |owner, touch| push_ring(&mut touch_buf, &mut touch_len, (owner, touch)),
         );
@@ -334,10 +335,10 @@ impl SharedDisplayTiming {
             let pcount = state.pending_present_len;
             state.pending_present_len = 0;
             for i in 0..pcount {
-                if let Some((owner, (gate_epoch, pt))) = state.pending_present[i].take()
+                if let Some((owner, (gate_epoch, pt, margin))) = state.pending_present[i].take()
                     && let Some(slot) = state.slot_for(owner)
                 {
-                    presents[plen] = Some((slot, gate_epoch, pt));
+                    presents[plen] = Some((slot, gate_epoch, pt, margin));
                     plen += 1;
                 }
             }
@@ -353,8 +354,9 @@ impl SharedDisplayTiming {
             }
             state.prune_owners();
         }
-        for (slot, gate_epoch, pt) in presents[..plen].iter_mut().filter_map(Option::take) {
+        for (slot, gate_epoch, pt, margin) in presents[..plen].iter_mut().filter_map(Option::take) {
             slot.deliver_presented_time_for_epoch(gate_epoch, pt);
+            slot.deliver_present_margin_for_epoch(gate_epoch, &margin);
         }
         let mut deferred = None;
         for (slot, resolved) in touches[..tlen].iter_mut().filter_map(Option::take) {

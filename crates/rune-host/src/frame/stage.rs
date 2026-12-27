@@ -16,7 +16,7 @@ pub use rune_present::timing::build::{
 pub use rune_present::timing::build::{ObserverSession, push_background_present_worker};
 #[allow(unused_imports)]
 pub use rune_present::timing::encoded::{
-    CompletedPresentTime, FrameExecPath, FramePacingCode,
+    CompletedPresentTime, FrameExecPath, FramePacingCode, PresentMarginTiming,
 };
 pub use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub use rune_present::timing::fast_paths::FrameFastPaths;

@@ -29,6 +29,47 @@ pub struct CompletedPresentTime {
     pub target_lag_us: Option<i32>,
 }
 
+/// Per-frame presentation headroom and earliest-to-actual delay reported by
+/// `VK_GOOGLE_display_timing`, correlated to [`FrameEncoded::seq`].
+///
+/// Delivered as `FrameObservation::PresentMargin` only on backends that expose
+/// `VK_GOOGLE_display_timing` (currently Android Vulkan) and only while the `FrameGate` is
+/// enabled. `desired_present_time` is omitted while Rune always requests immediate presentation.
+///
+/// Driver-reported presentation margins depend on hardware, compositor scheduling, and present
+/// mode; interpret them alongside GPU execution time and `PresentWorkerTiming`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PresentMarginTiming {
+    /// Per-window frame sequence number matching [`FrameEncoded::seq`].
+    pub seq: u64,
+    /// How early rendering finished before the presentation deadline, in nanosecond precision.
+    /// A valid measured zero margin is preserved as `Some(Duration::ZERO)`.
+    pub present_margin: Option<Duration>,
+    /// Elapsed time from the earliest possible presentation time to the actual presentation time
+    /// (`None` when `earliest_present_time_ns == 0` or
+    /// `earliest_present_time_ns > actual_present_time_ns`).
+    pub earliest_to_actual: Option<Duration>,
+}
+
+impl PresentMarginTiming {
+    /// Constructs a `PresentMarginTiming` record.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        seq: u64,
+        present_margin: Option<Duration>,
+        earliest_to_actual: Option<Duration>,
+    ) -> Self {
+        Self {
+            seq,
+            present_margin,
+            earliest_to_actual,
+        }
+    }
+}
+
 /// Canonical execution path taken by a frame attempt on the UI/render pipeline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
