@@ -163,7 +163,7 @@ impl Host {
             return;
         }
         let msg = format!("GPU setup failed for Android ({gpu_error}); using the CPU renderer");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Surface,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -182,7 +182,7 @@ impl Host {
             return;
         }
         let msg = format!("android render failed: {message}");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Surface,
             rune_core::diagnostic::DiagnosticSeverity::Error,

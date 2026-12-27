@@ -3,6 +3,39 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+/// Writes a formatted diagnostic line to `out`, ignoring I/O errors such as a closed pipe.
+#[inline]
+fn write_line_lossy(out: &mut impl std::io::Write, args: core::fmt::Arguments<'_>) {
+    out.write_fmt(args).and_then(|()| out.write_all(b"\n")).ok();
+}
+
+/// Writes a formatted diagnostic line to `stderr`, ignoring write errors such as a closed pipe
+/// (`EPIPE` on Unix or `ERROR_NO_DATA` on Windows) so runtime logging never panics.
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn write_stderr_line(args: core::fmt::Arguments<'_>) {
+    let mut stderr = std::io::stderr().lock();
+    write_line_lossy(&mut stderr, args);
+}
+
+/// Non-panicking replacement for `std::eprintln!` for runtime and library diagnostics.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! eprintln_lossy {
+    () => {
+        $crate::write_stderr_line(::core::format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stderr_line(::core::format_args!($($arg)*))
+    };
+}
+
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { $crate::eprintln_lossy!($($arg)*) };
+}
+
 pub mod adapter_info;
 #[doc(hidden)]
 pub mod android_ffi;
@@ -168,5 +201,7 @@ pub enum Blend {
     PlusLighter,
 }
 
+#[cfg(test)]
+mod stderr_tests;
 #[cfg(test)]
 mod wasm_target_tests;

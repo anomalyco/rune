@@ -150,7 +150,7 @@ fn require_main_thread(
         return Some(mtm);
     }
     warn_once.call_once(|| {
-        eprintln!(
+        rune_core::eprintln_lossy!(
             "rune: MetalSurface::{method}() was called off the main thread ({:?}); {effect}.",
             std::thread::current().id(),
         );

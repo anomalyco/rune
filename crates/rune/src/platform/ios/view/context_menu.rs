@@ -202,7 +202,7 @@ unsafe fn build_menu_node(
                     }
                 }));
                 if caught.is_err() {
-                    eprintln!("rune: RuneIosContextMenuDelegate UIAction handler panicked");
+                    rune_core::eprintln_lossy!("rune: RuneIosContextMenuDelegate UIAction handler panicked");
                 }
             });
             // SAFETY: `UIAction` factory selector was verified in `UiMenuClasses::load`.
@@ -424,7 +424,7 @@ extern "C-unwind" fn cm_configuration_for_menu(
         unsafe { cm_configuration_for_menu_inner(this, location) }
     }))
     .unwrap_or_else(|_| {
-        eprintln!("rune: RuneIosContextMenuDelegate configurationForMenuAtLocation: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosContextMenuDelegate configurationForMenuAtLocation: panicked");
         ptr::null_mut()
     })
 }
@@ -494,7 +494,7 @@ unsafe fn cm_configuration_for_menu_inner(
             menu.map_or(ptr::null_mut(), Retained::autorelease)
         }))
         .unwrap_or_else(|_| {
-            eprintln!("rune: RuneIosContextMenuDelegate actionProvider panicked");
+            rune_core::eprintln_lossy!("rune: RuneIosContextMenuDelegate actionProvider panicked");
             ptr::null_mut()
         })
     });
@@ -564,7 +564,7 @@ extern "C-unwind" fn cm_preview_for_highlighting(
         unsafe { cm_preview_for_config(this, configuration) }
     }))
     .unwrap_or_else(|_| {
-        eprintln!("rune: RuneIosContextMenuDelegate previewForHighlighting panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosContextMenuDelegate previewForHighlighting panicked");
         ptr::null_mut()
     })
 }
@@ -580,7 +580,7 @@ extern "C-unwind" fn cm_preview_for_dismissing(
         unsafe { cm_preview_for_config(this, configuration) }
     }))
     .unwrap_or_else(|_| {
-        eprintln!("rune: RuneIosContextMenuDelegate previewForDismissing panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosContextMenuDelegate previewForDismissing panicked");
         ptr::null_mut()
     })
 }
@@ -600,7 +600,7 @@ extern "C-unwind" fn cm_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if state_caught.is_err() {
-        eprintln!("rune: RuneIosContextMenuDelegate dealloc state drop panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosContextMenuDelegate dealloc state drop panicked");
     }
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
@@ -609,7 +609,7 @@ extern "C-unwind" fn cm_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if super_caught.is_err() {
-        eprintln!("rune: RuneIosContextMenuDelegate super dealloc panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosContextMenuDelegate super dealloc panicked");
     }
 }
 

@@ -36,7 +36,7 @@ pub(crate) use telemetry::AndroidGpuTelemetry;
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn report_android_backend_fallback(backend: rune_gpu::Backends, prior_errors: &str) {
     let message = format!("android GPU surface using {backend:?} after prior backend failure ({prior_errors})");
-    eprintln!("rune: {message}");
+    rune_core::eprintln_lossy!("rune: {message}");
     rune_core::diagnostic::emit(
         rune_core::diagnostic::DiagnosticSubsystem::Gpu,
         rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -166,7 +166,7 @@ pub(super) fn acquire_guarded<T>(
                 }
                 if let Err(error) = reconfigure() {
                     let msg = format!("android surface refused reconfiguration: {error}");
-                    eprintln!("rune: {msg}");
+                    rune_core::eprintln_lossy!("rune: {msg}");
                     rune_core::diagnostic::emit(
                         rune_core::diagnostic::DiagnosticSubsystem::Surface,
                         rune_core::diagnostic::DiagnosticSeverity::Error,
@@ -441,7 +441,7 @@ impl AndroidSurface {
         let (config, alpha, effective_transparent, size, scale) = acquired.configured;
         if transparent && !effective_transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         let is_vulkan = acquired.gpu.adapter.get_info().backend == rune_gpu::Backend::Vulkan;
@@ -604,7 +604,7 @@ impl AndroidSurface {
         let (config, alpha, effective_transparent, size, scale) = acquired.configured;
         if transparent && !effective_transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         if acquired.replaced_gpu {
@@ -658,12 +658,12 @@ impl AndroidSurface {
         );
         if want_transparent && !alpha.transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         if let Err(error) = apply_alpha_config(&mut attached.config, alpha, |c| crate::window::configure(&attached.surface, &self.gpu, c)) {
             let msg = format!("android surface refused alpha-mode reconfiguration: {error}");
-            eprintln!("rune: {msg}");
+            rune_core::eprintln_lossy!("rune: {msg}");
             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, None, &msg);
             return self.effective_transparent;
         }
@@ -720,7 +720,7 @@ impl AndroidSurface {
                 |candidate| crate::window::configure(&attached.surface, &self.gpu, candidate),
             ) {
                 let msg = format!("android surface refused its new size: {error}");
-                eprintln!("rune: {msg}");
+                rune_core::eprintln_lossy!("rune: {msg}");
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Surface,
                     rune_core::diagnostic::DiagnosticSeverity::Error,

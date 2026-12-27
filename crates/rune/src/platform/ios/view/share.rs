@@ -47,7 +47,7 @@ pub(super) unsafe fn present(view: &AnyObject, shown: Shown) {
                 reply.send(result);
             }));
             if res.is_err() {
-                eprintln!("rune: share sheet completion handler panicked");
+                rune_core::eprintln_lossy!("rune: share sheet completion handler panicked");
             }
         },
     );

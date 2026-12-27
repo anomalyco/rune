@@ -62,7 +62,7 @@ extern "C-unwind" fn hover_target_handle(
         }
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneIosHoverTarget handleHover: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosHoverTarget handleHover: panicked");
     }
 }
 
@@ -237,7 +237,7 @@ extern "C-unwind" fn pi_region_for_request(
         pi_region_for_request_inner(this, request)
     }))
     .unwrap_or_else(|_| {
-        eprintln!("rune: RuneIosPointerDelegate regionForRequest: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosPointerDelegate regionForRequest: panicked");
         ptr::null_mut()
     })
 }
@@ -316,7 +316,7 @@ extern "C-unwind" fn pi_style_for_region(
         pi_style_for_region_inner(this, region)
     }))
     .unwrap_or_else(|_| {
-        eprintln!("rune: RuneIosPointerDelegate styleForRegion: panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosPointerDelegate styleForRegion: panicked");
         ptr::null_mut()
     })
 }
@@ -380,7 +380,7 @@ extern "C-unwind" fn pi_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if state_caught.is_err() {
-        eprintln!("rune: RuneIosPointerDelegate dealloc state drop panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosPointerDelegate dealloc state drop panicked");
     }
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
@@ -389,7 +389,7 @@ extern "C-unwind" fn pi_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if super_caught.is_err() {
-        eprintln!("rune: RuneIosPointerDelegate super dealloc panicked");
+        rune_core::eprintln_lossy!("rune: RuneIosPointerDelegate super dealloc panicked");
     }
 }
 

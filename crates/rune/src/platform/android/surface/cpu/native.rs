@@ -415,7 +415,7 @@ impl CpuSurface {
                 Err(why) if why.is_degradable() => {
                     if !self.logged_degraded {
                         self.logged_degraded = true;
-                        eprintln!(
+                        rune_core::eprintln_lossy!(
                             "rune: android CPU fallback degraded GPU-only feature ({})",
                             why.name()
                         );

@@ -91,7 +91,7 @@ pub fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
     let msg = format!(
         "the precompiled DX12 {what} shader was built from other WGSL (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
     );
-    eprintln!("rune: {msg}");
+    rune_core::eprintln_lossy!("rune: {msg}");
     emit_precompiled_fallback(&msg);
     false
 }
@@ -143,7 +143,7 @@ fn stage_matches(blob: &[u8], recorded: &str, what: &str, stage: &str) -> bool {
     let msg = format!(
         "the precompiled DX12 {what} {stage} bytecode doesn't match its recorded hash (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
     );
-    eprintln!("rune: {msg}");
+    rune_core::eprintln_lossy!("rune: {msg}");
     emit_precompiled_fallback(&msg);
     false
 }
@@ -176,7 +176,7 @@ fn load_paired_pass_inner(
                 let msg = format!(
                     "the precompiled DX12 {what} shader was built for another pipeline layout (abi {recorded_abi:#018x}, now {abi_now:#018x}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
                 );
-                eprintln!("rune: {msg}");
+                rune_core::eprintln_lossy!("rune: {msg}");
                 emit_precompiled_fallback(&msg);
                 return false;
             }

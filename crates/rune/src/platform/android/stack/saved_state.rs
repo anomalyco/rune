@@ -39,20 +39,20 @@ impl PageStack {
             visible_count += 1;
             let key_len = page.key().len();
             if visible_count > MAX_STACK_KEYS || key_len == 0 || key_len > MAX_KEY_BYTES {
-                eprintln!("rune: dropping malformed Android saved-state bundle");
+                rune_core::eprintln_lossy!("rune: dropping malformed Android saved-state bundle");
                 return None;
             }
             let Some(next_total) = total_bytes
                 .checked_add(4)
                 .and_then(|n| n.checked_add(key_len))
             else {
-                eprintln!(
+                rune_core::eprintln_lossy!(
                     "rune: dropping oversized Android saved-state bundle (exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
                 );
                 return None;
             };
             if next_total > MAX_SAVED_STATE_BYTES {
-                eprintln!(
+                rune_core::eprintln_lossy!(
                     "rune: dropping oversized Android saved-state bundle ({next_total} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
                 );
                 return None;
@@ -70,7 +70,7 @@ impl PageStack {
                         || key_len == 0
                         || key_len > MAX_KEY_BYTES
                     {
-                        eprintln!("rune: dropping malformed Android saved-state bundle");
+                        rune_core::eprintln_lossy!("rune: dropping malformed Android saved-state bundle");
                         return None;
                     }
                     let Some(next_total) = total_bytes
@@ -79,13 +79,13 @@ impl PageStack {
                         .and_then(|n| n.checked_add(4))
                         .and_then(|n| n.checked_add(bytes.len()))
                     else {
-                        eprintln!(
+                        rune_core::eprintln_lossy!(
                             "rune: dropping oversized Android saved-state bundle (exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
                         );
                         return None;
                     };
                     if next_total > MAX_SAVED_STATE_BYTES {
-                        eprintln!(
+                        rune_core::eprintln_lossy!(
                             "rune: dropping oversized Android saved-state bundle ({next_total} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
                         );
                         return None;
@@ -94,7 +94,7 @@ impl PageStack {
                     owned_entries.push((page.key().to_owned(), bytes));
                 }
                 SaveOutcome::Oversized(actual) => {
-                    eprintln!(
+                    rune_core::eprintln_lossy!(
                         "rune: skipping Android saved state for window {:?} ({actual} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
                         page.key(),
                     );
@@ -117,13 +117,13 @@ impl PageStack {
             Ok(bytes) => Some(bytes),
             Err(BundleEncodeError::Empty) => None,
             Err(BundleEncodeError::Oversized { actual, max }) => {
-                eprintln!(
+                rune_core::eprintln_lossy!(
                     "rune: dropping oversized Android saved-state bundle ({actual} bytes exceeds {max}-byte limit)",
                 );
                 None
             }
             Err(BundleEncodeError::InvalidStructure) => {
-                eprintln!("rune: dropping malformed Android saved-state bundle");
+                rune_core::eprintln_lossy!("rune: dropping malformed Android saved-state bundle");
                 None
             }
         }

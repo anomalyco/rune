@@ -68,7 +68,7 @@ pub(super) fn jni_guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
                 .map(|text| (*text).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_owned());
-            eprintln!("rune: android JNI handler panicked: {message}");
+            rune_core::eprintln_lossy!("rune: android JNI handler panicked: {message}");
             fallback
         }
     }

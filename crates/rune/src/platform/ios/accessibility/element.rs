@@ -407,7 +407,7 @@ extern "C-unwind" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> 
                 }))
                 .is_err()
                 {
-                    eprintln!("rune: failed to mark declined iOS magic tap after element panic");
+                    rune_core::eprintln_lossy!("rune: failed to mark declined iOS magic tap after element panic");
                 }
             }
             NO

@@ -1,6 +1,12 @@
 //! Zero-copy native video surfaces, refcounted frame handles, display geometry, and rational time
 //! primitives for Rune. Apps normally reach these types through `rune`, which re-exports them.
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 pub mod clock;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod dxbc_archive;

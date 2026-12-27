@@ -66,7 +66,7 @@ pub fn drift(cpu: Pixels<'_>, gpu: Pixels<'_>) -> Drift {
         }
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
-    eprintln!("rune: cpu boot drift: {} of {} px differ from the GPU's first frame, {} by more than 2 (max {})", d.differ, d.pixels, d.over_two, d.max);
+    rune_core::eprintln_lossy!("rune: cpu boot drift: {} of {} px differ from the GPU's first frame, {} by more than 2 (max {})", d.differ, d.pixels, d.over_two, d.max);
     d
 }
 

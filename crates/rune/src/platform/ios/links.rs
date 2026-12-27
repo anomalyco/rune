@@ -85,7 +85,7 @@ mod native {
             let failure_log = format_open_failure(url, redact_logs);
             let completion = RcBlock::new(move |success: BOOL| {
                 if !from_objc_bool(success) {
-                    eprintln!("{failure_log}");
+                    rune_core::eprintln_lossy!("{failure_log}");
                 }
             });
             let _: () = msg_send![

@@ -11,6 +11,12 @@
 #![forbid(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[doc(hidden)]
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_runtime::*;

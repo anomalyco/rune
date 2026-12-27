@@ -35,7 +35,7 @@ unsafe fn register_data_rep(provider: &NSItemProvider, uti: &str, bytes: Arc<[u8
                 });
             }));
             if caught.is_err() {
-                eprintln!("rune: iOS drag data provider panicked");
+                rune_core::eprintln_lossy!("rune: iOS drag data provider panicked");
             }
             ptr::null_mut()
         },
@@ -106,7 +106,7 @@ unsafe fn register_promise_rep(
                 });
             }));
             if caught.is_err() {
-                eprintln!("rune: iOS promised file drag provider panicked");
+                rune_core::eprintln_lossy!("rune: iOS promised file drag provider panicked");
             }
             ptr::null_mut()
         },

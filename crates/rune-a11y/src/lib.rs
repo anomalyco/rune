@@ -3,6 +3,12 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[cfg(all(target_os = "android", feature = "android"))]
 pub mod android;
 #[cfg(all(test, not(all(target_os = "android", feature = "android"))))]

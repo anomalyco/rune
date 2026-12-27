@@ -554,7 +554,7 @@ fn report(device: &rune_gpu::Device, feature: Feature, why: &str) {
     let msg = {
         let _ = device;
         let msg = format!("a pipeline the GPU refused ({why}); {fallback}");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         msg
     };
     rune_core::diagnostic::emit(
@@ -581,7 +581,7 @@ pub fn report_blur_atlas(device: &rune_gpu::Device, why: &str) {
     let msg = {
         let _ = device;
         let msg = format!("a pipeline the GPU refused ({why}); {fallback}");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         msg
     };
     rune_core::diagnostic::emit(

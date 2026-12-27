@@ -265,7 +265,7 @@ unsafe fn build_standard_menu(
                 }
             }));
             if caught.is_err() {
-                eprintln!("rune: RuneEditMenuDelegate standard UIAction handler panicked");
+                rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate standard UIAction handler panicked");
             }
         });
         // SAFETY: `UIAction` factory selector was verified in `UiMenuClasses::load`.
@@ -324,7 +324,7 @@ unsafe fn build_popup_node(
                     }
                 }));
                 if caught.is_err() {
-                    eprintln!("rune: RuneEditMenuDelegate popup UIAction handler panicked");
+                    rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate popup UIAction handler panicked");
                 }
             });
             // SAFETY: `UIAction` factory selector was verified in `UiMenuClasses::load`.
@@ -514,7 +514,7 @@ extern "C-unwind" fn em_menu_for_config(
     match caught {
         Ok(menu) => menu,
         Err(_) => {
-            eprintln!("rune: RuneEditMenuDelegate menuForConfiguration panicked");
+            rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate menuForConfiguration panicked");
             ptr::null_mut()
         }
     }
@@ -568,7 +568,7 @@ extern "C-unwind" fn em_target_rect_for_config(
         to_cg_rect(rect)
     }));
     caught.unwrap_or_else(|_| {
-        eprintln!("rune: RuneEditMenuDelegate targetRectForConfiguration panicked");
+        rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate targetRectForConfiguration panicked");
         to_cg_rect([0.0, 0.0, 2.0, 18.0])
     })
 }
@@ -597,7 +597,7 @@ extern "C-unwind" fn em_will_dismiss(
         }
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneEditMenuDelegate willDismissMenuForConfiguration panicked");
+        rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate willDismissMenuForConfiguration panicked");
     }
 }
 
@@ -617,7 +617,7 @@ extern "C-unwind" fn em_dealloc(this: *mut AnyObject, _cmd: Sel) {
         }
     }));
     if caught.is_err() {
-        eprintln!("rune: RuneEditMenuDelegate dealloc panicked");
+        rune_core::eprintln_lossy!("rune: RuneEditMenuDelegate dealloc panicked");
     }
 }
 

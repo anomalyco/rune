@@ -21,7 +21,7 @@ impl PageStack {
 
     pub(super) fn register_spec(&mut self, spec: AnyWindowSpec, force_root: bool) -> Option<(usize, bool)> {
         if self.key_is_open(spec.key()) {
-            eprintln!("rune: a window keyed {:?} is already open", spec.key());
+            rune_core::eprintln_lossy!("rune: a window keyed {:?} is already open", spec.key());
             return None;
         }
         let mut incoming = None;

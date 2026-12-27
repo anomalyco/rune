@@ -153,7 +153,7 @@ unsafe extern "system" fn native_restore_state(
         let raw = match unsafe { from_jbyte_array_capped(env, data, MAX_SAVED_STATE_BYTES) } {
             Ok(bytes) => bytes,
             Err(actual) => {
-                eprintln!(
+                rune_core::eprintln_lossy!(
                     "rune: rejecting oversized Android saved state ({actual} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
                 );
                 if !is_live_host {

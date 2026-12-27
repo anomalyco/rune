@@ -789,7 +789,7 @@ fn report_compile_error(why: &str) {
     #[cfg(target_arch = "wasm32")]
     web_sys::console::error_1(&["rune: ", &msg].concat().into());
     #[cfg(not(target_arch = "wasm32"))]
-    eprintln!("rune: {msg}");
+    rune_core::eprintln_lossy!("rune: {msg}");
     use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, emit};
     emit(DiagnosticSubsystem::Shader, DiagnosticSeverity::Error, DiagnosticCode::ShaderElementFailed, None, &msg);
 }

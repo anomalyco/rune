@@ -39,7 +39,7 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
         static STALE: std::sync::Once = std::sync::Once::new();
         let mut first = false;
         STALE.call_once(|| {
-            eprintln!("rune: uber_windfoil.metallib is missing or stale, so Windfoil text compiles its shader from WGSL; \
+            rune_core::eprintln_lossy!("rune: uber_windfoil.metallib is missing or stale, so Windfoil text compiles its shader from WGSL; \
                 run scripts/precompile-metal-shaders.sh on a Mac to rebuild it");
             first = true;
         });
@@ -68,7 +68,7 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
     ) else {
         let _ = (rune_core::task::block_on(internal.pop()), rune_core::task::block_on(validation.pop()));
         let msg = "uber_windfoil_native.metallib didn't load; Windfoil text compiles its shader from WGSL";
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Shader,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -83,7 +83,7 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
     if native && !rune_gpu::metal::module_ready(&shader) {
         let _ = (rune_core::task::block_on(internal.pop()), rune_core::task::block_on(validation.pop()));
         let msg = "uber_windfoil_native.metallib didn't load; Windfoil text compiles its shader from WGSL";
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Shader,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,
@@ -96,7 +96,7 @@ pub fn load<T>(device: &rune_gpu::Device, make_pipeline: impl FnOnce(&super::dxb
     let pipeline = make_pipeline(&super::dxbc::Shaders::one(shader.clone()));
     if let Some(error) = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop())) {
         let msg = format!("uber_windfoil.metallib was refused ({error}); Windfoil text compiles its shader from WGSL");
-        eprintln!("rune: {msg}");
+        rune_core::eprintln_lossy!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Shader,
             rune_core::diagnostic::DiagnosticSeverity::Degraded,

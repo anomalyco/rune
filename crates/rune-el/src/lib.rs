@@ -3,6 +3,12 @@
 
 #![deny(unsafe_code)]
 
+// Ignore closed-pipe stderr errors (EPIPE / ERROR_NO_DATA) so runtime diagnostics never panic.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::rune_core::eprintln_lossy!($($arg)*) };
+}
+
 #[doc(hidden)] pub mod a11y;
 #[doc(hidden)] pub mod app_drag;
 #[doc(hidden)] pub mod chrome;

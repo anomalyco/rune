@@ -57,7 +57,7 @@ impl Shared {
         let total = BLIT_ENCODERS_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
         let device = self.blit_encoders.fetch_add(1, Ordering::Relaxed) + 1;
         if gpu_log_enabled() {
-            eprintln!("rune: metal blit encoder #{total} ({reason}, device #{device})");
+            rune_core::eprintln_lossy!("rune: metal blit encoder #{total} ({reason}, device #{device})");
         }
     }
 

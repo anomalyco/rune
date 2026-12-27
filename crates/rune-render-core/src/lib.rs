@@ -1111,7 +1111,7 @@ pub fn gpu_log_fallback_once(key: impl std::hash::Hash, msg: impl FnOnce() -> St
     let mut hasher = DefaultHasher::new();
     std::hash::Hash::hash(&key, &mut hasher);
     if gpu_log_claim(hasher.finish()) {
-        eprintln!("{} (further identical warnings suppressed)", msg());
+        rune_core::eprintln_lossy!("{} (further identical warnings suppressed)", msg());
     }
 }
 
