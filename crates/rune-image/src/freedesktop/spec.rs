@@ -138,9 +138,13 @@ fn lookup_in_theme(index: &ThemeIndex, stem: &str, size: u32, scale: u32) -> Opt
 }
 
 fn strip_icon_extension(name: &str) -> &str {
+    let bytes = name.as_bytes();
     for ext in [".png", ".svg", ".xpm"] {
-        if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-            return &name[..name.len() - ext.len()];
+        if let Some(stem_len) = bytes.len().checked_sub(ext.len())
+            && stem_len > 0
+            && bytes[stem_len..].eq_ignore_ascii_case(ext.as_bytes())
+        {
+            return &name[..stem_len];
         }
     }
     name
