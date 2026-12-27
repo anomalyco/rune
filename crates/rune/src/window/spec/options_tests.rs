@@ -787,3 +787,58 @@ fn macos_panel_key_policy_defaults_to_on_demand_and_allows_none() {
     let shared_reset = shared_via_opts.options(WindowOptions::default());
     assert_eq!(shared_reset.macos_window.panel_key_policy(), crate::KeyPolicy::OnDemand);
 }
+
+#[test]
+fn macos_adopted_panel_input_tracks_click_through_concealed_and_opacity() {
+    assert_eq!(adopted_panel_input(true), crate::OverlayInput::All);
+    assert_eq!(adopted_panel_input(false), crate::OverlayInput::None);
+
+    let handle = crate::WindowHandle::new("panel");
+    assert!(handle.accepts_pointer_hittest_now(false));
+    assert!(!handle.accepts_pointer_hittest_now(true));
+
+    handle.native.concealed.store(true, std::sync::atomic::Ordering::Release);
+    assert!(!handle.accepts_pointer_hittest_now(false));
+    handle.native.concealed.store(false, std::sync::atomic::Ordering::Release);
+
+    handle.set_opacity_state(0.0);
+    assert!(!handle.accepts_pointer_hittest_now(false));
+    handle.set_opacity_state(0.5);
+    assert!(handle.accepts_pointer_hittest_now(false));
+    assert!(!handle.accepts_pointer_hittest_now(true));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_adopted_panel_syncs_input_on_create_set_click_through_and_show() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| {
+        std::fs::read_to_string(manifest.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    };
+    let macos = read("../rune-host/src/platform/macos.rs");
+    assert!(
+        macos.contains("adopted_panel_input(!click_through)"),
+        "Panel::adopt_window must seed OverlayInput from the window's click_through flag",
+    );
+    let create = read("../rune-host/src/window/host/create/mod.rs");
+    assert!(
+        create.contains("adopt_window(&window, size, &mac_opts, self.wide_color, click_through)"),
+        "Host creation must pass resolved click_through into Panel::adopt_window",
+    );
+    for (rel, show_marker) in [
+        ("../rune-host/src/window/host/create/mod.rs", "w.native.panel.is_some() { w.show(focus); }"),
+        ("../rune-host/src/window/macos.rs", "w.native.panel.is_some() { w.show(focus); }"),
+        ("../rune-host/src/window/host/lifecycle/show.rs", "if let Some(w) = &mut self.win { w.show(focus); }"),
+        ("../rune-host/src/window/host/inspect.rs", "w.show(true);"),
+    ] {
+        let src = read(rel);
+        let sync_idx = src.find("self.sync_macos_panel_input()").unwrap_or_else(|| panic!("{rel} must sync panel input"));
+        let show_idx = src.find(show_marker).unwrap_or_else(|| panic!("{rel} missing {show_marker}"));
+        assert!(sync_idx < show_idx, "{rel} must sync panel input before showing the panel");
+    }
+    let appearance = read("../rune-host/src/window/host/lifecycle/appearance.rs");
+    assert!(
+        appearance.contains("panel.set_input(crate::window::spec::options::adopted_panel_input(hittest))"),
+        "sync_macos_panel_input must update Panel::set_input from live hit-test state",
+    );
+}

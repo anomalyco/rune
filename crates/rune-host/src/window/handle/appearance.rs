@@ -21,6 +21,18 @@ use crate::window::opacity::{OpacityRequest, clamp_opacity, decode_opacity_xor, 
 }
 
 impl WindowHandle {
+    /// Whether this window should currently accept pointer hit-testing for `click_through`,
+    /// combining the live concealed flag and published opacity.
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[inline]
+    #[doc(hidden)] pub fn accepts_pointer_hittest_now(&self, click_through: bool) -> bool {
+        accepts_pointer_hittest_for(
+            click_through,
+            self.native.concealed.load(Ordering::Acquire),
+            load_opacity(&self.native),
+        )
+    }
+
     /// Overrides this window's native light or dark chrome at runtime, retained across native
     /// recreation.
     ///

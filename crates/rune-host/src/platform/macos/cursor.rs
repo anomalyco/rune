@@ -32,24 +32,33 @@ fn native(image: CursorImage) -> Option<Retained<NSCursor>> {
 
 /// Sets an image cursor on `window` itself, with the window's cursor rects off so AppKit doesn't
 /// put the window cursor back on entering, focus or a rect rebuild. Turns cursor rects back on
-/// for any other cursor. Returns `None` when the image is set; otherwise the cursor to apply
+/// for any other cursor only when Rune turned them off (`disabled_by_rune`), preserving an app's
+/// own `disableCursorRects`. Returns `None` when the image is set; otherwise the cursor to apply
 /// (falling back to the arrow if an image didn't decode).
-#[doc(hidden)] pub fn window_cursor(window: &winit::window::Window, next: Cursor) -> Option<Cursor> {
+#[doc(hidden)] pub fn window_cursor(
+    window: &winit::window::Window,
+    next: Cursor,
+    disabled_by_rune: &mut bool,
+) -> Option<Cursor> {
+    use crate::cursor::os::{CursorRectsAction, step_cursor_rects};
     let Some(ns_window) = super::geometry::rune_ns_window(window) else { return Some(next) };
+    // SAFETY: `ns_window` is a live `NSWindow` on the main thread; returns `BOOL`.
+    let enabled: BOOL = unsafe { msg_send![&*ns_window, areCursorRectsEnabled] };
+    let enabled = from_objc_bool(enabled);
     if let Cursor::Image(image) = next
         && let Some(cursor) = native(image)
     {
-        // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
-        unsafe {
-            let _: () = msg_send![&*ns_window, disableCursorRects];
+        if step_cursor_rects(disabled_by_rune, true, enabled) == CursorRectsAction::Disable {
+            // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
+            unsafe {
+                let _: () = msg_send![&*ns_window, disableCursorRects];
+            }
         }
         cursor.set();
         return None;
     }
     let next = if matches!(next, Cursor::Image(_)) { Cursor::Default } else { next };
-    // SAFETY: `ns_window` is a live `NSWindow` on the main thread; returns `BOOL`.
-    let enabled: BOOL = unsafe { msg_send![&*ns_window, areCursorRectsEnabled] };
-    if !from_objc_bool(enabled) {
+    if step_cursor_rects(disabled_by_rune, false, enabled) == CursorRectsAction::Restore {
         // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
         unsafe {
             let _: () = msg_send![&*ns_window, enableCursorRects];

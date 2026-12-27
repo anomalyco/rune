@@ -41,6 +41,18 @@ pub const fn rejoin_spaces_steps(action: RejoinAction) -> &'static [RejoinStep] 
     }
 }
 
+/// Effective [`OverlayInput`](crate::OverlayInput) for an ordinary window adopted into a
+/// non-activating `NSPanel`, given whether the window currently accepts pointer hit-testing.
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub const fn adopted_panel_input(accepts_hittest: bool) -> crate::OverlayInput {
+    if accepts_hittest {
+        crate::OverlayInput::All
+    } else {
+        crate::OverlayInput::None
+    }
+}
+
 impl MacWindowOptions {
     /// Sets whether a [`Self::nonactivating_panel`] may take keyboard focus.
     ///

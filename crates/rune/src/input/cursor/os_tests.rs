@@ -230,3 +230,61 @@ fn resize_cursors_resolve_inherit_hold_during_drag_and_respect_inert() {
     rt.pointer_leave();
     assert_eq!(rt.cursor(), Cursor::Default);
 }
+
+#[test]
+fn cursor_rects_restore_only_when_rune_disabled_them() {
+    // App disabled cursor rects itself (e.g. while a native child/overlay window owns the cursor):
+    // pointer exit or standard cursor changes must leave cursor rects disabled.
+    let mut owned = false;
+    assert_eq!(step_cursor_rects(&mut owned, false, true), CursorRectsAction::Keep);
+    assert!(!owned);
+    assert_eq!(step_cursor_rects(&mut owned, false, false), CursorRectsAction::Keep);
+    assert!(!owned);
+
+    // Installing and leaving an image cursor while the app already disabled rects does not take
+    // ownership or re-enable them.
+    assert_eq!(step_cursor_rects(&mut owned, true, false), CursorRectsAction::Keep);
+    assert!(!owned);
+    assert_eq!(step_cursor_rects(&mut owned, false, false), CursorRectsAction::Keep);
+    assert!(!owned);
+
+    // When rects are enabled, Rune disables them for an image cursor, keeps ownership across
+    // image-to-image switches, and restores them once when leaving the image cursor.
+    assert_eq!(step_cursor_rects(&mut owned, true, true), CursorRectsAction::Disable);
+    assert!(owned);
+    assert_eq!(step_cursor_rects(&mut owned, true, false), CursorRectsAction::Keep);
+    assert!(owned);
+    assert_eq!(step_cursor_rects(&mut owned, false, false), CursorRectsAction::Restore);
+    assert!(!owned);
+    assert_eq!(step_cursor_rects(&mut owned, false, false), CursorRectsAction::Keep);
+
+    // If the app re-enabled rects while Rune held an image cursor, switching to another image
+    // disables them again; leaving after an external re-enable clears ownership without restoring.
+    assert_eq!(step_cursor_rects(&mut owned, true, true), CursorRectsAction::Disable);
+    assert_eq!(step_cursor_rects(&mut owned, true, true), CursorRectsAction::Disable);
+    assert!(owned);
+    assert_eq!(step_cursor_rects(&mut owned, false, true), CursorRectsAction::Keep);
+    assert!(!owned);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_window_cursor_gates_cursor_rects_on_per_window_ownership() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let os_src = std::fs::read_to_string(manifest.join("../rune-host/src/input/cursor/os.rs"))
+        .expect("read input/cursor/os.rs");
+    assert!(
+        os_src.contains("&mut self.cursor_rects_disabled"),
+        "OsCursor::apply must pass per-window cursor_rects_disabled ownership to window_cursor",
+    );
+    let mac_src = std::fs::read_to_string(manifest.join("../rune-host/src/platform/macos/cursor.rs"))
+        .expect("read platform/macos/cursor.rs");
+    assert!(
+        mac_src.contains("step_cursor_rects(disabled_by_rune, true, enabled) == CursorRectsAction::Disable"),
+        "window_cursor must record ownership before calling disableCursorRects",
+    );
+    assert!(
+        mac_src.contains("step_cursor_rects(disabled_by_rune, false, enabled) == CursorRectsAction::Restore"),
+        "window_cursor must only call enableCursorRects when Rune disabled cursor rects",
+    );
+}

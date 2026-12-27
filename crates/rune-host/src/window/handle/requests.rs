@@ -310,6 +310,15 @@ impl WindowHandle {
                 if self.should_queue_click_through_off_thread() {
                     return self.queue_click_through(click_through);
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let res = self.apply_click_through_to_window(&window, click_through);
+                    if res.is_ok() && self.native.panel.load(Ordering::Acquire) {
+                        let _sent = self.try_send(move |slot| WakeEvent::ClickThrough(slot, click_through));
+                    }
+                    return res;
+                }
+                #[cfg(not(target_os = "macos"))]
                 return self.apply_click_through_to_window(&window, click_through);
             }
             self.queue_click_through(click_through)

@@ -701,8 +701,8 @@ impl Panel {
         Self::adopt_kind(window, at, interactive, options, pointer_edge, color_space, wide_color, wake, false, crate::window::spec::OVERLAY_PANEL_COLLECTION_BEHAVIOR)
     }
 
-    pub fn adopt_window(window: &winit::window::Window, size: (f32, f32), native: &crate::MacWindowOptions, wide_color: bool) -> Option<Panel> {
-        let options = OverlayOptions { input: OverlayInput::All, keys: native.panel_key_policy(), prewarm: native.launcher, ..Default::default() };
+    pub fn adopt_window(window: &winit::window::Window, size: (f32, f32), native: &crate::MacWindowOptions, wide_color: bool, click_through: bool) -> Option<Panel> {
+        let options = OverlayOptions { input: crate::window::spec::options::adopted_panel_input(!click_through), keys: native.panel_key_policy(), prewarm: native.launcher, ..Default::default() };
         let behavior = native.panel_collection_behavior();
         let panel = Self::adopt_kind(window, crate::windows::PlaceRequest::at(size), true, &options, crate::PointerEdgePolicy::Clamp, native.color_space, wide_color, None, true, behavior)?;
         let mut native = native.clone();

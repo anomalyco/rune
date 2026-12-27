@@ -1,0 +1,1 @@
+- **macOS: preserve app-disabled cursor rects (#12865).** Track per window whether Rune itself called `-[NSWindow disableCursorRects]` for a `Cursor::Image`, and only re-enable/invalidate cursor rects and reset `NSCursor` when Rune turned them off.
