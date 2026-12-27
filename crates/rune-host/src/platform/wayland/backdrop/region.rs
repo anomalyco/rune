@@ -67,8 +67,17 @@ impl RegionSpec {
     }
 }
 
-/// Quantized surface-local logical geometry for one `El::system_material` blur element.
+/// Quantized circular hole (`El::cutout_circle` / `El::cutout_circles`) in surface-local logical
+/// coordinates, padded outward so the integer disc always covers the true physical-pixel hole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct CutoutCircle {
+    pub cx: i32,
+    pub cy: i32,
+    pub r: i32,
+}
+
+/// Quantized surface-local logical geometry for one `El::system_material` blur element.
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct ElementRegion {
     pub x: i32,
     pub y: i32,
@@ -78,6 +87,8 @@ impl RegionSpec {
     /// Effective clip rectangle `[x0, y0, x1, y1]` in surface-local logical coordinates,
     /// intersected with the surface bounds and clamped to this element's own bounding box.
     pub clip: [i32; 4],
+    /// Circular holes subtracted conservatively from this element's blur region.
+    pub cutouts: Vec<CutoutCircle>,
 }
 
 impl ElementRegion {
@@ -153,15 +164,65 @@ impl ElementRegion {
             height,
             radius,
             clip: [clip_x0, clip_y0, clip_x1, clip_y1],
+            cutouts: Vec::new(),
         })
     }
 
+    /// Attaches physical-pixel circular cutouts (`[cx, cy, outer_radius]`), quantized
+    /// conservatively outward into surface-local logical coordinates and discarding holes that
+    /// cannot intersect `self.clip`.
+    #[doc(hidden)] pub fn with_physical_cutouts(
+        mut self,
+        cutouts_px: &[[f32; 3]],
+        window_scale: f32,
+    ) -> Self {
+        if cutouts_px.is_empty() || !window_scale.is_finite() || window_scale <= 0.0 {
+            return self;
+        }
+        let scale = f64::from(window_scale);
+        let [kx0, ky0, kx1, ky1] = self.clip;
+        for &[cx_px, cy_px, r_px] in cutouts_px {
+            if !cx_px.is_finite() || !cy_px.is_finite() || !r_px.is_finite() || r_px <= 0.0 {
+                continue;
+            }
+            let cx_f = f64::from(cx_px) / scale;
+            let cy_f = f64::from(cy_px) / scale;
+            let r_f = f64::from(r_px) / scale;
+            let cx = cx_f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            let cy = cy_f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            // Expand by the center-rounding error so the integer disc strictly covers the true
+            // cutout (zero expansion for integer-point centers).
+            let err = (cx_f - f64::from(cx)).hypot(cy_f - f64::from(cy));
+            let r = (r_f + err - INWARD_EPS)
+                .ceil()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
+            if r <= 0 {
+                continue;
+            }
+            if cx.saturating_add(r) <= kx0
+                || cx.saturating_sub(r) >= kx1
+                || cy.saturating_add(r) <= ky0
+                || cy.saturating_sub(r) >= ky1
+            {
+                continue;
+            }
+            self.cutouts.push(CutoutCircle { cx, cy, r });
+        }
+        self
+    }
+
     /// True when at least one clipped horizontal span inside this element's rounded corner arcs
-    /// has positive area. False when `clip` touches only the exterior corner cutouts.
-    #[doc(hidden)] pub fn emits_any_rect(self) -> bool {
+    /// (and outside any circular cutouts) has positive area. False when `clip` touches only the
+    /// exterior corner cutouts or cutouts cover the entire visible element.
+    #[doc(hidden)] pub fn emits_any_rect(&self) -> bool {
         let [cx0, cy0, cx1, cy1] = self.clip;
         if self.width <= 0 || self.height <= 0 || cx1 <= cx0 || cy1 <= cy0 {
             return false;
+        }
+        if !self.cutouts.is_empty() {
+            let mut probe = Vec::new();
+            emit_element_rects(self, 1, &mut probe);
+            return !probe.is_empty();
         }
         let r = self.radius.clamp(0, (self.width / 2).min(self.height / 2));
         if r == 0 {
@@ -253,7 +314,9 @@ impl BlurRegion {
             m.clip,
             window_scale,
             surface_logical,
-        ) && elem.emits_any_rect()
+        )
+        .map(|e| e.with_physical_cutouts(&m.cutouts, window_scale))
+            && elem.emits_any_rect()
         {
             elems.push(elem);
         }
@@ -362,7 +425,115 @@ fn push_clipped(out: &mut Vec<RegionRect>, x: i32, y: i32, w: i32, h: i32, clip:
     }
 }
 
-fn emit_element_rects(elem: ElementRegion, step: i32, out: &mut Vec<RegionRect>) {
+/// Emits `[x, x + w) × [y, y + h)` clipped to `clip`, subtracting every circle in `cutouts`
+/// conservatively so no emitted rectangle touches the interior of any cutout disc.
+#[allow(clippy::too_many_arguments)]
+fn push_clipped_minus_cutouts(
+    out: &mut Vec<RegionRect>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    clip: [i32; 4],
+    cutouts: &[CutoutCircle],
+    step: i32,
+) {
+    if cutouts.is_empty() {
+        push_clipped(out, x, y, w, h, clip);
+        return;
+    }
+    if out.len() >= MAX_BLUR_REGION_RECTS || w <= 0 || h <= 0 {
+        return;
+    }
+    let ix0 = x.max(clip[0]);
+    let iy0 = y.max(clip[1]);
+    let ix1 = x.saturating_add(w).min(clip[2]);
+    let iy1 = y.saturating_add(h).min(clip[3]);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
+    }
+    let step = step.max(1);
+    let mut spans: Vec<(i32, i32)> = Vec::new();
+    let mut next_spans: Vec<(i32, i32)> = Vec::new();
+    let mut ry = iy0;
+    while ry < iy1 && out.len() < MAX_BLUR_REGION_RECTS {
+        // Fast-forward over vertical bands that do not intersect any cutout's y-range.
+        let mut next_hit = iy1;
+        let mut hits_here = false;
+        for c in cutouts {
+            let cy0 = c.cy.saturating_sub(c.r);
+            let cy1 = c.cy.saturating_add(c.r);
+            if cy1 <= ry || c.cx.saturating_add(c.r) <= ix0 || c.cx.saturating_sub(c.r) >= ix1 {
+                continue;
+            }
+            if cy0 <= ry {
+                hits_here = true;
+                break;
+            }
+            next_hit = next_hit.min(cy0);
+        }
+        if !hits_here {
+            out.push(RegionRect { x: ix0, y: ry, width: ix1 - ix0, height: next_hit - ry });
+            ry = next_hit;
+            continue;
+        }
+        let sh = (iy1 - ry).min(step);
+        let ry1 = ry + sh;
+        spans.clear();
+        spans.push((ix0, ix1));
+        for c in cutouts {
+            // Closest vertical distance from `c.cy` to the closed strip `[ry, ry1]` yields the
+            // widest horizontal chord, keeping every emitted pixel strictly outside the disc.
+            let dy = if c.cy < ry {
+                i64::from(ry) - i64::from(c.cy)
+            } else if c.cy > ry1 {
+                i64::from(c.cy) - i64::from(ry1)
+            } else {
+                0
+            };
+            let r64 = i64::from(c.r);
+            if dy >= r64 {
+                continue;
+            }
+            let r_f = r64 as f64;
+            let dy_f = dy as f64;
+            let dx = (r_f * r_f - dy_f * dy_f).max(0.0).sqrt().ceil() as i64;
+            let hx0 = (i64::from(c.cx) - dx).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let hx1 = (i64::from(c.cx) + dx).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            if hx1 <= hx0 {
+                continue;
+            }
+            next_spans.clear();
+            for &(a, b) in &spans {
+                if hx1 <= a || hx0 >= b {
+                    next_spans.push((a, b));
+                } else {
+                    if a < hx0 {
+                        next_spans.push((a, hx0));
+                    }
+                    if hx1 < b {
+                        next_spans.push((hx1, b));
+                    }
+                }
+            }
+            std::mem::swap(&mut spans, &mut next_spans);
+            if spans.is_empty() {
+                break;
+            }
+        }
+        for &(a, b) in &spans {
+            if out.len() >= MAX_BLUR_REGION_RECTS {
+                break;
+            }
+            if b > a {
+                out.push(RegionRect { x: a, y: ry, width: b - a, height: sh });
+            }
+        }
+        ry = ry1;
+    }
+}
+
+fn emit_element_rects(elem: &ElementRegion, step: i32, out: &mut Vec<RegionRect>) {
     let step = step.max(1);
     let (x0, y0, w, h) = (elem.x, elem.y, elem.width, elem.height);
     if w <= 0 || h <= 0 {
@@ -370,7 +541,7 @@ fn emit_element_rects(elem: ElementRegion, step: i32, out: &mut Vec<RegionRect>)
     }
     let r = elem.radius.clamp(0, (w / 2).min(h / 2));
     if r == 0 {
-        push_clipped(out, x0, y0, w, h, elem.clip);
+        push_clipped_minus_cutouts(out, x0, y0, w, h, elem.clip, &elem.cutouts, step);
         return;
     }
 
@@ -387,14 +558,16 @@ fn emit_element_rects(elem: ElementRegion, step: i32, out: &mut Vec<RegionRect>)
         let inset = ((radius_f - dx).ceil() as i32).clamp(0, w / 2);
         let span_w = w - inset * 2;
         if span_w > 0 {
-            push_clipped(out, x0 + inset, y0 + row, span_w, strip_h, elem.clip);
+            push_clipped_minus_cutouts(
+                out, x0 + inset, y0 + row, span_w, strip_h, elem.clip, &elem.cutouts, step,
+            );
         }
         row += strip_h;
     }
 
     // Full-width middle band between top and bottom corner arcs.
     if h > r * 2 {
-        push_clipped(out, x0, y0 + r, w, h - r * 2, elem.clip);
+        push_clipped_minus_cutouts(out, x0, y0 + r, w, h - r * 2, elem.clip, &elem.cutouts, step);
     }
 
     // Bottom rounded band: measure at the bottom edge of each strip (`dy = row + strip_h`).
@@ -407,10 +580,26 @@ fn emit_element_rects(elem: ElementRegion, step: i32, out: &mut Vec<RegionRect>)
         let inset = ((radius_f - dx).ceil() as i32).clamp(0, w / 2);
         let span_w = w - inset * 2;
         if span_w > 0 {
-            push_clipped(out, x0 + inset, bottom_y + row, span_w, strip_h, elem.clip);
+            push_clipped_minus_cutouts(
+                out, x0 + inset, bottom_y + row, span_w, strip_h, elem.clip, &elem.cutouts, step,
+            );
         }
         row += strip_h;
     }
+}
+
+fn element_curved_rows(elem: &ElementRegion) -> usize {
+    let r = elem.radius.clamp(0, (elem.width / 2).min(elem.height / 2));
+    let mut rows = 2 * r as usize;
+    let [_, cy0, _, cy1] = elem.clip;
+    for c in &elem.cutouts {
+        let lo = c.cy.saturating_sub(c.r).max(cy0);
+        let hi = c.cy.saturating_add(c.r).min(cy1);
+        if hi > lo {
+            rows = rows.saturating_add((hi - lo) as usize * 2);
+        }
+    }
+    rows
 }
 
 /// Builds the `wl_region` rectangle union for `region`, capped at `MAX_BLUR_REGION_RECTS`.
@@ -427,30 +616,35 @@ fn emit_element_rects(elem: ElementRegion, step: i32, out: &mut Vec<RegionRect>)
                 return Vec::new();
             }
             let mut worst_total = 0usize;
-            let mut rounded_count = 0usize;
+            let mut curved_count = 0usize;
             for elem in elems {
-                let r = elem.radius.clamp(0, (elem.width / 2).min(elem.height / 2));
-                if r > 0 {
-                    worst_total = worst_total.saturating_add(2 * r as usize + 1);
-                    rounded_count += 1;
+                let curved = element_curved_rows(elem);
+                if curved > 0 {
+                    worst_total = worst_total.saturating_add(curved.saturating_add(1));
+                    curved_count += 1;
                 } else {
                     worst_total = worst_total.saturating_add(1);
                 }
             }
             let over_budget = worst_total > MAX_BLUR_REGION_RECTS;
-            let per_elem_budget = if over_budget && rounded_count > 0 {
-                (MAX_BLUR_REGION_RECTS.saturating_sub(elems.len()) / rounded_count).max(2)
+            let per_elem_budget = if over_budget && curved_count > 0 {
+                (MAX_BLUR_REGION_RECTS.saturating_sub(elems.len()) / curved_count).max(2)
             } else {
                 usize::MAX
             };
             let mut out = Vec::with_capacity(worst_total.min(MAX_BLUR_REGION_RECTS));
-            for &elem in elems {
+            for elem in elems {
                 if out.len() >= MAX_BLUR_REGION_RECTS {
                     break;
                 }
-                let r = elem.radius.clamp(0, (elem.width / 2).min(elem.height / 2));
-                let step = if over_budget && r > 0 {
-                    ((2 * r as usize).div_ceil(per_elem_budget)).clamp(1, r as usize) as i32
+                let curved = element_curved_rows(elem);
+                let step = if over_budget && curved > 0 {
+                    let max_step = if elem.cutouts.is_empty() {
+                        elem.radius.clamp(1, (elem.width / 2).min(elem.height / 2).max(1)) as usize
+                    } else {
+                        elem.height.max(1) as usize
+                    };
+                    curved.div_ceil(per_elem_budget).clamp(1, max_step) as i32
                 } else {
                     1
                 };

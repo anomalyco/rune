@@ -16,12 +16,15 @@ pub const WAYLAND_BLUR_MIN_OPACITY: f32 = 0.10;
 
 /// Per-frame physical-pixel geometry and ancestor clip for one `El::system_material` element
 /// participating in Wayland compositor blur (`platform::wayland::backdrop`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WaylandMaterialBlur {
     pub rect: [f32; 4],
     pub radius: f32,
     pub clip: [f32; 4],
     pub opacity: f32,
+    /// Circular holes (`El::cutout_circle` / `El::cutout_circles`) in window physical pixels as
+    /// `[cx, cy, outer_radius]`, subtracted conservatively from the Wayland blur region.
+    pub cutouts: Vec<[f32; 3]>,
 }
 
 /// Clamp a configured per-window native material cap to the internal ceiling.

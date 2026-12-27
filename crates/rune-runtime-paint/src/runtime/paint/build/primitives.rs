@@ -162,9 +162,11 @@ impl PaintNodeBoxInner for RuntimeCore {
         );
         let ((resolved_fill, fill_replace_w), wayland_blur_hole, windows_blur_hole) =
             if let Some(cand) = material_cand {
+                let cutouts = vre.map_or(&[][..], |e| e.cutouts.as_slice());
                 super::cold::resolve_material_fill_cold(
                     &mut self.paint, &self.scene, self.env.system_dark, cand,
-                    (n.id, n.vis.fill), fill_tracks, o, ([r[0], r[1], w, h], clip),
+                    (n.id, n.vis.fill), fill_tracks, o, ([r[0], r[1], w, h], clip, hit_clip),
+                    (cutouts, k_px, in_cache),
                 )
             } else {
                 (paint_tracks::replace_color(self.color(n.id, P_FILL, n.vis.fill), fill_tracks.0, fill_tracks.1, fill_tracks.2), None, None)

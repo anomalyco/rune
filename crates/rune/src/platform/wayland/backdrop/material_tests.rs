@@ -261,11 +261,11 @@ fn ancestor_clip_intersection_opacity_threshold_union_and_rect_budget() {
     // Opacity threshold: 0.10 included, 0.09 dropped.
     let m_ok = WaylandMaterialBlur {
         rect: [10.0, 10.0, 100.0, 50.0], radius: 0.0, clip: [0.0, 0.0, 400.0, 300.0],
-        opacity: WAYLAND_BLUR_MIN_OPACITY,
+        opacity: WAYLAND_BLUR_MIN_OPACITY, cutouts: Vec::new(),
     };
     let m_low = WaylandMaterialBlur {
         rect: [200.0, 10.0, 100.0, 50.0], radius: 0.0, clip: [0.0, 0.0, 400.0, 300.0],
-        opacity: 0.09,
+        opacity: 0.09, cutouts: Vec::new(),
     };
     let region = build_elements_region(&[m_ok, m_low], true, 1.0, (400, 300));
     assert_eq!(
@@ -399,7 +399,7 @@ fn fake_seam_material_lifecycle_animation_mode_switch_revocation_and_kde() {
 
     // 2. Card mounts on Frame 1 -> creates ext_background_effect_surface_v1 with 25 rects.
     let card1 = ElementRegion::from_physical([56.0, 56.0, 750.0, 474.0], 12.0, [0.0, 0.0, 862.0, 586.0], 1.0, (862, 586)).unwrap();
-    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card1]), MaterialMode::Synced, true, false, &mut seam);
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card1.clone()]), MaterialMode::Synced, true, false, &mut seam);
     assert_eq!(out.active, WindowBackdrop::None);
     assert!(out.material_blur_enabled);
     assert!(out.needs_commit);
@@ -412,20 +412,20 @@ fn fake_seam_material_lifecycle_animation_mode_switch_revocation_and_kde() {
 
     // 3. Steady frame with identical region emits zero Wayland requests.
     seam.ops.clear();
-    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card1]), MaterialMode::Synced, true, false, &mut seam);
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card1.clone()]), MaterialMode::Synced, true, false, &mut seam);
     assert!(!out.needs_commit);
     assert!(seam.ops.is_empty());
 
     // 4. Springing animation frame updates region in place WITHOUT calling get_background_effect twice.
     let card2 = ElementRegion::from_physical([60.0, 56.0, 750.0, 474.0], 12.0, [0.0, 0.0, 862.0, 586.0], 1.0, (862, 586)).unwrap();
-    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card2]), MaterialMode::Synced, true, false, &mut seam);
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card2.clone()]), MaterialMode::Synced, true, false, &mut seam);
     assert!(out.needs_commit);
     assert!(!seam.ops.contains(&Op::ExtGetBackgroundEffect));
     assert_eq!(seam.ops[seam.ops.len() - 2], Op::ExtSetBlurRegion(Some(2)));
 
     // 5. Switch from El::system_material to WindowBackdrop::Blur updates in place (no duplicate get_background_effect).
     seam.ops.clear();
-    let out = tracker.sync_with_materials(blur_inputs, spec, BlurRegion::Elements(vec![card2]), MaterialMode::Synced, true, false, &mut seam);
+    let out = tracker.sync_with_materials(blur_inputs, spec, BlurRegion::Elements(vec![card2.clone()]), MaterialMode::Synced, true, false, &mut seam);
     assert_eq!(out.active, WindowBackdrop::Blur);
     assert!(!out.material_blur_enabled, "WindowBackdrop::Blur takes precedence over material blur");
     assert!(out.needs_commit);
@@ -442,7 +442,7 @@ fn fake_seam_material_lifecycle_animation_mode_switch_revocation_and_kde() {
 
     // 6. Switch back to WindowBackdrop::None while card is still mounted -> updates in place back to card.
     seam.ops.clear();
-    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card2]), MaterialMode::Synced, true, false, &mut seam);
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card2.clone()]), MaterialMode::Synced, true, false, &mut seam);
     assert_eq!(out.active, WindowBackdrop::None);
     assert!(out.material_blur_enabled);
     assert!(out.needs_commit);
@@ -475,13 +475,13 @@ fn fake_seam_material_lifecycle_animation_mode_switch_revocation_and_kde() {
     assert_eq!(tracker.state(), &BlurState::Inactive);
 
     // 8. Runtime capability revocation destroys active material blur and disables material_blur_enabled.
-    let _ = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card1]), MaterialMode::Synced, true, false, &mut seam);
+    let _ = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(vec![card1.clone()]), MaterialMode::Synced, true, false, &mut seam);
     seam.ops.clear();
     let revoked = WaylandBackdropInputs {
         protocol: CompositorProtocol::ExtBackgroundEffect { blur_capable: false },
         ..none_inputs
     };
-    let out = tracker.sync_with_materials(revoked, spec, BlurRegion::Elements(vec![card1]), MaterialMode::Synced, true, false, &mut seam);
+    let out = tracker.sync_with_materials(revoked, spec, BlurRegion::Elements(vec![card1.clone()]), MaterialMode::Synced, true, false, &mut seam);
     assert_eq!(out.supported_mask, 0);
     assert!(!out.material_blur_enabled);
     assert!(out.needs_commit);
@@ -495,7 +495,7 @@ fn fake_seam_material_lifecycle_animation_mode_switch_revocation_and_kde() {
     let mut kde_tracker = SurfaceBlurTracker::default();
     let mut kde_seam = FakeSeam::default();
     let kde_none = WaylandBackdropInputs { protocol: CompositorProtocol::KdeKwinBlur, ..none_inputs };
-    let out = kde_tracker.sync_with_materials(kde_none, spec, BlurRegion::Elements(vec![card1]), MaterialMode::Synced, true, false, &mut kde_seam);
+    let out = kde_tracker.sync_with_materials(kde_none, spec, BlurRegion::Elements(vec![card1.clone()]), MaterialMode::Synced, true, false, &mut kde_seam);
     assert!(out.needs_commit);
     assert!(kde_seam.live_regions.is_empty());
     assert_eq!(kde_seam.ops[0], Op::KdeCreate);
@@ -785,7 +785,7 @@ fn clipped_offscreen_and_corner_clipped_material_emits_empty_region_never_outsid
 
     // 3. Wholly outside surface passed directly -> empty region, zero rects.
     let offscreen = WaylandMaterialBlur {
-        rect: [400.0, 40.0, 300.0, 79.0], radius: 12.0, clip: [-1e6, -1e6, 1e6, 1e6], opacity: 1.0,
+        rect: [400.0, 40.0, 300.0, 79.0], radius: 12.0, clip: [-1e6, -1e6, 1e6, 1e6], opacity: 1.0, cutouts: Vec::new(),
     };
     let r_offscreen = build_elements_region(&[offscreen], true, 1.0, (364, 338));
     assert_eq!(r_offscreen, BlurRegion::Elements(Vec::new()));
@@ -796,13 +796,13 @@ fn clipped_offscreen_and_corner_clipped_material_emits_empty_region_never_outsid
     let corner_elem = ElementRegion::from_physical([0.0, 0.0, 100.0, 100.0], 24.0, [0.0, 0.0, 4.0, 4.0], 1.0, (364, 338))
         .expect("bounding box intersects corner clip");
     assert!(!corner_elem.emits_any_rect());
-    assert!(build_blur_region_rects(&BlurRegion::Elements(vec![corner_elem])).is_empty());
+    assert!(build_blur_region_rects(&BlurRegion::Elements(vec![corner_elem.clone()])).is_empty());
     let corner_blur = WaylandMaterialBlur {
-        rect: [0.0, 0.0, 100.0, 100.0], radius: 24.0, clip: [0.0, 0.0, 4.0, 4.0], opacity: 1.0,
+        rect: [0.0, 0.0, 100.0, 100.0], radius: 24.0, clip: [0.0, 0.0, 4.0, 4.0], opacity: 1.0, cutouts: Vec::new(),
     };
     assert_eq!(build_elements_region(&[corner_blur], true, 1.0, (364, 338)), BlurRegion::Elements(Vec::new()));
     seam.ops.clear();
-    let out = tracker.sync_with_materials(inputs, spec, BlurRegion::Elements(vec![corner_elem]), MaterialMode::Synced, true, false, &mut seam);
+    let out = tracker.sync_with_materials(inputs, spec, BlurRegion::Elements(vec![corner_elem.clone()]), MaterialMode::Synced, true, false, &mut seam);
     assert!(!out.needs_commit && seam.ops.is_empty());
 
     // 5. Slide back into view -> updates in place without calling get_background_effect twice.
