@@ -297,4 +297,52 @@ impl RuntimeCore {
             self.run_pick_reads(app, tx);
         }
     }
+
+    /// Executes a pending [`crate::Tx::start_drag_out`] request immediately after the calling
+    /// handler finishes: delivers the cancelled `Phase::Up` to the owning `on_drag` handler in
+    /// this frame while leaving `Action::DragStart` queued for the next frame (after the host
+    /// takes `drag_out_request`). Returns `true` when a held `on_drag` was handed off so any
+    /// remaining queued moves for that press are skipped.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn flush_start_drag_out(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+        handler_ran: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) -> bool {
+        let Some(item) = tx.take_cold(|cold| &mut cold.start_drag_out) else { return false };
+        let start = self.frame.queue.len();
+        if !self.start_drag_out_from_held_drag(item) {
+            return false;
+        }
+        let queued = self.frame.queue.split_off(start);
+        for q in queued {
+            if !matches!(q.action, Action::Drag(..)) {
+                self.frame.queue.push_queued(q);
+                continue;
+            }
+            let _input = crate::input::time::scope(q.at);
+            #[cfg(debug_assertions)]
+            let checks = self.frame.live_checks();
+            let res = self.run_action(app, q.action, q.press_activation, q.mods_snapshot, tx);
+            #[cfg(debug_assertions)]
+            let non_live = res.ran && checks == self.frame.live_checks();
+            #[cfg(not(debug_assertions))]
+            let non_live = res.ran;
+            #[cfg(debug_assertions)]
+            { *ran_other |= non_live; }
+            *handler_ran |= non_live;
+            *ran_shared |= res.shared;
+            if res.ran {
+                *ran = true;
+                *why |= if q.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
+            }
+            self.run_pick_reads(app, tx);
+        }
+        true
+    }
 }

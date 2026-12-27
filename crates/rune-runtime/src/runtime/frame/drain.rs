@@ -364,7 +364,7 @@ impl RuntimeCore {
                 || ctx.tx.cold().is_some_and(|c| {
                     !c.pick_reads.is_empty() || !c.highlight_reads.is_empty()
                         || !c.gpu_resource_reads.is_empty() || c.cancel_pointer
-                        || c.handoff_drag_out.is_some()
+                        || c.handoff_drag_out.is_some() || c.start_drag_out.is_some()
                 }))
                 && self.finish_action_post_cold(app, ctx, &mut pending_actions)
             {
@@ -610,7 +610,7 @@ impl RuntimeCore {
         }
         if self.run_pick_reads(app, ctx.tx) { ctx.deferred_text_edit = None; }
         if self.commit.panic.caught_in_frame() { return true; }
-        if ctx.tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some()) {
+        if ctx.tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some() || c.start_drag_out.is_some()) {
             ctx.deferred_text_edit = None;
         }
         let cancelled = self.flush_cancel_pointer(

@@ -106,6 +106,7 @@ impl RuntimeCore {
                 || self.changes_families(&one)
                 || (cold.cancel_pointer && self.has_pointer_activity())
                 || (cold.handoff_drag_out.is_some() && self.owns_active_app_drag())
+                || (cold.start_drag_out.is_some() && self.has_held_primary_drag())
                 || cold.drag_window
                 || cold.cursor_override.is_some_and(|c| c != self.pointer.cursor_override)
                 || (self.host.titlebar.caption.is_some()
@@ -461,9 +462,15 @@ impl RuntimeCore {
         self.latch_focus(tx);
         if tx.take_cold(|cold| &mut cold.cancel_pointer) {
             drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
+            drop(tx.take_cold(|cold| &mut cold.start_drag_out));
             self.cancel_pointer();
-        } else if let Some(item) = tx.take_cold(|cold| &mut cold.handoff_drag_out) {
-            self.handoff_active_app_drag_with_item(item);
+        } else {
+            if let Some(item) = tx.take_cold(|cold| &mut cold.handoff_drag_out) {
+                self.handoff_active_app_drag_with_item(item);
+            }
+            if let Some(item) = tx.take_cold(|cold| &mut cold.start_drag_out) {
+                self.start_drag_out_from_held_drag(item);
+            }
         }
         if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         for key in tx.take_cold(|cold| &mut cold.recover_panic_at) { self.recover_panic_boundary(&key); }

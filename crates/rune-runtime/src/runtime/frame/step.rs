@@ -199,7 +199,7 @@ impl RuntimeCore {
             !self.frame.queue.is_empty()
                 || !self.pointer.drag_ends.borrow().is_empty()
                 || deferred_touch_hold
-                || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
+                || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some() || c.start_drag_out.is_some())
                 || (hooks::selection_registered()
                     && self.edit.selection_basis_changed(self.commit.commits)),
             FrameStage::Input,

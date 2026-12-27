@@ -54,7 +54,7 @@ impl RuntimeCore {
     /// Whether an outgoing OS drag session started from this runtime is still awaiting `on_drag_end`.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn has_active_drag_out(&self) -> bool {
-        self.pointer.drags_open > 0
+        self.pointer.drags_open > 0 || self.pointer.drag_out_request.is_some()
     }
 
     /// Hit-tests a live, allowed `El::drag_out` element at logical view point `(x, y)` for an
