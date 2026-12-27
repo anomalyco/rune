@@ -1,0 +1,1 @@
+- Markdown: added `Markdown::on_highlight` (with `on_highlight_key`) to make highlighted source ranges pressable `button`-role inline spans (Tab stop, hand cursor, Enter/Space activation, while keeping inner links and drag-selection working) and `Highlight::strike` to draw a strikethrough across prose, table cells, code blocks, and diff lines (#11374).

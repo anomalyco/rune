@@ -242,6 +242,8 @@ pub struct Markdown {
     on_visible_blocks: Option<VisibleBlocksWire>,
     on_visible_blocks_key: Option<u64>,
     on_link: Option<LinkWire>,
+    on_link_call: Option<links::ErasedLinkCall>,
+    on_highlight: Option<links::HighlightWire>,
     on_link_secondary: Option<LinkWire>,
     on_link_hover: Option<LinkWire>,
     link_keys: links::LinkMemoKeys,
@@ -329,6 +331,7 @@ impl Markdown {
             && links::wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
             && links::wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
             && links::wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover)
+            && links::highlight_wire_memoable(self.on_highlight.as_ref(), self.link_keys.on_highlight)
             && links::wire_memoable(self.word_at.as_ref(), None)
             && self.link_look.is_none()
             && (self.link_help.is_none() || self.link_keys.link_help.is_some())
@@ -447,6 +450,7 @@ impl Markdown {
             || self.on_link.is_some()
             || self.on_link_secondary.is_some()
             || self.on_link_hover.is_some()
+            || self.on_highlight.is_some()
             || self.link_help.is_some()
             || self.link_favicon.is_some()
             || self.word_at.is_some();
@@ -525,6 +529,7 @@ impl Markdown {
                 self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
                 self.on_link_secondary.as_ref().map(|w| (w.type_id, self.link_keys.on_link_secondary)),
                 self.on_link_hover.as_ref().map(|w| (w.type_id, self.link_keys.on_link_hover)),
+                self.on_highlight.as_ref().map(|w| (w.type_id, self.link_keys.on_highlight)),
                 self.link_help.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_help)),
                 self.link_favicon.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_favicon)),
             );

@@ -2,6 +2,23 @@
 use super::*;
 use rune::PointerPress;
 
+pub(super) const HIGHLIGHT_LINK_PREFIX: &str = "\0rune-md-hl:";
+pub(super) type ErasedLinkCall = Rc<dyn Fn(&mut dyn std::any::Any, &str, &mut Tx)>;
+
+#[derive(Clone)]
+pub(super) struct HighlightWire {
+    pub(super) wire: Rc<dyn Fn(El, Option<ErasedLinkCall>) -> El>,
+    pub(super) type_id: std::any::TypeId,
+    pub(super) captures: bool,
+}
+
+pub(super) fn highlight_wire_memoable(wire: Option<&HighlightWire>, key: Option<u64>) -> bool {
+    match wire {
+        None => true,
+        Some(w) => !w.captures || key.is_some(),
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LinkWire {
     pub(super) wire: Rc<dyn Fn(El) -> El>,
@@ -24,6 +41,7 @@ pub(super) struct LinkMemoKeys {
     pub(super) on_link: Option<u64>,
     pub(super) on_link_secondary: Option<u64>,
     pub(super) on_link_hover: Option<u64>,
+    pub(super) on_highlight: Option<u64>,
     pub(super) link_help: Option<u64>,
     pub(super) link_favicon: Option<u64>,
     pub(super) link_pill: Option<u64>,
@@ -59,6 +77,12 @@ impl Markdown {
     pub fn on_link_tx<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
         let (type_id, captures) = fn_meta(&f);
         let f = Rc::new(f);
+        let f_call = f.clone();
+        self.on_link_call = Some(Rc::new(move |any, url, tx| {
+            if let Some(s) = any.downcast_mut::<S>() {
+                f_call(s, url, tx);
+            }
+        }));
         self.on_link = Some(LinkWire {
             wire: Rc::new(move |e: El| {
                 let f = f.clone();
@@ -75,6 +99,41 @@ impl Markdown {
     /// Non-capturing handlers stay memoised automatically without a key.
     pub fn on_link_key(mut self, key: impl Hash) -> Self {
         self.link_keys.on_link = Some(crate::syntax::hash_of(key));
+        self
+    }
+    /// Called with a highlight's key ([`Highlight::key`], or [`Markdown::highlight_key`]`(index)`
+    /// when unset) when it is clicked, or pressed with Enter or Space while focused.
+    ///
+    /// With a handler, each highlighted range becomes a pressable `button`-role inline span (a Tab
+    /// stop with a hand cursor; dragging across it still selects text). A Markdown link inside a
+    /// highlight still opens as a link. Works across prose, table cells, code blocks, and diff
+    /// lines.
+    pub fn on_highlight<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &str, &mut Tx) + 'static,
+    ) -> Self {
+        let (type_id, captures) = fn_meta(&f);
+        let f = Rc::new(f);
+        self.on_highlight = Some(HighlightWire {
+            wire: Rc::new(move |e: El, link_cb: Option<ErasedLinkCall>| {
+                let f = f.clone();
+                e.on_link(move |s: &mut S, id, tx| {
+                    if let Some(key) = id.strip_prefix(HIGHLIGHT_LINK_PREFIX) {
+                        f(s, key, tx);
+                    } else if let Some(cb) = &link_cb {
+                        cb(s, id, tx);
+                    }
+                })
+            }),
+            type_id,
+            captures,
+        });
+        self
+    }
+    /// Cache key for [`Self::on_highlight`]: pass everything a capturing handler depends on so
+    /// settled blocks with highlights stay memoised and rebuild only when the key changes.
+    pub fn on_highlight_key(mut self, key: impl Hash) -> Self {
+        self.link_keys.on_highlight = Some(crate::syntax::hash_of(key));
         self
     }
     /// Whether right-clicking (or pressing the context-menu key on) a Markdown link with a real
@@ -109,7 +168,7 @@ impl Markdown {
         self.on_link_secondary = Some(LinkWire {
             wire: Rc::new(move |e: El| {
                 let f = f.clone();
-                e.on_link_secondary(move |s: &mut S, url, p, tx| f(s, url, p, tx))
+                e.on_link_secondary(move |s: &mut S, url, p, tx| if !url.starts_with(HIGHLIGHT_LINK_PREFIX) { f(s, url, p, tx); })
             }),
             type_id,
             captures,
@@ -161,7 +220,7 @@ impl Markdown {
         self.on_link_hover = Some(LinkWire {
             wire: Rc::new(move |e: El| {
                 let f = f.clone();
-                e.on_link_hover(move |s: &mut S, url, rect, tx| f(s, url, rect, tx))
+                e.on_link_hover(move |s: &mut S, url, rect, tx| if url.is_some_and(|u| u.starts_with(HIGHLIGHT_LINK_PREFIX)) { f(s, None, None, tx); } else { f(s, url, rect, tx); })
             }),
             type_id,
             captures,
@@ -516,6 +575,7 @@ impl Renderer<'_> {
         inl: &Inline,
         code_ranges: &[(usize, usize)],
         link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
+        highlights: Vec<rune::text::TextHighlight>,
     ) -> El {
         if let Some(ring) = self.link_ring.as_ref().filter(|_| !inl.links.is_empty()) {
             for (a, b, url) in &inl.links {
@@ -530,7 +590,7 @@ impl Renderer<'_> {
         if inl.links.is_empty()
             || (self.on_link.is_none() && self.on_link_secondary.is_none() && self.on_link_hover.is_none())
         {
-            return e;
+            return self.apply_highlight_strikes_and_links(e, &highlights, false).text_highlights(highlights);
         }
         let default = match self.s.link_hover {
             Some(c) => LinkPaint::new().color(c).underline(c),
@@ -558,7 +618,74 @@ impl Renderer<'_> {
         let e = if self.link_menu { e } else { e.link_menu(false) };
         let e = match &self.on_link { Some(w) => (w.wire)(e), None => e };
         let e = match &self.on_link_secondary { Some(w) => (w.wire)(e), None => e };
-        match &self.on_link_hover { Some(w) => (w.wire)(e), None => e }
+        let e = match &self.on_link_hover { Some(w) => (w.wire)(e), None => e };
+        self.apply_highlight_strikes_and_links(e, &highlights, true).text_highlights(highlights)
+    }
+
+    fn highlight_match(&self, key: &str) -> Option<bool> {
+        let mut found = false;
+        for (idx, (_, hl)) in self.highlights.iter().enumerate() {
+            if hl.resolved_key_matches(idx, key) {
+                if hl.is_strike() {
+                    return Some(true);
+                }
+                found = true;
+            }
+        }
+        found.then_some(false)
+    }
+
+    /// Applies [`Highlight::strike`] decorations and, when [`Markdown::on_highlight`] is set,
+    /// attaches pressable `button`-role [`Link`] spans for each [`Markdown::highlights`] range in
+    /// `highlights` (coalescing overlapping or touching fragments of the same key into one Tab
+    /// stop). Call after attaching real Markdown links so a link inside a highlight wins
+    /// hit-testing.
+    pub(super) fn apply_highlight_strikes_and_links(
+        &self,
+        mut e: El,
+        highlights: &[rune::text::TextHighlight],
+        has_links: bool,
+    ) -> El {
+        if highlights.is_empty()
+            || self.highlights.is_empty()
+            || (self.on_highlight.is_none() && !self.highlights.iter().any(|(_, h)| h.is_strike()))
+        {
+            return e;
+        }
+        let want_links = self.on_highlight.is_some();
+        let mut pressable: Vec<(usize, usize, &str)> = Vec::new();
+        for th in highlights {
+            let Some(key) = th.key.as_ref().map(|k| k.as_str()) else { continue };
+            let r = th.range();
+            if r.start >= r.end {
+                continue;
+            }
+            let Some(strike) = self.highlight_match(key) else { continue };
+            if strike {
+                e = e.strike(r.start, r.end, th.fg);
+            }
+            if want_links {
+                if let Some(prev) = pressable
+                    .iter_mut()
+                    .find(|(a, b, k)| *k == key && r.start <= *b && *a <= r.end)
+                {
+                    prev.0 = prev.0.min(r.start);
+                    prev.1 = prev.1.max(r.end);
+                } else {
+                    pressable.push((r.start, r.end, key));
+                }
+            }
+        }
+        if let Some(hw) = &self.on_highlight
+            && !pressable.is_empty()
+        {
+            for (a, b, key) in pressable {
+                e = e.link(Link::new(a..b, format!("{HIGHLIGHT_LINK_PREFIX}{key}")).role("button"));
+            }
+            let link_cb = if has_links { self.on_link_call.clone() } else { None };
+            e = (hw.wire)(e, link_cb);
+        }
+        e
     }
 
     /// Whether blocks or chunks containing links can be memoised: non-capturing link handlers
