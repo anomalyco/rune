@@ -37,7 +37,7 @@ fn layout_with_boxes(
         pretty: false,
         total_fit: false,
         redacted: false,
-        masked_display: false,
+        masked_display: false, word_break: crate::WordBreak::Normal,
         by_line: false,
         by_paragraph: false,
         dir, language: None,
@@ -829,7 +829,7 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
         span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
         line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
-        wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false,
+        wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false, word_break: crate::WordBreak::Normal,
         by_line: false, by_paragraph: false, dir: TextDir::Fixed(Flow::Ltr), language: None,
     };
     let split_layout = ts.layout_for_spec(&split_input, scale, None, Alignment::Start);

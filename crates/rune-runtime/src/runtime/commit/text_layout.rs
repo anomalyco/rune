@@ -728,7 +728,7 @@ fn measures_placeholder(inp: &crate::el::InputSpec) -> bool {
     }
     .align(pl_align)
     .mono_tab_columns(spec.cold.mono_tab_columns)
-    .line_height_mode(spec.cold.line_height_mode).with_language(spec.cold.lang)
+    .line_height_mode(spec.cold.line_height_mode).word_break(spec.cold.word_break).with_language(spec.cold.lang)
 }
 
 /// Cache key contribution for an empty multi-line field's placeholder so changing its text,

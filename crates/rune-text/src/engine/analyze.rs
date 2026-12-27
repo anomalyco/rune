@@ -32,7 +32,7 @@ pub enum LineBreakStrictness { #[default] Normal, Loose, Strict, Anywhere }
 
 /// CSS `word-break` mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WordBreakMode { #[default] Normal, BreakAll, KeepAll }
+pub enum WordBreakMode { #[default] Normal, BreakAll, KeepAll, KeepHangul }
 
 /// Line-breaking configuration for [`Analyzer::analyze`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -797,6 +797,7 @@ const fn line_break_options(cfg: LineBreakConfig) -> LineBreakOptions {
         word_option: match cfg.word_break {
             WordBreakMode::BreakAll => RuWordOption::BreakAll,
             WordBreakMode::KeepAll => RuWordOption::KeepAll,
+            WordBreakMode::KeepHangul => RuWordOption::KeepHangul,
             WordBreakMode::Normal => RuWordOption::Normal,
         },
         ja_zh: cfg.is_cj,

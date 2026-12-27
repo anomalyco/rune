@@ -5,6 +5,7 @@ use std::num::NonZeroU8;
 
 use crate::*;
 
+pub use rune_text_types::WordBreak;
 pub use rune_text_types::spec::DEFAULT_MONO_TAB_COLUMNS;
 pub(crate) use rune_text_types::spec::text_dir_of;
 
@@ -25,6 +26,7 @@ pub struct RichLayoutOptions {
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
+    word_break: WordBreak,
     language: Option<Language>,
 }
 
@@ -37,6 +39,7 @@ impl Default for RichLayoutOptions {
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
+            word_break: WordBreak::Normal,
             language: None,
         }
     }
@@ -107,6 +110,15 @@ impl RichLayoutOptions {
 
     #[inline]
     pub(crate) const fn line_height_mode_value(self) -> LineHeightMode { self.line_height_mode }
+
+    /// Sets the word-breaking mode for this paragraph (default [`WordBreak::Normal`]).
+    pub fn word_break(mut self, mode: WordBreak) -> Self {
+        self.word_break = mode;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn word_break_value(self) -> WordBreak { self.word_break }
 
     /// Overrides the content language (BCP 47 tag, e.g. `"ja"`, `"zh-Hant"`, `"fr"`).
     /// Empty or whitespace-only tags clear it; malformed tags are ignored.
@@ -295,6 +307,7 @@ impl TextSystem {
                 span_styles,
                 mono_tab_columns: options.mono_tab_columns,
                 line_height_mode: options.line_height_mode,
+                word_break: options.word_break,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 language: options.language,
@@ -344,6 +357,7 @@ impl TextSystem {
             && spans.is_empty()
             && span_styles.is_empty()
             && options.language.is_none()
+            && options.word_break == WordBreak::Normal
             && options.text_dir() != TextDir::Fixed(Flow::Rtl)
         {
             let wrap = if options.wrap_anywhere {
@@ -382,6 +396,7 @@ impl TextSystem {
             span_styles,
             mono_tab_columns: options.mono_tab_columns,
             line_height_mode: options.line_height_mode,
+            word_break: options.word_break,
             wrap_anywhere: options.wrap_anywhere,
             dir: options.text_dir(),
             language: options.language,
@@ -450,6 +465,7 @@ impl TextSystem {
                 inline_boxes,
                 mono_tab_columns: options.mono_tab_columns,
                 line_height_mode: options.line_height_mode,
+                word_break: options.word_break,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 language: options.language,

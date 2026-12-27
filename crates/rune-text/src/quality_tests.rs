@@ -589,7 +589,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         wrap_anywhere: false,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal,
         by_line: false,
         by_paragraph: true,
         dir: TextDir::Plaintext(None), language: None,

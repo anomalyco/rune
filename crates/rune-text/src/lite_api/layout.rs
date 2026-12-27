@@ -11,6 +11,7 @@ use super::engine::{Alignment, BrokenParagraph};
 use super::locales::Language;
 use super::styles::LineHeightMode;
 
+pub use rune_text_types::WordBreak;
 pub use rune_text_types::spec::{ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, Run, TextColumns};
 
 #[doc(hidden)]
@@ -44,6 +45,7 @@ pub struct RichLayoutOptions {
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
+    word_break: WordBreak,
     language: Option<Language>,
 }
 
@@ -61,6 +63,7 @@ impl RichLayoutOptions {
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
+            word_break: WordBreak::Normal,
             language: None,
         }
     }
@@ -71,6 +74,7 @@ impl RichLayoutOptions {
     pub fn byte_order(mut self, enabled: bool) -> Self { self.byte_order = enabled; self }
     pub fn mono_tab_columns(mut self, columns: NonZeroU8) -> Self { self.mono_tab_columns = columns; self }
     pub fn line_height_mode(mut self, mode: LineHeightMode) -> Self { self.line_height_mode = mode; self }
+    pub fn word_break(mut self, mode: WordBreak) -> Self { self.word_break = mode; self }
     pub fn language(mut self, tag: impl AsRef<str>) -> Self {
         let t = tag.as_ref().trim();
         if t.is_empty() {

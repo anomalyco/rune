@@ -21,6 +21,10 @@ pub enum LineBreakWordOption {
     Normal,
     BreakAll,
     KeepAll,
+    /// Keeps Hangul words (and particles immediately following closing brackets or closing
+    /// quotation marks) together per the UAX #14 LB27 note without changing Chinese or Japanese
+    /// line breaks.
+    KeepHangul,
 }
 
 /// Configuration for [`line_break_boundaries`].
@@ -38,6 +42,8 @@ struct Tok {
     is_ea: bool,
     is_pi: bool,
     is_pf: bool,
+    is_pe: bool,
+    is_hangul: bool,
     is_dotted: bool,
     is_ext_pict_cn: bool,
     is_keep_all: bool,
@@ -78,8 +84,11 @@ fn resolve_tok(ch: char, opts: LineBreakOptions) -> Tok {
         }
         other => other,
     };
+    let is_hangul = matches!(raw, Lb::H2 | Lb::H3 | Lb::JL | Lb::JV | Lb::JT);
     if opts.word_option == LineBreakWordOption::BreakAll && matches!(lb, Lb::AL | Lb::NU) {
         lb = Lb::ID;
+    } else if opts.word_option == LineBreakWordOption::KeepHangul && is_hangul {
+        lb = Lb::AL;
     }
     Tok {
         ch,
@@ -87,6 +96,8 @@ fn resolve_tok(ch: char, opts: LineBreakOptions) -> Tok {
         is_ea: p.east_asian_width().is_east_asian(),
         is_pi: gc == Gc::InitialPunctuation,
         is_pf: gc == Gc::FinalPunctuation,
+        is_pe: gc == Gc::ClosePunctuation,
+        is_hangul,
         is_dotted: ch == '\u{25CC}',
         is_ext_pict_cn: p.is_extended_pictographic() && gc == Gc::Unassigned,
         is_keep_all,
@@ -618,6 +629,9 @@ impl Iterator for LineBreakBoundaries<'_> {
                         || (o.word_option == LineBreakWordOption::KeepAll
                             && state.prev.is_keep_all
                             && right.is_keep_all)
+                        || (o.word_option == LineBreakWordOption::KeepHangul
+                            && (state.prev.is_pe || state.prev.is_pf)
+                            && right.is_hangul)
                     {
                         false // LB8a (ZWJ ×), non-tailorable LB11 (WJ), or CSS keep-all
                     } else if matches!(

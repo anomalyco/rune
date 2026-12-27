@@ -30,6 +30,18 @@ const LINE_BREAK_CONFIG: LineBreakConfig = LineBreakConfig {
     is_cj: false,
 };
 
+#[inline]
+const fn line_break_config(word_break: crate::WordBreak) -> LineBreakConfig {
+    match word_break {
+        crate::WordBreak::Normal => LINE_BREAK_CONFIG,
+        crate::WordBreak::KeepHangul => LineBreakConfig {
+            strictness: LineBreakStrictness::Strict,
+            word_break: crate::engine::WordBreakMode::KeepHangul,
+            is_cj: false,
+        },
+    }
+}
+
 /// Cache key discriminator mixed in when `text-wrap: pretty` is active.
 const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
 
@@ -324,6 +336,7 @@ impl TextSystem {
             && align == Alignment::Justify
             && justify::eligible(spec.content, spec.blocks, spec.style, spec.base());
         let pretty = spec.pretty
+            && spec.word_break == crate::WordBreak::Normal
             && max_width.is_some()
             && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
         (has_indented_blocks, fit, pretty)
@@ -351,6 +364,7 @@ impl TextSystem {
             let k = hash::mix_element_features(k, spec.element_features);
             let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
             let k = hash::mix_line_height_mode(k, spec.line_height_mode);
+            let k = hash::mix_word_break(k, spec.word_break);
             let k = hash::mix_language(k, spec.language);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });

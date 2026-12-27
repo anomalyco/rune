@@ -74,7 +74,7 @@ fn layout_boxes(
         line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
         wrap_anywhere: false, pretty: false, total_fit: false, redacted: false,
-        masked_display: false, by_line: false, by_paragraph: false, dir, language: None,
+        masked_display: false, word_break: crate::WordBreak::Normal, by_line: false, by_paragraph: false, dir, language: None,
     };
     ts.layout_for_spec(&input, scale, max_width, Alignment::Start)
 }
