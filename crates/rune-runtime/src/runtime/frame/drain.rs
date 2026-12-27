@@ -310,7 +310,7 @@ impl RuntimeCore {
             };
             if matches!(
                 action,
-                Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
+                Action::Layout(..) | Action::ScreenLayout(..) | Action::LayoutBounds(..) | Action::DrawnLayout(..)
                     | Action::VisibleRows(..) | Action::FullyVisibleRows(..)
                     | Action::VisibleRowsDetail(..) | Action::Visible(..) | Action::VisibleGone(..) | Action::Intersection(..)
                     | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..)
@@ -531,7 +531,7 @@ impl RuntimeCore {
     ) {
         if matches!(
             action,
-            Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false)
+            Action::Layout(..) | Action::ScreenLayout(..) | Action::LayoutBounds(..) | Action::DrawnLayout(_, _, false)
                 | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)
         ) {
             *ctx.ran_layout |= self

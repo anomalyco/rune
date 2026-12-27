@@ -245,7 +245,7 @@ impl DerefMut for HandlersMid {
     )]
     pub modified_presses: Option<Box<Vec<ModifiedPress>>>,
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
-    pub on_any_press: Option<AnyPressFn>, pub on_press_within: Option<PressFn>, pub keeps_press_from_within: bool,
+    pub on_any_press: Option<AnyPressFn>, pub on_press_within: Option<PressFn>, pub keeps_press_from_within: bool, pub on_layout_bounds: Option<crate::el::layout_watch::LayoutBoundsFn>,
     /// `El::modal_secondary_repost` on a non-modal dismiss scrim.
     pub secondary_repost: bool,
     /// `El::pointer_lock`: declarative relative mouse-look capture.
@@ -732,7 +732,7 @@ impl Empty for HandlersRare {
         menu_shortcut: None,
         menu_shortcut_fallback: None,
         modified_presses: None,
-        on_any_press: None, on_press_within: None, keeps_press_from_within: false,
+        on_any_press: None, on_press_within: None, keeps_press_from_within: false, on_layout_bounds: None,
         secondary_repost: false,
         pointer_lock: None,
         gestures: None,

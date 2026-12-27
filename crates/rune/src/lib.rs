@@ -336,7 +336,7 @@ pub use el::MultiCaretClick;
 #[doc(hidden)]
 pub use el::PathBind;
 #[cfg(feature = "full-runtime")]
-pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
+pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, LayoutBound, LayoutBounds, ScrollPos, ScrollSource};
 #[cfg(feature = "full-runtime")]
 pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 #[cfg(feature = "full-runtime")]

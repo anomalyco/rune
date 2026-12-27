@@ -376,7 +376,7 @@ pub(super) fn node_lists_mask(n: &Node) -> u16 {
         }
     }
     if let Some(h) = n.handlers.get() {
-        if h.on_layout.is_some() { mask |= 1 << 1; }
+        if h.on_layout.is_some() || h.rare_get().is_some_and(|r| r.on_layout_bounds.is_some()) { mask |= 1 << 1; }
         if h.on_screen_layout.is_some() { mask |= 1 << 2; }
         if h.on_drawn_layout.is_some() { mask |= 1 << 3; }
         if h.drawn_rect.is_some() { mask |= 1 << 10; }

@@ -226,7 +226,7 @@ pub use chrome::Chrome;
 pub use clipboard::{ClipboardReadKind, ClipboardReadRequest};
 pub use el::MultiCaretClick;
 #[doc(hidden)] pub use el::PathBind;
-pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, ScrollSource};
+pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, LayoutBound, LayoutBounds, ScrollPos, ScrollSource};
 pub use el::motion::{MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, A11yTextAction, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AdaptiveGlyph, Align,

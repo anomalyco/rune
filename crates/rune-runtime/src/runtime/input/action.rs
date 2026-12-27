@@ -66,6 +66,8 @@ use queue::{handler_name_for, stall_path};
     VisibleRowsDetail(types::NodePath, crate::el::VisibleRows),
     Layout(types::NodePath, [f32; 4]),
     ScreenLayout(types::NodePath, [f32; 4]),
+    /// `El::on_layout_bounds*`: laid-out rect and per-axis layout bounds.
+    LayoutBounds(types::NodePath, [f32; 4], crate::el::layout_watch::LayoutBounds),
     /// `El::on_drawn_layout`; true when only a live value, scroll or animation moved it.
     DrawnLayout(types::NodePath, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.

@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use crate::states::{StateAccess, downcast};
 use crate::{El, Tx};
+mod bounds;
+pub use bounds::{LayoutBound, LayoutBounds, LayoutBoundsFn};
 
 /// What moved a scroll viewport's offset in the frame reported to [`El::on_scroll_offset`].
 ///

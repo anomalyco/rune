@@ -151,6 +151,12 @@ impl RuntimeCore {
                 .is_some_and(|f| f(app.states(), visible)),
             Action::Layout(path, rect) => node_tx!(path, on_layout, rect),
             Action::ScreenLayout(path, rect) => node_tx!(path, on_screen_layout, rect),
+            Action::LayoutBounds(path, rect, bounds) => {
+                let Some(i) = self.live_index(&path) else { return false };
+                let Some(f) = self.tree.node(i).handlers.on_layout_bounds.clone() else { return false };
+                f(app.states(), rect, bounds, one);
+                true
+            }
             Action::DrawnLayout(path, rect, _) => node_tx!(path, on_drawn_layout, rect),
             Action::Visible(path, on) => node_tx!(path, on_visible, on),
             Action::VisibleGone(_, f) => {

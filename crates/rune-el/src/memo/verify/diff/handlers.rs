@@ -338,6 +338,7 @@ fn diff_handlers_rare(
         modified_presses,
         on_any_press,
         on_press_within,
+        on_layout_bounds,
         keeps_press_from_within,
         secondary_repost,
         pointer_lock,
@@ -596,6 +597,7 @@ fn diff_handlers_rare(
         && a.menu_shortcut_fallback.is_some() == menu_shortcut_fallback.is_some()
         && a.on_any_press.is_some() == on_any_press.is_some()
         && a.on_press_within.is_some() == on_press_within.is_some()
+        && a.on_layout_bounds.is_some() == on_layout_bounds.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && a.on_drag.is_some() == on_drag.is_some()
         && a.drag_out.is_some() == drag_out.is_some()
