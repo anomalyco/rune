@@ -1021,7 +1021,7 @@ pub use taskbar::{Taskbar, TaskbarProgress};
 #[cfg(feature = "full-runtime")]
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
-    DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
+    DynamicIconId, DynamicIconLimits, FontFace, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
     LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, MiddleTruncateOptions, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
     SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight, TextTuning, WordBreak,
@@ -1184,7 +1184,9 @@ fn init_rune_el_hooks_cold() {
     rune_el::hooks::register_text(rune_el::hooks::TextHooks {
         primary_extents: crate::text::primary_extents,
         add_font_checked: crate::text::full_faces::add_font_checked,
+        add_font_with_checked: crate::text::full_faces::add_font_with_checked,
         add_static_font_checked: crate::text::full_faces::add_static_font_checked,
+        add_static_font_with_checked: crate::text::full_faces::add_static_font_with_checked,
     });
     #[cfg(feature = "text-full")]
     rune_el::text::segmenter::register_words_hook(crate::text::segmenter::words);

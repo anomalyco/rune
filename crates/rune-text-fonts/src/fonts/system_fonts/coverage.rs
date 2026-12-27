@@ -8,8 +8,7 @@ use std::rc::Rc;
 
 use crate::fonts::css::FontFamilyName;
 
-use crate::fonts::blob::FontBlob as Blob;
-use crate::fonts::collection::{CharmapIndex, FamilyId, FontCollection as Collection};
+use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection as Collection};
 use crate::fonts::active_ids::NnbspCovKey;
 use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 #[cfg(any(
@@ -66,7 +65,7 @@ pub fn push_named_ids<'a>(
 pub struct FamilyCoverage {
     ids: Rc<[FamilyId]>,
     resolved: usize,
-    faces: Vec<(Blob, CharmapIndex)>,
+    faces: Vec<FaceInfo>,
     attributes: Attributes,
 }
 
@@ -94,9 +93,7 @@ impl FamilyCoverage {
             let id = self.ids[self.resolved];
             self.resolved += 1;
             let start = self.faces.len();
-            for face in fonts.matching_faces(id, self.attributes) {
-                self.faces.push((face.blob().clone(), face.charmap_index()));
-            }
+            self.faces.extend(fonts.matching_faces(id, self.attributes));
             if faces_cover(&self.faces[start..], ch) {
                 return true;
             }
@@ -111,10 +108,14 @@ fn non_emoji(list: &[&'static str], emoji: Option<&str>) -> impl Iterator<Item =
     list.iter().copied().filter(keep)
 }
 
-fn faces_cover(faces: &[(Blob, CharmapIndex)], ch: char) -> bool {
-    faces
-        .iter()
-        .any(|(blob, cmap)| cmap.charmap(blob.as_ref()).is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0)))
+fn faces_cover(faces: &[FaceInfo], ch: char) -> bool {
+    faces.iter().any(|face| {
+        face.allows_char(ch)
+            && face
+                .charmap_index()
+                .charmap(face.blob().as_ref())
+                .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
+    })
 }
 
 fn get_active_family_ids(

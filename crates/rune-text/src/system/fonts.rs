@@ -161,6 +161,7 @@ impl TextSystem {
     ) -> Self {
         let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
         let (family_features_epoch, family_features) = fonts::family_features::chosen_snapshot();
+        let (family_size_adjust_epoch, family_size_adjust) = fonts::family_size_adjust::chosen_snapshot();
         let mut text = Self::finish_new_configured(
             collection,
             registered,
@@ -173,6 +174,7 @@ impl TextSystem {
             None,
             script_fallbacks,
             family_features,
+            family_size_adjust,
             None,
             None,
             None,
@@ -180,6 +182,7 @@ impl TextSystem {
         text.font_state.has_embedded_inter = has_embedded_inter;
         text.font_state.script_fonts_epoch = script_fonts_epoch;
         text.font_state.family_features_epoch = family_features_epoch;
+        text.font_state.family_size_adjust_epoch = family_size_adjust_epoch;
         text.font_state.lazy_pua_reg_epoch = fonts::lazy_pua::reg_epoch();
         text.font_state.on_demand_reg_epoch = fonts::on_demand::reg_epoch();
         text.font_state.on_demand_fallback_epoch = fonts::on_demand::fallback_epoch();
@@ -209,6 +212,7 @@ impl TextSystem {
         system_fonts: Option<bool>,
         script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
         family_features: fonts::family_features::FamilyFeatureMap,
+        family_size_adjust: fonts::family_size_adjust::FamilySizeAdjustMap,
         language: Option<crate::fonts::locale::Language>,
         preferred_emoji: Option<String>,
         measurer: Option<Rc<dyn TextMeasurer>>,
@@ -233,11 +237,12 @@ impl TextSystem {
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
         let family_features_hash =
-            fonts::family_features::family_features_map_hash(&family_features);
+            fonts::family_size_adjust::combine_family_settings_hash(&family_features, &family_size_adjust);
         let layout_tracker = layout::cache::LayoutTracker::shared();
         let mut text = Self::empty();
         text.font_state.script_fallbacks = script_fallbacks;
         text.font_state.family_features = family_features;
+        text.font_state.family_size_adjust = family_size_adjust;
         text.font_state.family_features_hash = family_features_hash;
         text.font_state.language = language;
         text.font_state.preferred_emoji = preferred_emoji;

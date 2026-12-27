@@ -50,6 +50,7 @@ impl TxCold {
             script_fallbacks,
             script_fallback_updates,
             family_feature_updates,
+            family_size_adjust_updates,
             select,
             select_from_change,
         } = one;
@@ -107,6 +108,7 @@ impl TxCold {
         }
         merge_vec(&mut self.script_fallback_updates, script_fallback_updates);
         merge_vec(&mut self.family_feature_updates, family_feature_updates);
+        merge_vec(&mut self.family_size_adjust_updates, family_size_adjust_updates);
         if select.is_some() {
             self.select = select;
             self.select_from_change = select_from_change;
@@ -141,7 +143,7 @@ impl TxCold {
             history_backs,
             clear_secret, clear_offer, copy, copy_image_callback, shell, quit_consent,
             minimize_order, script_fallbacks, script_fallback_updates,
-            family_feature_updates, select, select_from_change,
+            family_feature_updates, family_size_adjust_updates, select, select_from_change,
         } = custom;
         keyed_wakes.is_empty()
             && live_growth.is_empty()
@@ -164,6 +166,7 @@ impl TxCold {
             && script_fallbacks.is_none()
             && script_fallback_updates.is_empty()
             && family_feature_updates.is_empty()
+            && family_size_adjust_updates.is_empty()
             && select.is_none()
             && !*select_from_change
     }

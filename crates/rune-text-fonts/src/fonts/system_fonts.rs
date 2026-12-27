@@ -384,7 +384,7 @@ impl super::FontState {
             self.fonts.family(id).is_some_and(|fam| {
                 fam.fonts().iter().any(|face| {
                     face.charmap_index().charmap(face.blob().as_ref()).is_some_and(|map| {
-                        self.fallbacks.unresolved_chars.iter().any(|&ch| map.map(ch).is_some_and(|gid| gid != 0))
+                        self.fallbacks.unresolved_chars.iter().any(|&ch| face.allows_char(ch) && map.map(ch).is_some_and(|gid| gid != 0))
                     })
                 })
             })

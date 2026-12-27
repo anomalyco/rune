@@ -501,6 +501,7 @@ impl TextSystem {
             || fit || has_indented_blocks || pretty || !spec.line_layouts.is_empty()
             || spec.code_block != CodeBlockLayout::DEFAULT || spec.word_break != crate::WordBreak::Normal || spec.style.size <= 0.0
             || !self.font_state.script_fallbacks.is_empty()
+            || !self.font_state.family_size_adjust.is_empty()
             || (matches!(spec.style.family, Family::Mono | Family::SystemMono) && !text.is_ascii())
         {
             return None;

@@ -436,6 +436,39 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers a per-family size adjustment multiplier (CSS `@font-face { size-adjust }`) for
+    /// `family` at launch.
+    ///
+    /// Glyphs from `family` (including the colour emoji font) draw and advance at `factor` × the
+    /// run's font size while the line box keeps the run's own metrics. Passing `1.0`, a
+    /// non-positive, or a non-finite value clears any earlier launch adjustment for `family`.
+    /// Switch or clear at runtime with [`Tx::set_family_size_adjust`] or
+    /// [`Runtime::set_family_size_adjust`](crate::Runtime::set_family_size_adjust).
+    #[inline]
+    pub fn family_size_adjust(mut self, family: impl AsRef<str>, factor: f32) -> Self {
+        set_family_size_adjust_slot(&mut self.runtime.family_size_adjust, family.as_ref(), factor);
+        self
+    }
+
+    /// Registers font bytes (TTF, OTF, TTC, WOFF2, or variable font) with a
+    /// [`FontFace`](crate::text::FontFace) descriptor (such as CSS `@font-face { unicode-range }`)
+    /// on both native and web. Faces with non-empty Unicode ranges register additively so multiple
+    /// builds or subsets of one family split code points by range regardless of registration order.
+    pub fn add_font_with(
+        self,
+        bytes: impl Into<std::sync::Arc<[u8]>>,
+        face: crate::text::FontFace,
+    ) -> Self {
+        let _ = crate::text::add_font_with(bytes, face);
+        self
+    }
+
+    /// Zero-copy static-slice counterpart of [`Self::add_font_with`].
+    pub fn add_static_font_with(self, bytes: &'static [u8], face: crate::text::FontFace) -> Self {
+        let _ = crate::text::add_static_font_with(bytes, face);
+        self
+    }
+
     /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
     /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
     /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).
@@ -643,6 +676,20 @@ fn apply_family_features_slot(
         map.remove(&key);
     } else {
         map.insert(key, feats);
+    }
+}
+
+#[inline(never)]
+fn set_family_size_adjust_slot(
+    map: &mut crate::text::FamilySizeAdjustMap,
+    family: &str,
+    factor: f32,
+) {
+    if let Some(key) = crate::text::normalize_family_feature_key(family) {
+        match crate::text::normalize_family_size_adjust(factor) {
+            Some(val) => { map.insert(key, val); }
+            None => { map.remove(&key); }
+        }
     }
 }
 

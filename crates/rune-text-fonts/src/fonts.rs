@@ -25,6 +25,8 @@ pub mod families;
 #[doc(hidden)]
 pub mod family_features;
 #[doc(hidden)]
+pub mod family_size_adjust;
+#[doc(hidden)]
 pub mod full_faces;
 #[doc(hidden)]
 pub mod hidden_axes;

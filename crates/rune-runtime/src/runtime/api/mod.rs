@@ -11,6 +11,7 @@ use super::*;
     CoreConfig, OnClockChange, OnFileDrag, OnFrameLanded, RuntimeConfig, TurnScope,
 };
 #[doc(hidden)] pub mod elements;
+#[doc(hidden)] pub mod fonts;
 #[doc(hidden)] pub mod frame;
 #[doc(hidden)] pub mod host_ext;
 #[doc(hidden)] pub mod keymap;

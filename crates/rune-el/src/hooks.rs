@@ -53,7 +53,9 @@ pub struct WebHooks {
 pub struct TextHooks {
     pub primary_extents: fn(rune_core::tok::TextStyle) -> Option<(f32, f32)>,
     pub add_font_checked: fn(std::sync::Arc<[u8]>) -> (Vec<String>, bool),
+    pub add_font_with_checked: fn(std::sync::Arc<[u8]>, crate::text::FontFace) -> (Vec<String>, bool),
     pub add_static_font_checked: fn(&'static [u8]) -> (Vec<String>, bool),
+    pub add_static_font_with_checked: fn(&'static [u8], crate::text::FontFace) -> (Vec<String>, bool),
 }
 
 static TEXT: OnceLock<TextHooks> = OnceLock::new();
@@ -73,8 +75,18 @@ pub fn add_font_checked(bytes: std::sync::Arc<[u8]>) -> (Vec<String>, bool) {
 }
 
 #[inline]
+pub fn add_font_with_checked(bytes: std::sync::Arc<[u8]>, face: crate::text::FontFace) -> (Vec<String>, bool) {
+    TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_font_with_checked)(bytes, face))
+}
+
+#[inline]
 pub fn add_static_font_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
     TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_static_font_checked)(bytes))
+}
+
+#[inline]
+pub fn add_static_font_with_checked(bytes: &'static [u8], face: crate::text::FontFace) -> (Vec<String>, bool) {
+    TEXT.get().map_or_else(|| (Vec::new(), false), |h| (h.add_static_font_with_checked)(bytes, face))
 }
 
 static PERF_WARN: OnceLock<PerfWarnHooks> = OnceLock::new();

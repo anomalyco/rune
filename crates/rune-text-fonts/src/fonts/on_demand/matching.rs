@@ -278,10 +278,11 @@ fn family_covers_char(
     let attributes = Attributes::new(FontWidth::NORMAL, font_style, FontWeight::new(weight));
     fonts
         .for_each_matching_face(id, attributes, |face| {
-            if face
-                .charmap_index()
-                .charmap(face.blob().as_ref())
-                .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
+            if face.allows_char(ch)
+                && face
+                    .charmap_index()
+                    .charmap(face.blob().as_ref())
+                    .is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0))
             {
                 std::ops::ControlFlow::Break(())
             } else {

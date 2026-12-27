@@ -138,7 +138,8 @@ pub(super) fn resolve_stable_primary_face(
             return std::ops::ControlFlow::Continue(());
         };
         let (blob_id, face_index) = (face.blob().id(), face.index());
-        let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
+        let covers_printable_ascii = !face.has_unicode_ranges()
+            && crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
         let synthesis = crate::fonts::collection::matching::compute_synthesis(face, attrs);
         std::ops::ControlFlow::Break(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii })
     }) {

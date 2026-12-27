@@ -52,13 +52,15 @@ pub use engine_types::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, InlineBoxKind,
     LineHeight, VerticalAlign,
 };
+pub use font_types::FontFace;
 pub use font_types::LazyFont;
 pub use font_types::TextEmojiFallback;
 #[doc(hidden)]
 pub use font_types::{
-    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, build_family_feature_map, build_script_map,
-    is_keyboard_symbol, is_pictographic, normalize_emoji_family, normalize_family_feature_key,
-    normalize_feature_list, parse_script_families,
+    FamilyFeatureMap, FamilySizeAdjustMap, ScriptFallbackMap, ScriptTag, build_family_feature_map,
+    build_script_map, is_keyboard_symbol, is_pictographic, normalize_emoji_family,
+    normalize_family_feature_key, normalize_family_size_adjust, normalize_feature_list,
+    normalize_unicode_ranges, parse_script_families, unicode_ranges_contain,
 };
 #[doc(hidden)]
 pub use hash::{

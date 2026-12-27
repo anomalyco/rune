@@ -415,6 +415,8 @@ tx_cold_fields! {
             script_fallback_updates: Vec<(crate::ScriptTag, Option<String>)>,
             /// `Tx::set_family_features` / `clear_family_features`: pending `(family, features)` updates in order.
             family_feature_updates: Vec<(String, Vec<([u8; 4], u16)>)>,
+            /// `Tx::set_family_size_adjust` / `clear_family_size_adjust`: pending `(family, Option<factor>)` updates in order.
+            family_size_adjust_updates: Vec<(String, Option<f32>)>,
             /// `Tx::select_text`, `Tx::select_all_text` and `Tx::clear_text_selection`; the last wins.
             select: Option<SelectRequest>,
             /// `select` came from an `El::on_selection_change` handler, so applying it must not queue

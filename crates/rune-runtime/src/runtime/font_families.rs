@@ -42,6 +42,33 @@ impl RuntimeCore {
         families
     }
 
+    /// Like [`Self::add_font`], applying a [`FontFace`](crate::text::FontFace) descriptor such as
+    /// CSS `@font-face { unicode-range }`.
+    pub fn add_font_with(
+        &mut self,
+        bytes: impl Into<std::sync::Arc<[u8]>>,
+        face: crate::text::FontFace,
+    ) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_font_with_checked(bytes.into(), face);
+        if added {
+            self.follow_font_families();
+        }
+        families
+    }
+
+    /// Zero-copy static-slice counterpart of [`Self::add_font_with`].
+    pub fn add_static_font_with(
+        &mut self,
+        bytes: &'static [u8],
+        face: crate::text::FontFace,
+    ) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_static_font_with_checked(bytes, face);
+        if added {
+            self.follow_font_families();
+        }
+        families
+    }
+
     /// Sets or clears the opt-in preferred emoji font family across every runtime on this thread
     /// (and windows opened later), as `Tx::set_emoji_family` does from a handler. Passing `None`
     /// or an empty string restores default system emoji fallback. Asking for the value already
@@ -116,6 +143,32 @@ impl RuntimeCore {
         self.text.family_features(family)
     }
 
+    /// Sets (or clears when `factor` is `1.0`, non-positive, or non-finite) the per-family size
+    /// adjustment multiplier for `family` across every runtime on this thread.
+    pub fn set_family_size_adjust(&mut self, family: impl AsRef<str>, factor: f32) {
+        crate::text::choose_family_size_adjust(family.as_ref(), Some(factor));
+        self.follow_font_families();
+    }
+
+    /// Clears any per-family size adjustment registered for `family` across every runtime on this
+    /// thread.
+    pub fn clear_family_size_adjust(&mut self, family: impl AsRef<str>) {
+        crate::text::choose_family_size_adjust(family.as_ref(), None);
+        self.follow_font_families();
+    }
+
+    /// Replaces the per-family size adjustment map across every runtime on this thread.
+    #[doc(hidden)] pub fn set_family_size_adjust_map(&mut self, map: crate::text::FamilySizeAdjustMap) {
+        crate::text::choose_all_family_size_adjust(map);
+        self.follow_font_families();
+    }
+
+    /// Registered size adjustment multiplier for `family` on this runtime, or `None` when
+    /// unadjusted (`1.0`).
+    pub fn family_size_adjust(&self, family: impl AsRef<str>) -> Option<f32> {
+        self.text.family_size_adjust(family)
+    }
+
     /// Whether `tx` switches the families, changes the preferred emoji family, updates per-script
     /// fallbacks or per-family OpenType defaults, or registers new runtime font faces.
     #[doc(hidden)] pub fn changes_families(&self, tx: &Tx) -> bool {
@@ -126,6 +179,7 @@ impl RuntimeCore {
                 || cold.script_fallbacks.as_ref().is_some_and(|map| self.text.script_fallbacks_map() != map)
                 || !cold.script_fallback_updates.is_empty()
                 || !cold.family_feature_updates.is_empty()
+                || !cold.family_size_adjust_updates.is_empty()
         })
     }
 

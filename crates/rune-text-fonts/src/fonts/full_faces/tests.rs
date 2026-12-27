@@ -27,7 +27,7 @@ fn tracked_blob(bytes: &[u8]) -> (Blob, Arc<AtomicUsize>) {
 fn seed_face(registry: &Mutex<Registry>, count: &AtomicUsize, blob: Blob, family: &str) -> u64 {
     let id = blob.id();
     let mut arrived = registry.lock().unwrap();
-    arrived.push_new(None, blob, vec![family.to_string()], RegisterMode::Replace);
+    arrived.push_new(None, blob, vec![family.to_string()], RegisterMode::Replace, None);
     count.store(arrived.faces.len(), Ordering::Release);
     id
 }
@@ -179,15 +179,15 @@ fn outside_lock_paths_and_arrive_into_preserve_lazy_dedup_and_backfill() {
     let arc_a: Arc<[u8]> = Arc::from(a.as_slice());
 
     assert_eq!(
-        add_sfnt_arc_into(&registry, &count, Arc::clone(&arc_a), RegisterMode::Replace),
+        add_sfnt_arc_into(&registry, &count, Arc::clone(&arc_a), RegisterMode::Replace, None),
         (vec!["FamA".into()], true),
     );
     assert_eq!(
-        add_sfnt_arc_into(&registry, &count, Arc::clone(&arc_a), RegisterMode::Replace),
+        add_sfnt_arc_into(&registry, &count, Arc::clone(&arc_a), RegisterMode::Replace, None),
         (vec!["FamA".into()], false),
     );
     assert_eq!(
-        add_sfnt_arc_into(&registry, &count, Arc::from(a.clone()), RegisterMode::Replace),
+        add_sfnt_arc_into(&registry, &count, Arc::from(a.clone()), RegisterMode::Replace, None),
         (vec!["FamA".into()], false),
     );
     assert_eq!(count.load(Ordering::Acquire), 1);
@@ -204,7 +204,7 @@ fn outside_lock_paths_and_arrive_into_preserve_lazy_dedup_and_backfill() {
     }
 
     assert_eq!(
-        add_sfnt_arc_into(&registry, &count, Arc::from(c.as_slice()), RegisterMode::Replace),
+        add_sfnt_arc_into(&registry, &count, Arc::from(c.as_slice()), RegisterMode::Replace, None),
         (vec!["FamC".into()], true),
     );
     assert_eq!(count.load(Ordering::Acquire), 3);
@@ -216,7 +216,7 @@ fn outside_lock_paths_and_arrive_into_preserve_lazy_dedup_and_backfill() {
     }
 
     assert_eq!(
-        add_sfnt_arc_into(&registry, &count, Arc::from(a.clone()), RegisterMode::Replace),
+        add_sfnt_arc_into(&registry, &count, Arc::from(a.clone()), RegisterMode::Replace, None),
         (vec!["FamA".into()], false),
     );
     assert_eq!(count.load(Ordering::Acquire), 3);
@@ -237,7 +237,7 @@ fn single_same_len_distinct_insert_never_re_reads_existing_face_on_commit() {
     let a_id = seed_face(&registry, &count, a_blob, "FamA");
 
     assert_eq!(
-        add_sfnt_arc_into(&registry, &count, Arc::from(b.as_slice()), RegisterMode::Replace),
+        add_sfnt_arc_into(&registry, &count, Arc::from(b.as_slice()), RegisterMode::Replace, None),
         (vec!["FamB".into()], true),
     );
     // 1 `as_ref` for `probe_same_len_from` (len/ptr) + 1 outside-lock byte comparison; 0 on commit.
@@ -315,6 +315,7 @@ fn commit_staged_snapshot_retry_handles_concurrent_same_len_insert_and_dup() {
             blob: Blob::from_vec(bytes.to_vec()),
             families: vec![fam.to_string()],
             mode: RegisterMode::Replace,
+            unicode_ranges: None,
         },
         seen: SeenReg::default(),
     };
@@ -372,14 +373,14 @@ fn concurrent_identical_registrations_insert_once_with_same_blob_id() {
             let t1 = s.spawn(|| {
                 let copy: Arc<[u8]> = Arc::from(a.clone());
                 barrier.wait();
-                let res = add_sfnt_arc_into(&registry, &count, copy, RegisterMode::Replace);
+                let res = add_sfnt_arc_into(&registry, &count, copy, RegisterMode::Replace, None);
                 let id = registry.lock().unwrap().faces[0].blob.id();
                 (res, id)
             });
             let t2 = s.spawn(|| {
                 let copy: Arc<[u8]> = Arc::from(a.clone());
                 barrier.wait();
-                let res = add_sfnt_arc_into(&registry, &count, copy, RegisterMode::Replace);
+                let res = add_sfnt_arc_into(&registry, &count, copy, RegisterMode::Replace, None);
                 let id = registry.lock().unwrap().faces[0].blob.id();
                 (res, id)
             });
@@ -404,11 +405,11 @@ fn concurrent_identical_registrations_insert_once_with_same_blob_id() {
     std::thread::scope(|s| {
         let t1 = s.spawn(|| {
             barrier.wait();
-            add_sfnt_arc_into(&registry, &count, Arc::from(b.clone()), RegisterMode::Replace)
+            add_sfnt_arc_into(&registry, &count, Arc::from(b.clone()), RegisterMode::Replace, None)
         });
         let t2 = s.spawn(|| {
             barrier.wait();
-            add_sfnt_arc_into(&registry, &count, Arc::from(c.clone()), RegisterMode::Replace)
+            add_sfnt_arc_into(&registry, &count, Arc::from(c.clone()), RegisterMode::Replace, None)
         });
         assert_eq!(t1.join().unwrap(), (vec!["FamB".into()], true));
         assert_eq!(t2.join().unwrap(), (vec!["FamC".into()], true));

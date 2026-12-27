@@ -248,7 +248,7 @@ impl TextSystem {
 
     #[inline]
     pub(crate) fn follow_family_features(&mut self) -> bool {
-        let changed = self.font_state.follow_family_features();
+        let changed = self.font_state.follow_family_features() | self.font_state.follow_family_size_adjust();
         if changed {
             self.flush_font_effects();
         }

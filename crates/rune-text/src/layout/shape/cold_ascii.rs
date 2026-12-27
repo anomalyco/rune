@@ -296,6 +296,9 @@ impl TextSystem {
             RuneFontWeight::new(weight),
         );
         let matched = self.font_state.fonts.first_matching_face(stack, attrs)?;
+        if matched.face.has_unicode_ranges() {
+            return None;
+        }
         let cm = matched.face.charmap_index().charmap(matched.face.blob().data())?;
         let (mask, punct_mask) =
             cached_ascii_cmap_masks_with(matched.face.blob().id(), matched.face.index(), |cp| cm.map(cp));

@@ -205,7 +205,7 @@ pub use edit::{
 };
 pub use rune_core::keys::KeyPlatform;
 pub use text::{
-    ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, FontSmoothing, HighlightKey, Icon,
+    ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, FontFace, FontSmoothing, HighlightKey, Icon,
     IconSource,
     InlineAlign, InlineBox, LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link,
     LinkPaint, MiddleFit, MiddleTruncate, MiddleTruncateOptions, OwnedIcon, PositionedText, ScriptTag, Span, SpanBox,

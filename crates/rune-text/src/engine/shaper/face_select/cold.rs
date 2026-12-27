@@ -187,10 +187,28 @@ pub(super) fn select_face_for_cluster_split(
 
 #[cold]
 #[inline(never)]
+pub(super) fn mask_ascii_cov_for_ranges(face: &FaceInfo, (mut mask, mut punct_mask): (u128, u16)) -> (u128, u16) {
+    for b in ASCII_START..=ASCII_END {
+        if (mask & (1_u128 << b)) != 0 && !face.allows_codepoint(u32::from(b)) {
+            mask &= !(1_u128 << b);
+        }
+    }
+    for (slot, &ch) in PUNCT_CHARS.iter().enumerate() {
+        if (punct_mask & (1_u16 << slot)) != 0 && !is_format_ignorable_punct(slot) && !face.allows_char(ch) {
+            punct_mask &= !(1_u16 << slot);
+        }
+    }
+    (mask, punct_mask)
+}
+
+#[cold]
+#[inline(never)]
 pub(super) fn face_covers_ascii(face: &FaceInfo, used_mask: u128) -> bool {
     let Some(cm) = face.charmap_index().charmap(face.blob().data()) else { return false };
     for b in ASCII_START..=ASCII_END {
-        if (used_mask & (1_u128 << b)) != 0 && cm.map(u32::from(b)).is_none_or(|g| g == 0) {
+        if (used_mask & (1_u128 << b)) != 0
+            && (!face.allows_codepoint(u32::from(b)) || cm.map(u32::from(b)).is_none_or(|g| g == 0))
+        {
             return false;
         }
     }

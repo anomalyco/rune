@@ -340,6 +340,7 @@ fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
             emoji_family,
             script_fallbacks,
             family_features,
+            family_size_adjust,
         } = measure_scope::measurer_snapshot();
         match m.as_deref_mut() {
             // Only the families, emoji family, script fallbacks, family features, or runtime-added faces changed: the loaded fonts stay.
@@ -349,6 +350,7 @@ fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
                 m.text.apply_emoji_family(emoji_family.as_deref());
                 m.text.apply_script_fallbacks(&script_fallbacks);
                 m.text.apply_family_features(&family_features);
+                m.text.apply_family_size_adjust(&family_size_adjust);
                 m.generation = epoch;
             }
             _ => {
@@ -356,6 +358,7 @@ fn prepare_measurer(m: &mut Option<Box<Measurer>>) -> &mut TextSystem {
                 text.apply_emoji_family(emoji_family.as_deref());
                 text.apply_script_fallbacks(&script_fallbacks);
                 text.apply_family_features(&family_features);
+                text.apply_family_size_adjust(&family_size_adjust);
                 *m = Some(Box::new(Measurer {
                     generation: epoch,
                     fonts_generation,
