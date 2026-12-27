@@ -41,7 +41,9 @@
 #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
 #[doc(hidden)] pub mod windows;
 
-pub use crate::window::taskbar_types::{AppBadge, Taskbar, TaskbarProgress};
+pub use crate::window::taskbar_types::{
+    AppBadge, Taskbar, TaskbarBadgeStyle, TaskbarIcon, TaskbarIconError, TaskbarProgress,
+};
 
 /// Overrides the process-wide Linux `.desktop` entry ID used for `com.canonical.Unity.LauncherEntry`
 /// updates (`application://<desktop-id>.desktop`). Accepts bare IDs or `.desktop` filenames (a

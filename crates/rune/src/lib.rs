@@ -1018,7 +1018,7 @@ pub use system_material::{
     SystemMaterial,
 };
 #[cfg(feature = "full-runtime")]
-pub use taskbar::{Taskbar, TaskbarProgress};
+pub use taskbar::{Taskbar, TaskbarBadgeStyle, TaskbarIcon, TaskbarIconError, TaskbarProgress};
 #[cfg(feature = "full-runtime")]
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
