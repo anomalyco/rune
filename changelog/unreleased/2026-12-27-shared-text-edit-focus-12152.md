@@ -1,0 +1,1 @@
+- **Keep keyboard focus when two text fields share one `TextEdit` (`rune-runtime`).** When syncing focus across mounted and virtual text fields, skip clearing the app-owned `TextEdit` from an unfocused field that shares the focused field's model identity, and clear only the unfocused field's own snapshot focus flag so it draws no duplicate caret (#12152).

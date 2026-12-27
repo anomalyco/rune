@@ -505,3 +505,43 @@ fn preconfigured_overrides_keep_tracked_edit_and_region_clean_from_next_commit()
     assert_eq!(Tracked::version(&rt.state.code), v_code);
     assert_eq!(rt.commit.memo_builds() - builds, 10);
 }
+
+#[test]
+fn two_fields_over_one_editor_keep_focus_and_hide_unfocused_caret() {
+    #[derive(Default)]
+    struct Form {
+        text: TextEdit,
+        tick: u32,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let field = |key: &str| {
+            text_input(&s.text, TextStyle::new(14.0, 400.0))
+                .key(key)
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut Form| &mut s.text)
+        };
+        col()
+            .key("root")
+            .size(240.0, 200.0)
+            .child(field("first").label(format!("{}", s.tick)))
+            .child(field("second"))
+    }
+    let mut rt = Runtime::new(Form::default(), view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for (key, other, typed) in [("second", "first", "a"), ("first", "second", "b"), ("second", "first", "c")] {
+        rt.update(|_, tx| tx.focus(key, false));
+        for _ in 0..4 {
+            rt.update(|s, _| s.tick += 1);
+            rt.frame(0.0);
+            assert!(rt.kbd.focus.path().is_some_and(|p| p.ends_with(&format!("/{key}"))));
+            assert!(rt.state.text.focused, "shared editor lost focus on rebuild");
+            let other_focused = rt.node(&format!("root/{other}"))
+                .and_then(|n| n.input.as_deref())
+                .is_some_and(|i| i.edit.focused);
+            assert!(!other_focused, "unfocused sibling field must not stay marked focused");
+        }
+        rt.key(KeyEvent { key: Key::Text(typed.into()), mods: Mods::default() });
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.text.text, "abc");
+}
