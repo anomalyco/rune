@@ -841,7 +841,7 @@ fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects()
 
     // Missing shape table (neither shape_plan/kern/Guarded nor Unconditional) rejects deferral.
     let base = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
-    let no_table = AsciiLine {
+    let mut no_table = AsciiLine {
         advance: base.advance,
         widest: base.widest,
         height: base.height,
@@ -861,6 +861,8 @@ fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects()
     assert!(no_table.one_line("hello", Some(1_000.0), 0.0, false).is_none());
     assert!(no_table.one_line("hello", Some(1_000.0), 500.0, true).is_none());
     assert!(no_table.one_line("hello", None, 0.0, false).is_none());
+    no_table.fixed_pitch = true;
+    assert!(no_table.one_line("hello", None, 0.0, false).is_some() && no_table.one_line("hello", Some(1_000.0), 0.0, false).is_some());
     let mono = ts.ascii_line_with(TextStyle::new(13.0, 400.0).mono(), scale, false, &[]).expect("mono ascii");
     assert!(mono.one_line("hello", Some(1_000.0), 0.0, false).is_some());
 }

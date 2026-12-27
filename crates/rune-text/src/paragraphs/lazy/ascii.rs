@@ -680,9 +680,8 @@ impl AsciiLine {
     ) -> Option<(f32, f32)> {
         let bytes = words.as_bytes();
         let table = self.shape_table();
-        if table.is_none() && !matches!(self.fast_break, AsciiFastBreak::Unconditional) {
-            return None;
-        }
+        let unkerned_fixed = self.fixed_pitch && self.kern.is_none() && self.all_positive;
+        if table.is_none() && !matches!(self.fast_break, AsciiFastBreak::Unconditional) && !unkerned_fixed { return None; }
         let bound = words.len() as f32 * self.widest;
         if bound <= floor && Self::fits_one_line(bound, max_width) {
             if let Some(table) = table {
