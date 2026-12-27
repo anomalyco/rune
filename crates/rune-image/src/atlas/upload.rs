@@ -473,7 +473,7 @@ impl ImageAtlas {
         if fallback_changed && let Some(page) = self.pages.get_mut(index) {
             page.bump_content_gen();
         }
-        self.release_cpu_items(to_release);
+        if !had_missing_gpu_only { self.release_cpu_items(to_release); }
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reload_pixels);
     }

@@ -802,3 +802,101 @@ fn cached_pixels_unbudgeted_rest_unseen_preserves_live_and_indexes_over_16() {
     assert_eq!(atlas.shown_cached.len(), 40);
     assert!(!atlas.all_shown_current(), "min generation 0 on entry 35 forces rebuild");
 }
+
+#[test]
+fn clear_defer_reloads_and_quiet_rest_defer_gpu_only_reload_until_placed() {
+    let color = [20, 90, 180, 255];
+    let px = Pixels::from_rgba_gpu_only(32, 32, color.repeat(32 * 32));
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let reloads_cb = Arc::clone(&reloads);
+    px.on_reload(move |_| {
+        reloads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+
+    // 1. clear_defer_reloads (used by RuntimeCore::drop_images) defers reload until next place.
+    let p = atlas.place(&px, [32.0, 32.0]).expect("place");
+    atlas.drain_page_uploads(p.page, false, |_, _, _, _, _| {});
+    atlas.end_frame();
+    assert!(px.with_rgba(|_, _, _| ()).is_none());
+    assert!(atlas.clear_defer_reloads());
+    assert_eq!(reloads.load(Ordering::SeqCst), 0);
+    assert!(!px.needs_reload());
+    assert!(atlas.place(&px, [32.0, 32.0]).is_none());
+    assert_eq!(reloads.load(Ordering::SeqCst), 1);
+    assert!(px.needs_reload());
+
+    // 2. Unbudgeted rest_unseen likewise defers reload until next place.
+    px.set_gpu_only(32, 32, color.repeat(32 * 32));
+    let p = atlas.place(&px, [32.0, 32.0]).expect("place after resupply");
+    atlas.drain_page_uploads(p.page, false, |_, _, _, _, _| {});
+    atlas.end_frame();
+    atlas.rest_unseen();
+    assert!(!atlas.has_slot(&px, 0));
+    assert_eq!(reloads.load(Ordering::SeqCst), 1);
+    assert!(!px.needs_reload());
+    assert!(atlas.place(&px, [32.0, 32.0]).is_none());
+    assert_eq!(reloads.load(Ordering::SeqCst), 2);
+
+    // 3. Quiet idle rest evicts an unshown (cold) slot without eagerly requesting a reload.
+    px.set_gpu_only(32, 32, color.repeat(32 * 32));
+    let p = atlas.place(&px, [32.0, 32.0]).expect("place before quiet rest");
+    atlas.drain_page_uploads(p.page, false, |_, _, _, _, _| {});
+    atlas.end_frame();
+    atlas.end_frame();
+    let _ = atlas.rest_with_moves_pinned_quiet(|_, _| false);
+    assert!(!atlas.has_slot(&px, 0));
+    assert_eq!(reloads.load(Ordering::SeqCst), 2);
+    assert!(!px.needs_reload());
+    assert!(atlas.place(&px, [32.0, 32.0]).is_none());
+    assert_eq!(reloads.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn staggered_gpu_only_reloads_on_full_upload_page_do_not_livelock() {
+    let color_a = [10, 20, 30, 255];
+    let color_b = [40, 50, 60, 255];
+    let a = Pixels::from_rgba_gpu_only(32, 32, color_a.repeat(32 * 32));
+    let b = Pixels::from_rgba_gpu_only(32, 32, color_b.repeat(32 * 32));
+    let reloads_a = Arc::new(AtomicUsize::new(0));
+    let reloads_b = Arc::new(AtomicUsize::new(0));
+    let ra = Arc::clone(&reloads_a);
+    let rb = Arc::clone(&reloads_b);
+    a.on_reload(move |_| { ra.fetch_add(1, Ordering::SeqCst); });
+    b.on_reload(move |_| { rb.fetch_add(1, Ordering::SeqCst); });
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let pa = atlas.place(&a, [32.0, 32.0]).expect("place a");
+    let pb = atlas.place(&b, [32.0, 32.0]).expect("place b");
+    assert_eq!(pa.page, pb.page);
+    atlas.drain_page_uploads(pa.page, false, |_, _, _, _, _| {});
+    atlas.end_frame();
+    assert!(a.with_rgba(|_, _, _| ()).is_none());
+    assert!(b.with_rgba(|_, _, _| ()).is_none());
+
+    // Force a full-page re-upload (as after at-rest shelf shrink/compaction or invalidation).
+    atlas.invalidate();
+    assert_eq!(reloads_a.load(Ordering::SeqCst), 1);
+    assert_eq!(reloads_b.load(Ordering::SeqCst), 1);
+
+    // Only `a` arrives on the first frame while `b` is still in flight on a worker thread.
+    a.restore_gpu_only(32, 32, color_a.repeat(32 * 32));
+    atlas.drain_page_uploads(pa.page, false, |_, _, _, _, _| {});
+    assert!(atlas.pages[pa.page].full_upload);
+    assert!(a.with_rgba(|_, _, _| ()).is_some(), "keep CPU bytes until full-page upload finishes");
+    assert_eq!(reloads_a.load(Ordering::SeqCst), 1);
+    assert_eq!(reloads_b.load(Ordering::SeqCst), 1);
+
+    // When `b` arrives on a later frame, both finish uploading once and release CPU bytes cleanly.
+    b.restore_gpu_only(32, 32, color_b.repeat(32 * 32));
+    atlas.drain_page_uploads(pa.page, false, |_, _, _, _, _| {});
+    assert!(!atlas.pages[pa.page].full_upload);
+    assert!(a.with_rgba(|_, _, _| ()).is_none());
+    assert!(b.with_rgba(|_, _, _| ()).is_none());
+    assert_eq!(reloads_a.load(Ordering::SeqCst), 1);
+    assert_eq!(reloads_b.load(Ordering::SeqCst), 1);
+    assert!(atlas.all_shown_current());
+}
