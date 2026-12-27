@@ -778,3 +778,36 @@ fn reorder_drag_release_respects_smaller_count_seen_by_follow() {
     assert_eq!(rt.state.drops, [(0, 2)]);
     assert_eq!(rt.state.reorder.dragging(), None);
 }
+
+#[test]
+fn collapsible_sidebar_section_header_centers_title_vertically() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().h_full().child(
+            Sidebar::new()
+                .label("Sections")
+                .section(
+                    SidebarSection::new("Today")
+                        .key("sec-today")
+                        .on_toggle(|_: &mut (), _| {})
+                        .row(SidebarRow::new("Alpha").build(&k).key("row-0")),
+                )
+                .build(&k),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let header = expect_el(&els, "section-header");
+    let title = expect_el(&els, "section-title");
+    assert!((header.rect[3] - ROW_HEIGHT).abs() < 0.5, "header keeps ROW_HEIGHT: {:?}", header.rect);
+    let header_mid = header.rect[1] + header.rect[3] * 0.5;
+    let title_mid = title.rect[1] + title.rect[3] * 0.5;
+    assert!(
+        (title_mid - header_mid).abs() <= 0.5,
+        "title centre ({title_mid}) should match header centre ({header_mid}): header={:?}, title={:?}",
+        header.rect,
+        title.rect,
+    );
+}

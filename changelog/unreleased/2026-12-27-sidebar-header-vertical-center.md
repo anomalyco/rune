@@ -1,0 +1,1 @@
+- `rune-kit`: removed the internal `4 pt` top padding from `SidebarHeader` so collapsible section titles sit vertically centred inside the `28 pt` (`ROW_HEIGHT`) hover and press fill while keeping flush-top sticky headers and `virtual_rows` pitch intact (Closes #10893).
