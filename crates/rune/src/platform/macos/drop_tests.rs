@@ -564,3 +564,60 @@ fn already_deleted_ephemeral_file_falls_back_to_pasteboard_image_bytes() {
     // SAFETY: `item1` is a live `NSPasteboardItem` returned from `items(&pb)`.
     assert!(unsafe { stage_file_item(item1, path1) }.is_none());
 }
+
+#[test]
+fn file_drop_masks_modifiers_feedback_and_move_with_coalescing() {
+    use rune_transfer::drag_out::{DragOperation, DragOperations};
+
+    let mods = mods_from_flags((1 << 17) | (1 << 19) | (1 << 20));
+    assert!(mods.shift && mods.alt && mods.cmd && mods.logo && !mods.ctrl);
+
+    // GENERIC (4) allows Copy + Move for real files, clamped to Copy for ephemeral drags.
+    let gen_ops = allowed_operations(4, false);
+    assert!(gen_ops.contains(DragOperation::Copy) && gen_ops.contains(DragOperation::Move));
+    assert!(!gen_ops.contains(DragOperation::Link));
+    assert_eq!(allowed_operations(1 | 2 | 16, true), DragOperations::COPY);
+    assert_eq!(allowed_operations(16, true), DragOperations::NONE);
+
+    // Before feedback arrives, prefer Copy then Move.
+    assert_eq!(resolve_file_operation(1 | 16, false, None), (1, Some(DragOperation::Copy)));
+    assert_eq!(resolve_file_operation(16, false, None), (16, Some(DragOperation::Move)));
+
+    // Feedback selects Move, Link, or refuses (None), constrained by source mask and ephemerality.
+    let all = DragOperations::COPY.union(DragOperations::MOVE).union(DragOperations::LINK);
+    assert_eq!(
+        resolve_file_operation(1 | 2 | 16, false, Some((all, Some(DragOperation::Move)))),
+        (16, Some(DragOperation::Move)),
+    );
+    assert_eq!(
+        resolve_file_operation(1 | 2 | 16, false, Some((all, Some(DragOperation::Link)))),
+        (2, Some(DragOperation::Link)),
+    );
+    assert_eq!(
+        resolve_file_operation(1 | 16, true, Some((DragOperations::MOVE, Some(DragOperation::Move)))),
+        (0, None),
+    );
+    assert_eq!(
+        resolve_file_operation(1 | 16, false, Some((DragOperations::NONE, None))),
+        (0, None),
+    );
+
+    // MoveWith coalesces and set_feedback_for_key rejects prepareForDragOperation when empty.
+    let key = 0xd0e0;
+    let _guard = register(key);
+    push(key, FileStep::EnterWith {
+        paths: vec!["a".into()], at: (1.0, 1.0), mods: crate::Mods::default(),
+        allowed: all, operation: Some(DragOperation::Copy),
+    });
+    push(key, FileStep::MoveWith {
+        at: (2.0, 2.0), mods: crate::Mods::default(), allowed: all, operation: Some(DragOperation::Copy),
+    });
+    push(key, FileStep::MoveWith {
+        at: (4.0, 5.0), mods, allowed: all, operation: Some(DragOperation::Move),
+    });
+    let steps = take_key(key);
+    assert_eq!(steps.len(), 2);
+    assert!(matches!(steps[1], FileStep::MoveWith { at: (4.0, 5.0), operation: Some(DragOperation::Move), .. }));
+    set_feedback_for_key(key, DragOperations::NONE, None);
+    assert!(!should_prepare_drop(key));
+}
