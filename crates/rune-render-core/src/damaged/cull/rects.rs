@@ -167,7 +167,13 @@ pub fn gather_bounds(bounds: impl Iterator<Item = [i32; 4]>, size: (u32, u32)) -
 
 /// Non-generic per-bound body of [`gather_bounds`], so each `bounds` iterator type only
 /// instantiates the loop above: pads `b` by 2 px, clamps it to `w` × `h`, and merges it in.
+///
+/// Once more than `PREBIN_CELLS` (64) disjoint rectangles accumulate, `merge_min_waste` will
+/// collapse them with `prebin_grid` anyway, so skip `push_near_rect`'s linear scan and
+/// periodically flush through `prebin_grid` to keep `gather_bounds` strictly `O(N)` time and
+/// bounded memory.
 fn push_padded_bound(rects: &mut Vec<[i32; 4]>, b: [i32; 4], w: i32, h: i32) {
+    const PREBIN_FLUSH: usize = PREBIN_CELLS * 16;
     if rect_empty(&b) {
         return;
     }
@@ -178,6 +184,13 @@ fn push_padded_bound(rects: &mut Vec<[i32; 4]>, b: [i32; 4], w: i32, h: i32) {
         b[3].saturating_add(2).min(h),
     ];
     if rect_empty(&padded) {
+        return;
+    }
+    if rects.len() > PREBIN_CELLS {
+        rects.push(padded);
+        if rects.len() >= PREBIN_FLUSH {
+            prebin_grid(rects);
+        }
         return;
     }
     push_near_rect(rects, padded);
