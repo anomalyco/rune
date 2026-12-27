@@ -129,6 +129,8 @@ pub(crate) struct ActiveSession {
     pub(crate) traits: TextTraits,
     pending_traits: Option<TextTraits>,
     pub(crate) doc: TextDoc,
+    /// Oldest pre-reconcile shadow document awaiting UIKit's `*WillChange:` notification.
+    prev_doc: std::cell::RefCell<Option<TextDoc>>,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
     lines_lazy: Option<LazyFieldLines>,
@@ -137,6 +139,13 @@ pub(crate) struct ActiveSession {
 }
 
 impl ActiveSession {
+    /// Takes the pre-reconcile shadow document snapshot recorded before
+    /// [`SessionEffect::NotifyDocumentChanged`], if any.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn take_prev_doc(&self) -> Option<TextDoc> {
+        self.prev_doc.borrow_mut().take()
+    }
+
     fn reuse_ref(&self) -> Option<(FieldLinesStamp, &[u8])> {
         if let Some(lazy) = &self.lines_lazy {
             Some((lazy.stamp(), lazy.content_bytes()))
@@ -484,6 +493,7 @@ impl SessionManager {
                     traits,
                     pending_traits: None,
                     doc,
+                    prev_doc: std::cell::RefCell::new(None),
                     caret_rect: snapshot.caret_rect,
                     lines,
                     lines_lazy,
@@ -527,6 +537,7 @@ impl SessionManager {
             .preedit
             .as_ref()
             .map(|(s, c)| (s.as_str(), *c));
+        let before_doc = cur.prev_doc.borrow().is_none().then(|| cur.doc.clone());
         let reconciled = cur.doc.reconcile(
             next_traits.single_line,
             next_traits.return_inserts_newline,
@@ -539,6 +550,9 @@ impl SessionManager {
         let sentinel_changed =
             !cur.doc.is_composing() && cur.doc.set_delete_sentinel(next_traits.delete_sentinel);
         if reconciled || sentinel_changed {
+            if let Some(prev) = before_doc {
+                *cur.prev_doc.borrow_mut() = Some(prev);
+            }
             out.effects
                 .push(SessionEffect::NotifyDocumentChanged { id: cur.id });
         }

@@ -17,7 +17,7 @@ use rune_objc::{
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::host::objc::{lookup_protocol, read_nsstring_opt, rune_subclass};
 use crate::platform::ios::presses;
-use crate::platform::ios::view::query_text_session;
+use crate::platform::ios::view::{mutate_text_session, query_text_session};
 
 use super::session::{SessionEffect, SessionId};
 use super::traits::{TextTraits, UI_WRITING_TOOLS_BEHAVIOR_NONE, UI_WRITING_TOOLS_RESULT_DEFAULT};
@@ -34,6 +34,7 @@ pub(super) struct TextInputBridge {
     pub(super) session_id: SessionId,
     pub(super) retired: Cell<bool>,
     pub(super) suppress_option_ime: Cell<bool>,
+    pub(super) in_will_change: Cell<bool>,
     pub(super) traits: Cell<TextTraits>,
     pub(super) input_delegate: RefCell<Option<Weak<AnyObject>>>,
     pub(super) marked_text_style: RefCell<Option<Retained<AnyObject>>>,
@@ -191,6 +192,7 @@ impl TextInputHost {
             session_id: id,
             retired: Cell::new(false),
             suppress_option_ime: Cell::new(false),
+            in_will_change: Cell::new(false),
             traits: Cell::new(traits),
             input_delegate: RefCell::new(None),
             marked_text_style: RefCell::new(None),
@@ -572,10 +574,40 @@ pub(in crate::platform::ios) unsafe fn apply_effects(
                             .flatten()
                     };
                     if let Some(delegate) = delegate {
+                        let live_view = slot.upgrade();
                         unsafe {
+                            // Present the pre-reconcile shadow document during `*WillChange:` and
+                            // ignore re-entrant `setSelectedTextRange:` collapses (for example when
+                            // UIKit accepts a pending autocorrection inside `selectionWillChange:`),
+                            // then restore the reconciled document before `*DidChange:`.
+                            let prev_doc = live_view
+                                .as_ref()
+                                .and_then(|v| query_text_session(v, id, |s| s.take_prev_doc()))
+                                .flatten();
+                            let mut restored = None;
+                            if let (Some(v), Some(prev)) = (live_view.as_ref(), prev_doc) {
+                                let prev_rev = prev.text_revision();
+                                mutate_text_session(v, id, |doc| {
+                                    if prev.is_composing() == doc.is_composing() {
+                                        let next = std::mem::replace(doc, prev);
+                                        restored = Some((next, prev_rev));
+                                    }
+                                    Vec::new()
+                                });
+                            }
+                            let _ = with_bridge(responder.as_ptr(), |b| b.in_will_change.set(true));
                             let _: () =
                                 msg_send![&*delegate, selectionWillChange: responder.as_ptr()];
                             let _: () = msg_send![&*delegate, textWillChange: responder.as_ptr()];
+                            let _ = with_bridge(responder.as_ptr(), |b| b.in_will_change.set(false));
+                            if let (Some(v), Some((next, prev_rev))) = (live_view.as_ref(), restored) {
+                                mutate_text_session(v, id, |doc| {
+                                    if doc.text_revision() == prev_rev {
+                                        *doc = next;
+                                    }
+                                    Vec::new()
+                                });
+                            }
                             let _: () = msg_send![&*delegate, textDidChange: responder.as_ptr()];
                             let _: () =
                                 msg_send![&*delegate, selectionDidChange: responder.as_ptr()];

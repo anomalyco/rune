@@ -313,8 +313,15 @@ extern "C-unwind" fn ti_selected_text_range(this: *mut AnyObject, _cmd: Sel) -> 
 }
 
 extern "C-unwind" fn ti_set_selected_text_range(this: *mut AnyObject, _cmd: Sel, range: *mut AnyObject) {
-    let Some((view, sid)) =
-        (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
+    let Some((view, sid)) = (unsafe {
+        with_bridge(this, |b| {
+            if b.in_will_change.get() {
+                return None;
+            }
+            Some((b.upgrade_live()?, b.session_id))
+        })
+        .flatten()
+    })
     else {
         return;
     };
