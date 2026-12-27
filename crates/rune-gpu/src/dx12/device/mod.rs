@@ -43,6 +43,7 @@ pub struct Dx12Device {
     pub(crate) sub_sys_id: u32,
     pub(crate) revision: u32,
     pub(crate) is_software: bool,
+    pub(crate) allow_parallel_dxil_pso: bool,
     pub(crate) supports_pipeline_library: bool,
     pub(crate) is_uma: bool,
     pub(crate) info: types::AdapterInfo,
@@ -359,6 +360,7 @@ impl Dx12Device {
             cache,
             &self.shader_compiler,
             self.is_software,
+            self.allow_parallel_dxil_pso,
         )
     }
 
@@ -374,6 +376,7 @@ impl Dx12Device {
             cache,
             &self.shader_compiler,
             self.is_software,
+            self.allow_parallel_dxil_pso,
         )
     }
 
@@ -396,6 +399,7 @@ impl Dx12Device {
             cache,
             &self.shader_compiler,
             self.is_software,
+            self.allow_parallel_dxil_pso,
         )
     }
 
@@ -411,6 +415,7 @@ impl Dx12Device {
             cache,
             &self.shader_compiler,
             self.is_software,
+            self.allow_parallel_dxil_pso,
         )
     }
 

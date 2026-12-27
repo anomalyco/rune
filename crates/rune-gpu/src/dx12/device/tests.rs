@@ -838,3 +838,24 @@ fn pipeline_library_driver_gate_disables_pre_31_intel_only() {
         assert!(supports_d3d12_pipeline_library_driver(vendor, None));
     }
 }
+
+#[test]
+fn parallel_dxil_pso_gate_blocks_software_and_pre_31_intel() {
+    use super::adapter::supports_parallel_dxil_pso;
+    use crate::present_policy::INTEL_VENDOR_ID;
+
+    for vendor in [0x1414, 0x10DE, 0x1002, INTEL_VENDOR_ID] {
+        assert!(!supports_parallel_dxil_pso(true, vendor, Some([32, 0, 101, 8860])));
+        assert!(!supports_parallel_dxil_pso(true, vendor, None));
+    }
+    for blocked in [[1, 0, 0, 0], [21, 20, 16, 4534], [30, 0, 101, 1934]] {
+        assert!(!supports_parallel_dxil_pso(false, INTEL_VENDOR_ID, Some(blocked)));
+    }
+    for allowed in [None, Some([0, 0, 0, 0]), Some([31, 0, 0, 0]), Some([32, 0, 101, 8860])] {
+        assert!(supports_parallel_dxil_pso(false, INTEL_VENDOR_ID, allowed));
+    }
+    for vendor in [0x10DE, 0x1002] {
+        assert!(supports_parallel_dxil_pso(false, vendor, Some([21, 20, 16, 4534])));
+        assert!(supports_parallel_dxil_pso(false, vendor, None));
+    }
+}

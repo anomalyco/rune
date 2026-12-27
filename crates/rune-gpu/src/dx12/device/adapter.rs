@@ -61,6 +61,21 @@ pub(super) fn supports_d3d12_pipeline_library_driver(
         ))
 }
 
+/// Returns whether verified DXIL-only `Create*PipelineState` calls may bypass `DX12_PSO_LOCK` on
+/// this adapter.
+///
+/// Software rasterizers (WARP) and pre-31 Intel DX12 user-mode drivers stay serialized to match
+/// the existing legacy-driver safety baseline.
+#[inline]
+#[must_use]
+pub(super) fn supports_parallel_dxil_pso(
+    is_software: bool,
+    vendor_id: u32,
+    driver_version: Option<[u16; 4]>,
+) -> bool {
+    !is_software && supports_d3d12_pipeline_library_driver(vendor_id, driver_version)
+}
+
 /// Takes a cached precreated value out of `slot` at most once (recovering from mutex poison).
 #[inline]
 pub(super) fn take_precreated<T>(slot: &Mutex<Option<T>>) -> Option<T> {
@@ -503,9 +518,10 @@ impl Dx12Adapter {
             };
         }
         let mut shader_cache = D3D12_FEATURE_DATA_SHADER_CACHE::default();
+        let allow_parallel_dxil_pso =
+            supports_parallel_dxil_pso(self.is_software, self.desc.VendorId, driver_ver);
         // SAFETY: `shader_cache` matches `D3D12_FEATURE_SHADER_CACHE`.
-        let supports_pipeline_library = !self.is_software
-            && supports_d3d12_pipeline_library_driver(self.desc.VendorId, driver_ver)
+        let supports_pipeline_library = allow_parallel_dxil_pso
             && unsafe {
                 raw.CheckFeatureSupport(
                     D3D12_FEATURE_SHADER_CACHE,
@@ -537,6 +553,7 @@ impl Dx12Adapter {
             sub_sys_id: self.desc.SubSysId,
             revision: self.desc.Revision,
             is_software: self.is_software,
+            allow_parallel_dxil_pso,
             supports_pipeline_library,
             is_uma,
             info,

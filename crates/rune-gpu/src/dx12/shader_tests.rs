@@ -165,3 +165,81 @@ fn fxc_compile_flags_skips_optimization_only_on_software_adapters() {
     assert_eq!(fxc_compile_flags(false), D3DCOMPILE_OPTIMIZATION_LEVEL3);
     assert_eq!(fxc_compile_flags(true), D3DCOMPILE_SKIP_OPTIMIZATION);
 }
+
+fn make_dxbc_container(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let table_end = DXBC_MIN_LEN + chunks.len() * 4;
+    let body_len: usize = chunks.iter().map(|(_, payload)| 8 + payload.len()).sum();
+    let total_len = table_end + body_len;
+    let mut blob = Vec::with_capacity(total_len);
+    blob.extend_from_slice(DXBC_MAGIC);
+    blob.extend_from_slice(&[0u8; 16]); // digest
+    blob.extend_from_slice(&1u32.to_le_bytes()); // version
+    blob.extend_from_slice(&(total_len as u32).to_le_bytes());
+    blob.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    let mut offset = table_end;
+    for (_, payload) in chunks {
+        blob.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += 8 + payload.len();
+    }
+    for (fourcc, payload) in chunks {
+        blob.extend_from_slice(*fourcc);
+        blob.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        blob.extend_from_slice(payload);
+    }
+    blob
+}
+
+#[test]
+fn is_dxil_container_accepts_only_well_framed_dxil_without_legacy_dxbc() {
+    let dxil = make_dxbc_container(&[(b"ISG1", b"in"), (b"OSG1", b"out"), (b"DXIL", b"bitcode")]);
+    assert!(is_dxil_container(&dxil));
+    let dxil_with_debug = make_dxbc_container(&[(b"DXIL", b"bitcode"), (b"ILDB", b"dbg")]);
+    assert!(is_dxil_container(&dxil_with_debug));
+
+    // Resolved bytes from a `Dx12ShaderBinary::Wgsl` module are classified by container contents.
+    let wgsl_mod = Dx12ShaderModule::from_wgsl(None, "");
+    let bindings = RootSignatureBindings::default();
+    let resolved = wgsl_mod
+        .resolve_bytecode_with_precompiled(
+            "vs",
+            ShaderStageKind::Vertex,
+            &bindings,
+            &[],
+            Some(&dxil),
+            None,
+            &crate::Dx12Compiler::Auto,
+            false,
+        )
+        .expect("resolved dxil");
+    assert!(is_dxil_container(&resolved));
+
+    // Missing/empty DXIL, legacy FXC bytecode, and hybrid containers fail closed.
+    assert!(!is_dxil_container(&make_dxbc_container(&[])));
+    assert!(!is_dxil_container(&make_dxbc_container(&[(b"RDEF", b"meta")])));
+    assert!(!is_dxil_container(&make_dxbc_container(&[(b"ILDB", b"dbg")])));
+    assert!(!is_dxil_container(&make_dxbc_container(&[(b"DXIL", b"")])));
+    assert!(!is_dxil_container(&make_dxbc_container(&[(b"SHEX", b"sm5")])));
+    assert!(!is_dxil_container(&make_dxbc_container(&[(b"SHDR", b"sm4")])));
+    assert!(!is_dxil_container(&make_dxbc_container(&[(b"DXIL", b"bc"), (b"SHEX", b"sm5")])));
+    assert!(!is_dxil_container(&make_dxbc_container(&[(b"DXIL", b"bc"), (b"SHDR", b"sm4")])));
+
+    // Malformed headers, overlapping offsets, truncations, and integer overflows fail closed.
+    assert!(!is_dxil_container(&dxil[..16]));
+    assert!(!is_dxil_container(&dxil[..dxil.len() - 1]));
+    let mut bad_magic = dxil.clone();
+    bad_magic[0] = b'X';
+    assert!(!is_dxil_container(&bad_magic));
+    let mut huge_count = dxil.clone();
+    huge_count[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!is_dxil_container(&huge_count));
+    let mut overlap_off = dxil.clone();
+    overlap_off[32..36].copy_from_slice(&0u32.to_le_bytes());
+    assert!(!is_dxil_container(&overlap_off));
+    let mut huge_off = dxil.clone();
+    huge_off[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!is_dxil_container(&huge_off));
+    let mut huge_len = make_dxbc_container(&[(b"DXIL", b"bc")]);
+    let len_off = DXBC_MIN_LEN + 4 + 4;
+    huge_len[len_off..len_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!is_dxil_container(&huge_len));
+}

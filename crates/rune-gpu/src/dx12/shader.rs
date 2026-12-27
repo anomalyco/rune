@@ -429,6 +429,11 @@ impl<'a> Dx12ShaderRef<'a> {
 
 /// FourCC identifier for the DXBC resource-definition reflection chunk (`"RDEF"`).
 const RDEF_FOURCC: &[u8; 4] = b"RDEF";
+/// FourCC identifier for the DXC DXIL program chunk (`"DXIL"`).
+const DXIL_FOURCC: &[u8; 4] = b"DXIL";
+/// FourCC identifiers for legacy FXC DXBC shader bytecode chunks (`"SHDR"` SM 4, `"SHEX"` SM 5).
+const SHDR_FOURCC: &[u8; 4] = b"SHDR";
+const SHEX_FOURCC: &[u8; 4] = b"SHEX";
 const RDEF_MIN_LEN: usize = 28;
 const RDEF_BIND_STRIDE_SM50: usize = 32;
 const RDEF_BIND_STRIDE_SM51: usize = 40;
@@ -458,17 +463,11 @@ fn parse_sampler_index_group(name: &[u8]) -> Option<u32> {
     std::str::from_utf8(digits).ok()?.parse::<u32>().ok()
 }
 
-/// Returns `true` when `bytes`'s DXBC `RDEF` chunk (if present) agrees with `sampler_index_buffers`.
-///
-/// Built-in DXBC lookups are keyed only by WGSL hash and entry point, so a WGSL shader shared
-/// across distinct root signatures (for example Windfoil with group 0's sampler-index SRV at
-/// `(space 0, t4)` versus Classic at `(space 0, t3)`) can hit bytecode compiled for the wrong
-/// layout. Returns `false` on any mismatched sampler-index SRV, any other SRV overlapping a
-/// reserved sampler-index slot, or any malformed `RDEF`/container offset so
-/// [`Dx12ShaderModule::resolve_bytecode`] falls through to [`wgsl_compiler`].
-fn dxbc_matches_sampler_index_buffers(
-    bytes: &[u8],
-    sampler_index_buffers: &[(u32, (u32, u32))],
+/// Walks every `(fourcc, payload)` chunk in a `DXBC` container, returning `false` on any truncated
+/// or out-of-bounds header, offset, or chunk length.
+fn visit_dxbc_chunks<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(&'a [u8], &'a [u8]) -> std::ops::ControlFlow<()>,
 ) -> bool {
     if bytes.len() < DXBC_MIN_LEN || &bytes[..4] != DXBC_MAGIC {
         return false;
@@ -488,6 +487,9 @@ fn dxbc_matches_sampler_index_buffers(
         else {
             return false;
         };
+        if chunk_off < table_end {
+            return false;
+        }
         let Some(header_end) = chunk_off.checked_add(8) else {
             return false;
         };
@@ -505,11 +507,56 @@ fn dxbc_matches_sampler_index_buffers(
         let Some(payload) = bytes.get(header_end..chunk_end) else {
             return false;
         };
-        if fourcc == RDEF_FOURCC {
-            return rdef_matches_sampler_index_buffers(payload, sampler_index_buffers);
+        if visit(fourcc, payload).is_break() {
+            return true;
         }
     }
     true
+}
+
+/// Returns `true` when `bytes` is a well-framed `DXBC` container holding a non-empty `DXIL`
+/// program chunk and no legacy FXC `SHDR`/`SHEX` bytecode chunk.
+///
+/// Inspects the resolved bytecode rather than [`Dx12ShaderBinary`] so runtime WGSL compiled to
+/// DXIL via DXC or [`register_wgsl_compiler`] is recognized, while malformed or mixed containers
+/// fail closed (`false`) and keep `DX12_PSO_LOCK` serialization.
+#[must_use]
+pub(crate) fn is_dxil_container(bytes: &[u8]) -> bool {
+    let mut has_dxil = false;
+    let mut has_legacy_dxbc = false;
+    let valid = visit_dxbc_chunks(bytes, |fourcc, payload| {
+        if fourcc == DXIL_FOURCC && !payload.is_empty() {
+            has_dxil = true;
+        } else if fourcc == SHDR_FOURCC || fourcc == SHEX_FOURCC {
+            has_legacy_dxbc = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    valid && has_dxil && !has_legacy_dxbc
+}
+
+/// Returns `true` when `bytes`'s DXBC `RDEF` chunk (if present) agrees with `sampler_index_buffers`.
+///
+/// Built-in DXBC lookups are keyed only by WGSL hash and entry point, so a WGSL shader shared
+/// across distinct root signatures (for example Windfoil with group 0's sampler-index SRV at
+/// `(space 0, t4)` versus Classic at `(space 0, t3)`) can hit bytecode compiled for the wrong
+/// layout. Returns `false` on any mismatched sampler-index SRV, any other SRV overlapping a
+/// reserved sampler-index slot, or any malformed `RDEF`/container offset so
+/// [`Dx12ShaderModule::resolve_bytecode`] falls through to [`wgsl_compiler`].
+fn dxbc_matches_sampler_index_buffers(
+    bytes: &[u8],
+    sampler_index_buffers: &[(u32, (u32, u32))],
+) -> bool {
+    let mut matched = true;
+    let valid = visit_dxbc_chunks(bytes, |fourcc, payload| {
+        if fourcc == RDEF_FOURCC {
+            matched = rdef_matches_sampler_index_buffers(payload, sampler_index_buffers);
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    valid && matched
 }
 
 fn rdef_matches_sampler_index_buffers(
