@@ -611,6 +611,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn selection_group_endpoints(self) -> Option<(usize, usize, usize, usize, usize)> {
+        self.core.selection_group_endpoints()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn caret_row_owner(self, host: usize, node: usize) -> Option<usize> {
         self.core.caret_row_owner(host, node)
     }

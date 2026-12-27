@@ -238,6 +238,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn caret_browse_caret_visible(&self, _host: usize) -> bool = false;
         #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, _i: usize) -> Option<(usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browse_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> = None;
+        #[doc(hidden)] pub fn selection_group_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> = None;
         #[doc(hidden)] pub fn caret_browse_focus_in(&self, _nodes: &[Node]) -> Option<(usize, usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browse_focus_in_tree(&self) -> Option<(usize, usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browsing_contains(&self, _host: usize, _text_node: usize) -> bool = false;

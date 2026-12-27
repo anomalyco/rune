@@ -368,6 +368,7 @@ impl<'a> NodeRef<'a> {
                 | Role::Definition
                 | Role::DescriptionList
                 | Role::Document
+                | Role::Feed
                 | Role::Image
                 | Role::List
                 | Role::ListItem

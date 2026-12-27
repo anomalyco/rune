@@ -204,7 +204,7 @@ use crate::runtime::semantic::SemanticView;
         if node_has_relation(n) {
             flags |= F_HAS_RELATION | F_SUB_REL;
         }
-        if !is_input && view.is_caret_browsing_node(n) {
+        if !is_input && (view.is_caret_browsing_node(n) || n.selection_group()) {
             flags |= F_CARET_BROWSE | F_SUB_CARET;
         }
         if has_virtuals {

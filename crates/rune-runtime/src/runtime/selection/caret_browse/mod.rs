@@ -274,7 +274,27 @@ impl RuntimeCore {
     /// first or last mounted selectable text edge in `host` so every AccessKit endpoint remains
     /// a live `Role::TextRun`.
     #[doc(hidden)] pub fn caret_browse_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> {
-        let host = self.caret_browsing_focused_host()?;
+        self.selection_endpoints_in(self.caret_browsing_focused_host()?)
+    }
+
+    /// Mounted `(group, anchor_node, anchor_byte, focus_node, focus_byte)` for a non-empty
+    /// selection inside a non-`caret_browsing` `El::selection_group(true)`, so one-shot
+    /// accessibility selection queries (such as macOS Speak Selection) can read drag selections
+    /// when no screen reader is active.
+    #[doc(hidden)] pub fn selection_group_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> {
+        let _ = self.edit.selectable.phase.selection()?;
+        let h = self.selection_holder_end()?;
+        let EndRef::Mounted(fi) = self.focus_holder_end(h)? else { return None };
+        let host = self.group_of(fi)?;
+        let hn = self.tree.node(host);
+        if hn.selection_off() || hn.input.is_some() || self.is_caret_browsing_node(hn) {
+            return None;
+        }
+        let (host, ai, a, fi, f) = self.selection_endpoints_in(host)?;
+        (ai != fi || a != f).then_some((host, ai, a, fi, f))
+    }
+
+    fn selection_endpoints_in(&self, host: usize) -> Option<(usize, usize, usize, usize, usize)> {
         let sel = self.edit.selectable.phase.selection()?;
         let h = self.selection_holder_end()?;
         let EndRef::Mounted(fi) = self.focus_holder_end(h)? else { return None };

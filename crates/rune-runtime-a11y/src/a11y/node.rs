@@ -350,9 +350,13 @@ fn role_with_text(
     // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
     // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
     // changes) alongside the scope that turns it off.
-    (n.selection_off(), view.is_caret_browsing_node(n)).hash(&mut h);
+    (n.selection_off(), n.selection_group(), view.is_caret_browsing_node(n)).hash(&mut h);
     if n.input.is_none() && view.is_caret_browsing_node(n) {
         text::caret_selection(view, i)
+            .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
+            .hash(&mut h);
+    } else if n.input.is_none() && n.selection_group() {
+        text::group_selection(view, i)
             .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
             .hash(&mut h);
     }
@@ -690,6 +694,9 @@ fn role_with_text(
         if !secure && let Some(sel) = text::caret_selection(view, i) {
             node.set_text_selection(sel);
         }
+    } else if !secure && n.selection_group() && let Some(sel) = text::group_selection(view, i) {
+        node.set_read_only();
+        node.set_text_selection(sel);
     }
     if !secure
         && n.role() != "list-marker"

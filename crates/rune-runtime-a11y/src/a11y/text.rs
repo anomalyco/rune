@@ -23,6 +23,7 @@ use crate::text::TextFlow;
 mod selection;
 #[doc(hidden)] pub use selection::{
     caret_active_descendant, caret_selection, field_display_selection_impl, field_selection_impl,
+    group_selection,
 };
 #[doc(hidden)] pub mod spelling;
 #[doc(hidden)] pub mod uncopied;

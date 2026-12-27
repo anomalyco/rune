@@ -406,6 +406,7 @@ pub(super) fn try_prepare_range_value_only(
                 || n.vis.grid.is_some()
                 || n.scroll.is_some()
                 || view.is_caret_browsing_node(n)
+                || n.selection_group()
                 || cache::hash::node_has_relation(n)
             {
                 return RangeOutcome::Fallback;
