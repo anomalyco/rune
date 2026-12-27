@@ -1,0 +1,1 @@
+- `flat-core`: enabling `flat-core` without `full-runtime` on `wasm32`, iOS, or Android now fails with a clear `compile_error!` asking to enable `full-runtime`, instead of compiling a no-op stub that silently draws nothing (#10415).
