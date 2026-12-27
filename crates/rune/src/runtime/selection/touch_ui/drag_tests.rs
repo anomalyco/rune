@@ -506,8 +506,16 @@ fn touch_selection_handles_and_kind_match_full_snapshot() {
     rt.ime(Ime::Preedit("xyz".into(), Some((3, 3)), Vec::new()));
     rt.frame(0.0);
     assert!(rt.state.edit.preedit().is_some());
+    assert_eq!(
+        rt.core().touch_selection_snapshot().map(|s| s.kind),
+        Some(TouchSelectionKind::FieldCaret),
+    );
+    check(&rt, "preedit-caret");
+
+    rt.ime(Ime::Preedit("xyz".into(), Some((1, 3)), Vec::new()));
+    rt.frame(0.0);
     assert!(rt.core().touch_selection_snapshot().is_none());
-    check(&rt, "preedit");
+    check(&rt, "preedit-range");
 
     // Missing layout without text_geometry returns None cleanly.
     rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
@@ -577,4 +585,73 @@ fn touch_selection_handles_and_kind_match_full_snapshot() {
     srt.frame(0.0);
     assert_eq!(srt.core().touch_selection_kind_and_rev().map(|(k, _)| k), Some(TouchSelectionKind::SelectableRange));
     check(&srt, "selectable-range");
+}
+
+#[test]
+fn caret_handle_stays_visible_drags_and_opens_menu_during_preedit() {
+    use crate::Ime;
+
+    fn view(edit: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        col().size(360.0, 80.0).child(
+            text_input(edit, TextStyle::new(14.0, 400.0).lh(20.0))
+                .key("ed")
+                .single_line()
+                .on_edit(|e: &mut TextEdit| e)
+                .size(320.0, 32.0),
+        )
+    }
+
+    let mut edit = TextEdit::new("hello wonderful world");
+    edit.focused = true;
+    edit.set_caret(9);
+    let mut rt = Runtime::new(edit, view, (360.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let plain = rt.core().touch_selection_snapshot().expect("plain caret");
+    assert_eq!(plain.kind, TouchSelectionKind::FieldCaret);
+
+    // Simulate Android setComposingRegion(6, 15) with the caret inside "wonderful" ("won|derful").
+    rt.ime(Ime::Select(6..15));
+    rt.ime(Ime::Preedit("wonderful".into(), Some((3, 3)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.preedit(), Some(("wonderful", Some((3, 3)))));
+
+    let snap = rt.core().touch_selection_snapshot().expect("caret stays visible during preedit");
+    assert_eq!(snap.kind, TouchSelectionKind::FieldCaret);
+    assert!(snap.end.is_none());
+    assert!(snap.can_select_all);
+    assert!((snap.start.x - plain.start.x).abs() < 0.5);
+    assert_eq!(
+        rt.core().touch_selection_snapshot_in_tree(None).map(|s| s.kind),
+        Some(TouchSelectionKind::FieldCaret),
+    );
+    assert_eq!(
+        rt.core().touch_selection_kind_and_rev(),
+        Some((TouchSelectionKind::FieldCaret, snap.revision)),
+    );
+
+    let mid_y = (snap.start.top + snap.start.bottom) * 0.5;
+    assert!(!rt.core_mut().touch_handle_grab(Handle::Start, snap.start.x, mid_y));
+    assert!(!rt.core_mut().touch_handle_grab(Handle::End, snap.start.x, mid_y));
+
+    // Dragging the caret handle commits the composition and places the caret at the hit offset.
+    let target_x = display_cell_left(&rt, "ed", 2);
+    assert!(rt.core_mut().touch_handle_grab(Handle::Caret, snap.start.x, mid_y));
+    assert!(rt.with_scoped_driver(|core, app| core.touch_handle_drag(app, target_x, mid_y)));
+    rt.core_mut().touch_handle_release();
+    assert!(rt.state.edit.preedit().is_none());
+    assert_eq!(rt.state.edit.text, "hello wonderful world");
+    assert_eq!(rt.state.edit.range(), (2, 2));
+    assert!(rt.core().edit.ime_reset);
+
+    // Tapping the caret handle for the text menu commits the composition at the visible cursor.
+    rt.core_mut().edit.ime_reset = false;
+    rt.ime(Ime::Select(6..15));
+    rt.ime(Ime::Preedit("wonderful".into(), Some((3, 3)), Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.with_scoped_driver(|core, app| core.open_selection_text_menu(app)));
+    assert!(rt.state.edit.preedit().is_none());
+    assert_eq!(rt.state.edit.text, "hello wonderful world");
+    assert_eq!(rt.state.edit.range(), (9, 9));
+    assert!(rt.core().edit.ime_reset);
+    assert!(rt.core().popup_menu().is_some());
 }

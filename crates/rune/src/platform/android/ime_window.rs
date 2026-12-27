@@ -757,3 +757,33 @@ pub(crate) fn apply_ime_edit(
     }
     accepted
 }
+
+/// Commits any open composition in `window` at its visible cursor before a caret-navigation key
+/// (`Left`, `Right`, `Up`, `Down`, `Home`, `End`) moves `TextEdit`'s caret out from under the
+/// composing span. Returns whether any queued action was accepted.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn finish_before_text_input(
+    rt: &mut RuntimeCore,
+    window: &mut ImeWindow,
+    action: &TextInputAction,
+) -> bool {
+    let TextInputAction::KeyDown { event, .. } = action else { return false };
+    if !matches!(event.key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End) {
+        return false;
+    }
+    if !matches!(window.phase, WindowPhase::Composing { .. }) {
+        return false;
+    }
+    let Some((true, visible_sel, after_finish_caret)) = window.fold_composing_into_committed()
+    else {
+        return false;
+    };
+    let mut accepted = apply_text_input(rt, TextInputAction::FinishCompositionFromIme);
+    if visible_sel != (after_finish_caret..after_finish_caret)
+        && let WindowPhase::Committed(base) = &window.phase
+    {
+        let range = (base.start + visible_sel.start)..(base.start + visible_sel.end);
+        accepted |= apply_text_input(rt, TextInputAction::Ime(Ime::Select(range)));
+    }
+    accepted
+}
