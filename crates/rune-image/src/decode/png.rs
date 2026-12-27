@@ -253,27 +253,42 @@ pub(crate) fn decode_png_rgba(
 
 type IccConvertRgbaFn = fn(Option<&[u8]>, &mut [u8]);
 
-fn png_rgba8_with_icc(
+#[cold]
+#[inline(never)]
+fn encoded_over_budget() -> ImageError {
+    ImageError("encoded image exceeds byte limit".into())
+}
+
+fn png_rgba8_with_bounds(
     bytes: &[u8],
+    max_side: u32,
+    max_pixels: u64,
+    max_alloc: u64,
+    max_encoded_bytes: Option<u64>,
     convert_icc: Option<IccConvertRgbaFn>,
 ) -> Result<RgbaImage, ImageError> {
+    if let Some(max_encoded) = max_encoded_bytes
+        && (bytes.len() as u64) > max_encoded
+    {
+        return Err(encoded_over_budget());
+    }
     let header = read_header(bytes).map_err(|e| ImageError(e.to_string()))?;
     let (w, h) = (header.width, header.height);
-    let max_bytes = crate::MAX_ALLOC;
+    let pixels = u64::from(w) * u64::from(h);
     if w == 0
         || h == 0
-        || u64::from(w)
-            .checked_mul(u64::from(h))
-            .and_then(|n| n.checked_mul(4))
-            .is_none_or(|b| b > max_bytes)
+        || w > max_side
+        || h > max_side
+        || pixels > max_pixels
+        || pixels.checked_mul(4).is_none_or(|b| b > max_alloc)
         || header
             .row_bytes(w)
             .and_then(|r| r.checked_mul(u64::from(h)))
-            .is_none_or(|b| b > max_bytes)
+            .is_none_or(|b| b > max_alloc)
     {
         return Err(over_budget());
     }
-    let limits = png_decode_limits(u32::MAX, u64::MAX, max_bytes, h, header.interlace);
+    let limits = png_decode_limits(max_side, max_pixels, max_alloc, h, header.interlace);
     let decoded = decode_rgba8(bytes, limits).map_err(map_png_err)?;
     let cicp = png_cicp(&decoded.info, bytes);
     let mut rgba = decoded.pixels;
@@ -293,7 +308,33 @@ fn png_rgba8_with_icc(
 /// Decodes a PNG into straight-alpha sRGB [`RgbaImage`] via [`rune_codecs::png`], converting
 /// embedded Display P3 / BT.2020 `cICP` tags and RGB ICC profiles (when `icc` is enabled) to sRGB.
 pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
-    png_rgba8_with_icc(bytes, Some(icc::convert_rgba_to_srgb as IccConvertRgbaFn))
+    png_rgba8_with_bounds(
+        bytes,
+        u32::MAX,
+        u64::MAX,
+        crate::MAX_ALLOC,
+        None,
+        Some(icc::convert_rgba_to_srgb as IccConvertRgbaFn),
+    )
+}
+
+/// Decodes a PNG into straight-alpha sRGB [`RgbaImage`] via [`rune_codecs::png`] under
+/// caller-supplied [`ImageLimits`], converting embedded Display P3 / BT.2020 `cICP` tags and
+/// RGB ICC profiles (when `icc` is enabled) to sRGB.
+///
+/// Enforces `limits.max_side()`, `limits.max_pixels()`, `limits.max_alloc()`, and
+/// `limits.max_encoded_bytes()` (all clamped to Rune's hard ceilings by [`ImageLimits`]) before
+/// allocating the decoded pixel buffer, failing with an error rather than resizing when the image
+/// exceeds the budget.
+pub fn png_rgba8_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<RgbaImage, ImageError> {
+    png_rgba8_with_bounds(
+        bytes,
+        limits.max_side(),
+        limits.max_pixels(),
+        limits.max_alloc(),
+        Some(limits.max_encoded_bytes()),
+        Some(icc::convert_rgba_to_srgb as IccConvertRgbaFn),
+    )
 }
 
 /// Decodes PNG bytes into straight-alpha sRGB RGBA8 `(width, height, bytes)` with full embedded
@@ -308,7 +349,7 @@ pub fn png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// `cICP` Display P3 / BT.2020 tags via pure-Rust math without invoking ICC profile transforms
 /// (used by `rune-text` for `sbix`/`CBDT` bitmap emoji strikes).
 pub fn png_rgba_bytes_srgb(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let img = png_rgba8_with_icc(bytes, None).ok()?;
+    let img = png_rgba8_with_bounds(bytes, u32::MAX, u64::MAX, crate::MAX_ALLOC, None, None).ok()?;
     let (w, h) = img.dimensions();
     Some((w, h, img.into_raw()))
 }

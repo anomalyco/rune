@@ -170,6 +170,20 @@ fn encode_png_rgba8_roundtrips_through_rune_reexport() {
             .expect("cover decode encoded PNG");
         assert_eq!(cover, rgba);
     }
+
+    let tight = rune::ImageLimits::new().with_max_side(1);
+    assert!(
+        rune::image::png_rgba8_with_limits(&png, tight).is_err(),
+        "2x2 PNG must fail under max_side(1)"
+    );
+    let exact = rune::ImageLimits::new()
+        .with_max_side(2)
+        .with_max_pixels(4)
+        .with_max_alloc(16);
+    let decoded = rune::image::png_rgba8_with_limits(&png, exact)
+        .expect("png_rgba8_with_limits through rune::image re-export");
+    assert_eq!(decoded.dimensions(), (2, 2));
+    assert_eq!(decoded.into_raw(), rgba);
 }
 
 #[cfg(not(feature = "png"))]

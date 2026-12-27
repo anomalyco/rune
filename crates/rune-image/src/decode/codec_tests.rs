@@ -280,3 +280,118 @@ fn rgba_image_get_pixel_reads_exact_coordinates_and_rejects_oob_and_wraparound()
     let huge64 = super::RgbaImage::new(u32::MAX, u32::MAX, vec![9, 9, 9, 9]);
     assert!(std::panic::catch_unwind(|| huge64.get_pixel(u32::MAX - 1, u32::MAX - 1)).is_err());
 }
+
+#[test]
+fn png_rgba8_with_limits_enforces_budgets_and_hard_ceilings_without_resizing() {
+    // 1024×1024 solid straight-alpha PNG compresses well below a 256×256×4 decoded byte budget.
+    let px = [180u8, 90, 45, 128];
+    let raw_1024 = px.repeat(1024 * 1024);
+    let png_1024 = crate::encode_png_rgba8(1024, 1024, &raw_1024).expect("encode 1024x1024 PNG");
+    let thumb_alloc = 256u64 * 256 * 4;
+    assert!(
+        (png_1024.len() as u64) < thumb_alloc,
+        "1024x1024 solid PNG should compress below thumbnail decoded byte budget (got {} B)",
+        png_1024.len()
+    );
+
+    // Reject under 256×256 thumbnail budgets (side, pixels, and decoded bytes) without resizing.
+    let err_side = crate::png_rgba8_with_limits(&png_1024, ImageLimits::new().with_max_side(256))
+        .expect_err("1024x1024 must fail under max_side(256)");
+    assert!(err_side.0.contains("budget"), "unexpected max_side error: {err_side}");
+
+    let err_pixels =
+        crate::png_rgba8_with_limits(&png_1024, ImageLimits::new().with_max_pixels(256 * 256))
+            .expect_err("1024x1024 must fail under max_pixels(65536)");
+    assert!(err_pixels.0.contains("budget"), "unexpected max_pixels error: {err_pixels}");
+
+    let err_alloc =
+        crate::png_rgba8_with_limits(&png_1024, ImageLimits::new().with_max_alloc(thumb_alloc))
+            .expect_err("small compressed 1024x1024 PNG must fail under 256x256x4 byte budget");
+    assert!(err_alloc.0.contains("budget"), "unexpected max_alloc error: {err_alloc}");
+
+    // Off-by-one byte budget also fails before decoding.
+    assert!(
+        crate::png_rgba8_with_limits(
+            &png_1024,
+            ImageLimits::new().with_max_alloc(1024 * 1024 * 4 - 1),
+        )
+        .is_err()
+    );
+
+    // Exact 1024×1024 budget decodes bit-identically to png_rgba8 with straight alpha intact.
+    let exact_1024 = ImageLimits::new()
+        .with_max_side(1024)
+        .with_max_pixels(1024 * 1024)
+        .with_max_alloc(1024 * 1024 * 4);
+    let decoded = crate::png_rgba8_with_limits(&png_1024, exact_1024)
+        .expect("1024x1024 must succeed under matching budget");
+    assert_eq!(decoded.dimensions(), (1024, 1024));
+    assert_eq!(decoded.get_pixel(0, 0).0, px);
+    assert_eq!(decoded.get_pixel(1023, 1023).0, px);
+    assert_eq!(decoded, crate::png_rgba8(&png_1024).expect("png_rgba8 baseline"));
+
+    // Encoded byte budget boundary.
+    assert!(
+        crate::png_rgba8_with_limits(
+            &png_1024,
+            exact_1024.with_max_encoded_bytes(png_1024.len() as u64),
+        )
+        .is_ok()
+    );
+    let err_enc = crate::png_rgba8_with_limits(
+        &png_1024,
+        exact_1024.with_max_encoded_bytes((png_1024.len() - 1) as u64),
+    )
+    .expect_err("payload exceeding max_encoded_bytes must fail");
+    assert!(err_enc.0.contains("byte limit"), "unexpected encoded limit error: {err_enc}");
+
+    // Zero limits reject any valid PNG.
+    let tiny = crate::encode_png_rgba8(1, 1, &px).expect("encode 1x1 PNG");
+    assert!(crate::png_rgba8_with_limits(&tiny, ImageLimits::new().with_max_side(0)).is_err());
+    assert!(crate::png_rgba8_with_limits(&tiny, ImageLimits::new().with_max_pixels(0)).is_err());
+    assert!(crate::png_rgba8_with_limits(&tiny, ImageLimits::new().with_max_alloc(0)).is_err());
+
+    // Hard ceilings are retained even if caller attempts to raise output or source limits;
+    // existing png_rgba8 helper stays unchanged for wide strips within MAX_ALLOC.
+    let wide_raw = [12u8, 34, 56, 200].repeat(8193);
+    let wide_png = crate::encode_png_rgba8(8193, 1, &wide_raw).expect("encode 8193x1 PNG");
+    assert_eq!(crate::png_rgba8(&wide_png).expect("png_rgba8 unchanged").dimensions(), (8193, 1));
+    assert!(
+        crate::png_rgba8_with_limits(&wide_png, ImageLimits::new()).is_err(),
+        "default ImageLimits must cap side at MAX_SIDE (8192)"
+    );
+    let maxed = ImageLimits::new()
+        .with_max_side(u32::MAX)
+        .with_max_pixels(u64::MAX)
+        .with_max_alloc(u64::MAX)
+        .with_max_source_side(16_384)
+        .with_max_source_pixels(u64::MAX)
+        .with_max_source_alloc(u64::MAX);
+    assert!(
+        crate::png_rgba8_with_limits(&wide_png, maxed).is_err(),
+        "caller cannot lift ImageLimits hard ceiling on png_rgba8_with_limits"
+    );
+
+    // 16-bit RGBA native buffer (8 B/px) is also checked against max_alloc before allocation.
+    let samples_be: Vec<u8> = [0x0081u16, 0x8080, 0xFF80, 0x8080]
+        .into_iter()
+        .cycle()
+        .take(4 * 4 * 4)
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let png16 = rune_codecs::png::encode_rgba16_with_options(
+        4,
+        4,
+        &samples_be,
+        &rune_codecs::png::EncodeOptions::default(),
+    )
+    .expect("encode 4x4 16-bit PNG");
+    assert!(
+        crate::png_rgba8_with_limits(&png16, ImageLimits::new().with_max_alloc(4 * 4 * 4)).is_err(),
+        "16-bit native buffer (128 B) must fail under 64 B budget"
+    );
+    let dec16 = crate::png_rgba8_with_limits(&png16, ImageLimits::new().with_max_alloc(4 * 4 * 8))
+        .expect("16-bit PNG must succeed when max_alloc covers native buffer");
+    assert_eq!(dec16.dimensions(), (4, 4));
+    assert_eq!(dec16.get_pixel(0, 0).0, [1, 128, 255, 128]);
+}

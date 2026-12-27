@@ -353,6 +353,8 @@ pub use decode::png_rgba_bytes;
 pub use decode::png_rgba_bytes_srgb;
 #[cfg(feature = "png")]
 pub use decode::png_rgba8;
+#[cfg(feature = "png")]
+pub use decode::png_rgba8_with_limits;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
