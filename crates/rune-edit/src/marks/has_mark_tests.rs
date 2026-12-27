@@ -274,6 +274,7 @@ fn reference_normalize_marks(
             continue;
         }
         let mark = match &m.mark {
+            Mark::Link(url) if !html::is_safe_href(url) => continue,
             Mark::Color(raw) => {
                 let Some(norm) = html::normalize_hex(raw) else { continue };
                 Mark::Color(norm)
@@ -366,7 +367,7 @@ fn normalize_marks_fuzz_matches_byte_oracle() {
         Block::Quote,
         Block::Bullet(0),
     ];
-    let urls = ["https://a.test", "https://b.test", "https://c.test", ""];
+    let urls = ["https://a.test", "https://b.test", "https://c.test", "", "javascript:void(0)"];
     let colors = ["#ff0000", "#F00", " #0aB ", "#00aa11", "#12345", "red", ""];
     let pills = ["p1", "p2", "p3"];
     let mut seed = 0x51a7_9c03_d4e2_7711u64;
