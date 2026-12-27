@@ -232,6 +232,10 @@ fn run_configured(
     // launched.
     #[cfg(target_os = "macos")]
     crate::platform::macos::launch::ignore_saved_windows();
+    // Deliver events at once and keep main-thread display links from being capped to a slower main
+    // display's refresh rate (for example a 120 Hz screen beside a 60 Hz main display).
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::launch::take_events_at_once();
     // Beside AppKit's start: whether there is a window server session to launch in (read below,
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]

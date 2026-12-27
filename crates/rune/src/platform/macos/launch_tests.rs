@@ -315,3 +315,17 @@ fn the_launch_ignores_appkits_saved_windows() {
     ignore_saved_windows();
     assert!(NSUserDefaults::standard_user_defaults().bool_for_key(&NSString::from_str(IGNORE_SAVED_WINDOWS)));
 }
+
+/// Registering `NSApplicationUpdateCycleEnabled` as `false` keeps AppKit from capping main-thread
+/// display links and input delivery to a slower main display, while staying in the registration
+/// domain so an explicit user or launch-argument override still wins.
+#[test]
+fn the_launch_disables_appkits_update_cycle_by_default() {
+    use rune_objc::NSString;
+    use rune_objc::foundation::NSUserDefaults;
+    let key = NSString::from_str(UPDATE_CYCLE_ENABLED);
+    take_events_at_once();
+    let defaults = NSUserDefaults::standard_user_defaults();
+    assert!(defaults.object_for_key(&key).is_some());
+    assert!(!defaults.bool_for_key(&key));
+}
