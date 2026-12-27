@@ -1,0 +1,1 @@
+- **Add boolean `hit` prop (`rune-psychoscript`):** Expose `hit` (`Atom::Hit`) in `@rune/ui` and JSX, calling `El::hit()` when `true` across built-in nodes, frozen templates (supporting `{ hit: false }` overrides), `ui.virtualList`, and custom `HostNode`s so scripted `OverlayInput::Regions` overlays can declare input regions.
