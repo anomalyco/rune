@@ -1,0 +1,1 @@
+- Android: added `Player::set_background_playback` and `Player::background_playback` (default `false`, audio players only) so music and podcast apps running their own `mediaPlayback` foreground service can keep audio playing untouched across `Activity.onStop` (#11938).

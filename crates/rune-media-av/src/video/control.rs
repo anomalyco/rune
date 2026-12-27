@@ -365,6 +365,8 @@ pub(crate) struct Control {
     // Intent, from the handle.
     pub rate: f32,
     pub looping: bool,
+    /// Allows an audio player to keep playing when the hosting Android `Activity` enters `onStop`.
+    pub(crate) background_playback: bool,
     pub muted: bool,
     pub volume: f32,
     pub output_device: Option<String>,
@@ -423,6 +425,7 @@ impl Default for Control {
             live_stream: false,
             rate: 1.0,
             looping: false,
+            background_playback: false,
             muted: true,
             volume: 1.0,
             output_device: None,

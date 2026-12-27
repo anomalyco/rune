@@ -705,6 +705,16 @@ pub(crate) fn apply_background_pause(c: &mut Control, live_position_us: Option<i
     was_playing
 }
 
+/// Whether an Android player should be paused when the hosting `Activity` enters `onStop`.
+///
+/// Audio players that opted into `Player::set_background_playback(true)` stay untouched; video
+/// players and default audio players always pause.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn should_pause_for_background(c: &Control) -> bool {
+    !(c.kind == Kind::Audio && c.background_playback)
+}
+
 /// Computes the next wake deadline for an Android video clip so paused clips sleep indefinitely
 /// and active clips wake on a gentle heartbeat if the worker has not already woken the window.
 pub(crate) fn next_due(c: &Control, now: Instant) -> Option<Instant> {
