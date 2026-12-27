@@ -346,7 +346,7 @@ impl Shortcut {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static LAYOUT_GEN_CELL: std::rc::Rc<std::cell::Cell<u64>> =
         std::rc::Rc::new(std::cell::Cell::new(0));
     static LAYOUT_GEN_OBSERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

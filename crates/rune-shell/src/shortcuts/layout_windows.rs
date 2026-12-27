@@ -15,7 +15,7 @@ use super::PhysicalKeyCode;
 /// the low word, setting bit 31 (`0x8000_0000`) for dead keys.
 const MAPVK_VK_TO_CHAR: MAP_VIRTUAL_KEY_TYPE = 2;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static LAST_HKL: Cell<usize> = const { Cell::new(0) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
 }

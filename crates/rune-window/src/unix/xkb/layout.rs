@@ -19,7 +19,7 @@ const EVDEV_CAP: usize = 196;
 
 static NEXT_KEYMAP_ID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
+rune_core::tls::thread_local! {
     static ACTIVE_LAYOUT: RefCell<Option<LayoutSnapshot>> = const { RefCell::new(None) };
     static LAYOUT_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
