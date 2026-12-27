@@ -627,10 +627,11 @@ fn step_single_move(
             f.mode = match (horizontal_bias.then_some(res.across).flatten(), scroll) {
                 (Some(id), _) => Mode::Pan { scroll: id, horizontal: true, origin: PanOrigin::Pressed },
                 (None, Some(id)) => Mode::Pan { scroll: id, horizontal: false, origin: PanOrigin::Pressed },
-                (None, None) => {
+                (None, None) if horizontal_bias => {
                     if tap_focus { effects.push(TouchEffect::BeginTouchSelectionDrag { origin: f.origin }); }
                     Mode::Drag
                 }
+                (None, None) => Mode::Cancelled,
             };
         }
         effects.push(TouchEffect::CancelHold);

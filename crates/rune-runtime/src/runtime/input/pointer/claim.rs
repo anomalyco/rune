@@ -253,13 +253,13 @@ impl RuntimeCore {
     /// Ancestors with `touch_drag_axis` only, `drag_payload` sources, unconstrained `on_drag`, or
     /// conflicting `touch_drag_axis`/`claims_drag_axis` keep the existing bypass so their direct
     /// drag is never trapped in `Mode::Caught`.
-    pub(crate) fn touch_target_bypasses_catch(&self, ti: usize, caught_id: NodeId) -> bool {
+    pub(crate) fn touch_target_bypasses_catch(&self, ti: usize, caught_id: NodeId, horizontal: bool) -> bool {
         if self.bare_resize_edge(ti).is_some() || self.bare_drag_region(ti) {
             return true;
         }
         let Some(ci) = self.tree.slot_of_id(caught_id) else { return true };
         if self.node_holds(ci, ti) {
-            return self.has_direct_drag_in_subtree(ti, ci);
+            return self.has_direct_drag_in_subtree(ti, ci, horizontal);
         }
         if ti == ci || !self.node_holds(ti, ci) {
             return true;

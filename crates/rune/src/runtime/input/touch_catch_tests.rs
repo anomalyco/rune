@@ -905,3 +905,60 @@ fn caught_lift_and_caught_pan_keep_buttons_press_and_web_activation_paired() {
         TouchEffect::PointerUp(_) | TouchEffect::ReleaseWithoutClick
     )));
 }
+
+#[test]
+fn vertical_swipe_over_fitting_selectable_text_does_not_select() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..4).map(|i| {
+            crate::text(format!("line number {i}"))
+                .font(TextStyle::new(14.0, 400.0))
+                .key(format!("l{i}"))
+                .h(20.0)
+                .selectable(true)
+        });
+        col().size(300.0, 200.0).child(
+            col().key("viewport").w_full().h(200.0).scroll(ScrollSpec::default())
+                .child(col().w_full().selection_group(true).children(rows)),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let r = rt.presented("l3").unwrap().0;
+    let (x, y) = (r[0] + 30.0, r[1] + r[3] * 0.5);
+    rt.touch(1, TouchPhase::Started, x, y, 0.0);
+    for i in 1..=6 {
+        rt.touch(1, TouchPhase::Moved, x, y - 10.0 * i as f32, 0.01 * f64::from(i));
+        rt.frame(0.01);
+    }
+    rt.touch(1, TouchPhase::Ended, x, y - 60.0, 0.07);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None);
+}
+
+#[test]
+fn tap_to_stop_vertical_fling_does_not_press_horizontal_drag_row() {
+    fn view(_: &Vec<usize>, _: &mut Cx<Vec<usize>>) -> El {
+        col().size(240.0, 320.0).child(
+            col().key("list").w_full().h(320.0).scroll(ScrollSpec::default()).children(
+                (0..100usize).map(|i| {
+                    el().key(format!("r{i}")).w_full().h(40.0)
+                        .touch_drag_axis(true)
+                        .on_drag(|_: &mut Vec<usize>, _: &mut crate::Drag, _| {})
+                        .on_press(move |s: &mut Vec<usize>| s.push(i))
+                }),
+            ),
+        )
+    }
+    let mut rt = Runtime::new(Vec::new(), view, (240.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Started, 100.0, 240.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 100.0, 140.0, 0.016);
+    rt.touch(1, TouchPhase::Moved, 100.0, 40.0, 0.032);
+    rt.touch(1, TouchPhase::Ended, 100.0, 20.0, 0.04);
+    rt.frame(FRAME);
+    rt.touch(2, TouchPhase::Started, 100.0, 120.0, 0.06);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    rt.touch(2, TouchPhase::Ended, 100.0, 120.0, 0.08);
+    rt.frame(FRAME);
+    assert!(rt.state.is_empty(), "catching a fling must not press row: {:?}", rt.state);
+}
