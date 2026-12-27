@@ -750,9 +750,7 @@ impl<S: 'static> HeadlessSharedPriv<S> for Runtime<S> {
         }) else {
             return;
         };
-        for f in shared.take_updates() {
-            self.update_if(f);
-        }
+        let _ = shared.drain_runtime(self);
         shared.menus.sync_app_menu_title(self.core_mut());
         finish_headless_handle_updates(self.core_mut(), &shared.core);
     }

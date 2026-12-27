@@ -152,3 +152,129 @@ fn wake_urgent_and_update_urgent_coalesce_and_consume_once() {
     assert_eq!(rt.state, 12);
     assert!(rt.core_mut().take_urgent_frame());
 }
+
+fn inspect_view(count: &u32, _: &mut Cx<u32>) -> crate::el::El {
+    el().key("root")
+        .size(200.0, 100.0)
+        .child(
+            el().key("inc")
+                .size(100.0, 50.0)
+                .absolute(0.0, 0.0)
+                .on_press(|s: &mut u32, _: &mut crate::el::Tx| *s += 1),
+        )
+        .child(el().key(format!("count-{count}")).size(20.0, 20.0).absolute(0.0, 60.0))
+}
+
+fn has_key(rt: &Runtime<u32>, key: &str) -> bool {
+    rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+}
+
+#[test]
+fn inspect_runs_in_order_with_updates_and_sees_committed_view_without_drawing() {
+    let shared = Arc::new(Shared::<u32>::default());
+    let handle = AppHandle { shared: shared.clone() };
+    let mut rt = Runtime::new(0u32, inspect_view, (200.0, 100.0), Env::default());
+    rt.frame(0.0);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s1 = Arc::clone(&seen);
+    let s2 = Arc::clone(&seen);
+    handle.update(|s, _| *s = 1);
+    handle.inspect(move |rt| {
+        s1.lock().unwrap().push((rt.state, has_key(rt, "count-1")));
+    });
+    handle.update(|s, _| *s = 2);
+    handle.inspect(move |rt| {
+        s2.lock().unwrap().push((rt.state, has_key(rt, "count-2")));
+    });
+
+    let mut changed = Vec::new();
+    let _ = shared.drain_window(&mut rt, |c| changed.push(c));
+    assert_eq!(*seen.lock().unwrap(), vec![(1, true), (2, true)]);
+    assert_eq!(changed.len(), 4);
+    assert!(changed.iter().any(|&c| c));
+    assert!(rt.core().paint.repaint_pending);
+}
+
+#[test]
+fn inspect_handles_input_before_next_inspect_without_waiting_for_frame() {
+    let shared = Arc::new(Shared::<u32>::default());
+    let handle = AppHandle { shared: shared.clone() };
+    let mut rt = Runtime::new(0u32, inspect_view, (200.0, 100.0), Env::default());
+    rt.frame(0.0);
+
+    let observed = Arc::new(Mutex::new(None));
+    let out = Arc::clone(&observed);
+    handle.inspect(|rt| {
+        rt.pointer_down(20.0, 20.0);
+        rt.pointer_up(20.0, 20.0);
+    });
+    handle.inspect(move |rt| {
+        *out.lock().unwrap() = Some((rt.state, has_key(rt, "count-1")));
+    });
+
+    let mut changed = Vec::new();
+    let _ = shared.drain_window(&mut rt, |c| changed.push(c));
+    assert_eq!(*observed.lock().unwrap(), Some((1, true)));
+    assert_eq!(changed, vec![true, false]);
+    assert!(rt.core().paint.repaint_pending);
+}
+
+#[test]
+fn read_only_inspect_asks_for_no_frame() {
+    let shared = Arc::new(Shared::<u32>::default());
+    let handle = AppHandle { shared: shared.clone() };
+    let mut rt = Runtime::new(0u32, inspect_view, (200.0, 100.0), Env::default());
+    rt.frame(0.0);
+    let commits_before = rt.core().commit_generation();
+
+    let count = Arc::new(Mutex::new(0usize));
+    let out = Arc::clone(&count);
+    handle.inspect(move |rt| {
+        *out.lock().unwrap() = rt.elements().len();
+    });
+
+    let mut changed = Vec::new();
+    let batch = shared.drain_window(&mut rt, |c| changed.push(c));
+    assert!(*count.lock().unwrap() > 0);
+    assert_eq!(changed, vec![false]);
+    assert!(batch.only_updates());
+    assert!(!rt.core().needs_commit());
+    assert!(!rt.core().paint.repaint_pending);
+    assert_eq!(rt.core().commit_generation(), commits_before);
+}
+
+#[test]
+fn inspect_is_dropped_by_take_updates_and_after_close_host() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let shared = Arc::new(Shared::<u32>::default());
+    let handle = AppHandle { shared: shared.clone() };
+    let ran = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(Arc::clone(&dropped));
+    let ran_c = Arc::clone(&ran);
+    handle.inspect(move |_| {
+        let _ = &flag;
+        ran_c.store(true, Ordering::SeqCst);
+    });
+    handle.update(|s, _| *s += 1);
+
+    let updates = shared.take_updates();
+    assert_eq!(updates.len(), 1);
+    assert!(!ran.load(Ordering::SeqCst));
+    assert!(dropped.load(Ordering::SeqCst));
+
+    shared.close_host();
+    let dropped_closed = Arc::new(AtomicBool::new(false));
+    let flag_closed = DropFlag(Arc::clone(&dropped_closed));
+    handle.inspect(move |_| {
+        let _ = &flag_closed;
+    });
+    assert!(dropped_closed.load(Ordering::SeqCst));
+}

@@ -286,6 +286,16 @@ impl<S: 'static> HostRuntime<S> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    #[doc(hidden)] pub fn inspect_runtime(&mut self, f: crate::app::requests::Inspect<S>) -> bool {
+        let changed = self.with_runtime_mut(|rt| crate::app::requests::run_inspect(rt, f));
+        if changed && let Self::Shared(rt) = self {
+            rt.note_mutated(true);
+        }
+        changed
+    }
+
     /// Drains any pending shared window opens queued through [`Tx::open_shared_window`] or
     /// [`AppHandle::open_shared_window`], promoting this host to shared state if needed.
     #[inline]
