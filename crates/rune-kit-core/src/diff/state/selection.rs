@@ -112,8 +112,15 @@ impl DiffState {
     /// side. A held press keeps the cell it started in entered, so dragging across to the
     /// other side doesn't switch.
     /// Notes the pointer entering or leaving a line's code; returns whether that changed the
-    /// side a selection copies, the only part the view reads.
-    pub(crate) fn hover_text(&mut self, side: Side, cell: CompactDiffKey, inside: bool) -> bool {
-        self.copy.step(side, cell, inside)
+    /// side a selection copies, the only part the view reads. When `hold` is true, an active text
+    /// selection keeps the current side fixed until a press starts on the other side.
+    pub(crate) fn hover_text(&mut self, side: Side, cell: CompactDiffKey, inside: bool, hold: bool) -> bool {
+        self.copy.step(side, cell, inside, hold)
+    }
+
+    /// Switches the side a text selection copies when a primary press starts on `side`; returns
+    /// whether that changed the side.
+    pub(crate) fn press_text(&mut self, side: Side) -> bool {
+        self.copy.press(side)
     }
 }

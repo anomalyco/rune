@@ -1,0 +1,1 @@
+- **`rune-kit` `DiffView` wraps long unbroken strings:** With `DiffState::set_wrap(true)`, rendered diff code lines (and inline-edit click hit-testing) now enable `wrap_anywhere()` alongside `word_break`, matching the inline edit field so long checksums, keys, and identifiers continue onto the next row instead of clipping at the right edge (#12853).

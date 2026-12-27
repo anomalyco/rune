@@ -322,7 +322,7 @@ impl View {
         st: &DiffState,
         f: usize,
         c: &Cell<'_>,
-        copy: bool,
+        select: CodeSelect,
         side: Side,
         row_key: CompactDiffKey,
         highlights: Vec<TextHighlight>,
@@ -351,7 +351,7 @@ impl View {
             t = t.text_highlights(highlights);
         }
         t = if st.wraps() {
-            let t = t.w_full().word_break(self.word_break);
+            let t = t.w_full().wrap_anywhere().word_break(self.word_break);
             match self.wrap_indent {
                 Some(extra) => t.hanging_indent_leading_whitespace(extra),
                 None => t,
@@ -362,18 +362,24 @@ impl View {
         if split_unwrapped {
             t = t.live_offset(st.split_scroll_x());
         }
-        if copy {
+        if select != CodeSelect::Off {
             t = t.selectable(true).trailing_space_on_double_click(self.trailing_space_on_double_click).selection_color(l.selection);
             t = pads.into_iter().fold(t, |t, r| t.uncopied(r));
         }
         let mut box_el = col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1);
+        if select == CodeSelect::Isolated {
+            // Keep the inactive side out of the outer `rows` selection group while still letting
+            // a press on it start a new selection immediately without losing the current one on hover.
+            box_el = box_el.selection_group(true);
+        }
         if split_unwrapped {
             box_el = box_el.items_start().clip_soft(0.0);
         }
         if self.touch_select_code {
             box_el = self.bind.bind_code_tap(box_el, f, LineRef::new(src, n));
         }
-        let mut code = self.bind.bind_code_hover(box_el.child(t), side, row_key);
+        let switch_on_press = select != CodeSelect::Off && side != st.copy_side();
+        let mut code = self.bind.bind_code_hover(box_el.child(t), side, row_key, switch_on_press);
         if c.no_newline {
             let mut eof = text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0);
             if split_unwrapped {
@@ -388,6 +394,18 @@ impl View {
         let n = self.look.number_w(st.digits(f));
         BAR + if st.mode() == DiffMode::Unified && self.line_numbers == DiffNumbers::Both { 2.0 * n } else { n }
     }
+}
+
+/// How a rendered code cell participates in read-only text selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CodeSelect {
+    /// Selectable inside the diff's shared `rows` selection group.
+    Active,
+    /// Selectable inside its own nested selection group so drags on the active side skip it,
+    /// while pressing it directly starts a selection that switches the active side.
+    Isolated,
+    /// Not selectable (used when clicking a line places the inline-edit caret).
+    Off,
 }
 
 /// Which line-number columns [`DiffView`] draws in [`DiffMode::Unified`].
