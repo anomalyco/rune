@@ -61,6 +61,9 @@ pub enum DiffLabel<'a> {
     ///
     /// [`FoldRow::LineInfo`]: super::FoldRow::LineInfo
     UnmodifiedLines(u32),
+    /// Visible text and accessible name for a trailing fold row after the last hunk while the
+    /// file's length is unknown (English: `"More unchanged context may be available"`).
+    MoreContextMayBeAvailable,
     /// Accessible name of a [`FoldRow::Summary`] fold row followed by a hunk header
     /// (English: `"N unchanged lines, then @@ ..."`).
     ///
@@ -146,6 +149,7 @@ pub(super) fn fingerprint(namer: Option<&LabelsFn>) -> u64 {
         DiffLabel::UnmodifiedLines(1),
         DiffLabel::UnmodifiedLines(2),
         DiffLabel::UnmodifiedLines(5),
+        DiffLabel::MoreContextMayBeAvailable,
         DiffLabel::UnchangedLinesBefore { count: 2, header: "" },
         DiffLabel::ShowHiddenLines(2),
         DiffLabel::ShowMoreLinesAbove(2),
@@ -186,6 +190,7 @@ pub(super) fn english(label: DiffLabel<'_>) -> String {
         DiffLabel::UnchangedLines(n) => format!("{n} unchanged lines"),
         DiffLabel::UnmodifiedLines(1) => "1 unmodified line".into(),
         DiffLabel::UnmodifiedLines(n) => format!("{n} unmodified lines"),
+        DiffLabel::MoreContextMayBeAvailable => "More unchanged context may be available".into(),
         DiffLabel::UnchangedLinesBefore { count, header } => format!("{count} unchanged lines, then {header}"),
         DiffLabel::ShowHiddenLines(n) => format!("Show {n} hidden lines"),
         DiffLabel::ShowMoreLinesAbove(n) => format!("Show {n} more lines above"),

@@ -50,28 +50,42 @@ impl View {
     pub(super) fn line_info(&self, st: &DiffState, f: usize, gap: usize) -> El {
         let l = &self.look;
         let file = &st.files()[f];
-        let hidden = st.hidden(f, gap).unwrap_or(0);
+        let hidden = st.hidden(f, gap);
         let (first, last) = (gap == 0, gap == file.hunks.len());
         // Pierre's words, which OpenCode Desktop shows untranslated by default.
-        let count = self.label(DiffLabel::UnmodifiedLines(hidden));
+        let count = match hidden {
+            Some(n) => self.label(DiffLabel::UnmodifiedLines(n)),
+            None => self.label(DiffLabel::MoreContextMayBeAvailable),
+        };
         let mut inner = row().key("inner").h(l.gap_h()).min_w(0.0);
         let content = || row().key("content").h(l.gap_h()).px(l.adv).items_center();
         let faint = |e: El| e.font(l.separator_text).color(l.faint);
         let count_text = faint(text(count.clone()).key("count"));
         let mut single_expand = false;
-        if hidden > 0 && (st.can_expand(f) || self.bind.has_fetch_text()) {
-            let n = hidden.min(EXPAND_STEP);
+        let can_open = match hidden {
+            Some(n) => n > 0 && (st.can_expand(f) || self.bind.has_fetch_text()),
+            None => !st.can_expand(f) && self.bind.has_fetch_text(),
+        };
+        if can_open {
             let step = |how: Expand, glyph: &'static Icon, label| (how, glyph, self.label(label));
-            let steps = match (first, last) {
-                (true, _) => vec![step(Expand::Up, &LINE_INFO_DOWN, DiffLabel::ShowMoreLinesAbove(n))],
-                (_, true) => vec![step(Expand::Down, &LINE_INFO_UP, DiffLabel::ShowMoreLinesBelow(n))],
-                _ if hidden <= EXPAND_STEP => {
-                    vec![step(Expand::All, &LINE_INFO_ALL, DiffLabel::ShowHiddenLines(hidden))]
+            let steps = match (hidden, first, last) {
+                (None, _, _) => vec![step(Expand::Down, &LINE_INFO_UP, DiffLabel::MoreContextMayBeAvailable)],
+                (Some(h), true, _) => {
+                    vec![step(Expand::Up, &LINE_INFO_DOWN, DiffLabel::ShowMoreLinesAbove(h.min(EXPAND_STEP)))]
                 }
-                _ => vec![
-                    step(Expand::Down, &LINE_INFO_UP, DiffLabel::ShowMoreLinesBelow(n)),
-                    step(Expand::Up, &LINE_INFO_DOWN, DiffLabel::ShowMoreLinesAbove(n)),
-                ],
+                (Some(h), _, true) => {
+                    vec![step(Expand::Down, &LINE_INFO_UP, DiffLabel::ShowMoreLinesBelow(h.min(EXPAND_STEP)))]
+                }
+                (Some(h), _, _) if h <= EXPAND_STEP => {
+                    vec![step(Expand::All, &LINE_INFO_ALL, DiffLabel::ShowHiddenLines(h))]
+                }
+                (Some(h), _, _) => {
+                    let n = h.min(EXPAND_STEP);
+                    vec![
+                        step(Expand::Down, &LINE_INFO_UP, DiffLabel::ShowMoreLinesBelow(n)),
+                        step(Expand::Up, &LINE_INFO_DOWN, DiffLabel::ShowMoreLinesAbove(n)),
+                    ]
+                }
             };
             single_expand = steps.len() == 1;
             let w = self.gutter_w(st, f) - LINE_INFO_GAP;

@@ -112,7 +112,9 @@ impl View {
     pub(super) fn gap(&self, st: &DiffState, f: usize, gap: usize) -> El {
         let l = &self.look;
         let file = &st.files()[f];
-        let hidden = st.hidden(f, gap).unwrap_or(0);
+        let Some(hidden) = st.hidden(f, gap) else {
+            return self.unknown_tail_gap(st, f, gap);
+        };
         let last = gap == file.hunks.len();
         let expandable = st.can_expand(f) || self.bind.has_fetch_text();
         let mut buttons = Vec::new();
@@ -179,6 +181,54 @@ impl View {
             None => self.label(DiffLabel::UnchangedLines(hidden)),
         };
         row().w_full().h(l.gap_h()).items_center().fill(l.gap_bg).role("group").label(label).child(inner)
+    }
+
+    fn unknown_tail_gap(&self, st: &DiffState, f: usize, gap: usize) -> El {
+        let l = &self.look;
+        let msg = self.label(DiffLabel::MoreContextMayBeAvailable);
+        let can_fetch = !st.can_expand(f) && self.bind.has_fetch_text();
+        let mut buttons = Vec::new();
+        if can_fetch {
+            let btn = l.apply_hover_motion(
+                row()
+                    .key(Expand::Down.key())
+                    .size(l.glyph(24.0), l.glyph(24.0))
+                    .center()
+                    .radius(6.0)
+                    .hover(l.hover)
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .label(msg.clone())
+                    .child(icon(&EXPAND_DOWN, l.glyph(16.0)).color(l.muted)),
+            );
+            buttons.push(self.bind.bind_expand(btn, f, gap, Expand::Down, true));
+        }
+        let buttons = row().key("expand").w(self.gutter_w(st, f)).h(l.gap_h()).center().gap(2.0).children(buttons);
+        let mut inner = row().key("inner").h(l.gap_h()).items_center().gap(12.0).child(buttons);
+        if let Some(w) = self.view_w(st, false) {
+            inner = inner.max_w(w).sticky_left(0.0);
+        }
+        let count = text(msg.clone()).font(l.small).color(l.muted).key("count");
+        let count = if can_fetch {
+            let btn = l.apply_hover_motion(
+                row()
+                    .key("all")
+                    .px(6.0)
+                    .h(l.glyph(24.0))
+                    .items_center()
+                    .radius(6.0)
+                    .hover(l.hover)
+                    .cursor(Cursor::Pointer)
+                    .role("button")
+                    .label(msg.clone())
+                    .a11y_hidden(),
+            );
+            self.bind.bind_expand(btn, f, gap, Expand::Down, true).child(count)
+        } else {
+            row().key("all").px(6.0).child(count)
+        };
+        inner = inner.child(count);
+        row().w_full().h(l.gap_h()).items_center().fill(l.gap_bg).role("group").label(msg).child(inner)
     }
 
     /// A file with no lines to show.

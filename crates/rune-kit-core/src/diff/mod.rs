@@ -18,6 +18,6 @@ pub use rune_headless::diff::{
 };
 pub use state::{
     Annotation, DiffAction, DiffHighlightProvider, DiffLine, DiffRowKind, DiffRowMeta, DiffState, EXPAND_STEP, Expand,
-    LineRange, PreparedDiff, ProvidedHighlights, SharedFileDiffs,
+    LineRange, OpenedRanges, PreparedDiff, ProvidedHighlights, SharedFileDiffs,
 };
 pub use view::{DiffEdit, DiffLabel, DiffLook, DiffNumbers, DiffSelectEvent, DiffSelectPhase, DiffView, FoldRow, Mark};

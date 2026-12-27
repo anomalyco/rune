@@ -24,6 +24,7 @@ mod prepared;
 mod selection;
 
 pub use cursor::DiffAction;
+pub use display::OpenedRanges;
 pub use prepared::{DiffHighlightProvider, DiffRowKind, DiffRowMeta, PreparedDiff, ProvidedHighlights};
 
 /// UI-thread shared file-diff vector: O(1) clone across viewers/caches and O(1) unwrap for off-UI drop.
@@ -188,6 +189,7 @@ pub struct DiffState {
     ui: Vec<FileUi>,
     mode: DiffMode,
     wrap: bool,
+    show_unknown_tail: bool,
     only: Option<usize>,
     annotations: Vec<Annotation>,
     by_line: HashMap<(u32, Side, u32), Vec<u32>, BuildHasherDefault<rune_motion::Fx>>,
@@ -259,6 +261,7 @@ impl DiffState {
             ui: Vec::new(),
             mode: DiffMode::Unified,
             wrap: false,
+            show_unknown_tail: false,
             only: None,
             annotations: Vec::new(),
             by_line: HashMap::default(),
@@ -667,6 +670,8 @@ mod key_tests;
 mod layout_cache_tests;
 #[cfg(test)]
 mod nav_visible_tests;
+#[cfg(test)]
+mod opened_ranges_tests;
 #[cfg(test)]
 mod prepared_arc_tests;
 #[cfg(test)]
