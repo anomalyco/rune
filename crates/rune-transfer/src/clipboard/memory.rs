@@ -53,6 +53,7 @@ pub(super) struct Board {
     pub(super) content: Option<ClipboardContent>,
     pub(super) offer: Option<ClipboardOffer>,
     pub(super) primary_offer: Option<ClipboardOffer>,
+    pub(super) find_text: Option<String>,
     pub(super) revision: u64,
     pub(super) fail: Option<String>,
 }
@@ -170,6 +171,16 @@ impl MemoryClipboard {
     pub fn read_primary_format(&self, mime: &str) -> Option<Vec<u8>> {
         self.ticked(|_, board| board.read_primary_format(mime))
     }
+    /// Sets the macOS Find pasteboard text on this memory clipboard as another app would.
+    /// Does not advance [`revision`](Self::revision) or affect the standard clipboard.
+    pub fn set_find_text(&self, text: &str) {
+        let mut m = lock(&self.0);
+        m.board.find_text = (!text.is_empty()).then(|| text.to_owned());
+    }
+    /// Plain text currently held on this memory clipboard's Find pasteboard.
+    pub fn find_text(&self) -> Option<String> {
+        self.ticked(|_, board| board.find_text())
+    }
     /// MIME formats currently advertised on this memory clipboard.
     pub fn available_formats(&self) -> Vec<String> {
         self.ticked(|_, board| board.available_formats())
@@ -276,6 +287,12 @@ impl Backend for Board {
     fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         if !super::is_valid_mime(mime) { return None; }
         self.primary_offer.as_ref().and_then(|o| o.resolve(mime))
+    }
+    fn find_text(&mut self) -> Option<String> {
+        self.find_text.clone()
+    }
+    fn write_find_text(&mut self, text: &str) {
+        self.find_text = (!text.is_empty()).then(|| text.to_owned());
     }
     fn revision(&self) -> Option<u64> { Some(self.revision) }
     fn clear(&mut self) -> Result<(), String> { self.content = None; self.offer = None; self.revision += 1; Ok(()) }

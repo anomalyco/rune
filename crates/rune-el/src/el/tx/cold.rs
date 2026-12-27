@@ -318,6 +318,8 @@ tx_cold_fields! {
         replace {
             /// `Tx::offer_primary_selection`.
             primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
+            /// `Tx::copy_find`: plain text for the macOS shared Find pasteboard (last call wins).
+            find_copy: Option<String>,
             /// `Tx::toggle_full_screen` and `Tx::set_full_screen`; the last call in a turn wins.
             full_screen: Option<FullScreenRequest>,
             title: Option<String>,

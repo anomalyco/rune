@@ -24,6 +24,8 @@ pub(super) trait Backend {
     }
     fn primary_text(&mut self) -> Option<String> { None }
     fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
+    fn find_text(&mut self) -> Option<String> { None }
+    fn write_find_text(&mut self, _text: &str) {}
     fn revision(&self) -> Option<u64>;
     fn clear(&mut self) -> Result<(), String>;
     /// True when `revision()` alone proves whether the clipboard still holds our last write

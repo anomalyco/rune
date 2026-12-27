@@ -227,6 +227,65 @@ fn non_linux_primary_reads_are_clean_noops() {
 }
 
 #[test]
+fn find_pasteboard_round_trips_in_memory_separately_from_clipboard() {
+    #[derive(Default)]
+    struct State {
+        reads: Vec<Option<String>>,
+    }
+    fn view(_: &State, _: &mut crate::Cx<State>) -> El { el() }
+
+    let board = memory();
+    board.set_text("standard");
+    let rev = board.revision();
+    assert_eq!(board.find_text(), None);
+
+    let mut rt = Runtime::new(State::default(), view, (100.0, 100.0), Env::default());
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    rt.update(|_, tx| {
+        tx.copy_find("needle");
+        tx.read_find(|s: &mut State, text, _| s.reads.push(text));
+        tx.read_find_erased(|s, text, _| {
+            if let Some(s) = s.cast::<State>() { s.reads.push(text); }
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(board.find_text().as_deref(), Some("needle"));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("standard"));
+    assert_eq!(board.revision(), rev);
+    assert_eq!(rt.state.reads, vec![Some("needle".to_owned()), Some("needle".to_owned())]);
+
+    board.set_find_text("");
+    assert_eq!(board.find_text(), None);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_find_pasteboard_is_clean_noop() {
+    #[derive(Default)]
+    struct State {
+        got: Option<Option<String>>,
+    }
+    fn view(_: &State, _: &mut crate::Cx<State>) -> El { el().w_full().h_full() }
+
+    clipboard_write_find("ignored");
+    assert_eq!(clipboard_read_find(), None);
+
+    let mut rt = Runtime::new(State::default(), view, (100.0, 100.0), Env::new(true, 1.0));
+    let client = Client::default();
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.copy_find("ignored");
+        tx.read_find(|s: &mut State, text, _| s.got = Some(text));
+    });
+    client.flush_core(rt.core_mut());
+    assert!(client.receive_core(rt.core_mut()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.got, Some(None));
+}
+
+#[test]
 fn offered_only_clipboard_read_and_declined_paste_hook_preserve_selection() {
     struct State {
         edit: crate::TextEdit,

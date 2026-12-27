@@ -181,6 +181,12 @@ pub enum Request {
     ReadPrimaryFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
     #[cfg(any(target_os = "linux", test))]
     ReadPrimaryFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
+    #[cfg(any(target_os = "macos", test))]
+    ReadFind { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(any(target_os = "macos", test))]
+    ReadFindDirect { reply: mpsc::Sender<Option<String>> },
+    #[cfg(any(target_os = "macos", test))]
+    WriteFind { text: String },
 }
 impl Request {
     /// Whether this request mutates OS clipboard contents (`Write`, `WriteDirect`, or `Clear`)
