@@ -29,7 +29,7 @@ pub struct WarmRenderer {
     #[doc(hidden)]
     pub compact_glyph_draining: crate::draw::compact_glyph::WorkerDrain,
     #[doc(hidden)]
-    pub first_frame_submitted: std::sync::atomic::AtomicBool,
+    pub first_frame_submitted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "media")]
     #[doc(hidden)]
     pub surfaces_building: Option<Box<dyn crate::surface_hooks::SurfaceBuildingBackend>>,

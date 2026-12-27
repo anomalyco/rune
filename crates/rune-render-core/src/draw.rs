@@ -14,7 +14,7 @@ mod plain;
 pub mod runs;
 mod tracked;
 
-pub use tracked::TrackedEncoder;
+pub use tracked::{ExternalSubmitGuard, TrackedEncoder};
 
 pub(crate) use culled::{emit_culled_wide_runs, for_each_range_overlap, range_overlaps_runs};
 #[cfg(any(feature = "partial-damage", test))]
@@ -607,6 +607,27 @@ impl Renderer {
 
     pub fn submit(&self, queue: &rune_gpu::Queue, encoder: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         self.submit_tracked(queue, self.track_command_encoder(encoder))
+    }
+
+    /// Runs [`Self::before_submit`] on `encoder` and captures owned, `'static` post-submit
+    /// settlement state without taking ownership of `encoder`, so multiple `Renderer` instances
+    /// can share one caller-submitted [`rune_gpu::CommandEncoder`].
+    ///
+    /// Call [`ExternalSubmitGuard::settle_submitted`] strictly after queue submission succeeds, or
+    /// drop the guard on submit error or unwind to unpin budgeted image atlas heads without
+    /// confirming unsubmitted layer descriptors.
+    pub fn prepare_external_submit(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+    ) -> ExternalSubmitGuard {
+        self.before_submit(encoder);
+        ExternalSubmitGuard::new(
+            rune_staging::encoder_key(encoder),
+            self.layers.descriptor_commit.tracked_table(),
+            crate::layers_core::encode_tracker::EncoderKey::from_encoder(encoder),
+            std::sync::Arc::clone(&self.first_frame_submitted),
+            self.uploads.pinned_budget_atlases.take_guard(),
+        )
     }
 
     /// Whether `submit` is `queue.submit` after `before_submit` and nothing more: no native video

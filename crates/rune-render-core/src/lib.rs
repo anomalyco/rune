@@ -325,7 +325,7 @@ pub use damaged::supports_clear;
 pub use draw::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
     COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, CompactGlyphInstance, CompactGlyphRun,
-    CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
+    CompactGlyphStyle, ExternalSubmitGuard, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
     GlyphPackRejectReasons, GlyphPackStats, LogicalGlyphStats, MIN_COMPACT_GLYPH_RUN,
     WIDE_INSTANCE_BYTES, classify_logical_instances,
 };
@@ -347,7 +347,6 @@ pub use gpu_timer::{
     SlotEvent, SlotPhase, step_slot, ticks_to_gpu_us,
 };
 pub use host::{DeviceKey, HostDeviceHooks};
-#[cfg(any(target_os = "macos", target_os = "android"))]
 #[doc(hidden)]
 pub use upload::PlainSubmitPinGuard;
 #[cfg(not(target_arch = "wasm32"))]
@@ -559,7 +558,7 @@ macro_rules! def_renderer {
             #[doc(hidden)]
             pub compact_glyph_draining: draw::compact_glyph::WorkerDrain,
             #[doc(hidden)]
-            pub first_frame_submitted: AtomicBool,
+            pub first_frame_submitted: Arc<AtomicBool>,
             #[cfg(feature = "media")]
             #[doc(hidden)]
             pub surfaces: Option<Box<dyn surface_hooks::SurfaceRendererBackend>>,

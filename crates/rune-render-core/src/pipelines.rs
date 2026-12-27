@@ -330,7 +330,7 @@ impl Renderer {
         );
         Ok(WarmRenderer {
             effect_warm,
-            first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
+            first_frame_submitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "media")]
             surfaces_building: None,
             pipeline,
