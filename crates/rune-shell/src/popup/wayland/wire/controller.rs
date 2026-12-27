@@ -519,6 +519,49 @@ impl DisplayPopups {
         (watch, wakers)
     }
 
+    /// Destroys every live popup rooted at `parent_surface_id` (plus any upper `grab_stack` entries
+    /// and transitive descendants) in strict reverse `creation_order`, queuing `PopupDone` for each
+    /// so `PopupHost` observes the dismissal even when the app did not call `handle_parent_closed`.
+    #[doc(hidden)] pub fn destroy_for_parent_surface(
+        &mut self,
+        parent_surface_id: u32,
+    ) -> (Option<DisplayQueueWatch>, Vec<Rc<dyn Fn()>>) {
+        let targets: Vec<WirePopupKey> = self
+            .creation_order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|key| {
+                self.state
+                    .staged
+                    .get(key)
+                    .and_then(|s| s.root_surface_id)
+                    == Some(parent_surface_id)
+            })
+            .collect();
+        if targets.is_empty() {
+            return (None, Vec::new());
+        }
+        let mut dropped_watch = None;
+        let mut wakers = Vec::new();
+        for key in targets {
+            if !self.popups.contains_key(&key) {
+                continue;
+            }
+            let (watch, mut batch) = self.destroy_popup(key);
+            self.state.push_event(
+                key.host_id,
+                WirePopupEvent::PopupDone { id: key.popup_id },
+            );
+            batch.extend(self.state.take_wakers_to_fire());
+            if watch.is_some() {
+                dropped_watch = watch;
+            }
+            wakers.extend(batch);
+        }
+        (dropped_watch, wakers)
+    }
+
     /// Destroys or abandons all live popups in reverse `creation_order` (dropping every
     /// `gpu_surface` strictly before any pending frame callback or Wayland role/surface proxy).
     fn drain_all_popups(&mut self, dead: bool) {

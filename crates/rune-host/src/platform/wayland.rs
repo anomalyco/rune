@@ -34,6 +34,8 @@
         #[doc(hidden)] pub register_display_thread: fn(usize),
         #[doc(hidden)] pub consumes_parent_window_event:
             fn(&winit::window::Window, &winit::event::WindowEvent) -> bool,
+        #[doc(hidden)] pub destroy_for_parent_window: fn(&winit::window::Window),
+        #[doc(hidden)] pub destroy_for_parent_surface: fn(usize, u32),
     }
 
     #[cfg(feature = "desktop-shell")]
@@ -101,6 +103,26 @@
             #[cfg(not(feature = "desktop-shell"))]
             let _ = (window, event);
             false
+        }
+
+        #[inline(always)]
+        #[doc(hidden)] pub fn destroy_for_parent_window(window: &winit::window::Window) {
+            #[cfg(feature = "desktop-shell")]
+            if let Some(hooks) = super::HOOKS.get() {
+                (hooks.destroy_for_parent_window)(window);
+            }
+            #[cfg(not(feature = "desktop-shell"))]
+            let _ = window;
+        }
+
+        #[inline(always)]
+        #[doc(hidden)] pub fn destroy_for_parent_surface(display_ptr: usize, surface_id: u32) {
+            #[cfg(feature = "desktop-shell")]
+            if let Some(hooks) = super::HOOKS.get() {
+                (hooks.destroy_for_parent_surface)(display_ptr, surface_id);
+            }
+            #[cfg(not(feature = "desktop-shell"))]
+            let _ = (display_ptr, surface_id);
         }
 
         #[cfg(not(feature = "desktop-shell"))]
