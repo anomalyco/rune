@@ -10,12 +10,21 @@ use rune_audio::{
 };
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A WAV's sizes are 32-bit: at most this many 16-bit samples (about 6 hours of 48 kHz stereo).
 const MAX_SAMPLES: u64 = (u32::MAX as u64 - 36) / 2;
 const TOO_LONG: &str = "too long to decode (a WAV holds about 6 hours of 48 kHz stereo)";
 const NS_PER_SEC: u128 = 1_000_000_000;
+/// Prefix for per-clip private temporary directories under `std::env::temp_dir()`.
+const DIR_PREFIX: &str = "rune-audio-";
+const MAX_TEMP_ATTEMPTS: usize = 64;
+const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+#[cfg(unix)]
+type OwnerId = u32;
+#[cfg(not(unix))]
+type OwnerId = ();
 
 /// What a decode produced.
 struct Format {
@@ -463,22 +472,185 @@ fn header(rate: u32, channels: u16, samples: u64) -> Result<[u8; 44], String> {
     Ok(h)
 }
 
-/// A decoded clip on disk for AVPlayer, removed when dropped.
-pub(super) struct Wav(PathBuf);
+fn temp_base() -> PathBuf {
+    let raw = std::env::temp_dir();
+    std::fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+fn random_hex(pid: u32, seq: u64, attempt: usize) -> rune_core::blake3::HexString {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    use std::time::UNIX_EPOCH;
+
+    let mut hasher = rune_core::blake3::Hasher::new();
+    hasher.update(&pid.to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&(attempt as u64).to_le_bytes());
+    let nanos = rune_core::time::system_now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&RandomState::new().hash_one(seq).to_le_bytes());
+    hasher.update(&RandomState::new().hash_one(attempt).to_le_bytes());
+    hasher.finalize().to_hex()
+}
+
+/// Verifies `meta` (from `symlink_metadata`) describes a real non-symlink directory with
+/// owner-only permissions (`mode & 0o077 == 0`) on Unix, returning its owner ID.
+fn verified_private_dir_owner(meta: &std::fs::Metadata) -> Option<OwnerId> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if meta.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+        Some(meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        Some(())
+    }
+}
+
+fn is_owned_private_dir(meta: &std::fs::Metadata, expected_owner: OwnerId) -> bool {
+    verified_private_dir_owner(meta) == Some(expected_owner)
+}
+
+fn is_owned_private_file(meta: &std::fs::Metadata, expected_owner: OwnerId) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        meta.permissions().mode() & 0o077 == 0 && meta.uid() == expected_owner
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_owner;
+        true
+    }
+}
+
+/// A private (`0o700` on Unix) temporary directory created atomically for one decoded clip,
+/// removed on drop once empty.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn create(base: &Path) -> std::io::Result<(Self, OwnerId)> {
+        static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+
+        for attempt in 0..MAX_TEMP_ATTEMPTS {
+            let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let hex = random_hex(pid, seq, attempt);
+            let candidate = base.join(format!("{DIR_PREFIX}{pid}-{}", &hex.as_str()[..16]));
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    let meta = match std::fs::symlink_metadata(&candidate) {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            std::fs::remove_dir(&candidate).ok();
+                            return Err(err);
+                        }
+                    };
+                    if let Some(owner) = verified_private_dir_owner(&meta) {
+                        return Ok((Self(candidate), owner));
+                    }
+                    if !meta.file_type().is_symlink() && meta.is_dir() {
+                        std::fs::remove_dir(&candidate).ok();
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "temporary audio directory is not private",
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary audio directory",
+        ))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir(&self.0).ok();
+    }
+}
+
+fn open_new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    // `create_new(true)` uses `O_CREAT | O_EXCL` on Unix (never follows symlinks, even dangling)
+    // and `CREATE_NEW` on Windows, failing with `AlreadyExists` on any collision.
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn create_wav_file(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let hex = random_hex(pid, seq, attempt);
+        let path = dir.join(format!("{}.wav", &hex.as_str()[..16]));
+        match open_new_private_file(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary audio file",
+    ))
+}
+
+/// A decoded clip on disk for AVPlayer, removed (along with its private directory) when dropped.
+pub(super) struct Wav {
+    path: PathBuf,
+    _dir: PrivateDir,
+}
 
 impl Wav {
-    /// Decodes an Ogg or WebM clip into a new WAV file, streaming its samples to disk.
+    /// Decodes an Ogg or WebM clip into a new WAV file inside a private temporary directory,
+    /// streaming its samples to disk.
     pub fn decode(bytes: Vec<u8>) -> Result<Self, String> {
+        static SWEPT: AtomicBool = AtomicBool::new(false);
+        let base = temp_base();
+        Self::decode_in(&base, bytes, Some(&SWEPT))
+    }
+
+    fn decode_in(base: &Path, bytes: Vec<u8>, swept: Option<&AtomicBool>) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("can't write decoded audio: {e}");
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join("rune-audio");
-        if NEXT.load(Ordering::Relaxed) == 0 {
-            sweep(&dir);
+        let (dir, owner) = PrivateDir::create(base).map_err(io)?;
+        if swept.is_none_or(|flag| !flag.swap(true, Ordering::AcqRel)) {
+            sweep_stale_dirs(base, owner, &dir.0, STALE_AGE);
         }
-        std::fs::create_dir_all(&dir).map_err(io)?;
-        // Removes the file again on any failure below.
-        let wav = Self(dir.join(format!("{}-{}.wav", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
-        let mut out = BufWriter::new(std::fs::File::create(&wav.0).map_err(io)?);
+        let (path, file) = create_wav_file(&dir.0).map_err(io)?;
+        // Constructed only after both `dir` and `path` were created exclusively; `out` is
+        // declared after `wav` so the handle closes before `Wav::drop` unlinks the file and dir.
+        let wav = Self { path, _dir: dir };
+        let mut out = BufWriter::new(file);
         out.write_all(&[0; 44]).map_err(io)?;
         let (mut samples, mut bytes_out) = (0u64, Vec::new());
         let format = decode(&bytes, &mut |chunk| {
@@ -498,170 +670,111 @@ impl Wav {
         let mut file = out.into_inner().map_err(|e| io(e.into_error()))?;
         file.set_len(44 + samples * 2).map_err(io)?;
         file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(&header)).map_err(io)?;
+        file.flush().map_err(io)?;
+        drop(file);
         Ok(wav)
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for Wav {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.0).ok();
+        std::fs::remove_file(&self.path).ok();
     }
 }
 
-/// Removes files a process that didn't exit cleanly left a day or more ago.
-fn sweep(dir: &Path) {
+fn is_lower_hex_16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn is_generated_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(DIR_PREFIX) else {
+        return false;
+    };
+    let Some((pid, hex)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && pid.parse::<u32>().is_ok()
+        && is_lower_hex_16(hex)
+}
+
+fn is_generated_wav_name(name: &str) -> bool {
+    name.strip_suffix(".wav").is_some_and(is_lower_hex_16)
+}
+
+/// Removes stale generated `<16-hex>.wav` files left by a process that didn't exit cleanly a day
+/// or more ago. Refuses to enter symlinks, non-directories, or non-owner-only directories on Unix.
+fn sweep_dir(dir: &Path, expected_owner: OwnerId, max_age: std::time::Duration) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if !is_owned_private_dir(&meta, expected_owner) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let day = std::time::Duration::from_secs(24 * 60 * 60);
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
             continue;
         }
-        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > day));
-        if old {
-            std::fs::remove_file(entry.path()).ok();
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !is_generated_wav_name(name_str) {
+            continue;
         }
+        let path = entry.path();
+        let Ok(file_meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !is_owned_private_file(&file_meta, expected_owner) {
+            continue;
+        }
+        let old = file_meta
+            .modified()
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max_age));
+        if old {
+            std::fs::remove_file(&path).ok();
+        }
+    }
+}
+
+/// Sweeps stale per-clip `rune-audio-<pid>-<16-hex>` directories under `base` left by crashed
+/// processes. Never follows symlinks and never enters directories that are not owner-only on Unix.
+fn sweep_stale_dirs(
+    base: &Path,
+    expected_owner: OwnerId,
+    skip: &Path,
+    max_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !is_generated_dir_name(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if path == skip {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !is_owned_private_dir(&meta, expected_owner) {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max_age));
+        if !old {
+            continue;
+        }
+        sweep_dir(&path, expected_owner, max_age);
+        std::fs::remove_dir(&path).ok();
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(name: &str) -> Vec<u8> {
-        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures").join(name)).unwrap()
-    }
-
-    /// A WAV's rate, channels and samples, checking its sizes agree with the file.
-    fn read(path: &Path) -> (u32, u16, Vec<i16>) {
-        let b = std::fs::read(path).unwrap();
-        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        assert_eq!((&b[..4], &b[8..16], &b[36..40]), (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
-        assert_eq!((u32_at(4) as usize, u32_at(40) as usize), (b.len() - 8, b.len() - 44));
-        let samples = b[44..].chunks(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
-        (u32_at(24), u16::from_le_bytes([b[22], b[23]]), samples)
-    }
-
-    /// Each fixture is 0.5 s of a 440 Hz sine.
-    #[test]
-    fn decodes_ogg_vorbis_ogg_opus_and_webm_opus() {
-        for (name, rate, channels) in [("sine-vorbis.ogg", 22_050, 2), ("sine-opus.ogg", 48_000, 1), ("sine-opus.webm", 48_000, 1)] {
-            let bytes = fixture(name);
-            assert!(sniff(&bytes), "{name}");
-            let wav = Wav::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let (got_rate, got_channels, samples) = read(wav.path());
-            assert_eq!((got_rate, got_channels), (rate, channels), "{name}");
-            let duration = samples.len() as f64 / channels as f64 / rate as f64;
-            assert!((duration - 0.5).abs() < 0.03, "{name}: {duration}");
-            if name == "sine-opus.ogg" {
-                assert_eq!(samples.len(), 24_000, "Ogg's pre-skip and end trim, each applied once");
-            }
-            // A sine, not silence: 1/8 amplitude (lavfi's default), RMS ~0.09.
-            let mid = &samples[samples.len() / 4..samples.len() * 3 / 4];
-            let rms = (mid.iter().map(|&s| { let x = s as f64 / 32768.0; x * x }).sum::<f64>() / mid.len() as f64).sqrt();
-            assert!((0.05..0.6).contains(&rms), "{name}: rms {rms}");
-            let path = wav.path().to_owned();
-            drop(wav);
-            assert!(!path.exists(), "{name}: removed on drop");
-        }
-    }
-
-    #[test]
-    fn a_clip_too_long_for_a_wav_fails_clearly() {
-        assert!(header(48_000, 2, MAX_SAMPLES).is_ok());
-        let e = header(48_000, 2, MAX_SAMPLES + 1).unwrap_err();
-        assert!(e.contains("too long"), "{e}");
-        assert!(header(48_000, 2, u64::MAX).is_err());
-    }
-
-    #[test]
-    fn rejects_what_isnt_ogg_or_webm() {
-        assert!(!sniff(b"RIFF\0\0\0\0WAVE"));
-        assert!(Wav::decode(b"OggS but not really".to_vec()).is_err());
-    }
-
-    fn ebml_elem(id: &[u8], body: &[u8]) -> Vec<u8> {
-        assert!(body.len() < 0x3FFF);
-        let mut out = Vec::with_capacity(id.len() + 2 + body.len());
-        out.extend_from_slice(id);
-        if body.len() < 0x7F {
-            out.push(0x80 | body.len() as u8);
-        } else {
-            out.extend_from_slice(&(0x4000 | body.len() as u16).to_be_bytes());
-        }
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn build_opus_ebml(head: &[u8], blocks: &[u8]) -> Vec<u8> {
-        let mut hdr = Vec::new();
-        for (id, body) in [
-            (&[0x42, 0x86][..], &[1u8][..]),
-            (&[0x42, 0xF7], &[1]),
-            (&[0x42, 0xF2], &[4]),
-            (&[0x42, 0xF3], &[8]),
-            (&[0x42, 0x82], b"matroska"),
-        ] {
-            hdr.extend_from_slice(&ebml_elem(id, body));
-        }
-        let info = ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes());
-        let mut audio = ebml_elem(&[0xB5], &48_000.0f64.to_be_bytes());
-        audio.extend_from_slice(&ebml_elem(&[0x9F], &[1]));
-        audio.extend_from_slice(&ebml_elem(&[0x62, 0x64], &[16]));
-        let mut track = ebml_elem(&[0xD7], &[1]);
-        track.extend_from_slice(&ebml_elem(&[0x83], &[2]));
-        track.extend_from_slice(&ebml_elem(&[0x86], b"A_OPUS"));
-        track.extend_from_slice(&ebml_elem(&[0x63, 0xA2], head));
-        track.extend_from_slice(&ebml_elem(&[0xE1], &audio));
-        let mut cluster = ebml_elem(&[0xE7], &[0]);
-        cluster.extend_from_slice(blocks);
-        let mut seg = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info);
-        seg.extend_from_slice(&ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &ebml_elem(&[0xAE], &track)));
-        seg.extend_from_slice(&ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
-        let mut file = ebml_elem(&EBML_MAGIC, &hdr);
-        file.extend_from_slice(&ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg));
-        file
-    }
-
-    #[test]
-    fn ebml_multilace_discard_padding_spans_laces_without_leaking() {
-        let ogg = fixture("sine-opus.ogg");
-        let mut reader = OggPacketReader::new(&ogg);
-        let mut pkts = Vec::new();
-        while let Some(pkt) = reader.next_packet().unwrap() {
-            pkts.push(pkt.data);
-        }
-        // Fixed-laced 2 x 960-frame Opus block (pre_skip = 312 -> 1,608 frames); DiscardPadding =
-        // +25 ms (1,200 frames) trims all of lace 1 and 240 frames of lace 0, leaving 408 frames.
-        let mut laced = vec![1u8];
-        laced.extend_from_slice(&pkts[2]);
-        laced.extend_from_slice(&pkts[2]);
-        let mut blk = vec![0x81, 0x00, 0x00, 0x04];
-        blk.extend_from_slice(&laced);
-        let mut bg = ebml_elem(&[0xA1], &blk);
-        bg.extend_from_slice(&ebml_elem(&[0x75, 0xA2], &25_000_000i32.to_be_bytes()));
-        let wav = Wav::decode(build_opus_ebml(&pkts[0], &ebml_elem(&[0xA0], &bg))).unwrap();
-        let (rate, channels, samples) = read(wav.path());
-        assert_eq!((rate, channels, samples.len()), (48_000, 1, 408));
-
-        // Negative DiscardPadding exceeding a 2-lace block must not leak into the following block.
-        let mut buf = EbmlBlockBuffer::new(1, false, 0);
-        let mut emitted = Vec::new();
-        let mut sink = |chunk: &[i16]| {
-            emitted.extend_from_slice(chunk);
-            Ok(())
-        };
-        let lace = vec![0.5f32; 960];
-        buf.begin_block(1, &mut sink).unwrap();
-        buf.push_packet(&lace, 960, Some(-50_000_000), 48_000);
-        buf.begin_block(1, &mut sink).unwrap();
-        buf.push_packet(&lace, 960, None, 48_000);
-        buf.begin_block(2, &mut sink).unwrap();
-        buf.push_packet(&lace, 960, None, 48_000);
-        buf.flush(&mut sink).unwrap();
-        assert_eq!(emitted.len(), 960);
-    }
-}
+#[path = "foreign_tests.rs"]
+mod tests;
