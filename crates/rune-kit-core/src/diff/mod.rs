@@ -20,4 +20,4 @@ pub use state::{
     Annotation, DiffAction, DiffHighlightProvider, DiffLine, DiffRowKind, DiffRowMeta, DiffState, EXPAND_STEP, Expand,
     LineRange, PreparedDiff, ProvidedHighlights, SharedFileDiffs,
 };
-pub use view::{DiffEdit, DiffLabel, DiffLook, DiffSelectEvent, DiffSelectPhase, DiffView, FoldRow, Mark};
+pub use view::{DiffEdit, DiffLabel, DiffLook, DiffNumbers, DiffSelectEvent, DiffSelectPhase, DiffView, FoldRow, Mark};

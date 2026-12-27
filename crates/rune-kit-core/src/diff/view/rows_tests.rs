@@ -6,7 +6,7 @@ use rune::{Cx, El, ElementInfo, Env, Runtime, col};
 
 use super::{MAX_SHAPED_LINE_BYTES, shaped_unwrapped_line, truncate_shaped_line};
 use crate::Kit;
-use crate::diff::{DiffLabel, DiffLine, DiffMode, DiffState, DiffView, FileDiff, LineKind, LineRange, LineRef, Side};
+use crate::diff::{DiffLabel, DiffLine, DiffMode, DiffNumbers, DiffState, DiffView, FileDiff, LineKind, LineRange, LineRef, Side};
 
 #[test]
 fn truncate_shaped_line_respects_limit_and_multibyte_utf8_boundaries() {
@@ -510,4 +510,97 @@ fn diff_view_inside_stale_memo_does_not_panic_after_collapse_and_scroll() {
         rt.wheel(300.0, 120.0, -200.0);
         rt.frame(1.0 / 60.0);
     }
+}
+
+#[test]
+fn diff_numbers_new_narrows_unified_gutter_and_keeps_removed_lines_selectable() {
+    struct App {
+        diff: DiffState,
+        numbers: DiffNumbers,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+            .line_numbers(s.numbers)
+            .build(s, &k)
+    }
+
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "old\n", "new\n")]);
+    let dv_both = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff);
+    let dv_new = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff).line_numbers(DiffNumbers::New);
+    let unified_both = dv_both.annotation_gutter_w(&diff, 0);
+    let unified_new = dv_new.annotation_gutter_w(&diff, 0);
+    diff.set_mode(DiffMode::Split);
+    let split_w = dv_both.annotation_gutter_w(&diff, 0);
+    assert_eq!(unified_new, split_w, "DiffNumbers::New matches single-column split gutter width");
+    assert!(unified_both > unified_new, "DiffNumbers::Both is wider than DiffNumbers::New");
+    diff.set_mode(DiffMode::Unified);
+
+    let mut rt = Runtime::new(App { diff, numbers: DiffNumbers::New }, view, (600.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    let has_old_col = rt.core().tree.iter_nodes().any(|n| n.path.ends_with("/gutter/no"));
+    assert!(!has_old_col, "DiffNumbers::New must omit the old line-number column");
+    let new_col_drags: Vec<bool> = rt
+        .core()
+        .tree
+        .iter_nodes()
+        .filter(|n| n.path.ends_with("/gutter/nn"))
+        .map(|n| n.handlers.on_drag.is_some())
+        .collect();
+    assert_eq!(new_col_drags.len(), 2, "expected removed and added row number cells");
+    assert!(new_col_drags.iter().all(|&d| d), "empty removed-line cell must remain selectable");
+
+    // Toggling back to Both invalidates memoized rows and restores the old column.
+    rt.update(|s, _| s.numbers = DiffNumbers::Both);
+    rt.frame(0.0);
+    settle(&mut rt);
+    assert!(rt.core().tree.iter_nodes().any(|n| n.path.ends_with("/gutter/no")));
+}
+
+#[test]
+fn wrap_indent_indents_wrapped_continuation_lines_across_row_memos() {
+    struct App {
+        diff: DiffState,
+        indent: Option<usize>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut dv = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+            .line_numbers(DiffNumbers::New);
+        if let Some(chars) = s.indent {
+            dv = dv.wrap_indent(chars);
+        }
+        col().w_full().h_full().child(dv.build(s, &k))
+    }
+
+    let line = format!("                {}\n", "word ".repeat(30));
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "", &line)]);
+    diff.set_wrap(true);
+
+    let mut rt = Runtime::new(App { diff, indent: None }, view, (260.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+    let plain_h = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.ends_with("/code/text"))
+        .expect("rendered code text")
+        .rect[3];
+
+    rt.update(|s, _| s.indent = Some(2));
+    rt.frame(0.0);
+    settle(&mut rt);
+    let indented_h = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.ends_with("/code/text"))
+        .expect("rendered code text")
+        .rect[3];
+
+    assert!(
+        indented_h > plain_h,
+        "hanging indent should wrap deeply indented text onto more lines: plain={plain_h}, indented={indented_h}"
+    );
 }
