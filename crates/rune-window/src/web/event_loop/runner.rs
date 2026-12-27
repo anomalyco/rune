@@ -68,6 +68,7 @@ impl RunnerCore {
             batch_depth: Cell::new(0),
             batch_dirty: Cell::new(false),
             drain_scheduled: Cell::new(false),
+            deferred_timer: Cell::new(None),
             microtask_budget: MicrotaskDrainBudget::default(),
             drain_timeout: RefCell::new(None),
             all_canvases: RefCell::new(Vec::new()),
@@ -98,6 +99,7 @@ impl RunnerCore {
     fn has_core_ready_work(&self) -> bool {
         !self.destroy_pending.borrow().is_empty()
             || !self.redraw_pending.borrow().is_empty()
+            || self.deferred_timer.get().is_some()
             || self.exit.get()
     }
 
@@ -164,17 +166,22 @@ impl RunnerCore {
         if self.is_closed() || self.dispatching.get() {
             return;
         }
+        let deferred = self.deferred_timer.take();
         let cause = {
             let state = self.state.borrow();
             match &*state {
                 RunnerState::Running(RunningPhase::Init) => StartCause::Init,
-                RunnerState::Running(RunningPhase::Poll(_)) => return,
+                RunnerState::Running(RunningPhase::Poll(_)) => match deferred {
+                    Some(cause) => cause,
+                    None => return,
+                },
                 RunnerState::Running(RunningPhase::Wait { start }) => {
                     StartCause::WaitCancelled { start: *start, requested_resume: None }
                 }
-                RunnerState::Running(RunningPhase::WaitUntil { start, end, .. }) => {
-                    StartCause::WaitCancelled { start: *start, requested_resume: Some(*end) }
-                }
+                RunnerState::Running(RunningPhase::WaitUntil { start, end, .. }) => match deferred {
+                    Some(cause) => cause,
+                    None => StartCause::WaitCancelled { start: *start, requested_resume: Some(*end) },
+                },
                 RunnerState::Pending
                 | RunnerState::Destroyed
                 | RunnerState::Running(RunningPhase::Exiting) => return,
@@ -196,7 +203,23 @@ impl RunnerCore {
     }
 
     #[inline(never)]
+    fn on_timer_fired(self: &Rc<Self>, cause: StartCause) {
+        if self.is_closed() || self.dispatching.get() {
+            return;
+        }
+        if external_turn_depth() > 0 {
+            self.deferred_timer.set(Some(cause));
+            self.schedule_pending_drain();
+            return;
+        }
+        if let Some(ops) = self.ops() {
+            ops.run_turn(cause, None);
+        }
+    }
+
+    #[inline(never)]
     pub(super) fn apply_control_flow(self: &Rc<Self>) {
+        self.deferred_timer.set(None);
         let phase = if self.exit.get() {
             RunningPhase::Exiting
         } else {
@@ -204,8 +227,8 @@ impl RunnerCore {
                 ControlFlow::Poll => {
                     let weak = Rc::downgrade(self);
                     let timeout = TimeoutRequest::new(self.window.clone(), 0, move || {
-                        if let Some(core) = weak.upgrade() && let Some(ops) = core.ops() {
-                            ops.run_turn(StartCause::Poll, None);
+                        if let Some(core) = weak.upgrade() {
+                            core.on_timer_fired(StartCause::Poll);
                         }
                     });
                     RunningPhase::Poll(timeout)
@@ -218,8 +241,8 @@ impl RunnerCore {
                         .map_or(0, |d| d.as_millis().min(i32::MAX as u128) as i32);
                     let weak = Rc::downgrade(self);
                     let timeout = TimeoutRequest::new(self.window.clone(), delay_ms, move || {
-                        if let Some(core) = weak.upgrade() && let Some(ops) = core.ops() {
-                            ops.run_turn(StartCause::ResumeTimeReached { start, requested_resume: end }, None);
+                        if let Some(core) = weak.upgrade() {
+                            core.on_timer_fired(StartCause::ResumeTimeReached { start, requested_resume: end });
                         }
                     });
                     RunningPhase::WaitUntil { start, end, timeout }
@@ -232,6 +255,7 @@ impl RunnerCore {
     #[inline(never)]
     pub(super) fn finish_destroyed(&self) {
         self.stopped.set(true);
+        self.deferred_timer.set(None);
         unregister_loop(self.loop_id);
         unpin_active_runner(self.loop_id);
         *self._pin_detach.borrow_mut() = None;

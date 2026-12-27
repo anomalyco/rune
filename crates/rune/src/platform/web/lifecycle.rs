@@ -28,6 +28,7 @@ impl Guard {
         let on_page_hide = Closure::<dyn FnMut()>::new(move || {
             if super::panic_hook::is_panicked() { return; }
             let Some(cell) = hide_running.upgrade() else { return };
+            let _web_turn = rune_window::platform::web::enter_web_external_turn();
             let Ok(mut guard) = cell.try_borrow_mut() else { return };
             let Some(r) = guard.as_mut() else { return };
             let _island = r.panic_target.enter();
@@ -38,6 +39,7 @@ impl Guard {
         let on_page_show = Closure::<dyn FnMut(bool)>::new(move |persisted: bool| {
             if super::panic_hook::is_panicked() { return; }
             let Some(cell) = show_running.upgrade() else { return };
+            let _web_turn = rune_window::platform::web::enter_web_external_turn();
             let Ok(mut guard) = cell.try_borrow_mut() else { return };
             let Some(r) = guard.as_mut() else { return };
             let _island = r.panic_target.enter();

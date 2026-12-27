@@ -620,7 +620,9 @@ impl ApplicationHandler<Wake> for Browser {
         let mut should_end = false;
         {
             let running = self.running.try_borrow_mut();
-            if let Ok(mut running) = running
+            if running.is_err() && self.window.is_some() {
+                earliest = Some(crate::time::turn_now() + super::frame::raf_stall::BUSY_BORROW_RETRY);
+            } else if let Ok(mut running) = running
                 && let Some(r) = &mut *running
             {
                 let _island = r.panic_target.enter();
@@ -709,39 +711,8 @@ impl ApplicationHandler<Wake> for Browser {
         if self.terminal.failed() { return; }
         if matches!(cause, rune_window::event::StartCause::ResumeTimeReached { .. }) {
             let now = crate::time::turn_now();
-            let ready_end = self.window.as_ref().is_some_and(|w| self.running.borrow_mut().as_mut().is_some_and(|r| r.poll_first_ready_fallback(w, now)));
-            if ready_end { self.retire_primary_or_end(event_loop); return; }
-            let (covered, primary_due) = self.prepare_primary_timer_wake(now);
-            if covered {
-                if primary_due {
-                    self.covered_wake(event_loop);
-                    if event_loop.exiting() {
-                        return;
-                    }
-                }
-                let should_end = if let Some(window) = self.window.as_ref()
-                    && let Some(r) = &mut *self.running.borrow_mut()
-                {
-                    r.finish_covered_timer_wake(window, now, primary_due)
-                } else {
-                    false
-                };
-                if should_end {
-                    self.retire_primary_or_end(event_loop);
-                    return;
-                }
-            } else {
-                let should_end = if let Some(window) = self.window.as_ref()
-                    && let Some(r) = &mut *self.running.borrow_mut()
-                {
-                    r.handle_visible_timer_wake(window, now)
-                } else {
-                    false
-                };
-                if should_end {
-                    self.retire_primary_or_end(event_loop);
-                    return;
-                }
+            if self.resume_primary_timer(event_loop, now) {
+                return;
             }
             self.islands.resume_timers();
             if self.islands.should_exit_loop() { event_loop.exit(); }
@@ -754,7 +725,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.cancel_webgpu_recovery();
         self.webgl_watch = None;
         self.islands.close_all();
-        let running = self.running.borrow_mut().take();
+        let running = self.running.try_borrow_mut().ok().and_then(|mut r| r.take());
         if let Some(r) = running { r.close(true); }
         let pending = self.pending.borrow_mut().take();
         if let Some(Ok(ready)) = pending {

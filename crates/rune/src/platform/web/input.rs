@@ -265,12 +265,15 @@ impl Bridge {
             // A DOM event fired synchronously by page JavaScript Rune called mid-frame is dropped
             // rather than re-entering.
             let _web_turn = rune_window::platform::web::enter_web_external_turn();
-            let Ok(mut running) = running.try_borrow_mut() else { return };
-            if let Some(r) = &mut *running
-                && super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
-                    r.input_fast_event(tag, arg0, x, y, &fast_window)
-                }) == Some(true)
-            {
+            let redraw = {
+                let Ok(mut running) = running.try_borrow_mut() else { return };
+                running.as_mut().is_some_and(|r| {
+                    super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
+                        r.input_fast_event(tag, arg0, x, y, &fast_window)
+                    }) == Some(true)
+                })
+            };
+            if redraw {
                 fast_window.request_redraw();
             }
         });
@@ -280,12 +283,15 @@ impl Bridge {
             let event = rune_core::zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return false };
-                if let Some(r) = &mut *running
-                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
-                        r.apply_fast_viewport(vp, &window)
-                    }) == Some(true)
-                {
+                let redraw = {
+                    let Ok(mut running) = running.try_borrow_mut() else { return false };
+                    running.as_mut().is_some_and(|r| {
+                        super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                            r.apply_fast_viewport(vp, &window)
+                        }) == Some(true)
+                    })
+                };
+                if redraw {
                     window.request_redraw();
                 }
                 return true;
@@ -296,12 +302,15 @@ impl Bridge {
                 // or a same-tab router tearing the route down) is not re-entered; returning
                 // `false` lets callers like `platform.js` retry state-sync events in a microtask.
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return false };
-                if let Some(r) = &mut *running
-                    && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
-                        r.input_event(&mut event, &window)
-                    }) == Some(true)
-                {
+                let redraw = {
+                    let Ok(mut running) = running.try_borrow_mut() else { return false };
+                    running.as_mut().is_some_and(|r| {
+                        super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                            r.input_event(&mut event, &window)
+                        }) == Some(true)
+                    })
+                };
+                if redraw {
                     window.request_redraw();
                 }
             }

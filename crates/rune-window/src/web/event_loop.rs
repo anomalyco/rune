@@ -142,6 +142,7 @@ pub(crate) struct RunnerCore {
     batch_depth: Cell<u32>,
     batch_dirty: Cell<bool>,
     drain_scheduled: Cell<bool>,
+    deferred_timer: Cell<Option<StartCause>>,
     microtask_budget: MicrotaskDrainBudget,
     drain_timeout: RefCell<Option<TimeoutRequest>>,
     all_canvases: RefCell<Vec<(WindowId, Weak<RefCell<CanvasState>>)>>,

@@ -38,6 +38,10 @@ use super::super::{
     },
 };
 
+/// Retry delay when a timer wake or `about_to_wait` finds `Running` already borrowed by a
+/// re-entrant callback, avoiding both dropped wakes and a tight zero-delay spin.
+pub(in crate::platform::web) const BUSY_BORROW_RETRY: Duration = Duration::from_millis(16);
+
 /// Owned in-flight stall watchdog backed by [`OneShotTimer`] (opaque JS timer ID +
 /// registration-time `clearTimeout` for fake-clock compatibility) paired with a `panic_hook`
 /// cleanup guard so fatal panic or `rune::web::shutdown()` also cancels it.
@@ -238,7 +242,8 @@ impl Browser {
         let primary_quitting = self.shared.quitting.load(Ordering::Acquire) || self.terminal.failed();
         let primary_end = if !primary_quitting
             && let Some(window) = self.window.as_ref()
-            && let Some(r) = &mut *self.running.borrow_mut()
+            && let Ok(mut running) = self.running.try_borrow_mut()
+            && let Some(r) = &mut *running
         {
             r.check_and_catch_up_raf_stall(!self.shared.is_visible(), window, now)
         } else {
@@ -277,16 +282,72 @@ impl Browser {
     }
 
     /// Promotes any overdue primary rAF before classifying a `ResumeTimeReached` turn.
-    /// Returns `(covered, primary_due)`.
-    pub(in crate::platform::web) fn prepare_primary_timer_wake(&mut self, now: Instant) -> (bool, bool) {
+    /// Returns `None` when `self.running` is already borrowed, or `Some((covered, primary_due))`.
+    fn prepare_primary_timer_wake(&mut self, now: Instant) -> Option<(bool, bool)> {
         let hidden = !self.shared.is_visible();
-        let mut running = self.running.borrow_mut();
+        let mut running = self.running.try_borrow_mut().ok()?;
         let Some(r) = &mut *running else {
-            return (false, false);
+            return Some((false, false));
         };
         let entered = r.promote_raf_stall_if_due(hidden, now);
         let covered = web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
         let primary_due = covered && (entered || r.covered_primary_timer_due(now));
-        (covered, primary_due)
+        Some((covered, primary_due))
+    }
+
+    /// Handles the primary canvas's `ResumeTimeReached` wake without panicking if `self.running`
+    /// is already borrowed by a re-entrant callback. When busy, leaves deadlines unconsumed so
+    /// `about_to_wait` reschedules after [`BUSY_BORROW_RETRY`]. Returns `true` when the caller
+    /// should stop processing this turn (primary retired or loop exiting).
+    pub(in crate::platform::web) fn resume_primary_timer(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now: Instant,
+    ) -> bool {
+        let ready_end = if let Some(window) = self.window.as_ref() {
+            let Ok(mut running) = self.running.try_borrow_mut() else {
+                return false;
+            };
+            running
+                .as_mut()
+                .is_some_and(|r| r.poll_first_ready_fallback(window, now))
+        } else {
+            false
+        };
+        if ready_end {
+            self.retire_primary_or_end(event_loop);
+            return true;
+        }
+        let Some((covered, primary_due)) = self.prepare_primary_timer_wake(now) else {
+            return false;
+        };
+        let should_end = if covered {
+            if primary_due {
+                self.covered_wake(event_loop);
+                if event_loop.exiting() {
+                    return true;
+                }
+            }
+            if let Some(window) = self.window.as_ref()
+                && let Ok(mut running) = self.running.try_borrow_mut()
+                && let Some(r) = &mut *running
+            {
+                r.finish_covered_timer_wake(window, now, primary_due)
+            } else {
+                false
+            }
+        } else if let Some(window) = self.window.as_ref()
+            && let Ok(mut running) = self.running.try_borrow_mut()
+            && let Some(r) = &mut *running
+        {
+            r.handle_visible_timer_wake(window, now)
+        } else {
+            false
+        };
+        if should_end {
+            self.retire_primary_or_end(event_loop);
+            return true;
+        }
+        false
     }
 }
