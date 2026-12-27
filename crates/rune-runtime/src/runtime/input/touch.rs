@@ -568,14 +568,15 @@ impl RuntimeCore {
                 rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
                     let across = horizontal_bias.then(|| rt.touch_scroll_at_axis(origin.0, origin.1, true)).flatten();
                     let same_axis_scroll = if horizontal_bias { across } else { scroll };
-                    let (press_drags, drag_axis) = (rt.press_drags(), rt.effective_touch_drag_axis(horizontal_bias, same_axis_scroll));
+                    let delta = (x - origin.0, y - origin.1);
+                    let (press_drags, drag_axis) = (rt.press_drags(), rt.effective_touch_drag_axis(horizontal_bias, same_axis_scroll, delta));
                     let claim = match caught_axis {
                         Some(caught_h) => (horizontal_bias != caught_h)
-                            .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll))
+                            .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll, delta))
                             .flatten(),
                         None => {
                             let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
-                            can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten()
+                            can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll, delta)).flatten()
                         }
                     };
                     SlopResolution { press_drags, drag_axis, across, claim, select_drag: false }

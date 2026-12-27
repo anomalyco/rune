@@ -323,6 +323,24 @@ impl El {
         self.handlers.claims_drag_axis = Some(horizontal);
         self
     }
+    /// Minimum `|major| / |minor|` travel ratio required for [`El::claims_drag_axis`] to claim a
+    /// drag (default `1.0`, meaning the claimed axis must strictly lead).
+    ///
+    /// Values above `1.0` (for example `1.5` so a horizontal drawer only claims when
+    /// `|dx| >= 1.5 * |dy|`) apply on both touch and mouse; flatter diagonal swipes decline the
+    /// claim so a perpendicular scroll viewport under the finger can pan instead. Values below
+    /// `1.0` and `NaN` clamp to `1.0`; positive infinity disables claiming.
+    pub fn claims_drag_axis_ratio(mut self, ratio: f32) -> Self {
+        let ratio = if ratio.is_finite() {
+            ratio.max(1.0)
+        } else if ratio == f32::INFINITY {
+            f32::INFINITY
+        } else {
+            1.0
+        };
+        self.handlers.claims_drag_axis_ratio = Some(ratio);
+        self
+    }
     /// A finger that lands within `width` points of the window's `edge` (measured across
     /// `[0, safe_inset + width]` using [`Runtime::set_safe_area`](crate::Runtime::set_safe_area)
     /// or browser safe-area insets) and first moves mostly away from it, past the 8 pt touch slop,

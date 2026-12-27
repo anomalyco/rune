@@ -14,7 +14,7 @@ fn step_claim_threshold_wobble_yield_diagonal_and_dual_axes() {
 
     // 1. Exact threshold stays pending; wobble across axis within threshold then lead along claims.
     let mut state = DragClaim::Unchecked;
-    let c = ClaimCandidates { horizontal: Some(ClaimAxis { node: h_node, threshold: 4.0 }), vertical: None };
+    let c = ClaimCandidates { horizontal: Some(ClaimAxis { node: h_node, threshold: 4.0, ratio: 1.0 }), vertical: None };
     assert!(step_claim(&mut state, ClaimEvent::Discover(c)).is_empty());
     assert!(step_claim(&mut state, ClaimEvent::Move { dx: 4.0, dy: 0.0 }).is_empty());
     assert!(matches!(state, DragClaim::Pending(_)));
@@ -47,14 +47,14 @@ fn step_claim_threshold_wobble_yield_diagonal_and_dual_axes() {
     //    higher-threshold axis stays pending and can still claim.
     let mut state = DragClaim::Unchecked;
     let dual = ClaimCandidates {
-        horizontal: Some(ClaimAxis { node: h_node, threshold: 4.0 }),
-        vertical: Some(ClaimAxis { node: v_node, threshold: 12.0 }),
+        horizontal: Some(ClaimAxis { node: h_node, threshold: 4.0, ratio: 1.0 }),
+        vertical: Some(ClaimAxis { node: v_node, threshold: 12.0, ratio: 1.0 }),
     };
     let _ = step_claim(&mut state, ClaimEvent::Discover(dual));
     assert!(step_claim(&mut state, ClaimEvent::Move { dx: 0.0, dy: 6.0 }).is_empty());
     assert_eq!(
         state,
-        DragClaim::Pending(ClaimCandidates { horizontal: None, vertical: Some(ClaimAxis { node: v_node, threshold: 12.0 }) })
+        DragClaim::Pending(ClaimCandidates { horizontal: None, vertical: Some(ClaimAxis { node: v_node, threshold: 12.0, ratio: 1.0 }) })
     );
     let eff: Vec<_> = step_claim(&mut state, ClaimEvent::Move { dx: 0.0, dy: 14.0 }).into_iter().collect();
     assert_eq!(eff, vec![ClaimEffect::Claim { node: v_node, horizontal: false }]);
@@ -883,4 +883,74 @@ fn memo_reuse_updates_when_claims_drag_axis_changes() {
     rt.frame(0.0);
     assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Move, false), (Phase::Up, false)]);
     assert_eq!(rt.state.taps, 2);
+}
+
+#[test]
+fn claims_drag_axis_ratio_lets_shallow_diagonal_swipes_scroll_and_governs_mouse() {
+    let h_node = NodeId(1);
+    let c = ClaimCandidates {
+        horizontal: Some(ClaimAxis { node: h_node, threshold: 4.0, ratio: 1.5 }),
+        vertical: None,
+    };
+    let mut state = DragClaim::Unchecked;
+    let _ = step_claim(&mut state, ClaimEvent::Discover(c));
+    assert!(step_claim(&mut state, ClaimEvent::Move { dx: 12.0, dy: 10.0 }).is_empty());
+    assert_eq!(state, DragClaim::Settled, "1.2 < 1.5 yields once across-axis crosses threshold");
+
+    let mut state = DragClaim::Unchecked;
+    let _ = step_claim(&mut state, ClaimEvent::Discover(c));
+    let eff: Vec<_> = step_claim(&mut state, ClaimEvent::Move { dx: 15.0, dy: 10.0 }).into_iter().collect();
+    assert_eq!(eff, vec![ClaimEffect::Claim { node: h_node, horizontal: true }]);
+
+    assert_eq!(el().claims_drag_axis_ratio(0.5).handlers.claims_drag_axis_ratio, Some(1.0));
+    assert_eq!(el().claims_drag_axis_ratio(f32::NAN).handlers.claims_drag_axis_ratio, Some(1.0));
+    assert_eq!(el().claims_drag_axis_ratio(f32::INFINITY).handlers.claims_drag_axis_ratio, Some(f32::INFINITY));
+
+    #[derive(Default)]
+    struct DrawerState {
+        pressable: bool,
+        drags: Vec<(Phase, bool)>,
+    }
+    fn view(s: &DrawerState, _: &mut crate::Cx<DrawerState>) -> El {
+        let pressable = s.pressable;
+        row().key("drawer")
+            .size(200.0, 200.0)
+            .on_drag(|s: &mut DrawerState, d: &mut Drag, _| s.drags.push((d.phase, d.cancelled())))
+            .claims_drag_axis(true)
+            .claims_drag_axis_ratio(1.5)
+            .child(
+                col().key("vlist")
+                    .size(200.0, 200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..20).map(move |i| {
+                        let r = el().key(format!("row{i}")).w_full().h(40.0);
+                        if pressable { r.on_press(|_: &mut DrawerState| {}) } else { r }
+                    })),
+            )
+    }
+
+    for pressable in [true, false] {
+        let mut rt = Runtime::new(DrawerState { pressable, drags: Vec::new() }, view, (200.0, 200.0), Env::default());
+        rt.frame(0.0);
+        let vlist = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("vlist")).unwrap().id;
+
+        // ~50 deg from vertical (|dx| = 24, |dy| = 20, ratio 1.2 < 1.5): vertical list pans.
+        rt.touch(1, TouchPhase::Started, 80.0, 120.0, 0.0);
+        rt.touch(1, TouchPhase::Moved, 104.0, 100.0, 0.02);
+        rt.touch(1, TouchPhase::Ended, 104.0, 100.0, 0.04);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.scroll.scrolls[&vlist].offset > 0.0, "pressable={pressable}: diagonal swipe must scroll");
+        assert!(!rt.state.drags.iter().any(|&(p, _)| p == Phase::Move), "pressable={pressable}: drawer must not drag");
+
+        // Steeper horizontal swipe (|dx| = 36, |dy| = 20, ratio 1.8 >= 1.5): drawer claims.
+        let mut rt2 = Runtime::new(DrawerState { pressable, drags: Vec::new() }, view, (200.0, 200.0), Env::default());
+        rt2.frame(0.0);
+        let vlist2 = rt2.tree.iter_nodes().find(|n| n.key.as_deref() == Some("vlist")).unwrap().id;
+        rt2.touch(2, TouchPhase::Started, 80.0, 120.0, 0.0);
+        rt2.touch(2, TouchPhase::Moved, 116.0, 100.0, 0.02);
+        rt2.touch(2, TouchPhase::Ended, 116.0, 100.0, 0.04);
+        rt2.frame(1.0 / 60.0);
+        assert_eq!(rt2.scroll.scrolls[&vlist2].offset, 0.0, "pressable={pressable}: claimed swipe must not scroll");
+        assert!(rt2.state.drags.iter().any(|&(p, c)| p == Phase::Move && !c), "pressable={pressable}: drawer must drag");
+    }
 }

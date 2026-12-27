@@ -346,6 +346,7 @@ fn diff_handlers_rare(
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
+        claims_drag_axis_ratio,
         edge_drags,
         long_press,
         system_context_menu,
@@ -391,6 +392,7 @@ fn diff_handlers_rare(
         cmp_eq!(a.touch_at_once, touch_at_once, "touch_at_once");
         cmp_opt_eq!(a.touch_drag_axis, touch_drag_axis, "touch_drag_axis");
         cmp_opt_eq!(a.claims_drag_axis, claims_drag_axis, "claims_drag_axis");
+        cmp_opt_f32!(a.claims_drag_axis_ratio, claims_drag_axis_ratio, "claims_drag_axis_ratio");
         cmp_eq!(a.control_click_presses, control_click_presses, "control_click_presses");
         match (&a.modal, modal) {
             (None, None) => {}
