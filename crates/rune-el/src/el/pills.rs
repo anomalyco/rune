@@ -412,44 +412,83 @@ impl El {
         height: crate::text::LineWidgetHeight,
         child: El,
     ) -> Self {
-        let (fixed_height, auto) = match height {
-            crate::text::LineWidgetHeight::Fixed(h) => {
-                if !h.is_finite() || h <= 0.0 {
-                    return self;
-                }
-                (h, false)
+        let mut iter = std::iter::once((at, height, child));
+        self.line_widgets_inner(&mut iter);
+        self
+    }
+
+    /// Attaches multiple line widgets in one pass, matching repeated calls to
+    /// [`El::line_widget_with_height`] while rebuilding the field's rich-text mapping only once.
+    ///
+    /// Entries with a non-positive or non-finite fixed height, or an out-of-range /
+    /// non-char-boundary UTF-8 byte offset, are skipped individually. On a non-`text_input`,
+    /// [`El::single_line`], or [`El::secure`] element, this is a no-op.
+    pub fn line_widgets(
+        mut self,
+        widgets: impl IntoIterator<Item = (usize, crate::text::LineWidgetHeight, El)>,
+    ) -> Self {
+        let mut iter = widgets.into_iter();
+        self.line_widgets_inner(&mut iter);
+        self
+    }
+
+    fn line_widgets_inner(
+        &mut self,
+        widgets: &mut dyn Iterator<Item = (usize, crate::text::LineWidgetHeight, El)>,
+    ) {
+        let can_attach = self.text.is_some()
+            && self.cold.input.as_deref().is_some_and(|inp| !inp.single_line && !inp.edit.is_secure());
+        if !can_attach {
+            return;
+        }
+        let (lower, _) = widgets.size_hint();
+        let reserve = lower.min(4096);
+        if reserve > 0 {
+            self.children.reserve(reserve);
+            if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                inp.line_widgets.reserve(reserve);
             }
-            crate::text::LineWidgetHeight::Auto => (0.0, true),
-        };
+        }
         let memo_len = self.memo_children().map_or(0, |m| m.children.len());
         let has_memo = self.cold.has_memo();
-        let valid = self.cold.input.as_deref().is_some_and(|inp| {
-            !inp.single_line
-                && !inp.edit.is_secure()
-                && at <= inp.edit.text.len()
-                && inp.edit.text.is_char_boundary(at)
-        });
-        if !valid || self.text.is_none() {
-            return self;
-        }
-        let child = if auto { child.w_full() } else { child.w_full().h(fixed_height) };
-        self.flags.propagate_from(child.flags);
-        self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
-        let ord = memo_len + self.children.len();
-        self.children.push(child);
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.line_widgets.push(crate::text::LineWidgetRun {
-                at: at as u32,
-                height: fixed_height,
-                child: ord as u32,
-                auto,
+        let mut added = false;
+        for (at, height, child) in widgets {
+            let (fixed_height, auto) = match height {
+                crate::text::LineWidgetHeight::Fixed(h) => {
+                    if !h.is_finite() || h <= 0.0 {
+                        continue;
+                    }
+                    (h, false)
+                }
+                crate::text::LineWidgetHeight::Auto => (0.0, true),
+            };
+            let valid = self.cold.input.as_deref().is_some_and(|inp| {
+                at <= inp.edit.text.len() && inp.edit.text.is_char_boundary(at)
             });
+            if !valid {
+                continue;
+            }
+            let child = if auto { child.w_full() } else { child.w_full().h(fixed_height) };
+            self.flags.propagate_from(child.flags);
+            self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
+            let ord = memo_len + self.children.len();
+            self.children.push(child);
+            if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                inp.line_widgets.push(crate::text::LineWidgetRun {
+                    at: at as u32,
+                    height: fixed_height,
+                    child: ord as u32,
+                    auto,
+                });
+            }
+            added = true;
         }
-        self.sync_input_rich();
-        if let Some(t) = self.text.as_mut() {
-            t.clear_shape();
+        if added {
+            self.sync_input_rich();
+            if let Some(t) = self.text.as_mut() {
+                t.clear_shape();
+            }
         }
-        self
     }
 
     #[doc(hidden)] pub fn drop_widget_children(&mut self, mut ords: Vec<usize>) {

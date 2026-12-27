@@ -879,3 +879,53 @@ fn line_widget_auto_nested_inside_fixed_height_outer_widget() {
     assert!((inner_sib_n[1] - (inner_field_n[1] + inner_field_n[3] + 6.0)).abs() < 0.5);
     assert_eq!(rt.core().paint.keep_check_mismatches(), 0);
 }
+
+#[test]
+fn line_widgets_batches_valid_entries_and_skips_invalid_ones() {
+    let edit = TextEdit::new("café\nsecond\nthird");
+    let second = "café\n".len();
+    let batched = text_input(&edit, body_style()).line_widgets([
+        (0, LineWidgetHeight::Fixed(24.0), el().key("w0")),
+        (4, LineWidgetHeight::Fixed(10.0), el().key("bad-utf8")),
+        (99, LineWidgetHeight::Auto, el().key("bad-oob")),
+        (0, LineWidgetHeight::Fixed(0.0), el().key("bad-zero")),
+        (0, LineWidgetHeight::Fixed(-3.0), el().key("bad-neg")),
+        (0, LineWidgetHeight::Fixed(f32::NAN), el().key("bad-nan")),
+        (second, LineWidgetHeight::Auto, el().key("w1")),
+    ]);
+    assert_eq!(batched.children.len(), 2);
+    assert!(el().line_widgets([(0, LineWidgetHeight::Fixed(12.0), el())]).children.is_empty());
+    assert!(text_input(&edit, body_style()).single_line().line_widgets([(0, LineWidgetHeight::Fixed(12.0), el())]).children.is_empty());
+    assert!(text_input(&edit, body_style()).secure().line_widgets([(0, LineWidgetHeight::Fixed(12.0), el())]).children.is_empty());
+    assert!(text_input(&edit, body_style()).line_widgets([]).children.is_empty());
+
+    struct S {
+        edit: TextEdit,
+    }
+    let mut rt = Runtime::new(
+        S { edit },
+        |s, _| {
+            let second = "café\n".len();
+            col().size(300.0, 300.0).child(
+                text_input(&s.edit, body_style())
+                    .key("field")
+                    .w(300.0)
+                    .line_widgets([
+                        (0, LineWidgetHeight::Fixed(24.0), el().key("w0")),
+                        (second, LineWidgetHeight::Fixed(16.0), el().key("w1")),
+                    ]),
+            )
+        },
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    let w0 = find_rect(&rt, "w0").unwrap();
+    let w1 = find_rect(&rt, "w1").unwrap();
+    let l1 = rt.text_line("field", second).unwrap().rect;
+    let l2 = rt.text_line("field", "café\nsecond\n".len()).unwrap().rect;
+    assert!((w0[3] - 24.0).abs() < 0.5);
+    assert!((l1[1] - (w0[1] + 24.0)).abs() < 0.5);
+    assert!((w1[3] - 16.0).abs() < 0.5);
+    assert!((l2[1] - (w1[1] + 16.0)).abs() < 0.5);
+}
