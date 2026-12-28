@@ -64,7 +64,7 @@ impl RgbaBuffer {
     /// Returns a straight-alpha sRGB RGBA8 copy suitable for PNG encoding.
     pub fn to_straight_rgba(&self) -> Vec<u8> {
         let mut out = self.pixels.clone();
-        premul_to_straight_rgba(&mut out, false, true);
+        premul_to_straight_rgba(&mut out, false, false);
         out
     }
 

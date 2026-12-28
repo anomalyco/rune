@@ -2207,6 +2207,7 @@ dependencies = [
  "rune-host",
  "rune-image",
  "rune-paint",
+ "rune-render-fx",
  "rune-shape",
  "rune-text",
 ]

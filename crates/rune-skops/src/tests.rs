@@ -118,6 +118,11 @@ fn conformance_diff_metrics_png_round_trip_and_heatmap() {
     assert!(compare_png(&png, &a, Tolerance::EXACT).unwrap().passed);
     assert!(compare_png_straight(&png, &a, Tolerance::EXACT).unwrap().passed);
 
+    // Semi-transparent sRGB-premultiplied buffer round-trips without gamma distortion.
+    let semi = RgbaBuffer::from_straight_rgba(1, 1, &[255, 89, 94, 128]).unwrap();
+    let semi_png = semi.encode_png().unwrap();
+    assert!(compare_png(&semi_png, &semi, Tolerance::new(1, 0.0)).unwrap().passed);
+
     let heat = diff_heatmap(&a, &b, 2).unwrap();
     assert_eq!(heat.pixel(1, 0).unwrap()[0], 255);
 

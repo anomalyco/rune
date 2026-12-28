@@ -8,7 +8,7 @@ description = "Skia canvas command-set recording, playback into Rune's instance 
 
 [features]
 default = []
-gpu = ["dep:rune-gpu", "dep:rune-host"]
+gpu = ["dep:rune-gpu", "dep:rune-host", "dep:rune-render-fx"]
 
 [dependencies]
 rune-core = { workspace = true }
@@ -18,6 +18,7 @@ rune-gpu = { workspace = true, optional = true }
 rune-host = { workspace = true, default-features = true, optional = true }
 rune-image = { workspace = true, features = ["png", "runtime"] }
 rune-paint = { workspace = true }
+rune-render-fx = { workspace = true, optional = true, features = ["wgsl-compiler", "metal-wgsl-compiler"] }
 rune-shape = { workspace = true }
 rune-text = { workspace = true, features = ["text-full"] }
 

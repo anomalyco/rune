@@ -6,7 +6,8 @@ use rune_host::render::{
 };
 use rune_image::pixels::Pixels;
 use rune_paint::{
-    ColorFilter, Instance, KIND_IMAGE, Kind, NO_CLIP, RenderEffectChain, premul_to_straight_rgba,
+    ColorFilter, Instance, KIND_IMAGE, Kind, LayerRenderEffectDraw, NO_CLIP,
+    premul_to_straight_rgba,
 };
 
 use crate::conformance::RgbaBuffer;
@@ -187,7 +188,7 @@ impl ResolveCx<'_> {
             let close = find_layer_end(src, i, end);
             let children = self.resolve_range(src, i + 1, close, images, atlas, timer.as_deref_mut());
             let root_idx = i as u32;
-            let effect = self.rfx.iter().find(|e| e.layer_instance == root_idx).map(|e| &e.effect);
+            let effect = self.rfx.iter().find(|e| e.layer_instance == root_idx);
             let cf = self
                 .cfs
                 .iter()
@@ -222,17 +223,14 @@ impl ResolveCx<'_> {
         &mut self,
         mut begin: Instance,
         mut children: Vec<Instance>,
-        effect: Option<&RenderEffectChain>,
+        effect: Option<&LayerRenderEffectDraw>,
         cf: Option<&ColorFilter>,
         images: &mut rune_image::pixels::ImageAtlas,
         atlas: &mut rune_text::Atlas,
         timer: Option<&mut OffscreenTimer>,
     ) -> Option<(Instance, Instance)> {
         let [rx, ry, rw, rh] = begin.rect;
-        let pad = effect.map_or([0.0; 4], |chain| {
-            let b = chain.output_bounds([0.0, 0.0, 0.0, 0.0]);
-            [(-b[0]).max(0.0), (-b[1]).max(0.0), b[2].max(0.0), b[3].max(0.0)]
-        });
+        let pad = effect.map_or([0.0; 4], |draw| draw.reach_px.map(|v| v.max(0.0)));
         let x0 = (rx - pad[0]).floor() as i32;
         let y0 = (ry - pad[1]).floor() as i32;
         let x1 = (rx + rw + pad[2]).ceil() as i32;
@@ -263,7 +261,8 @@ impl ResolveCx<'_> {
             *self.saw_gpu_ms = true;
         }
         let mut px = sub.pixels;
-        if let Some(chain) = effect {
+        if let Some(draw) = effect {
+            let chain = draw.effect_for_target([x0 as f32, y0 as f32]);
             px = chain.apply_rgba_premul_u8(&px, lw, lh, self.srgb_blend);
         }
         if let Some(filter) = cf {
@@ -284,7 +283,7 @@ impl ResolveCx<'_> {
                 p[3] = (c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
-        premul_to_straight_rgba(&mut px, false, true);
+        premul_to_straight_rgba(&mut px, false, !self.srgb_blend);
         let pixels = Pixels::from_rgba(lw, lh, px);
         let placed = images.place(&pixels, [lw as f32, lh as f32])?;
         let rect = [x0 as f32, y0 as f32, lw as f32, lh as f32];

@@ -80,7 +80,7 @@ pub(super) fn rasterize_shader_pixels(
             px[3] = (c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
-    premul_to_straight_rgba(&mut buf, false, true);
+    premul_to_straight_rgba(&mut buf, false, !srgb_blend);
     Some(Pixels::from_rgba(w, h, buf))
 }
 

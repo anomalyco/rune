@@ -435,7 +435,7 @@ impl ImageData {
     /// Converts this image to tightly packed straight-alpha sRGB RGBA8 bytes.
     pub fn to_straight_rgba(&self) -> Vec<u8> {
         let mut out = self.rgba_premul.to_vec();
-        premul_to_straight_rgba(&mut out, false, true);
+        premul_to_straight_rgba(&mut out, false, false);
         out
     }
 
