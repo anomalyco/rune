@@ -47,6 +47,7 @@ impl ScrollPos {
             target: None,
             velocity: [0.0, 0.0],
             phase: ScrollPhase::Rest,
+            held: false,
         }
     }
 }

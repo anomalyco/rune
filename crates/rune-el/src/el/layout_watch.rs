@@ -74,6 +74,8 @@ pub struct ScrollPos {
     pub velocity: [f32; 2],
     /// Current motion or gesture phase of the viewport.
     pub phase: ScrollPhase,
+    /// Whether a [`Tx::hold_key_at`] anchor is currently active on this viewport.
+    pub held: bool,
 }
 
 /// Configuration for [`El::on_intersection`] and [`El::on_intersection_any`], modeled on the web

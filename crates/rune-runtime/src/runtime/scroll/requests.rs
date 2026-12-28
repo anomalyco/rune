@@ -333,6 +333,7 @@ impl ScrollTables {
 #[doc(hidden)] pub struct Requests {
     #[doc(hidden)] pub keeps: Vec<Keep>,
     #[doc(hidden)] pub reveals: Vec<Reveal>,
+    #[doc(hidden)] pub holds: Vec<super::hold::ScrollHold>,
     #[doc(hidden)] pub glide_reveal: GlideRevealState,
 }
 
@@ -399,35 +400,18 @@ impl ScrollTables {
 
 impl Requests {
     pub fn is_empty(&self) -> bool {
-        self.keeps.is_empty() && self.reveals.is_empty() && self.glide_reveal.is_idle()
+        self.keeps.is_empty() && self.reveals.is_empty() && self.holds.is_empty() && self.glide_reveal.is_idle()
     }
     pub fn has_keeps(&self) -> bool { !self.keeps.is_empty() }
     pub fn keeps(&self) -> impl Iterator<Item = &Keep> { self.keeps.iter() }
     pub fn keeps_mut(&mut self) -> impl Iterator<Item = &mut Keep> { self.keeps.iter_mut() }
     pub fn reveals(&self) -> impl Iterator<Item = &Reveal> { self.reveals.iter() }
 
-    #[inline]
-    #[doc(hidden)] pub fn glide_reveal(&self) -> &GlideRevealState { &self.glide_reveal }
-
-    #[inline]
-    #[doc(hidden)] pub fn glide_reveal_is_idle(&self) -> bool {
-        self.glide_reveal.is_idle()
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn glide_reveal_viewport(&self) -> Option<NodeId> {
-        self.glide_reveal.viewport_id()
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn glide_reveal_request(&self) -> Option<&super::reveal::ScrollReveal> {
-        self.glide_reveal.reveal()
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn glide_reveal_detached(&self) -> bool {
-        self.glide_reveal.detached()
-    }
+    #[inline] #[doc(hidden)] pub fn glide_reveal(&self) -> &GlideRevealState { &self.glide_reveal }
+    #[inline] #[doc(hidden)] pub fn glide_reveal_is_idle(&self) -> bool { self.glide_reveal.is_idle() }
+    #[inline] #[doc(hidden)] pub fn glide_reveal_viewport(&self) -> Option<NodeId> { self.glide_reveal.viewport_id() }
+    #[inline] #[doc(hidden)] pub fn glide_reveal_request(&self) -> Option<&super::reveal::ScrollReveal> { self.glide_reveal.reveal() }
+    #[inline] #[doc(hidden)] pub fn glide_reveal_detached(&self) -> bool { self.glide_reveal.detached() }
 
     #[doc(hidden)] pub fn take_glide_reveal(&mut self) -> Option<(super::reveal::ScrollReveal, bool)> {
         match std::mem::take(&mut self.glide_reveal) {
@@ -459,6 +443,7 @@ impl Requests {
     /// Cancels any active glide reveal and companion `Reveal` targeting viewport `(id, path)`.
     /// Returns whether a `GlideRevealState` was active on that viewport.
     #[doc(hidden)] pub fn cancel_reveal_for_viewport(&mut self, id: NodeId, path: Option<&str>) -> bool {
+        self.remove_hold(id, path);
         let was_glide = self.glide_reveal.viewport_id() == Some(id)
             || path.is_some_and(|vp| self.glide_reveal.viewport() == Some(vp));
         if let Some(vp) = path {
@@ -474,6 +459,7 @@ impl Requests {
 
     #[inline]
     #[doc(hidden)] pub fn prune_missing_viewport(&mut self, exists: impl Fn(NodeId) -> bool) {
+        if !self.holds.is_empty() { self.holds.retain(|h| exists(h.viewport_id)); }
         if let Some(id) = self.glide_reveal.viewport_id() && !exists(id) {
             if let Some(vp) = self.glide_reveal.viewport() {
                 self.reveals.retain(|r| r.viewport != vp);
@@ -487,6 +473,7 @@ impl Requests {
         self.keeps.iter().any(|k| k.viewport == path)
             || self.reveals.iter().any(|r| r.viewport == path)
             || self.glide_reveal.viewport() == Some(path)
+            || self.has_hold(path)
     }
 
     /// Whether a `Keep` (`keep_on_screen`, `scroll_anchor`, fold anchor) or an active
@@ -498,6 +485,7 @@ impl Requests {
     pub fn owns_anchor(&self, path: &str) -> bool {
         self.keeps.iter().any(|k| k.viewport == path)
             || self.glide_reveal.viewport() == Some(path)
+            || self.has_hold(path)
     }
 
     /// Lifts the keeps out for the nested commit that remounts virtual rows, which sees no
@@ -513,6 +501,7 @@ impl Requests {
     #[doc(hidden)] pub fn rest(&mut self) {
         crate::runtime::rest::shrink_vec(&mut self.keeps, 8);
         crate::runtime::rest::shrink_vec(&mut self.reveals, 8);
+        crate::runtime::rest::shrink_vec(&mut self.holds, 4);
     }
 
     fn arrive(&mut self, request: Request) {
@@ -520,6 +509,7 @@ impl Requests {
             Request::Capture(k) => {
                 self.keeps.retain(|old| old.viewport != k.viewport);
                 self.reveals.retain(|old| old.viewport != k.viewport);
+                if k.explicit { self.holds.retain(|h| h.viewport != k.viewport); }
                 let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Stop { viewport: &k.viewport });
                 self.keeps.push(k);
             }
@@ -529,6 +519,7 @@ impl Requests {
             }
             Request::Reveal(r) => {
                 self.reveals.retain(|old| old.viewport != r.viewport);
+                self.holds.retain(|h| h.viewport != r.viewport);
                 let _ = step_glide_reveal(&mut self.glide_reveal, GlideRevealEvent::Stop { viewport: &r.viewport });
                 self.reveals.push(r);
             }
@@ -577,6 +568,7 @@ impl Transition for Event<'_> {
             Event::CancelViewport { viewport } => {
                 requests.keeps.retain(|k| k.viewport != viewport);
                 requests.reveals.retain(|r| r.viewport != viewport);
+                requests.holds.retain(|h| h.viewport != viewport);
                 let _ = step_glide_reveal(&mut requests.glide_reveal, GlideRevealEvent::Stop { viewport });
             }
             Event::Destination => {
@@ -657,35 +649,37 @@ impl RuntimeCore {
         }
         let cold = tx.cold.as_deref_mut().expect("scrolls checked");
         let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty() || !cold.scroll_flings.is_empty();
+        let holds = std::mem::take(&mut cold.scroll_holds);
         if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
         if !cold.scroll_shifts.is_empty() { self.apply_scroll_shifts(std::mem::take(&mut cold.scroll_shifts)); }
-        let released = if cold.scroll_releases.is_empty() {
-            Vec::new()
-        } else {
+        let released = if cold.scroll_releases.is_empty() { Vec::new() } else {
             let keys = std::mem::take(&mut cold.scroll_releases);
             self.release_stick_bottoms(&keys)
         };
-        if cold.scroll_to.is_empty() && !destination && !follow && self.edit.reflow_caret.is_none() { return; }
-        if destination || cold.scroll_to.iter().any(|r| !r.unless_visible) {
-            self.drop_scroll_holds();
-        } else if follow {
-            self.drop_caret_scroll_holds();
+        if !cold.scroll_to.is_empty() || destination || follow || self.edit.reflow_caret.is_some() {
+            if destination || cold.scroll_to.iter().any(|r| !r.unless_visible) {
+                self.drop_scroll_holds();
+            } else if follow {
+                self.drop_caret_scroll_holds();
+            }
+            let reveals = std::mem::take(&mut cold.scroll_to);
+            if !reveals.is_empty() && self.edit.reflow_caret.is_some() { self.note_reflow_scroll_reveals(&reveals); }
+            for r in reveals { self.reveal_row(app, &r, snaps, &released); }
+            if destination || follow || self.edit.reflow_caret.is_some() {
+                self.finish_caret_scroll(app, follow, Some(&*tx));
+                let cold = tx.cold.as_deref_mut().expect("scrolls checked");
+                if snaps {
+                    for (_, animated) in &mut cold.scroll_bottom { *animated = false; }
+                    for r in &mut cold.scroll_offsets { r.glide = None; }
+                }
+                if !cold.scroll_bottom.is_empty() { self.scroll_to_bottom(app, std::mem::take(&mut cold.scroll_bottom)); }
+                if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages), snaps); }
+                if !cold.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut cold.scroll_offsets)); }
+                if !cold.scroll_flings.is_empty() { self.apply_scroll_flings(std::mem::take(&mut cold.scroll_flings), snaps); }
+                if destination { self.scroll.requests.step(Event::Destination); }
+            }
         }
-        let reveals = std::mem::take(&mut cold.scroll_to);
-        if !reveals.is_empty() && self.edit.reflow_caret.is_some() { self.note_reflow_scroll_reveals(&reveals); }
-        for r in reveals { self.reveal_row(app, &r, snaps, &released); }
-        if !destination && !follow && self.edit.reflow_caret.is_none() { return; }
-        self.finish_caret_scroll(app, follow, Some(&*tx));
-        let cold = tx.cold.as_deref_mut().expect("scrolls checked");
-        if snaps {
-            for (_, animated) in &mut cold.scroll_bottom { *animated = false; }
-            for r in &mut cold.scroll_offsets { r.glide = None; }
-        }
-        if !cold.scroll_bottom.is_empty() { self.scroll_to_bottom(app, std::mem::take(&mut cold.scroll_bottom)); }
-        if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages), snaps); }
-        if !cold.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut cold.scroll_offsets)); }
-        if !cold.scroll_flings.is_empty() { self.apply_scroll_flings(std::mem::take(&mut cold.scroll_flings), snaps); }
-        if destination { self.scroll.requests.step(Event::Destination); }
+        if !holds.is_empty() { self.apply_scroll_hold_ops(app, holds); }
     }
 
     /// Resolves stale offscreen extents on any pending `VirtualList` matching `scope` / `key`

@@ -286,10 +286,11 @@ impl RuntimeCore {
         }
         let ctx = MotionCtx::of(self);
         self.scroll.scrolls.iter().any(|(&id, st)| {
-            st.tx_watch.end_is_armed()
-                && (st.frame_scroll_motion
-                    || (st.tx_watch.end_is_active()
-                        && snapshot(id, st, ctx).phase == ScrollPhase::Rest))
+            st.tx_watch.told_held().is_some_and(|h| h != self.scroll.requests.has_hold_id(id))
+                || (st.tx_watch.end_is_armed()
+                    && (st.frame_scroll_motion
+                        || (st.tx_watch.end_is_active()
+                            && snapshot(id, st, ctx).phase == ScrollPhase::Rest)))
         })
     }
 }

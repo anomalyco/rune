@@ -132,7 +132,8 @@ impl RuntimeCore {
         }
         if !skip_y
             && (cold.scroll_bottom.iter().any(|(k, _)| ancestor_viewport_on(k, false, true).is_some())
-                || cold.scroll_pages.iter().any(|(k, ..)| ancestor_viewport_on(k, false, true).is_some()))
+                || cold.scroll_pages.iter().any(|(k, ..)| ancestor_viewport_on(k, false, true).is_some())
+                || cold.scroll_holds.iter().any(|(k, op)| op.is_some() && ancestor_viewport_on(k, false, true).is_some()))
         {
             skip_y = true;
         }

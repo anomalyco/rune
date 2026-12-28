@@ -69,6 +69,7 @@ fn viewport_scroll_pos(
     max: [f32; 2],
     source: crate::ScrollSource,
     motion: MotionSnapshot,
+    held: bool,
 ) -> crate::ScrollPos {
     let (vw, vh) = geom.size(n); let viewport = [vw, vh];
     // The presented rect is snapped to the pixel grid; only a spring moves it further.
@@ -90,6 +91,7 @@ fn viewport_scroll_pos(
     pos.target = motion.target;
     pos.velocity = motion.velocity;
     pos.phase = motion.phase;
+    pos.held = held;
     pos
 }
 
@@ -107,7 +109,8 @@ impl RuntimeCore {
         let n = self.tree.node(i);
         let ctx = MotionCtx::of(self);
         let motion = self.scroll.scrolls.get(&n.id).map_or_else(MotionSnapshot::default, |st| end::snapshot(n.id, st, ctx));
-        viewport_scroll_pos(&self.tree, n, self.geom(), &self.scene, offset, max, source, motion)
+        let held = self.scroll.requests.has_hold_id(n.id);
+        viewport_scroll_pos(&self.tree, n, self.geom(), &self.scene, offset, max, source, motion, held)
     }
 
     /// A keep resolves against drawn geometry. Refresh just the thumb before the
@@ -120,12 +123,13 @@ impl RuntimeCore {
             let n = self.tree.node(i);
             if n.hidden() { continue; }
             let Some(driver) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.scroll_chrome.as_ref()) else { continue };
+            let held = self.scroll.requests.has_hold_id(n.id);
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
             let prev = st.chrome_watch.told;
             let source = prev.map_or(crate::ScrollSource::None, |old| old.source);
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(n.id, st, mctx));
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(n.id, st, mctx), held);
             if prev.is_some_and(|old| same_geometry(old, at)) {
                 continue;
             }
@@ -189,6 +193,7 @@ impl RuntimeCore {
                 continue;
             }
             let phased_for_vp = chrome.is_some() && self.scroll.wheel_phased_carries(n.id, now);
+            let held = self.scroll.requests.has_hold_id(n.id);
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else {
                 continue;
             };
@@ -208,7 +213,7 @@ impl RuntimeCore {
             }
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(n.id, st, mctx));
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(n.id, st, mctx), held);
             // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
             if let Some(f) = obs {
                 for effect in step(
@@ -347,6 +352,7 @@ impl RuntimeCore {
                     .and_then(|c| c.rare.get())
                     .is_some_and(|r| r.scroll_chrome.is_some());
             let node_id = n.id;
+            let held = self.scroll.requests.has_hold_id(node_id);
             let Some(st) = self.scroll.scrolls.get_mut(&node_id) else {
                 continue;
             };
@@ -369,7 +375,7 @@ impl RuntimeCore {
             };
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(node_id, st, mctx));
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, end::snapshot(node_id, st, mctx), held);
             if let Some(f) = tx_fn && let Some(at) = step_tx(&mut st.tx_watch, at, f) {
                 calls.push((f.clone(), at, node_local, node_id));
             }
@@ -564,6 +570,11 @@ impl TxWatch {
     pub fn take_frame_source(&mut self) -> crate::ScrollSource {
         std::mem::take(&mut self.frame_source)
     }
+
+    #[inline]
+    pub(super) fn told_held(&self) -> Option<bool> {
+        self.told.map(|t| t.held)
+    }
 }
 
 /// Independent delivery state for a viewport's declarative [`crate::present::ScrollChromeDriver`].
@@ -635,7 +646,7 @@ fn same_geometry(a: crate::ScrollPos, b: crate::ScrollPos) -> bool {
         return Effects::none();
     };
     let prev = watch.told;
-    let changed = !prev.is_some_and(|old| same_geometry(old, at) && old.phase == at.phase);
+    let changed = !prev.is_some_and(|old| same_geometry(old, at) && old.phase == at.phase && old.held == at.held);
     let new_handler = !watch
         .handler
         .as_ref()
@@ -687,7 +698,7 @@ fn step_tx(
     at: crate::ScrollPos,
     handler: &crate::el::ScrollOffsetTxFn,
 ) -> Option<crate::ScrollPos> {
-    let changed = !watch.told.is_some_and(|old| same_geometry(old, at) && old.phase == at.phase);
+    let changed = !watch.told.is_some_and(|old| same_geometry(old, at) && old.phase == at.phase && old.held == at.held);
     let same_handler = watch
         .handler
         .as_ref()
