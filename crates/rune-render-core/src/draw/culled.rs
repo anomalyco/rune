@@ -5,6 +5,38 @@ use super::runs::{RunKind, RunPipeline, SpanRunPolicy, emit_span_draws};
 use crate::{Instance, Renderer};
 use crate::variant;
 
+/// Vertex count for the 14-vertex core-and-rim triangle strip drawn by `rect_fast.wgsl` and
+/// `image_fast.wgsl` (10 rim vertices, 2 degenerate bridge triangles, and 4 core vertices).
+pub(crate) const FAST_SHAPE_VERTICES: u32 = 14;
+
+/// Vertex count for the renderer's general (non-pinned) frame pipeline.
+#[inline]
+pub(crate) const fn frame_vertex_count(uber: &variant::Uber) -> u32 {
+    if matches!(uber, variant::Uber::FlatCore) { FAST_SHAPE_VERTICES } else { 4 }
+}
+
+/// Vertex count for one wide instance drawn with `pipeline` (`14` for `rect_fast.wgsl` and
+/// `image_fast.wgsl`, `4` for every other wide pipeline).
+#[cfg(any(feature = "uber-shaders", test))]
+#[inline]
+pub(crate) fn wide_vertex_count(
+    uber: &variant::Uber,
+    pinned: Option<&[Option<rune_gpu::RenderPipeline>]>,
+    pipeline: &rune_gpu::RenderPipeline,
+) -> u32 {
+    if matches!(uber, variant::Uber::FlatCore) {
+        return FAST_SHAPE_VERTICES;
+    }
+    if let Some(p) = pinned
+        && [variant::PINNED_SLOT_RECT_FAST, variant::PINNED_SLOT_IMAGE_FAST]
+            .iter()
+            .any(|&slot| p.get(slot).and_then(Option::as_ref).is_some_and(|q| std::ptr::eq(q, pipeline)))
+    {
+        return FAST_SHAPE_VERTICES;
+    }
+    4
+}
+
 #[inline]
 pub(crate) fn range_overlaps_runs(range: std::ops::Range<u32>, runs: &[std::ops::Range<u32>]) -> bool {
     if range.is_empty() || runs.is_empty() {

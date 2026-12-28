@@ -523,10 +523,12 @@ impl Renderer {
             if !opaque_safe || sp_blocks.0 {
                 ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
             }
-            if sp_blocks.1 {
+            // Core-and-rim fast shaders place their interior core in prepared `g.viewport` pixels,
+            // so mask them off whenever the hardware viewport is scaled or offset.
+            if !unscaled_viewport || sp_blocks.1 {
                 ready[variant::PINNED_SLOT_RECT_FAST] = false;
             }
-            if sp_blocks.2 {
+            if !unscaled_viewport || sp_blocks.2 {
                 ready[variant::PINNED_SLOT_IMAGE_FAST] = false;
             }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
@@ -673,7 +675,7 @@ impl Renderer {
                             }
                             local_draws = local_draws.saturating_add(1);
                             raw_pass.draw(
-                                0..4,
+                                0..super::culled::wide_vertex_count(&self.uber, pinned_slice, pipeline),
                                 (ac.offset + wide_range.start)..(ac.offset + wide_range.end),
                             );
                         }

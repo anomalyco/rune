@@ -136,7 +136,7 @@ mod flat_core_stub {
     );
 
     pub(crate) const RECT_FAST: &str = lean_native_select!(
-        lean => "b3:918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff",
+        lean => "b3:79147f988c72afb4dcbc0e49de2872baa44b913e9c928165398ec5509cc24465",
         full => include_str!("shaders/rect_fast.wgsl"),
     );
 

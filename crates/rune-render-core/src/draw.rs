@@ -18,8 +18,10 @@ mod tracked;
 pub use tracked::{ExternalSubmitGuard, TrackedEncoder};
 
 pub(crate) use culled::{emit_culled_wide_runs, for_each_range_overlap, range_overlaps_runs};
+#[cfg(any(not(feature = "uber-shaders"), test))]
+pub(crate) use culled::FAST_SHAPE_VERTICES;
 #[cfg(any(feature = "partial-damage", test))]
-pub(crate) use culled::with_culled_runs;
+pub(crate) use culled::{frame_vertex_count, with_culled_runs};
 
 pub use compact_glyph::{
     COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphRun,
@@ -157,10 +159,12 @@ impl Renderer {
             if !opaque_safe || (sp_blocks.0 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
             }
-            if sp_blocks.1 && shadow_all.is_none() {
+            // Core-and-rim fast shaders place their interior core in prepared `g.viewport` pixels,
+            // so mask them off whenever the hardware viewport is scaled or offset.
+            if !unscaled_viewport || (sp_blocks.1 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_RECT_FAST] = false;
             }
-            if sp_blocks.2 && shadow_all.is_none() {
+            if !unscaled_viewport || (sp_blocks.2 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_IMAGE_FAST] = false;
             }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
@@ -312,7 +316,7 @@ impl Renderer {
                                 }
                             }
                             local_draws = local_draws.saturating_add(1);
-                            raw_pass.draw(0..4, run);
+                            raw_pass.draw(0..culled::wide_vertex_count(&self.uber, pinned_slice, pipeline), run);
                         }
                     }
                     runs::ScheduledDrawPayload::Compact {
