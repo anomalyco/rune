@@ -44,7 +44,7 @@ fn active_drags() -> &'static Mutex<HashMap<String, Arc<[PathBuf]>>> {
 pub fn promised_hover_paths(item: &DragItem) -> Option<Arc<[PathBuf]>> {
     if !item.drops_within_app()
         || item.promises().is_empty()
-        || item.custom_data().any(|(m, _)| m == MIME_URI_LIST)
+        || item.has_custom_mime(MIME_URI_LIST)
     {
         return None;
     }

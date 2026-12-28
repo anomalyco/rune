@@ -210,12 +210,15 @@ impl GrabSessionOps for X11GrabOps<'_> {
     let text_plain_atom = text_plain_cookie.reply().ok()?.atom;
     let mut offers = Vec::with_capacity(offers_raw.len());
     let mut lazy_offers = Vec::new();
+    let mut stream_offers = Vec::new();
     let mut xds_atom = None;
     for (cookie, offer) in offer_cookies.into_iter().zip(offers_raw.iter()) {
         let atom = cookie.reply().ok()?.atom;
         if atom != 0 && !offers.iter().any(|(a, _)| *a == atom) {
             offers.push((atom, offer.bytes.clone()));
-            if let Some(lazy) = &offer.lazy {
+            if let Some(stream) = &offer.stream {
+                stream_offers.push((atom, stream.clone()));
+            } else if let Some(lazy) = &offer.lazy {
                 lazy_offers.push((atom, lazy.clone()));
             }
             if offer.mime == TARGET_XDS {
@@ -270,6 +273,7 @@ impl GrabSessionOps for X11GrabOps<'_> {
         atoms,
         offers,
         lazy_offers,
+        stream_offers,
         xds,
         timestamp: acquired.timestamp,
         max_direct_bytes,

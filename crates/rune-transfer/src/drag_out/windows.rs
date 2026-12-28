@@ -305,7 +305,8 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
         }
         let mut has_html = false;
         let mut has_rtf = false;
-        for (mime, bytes) in item.custom_data() {
+        let materialized = item.materialize_custom_data();
+        for (mime, bytes) in materialized.iter().map(|(m, b)| (*m, b.as_ref())) {
             if !has_url
                 && paths.is_empty()
                 && mime_to_win_format(mime) == WinFormatKind::HDrop

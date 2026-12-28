@@ -444,3 +444,175 @@ fn x11_offers_files_only_omits_plain_text_and_utf8_string_unless_explicit() {
     );
     assert_eq!(explicit_offers[3].bytes.as_ref(), b"report.pdf");
 }
+
+#[test]
+fn x11_offers_preserves_lazy_custom_mimes_and_utf8_string_alias() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let item = DragItem::new()
+        .file("/tmp/ignored.txt")
+        .data_lazy("text/uri-list", |out| out.write_all(b"sftp://host/a\r\n"))
+        .data_lazy("text/plain;charset=utf-8", move |out| {
+            c.fetch_add(1, Ordering::SeqCst);
+            out.write_all(b"lazy-text")
+        });
+    let offers = x11_offers_from_item(&item);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let utf8 = offers.iter().find(|o| o.mime == TARGET_UTF8_STRING).expect("UTF8_STRING");
+    assert!(utf8.stream.is_some(), "UTF8_STRING must alias the lazy text producer");
+    assert_eq!(utf8.to_payload().resolve().as_deref(), Some(b"lazy-text".as_slice()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(offers.iter().filter(|o| o.mime == "text/uri-list").count(), 1);
+    assert!(offers[0].stream.is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn x11_stream_manager_direct_incr_failure_and_disconnect() {
+    use super::stream::{StreamManager, StreamRequest};
+    use rune_transfer::drag_out::LazyDragData;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn wait_pump(mgr: &mut StreamManager, wake_rx: &mpsc::Receiver<()>) -> Vec<Effect> {
+        let deadline = rune_core::time::now() + Duration::from_secs(2);
+        loop {
+            let fx = mgr.pump();
+            if !fx.is_empty() || mgr.active_len() == 0 {
+                return fx;
+            }
+            let rem = deadline.saturating_duration_since(rune_core::time::now());
+            assert!(!rem.is_zero(), "timed out waiting for X11 stream wake");
+            wake_rx.recv_timeout(rem.min(Duration::from_millis(50))).ok();
+        }
+    }
+
+    let req = |requestor, property| StreamRequest {
+        requestor,
+        selection: 100,
+        target_atom: 200,
+        property,
+        time: 7,
+    };
+
+    // 1. Exact chunk_size payload completes as a single direct reply; repeat request re-invokes.
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let mut mgr = StreamManager::new(Arc::new(move || { wake_tx.send(()).ok(); }));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let r = Arc::clone(&runs);
+    let small = LazyDragData::new(move |out| {
+        let n = r.fetch_add(1, Ordering::SeqCst) + 1;
+        write!(out, "ok-{n}")
+    });
+    for expected in [b"ok-1".as_slice(), b"ok-2".as_slice()] {
+        assert!(mgr.start(req(10, 0), small.clone(), 4).is_empty());
+        let fx = wait_pump(&mut mgr, &wake_rx);
+        assert!(matches!(
+            &fx[0],
+            Effect::ReplySelectionDirect { property: 200, bytes, .. } if bytes.as_slice() == expected
+        ));
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert!(!mgr.has_failed());
+
+    // 2. Multi-chunk payload streams via INCR and ends with a 0-byte terminator.
+    let payload: Vec<u8> = (0u8..100).collect();
+    let p = payload.clone();
+    let large = LazyDragData::new(move |out| out.write_all(&p));
+    assert!(mgr.start(req(11, 300), large, 32).is_empty());
+    let start_fx = wait_pump(&mut mgr, &wake_rx);
+    assert!(matches!(start_fx[0], Effect::StartSelectionIncr { requestor: 11, property: 300, .. }));
+    let mut received = Vec::new();
+    loop {
+        let mut fx = mgr.on_property_deleted(11, 300).expect("owned by stream");
+        if fx.is_empty() {
+            fx = wait_pump(&mut mgr, &wake_rx);
+        }
+        let Effect::WriteIncrChunk { bytes, .. } = &fx[0] else {
+            panic!("expected WriteIncrChunk, got {fx:?}");
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        assert!(bytes.len() <= 32);
+        received.extend_from_slice(bytes);
+    }
+    assert_eq!(received, payload);
+    assert_eq!(mgr.active_len(), 0);
+    assert!(mgr.on_property_deleted(11, 300).is_none());
+
+    // 3. Requestor disconnect (`cancel_window`) stops a backpressured producer without error.
+    let disc_errs = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let de = Arc::clone(&disc_errs);
+    let st = Arc::clone(&stopped);
+    let huge = LazyDragData::new(move |out| {
+        let block = [0x33u8; 64];
+        for _ in 0..10_000 {
+            if let Err(err) = out.write_all(&block) {
+                st.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
+        }
+        Ok(())
+    })
+    .on_error(move |_| {
+        de.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(mgr.start(req(12, 301), huge, 64).is_empty());
+    let fx = wait_pump(&mut mgr, &wake_rx);
+    assert!(matches!(fx[0], Effect::StartSelectionIncr { requestor: 12, .. }));
+    mgr.cancel_window(12);
+    assert_eq!(mgr.active_len(), 0);
+    assert!(stopped.load(Ordering::SeqCst));
+    assert_eq!(disc_errs.load(Ordering::SeqCst), 0);
+    assert!(!mgr.has_failed());
+
+    // 4. Mid-stream INCR failure omits the 0-byte terminator and downgrades the outcome.
+    let fail_errs = Arc::new(AtomicUsize::new(0));
+    let fe = Arc::clone(&fail_errs);
+    let mid_fail = LazyDragData::new(|out| {
+        out.write_all(&[1u8; 40])?;
+        Err(io::Error::other("mid-stream boom"))
+    })
+    .on_error(move |_| {
+        fe.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(mgr.start(req(13, 302), mid_fail, 16).is_empty());
+    let fx = wait_pump(&mut mgr, &wake_rx);
+    assert!(matches!(fx[0], Effect::StartSelectionIncr { requestor: 13, .. }));
+    let mut saw_terminator = false;
+    while mgr.active_len() > 0 {
+        let mut step_fx = mgr.on_property_deleted(13, 302).unwrap_or_default();
+        if step_fx.is_empty() && mgr.active_len() > 0 {
+            step_fx = wait_pump(&mut mgr, &wake_rx);
+        }
+        for eff in step_fx {
+            if let Effect::WriteIncrChunk { bytes, .. } = eff
+                && bytes.is_empty()
+            {
+                saw_terminator = true;
+            }
+        }
+    }
+    assert!(!saw_terminator, "failed INCR stream must omit 0-byte terminator");
+    assert_eq!(fail_errs.load(Ordering::SeqCst), 1);
+    assert!(mgr.has_failed());
+    assert_eq!(mgr.finalize_outcome(DragOutcome::Moved), DragOutcome::Cancelled);
+
+    // 5. Small failure before exceeding one chunk refuses cleanly with zero bytes sent.
+    let (wake_tx2, wake_rx2) = mpsc::channel();
+    let mut mgr2 = StreamManager::new(Arc::new(move || { wake_tx2.send(()).ok(); }));
+    let early_fail = LazyDragData::new(|out| {
+        out.write_all(b"part")?;
+        Err(io::Error::other("early boom"))
+    });
+    assert!(mgr2.start(req(14, 303), early_fail, 64).is_empty());
+    let fx = wait_pump(&mut mgr2, &wake_rx2);
+    assert!(matches!(fx[0], Effect::RefuseSelection { requestor: 14, .. }));
+    assert!(mgr2.has_failed());
+}

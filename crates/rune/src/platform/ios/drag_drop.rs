@@ -592,14 +592,15 @@ pub(crate) fn plan_drag_out(item: &DragItem) -> DragOutPlan {
         })
         .collect();
 
+    let materialized = item.materialize_custom_data();
     let raw_web_url = item.url_str().map(str::to_owned).or_else(|| {
         if !files.is_empty() {
             return None;
         }
-        item.custom_data().find_map(|(mime, bytes)| {
+        materialized.iter().find_map(|(mime, bytes)| {
             media_type(mime)
                 .eq_ignore_ascii_case(MIME_URI_LIST)
-                .then(|| uri_list::parse_first_url(bytes))
+                .then(|| uri_list::parse_first_url(bytes.as_ref()))
                 .flatten()
         })
     });
@@ -622,11 +623,11 @@ pub(crate) fn plan_drag_out(item: &DragItem) -> DragOutPlan {
     });
 
     let png = item.png_data().map(Arc::<[u8]>::from);
-    let custom = item
-        .custom_data()
+    let custom = materialized
+        .into_iter()
         .filter_map(|(mime, bytes)| {
             let uti = uti_for_mime(mime).unwrap_or(mime);
-            (!uti.is_empty()).then(|| (uti.to_owned(), Arc::<[u8]>::from(bytes)))
+            (!uti.is_empty()).then(|| (uti.to_owned(), bytes))
         })
         .collect();
 

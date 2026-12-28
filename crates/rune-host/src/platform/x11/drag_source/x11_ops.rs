@@ -160,6 +160,7 @@ fn is_relevant_event(ev: &XEvent) -> bool {
         XEvent::KeyPress(_) | XEvent::KeyRelease(_) | XEvent::SelectionRequest(_) | XEvent::SelectionClear(_) => true,
         XEvent::ClientMessage(cm) => cm.format == 32,
         XEvent::PropertyNotify(pn) => pn.state == Property::DELETE,
+        XEvent::DestroyNotify(_) => true,
         _ => false,
     }
 }
@@ -715,6 +716,7 @@ fn query_xdnd_aware(
     #[doc(hidden)] pub atoms: XdndAtoms,
     #[doc(hidden)] pub offers: Vec<(u32, Arc<[u8]>)>,
     #[doc(hidden)] pub lazy_offers: Vec<(u32, crate::platform::wayland::drag_source::mime::LazyPayload)>,
+    #[doc(hidden)] pub stream_offers: Vec<(u32, rune_transfer::drag_out::LazyDragData)>,
     #[doc(hidden)] pub xds: Option<XdsState>,
     #[doc(hidden)] pub timestamp: u32,
     #[doc(hidden)] pub max_direct_bytes: usize,

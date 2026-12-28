@@ -47,21 +47,22 @@ impl PartialEq for LazyPayload {
 
 impl Eq for LazyPayload {}
 
-/// Payload handed to a Wayland background pipe writer: either eager bytes or a lazy producer
-/// resolved on the writer thread once the drop target actually asks for the MIME type.
+/// Payload handed to a Wayland background pipe writer: eager bytes, a buffered lazy producer
+/// (promised files / portal), or a bounded streaming custom MIME producer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum OfferedPayload {
     Bytes(Arc<[u8]>),
     Lazy(LazyPayload),
+    Stream(rune_transfer::drag_out::LazyDragData),
 }
 
 impl OfferedPayload {
-    /// Returns the eager byte slice when already materialized, or `None` for a lazy offer.
+    /// Returns the eager byte slice when already materialized, or `None` for a lazy/streaming offer.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes(b) => Some(b.as_ref()),
-            Self::Lazy(_) => None,
+            Self::Lazy(_) | Self::Stream(_) => None,
         }
     }
 
@@ -71,33 +72,110 @@ impl OfferedPayload {
         match self {
             Self::Bytes(b) => Some(Arc::clone(b)),
             Self::Lazy(producer) => producer.resolve(),
+            Self::Stream(producer) => producer.materialize_bounded(producer.byte_limit()),
+        }
+    }
+
+    /// Spawns a bounded background pipe writer for this payload.
+    ///
+    /// For [`Self::Stream`], `on_finished(failed)` runs before `fd` is closed so a failure is
+    /// recorded before the peer observes EOF and sends `wl_data_offer.finish`.
+    #[cfg(unix)]
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn spawn_writer(
+        self,
+        name: &str,
+        fd: std::os::fd::OwnedFd,
+        on_finished: impl FnOnce(bool) + Send + 'static,
+        on_wake: impl FnOnce() + Send + 'static,
+    ) -> Option<rune_transfer::pipe_write::unix::ActiveWriter> {
+        use rune_transfer::pipe_write::{
+            MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT, WriteOutcome, unix::ActiveWriter,
+        };
+        match self {
+            Self::Stream(producer) => {
+                let max_bytes = producer.byte_limit().min(MAX_PIPE_WRITE_BYTES);
+                let err_producer = producer.clone();
+                ActiveWriter::spawn_stream(
+                    name,
+                    fd,
+                    max_bytes,
+                    PIPE_WRITE_TIMEOUT,
+                    move |out| producer.write_to(out),
+                    move |outcome, err| {
+                        if let Some(err) = &err {
+                            err_producer.report_error(err);
+                        }
+                        let failed = matches!(
+                            outcome,
+                            WriteOutcome::TooLarge | WriteOutcome::TimedOut | WriteOutcome::Error
+                        );
+                        on_finished(failed);
+                    },
+                    on_wake,
+                )
+            }
+            other => ActiveWriter::spawn_lazy(
+                name,
+                fd,
+                move || other.resolve(),
+                MAX_PIPE_WRITE_BYTES,
+                PIPE_WRITE_TIMEOUT,
+                move || {
+                    on_finished(false);
+                    on_wake();
+                },
+            ),
         }
     }
 }
 
-/// One offered MIME type and its shared immutable byte payload (or lazy promise producer).
+/// One offered MIME type and its shared immutable byte payload (or lazy/streaming producer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct OfferedMime {
     pub mime: String,
     pub bytes: Arc<[u8]>,
     pub lazy: Option<LazyPayload>,
+    pub stream: Option<rune_transfer::drag_out::LazyDragData>,
     pub(crate) promised_guard: Option<Arc<super::promised::PromisedDragGuard>>,
 }
 
 impl OfferedMime {
     #[doc(hidden)] pub fn eager(mime: String, bytes: Arc<[u8]>) -> Self {
-        Self { mime, bytes, lazy: None, promised_guard: None }
+        Self { mime, bytes, lazy: None, stream: None, promised_guard: None }
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn lazy(mime: String, producer: LazyPayload) -> Self {
-        Self { mime, bytes: Arc::from([]), lazy: Some(producer), promised_guard: None }
+        Self { mime, bytes: Arc::from([]), lazy: Some(producer), stream: None, promised_guard: None }
+    }
+
+    #[doc(hidden)] pub fn stream(
+        mime: String,
+        producer: rune_transfer::drag_out::LazyDragData,
+    ) -> Self {
+        Self { mime, bytes: Arc::from([]), lazy: None, stream: Some(producer), promised_guard: None }
+    }
+
+    /// Clones this offer's payload under a different MIME/target name (without copying bytes or
+    /// duplicating any in-process promised-drag guard).
+    #[doc(hidden)] pub fn with_mime(&self, mime: String) -> Self {
+        Self {
+            mime,
+            bytes: Arc::clone(&self.bytes),
+            lazy: self.lazy.clone(),
+            stream: self.stream.clone(),
+            promised_guard: None,
+        }
     }
 
     #[doc(hidden)] pub fn to_payload(&self) -> OfferedPayload {
-        match &self.lazy {
-            Some(producer) => OfferedPayload::Lazy(producer.clone()),
-            None => OfferedPayload::Bytes(Arc::clone(&self.bytes)),
+        if let Some(producer) = &self.stream {
+            OfferedPayload::Stream(producer.clone())
+        } else if let Some(producer) = &self.lazy {
+            OfferedPayload::Lazy(producer.clone())
+        } else {
+            OfferedPayload::Bytes(Arc::clone(&self.bytes))
         }
     }
 }
@@ -137,23 +215,34 @@ impl OfferedMime {
     png: Option<&[u8]>,
     plain_text: Option<&str>,
 ) -> Vec<OfferedMime> {
-    assemble_offers_inner(custom, paths, png, plain_text, true)
+    use rune_transfer::drag_out::CustomDataRef;
+    assemble_offers_inner(
+        custom.into_iter().map(|(m, b)| (m, CustomDataRef::Eager(b))),
+        paths,
+        png,
+        plain_text,
+        true,
+    )
 }
 
 fn assemble_offers_inner<'a>(
-    custom: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    custom: impl IntoIterator<Item = (&'a str, rune_transfer::drag_out::CustomDataRef<'a>)>,
     paths: &[PathBuf],
     png: Option<&[u8]>,
     plain_text: Option<&str>,
     path_text_fallback: bool,
 ) -> Vec<OfferedMime> {
+    use rune_transfer::drag_out::CustomDataRef;
     let mut offers: Vec<OfferedMime> = Vec::new();
-    for (mime, bytes) in custom {
+    for (mime, entry) in custom {
+        let next = match entry {
+            CustomDataRef::Eager(bytes) => OfferedMime::eager(mime.to_owned(), Arc::from(bytes)),
+            CustomDataRef::Lazy(producer) => OfferedMime::stream(mime.to_owned(), producer.clone()),
+        };
         if let Some(existing) = offers.iter_mut().find(|o| o.mime == mime) {
-            existing.bytes = Arc::from(bytes);
-            existing.lazy = None;
+            *existing = next;
         } else {
-            offers.push(OfferedMime::eager(mime.to_owned(), Arc::from(bytes)));
+            offers.push(next);
         }
     }
     let has = |offers: &[OfferedMime], mime: &str| offers.iter().any(|o| o.mime == mime);
@@ -264,6 +353,7 @@ fn stage_selection(
             mime: guard.mime().to_owned(),
             bytes: Arc::from([]),
             lazy: None,
+            stream: None,
             promised_guard: Some(guard),
         });
     }
@@ -293,8 +383,8 @@ fn stage_selection(
     item: &rune_transfer::drag_out::DragItem,
     portal_available: bool,
 ) -> Vec<OfferedMime> {
-    let has_custom_uri_list = item.custom_data().any(|(m, _)| m == MIME_URI_LIST);
-    let has_custom_portal = item.custom_data().any(|(m, _)| m == MIME_PORTAL_FILETRANSFER);
+    let has_custom_uri_list = item.has_custom_mime(MIME_URI_LIST);
+    let has_custom_portal = item.has_custom_mime(MIME_PORTAL_FILETRANSFER);
     let offer_portal = portal_available
         && super::file_transfer::paths_eligible_for_portal(
             item.paths(),
@@ -308,7 +398,7 @@ fn stage_selection(
     let path_text_fallback = !item.is_files_only();
     if item.promises().is_empty() {
         let mut offers = assemble_offers_inner(
-            item.custom_data(),
+            item.custom_entries(),
             item.paths(),
             item.png_data(),
             effective_text,
@@ -318,7 +408,7 @@ fn stage_selection(
             && !offers.iter().any(|o| o.mime == MIME_URI_LIST)
             && let Some(uri_list) = rune_transfer::clipboard::uri_list::encode_url(url)
         {
-            let insert_at = item.custom_data().len().min(offers.len());
+            let insert_at = item.custom_mimes().len().min(offers.len());
             offers.insert(
                 insert_at,
                 OfferedMime::eager(MIME_URI_LIST.to_owned(), Arc::from(uri_list)),
@@ -336,7 +426,7 @@ fn stage_selection(
     }
 
     let mut offers = assemble_offers_inner(
-        item.custom_data(),
+        item.custom_entries(),
         if has_custom_uri_list { item.paths() } else { &[] },
         item.png_data(),
         item.plain_text(),
@@ -360,7 +450,7 @@ fn stage_selection(
             (!encoded.is_empty()).then(|| Arc::from(encoded))
         });
 
-        let insert_at = item.custom_data().len().min(offers.len());
+        let insert_at = item.custom_mimes().len().min(offers.len());
         offers.insert(insert_at, OfferedMime::lazy(MIME_URI_LIST.to_owned(), lazy_uri));
 
         if offer_portal {

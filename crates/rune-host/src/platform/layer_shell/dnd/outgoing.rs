@@ -18,7 +18,6 @@ use crate::platform::wayland::drag_source::machine::{
 use crate::platform::wayland::drag_source::mime::{OfferedMime, dnd_action_mask, session_offers_from_item};
 use crate::platform::wayland::drag_source::report_done;
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
-use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
 
 impl Dispatch<WlSurface, DragIconSurfaceTag> for State {
     fn event(
@@ -41,14 +40,13 @@ impl DndState {
                 let done_tx = self.writer_done_tx.clone();
                 let reply_pending = self.reply_pending.clone();
                 let wake = self.wake.clone();
-                if let Some(writer) = ActiveWriter::spawn_lazy(
+                if let Some(writer) = payload.spawn_writer(
                     "rune-layer-drag-write",
                     fd,
-                    move || payload.resolve(),
-                    MAX_PIPE_WRITE_BYTES,
-                    PIPE_WRITE_TIMEOUT,
+                    move |failed| {
+                        done_tx.send((drag_id, failed)).ok();
+                    },
                     move || {
-                        done_tx.send(drag_id).ok();
                         reply_pending.store(true, Ordering::Release);
                         if let Some(wake) = wake {
                             wake();
@@ -61,7 +59,7 @@ impl DndState {
                         writer.cancel_and_join();
                     }
                 } else {
-                    self.writer_done_tx.send(drag_id).ok();
+                    self.writer_done_tx.send((drag_id, true)).ok();
                     self.reply_pending.store(true, Ordering::Release);
                     self.wake();
                 }
@@ -92,6 +90,30 @@ impl DndState {
         }
     }
 
+    pub(super) fn pump_source_writers(&mut self) -> usize {
+        let mut reaped = 0usize;
+        for _ in 0..64 {
+            let Ok((drag_id, failed)) = self.writer_done_rx.try_recv() else {
+                break;
+            };
+            reaped += 1;
+            if let Some(live) = self.sources.get_mut(&drag_id) {
+                ActiveWriter::reap_done(&mut live.writers);
+            }
+            let ev = if failed {
+                SrcEvent::WriterFailed { drag_id }
+            } else {
+                SrcEvent::WriterFinished { drag_id }
+            };
+            let effects = src_machine::step(&mut self.source_state, ev);
+            for effect in effects {
+                self.apply_source_effect(effect);
+            }
+            self.sync_muted();
+        }
+        reaped
+    }
+
     fn on_source_event(&mut self, drag_id: DragId, event: wl_data_source::Event) {
         if self.tearing_down {
             return;
@@ -112,8 +134,14 @@ impl DndState {
                 SrcEvent::Send { drag_id, mime: mime_type, fd_id }
             }
             wl_data_source::Event::DndDropPerformed => SrcEvent::DropPerformed { drag_id },
-            wl_data_source::Event::DndFinished => SrcEvent::Finished { drag_id },
-            wl_data_source::Event::Cancelled => SrcEvent::Cancelled { drag_id },
+            wl_data_source::Event::DndFinished => {
+                self.pump_source_writers();
+                SrcEvent::Finished { drag_id }
+            }
+            wl_data_source::Event::Cancelled => {
+                self.pump_source_writers();
+                SrcEvent::Cancelled { drag_id }
+            }
             _ => return,
         };
         let effects = src_machine::step(&mut self.source_state, ev);

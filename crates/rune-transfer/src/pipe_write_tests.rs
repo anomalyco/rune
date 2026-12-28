@@ -479,4 +479,134 @@ mod unix_pipe_tests {
         assert!(stalled_writers.is_empty());
         assert!(t0.elapsed() < Duration::from_secs(2));
     }
+
+    #[test]
+    fn stream_fd_bounded_handles_large_error_overflow_cancel_and_disconnect() {
+        use crate::pipe_write::unix::{ActiveWriter, WriteCancel, stream_fd_bounded};
+        use std::io::{self, Read};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        // 1. Multi-chunk (> 64 KiB) stream completes intact.
+        let (read_fd, write_fd) = make_unix_pipe();
+        let cancel = WriteCancel::new().expect("cancel");
+        let expected_len = 200 * 1024;
+        let reader = std::thread::spawn(move || {
+            let mut file = std::fs::File::from(read_fd);
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).expect("read");
+            buf
+        });
+        let (outcome, err) = stream_fd_bounded(
+            write_fd,
+            &cancel,
+            expected_len,
+            Duration::from_secs(5),
+            |out| {
+                let chunk = [0x5Au8; 1024];
+                for _ in 0..200 {
+                    out.write_all(&chunk)?;
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, WriteOutcome::Complete);
+        assert!(err.is_none());
+        let received = reader.join().unwrap();
+        assert_eq!(received.len(), expected_len);
+        assert!(received.iter().all(|&b| b == 0x5A));
+
+        // 2. Producer error within the first 64 KiB flushes zero bytes to the peer.
+        let (read_fd, write_fd) = make_unix_pipe();
+        let (outcome, err) = stream_fd_bounded(
+            write_fd,
+            &cancel,
+            1024 * 1024,
+            Duration::from_secs(2),
+            |out| {
+                out.write_all(b"partial-should-not-flush")?;
+                Err(io::Error::new(io::ErrorKind::InvalidData, "bad uri"))
+            },
+        );
+        assert_eq!(outcome, WriteOutcome::Error);
+        assert_eq!(err.unwrap().kind(), io::ErrorKind::InvalidData);
+        let mut got = Vec::new();
+        std::fs::File::from(read_fd).read_to_end(&mut got).unwrap();
+        assert!(got.is_empty(), "small failure must not flush partial bytes");
+
+        // 3. Overflow is reported as TooLarge even if the producer ignores the write error.
+        let (read_fd, write_fd) = make_unix_pipe();
+        let (outcome, err) =
+            stream_fd_bounded(write_fd, &cancel, 16, Duration::from_secs(2), |out| {
+                out.write_all(b"0123456789abcdef!").ok();
+                Ok(())
+            });
+        assert_eq!(outcome, WriteOutcome::TooLarge);
+        assert_eq!(err.unwrap().kind(), io::ErrorKind::FileTooLarge);
+        got.clear();
+        std::fs::File::from(read_fd).read_to_end(&mut got).unwrap();
+        assert!(got.is_empty());
+
+        // 4. Pre-cancelled stream never invokes the producer.
+        let pre_cancel = WriteCancel::new().expect("cancel");
+        pre_cancel.cancel();
+        let (_read_fd, write_fd) = make_unix_pipe();
+        let ran = AtomicBool::new(false);
+        let (outcome, err) =
+            stream_fd_bounded(write_fd, &pre_cancel, 1024, Duration::from_secs(2), |_| {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+        assert_eq!(outcome, WriteOutcome::Cancelled);
+        assert!(err.is_none());
+        assert!(!ran.load(Ordering::SeqCst));
+
+        // 5. Reader disconnecting mid-transfer stops the producer with PeerClosed and no error.
+        let (read_fd, write_fd) = make_unix_pipe();
+        drop(read_fd);
+        let chunks = AtomicUsize::new(0);
+        let (outcome, err) = stream_fd_bounded(
+            write_fd,
+            &cancel,
+            4 * 1024 * 1024,
+            Duration::from_secs(2),
+            |out| {
+                let block = vec![1u8; 64 * 1024];
+                for _ in 0..32 {
+                    chunks.fetch_add(1, Ordering::SeqCst);
+                    out.write_all(&block)?;
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, WriteOutcome::PeerClosed);
+        assert!(err.is_none());
+        assert!(chunks.load(Ordering::SeqCst) <= 2);
+
+        // 6. `ActiveWriter::spawn_stream` delivers `on_result` before closing `fd` (EOF).
+        let (read_fd, write_fd) = make_unix_pipe();
+        let recorded = Arc::new(AtomicBool::new(false));
+        let rec_w = Arc::clone(&recorded);
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = ActiveWriter::spawn_stream(
+            "test-stream-order",
+            write_fd,
+            1024,
+            Duration::from_secs(2),
+            |_| Err(io::Error::other("fail")),
+            move |outcome, _| {
+                assert_eq!(outcome, WriteOutcome::Error);
+                rec_w.store(true, Ordering::Release);
+            },
+            move || {
+                done_tx.send(()).ok();
+            },
+        )
+        .expect("spawn_stream");
+        got.clear();
+        std::fs::File::from(read_fd).read_to_end(&mut got).unwrap();
+        assert!(recorded.load(Ordering::Acquire), "on_result must happen before peer sees EOF");
+        done_rx.recv_timeout(Duration::from_secs(2)).expect("done");
+        writer.join();
+    }
 }

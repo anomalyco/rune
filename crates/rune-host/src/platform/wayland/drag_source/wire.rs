@@ -27,7 +27,6 @@ use rune_transfer::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
 use crate::platform::wayland::drop::watch::WakePool;
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
-use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
 
 #[doc(hidden)] pub type Done = Box<dyn FnOnce(DragOutcome)>;
 
@@ -47,8 +46,8 @@ use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIME
     pending_fds: FxHashMap<FdId, OwnedFd>,
     pending_done: FxHashMap<DragId, Done>,
     sources: FxHashMap<DragId, LiveSource>,
-    writer_done_tx: mpsc::Sender<DragId>,
-    writer_done_rx: mpsc::Receiver<DragId>,
+    writer_done_tx: mpsc::Sender<(DragId, bool)>,
+    writer_done_rx: mpsc::Receiver<(DragId, bool)>,
 }
 
 impl DragSourceWire {
@@ -225,8 +224,14 @@ impl DragSourceWire {
                 Event::Send { drag_id, mime: mime_type, fd_id }
             }
             wl_data_source::Event::DndDropPerformed => Event::DropPerformed { drag_id },
-            wl_data_source::Event::DndFinished => Event::Finished { drag_id },
-            wl_data_source::Event::Cancelled => Event::Cancelled { drag_id },
+            wl_data_source::Event::DndFinished => {
+                self.pump_writers(wakers, needs_flush);
+                Event::Finished { drag_id }
+            }
+            wl_data_source::Event::Cancelled => {
+                self.pump_writers(wakers, needs_flush);
+                Event::Cancelled { drag_id }
+            }
             _ => return,
         };
         let effects = machine::step(&mut self.state, ev);
@@ -238,13 +243,18 @@ impl DragSourceWire {
     /// Reaps finished background pipe-writer threads and updates writer slot accounting.
     #[doc(hidden)] pub fn pump_writers(&mut self, wakers: &WakePool, needs_flush: &mut bool) {
         for _ in 0..64 {
-            let Ok(drag_id) = self.writer_done_rx.try_recv() else {
+            let Ok((drag_id, failed)) = self.writer_done_rx.try_recv() else {
                 break;
             };
             if let Some(live) = self.sources.get_mut(&drag_id) {
                 ActiveWriter::reap_done(&mut live.writers);
             }
-            let effects = machine::step(&mut self.state, Event::WriterFinished { drag_id });
+            let ev = if failed {
+                Event::WriterFailed { drag_id }
+            } else {
+                Event::WriterFinished { drag_id }
+            };
+            let effects = machine::step(&mut self.state, ev);
             for effect in effects {
                 self.apply_effect(effect, wakers, needs_flush);
             }
@@ -326,16 +336,13 @@ impl DragSourceWire {
                 let Some(fd) = self.pending_fds.remove(&fd_id) else { return };
                 let done_tx = self.writer_done_tx.clone();
                 let wake_pool = wakers.clone();
-                if let Some(writer) = ActiveWriter::spawn_lazy(
+                if let Some(writer) = payload.spawn_writer(
                     "rune-wayland-drag-write",
                     fd,
-                    move || payload.resolve(),
-                    MAX_PIPE_WRITE_BYTES,
-                    PIPE_WRITE_TIMEOUT,
-                    move || {
-                        done_tx.send(drag_id).ok();
-                        wake_pool.wake();
+                    move |failed| {
+                        done_tx.send((drag_id, failed)).ok();
                     },
+                    move || wake_pool.wake(),
                 ) {
                     if let Some(live) = self.sources.get_mut(&drag_id) {
                         live.writers.push(writer);
@@ -343,7 +350,7 @@ impl DragSourceWire {
                         writer.cancel_and_join();
                     }
                 } else {
-                    self.writer_done_tx.send(drag_id).ok();
+                    self.writer_done_tx.send((drag_id, true)).ok();
                     wakers.wake();
                 }
             }
