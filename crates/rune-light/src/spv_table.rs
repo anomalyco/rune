@@ -5,18 +5,18 @@ use rune_gpu::BuiltinSpvEntry;
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[rustfmt::skip]
-pub(crate) const ARCHIVE_BLAKE3: &str = "417ebc304eaa35835ca1a52691bb0cd744684f456569cd6c7ae539a3f6d8372a";
+pub(crate) const ARCHIVE_BLAKE3: &str = "aad8684f8660c41bab059a0c360c7918bf53455e78bca0030c98c0c168e54e41";
 
 #[rustfmt::skip]
 pub(crate) const ENTRIES: &[BuiltinSpvEntry] = &[
     BuiltinSpvEntry { key: "024ac8dadbab3aceaa9fc3c19f1405d5", word_offset: 0, word_len: 968 },
-    BuiltinSpvEntry { key: "033c147546d751f6db9efa814f4c755c", word_offset: 968, word_len: 1649 },
-    BuiltinSpvEntry { key: "0f428f512e416e4a4635c3405c300523", word_offset: 2617, word_len: 7220 },
-    BuiltinSpvEntry { key: "3ab974194b17bd526668d8bb09063bd8", word_offset: 9837, word_len: 3368 },
-    BuiltinSpvEntry { key: "3c11764904f94c8daa1487e8eb15b17e", word_offset: 13205, word_len: 2502 },
-    BuiltinSpvEntry { key: "417ffae6de63d5f48c2f5bb8dbf315dd", word_offset: 15707, word_len: 2044 },
-    BuiltinSpvEntry { key: "84a5bd15876f3622e1ab8c771a14cc54", word_offset: 17751, word_len: 3111 },
-    BuiltinSpvEntry { key: "a1bbe4fc6cd4bb5b1a55321dd8c03708", word_offset: 20862, word_len: 6042 },
-    BuiltinSpvEntry { key: "a4814ea844719999d35071c24deaee05", word_offset: 26904, word_len: 4114 },
-    BuiltinSpvEntry { key: "a79f2aa3613217c54a561ec695126f24", word_offset: 31018, word_len: 4023 },
+    BuiltinSpvEntry { key: "0ee2024a7fd0f861cb13776b5f31ea2b", word_offset: 968, word_len: 3145 },
+    BuiltinSpvEntry { key: "0f428f512e416e4a4635c3405c300523", word_offset: 4113, word_len: 7220 },
+    BuiltinSpvEntry { key: "2639c8288c095e787cb4daf6f6710620", word_offset: 11333, word_len: 4613 },
+    BuiltinSpvEntry { key: "2a76833849fe75a4a421bab3306675c4", word_offset: 15946, word_len: 5109 },
+    BuiltinSpvEntry { key: "b9bfd3125bbaaa43563a9cc3bb826ca5", word_offset: 21055, word_len: 4857 },
+    BuiltinSpvEntry { key: "c7d961b2525c28f5d96aa4ea7cfc8a61", word_offset: 25912, word_len: 7124 },
+    BuiltinSpvEntry { key: "d9ea7ebc137ac304da62c03e42fed7b0", word_offset: 33036, word_len: 4378 },
+    BuiltinSpvEntry { key: "e1b60eb42396098b48e4d0a7d4ae285c", word_offset: 37414, word_len: 5200 },
+    BuiltinSpvEntry { key: "fa75415db7779444541435e01bd72298", word_offset: 42614, word_len: 2758 },
 ];
