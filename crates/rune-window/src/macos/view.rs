@@ -754,7 +754,7 @@ impl RuneView {
         self.queue_event(WindowEvent::KeyboardInput {
             device_id: DEVICE_ID,
             event: key_event,
-            is_synthetic: false,
+            is_synthetic: false, time: event_time(&event),
         });
     }
 

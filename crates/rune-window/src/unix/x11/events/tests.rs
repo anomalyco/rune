@@ -782,6 +782,20 @@ fn xim_replayed_key_preserves_event_modifier_state_after_xkb_clears() {
     composing.insert(WIN);
     dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_V, true, 0x15, |w, ev| evs.push((w, ev)));
     assert!(evs.is_empty());
+
+    // `stamp_key_time` records non-zero X11 timestamps, skips `CurrentTime` (0), and leaves
+    // bracketing `ModifiersChanged` events untouched.
+    composing.remove(&WIN);
+    for (raw, expected) in [(42_u32, Some(std::time::Duration::from_millis(42))), (0_u32, None)] {
+        evs.clear();
+        dispatch_xim_replayed_key(
+            &mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, true, SHIFT,
+            |w, ev| evs.push((w, super::input::stamp_key_time(ev, raw))),
+        );
+        assert!(evs.iter().any(|(_, ev)| matches!(ev, WindowEvent::ModifiersChanged(_))));
+        assert!(evs.iter().any(|(_, ev)| matches!(ev, WindowEvent::KeyboardInput { time, .. } if *time == expected)));
+        dispatch_xim_replayed_key(&mut xkb, &mut pressed, &composing, Some(WIN), true, WIN, KC_A, false, 0, |_, _| {});
+    }
 }
 
 #[test]

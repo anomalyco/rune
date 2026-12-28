@@ -232,7 +232,15 @@ pub enum WindowEvent {
     /// Window gained (`true`) or lost (`false`) keyboard focus.
     Focused(bool),
     /// Keyboard key pressed or released.
-    KeyboardInput { device_id: DeviceId, event: KeyEvent, is_synthetic: bool },
+    KeyboardInput {
+        device_id: DeviceId,
+        event: KeyEvent,
+        is_synthetic: bool,
+        /// Timestamp from the platform's event clock (macOS seconds since boot, 32-bit wrapping
+        /// milliseconds on Wayland/X11/Windows, `DOMHighResTimeStamp` since time origin on web),
+        /// or `None` for client-generated repeats and synthetic events without a system timestamp.
+        time: Option<Duration>,
+    },
     /// Active keyboard modifiers changed.
     ModifiersChanged(Modifiers),
     /// IME composition state or committed text changed.

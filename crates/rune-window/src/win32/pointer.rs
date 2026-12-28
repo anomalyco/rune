@@ -607,7 +607,7 @@ unsafe fn emit_button_up(window: HWND, lparam: LPARAM, userdata: &WindowData, bu
 
 /// Returns the 32-bit wrapping millisecond timestamp of the last message retrieved on this thread.
 #[inline]
-fn message_time() -> Option<Duration> {
+pub(super) fn message_time() -> Option<Duration> {
     // SAFETY: `GetMessageTime` reads the current thread's last-message timestamp with no preconditions.
     let raw = unsafe { GetMessageTime() };
     Some(Duration::from_millis(u64::from(raw as u32)))

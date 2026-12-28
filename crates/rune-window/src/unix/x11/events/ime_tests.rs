@@ -57,7 +57,7 @@ fn defers_spot_while_filtered_key_is_in_flight_then_flushes_on_replay() {
 
     // KeyRelease replay does not satisfy a pending KeyPress.
     gate.on_drained_event(
-        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 38, pressed: false, state: 0 },
+        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 38, pressed: false, state: 0, time: 0 },
         true,
         t1,
     );
@@ -65,7 +65,7 @@ fn defers_spot_while_filtered_key_is_in_flight_then_flushes_on_replay() {
 
     // First KeyPress replay leaves the second still in flight.
     gate.on_drained_event(
-        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 38, pressed: true, state: 0 },
+        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 38, pressed: true, state: 0, time: 0 },
         true,
         t1,
     );
@@ -73,7 +73,7 @@ fn defers_spot_while_filtered_key_is_in_flight_then_flushes_on_replay() {
 
     // Second KeyPress replay returns to Idle and flushes immediately.
     gate.on_drained_event(
-        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 39, pressed: true, state: 0 },
+        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 39, pressed: true, state: 0, time: 0 },
         true,
         t1,
     );
@@ -198,7 +198,7 @@ fn keeps_spot_deferred_when_next_key_is_forwarded_before_commit_and_end() {
 
     // Once `c` is replayed (or starts composing), the gate settles cleanly.
     gate.on_drained_event(
-        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 54, pressed: true, state: 0 },
+        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 54, pressed: true, state: 0, time: 0 },
         true,
         t_reply + Duration::from_millis(1),
     );
@@ -234,7 +234,7 @@ fn expires_silently_swallowed_key_and_commit_without_end() {
     gate.on_filtered_key_press(WIN, t1);
     gate.queue_spot(WIN, 12, 34);
     gate.on_drained_event(
-        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 38, pressed: true, state: 0 },
+        &XimDrainedEvent::ReplayedKey { window: WIN, keycode: 38, pressed: true, state: 0, time: 0 },
         true,
         t1 + Duration::from_millis(1),
     );

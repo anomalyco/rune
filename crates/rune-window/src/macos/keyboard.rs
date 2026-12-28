@@ -414,7 +414,13 @@ pub(crate) fn flags_changed_key_events(
 ) -> SmallBuf<WindowEvent, 2> {
     let Some(scancode) = ns_event.key_code() else { return SmallBuf::new() };
     let mut phys = phys_mod_state.get();
-    let events = flags_changed_for_scancode(scancode, current, &mut phys);
+    let mut events = flags_changed_for_scancode(scancode, current, &mut phys);
+    let time = super::gestures::event_time(ns_event);
+    for ev in events.iter_mut() {
+        if let WindowEvent::KeyboardInput { time: slot, .. } = ev {
+            *slot = time;
+        }
+    }
     phys_mod_state.set(phys);
     events
 }
@@ -458,6 +464,7 @@ fn flags_changed_for_scancode(
                 device_id: super::DEVICE_ID,
                 event: ev,
                 is_synthetic: false,
+                time: None,
             });
         }
         if (phys_mod & PhysicalModifiers::RIGHT) != 0
@@ -469,6 +476,7 @@ fn flags_changed_for_scancode(
                 device_id: super::DEVICE_ID,
                 event: base,
                 is_synthetic: false,
+                time: None,
             });
         }
         phys_mod = 0;
@@ -487,6 +495,7 @@ fn flags_changed_for_scancode(
             device_id: super::DEVICE_ID,
             event: base,
             is_synthetic: false,
+            time: None,
         });
     }
     phys_mod_state.set(&logical_key, phys_mod);

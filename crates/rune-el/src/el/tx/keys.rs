@@ -174,7 +174,7 @@ impl Tx {
 
     /// When the input this handler runs for arrived, to measure input-to-photon latency
     /// against [`FrameEncoded`](crate::FrameEncoded): on macOS the timestamp of the `NSEvent`
-    /// AppKit dispatched it in, elsewhere when the window took it from winit. Input that piles
+    /// AppKit dispatched it in, on Linux/BSD the Wayland/X11 stamp when on `CLOCK_MONOTONIC`, else receipt time. Input that piles
     /// up between frames keeps each event's own time; `--window-script` stamps each replayed user
     /// input step with its scheduled wall-clock instant (`first_frame + t`) so burst gaps stay
     /// accurate even across slow frames. `None` in handlers no input caused (timers, polls,

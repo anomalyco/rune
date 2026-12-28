@@ -51,7 +51,7 @@ use super::hooks::{self, RecurseDepthGuard, WindowHooks};
 use super::ime::{ImeContext, handle_ime_composition};
 use super::keyboard::KeyEventBuilder;
 use super::keyboard::layout::LayoutCache;
-use super::pointer::handle_pointer_message;
+use super::pointer::{handle_pointer_message, message_time};
 use super::raw_input;
 use super::state::{ImeState, MouseProperties, WindowFlags, WindowState};
 use super::window::InitData;
@@ -280,6 +280,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                         device_id: DEVICE_ID,
                         event: ev.event,
                         is_synthetic: ev.is_synthetic,
+                        time: (!ev.is_synthetic).then(message_time).flatten(),
                     },
                 );
             }

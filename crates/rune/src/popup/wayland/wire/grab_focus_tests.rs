@@ -62,6 +62,7 @@ fn winit_key_event(code: KeyCode, pressed: bool, repeat: bool) -> WindowEvent {
             key_without_modifiers: WinitKey::Unidentified(NativeKey::Unidentified),
         },
         is_synthetic: false,
+        time: None,
     }
 }
 

@@ -569,6 +569,7 @@ impl RuneView {
                         device_id: DEVICE_ID,
                         event: key_event,
                         is_synthetic: false,
+                        time: super::gestures::event_time(&event),
                     },
                     KeyEventMetadata {
                         key_commands,
@@ -590,6 +591,7 @@ impl RuneView {
                     device_id: DEVICE_ID,
                     event: key_event,
                     is_synthetic: false,
+                    time: super::gestures::event_time(&event),
                 },
                 KeyEventMetadata {
                     key_commands,
@@ -609,6 +611,7 @@ impl RuneView {
                 device_id: DEVICE_ID,
                 event: create_key_event(&event, false, false),
                 is_synthetic: false,
+                time: super::gestures::event_time(&event),
             });
         }
     }
