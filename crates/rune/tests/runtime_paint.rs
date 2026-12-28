@@ -86,6 +86,8 @@ pub mod runtime {
             mod frame_perf_tests;
             #[path = "paint/build/outline_parity_tests.rs"]
             mod outline_parity_tests;
+            #[path = "paint/build/spatial_scroll_chunk_tests.rs"]
+            mod spatial_scroll_chunk_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod drag_preview {
