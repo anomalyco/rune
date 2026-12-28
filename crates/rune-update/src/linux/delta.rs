@@ -427,49 +427,58 @@ pub(super) fn stage_appimage_attempt(
             let mut file = stage_vdir
                 .create_new_file(&payload_cname, 0o600)
                 .map_err(|e| UpdateError::io(format!("could not create staged AppImage: {e}")))?;
-            let resp = transport
-                .get(&engine.download_request(&payload.url))
-                .map_err(|e| UpdateError::io(format!("AppImage download failed: {e}")))?;
-            engine.check_cancelled(cancel_gen)?;
-            if resp.status != 200 {
-                return Err(UpdateError::io(format!(
-                    "AppImage download returned HTTP {}",
-                    resp.status
-                )));
-            }
-            let body = engine.wrap_cancellable(resp.body, cancel_gen);
-            let mut reader = VerifiedBodyReader::with_digest(body, payload.size, payload.checksum, engine.digest_provider().as_ref());
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut written: u64 = 0;
-            let mut last_flushed: u64 = 0;
-            loop {
-                let n = match reader.read(&mut buf) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        engine.check_cancelled(cancel_gen)?;
-                        return Err(map_verified_io_err(e));
+            if engine.config().resume_downloads {
+                engine.download_resumable_into(
+                    payload,
+                    updates,
+                    &mut file,
+                    &mut |done, total| report(StageStep::Downloading { delta: false }, done, total),
+                )?;
+            } else {
+                let resp = transport
+                    .get(&engine.download_request(&payload.url))
+                    .map_err(|e| UpdateError::io(format!("AppImage download failed: {e}")))?;
+                engine.check_cancelled(cancel_gen)?;
+                if resp.status != 200 {
+                    return Err(UpdateError::io(format!(
+                        "AppImage download returned HTTP {}",
+                        resp.status
+                    )));
+                }
+                let body = engine.wrap_cancellable(resp.body, cancel_gen);
+                let mut reader = VerifiedBodyReader::with_digest(body, payload.size, payload.checksum, engine.digest_provider().as_ref());
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut written: u64 = 0;
+                let mut last_flushed: u64 = 0;
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            engine.check_cancelled(cancel_gen)?;
+                            return Err(map_verified_io_err(e));
+                        }
+                    };
+                    if n == 0 {
+                        break;
                     }
-                };
-                if n == 0 {
-                    break;
+                    file.write_all(&buf[..n])
+                        .map_err(|e| UpdateError::io(format!("writing staged AppImage failed: {e}")))?;
+                    written = written.saturating_add(n as u64);
+                    report(
+                        StageStep::Downloading { delta: false },
+                        written,
+                        payload.size,
+                    );
+                    if written.saturating_sub(last_flushed) >= SYNC_RANGE_STEP {
+                        appimage::sync_file_range_write(&file, last_flushed, written - last_flushed);
+                        last_flushed = written;
+                    }
                 }
-                file.write_all(&buf[..n])
-                    .map_err(|e| UpdateError::io(format!("writing staged AppImage failed: {e}")))?;
-                written = written.saturating_add(n as u64);
-                report(
-                    StageStep::Downloading { delta: false },
-                    written,
-                    payload.size,
-                );
-                if written.saturating_sub(last_flushed) >= SYNC_RANGE_STEP {
+                engine.check_cancelled(cancel_gen)?;
+                reader.finish().map_err(map_verified_io_err)?;
+                if written > last_flushed {
                     appimage::sync_file_range_write(&file, last_flushed, written - last_flushed);
-                    last_flushed = written;
                 }
-            }
-            engine.check_cancelled(cancel_gen)?;
-            reader.finish().map_err(map_verified_io_err)?;
-            if written > last_flushed {
-                appimage::sync_file_range_write(&file, last_flushed, written - last_flushed);
             }
             file.sync_data()
                 .map_err(|e| UpdateError::io(format!("fdatasync staged AppImage failed: {e}")))?;

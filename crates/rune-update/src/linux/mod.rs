@@ -108,6 +108,7 @@ impl Linux {
         let launched_extracted = env::launched_extracted();
 
         detect::startup_housekeeping(&kind, &updates, &cfg, engine.store().as_ref());
+        engine.set_resume_dir(updates.clone());
 
         Some(Self {
             cfg,
