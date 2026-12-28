@@ -40,6 +40,18 @@ pub(crate) const fn supports_d3d12_resource_binding_tier(
     tier.0 >= D3D12_RESOURCE_BINDING_TIER_2.0
 }
 
+/// Baseline features guaranteed by every DX12 adapter Rune accepts (`D3D_FEATURE_LEVEL_11_0`+).
+///
+/// Direct3D feature level 11_0 mandates all six 16-bit normalized formats (`R16`/`RG16`/`RGBA16`
+/// `UNORM` and `SNORM`), so `TEXTURE_FORMAT_16BIT_NORM` is advertised without creating an
+/// `ID3D12Device` (preserving zero-device [`Dx12Instance::enumerate_adapters`]).
+const BASE_DX12_FEATURES: types::Features = types::Features::DUAL_SOURCE_BLENDING
+    .union(types::Features::TEXTURE_FORMAT_16BIT_NORM)
+    .union(types::Features::TEXTURE_COMPRESSION_BC)
+    .union(types::Features::TIMESTAMP_QUERY)
+    .union(types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    .union(types::Features::IMMEDIATES);
+
 /// Lowest Intel Windows DX12 driver major version allowed to use `ID3D12PipelineLibrary`.
 const MIN_INTEL_DX12_PIPELINE_LIBRARY_MAJOR: u16 = 31;
 
@@ -408,11 +420,7 @@ impl Dx12Adapter {
 
     #[must_use]
     pub fn features(&self) -> types::Features {
-        let mut features = types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-            | types::Features::IMMEDIATES;
+        let mut features = BASE_DX12_FEATURES;
         if !self.is_software
             && supports_d3d12_pipeline_library_driver(
                 self.desc.VendorId,
@@ -533,12 +541,7 @@ impl Dx12Adapter {
             && shader_cache.SupportFlags.contains(D3D12_SHADER_CACHE_SUPPORT_LIBRARY)
             && raw.cast::<ID3D12Device1>().is_ok();
 
-        let mut features = types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-            | types::Features::IMMEDIATES
-            | desc.required_features;
+        let mut features = BASE_DX12_FEATURES | desc.required_features;
         if supports_pipeline_library {
             features |= types::Features::PIPELINE_CACHE;
         } else {
