@@ -15,6 +15,9 @@ mod document;
 mod measure;
 #[cfg(test)]
 mod motion_tests;
+mod optimal;
+#[cfg(test)]
+mod optimal_tests;
 mod plan;
 #[cfg(test)]
 mod plan_tests;
@@ -25,9 +28,8 @@ mod window_tests;
 use measure::Geometry;
 pub(super) use measure::{CodeCellTplCache, auto_layout};
 #[cfg(test)]
-pub(super) use measure::start_at_measure;
-#[cfg(test)]
-pub(super) use measure::widest_first_widths;
+pub(super) use measure::{start_at_measure, widest_first_widths};
+pub use optimal::TableBleed;
 pub use plan::TablePlan;
 pub(super) use window::{WINDOW_TABLE_MIN_ROWS, estimate_table_row_height};
 pub(super) use controls::ActiveTable;
@@ -70,6 +72,10 @@ pub enum TableShrink {
     /// its natural width and leaves the rest to the wider columns, so short columns stay on one
     /// line while prose columns wrap first.
     WidestFirst,
+    /// Discrete breakpoint solver with semantic cell classification, balanced bottom-aligned
+    /// headers, optical seam padding, and sticky first column on horizontal scroll (requires
+    /// [`Markdown::scroll_wide`] and [`MarkdownStyle::text_width`]; falls back to [`Self::WidestFirst`]).
+    Optimal,
 }
 
 /// Default maximum logical body cells (`visible_rows * cols`) materialized eagerly by a
@@ -426,7 +432,7 @@ impl Renderer<'_> {
         } else {
             frame = frame.row_count(t.rows.len() + 1).column_count(n);
         }
-        if !s.table_full_width {
+        if !s.table_full_width && geom.optimal.is_none() {
             frame = frame.max_w(total + 2.0 * inset);
         }
         if let Some(fill) = fill {
@@ -438,8 +444,11 @@ impl Renderer<'_> {
         // Keep horizontal frame/column springs active throughout the entire stream—not only while
         // `t.open` is true—because every `\n`-terminated row and table close sets `t.open = false`
         // right on the commit that widens the table to that finished row.
-        let live_cols = self.has_streaming_motion();
-        if live_cols {
+        let growing = self.has_streaming_motion();
+        let live_cols = geom.live_cols(self);
+        let is_opt = geom.optimal.is_some();
+        let box_motion = |e: El| if is_opt { outer_motion(e, live_cols) } else { col_motion(e, live_cols) };
+        if growing {
             match fixed {
                 Some(_) => {
                     decor = decor.growth_card(0.0, 38.0);
@@ -484,7 +493,7 @@ impl Renderer<'_> {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
                     }
                 }
-                let rows = if live_cols { col_motion(rows, true).growth_card(inset, 0.0) } else { rows };
+                let rows = box_motion(if growing { rows.growth_card(inset, 0.0) } else { rows });
                 if fixed.is_some() {
                     // Keep the raised `bg_base` body card stationary inside `decor` behind the
                     // horizontal scroll viewport—spanning `tbc`'s exact laid-out vertical bounds—so
@@ -497,7 +506,7 @@ impl Renderer<'_> {
                         .radius(body.radius)
                         .fill(body.fill)
                         .a11y_hidden();
-                    let card_bg = if live_cols { col_motion(card_bg, true).growth_card(inset, 0.0) } else { card_bg };
+                    let card_bg = box_motion(if growing { card_bg.growth_card(inset, 0.0) } else if is_opt && !live_cols { card_bg.instant_changes() } else { card_bg });
                     decor = decor.child(body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)));
                     frame = frame.child(rows.clip_in_scroll());
                 } else {
@@ -544,15 +553,18 @@ impl Renderer<'_> {
         }
         if let Some((widths, over)) = geom.fixed {
             let total: f32 = widths.iter().sum();
-            let card = total + 2.0 * inset;
-            let rows_w = if stationary_body { total } else { card };
-            if !s.table_full_width && !defer_outer {
-                decor = decor.max_w(card);
-            }
+            let opt = geom.optimal.as_deref();
+            let card = opt.map_or(total + 2.0 * inset, |o| o.card_w);
+            let rows_w = if stationary_body { total } else { total + 2.0 * inset };
+            let cap_decor = !s.table_full_width || opt.is_some();
+            if cap_decor && !defer_outer { decor = decor.max_w(card); }
             let inner_cap = (center && !defer_outer).then_some(card);
-            let el = self.wide_frame(decor, frame.w(rows_w), over, inner_cap, nudge, viewport_corners, live_cols);
-            let outer_cap = (defer_outer && (center || !s.table_full_width)).then_some(card);
-            return TableRender { el, cap: outer_cap, center: defer_outer && center, nudge, overflows: over };
+            let unmirror = geom.dir.is_some();
+            let sticky = opt.is_some_and(|o| o.sticky_first);
+            let outer_live = live_cols && !opt.is_some_and(|o| o.snap_mount);
+            let el = self.wide_frame(decor, frame.w(rows_w), over, inner_cap, nudge, unmirror, viewport_corners, live_cols, outer_live, growing, is_opt, sticky);
+            let outer_cap = (defer_outer && (center || cap_decor)).then_some(card);
+            return TableRender { el, cap: outer_cap, center: defer_outer && center, nudge, unmirror, overflows: over, live_cols: outer_live };
         }
         let card = total + 2.0 * inset;
         let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
@@ -564,30 +576,28 @@ impl Renderer<'_> {
             }
             let cap = prose_cap.or_else(|| (!s.table_full_width).then_some(card));
             let el = table_root_motion(viewport, live_cols).child(col_motion(frame, live_cols));
-            return TableRender { el, cap, center: prose_cap.is_some(), nudge: 0.0, overflows: false };
+            return TableRender { el, cap, center: prose_cap.is_some(), nudge: 0.0, unmirror: false, overflows: false, live_cols };
         }
-        TableRender { el: table_root_motion(frame, live_cols), cap: prose_cap, center: prose_cap.is_some(), nudge: 0.0, overflows: false }
+        TableRender { el: table_root_motion(frame, live_cols), cap: prose_cap, center: prose_cap.is_some(), nudge: 0.0, unmirror: false, overflows: false, live_cols }
     }
 
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
     /// a floating overlay scroll bar over its bottom edge that adds zero layout height.
-    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, nudge: f32, corners: [f32; 4], live_cols: bool) -> El {
+    #[allow(clippy::too_many_arguments)]
+    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, nudge: f32, unmirror: bool, corners: [f32; 4], live_cols: bool, outer_live: bool, growing: bool, is_opt: bool, sticky: bool) -> El {
         let decor = match cap {
-            Some(cap) => controls::centre_nudged(decor.max_w(cap), nudge),
+            Some(cap) => controls::centre_nudged(decor.max_w(cap), nudge, unmirror),
             None => decor,
         };
         let mut viewport = col().key("scroll").w_full().scroll_x();
         viewport = if corners == [0.0; 4] { viewport.clip_soft(0.0) } else { viewport.clip_corners(corners) };
-        if live_cols {
-            viewport = viewport.growth_card(0.0, 38.0);
-        }
-        if self.s.table_fade > 0.0 {
-            viewport = viewport.scroll_edge_fade(self.s.table_fade);
-        }
-        let viewport = col_motion(viewport, live_cols).child(col_motion(rows, live_cols));
+        if growing { viewport = viewport.growth_card(0.0, 38.0); }
+        viewport = optimal::apply_scroll_fade(viewport, self.s.table_fade, sticky);
+        let mv = |e: El| if is_opt { outer_motion(e, live_cols) } else { col_motion(e, live_cols) };
+        let viewport = mv(viewport).child(mv(rows));
         // The surrounding growth track drives the stationary frame's bottom.
         // Only the scrolling contents and their clips should chase line breaks.
-        let decor = if live_cols { outer_motion(decor, true).instant_entrances() } else { decor };
+        let decor = if live_cols { outer_motion(decor, outer_live).instant_entrances() } else { decor };
         // Keep the `scroll-scroll-area` wrapper in place whenever a scroll bar is configured so
         // crossing `over` (`false -> true`) mid-stream preserves every descendant's key path,
         // active column springs, reveal tracks and text selection without mounting a bar on fitting
@@ -615,16 +625,16 @@ impl Renderer<'_> {
     ) -> El {
         let empty = Inline::default();
         let (cols, widths, total) = (&geom.cols, geom.widths(), geom.total);
-        let live_cols = self.has_streaming_motion();
-        let mut r = col_motion(row().role("row").w_full(), live_cols);
+        let live_cols = geom.live_cols(self);
+        let is_head = cell_role == "columnheader";
+        let is_opt = geom.optimal.is_some();
+        let row_mv = |e: El| if is_opt { outer_motion(e, live_cols) } else { col_motion(e, live_cols) };
+        let mut r = row_mv(row().role("row").w_full());
         let table_dir = geom.dir;
-        let widest_first = widths.is_none() && !self.scroll_wide && self.s.table_shrink == TableShrink::WidestFirst;
+        let widest_first = widths.is_none() && !self.scroll_wide && self.s.table_shrink != TableShrink::Proportional;
         let full = self.s.table_full_width && total > 0.0;
         let with_col_rule = |e: El, c: Option<Color>| match c {
-            Some(c) => e.child(col_motion(
-                el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden(),
-                live_cols,
-            )),
+            Some(c) => e.child(row_mv(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden())),
             None => e,
         };
         let col_count = cols.natural.len().min(cols.min.len());
@@ -663,15 +673,10 @@ impl Renderer<'_> {
                 && self.emoji.is_none()
                 && inl.text.is_ascii()
             {
-                let mut cell_text = text(inl.text.clone()).wrap().font(font).color(color).align(align).wrap_greedy().word_break(self.word_break);
-                if self.wrap_anywhere {
-                    cell_text = cell_text.wrap_anywhere();
-                }
-                let content = col_motion(
-                    super::bidi::apply_inline_bidi_with(self.with_reveal(cell_text).w_full(), dir, runs),
-                    live_cols,
-                );
-                let content = if live_cols && col_align == Align::Start && align == Align::Start {
+                let cell_text = text(inl.text.clone()).wrap().font(font).color(color).align(align).word_break(self.word_break);
+                let cell_text = optimal::apply_cell_text(cell_text, geom, self.s, inl, &[], font, j, is_head, live_cols, self.wrap_anywhere);
+                let content = row_mv(super::bidi::apply_inline_bidi_with(self.with_reveal(cell_text).w_full(), dir, runs));
+                let content = if live_cols && !is_opt && col_align == Align::Start && align == Align::Start {
                     content.glide_wrap()
                 } else {
                     content
@@ -692,17 +697,15 @@ impl Renderer<'_> {
                     highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
                 }
                 // Only plain start-aligned labels can move independently of line boxes.
-                let glide = live_cols && col_align == Align::Start && align == Align::Start
+                let glide = live_cols && !is_opt && col_align == Align::Start && align == Align::Start
                     && resolved.spans.is_empty() && resolved.links.is_empty() && images.is_empty()
                     && shortcuts.is_empty() && decor.is_none() && highlights.is_empty();
-                let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy().word_break(self.word_break);
+                let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).word_break(self.word_break);
                 if !span_styles.is_empty() {
                     cell_text = cell_text.span_styles(span_styles);
                 }
-                if self.wrap_anywhere {
-                    cell_text = cell_text.wrap_anywhere();
-                }
                 let cell_text = render::apply_inline_code_hyphens(cell_text, self.s.inline_code_keep_hyphens, &resolved, &shortcuts);
+                let cell_text = optimal::apply_cell_text(cell_text, geom, self.s, &resolved, &shortcuts, font, j, is_head, live_cols, self.wrap_anywhere);
                 let cell_text = links::apply_link_pills(cell_text, &link_pills);
                 let content = self.with_shortcuts(
                     self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),
@@ -715,7 +718,7 @@ impl Renderer<'_> {
                 let content = self.with_inline_decorations(content, decor);
                 let content = self.with_reveal(content).w_full();
                 let content = super::bidi::apply_inline_bidi_with(content, dir, runs);
-                let content = col_motion(content, live_cols);
+                let content = row_mv(content);
                 let content = if glide { content.glide_wrap() } else { content };
                 self.select_inline_resolved(
                     content,
@@ -742,9 +745,10 @@ impl Renderer<'_> {
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
-            let cell = col_motion(cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0), live_cols)
-                .child(child);
-            let cell = if cell_role == "columnheader" { self.wrap_table_header_cell(cell, j, inl) } else { cell };
+            let (pl, pr) = optimal::cell_pads(geom, j, self.pad_left(j, pad_x), pad_x);
+            let cell = optimal::apply_cell_box(cell.pl(pl).pr(pr).py(pad_y).clip_soft(0.0), geom, self.s, j, is_head);
+            let cell = row_mv(cell).child(child);
+            let cell = if is_head { self.wrap_table_header_cell(cell, j, inl) } else { cell };
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;

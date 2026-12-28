@@ -113,7 +113,7 @@ pub use renderers::{
     uninstall_math_renderer,
 };
 pub use style::{DEFAULT_DIAGRAM_MAX_ITEMS, DiagramPaint, ListMarker, MAX_DIAGRAM_ITEMS, MarkdownStyle};
-pub use table::{Table, TablePlan, TableShrink};
+pub use table::{Table, TableBleed, TablePlan, TableShrink};
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
 pub use transform::{InputEdit, InputTransform, parse_with_transform};

@@ -273,6 +273,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         table_row_hover,
         hover_motion,
         table_shrink,
+        table_bleed,
         table_head_fill,
         table_head_text,
         table_head_rule,
@@ -420,6 +421,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
     ]);
     list_marker_shapes.hash(state);
     table_shrink.hash(state);
+    table_bleed.hash(state);
     shell.hash(state);
     syntax.hash(state);
     state.write_usize(std::ptr::from_ref(*check).addr());
@@ -652,6 +654,8 @@ mod tests {
         assert_invalidates(&base, base_true, "table_rules", |s| s.table_rules(c1));
         assert_invalidates(&base, base_true, "table_full_width", |s| s.table_full_width(true));
         assert_invalidates(&base, base_true, "table_hang_text", |s| s.table_hang_text(true));
+        assert_invalidates(&base, base_true, "table_bleed", |s| s.table_bleed(crate::markdown::TableBleed::EndFirst));
+        assert_invalidates(&base, base_true, "table_shrink_optimal", |s| s.table_shrink(crate::markdown::TableShrink::Optimal));
         assert_invalidates(&base, base_true, "table_header_weight", |s| s.table_header_weight(500.0));
         assert_invalidates(&base, base_true, "table_body", |s| s.table_body(c1, 4.0, &[]));
         assert_invalidates(&base, base_true, "table_margin", |s| s.table_margin(2.0, 4.0));

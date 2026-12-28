@@ -37,37 +37,42 @@ pub(super) struct TableRender {
     pub(super) cap: Option<f32>,
     pub(super) center: bool,
     pub(super) nudge: f32,
+    pub(super) unmirror: bool,
     pub(super) overflows: bool,
+    pub(super) live_cols: bool,
 }
 
 impl TableRender {
     #[inline]
     pub(super) fn finish(self) -> El {
-        apply_outer(self.el, self.cap, self.center, self.nudge)
+        apply_outer(self.el, self.cap, self.center, self.nudge, self.unmirror)
     }
 }
 
 #[inline]
-fn apply_outer(el: El, cap: Option<f32>, center: bool, nudge: f32) -> El {
+fn apply_outer(el: El, cap: Option<f32>, center: bool, nudge: f32, unmirror: bool) -> El {
     let el = match cap {
         Some(cap) => el.max_w(cap),
         None => el,
     };
-    if center { centre_nudged(el, nudge) } else { el }
+    if center { centre_nudged(el, nudge, unmirror) } else { el }
 }
 
 /// Centres `el` in its column, then moves it `nudge` points to the right (left when negative). A
-/// one-sided margin of twice the nudge shifts the centred box by the nudge.
+/// one-sided margin of twice the nudge shifts the centred box by the nudge. When `unmirror` is
+/// `true` (the table has an explicit direction already baked into `nudge`), keeps the margin
+/// physical inside an RTL parent so it is not double-mirrored; neutral tables keep parent mirroring.
 #[inline]
-pub(super) fn centre_nudged(el: El, nudge: f32) -> El {
+pub(super) fn centre_nudged(el: El, nudge: f32, unmirror: bool) -> El {
     let el = el.self_center();
-    if nudge > 0.01 {
+    let el = if nudge > 0.01 {
         el.ml(2.0 * nudge)
     } else if nudge < -0.01 {
         el.mr(-2.0 * nudge)
     } else {
-        el
-    }
+        return el;
+    };
+    if unmirror { el.unmirrored() } else { el }
 }
 
 struct ActiveGuard<'a> {
@@ -233,7 +238,7 @@ impl Renderer<'_> {
             overflows: out.overflows,
             has_highlight,
         };
-        apply_outer(frame_fn(out.el, &tf), out.cap, out.center, out.nudge)
+        super::outer_motion(apply_outer(frame_fn(out.el, &tf), out.cap, out.center, out.nudge, out.unmirror), out.live_cols)
     }
 
     #[inline]
