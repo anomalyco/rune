@@ -101,6 +101,11 @@ impl<R> ChunkedReader<R> {
         self.state == State::Done
     }
 
+    /// Returns a mutable reference to the underlying reader.
+    pub(crate) fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
     /// Consumes the adapter and returns the underlying reader.
     pub fn into_inner(self) -> R {
         self.inner

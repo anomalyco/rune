@@ -85,6 +85,12 @@ mod channel_switch_tests;
     feature = "sha",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
+mod idle_timeout_tests;
+#[cfg(all(
+    feature = "in-app",
+    feature = "sha",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
 mod resume_download_tests;
 #[cfg(all(
     feature = "in-app",

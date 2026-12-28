@@ -323,8 +323,13 @@ impl UpdateEngine {
         HttpRequest {
             url: url.to_owned(),
             headers: vec![("User-Agent".to_owned(), self.config.effective_user_agent())],
-            timeout: Some(self.config.effective_download_timeout()),
+            timeout: self.config.effective_download_total_timeout(),
         }
+    }
+
+    pub(crate) fn send_download(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.transport
+            .get_with_idle_timeout(req, self.config.download_idle_timeout)
     }
 
     /// Returns the installation's persisted rollout bucket (`0..100`), deriving and persisting a

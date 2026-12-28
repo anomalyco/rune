@@ -165,7 +165,7 @@ impl DeadlineStream {
     fn effective_timeout(&self, override_dur: Option<Duration>) -> io::Result<Option<Duration>> {
         match self.deadline.remaining() {
             Remaining::Expired => Err(timeout_io_error("request timeout")),
-            Remaining::None => Ok(override_dur),
+            Remaining::None => Ok(override_dur.map(|d| d.max(MIN_SOCKET_TIMEOUT))),
             Remaining::Left(rem) => {
                 let clamped = rem.max(MIN_SOCKET_TIMEOUT);
                 let chosen = match override_dur {
@@ -406,6 +406,26 @@ impl BodyReader {
     pub(crate) fn until_eof(stream: PrefixedStream<Box<dyn IoStream>>) -> Self {
         Self {
             inner: BodyInner::UntilEof(stream),
+        }
+    }
+
+    /// Sets a per-read idle timeout on the underlying stream (`None` clears it).
+    ///
+    /// Each read that yields bytes resets the timer. Any active global request deadline still
+    /// applies as an upper bound.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        if timeout == Some(Duration::ZERO) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot set a zero read timeout",
+            ));
+        }
+        match &mut self.inner {
+            BodyInner::Empty => Ok(()),
+            BodyInner::Fixed { stream, .. } | BodyInner::UntilEof(stream) => {
+                stream.set_read_timeout(timeout)
+            }
+            BodyInner::Chunked(reader) => reader.get_mut().set_read_timeout(timeout),
         }
     }
 }

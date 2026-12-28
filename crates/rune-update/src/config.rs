@@ -74,8 +74,14 @@ pub struct UpdaterConfig {
     pub user_agent: Option<String>,
     /// Optional timeout for manifest HTTP checks (defaults to [`DEFAULT_MANIFEST_TIMEOUT`]).
     pub manifest_timeout: Option<Duration>,
-    /// Optional timeout for payload/delta downloads (defaults to [`DEFAULT_DOWNLOAD_TIMEOUT`]).
+    /// Optional total timeout for payload/delta downloads. Defaults to
+    /// [`DEFAULT_DOWNLOAD_TIMEOUT`] when [`Self::download_idle_timeout`] is `None`, or no total
+    /// limit when [`Self::download_idle_timeout`] is set.
     pub download_timeout: Option<Duration>,
+    /// Optional per-read idle timeout for payload and delta downloads. When set, a download fails
+    /// if no bytes arrive for this duration (reset whenever bytes are received), and leaving
+    /// [`Self::download_timeout`] as `None` disables the total-transfer deadline.
+    pub download_idle_timeout: Option<Duration>,
     /// Whether interrupted full-payload downloads are persisted as `.part` files and resumed on
     /// subsequent attempts via HTTP `Range` and `If-Range` (defaults to `false`, keeping the
     /// zero-temp-file streaming path).
@@ -116,6 +122,7 @@ impl UpdaterConfig {
             user_agent: None,
             manifest_timeout: None,
             download_timeout: None,
+            download_idle_timeout: None,
             resume_downloads: false,
             trust: TrustPolicy::default(),
         }
@@ -175,6 +182,15 @@ impl UpdaterConfig {
         self
     }
 
+    /// Sets a per-read idle timeout for payload and delta downloads (reset whenever bytes arrive).
+    ///
+    /// When set and [`Self::download_timeout`] is `None`, no total-transfer deadline is imposed on
+    /// transports implementing [`crate::transport::Transport::get_with_idle_timeout`].
+    pub fn with_download_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.download_idle_timeout = Some(timeout);
+        self
+    }
+
     /// Enables or disables persisting and resuming interrupted full-payload downloads via HTTP
     /// `Range` / `If-Range`.
     pub fn with_resume_downloads(mut self, enabled: bool) -> Self {
@@ -200,6 +216,18 @@ impl UpdaterConfig {
 
     pub fn effective_download_timeout(&self) -> Duration {
         self.download_timeout.unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT)
+    }
+
+    /// Returns the effective total-transfer timeout for payload and delta downloads, or `None`
+    /// when [`Self::download_idle_timeout`] is set without an explicit [`Self::download_timeout`].
+    pub fn effective_download_total_timeout(&self) -> Option<Duration> {
+        if let Some(total) = self.download_timeout {
+            Some(total)
+        } else if self.download_idle_timeout.is_some() {
+            None
+        } else {
+            Some(DEFAULT_DOWNLOAD_TIMEOUT)
+        }
     }
 
     /// Validates required identity fields and rejects control characters in prefixes or names.
@@ -232,6 +260,11 @@ impl UpdaterConfig {
         {
             return Err(UpdateError::format(
                 "UpdaterConfig.companion_dll is invalid",
+            ));
+        }
+        if self.download_idle_timeout == Some(Duration::ZERO) {
+            return Err(UpdateError::format(
+                "UpdaterConfig.download_idle_timeout must be non-zero",
             ));
         }
         Ok(())

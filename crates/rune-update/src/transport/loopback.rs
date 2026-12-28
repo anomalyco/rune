@@ -80,6 +80,7 @@ impl LoopbackPool {
 struct DeadlineTcp {
     stream: TcpStream,
     deadline: Option<Instant>,
+    read_timeout: Option<Duration>,
     last_read: Option<Option<Duration>>,
     last_write: Option<Option<Duration>>,
 }
@@ -89,6 +90,7 @@ impl DeadlineTcp {
         Self {
             stream,
             deadline,
+            read_timeout: None,
             last_read: None,
             last_write: None,
         }
@@ -96,6 +98,11 @@ impl DeadlineTcp {
 
     fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout.map(|d| d.max(MIN_SOCKET_TIMEOUT));
+        self.last_read = None;
     }
 
     fn into_inner(self) -> TcpStream {
@@ -112,13 +119,21 @@ impl DeadlineTcp {
         }
     }
 
+    fn effective_timeout(&self, is_read: bool) -> io::Result<Option<Duration>> {
+        let rem = self.remaining()?;
+        if is_read && let Some(idle) = self.read_timeout {
+            return Ok(Some(rem.map_or(idle, |r| r.min(idle)).max(MIN_SOCKET_TIMEOUT)));
+        }
+        Ok(rem)
+    }
+
     fn run_io<F>(&mut self, is_read: bool, msg: &'static str, mut op: F) -> io::Result<usize>
     where
         F: FnMut(&mut TcpStream) -> io::Result<usize>,
     {
         let mut early = 0u8;
         loop {
-            let timeout = self.remaining()?;
+            let timeout = self.effective_timeout(is_read)?;
             if is_read {
                 if self.last_read != Some(timeout) {
                     self.stream.set_read_timeout(timeout)?;
@@ -134,7 +149,10 @@ impl DeadlineTcp {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, msg));
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock && timeout.is_some() => {
-                    if self.remaining().is_err() || early >= MAX_EARLY_WOULDBLOCK {
+                    if self.remaining().is_err()
+                        || (is_read && self.read_timeout.is_some())
+                        || early >= MAX_EARLY_WOULDBLOCK
+                    {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, msg));
                     }
                     early += 1;
@@ -488,7 +506,7 @@ fn dial_and_send(
     head_bytes: &[u8],
     connect_deadline: Option<Instant>,
     global_deadline: Option<Instant>,
-    total_timeout: Duration,
+    header_cap: Duration,
 ) -> rune_http::Result<(ParsedHead, Vec<u8>, DeadlineTcp)> {
     let tcp = dial_loopback(addr, connect_deadline)?;
     if let Some(limit) = connect_deadline
@@ -501,10 +519,7 @@ fn dial_and_send(
     {
         return Err(Error::Timeout("request timeout".to_owned()));
     }
-    let header_deadline = earlier(
-        global_deadline,
-        monotonic_now().checked_add(total_timeout.min(DEFAULT_HEADER_TIMEOUT)),
-    );
+    let header_deadline = earlier(global_deadline, monotonic_now().checked_add(header_cap));
     let mut conn = DeadlineTcp::new(tcp, header_deadline);
     let (parsed, seed) = send_on_stream(&mut conn, head_bytes, header_deadline)?;
     Ok((parsed, seed, conn))
@@ -529,24 +544,26 @@ pub(super) fn send(
     pool: &LoopbackPool,
     raw_url: &str,
     headers: &[(String, String)],
-    total_timeout: Duration,
+    total_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
 ) -> Result<HttpResponse, TransportError> {
     let url = Url::parse(raw_url).map_err(map_http_err)?;
     let addr = parse_loopback_addr(url.host(), url.port()).map_err(map_http_err)?;
     let (head_bytes, client_wants_close) = build_head(&url, headers).map_err(map_http_err)?;
     let started = monotonic_now();
-    let global_deadline = started.checked_add(total_timeout);
-    let connect_deadline = started.checked_add(total_timeout.min(DEFAULT_CONNECT_TIMEOUT));
+    let global_deadline = total_timeout.and_then(|t| started.checked_add(t));
+    let connect_cap =
+        total_timeout.map_or(DEFAULT_CONNECT_TIMEOUT, |t| t.min(DEFAULT_CONNECT_TIMEOUT));
+    let header_cap =
+        total_timeout.map_or(DEFAULT_HEADER_TIMEOUT, |t| t.min(DEFAULT_HEADER_TIMEOUT));
+    let connect_deadline = started.checked_add(connect_cap);
     let key = PoolKey {
         host: url.host().to_owned(),
         port: url.port(),
     };
 
     let (parsed, seed, mut stream) = if let Some(reused) = pool.take(&key) {
-        let header_deadline = earlier(
-            global_deadline,
-            monotonic_now().checked_add(total_timeout.min(DEFAULT_HEADER_TIMEOUT)),
-        );
+        let header_deadline = earlier(global_deadline, monotonic_now().checked_add(header_cap));
         let mut conn = DeadlineTcp::new(reused, header_deadline);
         match send_on_stream(&mut conn, &head_bytes, header_deadline) {
             Ok((parsed, seed)) => (parsed, seed, conn),
@@ -557,7 +574,7 @@ pub(super) fn send(
                     &head_bytes,
                     connect_deadline,
                     global_deadline,
-                    total_timeout,
+                    header_cap,
                 )
                 .map_err(map_http_err)?
             }
@@ -569,7 +586,7 @@ pub(super) fn send(
             &head_bytes,
             connect_deadline,
             global_deadline,
-            total_timeout,
+            header_cap,
         )
         .map_err(map_http_err)?
     };
@@ -584,6 +601,7 @@ pub(super) fn send(
     let keep_alive = !client_wants_close && server_keeps_alive(parsed.version, &parsed.headers);
     let recycle = keep_alive.then(|| (pool.clone_handle(), key));
     stream.set_deadline(global_deadline);
+    stream.set_read_timeout(idle_timeout);
 
     let body: Box<dyn Read + Send> = match parsed.framing {
         BodyFraming::None | BodyFraming::ContentLength(0) => {
