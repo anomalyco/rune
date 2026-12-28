@@ -177,6 +177,9 @@ pub fn order_front_initial(
             return;
         }
     }
+    if parent.is_none() && super::handover::apply_incoming_placement(window) {
+        return;
+    }
     super::order_front(window, focus);
 }
 

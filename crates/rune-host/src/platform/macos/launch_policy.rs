@@ -157,6 +157,21 @@ impl LaunchActivation {
         }
     }
 
+    /// Starts an incoming live-handover replacement inactive and with
+    /// `ActivationPolicy::Accessory` so no second Dock icon appears before Frame 1 is drawn.
+    #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub const fn with_handover_incoming(self, incoming: bool) -> Self {
+        if incoming && !self.prohibited_policy {
+            Self {
+                inactive: true,
+                accessory_policy: true,
+                prohibited_policy: false,
+            }
+        } else {
+            self
+        }
+    }
+
     /// Whether the app takes foreground activation at launch (`launch::begin`).
     #[doc(hidden)] pub const fn takes_activation(self) -> bool {
         !self.inactive

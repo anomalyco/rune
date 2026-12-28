@@ -116,7 +116,8 @@ impl Host {
             self.options.always_on_top,
             self.native_handle.resolve_click_through(self.options.click_through),
             self.transient.has_parent(),
-        );
+        ) || (!self.macos_window.nonactivating_panel
+            && crate::platform::macos::handover::has_pending_placement());
         #[cfg(not(target_os = "macos"))]
         let defer_show = false;
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

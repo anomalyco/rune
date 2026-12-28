@@ -520,6 +520,24 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         self.guard(event_loop, |this| {
+            if rune_core::handover::is_input_frozen()
+                && !matches!(
+                    event,
+                    WindowEvent::ActivationTokenDone { .. }
+                        | WindowEvent::Resized(_)
+                        | WindowEvent::Moved(_)
+                        | WindowEvent::Destroyed
+                        | WindowEvent::Focused(_)
+                        | WindowEvent::CaptureLost
+                        | WindowEvent::ScaleFactorChanged { .. }
+                        | WindowEvent::ScreenChanged
+                        | WindowEvent::ThemeChanged(_)
+                        | WindowEvent::Occluded(_)
+                        | WindowEvent::RedrawRequested
+                )
+            {
+                return;
+            }
             let _handling = crate::quit::handling();
             // Coalesce consecutive pure-hover `CursorMoved` events per turn; drags/hooks stay raw.
             if let WindowEvent::CursorMoved { position, .. } = &event

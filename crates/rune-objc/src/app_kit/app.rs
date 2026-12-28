@@ -12,7 +12,10 @@ use super::enums::{NSApplicationActivationPolicy, NSRequestUserAttentionType};
 use super::flags::NSApplicationPresentationOptions;
 #[cfg(feature = "foundation")]
 use super::flags::NSEventMask;
-use super::sys::{NSAppearance, NSApplication, NSDockTile, NSEvent, NSImage, NSMenu, NSWindow};
+use super::sys::{
+    NSAppearance, NSApplication, NSDockTile, NSEvent, NSImage, NSMenu, NSRunningApplication,
+    NSWindow,
+};
 
 impl NSApplication {
     /// Returns (and initializes if needed) the shared `NSApplication` singleton.
@@ -123,6 +126,24 @@ impl NSApplication {
                     obj,
                     yieldActivationToApplicationWithBundleIdentifier: bundle_identifier.as_objc_ptr()
                 ];
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cooperatively yields activation to `application` using
+    /// `-[NSApplication yieldActivationToApplication:]` (macOS 14+).
+    /// Returns `true` when the selector is available and was invoked.
+    #[inline]
+    pub fn yield_activation_to_application(&self, application: &NSRunningApplication) -> bool {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSApplication` and `application` is a valid `NSRunningApplication`.
+        if unsafe { responds_to(obj, sel!(yieldActivationToApplication:)) } {
+            // SAFETY: Verified above that `obj` responds to `yieldActivationToApplication:`.
+            unsafe {
+                let (): () = msg_send![obj, yieldActivationToApplication: application.as_objc_ptr()];
             }
             true
         } else {

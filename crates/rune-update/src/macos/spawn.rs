@@ -23,6 +23,8 @@ pub use super::siblings::{terminate_and_reap, terminate_stale_siblings};
 const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
 /// Inherited readiness pipe write fd inside the replacement app (`RUNE_UPDATE_READY_FD=3`).
 pub const READY_CHILD_FD: libc::c_int = 3;
+/// Inherited live-handover socketpair fd inside the replacement app (`RUNE_UPDATE_HANDOVER_FD=4`).
+pub const HANDOVER_CHILD_FD: libc::c_int = 4;
 
 /// Custom fault site firing before `posix_spawn` in [`spawn_direct`].
 pub const FAULT_MAC_POSIX_SPAWN_ERROR: &str = "mac_posix_spawn_error";
@@ -173,8 +175,8 @@ fn create_ready_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
             return Err(io::Error::last_os_error());
         }
     }
-    let read_fd = relocate_away_from_ready_fd(read_fd)?;
-    let write_fd = relocate_away_from_ready_fd(write_fd)?;
+    let read_fd = relocate_away_from_reserved_fds(read_fd)?;
+    let write_fd = relocate_away_from_reserved_fds(write_fd)?;
     // SAFETY: `read_fd` is an open pipe descriptor; `O_NONBLOCK` ensures `kqueue` drain never blocks.
     let ok = unsafe {
         let flags = libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL);
@@ -186,13 +188,14 @@ fn create_ready_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read_fd, write_fd))
 }
 
-fn relocate_away_from_ready_fd(fd: OwnedFd) -> io::Result<OwnedFd> {
-    if fd.as_raw_fd() != READY_CHILD_FD {
+pub(super) fn relocate_away_from_reserved_fds(fd: OwnedFd) -> io::Result<OwnedFd> {
+    if fd.as_raw_fd() != READY_CHILD_FD && fd.as_raw_fd() != HANDOVER_CHILD_FD {
         return Ok(fd);
     }
-    // SAFETY: duplicates `fd` onto `>= READY_CHILD_FD + 1` with `FD_CLOEXEC` so `adddup2`
+    // SAFETY: duplicates `fd` onto `>= HANDOVER_CHILD_FD + 1` with `FD_CLOEXEC` so `adddup2`
     // always runs with `oldfd != newfd`.
-    let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, READY_CHILD_FD + 1) };
+    let duped =
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, HANDOVER_CHILD_FD + 1) };
     if duped < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -201,7 +204,14 @@ fn relocate_away_from_ready_fd(fd: OwnedFd) -> io::Result<OwnedFd> {
 }
 
 fn is_handoff_env_key(key: &str, legacy_prefix: Option<&str>) -> bool {
-    const SUFFIXES: &[&str] = &["READY_FD", "WAIT_FD", "PREV_PID", "WARMED", "STDERR_PIPE"];
+    const SUFFIXES: &[&str] = &[
+        "READY_FD",
+        "WAIT_FD",
+        "PREV_PID",
+        "WARMED",
+        "STDERR_PIPE",
+        "HANDOVER_FD",
+    ];
     if matches!(
         key,
         "RUNE_RELAUNCH_AFTER"
@@ -337,7 +347,7 @@ fn configure_attr() -> io::Result<SpawnAttr> {
     Ok(attr)
 }
 
-fn configure_actions(write_fd: RawFd) -> io::Result<SpawnActions> {
+fn configure_actions(write_fd: RawFd, handover_fd: Option<RawFd>) -> io::Result<SpawnActions> {
     let mut actions = SpawnActions::new()?;
     // SAFETY: `actions.0` is initialized; static C paths and live `write_fd != READY_CHILD_FD`.
     unsafe {
@@ -370,6 +380,12 @@ fn configure_actions(write_fd: RawFd) -> io::Result<SpawnActions> {
                 return Err(io::Error::from_raw_os_error(rc));
             }
         }
+        if let Some(hfd) = handover_fd {
+            let rc = libc::posix_spawn_file_actions_adddup2(&mut actions.0, hfd, HANDOVER_CHILD_FD);
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+        }
     }
     Ok(actions)
 }
@@ -395,6 +411,15 @@ fn check_spawn_fault() -> Option<String> {
 
 /// Spawns `dest/<exe_rel>` directly via `posix_spawn` and prepares its `kqueue` readiness monitor.
 pub fn spawn_direct(plan: &SpawnPlan<'_>) -> Result<(SpawnedChild, ReadyPipe), SpawnError> {
+    spawn_direct_with_handover(plan, None)
+}
+
+/// Like [`spawn_direct`], optionally passing `handover_fd` as [`HANDOVER_CHILD_FD`] and setting
+/// `RUNE_UPDATE_HANDOVER_FD`.
+pub(super) fn spawn_direct_with_handover(
+    plan: &SpawnPlan<'_>,
+    handover_fd: Option<RawFd>,
+) -> Result<(SpawnedChild, ReadyPipe), SpawnError> {
     if let Some(err) = check_spawn_fault() {
         return Err(SpawnError::from(format!(
             "injected posix_spawn fault: {err}"
@@ -415,14 +440,22 @@ pub fn spawn_direct(plan: &SpawnPlan<'_>) -> Result<(SpawnedChild, ReadyPipe), S
     let mut argv_ptrs: Vec<*mut libc::c_char> =
         argv_storage.iter().map(|s| s.as_ptr().cast_mut()).collect();
     argv_ptrs.push(std::ptr::null_mut());
-    let envp_storage = build_envp(plan);
+    let mut envp_storage = build_envp(plan);
+    if handover_fd.is_some()
+        && let Ok(c) = CString::new(format!(
+            "{}={HANDOVER_CHILD_FD}",
+            rune_core::handover::HANDOVER_FD_ENV
+        ))
+    {
+        envp_storage.push(c);
+    }
     let mut envp_ptrs: Vec<*mut libc::c_char> =
         envp_storage.iter().map(|s| s.as_ptr().cast_mut()).collect();
     envp_ptrs.push(std::ptr::null_mut());
 
     let (read_fd, write_fd) = create_ready_pipe().map_err(|e| format!("ready pipe failed: {e}"))?;
     let attr = configure_attr().map_err(|e| format!("posix_spawnattr failed: {e}"))?;
-    let actions = configure_actions(write_fd.as_raw_fd())
+    let actions = configure_actions(write_fd.as_raw_fd(), handover_fd)
         .map_err(|e| format!("posix_spawn_file_actions failed: {e}"))?;
 
     let mut child_pid: libc::pid_t = 0;

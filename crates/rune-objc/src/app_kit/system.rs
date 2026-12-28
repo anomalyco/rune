@@ -9,8 +9,9 @@ use crate::foundation::{NSArray, NSNotificationCenter, NSURL};
 #[cfg(feature = "foundation")]
 use crate::macros::opt_ptr;
 use crate::retained::Retained;
-use crate::runtime::{AnyObject, BOOL, from_objc_bool, objc_bool};
-use crate::{class, msg_send};
+use crate::macros::responds_to;
+use crate::runtime::{AnyObject, BOOL, NSUInteger, from_objc_bool, objc_bool};
+use crate::{class, msg_send, sel};
 
 use super::enums::{
     NSApplicationActivationPolicy, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
@@ -109,6 +110,40 @@ impl NSRunningApplication {
     pub fn activation_policy(&self) -> NSApplicationActivationPolicy {
         // SAFETY: `self` is a valid `NSRunningApplication`.
         unsafe { msg_send![self.as_objc_ptr(), activationPolicy] }
+    }
+
+    /// Requests activation using `-[NSRunningApplication activateWithOptions:]`.
+    #[inline]
+    pub fn activate_with_options(&self, options: NSUInteger) -> bool {
+        // SAFETY: `self` is a valid `NSRunningApplication`.
+        let ok: BOOL = unsafe { msg_send![self.as_objc_ptr(), activateWithOptions: options] };
+        from_objc_bool(ok)
+    }
+
+    /// Cooperatively activates this application using `application`'s yielded activation via
+    /// `-[NSRunningApplication activateFromApplication:options:]` (macOS 14+), falling back to
+    /// [`Self::activate_with_options`] on older macOS releases.
+    #[inline]
+    pub fn activate_from_application(
+        &self,
+        application: &NSRunningApplication,
+        options: NSUInteger,
+    ) -> bool {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` and `application` are valid `NSRunningApplication` instances.
+        if unsafe { responds_to(obj, sel!(activateFromApplication:options:)) } {
+            // SAFETY: Verified above that `obj` responds to `activateFromApplication:options:`.
+            let ok: BOOL = unsafe {
+                msg_send![
+                    obj,
+                    activateFromApplication: application.as_objc_ptr(),
+                    options: options
+                ]
+            };
+            from_objc_bool(ok)
+        } else {
+            self.activate_with_options(options)
+        }
     }
 }
 

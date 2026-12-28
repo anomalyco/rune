@@ -64,6 +64,19 @@ pub trait Platform: Send + Sync + 'static {
         self.install()
     }
 
+    /// Performs a live, window-preserving handover install (`RestartStyle::Handover`) using the
+    /// opaque app-versioned `state` captured by `UpdateHooks::on_handover_save`.
+    ///
+    /// Backends that do not support live handover (or when the current window state is ineligible)
+    /// fall back to [`Self::install_with_click_epoch_us`].
+    fn install_handover(
+        &self,
+        _state: &[u8],
+        click_epoch_us: Option<u64>,
+    ) -> Result<(), String> {
+        self.install_with_click_epoch_us(click_epoch_us)
+    }
+
     fn relaunches(&self) -> bool {
         false
     }
