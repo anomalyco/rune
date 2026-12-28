@@ -127,6 +127,7 @@ impl LineCacheKey {
             && spec.cold.a11y_replacements.is_empty()
             && spec.cold.links.is_empty()
             && !super::lang::has_span_lang(&spec.cold.span_styles)
+            && (spec.redacted || !super::lang::has_marked_highlight(&spec.cold.highlights))
         {
             0
         } else {
@@ -146,6 +147,7 @@ impl LineCacheKey {
                 }
             }
             for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } }
+            if !spec.redacted { super::lang::hash_marked_highlights(&spec.cold.highlights, &mut h); }
             h.finish()
         };
         Self {
@@ -508,7 +510,10 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     (&t.cold.a11y_replacements, &t.cold.source_a11y_replacements).hash(&mut h);
     t.cold.blocks.hash(&mut h);
     t.cold.soft_breaks.hash(&mut h);
-    if !t.redacted { for s in &t.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } } }
+    if !t.redacted {
+        for s in &t.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } }
+        super::lang::hash_marked_highlights(&t.cold.highlights, &mut h);
+    }
     for p in &t.cold.pills {
         if let Some(b) = p.bare.as_deref() {
             (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h);

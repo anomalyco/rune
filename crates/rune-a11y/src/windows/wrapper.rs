@@ -91,9 +91,8 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn localized_control_type(&mut self) -> Option<StrWrapper<'_>> {
-        self.node
-            .role_description()
-            .map(|s| StrWrapper::new(s, self.string_buffer))
+        let desc = self.node.role_description().or_else(|| (self.node.role() == Role::Mark).then_some("highlight"));
+        desc.map(|s| StrWrapper::new(s, self.string_buffer))
     }
 
     pub(crate) fn aria_role(&mut self) -> Option<StrWrapper<'_>> {
@@ -131,6 +130,7 @@ impl NodeWrapper<'_> {
             Role::ListItem => Some("listitem"),
             Role::Log => Some("log"),
             Role::Main => Some("main"),
+            Role::Mark => Some("mark"),
             Role::Menu => Some("menu"),
             Role::MenuBar => Some("menubar"),
             Role::MenuItem => Some("menuitem"),

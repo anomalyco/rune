@@ -100,19 +100,23 @@ struct LongStyleSpan<'a> {
     start: usize,
     end: usize,
     is_spelling_error: bool,
+    is_highlighted: bool,
     language: Option<&'a str>,
 }
 
 fn attributed_text_part_with_lang(
     text: &str,
     is_spelling_error: bool,
+    is_highlighted: bool,
     language: Option<&str>,
 ) -> Retained<NSAttributedString> {
     let ns_text = NSString::from_str(text);
-    if !is_spelling_error && language.is_none() {
+    if !is_spelling_error && !is_highlighted && language.is_none() {
         return NSAttributedString::from_nsstring(&ns_text);
     }
-    let capacity = usize::from(is_spelling_error) * 2 + usize::from(language.is_some());
+    let capacity = usize::from(is_spelling_error) * 2
+        + usize::from(is_highlighted)
+        + usize::from(language.is_some());
     let attrs = NSMutableDictionary::with_capacity(capacity);
     if is_spelling_error {
         let yes = NSNumber::new_bool(true);
@@ -124,6 +128,14 @@ fn attributed_text_part_with_lang(
                 NSAccessibilityMarkedMisspelledTextAttribute,
             );
             attrs.set_object_for_key(yes.as_any_object(), NSAccessibilityMisspelledTextAttribute);
+        }
+    }
+    if is_highlighted {
+        let yes = NSNumber::new_bool(true);
+        // SAFETY: `ns_string!("AXHighlight")` is a process-lifetime non-null `NSString *` key
+        // conforming to `NSCopying`, and `yes` is a live `NSNumber` boolean.
+        unsafe {
+            attrs.set_object_for_key(yes.as_any_object(), ns_string!("AXHighlight"));
         }
     }
     if let Some(tag) = language {
@@ -143,12 +155,13 @@ fn attributed_text_part(
     node: &NodeRef<'_>,
     text: &str,
     is_spelling_error: bool,
+    is_highlighted: bool,
 ) -> Retained<NSAttributedString> {
-    attributed_text_part_with_lang(text, is_spelling_error, node.language())
+    attributed_text_part_with_lang(text, is_spelling_error, is_highlighted, node.language())
 }
 
-/// Merged contiguous UTF-8 byte spans of drawn segments whose spelling or resolved language
-/// differs from the field's default `(false, field_lang)`.
+/// Merged contiguous UTF-8 byte spans of drawn segments whose spelling, highlight, or resolved
+/// language differs from the field's default `(false, false, field_lang)`.
 fn long_style_spans<'a>(
     drawn: &[DrawnLine<'a>],
     field_lang: Option<&'a str>,
@@ -159,13 +172,15 @@ fn long_style_spans<'a>(
             continue;
         }
         let is_spelling_error = d.node.data().is_spelling_error();
+        let is_highlighted = d.node.data().is_highlighted();
         let language = d.node.language();
-        if !is_spelling_error && language == field_lang {
+        if !is_spelling_error && !is_highlighted && language == field_lang {
             continue;
         }
         if let Some(last) = out.last_mut()
             && last.end == d.start
             && last.is_spelling_error == is_spelling_error
+            && last.is_highlighted == is_highlighted
             && last.language == language
         {
             last.end = d.end;
@@ -174,6 +189,7 @@ fn long_style_spans<'a>(
                 start: d.start,
                 end: d.end,
                 is_spelling_error,
+                is_highlighted,
                 language,
             });
         }
@@ -422,7 +438,7 @@ impl PlatformNode {
                         continue;
                     }
                     if cursor < ov_start {
-                        let part = attributed_text_part(node, text.slice(cursor, ov_start), false);
+                        let part = attributed_text_part(node, text.slice(cursor, ov_start), false, false);
                         // SAFETY: `result` and `part` are valid attributed strings.
                         unsafe {
                             let (): () =
@@ -432,6 +448,7 @@ impl PlatformNode {
                     let part = attributed_text_part_with_lang(
                         text.slice(ov_start, ov_end),
                         span.is_spelling_error,
+                        span.is_highlighted,
                         span.language,
                     );
                     // SAFETY: `result` and `part` are valid attributed strings.
@@ -441,7 +458,7 @@ impl PlatformNode {
                     cursor = ov_end;
                 }
                 if cursor < b {
-                    let part = attributed_text_part(node, text.slice(cursor, b), false);
+                    let part = attributed_text_part(node, text.slice(cursor, b), false, false);
                     // SAFETY: `result` and `part` are valid attributed strings.
                     unsafe {
                         let (): () = msg_send![&result, appendAttributedString: part.as_ptr()];
@@ -467,6 +484,7 @@ impl PlatformNode {
                         run_node,
                         slice,
                         run_node.data().is_spelling_error(),
+                        run_node.is_marked_text(),
                     );
                     // SAFETY: `result` and `part` are valid attributed strings.
                     unsafe {
@@ -577,6 +595,7 @@ impl PlatformNode {
                 let mut run_end = end.to_global_utf16_index();
                 let cur = pos.to_global_utf16_index();
                 let want_spelling = pos.inner_node().data().is_spelling_error();
+                let want_highlighted = pos.inner_node().is_marked_text();
                 let want_lang = pos.inner_node().language();
                 let mut at = run_start;
                 let mut past_cur = false;
@@ -584,6 +603,7 @@ impl PlatformNode {
                     let len = slice.encode_utf16().count();
                     let next = at + len;
                     let matches = run_node.data().is_spelling_error() == want_spelling
+                        && run_node.is_marked_text() == want_highlighted
                         && run_node.language() == want_lang;
                     if !past_cur {
                         if next <= cur {
@@ -730,3 +750,6 @@ mod tests;
 #[cfg(test)]
 #[path = "../text_edit_tests.rs"]
 mod edit_tests;
+#[cfg(test)]
+#[path = "../mark_tests.rs"]
+mod mark_tests;

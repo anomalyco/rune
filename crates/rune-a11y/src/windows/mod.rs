@@ -54,4 +54,6 @@ mod embedded_move_tests;
 #[cfg(test)]
 mod embedded_tests;
 #[cfg(test)]
+mod mark_tests;
+#[cfg(test)]
 mod text_tests;

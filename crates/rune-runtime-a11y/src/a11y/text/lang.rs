@@ -17,7 +17,18 @@ use crate::text::{Language, SpanStyle};
     span_styles.iter().any(|s| s.start() < s.end() && s.span_lang().is_some())
 }
 
-#[doc(hidden)] pub use crate::el::flatten_lang_ranges;
+#[doc(hidden)] pub use crate::el::{flatten_lang_ranges, flatten_mark_ranges, has_marked_highlight};
+
+/// Hashes non-empty semantic `mark` highlight ranges into `h` for a11y cache invalidation.
+#[inline]
+pub(crate) fn hash_marked_highlights(highlights: &[crate::text::TextHighlight], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    for hl in highlights {
+        if hl.mark && hl.start < hl.end {
+            (hl.start, hl.end).hash(h);
+        }
+    }
+}
 
 /// Returns sorted, disjoint `(start, end, link_index)` byte ranges for default inline `Role::Link`
 /// spans whose spoken text comes from the text run itself (`label.is_none()`, `role` is `"link"`
@@ -123,6 +134,53 @@ struct RangeSeg {
     let set_key = |l: &mut Line, lang: Option<Language>| l.lang = lang;
     let keys = SliceRangeKeys { ranges, set_key: &set_key };
     split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
+}
+
+/// Splits laid-out accessibility [`Line`] runs on marked [`TextHighlight`](crate::text::TextHighlight)
+/// boundaries while staying within `max_runs`.
+#[doc(hidden)] pub fn split_lines_for_marks(
+    content: Option<&str>,
+    lines: Vec<Line>,
+    highlights: &[crate::text::TextHighlight],
+    max_runs: usize,
+    rtl_from_right: bool,
+) -> Vec<Line> {
+    let ranges = flatten_mark_ranges(highlights);
+    split_lines_for_mark_ranges(content, lines, &ranges, max_runs, rtl_from_right)
+}
+
+/// Splits laid-out accessibility [`Line`] runs on pre-flattened, disjoint `(start, end)` mark
+/// ranges while staying within `max_runs`.
+#[doc(hidden)] pub fn split_lines_for_mark_ranges(
+    content: Option<&str>,
+    lines: Vec<Line>,
+    ranges: &[(usize, usize)],
+    max_runs: usize,
+    rtl_from_right: bool,
+) -> Vec<Line> {
+    if ranges.is_empty() {
+        return lines;
+    }
+    let keyed: Vec<(usize, usize, ())> = ranges.iter().map(|&(a, b)| (a, b, ())).collect();
+    let set_key = |l: &mut Line, m: Option<()>| l.highlighted = m.is_some();
+    let keys = SliceRangeKeys { ranges: &keyed, set_key: &set_key };
+    split_lines_by_ranges(content, lines, &keys, max_runs, rtl_from_right)
+}
+
+/// Applies both `span_lang` and semantic `mark` highlight splits for a non-secure `spec`.
+pub(super) fn split_lines_for_spec_attrs(
+    content: Option<&str>,
+    mut lines: Vec<Line>,
+    spec: &TextSpec,
+    max_runs: usize,
+) -> Vec<Line> {
+    if has_span_lang(&spec.cold.span_styles) {
+        lines = split_lines_for_lang(content, lines, &spec.cold.span_styles, max_runs, true);
+    }
+    if !spec.redacted && has_marked_highlight(&spec.cold.highlights) {
+        lines = split_lines_for_marks(content, lines, &spec.cold.highlights, max_runs, true);
+    }
+    lines
 }
 
 /// Splits laid-out accessibility [`Line`] runs on pre-flattened, disjoint
@@ -310,6 +368,7 @@ fn split_lines_by_ranges(
                 rtl: line.rtl,
                 continues_line: seg_idx > 0 || line.continues_line,
                 spelling_error: line.spelling_error,
+                highlighted: line.highlighted,
                 lang: line.lang,
             };
             keys.apply(&mut seg_line, seg.range_idx);
@@ -335,6 +394,7 @@ fn split_lines_by_ranges(
                      l_rtl: bool,
                      l_continues: bool,
                      l_spelling: bool,
+                     l_highlighted: bool,
                      l_lang: Option<Language>,
                      l_start: usize,
                      l_end: usize,
@@ -368,6 +428,9 @@ fn split_lines_by_ranges(
         if l_spelling {
             run.set_is_spelling_error();
         }
+        if l_highlighted {
+            run.set_is_highlighted();
+        }
         if let Some(lang) = l_lang {
             run.set_language(lang.as_str());
         }
@@ -379,11 +442,11 @@ fn split_lines_by_ranges(
             while let Some((k, l)) = iter.next() {
                 let next_continues = iter.peek().is_some_and(|(_, next)| next.continues_line);
                 let Line {
-                    range, text, rect, lengths, positions, widths, word_starts, rtl, continues_line, spelling_error, lang, ..
+                    range, text, rect, lengths, positions, widths, word_starts, rtl, continues_line, spelling_error, highlighted, lang, ..
                 } = l;
                 let val = text.as_deref().unwrap_or_else(|| content.get(range.clone()).unwrap_or_default());
                 build(
-                    k, next_continues, rect, rtl, continues_line, spelling_error, lang,
+                    k, next_continues, rect, rtl, continues_line, spelling_error, highlighted, lang,
                     range.start, range.end, val, positions, lengths, widths, word_starts,
                 );
             }
@@ -393,7 +456,7 @@ fn split_lines_by_ranges(
                 let next_continues = arc.get(k + 1).is_some_and(|next| next.continues_line);
                 let val = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());
                 build(
-                    k, next_continues, l.rect, l.rtl, l.continues_line, l.spelling_error, l.lang,
+                    k, next_continues, l.rect, l.rtl, l.continues_line, l.spelling_error, l.highlighted, l.lang,
                     l.range.start, l.range.end, val, l.positions.clone(), l.lengths.clone(),
                     l.widths.clone(), l.word_starts.clone(),
                 );

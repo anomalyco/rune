@@ -157,6 +157,7 @@ impl DeferredTextPayload {
                      l_rtl: bool,
                      l_continues: bool,
                      l_spelling: bool,
+                     l_highlighted: bool,
                      l_lang: Option<crate::text::Language>,
                      val: &str,
                      mut positions: Vec<f32>,
@@ -191,6 +192,9 @@ impl DeferredTextPayload {
             if l_spelling {
                 run.set_is_spelling_error();
             }
+            if l_highlighted {
+                run.set_is_highlighted();
+            }
             if let Some(lang) = l_lang {
                 run.set_language(lang.as_str());
             }
@@ -212,6 +216,7 @@ impl DeferredTextPayload {
                         rtl,
                         continues_line,
                         spelling_error,
+                        highlighted,
                         lang,
                         ..
                     } = l;
@@ -225,6 +230,7 @@ impl DeferredTextPayload {
                         rtl,
                         continues_line,
                         spelling_error,
+                        highlighted,
                         lang,
                         val,
                         positions,
@@ -248,6 +254,7 @@ impl DeferredTextPayload {
                         l.rtl,
                         l.continues_line,
                         l.spelling_error,
+                        l.highlighted,
                         l.lang,
                         val,
                         l.positions.clone(),

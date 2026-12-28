@@ -422,7 +422,7 @@ pub(crate) enum AtspiRole {
     DocumentWeb = 95, Comment = 97, ListBox = 98, Notification = 101, LevelBar = 103,
     BlockQuote = 105, Article = 109, Landmark = 110,
     Log = 111, Timer = 115, Static = 116, DescriptionList = 121,
-    DescriptionTerm = 122, DescriptionValue = 123,
+    DescriptionTerm = 122, DescriptionValue = 123, Mark = 127,
 }
 
 impl DbusEncode for AtspiRole {

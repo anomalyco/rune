@@ -82,15 +82,16 @@ impl FindHighlightColors {
         }
     }
 
-    /// Builds a paint-only [`TextHighlight`] over UTF-8 byte `range` using either the standard
-    /// (`current == false`) or active (`current == true`) match paint.
+    /// Builds a [`TextHighlight`] over UTF-8 byte `range` using either the standard
+    /// (`current == false`) or active (`current == true`) match paint, with
+    /// [`TextHighlight::mark`] enabled so assistive technologies announce the matched range.
     pub fn highlight(&self, range: Range<usize>, current: bool) -> TextHighlight {
         let (bg, fg, ring) = if current {
             (self.current_bg, self.current_fg, self.current_ring)
         } else {
             (self.bg, self.fg, self.ring)
         };
-        apply_highlight_paint(TextHighlight::new(range, bg), fg, ring)
+        apply_highlight_paint(TextHighlight::new(range, bg).mark(true), fg, ring)
     }
 
     /// Builds a standard (inactive) match [`TextHighlight`] over UTF-8 byte `range`.
@@ -111,7 +112,7 @@ impl Kit {
         FindHighlightColors::from_kit(self)
     }
 
-    /// Builds a paint-only [`TextHighlight`] over UTF-8 byte `range` styled with this kit's
+    /// Builds a marked [`TextHighlight`] over UTF-8 byte `range` styled with this kit's
     /// standard (`current == false`) or active (`current == true`) find-match colours.
     pub fn find_highlight(&self, range: Range<usize>, current: bool) -> TextHighlight {
         self.find_highlight_colors().highlight(range, current)

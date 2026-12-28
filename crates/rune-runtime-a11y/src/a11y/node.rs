@@ -313,6 +313,7 @@ fn role_with_text(
             for s in &t.cold.span_styles {
                 if let Some(lang) = s.span_lang() { (s.start(), s.end(), lang).hash(&mut h); }
             }
+            if !t.redacted { for hl in &t.cold.highlights { if hl.mark && hl.start < hl.end { (hl.start, hl.end).hash(&mut h); } } }
         }
     }
     // A text's lines come from its layout and where it scrolled; a long field's drawn lines
@@ -701,7 +702,7 @@ fn role_with_text(
     if !secure
         && n.role() != "list-marker"
         && !view.a11y_expand_static_text_runs()
-        && text_spec.is_some_and(|t| t.selectable)
+        && text_spec.is_some_and(|t| t.selectable || (!t.redacted && crate::el::has_marked_highlight(&t.cold.highlights)))
     {
         node.set_text_runs_suppressed();
     }

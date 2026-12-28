@@ -20,7 +20,8 @@ use rune_win32::Win32::{
 use rune_win32::core::{BOOL, BSTR};
 
 use crate::long_text::{
-    Text, Unit, bounding_boxes, drawn_state, is_visual_line_end, long_text, spelling_in_range,
+    Text, Unit, bounding_boxes, drawn_state, highlight_in_range, is_visual_line_end, long_text,
+    spelling_in_range,
 };
 use crate::text::{TextRange as Range, TextRangePropertyValue, WeakPosition};
 use crate::{
@@ -339,11 +340,11 @@ impl PlatformRange {
                     }
                     UIA_AnnotationTypesAttributeId => {
                         let state = drawn_state(&node, text);
-                        let value = match spelling_in_range(&state.lines, text.len(), start, end) {
-                            None => TextRangePropertyValue::Mixed,
-                            Some(is_err) => TextRangePropertyValue::Single(
-                                is_err.then_some(AnnotationTypes(AnnotationType_SpellingError)),
-                            ),
+                        let err = spelling_in_range(&state.lines, text.len(), start, end);
+                        let hl = highlight_in_range(&state.lines, text.len(), start, end);
+                        let value = match (err, hl) {
+                            (Some(is_err), Some(is_hl)) => TextRangePropertyValue::Single(annotation_types(is_err, is_hl)),
+                            _ => TextRangePropertyValue::Mixed,
                         };
                         Variant::from(value)
                     }
@@ -354,6 +355,10 @@ impl PlatformRange {
         }
         self.read(|range| attribute_value_for_range(&range, id))
     }
+}
+
+fn annotation_types(is_err: bool, is_hl: bool) -> Option<AnnotationTypes> {
+    AnnotationTypes::from_pair(is_err.then_some(AnnotationType_SpellingError), is_hl.then_some(AnnotationType_Highlighted))
 }
 
 pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
@@ -375,10 +380,10 @@ pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE
                     value.into()
                 }
                 UIA_AnnotationTypesAttributeId => {
-                    let mut found: Option<bool> = None;
+                    let mut found: Option<(bool, bool)> = None;
                     let mixed = range
                         .traverse_text(|node, _| {
-                            let cur = node.data().is_spelling_error();
+                            let cur = (node.data().is_spelling_error(), node.is_marked_text());
                             match found {
                                 Some(prev) if prev != cur => Some(()),
                                 None => { found = Some(cur); None }
@@ -389,12 +394,10 @@ pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE
                     let value = if mixed {
                         TextRangePropertyValue::Mixed
                     } else {
-                        let is_err = found.unwrap_or_else(|| {
-                            range.start().inner_node().data().is_spelling_error()
+                        let (is_err, is_hl) = found.unwrap_or_else(|| {
+                            (range.start().inner_node().data().is_spelling_error(), range.start().inner_node().is_marked_text())
                         });
-                        TextRangePropertyValue::Single(
-                            is_err.then_some(AnnotationTypes(AnnotationType_SpellingError)),
-                        )
+                        TextRangePropertyValue::Single(annotation_types(is_err, is_hl))
                     };
                     Variant::from(value)
                 }

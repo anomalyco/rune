@@ -121,6 +121,7 @@ impl NodeWrapper<'_> {
             Role::ListMarker => AtspiRole::Static,
             Role::Log => AtspiRole::Log,
             Role::Main => AtspiRole::Landmark,
+            Role::Mark => AtspiRole::Mark,
             Role::Menu => AtspiRole::Menu,
             Role::MenuBar => AtspiRole::MenuBar,
             Role::MenuItem | Role::MenuListOption => AtspiRole::MenuItem,
@@ -316,6 +317,9 @@ impl NodeWrapper<'_> {
         }
         if let Some(shortcut) = self.0.keyboard_shortcut() {
             attributes.insert("keyshortcuts", shortcut.to_owned());
+        }
+        if self.0.role() == Role::Mark {
+            attributes.insert("xml-roles", "mark".to_string());
         }
         if self.0.role() == Role::Heading {
             attributes.insert(

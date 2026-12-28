@@ -488,13 +488,28 @@ impl<T: Into<Variant> + fmt::Debug + PartialEq> From<TextRangePropertyValue<T>> 
 }
 
 /// UIA `UIA_AnnotationTypesAttributeId` carries a `SAFEARRAY` of `VT_I4` annotation type IDs
-/// (for example `AnnotationType_SpellingError`).
+/// (for example `AnnotationType_SpellingError` and `AnnotationType_Highlighted`).
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct AnnotationTypes(pub(crate) i32);
+pub(crate) struct AnnotationTypes {
+    ids: [i32; 2],
+    len: u8,
+}
+
+impl AnnotationTypes {
+    pub(crate) fn from_pair(first: Option<i32>, second: Option<i32>) -> Option<Self> {
+        let mut ids = [0i32; 2];
+        let mut len = 0u8;
+        for id in [first, second].into_iter().flatten() {
+            ids[usize::from(len)] = id;
+            len += 1;
+        }
+        (len > 0).then_some(Self { ids, len })
+    }
+}
 
 impl From<AnnotationTypes> for Variant {
     fn from(value: AnnotationTypes) -> Self {
-        let Ok(arr) = SafeArray::from_i32_slice(&[value.0]) else {
+        let Ok(arr) = SafeArray::from_i32_slice(&value.ids[..usize::from(value.len)]) else {
             return Self::empty();
         };
         ComVariant::from_safe_array(arr, VT_I4)

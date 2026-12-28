@@ -62,13 +62,13 @@ fn highlight_constructors_apply_inactive_active_and_custom_paint() {
         let inactive = k.find_highlight(3..9, false);
         assert_eq!(inactive, colors.highlight(3..9, false), "{name}");
         assert_eq!(inactive, colors.match_highlight(3..9), "{name}");
-        assert_eq!(inactive, TextHighlight::new(3..9, colors.bg), "{name}");
+        assert_eq!(inactive, TextHighlight::new(3..9, colors.bg).mark(true), "{name}");
 
         let active = k.find_highlight(12..18, true);
         assert_eq!(active, colors.highlight(12..18, true), "{name}");
         assert_eq!(active, colors.current_highlight(12..18), "{name}");
         let (ring_c, ring_w) = colors.current_ring.unwrap_or((Color::TRANSPARENT, 0.0));
-        assert_eq!(active, TextHighlight::new(12..18, colors.current_bg).ring(ring_c, ring_w), "{name}");
+        assert_eq!(active, TextHighlight::new(12..18, colors.current_bg).mark(true).ring(ring_c, ring_w), "{name}");
         assert_ne!(inactive.bg, active.bg, "{name}: inactive and active bg differ");
         assert_ne!(inactive.ring, active.ring, "{name}: inactive has no ring, active has ring");
     }

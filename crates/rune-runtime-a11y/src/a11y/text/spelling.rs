@@ -353,7 +353,7 @@ struct Segment {
                 } else {
                     true
                 },
-                spelling_error: seg.err, lang: line.lang,
+                spelling_error: seg.err, highlighted: line.highlighted, lang: line.lang,
             });
         }
     }

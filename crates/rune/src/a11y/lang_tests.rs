@@ -122,3 +122,73 @@ fn span_lang_splits_selectable_text_runs_with_language_attribute() {
         .collect();
     assert_eq!(runs, vec![("Hello ", None), ("monde", Some("fr")), (" ok", None)]);
 }
+
+#[test]
+fn mark_role_and_marked_text_highlights_split_runs_and_update_incrementally() {
+    use crate::{Color, TextHighlight};
+
+    fn view(range: &std::ops::Range<usize>, _: &mut Cx<std::ops::Range<usize>>) -> El {
+        col()
+            .size(400.0, 200.0)
+            .child(el().key("mark-box").role("mark").child(text("boxed")))
+            .child(text("leaf").key("mark-leaf").role("mark"))
+            .child(
+                text("Hello world ok")
+                    .key("para")
+                    .text_highlight(TextHighlight::new(range.clone(), Color::WHITE).mark(true))
+                    .text_highlight(TextHighlight::caret(2, Color::WHITE).mark(true)),
+            )
+            .child(
+                text("Paint only")
+                    .key("paint")
+                    .text_highlight(TextHighlight::new(0..5, Color::WHITE)),
+            )
+            .child(
+                text("Secret hit")
+                    .key("sec")
+                    .secure()
+                    .text_highlight(TextHighlight::new(0..6, Color::WHITE).mark(true)),
+            )
+    }
+
+    let mut rt = Runtime::new(6..11, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let json = rt.accessibility_json();
+    assert_eq!(find(&json, "mark-box").unwrap()["role"], "mark");
+    assert_eq!(find(&json, "mark-leaf").unwrap()["role"], "mark");
+
+    rt.a11y_activate("Mark");
+    let mut tree = A11yTree::new(rt.a11y_update().expect("initial a11y tree"), true);
+    let para_runs = |t: &A11yTree| -> Vec<(String, bool)> {
+        find_ref(t.root(), "para")
+            .expect("para node")
+            .children()
+            .filter(|c| c.role() == Role::TextRun)
+            .map(|c| (c.data().value().unwrap_or_default().to_owned(), c.data().is_highlighted()))
+            .collect()
+    };
+    assert_eq!(find_ref(tree.root(), "mark-box").unwrap().role(), Role::Mark);
+    assert_eq!(find_ref(tree.root(), "mark-leaf").unwrap().role(), Role::Mark);
+    assert_eq!(
+        para_runs(&tree),
+        vec![("Hello ".into(), false), ("world".into(), true), (" ok".into(), false)]
+    );
+    assert!(
+        find_ref(tree.root(), "paint").unwrap().children().all(|c| !c.data().is_highlighted()),
+        "paint-only TextHighlight must not mark accessibility runs"
+    );
+    assert!(
+        find_ref(tree.root(), "sec").is_none_or(|n| n.children().all(|c| !c.data().is_highlighted())),
+        "secure text must never expose highlighted runs"
+    );
+
+    rt.update(|s, _| *s = 0..5);
+    rt.frame(1.0 / 60.0);
+    let update = rt.a11y_update().expect("moving marked highlight updates a11y tree");
+    tree.apply_update(update, &mut NoopChangeHandler);
+    assert_eq!(
+        para_runs(&tree),
+        vec![("Hello".into(), true), (" world ok".into(), false)]
+    );
+}

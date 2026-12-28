@@ -819,6 +819,7 @@ mod tests {
             rtl,
             continues_line: false,
             spelling_error: false,
+            highlighted: false,
             lang: None,
         }
     }

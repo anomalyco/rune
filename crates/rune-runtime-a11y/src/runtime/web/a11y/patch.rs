@@ -304,6 +304,7 @@ pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, par
             if let Some(d) = r.description.as_deref() { w.field_str("d", d)?; }
             if let Some(rect) = r.rect { write_rect(w, "r", rect)?; }
             if let Some(lg) = r.lang { w.field_str("lg", lg.as_str())?; }
+            if r.mark { w.field_bool("mk", true)?; }
             if let Some(tw) = r.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
             if let Some(sw) = r.soft_wrap_slack { w.field_f64("sw", json_f32_1(sw))?; }
             if r.sep_before { w.field_u64("sb", 1)?; }

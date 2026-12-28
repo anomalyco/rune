@@ -571,7 +571,7 @@ impl Renderer<'_> {
         let ring = custom.and_then(|c| c.ring).or(def_ring);
         let key = custom.and_then(|c| c.key.clone()).unwrap_or_else(|| Markdown::highlight_key(idx));
         let mut th = crate::tokens::find_highlight::apply_highlight_paint(
-            TextHighlight::new(0..0, bg).key(key),
+            TextHighlight::new(0..0, bg).mark(true).key(key),
             fg,
             ring,
         );

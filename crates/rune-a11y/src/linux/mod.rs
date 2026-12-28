@@ -27,6 +27,8 @@ mod hypertext_tests;
 #[cfg(test)]
 mod long_text_tests;
 #[cfg(test)]
+mod mark_tests;
+#[cfg(test)]
 mod node_tests;
 #[cfg(test)]
 mod shortcut_tests;

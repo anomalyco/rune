@@ -189,6 +189,7 @@ impl<'a> IosWalker<'a> {
                     | Role::Tooltip
                     | Role::Note
                     | Role::Code
+                    | Role::Mark
                     | Role::Blockquote
                     | Role::Cell
                     | Role::GridCell
@@ -209,6 +210,7 @@ impl<'a> IosWalker<'a> {
                     | Role::Tooltip
                     | Role::Note
                     | Role::Code
+                    | Role::Mark
                     | Role::Blockquote
             ) && let Some(v) = node.value().filter(|s| non_blank(s))
             {

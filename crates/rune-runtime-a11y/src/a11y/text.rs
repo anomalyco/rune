@@ -140,7 +140,10 @@ fn in_document_text_scope(view: SemanticView<'_>, i: usize) -> bool {
     n.text_spec().is_some_and(|spec| {
         n.input.is_some()
             || (view.a11y_expand_static_text_runs()
-                && (spec.selectable || (!spec.redacted && in_document_text_scope(view, i))))
+                && (spec.selectable
+                    || (!spec.redacted
+                        && ((!view.node_is_secure(i) && lang::has_marked_highlight(&spec.cold.highlights))
+                            || in_document_text_scope(view, i)))))
     })
 }
 
@@ -475,7 +478,7 @@ fn in_document_text_scope(view: SemanticView<'_>, i: usize) -> bool {
                 word_starts,
                 rtl: false,
                 continues_line: false,
-                spelling_error: false, lang: None,
+                spelling_error: false, highlighted: false, lang: None,
             },
             "",
             &mut row_lines,
@@ -650,9 +653,7 @@ fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layo
             uncopied::strip_lines(&content, spec, &mut lines);
         }
         if !n.is_secure() && !view.node_is_secure(i) {
-            if lang::has_span_lang(&spec.cold.span_styles) {
-                lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
-            }
+            lines = lang::split_lines_for_spec_attrs(Some(&content), lines, spec, LINK_BASE as usize - 2);
             if !spec.redacted && !spec.cold.blocks.iter().any(|b| b.is_heading()) {
                 let wrappable = lang::flatten_wrappable_links(spec);
                 if !wrappable.is_empty() {
@@ -697,8 +698,8 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         if n.input.is_none() && (!spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty()) {
             uncopied::strip_lines(pt.text(), spec, &mut lines);
         }
-        if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
-            lines = lang::split_lines_for_lang(Some(pt.text()), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
+        if !n.is_secure() && !view.node_is_secure(i) {
+            lines = lang::split_lines_for_spec_attrs(Some(pt.text()), lines, spec, LINK_BASE as usize - 2);
         }
         lines = runs::chunk_lines(pt.text(), lines);
         if lines.len() > LINK_BASE as usize - 2 {
@@ -724,8 +725,8 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         if !misspelled.is_empty() {
             lines = crate::runtime::hooks::a11y_split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
         }
-        if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
-            lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
+        if !n.is_secure() && !view.node_is_secure(i) {
+            lines = lang::split_lines_for_spec_attrs(Some(&content), lines, spec, LINK_BASE as usize - 2);
         }
         return Some((content, lines));
     }
@@ -757,8 +758,8 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
             lines = crate::runtime::hooks::a11y_split_lines_for_spelling(&content, lines, &misspelled, LINK_BASE as usize - 2);
         }
     }
-    if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
-        lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
+    if !n.is_secure() && !view.node_is_secure(i) {
+        lines = lang::split_lines_for_spec_attrs(Some(&content), lines, spec, LINK_BASE as usize - 2);
     }
     lines = runs::chunk_lines_with_pills(&content, lines, &spec.cold.pills);
     if lines.len() > (LINK_BASE as usize - 2) {

@@ -189,6 +189,7 @@ fn build_elided_line(
         rtl,
         continues_line: false,
         spelling_error: false,
+        highlighted: false,
         lang: None,
     }
 }
@@ -249,9 +250,7 @@ pub(in crate::a11y::text) fn elided_static_lines<'a>(
     if !spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty() {
         uncopied::strip_lines(content, spec, &mut lines);
     }
-    if lang::has_span_lang(&spec.cold.span_styles) {
-        lines = lang::split_lines_for_lang(Some(content), lines, &spec.cold.span_styles, max_runs, true);
-    }
+    lines = lang::split_lines_for_spec_attrs(Some(content), lines, spec, max_runs);
     if local && !spec.redacted && !spec.cold.blocks.iter().any(|b| b.is_heading()) {
         let wrappable = lang::flatten_wrappable_links(spec);
         if !wrappable.is_empty() {
