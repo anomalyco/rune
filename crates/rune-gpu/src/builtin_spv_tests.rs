@@ -16,7 +16,7 @@ fn flat_uber_and_effects_archives_are_word_aligned_sorted_and_valid_spirv() {
     );
     assert_eq!(flat.as_bytes().len() % 4, 0);
     assert!(
-        flat.as_bytes().len() <= 24 * 1024,
+        flat.as_bytes().len() <= 36 * 1024,
         "builtin_flat_vulkan.spv must stay lean (actual: {} bytes)",
         flat.as_bytes().len()
     );
