@@ -931,3 +931,60 @@ fn roving_type_ahead_usize_max_and_menu_wire_trigger_controls() {
     assert!(find_a11y(&tree, "btn-closed").unwrap().get("controls").is_none());
     assert_eq!(find_a11y(&tree, "btn-open").unwrap()["controls"], rune::rune_json::json!(["act-menu"]));
 }
+
+#[test]
+fn checkbox_press_on_return_default_opt_in_and_disabled_states() {
+    #[derive(Default)]
+    struct App { def_cb: bool, ret_cb: bool, off_cb: bool, mixed: bool, blocked: usize, submits: usize }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().gap(4.0)
+            .child(Checkbox::new(s.def_cb, el().key("cb-def").size(40.0, 20.0)).label("Default").on_toggle(|s: &mut App| s.def_cb = !s.def_cb).build())
+            .child(Checkbox::new(s.ret_cb, el().key("cb-ret").size(40.0, 20.0)).label("Return").indeterminate(s.mixed).press_on_return(true).on_toggle(|s: &mut App| { s.mixed = false; s.ret_cb = !s.ret_cb; }).build())
+            .child(Checkbox::new(s.off_cb, el().key("cb-off").size(40.0, 20.0)).label("Off").press_on_return(true).press_on_return(false).on_toggle(|s: &mut App| s.off_cb = !s.off_cb).build())
+            .child(Checkbox::new(false, el().key("cb-dis").size(40.0, 20.0)).label("Dis").disabled(true).press_on_return(true).on_toggle(|s: &mut App| s.blocked += 1).build())
+            .child(Checkbox::new(false, el().key("cb-aria").size(40.0, 20.0)).label("AriaDis").aria_disabled(true).press_on_return(true).on_toggle(|s: &mut App| s.blocked += 1).build())
+            .child(el().key("submit").size(40.0, 20.0).default_button().on_press(|s: &mut App| s.submits += 1))
+    }
+
+    let mut rt = Runtime::new(App { mixed: true, ..Default::default() }, view, (200.0, 180.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Default Checkbox ignores Enter (routes to default_button) and toggles on Space.
+    rt.update(|_, tx| tx.focus("cb-def", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert!(!rt.state.def_cb && rt.state.submits == 1, "default checkbox must keep Space-only Enter fallthrough");
+    press_text(&mut rt, " ");
+    assert!(rt.state.def_cb);
+
+    // press_on_return(true) activates on Enter (preempting default_button) and Space.
+    rt.update(|_, tx| tx.focus("cb-ret", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert!(rt.state.ret_cb && !rt.state.mixed && rt.state.submits == 1, "press_on_return(true) toggles on Enter");
+    press_text(&mut rt, " ");
+    assert!(!rt.state.ret_cb);
+
+    // press_on_return(false) overrides an earlier true back to Space-only.
+    rt.update(|_, tx| tx.focus("cb-off", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert!(!rt.state.off_cb && rt.state.submits == 2, "press_on_return(false) restores Enter fallthrough");
+    press_text(&mut rt, " ");
+    assert!(rt.state.off_cb);
+
+    // Hard disabled ignores focus and activation even with press_on_return(true).
+    rt.update(|_, tx| tx.focus("cb-dis", true));
+    settle(&mut rt);
+    assert_ne!(focused_key(&rt).as_deref(), Some("cb-dis"));
+
+    // aria_disabled with press_on_return(true) stays focusable, drops handlers, and swallows Enter/Space.
+    rt.update(|_, tx| tx.focus("cb-aria", true));
+    settle(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("cb-aria"));
+    press_key(&mut rt, Key::Enter);
+    press_text(&mut rt, " ");
+    assert_eq!(rt.state.blocked, 0);
+    assert_eq!(rt.state.submits, 2, "aria_disabled with press_on_return(true) swallows Enter");
+}

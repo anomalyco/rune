@@ -1,0 +1,1 @@
+- **`Checkbox::press_on_return(bool)` in `rune-headless`.** Added `.press_on_return(bool)` to `rune_headless::Checkbox` for parity with `Button`, `Toggle`, `Switch`, `RadioItem`, and `Segmented`; defaults to `false` (preserving WAI-ARIA APG Space-only activation) and applies `El::press_on_return()` when enabled and `true`. (#13052)

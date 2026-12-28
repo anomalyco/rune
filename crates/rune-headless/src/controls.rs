@@ -85,7 +85,7 @@ impl ControlCore {
 }
 
 macro_rules! impl_control_setters {
-    ($ty:ty, $noun:literal $(, $press_on_return:ident)?) => {
+    ($ty:ty, $noun:literal, return_default: $return_default:literal) => {
         impl $ty {
             /// Accessible name (`aria-label`).
             pub fn label(mut self, label: impl Into<String>) -> Self {
@@ -115,13 +115,17 @@ macro_rules! impl_control_setters {
                 self
             }
 
-            $(
-                #[doc = concat!("Whether `Enter` activates this ", $noun, " while focused in addition to `Space` (default `true`).")]
-                pub fn $press_on_return(mut self, enabled: bool) -> Self {
-                    self.core.return_activates = enabled;
-                    self
-                }
-            )?
+            #[doc = concat!(
+                "Whether `Enter` activates this ",
+                $noun,
+                " while focused in addition to `Space` (default `",
+                $return_default,
+                "`)."
+            )]
+            pub fn press_on_return(mut self, enabled: bool) -> Self {
+                self.core.return_activates = enabled;
+                self
+            }
 
             /// Replaces any queued activation handlers with those collected in `acts`.
             pub fn with_acts(mut self, acts: Acts) -> Self {
@@ -178,7 +182,7 @@ pub struct Button {
     aria_disabled_pressable: bool,
 }
 
-impl_control_setters!(Button, "button", press_on_return);
+impl_control_setters!(Button, "button", return_default: "true");
 
 impl Button {
     /// Wraps `content` with headless button behaviour and ARIA semantics.
@@ -316,7 +320,7 @@ macro_rules! define_toggle_control {
             }
         }
 
-        impl_control_setters!($name, $noun, press_on_return);
+        impl_control_setters!($name, $noun, return_default: "true");
         impl_toggle_handlers!($name, "click, `Space`, or `Enter`");
     };
 }
@@ -371,5 +375,5 @@ impl Checkbox {
     }
 }
 
-impl_control_setters!(Checkbox, "checkbox");
-impl_toggle_handlers!(Checkbox, "click or `Space`");
+impl_control_setters!(Checkbox, "checkbox", return_default: "false");
+impl_toggle_handlers!(Checkbox, "click, `Space`, or optional `Enter`");
