@@ -371,7 +371,7 @@ impl VulkanDevice {
             hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
             adapter_info: adapter.get_info(),
-            limits: adapter.limits().clone(),
+            limits: super::pipeline_check::resolve_device_limits(&desc.required_limits, adapter.limits()),
             error_hub: ErrorHub::new(),
             counters: super::query::VulkanCounters::default(),
             active_surfaces: Mutex::new(FxHashMap::default()),

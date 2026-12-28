@@ -28,20 +28,29 @@ use super::command::{BindingResource, BufferBinding};
 use super::shader::ShaderModuleInner;
 
 pub(super) fn report_vk_error(hub: &ErrorHub, err: &VulkanError) {
+    report_vk_error_for(hub, None, err);
+}
+
+/// Like [`report_vk_error`], prefixing the message with `label` when non-empty so failures on
+/// distinct resources stay identifiable and do not collapse under per-message deduplication.
+pub(super) fn report_vk_error_for(hub: &ErrorHub, label: Option<&str>, err: &VulkanError) {
+    let message = match label {
+        Some(label) if !label.is_empty() => format!("{label}: {err}"),
+        _ => err.to_string(),
+    };
     match err {
-        VulkanError::OutOfMemory => hub.report_oom(err.to_string()),
+        VulkanError::OutOfMemory => hub.report_oom(message),
         VulkanError::InvalidArgument(_)
         | VulkanError::Unsupported(_)
         | VulkanError::BufferMapped
-        | VulkanError::WrongSubmissionIndex { .. } => {
-            hub.report_validation(err.to_string())
-        }
+        | VulkanError::WrongSubmissionIndex { .. } => hub.report_validation(message),
         VulkanError::DeviceLost => {
-            hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, err.to_string());
+            hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, message);
         }
-        VulkanError::Loader(_) | VulkanError::Vulkan { .. } | VulkanError::Shader(_) | VulkanError::Surface(_) => {
-            hub.report_internal(err.to_string())
-        }
+        VulkanError::Loader(_)
+        | VulkanError::Vulkan { .. }
+        | VulkanError::Shader(_)
+        | VulkanError::Surface(_) => hub.report_internal(message),
     }
 }
 
