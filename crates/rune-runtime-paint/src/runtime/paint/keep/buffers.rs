@@ -39,8 +39,21 @@ impl SceneStamp {
         let mut h = rune_motion::Fx::default();
         bits(
             &mut h,
-            &[p.opacity, p.blur, p.transform.scale.x, p.transform.scale.y, p.transform.rotate],
+            &[
+                p.opacity,
+                p.blur,
+                p.transform.translate.x,
+                p.transform.translate.y,
+                p.transform.scale.x,
+                p.transform.scale.y,
+                p.transform.rotate,
+            ],
         );
+        if n.cold.get().and_then(|c| c.rare.get()).is_some_and(scan::invalidation::has_size_frac) {
+            let wf = scene_access::get_custom(scene, n.id, crate::runtime::motion::props::P_W_FRAC).unwrap_or(1.0);
+            let hf = scene_access::get_custom(scene, n.id, crate::runtime::motion::props::P_H_FRAC).unwrap_or(1.0);
+            bits(&mut h, &[wf, hf]);
+        }
         if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
             let hv = scene_access::get_custom(scene, n.id, crate::runtime::motion::props::P_HOVER).unwrap_or(0.0);
             h.write_u32(hv.to_bits());

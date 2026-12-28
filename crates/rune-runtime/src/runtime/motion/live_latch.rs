@@ -356,8 +356,9 @@ impl timer_wake::FrameState {
                         }
                     }
                 }
-                if collapse {
+                if collapse && !node.collapsing() {
                     node.set_collapsing(true);
+                    node.epoch = crate::runtime::paint::state::next_epoch();
                 }
             }
         }

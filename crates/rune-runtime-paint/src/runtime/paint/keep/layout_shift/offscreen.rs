@@ -319,7 +319,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || ((d == 0 || any_inline_parent) && crate::runtime::commit::inline::is_elided_inline_child_tree(tree, geom, j))
                 || extra.is_some_and(|ex| {
                     ex.cold.get().is_some_and(|c| c.elided.is_some() || c.scroll.is_some() || c.rare.get().is_some_and(|r|
-                        r.growth.is_some() || r.above.is_some() || r.sticky.is_some() || r.retired_size_frac != 0 || r.portal.is_some()
+                        r.growth.is_some() || r.above.is_some() || r.sticky.is_some() || super::super::scan::invalidation::has_size_frac(r) || r.portal.is_some()
                     )) || ex.text.as_ref().is_some_and(|nt| {
                         let Some(te) = nt.spec.cold.get().and_then(|tc| tc.rare.get()).and_then(|r| r.extra.get()) else { return false; };
                         if !te.line_layouts.is_empty() || nt.spec.paint_bleed_pt() != 0.0 { return true; }

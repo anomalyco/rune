@@ -3,27 +3,50 @@
 use super::{NodeId, PaintKeep, RuntimeCore, SCAN_DYNAMIC_EXCL, SCAN_LAYOUT_CAND, SCAN_LIFTED_EXCL, SCAN_MOVED, state};
 use crate::runtime::paint::PaintSlotExt;
 
-/// Whether `n`'s `Live` bindings are all unsmoothed, non-tween colour bindings whose updates
-/// latch through `scene` (and bump `node.epoch` outside the direct-fill patch path), so settled
-/// unmutated bindings do not disqualify `n` or its ancestors from `PaintKeep` subtree reuse.
+/// Whether every `Live` binding on `n` reaches paint through tracked invalidation, so settled
+/// bindings do not disqualify `n` or its ancestors from `PaintKeep` subtree reuse:
+///
+/// - Unsmoothed, non-tween colour bindings bump `node.epoch` when they latch outside the
+///   direct-fill patch path.
+/// - Non-tween opacity, offset, and size/fraction bindings (including smoothed bindings and
+///   declarative `animated_width` / `animated_height` / `animated_height_auto`) are read from
+///   `Scene` and layout alone; updates enter `PaintKeep::moved` via `Scene::paint_changed` or
+///   relayout's `record_moved*`, and `collapsing` transitions bump `node.epoch`.
+///
+/// Linear tweens (clock-driven), `Scale` (tracked in `static_scales` / `dynamic_ok`), smoothed
+/// colours, rotation, blur, shaders, and other properties stay excluded and fail closed.
 #[inline]
 pub(super) fn live_bindings_static_ok(n: &super::Node) -> bool {
     use crate::live::Property;
     n.live.is_empty()
         || n.live.iter().all(|b| {
-            b.enter.is_none()
-                && b.leave.is_none()
-                && !b.is_tween()
-                && matches!(
-                    b.property,
+            !b.is_tween()
+                && match b.property {
                     Property::Fill
-                        | Property::TextColor
-                        | Property::Border
-                        | Property::Shadow
-                        | Property::GradientTop
-                        | Property::GradientBottom
-                )
+                    | Property::TextColor
+                    | Property::Border
+                    | Property::Shadow
+                    | Property::GradientTop
+                    | Property::GradientBottom => b.enter.is_none() && b.leave.is_none(),
+                    Property::Opacity
+                    | Property::Offset
+                    | Property::Width
+                    | Property::Height
+                    | Property::WidthFrac
+                    | Property::HeightFrac => true,
+                    _ => false,
+                }
         })
+}
+
+/// Whether `r` carries an active or retired `live_w_frac` / `live_h_frac` binding.
+#[inline]
+pub(crate) fn has_size_frac(r: &crate::runtime::types::NodeRare) -> bool {
+    use crate::live::Property;
+    r.retired_size_frac != 0
+        || r.live
+            .iter()
+            .any(|b| matches!(b.property, Property::WidthFrac | Property::HeightFrac))
 }
 
 /// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
