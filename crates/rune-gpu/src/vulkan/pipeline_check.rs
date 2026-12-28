@@ -8,7 +8,7 @@ use crate::types::{
 
 use super::VulkanError;
 use super::device::VulkanDeviceShared;
-use super::pipeline::VertexBufferDesc;
+use super::pipeline::{ColorTargetDesc, VertexBufferDesc};
 use super::vk_ffi as vk;
 
 /// Hardware vertex-input and framebuffer MSAA limits queried from `VkPhysicalDeviceLimits`.
@@ -41,6 +41,48 @@ pub(crate) fn clamp_pipeline_limits(limits: &mut Limits, props: &vk::PhysicalDev
     limits.max_vertex_attributes = limits.max_vertex_attributes.min(props.max_vertex_input_attributes);
     limits.max_vertex_buffer_array_stride =
         limits.max_vertex_buffer_array_stride.min(props.max_vertex_input_binding_stride);
+}
+
+/// Resolves the logical device's reported and enforced limits by clamping `required`
+/// against the adapter's hardware capabilities (`or_worse_values_from`).
+#[must_use]
+pub(crate) fn resolve_device_limits(required: &Limits, adapter: &Limits) -> Limits {
+    required.clone().or_worse_values_from(adapter)
+}
+
+/// Returns the first `(slot, format)` that is not WebGPU color-renderable under `features`.
+#[must_use]
+pub(crate) fn first_non_renderable_color_target(
+    formats: impl IntoIterator<Item = Option<TextureFormat>>,
+    features: Features,
+) -> Option<(usize, TextureFormat)> {
+    formats
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, fmt)| fmt.filter(|f| !f.is_color_renderable(features)).map(|f| (i, f)))
+}
+
+/// Validates render-pipeline color target count and WebGPU color-renderability against `caps`.
+pub(crate) fn validate_color_targets(
+    targets: &[Option<ColorTargetDesc>],
+    caps: &RenderPipelineCaps,
+) -> Result<(), VulkanError> {
+    if targets.len() > caps.max_color_attachments as usize {
+        return Err(VulkanError::InvalidArgument(
+            "color targets exceed max_color_attachments",
+        ));
+    }
+    if first_non_renderable_color_target(
+        targets.iter().map(|t| t.map(|c| c.format)),
+        caps.features,
+    )
+    .is_some()
+    {
+        return Err(VulkanError::InvalidArgument(
+            "color target format is not color-renderable",
+        ));
+    }
+    Ok(())
 }
 
 /// Maps optional Vulkan 1.0 rasterizer physical-device features to `Features` flags.

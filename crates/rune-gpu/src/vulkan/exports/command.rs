@@ -26,7 +26,7 @@ use super::super::query::{VulkanQuerySet, validate};
 pub use super::descriptors::*;
 use super::resources::{
     BindGroup, Buffer, BufferSlice, ComputePipeline, QuerySet, RenderPipeline, Texture,
-    report_vk_error, resolve_bounds,
+    report_vk_error, report_vk_error_for, resolve_bounds,
 };
 use super::scratch::{ExportsEncoderSlot, ExportsScratchPool};
 
@@ -403,7 +403,7 @@ impl CommandEncoder {
             }
             Err(err) => {
                 slot.active_pass.store(false, Ordering::Release);
-                report_vk_error(&hub, &err);
+                report_vk_error_for(&hub, desc.label, &err);
                 RenderPass::invalid(hub)
             }
         }
@@ -439,7 +439,7 @@ impl CommandEncoder {
             Ok(end_ts) => end_ts,
             Err(err) => {
                 slot.active_pass.store(false, Ordering::Release);
-                report_vk_error(&hub, &err);
+                report_vk_error_for(&hub, desc.label, &err);
                 return ComputePass::invalid(hub);
             }
         };

@@ -596,7 +596,7 @@ impl VulkanCommandEncoder {
 
         for att_opt in desc.color_attachments {
             let Some(att) = att_opt else { color_keys.push(None); continue; };
-            validate::check_render_attachment(&self.shared, att.view, &mut expected_extent, &mut expected_samples)?;
+            validate::check_color_attachment(&self.shared, att.view, &mut expected_extent, &mut expected_samples)?;
             let (load_op, store_op) = (load_op_code(&att.ops.load), store_op_code(att.ops.store));
             let (loads_prior, transient) = (load_op == 0, super::texture::is_transient_view(att.view));
             if transient {

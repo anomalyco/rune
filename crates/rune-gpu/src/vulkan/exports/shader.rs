@@ -26,7 +26,7 @@ use super::super::spv_entry::{
     has_multiple_entry_points, needs_separate_entry_points,
 };
 use super::super::{VulkanError, lock_unpoison};
-use super::resources::{ShaderModule, report_vk_error};
+use super::resources::{ShaderModule, report_vk_error, report_vk_error_for};
 
 const F16_UNSUPPORTED_ERR: &str =
     "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device";
@@ -202,7 +202,7 @@ impl Device {
         let src = src.as_ref();
         let shader_f16 = self.0.shared.features.contains(Features::SHADER_F16);
         if !shader_f16 && wgsl_enables_f16(src) {
-            report_vk_error(&self.0.shared.error_hub, &VulkanError::Unsupported(F16_UNSUPPORTED_ERR));
+            report_vk_error_for(&self.0.shared.error_hub, desc.label, &VulkanError::Unsupported(F16_UNSUPPORTED_ERR));
             return ShaderModule::invalid();
         }
         let device_key = self.0.shared.key;
@@ -217,8 +217,9 @@ impl Device {
                     shader_f16,
                     self.0.shared.has_storage_push_constant_16,
                 ) {
-                    report_vk_error(
+                    report_vk_error_for(
                         &self.0.shared.error_hub,
+                        desc.label,
                         &VulkanError::Shader(ShaderError::WgslCompile(msg.to_owned())),
                     );
                     return ShaderModule::invalid();
@@ -244,7 +245,7 @@ impl Device {
                     variants: Mutex::new(Vec::new()),
                 }),
                 Err(err) => {
-                    report_vk_error(&self.0.shared.error_hub, &VulkanError::Shader(err));
+                    report_vk_error_for(&self.0.shared.error_hub, desc.label, &VulkanError::Shader(err));
                     ShaderModule::invalid()
                 }
             };
@@ -261,8 +262,9 @@ impl Device {
                     stages: Mutex::new(Vec::new()),
                 }),
                 Err(err) => {
-                    report_vk_error(
+                    report_vk_error_for(
                         &self.0.shared.error_hub,
+                        desc.label,
                         &VulkanError::Shader(ShaderError::WgslCompile(err)),
                     );
                     ShaderModule::invalid()
@@ -271,7 +273,7 @@ impl Device {
         }
         // Override-specialized built-ins may only exist as specialized variants in `builtin_spv`;
         // retain `wgsl_source` so pipeline creation can resolve `compilation_options.constants`.
-        report_vk_error(&self.0.shared.error_hub, &VulkanError::Unsupported(MISSING_BUILTIN_ERR));
+        report_vk_error_for(&self.0.shared.error_hub, desc.label, &VulkanError::Unsupported(MISSING_BUILTIN_ERR));
         ShaderModule::from_inner(ShaderModuleInner::Builtin {
             device_key,
             base: None,

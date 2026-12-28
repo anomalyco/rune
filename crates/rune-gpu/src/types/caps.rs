@@ -191,6 +191,32 @@ impl TextureFormat {
         }
     }
 
+    /// Whether `self` is a WebGPU color-renderable target format under `device_features`.
+    ///
+    /// Native APIs (Metal, Vulkan) may accept formats such as `Rgba8Snorm` as render targets even
+    /// though WebGPU forbids rendering to them, so render pipelines and render passes validate
+    /// against `guaranteed_format_features`.
+    #[cfg_attr(
+        not(any(
+            test,
+            target_os = "linux",
+            target_os = "android",
+            all(target_vendor = "apple", feature = "metal-backend"),
+        )),
+        allow(dead_code)
+    )]
+    #[must_use]
+    pub(crate) fn is_color_renderable(&self, device_features: Features) -> bool {
+        self.has_color_aspect()
+            && !self.is_depth_stencil_format()
+            && !self.is_compressed()
+            && !self.is_multi_planar_format()
+            && self
+                .guaranteed_format_features(device_features)
+                .allowed_usages
+                .contains(TextureUsages::RENDER_ATTACHMENT)
+    }
+
     #[must_use]
     pub fn sample_type(
         &self,

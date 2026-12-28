@@ -543,6 +543,22 @@ fn check_attachment_view(
     Ok(())
 }
 
+/// Validates ownership, usage, color-renderability, extent, and sample count for a color attachment.
+pub(crate) fn check_color_attachment(
+    shared: &Arc<VulkanDeviceShared>,
+    view: &VulkanTextureView,
+    expected_extent: &mut Option<(u32, u32)>,
+    expected_samples: &mut Option<u32>,
+) -> Result<(), VulkanError> {
+    check_render_attachment(shared, view, expected_extent, expected_samples)?;
+    if !view.format().is_color_renderable(shared.features) {
+        return Err(VulkanError::InvalidArgument(
+            "color attachment format is not color-renderable",
+        ));
+    }
+    Ok(())
+}
+
 /// Validates ownership, usage, extent, and sample count for a color or depth-stencil attachment.
 pub(crate) fn check_render_attachment(
     shared: &Arc<VulkanDeviceShared>,

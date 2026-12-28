@@ -1,14 +1,15 @@
-use super::pipeline::VertexBufferDesc;
+use super::pipeline::{ColorTargetDesc, VertexBufferDesc};
 use super::pipeline_check::{
     RenderPipelineCaps, VulkanPipelineLimits, check_requested_raster_features,
-    clamp_pipeline_limits, mask_unsupported_raster_features, probe_raster_features,
+    clamp_pipeline_limits, first_non_renderable_color_target, mask_unsupported_raster_features,
+    probe_raster_features, resolve_device_limits, validate_color_targets,
     validate_multisample_count, validate_primitive_features, validate_vertex_input,
 };
 use super::query::validate::check_attachment_samples;
 use super::{VulkanError, try_sample_count_to_vk, vk_ffi as vk};
 use crate::types::{
-    Features, Limits, PolygonMode, PrimitiveState, TextureFormat, VertexAttribute, VertexFormat,
-    VertexStepMode,
+    ColorWrites, Features, Limits, PolygonMode, PrimitiveState, TextureFormat, VertexAttribute,
+    VertexFormat, VertexStepMode,
 };
 
 fn default_pipeline_limits() -> VulkanPipelineLimits {
@@ -484,4 +485,135 @@ fn live_render_pipeline_rejects_truncating_vertex_layout_and_invalid_multisample
     for bad_samples in [0, 3, 32] {
         check_rejected(&[Some(valid_vb.clone())], bad_samples, "bad_samples");
     }
+
+    // Non-color-renderable target format (e.g. Rgba8Snorm) must report a labeled Validation error.
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let snorm_pipe = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+        label: Some("bad_snorm_target"),
+        layout: Some(&pl),
+        vertex: exports::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(exports::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format: TextureFormat::Rgba8Snorm,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    assert!(snorm_pipe.0.raw.is_none());
+    let err = rune_core::task::block_on(scope.pop()).expect("Rgba8Snorm target must fail validation");
+    let msg = err.to_string();
+    assert!(msg.contains("bad_snorm_target") && msg.contains("not color-renderable"), "{msg}");
+}
+
+#[test]
+fn resolve_device_limits_respects_required_and_clamps_to_adapter() {
+    let mut adapter = Limits::defaults();
+    adapter.max_texture_dimension_2d = 16_384;
+    adapter.max_texture_array_layers = 2048;
+    adapter.max_non_sampler_bindings = 1_000_000;
+    adapter.max_immediate_size = 256;
+    adapter.min_uniform_buffer_offset_alignment = 64;
+    adapter.min_storage_buffer_offset_alignment = 128;
+
+    // Lowered required limits (such as Limits::defaults() or App::gpu_limits caps) are preserved.
+    let mut required = Limits::defaults();
+    required.max_non_sampler_bindings = 32_768;
+    let resolved = resolve_device_limits(&required, &adapter);
+    assert_eq!(resolved.max_texture_dimension_2d, 8192);
+    assert_eq!(resolved.max_texture_array_layers, 256);
+    assert_eq!(resolved.max_non_sampler_bindings, 32_768);
+    assert_eq!(resolved.max_immediate_size, 0);
+    assert_eq!(resolved.min_uniform_buffer_offset_alignment, 256);
+    assert_eq!(resolved.min_storage_buffer_offset_alignment, 256);
+    assert!(resolved.check_limits(&adapter));
+
+    // Requests exceeding hardware bounds clamp down (or up for alignment requirements) to adapter.
+    let over = Limits {
+        max_texture_dimension_2d: 32_768,
+        max_texture_array_layers: 4096,
+        max_immediate_size: 512,
+        min_uniform_buffer_offset_alignment: 16,
+        min_storage_buffer_offset_alignment: 32,
+        ..Limits::defaults()
+    };
+    let clamped = resolve_device_limits(&over, &adapter);
+    assert_eq!(clamped.max_texture_dimension_2d, 16_384);
+    assert_eq!(clamped.max_texture_array_layers, 2048);
+    assert_eq!(clamped.max_immediate_size, 256);
+    assert_eq!(clamped.min_uniform_buffer_offset_alignment, 64);
+    assert_eq!(clamped.min_storage_buffer_offset_alignment, 128);
+    assert!(clamped.check_limits(&adapter));
+}
+
+#[test]
+fn validate_color_targets_rejects_non_color_renderable_and_excess_targets() {
+    let mut caps = default_caps();
+    caps.features = Features::empty();
+    let ct = |format| Some(ColorTargetDesc { format, blend: None, write_mask: ColorWrites::ALL });
+
+    // Standard renderable formats and sparse None slots succeed.
+    for fmt in [
+        TextureFormat::R8Unorm,
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Rgba8UnormSrgb,
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgba16Float,
+        TextureFormat::Rgb10a2Unorm,
+    ] {
+        assert!(validate_color_targets(&[None, ct(fmt)], &caps).is_ok(), "{fmt:?} must be renderable");
+    }
+
+    // Non-renderable, depth/stencil, compressed, and multi-planar formats are rejected.
+    for bad in [
+        TextureFormat::Rgba8Snorm,
+        TextureFormat::R8Snorm,
+        TextureFormat::Rg8Snorm,
+        TextureFormat::Rgb9e5Ufloat,
+        TextureFormat::Depth32Float,
+        TextureFormat::Stencil8,
+        TextureFormat::Depth24PlusStencil8,
+        TextureFormat::Bc1RgbaUnorm,
+        TextureFormat::NV12,
+        TextureFormat::P010,
+    ] {
+        assert_eq!(
+            first_non_renderable_color_target([None, Some(bad)], Features::all()),
+            Some((1, bad)),
+            "{bad:?} must be flagged at slot 1",
+        );
+        assert!(
+            matches!(validate_color_targets(&[None, ct(bad)], &caps), Err(VulkanError::InvalidArgument(_))),
+            "{bad:?} must be rejected",
+        );
+    }
+
+    // Feature-gated renderability: Rg11b10Ufloat requires RG11B10UFLOAT_RENDERABLE.
+    assert!(matches!(
+        validate_color_targets(&[ct(TextureFormat::Rg11b10Ufloat)], &caps),
+        Err(VulkanError::InvalidArgument(_)),
+    ));
+    caps.features |= Features::RG11B10UFLOAT_RENDERABLE;
+    assert!(validate_color_targets(&[ct(TextureFormat::Rg11b10Ufloat)], &caps).is_ok());
+
+    // Target count over max_color_attachments is still rejected.
+    let too_many = vec![None; caps.max_color_attachments as usize + 1];
+    assert!(matches!(
+        validate_color_targets(&too_many, &caps),
+        Err(VulkanError::InvalidArgument(_)),
+    ));
 }

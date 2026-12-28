@@ -435,7 +435,7 @@ impl Device {
             Ok(b) => Buffer::valid(b),
             Err(err) => {
                 let hub = Arc::clone(&self.0.shared.error_hub);
-                resources::report_vk_error(&hub, &err);
+                resources::report_vk_error_for(&hub, desc.label, &err);
                 Buffer::invalid(hub, desc.size, desc.usage)
             }
         }
@@ -447,7 +447,7 @@ impl Device {
             Ok(t) => Texture::valid(t),
             Err(err) => {
                 let hub = Arc::clone(&self.0.shared.error_hub);
-                resources::report_vk_error(&hub, &err);
+                resources::report_vk_error_for(&hub, desc.label, &err);
                 Texture::invalid(hub, desc)
             }
         }
@@ -458,7 +458,7 @@ impl Device {
         match self.0.create_sampler(desc) {
             Ok(s) => Sampler { raw: Some(s) },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 Sampler { raw: None }
             }
         }
@@ -469,7 +469,7 @@ impl Device {
         match self.0.create_bind_group_layout(desc.entries) {
             Ok(l) => BindGroupLayout { raw: Some(l) },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 BindGroupLayout { raw: None }
             }
         }
@@ -537,7 +537,7 @@ impl Device {
         match raw_entries.with_slice(|entries| self.0.create_bind_group(layout, entries)) {
             Ok(bg) => BindGroup { raw: Some(bg) },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 BindGroup { raw: None }
             }
         }
@@ -569,7 +569,7 @@ impl Device {
         match layouts.with_slice(|ls| self.0.create_pipeline_layout(ls, push_slice)) {
             Ok(pl) => PipelineLayout { raw: Some(pl), layouts: saved_layouts },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 PipelineLayout { raw: None, layouts: saved_layouts }
             }
         }
@@ -625,6 +625,14 @@ impl Device {
             },
             None => None,
         };
+        if let Some((slot, format)) = super::pipeline_check::first_non_renderable_color_target(
+            desc.fragment.iter().flat_map(|f| f.targets.iter().map(|t| t.as_ref().map(|c| c.format))),
+            self.features(),
+        ) {
+            let label = desc.label.unwrap_or("RenderPipeline");
+            self.0.shared.error_hub.report_validation(format!("{label}: color target {slot} format {format:?} is not color-renderable"));
+            return RenderPipeline::new(None, saved_layouts);
+        }
         let vs = vs_arc.as_ref();
         let fs = fs_resolved.as_ref().map(|(m, _)| m.as_ref());
         let vbs: Vec<Option<VertexBufferDesc<'_>>> = desc
@@ -669,7 +677,7 @@ impl Device {
         match self.0.create_render_pipeline(&raw_desc, vs, fs) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts),
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 RenderPipeline::new(None, saved_layouts)
             }
         }
@@ -706,7 +714,7 @@ impl Device {
         match self.0.create_compute_pipeline(&raw_desc, module) {
             Ok(p) => ComputePipeline { raw: Some(p), layouts: saved_layouts },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 ComputePipeline { raw: None, layouts: saved_layouts }
             }
         }
@@ -719,7 +727,7 @@ impl Device {
         match self.0.create_pipeline_cache(desc.data) {
             Ok(c) => PipelineCache { raw: Some(Arc::new(c)) },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 PipelineCache { raw: None }
             }
         }
@@ -730,7 +738,7 @@ impl Device {
         match self.0.create_query_set(desc) {
             Ok(q) => QuerySet { raw: Some(q), ty: desc.ty, count: desc.count },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 QuerySet { raw: None, ty: desc.ty, count: desc.count }
             }
         }
@@ -750,21 +758,21 @@ impl Device {
         match self.0.create_external_texture(desc, &raw_planes) {
             Ok(ext) => ExternalTexture { raw: Some(ext) },
             Err(err) => {
-                resources::report_vk_error(&self.0.shared.error_hub, &err);
+                resources::report_vk_error_for(&self.0.shared.error_hub, desc.label, &err);
                 ExternalTexture { raw: None }
             }
         }
     }
 
     #[must_use]
-    pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
+    pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
         let hub = Arc::clone(&self.0.shared.error_hub);
         let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
         let pool = Arc::clone(&self.1);
         match self.0.create_command_encoder() {
             Ok(enc) => CommandEncoder::new(id, Some(enc), pool, hub),
             Err(err) => {
-                resources::report_vk_error(&hub, &err);
+                resources::report_vk_error_for(&hub, desc.label, &err);
                 CommandEncoder::new(id, None, pool, hub)
             }
         }

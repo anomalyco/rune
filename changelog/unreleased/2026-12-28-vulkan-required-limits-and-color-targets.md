@@ -1,0 +1,1 @@
+- Vulkan: `Device::limits()` now reflects `DeviceDescriptor::required_limits` clamped to the adapter's hardware limits, render pipelines and render passes reject non-color-renderable target formats such as `Rgba8Snorm` with a validation error, and Vulkan resource/pass creation errors include the descriptor label when present (#13156).

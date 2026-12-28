@@ -721,3 +721,48 @@ fn non_coherent_upload_reservation_isolates_sibling_flushes() {
     assert_eq!((off0, len0, off1, len1), (64, 64, 128, 64));
     assert_eq!(off0 + len0, off1);
 }
+
+#[test]
+fn report_vk_error_for_prefixes_non_empty_labels_across_error_kinds() {
+    use super::super::VulkanError;
+    use super::resources::report_vk_error_for;
+
+    let hub = ErrorHub::new();
+
+    // Validation error with label prefixes the resource name.
+    let s_val = hub.push_error_scope(ErrorFilter::Validation);
+    report_vk_error_for(&hub, Some("glyph_atlas"), &VulkanError::InvalidArgument("extent exceeds limits"));
+    let val_msg = rune_core::task::block_on(s_val.pop()).expect("validation error").to_string();
+    assert!(val_msg.contains("glyph_atlas: "), "{val_msg}");
+    assert!(val_msg.contains("extent exceeds limits"), "{val_msg}");
+
+    // OutOfMemory error with label prefixes the resource name.
+    let s_oom = hub.push_error_scope(ErrorFilter::OutOfMemory);
+    report_vk_error_for(&hub, Some("big_staging_buf"), &VulkanError::OutOfMemory);
+    let oom_msg = rune_core::task::block_on(s_oom.pop()).expect("oom error").to_string();
+    assert!(oom_msg.contains("big_staging_buf: "), "{oom_msg}");
+
+    // Internal error with label prefixes the resource name.
+    let s_int = hub.push_error_scope(ErrorFilter::Internal);
+    report_vk_error_for(&hub, Some("surface_tex"), &VulkanError::Surface("swapchain failed".into()));
+    let int_msg = rune_core::task::block_on(s_int.pop()).expect("internal error").to_string();
+    assert!(int_msg.contains("surface_tex: "), "{int_msg}");
+
+    // None and empty labels omit any prefix and preserve the plain error message.
+    for empty_label in [None, Some("")] {
+        let s = hub.push_error_scope(ErrorFilter::Validation);
+        report_vk_error_for(&hub, empty_label, &VulkanError::InvalidArgument("plain error"));
+        let msg = rune_core::task::block_on(s.pop()).expect("plain validation").to_string();
+        assert_eq!(msg, "Validation Error: invalid Vulkan argument: plain error", "{empty_label:?}");
+    }
+
+    // DeviceLost with label forwards the labeled reason to the lost callback.
+    let lost_reason = Arc::new(std::sync::Mutex::new(String::new()));
+    let lost_slot = Arc::clone(&lost_reason);
+    hub.set_device_lost_callback(Box::new(move |_, reason| {
+        *lost_slot.lock().unwrap() = reason;
+    }));
+    report_vk_error_for(&hub, Some("frame_cb"), &VulkanError::DeviceLost);
+    let got_lost = lost_reason.lock().unwrap().clone();
+    assert!(got_lost.starts_with("frame_cb: "), "{got_lost}");
+}
