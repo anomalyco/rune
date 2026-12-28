@@ -1,0 +1,1 @@
+- `rune-wgsl` (SPIR-V): added `textureGather` lowering for `texture_depth_2d` (3 or 4 arguments) and `texture_depth_2d_array` (4 or 5 arguments) without a leading component argument, emitting `OpImageGather` with component `0`, optional constant `vec2<i32>` offset, and `vec4<f32>` result, matching the WGSL validator, MSL, and HLSL backends (#13287).

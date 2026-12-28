@@ -20,7 +20,8 @@ use super::ext_builtins::{
 use super::super::builtins_tests::for_each_spv_inst;
 use super::super::texture::{
     IMG_OP_BIAS, IMG_OP_CONST_OFFSET, IMG_OP_GRAD, IMG_OP_LOD, OP_IMAGE_DREF_GATHER,
-    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+    OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
 };
 use super::super::{
     OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT,
@@ -764,5 +765,133 @@ fn cs_main() {
     ] {
         let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
         assert!(err.message.contains(needle), "{label}: {err}");
+    }
+}
+
+#[test]
+fn texture_gather_depth_2d_and_array_pass_spirv_val() {
+    let frag_src = r#"
+alias DepthArr = texture_depth_2d_array;
+@group(0) @binding(0) var d2: texture_depth_2d;
+@group(0) @binding(1) var d2a: DepthArr;
+@group(0) @binding(2) var t2f: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+
+fn gather_helper(d: texture_depth_2d, da: DepthArr, s: sampler, uv: vec2<f32>) -> vec4<f32> {
+    let a = textureGather(d, s, uv);
+    let b = textureGather(da, s, uv, 0, vec2<i32>(2, -2));
+    return a + b;
+}
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let g0: vec4<f32> = textureGather(d2, smp, uv);
+    let g1: vec4<f32> = textureGather(d2, smp, uv, vec2<i32>(1, -1));
+    let g2: vec4<f32> = textureGather(d2a, smp, uv, 0);
+    let g3: vec4<f32> = textureGather(d2a, smp, uv, 1u, vec2<i32>(-1, 2));
+    let gh = gather_helper(d2, d2a, smp, uv);
+    var shadowed = vec4<f32>(0.0);
+    {
+        const d2 = 1;
+        shadowed = textureGather(d2, t2f, smp, uv);
+    }
+    return g0 + g1 + g2 + g3 + gh + shadowed;
+}
+"#;
+    let spv =
+        compile_to_spv(frag_src, &SpvOptions::default()).expect("depth textureGather compiles");
+    let tbl = TypeTable::from_spv(&spv);
+    let mut img_info: HashMap<u32, (u32, u32, u32, u32)> = HashMap::new();
+    let mut si_ty_img: HashMap<u32, u32> = HashMap::new();
+    let mut si_val_img: HashMap<u32, u32> = HashMap::new();
+    let mut const_v2: HashMap<u32, [i32; 2]> = HashMap::new();
+    let mut gathers: Vec<(u32, u32, i32, Option<[i32; 2]>)> = Vec::new();
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_TYPE_IMAGE if inst.len() >= 9 => {
+            // (dim, depth, arrayed, ms)
+            img_info.insert(inst[1], (inst[3], inst[4], inst[5], inst[6]));
+        }
+        OP_TYPE_SAMPLED_IMAGE if inst.len() >= 3 => {
+            si_ty_img.insert(inst[1], inst[2]);
+        }
+        OP_SAMPLED_IMAGE if inst.len() >= 5 => {
+            si_val_img.insert(inst[2], si_ty_img[&inst[1]]);
+        }
+        OP_CONSTANT_COMPOSITE if inst.len() >= 5 => {
+            if let (Some(&x), Some(&y)) =
+                (tbl.const_u32.get(&inst[3]), tbl.const_u32.get(&inst[4]))
+            {
+                const_v2.insert(inst[2], [x as i32, y as i32]);
+            }
+        }
+        OP_IMAGE_GATHER if inst.len() >= 6 => {
+            assert_eq!(tbl.kind_of(inst[1]), Some(TyKind::VecF32(4)));
+            let img_ty = si_val_img[&inst[3]];
+            let (dim, depth, arrayed, ms) = img_info[&img_ty];
+            assert_eq!((dim, ms), (1, 0), "gather image must be non-MS 2D");
+            if let Some(coord_kind) = tbl.val_kind(inst[4]) {
+                let want_coord = if arrayed == 1 { TyKind::VecF32(3) } else { TyKind::VecF32(2) };
+                assert_eq!(coord_kind, want_coord, "gather coordinate width mismatch");
+            }
+            let comp = tbl.const_u32[&inst[5]] as i32;
+            let off = if inst.get(6) == Some(&IMG_OP_CONST_OFFSET) && inst.len() >= 8 {
+                Some(*const_v2.get(&inst[7]).expect("gather offset must be OpConstantComposite"))
+            } else {
+                None
+            };
+            gathers.push((depth, arrayed, comp, off));
+        }
+        _ => {}
+    });
+    assert_eq!(
+        gathers,
+        vec![
+            (1, 0, 0, None),
+            (1, 1, 0, Some([2, -2])),
+            (1, 0, 0, None),
+            (1, 0, 0, Some([1, -1])),
+            (1, 1, 0, None),
+            (1, 1, 0, Some([-1, 2])),
+            (0, 0, 1, None),
+        ]
+    );
+    verify_spirv_with_spirv_val("texture_gather_depth_frag", &spv);
+
+    let comp_src = r#"
+@group(0) @binding(0) var d2: texture_depth_2d;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<storage, read_write> out: vec4<f32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    out = textureGather(d2, smp, vec2<f32>(0.5, 0.5))
+        + textureGather(d2, smp, vec2<f32>(0.5, 0.5), vec2<i32>(1, 0));
+}
+"#;
+    let comp_spv = compile_to_spv(comp_src, &SpvOptions::default())
+        .expect("compute depth textureGather compiles");
+    verify_spirv_with_spirv_val("texture_gather_depth_compute", &comp_spv);
+
+    for (label, body, needle) in [
+        ("depth_with_comp", "return textureGather(0, d2, smp, uv);", "does not take a component"),
+        ("depth_arr_with_comp", "return textureGather(0, d2a, smp, uv, 0);", "does not take a component"),
+        ("depth_ms", "return textureGather(dms, smp, uv);", "multisampled"),
+        ("depth_arr_missing_layer", "return textureGather(d2a, smp, uv);", "requires array index"),
+        ("depth_extra_arg", "return textureGather(d2, smp, uv, 0, vec2<i32>(1, 0));", "takes 3 or 4 arguments"),
+        ("depth_arr_extra_arg", "return textureGather(d2a, smp, uv, 0, vec2<i32>(1, 0), 0);", "takes 4 or 5 arguments"),
+        ("depth_cmp_sampler", "return textureGather(d2, cmp, uv);", "requires a sampler"),
+        ("depth_non_const_off", "let o = vec2<i32>(1, 0); return textureGather(d2, smp, uv, o);", "constant vec2<i32>"),
+        ("color_missing_comp", "return textureGather(t2f, smp, uv);", "component"),
+    ] {
+        let bad = format!(
+            "@group(0) @binding(0) var d2: texture_depth_2d;\n\
+             @group(0) @binding(1) var d2a: texture_depth_2d_array;\n\
+             @group(0) @binding(2) var dms: texture_depth_multisampled_2d;\n\
+             @group(0) @binding(3) var t2f: texture_2d<f32>;\n\
+             @group(0) @binding(4) var smp: sampler;\n\
+             @group(0) @binding(5) var cmp: sampler_comparison;\n\
+             @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{ {body} }}\n"
+        );
+        let err = compile_to_spv(&bad, &SpvOptions::default()).expect_err(label);
+        assert!(err.message.contains(needle), "{label}: unexpected error: {err}");
     }
 }

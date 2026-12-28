@@ -1,13 +1,15 @@
 //! SPIR-V 1.3 storage texture format lookup and extended texture sampling/query builtins
-//! (`textureSampleCompare`, `textureSampleCompareLevel`, `textureGatherCompare`,
+//! (`textureGather`, `textureSampleCompare`, `textureSampleCompareLevel`, `textureGatherCompare`,
 //! `textureSampleBias`, `textureSampleGrad`, `textureNumLevels`).
 
 #![forbid(unsafe_code)]
 
-use super::{IMG_OP_CONST_OFFSET, IMG_OP_LOD};
+use super::{
+    ConstEvalErr, IMG_OP_CONST_OFFSET, IMG_OP_LOD, OP_IMAGE_GATHER, spv_sampled_scalar,
+};
 use crate::ast::Expr;
 use crate::check::{Scalar, Type};
-use crate::spv::fn_emit::FnCtx;
+use crate::spv::fn_emit::{FnCtx, LocalSlot};
 use crate::spv::{
     OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, SpvType, Val, push_inst,
 };
@@ -94,6 +96,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "textureSampleCompareLevel" => {
                 self.emit_depth_compare_call(callee, args, OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, true, false)
             }
+            "textureGather" => self.emit_texture_gather(args),
             "textureGatherCompare" => {
                 self.emit_depth_compare_call(callee, args, OP_IMAGE_DREF_GATHER, false, true)
             }
@@ -102,6 +105,120 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "textureNumLevels" => self.emit_num_levels(args),
             _ => Ok(None),
         }
+    }
+
+    fn emit_texture_gather(&mut self, args: &[Expr]) -> Result<Option<Val>, WgslError> {
+        if !(3..=6).contains(&args.len()) {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: textureGather() expects 3 to 6 arguments, got {}",
+                args.len()
+            )));
+        }
+        let is_depth = matches!(
+            self.handle_slot_for(&args[0]),
+            Some(LocalSlot::HandlePtr { ty: Type::TextureDepth2d, .. })
+        );
+        let (comp_id, img_idx) = if is_depth {
+            (self.b.intern_const_i32(0)?, 0)
+        } else {
+            if args.len() < 4 {
+                return Err(WgslError::msg(
+                    "SPIR-V: textureGather requires a component argument for non-depth textures",
+                ));
+            }
+            let comp_val = match self.resolve_const_i32(&args[0], false, 0) {
+                Ok(v) => v,
+                Err(ConstEvalErr::Depth) => {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureGather component exceeded maximum resolution depth",
+                    ));
+                }
+                Err(ConstEvalErr::Override) => {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureGather component must be a constant integer in 0..=3, not an override",
+                    ));
+                }
+                Err(ConstEvalErr::NonConst) => {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureGather component must be a constant integer in 0..=3",
+                    ));
+                }
+            };
+            if !(0..=3).contains(&comp_val) {
+                return Err(WgslError::msg(format!(
+                    "SPIR-V: textureGather component {comp_val} out of range 0..=3"
+                )));
+            }
+            (self.b.intern_const_i32(comp_val)?, 1)
+        };
+        let tex_args = &args[img_idx..];
+        let img = self.emit_expr(&tex_args[0], None)?;
+        let (s, is_array) = match img.ty {
+            Type::TextureDepth2d if is_depth => {
+                (Scalar::F32, self.is_arrayed_depth_expr(&tex_args[0]))
+            }
+            Type::TextureDepth2d => {
+                return Err(WgslError::msg(
+                    "SPIR-V: textureGather on depth textures does not take a component argument",
+                ));
+            }
+            Type::Texture2d(s) => (s, false),
+            Type::Texture2dArray(s) => (s, true),
+            _ => {
+                return Err(WgslError::msg(
+                    "SPIR-V: textureGather only supports texture_2d, texture_2d_array, texture_depth_2d, and texture_depth_2d_array",
+                ));
+            }
+        };
+        if !is_array && self.is_ms_texture_expr(&tex_args[0]) {
+            return Err(WgslError::msg(
+                "SPIR-V: textureGather does not support multisampled textures",
+            ));
+        }
+        let (min_tex, max_tex) = if is_array { (4, 5) } else { (3, 4) };
+        if tex_args.len() < min_tex {
+            return Err(WgslError::msg(if is_depth {
+                "SPIR-V: textureGather on texture_depth_2d_array requires array index"
+            } else {
+                "SPIR-V: textureGather on texture_2d_array requires array index"
+            }));
+        }
+        if tex_args.len() > max_tex {
+            let kind = match (is_depth, is_array) {
+                (true, true) => "texture_depth_2d_array",
+                (true, false) => "texture_depth_2d",
+                (false, true) => "texture_2d_array",
+                (false, false) => "texture_2d",
+            };
+            return Err(WgslError::msg(format!(
+                "SPIR-V: textureGather on {kind} takes {} or {} arguments",
+                min_tex + img_idx,
+                max_tex + img_idx,
+            )));
+        }
+        let smp = self.emit_expr(&tex_args[1], None)?;
+        if !matches!(smp.ty, Type::Sampler) {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: textureGather requires a sampler, got {:?}",
+                smp.ty
+            )));
+        }
+        let (coord_id, next) = self.emit_sample_coord(tex_args, is_array, false)?;
+        let off_id = tex_args.get(next).map(|e| self.emit_const_offset(e, false)).transpose()?;
+        let si = self.emit_sampled_image(&tex_args[0], &img, &smp)?;
+        let scalar = spv_sampled_scalar(s);
+        let (out_id_ty, id) =
+            (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
+        if let Some(off) = off_id {
+            push_inst(
+                &mut self.body,
+                OP_IMAGE_GATHER,
+                &[out_id_ty, id, si, coord_id, comp_id, IMG_OP_CONST_OFFSET, off],
+            );
+        } else {
+            push_inst(&mut self.body, OP_IMAGE_GATHER, &[out_id_ty, id, si, coord_id, comp_id]);
+        }
+        Ok(Some(Val { id, ty: Type::Vec(4, scalar) }))
     }
 
     fn emit_depth_compare_call(
