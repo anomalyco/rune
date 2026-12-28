@@ -288,10 +288,21 @@ fn animated_height_auto_reuses_at_rest_and_invalidates_on_collapse_toggle() {
             }
             assert!(!more, "copy={force_copy} open={open}: did not settle");
 
+            // The first frame after `animated_height_auto` settles drains the `auto` size-restore
+            // `SCAN_MOVED` invalidation; the next unrelated frame must copy `wrapper` directly.
+            let first_beat = pulse_beat(&mut rt);
+            assert_eq!(rt.paint_keep_mismatches(), 0, "copy={force_copy} open={open}: settle drain");
+            let mut fresh_first = Runtime::new(State { beat: Live::new(first_beat), open }, view, (240.0, 180.0), env);
+            fresh_first.frame(0.0);
+            assert_runtime_parity(&rt, &fresh_first, &format!("copy={force_copy} open={open}: drain parity"));
+
             let beat_color = pulse_beat(&mut rt);
             assert_eq!(rt.paint_keep_mismatches(), 0, "copy={force_copy} open={open}: settled pulse");
             if force_copy {
-                assert!(rt.core().paint.keep.or_init().recs[slot_of(&rt, "wrapper")].kept_copy());
+                assert!(
+                    rt.core().paint.keep.or_init().recs[slot_of(&rt, "wrapper")].kept_copy(),
+                    "copy={force_copy} open={open}: wrapper must be copied at rest",
+                );
             }
             let mut fresh = Runtime::new(State { beat: Live::new(beat_color), open }, view, (240.0, 180.0), env);
             fresh.frame(0.0);
