@@ -2,11 +2,19 @@
 
 use alloc::vec::Vec;
 
-use crate::adler32::{Adler32, adler32};
+use crate::adler32::{Adler32, BLOCK_BYTES as ADLER_BLOCK_BYTES, adler32};
 use crate::deflate::{RawDeflater, compress_raw_with_scratch};
 use crate::error::DeflateError;
-use crate::inflate::{InflateLimits, inflate_raw_stream_with_limits, initial_buffer};
+use crate::inflate::{
+    InflateLimits, InflateProgressHook, inflate_raw_stream_with_progress, initial_buffer,
+};
 use crate::stream::{DeflateScratch, InflateScratch};
+
+/// Emitted-byte cadence for incremental Adler-32 updates (and retired-prefix callbacks) during
+/// one-shot zlib inflation. Keeps newly inflated bytes plus the `<= 32 KiB` LZ77 window (~96 KiB
+/// active working set) hot in L1/L2 cache instead of re-reading the entire output buffer after
+/// inflation finishes.
+const PIPELINE_STEP: usize = 64 * 1024;
 
 /// Decompresses an RFC 1950 zlib stream from `src` with no explicit output cap.
 ///
@@ -36,6 +44,31 @@ pub fn decompress_zlib_with_scratch(
     max_output_bytes: usize,
     scratch: &mut InflateScratch,
 ) -> Result<usize, DeflateError> {
+    decompress_zlib_inner(src, out, max_output_bytes, scratch, None)
+}
+
+/// Like [`decompress_zlib_with_scratch`], periodically invoking `on_retired` with the mutable
+/// prefix of bytes emitted by this call that have already been fed into Adler-32 and lie strictly
+/// behind the active LZ77 sliding window (so callers such as `rune-codecs` can transform completed
+/// scanlines in place while they remain hot in L1/L2 cache).
+#[doc(hidden)]
+pub fn decompress_zlib_with_retired(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+    scratch: &mut InflateScratch,
+    on_retired: &mut dyn FnMut(&mut [u8]),
+) -> Result<usize, DeflateError> {
+    decompress_zlib_inner(src, out, max_output_bytes, scratch, Some(on_retired))
+}
+
+fn decompress_zlib_inner(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+    scratch: &mut InflateScratch,
+    mut on_retired: Option<&mut dyn FnMut(&mut [u8])>,
+) -> Result<usize, DeflateError> {
     if src.len() < 2 {
         return Err(DeflateError::UnexpectedEof);
     }
@@ -56,11 +89,31 @@ pub fn decompress_zlib_with_scratch(
         max_window_bytes: window_size,
         ..InflateLimits::new(max_output_bytes)
     };
-    let end_pos = inflate_raw_stream_with_limits(src, 2, out, limits, scratch)?;
+    let mut adler = Adler32::new();
+    let mut adler_pos = 0usize;
+    let end_pos = {
+        let mut on_progress = |buf: &mut [u8]| {
+            // Hash whole Adler-32 blocks so intermediate flushes execute zero tail chunks.
+            let hash_len = (buf.len() - adler_pos) & !(ADLER_BLOCK_BYTES - 1);
+            if hash_len > 0 {
+                adler.update(&buf[adler_pos..adler_pos + hash_len]);
+                adler_pos += hash_len;
+            }
+            if let Some(cb) = on_retired.as_deref_mut() {
+                let retired_end = buf.len().saturating_sub(window_size).min(adler_pos);
+                if retired_end > 0 {
+                    cb(&mut buf[..retired_end]);
+                }
+            }
+        };
+        let mut hook = InflateProgressHook::new(out_start, PIPELINE_STEP, &mut on_progress);
+        inflate_raw_stream_with_progress(src, 2, out, limits, scratch, Some(&mut hook))?
+    };
     let trailer_end = end_pos.checked_add(4).ok_or(DeflateError::UnexpectedEof)?;
     let trailer = src.get(end_pos..trailer_end).ok_or(DeflateError::UnexpectedEof)?;
     let expected = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    if adler32(&out[out_start..]) != expected {
+    adler.update(&out[out_start + adler_pos..]);
+    if adler.finalize() != expected {
         return Err(DeflateError::ChecksumMismatch);
     }
     Ok(trailer_end)

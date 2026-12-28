@@ -86,6 +86,32 @@ pub fn inflate_raw_stream_with_scratch(
     inflate_raw_stream_with_limits(src, start_pos, out, InflateLimits::new(max_output_bytes), scratch)
 }
 
+/// Periodic callback invoked roughly every `step` emitted bytes with `&mut out[out_base..]`.
+///
+/// Callers may read the entire slice (e.g. for incremental Adler-32) and may mutate only bytes
+/// strictly older than `limits.max_window_bytes` behind the slice end.
+pub(crate) struct InflateProgressHook<'a> {
+    step: usize,
+    next_flush: usize,
+    cb: &'a mut dyn FnMut(&mut [u8]),
+}
+
+impl<'a> InflateProgressHook<'a> {
+    #[inline]
+    pub(crate) fn new(out_base: usize, step: usize, cb: &'a mut dyn FnMut(&mut [u8])) -> Self {
+        let step = step.max(1);
+        Self { step, next_flush: out_base.saturating_add(step), cb }
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self, out: &mut [u8], out_base: usize) {
+        if out.len() >= self.next_flush {
+            (self.cb)(&mut out[out_base..]);
+            self.next_flush = out.len().saturating_add(self.step);
+        }
+    }
+}
+
 /// Same as [`inflate_raw_stream_with_scratch`], enforcing custom [`InflateLimits`] (including
 /// optional total/consecutive-empty block caps and LZ77 window size).
 pub fn inflate_raw_stream_with_limits(
@@ -94,6 +120,17 @@ pub fn inflate_raw_stream_with_limits(
     out: &mut Vec<u8>,
     limits: InflateLimits,
     scratch: &mut InflateScratch,
+) -> Result<usize, DeflateError> {
+    inflate_raw_stream_with_progress(src, start_pos, out, limits, scratch, None)
+}
+
+pub(crate) fn inflate_raw_stream_with_progress(
+    src: &[u8],
+    start_pos: usize,
+    out: &mut Vec<u8>,
+    limits: InflateLimits,
+    scratch: &mut InflateScratch,
+    mut progress: Option<&mut InflateProgressHook<'_>>,
 ) -> Result<usize, DeflateError> {
     if start_pos > src.len() {
         return Err(DeflateError::UnexpectedEof);
@@ -116,13 +153,23 @@ pub fn inflate_raw_stream_with_limits(
         let before_len = out.len();
 
         match btype {
-            0 => inflate_stored(&mut bits, out, limits.max_output_bytes)?,
-            1 => inflate_huffman(&mut bits, FIXED_LITLEN_VIEW, FIXED_DIST_VIEW, out, out_base, limits)?,
+            0 => {
+                inflate_stored(&mut bits, out, limits.max_output_bytes)?;
+                if let Some(hook) = progress.as_deref_mut() {
+                    hook.maybe_flush(out, out_base);
+                }
+            }
+            1 => inflate_huffman_inner(
+                &mut bits, FIXED_LITLEN_VIEW, FIXED_DIST_VIEW, out, out_base, limits,
+                progress.as_deref_mut(),
+            )?,
             2 => {
                 read_dynamic_tables(&mut bits, scratch)?;
                 let lit = scratch.litlen.as_view();
                 let dist = scratch.dist.as_view();
-                inflate_huffman(&mut bits, lit, dist, out, out_base, limits)?;
+                inflate_huffman_inner(
+                    &mut bits, lit, dist, out, out_base, limits, progress.as_deref_mut(),
+                )?;
             }
             _ => return Err(DeflateError::InvalidBlockType),
         }
@@ -651,6 +698,7 @@ fn inflate_huffman_fast(
     Ok(eob)
 }
 
+#[cfg(test)]
 fn inflate_huffman(
     bits: &mut BitReader<'_>,
     lit: HuffmanView<'_>,
@@ -659,15 +707,34 @@ fn inflate_huffman(
     out_base: usize,
     limits: InflateLimits,
 ) -> Result<(), DeflateError> {
+    inflate_huffman_inner(bits, lit, dist_table, out, out_base, limits, None)
+}
+
+fn inflate_huffman_inner(
+    bits: &mut BitReader<'_>,
+    lit: HuffmanView<'_>,
+    dist_table: HuffmanView<'_>,
+    out: &mut Vec<u8>,
+    out_base: usize,
+    limits: InflateLimits,
+    mut progress: Option<&mut InflateProgressHook<'_>>,
+) -> Result<(), DeflateError> {
     let max_output_bytes = limits.max_output_bytes;
     let mut fast_limit = out.capacity().min(max_output_bytes);
     let fast_in_end = bits.data.len().checked_sub(8);
     loop {
+        let step_limit = if let Some(hook) = progress.as_deref_mut() {
+            hook.maybe_flush(out, out_base);
+            fast_limit.min(hook.next_flush.saturating_add(FAST_OUT_MARGIN))
+        } else {
+            fast_limit
+        };
         if let (Some(in_end), Some(out_end)) =
-            (fast_in_end, fast_limit.checked_sub(FAST_OUT_MARGIN))
+            (fast_in_end, step_limit.checked_sub(FAST_OUT_MARGIN))
             && bits.pos <= in_end
             && out.len() <= out_end
-            && inflate_huffman_fast(
+        {
+            if inflate_huffman_fast(
                 bits,
                 lit,
                 dist_table,
@@ -676,9 +743,12 @@ fn inflate_huffman(
                 limits.max_window_bytes,
                 in_end,
                 out_end,
-            )?
-        {
-            return Ok(());
+            )? {
+                return Ok(());
+            }
+            if progress.as_ref().is_some_and(|hook| out.len() >= hook.next_flush) {
+                continue;
+            }
         }
         if bits.len < 48 {
             bits.refill();

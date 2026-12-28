@@ -16,7 +16,9 @@ use crate::tables::{
     DIST_BASE, DIST_EXTRA, END_OF_BLOCK, FIXED_LITLEN_LENGTHS, MAX_BITS, MAX_DIST_SYMS,
     MAX_LITLEN_SYMS, dist_to_code, length_to_code,
 };
-use crate::zlib::{compress_zlib, decompress_zlib, decompress_zlib_with_scratch};
+use crate::zlib::{
+    compress_zlib, decompress_zlib, decompress_zlib_with_retired, decompress_zlib_with_scratch,
+};
 
 use super::{
     BitReader, DIST_ROOT_BITS, FAST_OUT_MARGIN, InflateLimits, LITLEN_ROOT_BITS, decompress_raw,
@@ -167,7 +169,10 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
         let data = prng_bytes(len, 0x1234 + len as u64);
         assert_eq!(adler32(&data), scalar_adler32(&data), "len={len}");
     }
-    for len in [255, 256, 257, 271, 272, 273, 511, 512, 513, 5_551, 5_552, 5_553, 11_103, 11_104, 11_105] {
+    for len in [
+        255, 256, 257, 271, 272, 273, 511, 512, 513, 4_095, 4_096, 4_097, 5_551, 5_552, 5_553,
+        8_191, 8_192, 8_193, 11_103, 11_104, 11_105,
+    ] {
         let data = prng_bytes(len, 0x5678 + len as u64);
         assert_eq!(adler32(&data), scalar_adler32(&data), "len={len}");
     }
@@ -177,12 +182,24 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
     assert_eq!(adler32(&ff_nmax), 0xf18f_9b8c);
     assert_eq!(adler32(&ff_triple), 0x29a0_d2b1);
 
-    // Worst-case reduced starting state `(a = 65_520, b = 65_520)` reaches `b = 4_294_690_200`.
+    // Worst-case reduced starting state `(a = 65_520, b = 65_520)` across 4 KiB and NMAX blocks.
     let mut worst = Adler32::from_checksum(0xfff0_fff0);
     worst.update(&ff_nmax);
     assert_eq!(worst.finalize(), 0xc62e_9b8a);
+    for len in [4_096, 4_097, 8_192] {
+        let ff = vec![0xffu8; len];
+        let mut h = Adler32::from_checksum(0xfff0_fff0);
+        h.update(&ff);
+        let (mut a, mut b) = (65_520u32, 65_520u32);
+        for &byte in &ff {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        assert_eq!(h.finalize(), (b << 16) | a, "worst 0xff len={len}");
+    }
 
-    for len in [255, 256, 257, 512, 5_551, 5_552, 5_553, 5_552 * 3 + 7] {
+    for len in [255, 256, 257, 512, 4_095, 4_096, 4_097, 5_551, 5_552, 5_553, 8_192, 4_096 * 3 + 7]
+    {
         let data = vec![0xffu8; len];
         assert_eq!(adler32(&data), scalar_adler32(&data), "0xff len={len}");
     }
@@ -192,7 +209,7 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
 fn adler32_incremental_chunked_updates() {
     let data = prng_bytes(12_000, 0x9abc_def0);
     let expected = scalar_adler32(&data);
-    for step in [1, 3, 7, 15, 16, 17, 31, 64, 255, 256, 257, 5_551, 5_552, 5_553] {
+    for step in [1, 3, 7, 15, 16, 17, 31, 64, 255, 256, 257, 4_095, 4_096, 4_097, 5_551, 5_552, 5_553] {
         let mut hasher = Adler32::new();
         for chunk in data.chunks(step) {
             hasher.update(chunk);
@@ -693,4 +710,83 @@ fn inflate_fast_path_limits_growth_and_truncations() {
     }
     let large_packed = compress_raw(&large, 6);
     assert_eq!(decompress_raw(&large_packed).unwrap(), large);
+}
+
+#[test]
+fn decompress_zlib_with_retired_pipelines_safely_and_verifies_checksum() {
+    // 260 KiB payload with a repeating 32 KiB motif (forcing max-distance LZ77 matches across
+    // multiple 64 KiB pipeline flushes) plus a non-aligned tail.
+    let motif = prng_bytes(32_768, 0x1308_2026);
+    let mut payload = Vec::with_capacity(260 * 1024 + 37);
+    for i in 0..8 {
+        payload.extend_from_slice(&motif);
+        payload[i * 32_768 + i * 17] ^= 0x55;
+    }
+    payload.extend_from_slice(&motif[..4_096 + 37]);
+
+    let mut scratch = InflateScratch::new();
+    for level in [0u8, 6u8] {
+        let mut z = compress_zlib(&payload, level);
+        let prefix = b"keep-prefix!";
+        let mut out = Vec::with_capacity(prefix.len() + payload.len());
+        out.extend_from_slice(prefix);
+        let mut seen = 0usize;
+        let mut calls = 0usize;
+        let mut on_retired = |retired: &mut [u8]| {
+            assert!(retired.len() >= seen);
+            // Mutate retired bytes in place to verify neither Adler-32 nor later LZ77 reads them.
+            for b in &mut retired[seen..] {
+                *b ^= 0xa5;
+            }
+            seen = retired.len();
+            calls += 1;
+        };
+        let consumed = decompress_zlib_with_retired(
+            &z,
+            &mut out,
+            prefix.len() + payload.len(),
+            &mut scratch,
+            &mut on_retired,
+        )
+        .unwrap();
+        assert_eq!(consumed, z.len());
+        assert!(calls >= 2, "level={level} expected multiple pipeline flushes, got {calls}");
+        assert_eq!(&out[..prefix.len()], prefix);
+        for b in &mut out[prefix.len() + seen..] {
+            *b ^= 0xa5;
+        }
+        let expected: Vec<u8> = payload.iter().map(|&b| b ^ 0xa5).collect();
+        assert_eq!(&out[prefix.len()..], expected.as_slice(), "level={level}");
+
+        // Stored stream with minimum CINFO = 0 (256-byte window < 4 KiB Adler-32 block alignment)
+        // must still only retire bytes that were already fed into Adler-32.
+        if level == 0 {
+            let mut z_small_win = z.clone();
+            z_small_win[0] = 0x08; // CM = 8, CINFO = 0 (256 B window)
+            let rem = (u16::from(z_small_win[0]) << 8) % 31;
+            z_small_win[1] = if rem == 0 { 0 } else { (31 - rem) as u8 };
+            let mut out_sw = Vec::with_capacity(payload.len());
+            let mut seen_sw = 0usize;
+            let mut cb = |retired: &mut [u8]| {
+                for b in &mut retired[seen_sw..] {
+                    *b ^= 0xa5;
+                }
+                seen_sw = retired.len();
+            };
+            decompress_zlib_with_retired(&z_small_win, &mut out_sw, payload.len(), &mut scratch, &mut cb)
+                .unwrap();
+            assert!(seen_sw > 0);
+            for b in &mut out_sw[seen_sw..] {
+                *b ^= 0xa5;
+            }
+            assert_eq!(out_sw, expected);
+        }
+
+        *z.last_mut().unwrap() ^= 0x01;
+        let mut bad_out = Vec::with_capacity(payload.len());
+        assert_eq!(
+            decompress_zlib_with_retired(&z, &mut bad_out, payload.len(), &mut scratch, &mut |_| {}),
+            Err(DeflateError::ChecksumMismatch)
+        );
+    }
 }

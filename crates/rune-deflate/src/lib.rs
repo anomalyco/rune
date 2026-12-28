@@ -5,7 +5,7 @@
 //! - **RFC 1952** gzip container wrapping and unwrapping (including `FEXTRA`, `FNAME`, `FCOMMENT`,
 //!   `FHCRC`, CRC-32, `ISIZE`, and concatenated multi-member streams).
 //! - **IEEE 802.3 CRC-32** (slicing-by-8, incremental hasher, and GF(2) `combine`).
-//! - **Adler-32** (deferred-modulo `NMAX = 5552` and incremental hasher).
+//! - **Adler-32** (deferred-modulo 4 KiB blocks and incremental hasher).
 //! - Reusable [`InflateScratch`] / [`DeflateScratch`] buffers for zero-allocation steady-state
 //!   calls, plus optional `std` [`Read`](std::io::Read) / [`Write`](std::io::Write) adapters.
 
@@ -49,7 +49,7 @@ pub use stream::{DeflateScratch, InflateScratch};
 #[cfg(feature = "std")]
 pub use stream::{Decoder, Encoder, Format};
 #[doc(hidden)]
-pub use zlib::ZlibDeflater;
+pub use zlib::{ZlibDeflater, decompress_zlib_with_retired};
 pub use zlib::{
     compress_zlib, compress_zlib_with_scratch, decompress_zlib, decompress_zlib_limit,
     decompress_zlib_with_scratch,
