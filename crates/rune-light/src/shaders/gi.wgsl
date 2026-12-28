@@ -25,6 +25,19 @@ const SIGMA_EMIT: f32 = 1.5;
 @group(1) @binding(4) var lin: sampler;
 @group(1) @binding(5) var out_emit: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(6) var out_occ: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(7) var<storage, read> poly_edges: array<vec4<f32>>;
+
+fn sd_poly(pr: Prim, p: vec2<f32>) -> f32 {
+    let rng = poly_range(pr, F.ext.w);
+    if (rng.y == 0u) {
+        return 1e4;
+    }
+    var acc = vec4<f32>(1e20, 1.0, 0.0, 0.0);
+    for (var k = 0u; k < rng.y; k = k + 1u) {
+        acc = poly_edge_step(p, poly_edges[rng.x + k], acc);
+    }
+    return acc.y * sqrt(acc.x);
+}
 
 @compute @workgroup_size(8, 8)
 fn scene(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -48,8 +61,16 @@ fn scene(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (any(abs(p - c) > half + vec2<f32>(texel))) {
             continue;
         }
-        // Box-filtered coverage of the texel by the rounded rect (exact for straight edges).
-        let cov = clamp(0.5 - sd_rrect(p - c, half, pr.radii) / texel, 0.0, 1.0);
+        // Box-filtered coverage of the texel by the primitive (exact for straight edges).
+        var d: f32;
+        if ((fl & (F_POLY | F_RING)) == 0u) {
+            d = sd_rrect(p - c, half, pr.radii);
+        } else if ((fl & F_POLY) != 0u) {
+            d = sd_poly(pr, p);
+        } else {
+            d = sd_ring(p - c, pr.radii.x, pr.radii.y);
+        }
+        let cov = clamp(0.5 - d / texel, 0.0, 1.0);
         if (cov <= 0.0) {
             continue;
         }

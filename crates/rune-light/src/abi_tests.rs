@@ -2,7 +2,10 @@
 
 use crate::glass::{Glass, GlassLight, GlassU};
 use crate::resolve::{FRAME_FLAG_ALPHA_PREMUL, FRAME_FLAG_ENCODE_SRGB, FRAME_FLAG_RESOLVE_LINEAR, SHOULDER_KNEE};
-use crate::{Cascade, FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_RAISED, FLAG_UNLIT, FrameU, Light, Prim};
+use crate::{
+    Cascade, FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_POLYGON, FLAG_RAISED, FLAG_RING, FLAG_UNLIT, FrameU,
+    Light, Prim,
+};
 
 #[test]
 fn wgsl_uniform_storage_and_flags_match_rust() {
@@ -84,6 +87,11 @@ fn wgsl_uniform_storage_and_flags_match_rust() {
     check_u32_const("common.wgsl", &gbuf_mod, "F_RAISED", FLAG_RAISED);
     check_u32_const("common.wgsl", &gbuf_mod, "F_HINT", FLAG_GI_HINT);
     check_u32_const("common.wgsl", &gbuf_mod, "F_UNLIT", FLAG_UNLIT);
+    check_u32_const("common.wgsl", &gbuf_mod, "F_POLY", FLAG_POLYGON);
+    check_u32_const("common.wgsl", &gbuf_mod, "F_RING", FLAG_RING);
+
+    let gi_scene_src = format!("{}\n{}", crate::gpu::COMMON, crate::gpu::gi_section("scene"));
+    let _ = parse("common+gi(scene).wgsl", &gi_scene_src);
 
     let field_src = format!("{}\n{}", crate::gpu::COMMON, include_str!("shaders/field.wgsl"));
     let (field_mod, _) = parse("common+field.wgsl", &field_src);
@@ -215,4 +223,37 @@ fn cpu_field_keeps_primitives_past_256_and_breaks_ties_by_lowest_index() {
     prims[260] = Prim::rect(40.0, 24.0, 20.0, 20.0).floating(7.0, 19.0);
     prims[540] = Prim::rect(40.0, 24.0, 20.0, 20.0).floating(30.0, 50.0);
     assert_eq!(crate::cpu::field(&prims, [49.0, 33.0]), [-9.0, 7.0, 19.0]);
+}
+
+#[test]
+fn wgsl_gen_lean_sentinels_match_assembled_sources() {
+    let lf = |s: &str| s.replace("\r\n", "\n");
+    let common = lf(include_str!("shaders/common.wgsl"));
+    let gi = lf(include_str!("shaders/gi.wgsl"));
+    let gi_sec = |name: &str| {
+        let mut parts = gi.split("// ---- ");
+        let header = parts.next().unwrap_or_default();
+        let body = parts.find(|p| p.starts_with(name)).unwrap_or_default();
+        format!("{common}\n{header}\n// ---- {body}")
+    };
+    let glass = lf(include_str!("shaders/glass.wgsl"));
+    let (glass_main, glass_pyr) = glass.split_once("// ---- pyramid ----").expect("glass pyramid marker");
+    let expected = [
+        ("GBUFFER", format!("{common}\n{}", lf(include_str!("shaders/gbuffer.wgsl")))),
+        ("FIELD", format!("{common}\n{}", lf(include_str!("shaders/field.wgsl")))),
+        ("SHADOW", format!("{common}\n{}", lf(include_str!("shaders/shadow.wgsl")))),
+        ("COMPOSITE", format!("{common}\n{}", lf(include_str!("shaders/composite.wgsl")))),
+        ("NOOP", format!("{common}\n{}", crate::gpu::NOOP)),
+        ("GI_SCENE", gi_sec("scene")),
+        ("GI_CASCADES", gi_sec("cascades")),
+        ("GI_FLUENCE", gi_sec("fluence")),
+        ("GLASS", glass_main.to_owned()),
+        ("GLASS_PYRAMID", glass_pyr.to_owned()),
+    ];
+    let gen_src = lf(include_str!("wgsl_gen.rs.inc"));
+    for (name, src) in expected {
+        let hex = rune_core::blake3::hash(src.as_bytes()).to_hex();
+        let needle = format!("pub(crate) const {name}: &str = \"b3:{hex}\";");
+        assert!(gen_src.contains(&needle), "wgsl_gen.rs.inc sentinel drifted for {name}; expected {needle}");
+    }
 }

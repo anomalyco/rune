@@ -12,6 +12,19 @@ const MAX_LOCAL: u32 = 256u;
 @group(0) @binding(0) var<uniform> F: Frame;
 @group(0) @binding(1) var<storage, read> prims: array<Prim>;
 @group(0) @binding(2) var out_field: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<storage, read> poly_edges: array<vec4<f32>>;
+
+fn sd_poly(pr: Prim, p: vec2<f32>) -> f32 {
+    let rng = poly_range(pr, F.ext.w);
+    if (rng.y == 0u) {
+        return 1e4;
+    }
+    var acc = vec4<f32>(1e20, 1.0, 0.0, 0.0);
+    for (var k = 0u; k < rng.y; k = k + 1u) {
+        acc = poly_edge_step(p, poly_edges[rng.x + k], acc);
+    }
+    return acc.y * sqrt(acc.x);
+}
 
 var<workgroup> local_ids: array<u32, MAX_LOCAL>;
 var<workgroup> local_n: atomic<u32>;
@@ -73,8 +86,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
                 if (bd > best && bd > gi) {
                     continue;
                 }
-                let d = sd_rrect(p - c, half, pr.radii);
                 let fl = flags_of(pr);
+                var d: f32;
+                if ((fl & (F_POLY | F_RING)) == 0u) {
+                    d = sd_rrect(p - c, half, pr.radii);
+                } else if ((fl & F_POLY) != 0u) {
+                    d = sd_poly(pr, p);
+                } else {
+                    d = sd_ring(p - c, pr.radii.x, pr.radii.y);
+                }
                 if ((fl & (F_EMIT | F_HINT)) != 0u) {
                     gi = min(gi, d);
                 }

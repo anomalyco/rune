@@ -2,15 +2,16 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_RAISED, FLAG_UNLIT};
+use crate::{FLAG_EMISSIVE, FLAG_GI_HINT, FLAG_OCCLUDER, FLAG_POLYGON, FLAG_RAISED, FLAG_RING, FLAG_UNLIT};
 
 /// One lit primitive, in device pixels. Mirrors Rune's `Instance` rect/radii plus lighting fields.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prim {
-    /// x, y, w, h
+    /// x, y, w, h (tight axis-aligned bounding box for [`FLAG_POLYGON`] and [`FLAG_RING`]).
     pub rect: [f32; 4],
-    /// top-left, top-right, bottom-right, bottom-left
+    /// top-left, top-right, bottom-right, bottom-left for rounded rects; `[edge_start, edge_count, 0, 0]`
+    /// for [`FLAG_POLYGON`]; `[outer_radius, inner_radius, 0, 0]` for [`FLAG_RING`].
     pub radii: [f32; 4],
     /// bottom z, top z, bevel width, bevel height
     pub z: [f32; 4],
@@ -43,6 +44,45 @@ impl Prim {
             emit: [0.0; 4],
             albedo: [0.5, 0.5, 0.5, 0.0],
         }
+    }
+
+    /// A flat circular surface centred at `(cx, cy)` with `radius` in device pixels.
+    ///
+    /// Non-finite centres or non-positive/non-finite radii return a zero-sized flat primitive.
+    pub fn circle(cx: f32, cy: f32, radius: f32) -> Prim {
+        let r = sanitize_nonneg(radius);
+        let d = r * 2.0;
+        if !cx.is_finite() || !cy.is_finite() || r <= 0.0 || !d.is_finite() {
+            return Prim::rect(0.0, 0.0, 0.0, 0.0);
+        }
+        Prim::rect(cx - r, cy - r, d, d).radius(r)
+    }
+
+    /// A flat circular annulus (ring) centred at `(cx, cy)` between `inner_radius` and
+    /// `outer_radius` in device pixels, evaluated analytically with no [`crate::PolygonBuffer`].
+    ///
+    /// When `inner_radius <= 0.0` (or non-finite), this falls back to [`Prim::circle`]. When
+    /// `outer_radius <= inner_radius`, `outer_radius <= 0.0`, or coordinates are non-finite, an
+    /// empty ring primitive is returned that casts and receives nothing.
+    pub fn ring(cx: f32, cy: f32, inner_radius: f32, outer_radius: f32) -> Prim {
+        let outer = sanitize_nonneg(outer_radius);
+        let inner = sanitize_nonneg(inner_radius);
+        let d = outer * 2.0;
+        if !cx.is_finite() || !cy.is_finite() || outer <= 0.0 || !d.is_finite() || inner >= outer {
+            return Prim::rect(0.0, 0.0, 0.0, 0.0).set(FLAG_RING, true);
+        }
+        if inner <= 0.0 {
+            return Prim::circle(cx, cy, outer);
+        }
+        Prim::rect(cx - outer, cy - outer, d, d)
+            .radii([outer, inner, 0.0, 0.0])
+            .set(FLAG_RING, true)
+    }
+
+    pub(crate) fn from_polygon_range(rect: [f32; 4], start: u32, count: u32) -> Prim {
+        Prim::rect(rect[0], rect[1], rect[2], rect[3])
+            .radii([start as f32, count as f32, 0.0, 0.0])
+            .set(FLAG_POLYGON, true)
     }
 
     pub fn radius(mut self, r: f32) -> Prim {
@@ -114,7 +154,8 @@ impl Prim {
     /// Turn this rect into a GI hint: the region where the extra emission texture may glow (around an electric
     /// border, say), so the cascades' sphere tracing slows down there instead of stepping over it.
     pub fn gi_hint(mut self) -> Prim {
-        self.mat[2] = FLAG_GI_HINT as f32;
+        let shape = self.flags() & (FLAG_POLYGON | FLAG_RING);
+        self.mat[2] = (FLAG_GI_HINT | shape) as f32;
         self
     }
 

@@ -5,6 +5,7 @@
 mod continuous_corners;
 mod field;
 mod glass;
+mod polygons;
 mod resolve;
 mod targets;
 mod unlit;

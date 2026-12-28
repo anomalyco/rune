@@ -9,12 +9,12 @@ struct Frame {
     text: vec4<f32>,     // floor, ceiling, how much light text takes, specular on text
     gi: vec4<f32>,       // strength, air glow, bounce, absorption per gi texel
     bg: vec4<f32>,       // background gloss, background roughness, contact AO strength, rim strength
-    ext: vec4<f32>,      // albedo floor, extra emission gain, unused
+    ext: vec4<f32>,      // albedo floor, extra emission gain, headroom, polygon edge count
 };
 
 struct Prim {
-    rect: vec4<f32>,     // x, y, w, h
-    radii: vec4<f32>,    // tl, tr, br, bl
+    rect: vec4<f32>,     // x, y, w, h (tight AABB for F_POLY and F_RING)
+    radii: vec4<f32>,    // tl, tr, br, bl (F_POLY: start, count, 0, 0; F_RING: outer, inner, 0, 0)
     z: vec4<f32>,        // bottom, top, bevel width, bevel height
     mat: vec4<f32>,      // gloss, roughness, flags, ao reach
     emit: vec4<f32>,     // linear radiance rgb, unused
@@ -39,6 +39,10 @@ const F_RAISED: u32 = 4u;
 const F_HINT: u32 = 8u;
 // Its own pixels show the designed colour, untouched by any light.
 const F_UNLIT: u32 = 16u;
+// Closed polygon or multi-contour even-odd path stored in `poly_edges[start..start + count]`.
+const F_POLY: u32 = 32u;
+// Exact circular annulus: `radii.x` outer radius, `radii.y` inner radius.
+const F_RING: u32 = 64u;
 
 fn flags_of(p: Prim) -> u32 {
     return u32(p.mat.z + 0.5);
@@ -70,9 +74,59 @@ fn sd_rrect(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
+fn sd_ring(q: vec2<f32>, outer_r: f32, inner_r: f32) -> f32 {
+    if (outer_r <= inner_r || outer_r <= 0.0) { return 1e4; }
+    let r = length(q);
+    return max(r - outer_r, inner_r - r);
+}
+
+// Validated `(start, count)` slice into `poly_edges`; returns `(0, 0)` when empty or out of range.
+fn poly_range(pr: Prim, total_f: f32) -> vec2<u32> {
+    if (!(pr.radii.x >= 0.0) || !(pr.radii.y >= 3.0) || !(total_f >= 3.0)) {
+        return vec2<u32>(0u, 0u);
+    }
+    if (pr.radii.x > total_f || pr.radii.y > total_f) {
+        return vec2<u32>(0u, 0u);
+    }
+    let start = u32(pr.radii.x + 0.5);
+    let count = u32(pr.radii.y + 0.5);
+    let total = u32(total_f + 0.5);
+    if (count < 3u || start > total || count > total - start) {
+        return vec2<u32>(0u, 0u);
+    }
+    return vec2<u32>(start, count);
+}
+
+// One edge `(ax, ay, bx, by)` of an even-odd closed-contour polygon SDF.
+// `acc` is `(best_d2, sign, best_vx, best_vy)` where `best_v = p - closest_point`.
+fn poly_edge_step(p: vec2<f32>, seg: vec4<f32>, acc: vec4<f32>) -> vec4<f32> {
+    let a = seg.xy;
+    let b = seg.zw;
+    let e = b - a;
+    let w = p - a;
+    let t = clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+    let v = w - e * t;
+    let vd = dot(v, v);
+    var res = acc;
+    if (vd < res.x) {
+        res.x = vd;
+        res.z = v.x;
+        res.w = v.y;
+    }
+    let c0 = p.y >= a.y;
+    let c1 = p.y < b.y;
+    let c2 = e.x * w.y > e.y * w.x;
+    if ((c0 && c1 && c2) || (!c0 && !c1 && !c2)) {
+        res.y = -res.y;
+    }
+    return res;
+}
+
 fn prim_sd(pr: Prim, p: vec2<f32>) -> f32 {
     let half = pr.rect.zw * 0.5;
-    return sd_rrect(p - (pr.rect.xy + half), half, pr.radii);
+    let q = p - (pr.rect.xy + half);
+    if ((flags_of(pr) & F_RING) != 0u) { return sd_ring(q, pr.radii.x, pr.radii.y); }
+    return sd_rrect(q, half, pr.radii);
 }
 
 // Torch profile from Arcade (packages/kit/gpu/lights/beam.ts:71-83, Outbreak's flashlight), between its
