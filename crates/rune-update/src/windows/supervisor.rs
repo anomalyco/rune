@@ -36,19 +36,28 @@ use crate::handoff::windows::{
     HandoffEffect, HandoffEvent, HandoffState, PublishFailure, step,
 };
 use crate::store::UpdateStore;
-use crate::tx::windows::{PublishError, format_publish_error, is_dir_hold_error};
+use crate::tx::windows::format_publish_error;
 
 pub use super::handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
 use super::handoff_spawn::{
     ReadyDirGuard, prepare_ready_dir, reopen_and_record_failure, spawn_app, wait_new_ready,
 };
+pub use super::progress::DEFAULT_PROGRESS_DELAY;
+#[cfg(feature = "win-install")]
+pub use super::progress::{
+    run_apply_args_with_ui, run_apply_args_with_ui_and_digest, run_if_asked_with_ui,
+    run_if_asked_with_ui_and_digest,
+};
+use super::progress::UpdateProgress;
+pub use super::publish::{publish_with_retry, publish_with_retry_for};
+pub(crate) use super::publish::publish_with_retry_for_inner;
 use super::receipt::ApplyLog;
 #[cfg(test)]
 pub(crate) use super::recovery::recover_post_publish_mismatch;
 use super::recovery;
 use super::timing::{CountingDigest, WindowsTiming, tx_mode_label};
 use super::txf::Mode;
-use super::{beside, bundle, plain, receipt};
+use super::{beside, bundle, receipt};
 
 /// Environment variable passing an optional companion DLL name to a `v2` Windows helper without
 /// adding CLI flags before `--` (`R-02`).
@@ -189,6 +198,24 @@ pub(crate) fn run_apply_args_inner(
     digest_provider: &dyn DigestProvider,
     click_epoch_us: Option<u64>,
     verify_quick_us: Option<u64>,
+) -> i32 {
+    run_apply_args_with_progress(
+        args,
+        cfg,
+        digest_provider,
+        click_epoch_us,
+        verify_quick_us,
+        UpdateProgress::disabled(),
+    )
+}
+
+pub(crate) fn run_apply_args_with_progress(
+    args: &WindowsApplyArgs,
+    cfg: &SupervisorConfig,
+    digest_provider: &dyn DigestProvider,
+    click_epoch_us: Option<u64>,
+    verify_quick_us: Option<u64>,
+    mut progress: UpdateProgress,
 ) -> i32 {
     let mut effective_cfg = cfg.clone();
     effective_cfg.companion_dll =
@@ -433,7 +460,9 @@ pub(crate) fn run_apply_args_inner(
                     }
                 }
             }
-            HandoffEffect::SpawnNew => match prepare_ready_dir(&args.updates) {
+            HandoffEffect::SpawnNew => {
+                progress.set_starting();
+                match prepare_ready_dir(&args.updates) {
                 Ok(ready_guard) => match spawn_app(args, Some(&ready_guard.ready_dir), &log) {
                     Ok((child, spawn_us)) => {
                         timing.spawn_us = Some(spawn_us);
@@ -455,7 +484,8 @@ pub(crate) fn run_apply_args_inner(
                     failure_kind = ApplyFailureKind::MechanismBlocked;
                     event = HandoffEvent::SpawnFailed(reason);
                 }
-            },
+            }
+            }
             HandoffEffect::WaitNewReady { timeout } => {
                 let ready_budget = resolve_ready_timeout(&effective_cfg, timeout);
                 let expected_exe = args.root.join(&args.exe);
@@ -471,6 +501,7 @@ pub(crate) fn run_apply_args_inner(
                     Ok(outcome) => {
                         timing.launched_via = Some(outcome.launched_via);
                         timing.ready_source = outcome.source;
+                        progress.close();
                         timing.mark("helper.ready_frame");
                         log.line("replacement process ready");
                         event = HandoffEvent::NewReady;
@@ -512,6 +543,7 @@ pub(crate) fn run_apply_args_inner(
                     &log,
                 ) {
                     Ok(()) => {
+                        progress.set_rolled_back();
                         timing.mark("helper.rolled_back");
                         log.line("rollback restored previous install");
                         event = HandoffEvent::RollbackSucceeded;
@@ -526,6 +558,7 @@ pub(crate) fn run_apply_args_inner(
                 let _ = swap.mode;
                 reopen_and_record_failure(args, digest, failure_kind, &reason, args.relaunch, &log);
                 timing.flush_json(false, Some(&reason), counting.sha256_calls());
+                progress.hold_rollback_notice();
                 break 1;
             }
             HandoffEffect::FinishRollbackFailed {
@@ -604,149 +637,6 @@ fn wait_for_exit(pid: u32, timeout_ms: u32) -> bool {
         let done = WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0;
         CloseHandle(handle);
         done
-    }
-}
-
-/// Retries `publish` up to [`RENAME_TRIES`] (128) times across transient `ERROR_SHARING_VIOLATION`
-/// / scanner holds: 127 inter-attempt sleeps (`50 × 10 ms + 77 × 250 ms`).
-pub fn publish_with_retry(
-    root: &Path,
-    staged: &Path,
-    old: &Path,
-    log: &ApplyLog,
-) -> Result<Mode, (std::io::Error, PublishFailure)> {
-    publish_with_retry_for(root, staged, old, None, None, log).map_err(|(e, s)| (e.io, s))
-}
-
-/// Retries publish with per-operation KTM TxF latching on `tx_not_supported` and automatic
-/// `Mode::InPlace` fallback at `attempt == QUICK_TRIES` when `MoveOldAside` is blocked by a
-/// directory-hold Win32 error while `root` remains intact (`PublishFailure::Unchanged`).
-pub fn publish_with_retry_for(
-    root: &Path,
-    staged: &Path,
-    old: &Path,
-    exe_name: Option<&str>,
-    companion_dll: Option<&str>,
-    log: &ApplyLog,
-) -> Result<Mode, (PublishError, PublishFailure)> {
-    publish_with_retry_for_inner(root, staged, old, exe_name, companion_dll, log, &mut || {
-        Ok(())
-    })
-}
-
-pub(crate) fn publish_with_retry_for_inner(
-    root: &Path,
-    staged: &Path,
-    old: &Path,
-    exe_name: Option<&str>,
-    companion_dll: Option<&str>,
-    log: &ApplyLog,
-    on_inplace: &mut dyn FnMut() -> std::io::Result<()>,
-) -> Result<Mode, (PublishError, PublishFailure)> {
-    let mut try_txf = true;
-    let mut use_inplace = false;
-    let mut last: Option<(PublishError, PublishFailure)> = None;
-
-    for attempt in 0..RENAME_TRIES {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some((err, fast_sleep)) = fault_sharing_violation(attempt) {
-            if attempt.is_multiple_of(10) {
-                log.line(&format!("swap refused at try {}: {err}", attempt + 1));
-            }
-            last = Some((PublishError::new("move", root, err), PublishFailure::Unchanged));
-            if attempt + 1 < RENAME_TRIES {
-                if attempt == 0 {
-                    log.flush_and_disable_buffering();
-                }
-                if fast_sleep {
-                    std::thread::yield_now();
-                } else {
-                    let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-            }
-            continue;
-        }
-
-        if attempt == QUICK_TRIES
-            && let Some((ref prev_err, prev_status)) = last
-            && prev_status == PublishFailure::Unchanged
-            && root.exists()
-            && is_dir_hold_error(&prev_err.io)
-        {
-            if let Err(err) = on_inplace() {
-                return Err((
-                    PublishError::new("verify", staged, err),
-                    PublishFailure::Unchanged,
-                ));
-            }
-            use_inplace = true;
-            log.line("whole-dir rename blocked after quick retries; switching to in-place fallback");
-        }
-
-        match plain::publish_ext(
-            root,
-            staged,
-            old,
-            exe_name,
-            companion_dll,
-            &mut try_txf,
-            use_inplace,
-        ) {
-            Ok(mode) => {
-                if attempt > 0 {
-                    log.line(&format!("folders swapped at try {}", attempt + 1));
-                }
-                return Ok(mode);
-            }
-            Err((err, status)) => {
-                if attempt.is_multiple_of(10) {
-                    log.line(&format!("swap refused at try {}: {}", attempt + 1, err.io));
-                }
-                let stop_inplace = use_inplace
-                    && !is_dir_hold_error(&err.io)
-                    && err.io.kind() != std::io::ErrorKind::PermissionDenied;
-                last = Some((err, status));
-                if !root.exists() || !status.root_intact() || stop_inplace {
-                    break;
-                }
-            }
-        }
-        if attempt + 1 < RENAME_TRIES {
-            if attempt == 0 {
-                log.flush_and_disable_buffering();
-            }
-            let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
-            std::thread::sleep(Duration::from_millis(ms));
-        }
-    }
-    Err(last.unwrap_or_else(|| {
-        (
-            PublishError::new("move", root, std::io::Error::other("rename failed")),
-            PublishFailure::Unchanged,
-        )
-    }))
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-fn fault_sharing_violation(attempt: u32) -> Option<(std::io::Error, bool)> {
-    let site = crate::fault::FaultSite::Custom(FAULT_WIN_PUBLISH_SHARING_VIOLATION.to_owned());
-    let action = crate::fault::check_site(&site)
-        .or_else(|| crate::fault::check_site(&crate::fault::FaultSite::SharingViolation))?;
-    match action {
-        crate::fault::FaultAction::Fail(_) => Some((
-            std::io::Error::from_raw_os_error(
-                rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
-            ),
-            true,
-        )),
-        crate::fault::FaultAction::RetryThenSucceed { attempts } if attempt < attempts => Some((
-            std::io::Error::from_raw_os_error(
-                rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
-            ),
-            attempts > 25,
-        )),
-        _ => None,
     }
 }
 

@@ -489,6 +489,37 @@ pub fn run_if_asked_with_digest<D: FnOnce() -> Option<PathBuf>>(
     run_if_asked_inner(cfg, Some(digest));
 }
 
+/// Like [`run_if_asked_with`], forwarding host-supplied [`crate::win_install::InstallUiText`] to
+/// both the Windows `--apply-update --relaunch` delayed progress window and interactive
+/// `win-setup` / `--uninstall` flows while keeping [`ApplyHostConfig`] and `SupervisorConfig`
+/// struct-literal-compatible.
+#[cfg(all(windows, feature = "win-install"))]
+pub fn run_if_asked_with_windows_ui<D: FnOnce() -> Option<PathBuf>>(
+    cfg: ApplyHostConfig<D>,
+    ui: crate::win_install::InstallUiText,
+) {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.first().and_then(|s| s.to_str()) == Some("--apply-update") {
+        let make_win = cfg.windows;
+        crate::windows::run_if_asked_with_ui(
+            move || {
+                make_win.map_or_else(
+                    crate::windows::supervisor::SupervisorConfig::default,
+                    |make| make(),
+                )
+            },
+            ui,
+        );
+        return;
+    }
+    let make_win = cfg.windows;
+    crate::win_install::run_if_asked_with_ui(
+        move || make_win.and_then(|make| make().product),
+        cfg.data_dir,
+        ui,
+    );
+}
+
 fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
     cfg: ApplyHostConfig<D>,
     digest: Option<&dyn DigestProvider>,
