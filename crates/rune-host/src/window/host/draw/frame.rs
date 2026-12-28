@@ -492,6 +492,15 @@ impl FrameHost for WindowFrame<'_> {
             );
             self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let suppress = crate::window::surface::under_alpha::should_suppress_under_punch(
+                self.host.wayland,
+                l.config.alpha_mode,
+                l.native.wayland_under_alpha,
+            );
+            self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
+        }
         if self.host.frame_reports.wanted() {
             self.host.frame_reports.set_refresh(display_hz(l));
         }

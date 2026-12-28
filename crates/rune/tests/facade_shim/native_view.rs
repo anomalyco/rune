@@ -53,6 +53,8 @@ pub mod linux {
     pub use rune_shell::native_view::linux::*;
     #[path = "linux/plan_tests.rs"]
     mod plan_tests;
+    #[path = "linux/wayland_under_tests.rs"]
+    mod wayland_under_tests;
 }
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 #[doc(hidden)]

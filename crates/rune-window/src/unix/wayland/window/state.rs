@@ -171,6 +171,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) scale_factor: f64,
     pub(crate) preferred_buffer_scale: Option<i32>,
     pub(crate) has_fractional_scale: bool,
+    pub(crate) has_subcompositor: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) entered_outputs: Vec<WlOutput>,
 
     pub(crate) title: String,

@@ -108,6 +108,9 @@ pub trait WindowExtWayland {
     /// Returns the raw `wl_surface*` pointer on Wayland, or `None` on other backends.
     fn wayland_surface_ptr(&self) -> Option<NonNull<c_void>>;
 
+    /// Returns `true` when the Wayland compositor currently advertises `wl_subcompositor`.
+    fn wayland_has_subcompositor(&self) -> bool;
+
     /// Returns the `wl_surface` Wayland protocol object ID, or `None` off Wayland.
     fn wayland_surface_protocol_id(&self) -> Option<u32>;
 
@@ -180,6 +183,10 @@ impl WindowExtWayland for Window {
 
     fn wayland_display_ptr(&self) -> Option<NonNull<c_void>> {
         if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_display_ptr), else None)
+    }
+
+    fn wayland_has_subcompositor(&self) -> bool {
+        if_wayland!(as_wayland_window(self).is_some_and(WaylandWindow::has_subcompositor), else false)
     }
 
     fn wayland_surface_ptr(&self) -> Option<NonNull<c_void>> {

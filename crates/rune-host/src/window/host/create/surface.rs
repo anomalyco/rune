@@ -461,6 +461,8 @@ impl Host {
             w.native.metal_alpha.reset();
             w.note_surface_configured();
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        Self::reset_wayland_under_alpha_on(w, transparent);
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
         let device_key = gpu.device_key().as_u64();

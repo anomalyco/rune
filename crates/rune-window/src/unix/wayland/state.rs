@@ -90,6 +90,8 @@ pub(crate) fn reset_pinch_for_window(data: &PinchGestureData, closed_id: WindowI
 /// Central mutable Wayland protocol state dispatched by `EventQueue<WaylandState>`.
 pub(crate) struct WaylandState {
     pub(crate) compositor: Option<WlCompositor>,
+    pub(crate) subcompositor_name: Option<u32>,
+    pub(crate) has_subcompositor: Arc<AtomicBool>,
     pub(crate) shm: Option<WlShm>,
     pub(crate) xdg_wm_base: Option<XdgWmBase>,
     pub(crate) decoration_manager: Option<ZxdgDecorationManagerV1>,
@@ -135,6 +137,8 @@ impl WaylandState {
     pub(crate) fn new() -> Self {
         Self {
             compositor: None,
+            subcompositor_name: None,
+            has_subcompositor: Arc::new(AtomicBool::new(false)),
             shm: None,
             xdg_wm_base: None,
             decoration_manager: None,
@@ -465,6 +469,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
+                "wl_subcompositor" => {
+                    state.subcompositor_name = Some(name);
+                    state.has_subcompositor.store(true, Ordering::Release);
+                }
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
@@ -577,6 +585,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.subcompositor_name == Some(name) {
+                    state.subcompositor_name = None;
+                    state.has_subcompositor.store(false, Ordering::Release);
+                }
                 #[cfg(feature = "wayland-full")]
                 state.color.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_if_matching(name);
                 if state.xdg_output_manager.as_ref().is_some_and(|(mname, _)| *mname == name) {

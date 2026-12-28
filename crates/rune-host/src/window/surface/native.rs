@@ -207,6 +207,9 @@ impl Prime {
     /// the first alpha-format buffer is presented so wlroots recomputes visibility against the new
     /// translucent buffer instead of the previous opaque one (#12140).
     #[doc(hidden)] pub wayland_pending_transparent: bool,
+    /// Dynamic translucent alpha and cleared opaque region for `El::native_view_under` on opaque
+    /// Wayland `xdg_toplevel` windows.
+    #[doc(hidden)] pub wayland_under_alpha: super::under_alpha::WaylandUnderAlpha,
     /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
     /// the window's `xdg_toplevel` and `wl_surface`. Held for its `Drop` implementation.
     #[allow(dead_code)]

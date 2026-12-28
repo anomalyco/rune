@@ -351,6 +351,9 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         pub fn set_window_backdrop_supported(backdrop: crate::WindowBackdrop, supported: bool);
+        /// Sets what [`Cx::native_view_under_supported`] reports in headless tests, marking the
+        /// view, its memos, and the next paint dirty when it changes. Defaults to `false`.
+        pub fn set_native_view_under_supported(supported: bool);
         /// Sets what [`Cx::renderer_kind`] reports for headless tests, marking the view and its
         /// memos dirty when it changes. Defaults to [`RendererKind::Gpu`](crate::RendererKind::Gpu).
         ///

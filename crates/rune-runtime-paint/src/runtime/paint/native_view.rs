@@ -238,6 +238,11 @@ impl PaintNativeViewCoreExt for RuntimeCore {
             };
             match nv.placement() {
                 NativeViewPlacement::Under if nv.has_windows_hwnd_child() => NativeViewPlacement::Above,
+                NativeViewPlacement::Under
+                    if nv.requires_runtime_under() && !self.host.native_view_under_supported =>
+                {
+                    NativeViewPlacement::Above
+                }
                 other => other,
             }
         };

@@ -43,6 +43,13 @@
 //!   GStreamer/mpv, or EGL/Vulkan surfaces). GTK and WebKitGTK open their own private `wl_display`
 //!   connection and cannot attach to a `wl_surface` on winit's display; GTK-backed web views are
 //!   explicitly out of scope for raw `El::native_view` in v1.
+//! - **Under-hosting (`El::native_view_under`):** On Wayland `xdg_toplevel` windows with
+//!   `wl_subcompositor` and a translucent-capable surface (reported via
+//!   `Cx::native_view_under_supported`), `Under` slots stack below the parent via
+//!   `wl_subsurface.place_below` in back-to-front paint order, stay mapped behind non-modal
+//!   occluders and modals, settle to `set_desync` after the parent commit, and carry an empty
+//!   input `wl_region` so pointer/wheel input reaches Rune's parent surface. X11 and layer-shell
+//!   overlays remain `Above`-only.
 //! - **No conflicting `wp_viewport`:** Rune never attaches `wp_viewport` to the embedder's
 //!   `wl_surface` so embedder-managed viewports never trigger protocol errors.
 //! - **Hide rather than misclip:** Core `wl_subsurface` has no visual pixel clipping or cutout

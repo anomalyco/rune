@@ -29,7 +29,7 @@ use winit::raw_window_handle::{
 
 use crate::platform::layer_shell::SharedGlobals;
 
-use super::plan::WaylandAppliedState;
+use super::plan::{WaylandAppliedState, WaylandStackAnchor, WaylandStackOp, wayland_stack_steps};
 
 /// A detached or replaced Wayland `wl_surface` whose `wl_subsurface` has already been destroyed
 /// (unmapping it immediately with an empty input region), kept alive inside
@@ -356,6 +356,40 @@ fn apply_input_region(globals: &SharedGlobals, surface: &WlSurface, region: Inpu
     };
     inner.backend.replace_state(super::backend::BackendState::Wayland(created));
     true
+}
+
+/// Stacks visible Wayland subsurfaces in back-to-front paint order, placing `under` slots below
+/// `parent` (`wl_subsurface.place_below`) and `above` slots above `parent`
+/// (`wl_subsurface.place_above`), syncing each moved slot so stacking applies atomically with the
+/// parent commit.
+pub(super) fn stack_wayland_slots(
+    parent: &WlSurface,
+    states: &[WaylandAppliedState],
+    visible: &[(std::rc::Rc<super::super::NativeViewInner>, WlSurface)],
+) {
+    debug_assert_eq!(states.len(), visible.len());
+    for step in wayland_stack_steps(states) {
+        let Some((inner, _)) = visible.get(step.index) else { continue };
+        let (below, anchor) = match step.op {
+            WaylandStackOp::PlaceBelow(a) => (true, a),
+            WaylandStackOp::PlaceAbove(a) => (false, a),
+        };
+        let sibling = match anchor {
+            WaylandStackAnchor::Parent => parent,
+            WaylandStackAnchor::Slot(idx) => match visible.get(idx) {
+                Some((_, surf)) => surf,
+                None => continue,
+            },
+        };
+        inner.backend.with_state_mut(|st| {
+            if let super::backend::BackendState::Wayland(slot) = st {
+                slot.ensure_sync();
+                if let Some(sub) = slot.subsurface() {
+                    if below { sub.place_below(sibling); } else { sub.place_above(sibling); }
+                }
+            }
+        });
+    }
 }
 
 /// Switches visible Wayland subsurfaces owned by `parent_ptr` to desynchronized mode after the

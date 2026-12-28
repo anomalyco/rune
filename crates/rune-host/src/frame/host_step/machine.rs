@@ -85,7 +85,11 @@ impl Gate {
     ContentResize,
     /// A Metal surface needs `TextureUsages::COPY_SRC` enabled for a mid-frame backdrop copy or
     /// staged frame capture introduced during the runtime step; reconfigure before re-acquiring.
-    #[cfg(any(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")), target_vendor = "apple"))]
+    #[cfg(any(
+        all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
+        target_vendor = "apple",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+    ))]
     SurfaceUsage,
 }
 

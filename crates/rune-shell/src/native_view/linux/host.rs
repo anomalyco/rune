@@ -16,10 +16,8 @@ use crate::platform::layer_shell::SharedGlobals;
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices, upgrade_inner};
 use super::backend::BackendState;
-use super::plan::{
-    WaylandAppliedState, WaylandSlotPlan, plan_wayland_slot, shown_matches_wayland_draws,
-};
-use super::wayland::{borrow_parent_surface, desync_wayland_slots, ensure_wayland_slot};
+use super::plan::{WaylandAppliedState, WaylandSlotPlan, plan_wayland_slot_with_under, shown_matches_wayland_draws_with_under};
+use super::wayland::{borrow_parent_surface, desync_wayland_slots, ensure_wayland_slot, stack_wayland_slots};
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use super::plan::{
     X11AppliedState, X11SlotDiff, X11SlotPlan, clip_and_inner_physical, plan_x11_slot,
@@ -249,12 +247,7 @@ impl NativeViewsInner {
         if let (Some(wl_disp), Some(wl_surf)) =
             (window.wayland_display_ptr(), window.wayland_surface_ptr())
         {
-            self.sync_wayland(
-                WaylandDisplayHandle::new(wl_disp),
-                WaylandWindowHandle::new(wl_surf),
-                draws,
-                scale,
-            );
+            self.sync_wayland_inner(WaylandDisplayHandle::new(wl_disp), WaylandWindowHandle::new(wl_surf), draws, scale, true);
             return;
         }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -442,13 +435,11 @@ impl NativeViewsInner {
         }
     }
 
-    #[doc(hidden)] pub fn sync_wayland(
-        &mut self,
-        display: WaylandDisplayHandle,
-        handle: WaylandWindowHandle,
-        draws: &[NativeViewDraw],
-        scale: f32,
-    ) {
+    #[doc(hidden)] pub fn sync_wayland(&mut self, display: WaylandDisplayHandle, handle: WaylandWindowHandle, draws: &[NativeViewDraw], scale: f32) {
+        self.sync_wayland_inner(display, handle, draws, scale, false);
+    }
+
+    fn sync_wayland_inner(&mut self, display: WaylandDisplayHandle, handle: WaylandWindowHandle, draws: &[NativeViewDraw], scale: f32, allow_under: bool) {
         let parent_ptr = handle.surface.as_ptr() as usize;
         let needs_reset = !matches!(
             &self.host,
@@ -497,7 +488,7 @@ impl NativeViewsInner {
                 })
             })
         });
-        if shown_matches_wayland_draws(&wl.shown, draws, scale) && !needs_attach {
+        if shown_matches_wayland_draws_with_under(&wl.shown, draws, scale, allow_under) && !needs_attach {
             return;
         }
 
@@ -538,7 +529,7 @@ impl NativeViewsInner {
             let weak_inbox = Rc::downgrade(&self.inbox);
             *inner.inbox.borrow_mut() = Some(weak_inbox);
 
-            match plan_wayland_slot(draw, scale) {
+            match plan_wayland_slot_with_under(draw, scale, allow_under) {
                 WaylandSlotPlan::Hidden(_) => {
                     if let Some(entry) = wl.tracked.iter_mut().find(|t| t.id == draw.view_id) {
                         if entry.applied.take().is_some() {
@@ -602,17 +593,7 @@ impl NativeViewsInner {
             }
         }
 
-        // Stack visible subsurfaces in back-to-front paint order above the host window surface.
-        let mut prev_surface: &WlSurface = &wl.parent_surface;
-        for (inner, surf) in &visible_surfaces {
-            inner.backend.with_state_mut(|st| {
-                if let BackendState::Wayland(slot) = st {
-                    slot.ensure_sync();
-                    if let Some(sub) = slot.subsurface() { sub.place_above(prev_surface); }
-                }
-            });
-            prev_surface = surf;
-        }
+        stack_wayland_slots(&wl.parent_surface, &next_shown, &visible_surfaces);
 
         wl.shown = next_shown;
         wl.pending_desync = !wl.shown.is_empty();

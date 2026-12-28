@@ -328,6 +328,7 @@ impl RuntimeCore {
             | (self.host.wm_state.bits() << 8)
             | (u32::from(self.host.window_backdrop_supported) << 25)
             | (u32::from(self.pointer_mode().to_u8()) << 26)
+            | (u32::from(self.host.native_view_under_supported) << 30)
             | (u32::from(self.host.has_native_menubar) << 31);
         let chrome = [
             (self.host.titlebar_inset / self.host.zoom.k).to_bits(),

@@ -9,6 +9,7 @@ pub mod edr_headroom;
 #[doc(hidden)] pub mod input_source; #[doc(hidden)] pub mod keyboard_inset;
 mod keymap;
 mod locale;
+mod native_view;
 #[doc(hidden)] pub mod network_status;
 pub mod provided;
 #[doc(hidden)] pub mod shader_status;
@@ -111,6 +112,7 @@ impl PrimaryPointer {
     pub system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     #[doc(hidden)] pub window_backdrop: crate::WindowBackdrop,
     pub window_backdrop_supported: u8,
+    #[doc(hidden)] pub native_view_under_supported: bool,
     #[doc(hidden)] pub renderer_kind: crate::RendererKind,
     pub render_tier: Option<crate::RenderTier>,
     #[doc(hidden)] pub gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
@@ -286,6 +288,7 @@ impl CxCore {
         self.app_menu_title = None;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
+        self.native_view_under_supported = false;
         self.renderer_kind = crate::RendererKind::Gpu;
         self.render_tier = None;
         self.gpu_adapter_info = None;
@@ -302,6 +305,7 @@ impl CxCore {
         has_native_menubar -> bool => has_native_menubar;
         keep_awake -> bool => keep_awake;
         window_backdrop -> crate::WindowBackdrop => window_backdrop;
+        native_view_under_supported -> bool => native_view_under_supported;
         renderer_kind -> crate::RendererKind => renderer_kind;
         render_tier -> Option<crate::RenderTier> => render_tier;
         safe_area -> [f32; 4] => safe_area;

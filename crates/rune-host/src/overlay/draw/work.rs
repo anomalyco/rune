@@ -163,7 +163,11 @@ use crate::frame::host_step::{
                 .take()
                 .is_none_or(|next| overlay.core.apply_content_resize_gpu(overlay.app, overlay.event_loop, next))
         }
-        #[cfg(any(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")), target_vendor = "apple"))]
+        #[cfg(any(
+            all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
+            target_vendor = "apple",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        ))]
         ReacquireReason::SurfaceUsage => {
             #[cfg(target_os = "macos")]
             {

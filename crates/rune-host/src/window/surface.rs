@@ -43,6 +43,11 @@ use crate::runtime::RuntimeCore;
 #[doc(hidden)] pub mod setup;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks", target_os = "macos")))]
 #[doc(hidden)] pub mod slot_wake;
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+))]
+#[doc(hidden)] pub mod under_alpha;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub mod usage;
 #[cfg(any(

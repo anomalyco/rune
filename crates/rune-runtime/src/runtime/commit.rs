@@ -41,6 +41,7 @@ macro_rules! measurement {
             system_chrome: $core.host.system_chrome_cell.clone(),
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
+            native_view_under_supported: $core.host.native_view_under_supported,
             renderer_kind: $core.host.renderer_kind,
             render_tier: $core.host.render_tier,
             gpu_adapter_info: $core.host.gpu_adapter_info.clone(),

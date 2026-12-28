@@ -232,6 +232,7 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             scale_factor: 1.0,
             preferred_buffer_scale: None,
             has_fractional_scale: false,
+            has_subcompositor: Arc::clone(&state.has_subcompositor),
             entered_outputs: Vec::new(),
             title: attrs.title,
             transparent: attrs.transparent,
