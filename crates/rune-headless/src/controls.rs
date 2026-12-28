@@ -176,6 +176,8 @@ pub struct Button {
     controls: Option<String>,
     has_popup: Option<HasPopup>,
     aria_disabled_pressable: bool,
+    focusable: bool,
+    preserve_focus_on_press: Option<bool>,
 }
 
 impl_control_setters!(Button, "button", press_on_return);
@@ -191,6 +193,8 @@ impl Button {
             controls: None,
             has_popup: None,
             aria_disabled_pressable: false,
+            focusable: true,
+            preserve_focus_on_press: None,
         }
     }
 
@@ -232,6 +236,22 @@ impl Button {
         self
     }
 
+    /// Whether the button can receive keyboard and pointer focus when not hard-disabled
+    /// (default `true`). Hard [`Self::disabled`] always forces `focusable(false)`.
+    pub fn focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
+    /// Whether pressing this button leaves the currently focused element focused instead of
+    /// moving or clearing focus (default `false`, forwarding to [`El::preserve_focus_on_press`]).
+    ///
+    /// When omitted, any `preserve_focus_on_press` setting already placed on `content` is kept.
+    pub fn preserve_focus_on_press(mut self, preserve: bool) -> Self {
+        self.preserve_focus_on_press = Some(preserve);
+        self
+    }
+
     /// Press handler (invoked on click, `Space`, and `Enter` when enabled; dropped when disabled
     /// or `aria_disabled`).
     ///
@@ -269,10 +289,13 @@ impl Button {
         if let Some(popup) = self.has_popup {
             e = e.has_popup(popup);
         }
+        if let Some(preserve) = self.preserve_focus_on_press {
+            e = e.preserve_focus_on_press(preserve);
+        }
         if core.disabled {
             e = e.focusable(false).disabled(true);
         } else if core.aria_disabled {
-            e = e.focusable(true).aria_disabled(true);
+            e = e.focusable(self.focusable).aria_disabled(true);
             if self.aria_disabled_pressable {
                 e = e.aria_disabled_pressable(true);
                 if core.return_activates {
@@ -280,7 +303,7 @@ impl Button {
                 }
             }
         } else {
-            e = e.focusable(true).disabled(false);
+            e = e.focusable(self.focusable).disabled(false);
             if core.return_activates {
                 e = e.press_on_return();
             }
@@ -364,6 +387,13 @@ impl Checkbox {
         self
     }
 
+    /// Whether `Enter` activates this checkbox while focused in addition to `Space` (default
+    /// `false`, matching the WAI-ARIA APG checkbox pattern).
+    pub fn press_on_return(mut self, enabled: bool) -> Self {
+        self.core.return_activates = enabled;
+        self
+    }
+
     /// Returns `content` decorated with `role="checkbox"` and its checked/mixed state.
     pub fn build(self) -> El {
         self.core
@@ -372,4 +402,8 @@ impl Checkbox {
 }
 
 impl_control_setters!(Checkbox, "checkbox");
-impl_toggle_handlers!(Checkbox, "click or `Space`");
+impl_toggle_handlers!(Checkbox, "click or `Space` (and `Enter` when `press_on_return(true)`)");
+
+#[cfg(test)]
+#[path = "controls_tests.rs"]
+mod tests;

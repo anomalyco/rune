@@ -199,23 +199,68 @@ pub fn step_plane_drag(drag: &mut Drag, base: Hsv) -> (Hsv, ColorOutcome) {
     }
 }
 
+fn sanitize_inset(inset: f32) -> f32 {
+    if inset.is_finite() { inset.max(0.0) } else { 0.0 }
+}
+
+fn sanitize_step(step: f32, default: f32, max: f32) -> f32 {
+    if step.is_finite() && step > 0.0 { step.min(max) } else { default }
+}
+
+fn track_unit(drag: &Drag, inset: f32) -> f32 {
+    let inset = sanitize_inset(inset);
+    let span = drag.w - 2.0 * inset;
+    if drag.w.is_finite() && span > 0.0 { clamp_unit((drag.x - inset) / span) } else { 0.0 }
+}
+
+fn apply_unit_delta(cur: f32, delta: f32) -> f32 {
+    let next = cur + delta;
+    let scaled = delta / COLOR_STEP;
+    if (scaled - scaled.round()).abs() < 1e-4 { snap_unit(next) } else { clamp_unit(next) }
+}
+
+fn apply_hue_delta(cur_h: f32, delta: f32) -> f32 {
+    let base = if (delta - delta.round()).abs() < 1e-4 { cur_h.round() } else { cur_h };
+    clamp_hue(base + delta)
+}
+
+fn step_delta(delta: i32, fine: f32, shift: f32) -> f32 {
+    match delta {
+        10 => shift,
+        -10 => -shift,
+        d => d as f32 * fine,
+    }
+}
+
 /// Handles 2D plane keyboard navigation (`Left`/`Right` saturation, `Up`/`Down` brightness,
 /// `Shift` or `PageUp`/`PageDown` for 10% steps). Returns `None` if unhandled or `Cmd`/`Ctrl`/`Alt`.
 pub fn step_plane_key(ev: &KeyEvent, cur: Hsv) -> Option<Hsv> {
+    step_plane_key_with(ev, cur, COLOR_STEP, COLOR_STEP * 10.0)
+}
+
+/// Like [`step_plane_key`], with configurable `step` and `shift_step` (`Shift` + arrow and
+/// `PageUp`/`PageDown`) sizes in `0.0..=1.0`. Non-finite or non-positive values use defaults.
+pub fn step_plane_key_with(ev: &KeyEvent, cur: Hsv, step: f32, shift_step: f32) -> Option<Hsv> {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return None;
     }
-    let step = if ev.mods.shift { COLOR_STEP * 10.0 } else { COLOR_STEP };
+    let fine = sanitize_step(step, COLOR_STEP, 1.0);
+    let coarse = sanitize_step(shift_step, COLOR_STEP * 10.0, 1.0);
+    let active = if ev.mods.shift { coarse } else { fine };
     let (ds, dv) = match ev.key {
-        Key::Left => (-step, 0.0),
-        Key::Right => (step, 0.0),
-        Key::Up => (0.0, step),
-        Key::Down => (0.0, -step),
-        Key::PageUp => (0.0, COLOR_STEP * 10.0),
-        Key::PageDown => (0.0, -COLOR_STEP * 10.0),
+        Key::Left => (-active, 0.0),
+        Key::Right => (active, 0.0),
+        Key::Up => (0.0, active),
+        Key::Down => (0.0, -active),
+        Key::PageUp => (0.0, coarse),
+        Key::PageDown => (0.0, -coarse),
         _ => return None,
     };
-    Some(Hsv { s: snap_unit(cur.s + ds), v: snap_unit(cur.v + dv), ..cur })
+    Some(Hsv {
+        s: if ds != 0.0 { apply_unit_delta(cur.s, ds) } else { clamp_unit(cur.s) },
+        v: if dv != 0.0 { apply_unit_delta(cur.v, dv) } else { clamp_unit(cur.v) },
+        ..cur
+    })
 }
 
 /// Steps saturation by `delta` 1% increments.
@@ -228,18 +273,48 @@ pub fn plane_saturation_limit(cur: Hsv, max: bool) -> Hsv { Hsv { s: if max { 1.
 pub fn plane_saturation_percent(cur: Hsv, percent: f64) -> Hsv { Hsv { s: clamp_unit(percent as f32 / 100.0), ..cur } }
 
 /// Hue at `drag`'s horizontal pointer position, keeping `base.s` and `base.v`.
-pub fn hue_at(drag: &Drag, base: Hsv) -> Hsv {
-    Hsv { h: if drag.w > 0.0 { clamp_unit(drag.x / drag.w) * 360.0 } else { 0.0 }, ..base }
+pub fn hue_at(drag: &Drag, base: Hsv) -> Hsv { hue_at_inset(drag, base, 0.0) }
+
+/// Like [`hue_at`], mapping across `[inset, drag.w - inset]` so a thumb kept inside the track ends
+/// aligns with the pointer (typically `inset = thumb_diameter / 2.0`).
+pub fn hue_at_inset(drag: &Drag, base: Hsv, inset: f32) -> Hsv {
+    Hsv { h: track_unit(drag, inset) * 360.0, ..base }
 }
 
 /// Steps a 1D hue strip drag, saving starting hue in `drag.data`.
 pub fn step_hue_drag(drag: &mut Drag, base: Hsv) -> (Hsv, ColorOutcome) {
+    step_hue_drag_inset(drag, base, 0.0)
+}
+
+/// Like [`step_hue_drag`], with a per-end horizontal `inset` in points.
+pub fn step_hue_drag_inset(drag: &mut Drag, base: Hsv, inset: f32) -> (Hsv, ColorOutcome) {
     match drag.phase {
-        Phase::Down => { drag.data = base.h; (hue_at(drag, base), ColorOutcome::Live) }
-        Phase::Move => (hue_at(drag, base), ColorOutcome::Live),
+        Phase::Down => { drag.data = base.h; (hue_at_inset(drag, base, inset), ColorOutcome::Live) }
+        Phase::Move => (hue_at_inset(drag, base, inset), ColorOutcome::Live),
         Phase::Up if drag.cancelled() => (Hsv { h: drag.data, ..base }, ColorOutcome::Cancel),
-        Phase::Up => (hue_at(drag, base), ColorOutcome::Commit),
+        Phase::Up => (hue_at_inset(drag, base, inset), ColorOutcome::Commit),
     }
+}
+
+/// Handles 1D hue keyboard navigation with configurable `step` and `shift_step` (in degrees,
+/// `0.0..=360.0`). Non-finite or non-positive values fall back to `1.0` and `10.0`.
+pub fn step_hue_key_with(ev: &KeyEvent, cur: Hsv, step: f32, shift_step: f32) -> Option<Hsv> {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return None;
+    }
+    let fine = sanitize_step(step, 1.0, 360.0);
+    let coarse = sanitize_step(shift_step, 10.0, 360.0);
+    let active = if ev.mods.shift { coarse } else { fine };
+    let h = match ev.key {
+        Key::Left | Key::Down => apply_hue_delta(cur.h, -active),
+        Key::Right | Key::Up => apply_hue_delta(cur.h, active),
+        Key::PageUp => apply_hue_delta(cur.h, coarse),
+        Key::PageDown => apply_hue_delta(cur.h, -coarse),
+        Key::Home => 0.0,
+        Key::End => 360.0,
+        _ => return None,
+    };
+    Some(Hsv { h, ..cur })
 }
 
 /// Steps hue by `delta` whole degrees, clamped to `0.0..=360.0`.
@@ -250,30 +325,47 @@ pub fn hue_limit(cur: Hsv, max: bool) -> Hsv { Hsv { h: if max { 360.0 } else { 
 pub fn hue_set(cur: Hsv, degrees: f64) -> Hsv { Hsv { h: clamp_hue(degrees as f32), ..cur } }
 
 /// Straight alpha (`0.0..=1.0`) at `drag`'s horizontal pointer position.
-pub fn alpha_at(drag: &Drag) -> f32 { if drag.w > 0.0 { clamp_unit(drag.x / drag.w) } else { 0.0 } }
+pub fn alpha_at(drag: &Drag) -> f32 { alpha_at_inset(drag, 0.0) }
+
+/// Like [`alpha_at`], mapping across `[inset, drag.w - inset]` so a thumb kept inside the track
+/// ends aligns with the pointer (typically `inset = thumb_diameter / 2.0`).
+pub fn alpha_at_inset(drag: &Drag, inset: f32) -> f32 { track_unit(drag, inset) }
 
 /// Steps a 1D alpha strip drag, saving starting alpha in `drag.data`.
 pub fn step_alpha_drag(drag: &mut Drag, base_alpha: f32) -> (f32, ColorOutcome) {
+    step_alpha_drag_inset(drag, base_alpha, 0.0)
+}
+
+/// Like [`step_alpha_drag`], with a per-end horizontal `inset` in points.
+pub fn step_alpha_drag_inset(drag: &mut Drag, base_alpha: f32, inset: f32) -> (f32, ColorOutcome) {
     match drag.phase {
-        Phase::Down => { drag.data = clamp_unit(base_alpha); (alpha_at(drag), ColorOutcome::Live) }
-        Phase::Move => (alpha_at(drag), ColorOutcome::Live),
+        Phase::Down => { drag.data = clamp_unit(base_alpha); (alpha_at_inset(drag, inset), ColorOutcome::Live) }
+        Phase::Move => (alpha_at_inset(drag, inset), ColorOutcome::Live),
         Phase::Up if drag.cancelled() => (clamp_unit(drag.data), ColorOutcome::Cancel),
-        Phase::Up => (alpha_at(drag), ColorOutcome::Commit),
+        Phase::Up => (alpha_at_inset(drag, inset), ColorOutcome::Commit),
     }
 }
 
 /// Handles 1D alpha keyboard navigation (`Left`/`Down` -1%, `Right`/`Up` +1%, `Shift` or
 /// `PageUp`/`PageDown` for 10%, `Home` 0%, `End` 100%).
 pub fn step_alpha_key(ev: &KeyEvent, cur_alpha: f32) -> Option<f32> {
+    step_alpha_key_with(ev, cur_alpha, COLOR_STEP, COLOR_STEP * 10.0)
+}
+
+/// Like [`step_alpha_key`], with configurable `step` and `shift_step` sizes in `0.0..=1.0`.
+/// Non-finite or non-positive values fall back to `0.01` and `0.10`.
+pub fn step_alpha_key_with(ev: &KeyEvent, cur_alpha: f32, step: f32, shift_step: f32) -> Option<f32> {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return None;
     }
-    let step = if ev.mods.shift { COLOR_STEP * 10.0 } else { COLOR_STEP };
+    let fine = sanitize_step(step, COLOR_STEP, 1.0);
+    let coarse = sanitize_step(shift_step, COLOR_STEP * 10.0, 1.0);
+    let active = if ev.mods.shift { coarse } else { fine };
     match ev.key {
-        Key::Left | Key::Down => Some(snap_unit(cur_alpha - step)),
-        Key::Right | Key::Up => Some(snap_unit(cur_alpha + step)),
-        Key::PageUp => Some(snap_unit(cur_alpha + COLOR_STEP * 10.0)),
-        Key::PageDown => Some(snap_unit(cur_alpha - COLOR_STEP * 10.0)),
+        Key::Left | Key::Down => Some(apply_unit_delta(cur_alpha, -active)),
+        Key::Right | Key::Up => Some(apply_unit_delta(cur_alpha, active)),
+        Key::PageUp => Some(apply_unit_delta(cur_alpha, coarse)),
+        Key::PageDown => Some(apply_unit_delta(cur_alpha, -coarse)),
         Key::Home => Some(0.0),
         Key::End => Some(1.0),
         _ => None,
@@ -291,9 +383,13 @@ type ValueCb<T> = crate::Notify<T>;
 type EventCb<T> = Rc<dyn Fn(StateAccess<'_>, T, ColorOutcome, &mut Tx)>;
 
 struct SliderOps<T> {
-    drag: fn(&mut Drag, T) -> (T, ColorOutcome),
-    key: Option<fn(&KeyEvent, T) -> Option<T>>,
-    step: fn(T, i32) -> T,
+    inset: f32,
+    fine: f32,
+    shift: f32,
+    range_step: f64,
+    drag: fn(&mut Drag, T, f32) -> (T, ColorOutcome),
+    key: fn(&KeyEvent, T, f32, f32) -> Option<T>,
+    step: fn(T, i32, f32, f32) -> T,
     limit: fn(T, bool) -> T,
     set: fn(T, f64) -> T,
 }
@@ -357,9 +453,14 @@ pub struct ColorPicker {
     live_hsv: Rc<Cell<Hsv>>,
     live_alpha: Rc<Cell<f32>>,
     disabled: bool,
+    track_inset: f32,
+    plane_steps: (f32, f32),
+    hue_steps: (f32, f32),
+    alpha_steps: (f32, f32),
     labels: Option<ColorLabelsFn>,
     hsv_cbs: ChannelCbs<Hsv>,
     alpha_cbs: ChannelCbs<f32>,
+    hold: Option<ValueCb<bool>>,
 }
 
 impl ColorPicker {
@@ -372,9 +473,14 @@ impl ColorPicker {
             live_hsv: Rc::new(Cell::new(hsv)),
             live_alpha: Rc::new(Cell::new(1.0)),
             disabled: false,
+            track_inset: 0.0,
+            plane_steps: (COLOR_STEP, COLOR_STEP * 10.0),
+            hue_steps: (1.0, 10.0),
+            alpha_steps: (COLOR_STEP, COLOR_STEP * 10.0),
             labels: None,
             hsv_cbs: ChannelCbs::default(),
             alpha_cbs: ChannelCbs::default(),
+            hold: None,
         }
     }
 
@@ -401,6 +507,31 @@ impl ColorPicker {
     pub fn current_alpha(&self) -> f32 { self.alpha }
     /// Disables all wired parts and drops their interactive handlers.
     pub fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
+    /// Sets the per-end horizontal inset (in points, typically `thumb_diameter / 2.0`) used when
+    /// mapping pointer drags on [`Self::wire_hue`] and [`Self::wire_alpha`] (default `0.0`).
+    /// Non-finite or negative values clamp to `0.0`.
+    pub fn track_inset(mut self, inset: f32) -> Self {
+        self.track_inset = sanitize_inset(inset);
+        self
+    }
+    /// Sets fine and `Shift`/`PageUp`/`PageDown` keyboard step sizes for [`Self::wire_plane`]
+    /// in `0.0..=1.0` (defaults `0.01` and `0.10`). Non-finite or non-positive values keep defaults.
+    pub fn plane_steps(mut self, step: f32, shift_step: f32) -> Self {
+        self.plane_steps = (sanitize_step(step, COLOR_STEP, 1.0), sanitize_step(shift_step, COLOR_STEP * 10.0, 1.0));
+        self
+    }
+    /// Sets fine and `Shift`/`PageUp`/`PageDown` keyboard step sizes for [`Self::wire_hue`]
+    /// in degrees (defaults `1.0` and `10.0`). Non-finite or non-positive values keep defaults.
+    pub fn hue_steps(mut self, step: f32, shift_step: f32) -> Self {
+        self.hue_steps = (sanitize_step(step, 1.0, 360.0), sanitize_step(shift_step, 10.0, 360.0));
+        self
+    }
+    /// Sets fine and `Shift`/`PageUp`/`PageDown` keyboard step sizes for [`Self::wire_alpha`]
+    /// in `0.0..=1.0` (defaults `0.01` and `0.10`). Non-finite or non-positive values keep defaults.
+    pub fn alpha_steps(mut self, step: f32, shift_step: f32) -> Self {
+        self.alpha_steps = (sanitize_step(step, COLOR_STEP, 1.0), sanitize_step(shift_step, COLOR_STEP * 10.0, 1.0));
+        self
+    }
     /// Overrides built-in accessible strings (`None` or blank falls back to English).
     pub fn labels(mut self, f: impl Fn(ColorPickerLabel) -> Option<String> + 'static) -> Self {
         self.labels = Some(Rc::new(f));
@@ -465,6 +596,19 @@ impl ColorPicker {
         self
     }
 
+    /// Called with `true` when a pointer drag begins (`Phase::Down`, before the initial live
+    /// emission) and `false` when it ends or cancels (`Phase::Up`, after commit/cancel) on any
+    /// enabled, bound plane, hue, or alpha slider.
+    pub fn on_hold<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.hold = Some(Rc::new(move |s, held, tx| f(s.downcast::<S>(), held, tx)));
+        self
+    }
+    /// Installs a pre-erased [`crate::Notify<bool>`] invoked when a slider drag starts or ends.
+    pub fn on_hold_handler(mut self, handler: crate::Notify<bool>) -> Self {
+        self.hold = Some(handler);
+        self
+    }
+
     /// Decorates the outer picker container with `role="group"`, optional `label`, and `disabled`.
     pub fn wire_group(&self, root: El, label: Option<&str>) -> El {
         let mut root = root.role("group").disabled(self.disabled);
@@ -484,27 +628,32 @@ impl ColorPicker {
     ) -> El {
         let (name, value_label, value, max) = meta;
         let e = content.role("slider").label(self.label_text(name))
-            .range_value(value, 0.0, max).range_step(1.0).a11y_value(self.label_text(value_label));
+            .range_value(value, 0.0, max).range_step(ops.range_step).a11y_value(self.label_text(value_label));
         if self.disabled || !cbs.has_any() {
             return e.focusable(!self.disabled).disabled(self.disabled);
         }
         let emit = cbs.emitter(live);
-        let (em, lv, on_drag) = (Rc::clone(&emit), Rc::clone(live), ops.drag);
-        let mut e = e.on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
-            if matches!(d.phase, Phase::Move) { tx.instant(); }
-            let (next, outcome) = on_drag(d, lv.get());
-            em(s, next, outcome, tx);
+        let (em, lv, on_drag, inset, hold) = (Rc::clone(&emit), Rc::clone(live), ops.drag, ops.inset, self.hold.clone());
+        let e = e.on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
+            let phase = d.phase;
+            if matches!(phase, Phase::Move) { tx.instant(); }
+            if matches!(phase, Phase::Down) && let Some(f) = &hold {
+                f(s.reborrow(), true, tx);
+            }
+            let (next, outcome) = on_drag(d, lv.get(), inset);
+            em(s.reborrow(), next, outcome, tx);
+            if matches!(phase, Phase::Up) && let Some(f) = &hold {
+                f(s.reborrow(), false, tx);
+            }
         }));
-        if let Some(key_fn) = ops.key {
-            let (em, lv) = (Rc::clone(&emit), Rc::clone(live));
-            e = e.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                let Some(next) = key_fn(ev, lv.get()) else { return false };
-                em(s, next, ColorOutcome::Commit, tx);
-                true
-            }));
-        }
+        let (em, lv, key_fn, fine, shift) = (Rc::clone(&emit), Rc::clone(live), ops.key, ops.fine, ops.shift);
+        let e = e.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+            let Some(next) = key_fn(ev, lv.get(), fine, shift) else { return false };
+            em(s, next, ColorOutcome::Commit, tx);
+            true
+        }));
         let (em, lv, on_step) = (Rc::clone(&emit), Rc::clone(live), ops.step);
-        let e = e.on_step_handler(StepHandler::from_erased(move |s, delta, tx| em(s, on_step(lv.get(), delta), ColorOutcome::Commit, tx)));
+        let e = e.on_step_handler(StepHandler::from_erased(move |s, delta, tx| em(s, on_step(lv.get(), delta, fine, shift), ColorOutcome::Commit, tx)));
         let (em, lv, on_limit) = (Rc::clone(&emit), Rc::clone(live), ops.limit);
         let e = e.on_step_limit_handler(BoolHandler::from_erased(move |s, is_max, tx| em(s, on_limit(lv.get(), is_max), ColorOutcome::Commit, tx)));
         let (lv, on_set) = (Rc::clone(live), ops.set);
@@ -515,30 +664,58 @@ impl ColorPicker {
     /// value text, and (when enabled and bound) drag, cancel, 2D keyboard, and assistive handlers.
     pub fn wire_plane(&self, content: El) -> El {
         let (s, v) = (percent_u8(self.hsv.s), percent_u8(self.hsv.v));
+        let (fine, shift) = self.plane_steps;
         let meta = (ColorPickerLabel::Square, ColorPickerLabel::SquareValue { saturation: s, brightness: v }, f64::from(s), 100.0);
-        let ops = SliderOps { drag: step_plane_drag, key: Some(step_plane_key), step: step_plane_saturation, limit: plane_saturation_limit, set: plane_saturation_percent };
+        let ops = SliderOps {
+            inset: 0.0,
+            fine,
+            shift,
+            range_step: if fine == COLOR_STEP { 1.0 } else { f64::from(fine * 100.0) },
+            drag: |d, base, _| step_plane_drag(d, base),
+            key: step_plane_key_with,
+            step: |cur, delta, fine, shift| Hsv { s: apply_unit_delta(cur.s, step_delta(delta, fine, shift)), ..cur },
+            limit: plane_saturation_limit,
+            set: plane_saturation_percent,
+        };
         self.wire_slider(content, meta, &self.hsv_cbs, &self.live_hsv, ops)
     }
 
     /// Decorates a 1D hue strip with `role="slider"` (`0..=360`), degree value text, and (when
-    /// enabled and bound) drag, cancel, keyboard/assistive step, limit, and `SetValue` handlers.
+    /// enabled and bound) drag, cancel, `Shift+Arrow` and standard keyboard/assistive step,
+    /// limit, and `SetValue` handlers.
     pub fn wire_hue(&self, content: El) -> El {
         let degrees = hue_degrees(self.hsv.h);
+        let (fine, shift) = self.hue_steps;
         let meta = (ColorPickerLabel::Hue, ColorPickerLabel::HueValue { degrees }, f64::from(degrees), 360.0);
-        let ops = SliderOps { drag: step_hue_drag, key: None, step: step_hue, limit: hue_limit, set: hue_set };
+        let ops = SliderOps {
+            inset: self.track_inset,
+            fine,
+            shift,
+            range_step: f64::from(fine),
+            drag: step_hue_drag_inset,
+            key: |ev, cur, fine, shift| if ev.mods.shift { step_hue_key_with(ev, cur, fine, shift) } else { None },
+            step: |cur, delta, fine, shift| Hsv { h: apply_hue_delta(cur.h, step_delta(delta, fine, shift)), ..cur },
+            limit: hue_limit,
+            set: hue_set,
+        };
         self.wire_slider(content, meta, &self.hsv_cbs, &self.live_hsv, ops)
     }
 
     /// Decorates a 1D alpha strip with `role="slider"` (`0..=100`), percentage value text, and
-    /// (when enabled and bound) drag, cancel, `Shift+Arrow` 10% keyboard step, standard step,
+    /// (when enabled and bound) drag, cancel, `Shift+Arrow` keyboard step, standard step,
     /// `Home`/`End` limit, and `SetValue` handlers.
     pub fn wire_alpha(&self, content: El) -> El {
         let alpha = percent_u8(self.alpha);
+        let (fine, shift) = self.alpha_steps;
         let meta = (ColorPickerLabel::Alpha, ColorPickerLabel::AlphaValue { alpha }, f64::from(alpha), 100.0);
         let ops = SliderOps {
-            drag: step_alpha_drag,
-            key: Some(|ev, cur| if ev.mods.shift { step_alpha_key(ev, cur) } else { None }),
-            step: step_alpha,
+            inset: self.track_inset,
+            fine,
+            shift,
+            range_step: if fine == COLOR_STEP { 1.0 } else { f64::from(fine * 100.0) },
+            drag: step_alpha_drag_inset,
+            key: |ev, cur, fine, shift| if ev.mods.shift { step_alpha_key_with(ev, cur, fine, shift) } else { None },
+            step: |cur, delta, fine, shift| apply_unit_delta(cur, step_delta(delta, fine, shift)),
             limit: |_, max| alpha_limit(max),
             set: |_, pct| alpha_percent(pct),
         };

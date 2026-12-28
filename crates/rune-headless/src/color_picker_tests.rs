@@ -260,3 +260,173 @@ fn runtime_headless_color_picker_plane_hue_alpha_swatches_and_cancel() {
     rt.frame(0.0);
     assert_eq!(rt.state.commits.len(), commits_before);
 }
+
+#[test]
+fn color_picker_track_inset_custom_steps_and_on_hold() {
+    // Pure step helpers with custom fine/Shift steps and non-finite/non-positive fallbacks.
+    let base = Hsv::new(100.0, 0.5, 0.5);
+    let next = step_plane_key_with(&key_ev(Key::Right, true), base, 0.01, 0.05).unwrap();
+    assert!((next.s - 0.55).abs() < 1e-6);
+    assert!((next.v - 0.5).abs() < 1e-6);
+    let fine_sv = step_plane_key_with(&key_ev(Key::Up, false), Hsv::new(100.0, 0.505, 0.5), 0.005, 0.05).unwrap();
+    assert!((fine_sv.s - 0.505).abs() < 1e-6, "untouched axis keeps sub-percent precision");
+    assert!((fine_sv.v - 0.505).abs() < 1e-6);
+    let fallback_sv = step_plane_key_with(&key_ev(Key::Left, true), base, f32::NAN, -1.0).unwrap();
+    assert!((fallback_sv.s - 0.4).abs() < 1e-6);
+
+    assert_eq!(step_hue_key_with(&key_ev(Key::Right, true), base, 1.0, 15.0).unwrap().h, 115.0);
+    assert_eq!(step_hue_key_with(&key_ev(Key::Left, false), base, 2.0, 15.0).unwrap().h, 98.0);
+    assert!((step_hue_key_with(&key_ev(Key::Right, false), base, 0.5, 15.0).unwrap().h - 100.5).abs() < 1e-6);
+    assert_eq!(step_hue_key_with(&key_ev(Key::Home, false), base, 1.0, 15.0).unwrap().h, 0.0);
+    assert_eq!(step_hue_key_with(&key_ev(Key::End, false), base, 1.0, 15.0).unwrap().h, 360.0);
+    assert!((step_alpha_key_with(&key_ev(Key::Right, true), 0.5, 0.02, 0.05).unwrap() - 0.55).abs() < 1e-6);
+    assert!((step_alpha_key_with(&key_ev(Key::Left, false), 0.5, 0.02, 0.05).unwrap() - 0.48).abs() < 1e-6);
+
+    struct App {
+        hsv: Hsv,
+        alpha: f32,
+        inset: f32,
+        disabled: bool,
+        holds: Vec<bool>,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let picker = ColorPicker::with_alpha(s.hsv.with_alpha(s.alpha))
+            .disabled(s.disabled)
+            .track_inset(s.inset)
+            .plane_steps(0.01, 0.05)
+            .hue_steps(2.0, 15.0)
+            .alpha_steps(0.02, 0.05)
+            .on_hold(|s: &mut App, held, _| {
+                s.holds.push(held);
+                s.log.push(if held { "hold:true" } else { "hold:false" });
+            })
+            .on_change(|s: &mut App, hsv, _| {
+                s.hsv = hsv;
+                s.log.push("hsv");
+            })
+            .on_commit(|s: &mut App, _, _| s.log.push("commit"))
+            .on_cancel(|s: &mut App, _, _| s.log.push("cancel"))
+            .on_alpha_change(|s: &mut App, a, _| s.alpha = a);
+
+        picker.wire_group(
+            col()
+                .key("picker")
+                .size(200.0, 160.0)
+                .gap(8.0)
+                .child(picker.wire_plane(el().key("plane").size(200.0, 100.0)))
+                .child(picker.wire_hue(el().key("hue").size(200.0, 16.0)))
+                .child(picker.wire_alpha(el().key("alpha").size(200.0, 16.0))),
+            None,
+        )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            hsv: Hsv::new(100.0, 0.5, 0.5),
+            alpha: 0.5,
+            inset: 10.0,
+            disabled: false,
+            holds: Vec::new(),
+            log: Vec::new(),
+        },
+        view,
+        (240.0, 200.0),
+        Env { system_dark: true, scale: 1.0 },
+    );
+    rt.frame(0.0);
+
+    // Track width 200, inset 10 => usable span [10, 190] (length 180).
+    let hr = el_rect(&rt, "hue");
+    let hy = hr[1] + hr[3] * 0.5;
+    rt.pointer_down(hr[0] + 10.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.hsv.h - 0.0).abs() < 1e-4, "left inset edge maps to 0 deg");
+    rt.pointer_move(hr[0] + 55.0, hy); // (55 - 10) / 180 = 0.25 => 90 deg
+    rt.frame(0.0);
+    assert!((rt.state.hsv.h - 90.0).abs() < 1e-4, "quarter of inset span maps to 90 deg");
+    rt.pointer_move(hr[0] + 190.0, hy);
+    rt.pointer_up(hr[0] + 190.0, hy);
+    rt.frame(0.0);
+    assert!((rt.state.hsv.h - 360.0).abs() < 1e-4, "right inset edge maps to 360 deg");
+    assert_eq!(rt.state.holds, vec![true, false]);
+    assert_eq!(rt.state.log.first(), Some(&"hold:true"));
+    assert!(rt.state.log.ends_with(&["commit", "hold:false"]), "log = {:?}", rt.state.log);
+
+    // Alpha inset clamps inside [0, 1] and Escape cancel releases hold (false).
+    rt.state.holds.clear();
+    let ar = el_rect(&rt, "alpha");
+    let ay = ar[1] + ar[3] * 0.5;
+    rt.pointer_down(ar[0] + 4.0, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.alpha, 0.0);
+    rt.pointer_move(ar[0] + 196.0, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.alpha, 1.0);
+    rt.key(key_ev(Key::Escape, false));
+    rt.frame(0.0);
+    assert!((rt.state.alpha - 0.5).abs() < 1e-4);
+    assert_eq!(rt.state.holds, vec![true, false]);
+
+    // Plane drag cancelled via cancel_pointer also releases hold after on_cancel.
+    rt.state.holds.clear();
+    rt.state.log.clear();
+    let pr = el_rect(&rt, "plane");
+    rt.pointer_down(pr[0] + 40.0, pr[1] + 40.0);
+    rt.frame(0.0);
+    rt.cancel_pointer();
+    rt.frame(0.0);
+    assert_eq!(rt.state.holds, vec![true, false]);
+    assert_eq!(rt.state.log.first(), Some(&"hold:true"));
+    assert!(rt.state.log.ends_with(&["cancel", "hold:false"]), "log = {:?}", rt.state.log);
+
+    // Oversized inset (>= w / 2) safely produces 0.0 without NaN or inversion.
+    rt.update(|s, _| s.inset = 120.0);
+    rt.frame(0.0);
+    rt.pointer_down(ar[0] + 100.0, ay);
+    rt.pointer_up(ar[0] + 100.0, ay);
+    rt.frame(0.0);
+    assert_eq!(rt.state.alpha, 0.0);
+
+    // Configured keyboard steps on plane, hue, and alpha.
+    rt.update(|s, _| {
+        s.hsv = Hsv::new(100.0, 0.5, 0.5);
+        s.alpha = 0.5;
+        s.holds.clear();
+    });
+    rt.frame(0.0);
+
+    assert!(rt.accessibility_action("plane", Action::Focus, None));
+    rt.key(key_ev(Key::Right, true));
+    rt.key(key_ev(Key::PageDown, false));
+    rt.frame(0.0);
+    assert!((rt.state.hsv.s - 0.55).abs() < 1e-4);
+    assert!((rt.state.hsv.v - 0.45).abs() < 1e-4);
+
+    assert!(rt.accessibility_action("hue", Action::Focus, None));
+    rt.key(key_ev(Key::Right, false));
+    rt.frame(0.0);
+    assert!((rt.state.hsv.h - 102.0).abs() < 1e-4);
+    rt.key(key_ev(Key::Right, true));
+    rt.frame(0.0);
+    assert!((rt.state.hsv.h - 117.0).abs() < 1e-4);
+    rt.key(key_ev(Key::PageDown, false));
+    rt.frame(0.0);
+    assert!((rt.state.hsv.h - 102.0).abs() < 1e-4);
+
+    assert!(rt.accessibility_action("alpha", Action::Focus, None));
+    rt.key(key_ev(Key::Right, false));
+    rt.key(key_ev(Key::Right, true));
+    rt.frame(0.0);
+    assert!((rt.state.alpha - 0.57).abs() < 1e-4);
+    assert!(rt.state.holds.is_empty(), "keyboard steps do not trigger on_hold");
+
+    // Disabled picker does not fire on_hold.
+    rt.update(|s, _| s.disabled = true);
+    rt.frame(0.0);
+    rt.pointer_down(hr[0] + 50.0, hy);
+    rt.pointer_up(hr[0] + 50.0, hy);
+    rt.frame(0.0);
+    assert!(rt.state.holds.is_empty());
+}
