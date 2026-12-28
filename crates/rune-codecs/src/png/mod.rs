@@ -19,9 +19,9 @@ pub use decode::{
 };
 pub use stream::PngStreamReader;
 pub use encode::{
-    EncodeOptions, FilterStrategy, encode_gray8, encode_gray8_with_options, encode_raw,
-    encode_rgb8, encode_rgb8_with_options, encode_rgba8, encode_rgba8_with_options,
-    encode_rgba16_with_options,
+    EncodeOptions, FilterStrategy, MAX_TEXT_BYTES, MAX_TEXT_ENTRIES, encode_gray8,
+    encode_gray8_with_options, encode_raw, encode_rgb8, encode_rgb8_with_options, encode_rgba8,
+    encode_rgba8_with_options, encode_rgba16_with_options,
 };
 
 /// Standard 8-byte PNG file signature.

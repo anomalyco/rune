@@ -18,6 +18,13 @@ use super::{
 /// Maximum single `IDAT` payload length (16 MiB keeps chunks comfortably below PNG's 2 GiB cap).
 const MAX_IDAT_CHUNK: usize = 16 * 1024 * 1024;
 
+/// Maximum number of `tEXt` metadata entries accepted in [`EncodeOptions::text`].
+pub const MAX_TEXT_ENTRIES: usize = 64;
+
+/// Maximum aggregate encoded `tEXt` payload size in bytes (`keyword + NUL + value` across all
+/// entries in [`EncodeOptions::text`]).
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+
 /// Scanline filter selection strategy for PNG encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FilterStrategy {
@@ -59,6 +66,16 @@ pub struct EncodeOptions<'a> {
     pub phys: Option<PixelDimensions>,
     /// Optional raw `eXIf` chunk payload.
     pub exif: Option<&'a [u8]>,
+    /// Optional uncompressed `tEXt` metadata entries as `(keyword, value)` pairs, emitted in order
+    /// before `IDAT` (defaults to `&[]`).
+    ///
+    /// Each `keyword` must encode to `1..=79` printable Latin-1 bytes (`0x20..=0x7E` or
+    /// `0xA1..=0xFF`) with no leading, trailing, or consecutive spaces. Each `value` must contain
+    /// only non-NUL Latin-1 characters (`U+0001..=U+00FF`). At most [`MAX_TEXT_ENTRIES`] entries
+    /// and [`MAX_TEXT_BYTES`] aggregate encoded payload bytes (`keyword + NUL + value`) are
+    /// accepted; invalid or oversized entries return [`CodecError::InvalidEncodeOptions`] before
+    /// allocating output buffers.
+    pub text: &'a [(&'a str, &'a str)],
 }
 
 impl Default for EncodeOptions<'_> {
@@ -74,6 +91,7 @@ impl Default for EncodeOptions<'_> {
             chrm: None,
             phys: None,
             exif: None,
+            text: &[],
         }
     }
 }
@@ -194,6 +212,7 @@ pub fn encode_raw(
         return Err(CodecError::InvalidBufferLength { expected, actual: data.len() });
     }
     let row_bytes = row_bytes_u64 as usize;
+    let text_wire_bytes = validate_text_entries(opts.text)?;
 
     let mut out = try_alloc_vec(64, isize::MAX as usize)?;
     out.extend_from_slice(&PNG_SIGNATURE);
@@ -225,8 +244,9 @@ pub fn encode_raw(
         if icc_bytes.len() > MAX_PNG_U31 as usize {
             return Err(CodecError::InvalidEncodeOptions);
         }
-        let mut payload = Vec::new();
-        write_latin1_keyword(name, &mut payload)?;
+        let kw_len = validate_latin1_keyword(name)?;
+        let mut payload = try_alloc_vec(kw_len + 2, isize::MAX as usize)?;
+        push_latin1(name, &mut payload);
         payload.push(0); // NUL terminator
         payload.push(0); // compression method = deflate/zlib
         compress_zlib_with_scratch(icc_bytes, level, &mut payload, &mut scratch);
@@ -269,6 +289,12 @@ pub fn encode_raw(
     }
     if let Some(exif) = opts.exif {
         write_chunk(&mut out, *b"eXIf", exif)?;
+    }
+    if text_wire_bytes > 0 {
+        out.try_reserve(text_wire_bytes).map_err(|_| CodecError::OutOfMemory)?;
+        for &(keyword, value) in opts.text {
+            write_text_chunk(&mut out, keyword, value);
+        }
     }
 
     // Filter and compress scanlines incrementally straight into `out` to avoid materializing the
@@ -329,30 +355,112 @@ pub fn encode_raw(
     Ok(out)
 }
 
-/// Validates and appends a PNG Latin-1 keyword (1..=79 printable bytes in `0x20..=0x7E` or
-/// `0xA1..=0xFF`, with no leading, trailing, or consecutive spaces).
-fn write_latin1_keyword(name: &str, out: &mut Vec<u8>) -> Result<(), CodecError> {
+/// Validates all `tEXt` entries against PNG Latin-1 rules and encoder bounds without allocating,
+/// returning their total encoded wire length (including 12-byte chunk framing per entry).
+fn validate_text_entries(entries: &[(&str, &str)]) -> Result<usize, CodecError> {
+    if entries.len() > MAX_TEXT_ENTRIES {
+        return Err(CodecError::InvalidEncodeOptions);
+    }
+    let mut total_payload = 0usize;
+    let mut total_wire = 0usize;
+    for &(keyword, value) in entries {
+        let kw_len = validate_latin1_keyword(keyword)?;
+        let remaining = MAX_TEXT_BYTES
+            .checked_sub(total_payload)
+            .and_then(|r| r.checked_sub(kw_len + 1))
+            .ok_or(CodecError::InvalidEncodeOptions)?;
+        let val_len = validate_latin1_text(value, remaining)?;
+        let payload_len = kw_len + 1 + val_len;
+        debug_assert!(payload_len <= MAX_PNG_U31 as usize);
+        total_payload += payload_len;
+        total_wire = total_wire
+            .checked_add(payload_len + 12)
+            .ok_or(CodecError::InvalidEncodeOptions)?;
+    }
+    Ok(total_wire)
+}
+
+/// Validates a PNG Latin-1 keyword (1..=79 printable bytes in `0x20..=0x7E` or `0xA1..=0xFF`,
+/// with no leading, trailing, or consecutive spaces) and returns its encoded byte length.
+fn validate_latin1_keyword(name: &str) -> Result<usize, CodecError> {
+    // Every Latin-1 scalar value is at most 2 UTF-8 bytes.
+    if name.is_empty() || name.len() > 79 * 2 {
+        return Err(CodecError::InvalidEncodeOptions);
+    }
+    let mut len = 0usize;
     let mut prev_space = false;
     for ch in name.chars() {
         let cp = ch as u32;
-        if !matches!(cp, 0x20..=0x7E | 0xA1..=0xFF) || out.len() >= 79 {
+        if !matches!(cp, 0x20..=0x7E | 0xA1..=0xFF) || len >= 79 {
             return Err(CodecError::InvalidEncodeOptions);
         }
-        let b = cp as u8;
-        if b == b' ' {
-            if out.is_empty() || prev_space {
+        if cp == u32::from(b' ') {
+            if len == 0 || prev_space {
                 return Err(CodecError::InvalidEncodeOptions);
             }
             prev_space = true;
         } else {
             prev_space = false;
         }
-        out.push(b);
+        len += 1;
     }
-    if out.is_empty() || prev_space {
+    if len == 0 || prev_space {
         return Err(CodecError::InvalidEncodeOptions);
     }
-    Ok(())
+    Ok(len)
+}
+
+/// Validates a PNG `tEXt` value (non-NUL Latin-1 scalar values `0x01..=0xFF`) within `max_len`
+/// encoded bytes and returns its encoded Latin-1 byte length.
+fn validate_latin1_text(value: &str, max_len: usize) -> Result<usize, CodecError> {
+    // Every Latin-1 scalar value is at most 2 UTF-8 bytes.
+    if value.len() > max_len.saturating_mul(2) {
+        return Err(CodecError::InvalidEncodeOptions);
+    }
+    if value.is_ascii() {
+        if value.len() > max_len || value.as_bytes().contains(&0) {
+            return Err(CodecError::InvalidEncodeOptions);
+        }
+        return Ok(value.len());
+    }
+    let mut len = 0usize;
+    for ch in value.chars() {
+        let cp = ch as u32;
+        if !matches!(cp, 0x01..=0xFF) || len >= max_len {
+            return Err(CodecError::InvalidEncodeOptions);
+        }
+        len += 1;
+    }
+    Ok(len)
+}
+
+/// Appends a pre-validated Latin-1 string (`U+0000..=U+00FF`) as single-byte ISO/IEC 8859-1.
+fn push_latin1(s: &str, out: &mut Vec<u8>) {
+    if s.is_ascii() {
+        out.extend_from_slice(s.as_bytes());
+    } else {
+        for ch in s.chars() {
+            debug_assert!((ch as u32) <= 0xFF);
+            out.push(ch as u8);
+        }
+    }
+}
+
+/// Appends one pre-validated `tEXt` chunk directly into `out` (caller must reserve capacity).
+fn write_text_chunk(out: &mut Vec<u8>, keyword: &str, value: &str) {
+    let header = out.len();
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(b"tEXt");
+    let data_start = out.len();
+    push_latin1(keyword, out);
+    out.push(0);
+    push_latin1(value, out);
+    let data_len = out.len() - data_start;
+    debug_assert!(data_len <= MAX_TEXT_BYTES && data_len <= MAX_PNG_U31 as usize);
+    out[header..header + 4].copy_from_slice(&(data_len as u32).to_be_bytes());
+    let mut hasher = Crc32::new();
+    hasher.update(&out[header + 4..]);
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
 fn stored_png_tail_len(row_bytes: usize, height: usize) -> Result<usize, CodecError> {
