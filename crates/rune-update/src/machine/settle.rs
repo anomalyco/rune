@@ -25,12 +25,30 @@ pub(super) fn settle(state: &State, event: Event) -> Transition {
             ),
             _ => (state.clone(), Vec::new()),
         },
-        State::Downloading { info, version, .. } => match event {
+        State::Downloading {
+            info,
+            attempt,
+            version,
+        } => match event {
             Event::StageSucceeded(_) => with_checks(
                 ready_state(info.meta.clone(), version.clone(), None),
                 info.waiters.clone(),
                 vec![Effect::PersistSet(version.clone())],
             ),
+            Event::StageSuperseded(_, next) if next != *version => {
+                let (meta, new_attempt) = issue(state);
+                (
+                    State::Downloading {
+                        info: Box::new(DownloadingInfo {
+                            meta,
+                            waiters: info.waiters.clone(),
+                        }),
+                        attempt: new_attempt,
+                        version: next,
+                    },
+                    vec![Effect::Cancel(*attempt), Effect::Stage(new_attempt)],
+                )
+            }
             Event::StageFallback(_, url, message) => with_checks(
                 download_required_state(info.meta.clone(), version.clone(), url, None),
                 info.waiters.clone(),
@@ -155,6 +173,28 @@ fn refresh_settled(
             vec![Effect::PersistSet(next.clone())],
         ),
         (
+            Refresh::Staging {
+                attempt,
+                next,
+                waiters,
+            },
+            Event::StageSuperseded(_, newer),
+        ) if newer != *next => {
+            let (meta, new_attempt) = issue(state);
+            (
+                ready_state(
+                    meta,
+                    version.to_owned(),
+                    Some(Refresh::Staging {
+                        attempt: new_attempt,
+                        next: newer,
+                        waiters: waiters.clone(),
+                    }),
+                ),
+                vec![Effect::Cancel(*attempt), Effect::Stage(new_attempt)],
+            )
+        }
+        (
             Refresh::Checking { waiters, .. },
             Event::CheckFailed(_, message) | Event::StageFailed(_, message),
         ) => with_checks(
@@ -241,6 +281,25 @@ fn restart_settled(
             waiters.to_vec(),
             vec![Effect::PersistSet(next.clone())],
         ),
+        (
+            Plan::Staging {
+                attempt,
+                next,
+                waiters,
+            },
+            Event::StageSuperseded(_, newer),
+        ) if newer != *next => {
+            let (meta, new_attempt) = issue(state);
+            let plan = Plan::Staging {
+                attempt: new_attempt,
+                next: newer,
+                waiters: waiters.clone(),
+            };
+            (
+                installing_state(meta, version.to_owned(), plan, installs.to_vec()),
+                vec![Effect::Cancel(*attempt), Effect::Stage(new_attempt)],
+            )
+        }
         (Plan::AwaitingQuit { .. }, Event::QuitApproved(_)) => {
             let (meta, attempt) = issue(state);
             (

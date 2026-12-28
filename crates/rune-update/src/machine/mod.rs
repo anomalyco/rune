@@ -207,6 +207,9 @@ pub enum Event {
     CheckSucceededRebuild(Attempt, String),
     CheckFailed(Attempt, String),
     StageSucceeded(Attempt),
+    /// A verified newer release appeared while this attempt was downloading: cancel it and stage
+    /// the newer version while preserving any already-staged release and all waiting callers.
+    StageSuperseded(Attempt, String),
     StageFailed(Attempt, String),
     /// In-app staging failed on a platform with a manual download link: fall back to `DownloadRequired`.
     StageFallback(Attempt, String, String),

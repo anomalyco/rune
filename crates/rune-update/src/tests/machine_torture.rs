@@ -286,6 +286,7 @@ fn event_attempt(event: &Event) -> Option<Attempt> {
         Event::CheckSucceeded(a, _)
         | Event::CheckFailed(a, _)
         | Event::StageSucceeded(a)
+        | Event::StageSuperseded(a, _)
         | Event::StageFailed(a, _)
         | Event::StageFallback(a, _, _)
         | Event::QuitApproved(a)
