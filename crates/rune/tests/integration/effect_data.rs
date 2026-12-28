@@ -239,3 +239,247 @@ fn slots_follow_scale_offset_and_transitions_and_turn_in_a_layer() {
     }
     assert!(exiting >= 3, "the exit played over {exiting} frames");
 }
+
+#[test]
+fn live_effect_data_updates_lanes_without_view_or_layout_and_restores_on_unbind() {
+    use std::cell::Cell;
+    use rune::{Live, MotionElement};
+
+    struct State {
+        phase: Live<f32>,
+        amp: Live<f32>,
+        replaced: Live<f32>,
+        bound: bool,
+        views: Cell<u32>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        let mut plain = effect(11)
+            .key("plain")
+            .absolute(8.0, 8.0)
+            .size(24.0, 24.0)
+            .effect_data([9.0, 42.0, -1.5, 7.0]);
+        // Call-order independence + backdrop/self-opacity emission path (`push_backdrop_effect`).
+        let mut glass = effect(12)
+            .key("glass")
+            .absolute(40.0, 8.0)
+            .size(24.0, 24.0)
+            .opacity(0.5)
+            .effect_backdrop(true)
+            .effect_applies_opacity(true);
+        if s.bound {
+            plain = plain
+                .live_effect_data(0, &s.replaced)
+                .live_effect_data(0, &s.phase)
+                .live_effect_data(2, &s.amp);
+            glass = glass.live_effect_data(3, &s.phase);
+        }
+        glass = glass.effect_data([1.0, 2.0, 3.0, 4.0]);
+        el().size(96.0, 96.0).child(plain).child(glass)
+    }
+
+    let state = State {
+        // Initial 0.0 must still override the non-zero static lane (9.0 / 4.0).
+        phase: Live::new(0.0),
+        amp: Live::new(0.25),
+        replaced: Live::new(999.0),
+        bound: true,
+        views: Cell::new(0),
+    };
+    let mut rt = Runtime::new(state, view, (96.0, 96.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.effect_slot(11).unwrap().data, [0.0, 42.0, 0.25, 7.0]);
+    assert_eq!(rt.effect_slot(12).unwrap().data, [1.0, 2.0, 3.0, 0.0]);
+
+    // Paint-only bindings must not report geometric live_intent or MotionElement::LIVE.
+    let mut motion_els = Vec::new();
+    rt.motion_elements(&mut motion_els);
+    for key in ["plain", "glass"] {
+        assert_eq!(find(&rt, key).live_intent, 0, "{key} must not declare geometric live_intent");
+        let m = motion_els
+            .iter()
+            .find(|m| rt.element_path(m.id).and_then(|p| p.1) == Some(key))
+            .unwrap();
+        assert!(!m.is(MotionElement::LIVE), "{key} must not set MotionElement::LIVE");
+    }
+
+    let before = (rt.state.views.get(), rt.stats.commits, rt.stats.rebuilds, rt.stats.relayouts);
+    rt.state.phase.set(0.625);
+    rt.state.amp.set(3.5);
+    assert!(rt.live_pending());
+    assert!(!rt.frame(1.0 / 120.0), "unsmoothed Live::set lands in one frame");
+    assert_eq!(
+        (rt.state.views.get(), rt.stats.commits, rt.stats.rebuilds, rt.stats.relayouts),
+        before,
+        "live_effect_data must repaint without running view or layout",
+    );
+    assert_eq!(rt.effect_slot(11).unwrap().data, [0.625, 42.0, 3.5, 7.0]);
+    assert_eq!(rt.effect_slot(12).unwrap().data, [1.0, 2.0, 3.0, 0.625]);
+
+    if let Some(gpu) = Gpu::test_headless() {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let seen = draw(&gpu, &mut renderer, &mut rt, (96, 96));
+        assert_eq!(one(&seen, 11).data, [0.625, 42.0, 3.5, 7.0]);
+        assert_eq!(one(&seen, 12).data, [1.0, 2.0, 3.0, 0.625]);
+    }
+
+    // An unrelated rebuild keeps the last latched live lanes.
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(rt.effect_slot(11).unwrap().data, [0.625, 42.0, 3.5, 7.0]);
+    assert_eq!(rt.effect_slot(12).unwrap().data, [1.0, 2.0, 3.0, 0.625]);
+
+    // Removing the bindings immediately restores the static effect_data lanes.
+    rt.update(|s, _| s.bound = false);
+    rt.frame(0.0);
+    assert_eq!(rt.effect_slot(11).unwrap().data, [9.0, 42.0, -1.5, 7.0]);
+    assert_eq!(rt.effect_slot(12).unwrap().data, [1.0, 2.0, 3.0, 4.0]);
+}
+
+#[test]
+fn live_effect_data_supports_smooth_reduced_motion_and_tween() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    use rune::{Live, Spring, Tween};
+
+    struct State {
+        phase: Live<f32>,
+        tween: Tween<f32>,
+        views: Cell<u32>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        el().size(96.0, 96.0).child(
+            effect(21)
+                .key("anim")
+                .size(32.0, 32.0)
+                .effect_data([0.0, 5.0, 0.0, 8.0])
+                .live_effect_data(0, s.phase.smooth(Spring::new(0.25, 0.0)))
+                .live_effect_data(2, &s.tween),
+        )
+    }
+
+    let state = State {
+        phase: Live::new(0.0),
+        tween: Tween::linear(0.0, 10.0, Duration::from_secs(1)),
+        views: Cell::new(0),
+    };
+    let mut rt = Runtime::new(state, view, (96.0, 96.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let before = (rt.state.views.get(), rt.stats.commits, rt.stats.relayouts);
+
+    rt.state.phase.set(4.0);
+    assert!(rt.frame(0.05));
+    let mid = rt.effect_slot(21).unwrap().data;
+    assert!(mid[0] > 0.0 && mid[0] < 4.0, "smoothed lane mid-spring: {mid:?}");
+    assert_eq!(mid[1], 5.0);
+    assert!(mid[2] > 0.0 && mid[2] < 10.0, "tween lane mid-flight: {mid:?}");
+    assert_eq!(mid[3], 8.0);
+    assert_eq!((rt.state.views.get(), rt.stats.commits, rt.stats.relayouts), before);
+
+    for _ in 0..180 {
+        rt.frame(1.0 / 120.0);
+    }
+    assert_eq!((rt.state.views.get(), rt.stats.commits, rt.stats.relayouts), before);
+    let done = rt.effect_slot(21).unwrap().data;
+    assert!((done[0] - 4.0).abs() < 1e-3, "settled smooth lane: {done:?}");
+    assert!((done[2] - 10.0).abs() < 1e-2, "settled tween lane: {done:?}");
+
+    // Under reduced motion, smoothed effect_data lands immediately.
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let before_rm = (rt.state.views.get(), rt.stats.commits, rt.stats.relayouts);
+    rt.state.phase.set(1.5);
+    rt.frame(1.0 / 120.0);
+    assert_eq!((rt.state.views.get(), rt.stats.commits, rt.stats.relayouts), before_rm);
+    assert!((rt.effect_slot(21).unwrap().data[0] - 1.5).abs() < 1e-4);
+}
+
+#[test]
+fn live_effect_data_freezes_on_exit_and_carries_into_drag_preview() {
+    use rune::Live;
+
+    #[derive(Clone)]
+    struct Item;
+
+    struct State {
+        phase: Live<f32>,
+        show_exit: bool,
+        custom_preview: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut src = effect(31)
+            .key("drag-src")
+            .absolute(10.0, 10.0)
+            .size(40.0, 40.0)
+            .effect_data([0.0, 7.0, 0.0, 0.0])
+            .live_effect_data(0, &s.phase)
+            .drag_payload(Item)
+            .drag_threshold(4.0);
+        if s.custom_preview {
+            src = src.drag_preview(|s: &State| {
+                effect(32)
+                    .size(40.0, 40.0)
+                    .effect_data([0.0, 9.0, 0.0, 0.0])
+                    .live_effect_data(0, &s.phase)
+            });
+        }
+        let mut root = el().size(240.0, 240.0).child(src);
+        if s.show_exit {
+            root = root.child(
+                effect(33)
+                    .key("leaving")
+                    .absolute(10.0, 80.0)
+                    .size(32.0, 32.0)
+                    .effect_data([0.0, 3.0, 0.0, 0.0])
+                    .live_effect_data(0, &s.phase)
+                    .transition(Transition::opacity()),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { phase: Live::new(0.5), show_exit: true, custom_preview: false },
+        view,
+        (240.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.state.phase.set(2.75);
+    rt.frame(1.0 / 60.0);
+
+    // Default source-snapshot drag preview captures the presented live lane (preview nodes emit mark 0).
+    rt.pointer_down(25.0, 25.0);
+    rt.pointer_move(120.0, 120.0);
+    rt.frame(1.0 / 60.0);
+    let preview_slots: Vec<[f32; 4]> =
+        rt.effect_slots().filter(|s| s.mark == 0).map(|s| s.data).collect();
+    assert_eq!(preview_slots, vec![[2.75, 7.0, 0.0, 0.0]]);
+    rt.pointer_up(120.0, 120.0);
+    rt.frame(1.0 / 60.0);
+
+    // Custom drag_preview element with live_effect_data also carries the current live lane.
+    rt.update(|s, _| s.custom_preview = true);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(25.0, 25.0);
+    rt.pointer_move(120.0, 120.0);
+    rt.frame(1.0 / 60.0);
+    let custom_slots: Vec<[f32; 4]> =
+        rt.effect_slots().filter(|s| s.mark == 0).map(|s| s.data).collect();
+    assert_eq!(custom_slots, vec![[2.75, 9.0, 0.0, 0.0]]);
+    rt.pointer_up(120.0, 120.0);
+    rt.frame(1.0 / 60.0);
+
+    // Exiting slot keeps the last presented live value after removal, even if phase advances.
+    rt.update(|s, _| s.show_exit = false);
+    rt.state.phase.set(9.25);
+    rt.frame(1.0 / 60.0);
+    assert!(find(&rt, "leaving").exiting);
+    assert_eq!(rt.effect_slot(33).unwrap().data, [2.75, 3.0, 0.0, 0.0]);
+    assert_eq!(rt.effect_slot(31).unwrap().data, [9.25, 7.0, 0.0, 0.0]);
+}

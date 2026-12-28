@@ -52,7 +52,7 @@ fn el_effect_modifiers_register_rune_render_lazy_hooks() {
 
 #[test]
 fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects() {
-    let effect_setters: [(&str, fn(crate::El) -> crate::El); 9] = [
+    let effect_setters: [(&str, fn(crate::El) -> crate::El); 10] = [
         ("effect_bleed", |e| e.effect_bleed(4.0)),
         ("effect_backdrop", |e| e.effect_backdrop(true)),
         ("effect_backdrop_bounded", |e| e.effect_backdrop_bounded(true)),
@@ -60,6 +60,7 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
         ("effect_backdrop_coalesce", |e| e.effect_backdrop_coalesce(true)),
         ("effect_applies_opacity", |e| e.effect_applies_opacity(true)),
         ("effect_data", |e| e.effect_data([1.0, 2.0, 3.0, 4.0])),
+        ("live_effect_data", |e| e.live_effect_data(0, &crate::Live::new(1.0))),
         ("effect_fallback", |e| e.effect_fallback(Color::WHITE)),
         ("effect_fallback_border", |e| e.effect_fallback_border(1.0, Color::BLACK)),
     ];

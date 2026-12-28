@@ -515,7 +515,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
     fn emit_backdrop_effect_cold(
         &mut self,
         i: usize,
-        effect: crate::el::effect::EffectSlot,
+        mut effect: crate::el::effect::EffectSlot,
         mark: u32,
         bounds: [f32; 4],
         radii: [f32; 4],
@@ -529,8 +529,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         blur_hole: &mut Option<f32>,
     ) {
         let n = self.tree.node(i);
-        let continuous = n.vis_flags.continuous_corners();
-        let slant = n.vis.slant;
+        let (continuous, slant, id) = (n.vis_flags.continuous_corners(), n.vis.slant, n.id);
+        effect.data = paint_slots::resolve_effect_data(&self.scene, id, effect.data);
         let hole = paint_slots::push_backdrop_effect(
             &mut self.instances,
             &mut self.paint.effect_backdrops,

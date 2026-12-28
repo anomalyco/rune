@@ -438,6 +438,7 @@ pub enum Property {
     GradientBottom,
     ConicAngle,
     DashPhase,
+    EffectData(u8),
     RangeValue,
     IconProgress,
     WidthFrac,

@@ -225,7 +225,7 @@ impl PaintProbeCoreExt for RuntimeCore {
                 sizes,
                 corners,
                 gradient_end,
-                effect: v.effect.as_ref().map(|e| e.data),
+                effect: v.effect.as_ref().map(|e| crate::runtime::paint::slots::resolve_effect_data(&self.scene, n.id, e.data)),
                 image: v.pixels.as_ref().map(crate::pixels::Pixels::signature),
                 rank: self.paint.paint_rank(i),
                 intent,
