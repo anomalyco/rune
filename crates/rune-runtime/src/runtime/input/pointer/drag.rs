@@ -17,8 +17,8 @@ impl RuntimeCore {
     /// Like [`Self::cancel_pointer`], preserving an active in-app payload drag owned by this
     /// window (along with its hover/preview and held primary mouse button) while cancelling any
     /// unrelated pointer/touch captures. Used on Wayland when `wl_data_device.start_drag` causes
-    /// the compositor to emit `wl_keyboard.leave` or `wl_touch.cancel` while its DnD grab owns
-    /// drop and cancellation.
+    /// the compositor to emit `wl_pointer.leave` (`CaptureLost`), `wl_keyboard.leave`, or
+    /// `wl_touch.cancel` while its DnD grab owns drop and cancellation.
     #[doc(hidden)] pub fn cancel_pointer_keep_app_drag(&mut self) {
         if !self.owns_active_app_drag() {
             self.cancel_pointer();

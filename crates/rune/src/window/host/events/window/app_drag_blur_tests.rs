@@ -217,6 +217,77 @@ fn cancel_pointer_keep_app_drag_preserves_touch_lifted_drag_and_clears_touch_sta
 }
 
 #[test]
+fn capture_lost_keep_app_drag_preserves_mouse_drag_through_leave_blur_drop_and_outside_end() {
+    let _g = DragGuard::acquire();
+    let mut app = make_app();
+
+    // 1. Start a mouse payload drag.
+    app.rt.window_focus(true);
+    app.rt.frame(0.0);
+    app.rt.pointer_move(30.0, 25.0);
+    app.rt.pointer_down(30.0, 25.0);
+    app.rt.pointer_move(60.0, 25.0);
+    app.rt.frame(1.0 / 60.0);
+    assert!(app.rt.core().owns_active_app_drag());
+    assert!(app.rt.core().any_button_down());
+
+    // 2. Wayland compositor DnD grab sends `wl_pointer.leave` with the button still held
+    //    (`CaptureLost` -> `CursorLeft`) and then `wl_keyboard.leave` (`Focused(false)`).
+    app.rt.core_mut().cancel_pointer_keep_app_drag();
+    app.rt.pointer_leave();
+    (&mut app as &mut dyn WindowApp).window_focus_keep_app_drag(false);
+    app.rt.frame(1.0 / 60.0);
+    assert!(app.rt.core().owns_active_app_drag());
+    assert!(app.rt.is_app_dragging());
+    assert!(app.rt.core().any_button_down(), "primary button stays held until DnD finishes");
+    assert!(app.rt.state.ends.is_empty());
+
+    // 3. `wl_data_device.enter` / `motion` and `drop` move onto the target and complete the drop.
+    app.rt.pointer_move(180.0, 50.0);
+    app.rt.frame(1.0 / 60.0);
+    assert_eq!(app.rt.app_drag_hovered().as_deref(), Some("target"));
+    app.rt.pointer_up(185.0, 55.0);
+    app.rt.frame(1.0 / 60.0);
+    assert!(!app.rt.is_app_dragging());
+    assert!(!app.rt.core().any_button_down());
+    assert_eq!(app.rt.state.drops, [7]);
+    assert_eq!(app.rt.state.ends, [PayloadDragOutcome::Dropped]);
+
+    // 4. A subsequent drag released outside the window still ends cleanly and clears the button.
+    app.rt.state.drops.clear();
+    app.rt.state.ends.clear();
+    app.rt.window_focus(true);
+    app.rt.frame(0.0);
+    app.rt.pointer_move(30.0, 25.0);
+    app.rt.pointer_down(30.0, 25.0);
+    app.rt.pointer_move(60.0, 25.0);
+    app.rt.frame(1.0 / 60.0);
+    assert!(app.rt.core().owns_active_app_drag());
+
+    app.rt.core_mut().cancel_pointer_keep_app_drag();
+    app.rt.pointer_leave();
+    assert!(app.rt.core_mut().finish_covered_app_drag_release(true, None));
+    app.rt.frame(1.0 / 60.0);
+    assert!(!app.rt.is_app_dragging());
+    assert!(!app.rt.core().any_button_down());
+    assert!(app.rt.state.drops.is_empty());
+    assert_eq!(app.rt.state.ends, [PayloadDragOutcome::ReleasedOutside { screen: None }]);
+
+    // 5. Ordinary capture loss (without a Wayland-owned `wl_data_source`) still cancels the drag.
+    app.rt.state.ends.clear();
+    app.rt.pointer_move(30.0, 25.0);
+    app.rt.pointer_down(30.0, 25.0);
+    app.rt.pointer_move(60.0, 25.0);
+    app.rt.frame(1.0 / 60.0);
+    assert!(app.rt.core().owns_active_app_drag());
+    app.rt.core_mut().cancel_pointer();
+    app.rt.frame(1.0 / 60.0);
+    assert!(!app.rt.is_app_dragging());
+    assert!(!app.rt.core().any_button_down());
+    assert_eq!(app.rt.state.ends, [PayloadDragOutcome::Cancelled]);
+}
+
+#[test]
 fn wayland_host_focus_pointer_and_touch_wire_up_app_drag_preservation() {
     let keys_src = include_str!("../../../../../../rune-host/src/window/host/events/window/keys.rs");
     let prol_start = keys_src.find("fn on_focus_prologue(").expect("find on_focus_prologue");
@@ -234,6 +305,11 @@ fn wayland_host_focus_pointer_and_touch_wire_up_app_drag_preservation() {
 
     let left_body = &ptr_src[left_start..cap_start];
     assert!(left_body.contains("crate::platform::wayland::drop::is_app_drag_hovering_window("));
+
+    let cap_body = &ptr_src[cap_start..touch_start];
+    assert!(cap_body.contains("crate::platform::wayland::drop::owns_active_app_drag("));
+    assert!(cap_body.contains("cancel_pointer_keep_app_drag()"));
+    assert!(cap_body.contains("cancel_pointer()"));
 
     let touch_body = &ptr_src[touch_start..div_start];
     assert!(touch_body.contains("crate::platform::wayland::drop::owns_active_app_drag("));
