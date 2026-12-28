@@ -303,6 +303,9 @@ fn scratch_reuse_matches_fresh_oracle_across_all_pipelines_and_inter_charset() {
 
     let mut smoothing = Smoothing::default();
 
+    let no_op = ApplePipeline { dilate: false, flatten: false, hint: false };
+    let mut oracle_checked = 0usize;
+
     // Sweep every glyph in the bundled Inter Regular charset across all 8 pipelines.
     for (pi, pipeline) in ALL_PIPELINES.into_iter().enumerate() {
         smoothing.set_pipeline(pipeline);
@@ -316,9 +319,44 @@ fn scratch_reuse_matches_fresh_oracle_across_all_pipelines_and_inter_charset() {
             let radius = if pipeline.dilate { radius_for_bucket(ppem as f64, bucket) } else { 0.0 };
             let job = Job { font: &font, key: (1, 0, 0), coords: &[], glyph, ppem, phase_x, shift_y, radius, skew };
             let ctx = format!("charset idx={idx} g={glyph} {pipeline:?} ppem={ppem} px={phase_x} sy={shift_y} b={bucket} skew={skew}");
-            assert_mask_exact(smoothing.mask(&job), oracle_mask(pipeline, &job), &ctx);
+            let got = smoothing.mask(&job);
+            let mut fresh = Smoothing::default();
+            fresh.set_pipeline(pipeline);
+            assert_mask_exact(got.clone(), fresh.mask(&job), &ctx);
+
+            // `oracle_mask` predates non-zero overlap resolution, so compare against it on every
+            // glyph whose outline is untouched by the overlap pass (e.g. skipping composite glyphs
+            // whose diacritic overlaps the base contour with the same winding).
+            let plain = ref_design_outline(job.font, job.coords, job.glyph, job.ppem as f64).is_none_or(|raw| {
+                let skewed: Path = if job.skew == 0 {
+                    raw
+                } else {
+                    let t = (job.skew as f64).to_radians().tan();
+                    raw.into_iter().map(|c| c.map(|p| [p[1].mul_add(t, p[0]), p[1]])).collect()
+                };
+                let probe = if pipeline.dilate {
+                    skewed.into_iter().map(|c| c.map(|v| [v[0] + phase_x as f64, v[1]])).collect()
+                } else {
+                    let metrics = if pipeline.hint && job.skew == 0 && hint::eligible(job.ppem as f64) {
+                        truetype_metrics(job.font, job.coords)
+                    } else {
+                        None
+                    };
+                    ref_prepare_outline(&skewed, pipeline, job.ppem as f64, 0.0, [phase_x as f64, 0.0], metrics)
+                };
+                prepare_outline(&probe, no_op, job.ppem as f64, 0.0, [0.0, 0.0], None) == probe
+            });
+            if plain {
+                assert_mask_exact(got, oracle_mask(pipeline, &job), &ctx);
+                oracle_checked += 1;
+            }
         }
     }
+    assert!(
+        oracle_checked > glyphs.len() * 6,
+        "expected most Inter glyphs to remain plain and match the allocating oracle, got {oracle_checked}/{}",
+        glyphs.len() * ALL_PIPELINES.len()
+    );
 
     // Exhaustive 8-pipeline matrix over representative glyphs, sizes, phases, shifts, radii, skews.
     let sample = [glyph_id(&font, ' '), glyph_id(&font, 'g'), glyph_id(&font, '@'), glyph_id(&font, 'Q')];
