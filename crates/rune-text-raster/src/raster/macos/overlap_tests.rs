@@ -4,7 +4,7 @@ use rune_svg::{Command, Format, Origin};
 
 use super::super::super::mask::{SmoothingInk, smoothed_glyph};
 use super::super::{
-    ApplePipeline, Cmd, Path, SmoothingScratch, mask, prepare_outline, radius_for_bucket,
+    ApplePipeline, Cmd, Path, SmoothingScratch, dilate, mask, prepare_outline, radius_for_bucket,
 };
 use super::resolve_into;
 
@@ -143,60 +143,140 @@ fn build_single_glyph_ttf(upem: u16, contours: &[&[(i16, i16)]]) -> Vec<u8> {
     sfnt
 }
 
+fn exact_nonzero_mask(path: &[Cmd]) -> (Vec<u8>, rune_svg::Placement) {
+    let svg_cmds = to_svg_cmds(path);
+    Mask::new(&svg_cmds)
+        .format(Format::Alpha)
+        .origin(Origin::BottomLeft)
+        .cell_accumulation(false)
+        .render()
+}
+
+fn assert_masks_close(
+    got: &(Vec<u8>, rune_svg::Placement),
+    want: &(Vec<u8>, rune_svg::Placement),
+    tol: u8,
+) {
+    assert_eq!(got.1, want.1);
+    let max_diff = got.0.iter().zip(&want.0).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(max_diff <= tol, "mask max_diff={max_diff} exceeded tolerance {tol}");
+}
+
+fn pixel_at(buf: &[u8], at: rune_svg::Placement, x: i32, y_up: i32) -> u8 {
+    let col = x - at.left;
+    let row = at.top - 1 - y_up;
+    if col < 0 || row < 0 || col >= at.width as i32 || row >= at.height as i32 {
+        return 0;
+    }
+    buf[row as usize * at.width as usize + col as usize]
+}
+
 #[test]
-fn opposite_winding_filled_counter_matches_solid_rect_without_seams() {
+fn opposite_winding_filled_counter_dilates_per_contour_without_seams() {
     let ppem = 24.0;
     let r = radius_for_bucket(ppem, 0);
     let solid: Path = rect_ccw(0.0, 0.0, 20.0, 16.0).into();
-    let want = mask(&prepare_outline(&solid, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
+    let want_solid =
+        mask(&prepare_outline(&solid, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
 
-    // Outer CW (-1, area -320) + two inner CCW (+1 each, area +384): total area > 0, rim is -1,
-    // interior is +1 (the exact configuration that previously produced 220/184/113 seams).
+    // Outer CW (-1, area -320) + two inner CCW (+1 each, area +384): total area > 0, so CoreText
+    // keeps the outer contour CW (thinning it to ~220 on the sides) while uniting the dilated
+    // +1/-1 interior removes the 184/113 cancellation seam.
     let mut flipped = Path::new();
     flipped.extend(rect_cw(0.0, 0.0, 20.0, 16.0));
     flipped.extend(rect_ccw(2.0, 2.0, 18.0, 14.0));
     flipped.extend(rect_ccw(2.0, 2.0, 18.0, 14.0));
     let got_flipped =
         mask(&prepare_outline(&flipped, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
-    assert_eq!(got_flipped, want);
+    let want_flipped = exact_nonzero_mask(&dilate(&flipped, r, r));
+    assert_masks_close(&got_flipped, &want_flipped, 1);
+    assert_eq!(pixel_at(&got_flipped.0, got_flipped.1, -1, 8), 0);
+    assert_eq!(pixel_at(&got_flipped.0, got_flipped.1, 0, 8), 220);
+    assert_eq!(pixel_at(&got_flipped.0, got_flipped.1, 19, 8), 220);
+    assert_eq!(pixel_at(&got_flipped.0, got_flipped.1, 20, 8), 0);
+    for x in 1..19 {
+        assert_eq!(pixel_at(&got_flipped.0, got_flipped.1, x, 8), 255, "seam at x={x}");
+    }
+    for y in 1..15 {
+        assert_eq!(pixel_at(&got_flipped.0, got_flipped.1, 10, y), 255, "seam at y={y}");
+    }
 
     // Outer CCW (+1, area +320) + two smaller inner CW (-1 each, area -200): total area > 0,
-    // rim is +1, interior is -1.
+    // outer expands and the shrunk inner counters stay completely covered with no seam.
     let mut pos_outer = Path::new();
     pos_outer.extend(rect_ccw(0.0, 0.0, 20.0, 16.0));
     pos_outer.extend(rect_cw(5.0, 3.0, 15.0, 13.0));
     pos_outer.extend(rect_cw(5.0, 3.0, 15.0, 13.0));
     let got_pos =
         mask(&prepare_outline(&pos_outer, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
-    assert_eq!(got_pos, want);
+    assert_eq!(got_pos, want_solid);
 
-    // Two abutting rectangles wound in opposite directions share a seamless boundary at x = 10.
+    // Two abutting rectangles wound in opposite directions: left CCW expands and right CW shrinks,
+    // meeting seamlessly at x = 10 + r with no signed-coverage cancellation in column 10.
     let mut abutting = Path::new();
     abutting.extend(rect_ccw(0.0, 0.0, 10.0, 16.0));
     abutting.extend(rect_cw(10.0, 0.0, 20.0, 16.0));
     let got_abutting =
         mask(&prepare_outline(&abutting, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
-    assert_eq!(got_abutting, want);
+    let want_abutting = exact_nonzero_mask(&dilate(&abutting, r, r));
+    assert_masks_close(&got_abutting, &want_abutting, 1);
+    assert_eq!(pixel_at(&got_abutting.0, got_abutting.1, -1, 8), 35);
+    assert_eq!(pixel_at(&got_abutting.0, got_abutting.1, 10, 8), 255);
+    assert_eq!(pixel_at(&got_abutting.0, got_abutting.1, 19, 8), 220);
+}
+
+#[test]
+fn opposite_winding_separate_part_thins_and_drops_collapsed_contour() {
+    let ppem = 24.0;
+    let r = radius_for_bucket(ppem, 0);
+
+    // Outlined-icon layout (e.g. Material Symbols `delete` at FILL=0): CCW outer frame (+320),
+    // CW hole (-192), and a separate CW inner bar (-16, net winding -1) that CoreText thins
+    // instead of emboldening, plus a collapsed zero-width contour along the hole's left edge.
+    let mut clean = Path::new();
+    clean.extend(rect_ccw(0.0, 0.0, 20.0, 16.0));
+    clean.extend(rect_cw(2.0, 2.0, 18.0, 14.0));
+    clean.extend(rect_cw(6.0, 4.0, 8.0, 12.0));
+
+    let mut with_collapsed = clean.clone();
+    with_collapsed.extend(rect_cw(2.0, 4.0, 2.0, 12.0));
+
+    let got_clean =
+        mask(&prepare_outline(&clean, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
+    let got_collapsed =
+        mask(&prepare_outline(&with_collapsed, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
+    assert_eq!(got_collapsed, got_clean);
+    assert_masks_close(&got_clean, &exact_nonzero_mask(&dilate(&clean, r, r)), 1);
+
+    // Outer frame expands (35, 255, 255, 35) without the collapsed contour doubling x = 2 to 71.
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, -1, 8), 35);
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, 0, 8), 255);
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, 1, 8), 255);
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, 2, 8), 35);
+    // Inner CW bar thins (0, 220, 220, 0) instead of expanding to (35, 255, 255, 35).
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, 5, 8), 0);
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, 6, 8), 220);
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, 7, 8), 220);
+    assert_eq!(pixel_at(&got_clean.0, got_clean.1, 8, 8), 0);
 }
 
 #[test]
 fn opposite_winding_with_inner_hole_preserves_cutout_and_removes_seam() {
     let ppem = 24.0;
     let r = radius_for_bucket(ppem, 0);
-    // Outer CW (-1) + two inner CCW (+2 -> net +1) + CW cutout (-1 -> net 0).
+    // Outer CW (-1) + two inner CCW (+2 -> net +1) + CW cutout (-1 -> net 0); total area > 0.
     let mut mixed = Path::new();
     mixed.extend(rect_cw(0.0, 0.0, 20.0, 16.0));
     mixed.extend(rect_ccw(2.0, 2.0, 18.0, 14.0));
     mixed.extend(rect_ccw(2.0, 2.0, 18.0, 14.0));
     mixed.extend(rect_cw(6.0, 6.0, 14.0, 10.0));
 
-    let mut clean = Path::new();
-    clean.extend(rect_ccw(0.0, 0.0, 20.0, 16.0));
-    clean.extend(rect_cw(6.0, 6.0, 14.0, 10.0));
-
     let got = mask(&prepare_outline(&mixed, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
-    let want = mask(&prepare_outline(&clean, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None));
-    assert_eq!(got, want);
+    let want = exact_nonzero_mask(&dilate(&mixed, r, r));
+    assert_masks_close(&got, &want, 1);
+    assert_eq!(pixel_at(&got.0, got.1, 1, 8), 255);
+    assert_eq!(pixel_at(&got.0, got.1, 18, 8), 255);
+    assert_eq!(pixel_at(&got.0, got.1, 10, 8), 0);
 }
 
 #[test]
@@ -281,18 +361,39 @@ fn ordinary_glyphs_stay_untouched_with_original_curves() {
 
     let mut scratch = SmoothingScratch::default();
     scratch.path_a.extend_from_slice(&ordinary);
-    assert!(resolve_into(&mut scratch));
+    assert!(resolve_into(&mut scratch, false));
+    assert_eq!(scratch.path_a, ordinary);
+    assert!(resolve_into(&mut scratch, true));
     assert_eq!(scratch.path_a, ordinary);
 }
 
 #[test]
-fn smoothed_glyph_ttf_matches_solid_outline() {
+fn smoothed_glyph_ttf_dilates_by_contour_direction_without_seams() {
     let outer_cw = [(0, 0), (0, 640), (800, 640), (800, 0)];
-    let inner_ccw = [(80, 80), (720, 80), (720, 560), (80, 560)];
-    let mixed_ttf = build_single_glyph_ttf(960, &[&outer_cw, &inner_ccw, &inner_ccw]);
-    let solid_ttf = build_single_glyph_ttf(960, &[&outer_cw]);
+    let big_inner_ccw = [(80, 80), (720, 80), (720, 560), (80, 560)];
+    let small_inner_ccw = [(200, 120), (600, 120), (600, 520), (200, 520)];
     let ink = SmoothingInk::of(Color::BLACK);
-    let got = smoothed_glyph(&mixed_ttf, 0, &[], 1, 24.0, 0.0, ink).expect("mixed mask");
-    let want = smoothed_glyph(&solid_ttf, 0, &[], 1, 24.0, 0.0, ink).expect("solid mask");
-    assert_eq!(got, want);
+
+    // Two large CCW counters outweigh the CW outer contour, so total area is positive and the
+    // outer contour thins (220 on its left/right edges) while the interior seam stays solid (255).
+    let flipped_ttf = build_single_glyph_ttf(960, &[&outer_cw, &big_inner_ccw, &big_inner_ccw]);
+    let (flipped_buf, mp) =
+        smoothed_glyph(&flipped_ttf, 0, &[], 1, 24.0, 0.0, ink).expect("flipped mask");
+    let flipped_at =
+        rune_svg::Placement { left: mp.left, top: mp.top, width: mp.width, height: mp.height };
+    assert_eq!(pixel_at(&flipped_buf, flipped_at, -1, 8), 0);
+    assert_eq!(pixel_at(&flipped_buf, flipped_at, 0, 8), 220);
+    assert_eq!(pixel_at(&flipped_buf, flipped_at, 19, 8), 220);
+    assert_eq!(pixel_at(&flipped_buf, flipped_at, 20, 8), 0);
+    for x in 1..19 {
+        assert_eq!(pixel_at(&flipped_buf, flipped_at, x, 8), 255, "seam at x={x}");
+    }
+
+    // Two smaller CCW counters leave total area negative, so normalization turns the outer contour
+    // CCW and the smoothed mask matches a plain solid rectangle.
+    let small_ttf = build_single_glyph_ttf(960, &[&outer_cw, &small_inner_ccw, &small_inner_ccw]);
+    let solid_ttf = build_single_glyph_ttf(960, &[&outer_cw]);
+    let got_small = smoothed_glyph(&small_ttf, 0, &[], 1, 24.0, 0.0, ink).expect("small mask");
+    let want_solid = smoothed_glyph(&solid_ttf, 0, &[], 1, 24.0, 0.0, ink).expect("solid mask");
+    assert_eq!(got_small, want_solid);
 }

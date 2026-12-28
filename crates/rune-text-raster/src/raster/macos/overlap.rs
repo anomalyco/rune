@@ -1,11 +1,12 @@
 //! Non-zero-winding overlap resolution for macOS font smoothing.
 //!
-//! Variable fonts (such as filled icon axes) can leave contours wound in opposite directions so
-//! that part of a glyph's interior has positive winding and another part has negative winding, or
-//! leave counters collapsed to zero area. Because CoreGraphics-style dilation shifts each segment
-//! according to its own direction and rasterization sums signed per-pixel coverage, mixed-winding
-//! glyphs shrink on the reversed side and cancel into light seams along `+`/`-` boundaries, while
-//! collapsed counters inflate into phantom slivers.
+//! Variable fonts (such as filled or outlined icon axes) and some multi-part glyphs leave contours
+//! wound in opposite directions so that part of the interior has positive winding and another part
+//! has negative winding, or leave counters collapsed to zero area. CoreText still dilates each
+//! contour by its own direction (so reversed parts grow thinner), so callers drop collapsed
+//! contours before dilation to avoid phantom slivers and build the non-zero-winding union after
+//! dilation to prevent signed per-pixel coverage from cancelling into light seams along `+`/`-`
+//! boundaries.
 //!
 //! Ordinary glyphs (all filled regions sharing one winding sign and no collapsed contours) are
 //! left completely untouched so their curves and masks stay bit-exact.
@@ -167,12 +168,15 @@ fn for_each_contour(path: &[Cmd], mut f: impl FnMut(Range<usize>, ContourStats))
     }
 }
 
-/// Resolves mixed-winding contours and drops collapsed zero-area contours in `scratch.path_a`.
+/// Drops collapsed zero-area contours and, when `unite` is `true`, replaces mixed-winding contours
+/// in `scratch.path_a` with their non-zero-winding union.
 ///
-/// Returns `true` when the resulting outline is safe for signed `cell_accumulation(true)`
-/// rasterization, or `false` if mixed winding could not be resolved within the complexity caps
-/// (in which case callers should rasterize with `cell_accumulation(false)`).
-pub(super) fn resolve_into(scratch: &mut SmoothingScratch) -> bool {
+/// When `unite` is `false`, this only drops collapsed contours and returns `false` if the outline
+/// has mixed winding (or exceeds a complexity cap), leaving contour directions intact for dilation.
+/// When `unite` is `true`, returns `true` when the resulting outline is safe for signed
+/// `cell_accumulation(true)` rasterization, or `false` if mixed winding could not be resolved
+/// within the complexity caps (callers should then rasterize with `cell_accumulation(false)`).
+pub(super) fn resolve_into(scratch: &mut SmoothingScratch, unite: bool) -> bool {
     if scratch.path_a.is_empty() {
         return true;
     }
@@ -225,7 +229,7 @@ pub(super) fn resolve_into(scratch: &mut SmoothingScratch) -> bool {
     let Some((mut seen_pos, mut seen_neg)) = scan_slabs(&segs, &ys, Some(&mut extra_ys)) else {
         return false;
     };
-    if !extra_ys.is_empty() {
+    if !extra_ys.is_empty() && (unite || !(seen_pos && seen_neg)) {
         ys.extend_from_slice(&extra_ys);
         sort_dedup_ys(&mut ys);
         if ys.len() > MAX_SLABS {
@@ -245,6 +249,13 @@ pub(super) fn resolve_into(scratch: &mut SmoothingScratch) -> bool {
             drop_collapsed_contours(scratch);
         }
         return true;
+    }
+
+    if !unite {
+        if has_zero {
+            drop_collapsed_contours(scratch);
+        }
+        return false;
     }
 
     scratch.path_b.clear();

@@ -1,0 +1,1 @@
+- macOS: run non-zero-winding overlap union after font-smoothing dilation (while still dropping collapsed zero-area contours before dilation) so opposite-wound glyph parts keep CoreText's thinner weight instead of growing too heavy (#13026).
