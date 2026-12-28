@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use rune_deflate::{DeflateError, InflateScratch, ZlibInflater, decompress_zlib_with_scratch};
+use rune_deflate::{
+    DeflateError, InflateScratch, ZlibInflater, decompress_zlib_with_retired,
+    decompress_zlib_with_scratch,
+};
 
 use crate::error::{map_deflate_err, try_alloc_zeroed};
 use crate::{AlphaMode, CodecError, DecodeLimits};
@@ -121,7 +124,7 @@ pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, Cod
     } else if let Some(tail_start) =
         tail_offset(row_bytes, dst_row_bytes, h, out_len, expected_raw)
     {
-        inflate_run_into_tail(bytes, parsed.idat_run, tail_start, out_len, limits, &mut scratch, &mut out)?;
+        inflate_run_into_tail(bytes, parsed.idat_run, (tail_start, out_len), limits, &mut scratch, &mut out, None)?;
         expand_tail_rows(&mut out, bpp, h, row_bytes, dst_row_bytes, &mut ps, |row, dst| {
             expand_row_rgb8(header.color_type, header.bit_depth, palette.as_ref(), w as usize, row, dst)
         })?;
@@ -245,15 +248,33 @@ pub(crate) fn decode_frame_rgba8_into(
         return res;
     }
     if let Some(tail_start) = tail_offset(row_bytes, dst_row_bytes, h, out_len, expected_raw) {
-        inflate_run_into_tail(frame.bytes, frame.run, tail_start, out_len, limits, scratch, out)?;
+        inflate_run_into_tail(frame.bytes, frame.run, (tail_start, out_len), limits, scratch, out, None)?;
         return expand_tail_rows(out, bpp, h, row_bytes, dst_row_bytes, ps, |row, dst| {
             expand_row_rgba8(info.color_type, info.bit_depth, trns, palette, w as usize, alpha, row, dst)
         });
     }
     if (info.color_type, info.bit_depth) == (ColorType::Rgba, BitDepth::Eight) {
         debug_assert!(trns.is_none());
-        inflate_run_into_tail(frame.bytes, frame.run, 0, expected_raw, limits, scratch, out)?;
-        unfilter_in_place_rows(out, h as usize, row_bytes, bpp)?;
+        // Pipeline in-place unfiltering on completed rows once they are Adler-32-hashed and past
+        // the LZ77 window so rows stay hot in L1/L2 cache; defer filter errors until zlib finishes
+        // so checksum, truncation, and trailing-data errors keep identical precedence.
+        let (height, src_stride) = (h as usize, row_bytes + 1);
+        let (mut next_y, mut filter_err) = (0usize, None);
+        let mut on_retired = |retired: &mut [u8]| {
+            if filter_err.is_some() { return; }
+            let ready = (retired.len() / src_stride).min(height);
+            if ready > next_y {
+                match unfilter_in_place_range(retired, next_y, ready, row_bytes, bpp) {
+                    Ok(()) => next_y = ready,
+                    Err(err) => filter_err = Some(err),
+                }
+            }
+        };
+        inflate_run_into_tail(
+            frame.bytes, frame.run, (0, expected_raw), limits, scratch, out, Some(&mut on_retired),
+        )?;
+        if let Some(err) = filter_err { return Err(err); }
+        unfilter_in_place_range(out, next_y, height, row_bytes, bpp)?;
         if matches!(alpha, AlphaMode::Premultiplied) {
             premultiply_rgba8_in_place(&mut out[..out_len]);
         }
@@ -297,7 +318,7 @@ impl<'a> RowStream<'a> {
         if use_streaming_inflate(expected_raw, limits.max_bytes) {
             return Ok(Self::Pump(ZlibRowPump::with_scratch(bytes, spec, ps)?));
         }
-        inflate_run_into_tail(bytes, spec.run, 0, expected_raw, limits, scratch, &mut ps.data)?;
+        inflate_run_into_tail(bytes, spec.run, (0, expected_raw), limits, scratch, &mut ps.data, None)?;
         reuse_zeroed(&mut ps.prev_row, spec.max_row_bytes, limits.max_bytes)?;
         reuse_zeroed(&mut ps.cur_row, spec.max_row_bytes, limits.max_bytes)?;
         Ok(Self::Buffered {
@@ -450,11 +471,11 @@ fn tail_offset(
 fn inflate_run_into_tail(
     bytes: &[u8],
     run: ChunkRun,
-    tail_start: usize,
-    out_len: usize,
+    (tail_start, out_len): (usize, usize),
     limits: DecodeLimits,
     scratch: &mut InflateScratch,
     out: &mut Vec<u8>,
+    mut on_retired: Option<&mut dyn FnMut(&mut [u8])>,
 ) -> Result<(), CodecError> {
     if run.is_empty() {
         return Err(CodecError::UnexpectedEof);
@@ -467,14 +488,17 @@ fn inflate_run_into_tail(
     if run.non_empty_count == 1 {
         let (s, e) = run.first_payload;
         let compressed = &bytes[s..e];
-        let consumed = decompress_zlib_with_scratch(compressed, out, out_len, scratch)
-            .map_err(|err| match err {
-                DeflateError::OutputLimitExceeded { needed } => CodecError::MemoryLimitExceeded {
-                    needed: needed.map(|n| n.saturating_sub(tail_start)),
-                    max: cap_limit,
-                },
-                other => map_deflate_err(other, cap_limit),
-            })?;
+        let res = match on_retired {
+            Some(cb) => decompress_zlib_with_retired(compressed, out, out_len, scratch, cb),
+            None => decompress_zlib_with_scratch(compressed, out, out_len, scratch),
+        };
+        let consumed = res.map_err(|err| match err {
+            DeflateError::OutputLimitExceeded { needed } => CodecError::MemoryLimitExceeded {
+                needed: needed.map(|n| n.saturating_sub(tail_start)),
+                max: cap_limit,
+            },
+            other => map_deflate_err(other, cap_limit),
+        })?;
         if consumed != compressed.len() {
             return Err(CodecError::TrailingData);
         }
@@ -483,13 +507,12 @@ fn inflate_run_into_tail(
 
     let mut inflater = ZlibInflater::new_with_limit(expected_len as u64);
     let mut cursor = ChunkCursor::new(run, false);
-    let mut written = 0usize;
-    let mut init_end = tail_start;
-    let pump = |inf: &mut ZlibInflater,
-                buf: &mut Vec<u8>,
-                done_bytes: &mut usize,
-                zeroed: &mut usize,
-                slice: &[u8]|
+    let (mut written, mut init_end, mut next_retire) = (0usize, tail_start, TAIL_ZERO_STEP);
+    let mut pump = |inf: &mut ZlibInflater,
+                    buf: &mut Vec<u8>,
+                    done_bytes: &mut usize,
+                    zeroed: &mut usize,
+                    slice: &[u8]|
      -> Result<(), CodecError> {
         let mut pos = 0usize;
         loop {
@@ -503,6 +526,12 @@ fn inflate_run_into_tail(
                 .map_err(|err| map_deflate_err(err, cap_limit))?;
             *done_bytes += p.written;
             pos += p.consumed;
+            if let Some(cb) = on_retired.as_deref_mut()
+                && *done_bytes >= next_retire
+            {
+                cb(&mut buf[tail_start..tail_start + *done_bytes]);
+                next_retire = (*done_bytes).saturating_add(TAIL_ZERO_STEP);
+            }
             if p.done {
                 return if pos < slice.len() { Err(CodecError::TrailingData) } else { Ok(()) };
             }
@@ -540,17 +569,22 @@ fn inflate_run_into_tail(
 ///
 /// Callers must call `inflated.truncate(height * row_bytes)` after a successful return.
 fn unfilter_in_place_rows(
-    inflated: &mut [u8],
-    height: usize,
-    row_bytes: usize,
-    bpp: usize,
+    inflated: &mut [u8], height: usize, row_bytes: usize, bpp: usize,
 ) -> Result<(), CodecError> {
     let src_stride = row_bytes.checked_add(1).ok_or(CodecError::InvalidDimensions)?;
     let expected = height.checked_mul(src_stride).ok_or(CodecError::InvalidDimensions)?;
     if inflated.len() != expected {
         return Err(CodecError::InvalidBufferLength { expected, actual: inflated.len() });
     }
-    for y in 0..height {
+    unfilter_in_place_range(inflated, 0, height, row_bytes, bpp)
+}
+
+/// Unfilters scanlines `start_y..end_y` in place, assuming `0..start_y` are already compacted at
+/// `inflated[..start_y * row_bytes]` and `inflated.len() >= end_y * (row_bytes + 1)`.
+fn unfilter_in_place_range(
+    inflated: &mut [u8], start_y: usize, end_y: usize, row_bytes: usize, bpp: usize,
+) -> Result<(), CodecError> {
+    for y in start_y..end_y {
         let d = y * row_bytes;
         let (done, rest) = inflated.split_at_mut(d);
         let prev = if y == 0 { &[][..] } else { &done[d - row_bytes..d] };
@@ -560,14 +594,7 @@ fn unfilter_in_place_rows(
             let (dst_gap, src_tail) = rest.split_at_mut(shift);
             unfilter_row(filter, bpp, prev, &src_tail[..row_bytes], &mut dst_gap[..row_bytes])?;
         } else {
-            unfilter_row_shifted(
-                filter,
-                bpp,
-                prev,
-                &mut rest[..shift + row_bytes],
-                row_bytes,
-                shift,
-            )?;
+            unfilter_row_shifted(filter, bpp, prev, &mut rest[..shift + row_bytes], row_bytes, shift)?;
         }
     }
     Ok(())

@@ -119,13 +119,7 @@ pub(crate) fn unfilter_row_shifted(
                 unfilter_sub_chunked::<3>(s, d, &mut a);
             });
         }
-        2 if shift >= 64 => {
-            apply_shifted_blocks::<32>(buf, prev, len, shift, unfilter_up_chunked);
-        }
-        2 => {
-            buf.copy_within(shift..shift + len, 0);
-            unfilter_up_in_place(prev, &mut buf[..len]);
-        }
+        2 => unfilter_up_shifted(prev, buf, len, shift),
         3 if bpp == 4 && shift >= 4 && has_prev => {
             let mut a = [0u8; 4];
             apply_shifted_blocks::<4>(buf, prev, len, shift, |p, s, d| {
@@ -234,19 +228,31 @@ fn unfilter_up_chunked(prev: &[u8], src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Reverses an `Up`-filtered scanline from `buf[shift..shift + len]` into `buf[..len]` in a single
+/// flat 32-byte-chunked loop for any `shift >= 1`.
+///
+/// Each iteration copies all 32 source bytes `buf[i + shift..i + shift + 32]` into a local array
+/// before writing `buf[i..i + 32]`. Because the next iteration starts reading at
+/// `i + 32 + shift >= i + 33 > i + 32`, no iteration ever reads a byte overwritten by an earlier
+/// one, eliminating both the `apply_shifted_blocks` outer loop and the `shift < 64` `copy_within`
+/// pass while keeping LLVM auto-vectorization intact across multi-CGU, ThinLTO, and fat LTO.
 #[inline(always)]
-fn unfilter_up_in_place(prev: &[u8], dst: &mut [u8]) {
-    let (pc, pr) = prev.as_chunks::<32>();
-    let (dc, dr) = dst.as_chunks_mut::<32>();
-    for (&p, d) in pc.iter().zip(dc) {
-        let mut out = *d;
+fn unfilter_up_shifted(prev: &[u8], buf: &mut [u8], len: usize, shift: usize) {
+    debug_assert!(shift >= 1 && buf.len() >= shift + len);
+    let (pc, pr) = prev[..len].as_chunks::<32>();
+    let mut i = 0usize;
+    for &p in pc {
+        let mut s = [0u8; 32];
+        s.copy_from_slice(&buf[i + shift..i + shift + 32]);
         for k in 0..32 {
-            out[k] = out[k].wrapping_add(p[k]);
+            s[k] = s[k].wrapping_add(p[k]);
         }
-        *d = out;
+        buf[i..i + 32].copy_from_slice(&s);
+        i += 32;
     }
-    for (&p, d) in pr.iter().zip(dr) {
-        *d = d.wrapping_add(p);
+    for &p in pr {
+        buf[i] = buf[i + shift].wrapping_add(p);
+        i += 1;
     }
 }
 

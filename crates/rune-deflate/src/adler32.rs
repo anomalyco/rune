@@ -1,8 +1,13 @@
-//! RFC 1950 Adler-32 checksum with deferred modulo reduction (`NMAX = 5552`).
+//! RFC 1950 Adler-32 checksum with deferred modulo reduction (`BLOCK_BYTES = 4096 <= NMAX`).
 
 const MOD_ADLER: u32 = 65_521;
-/// Largest `n` such that `255 * n * (n + 1) / 2 + (n + 1) * (MOD_ADLER - 1) <= u32::MAX`.
-const NMAX: usize = 5_552;
+/// Deferred-reduction block size: `256` chunks of `16` bytes (`16` inner groups of `256` bytes).
+///
+/// Strictly below RFC 1950's `NMAX = 5_552`, an exact multiple of the `256`-byte inner group (so
+/// full blocks execute zero tail chunks), and the largest `256`-byte multiple whose per-column
+/// `a` sum fits in `u16` (`256 * 255 = 65_280 <= u16::MAX`), keeping the outer accumulators in
+/// fewer SIMD registers (avoiding XMM spills on baseline x86_64 SSE2).
+pub(crate) const BLOCK_BYTES: usize = 4_096;
 
 /// Incremental RFC 1950 Adler-32 hasher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,52 +51,55 @@ impl Adler32 {
     pub fn update(&mut self, bytes: &[u8]) {
         let mut a = self.a;
         let mut b = self.b;
-        for block in bytes.chunks(NMAX) {
+        for block in bytes.chunks(BLOCK_BYTES) {
             if block.len() >= 256 {
-                // Accumulate 16 parallel byte columns across `block` (at most `347` chunks = `5_552`
+                // Accumulate 16 parallel byte columns across `block` (at most `256` chunks = `4_096`
                 // bytes) so the inner loop has no cross-lane dependencies and auto-vectorizes across
                 // SSE2/AVX2/NEON/WASM SIMD128.
                 //
                 // Inner groups of 16 chunks (256 bytes) accumulate in `u16`:
                 //   max(a16[j]) = 16 * 255 = 4_080 <= u16::MAX
                 //   max(b16[j]) = 255 * 16 * 15 / 2 = 30_600 <= u16::MAX
-                // Outer `u32` accumulators hold up to `347` chunks (`NMAX = 5_552`):
-                //   max(va[j]) = 347 * 255 = 88_485
-                //   max(vb[j]) = 255 * 347 * 346 / 2 = 15_307_905
-                //   max(sum_b) = 16 * 15_307_905 = 244_926_480
-                //   max(b_end) = 65_520 + 5_552 * 65_520 + 16 * 244_926_480 + 136 * 88_485
-                //              = 4_294_690_200 < u32::MAX (4_294_967_295).
+                // Outer accumulators hold up to `256` chunks (`BLOCK_BYTES = 4_096`):
+                //   max(va[j]) = 256 * 255 = 65_280 <= u16::MAX
+                //   max(vb[j]) = 255 * 256 * 255 / 2 = 8_323_200
+                //   max(sum_b) = 16 * 8_323_200 = 133_171_200
+                //   max(wsum)  = 136 * 65_280 = 8_878_080
+                //   max(b_end) = 65_520 + 4_096 * 65_520 + 16 * 133_171_200 + 8_878_080
+                //              = 2_408_052_720 < u32::MAX (4_294_967_295).
                 let (chunks, remainder) = block.as_chunks::<16>();
-                let mut va = [0u32; 16];
-                let mut vb = [0u32; 16];
                 let (groups, tail_chunks) = chunks.as_chunks::<16>();
+                let mut va = [0u16; 16];
+                let mut vb = [0u32; 16];
                 for group in groups {
                     let mut a16 = [0u16; 16];
                     let mut b16 = [0u16; 16];
-                    for c in group {
+                    for &c in group {
                         for j in 0..16 {
                             b16[j] = b16[j].wrapping_add(a16[j]);
                             a16[j] = a16[j].wrapping_add(u16::from(c[j]));
                         }
                     }
                     for j in 0..16 {
-                        vb[j] += 16 * va[j] + u32::from(b16[j]);
-                        va[j] += u32::from(a16[j]);
+                        vb[j] = vb[j]
+                            .wrapping_add((u32::from(va[j]) << 4).wrapping_add(u32::from(b16[j])));
+                        va[j] = va[j].wrapping_add(a16[j]);
                     }
                 }
-                for c in tail_chunks {
+                for &c in tail_chunks {
                     for j in 0..16 {
-                        vb[j] += va[j];
-                        va[j] += u32::from(c[j]);
+                        vb[j] = vb[j].wrapping_add(u32::from(va[j]));
+                        va[j] = va[j].wrapping_add(u16::from(c[j]));
                     }
                 }
                 let mut sum_a = 0u32;
                 let mut sum_b = 0u32;
                 let mut wsum = 0u32;
                 for j in 0..16 {
-                    sum_a += va[j];
+                    let vj = u32::from(va[j]);
+                    sum_a += vj;
                     sum_b += vb[j];
-                    wsum += (16 - j as u32) * va[j];
+                    wsum += (16 - j as u32) * vj;
                 }
                 b += 16 * (chunks.len() as u32) * a + 16 * sum_b + wsum;
                 a += sum_a;
