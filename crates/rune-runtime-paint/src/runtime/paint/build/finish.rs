@@ -192,6 +192,9 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     glyphs_clear, r, r_paint_exact, sc, clip, fade, fade_origin, rounded, layer_round, has_fade,
                 );
             }
+            if let Some(matrix) = eff_color_matrix && self.tree.node(i).vis.pixels.is_some() {
+                self.wrap_untinted_image_color_matrix_cold(i, first_instance, text_start, matrix, smart_invert_exempt);
+            }
             if self.paint.spatial.has_open() {
                 if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
                     self.paint.spatial.mark_active_rigid_spilled();

@@ -43,10 +43,10 @@ impl El {
     /// the result (`child.then(ancestor)`). When combined with [`Self::brightness`], brightness
     /// scales first and the colour matrix runs second.
     ///
-    /// Applies on the same zero-layer CPU fast path as [`Self::brightness`] across fills, borders,
-    /// gradients, shadows, text, monochrome icons, vector shapes, outlines, and tinted images
-    /// (both GPU and `cpu_boot` backends); untinted raster images, colour emoji, and native video
-    /// surfaces pass through unchanged.
+    /// Applies on the zero-layer CPU fast path across fills, borders, gradients, shadows, text,
+    /// monochrome icons, vector shapes, outlines, and tinted images; untinted raster images
+    /// (`pixels*` without [`Self::pixels_tint`]) run an isolated colour-filter layer pass on GPU,
+    /// CPU, and web. Colour emoji and native video surfaces pass through unchanged.
     ///
     /// ```
     /// use rune::{ColorMatrix, el, oklch};

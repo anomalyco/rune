@@ -683,6 +683,7 @@ pub fn paint_tooltip_surface(
         .dither(rt.dither())
         .fade_stops(rt.fade_stops())
         .backdrop_filters(rt.backdrop_filters())
+        .layer_render_effects(rt.layer_render_effects())
         .native_surfaces(false)
         .compositor(false)
         .font_smoothing(rt.font_smoothing());

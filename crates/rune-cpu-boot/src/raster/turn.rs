@@ -120,6 +120,13 @@ pub(super) fn prerender_one(
         } else {
             Vec::new()
         }
+    } else if begin.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM
+        && let Some(draw) = scene.sw_fx.color_filter_render_effect_at(root_begin)
+    {
+        let origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
+        let shifted = draw.effect_for_target(origin);
+        crate::software_fx::apply_render_effect_bgra(&mut px, w, h, &shifted);
+        Vec::new()
     } else {
         Vec::new()
     };

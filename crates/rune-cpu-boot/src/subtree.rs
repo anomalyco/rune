@@ -63,6 +63,7 @@ pub fn paint_prepared_subtree_pixels(
         .native_surfaces(capture.has_surfaces)
         .fade_stops(capture.fade_stops)
         .backdrop_filters(&capture.backdrop_filters)
+        .layer_render_effects(&capture.layer_render_effects)
         .font_smoothing(capture.font_smoothing);
 
     if let Some(why) = scene.needs_gpu() {

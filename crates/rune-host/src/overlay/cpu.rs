@@ -306,6 +306,7 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
             .dither(rt.dither())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())
+            .layer_render_effects(rt.layer_render_effects())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(false)
             .font_smoothing(rt.font_smoothing());

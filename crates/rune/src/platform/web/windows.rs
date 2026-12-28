@@ -409,7 +409,7 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
             slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
-            slot_gpu.renderer.set_layer_render_effects(rt.layer_render_effects());
+            slot_gpu.renderer.set_layer_render_effects(&compose::shift_window_render_effects(rt.layer_render_effects(), staged.len(), rt.instances.len(), style));
             slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters()); slot_gpu.renderer.set_backdrop_blur_batching(rt.backdrop_blur_batching());
             slot_gpu.renderer.set_effect_backdrops(rt.effect_backdrops());
             compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
@@ -461,12 +461,12 @@ impl WebWindows {
             style.content[1] -= oy_pt;
             slot_cpu.painter.fill_masks(&mut rt.text.atlas);
             build_window_instances(&rt.instances, style, staged);
-            compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
+            compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial); let win_re = compose::shift_window_render_effects(rt.layer_render_effects(), staged.len(), rt.instances.len(), style);
             let mut scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
                 .dither(rt.dither())
                 .fade_stops(rt.fade_stops())
-                .backdrop_filters(rt.backdrop_filters())
+                .backdrop_filters(rt.backdrop_filters()).layer_render_effects(&win_re)
                 .lcd(false)
                 .font_smoothing(rt.font_smoothing());
             if !spatial.is_empty() { scene = scene.spatial_nodes(spatial); }
