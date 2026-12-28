@@ -243,11 +243,41 @@ fn svg_open_stroke_polylines(svg: &str) -> Vec<Vec<[f32; 2]>> {
             continue;
         }
         let mut pts = Vec::new();
-        let mut tokens = d.split_whitespace();
-        while let (Some(xt), Some(yt)) = (tokens.next(), tokens.next()) {
-            let xs = xt.trim_start_matches(['M', 'L']);
-            if let (Ok(x), Ok(y)) = (xs.parse::<f32>(), yt.parse::<f32>()) {
-                pts.push([x, y]);
+        let bytes = d.as_bytes();
+        let (mut i, mut cur) = (0usize, [0.0f32; 2]);
+        let next_num = |i: &mut usize| -> Option<f32> {
+            while *i < bytes.len() && matches!(bytes[*i], b' ' | b',') {
+                *i += 1;
+            }
+            let start = *i;
+            while *i < bytes.len() && !matches!(bytes[*i], b' ' | b',' | b'M' | b'L' | b'H' | b'V') {
+                *i += 1;
+            }
+            d.get(start..*i)?.parse::<f32>().ok()
+        };
+        while i < bytes.len() {
+            let cmd = bytes[i];
+            i += 1;
+            match cmd {
+                b'M' | b'L' => {
+                    if let (Some(x), Some(y)) = (next_num(&mut i), next_num(&mut i)) {
+                        cur = [x, y];
+                        pts.push(cur);
+                    }
+                }
+                b'H' => {
+                    if let Some(x) = next_num(&mut i) {
+                        cur[0] = x;
+                        pts.push(cur);
+                    }
+                }
+                b'V' => {
+                    if let Some(y) = next_num(&mut i) {
+                        cur[1] = y;
+                        pts.push(cur);
+                    }
+                }
+                _ => {}
             }
         }
         if pts.len() >= 2 {

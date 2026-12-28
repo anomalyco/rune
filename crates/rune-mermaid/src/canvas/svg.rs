@@ -8,14 +8,27 @@ use std::borrow::Cow;
 
 use crate::compat::{Align, Color, LineCap, TextStyle};
 
+use super::geometry::QUARTER_ARC;
 use super::model::Code;
 use super::{CARD_PAD, Op, Scene, TITLE_GAP, measure, title_font};
 use crate::DiagramStyle;
 
+#[path = "svg/fmt.rs"]
+mod fmt;
+
+use fmt::{
+    ColorCache, fmt_alpha_bytes, fmt_num_bytes, push_hundredths, push_xml_escaped_bytes,
+    quantize_hundredths, write_hundredths,
+};
+pub(super) use fmt::push_xml_escaped;
+#[cfg(test)]
+use fmt::{encode_rgb_hex, fmt_alpha_slow, fmt_num_slow};
+#[cfg(test)]
+pub(crate) use fmt::{fmt_alpha, fmt_num};
+
 const MONO_SVG_FAMILY: &str = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
-const SWAR_LO: u64 = 0x0101_0101_0101_0101;
-const SWAR_HI: u64 = 0x8080_8080_8080_8080;
-const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SANS_SVG_FAMILY_ESCAPED: &str =
+    "system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif";
 
 struct LabelLayout {
     at: [f32; 2],
@@ -42,30 +55,33 @@ pub(crate) fn render(scene: &Scene, paint: &DiagramStyle, framed: bool) -> Strin
     let total_w = (content_w + 2.0 * pad).max(1.0);
     let total_h = (content_h + 2.0 * pad).max(1.0);
 
-    let mut out = String::with_capacity(2048 + scene.ops.len() * 64 + scene.labels.len() * 96);
-    out.push_str(r#"<svg xmlns="http://www.w3.org/2000/svg" width=""#);
-    fmt_num(&mut out, total_w);
-    out.push_str(r#"" height=""#);
-    fmt_num(&mut out, total_h);
-    out.push_str(r#"" viewBox="0 0 "#);
-    fmt_num(&mut out, total_w);
-    out.push(' ');
-    fmt_num(&mut out, total_h);
-    out.push_str("\">\n");
+    // Build into a byte buffer and validate UTF-8 once at the end so numeric formatting skips
+    // per-coordinate `str::from_utf8` checks without `unsafe`.
+    let mut out = Vec::with_capacity(2048 + scene.ops.len() * 96 + scene.labels.len() * 192);
+    let mut colors = ColorCache::default();
+    out.extend_from_slice(br#"<svg xmlns="http://www.w3.org/2000/svg" width=""#);
+    fmt_num_bytes(&mut out, total_w);
+    out.extend_from_slice(br#"" height=""#);
+    fmt_num_bytes(&mut out, total_h);
+    out.extend_from_slice(br#"" viewBox="0 0 "#);
+    fmt_num_bytes(&mut out, total_w);
+    out.push(b' ');
+    fmt_num_bytes(&mut out, total_h);
+    out.extend_from_slice(b"\">\n");
 
     if framed {
         let bw = 0.5f32;
-        out.push_str(r#"  <rect x="0.25" y="0.25" width=""#);
-        fmt_num(&mut out, (total_w - bw).max(0.0));
-        out.push_str(r#"" height=""#);
-        fmt_num(&mut out, (total_h - bw).max(0.0));
-        out.push_str(r#"" rx="6" ry="6""#);
-        push_paint_attr(&mut out, "fill", paint.surface);
+        out.extend_from_slice(br#"  <rect x="0.25" y="0.25" width=""#);
+        fmt_num_bytes(&mut out, (total_w - bw).max(0.0));
+        out.extend_from_slice(br#"" height=""#);
+        fmt_num_bytes(&mut out, (total_h - bw).max(0.0));
+        out.extend_from_slice(br#"" rx="6" ry="6""#);
+        push_paint_attr(&mut out, &mut colors, b"fill", paint.surface);
         if paint.surface_border.a > 1e-4 {
-            push_paint_attr(&mut out, "stroke", paint.surface_border);
-            out.push_str(r#" stroke-width="0.5""#);
+            push_paint_attr(&mut out, &mut colors, b"stroke", paint.surface_border);
+            out.extend_from_slice(br#" stroke-width="0.5""#);
         }
-        out.push_str("/>\n");
+        out.extend_from_slice(b"/>\n");
     }
 
     if let Some(t) = &title_m {
@@ -73,111 +89,302 @@ pub(crate) fn render(scene: &Scene, paint: &DiagramStyle, framed: bool) -> Strin
             at: [(total_w - t.size[0]) * 0.5, pad], size: t.size, font: title_style,
             color: paint.text, wrap: t.wrap, align: Align::Center,
         };
-        emit_label(&mut out, "  ", &t.text, &t.code, layout);
+        emit_label(&mut out, &mut colors, b"  ", &t.text, &t.code, layout);
     }
 
     let dx = (total_w - scene.size[0]) * 0.5;
     let dy = pad + title_h;
     let scaled = (scene.scale - 1.0).abs() > 1e-4;
     let shifted = dx.abs() > 1e-3 || dy.abs() > 1e-3;
-    out.push_str("  <g");
+    out.extend_from_slice(b"  <g");
     if shifted || scaled {
-        out.push_str(r#" transform=""#);
+        out.extend_from_slice(br#" transform=""#);
         if shifted {
-            out.push_str("translate(");
-            fmt_num(&mut out, dx);
-            out.push(' ');
-            fmt_num(&mut out, dy);
-            out.push(')');
+            out.extend_from_slice(b"translate(");
+            fmt_num_bytes(&mut out, dx);
+            out.push(b' ');
+            fmt_num_bytes(&mut out, dy);
+            out.push(b')');
         }
         if scaled {
             if shifted {
-                out.push(' ');
+                out.push(b' ');
             }
-            out.push_str("scale(");
-            fmt_num(&mut out, scene.scale);
-            out.push(')');
+            out.extend_from_slice(b"scale(");
+            fmt_num_bytes(&mut out, scene.scale);
+            out.push(b')');
         }
-        out.push('"');
+        out.push(b'"');
     }
-    out.push_str(">\n");
+    out.extend_from_slice(b">\n");
 
     let [ox, oy] = scene.ops_offset;
-    for op in &scene.ops {
-        emit_op(&mut out, op, ox, oy);
+    let ops = scene.ops.as_slice();
+    let mut i = 0;
+    while i < ops.len() {
+        // `Canvas::shape` emits a fill immediately followed by a closed stroke on the same
+        // outline; SVG 1.1 paints fill then stroke with independent `*-opacity`, so one `<path>`
+        // renders identically while halving path emission and output size.
+        if let Op::Fill(fill_pts, fill_color) = &ops[i]
+            && fill_pts.len() >= 3
+            && fill_color.a > 1e-4
+            && let Some(Op::Stroke { points: stroke_pts, closed: true, width, cap, color, dash }) =
+                ops.get(i + 1)
+            && width.is_finite()
+            && *width > 0.0
+            && color.a > 1e-4
+            && fill_pts == stroke_pts
+        {
+            out.extend_from_slice(br#"    <path d=""#);
+            push_points(&mut out, fill_pts, true, ox, oy);
+            out.push(b'"');
+            push_paint_attr(&mut out, &mut colors, b"fill", *fill_color);
+            push_stroke_attrs(&mut out, &mut colors, true, *width, *cap, *color, *dash);
+            out.extend_from_slice(b"/>\n");
+            i += 2;
+            continue;
+        }
+        emit_op(&mut out, &mut colors, &ops[i], ox, oy);
+        i += 1;
     }
     for l in &scene.labels {
         let layout = LabelLayout {
             at: l.at, size: l.size, font: l.font, color: l.color, wrap: l.wrap, align: l.align,
         };
-        emit_label(&mut out, "    ", &l.text, &l.code, layout);
+        emit_label(&mut out, &mut colors, b"    ", &l.text, &l.code, layout);
     }
 
-    out.push_str("  </g>\n</svg>\n");
-    out
+    out.extend_from_slice(b"  </g>\n</svg>\n");
+    String::from_utf8(out).unwrap_or_default()
 }
 
-fn emit_op(out: &mut String, op: &Op, ox: f32, oy: f32) {
+fn emit_op(out: &mut Vec<u8>, colors: &mut ColorCache, op: &Op, ox: f32, oy: f32) {
     match op {
         Op::Fill(points, color) => {
             if points.len() < 3 || color.a <= 1e-4 {
                 return;
             }
-            out.push_str(r#"    <path d=""#);
+            out.extend_from_slice(br#"    <path d=""#);
             push_points(out, points, true, ox, oy);
-            out.push('"');
-            push_paint_attr(out, "fill", *color);
-            out.push_str("/>\n");
+            out.push(b'"');
+            push_paint_attr(out, colors, b"fill", *color);
+            out.extend_from_slice(b"/>\n");
         }
         Op::Stroke { points, closed, width, cap, color, dash } => {
             if points.len() < 2 || !width.is_finite() || *width <= 0.0 || color.a <= 1e-4 {
                 return;
             }
-            out.push_str(r#"    <path d=""#);
+            out.extend_from_slice(br#"    <path d=""#);
             push_points(out, points, *closed, ox, oy);
-            out.push_str(r#"" fill="none""#);
-            push_paint_attr(out, "stroke", *color);
-            out.push_str(r#" stroke-width=""#);
-            fmt_num(out, *width);
-            out.push_str(r#"" stroke-linecap=""#);
-            out.push_str(match cap {
-                LineCap::Butt => "butt",
-                LineCap::Round => "round",
-                LineCap::Square => "square",
-            });
-            if let Some([on, off]) = dash
-                && on.is_finite()
-                && off.is_finite()
-                && *on > 0.0
-                && *off > 0.0
-            {
-                out.push_str(r#"" stroke-dasharray=""#);
-                fmt_num(out, *on);
-                out.push(' ');
-                fmt_num(out, *off);
-            }
-            out.push_str(r#"" stroke-linejoin="round"/>"#);
-            out.push('\n');
+            out.extend_from_slice(br#"" fill="none""#);
+            push_stroke_attrs(out, colors, *closed, *width, *cap, *color, *dash);
+            out.extend_from_slice(b"/>\n");
         }
     }
 }
 
-fn push_points(out: &mut String, points: &[[f32; 2]], closed: bool, ox: f32, oy: f32) {
-    for (i, &[x, y]) in points.iter().enumerate() {
-        out.push(if i == 0 { 'M' } else { 'L' });
-        fmt_num(out, x + ox);
-        out.push(' ');
-        fmt_num(out, y + oy);
-        if i + 1 < points.len() {
-            out.push(' ');
+fn push_stroke_attrs(
+    out: &mut Vec<u8>,
+    colors: &mut ColorCache,
+    closed: bool,
+    width: f32,
+    cap: LineCap,
+    color: Color,
+    dash: Option<[f32; 2]>,
+) {
+    push_paint_attr(out, colors, b"stroke", color);
+    out.extend_from_slice(br#" stroke-width=""#);
+    fmt_num_bytes(out, width);
+    let valid_dash = dash.filter(|[on, off]| on.is_finite() && off.is_finite() && *on > 0.0 && *off > 0.0);
+    // `stroke-linecap` has no effect on closed, undashed subpaths in SVG 1.1.
+    if !closed || valid_dash.is_some() {
+        out.extend_from_slice(br#"" stroke-linecap=""#);
+        out.extend_from_slice(match cap {
+            LineCap::Butt => b"butt",
+            LineCap::Round => b"round",
+            LineCap::Square => b"square",
+        });
+    }
+    if let Some([on, off]) = valid_dash {
+        out.extend_from_slice(br#"" stroke-dasharray=""#);
+        fmt_num_bytes(out, on);
+        out.push(b' ');
+        fmt_num_bytes(out, off);
+    }
+    out.extend_from_slice(br#"" stroke-linejoin="round""#);
+}
+
+/// Recognizes a 28-point polygon produced by [`super::geometry::rounded_rect`] and returns
+/// `[x0, y0, x1, y1, r]`.
+fn detect_rounded_rect(points: &[[f32; 2]]) -> Option<[f32; 5]> {
+    if points.len() != 4 * QUARTER_ARC.len() {
+        return None;
+    }
+    let (x0, x1, y0, y1) = (points[20][0], points[6][0], points[0][1], points[13][1]);
+    let r = x1 - points[0][0];
+    if !r.is_finite() || r < 0.5 || !x0.is_finite() || !x1.is_finite() || !y0.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let scale = x0.abs().max(x1.abs()).max(y0.abs()).max(y1.abs()).max(1.0);
+    let tol = (scale * 1e-5).clamp(1e-4, 0.005);
+    if x1 - x0 < 2.0 * r - tol || y1 - y0 < 2.0 * r - tol {
+        return None;
+    }
+    let (xl, xr, yt, yb) = (x0 + r, x1 - r, y0 + r, y1 - r);
+    let near = |p: [f32; 2], ex: f32, ey: f32| (p[0] - ex).abs() <= tol && (p[1] - ey).abs() <= tol;
+    for (k, &[c, s]) in QUARTER_ARC.iter().enumerate() {
+        let (rc, rs) = (r * c, r * s);
+        if !near(points[k], xr + rs, yt - rc)
+            || !near(points[7 + k], xr + rc, yb + rs)
+            || !near(points[14 + k], xl - rs, yb + rc)
+            || !near(points[21 + k], xl - rc, yt - rs)
+        {
+            return None;
         }
+    }
+    Some([x0, y0, x1, y1, r])
+}
+
+/// Emits a rounded rectangle as four SVG 1.1 circular arcs (`A`) and axis-aligned edges (`H`/`V`).
+fn push_rounded_rect(out: &mut Vec<u8>, [x0, y0, x1, y1, r]: [f32; 5], ox: f32, oy: f32) -> bool {
+    let Some(qr) = quantize_hundredths(r) else { return false };
+    let (x0, y0, x1, y1) = (x0 + ox, y0 + oy, x1 + ox, y1 + oy);
+    let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+    let (xl, xr) = ((x0 + r).min(mx), (x1 - r).max(mx));
+    let (yt, yb) = ((y0 + r).min(my), (y1 - r).max(my));
+    let (Some(qx0), Some(qy0), Some(qx1), Some(qy1)) = (
+        quantize_hundredths(x0),
+        quantize_hundredths(y0),
+        quantize_hundredths(x1),
+        quantize_hundredths(y1),
+    ) else {
+        return false;
+    };
+    let (Some(qxl), Some(qxr), Some(qyt), Some(qyb)) = (
+        quantize_hundredths(xl),
+        quantize_hundredths(xr),
+        quantize_hundredths(yt),
+        quantize_hundredths(yb),
+    ) else {
+        return false;
+    };
+    let mut rbuf = [0u8; 16];
+    let r_start = write_hundredths(&mut rbuf, qr);
+    let r_bytes = &rbuf[r_start..];
+    let push_arc = |out: &mut Vec<u8>, qx: i32, qy: i32| {
+        out.push(b'A');
+        out.extend_from_slice(r_bytes);
+        out.push(b' ');
+        out.extend_from_slice(r_bytes);
+        out.extend_from_slice(b" 0 0 1 ");
+        push_hundredths(out, qx);
+        out.push(b' ');
+        push_hundredths(out, qy);
+    };
+    out.push(b'M');
+    push_hundredths(out, qxr);
+    out.push(b' ');
+    push_hundredths(out, qy0);
+    push_arc(out, qx1, qyt);
+    if qyb != qyt {
+        out.push(b'V');
+        push_hundredths(out, qyb);
+    }
+    push_arc(out, qxr, qy1);
+    if qxl != qxr {
+        out.push(b'H');
+        push_hundredths(out, qxl);
+    }
+    push_arc(out, qx0, qyb);
+    if qyt != qyb {
+        out.push(b'V');
+        push_hundredths(out, qyt);
+    }
+    push_arc(out, qxl, qy0);
+    out.push(b'Z');
+    true
+}
+
+fn push_points(out: &mut Vec<u8>, points: &[[f32; 2]], closed: bool, ox: f32, oy: f32) {
+    if closed
+        && let Some(rr) = detect_rounded_rect(points)
+        && push_rounded_rect(out, rr, ox, oy)
+    {
+        return;
+    }
+    let Some((&[fx, fy], rest)) = points.split_first() else {
+        return;
+    };
+    let (fx, fy) = (fx + ox, fy + oy);
+    let mut prev_q = match (quantize_hundredths(fx), quantize_hundredths(fy)) {
+        (Some(qx), Some(qy)) => {
+            out.push(b'M');
+            push_hundredths(out, qx);
+            out.push(b' ');
+            push_hundredths(out, qy);
+            Some((qx, qy))
+        }
+        _ => {
+            out.push(b'M');
+            fmt_num_bytes(out, fx);
+            out.push(b' ');
+            fmt_num_bytes(out, fy);
+            None
+        }
+    };
+    let mut emitted_seg = false;
+    let last = rest.len().saturating_sub(1);
+    for (idx, &[x, y]) in rest.iter().enumerate() {
+        let (x, y) = (x + ox, y + oy);
+        if let (Some(qx), Some(qy)) = (quantize_hundredths(x), quantize_hundredths(y)) {
+            if let Some((px, py)) = prev_q {
+                if qx == px && qy == py {
+                    // Preserve a zero-length segment on degenerate open strokes so round caps
+                    // still paint a dot.
+                    if closed || emitted_seg || idx != last {
+                        continue;
+                    }
+                } else if qy == py {
+                    out.push(b'H');
+                    push_hundredths(out, qx);
+                    prev_q = Some((qx, qy));
+                    emitted_seg = true;
+                    continue;
+                } else if qx == px {
+                    out.push(b'V');
+                    push_hundredths(out, qy);
+                    prev_q = Some((qx, qy));
+                    emitted_seg = true;
+                    continue;
+                }
+            }
+            out.push(b'L');
+            push_hundredths(out, qx);
+            out.push(b' ');
+            push_hundredths(out, qy);
+            prev_q = Some((qx, qy));
+        } else {
+            out.push(b'L');
+            fmt_num_bytes(out, x);
+            out.push(b' ');
+            fmt_num_bytes(out, y);
+            prev_q = None;
+        }
+        emitted_seg = true;
     }
     if closed {
-        out.push_str(" Z");
+        out.push(b'Z');
     }
 }
 
-fn emit_label(out: &mut String, indent: &str, text: &str, code: &Code, layout: LabelLayout) {
+fn emit_label(
+    out: &mut Vec<u8>,
+    colors: &mut ColorCache,
+    indent: &[u8],
+    text: &str,
+    code: &Code,
+    layout: LabelLayout,
+) {
     if text.is_empty() || layout.color.a <= 1e-4 {
         return;
     }
@@ -190,7 +397,7 @@ fn emit_label(out: &mut String, indent: &str, text: &str, code: &Code, layout: L
         Align::End => (layout.at[0] + layout.size[0], "end"),
         Align::Start => (layout.at[0], "start"),
     };
-    let family = svg_font_family(layout.font.family);
+    let family = svg_font_family_escaped(layout.font.family);
     let mono_pt = if code.is_empty() { 0.0 } else { super::code::mono_size(layout.font) };
 
     if lines.len() == 1 {
@@ -198,92 +405,97 @@ fn emit_label(out: &mut String, indent: &str, text: &str, code: &Code, layout: L
         if text.get(range.clone()).unwrap_or("").is_empty() {
             return;
         }
-        out.push_str(indent);
-        out.push_str(r#"<text x=""#);
-        fmt_num(out, anchor_x);
-        out.push_str(r#"" y=""#);
-        fmt_num(out, layout.at[1] + baseline);
-        out.push('"');
-        push_text_attrs(out, layout.color, layout.font, &family, anchor);
-        out.push('>');
+        out.extend_from_slice(indent);
+        out.extend_from_slice(br#"<text x=""#);
+        fmt_num_bytes(out, anchor_x);
+        out.extend_from_slice(br#"" y=""#);
+        fmt_num_bytes(out, layout.at[1] + baseline);
+        out.push(b'"');
+        push_text_attrs(out, colors, layout.color, layout.font, &family, anchor);
+        out.push(b'>');
         push_runs(out, text, code, mono_pt, range.clone());
-        out.push_str("</text>\n");
+        out.extend_from_slice(b"</text>\n");
         return;
     }
 
-    out.push_str(indent);
-    out.push_str(r#"<text x=""#);
-    fmt_num(out, anchor_x);
-    out.push('"');
-    push_text_attrs(out, layout.color, layout.font, &family, anchor);
-    out.push('>');
+    out.extend_from_slice(indent);
+    out.extend_from_slice(br#"<text x=""#);
+    fmt_num_bytes(out, anchor_x);
+    out.push(b'"');
+    push_text_attrs(out, colors, layout.color, layout.font, &family, anchor);
+    out.push(b'>');
     for (range, baseline) in lines {
         if text.get(range.clone()).unwrap_or("").is_empty() {
             continue;
         }
-        out.push_str(r#"<tspan x=""#);
-        fmt_num(out, anchor_x);
-        out.push_str(r#"" y=""#);
-        fmt_num(out, layout.at[1] + baseline);
-        out.push_str(r#"">"#);
+        out.extend_from_slice(br#"<tspan x=""#);
+        fmt_num_bytes(out, anchor_x);
+        out.extend_from_slice(br#"" y=""#);
+        fmt_num_bytes(out, layout.at[1] + baseline);
+        out.extend_from_slice(br#"">"#);
         push_runs(out, text, code, mono_pt, range);
-        out.push_str("</tspan>");
+        out.extend_from_slice(b"</tspan>");
     }
-    out.push_str("</text>\n");
+    out.extend_from_slice(b"</text>\n");
 }
 
 /// `text` in `range`, its `code` in nested monospace `<tspan>`s.
-fn push_runs(out: &mut String, text: &str, code: &Code, mono_pt: f32, range: std::ops::Range<usize>) {
+fn push_runs(out: &mut Vec<u8>, text: &str, code: &Code, mono_pt: f32, range: std::ops::Range<usize>) {
     if code.is_empty() {
-        push_xml_escaped(out, text.get(range).unwrap_or(""));
+        push_xml_escaped_bytes(out, text.get(range).unwrap_or(""));
         return;
     }
     let mut at = range.start;
     for r in code.ranges.iter().filter(|r| r.end > range.start && r.start < range.end) {
         let (s, e) = (r.start.max(range.start), r.end.min(range.end));
-        push_xml_escaped(out, text.get(at..s).unwrap_or(""));
-        out.push_str(r#"<tspan font-family=""#);
-        out.push_str(MONO_SVG_FAMILY);
-        out.push_str(r#"" font-size=""#);
-        fmt_num(out, mono_pt);
-        out.push_str(r#"">"#);
-        push_xml_escaped(out, text.get(s..e).unwrap_or(""));
-        out.push_str("</tspan>");
+        push_xml_escaped_bytes(out, text.get(at..s).unwrap_or(""));
+        out.extend_from_slice(br#"<tspan font-family=""#);
+        out.extend_from_slice(MONO_SVG_FAMILY.as_bytes());
+        out.extend_from_slice(br#"" font-size=""#);
+        fmt_num_bytes(out, mono_pt);
+        out.extend_from_slice(br#"">"#);
+        push_xml_escaped_bytes(out, text.get(s..e).unwrap_or(""));
+        out.extend_from_slice(b"</tspan>");
         at = e;
     }
-    push_xml_escaped(out, text.get(at..range.end).unwrap_or(""));
+    push_xml_escaped_bytes(out, text.get(at..range.end).unwrap_or(""));
 }
 
-fn push_text_attrs(out: &mut String, color: Color, font: TextStyle, family: &str, anchor: &str) {
-    push_paint_attr(out, "fill", color);
-    out.push_str(r#" font-family=""#);
-    push_xml_escaped(out, family);
-    out.push_str(r#"" font-size=""#);
-    fmt_num(out, font.size);
-    out.push('"');
+fn push_text_attrs(
+    out: &mut Vec<u8>,
+    colors: &mut ColorCache,
+    color: Color,
+    font: TextStyle,
+    family_escaped: &str,
+    anchor: &str,
+) {
+    push_paint_attr(out, colors, b"fill", color);
+    out.extend_from_slice(br#" font-family=""#);
+    out.extend_from_slice(family_escaped.as_bytes());
+    out.extend_from_slice(br#"" font-size=""#);
+    fmt_num_bytes(out, font.size);
+    out.push(b'"');
     if (font.weight - 400.0).abs() >= 0.5 {
-        out.push_str(r#" font-weight=""#);
-        fmt_num(out, font.weight.round());
-        out.push('"');
+        out.extend_from_slice(br#" font-weight=""#);
+        fmt_num_bytes(out, font.weight.round());
+        out.push(b'"');
     }
     if font.italic {
-        out.push_str(r#" font-style="italic""#);
+        out.extend_from_slice(br#" font-style="italic""#);
     }
     if anchor != "start" {
-        out.push_str(r#" text-anchor=""#);
-        out.push_str(anchor);
-        out.push('"');
+        out.extend_from_slice(br#" text-anchor=""#);
+        out.extend_from_slice(anchor.as_bytes());
+        out.push(b'"');
     }
 }
 
-fn svg_font_family(family: crate::compat::tok::Family) -> Cow<'static, str> {
+fn svg_font_family_escaped(family: crate::compat::tok::Family) -> Cow<'static, str> {
     match family {
-        crate::compat::tok::Family::Sans => {
-            Cow::Borrowed("system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
-        }
+        crate::compat::tok::Family::Sans => Cow::Borrowed(SANS_SVG_FAMILY_ESCAPED),
         crate::compat::tok::Family::Mono | crate::compat::tok::Family::SystemMono => Cow::Borrowed(MONO_SVG_FAMILY),
         crate::compat::tok::Family::Named(list) => {
-            let mut out = String::new();
+            let mut raw_out = String::new();
             let mut clean = String::new();
             for raw in list.split(',') {
                 clean.clear();
@@ -297,135 +509,52 @@ fn svg_font_family(family: crate::compat::tok::Family) -> Cow<'static, str> {
                 if trimmed.is_empty() || trimmed.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"url")) {
                     continue;
                 }
-                if out.is_empty() {
-                    out.reserve(list.len() + 16);
+                if raw_out.is_empty() {
+                    raw_out.reserve(list.len() + 16);
                 } else {
-                    out.push_str(", ");
+                    raw_out.push_str(", ");
                 }
                 if trimmed.contains(char::is_whitespace) {
-                    out.push('\'');
-                    out.push_str(trimmed);
-                    out.push('\'');
+                    raw_out.push('\'');
+                    raw_out.push_str(trimmed);
+                    raw_out.push('\'');
                 } else {
-                    out.push_str(trimmed);
+                    raw_out.push_str(trimmed);
                 }
             }
-            if out.is_empty() {
+            if raw_out.is_empty() {
                 Cow::Borrowed("system-ui, sans-serif")
             } else {
-                out.push_str(", sans-serif");
-                Cow::Owned(out)
+                raw_out.push_str(", sans-serif");
+                let mut escaped = String::with_capacity(raw_out.len() + 8);
+                push_xml_escaped(&mut escaped, &raw_out);
+                Cow::Owned(escaped)
             }
         }
     }
 }
 
-fn push_paint_attr(out: &mut String, attr: &str, c: Color) {
+fn push_paint_attr(out: &mut Vec<u8>, colors: &mut ColorCache, attr: &[u8], c: Color) {
     if c.a <= 1e-4 {
-        out.push(' ');
-        out.push_str(attr);
-        out.push_str(r#"="none""#);
+        out.push(b' ');
+        out.extend_from_slice(attr);
+        out.extend_from_slice(br#"="none""#);
         return;
     }
-    let ch = |v: f32| -> u8 {
-        let s = crate::compat::color::srgb_encode(v.clamp(0.0, 1.0));
-        (s * 255.0).round().clamp(0.0, 255.0) as u8
-    };
-    let (r, g, b) = (ch(c.r), ch(c.g), ch(c.b));
-    out.push(' ');
-    out.push_str(attr);
-    out.push_str("=\"#");
-    crate::syntax::push_hex_byte(out, r);
-    crate::syntax::push_hex_byte(out, g);
-    crate::syntax::push_hex_byte(out, b);
-    out.push('"');
+    let hex = colors.hex(c);
+    out.push(b' ');
+    out.extend_from_slice(attr);
+    out.extend_from_slice(b"=\"#");
+    out.extend_from_slice(&hex);
+    out.push(b'"');
     let a = c.a.clamp(0.0, 1.0);
     if a < 0.999 {
-        out.push(' ');
-        out.push_str(attr);
-        out.push_str(r#"-opacity=""#);
-        fmt_alpha(out, a);
-        out.push('"');
+        out.push(b' ');
+        out.extend_from_slice(attr);
+        out.extend_from_slice(br#"-opacity=""#);
+        fmt_alpha_bytes(out, a);
+        out.push(b'"');
     }
-}
-
-pub(crate) fn fmt_num(out: &mut String, v: f32) {
-    if !v.is_finite() {
-        out.push('0');
-        return;
-    }
-    let scaled = (v * 100.0).round();
-    if scaled.is_finite() {
-        let r = if scaled == 0.0 { 0.0 } else { scaled / 100.0 };
-        crate::syntax::push_trimmed_fixed(out, f64::from(r), 2);
-    } else {
-        crate::syntax::push_trimmed_fixed(out, f64::from(v), 0);
-    }
-}
-
-pub(crate) fn fmt_alpha(out: &mut String, a: f32) {
-    let r = (a * 1000.0).round() / 1000.0;
-    crate::syntax::push_trimmed_fixed(out, f64::from(r), 3);
-}
-
-#[inline]
-const fn splat(b: u8) -> u64 { (b as u64) * SWAR_LO }
-
-/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes).
-#[inline]
-const fn eq_byte(w: u64, b: u8) -> u64 {
-    let x = w ^ splat(b);
-    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
-}
-
-#[inline]
-fn find_xml_special(bytes: &[u8]) -> usize {
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let w = u64::from_le_bytes(*chunk);
-        let lo = w & SWAR_LO7;
-        // Carry-free `< 0x20` test: `0x7f + 0x60 = 0xdf < 0x100`, so lanes never carry across bytes.
-        let ctrl = !w & !lo.wrapping_add(splat(0x60)) & SWAR_HI;
-        let special = ctrl | eq_byte(w, b'&') | eq_byte(w, b'<') | eq_byte(w, b'>') | eq_byte(w, b'"') | eq_byte(w, b'\'');
-        if special != 0 {
-            return idx * 8 + (special.trailing_zeros() >> 3) as usize;
-        }
-    }
-    let base = chunks.len() * 8;
-    for (idx, &b) in tail.iter().enumerate() {
-        if b < 0x20 || matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') {
-            return base + idx;
-        }
-    }
-    bytes.len()
-}
-
-pub(super) fn push_xml_escaped(out: &mut String, text: &str) {
-    let bytes = text.as_bytes();
-    let (mut last, mut i) = (0usize, 0usize);
-    while i < bytes.len() {
-        i += find_xml_special(&bytes[i..]);
-        if i == bytes.len() {
-            break;
-        }
-        let replacement = match bytes[i] {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#39;",
-            b'\t' | b'\n' | b'\r' => {
-                i += 1;
-                continue;
-            }
-            _ => "",
-        };
-        out.push_str(&text[last..i]);
-        out.push_str(replacement);
-        i += 1;
-        last = i;
-    }
-    out.push_str(&text[last..]);
 }
 
 #[cfg(test)]
