@@ -150,6 +150,14 @@ impl NSApplication {
         }
     }
 
+    /// Returns `true` if the main event loop is currently running (`isRunning`).
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        // SAFETY: `self` is a valid `NSApplication`.
+        let ok: BOOL = unsafe { msg_send![self.as_objc_ptr(), isRunning] };
+        from_objc_bool(ok)
+    }
+
     /// Stops the main event loop after the current event (`stop:`).
     #[inline]
     pub fn stop(&self, sender: Option<&AnyObject>) {
