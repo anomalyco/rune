@@ -114,6 +114,41 @@ fn an_inline_image_too_wide_for_the_rest_of_a_line_moves_whole_to_the_next() {
     assert!(!starts.iter().any(|&s| s > at && s < end), "never split: {starts:?}");
 }
 
+#[test]
+fn touching_inline_icons_stay_on_their_own_words_line() {
+    let body = "see Alpha/Beta here";
+    let first = body.find("Alpha").unwrap();
+    let second = body.find("Beta").unwrap();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let e = text(body)
+        .font(style)
+        .wrap()
+        .inline_icon(first, crate::InlineIcon::image(image(8, 8)).size(8.0).gap(4.0))
+        .inline_icon(second, crate::InlineIcon::image(image(8, 8)).size(8.0).gap(4.0));
+    let t = e.text.as_ref().unwrap();
+    let mut ts = TextSystem::default();
+    let full = ts.layout_for_spec(&t.as_text_input(1.0, false), 1.0, None, Alignment::Start).full_width();
+    for width in [None, Some(full * 0.75), Some(full * 0.55), Some(full * 0.45)] {
+        let layout = ts.layout_for_spec(&t.as_text_input(1.0, false), 1.0, width, Alignment::Start);
+        let mut boxes = Vec::new();
+        crate::text::bare_icons(&layout, &t.cold.pills, 1.0, [0.0, 0.0], &mut boxes);
+        assert_eq!(boxes.len(), 2, "width={width:?}: {boxes:?}");
+        for (idx, at, size) in boxes {
+            let start = t.cold.pills[idx].start as usize;
+            let line = layout.lines().find(|l| l.text_range().contains(&start)).expect("icon start on a line");
+            let m = line.metrics();
+            assert!(
+                at[1] >= m.block_min_coord - 1.0 && at[1] + size[1] <= m.block_max_coord + 1.0,
+                "width={width:?} idx={idx}: icon y={}..{} outside line {}..{}",
+                at[1],
+                at[1] + size[1],
+                m.block_min_coord,
+                m.block_max_coord,
+            );
+        }
+    }
+}
+
 // In a running app: selection, copy, wrapping and streaming over pilled text.
 
 mod live {
