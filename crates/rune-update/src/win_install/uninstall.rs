@@ -16,6 +16,7 @@ use rune_win32::Win32::Foundation::{
 use rune_win32::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use super::cli::{UninstallCleanupOptions, UninstallCliOptions};
+use super::hooks::{self, InstallHooks};
 use super::location::{checked_path, checked_path_for};
 use super::ops::{self, InstallTargets};
 use super::product::ProductSpec;
@@ -32,6 +33,7 @@ const REPARSE_ATTR: u32 = 0x0400;
 struct VerifiedUninstall {
     spec: ProductSpec,
     safe_root: PathBuf,
+    purge: bool,
     safe_purge_dir: Option<PathBuf>,
 }
 
@@ -142,6 +144,7 @@ fn resolve_and_verify_uninstall(
     Ok(VerifiedUninstall {
         spec,
         safe_root,
+        purge,
         safe_purge_dir,
     })
 }
@@ -152,6 +155,7 @@ pub(crate) fn run_uninstall(
     data_dir: Option<&Path>,
     opts: &UninstallCliOptions,
     targets: &InstallTargets,
+    hooks: &InstallHooks,
 ) -> Result<(), String> {
     let self_exe =
         std::env::current_exe().map_err(|e| format!("locating current executable: {e}"))?;
@@ -171,11 +175,12 @@ pub(crate) fn run_uninstall(
 
     let canon_self = canonical_plain(&self_exe);
     if is_inside(&self_exe, &verified.safe_root) || is_inside(&canon_self, &verified.safe_root) {
-        // Defer `unregister_in` and file removal to a detached helper staged inside an exclusive,
-        // randomly named private `%TEMP%\rune-uninstall-<pid>-<random>` directory so copy/spawn
-        // failures leave the installation intact, `run_uninstall_cleanup` re-verifies ownership
-        // before mutating anything, and shared `%TEMP%` is neither the executable directory nor
-        // the working directory.
+        // Defer `unregister_in`, `before_remove`, and file removal to a detached helper staged
+        // inside an exclusive, randomly named private `%TEMP%\rune-uninstall-<pid>-<random>`
+        // directory so copy/spawn failures leave the installation intact, `run_uninstall_cleanup`
+        // re-verifies ownership before mutating anything, `before_remove` runs once with no app
+        // running, and shared `%TEMP%` is neither the executable directory nor the working
+        // directory.
         let temp_dir = canonical_plain(&std::env::temp_dir());
         let pid = std::process::id();
         let (staged, mut temp_guard) = stage_uninstall_helper(
@@ -195,6 +200,9 @@ pub(crate) fn run_uninstall(
         if opts.purge {
             cmd.arg("--purge");
         }
+        if opts.quiet {
+            cmd.arg("--quiet");
+        }
         cmd.current_dir(&staged.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -206,10 +214,10 @@ pub(crate) fn run_uninstall(
         return Ok(());
     }
 
-    execute_verified_removal(&verified, targets, Duration::from_secs(10))
+    execute_verified_removal(&verified, targets, Duration::from_secs(10), opts.quiet, hooks)
 }
 
-/// Executes detached `%TEMP%` `--uninstall-cleanup --wait <pid> --root <dir> [--purge]`,
+/// Executes detached `%TEMP%` `--uninstall-cleanup --wait <pid> --root <dir> [--purge] [--quiet]`,
 /// re-verifying full ownership and deriving any `--purge` directory strictly from the host
 /// `data_dir` callback (never from CLI argv).
 pub(crate) fn run_uninstall_cleanup(
@@ -217,6 +225,7 @@ pub(crate) fn run_uninstall_cleanup(
     data_dir: Option<&Path>,
     opts: &UninstallCleanupOptions,
     targets: &InstallTargets,
+    hooks: &InstallHooks,
 ) -> Result<(), String> {
     if opts.wait_pid != 0 {
         let _ = wait_pid_exit(opts.wait_pid, 30_000);
@@ -232,7 +241,7 @@ pub(crate) fn run_uninstall_cleanup(
             verified.safe_root.display()
         ));
     }
-    execute_verified_removal(&verified, targets, Duration::from_secs(5))?;
+    execute_verified_removal(&verified, targets, Duration::from_secs(5), opts.quiet, hooks)?;
     sweep_dead_temp_uninstallers(&self_exe, &canon_self);
     Ok(())
 }
@@ -241,6 +250,8 @@ fn execute_verified_removal(
     verified: &VerifiedUninstall,
     targets: &InstallTargets,
     close_grace: Duration,
+    quiet: bool,
+    hooks: &InstallHooks,
 ) -> Result<(), String> {
     if !process::close_running(&verified.safe_root, close_grace) {
         return Err(format!(
@@ -250,6 +261,15 @@ fn execute_verified_removal(
         ));
     }
     let adopted = receipt::read_receipt_adoption(&verified.safe_root);
+    let marker_path = verified.safe_root.join(hooks::BEFORE_REMOVE_MARKER);
+    let _ = hooks::run_before_remove(
+        hooks.before_remove.as_ref(),
+        &verified.safe_root,
+        &marker_path,
+        verified.purge,
+        quiet,
+        hooks.before_remove_timeout,
+    );
     let _ = ops::unregister_in(targets, &verified.spec, &verified.safe_root);
     sweep_install_siblings(&verified.safe_root);
     if !ops::remove_dir(&verified.safe_root) {

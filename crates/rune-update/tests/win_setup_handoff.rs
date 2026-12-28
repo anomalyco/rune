@@ -721,3 +721,121 @@ fn cli_refuses_exe_traversal_cross_channel_uninstall_and_forged_cleanup() {
     );
     assert!(unowned.join("important.txt").is_file());
 }
+
+#[test]
+fn before_remove_hook_runs_once_in_detached_and_cli_uninstall_and_survives_failures() {
+    let env = IsolatedEnv::new("before-remove");
+    let exe_name = "acme-app.exe";
+    let spec = make_product_spec(exe_name, "1.0.0");
+    let spec_json = SetupMeta::from_product(&spec).to_json_string().unwrap();
+
+    let v1_exe = env.sandbox.join("build-br").join(exe_name);
+    let v1_bytes = build_stamped_exe(&v1_exe, "1.0.0");
+    let zip_path = env.sandbox.join("payload-br.zip");
+    std::fs::write(&zip_path, build_test_zip(&[(exe_name, &v1_bytes)])).unwrap();
+
+    let install_into = |root: &Path| {
+        let mut cmd = Command::new(probe_bin());
+        env.apply_env(&mut cmd);
+        let out = cmd
+            .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &spec_json)
+            .args(["--install-windows", "--root"])
+            .arg(root)
+            .args(["--payload"])
+            .arg(&zip_path)
+            .args(["--no-launch", "--quiet"])
+            .output()
+            .expect("install probe");
+        assert!(
+            out.status.success(),
+            "install failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // 1. Failed ownership check must NOT invoke before_remove.
+    let unowned = env.sandbox.join("UnownedHookDir");
+    std::fs::create_dir_all(&unowned).unwrap();
+    let unowned_log = env.sandbox.join("unowned.log");
+    let mut bad_cmd = Command::new(probe_bin());
+    env.apply_env(&mut bad_cmd);
+    let bad_out = bad_cmd
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &spec_json)
+        .env("RUNE_UPDATE_TEST_BEFORE_REMOVE_LOG", &unowned_log)
+        .args(["--uninstall", "--root"])
+        .arg(&unowned)
+        .arg("--quiet")
+        .output()
+        .expect("run unowned --uninstall");
+    assert!(!bad_out.status.success());
+    assert!(
+        !unowned_log.exists(),
+        "before_remove must not run when ownership verification fails"
+    );
+
+    // 2. Self-uninstall from INSIDE install_root (detached %TEMP% helper, as from Apps & features)
+    //    must run before_remove exactly once with quiet=true, purge=false, and root still intact.
+    let detached_root = env.sandbox.join("Programs").join("AcmeDetached");
+    install_into(&detached_root);
+    let detached_log = env.sandbox.join("detached.log");
+    let mut det_cmd = Command::new(detached_root.join(exe_name));
+    env.apply_env(&mut det_cmd);
+    let det_out = det_cmd
+        .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &spec_json)
+        .env("RUNE_UPDATE_TEST_BEFORE_REMOVE_LOG", &detached_log)
+        .args(["--uninstall", "--quiet"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run detached --uninstall --quiet");
+    assert!(
+        det_out.status.success(),
+        "detached --uninstall failed: {}",
+        String::from_utf8_lossy(&det_out.stderr)
+    );
+    assert!(wait_until_gone(&detached_root, Duration::from_secs(15)));
+    let lines: Vec<String> = std::fs::read_to_string(&detached_log)
+        .expect("before_remove log should exist")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 1, "expected exactly 1 callback run: {lines:?}");
+    let parts: Vec<&str> = lines[0].split('|').collect();
+    assert_eq!(parts[1], "false", "purge should be false");
+    assert_eq!(parts[2], "true", "quiet should be forwarded to %TEMP% helper");
+    assert_eq!(parts[3], "true", "root must still exist when before_remove runs");
+
+    // 3. CLI --uninstall --root --purge with failing, panicking, and hanging callbacks must still
+    //    complete uninstall and pass purge=true.
+    for mode in ["err", "panic", "hang"] {
+        let root = env.sandbox.join("Programs").join(format!("Acme-{mode}"));
+        install_into(&root);
+        let log = env.sandbox.join(format!("mode-{mode}.log"));
+        let mut cmd = Command::new(probe_bin());
+        env.apply_env(&mut cmd);
+        let out = cmd
+            .env("RUNE_UPDATE_TEST_PRODUCT_JSON", &spec_json)
+            .env("RUNE_UPDATE_TEST_BEFORE_REMOVE_LOG", &log)
+            .env("RUNE_UPDATE_TEST_BEFORE_REMOVE_MODE", mode)
+            .env("RUNE_UPDATE_TEST_BEFORE_REMOVE_TIMEOUT_MS", "200")
+            .args(["--uninstall", "--root"])
+            .arg(&root)
+            .args(["--purge", "--quiet"])
+            .output()
+            .expect("run --uninstall with faulty before_remove");
+        assert!(
+            out.status.success(),
+            "uninstall with before_remove mode={mode} must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!root.exists(), "install root must be removed in mode={mode}");
+        let recorded: Vec<String> = std::fs::read_to_string(&log)
+            .expect("faulty mode should still record callback invocation")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(recorded.len(), 1, "mode={mode} should run callback once");
+        let fields: Vec<&str> = recorded[0].split('|').collect();
+        assert_eq!(fields[1], "true", "mode={mode} should observe purge=true");
+        assert_eq!(fields[2], "true", "mode={mode} should observe quiet=true");
+    }
+}

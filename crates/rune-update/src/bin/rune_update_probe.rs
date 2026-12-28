@@ -165,7 +165,55 @@ fn main() {
                 sc.product = product;
                 sc
             });
-            rune_update::apply::run_if_asked_with(cfg);
+            let mut hooks = rune_update::win_install::InstallHooks::default();
+            if let Some(log_path) = std::env::var_os("RUNE_UPDATE_TEST_BEFORE_REMOVE_LOG")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+            {
+                let mode = std::env::var_os("RUNE_UPDATE_TEST_BEFORE_REMOVE_MODE")
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| "ok".to_owned());
+                if let Some(ms) = std::env::var_os("RUNE_UPDATE_TEST_BEFORE_REMOVE_TIMEOUT_MS")
+                    .and_then(|v| v.into_string().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    hooks = hooks.with_before_remove_timeout(Duration::from_millis(ms));
+                }
+                hooks = hooks.with_before_remove(std::sync::Arc::new(move |ctx| {
+                    let root_existed = ctx.root.exists();
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                    {
+                        writeln!(
+                            f,
+                            "{}|{}|{}|{}|{}",
+                            std::process::id(),
+                            ctx.purge,
+                            ctx.quiet,
+                            root_existed,
+                            ctx.root.display()
+                        )
+                        .ok();
+                        f.flush().ok();
+                    }
+                    match mode.as_str() {
+                        "err" => Err("simulated before_remove error".to_owned()),
+                        "panic" => panic!("simulated before_remove panic"),
+                        "hang" => {
+                            std::thread::sleep(Duration::from_secs(30));
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    }
+                }));
+            }
+            rune_update::apply::run_if_asked_with_win_install(
+                cfg,
+                rune_update::win_install::InstallUiText::default(),
+                hooks,
+            );
         }
     }
 

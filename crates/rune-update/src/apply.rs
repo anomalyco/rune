@@ -470,10 +470,31 @@ impl<D> ApplyHostConfig<D> {
     }
 }
 
-/// Intercepts `--apply-update` (and Linux `--install-linux`/`--uninstall-linux`) early in `main`
-/// before GUI/storage initialization, preserving compiled-in host configuration.
+/// Intercepts `--apply-update` (and Linux `--install-linux`/`--uninstall-linux`, or Windows
+/// `win-install` installer/uninstaller invocations) early in `main` before GUI/storage
+/// initialization, preserving compiled-in host configuration.
 pub fn run_if_asked_with<D: FnOnce() -> Option<PathBuf>>(cfg: ApplyHostConfig<D>) {
+    #[cfg(all(windows, feature = "win-install"))]
+    run_if_asked_inner(
+        cfg,
+        None,
+        crate::win_install::InstallUiText::default(),
+        crate::win_install::InstallHooks::default(),
+    );
+    #[cfg(not(all(windows, feature = "win-install")))]
     run_if_asked_inner(cfg, None);
+}
+
+/// Like [`run_if_asked_with`], forwarding `ui_text` and [`crate::win_install::InstallHooks`]
+/// (such as [`crate::win_install::InstallHooks::before_remove`]) to Windows installer/uninstaller
+/// invocations while keeping [`ApplyHostConfig`] and `SupervisorConfig` struct-literal-compatible.
+#[cfg(all(windows, feature = "win-install"))]
+pub fn run_if_asked_with_win_install<D: FnOnce() -> Option<PathBuf>>(
+    cfg: ApplyHostConfig<D>,
+    ui_text: crate::win_install::InstallUiText,
+    hooks: crate::win_install::InstallHooks,
+) {
+    run_if_asked_inner(cfg, None, ui_text, hooks);
 }
 
 /// Like [`run_if_asked_with`], forwarding `digest` to the `--apply-update` supervisor (Linux
@@ -486,12 +507,22 @@ pub fn run_if_asked_with_digest<D: FnOnce() -> Option<PathBuf>>(
     cfg: ApplyHostConfig<D>,
     digest: &dyn DigestProvider,
 ) {
+    #[cfg(all(windows, feature = "win-install"))]
+    run_if_asked_inner(
+        cfg,
+        Some(digest),
+        crate::win_install::InstallUiText::default(),
+        crate::win_install::InstallHooks::default(),
+    );
+    #[cfg(not(all(windows, feature = "win-install")))]
     run_if_asked_inner(cfg, Some(digest));
 }
 
 fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
     cfg: ApplyHostConfig<D>,
     digest: Option<&dyn DigestProvider>,
+    #[cfg(all(windows, feature = "win-install"))] ui_text: crate::win_install::InstallUiText,
+    #[cfg(all(windows, feature = "win-install"))] hooks: crate::win_install::InstallHooks,
 ) {
     #[cfg(target_os = "linux")]
     {
@@ -579,9 +610,11 @@ fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
         #[cfg(feature = "win-install")]
         {
             let make_win = cfg.windows;
-            crate::win_install::run_if_asked_with_product(
+            crate::win_install::run_if_asked_with_hooks(
                 move || make_win.and_then(|make| make().product),
                 cfg.data_dir,
+                ui_text,
+                hooks,
             );
         }
     }

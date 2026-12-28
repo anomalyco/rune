@@ -244,8 +244,14 @@ fn adopt_velopack_lifecycle_repairs_shortcuts_defers_leftovers_and_uninstalls_cl
         quiet: true,
         purge: false,
     };
-    crate::win_install::uninstall::run_uninstall(Some(spec.clone()), None, &opts, &sb.targets)
-        .expect("uninstall succeeds");
+    crate::win_install::uninstall::run_uninstall(
+        Some(spec.clone()),
+        None,
+        &opts,
+        &sb.targets,
+        &crate::win_install::InstallHooks::default(),
+    )
+    .expect("uninstall succeeds");
     assert!(!current.exists());
     assert!(!parent.exists());
     assert!(registry::entry_root_under(&sb.targets.uninstall_key, &spec.app_id).is_none());
@@ -274,7 +280,14 @@ fn adopt_uninstall_before_first_update_removes_leftovers_and_keeps_nonempty_pare
         quiet: true,
         purge: false,
     };
-    crate::win_install::uninstall::run_uninstall(Some(spec), None, &opts, &sb.targets).unwrap();
+    crate::win_install::uninstall::run_uninstall(
+        Some(spec),
+        None,
+        &opts,
+        &sb.targets,
+        &crate::win_install::InstallHooks::default(),
+    )
+    .unwrap();
     assert!(!current.exists());
     assert!(!parent.join("Update.exe").exists());
     assert!(!parent.join("packages").exists());

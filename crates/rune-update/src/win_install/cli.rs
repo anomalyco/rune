@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::hooks::InstallHooks;
 use super::location::InstallLocation;
 use super::ops::{self, InstallTargets};
 use super::overlay::{self, OverlayInfo};
@@ -62,6 +63,7 @@ pub struct UninstallCleanupOptions {
     pub wait_pid: u32,
     pub root: PathBuf,
     pub purge: bool,
+    pub quiet: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,14 +92,19 @@ impl Drop for StageCleanupGuard {
 /// - Attached `RNWINSETUP_V1` PE overlay (double-clicked `setup.exe`, with or without setup flags)
 /// - `--install-windows [--root <dir>] [--payload <archive>] [--desktop-shortcut] [--no-launch] [--quiet]`
 /// - `--uninstall [--root <dir>] [--quiet] [--purge]`
-/// - `--uninstall-cleanup --wait <pid> --root <dir> [--purge]`
+/// - `--uninstall-cleanup --wait <pid> --root <dir> [--purge] [--quiet]`
 ///
 /// Returns immediately on normal app launches without calling `make_product` or `data_dir`.
 pub fn run_if_asked_with_product(
     make_product: impl FnOnce() -> Option<ProductSpec>,
     data_dir: impl FnOnce() -> Option<PathBuf>,
 ) {
-    run_if_asked_with_ui(make_product, data_dir, InstallUiText::default());
+    run_if_asked_with_hooks(
+        make_product,
+        data_dir,
+        InstallUiText::default(),
+        InstallHooks::default(),
+    );
 }
 
 /// Like [`run_if_asked_with_product`], with host-supplied strings and icon resource ID for the
@@ -107,6 +114,33 @@ pub fn run_if_asked_with_ui(
     make_product: impl FnOnce() -> Option<ProductSpec>,
     data_dir: impl FnOnce() -> Option<PathBuf>,
     ui_text: InstallUiText,
+) {
+    run_if_asked_with_hooks(make_product, data_dir, ui_text, InstallHooks::default());
+}
+
+/// Like [`run_if_asked_with_ui`], with optional host [`InstallHooks`] (such as
+/// [`InstallHooks::before_remove`]) for verified Windows uninstalls.
+///
+/// When called alongside [`crate::apply::run_if_asked_with`], invoke this **before**
+/// `apply::run_if_asked_with` (or use [`crate::apply::run_if_asked_with_win_install`] directly) so
+/// `--uninstall` and `--uninstall-cleanup` receive your hooks and UI text while `--apply-update`
+/// still routes to the update supervisor.
+///
+/// When `--uninstall` is launched from inside the install root (including from Apps & features),
+/// the executable copies itself into a private directory in `%TEMP%` and runs
+/// `--uninstall-cleanup`. [`InstallHooks::before_remove`] runs once, inside that detached `%TEMP%`
+/// copy with no window and no app running, after ownership is verified and running copies under
+/// `root` have closed, and before Rune unregisters or deletes anything. Before calling the
+/// callback, Rune writes an attempt marker inside `root` (removed with `root` on success): if an
+/// earlier attempt aborted under `panic = "abort"`, timed out while holding files open inside
+/// `root`, or failed during directory removal, a retry sees the marker, skips the callback, and
+/// finishes removing the app. Returning `Err`, an unwinding panic, or a timeout is logged and
+/// uninstall continues.
+pub fn run_if_asked_with_hooks(
+    make_product: impl FnOnce() -> Option<ProductSpec>,
+    data_dir: impl FnOnce() -> Option<PathBuf>,
+    ui_text: InstallUiText,
+    hooks: InstallHooks,
 ) {
     // Keep `WIN_INSTALL_MARKER` live in the final PE image across LTO/linker GC.
     let _ = std::hint::black_box(&WIN_INSTALL_MARKER);
@@ -238,7 +272,7 @@ pub fn run_if_asked_with_ui(
                 ui_text.resolved_icon_id(),
             );
             let user_data = if opts.purge { data_dir() } else { None };
-            let res = run_uninstall(host_spec, user_data.as_deref(), &opts, &targets);
+            let res = run_uninstall(host_spec, user_data.as_deref(), &opts, &targets, &hooks);
             drop(progress);
             match res {
                 Ok(()) => std::process::exit(0),
@@ -248,13 +282,13 @@ pub fn run_if_asked_with_ui(
         ParsedAction::UninstallCleanup(opts) => {
             let targets = match active_targets() {
                 Ok(t) => t,
-                Err(msg) => exit_err(false, false, "", &msg),
+                Err(msg) => exit_err(opts.quiet, false, "", &msg),
             };
             let host_spec = make_product();
             let user_data = if opts.purge { data_dir() } else { None };
-            match run_uninstall_cleanup(host_spec, user_data.as_deref(), &opts, &targets) {
+            match run_uninstall_cleanup(host_spec, user_data.as_deref(), &opts, &targets, &hooks) {
                 Ok(()) => std::process::exit(0),
-                Err(msg) => exit_err(false, false, "", &msg),
+                Err(msg) => exit_err(opts.quiet, false, "", &msg),
             }
         }
     }
@@ -369,6 +403,7 @@ fn parse_uninstall_cleanup_opts(args: &[OsString]) -> Result<UninstallCleanupOpt
                 opts.root = PathBuf::from(val);
             }
             Some("--purge") => opts.purge = true,
+            Some("--quiet") => opts.quiet = true,
             _ => {
                 return Err(format!(
                     "unknown --uninstall-cleanup argument {:?}",
@@ -573,3 +608,7 @@ fn swap_staged_into_root(
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod tests;

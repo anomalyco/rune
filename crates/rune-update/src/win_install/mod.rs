@@ -46,6 +46,7 @@
 
 // Workspace lints deny unsafe_code here; narrow Win32/COM FFI leaf functions opt in locally.
 
+pub mod hooks;
 pub mod product;
 #[cfg(all(
     feature = "win-resources",
@@ -89,6 +90,7 @@ pub mod ui;
 #[cfg(all(windows, feature = "win-install"))]
 mod uninstall;
 
+pub use hooks::{BeforeRemoveFn, DEFAULT_BEFORE_REMOVE_TIMEOUT, InstallHooks, UninstallContext};
 pub use product::{
     DEFAULT_NOTIFICATION_ICON, ProductIdentity, ProductSpec, WinFileAssoc, folder_of,
 };
@@ -118,7 +120,7 @@ pub use assoc::{CLASSES_KEY, command_points_inside};
 #[cfg(all(windows, feature = "win-install"))]
 pub use cli::{
     InstallCliOptions, UninstallCleanupOptions, UninstallCliOptions, WIN_INSTALL_MARKER,
-    run_if_asked_with_product, run_if_asked_with_ui,
+    run_if_asked_with_hooks, run_if_asked_with_product, run_if_asked_with_ui,
 };
 #[cfg(all(windows, feature = "win-install"))]
 pub use ui::{DEFAULT_ICON_RESOURCE_ID, InstallUiText};
