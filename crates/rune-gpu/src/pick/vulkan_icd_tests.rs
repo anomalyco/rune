@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
+use super::discovery::{OVERRIDE_ENV_VARS, has_override_env};
 use super::{compositor_instance, compositor_instance_for_device, compositor_instance_with};
 use crate::pick::CompositorDevice;
 use crate::{AdapterInfo, Backend, Backends, DeviceType, InstanceDescriptor, InstanceFlags};
@@ -180,4 +182,102 @@ fn public_compositor_instance_returns_none_for_non_vulkan_or_validation_flags() 
         ..InstanceDescriptor::new_without_display_handle()
     };
     assert!(compositor_instance_for_device(validated, &amd_device()).is_none());
+}
+
+#[test]
+fn has_override_env_ignores_inactive_dri_prime_and_honors_active_selectors() {
+    for inactive in [
+        "",
+        "   ",
+        "!",
+        "0",
+        "00",
+        "0!",
+        " 0 ",
+        "0:0",
+        "1!!",
+        "+1",
+        "-1",
+        "pci-0000_64_00",
+        "nvidia",
+    ] {
+        assert!(
+            !has_override_env(|name| (name == "DRI_PRIME").then(|| OsString::from(inactive))),
+            "DRI_PRIME={inactive:?} must not bypass direct driver loading"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        assert!(!has_override_env(|name| {
+            (name == "DRI_PRIME").then(|| OsString::from_vec(vec![0xff]))
+        }));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        assert!(!has_override_env(|name| {
+            (name == "DRI_PRIME").then(|| OsString::from_wide(&[0xD800]))
+        }));
+    }
+
+    for active in [
+        "1",
+        "2!",
+        " 3 ",
+        "pci-0000_64_00_0",
+        "PCI-0000_79_00_0!",
+        "10de:2820",
+        "10005:0",
+    ] {
+        assert!(
+            has_override_env(|name| (name == "DRI_PRIME").then(|| OsString::from(active))),
+            "DRI_PRIME={active:?} must bypass direct driver loading"
+        );
+    }
+
+    // Other override variables still treat any non-empty value (including "0") as active.
+    for &var in OVERRIDE_ENV_VARS {
+        if var == "DRI_PRIME" {
+            continue;
+        }
+        assert!(
+            has_override_env(|name| (name == var).then(|| OsString::from("0"))),
+            "{var}=0 must still bypass direct driver loading"
+        );
+    }
+
+    // An inactive DRI_PRIME does not mask another active override variable.
+    assert!(has_override_env(|name| match name {
+        "DRI_PRIME" => Some(OsString::from("0")),
+        "VK_DRIVER_FILES" => Some(OsString::from("/custom/icd.json")),
+        _ => None,
+    }));
+}
+
+#[test]
+fn compositor_instance_with_keeps_direct_loading_for_dri_prime_zero() {
+    let run = |dri_prime: &str| {
+        let env_override =
+            has_override_env(|name| (name == "DRI_PRIME").then(|| OsString::from(dri_prime)));
+        compositor_instance_with(
+            Backends::VULKAN,
+            InstanceFlags::empty(),
+            env_override,
+            false,
+            true,
+            || Some(amd_device()),
+            |_| Some(vec![PathBuf::from("/usr/lib/libvulkan_radeon.so")]),
+            |_| "direct-instance",
+            |_| true,
+            |_| vec![("igpu", adapter_info(DeviceType::IntegratedGpu, "0000:c5:00.0"))],
+        )
+    };
+
+    assert_eq!(
+        run("0"),
+        Some(("direct-instance", "igpu", Some("0000:c5:00.0".to_owned()), 1))
+    );
+    assert_eq!(run("1"), None);
 }

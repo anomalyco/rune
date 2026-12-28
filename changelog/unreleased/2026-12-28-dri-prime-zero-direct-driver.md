@@ -1,0 +1,1 @@
+- Keep Linux Vulkan direct driver loading (`rune_gpu::pick::compositor_instance` and host startup) active when `DRI_PRIME` is `0`, whitespace, non-UTF-8, or otherwise ignored by `DRI_PRIME` parsing, so a sleeping secondary GPU is not woken (#13122).
