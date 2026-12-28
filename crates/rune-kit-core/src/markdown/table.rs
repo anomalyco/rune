@@ -30,6 +30,7 @@ pub(super) use measure::{CodeCellTplCache, auto_layout};
 #[cfg(test)]
 pub(super) use measure::{start_at_measure, widest_first_widths};
 pub use optimal::TableBleed;
+pub(super) use optimal::latch::maybe_advance_settled_doc;
 pub use plan::TablePlan;
 pub(super) use window::{WINDOW_TABLE_MIN_ROWS, estimate_table_row_height};
 pub(super) use controls::ActiveTable;

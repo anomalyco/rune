@@ -4,15 +4,25 @@ use std::cell::RefCell;
 use std::hash::Hash;
 use std::mem::size_of;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_core::machine::Effects;
 
-use super::TableBleed;
+use super::{END_BLEED_CAP, TableBleed};
 use crate::budget::Budget;
 use crate::markdown::cache::MARKDOWN_GAUGE;
 use crate::markdown::memo::PairHasher;
+use crate::markdown::render::finish_view_doc_id;
+use crate::markdown::{MarkdownStyle, Renderer, TableShrink};
 
 const LATCH_BYTES: usize = 64 << 10;
+const LATCH_INDEX_BYTES: usize = 16 << 10;
+const MAX_DOC_TABLES: usize = 64;
+const MAX_STREAM_BLOCKS: usize = 128;
+
+/// Process-wide fast-path flag (no TLS slot) skipping `latch_slot()` and `finish_view_doc_id`
+/// until at least one top-level `EndFirst` optimal table has been latched.
+static HAS_ANY_END_FIRST: AtomicBool = AtomicBool::new(false);
 /// Schmitt-trigger deadband (in logical points) around `end_wall` on settle and window resize.
 pub(in crate::markdown::table) const RESIZE_HYSTERESIS: f32 = 24.0;
 /// Maximum per-column delta (in logical points) absorbed by streaming column-width damping.
@@ -48,6 +58,7 @@ pub(in crate::markdown::table) enum State {
     Settled {
         regime: Regime,
         compact: bool,
+        ideal_w: f32,
         last_text_w: f32,
         last_pw: f32,
     },
@@ -79,8 +90,8 @@ pub(in crate::markdown::table) enum Event<'a> {
     SettleFrame {
         proposed_regime: Regime,
         proposed_compact: bool,
-        proposed_widths: &'a [f32],
         card_w: f32,
+        ideal_w: f32,
         text_w: f32,
         pw: f32,
         end_wall: f32,
@@ -93,9 +104,6 @@ pub(in crate::markdown::table) enum Event<'a> {
 pub(in crate::markdown::table) enum Effect {
     UseRegime(Regime),
     KeepWidths,
-    /// Transitioned `Streaming -> Settled` with changed geometry: keep `COL_SPRING` on this commit
-    /// so the final layout glides instead of snapping.
-    GlideSettle,
     /// First streaming frame as a `Block::Table`: skip `outer_motion` on the outer frame so a
     /// `Block::Para -> Block::Table` transition reusing the same block `NodeId` snaps straight to
     /// the prose start edge instead of springing from the paragraph's old local `x`/`w`.
@@ -117,6 +125,7 @@ fn apply_end_wall_hysteresis(
     prev: Regime,
     proposed: Regime,
     card_w: f32,
+    ideal_w: f32,
     pw: f32,
     end_wall: f32,
     phys_end_wall: f32,
@@ -124,13 +133,14 @@ fn apply_end_wall_hysteresis(
     if card_w <= pw + 0.5 {
         return Regime::InColumn;
     }
+    let test_w = card_w.max(ideal_w);
     match prev {
         Regime::BleedEnd
-            if card_w <= end_wall + RESIZE_HYSTERESIS && card_w <= phys_end_wall + 0.5 =>
+            if test_w <= end_wall + RESIZE_HYSTERESIS && test_w <= phys_end_wall + 0.5 =>
         {
             Regime::BleedEnd
         }
-        Regime::Centered if card_w >= end_wall - RESIZE_HYSTERESIS => Regime::Centered,
+        Regime::Centered if test_w >= end_wall - RESIZE_HYSTERESIS => Regime::Centered,
         _ => proposed,
     }
 }
@@ -252,64 +262,99 @@ pub(in crate::markdown::table) fn step(state: &mut State, event: Event<'_>) -> E
         Event::SettleFrame {
             proposed_regime,
             proposed_compact,
-            proposed_widths,
             card_w,
+            ideal_w,
             text_w,
             pw,
             end_wall,
             phys_end_wall,
         } => {
-            let (regime, glide) = match state {
+            let regime = match state {
                 // First-seen or tentative-only settled table: pure deterministic layout.
-                State::Empty | State::Tentative { .. } => (proposed_regime, false),
-                State::Streaming { regime: prev_r, widths: prev_w, card_w: prev_card, text_w: prev_tw, pw: prev_pw, .. } => {
-                    let r = apply_end_wall_hysteresis(*prev_r, proposed_regime, card_w, pw, end_wall, phys_end_wall);
-                    let same_pane = (*prev_tw - text_w).abs() <= 1.0 && (*prev_pw - pw).abs() <= 0.5;
-                    let changed = r != *prev_r
-                        || (card_w - *prev_card).abs() > 0.5
-                        || prev_w.len() != proposed_widths.len()
-                        || prev_w.iter().zip(proposed_widths).any(|(&a, &b)| (a - b).abs() > 0.5);
-                    (r, same_pane && changed)
+                State::Empty | State::Tentative { .. } => proposed_regime,
+                State::Streaming { regime: prev_r, .. } => {
+                    apply_end_wall_hysteresis(*prev_r, proposed_regime, card_w, ideal_w, pw, end_wall, phys_end_wall)
                 }
                 State::Settled { regime: prev_r, last_pw, .. } => {
-                    let r = if (*last_pw - pw).abs() < 0.5 {
-                        apply_end_wall_hysteresis(*prev_r, proposed_regime, card_w, pw, end_wall, phys_end_wall)
+                    if (*last_pw - pw).abs() < 0.5 {
+                        apply_end_wall_hysteresis(*prev_r, proposed_regime, card_w, ideal_w, pw, end_wall, phys_end_wall)
                     } else {
                         proposed_regime
-                    };
-                    (r, false)
+                    }
                 }
             };
             *state = State::Settled {
                 regime,
                 compact: proposed_compact,
+                ideal_w,
                 last_text_w: text_w,
                 last_pw: pw,
             };
-            if glide {
-                Effects::two(Effect::UseRegime(regime), Effect::GlideSettle)
-            } else {
-                Effects::one(Effect::UseRegime(regime))
-            }
+            Effects::one(Effect::UseRegime(regime))
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct DocIndex {
+    /// Top-level `EndFirst` table latch keys belonging to this document.
+    keys: Vec<(u64, u64)>,
+    /// Top-level block indices whose initial streaming `SnapMount` frame has already run.
+    stream_blocks: Vec<usize>,
+    /// Non-zero when the latest [`advance_settled_doc`] kept a table on a hysteresis-overridden
+    /// regime or saw a pending `Streaming` entry about to settle.
+    override_stamp: u64,
+}
+
+impl DocIndex {
+    fn byte_size(&self) -> usize {
+        size_of::<Self>()
+            + self.keys.capacity() * size_of::<(u64, u64)>()
+            + self.stream_blocks.capacity() * size_of::<usize>()
     }
 }
 
 struct LatchCache {
     entries: Budget<(u64, u64), State>,
+    by_doc: Budget<u64, DocIndex>,
 }
 
 impl LatchCache {
     fn new() -> Self {
-        Self { entries: Budget::per_runtime_with_gauge(LATCH_BYTES, &MARKDOWN_GAUGE) }
+        Self {
+            entries: Budget::per_runtime_with_gauge(LATCH_BYTES, &MARKDOWN_GAUGE),
+            by_doc: Budget::per_runtime_with_gauge(LATCH_INDEX_BYTES, &MARKDOWN_GAUGE),
+        }
+    }
+
+    fn prune_docs(&mut self) {
+        if self.by_doc.bytes() == 0 {
+            return;
+        }
+        if self.entries.bytes() == 0 {
+            self.by_doc.rest_clear();
+            return;
+        }
+        let ids: Vec<u64> = self.by_doc.keys().copied().collect();
+        for id in ids {
+            let Some(idx) = self.by_doc.peek(&id) else { continue };
+            let has_live = idx.keys.iter().any(|k| self.entries.peek(k).is_some());
+            if !has_live && idx.stream_blocks.is_empty() {
+                self.by_doc.remove(&id);
+            }
+        }
     }
 
     fn rest(&mut self, commit_gen: u64) {
         self.entries.rest_at(commit_gen);
+        self.by_doc.rest_at(commit_gen);
+        self.prune_docs();
     }
 
     fn trim_unused(&mut self, commit_gen: u64) {
         self.entries.trim_unused_at(commit_gen);
+        self.by_doc.trim_unused_at(commit_gen);
+        self.prune_docs();
     }
 }
 
@@ -359,7 +404,14 @@ pub(super) fn peek_streaming_hints(key: (u64, u64), text_w: f32, pw: f32) -> Opt
     }
 }
 
-pub(super) fn apply_event(key: (u64, u64), event: Event<'_>) -> Effects<Effect> {
+pub(super) fn apply_event(
+    key: (u64, u64),
+    doc_id: Option<u64>,
+    top_block: usize,
+    track_end_first: bool,
+    event: Event<'_>,
+) -> Effects<Effect> {
+    let is_stream = matches!(event, Event::StreamFrame { .. });
     let slot = latch_slot();
     let mut guard = slot.borrow_mut();
     let mut st = guard.entries.get(&key).cloned().unwrap_or_default();
@@ -372,5 +424,184 @@ pub(super) fn apply_event(key: (u64, u64), event: Event<'_>) -> Effects<Effect> 
         State::Empty | State::Tentative { .. } | State::Settled { .. } => 0,
     };
     guard.entries.insert(key, st, size_of::<State>() + extra);
+    if let Some(id) = doc_id
+        && (track_end_first || is_stream)
+    {
+        let mut doc = guard.by_doc.get(&id).cloned().unwrap_or_default();
+        let mut changed = false;
+        if track_end_first {
+            HAS_ANY_END_FIRST.store(true, Ordering::Relaxed);
+            if !doc.keys.contains(&key) && doc.keys.len() < MAX_DOC_TABLES {
+                doc.keys.push(key);
+                changed = true;
+            }
+        }
+        if is_stream && !doc.stream_blocks.contains(&top_block) && doc.stream_blocks.len() < MAX_STREAM_BLOCKS {
+            doc.stream_blocks.push(top_block);
+            changed = true;
+        }
+        if changed {
+            let sz = doc.byte_size();
+            guard.by_doc.insert(id, doc, sz);
+        }
+    }
     effects
+}
+
+/// Advances every tracked top-level `EndFirst` settled table latch for `doc_id` before
+/// `memo::cached` runs, returning a non-zero stamp iff at least one table's regime is overridden
+/// by hysteresis (or is still transitioning out of `State::Streaming`).
+pub(in crate::markdown) fn advance_settled_doc(doc_id: u64, text_w: f32, pw: f32) -> u64 {
+    if !HAS_ANY_END_FIRST.load(Ordering::Relaxed) || rune::current_runtime_id() == 0 {
+        return 0;
+    }
+    let slot = latch_slot();
+    let mut guard = slot.borrow_mut();
+    let Some(mut doc) = guard.by_doc.get(&doc_id).cloned() else {
+        return 0;
+    };
+    let had_stream_blocks = !doc.stream_blocks.is_empty();
+    doc.stream_blocks.clear();
+    let g = ((text_w - pw) * 0.5).max(0.0);
+    let end_wall = pw + g.min(END_BLEED_CAP);
+    let phys_end_wall = pw + g;
+    let mut h = PairHasher::new();
+    let mut any_override = false;
+    let orig_len = doc.keys.len();
+    let mut kept = Vec::with_capacity(orig_len);
+    for key in doc.keys {
+        let Some(st) = guard.entries.get(&key).cloned() else {
+            continue;
+        };
+        match st {
+            State::Settled { regime, compact, ideal_w, last_text_w, last_pw } => {
+                let proposed = if text_w <= pw + 0.5 || ideal_w <= pw + 0.5 {
+                    Regime::InColumn
+                } else if ideal_w <= end_wall + 0.5 {
+                    Regime::BleedEnd
+                } else {
+                    Regime::Centered
+                };
+                let next = if text_w <= pw + 0.5 {
+                    Regime::InColumn
+                } else if (last_pw - pw).abs() < 0.5 {
+                    apply_end_wall_hysteresis(regime, proposed, ideal_w, ideal_w, pw, end_wall, phys_end_wall)
+                } else {
+                    proposed
+                };
+                if next != regime || (last_text_w - text_w).abs() > 0.01 || (last_pw - pw).abs() > 0.01 {
+                    guard.entries.insert(
+                        key,
+                        State::Settled { regime: next, compact, ideal_w, last_text_w: text_w, last_pw: pw },
+                        size_of::<State>(),
+                    );
+                }
+                if next != proposed {
+                    any_override = true;
+                    (key, next).hash(&mut h);
+                }
+                kept.push(key);
+            }
+            State::Streaming { regime, .. } => {
+                // Keep `Streaming` intact for `solve_optimal`'s `SettleFrame`, and tag the stamp
+                // so a `Streaming -> Settled` hysteresis override never poisons the pure `0` key.
+                any_override = true;
+                (0x5354_524Du32, key, regime).hash(&mut h);
+                kept.push(key);
+            }
+            State::Tentative { .. } => kept.push(key),
+            State::Empty => {}
+        }
+    }
+    let stamp = if any_override {
+        let (a, b) = h.finish128();
+        (a ^ b) | 1
+    } else {
+        0
+    };
+    if kept.is_empty() {
+        guard.by_doc.remove(&doc_id);
+    } else if kept.len() != orig_len || doc.override_stamp != stamp || had_stream_blocks {
+        doc.keys = kept;
+        doc.override_stamp = stamp;
+        let sz = doc.byte_size();
+        guard.by_doc.insert(doc_id, doc, sz);
+    }
+    stamp
+}
+
+/// Fast-path pre-memo entry point for [`crate::markdown::Markdown::render_inner`]. Avoids hashing
+/// `view_doc_slot` unless an `EndFirst` optimal table has actually been latched.
+#[inline]
+pub(in crate::markdown) fn maybe_advance_settled_doc(
+    style: &MarkdownStyle,
+    fence_doc: &mut Option<u64>,
+    view_doc_slot: Option<(u64, u64, u32)>,
+) -> u64 {
+    if !HAS_ANY_END_FIRST.load(Ordering::Relaxed)
+        || style.table_shrink != TableShrink::Optimal
+        || style.table_bleed != TableBleed::EndFirst
+        || !style.prose_center
+    {
+        return 0;
+    }
+    let (Some(tw), Some(cpw)) = (style.text_width, style.prose_width) else {
+        return 0;
+    };
+    let id = match *fence_doc {
+        Some(id) => id,
+        None => {
+            let Some(slot) = view_doc_slot else { return 0 };
+            let id = finish_view_doc_id(slot);
+            *fence_doc = Some(id);
+            id
+        }
+    };
+    let text_w = tw.max(0.0);
+    advance_settled_doc(id, text_w, cpw.min(text_w))
+}
+
+#[inline]
+fn doc_override_stamp(doc_id: Option<u64>) -> u64 {
+    if !HAS_ANY_END_FIRST.load(Ordering::Relaxed) || rune::current_runtime_id() == 0 {
+        return 0;
+    }
+    let Some(id) = doc_id else { return 0 };
+    let slot = latch_slot();
+    let guard = slot.borrow();
+    guard.by_doc.peek(&id).map_or(0, |d| d.override_stamp)
+}
+
+#[inline]
+fn is_streaming_latched(doc_id: Option<u64>, top_block: usize) -> bool {
+    if rune::current_runtime_id() == 0 {
+        return true;
+    }
+    let Some(id) = doc_id else { return true };
+    let slot = latch_slot();
+    let guard = slot.borrow();
+    guard.by_doc.peek(&id).is_some_and(|d| d.stream_blocks.contains(&top_block))
+}
+
+impl Renderer<'_> {
+    /// Mixes any active `EndFirst` hysteresis override stamp into a table-bearing memo digest, and
+    /// returns `false` on the unlatched first streaming frame so a one-shot `SnapMount` is never
+    /// stored in `memo::cached`.
+    #[inline]
+    pub(in crate::markdown) fn hash_optimal_table_memo(&self, h: &mut PairHasher) -> bool {
+        if self.s.table_shrink != TableShrink::Optimal || !self.scroll_wide {
+            return true;
+        }
+        let doc = self.doc_id.or(self.fence_doc);
+        if self.streaming {
+            return is_streaming_latched(doc, self.current_top_block.get());
+        }
+        if self.s.table_bleed == TableBleed::EndFirst && self.s.prose_center {
+            let stamp = doc_override_stamp(doc);
+            if stamp != 0 {
+                stamp.hash(h);
+            }
+        }
+        true
+    }
 }

@@ -610,7 +610,7 @@ impl Geometry {
 
     #[inline]
     pub(super) fn live_cols(&self, r: &Renderer<'_>) -> bool {
-        r.has_streaming_motion() || self.optimal.as_deref().is_some_and(|o| o.settle_motion)
+        r.has_streaming_motion() || (self.optimal.is_some() && r.streaming_motion)
     }
 }
 

@@ -117,9 +117,12 @@ impl RuntimeCore {
         if captured_reflow && !res.relaid_out {
             self.edit.reflow_caret = None;
         }
-        if res.relaid_out && !self.commit.layout_seen.is_empty() && self.layout_reads_moved() {
-            self.commit.dirty = true;
-            res.layout_reads_moved = true;
+        if res.relaid_out {
+            self.commit.step_feedback(layout_read::FeedbackEvent::Reopened);
+            if !self.commit.layout_seen.is_empty() && self.layout_reads_moved() {
+                self.commit.dirty = true;
+                res.layout_reads_moved = true;
+            }
         }
         res
     }
@@ -530,6 +533,32 @@ impl RuntimeCore {
                     } else {
                         to_mount_frames.push((i, nid, prev_rect, scene_rect, None));
                     }
+                } else if !self.reduced_motion
+                    && !self.settled
+                    && !n.instant_changes()
+                    && self.scene.store().is_animating(nid, prop::FRAME)
+                    && !patches.iter().any(|p| p.id == nid)
+                {
+                    if let Some(p) = n.parent()
+                        && taffy
+                            .style(n.taffy)
+                            .align_self()
+                            .is_some_and(|a| a.safety == rune_layout::prelude::AlignmentSafety::Clamp)
+                        && let Some(drawn) = self.scene.get(nid, prop::FRAME)
+                    {
+                        let pn = &slots[p];
+                        let [pl, _, pr, _] = final_geom.inset(pn);
+                        let inner_w = (final_geom.size(pn).0 - pl - pr).max(0.0);
+                        let max_x = pl + (inner_w - drawn.w).max(0.0);
+                        let dx = drawn.x.clamp(pl, max_x) - drawn.x;
+                        if dx.abs() > 0.01 {
+                            self.scene.translate_frame_x(nid, dx);
+                        }
+                    }
+                    let anim_x: rune_motion::Anim = n
+                        .frame_motion()
+                        .unwrap_or_else(|| self.tree.tables.node_motion(n).into());
+                    self.scene.set_frame(nid, scene_rect, LayoutAnim::axes(anim_x, rune_motion::Anim::INSTANT));
                 } else {
                     self.scene.land_frame(nid, scene_rect);
                 }

@@ -162,6 +162,15 @@ impl El {
         /// Space children along the main axis with equal gaps including edges (horizontal in `row()`/`el()`, vertical in `col()`; CSS `justify-content: space-evenly`).
         [style(set_justify_content)] justify_evenly() => JustifyContent::SPACE_EVENLY;
     }
+
+    /// Like [`El::self_center`], clamping the border box inside `[0, line_cross_size]` after
+    /// cross-axis margins so a stale one-sided nudge margin cannot push a child past either edge.
+    #[doc(hidden)]
+    #[inline]
+    pub fn self_center_clamped(mut self) -> Self {
+        self.style.set_align_self(Some(AlignSelf::CENTER_CLAMPED));
+        self
+    }
 }
 
 /// A horizontal flex container laying children out in reverse main-axis order (CSS

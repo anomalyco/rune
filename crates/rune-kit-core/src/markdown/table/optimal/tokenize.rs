@@ -414,7 +414,7 @@ pub(super) fn wrap_lines_count(lines: &[Vec<Tok>], inner_w: f32) -> WrapRes {
                 }
             }
         }
-        if lc >= 2 && first_w > 65.0 && line_w < 34.0f32.min(w * 0.24) {
+        if lc >= 2 && first_w > 65.0 && line_w < 46.0f32.min(w * 0.26) {
             orphans = orphans.saturating_add(1);
         }
         if lc == 2 && first_w > 140.0 && line_w < 0.22 * first_w {

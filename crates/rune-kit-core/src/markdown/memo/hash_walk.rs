@@ -218,9 +218,12 @@ impl Renderer<'_> {
         if flags & HAS_QUOTE != 0 {
             self.alert_title.as_ref().map(|w| (w.type_id, self.alert_title_key)).hash(h);
         }
-        if has_table && let Some(w) = &self.table_wire {
-            if w.any_unkeyed() { return false; }
-            w.keys().hash(h);
+        if has_table {
+            if !self.hash_optimal_table_memo(h) { return false; }
+            if let Some(w) = &self.table_wire {
+                if w.any_unkeyed() { return false; }
+                w.keys().hash(h);
+            }
         }
         if self.block_reads_text_width(flags, has_table) {
             self.s.text_width.map(f32_bits).hash(h);
@@ -305,6 +308,7 @@ impl Renderer<'_> {
                     }
                     (Block::Table(t), _) => {
                         if t.open && self.streaming { return false; }
+                        if !self.hash_optimal_table_memo(h) { return false; }
                         if let Some(w) = &self.table_wire {
                             if w.any_unkeyed() { return false; }
                             w.keys().hash(h);

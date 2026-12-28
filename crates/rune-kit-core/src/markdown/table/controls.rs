@@ -64,7 +64,7 @@ fn apply_outer(el: El, cap: Option<f32>, center: bool, nudge: f32, unmirror: boo
 /// physical inside an RTL parent so it is not double-mirrored; neutral tables keep parent mirroring.
 #[inline]
 pub(super) fn centre_nudged(el: El, nudge: f32, unmirror: bool) -> El {
-    let el = el.self_center();
+    let el = el.self_center_clamped();
     let el = if nudge > 0.01 {
         el.ml(2.0 * nudge)
     } else if nudge < -0.01 {

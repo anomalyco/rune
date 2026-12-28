@@ -9,7 +9,7 @@ use crate::scratch::{
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
 use crate::types::{
-    AlignContent, AlignContentKeyword, AlignItemsKeyword, AxisStaticAlign,
+    AlignContent, AlignContentKeyword, AlignItemsKeyword, AlignmentSafety, AxisStaticAlign,
     AxisStaticEdge, AxisStaticPosition, BoxGenerationMode, Layout, LayoutInput,
     LayoutOutput, OofCandidate, OofCandidates, Overflow, RequestedAxis, RunMode, SizingMode,
 };
@@ -288,7 +288,16 @@ pub(super) fn resolve_cross_axis_auto_margins(
                     AlignItemsKeyword::FlexEnd => {
                         if c.is_wrap_reverse ^ cross_rev { 0.0 } else { free }
                     }
-                    AlignItemsKeyword::Center => free * 0.5,
+                    AlignItemsKeyword::Center => {
+                        if matches!(it.align_self.safety, AlignmentSafety::Clamp) {
+                            let size_cross = it.target_size.cross_axis(dir);
+                            let ms = it.margin.cross_start(dir);
+                            let max_x = (line.cross_size - size_cross).max(0.0);
+                            (free * 0.5 + ms).clamp(0.0, max_x) - ms
+                        } else {
+                            free * 0.5
+                        }
+                    }
                     AlignItemsKeyword::Baseline => {
                         if c.is_row {
                             let offset = if c.is_wrap_reverse {

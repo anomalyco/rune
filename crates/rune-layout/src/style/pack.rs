@@ -132,7 +132,8 @@ pub(super) const fn unpack_align_items(b: u8) -> AlignItems {
     let safety = match (b >> 4) & 0b11 {
         0 => AlignmentSafety::Default,
         1 => AlignmentSafety::Unsafe,
-        _ => AlignmentSafety::Safe,
+        2 => AlignmentSafety::Safe,
+        _ => AlignmentSafety::Clamp,
     };
     let keyword = match b & 0x0F {
         0 => AlignItemsKeyword::Normal,
@@ -172,7 +173,8 @@ pub(super) const fn unpack_align_content(b: u8) -> AlignContent {
     let safety = match (b >> 4) & 0b11 {
         0 => AlignmentSafety::Default,
         1 => AlignmentSafety::Unsafe,
-        _ => AlignmentSafety::Safe,
+        2 => AlignmentSafety::Safe,
+        _ => AlignmentSafety::Clamp,
     };
     let keyword = match b & 0x0F {
         0 => AlignContentKeyword::Normal,

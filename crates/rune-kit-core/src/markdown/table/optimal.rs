@@ -1,9 +1,7 @@
 //! Optimal Markdown table layout engine ([`TableShrink::Optimal`]) and 3-regime start-anchored
 //! bleed placement ([`TableBleed`]).
 
-use std::rc::Rc;
-
-use rune::{Align, Color, Direction};
+use rune::{Color, Direction};
 
 use super::measure::start_at_measure;
 use super::rows::Rows;
@@ -12,28 +10,28 @@ use crate::markdown::{Inline, MarkdownStyle, Renderer};
 pub(super) mod classify;
 pub(super) mod latch;
 mod nowrap;
+mod pass;
 pub(super) mod profile;
 mod render;
+#[cfg(test)]
+mod resize_tests;
 mod sample;
 mod solve;
 mod tokenize;
 
-use classify::ColKind;
 use latch::{Effect, Event, Regime};
-use profile::{MeasuredSample, OptimalProfile, ProfileCfg, fast_scroll_widths};
+use pass::{BleedPricing, PassResult};
+use profile::{ProfileCfg, fast_scroll_widths};
 pub(super) use render::{
     apply_cell_box, apply_cell_text, apply_scroll_fade, cell_pads, compute_pads, end_first_nudge,
 };
 use render::{bump_for_open_tail, geom_digest, sticky_fills};
-use solve::{SolveWeights, check_prev_hysteresis, equalize_siblings, fill_slack, solve_at_width};
+use solve::{SolveWeights, check_prev_hysteresis, equalize_siblings, fill_slack};
 
 pub(super) const END_BLEED_CAP: f32 = 424.0;
 const STD_BLEED_MAX: f32 = 1120.0;
 const RESCUE_BLEED_MAX: f32 = 1440.0;
 const HUG_SNAP: f32 = 64.0;
-const DEADZONE_END: f32 = 40.0;
-const DEADZONE_START: f32 = 48.0;
-const MIN_START_OVERSHOOT: f32 = 32.0;
 
 /// How a top-level Markdown table wider than [`MarkdownStyle::prose_width`] expands into the
 /// surrounding gutters under [`MarkdownStyle::prose_center`].
@@ -69,8 +67,6 @@ pub(super) struct OptimalGeom {
     pub(super) sticky_first: bool,
     pub(super) sticky_head_fill: Color,
     pub(super) sticky_body_fill: Color,
-    /// Keep `COL_SPRING` active on the single `Streaming -> Settled` commit when geometry changed.
-    pub(super) settle_motion: bool,
     /// Skip `outer_motion` on the outer frame on the first streaming commit as a `Block::Table`.
     pub(super) snap_mount: bool,
     /// Compact digest covering `sticky_first`, `compact`, `over`, `pad_l`, and `pad_r` for row memo
@@ -86,19 +82,6 @@ pub(super) struct OptimalLayout {
     pub(super) geom: Box<OptimalGeom>,
 }
 
-struct PassResult {
-    prof: Rc<OptimalProfile>,
-    pad_l: Box<[f32]>,
-    pad_r: Box<[f32]>,
-    compact: bool,
-    best_w: f32,
-    best_cols: Vec<f32>,
-    best_over: f32,
-    best_lines: u32,
-    best_max_row: u8,
-    sum_lo: f32,
-}
-
 /// Pure content hash of a table's header cells, invariant across `streaming`, `code_link`,
 /// `inline_text`, `pre` presence, and font-metric epochs so `latch_key` stays stable on settle.
 fn head_content_hash(head: &[Inline]) -> (u64, u64) {
@@ -112,10 +95,10 @@ fn head_content_hash(head: &[Inline]) -> (u64, u64) {
 }
 
 #[inline]
-fn classify_regime(card_w: f32, pw: f32, end_wall: f32, bleed: TableBleed) -> Regime {
+fn classify_regime(card_w: f32, ideal_w: f32, pw: f32, end_wall: f32, bleed: TableBleed) -> Regime {
     if card_w <= pw + 0.5 {
         Regime::InColumn
-    } else if bleed == TableBleed::EndFirst && card_w <= end_wall + 0.5 {
+    } else if bleed == TableBleed::EndFirst && card_w.max(ideal_w) <= end_wall + 0.5 {
         Regime::BleedEnd
     } else {
         Regime::Centered
@@ -134,169 +117,6 @@ fn regime_ceiling(card_w: f32, pw: f32, end_wall: f32, std_max_w: f32, rescue_ma
 }
 
 impl Renderer<'_> {
-    #[allow(clippy::too_many_arguments)]
-    fn run_optimal_pass(
-        &self,
-        head_cells: &[Inline],
-        rows: &[Vec<Inline>],
-        align: &[Align],
-        sample: &MeasuredSample,
-        pad_x: f32,
-        cfg: ProfileCfg,
-        weights: &SolveWeights,
-        pw: f32,
-        min_card_w: f32,
-        end_cap: f32,
-        local_max_w: f32,
-        inset: f32,
-        allow_bleed: bool,
-    ) -> PassResult {
-        let n = sample.n;
-        let (pad_l, pad_r) = compute_pads(n, pad_x, self.s.table_flush_left, align, self.s.table_align, cfg.compact);
-        let prof = self.build_optimal_profile(head_cells, rows, sample, &pad_l, &pad_r, cfg);
-        let sum_lo: f32 = prof.cols.iter().map(|c| c.lo).sum();
-        let sum_hi: f32 = prof.cols.iter().map(|c| c.hi).sum();
-        let end_wall = local_max_w.min(pw + end_cap);
-        let floor_w = pw.max(min_card_w.min(local_max_w));
-
-        let mut cands = Vec::new();
-        if sum_lo + 2.0 * inset >= local_max_w - 1.5 {
-            // Even minimum column widths cannot fit below `local_max_w`; on narrow panes inside
-            // `DEADZONE_END`, also keep `floor_w` so `scroll_pen` vs micro-bleed compares cleanly.
-            if floor_w < local_max_w - 1.0
-                && local_max_w < pw + DEADZONE_END
-                && sum_lo + 2.0 * inset <= local_max_w + 0.5
-            {
-                cands.push(floor_w);
-            }
-            cands.push(local_max_w);
-        } else {
-            cands.push(floor_w);
-            if allow_bleed && local_max_w > floor_w + 1.0 && sum_hi + 2.0 * inset > floor_w {
-                let mut push_cand = |w: f32| {
-                    let r = w.round().min(local_max_w);
-                    if r >= floor_w - 0.5 && cands.last().is_none_or(|&prev| (r - prev).abs() > 1.0) {
-                        cands.push(r);
-                    }
-                };
-                let mut w = pw + DEADZONE_END;
-                while w < end_wall - 8.0 {
-                    push_cand(w);
-                    w += 44.0;
-                }
-                if end_wall >= pw + DEADZONE_END {
-                    push_cand(end_wall);
-                }
-                if local_max_w >= end_wall + DEADZONE_START {
-                    let mut w = end_wall + DEADZONE_START;
-                    while w < local_max_w - 8.0 {
-                        push_cand(w);
-                        w += 44.0;
-                    }
-                    push_cand(local_max_w);
-                } else if local_max_w > end_wall + 8.0 && sum_lo + 2.0 * inset > end_wall {
-                    push_cand(local_max_w);
-                }
-            }
-        }
-
-        let prose_cols = prof
-            .cols
-            .iter()
-            .filter(|c| matches!(c.kind, ColKind::Prose | ColKind::Mixed))
-            .count();
-        let num_cols = prof
-            .cols
-            .iter()
-            .filter(|c| matches!(c.kind, ColKind::Num | ColKind::NumList | ColKind::Status | ColKind::Id))
-            .count();
-        let spine_mult = match n {
-            0..=2 => if prose_cols >= 2 { 2.6 } else { 4.2 },
-            3 => if prose_cols >= 3 { 0.95 } else { 1.35 },
-            4 => 0.9,
-            _ => if num_cols >= 3 { 0.55 } else { 0.7 },
-        };
-        let row_factor = (prof.row_count as f32 / 5.0).sqrt().max(1.0);
-
-        let mut best_cost = f32::INFINITY;
-        let mut best_w = floor_w;
-        let mut best_cols: Vec<f32> = prof.cols.iter().map(|c| c.lo).collect();
-        let mut best_over = (sum_lo - (floor_w - 2.0 * inset).max(0.0)).max(0.0);
-        let mut best_lines = 0u32;
-        let mut best_max_row = 1u8;
-
-        for (ci, &cand_w) in cands.iter().enumerate() {
-            let avail = (cand_w - 2.0 * inset).max(0.0);
-            let res = solve_at_width(&prof, avail, weights);
-            let overflow = (res.sum_w - avail).max(0.0);
-            let eff_w = if overflow > 0.0 {
-                cand_w
-            } else {
-                let raw = if res.sum_w + 2.0 * inset <= pw {
-                    res.sum_w + 2.0 * inset
-                } else {
-                    cand_w.min(res.sum_w + 2.0 * inset)
-                };
-                raw.max(min_card_w.min(cand_w))
-            };
-            let bleed_px = (eff_w - pw).max(0.0);
-            let breaks_start = bleed_px > end_cap + 0.5;
-            let b_end = if breaks_start { bleed_px * 0.5 } else { bleed_px };
-            let b_start = if breaks_start { bleed_px * 0.5 } else { 0.0 };
-            if ci > 0 && overflow == 0.0 {
-                if !breaks_start && b_end > 0.0 && b_end < DEADZONE_END && sum_lo + 2.0 * inset <= pw {
-                    continue;
-                }
-                if breaks_start && (bleed_px - end_cap) < MIN_START_OVERSHOOT && sum_lo + 2.0 * inset <= end_wall {
-                    continue;
-                }
-            }
-
-            let mut b_lines = 0u32;
-            let mut max_r = 1u8;
-            for r in 0..prof.row_count {
-                let mut mx = 1u8;
-                for (j, col) in prof.cols.iter().enumerate() {
-                    let l = col.bps[res.idx[j]].rl[r];
-                    if l > mx {
-                        mx = l;
-                    }
-                }
-                b_lines += u32::from(mx);
-                if mx > max_r {
-                    max_r = mx;
-                }
-            }
-
-            let end_pen = if b_end > 0.0 { 6.0 + (b_end / 100.0) * 0.45 } else { 0.0 };
-            let start_pen = if b_start > 0.0 { 9.5 + (b_start / 100.0) * 1.15 } else { 0.0 };
-            let bleed_pen = (end_pen + start_pen) * spine_mult * row_factor;
-            let scroll_pen = if overflow > 0.0 { 22.0 + overflow / 16.0 } else { 0.0 };
-            let total = res.col_cost + weights.w_bleed * bleed_pen + weights.w_scroll * scroll_pen;
-            if total < best_cost {
-                best_cost = total;
-                best_w = eff_w;
-                best_cols = prof.cols.iter().enumerate().map(|(j, c)| c.bps[res.idx[j]].outer).collect();
-                best_over = overflow;
-                best_lines = b_lines;
-                best_max_row = max_r;
-            }
-        }
-
-        PassResult {
-            prof,
-            pad_l,
-            pad_r,
-            compact: cfg.compact,
-            best_w,
-            best_cols,
-            best_over,
-            best_lines,
-            best_max_row,
-            sum_lo,
-        }
-    }
-
     /// Runs the full 4-tier optimal table layout solver and streaming/resize latch.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn solve_optimal(
@@ -317,27 +137,40 @@ impl Renderer<'_> {
         let rows = if hold_tail { &t.rows[..t.rows.len() - 1] } else { t.rows.as_slice() };
         let tentative = self.streaming && (rows.is_empty() || open_first);
 
-        let (pw, end_cap, phys_end_wall, std_max_w, rescue_max_w) = if center {
-            let pw = s.prose_width.unwrap_or(text).min(text);
+        let cfg_pw = if center || top_level { s.prose_width.unwrap_or(text) } else { text };
+        let (pw, end_cap, phys_end_wall, std_max_w, rescue_max_w, pricing) = if center {
+            let pw = cfg_pw.min(text);
             let g = ((text - pw) * 0.5).max(0.0);
             let end_cap = if s.table_bleed == TableBleed::EndFirst { g.min(END_BLEED_CAP) } else { 0.0 };
             let std_w = text.min(pw.max(STD_BLEED_MAX));
             let rescue_w = text.min(std_w.max(RESCUE_BLEED_MAX));
-            (pw, end_cap, pw + g, std_w, rescue_w)
+            let pricing = match s.table_bleed {
+                TableBleed::EndFirst => BleedPricing::EndFirst,
+                TableBleed::Symmetric => BleedPricing::Symmetric,
+            };
+            (pw, end_cap, pw + g, std_w, rescue_w, pricing)
         } else {
-            let pw = s.prose_width.filter(|_| top_level).map_or(text, |p| p.min(text));
+            let pw = cfg_pw.min(text);
             let end_cap = if top_level && s.prose_width.is_some() { (text - pw).max(0.0) } else { 0.0 };
-            (pw, end_cap, text, text, text)
+            (pw, end_cap, text, text, text, BleedPricing::EndOnly)
         };
         let end_wall = pw + end_cap;
+        let track_end_first = center && s.table_bleed == TableBleed::EndFirst;
+        let std_horizon = if track_end_first && !tentative && std_max_w > pw + 1.0 {
+            pw.max(STD_BLEED_MAX)
+        } else {
+            0.0
+        };
 
         let sample = self.measure_optimal_sample(
             &t.head, rows, data.pre_block, data.pre, data.head_maps, data.row_maps, n, open, open_first,
         );
 
+        let latch_doc = self.doc_id.or(self.fence_doc);
+        let top_block = self.current_top_block.get();
         let latch_key = latch::make_key(
-            self.doc_id.or(self.fence_doc),
-            self.current_top_block.get(),
+            latch_doc,
+            top_block,
             self.block_tables.get(),
             top_level,
             self.active_table_filter_hash(),
@@ -369,18 +202,19 @@ impl Renderer<'_> {
         let full = s.table_full_width;
         let must_scroll_wide = n as f32 * (22.0 + 2.0 * compact_pad_x) + 2.0 * inset > rescue_max_w;
 
-        let (mut widths, mut target_card_w, pad_l, pad_r, compact, sum_lo_card, mut snapped, used_prof) =
+        let (mut widths, mut target_card_w, raw_ideal_w, pad_l, pad_r, compact, sum_lo_card, mut snapped, used_prof) =
             if must_scroll_wide {
                 // Wide-table short-circuit (30–1024+ cols): skip building 18-breakpoint profiles.
                 let scroll_pad_x = (if n >= 8 { 9.0f32 } else { 10.0 }).min(base_pad_x);
                 let (spl, spr) = compute_pads(n, scroll_pad_x, s.table_flush_left, &t.align, s.table_align, false);
                 let ws = fast_scroll_widths(&sample, &spl, &spr);
                 let sum: f32 = ws.iter().sum();
-                (ws, rescue_max_w, spl, spr, latched_compact, sum + 2.0 * inset, true, None)
+                let sum_card = sum + 2.0 * inset;
+                (ws, rescue_max_w, sum_card.max(rescue_max_w), spl, spr, latched_compact, sum_card, true, None)
             } else if !latched_compact && total_nat + 2.0 * inset <= pw && !has_absurd_head && min_card_w <= pw + 0.5 {
                 // Rule A fast path: fits cleanly inside `pw` unwrapped.
                 let mut ws = nat;
-                let mut near_col = !full && allow_hug_snap && (pw - (total_nat + 2.0 * inset) <= HUG_SNAP);
+                let mut near_col = !full && allow_hug_snap && (cfg_pw - (total_nat + 2.0 * inset) <= HUG_SNAP);
                 let mut snap = full || near_col || (self.streaming && latched_snapped);
                 let target = if snap { pw } else { (total_nat + 2.0 * inset).max(min_card_w) };
                 if target > total_nat + 2.0 * inset + 0.5 {
@@ -397,7 +231,7 @@ impl Renderer<'_> {
                     let avail = (pw - 2.0 * inset).max(0.0);
                     equalize_siblings(&mut ws, &sample.col_kinds, avail);
                     let got: f32 = ws.iter().sum();
-                    if !full && allow_hug_snap && got > 0.0 && pw - (got + 2.0 * inset) <= HUG_SNAP {
+                    if !full && allow_hug_snap && got > 0.0 && cfg_pw - (got + 2.0 * inset) <= HUG_SNAP {
                         let k = avail / got;
                         for w in &mut ws {
                             *w *= k;
@@ -407,7 +241,7 @@ impl Renderer<'_> {
                     }
                 }
                 let card_w = if snap { pw } else { (ws.iter().sum::<f32>() + 2.0 * inset).max(min_card_w) };
-                (ws, card_w, base_pl, base_pr, false, total_nat + 2.0 * inset, near_col || latched_snapped, None)
+                (ws, card_w, card_w, base_pl, base_pr, false, total_nat + 2.0 * inset, near_col || latched_snapped, None)
             } else {
                 let base_cfg = ProfileCfg {
                     prose_min: 170.0,
@@ -431,12 +265,12 @@ impl Renderer<'_> {
                     // `pw` for `n >= 7` or overflow), then bleed only as far as `sum(lo)` forces.
                     let mut p = self.run_optimal_pass(
                         &t.head, rows, &t.align, &sample, base_pad_x, base_cfg, &std_w,
-                        pw, 0.0, end_cap, pw, inset, false,
+                        pw, 0.0, pricing, pw, 0.0, inset, false,
                     );
                     if p.best_over > 1.0 && n >= 7 {
                         let c = self.run_optimal_pass(
                             &t.head, rows, &t.align, &sample, compact_pad_x, compact_cfg, &cmp_w,
-                            pw, 0.0, end_cap, pw, inset, false,
+                            pw, 0.0, pricing, pw, 0.0, inset, false,
                         );
                         if c.best_over <= 1.0 || c.sum_lo < p.sum_lo {
                             p = c;
@@ -448,20 +282,20 @@ impl Renderer<'_> {
                         let cap = (p.sum_lo + 2.0 * inset).ceil().clamp(pw, wall);
                         p = self.run_optimal_pass(
                             &t.head, rows, &t.align, &sample, px, cfg, wt,
-                            pw, 0.0, end_cap, cap, inset, cap > pw + 1.0,
+                            pw, 0.0, pricing, cap, 0.0, inset, cap > pw + 1.0,
                         );
                     }
                     if p.best_over > 1.0 && !p.compact {
                         let wall = end_wall.min(std_max_w).max(pw);
                         let c_probe = self.run_optimal_pass(
                             &t.head, rows, &t.align, &sample, compact_pad_x, compact_cfg, &cmp_w,
-                            pw, 0.0, end_cap, pw, inset, false,
+                            pw, 0.0, pricing, pw, 0.0, inset, false,
                         );
                         let cap = (c_probe.sum_lo + 2.0 * inset).ceil().clamp(pw, wall);
                         let c = if cap > pw + 1.0 {
                             self.run_optimal_pass(
                                 &t.head, rows, &t.align, &sample, compact_pad_x, compact_cfg, &cmp_w,
-                                pw, 0.0, end_cap, cap, inset, true,
+                                pw, 0.0, pricing, cap, 0.0, inset, true,
                             )
                         } else {
                             c_probe
@@ -475,17 +309,17 @@ impl Renderer<'_> {
                         let cap = (p.sum_lo + 2.0 * inset).ceil().clamp(pw, rescue_max_w);
                         p = self.run_optimal_pass(
                             &t.head, rows, &t.align, &sample, px, cfg, wt,
-                            pw, 0.0, end_cap, cap, inset, true,
+                            pw, 0.0, pricing, cap, 0.0, inset, true,
                         );
                         if p.best_over > 1.0 && !p.compact {
                             let c_probe = self.run_optimal_pass(
                                 &t.head, rows, &t.align, &sample, compact_pad_x, compact_cfg, &cmp_w,
-                                pw, 0.0, end_cap, pw, inset, false,
+                                pw, 0.0, pricing, pw, 0.0, inset, false,
                             );
                             let c_cap = (c_probe.sum_lo + 2.0 * inset).ceil().clamp(pw, rescue_max_w);
                             let c = self.run_optimal_pass(
                                 &t.head, rows, &t.align, &sample, compact_pad_x, compact_cfg, &cmp_w,
-                                pw, 0.0, end_cap, c_cap, inset, true,
+                                pw, 0.0, pricing, c_cap, 0.0, inset, true,
                             );
                             if c.best_over <= 1.0 {
                                 p = c;
@@ -497,34 +331,37 @@ impl Renderer<'_> {
                     let allow = rescue_max_w > pw + 1.0;
                     self.run_optimal_pass(
                         &t.head, rows, &t.align, &sample, compact_pad_x, compact_cfg, &cmp_w,
-                        pw, min_card_w, end_cap, rescue_max_w, inset, allow,
+                        pw, min_card_w, pricing, rescue_max_w, std_horizon, inset, allow,
                     )
                 } else {
                     let allow_std = std_max_w > pw + 1.0;
                     let eff_std = std_max_w.max(min_card_w);
                     let mut p = self.run_optimal_pass(
                         &t.head, rows, &t.align, &sample, base_pad_x, base_cfg, &std_w,
-                        pw, min_card_w, end_cap, eff_std, inset, allow_std || min_card_w > pw + 0.5,
+                        pw, min_card_w, pricing, eff_std, std_horizon, inset, allow_std || min_card_w > pw + 0.5,
                     );
+                    let std_ideal_w = p.ideal_w;
                     // Tier 2b: Ultrawide rescue.
                     if (p.best_over > 1.0 || (n >= 6 && p.best_max_row >= 8)) && rescue_max_w > eff_std + 8.0 {
-                        let wider = self.run_optimal_pass(
+                        let mut wider = self.run_optimal_pass(
                             &t.head, rows, &t.align, &sample, base_pad_x, base_cfg, &std_w,
-                            pw, min_card_w, end_cap, rescue_max_w, inset, true,
+                            pw, min_card_w, pricing, rescue_max_w, 0.0, inset, true,
                         );
                         if wider.best_over < p.best_over - 4.0
                             || (p.best_over <= 1.0 && wider.best_lines + 6 <= p.best_lines)
                         {
+                            wider.ideal_w = std_ideal_w.max(wider.ideal_w);
                             p = wider;
                         }
                     }
                     // Tier 3: Compact-before-scroll.
                     if p.best_over > 1.0 || (n >= 7 && p.best_max_row >= 6) {
-                        let c = self.run_optimal_pass(
+                        let mut c = self.run_optimal_pass(
                             &t.head, rows, &t.align, &sample, compact_pad_x, compact_cfg, &cmp_w,
-                            pw, min_card_w, end_cap, rescue_max_w, inset, allow_std || p.sum_lo + 2.0 * inset > pw,
+                            pw, min_card_w, pricing, rescue_max_w, 0.0, inset, allow_std || p.sum_lo + 2.0 * inset > pw,
                         );
                         if c.best_over <= 1.0 && (p.best_over > 1.0 || c.best_lines + 3 < p.best_lines) {
+                            c.ideal_w = std_ideal_w.max(c.ideal_w);
                             p = c;
                         }
                     }
@@ -546,8 +383,9 @@ impl Renderer<'_> {
                     let sp = self.build_optimal_profile(&t.head, rows, &sample, &spl, &spr, scroll_cfg);
                     let scroll_cols: Vec<f32> = sp.cols.iter().map(|c| c.scroll_w).collect();
                     let scroll_sum: f32 = scroll_cols.iter().sum();
+                    let sp_sum_lo: f32 = sp.cols.iter().map(|c| c.lo).sum();
                     picked = PassResult {
-                        sum_lo: sp.cols.iter().map(|c| c.lo).sum(),
+                        sum_lo: sp_sum_lo,
                         prof: sp,
                         pad_l: spl,
                         pad_r: spr,
@@ -557,6 +395,7 @@ impl Renderer<'_> {
                         best_over: (scroll_sum - (rescue_max_w - 2.0 * inset).max(0.0)).max(1.0),
                         best_lines: picked.best_lines,
                         best_max_row: picked.best_max_row,
+                        ideal_w: picked.ideal_w.max(sp_sum_lo + 2.0 * inset).max(rescue_max_w),
                     };
                 }
 
@@ -570,14 +409,14 @@ impl Renderer<'_> {
                 let mut card_w = if picked.best_over > 1.0 {
                     rescue_max_w
                 } else if sum_best + 2.0 * inset <= pw && min_card_w <= pw + 0.5 {
-                    let near_col = !full && allow_hug_snap && (pw - (sum_best + 2.0 * inset) <= HUG_SNAP);
+                    let near_col = !full && allow_hug_snap && (cfg_pw - (sum_best + 2.0 * inset) <= HUG_SNAP);
                     if full || any_body_wrap || near_col || (self.streaming && latched_snapped) {
                         let avail = (pw - 2.0 * inset).max(0.0);
                         ws = fill_slack(ws, &picked.prof, &picked.pad_l, &picked.pad_r, avail, true, false);
                         equalize_siblings(&mut ws, &sample.col_kinds, avail);
                         let got: f32 = ws.iter().sum();
                         if got < avail - 1.0 {
-                            if full || (allow_hug_snap && pw - (got + 2.0 * inset) <= HUG_SNAP) || (self.streaming && latched_snapped) {
+                            if full || (allow_hug_snap && cfg_pw - (got + 2.0 * inset) <= HUG_SNAP) || (self.streaming && latched_snapped) {
                                 let k = avail / got.max(1.0);
                                 for w in &mut ws {
                                     *w *= k;
@@ -597,7 +436,7 @@ impl Renderer<'_> {
                         let avail = (pw - 2.0 * inset).max(0.0);
                         equalize_siblings(&mut ws, &sample.col_kinds, avail);
                         let got: f32 = ws.iter().sum();
-                        if !full && allow_hug_snap && got > 0.0 && pw - (got + 2.0 * inset) <= HUG_SNAP {
+                        if !full && allow_hug_snap && got > 0.0 && cfg_pw - (got + 2.0 * inset) <= HUG_SNAP {
                             let k = avail / got;
                             for w in &mut ws {
                                 *w *= k;
@@ -615,7 +454,11 @@ impl Renderer<'_> {
                     if sum_best < avail - 1.0 && any_body_wrap {
                         ws = fill_slack(ws, &picked.prof, &picked.pad_l, &picked.pad_r, avail, false, false);
                     }
-                    let ceil = regime_ceiling(cw, pw, end_wall, std_max_w, rescue_max_w, s.table_bleed);
+                    let ceil = if tentative {
+                        regime_ceiling(cw, pw, end_wall, std_max_w, rescue_max_w, s.table_bleed)
+                    } else {
+                        std_max_w.max(cw).min(rescue_max_w)
+                    };
                     equalize_siblings(&mut ws, &sample.col_kinds, (ceil - 2.0 * inset).max(0.0));
                     cw.max(ws.iter().sum::<f32>() + 2.0 * inset).min(ceil)
                 };
@@ -627,7 +470,7 @@ impl Renderer<'_> {
                     card_w = card_w.max(min_card_w);
                 }
 
-                (ws, card_w, picked.pad_l, picked.pad_r, picked.compact, picked.sum_lo + 2.0 * inset, did_snap, Some(picked.prof))
+                (ws, card_w, picked.ideal_w, picked.pad_l, picked.pad_r, picked.compact, picked.sum_lo + 2.0 * inset, did_snap, Some(picked.prof))
             };
 
         let content_w: f32 = widths.iter().sum();
@@ -644,9 +487,9 @@ impl Renderer<'_> {
             snapped = true;
         }
 
-        let proposed_regime = classify_regime(target_card_w, pw, end_wall, s.table_bleed);
+        let ideal_w = raw_ideal_w.max(target_card_w);
+        let proposed_regime = classify_regime(target_card_w, ideal_w, pw, end_wall, s.table_bleed);
         let mut regime = proposed_regime;
-        let mut settle_motion = false;
         let mut snap_mount = false;
 
         if let Some(key) = latch_key {
@@ -671,6 +514,9 @@ impl Renderer<'_> {
                 };
                 latch::apply_event(
                     key,
+                    latch_doc,
+                    top_block,
+                    track_end_first,
                     Event::StreamFrame {
                         proposed_regime,
                         proposed_compact: compact,
@@ -692,11 +538,14 @@ impl Renderer<'_> {
             } else {
                 latch::apply_event(
                     key,
+                    latch_doc,
+                    top_block,
+                    track_end_first,
                     Event::SettleFrame {
                         proposed_regime,
                         proposed_compact: compact,
-                        proposed_widths: &widths,
                         card_w: target_card_w,
+                        ideal_w,
                         text_w: text,
                         pw,
                         end_wall,
@@ -717,7 +566,6 @@ impl Renderer<'_> {
                             over = widths.iter().sum::<f32>() > avail + 0.5;
                         }
                     }
-                    Effect::GlideSettle => settle_motion = self.streaming_motion,
                     Effect::SnapMount => snap_mount = true,
                 }
             }
@@ -770,7 +618,6 @@ impl Renderer<'_> {
                 sticky_first,
                 sticky_head_fill,
                 sticky_body_fill,
-                settle_motion,
                 snap_mount,
                 digest,
             }),

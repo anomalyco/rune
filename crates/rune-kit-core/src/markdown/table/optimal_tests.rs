@@ -417,22 +417,23 @@ fn latch_state_machine_monotonic_damping_and_schmitt_trigger() {
     assert!(eff.into_iter().any(|e| e == Effect::UseRegime(Regime::Centered)));
     assert!(matches!(st, State::Streaming { compact: true, card_w, .. } if (card_w - 1006.0).abs() < 0.01));
 
-    // Settle keeps Centered within -24 pt hysteresis and emits GlideSettle when geometry changed.
+    // Settle keeps Centered within -24 pt hysteresis; settled Optimal tables always keep COL_SPRING
+    // when `streaming_motion` is enabled, so `step` no longer emits a one-shot settle-glide effect.
     let eff: Vec<_> = step(&mut st, Event::SettleFrame {
         proposed_regime: Regime::BleedEnd,
         proposed_compact: false,
-        proposed_widths: &[200.0, 732.0],
         card_w: 938.0,
+        ideal_w: 938.0,
         text_w: tw, pw, end_wall: ew, phys_end_wall: pew,
     }).into_iter().collect();
-    assert_eq!(eff, [Effect::UseRegime(Regime::Centered), Effect::GlideSettle]);
+    assert_eq!(eff, [Effect::UseRegime(Regime::Centered)]);
 
     // Resize far below end_wall - 24 drops to BleedEnd.
     let eff = step(&mut st, Event::SettleFrame {
         proposed_regime: Regime::BleedEnd,
         proposed_compact: false,
-        proposed_widths: &[200.0, 704.0],
         card_w: 910.0,
+        ideal_w: 910.0,
         text_w: 1220.0, pw, end_wall: 958.0, phys_end_wall: 958.0,
     });
     assert!(eff.into_iter().any(|e| e == Effect::UseRegime(Regime::BleedEnd)));
@@ -441,8 +442,8 @@ fn latch_state_machine_monotonic_damping_and_schmitt_trigger() {
     let eff = step(&mut st, Event::SettleFrame {
         proposed_regime: Regime::Centered,
         proposed_compact: false,
-        proposed_widths: &[200.0, 924.0],
         card_w: 1130.0,
+        ideal_w: 1130.0,
         text_w: 1600.0, pw, end_wall: 1120.0, phys_end_wall: 1148.0,
     });
     assert!(eff.into_iter().any(|e| e == Effect::UseRegime(Regime::BleedEnd)));
@@ -451,19 +452,19 @@ fn latch_state_machine_monotonic_damping_and_schmitt_trigger() {
     let eff = step(&mut st, Event::SettleFrame {
         proposed_regime: Regime::Centered,
         proposed_compact: false,
-        proposed_widths: &[200.0, 749.0],
         card_w: 955.0,
+        ideal_w: 955.0,
         text_w: 1200.0, pw, end_wall: 948.0, phys_end_wall: 948.0,
     });
     assert!(eff.into_iter().any(|e| e == Effect::UseRegime(Regime::Centered)));
 
-    // First-seen settled table is purely deterministic (no GlideSettle).
+    // First-seen settled table is purely deterministic.
     let mut fresh = State::Empty;
     let eff: Vec<_> = step(&mut fresh, Event::SettleFrame {
         proposed_regime: Regime::BleedEnd,
         proposed_compact: false,
-        proposed_widths: &[200.0, 732.0],
         card_w: 938.0,
+        ideal_w: 938.0,
         text_w: tw, pw, end_wall: ew, phys_end_wall: pew,
     }).into_iter().collect();
     assert_eq!(eff, [Effect::UseRegime(Regime::BleedEnd)]);
@@ -917,7 +918,7 @@ fn glide_settle_bleed_to_centered_with_code_header_and_end_aligned_header_stays_
     let after = table_el(&rt);
     assert!(after.target[2] > 850.5, "expected Centered target > 850: {:?}", after.target);
     assert!(after.target[0] < before[0] - 50.0, "expected left edge to move left: before={before:?} target={:?}", after.target);
-    // Must interpolate smoothly (GlideSettle), NOT snap in 1 frame!
+    // Must interpolate smoothly on COL_SPRING, NOT snap in 1 frame!
     assert!(
         after.rect[0] > after.target[0] + 20.0 && after.rect[0] < before[0] - 0.5,
         "BleedEnd -> Centered settle must glide on COL_SPRING: before={before:?} f1={:?} target={:?}",
