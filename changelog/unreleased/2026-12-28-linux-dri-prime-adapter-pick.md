@@ -1,0 +1,1 @@
+- `rune-gpu`: on Linux, `pick` now honors `DRI_PRIME` (`1`/`2`/..., `pci-dddd_bb_dd_f`, `vendor:device`, ignoring a trailing `!`) right after `WGPU_ADAPTER_NAME` and records `pick::Reason::DriPrime`, falling back to the usual adapter choice when unset, `0`, malformed, or unmatched (#13007).
