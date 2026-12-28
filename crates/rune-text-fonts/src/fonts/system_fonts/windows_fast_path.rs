@@ -327,7 +327,7 @@ pub fn run_windows_missing_chars_job(
     windows_segoe_styles: SegoeStyles,
 ) -> (Vec<PreloadedFont>, Option<Vec<PreloadedFont>>, bool, Vec<PreloadedFont>, SegoeStyles) {
     let Some(fonts_dir) = fonts_dir else {
-        let entries = blobs::preload_paths(super::platform::fallback_family_files(&chars, locale));
+        let entries = blobs::preload_paths(super::missing_char_family_files(&chars, locale));
         return (entries, None, false, Vec::new(), SegoeStyles::NONE);
     };
     let mut remaining = chars;
