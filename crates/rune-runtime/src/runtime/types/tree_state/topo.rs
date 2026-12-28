@@ -839,13 +839,19 @@ impl TreeState {
         });
         if !self.versioned_shape_nodes.is_empty() {
             self.versioned_shape_nodes.retain_mut(|slot| {
-                if let Some(new_s) = remap_opt(*slot) {
+                if let Some(new_s) = remap_opt(*slot)
+                    && alive_get(&self.alive, new_s)
+                {
                     *slot = new_s;
                     true
                 } else {
                     false
                 }
             });
+            if self.versioned_shape_nodes.len() > 1 {
+                self.versioned_shape_nodes.sort_unstable();
+                self.versioned_shape_nodes.dedup();
+            }
         }
 
         self.live_count = new_live;
@@ -1045,6 +1051,25 @@ mod tests {
         assert_eq!(tree.live_len(), 0);
         assert_eq!(tree.present_count(), 0);
         assert!(!tree.has_exiting());
+    }
+
+    #[test]
+    fn apply_slot_remap_table_sorts_and_dedups_versioned_shape_nodes() {
+        let mut tree = TreeState::new();
+        for (i, id) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            tree.push_node_for_test(bare_node(id, (i > 0).then_some(0)));
+        }
+        tree.node_index.rebuild(4);
+        for (i, id) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            tree.node_index.insert(NodeId(id), i);
+        }
+        tree.node_index.mark_synced(4);
+        tree.sync_topo();
+
+        // Reverse surviving slots (0 -> 2, 2 -> 1, 3 -> 0), drop slot 1, and collapse a duplicate.
+        tree.versioned_shape_nodes = vec![0, 1, 2, 2, 3];
+        tree.apply_slot_remap_table(&[2, u32::MAX, 1, 0], 3);
+        assert_eq!(tree.versioned_shape_nodes, vec![0, 1, 2]);
     }
 
     #[test]

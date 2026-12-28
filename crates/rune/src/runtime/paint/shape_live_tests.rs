@@ -808,3 +808,107 @@ fn live_shape_updates_while_previous_keyed_live_shape_exits() {
         assert_bit_identical(&copy_rt, &verify_rt, &format!("live shape swap step {step}"));
     }
 }
+
+#[test]
+fn live_shapes_keep_updating_after_slot_compaction() {
+    const COUNT: usize = 6;
+    struct State {
+        show_filler: bool,
+        show_lead: bool,
+        rev: LiveRev,
+        tick: Rc<Cell<u32>>,
+        seen: [Rc<Cell<u32>>; COUNT],
+    }
+
+    fn bar(s: &State, idx: usize) -> El {
+        let (tick, seen) = (s.tick.clone(), s.seen[idx].clone());
+        el().key(format!("bar-{idx}")).size(60.0, 16.0).shape_with_live(&s.rev, move |_, _, sh| {
+            let v = tick.get();
+            seen.set(v);
+            sh.rect([0.0, 0.0, 2.0 + (v % 40) as f32, 16.0], BAR_A)
+        })
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let filler = s.show_filler.then(|| {
+            col().key("filler").children((0..800).map(|i| el().key(format!("f-{i}")).h(1.0)))
+        });
+        let keep = col().key("keep").children((0..200).map(|i| el().key(format!("k-{i}")).h(1.0)));
+        let hover = el().key("hover").absolute(280.0, 0.0).size(100.0, 200.0).hover_fill(BAR_B);
+        col()
+            .w_full()
+            .h_full()
+            .children(s.show_lead.then(|| bar(s, 0)))
+            .children(filler)
+            .child(keep)
+            .children((1..COUNT).map(|i| bar(s, i)))
+            .child(hover)
+    }
+
+    let make = |copies: bool| {
+        let mut rt = Runtime::new(
+            State {
+                show_filler: true,
+                show_lead: false,
+                rev: LiveRev::new(),
+                tick: Rc::new(Cell::new(0)),
+                seen: std::array::from_fn(|_| Rc::new(Cell::new(0))),
+            },
+            view,
+            (400.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_paint_keep_copies(copies);
+        rt
+    };
+
+    let mut verify_rt = make(false);
+    let mut copy_rt = make(true);
+    let mut compacted = false;
+
+    for round in 0u32..8 {
+        let lead = round % 2 == 1;
+        for rt in [&mut verify_rt, &mut copy_rt] {
+            rt.update(|s, _| {
+                s.show_filler = true;
+                s.show_lead = lead;
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let cap_before = verify_rt.core().tree.slot_cap();
+        for rt in [&mut verify_rt, &mut copy_rt] {
+            rt.update(|s, tx| {
+                s.show_filler = false;
+                tx.instant();
+            });
+            rt.frame(1.0 / 60.0);
+            let vs = &rt.core().tree.versioned_shape_nodes;
+            assert!(
+                vs.windows(2).all(|w| w[0] < w[1]),
+                "round {round}: versioned_shape_nodes must stay strictly sorted after remap: {vs:?}"
+            );
+        }
+        compacted |= verify_rt.core().tree.slot_cap() < cap_before;
+
+        for step in 1u32..=12 {
+            let tick = round * 100 + step;
+            let px = if step % 6 < 3 { 320.0 } else { 80.0 };
+            for rt in [&mut verify_rt, &mut copy_rt] {
+                rt.state.tick.set(tick);
+                rt.state.rev.bump();
+                rt.pointer_move(px, 80.0);
+                rt.frame(1.0 / 60.0);
+            }
+            for i in usize::from(!lead)..COUNT {
+                assert_eq!(
+                    copy_rt.state.seen[i].get(),
+                    tick,
+                    "round {round} step {step}: bar {i} stayed stale in paint-keep copy mode"
+                );
+            }
+            assert_eq!(verify_rt.paint_keep_mismatches(), 0, "round {round} step {step}");
+            assert_bit_identical(&copy_rt, &verify_rt, &format!("round {round} step {step}"));
+        }
+    }
+    assert!(compacted, "expected removing 800 filler rows to trigger slot compaction");
+}
