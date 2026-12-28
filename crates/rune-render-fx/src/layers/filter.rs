@@ -257,7 +257,7 @@ pub(crate) const fn backend_supports_runtime_wgsl(
 }
 
 #[inline]
-pub(crate) fn can_compile_runtime_wgsl(device: &rune_gpu::Device) -> bool {
+pub fn can_compile_runtime_wgsl(device: &rune_gpu::Device) -> bool {
     let backend = device.adapter_info().backend;
     if backend_supports_runtime_wgsl(backend, false) {
         return true;

@@ -32,19 +32,27 @@ fn render_el_rgba(
     fill: Color,
     el_opacity: f32,
 ) -> Vec<u8> {
+    struct CaseState {
+        chain: RenderEffectChain,
+        box_xywh: [f32; 4],
+        fill: Color,
+        el_opacity: f32,
+        w: f32,
+        h: f32,
+    }
     let (w, h) = (target.width as f32, target.height as f32);
     let mut rt = Runtime::new(
-        chain,
-        move |c, _: &mut Cx<RenderEffectChain>| {
+        CaseState { chain, box_xywh, fill, el_opacity, w, h },
+        |s, _: &mut Cx<CaseState>| {
             let mut node = el()
-                .absolute(box_xywh[0], box_xywh[1])
-                .size(box_xywh[2], box_xywh[3])
-                .fill(fill)
-                .render_effect(c.clone());
-            if el_opacity < 1.0 {
-                node = node.opacity(el_opacity);
+                .absolute(s.box_xywh[0], s.box_xywh[1])
+                .size(s.box_xywh[2], s.box_xywh[3])
+                .fill(s.fill)
+                .render_effect(s.chain.clone());
+            if s.el_opacity < 1.0 {
+                node = node.opacity(s.el_opacity);
             }
-            el().size(w, h).child(node)
+            el().size(s.w, s.h).child(node)
         },
         (w, h),
         Env::new(true, 1.0),
