@@ -16,6 +16,33 @@ const OVERLAP_PENALTY: f32 = 2.0;
 /// Bounded tie-breaker (strictly < 1 pt) preferring closer perpendicular-center alignment at
 /// matching main-axis distance without overriding a nearer aligned row.
 const CENTER_TIE_SCALE: f32 = 1.0;
+/// Upper bound on consecutive non-focusable virtual rows (headers, dividers, disabled rows)
+/// skipped in a single directional step so an all-disabled list never loops unboundedly.
+const MAX_VIRTUAL_SKIP_ROWS: usize = 64;
+
+enum VirtualStep {
+    Found(usize),
+    Exhausted { mutated: bool },
+}
+
+#[inline]
+fn axis_target_shift(x: &crate::runtime::types::AxisScroll) -> f64 {
+    let target = x.target();
+    match x.flow {
+        crate::el::Flow::Ltr => target,
+        crate::el::Flow::Rtl => -target,
+    }
+}
+
+#[inline]
+fn shift_rect(r: [f32; 4], dx: f64, dy: f64) -> [f32; 4] {
+    [
+        (f64::from(r[0]) + dx) as f32,
+        (f64::from(r[1]) + dy) as f32,
+        (f64::from(r[2]) + dx) as f32,
+        (f64::from(r[3]) + dy) as f32,
+    ]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum FocusDir {
@@ -96,14 +123,68 @@ fn project(r: [f32; 4], dir: FocusDir) -> ([f32; 2], [f32; 2]) {
 }
 
 impl RuntimeCore {
-    /// Node `i`'s bounding box `[x0, y0, x1, y1]` in window points for directional navigation:
-    /// drawn bounds (reflecting active scroll offsets and transforms) when available, falling
-    /// back to laid-out target bounds before the first paint.
+    /// Remaining `[dx, dy]` translation (in window points) moving node `i` from its ancestors'
+    /// current scroll offsets to where active scroll glides and wheel eases will come to rest.
+    /// Sticky descendants skip the remaining delta of the nearest enclosing viewport on their
+    /// pinned axis so pinned headers stay anchored while scrolled content settles underneath.
+    fn scroll_rest_delta(&self, i: usize) -> [f64; 2] {
+        if self.scroll.scrolls.is_empty() {
+            return [0.0, 0.0];
+        }
+        let has_sticky = self.tree.has_sticky();
+        let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
+        let (mut sticky_x, mut sticky_y) = (false, false);
+        let mut node = self.tree.node(i);
+        if has_sticky && let Some(st) = node.sticky.as_ref() {
+            sticky_x = st.horizontal().is_some();
+            sticky_y = st.vertical().is_some();
+        }
+        let mut up = node.parent().filter(|_| node.above.is_none());
+        while let Some(p) = up {
+            let pn = self.tree.node(p);
+            if pn.scroll.is_some() && let Some(st) = self.scroll.scrolls.get(&pn.id) {
+                if pn.scroll_axes.x() {
+                    if sticky_x {
+                        sticky_x = false;
+                    } else {
+                        let rem_x = axis_target_shift(&st.x) - st.x.shift();
+                        if rem_x.is_finite() {
+                            dx -= rem_x;
+                        }
+                    }
+                }
+                if pn.scroll_axes.y() {
+                    if sticky_y {
+                        sticky_y = false;
+                    } else {
+                        let rem_y = st.target_y() - st.offset;
+                        if rem_y.is_finite() {
+                            dy -= rem_y;
+                        }
+                    }
+                }
+            }
+            if has_sticky && let Some(st) = pn.sticky.as_ref() {
+                sticky_x |= st.horizontal().is_some();
+                sticky_y |= st.vertical().is_some();
+            }
+            node = pn;
+            up = node.parent().filter(|_| node.above.is_none());
+        }
+        [dx, dy]
+    }
+
+    /// Node `i`'s bounding box `[x0, y0, x1, y1]` in window points for directional navigation,
+    /// projected to where active ancestor scroll glides will come to rest: drawn bounds (reflecting
+    /// transforms and current scroll offsets) when available, falling back to laid-out target
+    /// bounds before the first paint or when offscreen.
     fn directional_box(&self, i: usize) -> Option<[f32; 4]> {
         if self.tree.built && self.paint.drawn.len() == self.tree.slot_cap() {
             let d = self.paint.drawn[i];
             if d[2] > 0.0 && d[3] > 0.0 {
-                return Some(self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]));
+                let r = self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+                let [rx, ry] = self.scroll_rest_delta(i);
+                return Some(shift_rect(r, rx, ry));
             }
             if !self.paint.seen().get(i).copied().unwrap_or(true)
                 && self.paint.inh_scratch.get(i).is_some_and(|inh| inh.anchor_hidden())
@@ -116,12 +197,202 @@ impl RuntimeCore {
             return None;
         }
         let [sx, sy] = crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
-        Some([
-            (f64::from(t[0]) + sx) as f32,
-            (f64::from(t[1]) + sy) as f32,
-            (f64::from(t[2]) + sx) as f32,
-            (f64::from(t[3]) + sy) as f32,
-        ])
+        let [rx, ry] = self.scroll_rest_delta(i);
+        Some(shift_rect(t, sx + rx, sy + ry))
+    }
+
+    /// Logical step (`+1` or `-1`) along a 1D virtual list (`virtual_rows` / `virtual_cols`) when
+    /// `dir` matches its axis, or `None` for the cross axis and 2D grids.
+    fn directional_virtual_scan_dir(
+        &self,
+        vl: usize,
+        v: &crate::el::virtual_list::VirtualList,
+        dir: FocusDir,
+    ) -> Option<isize> {
+        if v.is_grid() {
+            return None;
+        }
+        if v.horizontal {
+            let rtl = self.tree.node(vl).flow() == crate::el::Flow::Rtl;
+            match dir {
+                FocusDir::Right => Some(if rtl { -1 } else { 1 }),
+                FocusDir::Left => Some(if rtl { 1 } else { -1 }),
+                FocusDir::Up | FocusDir::Down => None,
+            }
+        } else {
+            match dir {
+                FocusDir::Down => Some(1),
+                FocusDir::Up => Some(-1),
+                FocusDir::Left | FocusDir::Right => None,
+            }
+        }
+    }
+
+    /// Logical item index in `v` whose direct row child of `vl` contains `node_idx`, stopping at
+    /// `El::above` boundaries so lifted overlays do not step the list behind them.
+    fn directional_virtual_row(
+        &self,
+        vl: usize,
+        v: &crate::el::virtual_list::VirtualList,
+        node_idx: usize,
+    ) -> Option<usize> {
+        let mut cur = node_idx;
+        loop {
+            let n = self.tree.node(cur);
+            if n.above.is_some() {
+                return None;
+            }
+            let p = n.parent()?;
+            if p == vl {
+                let key = n.key.as_deref()?;
+                return v.index_of(key);
+            }
+            cur = p;
+        }
+    }
+
+    /// Best reachable focusable node inside mounted virtual row `anchor`, preferring alignment
+    /// with `origin_cross` (and the edge nearest the origin along `dir`).
+    fn best_focusable_in_row(
+        &self,
+        anchor: usize,
+        dir: FocusDir,
+        origin_cross: Option<[f32; 2]>,
+    ) -> Option<usize> {
+        let anchor_present = self.tree.is_present(anchor);
+        let mut best: Option<(usize, (f32, f32, f32))> = None;
+        let mut fallback: Option<usize> = None;
+        let mut cur = self.tree.walk_preorder_skip(anchor);
+        while let Some(j) = cur.next() {
+            if anchor_present && self.tree.is_exiting(j) {
+                cur.skip_subtree(j);
+                continue;
+            }
+            if !self.can_focus(j) {
+                continue;
+            }
+            let Some(cand_box) = self.directional_box(j) else { continue };
+            let Some([oc0, oc1]) = origin_cross else {
+                if dir.is_forward() {
+                    return Some(j);
+                }
+                fallback = Some(j);
+                continue;
+            };
+            let ([cm0, cm1], [cc0, cc1]) = project(cand_box, dir);
+            if !(cm1 > cm0 && cc1 > cc0) {
+                continue;
+            }
+            let cross_gap = if cc1 < oc0 { oc0 - cc1 } else if cc0 > oc1 { cc0 - oc1 } else { 0.0 };
+            let cross_center = (0.5 * (cc0 + cc1) - 0.5 * (oc0 + oc1)).abs();
+            let key = (cross_gap, cm0, cross_center);
+            let better = match best {
+                None => true,
+                Some((_, b)) => {
+                    key.0
+                        .total_cmp(&b.0)
+                        .then_with(|| key.1.total_cmp(&b.1))
+                        .then_with(|| key.2.total_cmp(&b.2))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if better {
+                best = Some((j, key));
+            }
+        }
+        best.map(|(j, _)| j).or(fallback)
+    }
+
+    /// Steps from `focused` along `dir` inside enclosing virtual list `list_path`, mounting and
+    /// revealing the next unmounted row before callers consider candidates outside the list.
+    fn step_virtual_directional(
+        &mut self,
+        app: &mut dyn AppDriver,
+        list_path: &str,
+        focused: usize,
+        dir: FocusDir,
+        origin_cross: Option<[f32; 2]>,
+    ) -> VirtualStep {
+        let Some(vl) = self.live(list_path) else {
+            return VirtualStep::Exhausted { mutated: false };
+        };
+        let Some((scan_dir, cur_row, len)) = self.commit.virtuals.get(list_path).and_then(|v| {
+            let scan_dir = self.directional_virtual_scan_dir(vl, v, dir)?;
+            let cur_row = self.directional_virtual_row(vl, v, focused)?;
+            Some((scan_dir, cur_row, v.logical_item_count()))
+        }) else {
+            return VirtualStep::Exhausted { mutated: false };
+        };
+        if let Some(found) = self.directional_candidate(vl, focused, dir) {
+            let has_unmounted_gap = self.commit.virtuals.get(list_path).is_some_and(|v| {
+                self.directional_virtual_row(vl, v, found).is_some_and(|found_row| {
+                    let (lo, hi) = if cur_row < found_row {
+                        (cur_row + 1, found_row)
+                    } else {
+                        (found_row + 1, cur_row)
+                    };
+                    (lo..hi).any(|idx| !v.is_mounted(idx))
+                })
+            });
+            if !has_unmounted_gap {
+                return VirtualStep::Found(found);
+            }
+        }
+        let advance = |idx: usize, total: usize| -> Option<usize> {
+            if scan_dir > 0 {
+                (idx + 1 < total).then_some(idx + 1)
+            } else {
+                idx.checked_sub(1)
+            }
+        };
+        let Some(mut cur) = advance(cur_row, len) else {
+            return VirtualStep::Exhausted { mutated: false };
+        };
+        let mut mutated = false;
+        for _ in 0..MAX_VIRTUAL_SKIP_ROWS {
+            if self
+                .commit
+                .virtuals
+                .get(list_path)
+                .is_some_and(|v| v.has_unhydrated_prefix() && cur >= v.keys.len())
+            {
+                self.hydrate_virtual_prefix_to(app, list_path, cur.saturating_add(1));
+                mutated = true;
+            }
+            let Some((total, row_key, mounted)) = self.commit.virtuals.get(list_path).and_then(|v| {
+                let key = v.keys.get(cur)?.as_str().to_owned();
+                Some((v.logical_item_count(), key, v.is_mounted(cur)))
+            }) else {
+                break;
+            };
+            let row_path = crate::runtime::commit::path::node_path(list_path, Some(&row_key), 0);
+            if !mounted {
+                mutated = true;
+                self.reveal_row_resolved(
+                    app,
+                    &crate::runtime::ScrollReveal::for_focus(None, row_path.clone()),
+                    true,
+                    &[],
+                    Some((list_path, &row_key)),
+                );
+                if !self.commit.virtuals.get(list_path).is_some_and(|v| {
+                    v.index_of(&row_key).is_some_and(|idx| v.is_mounted(idx))
+                }) {
+                    self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+                }
+            }
+            let Some(anchor) = self.live(&row_path) else {
+                break;
+            };
+            if let Some(target) = self.best_focusable_in_row(anchor, dir, origin_cross) {
+                return VirtualStep::Found(target);
+            }
+            let Some(next) = advance(cur, total) else {
+                break;
+            };
+            cur = next;
+        }
+        VirtualStep::Exhausted { mutated }
     }
 
     /// Best reachable focusable descendant of `scope` in `dir` from `origin`.
@@ -229,26 +500,68 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
+        let mut focused = focused;
+        let mut layer_scope = layer_scope;
+        let has_virtuals = !self.commit.virtuals.is_empty();
+        let mut pending_vls: Vec<String> = Vec::new();
+        let mut origin_cross: Option<Option<[f32; 2]>> = None;
         let mut target = None;
         let mut anc = self.tree.node(focused).parent();
-        while let Some(scope) = anc {
+        while let Some(mut scope) = anc {
             if !self.allowed(scope)
                 || self.subtree_exiting(scope)
                 || layer_scope.is_some_and(|l| !self.node_inside_layer(scope, l))
             {
                 break;
             }
-            if self.tree.node(scope).focus.directional
-                && let Some(found) = self.directional_candidate(scope, focused, dir).or_else(|| {
+            if has_virtuals && self.tree.node(scope).virtual_list() {
+                let path = self.tree.node(scope).path.as_str();
+                if self
+                    .commit
+                    .virtuals
+                    .get(path)
+                    .is_some_and(|v| self.directional_virtual_scan_dir(scope, v, dir).is_some())
+                {
+                    pending_vls.push(path.to_owned());
+                }
+            }
+            if self.tree.node(scope).focus.directional {
+                if !pending_vls.is_empty() {
+                    let cross = *origin_cross
+                        .get_or_insert_with(|| self.directional_box(focused).map(|b| project(b, dir).1));
+                    let focused_path = self.tree.node(focused).path.to_string();
+                    let scope_path = self.tree.node(scope).path.to_string();
+                    let layer_path = layer_scope.map(|l| self.tree.node(l).path.to_string());
+                    for list_path in pending_vls.drain(..) {
+                        match self.step_virtual_directional(app, &list_path, focused, dir, cross) {
+                            VirtualStep::Found(found) => {
+                                self.focus_and_reveal_links(app, found, !dir.is_forward(), tx);
+                                return true;
+                            }
+                            VirtualStep::Exhausted { mutated: true } => {
+                                let Some(nf) = self.live(&focused_path) else { return false };
+                                let Some(ns) = self.live(&scope_path) else { return false };
+                                if let Some(lp) = layer_path.as_deref() {
+                                    let Some(nl) = self.live(lp) else { return false };
+                                    layer_scope = Some(nl);
+                                }
+                                focused = nf;
+                                scope = ns;
+                            }
+                            VirtualStep::Exhausted { mutated: false } => {}
+                        }
+                    }
+                }
+                if let Some(found) = self.directional_candidate(scope, focused, dir).or_else(|| {
                     self.tree.node(scope)
                         .focus_extra()
                         .is_some_and(|f| f.directional_wrap)
                         .then(|| self.directional_wrap_candidate(scope, focused, dir))
                         .flatten()
-                })
-            {
-                target = Some(found);
-                break;
+                }) {
+                    target = Some(found);
+                    break;
+                }
             }
             if self.is_active_modal(scope) {
                 break;

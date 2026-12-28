@@ -692,3 +692,245 @@ fn directional_focus_wrap_wraps_at_edges_when_enabled() {
     press(&mut rt, Key::Down);
     assert_eq!(focused_key(&rt).as_deref(), Some("b"));
 }
+
+#[test]
+fn mid_glide_horizontal_shelf_uses_rest_position_for_vertical_move() {
+    struct State;
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        let shelf = |key: &'static str, prefix: &'static str| {
+            row()
+                .key(key)
+                .size(360.0, 48.0)
+                .gap(20.0)
+                .scroll_x()
+                .children((0..6).map(move |i| btn::<State>(&format!("{prefix}{i}"))))
+        };
+        col()
+            .size(360.0, 140.0)
+            .gap(12.0)
+            .directional_focus()
+            .child(shelf("top", "t"))
+            .child(shelf("bot", "b"))
+    }
+
+    let mut rt = Runtime::new(State, view, (400.0, 180.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("t2", true));
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("t2"));
+
+    // Glide the top shelf so t2 (layout x = 240..340) is heading to x = 0..100, directly above b0.
+    rt.update(|_, tx| tx.scroll_to("top", 240.0, 0.0));
+    rt.frame(0.016);
+    let top_id = rt.tree.node(rt.tree.find_slot(|n| n.named("top")).expect("top shelf")).id;
+    let st = rt.scroll.scrolls.get(&top_id).expect("top scroll");
+    assert!(st.x.offset < 120.0, "expected top shelf still mid-glide, got offset {}", st.x.offset);
+    assert!((st.x.target() - 240.0).abs() < 1.0, "expected glide target 240, got {}", st.x.target());
+
+    // Pressing Down mid-glide must aim from t2's resting position (above b0), not its drawn one.
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("b0"));
+}
+
+#[test]
+fn mid_glide_vertical_page_under_pinned_top_bar_picks_row_above() {
+    struct State;
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(240.0, 240.0)
+            .directional_focus()
+            .child(btn::<State>("top-bar").size(200.0, 40.0))
+            .child(
+                col()
+                    .key("page")
+                    .size(240.0, 200.0)
+                    .gap(60.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..6).map(|i| btn::<State>(&format!("r{i}")).size(200.0, 40.0))),
+            )
+    }
+
+    let mut rt = Runtime::new(State, view, (260.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    // At y = 180, r1 (100..140) is drawn at window y = -40..0 (above top-bar 0..40) and
+    // r2 (200..240) is drawn at window y = 60..100.
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("page", 0.0, 180.0);
+        tx.focus("r2", true);
+    });
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("r2"));
+
+    // Glide up to y = 80 so r1 rests at window y = 60..100, between top-bar (0..40) and r2 (160..200).
+    rt.update(|_, tx| tx.scroll_to("page", 0.0, 80.0));
+    rt.frame(0.016);
+    let page_id = rt.tree.node(rt.tree.find_slot(|n| n.named("page")).expect("page")).id;
+    let st = rt.scroll.scrolls.get(&page_id).expect("page scroll");
+    assert!(st.offset > 140.0, "expected page still mid-glide, got offset {}", st.offset);
+    assert!((st.target_y() - 80.0).abs() < 1.0, "expected glide target 80, got {}", st.target_y());
+
+    press(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt).as_deref(), Some("r1"));
+}
+
+#[test]
+fn virtual_rows_mounts_unmounted_neighbors_before_leaving_list() {
+    use std::borrow::Cow;
+    struct State;
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(240.0, 180.0)
+            .directional_focus()
+            .child(btn::<State>("top-bar").size(200.0, 32.0))
+            .child(
+                col()
+                    .key("vp")
+                    .size(240.0, 80.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("list")
+                            .w_full()
+                            .virtual_overscan(0.0, 0.0)
+                            .virtual_rows(
+                                30,
+                                40.0,
+                                |_: &State, i| Cow::Owned(format!("row-{i}")),
+                                |_: &State, i| {
+                                    if i == 3 {
+                                        // Non-focusable section header must be skipped cleanly.
+                                        el().w_full().h(40.0)
+                                    } else {
+                                        el().w_full().h(40.0).role("button").focusable(true)
+                                    }
+                                },
+                            ),
+                    ),
+            )
+            .child(btn::<State>("footer").size(200.0, 32.0))
+    }
+
+    let mut rt = Runtime::new(State, view, (260.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("row-0", true));
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row-0"));
+
+    // Rapid Down burst outruns the 2-row mounted window (and skips non-focusable row-3)
+    // without escaping to the footer button.
+    for _ in 0..5 {
+        rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
+    }
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row-6"));
+
+    // Rapid Up burst climbs back across unmounted rows without escaping to top-bar.
+    for _ in 0..5 {
+        rt.key(KeyEvent { key: Key::Up, mods: Mods::default() });
+    }
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row-0"));
+
+    // Once at the real first row, Up leaves the list to the top bar.
+    press(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt).as_deref(), Some("top-bar"));
+}
+
+#[test]
+fn virtual_cols_mounts_unmounted_neighbors_before_leaving_shelf() {
+    use std::borrow::Cow;
+    struct State;
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        row()
+            .size(360.0, 80.0)
+            .directional_focus()
+            .child(btn::<State>("left-btn").size(60.0, 40.0))
+            .child(
+                row()
+                    .key("strip")
+                    .size(200.0, 60.0)
+                    .scroll_x()
+                    .child(
+                        row()
+                            .key("cols")
+                            .h_full()
+                            .virtual_overscan(0.0, 0.0)
+                            .virtual_cols(
+                                20,
+                                100.0,
+                                |_: &State, i| Cow::Owned(format!("c{i}")),
+                                |_: &State, _| el().size(100.0, 40.0).role("button").focusable(true),
+                            ),
+                    ),
+            )
+            .child(btn::<State>("right-btn").size(60.0, 40.0))
+    }
+
+    let mut rt = Runtime::new(State, view, (400.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("c0", true));
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("c0"));
+
+    // Rapid Right burst mounts and focuses unmounted columns instead of leaving to right-btn.
+    for _ in 0..5 {
+        rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    }
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("c5"));
+
+    // Rapid Left burst returns to c0, and one more Left leaves to left-btn.
+    for _ in 0..5 {
+        rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
+    }
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("c0"));
+
+    press(&mut rt, Key::Left);
+    assert_eq!(focused_key(&rt).as_deref(), Some("left-btn"));
+}
+
+#[test]
+fn virtual_rows_mounted_shelf_preserves_cross_axis_alignment() {
+    use std::borrow::Cow;
+    struct State;
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col()
+            .size(360.0, 80.0)
+            .directional_focus()
+            .child(
+                col()
+                    .key("vp")
+                    .size(360.0, 40.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("shelves")
+                            .w_full()
+                            .virtual_overscan(0.0, 0.0)
+                            .virtual_rows(
+                                10,
+                                40.0,
+                                |_: &State, r| Cow::Owned(format!("shelf-{r}")),
+                                |_: &State, r| {
+                                    row()
+                                        .w_full()
+                                        .h(40.0)
+                                        .gap(20.0)
+                                        .children((0..3).map(move |c| btn::<State>(&format!("s{r}-c{c}"))))
+                                },
+                            ),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(State, view, (400.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    rt.update(|_, tx| tx.focus("s0-c1", true));
+    rt.frame(0.016);
+    assert_eq!(focused_key(&rt).as_deref(), Some("s0-c1"));
+
+    // Stepping Down into unmounted shelf-1 lands on the aligned middle card s1-c1.
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("s1-c1"));
+}
