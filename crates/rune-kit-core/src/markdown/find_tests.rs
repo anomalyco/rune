@@ -242,19 +242,176 @@ fn rendered_place_block_sources_and_text_at_resolve_structure_and_offsets() {
     let (ci2, cr_exp) = r.text_at("doc", &make_piece("doc/b6/scroll/#0", 4..5, 5)).unwrap();
     assert_eq!((ci2, &texts[ci2][cr_exp]), (10, "x"));
 
-    // Custom block_keys (including a slash) and inline-code padding.
+    // Custom block_keys (including a slash) and inline-code padding (including outer isolate marks).
     let code_src = "See `ab` after\n\nSecond\n";
     let second_at = code_src.find("Second").unwrap();
     let md = Markdown::new(code_src).block_keys([(second_at, "sec/two")]);
     let rc = md.rendered();
-    let ((blocks, _, _, _, _), _) = doc_cached_for_render(code_src, Dialect::new(), None, false);
-    let Block::Para(inl) = &blocks[0] else { panic!("expected para") };
-    let after_pos = inl.text.find("after").unwrap();
-    let (ti, tr) = rc.text_at("md", &make_piece("md/b0", after_pos..after_pos + 5, inl.text.len())).unwrap();
+    let (root, drawn_elems) = render_selectable_markdown(code_src);
+    let (b0_path, b0_text) = drawn_elems.iter().find(|(_, t)| t.contains("after")).unwrap();
+    let after_pos = b0_text.find("after").unwrap();
+    let (ti, tr) = rc.text_at(&root, &make_piece(b0_path, after_pos..after_pos + 5, b0_text.len())).unwrap();
     let vis0 = rc.texts().nth(ti).unwrap();
     assert_eq!(&vis0[tr.clone()], "after");
     let sr = rc.source_ranges(code_src, ti, tr);
     assert_eq!(sr.len(), 1);
     assert_eq!(&code_src[sr[0].clone()], "after");
     assert_eq!(rc.text_at("md", &make_piece("md/sec/two", 0..6, 6)), Some((1, 0..6)));
+}
+
+fn render_selectable_markdown(src: &'static str) -> (String, Vec<(String, String)>) {
+    use rune::{Cx, El, Env, Runtime, col};
+    let mut rt = Runtime::new(
+        src,
+        |s: &&'static str, _: &mut Cx<&'static str>| -> El {
+            col()
+                .size(600.0, 800.0)
+                .child(Markdown::new(*s).selectable(true).build(&crate::Kit::neutral(true)).key("md"))
+        },
+        (600.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let root = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("md"))
+        .expect("markdown root")
+        .path
+        .clone();
+    let texts = elements
+        .into_iter()
+        .filter_map(|e| Some((e.path, e.text?)))
+        .collect();
+    (root, texts)
+}
+
+#[test]
+fn text_at_accounts_for_outer_bidi_isolate_marks() {
+    use rune::{Cx, El, Env, Runtime, col};
+
+    let src: &'static str = concat!(
+        "שלום `alpha` עולם `beta` סוף\n\n",
+        "LTR `first` mid `second` and [`linked`](https://example.com) tail\n\n",
+        "פתח https://example.com/a/b וגם src/lib.rs עם --flag כאן\n\n",
+        "## כותרת `head_code` המשך\n\n",
+        "- פריט `item_code` אחרי\n\n",
+        "> ציטוט `quote_code` אחרי\n\n",
+        "| ראש `th_code` | עמודה |\n| --- | --- |\n| תא `td_code` ו־src/a.rs | ערך |\n\n",
+        "--only-flag\n",
+    );
+
+    let mut rt = Runtime::new(
+        src,
+        |s: &&'static str, _: &mut Cx<&'static str>| -> El {
+            col()
+                .size(600.0, 800.0)
+                .child(Markdown::new(*s).selectable(true).build(&crate::Kit::neutral(true)).key("md"))
+        },
+        (600.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let root = elements.iter().find(|e| e.key.as_deref() == Some("md")).unwrap().path.clone();
+    let rendered = Markdown::new(src).selectable(true).rendered();
+    let vis_texts: Vec<&str> = rendered.texts().collect();
+
+    // Every selected token across RTL/LTR/neutral blocks, inline code, URLs, paths, flags,
+    // headings, list items, block quotes, and table cells maps back to its exact text and source.
+    for needle in [
+        "שלום",
+        "alpha",
+        "עולם",
+        "beta",
+        "סוף",
+        "first",
+        "mid",
+        "second",
+        "linked",
+        "tail",
+        "https://example.com/a/b",
+        "src/lib.rs",
+        "--flag",
+        "כאן",
+        "head_code",
+        "המשך",
+        "item_code",
+        "quote_code",
+        "th_code",
+        "td_code",
+        "src/a.rs",
+        "--only-flag",
+    ] {
+        let (path, at) = elements
+            .iter()
+            .find_map(|e| Some((e.path.clone(), e.text.as_deref()?.find(needle)?)))
+            .unwrap_or_else(|| panic!("missing drawn element for {needle:?}"));
+        let len = needle.len();
+        rt.update(move |_, tx| tx.select_text(path, at..at + len));
+        rt.frame(1.0 / 60.0);
+        let sel = rt.selection().unwrap_or_else(|| panic!("no selection for {needle:?}"));
+        let piece = sel.texts().iter().find(|p| p.is_selected()).unwrap();
+        assert_eq!(piece.text(), needle);
+        let (idx, range) = rendered
+            .text_at(&root, piece)
+            .unwrap_or_else(|| panic!("text_at returned None for {needle:?}"));
+        assert_eq!(&vis_texts[idx][range.clone()], needle, "visible mismatch for {needle:?}");
+        let written: Vec<&str> = rendered
+            .source_ranges(src, idx, range)
+            .into_iter()
+            .map(|r| &src[r])
+            .collect();
+        assert_eq!(written, [needle], "source mismatch for {needle:?}");
+    }
+
+    // Also verify the trailing word after `item_code` and `quote_code` in list item and quote.
+    for (marker, trailing) in [("item_code", "אחרי"), ("quote_code", "אחרי")] {
+        let (path, drawn) = elements
+            .iter()
+            .find_map(|e| {
+                let t = e.text.as_deref()?;
+                t.contains(marker).then(|| (e.path.clone(), t.to_owned()))
+            })
+            .unwrap();
+        let at = drawn.find(trailing).unwrap();
+        let (idx, range) = rendered
+            .text_at(&root, &make_piece(&path, at..at + trailing.len(), drawn.len()))
+            .unwrap();
+        assert_eq!(&vis_texts[idx][range], trailing);
+    }
+
+    // Selections starting or ending on outer isolate marks snap to the nearest edge of the words.
+    let (p_path, p_text) = elements
+        .iter()
+        .find_map(|e| {
+            let t = e.text.as_deref()?;
+            t.contains("src/lib.rs").then(|| (e.path.clone(), t.to_owned()))
+        })
+        .unwrap();
+    let path_at = p_text.find("src/lib.rs").unwrap();
+    let path_end = path_at + "src/lib.rs".len();
+    assert_eq!(&p_text[path_at - 3..path_at], "\u{2066}");
+    assert_eq!(&p_text[path_end..path_end + 3], "\u{2069}");
+    let (idx, exact) = rendered
+        .text_at(&root, &make_piece(&p_path, path_at..path_end, p_text.len()))
+        .unwrap();
+    // Including opening LRI, closing PDI, or both yields the exact same visible range.
+    for r in [
+        path_at - 3..path_end,
+        path_at..path_end + 3,
+        path_at - 3..path_end + 3,
+        path_at - 1..path_end + 2,
+    ] {
+        assert_eq!(rendered.text_at(&root, &make_piece(&p_path, r, p_text.len())), Some((idx, exact.clone())));
+    }
+    // Selecting only an opening or closing isolate mark collapses to that word edge.
+    assert_eq!(
+        rendered.text_at(&root, &make_piece(&p_path, path_at - 3..path_at, p_text.len())),
+        Some((idx, exact.start..exact.start))
+    );
+    assert_eq!(
+        rendered.text_at(&root, &make_piece(&p_path, path_end..path_end + 3, p_text.len())),
+        Some((idx, exact.end..exact.end))
+    );
 }
