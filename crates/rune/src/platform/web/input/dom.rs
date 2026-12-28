@@ -579,6 +579,12 @@ impl Running {
             Some("languages") => if !pe::apply_languages(self.app.rt_mut(), event) { return false; },
             Some("clock_change") => if !self.app.apply_clock_change(event) { return false; },
             Some("hour_cycle") => if !pe::apply_hour_cycle(self.app.rt_mut(), event) { return false; },
+            Some("caret_blink") => {
+                let mut changed = pe::apply_caret_blink(self.app.rt_mut(), event);
+                let timing = self.app.rt().host.system_caret_blink;
+                self.in_canvas.manager.for_each_rt_mut(|c| changed |= c.set_system_caret_blink(timing));
+                if !changed { return false; }
+            }
             // The primary pointer can or can't hover (a mouse or a touch screen), read by views
             // through `Cx::hover_none`.
             Some("primary_pointer") => if !self.apply_primary_pointer(event) { return false; },

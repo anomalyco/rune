@@ -79,6 +79,8 @@ use crate::{App, Env, Waker};
     rt.core_mut().set_preserve_host_focus(preserve_host_focus);
     rt.core_mut().host.set_color_scheme(color_scheme);
     rt.core_mut().host.confirm_leave.seed(confirm_leave);
+    #[cfg(target_arch = "wasm32")]
+    rt.core_mut().set_system_caret_blink(crate::platform::caret_blink::current());
     // Live values wake on their own lane so a value already drawn in the frame that published
     // it does not trigger Wake::App's invalidate and redundant redraw.
     rt.set_live_waker(live_wake);
@@ -120,6 +122,8 @@ use crate::{App, Env, Waker};
         rt.core_mut().set_preserve_host_focus(preserve_host_focus);
         rt.core_mut().host.set_color_scheme(color_scheme);
         rt.core_mut().host.confirm_leave.seed(confirm_leave);
+        #[cfg(target_arch = "wasm32")]
+        rt.core_mut().set_system_caret_blink(crate::platform::caret_blink::current());
         // Live values wake on their own lane so a value already drawn in the frame that published
         // it does not trigger Wake::App's invalidate and redundant redraw.
         rt.set_live_waker(live_wake);
