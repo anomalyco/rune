@@ -5,7 +5,8 @@
 
 use super::{
     ActionSet, CommandSink, MediaAction, MediaArtwork, MediaCommand, MediaPlayback,
-    MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying, SessionBackend,
+    MediaPlaybackState, MediaRepeatMode, MediaSessionConfig, MediaSessionError, NowPlaying,
+    SessionBackend,
     SkipIntervals, resolve_play_pause, same_track, sanitize_mpris_name,
 };
 use crate::lock::lock;
@@ -27,10 +28,11 @@ const SEEK_SIGNAL_THRESHOLD_SECS: f64 = 0.5;
 pub(super) struct Model {
     identity: String,
     desktop_entry: Option<String>,
-    actions: ActionSet,
+    pub(super) actions: ActionSet,
     metadata: Option<NowPlaying>,
     track_seq: u64,
     pub(super) playback: MediaPlayback,
+    pub(super) repeat_mode: MediaRepeatMode,
     anchor_at: Instant,
 }
 
@@ -44,6 +46,7 @@ impl Model {
             metadata: None,
             track_seq: 0,
             playback: MediaPlayback::stopped(),
+            repeat_mode: MediaRepeatMode::Off,
             anchor_at: rune_core::time::now(),
         }
     }
@@ -152,8 +155,26 @@ fn secs_to_us(secs: f64) -> i64 {
     if us >= i64::MAX as f64 { i64::MAX } else { us.round() as i64 }
 }
 
-struct RootInterface {
-    model: Arc<Mutex<Model>>,
+pub(super) const fn loop_status_str(mode: MediaRepeatMode) -> &'static str {
+    match mode {
+        MediaRepeatMode::Off => "None",
+        MediaRepeatMode::One => "Track",
+        MediaRepeatMode::All => "Playlist",
+    }
+}
+
+pub(super) fn parse_loop_status(value: &str) -> Option<MediaRepeatMode> {
+    match value {
+        "None" => Some(MediaRepeatMode::Off),
+        "Track" => Some(MediaRepeatMode::One),
+        "Playlist" => Some(MediaRepeatMode::All),
+        _ => None,
+    }
+}
+
+pub(super) struct RootInterface {
+    pub(super) model: Arc<Mutex<Model>>,
+    pub(super) sink: CommandSink,
 }
 
 impl Interface for RootInterface {
@@ -175,7 +196,14 @@ impl Interface for RootInterface {
         _args: &mut Decoder<'_>,
     ) -> Result<EncodedBody, MethodError> {
         match member {
-            "Raise" | "Quit" => Ok(EncodedBody::empty()),
+            "Raise" => {
+                self.sink.push(MediaCommand::Raise);
+                Ok(EncodedBody::empty())
+            }
+            "Quit" => {
+                self.sink.push(MediaCommand::Quit);
+                Ok(EncodedBody::empty())
+            }
             _ => Err(MethodError::unknown_method(format!("Unknown method {member}"))),
         }
     }
@@ -185,8 +213,8 @@ impl Interface for RootInterface {
     }
 
     dbus_properties!(self, get: {
-        "CanQuit": "b" => Ok::<_, MethodError>(false),
-        "CanRaise": "b" => Ok::<_, MethodError>(false),
+        "CanQuit": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::Quit)),
+        "CanRaise": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::Raise)),
         "HasTrackList": "b" => Ok::<_, MethodError>(false),
         "Identity": "s" => Ok::<_, MethodError>(lock(&self.model).identity.clone()),
         "DesktopEntry": "s" => lock(&self.model)
@@ -198,9 +226,9 @@ impl Interface for RootInterface {
     });
 }
 
-struct PlayerInterface {
-    model: Arc<Mutex<Model>>,
-    sink: CommandSink,
+pub(super) struct PlayerInterface {
+    pub(super) model: Arc<Mutex<Model>>,
+    pub(super) sink: CommandSink,
 }
 
 impl Interface for PlayerInterface {
@@ -285,25 +313,52 @@ impl Interface for PlayerInterface {
         );
     }
 
-    dbus_properties!(self, get: {
-        "PlaybackStatus": "s" => Ok::<_, MethodError>(lock(&self.model).playback_status().to_owned()),
-        "Rate": "d" => Ok::<_, MethodError>(lock(&self.model).playback.effective_rate()),
-        "Metadata": "a{sv}" => Ok::<_, MethodError>(lock(&self.model).metadata_dict()),
-        "Volume": "d" => Ok::<_, MethodError>(1.0_f64),
-        "Position": "x" => Ok::<_, MethodError>(lock(&self.model).current_position_us()),
-        "MinimumRate": "d" => Ok::<_, MethodError>(0.01_f64),
-        "MaximumRate": "d" => Ok::<_, MethodError>(64.0_f64),
-        "CanGoNext": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::NextTrack)),
-        "CanGoPrevious": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::PreviousTrack)),
-        "CanPlay": "b" => Ok::<_, MethodError>(lock(&self.model).can_play()),
-        "CanPause": "b" => Ok::<_, MethodError>(lock(&self.model).can_pause()),
-        "CanSeek": "b" => Ok::<_, MethodError>(lock(&self.model).can_seek()),
-        "CanControl": "b" => Ok::<_, MethodError>(true),
-    });
+    dbus_properties!(
+        self,
+        get: {
+            "PlaybackStatus": "s" => Ok::<_, MethodError>(lock(&self.model).playback_status().to_owned()),
+            "LoopStatus": "s" => {
+                let m = lock(&self.model);
+                if m.actions.contains(MediaAction::Repeat) {
+                    Ok(loop_status_str(m.repeat_mode).to_owned())
+                } else {
+                    Err(MethodError::unknown_property("LoopStatus"))
+                }
+            },
+            "Rate": "d" => Ok::<_, MethodError>(lock(&self.model).playback.effective_rate()),
+            "Metadata": "a{sv}" => Ok::<_, MethodError>(lock(&self.model).metadata_dict()),
+            "Volume": "d" => Ok::<_, MethodError>(1.0_f64),
+            "Position": "x" => Ok::<_, MethodError>(lock(&self.model).current_position_us()),
+            "MinimumRate": "d" => Ok::<_, MethodError>(0.01_f64),
+            "MaximumRate": "d" => Ok::<_, MethodError>(64.0_f64),
+            "CanGoNext": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::NextTrack)),
+            "CanGoPrevious": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::PreviousTrack)),
+            "CanPlay": "b" => Ok::<_, MethodError>(lock(&self.model).can_play()),
+            "CanPause": "b" => Ok::<_, MethodError>(lock(&self.model).can_pause()),
+            "CanSeek": "b" => Ok::<_, MethodError>(lock(&self.model).can_seek()),
+            "CanControl": "b" => Ok::<_, MethodError>(true),
+        },
+        set: {
+            "LoopStatus": Value::Str(raw) => {
+                if !self.sink.actions().contains(MediaAction::Repeat) {
+                    Err(MethodError::not_supported("LoopStatus is not enabled"))
+                } else if let Some(mode) = parse_loop_status(&raw) {
+                    self.sink.push(MediaCommand::SetRepeatMode(mode));
+                    Ok(())
+                } else {
+                    Err(MethodError::invalid_args(format!("invalid LoopStatus: {raw}")))
+                }
+            },
+        }
+    );
 }
 
 enum WorkerMsg {
-    PropertiesChanged(VarDict),
+    PropertiesChanged {
+        iface: &'static str,
+        changed: VarDict,
+        invalidated: &'static [&'static str],
+    },
     Seeked(i64),
 }
 
@@ -355,6 +410,7 @@ pub(super) fn open(
         metadata: None,
         track_seq: 0,
         playback: MediaPlayback::stopped(),
+        repeat_mode: MediaRepeatMode::Off,
         anchor_at: rune_core::time::now(),
     }));
     let (tx, rx) = wake_channel::<WorkerMsg>()
@@ -375,7 +431,10 @@ pub(super) fn open(
                     return;
                 }
             };
-            conn.serve_at(MPRIS_PATH, RootInterface { model: Arc::clone(&worker_model) });
+            conn.serve_at(
+                MPRIS_PATH,
+                RootInterface { model: Arc::clone(&worker_model), sink: sink.clone() },
+            );
             conn.serve_at(MPRIS_PATH, PlayerInterface { model: worker_model, sink });
             let bus_name = match claim_bus_name(&conn, &app_id) {
                 Ok(name) => name,
@@ -395,12 +454,16 @@ pub(super) fn open(
                 rx.clear_wakeup();
                 loop {
                     match rx.try_recv() {
-                        TryRecv::Item(WorkerMsg::PropertiesChanged(changed)) => {
+                        TryRecv::Item(WorkerMsg::PropertiesChanged {
+                            iface,
+                            changed,
+                            invalidated,
+                        }) => {
                             let _emitted = conn.emit_properties_changed(
                                 MPRIS_PATH,
-                                PLAYER_IFACE,
+                                iface,
                                 changed,
-                                &[],
+                                invalidated,
                             );
                         }
                         TryRecv::Item(WorkerMsg::Seeked(pos_us)) => {
@@ -456,10 +519,11 @@ impl LinuxBackend {
 
 impl SessionBackend for LinuxBackend {
     fn set_actions(&self, actions: ActionSet, _intervals: SkipIntervals) {
-        let changed = {
+        let (player_changed, invalidated, root_changed) = {
             let mut m = lock(&self.model);
+            let prev = m.actions;
             m.actions = actions;
-            VarDict::from([
+            let mut player = VarDict::from([
                 ("CanGoNext".to_owned(), Value::Bool(actions.contains(MediaAction::NextTrack))),
                 (
                     "CanGoPrevious".to_owned(),
@@ -468,9 +532,41 @@ impl SessionBackend for LinuxBackend {
                 ("CanPlay".to_owned(), Value::Bool(m.can_play())),
                 ("CanPause".to_owned(), Value::Bool(m.can_pause())),
                 ("CanSeek".to_owned(), Value::Bool(m.can_seek())),
-            ])
+            ]);
+            let had_repeat = prev.contains(MediaAction::Repeat);
+            let has_repeat = actions.contains(MediaAction::Repeat);
+            let invalidated: &'static [&'static str] = if has_repeat && !had_repeat {
+                player.insert(
+                    "LoopStatus".to_owned(),
+                    Value::Str(loop_status_str(m.repeat_mode).to_owned()),
+                );
+                &[]
+            } else if had_repeat && !has_repeat {
+                &["LoopStatus"]
+            } else {
+                &[]
+            };
+            let mut root = VarDict::new();
+            if prev.contains(MediaAction::Raise) != actions.contains(MediaAction::Raise) {
+                root.insert("CanRaise".to_owned(), Value::Bool(actions.contains(MediaAction::Raise)));
+            }
+            if prev.contains(MediaAction::Quit) != actions.contains(MediaAction::Quit) {
+                root.insert("CanQuit".to_owned(), Value::Bool(actions.contains(MediaAction::Quit)));
+            }
+            (player, invalidated, root)
         };
-        self.send(WorkerMsg::PropertiesChanged(changed));
+        if !root_changed.is_empty() {
+            self.send(WorkerMsg::PropertiesChanged {
+                iface: ROOT_IFACE,
+                changed: root_changed,
+                invalidated: &[],
+            });
+        }
+        self.send(WorkerMsg::PropertiesChanged {
+            iface: PLAYER_IFACE,
+            changed: player_changed,
+            invalidated,
+        });
     }
 
     fn set_now_playing(&self, metadata: Option<&NowPlaying>) {
@@ -479,7 +575,11 @@ impl SessionBackend for LinuxBackend {
             m.set_metadata(metadata);
             VarDict::from([("Metadata".to_owned(), Value::from(m.metadata_dict()))])
         };
-        self.send(WorkerMsg::PropertiesChanged(changed));
+        self.send(WorkerMsg::PropertiesChanged {
+            iface: PLAYER_IFACE,
+            changed,
+            invalidated: &[],
+        });
     }
 
     fn set_playback(&self, playback: MediaPlayback) {
@@ -504,10 +604,37 @@ impl SessionBackend for LinuxBackend {
             (changed, seeked.then(|| secs_to_us(playback.position)))
         };
         if !changed.is_empty() {
-            self.send(WorkerMsg::PropertiesChanged(changed));
+            self.send(WorkerMsg::PropertiesChanged {
+                iface: PLAYER_IFACE,
+                changed,
+                invalidated: &[],
+            });
         }
         if let Some(pos_us) = seeked_us {
             self.send(WorkerMsg::Seeked(pos_us));
+        }
+    }
+
+    fn set_repeat_mode(&self, mode: MediaRepeatMode) {
+        let changed = {
+            let mut m = lock(&self.model);
+            if m.repeat_mode == mode {
+                return;
+            }
+            m.repeat_mode = mode;
+            m.actions.contains(MediaAction::Repeat).then(|| {
+                VarDict::from([(
+                    "LoopStatus".to_owned(),
+                    Value::Str(loop_status_str(mode).to_owned()),
+                )])
+            })
+        };
+        if let Some(changed) = changed {
+            self.send(WorkerMsg::PropertiesChanged {
+                iface: PLAYER_IFACE,
+                changed,
+                invalidated: &[],
+            });
         }
     }
 }

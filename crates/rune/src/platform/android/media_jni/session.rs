@@ -15,7 +15,9 @@ use rune_core::android_ffi::{
 use rune_media_av::session::android_bridge::{
     AndroidMediaSessionFactory, AndroidMediaSessionHandle, install_android_media_session_factory,
 };
-use rune_media_av::{MediaArtwork, MediaCommand, MediaPlayback, MediaPlaybackState, NowPlaying};
+use rune_media_av::{
+    MediaArtwork, MediaCommand, MediaCustomAction, MediaPlayback, MediaPlaybackState, NowPlaying,
+};
 
 use super::super::bridge::{
     self, LocalRef, jni_clear_exception, jni_delete_global_ref, jni_guard, jni_method, method_id,
@@ -39,6 +41,7 @@ const CMD_PREVIOUS: jint = 5;
 const CMD_SEEK_TO: jint = 6;
 const CMD_SKIP_FORWARD: jint = 7;
 const CMD_SKIP_BACKWARD: jint = 8;
+const CMD_CUSTOM: jint = 9;
 
 type CommandCallback = Arc<dyn Fn(MediaCommand) + Send + Sync>;
 
@@ -51,6 +54,7 @@ struct SessionClassCache {
     open: jmethodID,
     update_metadata: jmethodID,
     update_playback: jmethodID,
+    update_custom_actions: jmethodID,
     close: jmethodID,
 }
 
@@ -113,10 +117,17 @@ pub(super) unsafe fn register_media_session_natives(env: *mut JNIEnv) {
             c"(ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JILjava/lang/String;[B)V",
         );
         let update_playback = method_id(env, cls, c"updatePlayback", c"(IJFI)V");
+        let update_custom_actions = method_id(
+            env,
+            cls,
+            c"updateCustomActions",
+            c"([I[Ljava/lang/String;[Ljava/lang/String;[I)V",
+        );
         let close = method_id(env, cls, c"close", c"()V");
         if open.is_null()
             || update_metadata.is_null()
             || update_playback.is_null()
+            || update_custom_actions.is_null()
             || close.is_null()
         {
             return;
@@ -125,8 +136,14 @@ pub(super) unsafe fn register_media_session_natives(env: *mut JNIEnv) {
         if jni_clear_exception(env) || global_cls.is_null() {
             return;
         }
-        let cache =
-            SessionClassCache { cls: global_cls, open, update_metadata, update_playback, close };
+        let cache = SessionClassCache {
+            cls: global_cls,
+            open,
+            update_metadata,
+            update_playback,
+            update_custom_actions,
+            close,
+        };
         if let Err(unused) = SESSION_CLASS.set(cache) {
             jni_delete_global_ref(env, unused.cls);
         }
@@ -157,6 +174,10 @@ unsafe extern "system" fn native_on_command(
             CMD_SEEK_TO if value_ms >= 0 => MediaCommand::SeekTo((value_ms as f64) / 1000.0),
             CMD_SKIP_FORWARD => MediaCommand::SkipForward(None),
             CMD_SKIP_BACKWARD => MediaCommand::SkipBackward(None),
+            CMD_CUSTOM => {
+                let Ok(custom_id) = u32::try_from(value_ms) else { return };
+                MediaCommand::Custom(custom_id)
+            }
             _ => return,
         };
         let cb = callbacks().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
@@ -318,6 +339,30 @@ impl AndroidMediaSessionHandle for JniSessionHandle {
             }
         });
     }
+
+    fn update_custom_actions(&self, actions: &[MediaCustomAction]) {
+        let Some(cache) = SESSION_CLASS.get() else { return };
+        let ids: Vec<jint> = actions.iter().map(|a| a.id as jint).collect();
+        let icon_res: Vec<jint> = actions.iter().map(|a| a.android_icon_res as jint).collect();
+        let _ok = with_jni_env(|env| {
+            // SAFETY: `env` is attached and `self.obj` is a live `RuneMediaSession` global ref.
+            unsafe {
+                let Some(call) = (**env).CallVoidMethodA else { return };
+                let Some(ids_arr) = to_int_array(env, &ids) else { return };
+                let Some(labels_arr) = to_jstring_array(env, actions, |a| &a.label) else { return };
+                let Some(icons_arr) = to_jstring_array(env, actions, |a| &a.icon) else { return };
+                let Some(res_arr) = to_int_array(env, &icon_res) else { return };
+                let args = [
+                    jvalue { l: ids_arr.obj() },
+                    jvalue { l: labels_arr.obj() },
+                    jvalue { l: icons_arr.obj() },
+                    jvalue { l: res_arr.obj() },
+                ];
+                call(env, self.obj, cache.update_custom_actions, args.as_ptr());
+                jni_clear_exception(env);
+            }
+        });
+    }
 }
 
 impl Drop for JniSessionHandle {
@@ -354,6 +399,61 @@ unsafe fn to_byte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
         set_region(env, arr.obj(), 0, len, bytes.as_ptr().cast::<jbyte>());
         if jni_clear_exception(env) {
             return None;
+        }
+        Some(arr)
+    }
+}
+
+/// # Safety
+/// `env` must be a valid attached `JNIEnv*`.
+unsafe fn to_int_array(env: *mut JNIEnv, values: &[jint]) -> Option<LocalRef> {
+    let len = jsize::try_from(values.len()).ok()?;
+    // SAFETY: `env` is attached and `values` has `len` initialized `jint` elements.
+    unsafe {
+        let new_arr = (**env).NewIntArray?;
+        let set_region = (**env).SetIntArrayRegion?;
+        let arr = LocalRef::adopt(env, new_arr(env, len));
+        if jni_clear_exception(env) || arr.obj().is_null() {
+            return None;
+        }
+        if len > 0 {
+            set_region(env, arr.obj(), 0, len, values.as_ptr());
+            if jni_clear_exception(env) {
+                return None;
+            }
+        }
+        Some(arr)
+    }
+}
+
+/// # Safety
+/// `env` must be a valid attached `JNIEnv*`.
+unsafe fn to_jstring_array(
+    env: *mut JNIEnv,
+    actions: &[MediaCustomAction],
+    field: impl Fn(&MediaCustomAction) -> &str,
+) -> Option<LocalRef> {
+    let len = jsize::try_from(actions.len()).ok()?;
+    // SAFETY: `env` is attached; `java/lang/String` is a bootstrap class and every allocated
+    // reference is owned by `LocalRef`.
+    unsafe {
+        let find_class = (**env).FindClass?;
+        let new_array = (**env).NewObjectArray?;
+        let set_elem = (**env).SetObjectArrayElement?;
+        let str_cls = LocalRef::adopt(env, find_class(env, c"java/lang/String".as_ptr()));
+        if jni_clear_exception(env) || str_cls.obj().is_null() {
+            return None;
+        }
+        let arr = LocalRef::adopt(env, new_array(env, len, str_cls.obj(), ptr::null_mut()));
+        if jni_clear_exception(env) || arr.obj().is_null() {
+            return None;
+        }
+        for (idx, action) in actions.iter().enumerate() {
+            let jstr = to_jstring_ref(env, field(action))?;
+            set_elem(env, arr.obj(), idx as jsize, jstr.obj());
+            if jni_clear_exception(env) {
+                return None;
+            }
         }
         Some(arr)
     }

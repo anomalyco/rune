@@ -6,6 +6,8 @@ struct Recorded {
     actions: Vec<(ActionSet, SkipIntervals)>,
     metadata: Vec<Option<NowPlaying>>,
     playback: Vec<MediaPlayback>,
+    repeat_modes: Vec<MediaRepeatMode>,
+    custom_actions: Vec<Vec<MediaCustomAction>>,
 }
 
 struct MockBackend {
@@ -23,6 +25,14 @@ impl SessionBackend for MockBackend {
 
     fn set_playback(&self, playback: MediaPlayback) {
         lock(&self.recorded).playback.push(playback);
+    }
+
+    fn set_repeat_mode(&self, mode: MediaRepeatMode) {
+        lock(&self.recorded).repeat_modes.push(mode);
+    }
+
+    fn set_custom_actions(&self, actions: &[MediaCustomAction]) {
+        lock(&self.recorded).custom_actions.push(actions.to_vec());
     }
 }
 
@@ -165,6 +175,10 @@ fn command_apply_handles_single_track_and_defers_queue_commands() {
     assert!(MediaCommand::Stop.apply(&player));
     assert!(!MediaCommand::NextTrack.apply(&player));
     assert!(!MediaCommand::PreviousTrack.apply(&player));
+    assert!(!MediaCommand::SetRepeatMode(MediaRepeatMode::One).apply(&player));
+    assert!(!MediaCommand::Raise.apply(&player));
+    assert!(!MediaCommand::Quit.apply(&player));
+    assert!(!MediaCommand::Custom(7).apply(&player));
 }
 
 #[test]
@@ -276,6 +290,154 @@ fn same_track_keeps_identity_across_duration_and_artwork_updates() {
     assert_eq!(raw.sanitized().track_id, None);
 }
 
+#[test]
+fn repeat_mode_and_raise_quit_are_gated_and_deduplicated() {
+    let (session, sink, recorded) = mock_session();
+    assert_eq!(session.repeat_mode(), MediaRepeatMode::Off);
+
+    // Setting the default mode is a no-op; changes propagate and deduplicate.
+    session.set_repeat_mode(MediaRepeatMode::Off);
+    session.set_repeat_mode(MediaRepeatMode::One);
+    session.set_repeat_mode(MediaRepeatMode::One);
+    session.set_repeat_mode(MediaRepeatMode::All);
+    assert_eq!(session.repeat_mode(), MediaRepeatMode::All);
+    assert_eq!(
+        lock(&recorded).repeat_modes,
+        vec![MediaRepeatMode::One, MediaRepeatMode::All]
+    );
+
+    // Commands are dropped until their actions are enabled.
+    sink.push(MediaCommand::SetRepeatMode(MediaRepeatMode::One));
+    sink.push(MediaCommand::Raise);
+    sink.push(MediaCommand::Quit);
+    assert!(session.drain_commands().is_empty());
+
+    session.set_actions(&[MediaAction::Repeat, MediaAction::Raise, MediaAction::Quit]);
+    sink.push(MediaCommand::SetRepeatMode(MediaRepeatMode::One));
+    sink.push(MediaCommand::Raise);
+    sink.push(MediaCommand::Quit);
+    assert_eq!(
+        session.drain_commands(),
+        vec![
+            MediaCommand::SetRepeatMode(MediaRepeatMode::One),
+            MediaCommand::Raise,
+            MediaCommand::Quit,
+        ]
+    );
+
+    // `clear()` preserves session-level repeat mode.
+    session.clear();
+    assert_eq!(session.repeat_mode(), MediaRepeatMode::All);
+}
+
+#[test]
+fn custom_actions_sanitize_deduplicate_cap_and_gate_commands() {
+    let (session, sink, recorded) = mock_session();
+    assert!(session.custom_actions().is_empty());
+
+    // Unregistered custom commands are dropped even if `MediaAction::Custom` is listed.
+    session.set_actions(&[MediaAction::Custom]);
+    sink.push(MediaCommand::Custom(1));
+    assert!(session.drain_commands().is_empty());
+
+    // Empty labels, missing icons, and duplicate IDs are filtered out.
+    session.set_actions(&[]);
+    let repeat = MediaCustomAction::new(1, "Repeat", "ic_repeat_one");
+    let like = MediaCustomAction::with_android_icon_res(u32::MAX, "Like", 0x7f08_0001);
+    session.set_custom_actions(&[
+        MediaCustomAction::new(10, "", "ic_empty"),
+        MediaCustomAction::new(11, "No icon", ""),
+        MediaCustomAction::with_android_icon_res(12, "Zero res", 0),
+        repeat.clone(),
+        MediaCustomAction::new(1, "Duplicate", "ic_other"),
+        like.clone(),
+    ]);
+    // Duplicate call is deduplicated.
+    session.set_custom_actions(&[repeat.clone(), like.clone()]);
+
+    assert_eq!(session.custom_actions(), vec![repeat.clone(), like.clone()]);
+    assert_eq!(lock(&recorded).custom_actions.len(), 1);
+
+    // Registered custom IDs arrive without needing `MediaAction::Custom` in `set_actions`.
+    sink.push(MediaCommand::Custom(1));
+    sink.push(MediaCommand::Custom(u32::MAX));
+    sink.push(MediaCommand::Custom(99));
+    assert_eq!(
+        session.drain_commands(),
+        vec![MediaCommand::Custom(1), MediaCommand::Custom(u32::MAX)]
+    );
+    assert_eq!(MediaCommand::Custom(1).action(), MediaAction::Custom);
+
+    // Clearing stops delivering previously registered IDs.
+    session.set_custom_actions(&[]);
+    sink.push(MediaCommand::Custom(1));
+    assert!(session.drain_commands().is_empty());
+
+    // Excess actions are capped at `MAX_CUSTOM_ACTIONS`.
+    let many: Vec<_> = (0..(MAX_CUSTOM_ACTIONS as u32 + 5))
+        .map(|id| MediaCustomAction::new(id, "Btn", "ic_btn"))
+        .collect();
+    session.set_custom_actions(&many);
+    assert_eq!(session.custom_actions().len(), MAX_CUSTOM_ACTIONS);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mpris_loop_status_and_root_flags() {
+    use rune_dbus::{Interface, Value, VarDict};
+
+    assert_eq!(linux::loop_status_str(MediaRepeatMode::Off), "None");
+    assert_eq!(linux::loop_status_str(MediaRepeatMode::One), "Track");
+    assert_eq!(linux::loop_status_str(MediaRepeatMode::All), "Playlist");
+    assert_eq!(linux::parse_loop_status("None"), Some(MediaRepeatMode::Off));
+    assert_eq!(linux::parse_loop_status("Track"), Some(MediaRepeatMode::One));
+    assert_eq!(linux::parse_loop_status("Playlist"), Some(MediaRepeatMode::All));
+    assert_eq!(linux::parse_loop_status("Invalid"), None);
+
+    let model = Arc::new(Mutex::new(linux::Model::for_test()));
+    let sink = CommandSink::default();
+    let root = linux::RootInterface { model: Arc::clone(&model), sink: sink.clone() };
+    let player = linux::PlayerInterface { model: Arc::clone(&model), sink: sink.clone() };
+
+    // Disabled by default: `LoopStatus` is omitted from `GetAll` and rejects writes.
+    assert!(matches!(root.get_property("CanRaise"), Some(Ok(Value::Bool(false)))));
+    assert!(matches!(root.get_property("CanQuit"), Some(Ok(Value::Bool(false)))));
+    assert!(matches!(player.get_property("LoopStatus"), Some(Err(_))));
+    let mut all = VarDict::new();
+    player.get_all_properties(&mut all);
+    assert!(!all.contains_key("LoopStatus"));
+    assert!(matches!(
+        player.set_property("LoopStatus", Value::Str("Track".to_owned())),
+        Some(Err(_))
+    ));
+
+    // Enable `Repeat`, `Raise`, and `Quit`.
+    let enabled =
+        ActionSet::from_slice(&[MediaAction::Repeat, MediaAction::Raise, MediaAction::Quit]);
+    {
+        let mut m = lock(&model);
+        m.actions = enabled;
+        m.repeat_mode = MediaRepeatMode::All;
+    }
+    sink.set_actions(enabled);
+
+    assert!(matches!(root.get_property("CanRaise"), Some(Ok(Value::Bool(true)))));
+    assert!(matches!(root.get_property("CanQuit"), Some(Ok(Value::Bool(true)))));
+    assert!(matches!(
+        player.get_property("LoopStatus"),
+        Some(Ok(Value::Str(ref s))) if s == "Playlist"
+    ));
+    assert!(matches!(
+        player.set_property("LoopStatus", Value::Str("Track".to_owned())),
+        Some(Ok(()))
+    ));
+    assert!(matches!(
+        player.set_property("LoopStatus", Value::Str("Bogus".to_owned())),
+        Some(Err(_))
+    ));
+    assert_eq!(sink.drain(), vec![MediaCommand::SetRepeatMode(MediaRepeatMode::One)]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_model_buffering_and_stable_track_id() {
@@ -325,6 +487,14 @@ fn windows_playback_status_reports_buffering_as_playing() {
     assert_eq!(windows::playback_status(MediaPlaybackState::Paused), 4);
     assert_eq!(windows::playback_status(MediaPlaybackState::Stopped), 2);
     assert_eq!(MediaPlayback::buffering(20.0).effective_rate(), 0.0);
+    // `Windows.Media.MediaPlaybackAutoRepeatMode`: None = 0, Track = 1, List = 2.
+    assert_eq!(windows::auto_repeat_mode(MediaRepeatMode::Off), 0);
+    assert_eq!(windows::auto_repeat_mode(MediaRepeatMode::One), 1);
+    assert_eq!(windows::auto_repeat_mode(MediaRepeatMode::All), 2);
+    assert_eq!(windows::repeat_mode_from_smtc(0), Some(MediaRepeatMode::Off));
+    assert_eq!(windows::repeat_mode_from_smtc(1), Some(MediaRepeatMode::One));
+    assert_eq!(windows::repeat_mode_from_smtc(2), Some(MediaRepeatMode::All));
+    assert_eq!(windows::repeat_mode_from_smtc(99), None);
 }
 
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
@@ -361,7 +531,17 @@ fn macos_session_opens_updates_and_drops_cleanly() {
         MediaAction::NextTrack,
         MediaAction::PreviousTrack,
         MediaAction::SeekTo,
+        MediaAction::Repeat,
     ]);
+    assert_eq!(apple::mp_repeat_type(MediaRepeatMode::Off), apple::REPEAT_TYPE_OFF);
+    assert_eq!(apple::mp_repeat_type(MediaRepeatMode::One), apple::REPEAT_TYPE_ONE);
+    assert_eq!(apple::mp_repeat_type(MediaRepeatMode::All), apple::REPEAT_TYPE_ALL);
+    assert_eq!(apple::repeat_mode_from_mp(apple::REPEAT_TYPE_ONE), Some(MediaRepeatMode::One));
+    assert_eq!(apple::repeat_mode_from_mp(99), None);
+    session.set_repeat_mode(MediaRepeatMode::One);
+    assert_eq!(apple::current_macos_repeat_type(), Some(apple::REPEAT_TYPE_ONE));
+    session.set_repeat_mode(MediaRepeatMode::All);
+    assert_eq!(apple::current_macos_repeat_type(), Some(apple::REPEAT_TYPE_ALL));
     session.set_now_playing(Some(
         NowPlaying::new()
             .title("Test Track")
@@ -380,4 +560,5 @@ fn macos_session_opens_updates_and_drops_cleanly() {
     session.clear();
     assert_eq!(apple::current_macos_playback_state(), Some(apple::PLAYBACK_STATE_STOPPED));
     drop(session);
+    assert_eq!(apple::current_macos_repeat_type(), Some(apple::REPEAT_TYPE_OFF));
 }

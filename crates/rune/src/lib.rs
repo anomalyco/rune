@@ -905,7 +905,7 @@ pub use rune_media_av::{
     FakeMicrophone, FakeScreenCapture, FakeScreenCaptureGuard, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest,
     FrameRingCache, GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession,
     GopIndex, GopRange, KeyframeEntry, Level, MAX_THUMBNAIL_DIMENSION, MediaAction, MediaArtwork,
-    MediaCommand, MediaInfo, MediaPermission, MediaPlayback, MediaPlaybackState, MediaRequest,
+    MediaCommand, MediaCustomAction, MediaInfo, MediaPermission, MediaPlayback, MediaPlaybackState, MediaRepeatMode, MediaRequest,
     MediaSession, MediaSessionConfig, MediaSessionError, MediaSource, MediaStream, MicPermission,
     MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer, NeighborWindow,
     NowPlaying, OutputLimiter, PcmWindowSource, PcmWindowStreamer, Player,

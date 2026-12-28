@@ -5,7 +5,8 @@
 
 use super::{
     ActionSet, CommandSink, MAX_ARTWORK_BYTES, MediaAction, MediaArtwork, MediaCommand,
-    MediaPlayback, MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying,
+    MediaPlayback, MediaPlaybackState, MediaRepeatMode, MediaSessionConfig, MediaSessionError,
+    NowPlaying,
     SessionBackend, SkipIntervals,
 };
 use crate::lock::lock;
@@ -19,6 +20,11 @@ use std::sync::Mutex;
 
 /// `MPRemoteCommandHandlerStatusSuccess`.
 const COMMAND_STATUS_SUCCESS: isize = 0;
+
+/// `MPRepeatType` (`NSInteger`, public `MediaPlayer` API: iOS 7.1+ / macOS 10.12.2+).
+pub(super) const REPEAT_TYPE_OFF: isize = 0;
+pub(super) const REPEAT_TYPE_ONE: isize = 1;
+pub(super) const REPEAT_TYPE_ALL: isize = 2;
 
 #[cfg(target_os = "macos")]
 pub(super) const PLAYBACK_STATE_PLAYING: usize = 1;
@@ -54,6 +60,7 @@ struct AppleState {
     metadata: Option<NowPlaying>,
     artwork: Option<Retained<AnyObject>>,
     playback: MediaPlayback,
+    repeat_mode: MediaRepeatMode,
     #[cfg(target_os = "ios")]
     ios_lease: Option<crate::audio::ios::IosSessionLease>,
 }
@@ -90,6 +97,7 @@ pub(super) fn open(
             metadata: None,
             artwork: None,
             playback: MediaPlayback::stopped(),
+            repeat_mode: MediaRepeatMode::Off,
             #[cfg(target_os = "ios")]
             ios_lease: None,
         }),
@@ -133,6 +141,7 @@ impl SessionBackend for AppleBackend {
                 match action {
                     MediaAction::SkipForward => set_preferred_interval(&cmd, intervals.forward),
                     MediaAction::SkipBackward => set_preferred_interval(&cmd, intervals.backward),
+                    MediaAction::Repeat => set_current_repeat_type(&cmd, state.repeat_mode),
                     _ => {}
                 }
                 let already = state.registered.iter().any(|r| r.action == action);
@@ -183,6 +192,18 @@ impl SessionBackend for AppleBackend {
             publish_macos_playback_state(playback.state);
         });
     }
+
+    fn set_repeat_mode(&self, mode: MediaRepeatMode) {
+        let mut state = lock(&self.state);
+        state.repeat_mode = mode;
+        autoreleasepool(|| {
+            if let Some(center) = shared_command_center()
+                && let Some(cmd) = command_for_action(&center, MediaAction::Repeat)
+            {
+                set_current_repeat_type(&cmd, mode);
+            }
+        });
+    }
 }
 
 impl Drop for AppleBackend {
@@ -193,6 +214,10 @@ impl Drop for AppleBackend {
                 // SAFETY: `entry.command` is a live `MPRemoteCommand` and `entry.token` is the
                 // target token registered by `install_handler`.
                 unsafe {
+                    if entry.action == MediaAction::Repeat {
+                        let (): () =
+                            msg_send![entry.command.as_ptr(), setCurrentRepeatType: REPEAT_TYPE_OFF];
+                    }
                     let (): () = msg_send![entry.command.as_ptr(), removeTarget: entry.token.as_ptr()];
                     let (): () = msg_send![entry.command.as_ptr(), setEnabled: NO];
                 }
@@ -243,6 +268,8 @@ fn command_for_action(center: &Retained<AnyObject>, action: MediaAction) -> Opti
             MediaAction::SeekTo => msg_send![ptr, changePlaybackPositionCommand],
             MediaAction::SkipForward => msg_send![ptr, skipForwardCommand],
             MediaAction::SkipBackward => msg_send![ptr, skipBackwardCommand],
+            MediaAction::Repeat => msg_send![ptr, changeRepeatModeCommand],
+            MediaAction::Raise | MediaAction::Quit | MediaAction::Custom => return None,
         }
     };
     // SAFETY: `raw` is a `+0` Objective-C object pointer or null.
@@ -262,6 +289,40 @@ fn set_preferred_interval(cmd: &Retained<AnyObject>, seconds: f64) {
             let (): () = msg_send![cmd.as_ptr(), setPreferredIntervals: arr];
         }
     }
+}
+
+fn set_current_repeat_type(cmd: &Retained<AnyObject>, mode: MediaRepeatMode) {
+    let raw = mp_repeat_type(mode);
+    // SAFETY: `cmd` is an `MPChangeRepeatModeCommand`; `currentRepeatType` is a public
+    // `MPRepeatType` (`NSInteger`) property (iOS 8.0+ / macOS 10.12.2+).
+    unsafe {
+        let (): () = msg_send![cmd.as_ptr(), setCurrentRepeatType: raw];
+    }
+}
+
+pub(super) const fn mp_repeat_type(mode: MediaRepeatMode) -> isize {
+    match mode {
+        MediaRepeatMode::Off => REPEAT_TYPE_OFF,
+        MediaRepeatMode::One => REPEAT_TYPE_ONE,
+        MediaRepeatMode::All => REPEAT_TYPE_ALL,
+    }
+}
+
+pub(super) const fn repeat_mode_from_mp(raw: isize) -> Option<MediaRepeatMode> {
+    match raw {
+        REPEAT_TYPE_OFF => Some(MediaRepeatMode::Off),
+        REPEAT_TYPE_ONE => Some(MediaRepeatMode::One),
+        REPEAT_TYPE_ALL => Some(MediaRepeatMode::All),
+        _ => None,
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(super) fn current_macos_repeat_type() -> Option<isize> {
+    let center = shared_command_center()?;
+    let cmd = command_for_action(&center, MediaAction::Repeat)?;
+    // SAFETY: `MPChangeRepeatModeCommand.currentRepeatType` is a public `NSInteger` property.
+    Some(unsafe { msg_send![cmd.as_ptr(), currentRepeatType] })
 }
 
 fn install_handler(
@@ -296,6 +357,16 @@ fn install_handler(
                     let secs: f64 = unsafe { msg_send![event.as_ptr(), interval] };
                     MediaCommand::SkipBackward(Some(secs))
                 }
+                MediaAction::Repeat => {
+                    // SAFETY: `changeRepeatModeCommand` passes an `MPChangeRepeatModeCommandEvent`
+                    // whose `repeatType` is `MPRepeatType` (`NSInteger`).
+                    let raw: isize = unsafe { msg_send![event.as_ptr(), repeatType] };
+                    let Some(mode) = repeat_mode_from_mp(raw) else {
+                        return;
+                    };
+                    MediaCommand::SetRepeatMode(mode)
+                }
+                MediaAction::Raise | MediaAction::Quit | MediaAction::Custom => return,
             };
             sink.push(command);
         }));

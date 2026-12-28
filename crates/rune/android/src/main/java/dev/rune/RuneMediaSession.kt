@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -27,8 +28,16 @@ class RuneMediaSession private constructor(
 ) {
     private val lock = Any()
     private val closed = AtomicBoolean(false)
+    private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val mediaSession = MediaSession(context.applicationContext, tag)
+    private val mediaSession = MediaSession(appContext, tag)
+    private var hasPlayback = false
+    private var lastPbState = PlaybackState.STATE_STOPPED
+    private var lastPositionMs = 0L
+    private var lastEffectiveSpeed = 0f
+    private var lastUpdateElapsedMs = 0L
+    private var lastActionsMask = 0
+    private var customActions: List<PlaybackState.CustomAction> = emptyList()
 
     init {
         mediaSession.setCallback(
@@ -41,6 +50,12 @@ class RuneMediaSession private constructor(
                 override fun onSeekTo(pos: Long) = dispatch(CMD_SEEK_TO, pos.coerceAtLeast(0L))
                 override fun onFastForward() = dispatch(CMD_SKIP_FORWARD, 0L)
                 override fun onRewind() = dispatch(CMD_SKIP_BACKWARD, 0L)
+                override fun onCustomAction(action: String, extras: Bundle?) {
+                    if (!action.startsWith(CUSTOM_ACTION_PREFIX)) return
+                    val id = action.removePrefix(CUSTOM_ACTION_PREFIX).toLongOrNull() ?: return
+                    if (id < 0L || id > 0xFFFF_FFFFL) return
+                    dispatch(CMD_CUSTOM, id)
+                }
             },
             mainHandler,
         )
@@ -111,13 +126,59 @@ class RuneMediaSession private constructor(
             } else {
                 0f
             }
-            val state = PlaybackState.Builder()
-                .setActions(mapActions(actionsMask))
-                .setState(pbState, positionMs.coerceAtLeast(0L), effectiveSpeed, SystemClock.elapsedRealtime())
-                .build()
-            mediaSession.setPlaybackState(state)
-            mediaSession.isActive = pbState != PlaybackState.STATE_STOPPED
+            lastPbState = pbState
+            lastPositionMs = positionMs.coerceAtLeast(0L)
+            lastEffectiveSpeed = effectiveSpeed
+            lastUpdateElapsedMs = SystemClock.elapsedRealtime()
+            lastActionsMask = actionsMask
+            hasPlayback = true
+            publishPlaybackStateLocked()
         }
+    }
+
+    @Suppress("DiscouragedApi")
+    fun updateCustomActions(
+        ids: IntArray,
+        labels: Array<String>,
+        iconNames: Array<String>,
+        iconResIds: IntArray,
+    ) {
+        synchronized(lock) {
+            if (closed.get()) return
+            val count = minOf(ids.size, labels.size, iconNames.size, iconResIds.size)
+            val resolved = ArrayList<PlaybackState.CustomAction>(count)
+            val resources = appContext.resources
+            val pkg = appContext.packageName
+            for (i in 0 until count) {
+                val label = labels[i]
+                if (label.isEmpty()) continue
+                val resId = if (iconResIds[i] != 0) {
+                    iconResIds[i]
+                } else {
+                    val name = iconNames[i]
+                    if (name.isEmpty()) 0 else resources.getIdentifier(name, "drawable", pkg)
+                }
+                if (resId == 0) continue
+                val unsignedId = ids[i].toLong() and 0xFFFF_FFFFL
+                val actionKey = "$CUSTOM_ACTION_PREFIX$unsignedId"
+                resolved.add(PlaybackState.CustomAction.Builder(actionKey, label, resId).build())
+            }
+            customActions = resolved
+            if (hasPlayback) {
+                publishPlaybackStateLocked()
+            }
+        }
+    }
+
+    private fun publishPlaybackStateLocked() {
+        val builder = PlaybackState.Builder()
+            .setActions(mapActions(lastActionsMask))
+            .setState(lastPbState, lastPositionMs, lastEffectiveSpeed, lastUpdateElapsedMs)
+        for (custom in customActions) {
+            builder.addCustomAction(custom)
+        }
+        mediaSession.setPlaybackState(builder.build())
+        mediaSession.isActive = lastPbState != PlaybackState.STATE_STOPPED
     }
 
     fun close() {
@@ -146,6 +207,8 @@ class RuneMediaSession private constructor(
         private const val CMD_SEEK_TO = 6
         private const val CMD_SKIP_FORWARD = 7
         private const val CMD_SKIP_BACKWARD = 8
+        private const val CMD_CUSTOM = 9
+        private const val CUSTOM_ACTION_PREFIX = "dev.rune.action."
 
         private const val BIT_PLAY = 1 shl 0
         private const val BIT_PAUSE = 1 shl 1
