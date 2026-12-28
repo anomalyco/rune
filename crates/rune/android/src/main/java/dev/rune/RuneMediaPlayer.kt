@@ -62,7 +62,18 @@ class RuneMediaPlayer private constructor(
     private var activeVideoCodec: MediaCodec? = null
     private var activeAudioCodec: MediaCodec? = null
     private var activeImageReader: ImageReader? = null
-    private var activeAudioTrack: AudioTrack? = null
+    private val audioTrackSlot = RuneAudioTrackSlot<AudioTrack>(
+        initialMuted = initialMuted,
+        initialVolume = initialVolume,
+        applyGain = { track, gain ->
+            try {
+                track.setVolume(gain)
+            } catch (_: Throwable) {
+                // Ignore transient state errors during teardown.
+            }
+        },
+        releaseTrack = { track -> safeReleaseAudioTrack(track) },
+    )
 
     @Volatile private var ready = false
     @Volatile private var ended = false
@@ -82,8 +93,7 @@ class RuneMediaPlayer private constructor(
 
     @Volatile private var targetRate: Float = 0f
     @Volatile private var muted: Boolean = initialMuted
-    @Volatile private var volume: Float = initialVolume.coerceIn(0f, 1f)
-    @Volatile private var duckFactor: Float = 1f
+    @Volatile private var volume: Float = sanitizeAudioVolume(initialVolume)
     @Volatile private var audioFocusState: Long = FOCUS_ACTIVE
     private var resumeRateOnFocusGain: Float = 0f
     @Volatile private var pendingSeekUs: Long = -1L
@@ -158,7 +168,7 @@ class RuneMediaPlayer private constructor(
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 stateLock.withLock {
                     if (!closed.get()) {
-                        duckFactor = 0.2f
+                        audioTrackSlot.setDuckFactor(0.2f)
                         audioDirty = true
                         stateChanged.signalAll()
                     }
@@ -174,7 +184,7 @@ class RuneMediaPlayer private constructor(
                     if (closed.get()) {
                         false
                     } else {
-                        duckFactor = 1f
+                        audioTrackSlot.setDuckFactor(1f)
                         audioDirty = true
                         val resumed = if (audioFocusState == FOCUS_PAUSED_TRANSIENT &&
                             resumeRateOnFocusGain > 0f &&
@@ -318,10 +328,12 @@ class RuneMediaPlayer private constructor(
     }
 
     fun setVolume(value: Float) {
-        val clean = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+        val clean = sanitizeAudioVolume(value)
         val engine = stateLock.withLock {
             if (closed.get()) return
             volume = clean
+            // Apply immediately so gain changes do not wait behind a blocking AudioTrack.write.
+            audioTrackSlot.setVolume(clean)
             audioDirty = true
             stateChanged.signalAll()
             hlsEngine
@@ -333,6 +345,7 @@ class RuneMediaPlayer private constructor(
         val engine = stateLock.withLock {
             if (closed.get()) return
             muted = value
+            audioTrackSlot.setMuted(value)
             audioDirty = true
             stateChanged.signalAll()
             hlsEngine
@@ -550,22 +563,16 @@ class RuneMediaPlayer private constructor(
     }
 
     private fun replaceAudioTrack(next: AudioTrack?): AudioTrack? {
-        var previous: AudioTrack? = null
-        var rejected = false
-        synchronized(resourceLock) {
-            if (resourcesReleased.get() || closed.get()) {
-                rejected = true
-            } else {
-                previous = activeAudioTrack
-                activeAudioTrack = next
-            }
-        }
-        safeReleaseAudioTrack(previous)
-        if (rejected) {
+        if (isClosedOrReleased()) {
             safeReleaseAudioTrack(next)
             return null
         }
-        return next
+        val installed = audioTrackSlot.replace(next) ?: return null
+        if (isClosedOrReleased()) {
+            safeReleaseAudioTrack(audioTrackSlot.detachForRelease())
+            return null
+        }
+        return installed
     }
 
     private fun releaseResources() {
@@ -584,8 +591,7 @@ class RuneMediaPlayer private constructor(
             activeVideoCodec = null
             aCodec = activeAudioCodec
             activeAudioCodec = null
-            track = activeAudioTrack
-            activeAudioTrack = null
+            track = audioTrackSlot.detachForRelease()
             reader = activeImageReader
             activeImageReader = null
             ext = activeExtractor
@@ -634,9 +640,8 @@ class RuneMediaPlayer private constructor(
         return true
     }
 
-    private fun activeAudioTrackSnapshot(): AudioTrack? = synchronized(resourceLock) {
-        if (closed.get() || resourcesReleased.get()) null else activeAudioTrack
-    }
+    private fun activeAudioTrackSnapshot(): AudioTrack? =
+        if (closed.get() || resourcesReleased.get()) null else audioTrackSlot.snapshot()
 
     private fun readPlaybackHeadFrames(track: AudioTrack?): Long {
         if (track == null) return 0L
@@ -769,8 +774,6 @@ class RuneMediaPlayer private constructor(
             cancelBufferWatchLocked()
         }
     }
-
-    private fun effectiveGain(): Float = if (muted) 0f else (volume * duckFactor).coerceIn(0f, 1f)
 
     private fun requestAudioFocusIfNeeded(): AudioFocusOutcome {
         if (closed.get() || resourcesReleased.get()) return AudioFocusOutcome.ABORTED
@@ -1112,7 +1115,7 @@ class RuneMediaPlayer private constructor(
                 if (needAudioSync || (isPlaying != audioPlaying)) {
                     val track = audioTrack
                     if (track != null) {
-                        track.setVolume(effectiveGain())
+                        audioTrackSlot.syncGain()
                         if (isPlaying) {
                             when (requestAudioFocusIfNeeded()) {
                                 AudioFocusOutcome.GRANTED -> {

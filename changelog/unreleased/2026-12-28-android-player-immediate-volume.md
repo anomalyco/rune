@@ -1,0 +1,1 @@
+- Android: applied `Player::set_volume`, `Player::set_muted`, and audio-focus ducking directly to the active `AudioTrack` on the calling thread instead of waiting for the decode worker's next loop after a blocking `AudioTrack.write`, eliminating audible gaps when handing audio between players (#13222).

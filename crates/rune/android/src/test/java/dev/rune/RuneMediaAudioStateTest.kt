@@ -1,5 +1,11 @@
 package dev.rune
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
 private fun assertTrue(condition: Boolean, message: () -> String) {
     if (!condition) {
         throw AssertionError(message())
@@ -172,10 +178,272 @@ private fun testBufferingStarvationDetection() {
     assertTrue(shouldReportBuffering(false, 999L, -1L)) { "video-only stalled read is buffering" }
 }
 
+private class FakeAudioTrack(
+    private val onApply: ((Float) -> Unit)? = null,
+    private val onRelease: (() -> Unit)? = null,
+) {
+    val released = AtomicBoolean(false)
+    val releaseCount = AtomicInteger(0)
+    val inFlightApplies = AtomicInteger(0)
+    val maxConcurrentApplies = AtomicInteger(0)
+    val applyAfterOrDuringRelease = AtomicInteger(0)
+    val applyCount = AtomicInteger(0)
+    val lastGain = AtomicReference<Float?>(null)
+
+    fun setVolume(gain: Float) {
+        val active = inFlightApplies.incrementAndGet()
+        maxConcurrentApplies.accumulateAndGet(active) { cur, next -> maxOf(cur, next) }
+        try {
+            if (released.get()) {
+                applyAfterOrDuringRelease.incrementAndGet()
+            }
+            onApply?.invoke(gain)
+            if (released.get()) {
+                applyAfterOrDuringRelease.incrementAndGet()
+            }
+            lastGain.set(gain)
+            applyCount.incrementAndGet()
+        } finally {
+            inFlightApplies.decrementAndGet()
+        }
+    }
+
+    fun release() {
+        if (inFlightApplies.get() > 0) {
+            applyAfterOrDuringRelease.incrementAndGet()
+        }
+        released.set(true)
+        releaseCount.incrementAndGet()
+        onRelease?.invoke()
+    }
+}
+
+private fun testEffectiveGainSanitization() {
+    assertEq(sanitizeAudioVolume(Float.NaN), 0f, "NaN volume")
+    assertEq(sanitizeAudioVolume(Float.POSITIVE_INFINITY), 0f, "+Inf volume")
+    assertEq(sanitizeAudioVolume(-0.5f), 0f, "negative volume")
+    assertEq(sanitizeAudioVolume(1.5f), 1f, "oversized volume")
+    assertEq(sanitizeAudioVolume(0.25f), 0.25f, "valid volume")
+
+    assertEq(computeEffectiveGain(muted = true, volume = 1f, duckFactor = 1f), 0f, "muted is silent")
+    assertEq(computeEffectiveGain(muted = false, volume = 0.5f, duckFactor = 0.2f), 0.1f, "ducked gain")
+    assertEq(computeEffectiveGain(muted = false, volume = Float.NaN, duckFactor = 1f), 0f, "NaN volume gain")
+    assertEq(computeEffectiveGain(muted = false, volume = 0.5f, duckFactor = Float.NaN), 0.5f, "NaN duck defaults to 1")
+    assertEq(computeEffectiveGain(muted = false, volume = 2f, duckFactor = 2f), 1f, "clamped to 1")
+}
+
+private fun testTrackSlotAppliesGainImmediatelyAndAcrossReplacement() {
+    val slot = RuneAudioTrackSlot<FakeAudioTrack>(
+        initialMuted = false,
+        initialVolume = 0f,
+        applyGain = { track, gain -> track.setVolume(gain) },
+        releaseTrack = { track -> track.release() },
+    )
+
+    // Volume set before the track exists is applied as soon as the track is installed.
+    slot.setVolume(0.4f)
+    val t1 = FakeAudioTrack()
+    assertTrue(slot.replace(t1) === t1) { "t1 installed" }
+    assertEq(t1.lastGain.get(), 0.4f, "t1 initial gain")
+
+    // Subsequent volume, mute, and duck changes hit the active track immediately.
+    slot.setVolume(1f)
+    assertEq(t1.lastGain.get(), 1f, "t1 immediate volume 1")
+
+    slot.setMuted(true)
+    assertEq(t1.lastGain.get(), 0f, "t1 immediate mute")
+
+    slot.setVolume(0.75f)
+    assertEq(t1.lastGain.get(), 0f, "t1 stays silent while muted")
+
+    slot.setMuted(false)
+    assertEq(t1.lastGain.get(), 0.75f, "t1 immediate unmute restores volume")
+
+    slot.setDuckFactor(0.2f)
+    assertEq(t1.lastGain.get(), 0.75f * 0.2f, "t1 immediate duck")
+
+    slot.setDuckFactor(1f)
+    assertEq(t1.lastGain.get(), 0.75f, "t1 immediate unduck")
+
+    // Replacing the track releases t1 once, seeds t2 with the latest gain, and stops touching t1.
+    val t1AppliesBeforeReplace = t1.applyCount.get()
+    val t2 = FakeAudioTrack()
+    assertTrue(slot.replace(t2) === t2) { "t2 installed" }
+    assertEq(t1.releaseCount.get(), 1, "t1 released once")
+    assertEq(t2.lastGain.get(), 0.75f, "t2 seeded with latest gain")
+
+    slot.setVolume(0.25f)
+    assertEq(t2.lastGain.get(), 0.25f, "t2 updated")
+    assertEq(t1.applyCount.get(), t1AppliesBeforeReplace, "t1 untouched after replacement")
+
+    // Clearing via replace(null) releases t2 once and leaves no snapshot.
+    assertEq(slot.replace(null), null, "replace(null) returns null")
+    assertEq(t2.releaseCount.get(), 1, "t2 released once")
+    assertEq(slot.snapshot(), null, "snapshot cleared")
+
+    // Detaching for close is idempotent, blocks further gain updates, and rejects later tracks.
+    val t3 = FakeAudioTrack()
+    assertTrue(slot.replace(t3) === t3) { "t3 installed" }
+    assertEq(t3.lastGain.get(), 0.25f, "t3 seeded with latest gain")
+    val t3Applies = t3.applyCount.get()
+    assertTrue(slot.detachForRelease() === t3) { "detach returns t3" }
+    assertEq(slot.detachForRelease(), null, "second detach returns null")
+    assertEq(slot.snapshot(), null, "snapshot null after detach")
+    t3.release()
+
+    slot.setVolume(1f)
+    slot.setMuted(true)
+    slot.setDuckFactor(0.2f)
+    slot.syncGain()
+    assertEq(t3.applyCount.get(), t3Applies, "t3 untouched after detach")
+    assertEq(t3.applyAfterOrDuringRelease.get(), 0, "no apply after release")
+
+    val t4 = FakeAudioTrack()
+    assertEq(slot.replace(t4), null, "replace after detach rejected")
+    assertEq(t4.releaseCount.get(), 1, "rejected t4 released once")
+    assertEq(t4.applyCount.get(), 0, "rejected t4 never received gain")
+}
+
+private fun testTrackSlotAppliesGainWhileWorkerWriteBlocks() {
+    val slot = RuneAudioTrackSlot<FakeAudioTrack>(
+        initialMuted = false,
+        initialVolume = 0f,
+        applyGain = { track, gain -> track.setVolume(gain) },
+        releaseTrack = { track -> track.release() },
+    )
+    val track = FakeAudioTrack()
+    slot.replace(track)
+
+    val writeStarted = CountDownLatch(1)
+    val finishWrite = CountDownLatch(1)
+    val worker = Thread {
+        // Mirrors RuneMediaPlayer's blocking AudioTrack.write, which runs outside the slot lock.
+        writeStarted.countDown()
+        finishWrite.await(5, TimeUnit.SECONDS)
+        slot.syncGain()
+    }
+    worker.start()
+    try {
+        assertTrue(writeStarted.await(5, TimeUnit.SECONDS)) { "worker entered blocked write" }
+        slot.setVolume(1f)
+        assertEq(track.lastGain.get(), 1f, "volume applied while worker write is blocked")
+        slot.setMuted(true)
+        assertEq(track.lastGain.get(), 0f, "mute applied while worker write is blocked")
+        slot.setMuted(false)
+        assertEq(track.lastGain.get(), 1f, "unmute applied while worker write is blocked")
+    } finally {
+        finishWrite.countDown()
+        worker.join(5_000L)
+    }
+    assertTrue(!worker.isAlive) { "worker finished" }
+    assertEq(track.lastGain.get(), 1f, "worker syncGain preserves latest gain")
+}
+
+private fun testTrackSlotSerializesGainAgainstReplaceAndRelease() {
+    val enteredApply = CountDownLatch(1)
+    val allowFinishApply = CountDownLatch(1)
+    val t1Released = CountDownLatch(1)
+    val pauseNextApply = AtomicBoolean(false)
+
+    val t1 = FakeAudioTrack(
+        onApply = {
+            if (pauseNextApply.compareAndSet(true, false)) {
+                enteredApply.countDown()
+                allowFinishApply.await(5, TimeUnit.SECONDS)
+            }
+        },
+        onRelease = { t1Released.countDown() },
+    )
+    val t2 = FakeAudioTrack()
+    val slot = RuneAudioTrackSlot<FakeAudioTrack>(
+        initialMuted = false,
+        initialVolume = 0f,
+        applyGain = { track, gain -> track.setVolume(gain) },
+        releaseTrack = { track -> track.release() },
+    )
+    slot.replace(t1)
+
+    pauseNextApply.set(true)
+    val setter = Thread { slot.setVolume(0.8f) }
+    val replacer = Thread { slot.replace(t2) }
+    setter.start()
+    try {
+        assertTrue(enteredApply.await(5, TimeUnit.SECONDS)) { "setter entered applyGain" }
+        replacer.start()
+        assertTrue(!t1Released.await(25, TimeUnit.MILLISECONDS)) {
+            "t1 must not be released while applyGain is in flight"
+        }
+        assertTrue(!t1.released.get()) { "t1 still alive during applyGain" }
+    } finally {
+        allowFinishApply.countDown()
+        setter.join(5_000L)
+        if (replacer.state != Thread.State.NEW) {
+            replacer.join(5_000L)
+        }
+    }
+    assertTrue(!setter.isAlive && !replacer.isAlive) { "threads joined" }
+    assertEq(t1.releaseCount.get(), 1, "t1 released once after applyGain finished")
+    assertEq(t1.applyAfterOrDuringRelease.get(), 0, "t1 never touched during/after release")
+    assertEq(t2.lastGain.get(), 0.8f, "t2 inherited gain from in-flight setter")
+
+    // Concurrent stress check: no use-after-release, no double release, no stale final gain.
+    val allTracks = java.util.Collections.synchronizedList(mutableListOf<FakeAudioTrack>())
+    val stressSlot = RuneAudioTrackSlot<FakeAudioTrack>(
+        initialMuted = false,
+        initialVolume = 0f,
+        applyGain = { track, gain -> track.setVolume(gain) },
+        releaseTrack = { track -> track.release() },
+    )
+    val initial = FakeAudioTrack().also { allTracks.add(it) }
+    stressSlot.replace(initial)
+
+    val startGate = CountDownLatch(1)
+    val volumeWriter = Thread {
+        startGate.await(5, TimeUnit.SECONDS)
+        for (i in 0 until 200) {
+            stressSlot.setVolume((i % 101) / 100f)
+        }
+    }
+    val muteWriter = Thread {
+        startGate.await(5, TimeUnit.SECONDS)
+        for (i in 0 until 200) {
+            stressSlot.setMuted(i % 2 == 0)
+            stressSlot.syncGain()
+        }
+    }
+    val trackReplacer = Thread {
+        startGate.await(5, TimeUnit.SECONDS)
+        for (i in 0 until 60) {
+            val next = FakeAudioTrack().also { allTracks.add(it) }
+            stressSlot.replace(next)
+        }
+    }
+    val threads = listOf(volumeWriter, muteWriter, trackReplacer)
+    threads.forEach { it.start() }
+    startGate.countDown()
+    threads.forEach { it.join(5_000L) }
+    threads.forEach { assertTrue(!it.isAlive) { "stress thread joined" } }
+
+    val live = stressSlot.snapshot()
+    assertTrue(live != null) { "final track still installed" }
+    assertEq(live?.lastGain?.get(), stressSlot.effectiveGain(), "final track matches latest gain")
+
+    stressSlot.detachForRelease()?.release()
+    for (t in allTracks) {
+        assertEq(t.releaseCount.get(), 1, "every track released exactly once")
+        assertEq(t.applyAfterOrDuringRelease.get(), 0, "no apply during or after release")
+        assertTrue(t.maxConcurrentApplies.get() <= 1) { "applies serialized per track" }
+    }
+}
+
 fun main() {
     testFocusClassification()
     testClockTracksHeardPositionSmoothlyAcrossBurstWrites()
     testClockRejectsStalePreFlushSamplesAndFallsBackToHead()
     testBufferingStarvationDetection()
-    println("RuneMediaAudioStateTest: all 4 tests passed")
+    testEffectiveGainSanitization()
+    testTrackSlotAppliesGainImmediatelyAndAcrossReplacement()
+    testTrackSlotAppliesGainWhileWorkerWriteBlocks()
+    testTrackSlotSerializesGainAgainstReplaceAndRelease()
+    println("RuneMediaAudioStateTest: all 8 tests passed")
 }
