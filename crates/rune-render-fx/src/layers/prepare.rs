@@ -674,6 +674,18 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                         fx.slabs.write_projection_cached(slot, rect, ctx, &mut self.layers.descriptor_commit);
                     }
                     self.write_layer_quad(index, rect, false, ctx);
+                    // An in-place shader leaves its own offscreen target undrawn, so later frames
+                    // must not reuse it if the layer stops qualifying.
+                    if encode::shader_in_place::shader_draws_in_place(self, index)
+                        && let Some(t) = self
+                            .layers
+                            .fx
+                            .layers_mut()
+                            .and_then(|fx| fx.targets.get_mut(index))
+                            .and_then(Option::as_mut)
+                    {
+                        t.invalidate_render_reuse();
+                    }
                 }
             }
             #[cfg(any(test, feature = "test-hooks"))]

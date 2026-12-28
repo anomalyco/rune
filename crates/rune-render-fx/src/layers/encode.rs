@@ -14,6 +14,7 @@ mod blend;
 mod cull;
 pub(super) mod mip_guard;
 pub(super) mod opaque;
+pub(super) mod shader_in_place;
 use cull::{compute_node_depths, inline_clip_scissor, layer_encode_mask, layers_have_dirty_offscreen_work};
 pub use crate::layers_core::encode_tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
@@ -324,6 +325,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                 if mip_degraded.is_degraded(index) && al.tiles.iter().any(|t| t.needs_render) { mip_degraded.mark_enclosing(&fx.plan, &fx.planner.dispositions, index); }
                 continue;
             }
+            if shader_in_place::shader_draws_in_place(self, index) { continue; }
             let Some(target) = mip_guard::render_target_or_note_reused(fx, index, disposition, encode_mask.as_deref(), &mut mip_degraded) else { continue };
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
@@ -464,7 +466,9 @@ impl LayersEncodeFxExt for crate::Renderer {
                 };
                 let need_bd = !l.blend_mode.is_normal()
                     && super::difference::needs_backdrop_blend(self, fx, index, &l, target.is_some());
-                if need_bd
+                if target.is_none() && shader_in_place::shader_draws_in_place(self, index) {
+                    shader_in_place::draw_in_place(self, pass, format, t);
+                } else if need_bd
                     && super::difference::is_specialized_layer(&l)
                     && super::difference::try_draw_specialized(
                         self, fx, pass, format, blend_mode, target, &l, disposition.rect(), t,
