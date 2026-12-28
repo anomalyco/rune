@@ -42,15 +42,17 @@ impl X11EventProcessor {
             return;
         }
         if ev.detail != 0 && !self.composing_windows.contains(&ev.event) {
-            push_xkb_key_event_with_state(
+            let time_ms = ev.time;
+            let sink = &mut self.events_sink;
+            emit_xkb_key_event_with_state(
                 &mut self.xkb,
                 &mut self.pressed_keys,
                 self.active_window,
-                &mut self.events_sink,
                 ev.event,
                 u32::from(ev.detail),
                 pressed,
                 u16::from(ev.state),
+                |wid, event| sink.push_window_event(stamp_key_time(event, time_ms), wid),
             );
         }
     }
@@ -286,7 +288,23 @@ fn build_xkb_key_event_inner(
     let state = if pressed { ElementState::Pressed } else { ElementState::Released };
     let mut ctx = xkb.key_context()?;
     let event = ctx.process_key_event(keycode, state, repeat);
-    Some(WindowEvent::KeyboardInput { device_id: DeviceId(1), event, is_synthetic: false })
+    Some(WindowEvent::KeyboardInput {
+        device_id: DeviceId(1),
+        event,
+        is_synthetic: false,
+        time: None,
+    })
+}
+
+/// Attaches a non-zero X11 server timestamp (in 32-bit wrapping milliseconds) to a
+/// `KeyboardInput` event, leaving `0` (`CurrentTime`) and bracketing modifier events untouched.
+pub(super) fn stamp_key_time(mut event: WindowEvent, time_ms: u32) -> WindowEvent {
+    if time_ms != 0
+        && let WindowEvent::KeyboardInput { time, .. } = &mut event
+    {
+        *time = Some(Duration::from_millis(u64::from(time_ms)));
+    }
+    event
 }
 
 /// Decodes `keycode` under `ev_state`'s effective 8-bit X11 modifier mask when it diverges from
@@ -332,6 +350,7 @@ pub(super) fn emit_xkb_key_event_with_state(
 
 /// Pushes the key event (and any bracketing `ModifiersChanged`) produced by
 /// [`emit_xkb_key_event_with_state`] into `events_sink`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_xkb_key_event_with_state(
     xkb: &mut KeyboardContext,

@@ -27,7 +27,7 @@ fn summarize(events: SmallBuf<WindowEvent, 2>) -> Vec<(KeyCode, KeyLocation, Ele
     events
         .into_iter()
         .map(|ev| match ev {
-            WindowEvent::KeyboardInput { device_id, event, is_synthetic } => {
+            WindowEvent::KeyboardInput { device_id, event, is_synthetic, .. } => {
                 assert_eq!(device_id, DEVICE_ID);
                 assert!(!is_synthetic);
                 assert!(!event.repeat);

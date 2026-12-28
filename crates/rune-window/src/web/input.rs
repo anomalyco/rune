@@ -590,7 +590,7 @@ impl CanvasInputListeners {
                         if prevent.get() { e.prevent_default(); }
                         sync_mods(keyboard_modifiers(&e), &mods, emit.as_ref());
                         emit(WindowEvent::KeyboardInput {
-                            device_id: DeviceId::dummy(), event: keyboard::build_key_event(&e, state), is_synthetic: false,
+                            device_id: DeviceId::dummy(), event: keyboard::build_key_event(&e, state), is_synthetic: false, time: event_time(&e),
                         });
                     }
                 }),

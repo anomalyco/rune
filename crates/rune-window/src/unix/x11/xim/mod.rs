@@ -48,7 +48,7 @@ pub(crate) enum ImeRequest {
 pub(crate) enum XimDrainedEvent {
     Ime(u32, ImeEvent),
     Commit(u32, String),
-    ReplayedKey { window: u32, keycode: u32, pressed: bool, state: u16 },
+    ReplayedKey { window: u32, keycode: u32, pressed: bool, state: u16, time: u32 },
 }
 
 /// Extracts the low 16-bit X11/XKB `KeyPressEvent.state` mask from an Xlib `XKeyEvent.state`,
@@ -757,7 +757,7 @@ impl XimManager {
                         window: win,
                         keycode: key.keycode,
                         pressed: ty == ffi::KeyPress,
-                        state: x11_key_state_from_xlib(key.state),
+                        state: x11_key_state_from_xlib(key.state), time: key.time as u32,
                     });
                 }
             }

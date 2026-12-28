@@ -180,11 +180,11 @@ impl X11EventProcessor {
                         emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
                     }
                 }
-                XimDrainedEvent::ReplayedKey { window, keycode, pressed, state } => {
+                XimDrainedEvent::ReplayedKey { window, keycode, pressed, state, time } => {
                     dispatch_xim_replayed_key(
                         &mut self.xkb, &mut self.pressed_keys, &self.composing_windows,
                         self.active_window, windows.contains_key(&window), window, keycode,
-                        pressed, state, &mut emit,
+                        pressed, state, |wid, ev| emit(wid, input::stamp_key_time(ev, time)),
                     );
                 }
             }

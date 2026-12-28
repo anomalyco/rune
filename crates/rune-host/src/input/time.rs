@@ -54,7 +54,8 @@ impl Kind {
 }
 
 /// A scope for dispatching `event` when it is input, holding when it arrived: on macOS the
-/// timestamp of the `NSEvent` AppKit is dispatching, when it is that kind of event; else now.
+/// timestamp of the `NSEvent` AppKit is dispatching, when it is that kind of event; on Linux/BSD
+/// the Wayland or X11 display-server timestamp when it aligns with `CLOCK_MONOTONIC`; else now.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
     let kind = Kind::of(event)?;
@@ -63,7 +64,7 @@ impl Kind {
     }
     let now = crate::time::turn_now();
     record_last(now);
-    Some(scope(Some(native(kind).unwrap_or(now))))
+    Some(scope(Some(native(kind, event).unwrap_or(now))))
 }
 
 /// The kind of input a person gave, for the startup spans' `startup.input.first`: a key or button
@@ -95,7 +96,7 @@ impl Kind {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn native(kind: Kind) -> Option<Instant> {
+fn native(kind: Kind, _: &winit::event::WindowEvent) -> Option<Instant> {
     use rune_objc::app_kit::{NSApplication, NSEventType as T};
     use rune_objc::autoreleasepool;
     use rune_objc::foundation::{NSProcessInfo, NSThread};
@@ -124,8 +125,62 @@ fn native(kind: Kind) -> Option<Instant> {
     matches.then(|| since_boot(crate::time::now(), NSProcessInfo::process_info().system_uptime(), timestamp))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
-fn native(_: Kind) -> Option<Instant> { None }
+/// Wayland and X11 attach 32-bit wrapping millisecond timestamps to keys, pointer buttons,
+/// pointer moves, and wheel events, so input queued behind a slow frame keeps the time it was
+/// made when the display server uses `CLOCK_MONOTONIC`.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn native(_: Kind, event: &winit::event::WindowEvent) -> Option<Instant> {
+    use winit::event::WindowEvent as E;
+    let (E::KeyboardInput { time, .. }
+    | E::MouseInput { time, .. }
+    | E::CursorMoved { time, .. }
+    | E::MouseWheel { time, .. }) = event
+    else {
+        return None;
+    };
+    let stamp = u32::try_from((*time)?.as_millis()).ok()?;
+    // Read `CLOCK_MONOTONIC` after the event arrived and before `Instant::now()` so preemption
+    // between the two reads never pushes the mapped instant earlier than the actual event.
+    let clock_ns = crate::frame::host_clock::now_ns();
+    if clock_ns == 0 {
+        return None;
+    }
+    let now = crate::time::now();
+    since_server_ms(now, (clock_ns / 1_000_000) as u32, stamp)
+}
+
+#[cfg(not(unix))]
+fn native(_: Kind, _: &winit::event::WindowEvent) -> Option<Instant> { None }
+
+/// Maximum accepted age of a display-server millisecond timestamp relative to `CLOCK_MONOTONIC`.
+#[cfg_attr(
+    not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))),
+    allow(dead_code)
+)]
+const MAX_SERVER_STAMP_AGE_MS: u32 = 10_000;
+
+/// Maps a display server's 32-bit wrapping millisecond `stamp` onto `Instant`, given a
+/// `CLOCK_MONOTONIC` millisecond reading `clock` taken at `now`.
+///
+/// Mainstream Wayland compositors and Xorg/Xwayland stamp input with `CLOCK_MONOTONIC`, but
+/// neither protocol mandates that epoch, and `0` denotes X11 `CurrentTime` or an untimestamped
+/// virtual-input event. Returns `None` for `0`, timestamps ahead of `clock`, timestamps more than
+/// 10 s behind `clock`, or when `now` cannot represent `now - age`, so callers fall back to `now`
+/// without panicking or jumping backward across unrelated epochs.
+#[cfg_attr(
+    not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))),
+    allow(dead_code)
+)]
+#[doc(hidden)] pub fn since_server_ms(now: Instant, clock: u32, stamp: u32) -> Option<Instant> {
+    if stamp == 0 {
+        return None;
+    }
+    let age = clock.wrapping_sub(stamp);
+    if age > MAX_SERVER_STAMP_AGE_MS {
+        return None;
+    }
+    now.checked_sub(std::time::Duration::from_millis(u64::from(age)))
+}
 
 /// The `Instant` of an `NSEvent` timestamp, in seconds since boot like `uptime`, the system
 /// uptime read at `now`. Both count `mach_absolute_time`, as `Instant` does on macOS. An
