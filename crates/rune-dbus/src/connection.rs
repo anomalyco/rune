@@ -1,7 +1,7 @@
 //! Synchronous D-Bus [`Connection`] with signal subscriptions, bidirectional `SCM_RIGHTS` FD
 //! transfer, and bounded re-entrant [`ObjectServer`] dispatch during [`Connection::call`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -23,6 +23,8 @@ use crate::sys;
 use crate::value::{Value, VarDict};
 
 mod io;
+#[cfg(test)]
+mod tests;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SUBSCRIPTION_QUEUE: usize = 1024;
@@ -46,12 +48,13 @@ enum FrameReadState {
 struct SubscriptionEntry {
     rule: MatchRule,
     queue: VecDeque<Message>,
+    waiters: Vec<Arc<Wakeup>>,
 }
 
 struct ReaderState {
     frame: FrameReadState,
     pending_fds: VecDeque<OwnedFd>,
-    in_flight: HashSet<u32>,
+    in_flight: HashMap<u32, Option<Arc<Wakeup>>>,
     pending_replies: HashMap<u32, Message>,
     subscriptions: HashMap<u64, SubscriptionEntry>,
     /// Resolved unique-name owner for each subscribed well-known `sender` (`None` while unowned).
@@ -66,7 +69,7 @@ impl ReaderState {
         Self {
             frame: FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 },
             pending_fds: VecDeque::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             pending_replies: HashMap::new(),
             subscriptions: HashMap::new(),
             name_owners: HashMap::new(),
@@ -111,7 +114,6 @@ struct ConnectionInner {
     next_serial: AtomicU32,
     closed: AtomicBool,
     dispatch_depth: AtomicUsize,
-    reply_wakeup: Wakeup,
     write_lock: Mutex<()>,
     reader: Mutex<ReaderState>,
     object_server: Mutex<ObjectServer>,
@@ -139,7 +141,7 @@ struct InFlightGuard<'a> {
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        let mut reader = self.conn.inner.reader.lock().unwrap();
+        let mut reader = self.conn.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
         reader.in_flight.remove(&self.serial);
         reader.pending_replies.remove(&self.serial);
     }
@@ -229,7 +231,6 @@ impl Connection {
                 next_serial: AtomicU32::new(1),
                 closed: AtomicBool::new(false),
                 dispatch_depth: AtomicUsize::new(0),
-                reply_wakeup: Wakeup::new()?,
                 write_lock: Mutex::new(()),
                 reader: Mutex::new(ReaderState::new()),
                 object_server: Mutex::new(ObjectServer::new()),
@@ -264,9 +265,12 @@ impl Connection {
     }
 
     pub fn close(&self) {
-        self.inner.closed.store(true, Ordering::Release);
-        self.inner.reply_wakeup.wake();
-        drop(self.inner.stream.shutdown(std::net::Shutdown::Both));
+        self.mark_closed_and_shutdown();
+        let waiters = {
+            let reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+            reader.collect_waiters()
+        };
+        io::wake_all(&waiters);
     }
 
     pub(crate) fn next_serial(&self) -> u32 {
@@ -348,13 +352,14 @@ impl Connection {
             encoded,
         )?;
         let _guard = {
-            let mut reader = self.inner.reader.lock().unwrap();
-            reader.in_flight.insert(serial);
+            let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+            reader.in_flight.insert(serial, None);
             InFlightGuard { conn: self, serial }
         };
         let deadline = now().checked_add(timeout);
         self.send_message_deadline(&msg, deadline, zeroize_buffers)?;
 
+        let mut wakeup: Option<Arc<Wakeup>> = None;
         let mut reply = loop {
             if let Some(reply) = self.take_reply(serial) {
                 break reply;
@@ -377,21 +382,19 @@ impl Connection {
                 }
                 continue;
             }
-            // Clear `reply_wakeup` BEFORE final `pending_replies` check to prevent lost wakeups
-            // when another thread routes our reply concurrently.
-            self.inner.reply_wakeup.clear();
-            if let Some(reply) = self.take_reply(serial) {
+            // Each sleeping call owns its own wakeup so another caller cannot drain it. Clear
+            // before checking and arming under the reader lock to avoid lost wakeups.
+            let wake = io::ensure_wakeup(&mut wakeup)?;
+            wake.clear();
+            if let Some(reply) = self.take_reply_or_arm(serial, &wake) {
                 break reply;
             }
             if self.is_closed() {
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "D-Bus connection closed",
-                )));
+                return Err(io::closed_error());
             }
             let mut sources = [
                 PollSource::read(self.as_fd()),
-                PollSource::read(self.inner.reply_wakeup.as_fd()),
+                PollSource::read(wake.as_fd()),
                 PollSource::optional_read(cancel_fd),
             ];
             let active = if cancel_fd.is_some() { 3 } else { 2 };
@@ -401,9 +404,6 @@ impl Connection {
             }
             if active == 3 && sources[2].is_readable() {
                 return Err(Error::Cancelled);
-            }
-            if sources[1].is_readable() && !self.inner.reader.lock().unwrap().pending_replies.is_empty() {
-                self.inner.reply_wakeup.wake();
             }
         };
 
@@ -542,7 +542,10 @@ impl Connection {
             let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
             let id = reader.next_sub_id;
             reader.next_sub_id += 1;
-            reader.subscriptions.insert(id, SubscriptionEntry { rule, queue: VecDeque::new() });
+            reader.subscriptions.insert(
+                id,
+                SubscriptionEntry { rule, queue: VecDeque::new(), waiters: Vec::new() },
+            );
             let first = if let Some(name) = &tracked_sender {
                 let count = reader.name_owner_refs.entry(name.clone()).or_insert(0);
                 let is_first = *count == 0;
@@ -683,24 +686,36 @@ impl Connection {
         cancel_fd: Option<BorrowedFd<'_>>,
     ) -> Result<Message> {
         let deadline = timeout.and_then(|t| now().checked_add(t));
+        let mut wait_guard = io::SignalWaitGuard::new(self, id.0);
         loop {
             if let Some(sig) = self.try_next_signal(id) {
                 return Ok(sig);
             }
-            self.pump_incoming()?;
+            if let Err(err) = self.pump_incoming() {
+                return self.try_next_signal(id).ok_or(err);
+            }
             if let Some(sig) = self.try_next_signal(id) {
                 return Ok(sig);
             }
+            let wake = wait_guard.ensure_wakeup()?;
+            wake.clear();
+            if let Some(sig) = self.take_signal_or_arm(id.0, &wake) {
+                return Ok(sig);
+            }
+            if self.is_closed() {
+                return Err(io::closed_error());
+            }
             let mut sources = [
                 PollSource::read(self.as_fd()),
+                PollSource::read(wake.as_fd()),
                 PollSource::optional_read(cancel_fd),
             ];
-            let active = if cancel_fd.is_some() { 2 } else { 1 };
+            let active = if cancel_fd.is_some() { 3 } else { 2 };
             let ready = poll_until(&mut sources[..active], deadline)?;
             if !ready {
                 return Err(Error::TimedOut);
             }
-            if active == 2 && sources[1].is_readable() {
+            if active == 3 && sources[2].is_readable() {
                 return Err(Error::Cancelled);
             }
         }
