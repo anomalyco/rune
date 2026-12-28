@@ -1,5 +1,6 @@
 use crate::render::{
     Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM,
+    LAYER_RENDER_EFFECT_PARAM,
     LAYER_MOTION_BLUR_PARAM, layer_blur,
 };
 
@@ -396,6 +397,7 @@ fn accumulate_unequal_union(
         || inst.layer_transform().is_some()
         || inst.params[3] == LAYER_MOTION_BLUR_PARAM
         || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+        || inst.params[3] == LAYER_RENDER_EFFECT_PARAM
 }
 
 /// Returns `true` when `prefix` underflows a `Kind::LayerEnd` or leaves any spatial
@@ -595,7 +597,8 @@ fn push_layer_scope_bounds(
                 let sigma = layer_blur::sigma(layer.params[2]);
                 let turn = layer.layer_transform();
                 let is_mb = layer.params[3] == LAYER_MOTION_BLUR_PARAM;
-                let is_ds = layer.params[3] == LAYER_DROP_SHADOW_PARAM;
+                let is_ds = layer.params[3] == LAYER_DROP_SHADOW_PARAM
+                    || layer.params[3] == LAYER_RENDER_EFFECT_PARAM;
                 let spatial = sigma > 0.0 || turn.is_some() || is_mb || is_ds || frame.has_spatial;
                 let mut propagated = frame.edges;
                 if spatial {

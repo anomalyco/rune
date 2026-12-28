@@ -222,6 +222,11 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
             {
                 mix_words(&mut h1, &mut h2, &[d.state_hash as u32, (d.state_hash >> 32) as u32]);
             }
+            if let Some(re_idx) = cl.render_effect
+                && let Some(d) = self.layers.pending_render_effects.get(re_idx)
+            {
+                mix_words(&mut h1, &mut h2, &[d.state_hash as u32, (d.state_hash >> 32) as u32]);
+            }
             if let Some(m_idx) = cl.mask
                 && let Some(d) = self.layers.pending_masks.get(m_idx)
             {

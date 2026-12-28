@@ -8,6 +8,7 @@ use super::*;
 #[doc(hidden)] pub mod drop_shadow;
 #[doc(hidden)] pub mod motion_blur;
 #[doc(hidden)] pub mod presence_blur;
+#[doc(hidden)] pub mod render_effect;
 #[doc(hidden)] pub mod scroll_fade_blur;
 pub(super) use presence_blur::record_presence_blur_cohort_tree;
 #[doc(hidden)] pub use scroll_fade_blur::maybe_isolate_flight_fade_stops;
@@ -353,7 +354,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                         !vc.clip_in_scroll && !vc.has_surface() && vc.rare.get().is_none_or(|vr| {
                             vr.alpha_cast == 0 && vr.extra.get().is_none_or(|ve| {
                                 ve.backdrop_blur <= 0.0 && ve.effect.is_none() && ve.cutouts.is_empty()
-                                    && ve.mask.is_none() && ve.motion_blur.is_none()
+                                    && ve.mask.is_none() && ve.motion_blur.is_none() && ve.render_effect.is_none()
                             })
                         })
                     })
@@ -376,6 +377,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                 );
             }
         }
+        let _render_effect_layer_idx = self.maybe_open_render_effect_layer(i, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let drop_shadow_layer_idx = self.maybe_open_drop_shadow_layer(i, pinh, pcold_buf, [r[0], r[1], w, h], sc * s, skip_paint, paint_visible_alpha, clip, fade, fade_origin, rounded, layers);
         let n = self.tree.node(i);
         let had_outer_round = rounded.is_some();

@@ -107,6 +107,7 @@ fn layer_is_plain_cutout(l: &Layer) -> bool {
         && l.motion_blur.is_none()
         && l.scroll_fade_blur.is_none()
         && l.drop_shadow.is_none()
+        && l.render_effect.is_none()
         && l.fade_stops.is_none()
         && l.opacity == 1.0
         && l.blend == Blend::SourceOver
@@ -456,6 +457,8 @@ mod tests {
             scroll_fade_blur: None,
             drop_shadow: None,
             drop_shadow_reach: [0.0; 4],
+            render_effect: None,
+            render_effect_reach: [0.0; 4],
             fade_stops: None,
             support: 0.0,
             cache: None,

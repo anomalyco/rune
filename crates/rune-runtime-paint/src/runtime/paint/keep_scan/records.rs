@@ -32,6 +32,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
                 || vc.shader.is_some()
                 || vc.mask.is_some()
                 || vc.motion_blur.is_some()
+                || vc.render_effect.is_some()
                 || vc.alpha_cast != 0
         })
         || n.cold.get().is_some_and(|c| {

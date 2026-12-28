@@ -81,7 +81,8 @@ pub use paint_shader::{
 pub use place::Points;
 pub use render_effect::{
     BLUR_DOWNSAMPLE_SIGMA, BLUR_SIGMA_SCALE, BlurKernel, BlurPlan, BlurStyle,
-    MAX_BLUR_DOWNSAMPLE_STEPS, MAX_BLUR_KERNEL_RADIUS, MAX_BLUR_KERNEL_TAPS,
+    LAYER_RENDER_EFFECT_PARAM, LayerRenderEffectDraw, MAX_BLUR_DOWNSAMPLE_STEPS,
+    MAX_BLUR_KERNEL_RADIUS, MAX_BLUR_KERNEL_TAPS,
     MAX_RENDER_EFFECT_SIGMA, RenderEffect, RenderEffectChain, blur_premul_f32, blur_support_radius,
     plan_blur, radius_to_sigma, sanitize_effect_sigma, sigma_to_radius,
 };

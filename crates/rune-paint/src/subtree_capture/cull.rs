@@ -14,6 +14,7 @@ use index::{
 use super::{CaptureTile, LAYER_SHADER_PARAM, SubtreeCapture};
 use crate::{
     BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, LAYER_DROP_SHADOW_PARAM,
+    LAYER_RENDER_EFFECT_PARAM,
     LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM,
     LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, NO_CLIP, ScrollFadeExemptRange,
     layer_blur_sigma, rects_overlap, shader_consts, unpack_kind_spatial,
@@ -129,6 +130,7 @@ fn empty_tile<S: Clone>(
         layer_motion_blurs: Vec::new(),
         layer_scroll_fade_blurs: Vec::new(),
         layer_drop_shadows: Vec::new(),
+        layer_render_effects: Vec::new(),
         backdrop_filters: Vec::new(),
         effect_backdrops: Vec::new(),
     }
@@ -167,6 +169,7 @@ fn shifted_tile_unculled<S: Clone>(
     shift_draws!(out.layer_motion_blurs);
     shift_draws!(out.layer_scroll_fade_blurs);
     shift_draws!(out.layer_drop_shadows);
+    shift_draws!(out.layer_render_effects);
     for d in &mut out.effect_backdrops {
         d.translate(dx, dy);
     }
@@ -252,6 +255,10 @@ fn layer_filter_pads<S>(
         pr += pad;
         pb += pad;
         return Some([pl, pt, pr, pb]);
+    }
+    if p3 == LAYER_RENDER_EFFECT_PARAM {
+        // RenderEffect chains may downsample, tile, or blend across the full layer bounds.
+        return None;
     }
     if p3 == LAYER_DROP_SHADOW_PARAM {
         let draw = find_layer_draw(
@@ -668,6 +675,7 @@ fn shifted_tile_with<S: Clone>(
             layer_motion_blurs,
             layer_scroll_fade_blurs,
             layer_drop_shadows,
+            layer_render_effects,
             backdrop_filters,
             effect_backdrops,
         ) = if has_sidecars {
@@ -703,11 +711,13 @@ fn shifted_tile_with<S: Clone>(
                     shifted,
                 ),
                 remap_layer_draws!(&capture.layer_drop_shadows),
+                remap_layer_draws!(&capture.layer_render_effects),
                 remap_backdrop_filters(&capture.backdrop_filters, kept_old),
                 remap_effect_backdrops(&capture.effect_backdrops, kept_old, dx, dy, shifted),
             )
         } else {
             (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -730,6 +740,7 @@ fn shifted_tile_with<S: Clone>(
             layer_motion_blurs,
             layer_scroll_fade_blurs,
             layer_drop_shadows,
+            layer_render_effects,
             backdrop_filters,
             effect_backdrops,
         }

@@ -39,6 +39,9 @@ impl Renderer {
         for d in &ly.pending_drop_shadows {
             out.push(d.layer_instance as usize, d.layer_instance as usize + 1);
         }
+        for d in &ly.pending_render_effects {
+            out.push(d.layer_instance as usize, d.layer_instance as usize + 1);
+        }
         for d in &ly.pending_backdrop_filters {
             out.push(d.instance as usize, d.instance as usize + 1);
         }

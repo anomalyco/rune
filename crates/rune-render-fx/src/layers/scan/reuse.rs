@@ -159,6 +159,7 @@ pub(super) fn can_keep_unchanged_render_layer(
         || l.motion_blur.is_some()
         || l.scroll_fade_blur.is_some()
         || l.drop_shadow.is_some()
+        || l.render_effect.is_some()
         || l.inline_cutout != InlineCutout::None
         || !l
             .parent
@@ -578,6 +579,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             || l.motion_blur.is_some()
             || l.scroll_fade_blur.is_some()
             || l.drop_shadow.is_some()
+            || l.render_effect.is_some()
             || !rect.iter().all(|v| v.is_finite())
         {
             return None;
@@ -614,6 +616,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
                 || child.motion_blur.is_some()
                 || child.scroll_fade_blur.is_some()
                 || child.drop_shadow.is_some()
+                || child.render_effect.is_some()
             {
                 return None;
             }

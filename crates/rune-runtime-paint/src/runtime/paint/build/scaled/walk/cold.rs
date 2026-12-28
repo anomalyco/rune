@@ -369,7 +369,7 @@ pub(super) fn certify_offscreen_subtree_cull(
                 return None;
             }
             if !ctx.empty_clip
-                && (vc.blur > 0.0 || vc.motion_blur.is_some() || vc.effect.is_some() || vc.outline.is_some())
+                && (vc.blur > 0.0 || vc.motion_blur.is_some() || vc.render_effect.is_some() || vc.effect.is_some() || vc.outline.is_some())
             {
                 return None;
             }
@@ -438,7 +438,12 @@ pub(super) fn isolated_motion_blur_margin_cold(n: &Node, sc: f32, s: f32) -> f32
     } else {
         base
     };
-    (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5
+    let mb = (live_cap * sc * s).min(crate::el::motion::MAX_MOTION_BLUR_RADIUS) * 0.5;
+    let re = n.vis.cold.rare_extra_get().and_then(|e| e.render_effect.as_deref()).map_or(0.0, |c| {
+        let r = c.scaled(sc * s).reach_px();
+        r[0].max(r[1]).max(r[2]).max(r[3])
+    });
+    mb + re
 }
 
 #[cold]

@@ -340,8 +340,8 @@ pub use el::motion::{MAX_MOTION_BLUR_RADIUS, MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, A11yTextAction, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AdaptiveGlyph, Align,
     AlignContent, Anchor, AnyPressHandler, AppHideRequest, AsHostedNativeView, AutoComplete, Autocapitalize, Autofill, BackGestureHandler,
-    BackdropBlur, BoolHandler,
-    ButtonHandler, CaretShape, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
+    BackdropBlur, BlurStyle, BoolHandler,
+    ButtonHandler, CaretShape, CaretStyle, ColorFilter, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
     DropFilesHandler, DropInfo, DropOffer, DropReadError, DropReadRequest, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
@@ -357,7 +357,7 @@ pub use el::{
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PillStyle, PointerEvent, PointerHandler, PointerKind, PointerLockHandler, PointerMetrics,
-    PointerPress, PressActivation, RadialRadius, RevealUnit, RotateHandler, ScaleMode, ScreenScale,
+    PointerPress, PressActivation, RadialRadius, RenderEffect, RenderEffectChain, RevealUnit, RotateHandler, ScaleMode, ScreenScale,
     ScrollAlign, ScrollAnchor, ScrollBoolHandler, ScrollFade, ScrollFling, ScrollGlide, ScrollMotion,
     ScrollPhysics, ScrollPhysicsBounds, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler,
     ScrollSnapStop, ScrollSnapType, ScrollSpec, SecretEditLens, SelectionChangeHandler,
@@ -365,14 +365,14 @@ pub use el::{
     ShaderStatus, ShaderUniforms, Shadow, SharedScrollPhysics, SharedSpans, Shell, Side,
     DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SmartMagnifyHandler, SpellcheckLanguagesHandler, StandardUndoItem, StandardUndoState, StepHandler, SubtreeCaptureOptions, SwipeEdge,
     SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine,
-    TextHelp, TextPath, TextShadow, TextStr, TextStroke, TouchHandler, TouchScrollPhysics,
+    TextHelp, TextPath, TextShadow, TextStr, TextStroke, TileMode, TouchHandler, TouchScrollPhysics,
     TrackpadScrollPhysics, Tx, TxHandler, ValueHandler,
     VirtualFill, VirtualItems, VisibleRows, VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey,
     WebTrackpadScrollPhysics, WheelForward, WheelHandler, WritingTools, anchor_rect, anchor_rect_in, auto_grow, canvas, canvas_live,
     canvas_vector, canvas_vector_fit, canvas_with, canvas_with_live, col, col_reverse, edit_access,
     edit_access_opt, effect, el, glyph_run, grid, hairline, icon, lottie, lottie_fit, lottie_static,
-    positioned_text, rich, rich_shared, row, row_reverse, rule, secret_edit_access,
-    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
+    positioned_text, radius_to_sigma, rich, rich_shared, row, row_reverse, rule, secret_edit_access,
+    secret_edit_access_opt, secret_input, sigma_to_radius, spacer, text, text_input, text_static,
 };
 #[cfg(feature = "full-runtime")]
 #[cfg(any(feature = "test-support", test))]

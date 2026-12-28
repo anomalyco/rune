@@ -508,6 +508,7 @@ impl<'a> Scene<'a> {
         self.instances.iter().enumerate().find_map(|(idx, i)| {
             let why = match i.kind() {
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx, i) => NeedsGpu::ElementShader,
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx, i) => NeedsGpu::LayerMask,
                 Some(Kind::Effect) if self.compositor && !self.cpu_effects => NeedsGpu::Effect,
                 Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
@@ -540,6 +541,7 @@ impl<'a> Scene<'a> {
             let why = match i.kind() {
                 Some(Kind::Layer) if i.params[2] != 0.0 && !self.can_sw_layer_blur(i) => NeedsGpu::LayerBlur,
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx, i) => NeedsGpu::ElementShader,
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx, i) => NeedsGpu::LayerMask,
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM => NeedsGpu::LayerMotionBlur,
                 Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,

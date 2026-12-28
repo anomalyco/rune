@@ -34,6 +34,7 @@ pub(super) fn layer_is_plain_tileable(l: &Layer) -> bool {
         && l.motion_blur.is_none()
         && l.scroll_fade_blur.is_none()
         && l.drop_shadow.is_none()
+        && l.render_effect.is_none()
         && l.turn.is_none()
         && !l.free
         && l.blend == Blend::SourceOver

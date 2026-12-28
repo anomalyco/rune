@@ -101,6 +101,7 @@ pub struct LayersCore {
     pub pending_motion_blurs: Vec<rune_paint::LayerMotionBlurDraw>,
     pub pending_scroll_fade_blurs: Vec<rune_paint::LayerScrollFadeBlurDraw>,
     pub pending_drop_shadows: Vec<rune_paint::LayerDropShadowDraw>,
+    pub pending_render_effects: Vec<rune_paint::LayerRenderEffectDraw>,
     pub pending_backdrop_filters: Vec<rune_paint::BackdropFilterDraw>,
     pub effect_backdrops: rune_paint::EffectBackdropState,
     pub blur_cohort: Vec<rune_paint::BlurCohortSlot>,
@@ -142,6 +143,7 @@ impl Default for LayersCore {
             pending_motion_blurs: Vec::new(),
             pending_scroll_fade_blurs: Vec::new(),
             pending_drop_shadows: Vec::new(),
+            pending_render_effects: Vec::new(),
             pending_backdrop_filters: Vec::new(),
             effect_backdrops: rune_paint::EffectBackdropState::default(),
             blur_cohort: Vec::new(),
@@ -212,6 +214,7 @@ impl LayersCore {
             masks: &self.pending_masks,
             motion_blurs: &self.pending_motion_blurs,
             drop_shadows: &self.pending_drop_shadows,
+            render_effects: &self.pending_render_effects,
             scroll_fade_blurs: &self.pending_scroll_fade_blurs,
         }
     }
@@ -530,6 +533,7 @@ impl LayersCore {
             .saturating_add(vec_cap(&self.pending_motion_blurs))
             .saturating_add(vec_cap(&self.pending_scroll_fade_blurs))
             .saturating_add(vec_cap(&self.pending_drop_shadows))
+            .saturating_add(vec_cap(&self.pending_render_effects))
             .saturating_add(vec_cap(&self.pending_backdrop_filters))
             .saturating_add(self.effect_backdrops.heap_bytes())
             .saturating_add(vec_cap(&self.explicit_formats))

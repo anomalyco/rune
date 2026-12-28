@@ -544,6 +544,7 @@ fn make_scaled_paint(mock: &MockSurface, srgb_blend: bool) -> crate::ScaledPaint
         layer_motion_blurs: Vec::new(),
         layer_scroll_fade_blurs: Vec::new(),
         layer_drop_shadows: Vec::new(),
+        layer_render_effects: Vec::new(),
         backdrop_filters: Vec::new(),
         effect_backdrops: Vec::new(),
         backdrop_pad: [0; 4],

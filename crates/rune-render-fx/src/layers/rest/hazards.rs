@@ -53,6 +53,13 @@ impl Layers {
                     }
                     edges = [edges[0] - dl, edges[1] - dt, edges[2] + dr, edges[3] + db];
                 }
+                if (k != start || include_self_blur) && layer.render_effect.is_some() {
+                    let [rl, rt, rr, rb] = layer.render_effect_reach;
+                    if !rl.is_finite() || !rt.is_finite() || !rr.is_finite() || !rb.is_finite() {
+                        return None;
+                    }
+                    edges = [edges[0] - rl, edges[1] - rt, edges[2] + rr, edges[3] + rb];
+                }
                 if let Some(lt) = layer.turn {
                     if !lt.is_finite() {
                         return None;
@@ -122,6 +129,8 @@ impl Layers {
                     l.motion_blur.and_then(|m| pending.motion_blurs.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     l.drop_shadow.and_then(|d| pending.drop_shadows.get(d)).map_or(0, |d| d.state_hash as u32),
                     l.drop_shadow.and_then(|d| pending.drop_shadows.get(d)).map_or(0, |d| (d.state_hash >> 32) as u32),
+                    l.render_effect.and_then(|d| pending.render_effects.get(d)).map_or(0, |d| d.state_hash as u32),
+                    l.render_effect.and_then(|d| pending.render_effects.get(d)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     l.scroll_fade_blur.and_then(|s| pending.scroll_fade_blurs.get(s)).map_or(0, |d| d.state_hash as u32),
                     l.scroll_fade_blur.and_then(|s| pending.scroll_fade_blurs.get(s)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     u32::from(l.fade_stops.is_some()),
@@ -199,6 +208,7 @@ impl Layers {
                         || p.shader.is_some()
                         || p.motion_blur.is_some()
                         || p.drop_shadow.is_some()
+                        || p.render_effect.is_some()
                         || p.scroll_fade_blur.is_some()))
             {
                 return true;
@@ -223,6 +233,7 @@ impl Layers {
             || l.fade_stops.is_some()
             || l.motion_blur.is_some()
             || l.drop_shadow.is_some()
+            || l.render_effect.is_some()
             || !l.filter.is_linear()
             || l.mips
             || is_sfb;
@@ -336,6 +347,24 @@ impl Layers {
             ];
             mix_words(&mut h1, &mut h2, &words);
         }
+        if let Some(re_idx) = l.render_effect {
+            let draw = pending.render_effects.get(re_idx)?;
+            if !l.render_effect_reach.iter().all(|v| v.is_finite())
+                || !draw.box_rect.iter().all(|v| v.is_finite())
+            {
+                return None;
+            }
+            let br = f32x4_bits(draw.box_rect);
+            let reach = f32x4_bits(l.render_effect_reach);
+            let words = [
+                9,
+                draw.state_hash as u32,
+                (draw.state_hash >> 32) as u32,
+                br[0], br[1], br[2], br[3],
+                reach[0], reach[1], reach[2], reach[3],
+            ];
+            mix_words(&mut h1, &mut h2, &words);
+        }
         if let Some(ds_idx) = l.drop_shadow {
             let draw = pending.drop_shadows.get(ds_idx)?;
             if !l.drop_shadow_reach.iter().all(|v| v.is_finite())
@@ -433,6 +462,7 @@ impl Layers {
                 || l.mask.is_some()
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
+                || l.render_effect.is_some()
                 || l.fade_stops.is_some()
                 || !l.filter.is_linear()
                 || l.mips;
@@ -525,6 +555,7 @@ impl Layers {
                 || l.blur > 0.0
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
+                || l.render_effect.is_some()
                 || self.has_non_pointwise_ancestor(l.parent)
             {
                 LayerPartialMode::DisjointOnly

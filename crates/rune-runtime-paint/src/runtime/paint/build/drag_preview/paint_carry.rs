@@ -66,6 +66,7 @@ struct SavedFast {
     layer_motion_blurs_len: usize,
     layer_scroll_fade_blurs_len: usize,
     layer_drop_shadows_len: usize,
+    layer_render_effects_len: usize,
     backdrop_filters_len: usize,
     saved_effect_backdrops: Option<Vec<crate::render::EffectBackdropDraw>>,
     open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
@@ -152,6 +153,7 @@ impl Drop for PaintCarry<'_> {
             paint.layer_motion_blurs.truncate(self.layer_motion_blurs_len);
             paint.layer_scroll_fade_blurs.truncate(self.layer_scroll_fade_blurs_len);
             paint.layer_drop_shadows.truncate(self.layer_drop_shadows_len);
+            paint.layer_render_effects.truncate(self.layer_render_effects_len);
             paint.backdrop_filters.truncate(self.backdrop_filters_len);
             if let Some(saved) = self.saved_effect_backdrops.take() {
                 paint.effect_backdrops = saved;
@@ -288,6 +290,7 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             layer_motion_blurs_len: self.paint.layer_motion_blurs.len(),
             layer_scroll_fade_blurs_len: self.paint.layer_scroll_fade_blurs.len(),
             layer_drop_shadows_len: self.paint.layer_drop_shadows.len(),
+            layer_render_effects_len: self.paint.layer_render_effects.len(),
             backdrop_filters_len: self.paint.backdrop_filters.len(),
             saved_effect_backdrops: (!keep_live_instances).then(|| std::mem::take(&mut self.paint.effect_backdrops)),
             open_sfb_exempt: std::mem::take(&mut self.paint.open_sfb_exempt),

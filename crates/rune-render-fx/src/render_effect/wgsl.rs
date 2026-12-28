@@ -92,6 +92,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (op == 7u) {
         return sample_bilinear_tiled(tex_a, pos.xy - u.params0.xy, src_size, 3u, 3u);
     }
+    if (op == 9u) {
+        let src = load_tiled(tex_a, coord.x, coord.y, src_size, 3u, 3u);
+        let dst = load_tiled(tex_b, coord.x, coord.y, src_size, 3u, 3u);
+        return blend_premul_unorm(src, dst, u.meta.y);
+    }
     if (u.meta.y != 0u) {
         let cl = u.params0;
         if (pos.x < cl.x || pos.x >= cl.z || pos.y < cl.y || pos.y >= cl.w) {

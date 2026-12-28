@@ -456,6 +456,7 @@ fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
         .saturating_add(vb(&sp.layer_motion_blurs))
         .saturating_add(vb(&sp.layer_scroll_fade_blurs))
         .saturating_add(vb(&sp.layer_drop_shadows))
+        .saturating_add(vb(&sp.layer_render_effects))
         .saturating_add(vb(&sp.backdrop_filters))
         .saturating_add(vb(&sp.effect_backdrops))
 }

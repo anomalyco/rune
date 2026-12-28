@@ -90,6 +90,16 @@ impl LayersRestResidencyFxExt for crate::Renderer {
             out.kind_mut(K::UniformBuffers).add(mb.uniform_bytes(), 1);
         }
         fx.drop_shadow.collect_gpu_resources(out);
+        if let Some(re) = &fx.render_effect {
+            let aux = re.aux_bytes();
+            if aux > 0 {
+                out.kind_mut(K::LayerBlurScratch).add(aux, re.aux_allocations());
+            }
+            let ub = re.uniform_bytes();
+            if ub > 0 {
+                out.kind_mut(K::UniformBuffers).add(ub, 1);
+            }
+        }
     }
 }
 

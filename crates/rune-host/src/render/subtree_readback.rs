@@ -62,6 +62,7 @@ fn shifted_tile_with_surfaces(
     shift_draws!(out.paint.layer_motion_blurs);
     shift_draws!(out.paint.layer_scroll_fade_blurs);
     shift_draws!(out.paint.layer_drop_shadows);
+    shift_draws!(out.paint.layer_render_effects);
     for d in &mut out.paint.effect_backdrops {
         d.translate(dx, dy);
     }

@@ -432,6 +432,7 @@ impl Host {
                 renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
                 renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
                 renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
+                renderer.set_layer_render_effects(rt.layer_render_effects());
                 renderer.set_backdrop_filters(rt.backdrop_filters());
                 renderer.set_effect_backdrops(rt.effect_backdrops());
                 renderer.set_spatial_nodes(rt.spatial_nodes());

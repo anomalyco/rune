@@ -104,6 +104,7 @@ fn ancestors_plain(rt: &RuntimeCore, parent: Option<usize>) -> bool {
                 vc.shader.is_some()
                     || vc.mask.is_some()
                     || vc.motion_blur.is_some()
+                    || vc.render_effect.is_some()
                     || (vc.brightness - 1.0).abs() > 1e-6
                     || vc.color_matrix.is_some()
             })
@@ -168,6 +169,7 @@ fn node_is_plain_fill_leaf(rt: &RuntimeCore, n: &Node, node_id: NodeId) -> bool 
             vc.shader.is_none()
                 && vc.mask.is_none()
                 && vc.motion_blur.is_none()
+                && vc.render_effect.is_none()
                 && vc.dot_cycle.is_none()
                 && vc.group_fill.is_none()
                 && vc.web_image.is_none()

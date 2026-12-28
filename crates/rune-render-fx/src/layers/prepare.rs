@@ -193,6 +193,7 @@ impl LayersPrepareFxExt for crate::Renderer {
         if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_motion_blurs, |a, b| a.layer_instance < b.layer_instance); }
         if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_scroll_fade_blurs, |a, b| a.layer_instance < b.layer_instance); }
         if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_drop_shadows, |a, b| a.layer_instance < b.layer_instance); }
+        if !self.layers.pending_render_effects.is_sorted_by_key(|m| m.layer_instance) { rune_core::sort::small_sort_unstable_by(&mut self.layers.pending_render_effects, |a, b| a.layer_instance < b.layer_instance); }
         if use_scoped {
             #[cfg(any(test, feature = "test-hooks"))]
             { self.layers.fx.layers_mut().unwrap().scoped_scans += 1; }
@@ -273,7 +274,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                 // Release shared blur scratch before committing new targets when no layer needs scratch
                 // this frame (including Small-sigma-only frames) so peak residency stays tight.
                 let has_own = fx.plan.iter().enumerate().any(|(i, l)| {
-                    l.blur > 0.0
+                    (l.blur > 0.0 || l.render_effect.is_some())
                         && matches!(fx.planner.dispositions.get(i), Some(Disposition::Render { .. }))
                 });
                 if atlas_primary.is_none() && !has_own {
@@ -293,6 +294,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             }
             self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.prepare_drop_shadows(device, &staging, instances);
+            crate::render_effect::prepare_layer_render_effects(self, device, &staging);
             cold::finish_tiled_and_trim(self, device, &staging, instances, tiled_plan, spare_cap, max_targets);
             self.rebind_stale_slab_targets(device);
             let ctx = self.descriptor_ctx(&staging);
@@ -359,6 +361,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                 masks: &core.pending_masks,
                 motion_blurs: &core.pending_motion_blurs,
                 drop_shadows: &core.pending_drop_shadows,
+                render_effects: &core.pending_render_effects,
                 scroll_fade_blurs: &core.pending_scroll_fade_blurs,
             };
             fx.record_hazards(
@@ -532,6 +535,9 @@ impl LayersPreparePrivFxExt for crate::Renderer {
         blur_atlas_work: Option<[u32; 2]>,
     ) {
         let ctx = self.descriptor_ctx(staging);
+        let layer_fmt = self.layer_format();
+        let srgb_blend = self.srgb_blend;
+        let pending_re = &self.layers.pending_render_effects;
         let Some(fx) = self.layers.fx.layers_mut() else {
             return;
         };
@@ -557,7 +563,7 @@ impl LayersPreparePrivFxExt for crate::Renderer {
             blur_atlas_work.map(|sz| cap_for(sz, fx.blur_pool.work_extent()));
         for index in 0..plan_len {
             let l = fx.plan[index];
-            if l.blur <= 0.0 {
+            if l.blur <= 0.0 && l.render_effect.is_none() {
                 continue;
             }
             let Disposition::Render { rect, .. } = fx.planner.dispositions[index] else {
@@ -570,29 +576,36 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                 continue;
             }
             let size = [rect[2], rect[3]];
-            let sigma = l.blur.clamp(0.001, layer_blur::MAX_SIGMA);
-            let reduced = layer_blur::reduced_extent(size, sigma);
             let cap = [t.texture.width(), t.texture.height()];
-            blur_primary = Some(match blur_primary {
-                Some((n, c)) => (
-                    [n[0].max(reduced[0]), n[1].max(reduced[1])],
-                    [c[0].max(cap[0]), c[1].max(cap[1])],
-                ),
-                None => (reduced, cap),
-            });
-            if reduced != size {
-                blur_work = Some(match blur_work {
-                    Some((n, c)) => (
-                        [n[0].max(reduced[0]), n[1].max(reduced[1])],
-                        [c[0].max(cap[0]), c[1].max(cap[1])],
-                    ),
-                    None => (reduced, cap),
+            let merge = |slot: &mut Option<([f32; 2], [u32; 2])>, need: [f32; 2]| {
+                *slot = Some(match *slot {
+                    Some((n, c)) => ([n[0].max(need[0]), n[1].max(need[1])], [c[0].max(cap[0]), c[1].max(cap[1])]),
+                    None => (need, cap),
                 });
+            };
+            if l.blur > 0.0 {
+                let sigma = l.blur.clamp(0.001, layer_blur::MAX_SIGMA);
+                let reduced = layer_blur::reduced_extent(size, sigma);
+                merge(&mut blur_primary, reduced);
+                if reduced != size {
+                    merge(&mut blur_work, reduced);
+                }
+            }
+            if let Some(re_idx) = l.render_effect
+                && let Some(draw) = pending_re.get(re_idx)
+            {
+                let sz = [rect[2].round().max(0.0) as u32, rect[3].round().max(0.0) as u32];
+                let (np, nw) = crate::render_effect::scratch_needs_in_place(sz, &draw.effect, srgb_blend);
+                let need = [sz[0] as f32, sz[1] as f32];
+                if np || nw { merge(&mut blur_primary, need); }
+                if nw { merge(&mut blur_work, need); }
             }
         }
         if let Some((primary_need, primary_cap)) = blur_primary {
-            let pipeline = fx.blur.as_ref().expect("prepared layer blur");
-            let (allocs, invalidated) = fx.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work);
+            let (allocs, invalidated) = match fx.blur.as_ref() {
+                Some(pipeline) => fx.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work),
+                None => fx.blur_pool.prepare_for_format(device, layer_fmt, primary_need, primary_cap, blur_work),
+            };
             fx.allocations += u64::from(allocs);
             if invalidated {
                 fx.clear_stale_blur_pool_bindings();

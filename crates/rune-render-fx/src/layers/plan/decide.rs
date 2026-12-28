@@ -375,7 +375,7 @@ impl Planner {
             if cache.is_none()
                 && layer.shader.is_none()
                 && layer.mask.is_none()
-                && layer.motion_blur.is_none() && layer.drop_shadow.is_none()
+                && layer.motion_blur.is_none() && layer.drop_shadow.is_none() && layer.render_effect.is_none()
                 && layer.opacity == 1.0
                 && layer.blend == Blend::SourceOver
                 && layer.blend_mode.is_normal()

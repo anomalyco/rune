@@ -152,6 +152,15 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
                     self.layer_drop_shadows.pop();
                 }
                 true
+            } else if p3 == crate::render::LAYER_RENDER_EFFECT_PARAM {
+                if self
+                    .layer_render_effects
+                    .last()
+                    .is_some_and(|m| m.layer_instance as usize == start)
+                {
+                    self.layer_render_effects.pop();
+                }
+                true
             } else {
                 false
             };

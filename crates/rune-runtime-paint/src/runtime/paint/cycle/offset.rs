@@ -205,7 +205,7 @@ fn node_vis_plain(m: &Node, allow_motion_snaps: bool) -> bool {
         && m.static_scale == 1.0 && !m.scale_track() && !m.vis.screen_box()
         && !m.vis.resolve_screen_units(crate::el::ScreenScale::NONE).any()
         && m.vis.cold.get().is_none_or(|vc| {
-            vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.dot_cycle.is_none()
+            vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.render_effect.is_none() && vc.dot_cycle.is_none()
                 && !vc.hairline && vc.growth_card.is_none() && !vc.no_offset_snap && vc.paint_contain.is_none()
                 && (allow_motion_snaps || !vc.motion_snaps) && !vc.clip_in_scroll && !vc.clip_fade_while_moving
                 && vc.slant == 0.0 && vc.affine.is_none() && vc.rotate_x == 0.0 && vc.rotate_y == 0.0
@@ -261,7 +261,7 @@ fn stationary_clipped_ancestors(rt: &RuntimeCore, parent: usize) -> bool {
             || an.above.is_some() || an.vis_flags.raise() || rt.paint.is_lifted_anchor(p)
             || an.vis_flags.cache() || an.vis.effect.is_some() || an.vis.backdrop_blur > 0.0
             || !an.vis.cutouts.is_empty() || !an.vis.blend_mode().is_normal() || !an.vis.layer_filter().is_linear() || an.vis.layer_mips() || an.vis.layer_isolated() || an.vis.layer_opacity < 1.0
-            || an.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.mask.is_some() || vc.motion_blur.is_some())
+            || an.vis.cold.get().is_some_and(|vc| vc.shader.is_some() || vc.mask.is_some() || vc.motion_blur.is_some() || vc.render_effect.is_some())
             || (has_active && store.is_node_animating(an.id))
             || an.live.iter().any(|b| matches!(b.property, Property::Offset | Property::Scale | Property::Rotation
                 | Property::RotateX | Property::RotateY | Property::Rect | Property::Width | Property::Height
@@ -302,7 +302,7 @@ fn range_conflicts(
         || c.rotations.iter().any(|r| pt(r.node)) || c.icons.iter().any(|ic| ic.at >= inst.start && ic.at < inst.end) || c.caret_pulse.as_ref().is_some_and(|cp| pt(cp.node))
         || sorted_key_in_range(&p.element_shaders, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_masks, is, ie, |d| d.layer_instance)
         || sorted_key_in_range(&p.layer_motion_blurs, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_scroll_fade_blurs, is, ie, |d| d.layer_instance)
-        || sorted_key_in_range(&p.layer_drop_shadows, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.backdrop_filters, is, ie, |d| d.instance)
+        || sorted_key_in_range(&p.layer_drop_shadows, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.layer_render_effects, is, ie, |d| d.layer_instance) || sorted_key_in_range(&p.backdrop_filters, is, ie, |d| d.instance)
         || sorted_key_in_range(&p.effect_backdrops, is, ie, |d| d.at) || sorted_has_in_range(&p.selection_rect_indices, inst.start, inst.end)
 }
 
@@ -405,7 +405,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
                     || !cm.vis.cutouts.is_empty() || cm.static_scale != 1.0 || cm.scale_track()
                     || cm.vis.screen_box() || cm.vis.resolve_screen_units(crate::el::ScreenScale::NONE).any()
                     || cm.vis.cold.get().is_some_and(|vc| vc.dot_cycle.is_some() || vc.shader.is_some()
-                        || vc.mask.is_some() || vc.motion_blur.is_some() || vc.hairline || vc.growth_card.is_some()
+                        || vc.mask.is_some() || vc.motion_blur.is_some() || vc.render_effect.is_some() || vc.hairline || vc.growth_card.is_some()
                         || vc.slant != 0.0 || vc.affine.is_some() || vc.rotate_x != 0.0 || vc.rotate_y != 0.0
                         || vc.transform_3d.is_some()
                         || (has_ver && vc.shape_builder.as_ref().is_some_and(|sb| sb.is_versioned())))

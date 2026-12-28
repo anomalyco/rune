@@ -5,7 +5,7 @@
 //! `before_instance` hooks, layer `begin..end` scopes, `draw_range`, and retained damage prefix
 //! verification (`RetainedHazards`) stay untouched.
 
-use crate::{Blend, Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM};
+use crate::{Blend, Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_RENDER_EFFECT_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM};
 
 mod geometry;
 mod rebuild;
@@ -475,6 +475,7 @@ fn layer_disables_occlusion(inst: &Instance) -> bool {
         || inst.params[3] == LAYER_MOTION_BLUR_PARAM
         || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
         || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+        || inst.params[3] == LAYER_RENDER_EFFECT_PARAM
 }
 
 /// Returns `true` when `inst` is a `Kind::Layer` marker with no opacity, blend, isolation,

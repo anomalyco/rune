@@ -39,7 +39,7 @@
 //!    cached tile, still falls back to whole-frame redraw.
 
 use super::cull::rect_empty;
-use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM};
+use super::{DamageState, INSTANCE_WORDS, Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_RENDER_EFFECT_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM};
 
 pub use super::hash_bits::{
     EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits,
@@ -608,6 +608,7 @@ pub fn check_patched_slots(
                 || inst.params[3] == LAYER_MOTION_BLUR_PARAM
                 || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
                 || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+                || inst.params[3] == LAYER_RENDER_EFFECT_PARAM
                 || inst.is_affine_layer()
                 || inst.is_perspective_layer()
                 || inst.layer_fade_stops().is_some())

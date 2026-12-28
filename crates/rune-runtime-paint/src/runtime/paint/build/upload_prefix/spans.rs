@@ -352,6 +352,9 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         for d in &self.paint.layer_drop_shadows {
             note(d.layer_instance);
         }
+        for d in &self.paint.layer_render_effects {
+            note(d.layer_instance);
+        }
         for d in &self.paint.backdrop_filters {
             note(d.instance);
         }

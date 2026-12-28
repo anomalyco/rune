@@ -181,6 +181,7 @@ impl LoopGate {
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
+        f.ui.set_layer_render_effects(rt.layer_render_effects());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
         f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.set_frame_wake(rt.live_wake());
@@ -196,6 +197,7 @@ impl LoopGate {
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
+        f.ui.set_layer_render_effects(rt.layer_render_effects());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
         f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));

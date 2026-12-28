@@ -185,8 +185,9 @@ pub use rune_motion::{
     fling_commits, project, rubber_band, rubber_band_clamp, rubber_band_with,
 };
 pub use rune_paint::{
-    LayerFilter, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
+    BlurStyle, ColorFilter, LayerFilter, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES,
+    MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, RenderEffect, RenderEffectChain,
+    ShaderPending, ShaderSpec, ShaderStatus, TileMode, radius_to_sigma, sigma_to_radius,
 };
 pub use rune_transfer::clipboard::{
     ClipboardContent, ClipboardHandoffOutcome, ClipboardImage, ClipboardOffer, ClipboardOfferToken, ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions, ClipboardSubscription, ClipboardWrite,

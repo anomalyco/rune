@@ -357,6 +357,7 @@ impl Drop for SubtreeCaptureGuard<'_> {
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     #[doc(hidden)] pub layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
     #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
+    #[doc(hidden)] pub layer_render_effects: Vec<crate::render::LayerRenderEffectDraw>,
     #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
 }
@@ -403,6 +404,7 @@ impl IsolatedWalkOutput {
         shift_draws!(self.layer_motion_blurs);
         shift_draws!(self.layer_scroll_fade_blurs);
         shift_draws!(self.layer_drop_shadows);
+        shift_draws!(self.layer_render_effects);
         for d in &mut self.effect_backdrops {
             d.translate(dx, dy);
         }
@@ -445,6 +447,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 rt.paint.layer_scroll_fade_blurs.len(),
                 rt.paint.layer_drop_shadows.len(),
                 rt.paint.backdrop_filters.len(),
+                rt.paint.layer_render_effects.len(),
             );
             let mut carry = rt.carry_paint(false);
             let (origin_px, size) = carry.paint_isolated_nodes(order, mode, scope, write_drawn)?;
@@ -456,6 +459,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 layer_motion_blurs: carry.paint.layer_motion_blurs.split_off(bases.2),
                 layer_scroll_fade_blurs: carry.paint.layer_scroll_fade_blurs.split_off(bases.3),
                 layer_drop_shadows: carry.paint.layer_drop_shadows.split_off(bases.4),
+                layer_render_effects: carry.paint.layer_render_effects.split_off(bases.6),
                 backdrop_filters: carry.paint.backdrop_filters.split_off(bases.5),
                 effect_backdrops: std::mem::take(&mut carry.paint.effect_backdrops),
             })
@@ -496,6 +500,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 layer_motion_blurs: out.layer_motion_blurs,
                 layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
                 layer_drop_shadows: out.layer_drop_shadows,
+                layer_render_effects: out.layer_render_effects,
                 backdrop_filters: out.backdrop_filters,
                 effect_backdrops: out.effect_backdrops,
             },
@@ -584,6 +589,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 layer_motion_blurs: out.layer_motion_blurs,
                 layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
                 layer_drop_shadows: out.layer_drop_shadows,
+                layer_render_effects: out.layer_render_effects,
                 backdrop_filters: out.backdrop_filters,
                 effect_backdrops: out.effect_backdrops,
             },

@@ -17,6 +17,7 @@ pub(super) fn instance_needs_layer_shaders(i: &Instance) -> bool {
             || i.params[3] == LAYER_MOTION_BLUR_PARAM
             || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
             || i.params[3] == LAYER_DROP_SHADOW_PARAM
+            || i.params[3] == LAYER_RENDER_EFFECT_PARAM
             || (i.params[3] != 1.0 && i.radii != [0.0; 4])
             || i.is_affine_layer()
             || i.is_perspective_layer()
@@ -481,11 +482,12 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 let grow = (3.0 * p.blur).ceil()
                     + p.motion_blur_reach[0].max(p.motion_blur_reach[1]).ceil();
                 let [dsl, dst, dsr, dsb] = p.drop_shadow_reach.map(f32::ceil);
+                let [rel, ret, rer, reb] = p.render_effect_reach.map(f32::ceil);
                 [
-                    eff[0] - grow - dsr,
-                    eff[1] - grow - dsb,
-                    eff[2] + grow + dsl,
-                    eff[3] + grow + dst,
+                    eff[0] - grow - dsr - rer,
+                    eff[1] - grow - dsb - reb,
+                    eff[2] + grow + dsl + rel,
+                    eff[3] + grow + dst + ret,
                 ]
             });
             let blur = layer_blur::sigma(i.params[2]);
@@ -528,11 +530,21 @@ impl LayersScanPrivFxExt for crate::Renderer {
                         .ok()
                 })
                 .flatten();
+            let render_effect = (i.params[3] == LAYER_RENDER_EFFECT_PARAM)
+                .then(|| {
+                    core.pending_render_effects
+                        .binary_search_by_key(&(index as u32), |d| d.layer_instance)
+                        .ok()
+                })
+                .flatten();
             let motion_blur_reach = motion_blur
                 .and_then(|idx| core.pending_motion_blurs.get(idx))
                 .map_or([0.0; 2], |d| d.reach_px);
             let drop_shadow_reach = drop_shadow
                 .and_then(|idx| core.pending_drop_shadows.get(idx))
+                .map_or([0.0; 4], |d| d.reach_px);
+            let render_effect_reach = render_effect
+                .and_then(|idx| core.pending_render_effects.get(idx))
                 .map_or([0.0; 4], |d| d.reach_px);
             let turn = i.layer_transform();
             let planned = if turn.is_some_and(LayerTransform::is_singular) {
@@ -607,6 +619,8 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 scroll_fade_blur,
                 drop_shadow,
                 drop_shadow_reach,
+                render_effect,
+                render_effect_reach,
                 fade_stops: i.layer_fade_stops(),
                 support: parent.map_or(0.0, |p| fx.plan[p].support)
                     + (3.0 * blur).ceil()
@@ -615,6 +629,11 @@ impl LayersScanPrivFxExt for crate::Renderer {
                         .max(drop_shadow_reach[1])
                         .max(drop_shadow_reach[2])
                         .max(drop_shadow_reach[3])
+                        .ceil()
+                    + render_effect_reach[0]
+                        .max(render_effect_reach[1])
+                        .max(render_effect_reach[2])
+                        .max(render_effect_reach[3])
                         .ceil(),
                 cache,
                 cached_hit,
@@ -645,9 +664,10 @@ impl LayersScanPrivFxExt for crate::Renderer {
             let rx = l.motion_blur_reach[0].ceil();
             let ry = l.motion_blur_reach[1].ceil();
             let [dsl, dst, dsr, dsb] = l.drop_shadow_reach.map(f32::ceil);
+            let [rel, ret, rer, reb] = l.render_effect_reach.map(f32::ceil);
             // Retain off-viewport sources that can contribute through this or an ancestor's
             // filter. Clipping to the destination viewport before filtering loses those taps.
-            let e = l.edges;
+            let e = l.render_effect.and_then(|idx| core.pending_render_effects.get(idx)).and_then(LayerRenderEffectDraw::tight_tile_edges).unwrap_or(l.edges);
             let raw_vis = if l.planned == Planned::Hidden {
                 [0.0; 4]
             } else if l.free {
@@ -655,10 +675,10 @@ impl LayersScanPrivFxExt for crate::Renderer {
                     [0.0; 4]
                 } else {
                     let clamped = [
-                        (e[0] - grow).max(l.frame[0] - grow - rx - dsr),
-                        (e[1] - grow).max(l.frame[1] - grow - ry - dsb),
-                        (e[2] + grow).min(l.frame[2] + grow + rx + dsl),
-                        (e[3] + grow).min(l.frame[3] + grow + ry + dst),
+                        (e[0] - grow - rel).max(l.frame[0] - grow - rer - rx - dsr),
+                        (e[1] - grow - ret).max(l.frame[1] - grow - reb - ry - dsb),
+                        (e[2] + grow + rer).min(l.frame[2] + grow + rel + rx + dsl),
+                        (e[3] + grow + reb).min(l.frame[3] + grow + ret + ry + dst),
                     ];
                     let pad = super::plan::BUCKET as f32;
                     if clamped[2] > clamped[0]
@@ -670,6 +690,10 @@ impl LayersScanPrivFxExt for crate::Renderer {
                         && dst == 0.0
                         && dsr == 0.0
                         && dsb == 0.0
+                        && rel == 0.0
+                        && ret == 0.0
+                        && rer == 0.0
+                        && reb == 0.0
                         && e[0] >= -pad
                         && e[1] >= -pad
                         && e[2] <= viewport.0 as f32 + pad
@@ -691,13 +715,13 @@ impl LayersScanPrivFxExt for crate::Renderer {
                     [0.0; 4]
                 } else {
                     [
-                        (e[0] - grow).max(c[0] - grow - rx - dsr).max(-l.support),
-                        (e[1] - grow).max(c[1] - grow - ry - dsb).max(-l.support),
-                        (e[2] + grow)
-                            .min(c[2] + grow + rx + dsl)
+                        (e[0] - grow - rel).max(c[0] - grow - rer - rx - dsr).max(-l.support),
+                        (e[1] - grow - ret).max(c[1] - grow - reb - ry - dsb).max(-l.support),
+                        (e[2] + grow + rer)
+                            .min(c[2] + grow + rel + rx + dsl)
                             .min(viewport.0 as f32 + l.support),
-                        (e[3] + grow)
-                            .min(c[3] + grow + ry + dst)
+                        (e[3] + grow + reb)
+                            .min(c[3] + grow + ret + ry + dst)
                             .min(viewport.1 as f32 + l.support),
                     ]
                 }

@@ -510,6 +510,7 @@ pub(crate) fn headless_core_ref(
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
             renderer.set_layer_drop_shadows(core.layer_drop_shadows());
+            renderer.set_layer_render_effects(core.layer_render_effects());
             renderer.set_presence_blur_cohort(core.presence_blur_cohort());
             renderer.set_backdrop_filters(core.backdrop_filters());
             renderer.set_effect_backdrops(core.effect_backdrops());

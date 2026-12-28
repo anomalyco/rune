@@ -197,3 +197,195 @@ fn gpu_render_effect_chains_match_cpu_and_reuse_scratch_pool() {
     assert_eq!(pass.aux_bytes(), 0);
     assert!(pool.is_empty());
 }
+
+#[test]
+fn gpu_render_effect_tile_modes_compose_blend_and_in_place() {
+    let Some((device, queue)) = test_gpu() else { return };
+    if !crate::layers::filter::can_compile_runtime_wgsl(&device) {
+        return;
+    }
+    let (w, h) = (48u32, 48u32);
+    // Edge-touching asymmetric pattern so Clamp, Repeat, Mirror, and Decal all differ.
+    let mut src = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((y * w + x) * 4) as usize;
+            if x < 10 && y < 24 {
+                src[at..at + 4].copy_from_slice(&[240, 40, 20, 255]);
+            } else if (16..32).contains(&x) && (16..32).contains(&y) {
+                src[at..at + 4].copy_from_slice(&[30, 180, 220, 255]);
+            }
+        }
+    }
+    let (_src_tex, src_view) = upload_rgba(&device, &queue, w, h, &src);
+    let target = Offscreen::new(&device, w, h);
+    let mut pool = ScratchPool::default();
+    let mut pass = RenderEffectPass::new();
+
+    let cases: Vec<(&str, RenderEffectChain, u8)> = vec![
+        (
+            "blur_tile_clamp",
+            RenderEffectChain::new().then(RenderEffect::blur_radius(5.0, 3.0, TileMode::Clamp)),
+            2,
+        ),
+        (
+            "blur_tile_repeat",
+            RenderEffectChain::new().then(RenderEffect::blur_radius(5.0, 3.0, TileMode::Repeat)),
+            2,
+        ),
+        (
+            "blur_tile_mirror",
+            RenderEffectChain::new().then(RenderEffect::blur_radius(5.0, 3.0, TileMode::Mirror)),
+            2,
+        ),
+        (
+            "blur_tile_decal",
+            RenderEffectChain::new().then(RenderEffect::blur_radius(5.0, 3.0, TileMode::Decal)),
+            2,
+        ),
+        (
+            "blur_mask_normal_radius",
+            RenderEffectChain::new().then(RenderEffect::blur_mask_radius(BlurStyle::Normal, 4.0)),
+            2,
+        ),
+        (
+            "fractional_offset",
+            RenderEffectChain::new().then(RenderEffect::Offset { dx: 2.5, dy: -1.25 }),
+            2,
+        ),
+        (
+            "compose_blur_then_lighting",
+            RenderEffectChain::new().then(RenderEffect::compose(
+                RenderEffect::ColorFilter(ColorFilter::Lighting {
+                    mul: [0.8, 1.0, 0.6],
+                    add: [0.05, 0.0, 0.1],
+                }),
+                RenderEffect::Blur { sigma_x: 2.0, sigma_y: 2.0, tile: TileMode::Decal },
+            )),
+            3,
+        ),
+        (
+            "blend_two_branches_screen",
+            RenderEffectChain::new().then(RenderEffect::blend(
+                RenderEffectChain::new()
+                    .then(RenderEffect::blur_mask(BlurStyle::Outer, 3.0))
+                    .then(RenderEffect::Offset { dx: -2.0, dy: 2.0 }),
+                RenderEffectChain::new()
+                    .then(RenderEffect::Offset { dx: 3.0, dy: -2.0 })
+                    .then(RenderEffect::ColorFilter(ColorFilter::Matrix(ColorMatrix::hue_rotate(1.0)))),
+                BlendMode::Screen,
+            )),
+            4,
+        ),
+        (
+            "android_blur_offset_color_shadow_chain",
+            RenderEffectChain::new()
+                .then(RenderEffect::blur_radius(3.0, 2.0, TileMode::Decal))
+                .then(RenderEffect::Offset { dx: 2.0, dy: 3.0 })
+                .then(RenderEffect::ColorFilter(ColorFilter::Matrix(ColorMatrix::contrast(1.2))))
+                .then(RenderEffect::DropShadow {
+                    dx: 3.0,
+                    dy: 4.0,
+                    sigma_x: 2.0,
+                    sigma_y: 2.0,
+                    color: [0.0, 0.0, 0.0, 0.6],
+                    shadow_only: false,
+                })
+                .clip([2.0, 2.0, 46.0, 46.0])
+                .alpha(0.75),
+            5,
+        ),
+    ];
+
+    for (name, chain, tol) in &cases {
+        pass.begin_frame();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let ok = pass.encode_chain(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut pool,
+            &src_view,
+            &target.view,
+            OFFSCREEN_FORMAT,
+            [w, h],
+            chain,
+            true,
+        );
+        assert!(ok, "{name}: encode_chain returned false");
+        target.copy(&mut encoder);
+        queue.submit([encoder.finish()]);
+        let gpu = target.read(&device);
+        let cpu = chain.apply_rgba_premul_u8(&src, w, h, true);
+        let diff = max_diff(&gpu, &cpu);
+        assert!(diff <= *tol, "{name}: max GPU/CPU diff {diff} > {tol}");
+    }
+
+    // Verify in-place execution (both single-pass and multi-pass with aux preservation).
+    let in_place_tex = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("render effect in-place"),
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: rune_gpu::TextureUsages::TEXTURE_BINDING
+            | rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let in_place_view = in_place_tex.create_view(&Default::default());
+    for (name, chain, tol) in [&cases[5], &cases[8]] {
+        queue.write_texture(
+            rune_gpu::TexelCopyTextureInfo {
+                texture: &in_place_tex,
+                mip_level: 0,
+                origin: rune_gpu::Origin3d::ZERO,
+                aspect: rune_gpu::TextureAspect::All,
+            },
+            &src,
+            rune_gpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        pass.begin_frame();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        assert!(pass.encode_chain_in_place(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut pool,
+            &in_place_view,
+            OFFSCREEN_FORMAT,
+            [w, h],
+            chain,
+            true,
+        ));
+        // Copy out to `target` via a no-op out-of-place chain for readback.
+        assert!(pass.encode_chain(
+            &device,
+            &queue,
+            &mut encoder,
+            &mut pool,
+            &in_place_view,
+            &target.view,
+            OFFSCREEN_FORMAT,
+            [w, h],
+            &RenderEffectChain::new(),
+            true,
+        ));
+        target.copy(&mut encoder);
+        queue.submit([encoder.finish()]);
+        let gpu = target.read(&device);
+        let cpu = chain.apply_rgba_premul_u8(&src, w, h, true);
+        let diff = max_diff(&gpu, &cpu);
+        assert!(diff <= *tol, "in_place {name}: max GPU/CPU diff {diff} > {tol}");
+    }
+
+    pass.release();
+    pool.release();
+    assert_eq!(pass.aux_bytes(), 0);
+}

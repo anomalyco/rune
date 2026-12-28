@@ -15,13 +15,17 @@ mod layer_filter;
 mod lottie;
 mod motion;
 mod paint;
+mod render_effect;
 mod screen_scale;
 #[doc(hidden)] pub mod shape_builder;
 pub mod slot;
 
 pub use dot_cycle::{DotCycle, DotCycleDot};
 pub use glyph_run::{GlyphRun, glyph_run};
-pub use rune_paint::LayerFilter;
+pub use rune_paint::{
+    BlurStyle, ColorFilter, LayerFilter, RenderEffect, RenderEffectChain, TileMode,
+    radius_to_sigma, sigma_to_radius,
+};
 pub use lottie::{lottie, lottie_fit, lottie_static};
 pub use screen_scale::{ScaleMode, ScreenScale};
 #[doc(hidden)] pub use screen_scale::ScreenUnitOverride;

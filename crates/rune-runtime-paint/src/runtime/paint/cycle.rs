@@ -190,7 +190,7 @@ impl SlotLookup {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, render_effect_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
     #[doc(hidden)] pub rect: [f32; 4],
     disqualified: Option<&'static str>,
 }

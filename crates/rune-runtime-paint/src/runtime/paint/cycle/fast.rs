@@ -37,7 +37,7 @@ const CULL_MARGIN: f32 = 1e-6;
     #[doc(hidden)] pub pinh_paint_opacity: f32,
     #[doc(hidden)] pub pinh_opacity: f32,
     #[doc(hidden)] pub painted_v: f32,
-    #[doc(hidden)] pub counts: [usize; 14],
+    #[doc(hidden)] pub counts: [usize; 15],
     #[doc(hidden)] pub rect: [f32; 4],
     #[doc(hidden)] pub disqualified: bool,
 }
@@ -279,7 +279,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
         let c = &self.keep.or_init().cycles;
         let now_counts = [
             c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
+            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.layer_render_effects.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut has_rewind_target = tree.node(ot.node).key.is_some() || tree.node(ot.node).trace_name.is_some();
@@ -399,7 +399,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         let c = &self.paint.keep.or_init().cycles;
         let counts = [
             c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
+            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.layer_render_effects.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
         ];
         self.paint.keep.or_insert().cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,

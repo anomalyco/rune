@@ -8,7 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+mod draw;
+
+use rune_core::BlendMode;
+
 use crate::paint_shader::{ColorFilter, TileMode};
+
+pub use draw::{LAYER_RENDER_EFFECT_PARAM, LayerRenderEffectDraw};
 
 /// Skia's `kBlurSigmaScale` (`1 / sqrt(3)`), converting between box-blur radius and Gaussian sigma.
 pub const BLUR_SIGMA_SCALE: f32 = 0.577_35;
@@ -246,10 +252,17 @@ pub enum RenderEffect {
     ColorFilter(ColorFilter),
     /// Translates the image by `(dx, dy)` device pixels (bilinear, transparent outside bounds).
     Offset { dx: f32, dy: f32 },
+    /// Applies `inner` first and feeds its result into `outer` (matching Skia's
+    /// `SkImageFilters::Compose` and Android's `RenderEffect.createChainEffect`).
+    Compose { outer: Box<RenderEffect>, inner: Box<RenderEffect> },
+    /// Evaluates `dst` and `src` against this node's input and composites `src` over `dst` using
+    /// `mode` (matching Skia's `SkImageFilters::Blend` and Android's
+    /// `RenderEffect.createBlendModeEffect`).
+    Blend { dst: Box<RenderEffectChain>, src: Box<RenderEffectChain>, mode: BlendMode },
 }
 
 impl RenderEffect {
-    /// Convenience constructor for an isotropic blur using Skia's radius-to-sigma conversion.
+    /// Convenience constructor for a blur using Skia's radius-to-sigma conversion.
     #[inline]
     pub fn blur_radius(radius_x: f32, radius_y: f32, tile: TileMode) -> Self {
         Self::Blur {
@@ -263,6 +276,25 @@ impl RenderEffect {
     #[inline]
     pub fn blur_mask(style: BlurStyle, sigma: f32) -> Self {
         Self::BlurMask { style, sigma_x: sigma, sigma_y: sigma }
+    }
+
+    /// Convenience constructor for an isotropic blur mask filter using Skia's radius-to-sigma
+    /// conversion.
+    #[inline]
+    pub fn blur_mask_radius(style: BlurStyle, radius: f32) -> Self {
+        Self::blur_mask(style, radius_to_sigma(radius))
+    }
+
+    /// Composes `inner` followed by `outer` (matching Android's `createChainEffect(outer, inner)`).
+    #[inline]
+    pub fn compose(outer: Self, inner: Self) -> Self {
+        Self::Compose { outer: Box::new(outer), inner: Box::new(inner) }
+    }
+
+    /// Blends the outputs of `src` and `dst` (each reading this node's input) with `mode`.
+    #[inline]
+    pub fn blend(dst: RenderEffectChain, src: RenderEffectChain, mode: BlendMode) -> Self {
+        Self::Blend { dst: Box::new(dst), src: Box::new(src), mode }
     }
 
     /// Returns `true` when this effect is a no-op.
@@ -282,6 +314,11 @@ impl RenderEffect {
             Self::ColorFilter(f) => f.is_identity(),
             Self::Offset { dx, dy } => {
                 (!dx.is_finite() || *dx == 0.0) && (!dy.is_finite() || *dy == 0.0)
+            }
+            Self::Compose { outer, inner } => outer.is_noop() && inner.is_noop(),
+            Self::Blend { dst, src, mode } => {
+                (*mode == BlendMode::Dst && dst.is_noop())
+                    || (*mode == BlendMode::Src && src.is_noop())
             }
         }
     }
@@ -319,6 +356,12 @@ impl RenderEffect {
                 let ox = if dx.is_finite() { *dx } else { 0.0 };
                 let oy = if dy.is_finite() { *dy } else { 0.0 };
                 [r[0] + ox, r[1] + oy, r[2] + ox, r[3] + oy]
+            }
+            Self::Compose { outer, inner } => outer.map_bounds(inner.map_bounds(r)),
+            Self::Blend { dst, src, .. } => {
+                let d = dst.output_bounds(r);
+                let s = src.output_bounds(r);
+                [d[0].min(s[0]), d[1].min(s[1]), d[2].max(s[2]), d[3].max(s[3])]
             }
         }
     }
@@ -420,66 +463,7 @@ impl RenderEffectChain {
         }
         buf.truncate(px_count);
         for step in &self.steps {
-            if step.is_noop() {
-                continue;
-            }
-            match step {
-                RenderEffect::Blur { sigma_x, sigma_y, tile } => {
-                    *buf = blur_premul_f32(buf, [width, height], *sigma_x, *sigma_y, *tile);
-                }
-                RenderEffect::BlurMask { style, sigma_x, sigma_y } => {
-                    let blurred =
-                        blur_premul_f32(buf, [width, height], *sigma_x, *sigma_y, TileMode::Decal);
-                    for (s, b) in buf.iter_mut().zip(blurred.iter()) {
-                        *s = style.combine_premul(*s, *b);
-                    }
-                }
-                RenderEffect::DropShadow { dx, dy, sigma_x, sigma_y, color, shadow_only } => {
-                    let ox = if dx.is_finite() { *dx } else { 0.0 };
-                    let oy = if dy.is_finite() { *dy } else { 0.0 };
-                    let col = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-                    let blurred =
-                        blur_premul_f32(buf, [width, height], *sigma_x, *sigma_y, TileMode::Decal);
-                    let mut out = vec![[0.0f32; 4]; px_count];
-                    for y in 0..height {
-                        let sy = y as f32 + 0.5 - oy;
-                        for x in 0..width {
-                            let sx = x as f32 + 0.5 - ox;
-                            let sa = sample_bilinear_f32(&blurred, [width, height], [sx, sy], TileMode::Decal)[3]
-                                .clamp(0.0, 1.0);
-                            let sh = col.map(|v| v * sa);
-                            let idx = y as usize * width as usize + x as usize;
-                            out[idx] = if *shadow_only {
-                                sh
-                            } else {
-                                let s = buf[idx];
-                                let inv_a = 1.0 - s[3].clamp(0.0, 1.0);
-                                std::array::from_fn(|k| (s[k] + sh[k] * inv_a).clamp(0.0, 1.0))
-                            };
-                        }
-                    }
-                    *buf = out;
-                }
-                RenderEffect::ColorFilter(filter) => {
-                    for px in buf.iter_mut() {
-                        *px = filter.apply_premul(*px, srgb);
-                    }
-                }
-                RenderEffect::Offset { dx, dy } => {
-                    let ox = if dx.is_finite() { *dx } else { 0.0 };
-                    let oy = if dy.is_finite() { *dy } else { 0.0 };
-                    let mut out = vec![[0.0f32; 4]; px_count];
-                    for y in 0..height {
-                        let sy = y as f32 + 0.5 - oy;
-                        for x in 0..width {
-                            let sx = x as f32 + 0.5 - ox;
-                            out[y as usize * width as usize + x as usize] =
-                                sample_bilinear_f32(buf, [width, height], [sx, sy], TileMode::Decal);
-                        }
-                    }
-                    *buf = out;
-                }
-            }
+            apply_step_premul_f32(step, buf, width, height, px_count, srgb);
         }
         let alpha = if self.alpha.is_finite() { self.alpha.clamp(0.0, 1.0) } else { 0.0 };
         if self.clip_rect.is_some() || alpha < 1.0 {
@@ -497,6 +481,90 @@ impl RenderEffectChain {
                         *slot = slot.map(|v| v * alpha);
                     }
                 }
+            }
+        }
+    }
+}
+
+fn apply_step_premul_f32(
+    step: &RenderEffect,
+    buf: &mut Vec<[f32; 4]>,
+    width: u32,
+    height: u32,
+    px_count: usize,
+    srgb: bool,
+) {
+    if step.is_noop() {
+        return;
+    }
+    match step {
+        RenderEffect::Blur { sigma_x, sigma_y, tile } => {
+            *buf = blur_premul_f32(buf, [width, height], *sigma_x, *sigma_y, *tile);
+        }
+        RenderEffect::BlurMask { style, sigma_x, sigma_y } => {
+            let blurred =
+                blur_premul_f32(buf, [width, height], *sigma_x, *sigma_y, TileMode::Decal);
+            for (s, b) in buf.iter_mut().zip(blurred.iter()) {
+                *s = style.combine_premul(*s, *b);
+            }
+        }
+        RenderEffect::DropShadow { dx, dy, sigma_x, sigma_y, color, shadow_only } => {
+            let ox = if dx.is_finite() { *dx } else { 0.0 };
+            let oy = if dy.is_finite() { *dy } else { 0.0 };
+            let col = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+            let blurred =
+                blur_premul_f32(buf, [width, height], *sigma_x, *sigma_y, TileMode::Decal);
+            let mut out = vec![[0.0f32; 4]; px_count];
+            for y in 0..height {
+                let sy = y as f32 + 0.5 - oy;
+                for x in 0..width {
+                    let sx = x as f32 + 0.5 - ox;
+                    let sa =
+                        sample_bilinear_f32(&blurred, [width, height], [sx, sy], TileMode::Decal)[3]
+                            .clamp(0.0, 1.0);
+                    let sh = col.map(|v| v * sa);
+                    let idx = y as usize * width as usize + x as usize;
+                    out[idx] = if *shadow_only {
+                        sh
+                    } else {
+                        let s = buf[idx];
+                        let inv_a = 1.0 - s[3].clamp(0.0, 1.0);
+                        std::array::from_fn(|k| (s[k] + sh[k] * inv_a).clamp(0.0, 1.0))
+                    };
+                }
+            }
+            *buf = out;
+        }
+        RenderEffect::ColorFilter(filter) => {
+            for px in buf.iter_mut() {
+                *px = filter.apply_premul(*px, srgb);
+            }
+        }
+        RenderEffect::Offset { dx, dy } => {
+            let ox = if dx.is_finite() { *dx } else { 0.0 };
+            let oy = if dy.is_finite() { *dy } else { 0.0 };
+            let mut out = vec![[0.0f32; 4]; px_count];
+            for y in 0..height {
+                let sy = y as f32 + 0.5 - oy;
+                for x in 0..width {
+                    let sx = x as f32 + 0.5 - ox;
+                    out[y as usize * width as usize + x as usize] =
+                        sample_bilinear_f32(buf, [width, height], [sx, sy], TileMode::Decal);
+                }
+            }
+            *buf = out;
+        }
+        RenderEffect::Compose { outer, inner } => {
+            apply_step_premul_f32(inner, buf, width, height, px_count, srgb);
+            apply_step_premul_f32(outer, buf, width, height, px_count, srgb);
+        }
+        RenderEffect::Blend { dst, src, mode } => {
+            let mut dst_buf = buf.clone();
+            dst.apply_premul_f32(&mut dst_buf, width, height, srgb);
+            let mut src_buf = buf.clone();
+            src.apply_premul_f32(&mut src_buf, width, height, srgb);
+            for ((out, s), d) in buf.iter_mut().zip(src_buf.iter()).zip(dst_buf.iter()) {
+                *out = mode.blend_premul_unorm(*s, *d);
             }
         }
     }

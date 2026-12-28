@@ -156,6 +156,7 @@ fn same_element_shader(
         && rt.layer_masks().is_empty()
         && rt.layer_motion_blurs().is_empty()
         && rt.layer_drop_shadows().is_empty()
+        && rt.layer_render_effects().is_empty()
         && rt.backdrop_filters().is_empty()
         && rt.effect_backdrops().is_empty()
         && rt.images.pages.iter().all(|p| p.dirty.is_none())
@@ -248,6 +249,7 @@ impl NativeViewStamp {
     #[doc(hidden)] pub layer_masks: Vec<crate::render::LayerMaskDraw>,
     #[doc(hidden)] pub layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
     #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
+    #[doc(hidden)] pub layer_render_effects: Vec<crate::render::LayerRenderEffectDraw>,
     #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
     #[doc(hidden)] pub meta: PresentedMeta,
@@ -367,6 +369,7 @@ impl Presented {
         self.layer_masks.clear();
         self.layer_motion_blurs.clear();
         self.layer_drop_shadows.clear();
+        self.layer_render_effects.clear();
         self.backdrop_filters.clear();
         self.effect_backdrops.clear();
     }
@@ -623,6 +626,7 @@ impl Presented {
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
+            layer_render_effects: Vec::new(),
             backdrop_filters: Vec::new(),
             effect_backdrops: Vec::new(),
             meta,
@@ -656,6 +660,8 @@ impl Presented {
                 .extend_from_slice(rt.layer_motion_blurs());
             p.layer_drop_shadows
                 .extend_from_slice(rt.layer_drop_shadows());
+            p.layer_render_effects
+                .extend_from_slice(rt.layer_render_effects());
             p.backdrop_filters.extend_from_slice(rt.backdrop_filters());
             p.effect_backdrops.extend_from_slice(rt.effect_backdrops());
         }
@@ -832,6 +838,7 @@ impl Presented {
             && self.layer_masks.as_slice() == rt.layer_masks()
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
             && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
+            && self.layer_render_effects.as_slice() == rt.layer_render_effects()
             && self.backdrop_filters.as_slice() == rt.backdrop_filters()
             && self.effect_backdrops.as_slice() == rt.effect_backdrops()
             && glyph_uploads_clean

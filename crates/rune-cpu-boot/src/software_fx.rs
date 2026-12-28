@@ -27,14 +27,7 @@ pub struct LayerColorFilterDraw {
     pub filter: ColorFilter,
 }
 
-/// Per-layer [`RenderEffectChain`] side-table entry attached to a `Kind::Layer` instance index.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerRenderEffectDraw {
-    /// Index of the `Kind::Layer` marker in the root `Scene::instances` slice.
-    pub layer_instance: u32,
-    /// Composable effect chain applied to the completed layer before compositing.
-    pub effect: RenderEffectChain,
-}
+pub use rune_paint::LayerRenderEffectDraw;
 
 /// Borrowed side-tables and opt-in flag for CPU software layer effects on [`Scene`].
 #[derive(Clone, Copy, Default)]
@@ -66,11 +59,10 @@ impl<'a> SoftwareFx<'a> {
     }
 
     #[inline]
-    pub(crate) fn render_effect_at(self, root_idx: u32) -> Option<&'a RenderEffectChain> {
+    pub(crate) fn render_effect_at(self, root_idx: u32) -> Option<&'a LayerRenderEffectDraw> {
         self.render_effects
             .iter()
             .find(|e| e.layer_instance == root_idx)
-            .map(|e| &e.effect)
     }
 
     pub(crate) fn state_hash(self) -> u64 {
@@ -119,8 +111,10 @@ impl<'a> SoftwareFx<'a> {
         mix(&mut h, self.render_effects.len() as u64);
         for e in self.render_effects {
             mix(&mut h, u64::from(e.layer_instance));
-            mix(&mut h, e.effect.steps.len() as u64);
-            mix(&mut h, u64::from(e.effect.alpha.to_bits()));
+            mix(&mut h, e.state_hash);
+            for v in e.box_rect {
+                mix(&mut h, u64::from(v.to_bits()));
+            }
         }
         if h == 0 { 1 } else { h }
     }
@@ -202,6 +196,17 @@ impl<'a> Scene<'a> {
                 .and_then(|r| self.sw_fx.drop_shadow_at(r))
                 .is_some()
     }
+
+    #[inline]
+    pub(crate) fn can_sw_layer_render_effect(&self, local_idx: usize, i: &Instance) -> bool {
+        self.sw_fx.enabled
+            && i.layer_blend() != rune_core::Blend::PlusLighter
+            && self
+                .root_index_offset
+                .checked_add(local_idx as u32)
+                .and_then(|r| self.sw_fx.render_effect_at(r))
+                .is_some()
+    }
 }
 
 /// Returns `Some([left, top, right, bottom])` padding when layer `i` requires offscreen
@@ -232,12 +237,10 @@ pub(crate) fn layer_fx_pad(
         }
         active = true;
     }
-    if let Some(chain) = fx.render_effect_at(root_idx) {
-        let b = chain.output_bounds([0.0, 0.0, 0.0, 0.0]);
-        pad[0] += (-b[0]).max(0.0);
-        pad[1] += (-b[1]).max(0.0);
-        pad[2] += b[2].max(0.0);
-        pad[3] += b[3].max(0.0);
+    if let Some(draw) = fx.render_effect_at(root_idx) {
+        for k in 0..4 {
+            pad[k] += draw.reach_px[k].max(0.0);
+        }
         active = true;
     }
     if fx.color_filter_at(root_idx).is_some_and(|f| !f.is_identity()) {
@@ -457,8 +460,11 @@ pub(crate) fn apply_layer_fx(scene: &Scene<'_>, begin_idx: u32, target: [i32; 4]
     {
         apply_drop_shadows_bgra(px, w, h, ds);
     }
-    if let Some(chain) = scene.sw_fx.render_effect_at(root_idx) {
-        apply_render_effect_bgra(px, w, h, chain);
+    if let Some(draw) = scene.sw_fx.render_effect_at(root_idx) {
+        let ox = scene.origin[0] + target[0] as f32;
+        let oy = scene.origin[1] + target[1] as f32;
+        let chain = draw.effect_for_target([ox, oy]);
+        apply_render_effect_bgra(px, w, h, &chain);
     }
     if let Some(cf) = scene.sw_fx.color_filter_at(root_idx) {
         cf.apply_bgra_premul_u8(px);
