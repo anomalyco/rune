@@ -739,8 +739,8 @@ pub fn set_metal_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flig
     }
 }
 
-/// Updates the main-thread-maintained atomic occlusion flag on a native Metal surface so an
-/// off-main-thread `MetalSurfaceLease` can check occlusion without touching AppKit off-thread.
+/// Sets an explicit atomic occlusion override on a native Metal surface, honored both with and
+/// without an off-main-thread `MetalSurfaceLease` (without touching AppKit off-thread).
 #[doc(hidden)]
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
 pub fn set_metal_surface_occluded(surface: &crate::Surface<'_>, occluded: bool) -> bool {
