@@ -212,6 +212,15 @@ pub fn pick_top_sibling_window_number(
     (parent > 0).then_some(parent)
 }
 
+/// Whether a transient child window needs `addChildWindow:ordered:` and sibling ordering rather
+/// than staying in place. Returns `false` only when the child is already visible and attached to
+/// the target parent, avoiding detach/re-attach flicker and interrupted drags during moves.
+#[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)]
+pub const fn needs_child_attach(is_visible: bool, attached_to_parent: bool) -> bool {
+    !(is_visible && attached_to_parent)
+}
+
 impl WindowHandle {
     pub(super) fn record_queued_visibility(&self, visible: bool) {
         let mut fence = crate::sync::lock_unpoisoned(&self.native.visibility_fence);
@@ -266,11 +275,14 @@ impl WindowHandle {
     ///
     /// - `Some([x, y, width, height])`: moves and resizes this window's **content rect** in
     ///   logical points from the parent window's content top-left (identical to the outer frame
-    ///   for borderless windows and panels; negative `x`/`y` are allowed), restores its opacity
+    ///   for borderless windows and panels; negative `x`/`y` are allowed), and restores its opacity
     ///   and pointer hit-testing (respecting [`Self::set_opacity`], [`Self::set_concealed`], and
-    ///   [`Self::set_click_through`]), attaches it to the parent via
-    ///   `addChildWindow:ordered:NSWindowAbove`, orders it above all of the parent's other visible
-    ///   child windows (including non-Rune ones), and shows it in the same turn.
+    ///   [`Self::set_click_through`]). When the window is hidden or not yet attached to that
+    ///   parent, attaches it via `addChildWindow:ordered:NSWindowAbove`, orders it above all of the
+    ///   parent's other visible child windows (including non-Rune ones), and shows it in the same
+    ///   turn. When it is already visible and attached to that parent, updates it in place without
+    ///   detaching, re-attaching, or reordering (call [`Self::raise`] to move it back above
+    ///   sibling child windows).
     /// - `None`: detaches the window from its parent and orders it out before returning, then
     ///   winds down the host on its next turn (like [`Self::hide_now`]).
     ///
