@@ -56,7 +56,7 @@ target/perf/examples/light bench
 
 | Input | Form | Notes |
 |---|---|---|
-| Primitives | `&[Prim]`, device px, in draw order | Rune's instance rect and radii plus `z` (bottom, top, bevel width, bevel height), `gloss`/`roughness`, flags `OCCLUDER` / `EMISSIVE` / `RAISED` / `UNLIT` (`Prim::unlit`: its own pixels keep the designed colour, while an emitter still lights its neighbours), emitted radiance, albedo. Painter's order decides which surface owns a pixel. |
+| Primitives | `&[Prim]`, device px, in draw order | Rounded rects (`Prim::rect` / `Prim::from_rune`), circles (`Prim::circle`), exact circular rings (`Prim::ring`), and closed polygons or multi-contour even-odd paths (`PolygonBuffer` + `LightRenderer::render_with_polygons`), plus `z` (bottom, top, bevel width, bevel height), `gloss`/`roughness`, flags `OCCLUDER` / `EMISSIVE` / `RAISED` / `UNLIT` / `POLYGON` / `RING`, emitted radiance, albedo. Painter's order decides which surface owns a pixel. |
 | Lights | `&[Light]`, up to 8 | position + height, linear colour × intensity, source radius, range, optional torch cone (`spot`), `shafts`, `bulb`, `specular`, `softness`. Animate any field with Rune springs; fade a light out with `scaled(k)` (lights cool, never cut). |
 | UI colour | `base`: the frame without text (linear, filterable; Rgba16Float works) | Used as albedo (premultiplied when `OutputAlpha::Premultiplied` is selected). |
 | Text | `text`: glyphs only, premultiplied linear, transparent elsewhere | Lit like the surface beneath, clamped by `TextPolicy { floor, ceiling }`, so shadows never crush it and highlights never wash it out. `lit: 0` leaves text unlit. |
@@ -157,8 +157,10 @@ Quílez/Aaltonen estimator where the ray grazes two occluders. It's never wrong 
 ## Gaps
 
 - GI uses the same field but no history, so it's deterministic. Small, very bright emitters can still ring faintly.
-- Occluders are slabs of rounded rects. Text, icons and vector paths don't cast shadows yet. That needs a
-  jump-flood field over their coverage.
+- Occluders are analytic slabs of rounded rects, circles, rings (`Prim::ring`), and closed polygons or
+  multi-contour even-odd paths (`PolygonBuffer`, including rotated rects and polygons with holes). Curved paths
+  must be flattened to line segments by the caller; glyphs and very high-edge-count artwork still want a
+  jump-flood field over a coverage texture.
 - Nested occluders: the field keeps the nearest slab's z range, so a raised button on a raised card shadows as
   the nearer of the two.
 - `examples/light.rs` drives `crates/rune` and `crates/rune-light` directly; `examples/lab` drives the lights from a

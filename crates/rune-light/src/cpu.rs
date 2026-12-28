@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{FLAG_OCCLUDER, Light, Prim};
+use crate::{FLAG_OCCLUDER, FLAG_POLYGON, FLAG_RING, Light, PolygonBuffer, Prim};
+
+static EMPTY_POLYGONS: PolygonBuffer = PolygonBuffer::new();
 
 const CONTINUOUS_K: f32 = 1.528_664_8;
 
@@ -40,16 +42,38 @@ fn sd_rrect(p: [f32; 2], half: [f32; 2], radii: [f32; 4]) -> f32 {
     q[0].max(q[1]).min(0.0) + (q[0].max(0.0).hypot(q[1].max(0.0))) - r
 }
 
-fn prim_sd(pr: &Prim, p: [f32; 2]) -> f32 {
+fn sd_ring(q: [f32; 2], outer_r: f32, inner_r: f32) -> f32 {
+    if outer_r <= inner_r || outer_r <= 0.0 {
+        return 1e4;
+    }
+    let r = q[0].hypot(q[1]);
+    (r - outer_r).max(inner_r - r)
+}
+
+fn prim_sd(pr: &Prim, edges: &[[f32; 4]], p: [f32; 2]) -> f32 {
+    let fl = pr.flags();
+    if fl & FLAG_POLYGON != 0 {
+        return crate::poly::sd_polygon_edges(edges, pr.radii[0], pr.radii[1], p);
+    }
     let half = [pr.rect[2] * 0.5, pr.rect[3] * 0.5];
-    sd_rrect([p[0] - pr.rect[0] - half[0], p[1] - pr.rect[1] - half[1]], half, pr.radii)
+    let q = [p[0] - pr.rect[0] - half[0], p[1] - pr.rect[1] - half[1]];
+    if fl & FLAG_RING != 0 {
+        return sd_ring(q, pr.radii[0], pr.radii[1]);
+    }
+    sd_rrect(q, half, pr.radii)
 }
 
 /// The field texel the shader builds: union 2D distance and the nearest occluder's z range.
 pub fn field(prims: &[Prim], p: [f32; 2]) -> [f32; 3] {
+    field_with_polygons(prims, &EMPTY_POLYGONS, p)
+}
+
+/// Like [`field`], resolving [`FLAG_POLYGON`] primitives against `polygons`.
+pub fn field_with_polygons(prims: &[Prim], polygons: &PolygonBuffer, p: [f32; 2]) -> [f32; 3] {
+    let edges = polygons.edges();
     let mut best = [1e4, 0.0, 0.0];
     for pr in prims.iter().filter(|p| p.flags() & FLAG_OCCLUDER != 0) {
-        let d = prim_sd(pr, p);
+        let d = prim_sd(pr, edges, p);
         if d < best[0] {
             best = [d, pr.z[0], pr.z[1]];
         }
@@ -65,10 +89,16 @@ fn slab(f: [f32; 3], z: f32) -> f32 {
 
 /// Exact 3D distance to the union of slabs.
 pub fn scene_sd(prims: &[Prim], q: [f32; 3]) -> f32 {
+    scene_sd_with_polygons(prims, &EMPTY_POLYGONS, q)
+}
+
+/// Like [`scene_sd`], resolving [`FLAG_POLYGON`] primitives against `polygons`.
+pub fn scene_sd_with_polygons(prims: &[Prim], polygons: &PolygonBuffer, q: [f32; 3]) -> f32 {
+    let edges = polygons.edges();
     prims
         .iter()
         .filter(|p| p.flags() & FLAG_OCCLUDER != 0)
-        .map(|pr| slab([prim_sd(pr, [q[0], q[1]]), pr.z[0], pr.z[1]], q[2]))
+        .map(|pr| slab([prim_sd(pr, edges, [q[0], q[1]]), pr.z[0], pr.z[1]], q[2]))
         .fold(1e4, f32::min)
 }
 
@@ -99,6 +129,11 @@ fn ray_to(from: [f32; 3], to: [f32; 3]) -> Option<([f32; 3], f64)> {
 
 /// The shader's estimator (shadow.wgsl `trace`) with the field evaluated exactly.
 pub fn estimate(prims: &[Prim], light: &Light, p: [f32; 3]) -> f32 {
+    estimate_with_polygons(prims, &EMPTY_POLYGONS, light, p)
+}
+
+/// Like [`estimate`], resolving [`FLAG_POLYGON`] primitives against `polygons`.
+pub fn estimate_with_polygons(prims: &[Prim], polygons: &PolygonBuffer, light: &Light, p: [f32; 3]) -> f32 {
     let l = [light.pos[0], light.pos[1], light.pos[2]];
     let radius = f64::from(light.pos[3]) * f64::from(light.extra[3]);
     let Some((rd, dist)) = ray_to(p, l) else {
@@ -118,7 +153,7 @@ pub fn estimate(prims: &[Prim], light: &Light, p: [f32; 3]) -> f32 {
         if rd[2] >= 0.0 && q[2] > zmax {
             break;
         }
-        let h = slab(field(prims, [q[0], q[1]]), q[2]);
+        let h = slab(field_with_polygons(prims, polygons, [q[0], q[1]]), q[2]);
         if !h.is_finite() {
             if h < 0.0 {
                 res = -1.0;
@@ -145,7 +180,12 @@ pub fn estimate(prims: &[Prim], light: &Light, p: [f32; 3]) -> f32 {
     smooth(res)
 }
 
+#[cfg(test)]
 fn blocked(prims: &[Prim], p: [f32; 3], target: [f32; 3]) -> bool {
+    blocked_with_polygons(prims, &EMPTY_POLYGONS, p, target)
+}
+
+fn blocked_with_polygons(prims: &[Prim], polygons: &PolygonBuffer, p: [f32; 3], target: [f32; 3]) -> bool {
     if !prims.iter().any(|pr| pr.flags() & FLAG_OCCLUDER != 0) {
         return false;
     }
@@ -165,7 +205,7 @@ fn blocked(prims: &[Prim], p: [f32; 3], target: [f32; 3]) -> bool {
         if !q.iter().all(|c| c.is_finite()) {
             break;
         }
-        let h = scene_sd(prims, q);
+        let h = scene_sd_with_polygons(prims, polygons, q);
         if h < 0.01 {
             return true;
         }
@@ -189,6 +229,11 @@ fn blocked(prims: &[Prim], p: [f32; 3], target: [f32; 3]) -> bool {
 
 /// Unblocked share of the source's disc (as seen from p), `n`×`n` stratified samples.
 pub fn ground_truth(prims: &[Prim], light: &Light, p: [f32; 3], n: u32) -> f32 {
+    ground_truth_with_polygons(prims, &EMPTY_POLYGONS, light, p, n)
+}
+
+/// Like [`ground_truth`], resolving [`FLAG_POLYGON`] primitives against `polygons`.
+pub fn ground_truth_with_polygons(prims: &[Prim], polygons: &PolygonBuffer, light: &Light, p: [f32; 3], n: u32) -> f32 {
     if n == 0 {
         return 0.0;
     }
@@ -219,7 +264,7 @@ pub fn ground_truth(prims: &[Prim], light: &Light, p: [f32; 3], n: u32) -> f32 {
                 c[1] + (u[1] * a[0] + v[1] * a[1]) * r,
                 c[2] + (u[2] * a[0] + v[2] * a[1]) * r,
             ];
-            if !blocked(prims, p, tgt) {
+            if !blocked_with_polygons(prims, polygons, p, tgt) {
                 lit += 1;
             }
         }

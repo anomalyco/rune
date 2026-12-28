@@ -29,6 +29,7 @@ mod metal;
 #[cfg(test)]
 mod metal_tests;
 mod pod;
+mod poly;
 mod prim;
 mod render;
 mod resolve;
@@ -51,6 +52,8 @@ pub use glass::GlassCapacityError;
 pub use glass::GlassLight;
 pub use glass::GlassRenderer;
 pub use glass::GlassSettings;
+pub use poly::MAX_POLYGON_EDGES;
+pub use poly::PolygonBuffer;
 pub use prim::Light;
 pub use prim::Prim;
 pub use resolve::OutputAlpha;
@@ -69,6 +72,10 @@ pub const FLAG_RAISED: u32 = 4;
 pub const FLAG_GI_HINT: u32 = 8;
 /// Its own pixels skip lighting and show the designed colour; it still casts, occludes and glows into the GI.
 pub const FLAG_UNLIT: u32 = 16;
+/// Shape is a closed polygon or multi-contour even-odd path stored in a [`PolygonBuffer`].
+pub const FLAG_POLYGON: u32 = 32;
+/// Shape is an exact circular annulus (ring) built with [`Prim::ring`].
+pub const FLAG_RING: u32 = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TextPolicy {
@@ -247,6 +254,8 @@ const QUERIES: u32 = 12 + 2 * CASCADES;
 const GI_SCALE: f32 = 0.125;
 pub(crate) const INITIAL_PRIMS: usize = 256;
 pub(crate) const PRIM_MIN_BYTES: u64 = (INITIAL_PRIMS * std::mem::size_of::<Prim>()) as u64;
+pub(crate) const INITIAL_POLY_EDGES: usize = 256;
+pub(crate) const POLY_MIN_BYTES: u64 = (INITIAL_POLY_EDGES * std::mem::size_of::<[f32; 4]>()) as u64;
 
 #[inline]
 pub(crate) fn uniform_binding(buffer: &rune_gpu::Buffer, offset: u64, size: u64) -> rune_gpu::BindingResource<'_> {
@@ -272,6 +281,9 @@ pub struct LightRenderer {
     uniforms: rune_gpu::Buffer,
     u_stride: u64,
     prims: rune_staging::GrowBuffer,
+    /// Allocated lazily on the first frame with polygon edges; while `None`, `lights` serves as the
+    /// unused read-only storage stand-in so rect-only renderers allocate no extra GPU buffer.
+    poly_edges: Option<rune_staging::GrowBuffer>,
     lights: rune_gpu::Buffer,
     sampler: rune_gpu::Sampler,
     gbuf_pipe: rune_gpu::RenderPipeline,
@@ -294,8 +306,8 @@ pub struct LightRenderer {
     /// One black view per cascade, for `inspect` before GI runs.
     blacks: Vec<rune_gpu::TextureView>,
     t: Targets,
-    /// Keyed on the prim buffer and the extra emission.
-    scene_bg: BindCache<(rune_gpu::Buffer, Option<rune_gpu::TextureView>)>,
+    /// Keyed on the prim buffer, the polygon edge buffer, and the extra emission.
+    scene_bg: BindCache<(rune_gpu::Buffer, rune_gpu::Buffer, Option<rune_gpu::TextureView>)>,
     /// Keyed on the prim buffer, base, text and fluence.
     comp_bg: BindCache<(rune_gpu::Buffer, [rune_gpu::TextureView; 3])>,
     /// Made on the first timed frame.
@@ -403,7 +415,7 @@ impl LightRenderer {
             ..Default::default()
         });
 
-        let gbuf_bgl = layout(device, "gbuf", &[bgl::uniform(0, vf), bgl::storage(1, vf)]);
+        let gbuf_bgl = layout(device, "gbuf", &[bgl::uniform(0, vf), bgl::storage(1, vf), bgl::storage(2, f)]);
         let gm = module(device, "light gbuffer", wgsl::GBUFFER);
         let gpl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&gbuf_bgl)], immediate_size: 0 });
         let gbuf_pipe = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
@@ -426,7 +438,11 @@ impl LightRenderer {
             cache: None,
         });
 
-        let field_bgl = layout(device, "field", &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, rune_gpu::TextureViewDimension::D2)]);
+        let field_bgl = layout(
+            device,
+            "field",
+            &[bgl::uniform(0, c), bgl::storage(1, c), bgl::store(2, rune_gpu::TextureViewDimension::D2), bgl::storage(3, c)],
+        );
         let fm = module(device, "light field", wgsl::FIELD);
         let field_pipe = compute(device, "light field", &fm, "main", &[&field_bgl]);
 
@@ -458,6 +474,7 @@ impl LightRenderer {
                 bgl::sampler(4, c),
                 bgl::store(5, rune_gpu::TextureViewDimension::D2),
                 bgl::store(6, rune_gpu::TextureViewDimension::D2),
+                bgl::storage(7, c),
             ],
         );
         let scene_pipe = compute(device, "gi scene", &gi_module(device, "gi scene", "scene"), "scene", &[&gi_bgl0, &scene_bgl]);
@@ -519,7 +536,7 @@ impl LightRenderer {
         });
 
         let noop_pipe = compute(device, "light ts marker", &module(device, "noop", gpu::NOOP), "noop", &[]);
-        let gbuf_bg = bind(device, &gbuf_bgl, [frame_binding(&uniforms), prims.as_entire_binding()]);
+        let gbuf_bg = bind(device, &gbuf_bgl, [frame_binding(&uniforms), prims.as_entire_binding(), lights.as_entire_binding()]);
         let gi_bg0 = bind(device, &gi_bgl0, [frame_binding(&uniforms)]);
         let black = texture(device, "light black", 1, 1, 1, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
         queue.write_texture(
@@ -540,6 +557,7 @@ impl LightRenderer {
             uniforms,
             u_stride,
             prims,
+            poly_edges: None,
             lights,
             sampler,
             gbuf_pipe,

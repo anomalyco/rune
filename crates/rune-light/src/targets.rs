@@ -48,12 +48,13 @@ pub(crate) struct UploadCache<const U: usize> {
     lost: u64,
     pub(crate) a: Option<SliceDigest>,
     pub(crate) b: Option<SliceDigest>,
+    pub(crate) c: Option<SliceDigest>,
     uniform: Option<[u8; U]>,
 }
 
 impl<const U: usize> UploadCache<U> {
     pub(crate) const fn new() -> Self {
-        Self { lost: 0, a: None, b: None, uniform: None }
+        Self { lost: 0, a: None, b: None, c: None, uniform: None }
     }
 
     pub(crate) fn sync_lost(&mut self, lost: u64) {
@@ -130,7 +131,12 @@ impl LightRenderer {
         let (vis_tex, vis) = arr("vis");
         let (_, air) = arr("air");
         let smp = rune_gpu::BindingResource::Sampler(sampler);
-        let field_bg = bind(device, field_bgl, [frame_binding(uniforms), prims.as_entire_binding(), tv(&field)]);
+        // `lights` stands in for the lazily allocated polygon edge buffer until polygons are drawn.
+        let field_bg = bind(
+            device,
+            field_bgl,
+            [frame_binding(uniforms), prims.as_entire_binding(), tv(&field), lights.as_entire_binding()],
+        );
         let shadow_bg = bind(device, shadow_bgl, [frame_binding(uniforms), lights.as_entire_binding(), tv(&field), smp, tv(&gb0), tv(&vis), tv(&air)]);
         Targets { vis_tex, gb0, gb1, field, vis, air, field_bg, shadow_bg, gi: None, uploads: UploadCache::new() }
     }
@@ -228,11 +234,17 @@ impl LightRenderer {
         }
     }
 
-    /// After `prims` was reallocated: rebuild only the bind groups that bind it.
+    /// Active polygon edge buffer, or `lights` as an unused read-only storage stand-in while empty.
+    #[inline]
+    pub(crate) fn poly_buffer(&self) -> &rune_gpu::Buffer {
+        self.poly_edges.as_ref().map_or(&self.lights, rune_staging::GrowBuffer::buffer)
+    }
+
+    /// After `prims` or `poly_edges` was reallocated: rebuild the bind groups that bind them.
     pub(crate) fn rebind_prims(&mut self, device: &rune_gpu::Device) {
-        self.t.uploads.a = None;
-        self.gbuf_bg = bind(device, &self.gbuf_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding()]);
-        self.t.field_bg = bind(device, &self.field_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding(), tv(&self.t.field)]);
+        let poly = self.poly_buffer().as_entire_binding();
+        self.gbuf_bg = bind(device, &self.gbuf_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding(), poly.clone()]);
+        self.t.field_bg = bind(device, &self.field_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding(), tv(&self.t.field), poly]);
     }
 }
 
