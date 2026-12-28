@@ -143,7 +143,7 @@ fn bump_atlas_page(
     let mut layout_vis = base_common_ok
         && base_vis_ok
         && !n.vis_flags.no_pixel_snap()
-        && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
+        && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(crate::runtime::paint::keep::scan::invalidation::has_size_frac))
         && !(n.vis.tracks_press() && rt.scene_get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
         && (rt.scene.store().active_len() == 0 || !rt.scene.store().is_node_animating(n.id));
     let mut shift_off = common_ok

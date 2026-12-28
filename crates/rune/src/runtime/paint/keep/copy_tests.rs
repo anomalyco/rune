@@ -979,7 +979,7 @@ fn zero_delta_keep_copy_matches_fresh_and_shifted_parity() {
 #[test]
 fn subtree_unfit_skips_poisoned_ancestor_inh_keys_and_preserves_keepable() {
     #[derive(Clone)]
-    struct State { tick: u32, dirty_leaf: bool, opacity: crate::Live<f32> }
+    struct State { tick: u32, dirty_leaf: bool, blur: crate::Live<f32> }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let tf = if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK };
         let df = if s.dirty_leaf { Color::WHITE } else { Color::BLACK };
@@ -987,11 +987,11 @@ fn subtree_unfit_skips_poisoned_ancestor_inh_keys_and_preserves_keepable() {
             .child(el().key("tick").size(10.0, 10.0).fill(tf))
             .child(col().key("outer").size(80.0, 40.0).opacity(0.9)
                 .child(col().key("poisoned").size(60.0, 30.0)
-                    .child(el().key("live").size(20.0, 20.0).fill(Color::WHITE).live_opacity(&s.opacity))))
+                    .child(el().key("live").size(20.0, 20.0).fill(Color::WHITE).live_blur(&s.blur))))
             .child(crate::memo("keepable", s.dirty_leaf, move || col().key("keepable").size(60.0, 30.0).child(el().key("leaf").size(20.0, 20.0).fill(df))))
     }
     let env = Env::new(true, 1.0);
-    let mut rt = Runtime::new(State { tick: 0, dirty_leaf: false, opacity: crate::Live::new(1.0) }, view, (200.0, 160.0), env);
+    let mut rt = Runtime::new(State { tick: 0, dirty_leaf: false, blur: crate::Live::new(0.0) }, view, (200.0, 160.0), env);
     rt.set_paint_keep_strict(true);
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);

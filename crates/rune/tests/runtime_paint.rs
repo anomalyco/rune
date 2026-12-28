@@ -382,6 +382,8 @@ pub mod runtime {
                 mod copy_inh_tests;
                 #[path = "paint/keep/copy_tests.rs"]
                 mod copy_tests;
+                #[path = "paint/keep/live_geometry_tests.rs"]
+                mod live_geometry_tests;
             }
             #[doc(hidden)]
             #[path = "."]

@@ -331,20 +331,20 @@ fn paint_keep_miss_reason_discriminants_and_new_buckets() {
     struct State {
         tick: u32,
         fill: Live<Color>,
-        opacity: Live<f32>,
+        blur: Live<f32>,
     }
 
     let gate = FrameGate::new(false);
     let mut app = App::new(spec()).on_frame_observation_when(gate.clone(), |_| {});
     let obs = new_host_observability(app.observability.take(), Some("pk-cls"));
     let mut rt = Runtime::new(
-        State { tick: 0, fill: Live::new(Color::WHITE), opacity: Live::new(1.0) },
+        State { tick: 0, fill: Live::new(Color::WHITE), blur: Live::new(0.0) },
         |s, _| {
             col()
                 .key("root")
                 .size(200.0, 200.0)
-                .child(el().key("live-box").size(20.0, 20.0).fill(Color::WHITE).live_opacity(&s.opacity))
-                .child(text("hi").key("live-text").live_opacity(&s.opacity))
+                .child(el().key("live-box").size(20.0, 20.0).fill(Color::WHITE).live_blur(&s.blur))
+                .child(text("hi").key("live-text").live_blur(&s.blur))
                 .child(el().key("live-fill-steady").size(20.0, 20.0).fill(Color::WHITE).live_fill(&s.fill))
                 .child(
                     col()

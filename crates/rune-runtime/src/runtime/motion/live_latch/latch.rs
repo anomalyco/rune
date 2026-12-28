@@ -348,7 +348,10 @@ impl timer_wake::FrameState {
                     }
                 }
             }
-            if let Some(c) = want_collapse { node.set_collapsing(c); }
+            if let Some(c) = want_collapse && node.collapsing() != c {
+                node.set_collapsing(c);
+                bump_epoch = true;
+            }
             if bump_epoch { node.epoch = crate::runtime::paint::state::next_epoch(); }
         }
         if text_changed { self.live_text_gen = self.live_text_gen.wrapping_add(1); }

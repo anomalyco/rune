@@ -170,7 +170,11 @@ impl RuntimeCore {
                 }
             }
             if let Some(c) = collapse {
-                self.tree.node_mut(i).set_collapsing(c);
+                let n = self.tree.node_mut(i);
+                if n.collapsing() != c {
+                    n.set_collapsing(c);
+                    n.epoch = crate::runtime::paint::state::next_epoch();
+                }
             }
         }
         self.frame.live_size_springs = any_running;
