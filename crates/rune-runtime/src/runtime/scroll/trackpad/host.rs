@@ -473,7 +473,7 @@ impl RuntimeCore {
             .trackpad_state()
             .host()
             .active_pan(horizontal)
-            .filter(|&id| self.tree.slot_of_id(id).is_some_and(|i| self.is_scroll_viewport(i, horizontal)))
+            .filter(|&id| self.tree.slot_of_id(id).is_some_and(|i| self.is_wheel_scroll_viewport(i, horizontal)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -507,7 +507,7 @@ impl RuntimeCore {
             let run = self
                 .scroll
                 .wheel_vertical_run(now, x, y, dy, mods, true)
-                .filter(|&id| self.tree.slot_of_id(id).is_some_and(|i| self.is_scroll_viewport(i, false)));
+                .filter(|&id| self.tree.slot_of_id(id).is_some_and(|i| self.is_wheel_scroll_viewport(i, false)));
             let Some((id, held)) = run
                 .map(|id| (id, true))
                 .or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)))
@@ -598,7 +598,7 @@ impl RuntimeCore {
         }
         let latched_owner = match self.scroll.wheel_owner_of(gesture) {
             Some(scroll_x::WheelOwner::Horizontal(id))
-                if self.tree.slot_of_id(*id).is_some_and(|i| self.is_scroll_viewport(i, true)) =>
+                if self.tree.slot_of_id(*id).is_some_and(|i| self.is_wheel_scroll_viewport(i, true)) =>
             {
                 Some(*id)
             }

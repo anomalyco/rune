@@ -382,13 +382,15 @@ impl RuntimeCore {
         if !raw_delta.is_finite() || raw_delta == 0.0 { return; }
         let mut at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.wheel_chain_start(x, y),
         };
+        let stay_in_modal = at.is_some_and(|s| self.modal_member(s));
         let mut handed = false;
         while let Some(i) = at {
             let id = self.tree.node(i).id;
             if Some(id) == stop_id { break; }
-            if self.is_scroll_viewport(i, horizontal) {
+            let vp = if stay_in_modal { self.is_scroll_viewport(i, horizontal) } else { self.is_wheel_scroll_viewport(i, horizontal) };
+            if vp {
                 let n = self.tree.node(i);
                 let eligible = !require_x_wheel || (n.scroll_axes == crate::el::ScrollAxes::X && n.scroll_edges.x_wheel);
                 if eligible && let Some(st) = self.scroll.scrolls.get_mut(&id) {
@@ -403,6 +405,7 @@ impl RuntimeCore {
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
+            if hand.is_none() && self.tree.node(i).handlers.get().is_some_and(|h| h.modal.is_some()) { break; }
             at = hand.or_else(|| self.tree.node(i).parent());
         }
     }

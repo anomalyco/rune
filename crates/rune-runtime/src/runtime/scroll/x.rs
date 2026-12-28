@@ -635,7 +635,7 @@ impl RuntimeCore {
         .filter(|id| {
             self.tree
                 .slot_of_id(*id)
-                .is_some_and(|i| self.is_scroll_viewport(i, true))
+                .is_some_and(|i| self.is_wheel_scroll_viewport(i, true))
         });
         let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
             self.wheel_input_begins();

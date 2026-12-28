@@ -455,3 +455,92 @@ fn select_popup_list_and_combobox_modal_wheel_outside() {
         assert!((scroll_y(&rt, "tall") - 60.0).abs() < 0.5, "got {}", scroll_y(&rt, "tall"));
     }
 }
+
+#[test]
+fn popover_modal_wheel_through_scrolls_beneath_while_staying_open() {
+    struct S {
+        open: bool,
+        headless_modal: bool,
+        closes: usize,
+        canvas_wheels: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let list = scrollable_bg();
+        let inner_scroll = col()
+            .key("pop-scroll")
+            .w(120.0)
+            .h(70.0)
+            .scroll(ScrollSpec::default())
+            .child(el().key("pop-tall").w_full().h(400.0));
+        let trigger = el().key("trig").size(40.0, 24.0).role("button").label("Open");
+        let trig = if s.headless_modal {
+            rune_kit::headless::Popover::new("pop")
+                .trigger(trigger)
+                .label("Details")
+                .open(s.open)
+                .modal(true)
+                .modal_wheel_through(true)
+                .on_close(|s: &mut S| { s.open = false; s.closes += 1; })
+                .content(col().child(inner_scroll))
+                .build(&mut layer)
+        } else {
+            Popover::new("pop")
+                .trigger(trigger)
+                .label("Details")
+                .open(s.open)
+                .modal_wheel_through(true)
+                .on_close(|s: &mut S| { s.open = false; s.closes += 1; })
+                .child(inner_scroll)
+                .build(&k, &mut layer)
+        };
+        let canvas = el()
+            .key("canvas")
+            .absolute(260.0, 200.0)
+            .size(120.0, 80.0)
+            .on_wheel(|s: &mut S, _, _| { s.canvas_wheels += 1; true });
+        root(el().w_full().h_full().child(list).child(canvas).child(el().absolute(10.0, 10.0).child(trig)), layer)
+    }
+
+    for headless_modal in [false, true] {
+        let mut rt = Runtime::new(
+            S { open: true, headless_modal, closes: 0, canvas_wheels: 0 },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+
+        // Outside wheel and momentum scroll the viewport beneath without closing the popover.
+        rt.wheel(300.0, 120.0, -80.0);
+        settle(&mut rt);
+        assert!(rt.state.open && rt.state.closes == 0, "headless_modal={headless_modal}");
+        assert!((scroll_y(&rt, "tall") - 80.0).abs() < 0.5, "headless_modal={headless_modal}: got {}", scroll_y(&rt, "tall"));
+
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(300.0, 120.0).momentum(true));
+        settle(&mut rt);
+        assert!(rt.state.open && rt.state.closes == 0, "headless_modal={headless_modal}");
+        assert!((scroll_y(&rt, "tall") - 120.0).abs() < 0.5, "headless_modal={headless_modal}: got {}", scroll_y(&rt, "tall"));
+
+        // Outside wheel reaches an on_wheel handler beneath.
+        rt.wheel_event(WheelEvent::new(0.0, -20.0).at(300.0, 240.0));
+        settle(&mut rt);
+        assert!(rt.state.open && rt.state.closes == 0 && rt.state.canvas_wheels == 1, "headless_modal={headless_modal}");
+
+        // Inside wheel scrolls the popover's own content and not the background.
+        let (px, py) = rt.find("pop-scroll").expect("pop-scroll mounted");
+        rt.wheel(px, py, -50.0);
+        settle(&mut rt);
+        assert!(rt.state.open && rt.state.closes == 0, "headless_modal={headless_modal}");
+        assert!((scroll_y(&rt, "pop-tall") - 50.0).abs() < 0.5, "headless_modal={headless_modal}: got {}", scroll_y(&rt, "pop-tall"));
+        assert!((scroll_y(&rt, "tall") - 120.0).abs() < 0.5, "headless_modal={headless_modal}: bg moved");
+
+        // Outside press still dismisses the popover.
+        rt.pointer_down(300.0, 120.0);
+        rt.pointer_up(300.0, 120.0);
+        settle(&mut rt);
+        assert!(!rt.state.open && rt.state.closes == 1, "headless_modal={headless_modal}");
+    }
+}

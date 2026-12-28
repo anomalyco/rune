@@ -725,10 +725,11 @@ fn own_key_with(
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || !node_may_read_modal(rt, i) || rt.modal_member(i);
+    let wheel_through_only = !modal && rt.wheel_modal_member(i);
     let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
     let screen_box = rt.tree.node(i).vis.screen_box();
     let exiting_sub = !rt.scene.exiting().is_empty() && rt.subtree_exiting(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4) | ((exiting_sub as u8) << 5));
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3) | ((screen_box as u8) << 4) | ((exiting_sub as u8) << 5) | ((wheel_through_only as u8) << 6));
     if has_versioned_shape
         && let Some(sb) = rt.tree.node(i).vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()

@@ -252,6 +252,7 @@ fn multi_layer_modal_scope_fused_scan_tracks_own_host_nodes_and_roots() {
         ],
         members: vec![false; n].into_boxed_slice(),
         outer_non_menu_blocked: None,
+        outer_wheel_blocked: None,
         has_window_modal: false,
         exempt: None,
         exempt_surface_nodes: Vec::new(),

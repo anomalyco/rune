@@ -121,6 +121,8 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     /// (e.g. the frontmost dialog under an open menu), so `blocked_only_by_menu_modal` keeps
     /// what is behind that dialog out without letting shadowed rear dialogs block the front one.
     #[doc(hidden)] pub outer_non_menu_blocked: Option<Box<[bool]>>,
+    /// Nodes blocked by the topmost active non-`wheel_through` modal beneath a `modal_wheel_through` modal.
+    #[doc(hidden)] pub outer_wheel_blocked: Option<Box<[bool]>>,
     #[doc(hidden)] pub has_window_modal: bool,
     /// Live nodes exempt from modal isolation (built-in frame chrome or `El::modal_exempt`, plus
     /// their non-hidden descendants and non-modal anchored/portaled overlays), or `None` when none exist.
@@ -725,7 +727,8 @@ impl ModalScope {
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        let outer_non_menu_blocked = query::modal::outer_non_menu_blocked_with_ctx(&ctx, &all, &layers, ex_pair, &paint_pos);
+        let outer_non_menu_blocked = query::modal::outer_blocked_excluding_with_ctx(&ctx, &all, &layers, ex_pair, &paint_pos, &is_menu_modal_in);
+        let outer_wheel_blocked = query::modal::outer_blocked_excluding_with_ctx(&ctx, &all, &layers, ex_pair, &paint_pos, &query::is_wheel_through_modal_in);
         let exempt_surface_nodes = ex_pair.map_or_else(Vec::new, |(_, ex_members)| {
             let mut out: Vec<usize> = ex_members.iter().copied().filter(|&j| is_modal_exempt_surface(tree.node(j))).collect();
             rune_core::sort::sort_usize(&mut out);
@@ -735,6 +738,7 @@ impl ModalScope {
             layers,
             members: members.into_boxed_slice(),
             outer_non_menu_blocked,
+            outer_wheel_blocked,
             has_window_modal,
             exempt: exempt.map(|(m, _)| m.into_boxed_slice()),
             exempt_surface_nodes,

@@ -144,7 +144,11 @@ pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
     let ex_members = exempt.map(|ex| {
         tree.walk_nodes().filter_map(|(i, _)| ex.get(i).copied().unwrap_or(false).then_some(i)).collect::<Vec<_>>()
     });
-    modal::outer_non_menu_blocked_with_ctx(&ctx, all, layers, exempt.zip(ex_members.as_deref()), paint_pos)
+    modal::outer_blocked_excluding_with_ctx(&ctx, all, layers, exempt.zip(ex_members.as_deref()), paint_pos, &is_menu_modal_in)
+}
+
+#[inline] pub(super) fn is_wheel_through_modal_in(tree: &types::TreeState, i: usize) -> bool {
+    tree.get_node(i).is_some_and(|n| n.handlers.get().and_then(|h| h.modal.as_ref()).is_some_and(|m| m.wheel_through))
 }
 
 impl focus_machine::KeyboardState {
@@ -397,18 +401,23 @@ impl RuntimeCore {
         })
     }
 
-    /// Whether node `i` is blocked by modal(s), all of which are menu modals.
-    #[doc(hidden)] pub fn blocked_only_by_menu_modal(&self, i: usize) -> bool {
-        if !self.tree.is_alive(i) {
+    /// Whether modal node `i` has [`crate::El::modal_wheel_through`] enabled.
+    #[inline]
+    #[doc(hidden)] pub fn is_wheel_through_modal(&self, i: usize) -> bool {
+        is_wheel_through_modal_in(&self.tree, i)
+    }
+
+    fn blocked_only_by_modal_where(
+        &self,
+        scope: &ModalScope,
+        i: usize,
+        outer_blocked: Option<&[bool]>,
+        allow: impl Fn(usize) -> bool,
+    ) -> bool {
+        if !self.tree.is_alive(i) || scope.members.get(i).copied().unwrap_or(false) {
             return false;
         }
-        let Some(scope) = self.kbd.modal_scope.as_ref() else {
-            return false;
-        };
-        if scope.members.get(i).copied().unwrap_or(false) {
-            return false;
-        }
-        if scope.outer_non_menu_blocked.as_deref().is_some_and(|b| b.get(i).copied().unwrap_or(false)) {
+        if outer_blocked.is_some_and(|b| b.get(i).copied().unwrap_or(false)) {
             return false;
         }
         let mut any_blocker = false;
@@ -419,12 +428,16 @@ impl RuntimeCore {
             };
             if blocks {
                 any_blocker = true;
-                if !self.is_menu_modal(layer.index) {
-                    return false;
-                }
+                if !allow(layer.index) { return false; }
             }
         }
         any_blocker
+    }
+
+    /// Whether node `i` is blocked by modal(s), all of which are menu modals.
+    #[doc(hidden)] pub fn blocked_only_by_menu_modal(&self, i: usize) -> bool {
+        let Some(scope) = self.kbd.modal_scope.as_ref() else { return false; };
+        self.blocked_only_by_modal_where(scope, i, scope.outer_non_menu_blocked.as_deref(), |m| self.is_menu_modal(m))
     }
 
     /// Node `i` is inside the open modal's scope, or no modal is open.
@@ -433,10 +446,26 @@ impl RuntimeCore {
         self.kbd.modal_member(i)
     }
 
+    /// Node `i` is reachable by wheel/trackpad scrolling: inside the active modal scope (or no
+    /// modal is open), or blocked only by modal(s) with [`crate::El::modal_wheel_through`].
+    #[inline]
+    #[doc(hidden)] pub fn wheel_modal_member(&self, i: usize) -> bool {
+        let Some(scope) = self.kbd.modal_scope.as_ref() else { return true; };
+        scope.members.get(i).copied().unwrap_or(false)
+            || self.blocked_only_by_modal_where(scope, i, scope.outer_wheel_blocked.as_deref(), |m| self.is_wheel_through_modal(m))
+    }
+
     /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
     #[inline]
     #[doc(hidden)] pub fn allowed(&self, i: usize) -> bool {
         self.kbd.allowed(&self.tree, i)
+    }
+
+    /// Wheel/trackpad input may reach node `i`: outside any `El::inert` subtree and not behind a
+    /// modal that blocks outside wheels.
+    #[inline]
+    #[doc(hidden)] pub fn wheel_allowed(&self, i: usize) -> bool {
+        self.tree.get_node(i).is_some_and(|n| !n.inert()) && self.wheel_modal_member(i)
     }
 
     /// Whether press activation is disabled on node `i`: true when `i` or an ancestor is

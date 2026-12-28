@@ -602,6 +602,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
         layers: Vec::new(),
         members,
         outer_non_menu_blocked: None,
+        outer_wheel_blocked: None,
         has_window_modal: false,
         exempt: None,
         exempt_surface_nodes: Vec::new(),

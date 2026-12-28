@@ -38,6 +38,13 @@ impl RuntimeCore {
             && self.allowed(i)
     }
 
+    /// Like [`Self::is_scroll_viewport`], also allowing viewports behind modals opted into
+    /// [`crate::El::modal_wheel_through`].
+    #[doc(hidden)] pub fn is_wheel_scroll_viewport(&self, i: usize, horizontal: bool) -> bool {
+        let n = self.tree.node(i);
+        n.scroll.is_some() && n.scroll_axes.has(horizontal) && !self.subtree_exiting(i) && self.wheel_allowed(i)
+    }
+
     /// Configured [`crate::OverscrollBehavior`] for live node `i` on `horizontal`.
     #[inline]
     #[doc(hidden)] pub fn node_overscroll(
@@ -82,22 +89,22 @@ impl RuntimeCore {
     ) -> bool {
         let mut at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.wheel_chain_start(x, y),
         };
+        let stay_in_modal = at.is_some_and(|s| self.modal_member(s));
         let mut handed = false;
         while let Some(i) = at {
-            if self.is_scroll_viewport(i, horizontal)
-                && self.node_overscroll(i, horizontal).stops_chaining()
-            {
-                return true;
-            }
+            let vp = if stay_in_modal { self.is_scroll_viewport(i, horizontal) } else { self.is_wheel_scroll_viewport(i, horizontal) };
+            if vp && self.node_overscroll(i, horizontal).stops_chaining() { return true; }
+            let n = self.tree.node(i);
             let hand = (!handed)
-                .then(|| self.tree.node(i).wheel_scrolls.as_deref())
+                .then(|| n.wheel_scrolls.as_deref())
                 .flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or_else(|| self.tree.node(i).parent());
+            if hand.is_none() && n.handlers.get().is_some_and(|h| h.modal.is_some()) { break; }
+            at = hand.or_else(|| n.parent());
         }
         false
     }
@@ -117,28 +124,27 @@ impl RuntimeCore {
         horizontal: bool,
         has_room: impl Fn(usize, &ScrollState) -> bool,
     ) -> Option<NodeId> {
+        let stay_in_modal = at.is_some_and(|s| self.modal_member(s));
         let mut handed = false;
         while let Some(i) = at {
-            if self.is_scroll_viewport(i, horizontal) {
-                if self
-                    .scroll
-                    .scrolls
-                    .get(&self.tree.node(i).id)
-                    .is_some_and(|st| has_room(i, st))
-                {
+            let vp = if stay_in_modal { self.is_scroll_viewport(i, horizontal) } else { self.is_wheel_scroll_viewport(i, horizontal) };
+            if vp {
+                if self.scroll.scrolls.get(&self.tree.node(i).id).is_some_and(|st| has_room(i, st)) {
                     return Some(self.tree.node(i).id);
                 }
                 if self.node_overscroll(i, horizontal).stops_chaining() {
                     return None;
                 }
             }
+            let n = self.tree.node(i);
             let hand = (!handed)
-                .then(|| self.tree.node(i).wheel_scrolls.as_deref())
+                .then(|| n.wheel_scrolls.as_deref())
                 .flatten()
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
-            at = hand.or_else(|| self.tree.node(i).parent());
+            if hand.is_none() && n.handlers.get().is_some_and(|h| h.modal.is_some()) { break; }
+            at = hand.or_else(|| n.parent());
         }
         None
     }
@@ -161,7 +167,8 @@ impl RuntimeCore {
                 .tree
                 .find_slot(|n| n.named(key) && within(&n.path, scope))
             {
-                return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
+                let ok = if self.modal_member(from) { self.allowed(i) } else { self.wheel_allowed(i) };
+                return (!self.subtree_exiting(i) && ok).then_some(i);
             }
             at = self.tree.node(a).parent();
         }
@@ -202,7 +209,7 @@ impl RuntimeCore {
     ) -> Option<NodeId> {
         let at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.wheel_chain_start(x, y),
         };
         self.scroll_in_chain(
             at,
@@ -223,7 +230,7 @@ impl RuntimeCore {
         if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() || dx.abs() <= dy.abs() { return None; }
         let at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.wheel_chain_start(x, y),
         };
         self.scroll_in_chain(at, true, |_, st| {
             let cur = match st.x.motion {
@@ -268,21 +275,21 @@ impl RuntimeCore {
             .is_some_and(|id| {
                 self.tree
                     .slot_of_id(id)
-                    .is_some_and(|i| self.is_scroll_viewport(i, false))
+                    .is_some_and(|i| self.is_wheel_scroll_viewport(i, false))
             })
         {
             return None;
         }
         let mut at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(ev.x, ev.y),
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.wheel_chain_start(ev.x, ev.y),
         };
+        let stay_in_modal = at.is_some_and(|s| self.modal_member(s));
         let mut handed = false;
         while let Some(i) = at {
             let n = self.tree.node(i);
-            if n.scroll.is_some()
-                && !self.subtree_exiting(i)
-                && self.allowed(i)
+            let ok = if stay_in_modal { self.allowed(i) } else { self.wheel_allowed(i) };
+            if n.scroll.is_some() && !self.subtree_exiting(i) && ok
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
             {
                 if n.scroll_axes == crate::el::ScrollAxes::X && n.scroll_edges.x_wheel {
@@ -317,6 +324,7 @@ impl RuntimeCore {
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
+            if hand.is_none() && n.handlers.get().is_some_and(|h| h.modal.is_some()) { break; }
             at = hand.or_else(|| n.parent());
         }
         None
@@ -333,7 +341,7 @@ impl RuntimeCore {
         if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return None; }
         let at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.wheel_chain_start(x, y),
         };
         self.scroll_in_chain(at, false, |_, st| {
             let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
@@ -481,7 +489,7 @@ impl RuntimeCore {
     ) -> Option<(NodeId, usize)> {
         let at = match start {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
-            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
+            crate::runtime::gesture_dispatch::WheelStart::Unknown => self.wheel_chain_start(x, y),
         };
         let id = self.scroll_in_chain(at, false, |_, st| {
             st.let_down && !st.pinned() && st.offset >= st.max - 0.5
@@ -569,7 +577,7 @@ impl RuntimeCore {
             .filter(|id| {
                 self.tree
                     .slot_of_id(*id)
-                    .is_some_and(|i| self.is_scroll_viewport(i, false))
+                    .is_some_and(|i| self.is_wheel_scroll_viewport(i, false))
             });
         let picked = held
             .map(|id| (id, true))

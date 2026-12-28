@@ -226,6 +226,7 @@ pub struct Popover {
     description: Option<String>,
     modal: bool,
     modal_wheel_outside: bool,
+    modal_wheel_through: bool,
     focus_return: bool,
     wrap_trigger: bool,
     dismiss: Option<Dismiss>,
@@ -256,6 +257,7 @@ impl Popover {
             description: None,
             modal: true,
             modal_wheel_outside: false,
+            modal_wheel_through: false,
             focus_return: true,
             wrap_trigger: true,
             dismiss: None,
@@ -268,10 +270,26 @@ impl Popover {
     floating_builder_setters!(surface:);
     builder_setters!(
         (set: role => role: &'static str, has_popup => has_popup: Option<HasPopup>)
-        (set(bool): controls, modal, modal_wheel_outside, focus_return)
+        (set(bool): controls, modal, focus_return)
         (nonblank: label)
         (some_into(String): description)
     );
+
+    /// Dismisses the popover on a non-momentum wheel outside it and forwards that wheel beneath.
+    /// Enabling this clears [`Self::modal_wheel_through`].
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.modal_wheel_outside = enabled;
+        if enabled { self.modal_wheel_through = false; }
+        self
+    }
+
+    /// Lets a wheel or trackpad scroll (including momentum) outside the popover scroll what lies
+    /// beneath while keeping the popover open. Enabling this clears [`Self::modal_wheel_outside`].
+    pub fn modal_wheel_through(mut self, enabled: bool) -> Self {
+        self.modal_wheel_through = enabled;
+        if enabled { self.modal_wheel_outside = false; }
+        self
+    }
 
     /// Whether [`Self::build`] wraps the trigger in a keyed `row()` anchor (`true` by default).
     ///
@@ -367,7 +385,9 @@ impl Popover {
             })
         });
         if let Some(mut d) = dismiss {
-            if self.modal_wheel_outside {
+            if self.modal_wheel_through {
+                d = d.modal_wheel_through(true);
+            } else if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
             }
             if let Some(t) = self.transition {
