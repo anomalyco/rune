@@ -696,7 +696,7 @@ impl super::view::RuneView {
             }
         }
         self.update_modifiers(event, false);
-        self.queue_event(WindowEvent::MouseInput { device_id: super::DEVICE_ID, state, button });
+        self.queue_event(WindowEvent::MouseInput { device_id: super::DEVICE_ID, state, button, time: super::gestures::event_time(event) });
     }
 
     pub(crate) fn mouse_motion(&self, event: &NSEvent) {
@@ -739,6 +739,7 @@ impl super::view::RuneView {
         self.queue_event(crate::event::WindowEvent::CursorMoved {
             device_id: super::DEVICE_ID,
             position,
+            time: super::gestures::event_time(event),
         });
         super::cursor::retry_pending_cursor(self);
     }

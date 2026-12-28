@@ -83,6 +83,7 @@ fn window_event_defers_wake_for_ime_and_cursor_moved_only() {
     assert!(defers_input_wake(&WindowEvent::CursorMoved {
         device_id: device,
         position: PhysicalPosition::new(12.0, 18.0),
+        time: None,
     }));
     assert!(!defers_input_wake(&WindowEvent::Focused(true)));
     assert!(!defers_input_wake(&WindowEvent::RedrawRequested));

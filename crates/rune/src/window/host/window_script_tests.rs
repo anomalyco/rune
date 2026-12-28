@@ -273,9 +273,9 @@ fn the_system_pointer_is_dropped_and_everything_else_passes() {
     for pointer in [
         WindowEvent::CursorLeft { device_id: device },
         WindowEvent::CursorEntered { device_id: device },
-        WindowEvent::CursorMoved { device_id: device, position: (1.0, 2.0).into() },
-        WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: None, momentum: None },
-        WindowEvent::MouseInput { device_id: device, state: winit::event::ElementState::Pressed, button: winit::event::MouseButton::Left },
+        WindowEvent::CursorMoved { device_id: device, position: (1.0, 2.0).into(), time: None },
+        WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: None, momentum: None, may_begin: None, momentum_follows: None, time: None },
+        WindowEvent::MouseInput { device_id: device, state: winit::event::ElementState::Pressed, button: winit::event::MouseButton::Left, time: None },
     ] {
         assert!(is_system_pointer(&pointer), "{pointer:?}");
     }

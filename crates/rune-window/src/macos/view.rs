@@ -30,7 +30,7 @@ use super::cursor::default_cursor;
 use super::gestures::{
     PHASE_BEGAN, PHASE_CANCELLED, PHASE_CHANGED, PHASE_ENDED, PHASE_MAY_BEGIN, PHASE_NONE,
     PHASE_STATIONARY, gesture_phase, mouse_moved_tracking_options, physical_position_key,
-    scroll_wheel_step, swipe_button,
+    event_time, scroll_wheel_event, swipe_button,
 };
 use super::hooks::{
     ActiveDirectKeyDown, KeyMetadataQueue, has_standard_menu_handler,
@@ -47,7 +47,7 @@ use super::objc::{
 use super::view_ime::{LazyInputContext, MacosIme};
 use super::window::RuneWindow;
 use crate::dpi::{LogicalPosition, LogicalSize};
-use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, MouseScrollSource, WindowEvent};
+use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent};
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
 };
@@ -767,12 +767,12 @@ impl RuneView {
         } else {
             MouseScrollDelta::LineDelta(x as f32, y as f32)
         };
-        let (phase, momentum) = scroll_wheel_step(event.momentum_phase(), event.phase());
+        let wheel_event = scroll_wheel_event(event, delta);
         self.update_modifiers(event, false);
         if self.ivars().app_delegate.allows_device_events() {
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
         }
-        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase, source: MouseScrollSource::Unknown, inverted: event.is_direction_inverted_from_device(), momentum });
+        self.queue_event(wheel_event);
     }
 
     fn handle_swipe(&self, event: &NSEvent) {
@@ -790,8 +790,8 @@ impl RuneView {
         let Some(button) = swipe_button(dx, dy, event.phase().unwrap_or(NSEventPhase::None).0 as u64) else { return };
         self.mouse_motion_if_changed(event);
         self.update_modifiers(event, false);
-        self.queue_event(WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Pressed, button });
-        self.queue_event(WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Released, button });
+        self.queue_event(WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Pressed, button, time: event_time(event) });
+        self.queue_event(WindowEvent::MouseInput { device_id: DEVICE_ID, state: ElementState::Released, button, time: event_time(event) });
     }
 
     fn handle_quick_look(&self, event: &NSEvent) {
@@ -821,7 +821,7 @@ impl RuneView {
         let position = LogicalPosition::new(view_point.x, view_point.y).to_physical::<f64>(scale);
         self.update_modifiers(event, false);
         self.ivars().last_mouse_location.set(Some(physical_position_key(position)));
-        self.queue_event(WindowEvent::CursorMoved { device_id: DEVICE_ID, position });
+        self.queue_event(WindowEvent::CursorMoved { device_id: DEVICE_ID, position, time: event_time(event) });
     }
 
     fn reset_tracking_rect(&self) {

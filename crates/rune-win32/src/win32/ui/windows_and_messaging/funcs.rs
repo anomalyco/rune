@@ -45,6 +45,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn GetMenuState(hmenu: HMENU, uid: u32, uflags: MENU_ITEM_FLAGS) -> u32;
     pub fn GetMenuStringW(hmenu: HMENU, uiditem: u32, lpstring: crate::core::PWSTR, cchmax: i32, flags: MENU_ITEM_FLAGS) -> i32;
     pub fn GetMessageExtraInfo() -> crate::Win32::Foundation::LPARAM;
+    pub fn GetMessageTime() -> i32;
     pub fn GetMessageW(lpmsg: *mut MSG, hwnd: crate::Win32::Foundation::HWND, wmsgfiltermin: u32, wmsgfiltermax: u32) -> crate::core::BOOL;
     pub fn GetParent(hwnd: crate::Win32::Foundation::HWND) -> crate::Win32::Foundation::HWND;
     pub fn GetSubMenu(hmenu: HMENU, npos: i32) -> HMENU;

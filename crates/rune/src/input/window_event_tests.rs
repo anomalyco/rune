@@ -112,7 +112,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
     let expected_mods = crate::window::map_mods(mods);
 
     let moved = from_winit(
-        &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(240.0, 120.0) },
+        &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(240.0, 120.0), time: None },
         mods,
         2.0,
         None,
@@ -132,7 +132,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
     for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
         assert_eq!(sanitize_scale(bad), 1.0);
         let ev = from_winit(
-            &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(42.0, 18.0) },
+            &WEvent::CursorMoved { device_id, position: PhysicalPosition::new(42.0, 18.0), time: None },
             ModifiersState::empty(),
             bad,
             None,
@@ -160,7 +160,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
     ];
     for (w_btn, r_btn, state, pressed) in buttons {
         let ev = from_winit(
-            &WEvent::MouseInput { device_id, state, button: w_btn },
+            &WEvent::MouseInput { device_id, state, button: w_btn, time: None },
             mods,
             2.0,
             Some((120.0, 60.0)),
@@ -185,6 +185,9 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
             source: MouseScrollSource::Unknown,
             inverted: None,
             momentum: None,
+            may_begin: None,
+            momentum_follows: None,
+            time: None,
         },
         mods,
         2.0,
@@ -207,6 +210,9 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
             source: MouseScrollSource::Unknown,
             inverted: None,
             momentum: None,
+            may_begin: None,
+            momentum_follows: None,
+            time: None,
         },
         ModifiersState::empty(),
         2.0,

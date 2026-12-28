@@ -111,10 +111,10 @@ fn window_events_classify_every_live_user_input_kind() {
         ("hovered file cancelled", WindowEvent::HoveredFileCancelled),
         ("ime commit", WindowEvent::Ime(WinitIme::Commit("hi".into()))),
         ("modifiers changed", WindowEvent::ModifiersChanged(Modifiers::default())),
-        ("mouse input", WindowEvent::MouseInput { device_id: device, state: ElementState::Pressed, button: MouseButton::Left }),
-        ("cursor moved", WindowEvent::CursorMoved { device_id: device, position: PhysicalPosition::new(5.0, 5.0) }),
+        ("mouse input", WindowEvent::MouseInput { device_id: device, state: ElementState::Pressed, button: MouseButton::Left, time: None }),
+        ("cursor moved", WindowEvent::CursorMoved { device_id: device, position: PhysicalPosition::new(5.0, 5.0), time: None }),
         ("cursor left", WindowEvent::CursorLeft { device_id: device }),
-        ("mouse wheel", WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: WinitTouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: None, momentum: None }),
+        ("mouse wheel", WindowEvent::MouseWheel { device_id: device, delta: MouseScrollDelta::LineDelta(0.0, 1.0), phase: WinitTouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: None, momentum: None, may_begin: None, momentum_follows: None, time: None }),
         ("pinch gesture", WindowEvent::PinchGesture { device_id: device, delta: 0.1, phase: WinitTouchPhase::Moved }),
         ("rotation gesture", WindowEvent::RotationGesture { device_id: device, delta: 1.0, phase: WinitTouchPhase::Moved }),
         ("double tap gesture", WindowEvent::DoubleTapGesture { device_id: device }),
@@ -247,6 +247,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
                 device_id: device,
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
+                time: None,
             },
         ),
         (
@@ -258,6 +259,9 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
                 source: MouseScrollSource::Unknown,
                 inverted: None,
                 momentum: None,
+                may_begin: None,
+                momentum_follows: None,
+                time: None,
             },
         ),
         ("touch", touch(WinitTouchPhase::Started)),
@@ -282,6 +286,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
         WindowEvent::CursorMoved {
             device_id: device,
             position: PhysicalPosition::new(5.0, 5.0),
+            time: None,
         },
         WindowEvent::CursorLeft { device_id: device },
         WindowEvent::ModifiersChanged(Modifiers::default()),
@@ -289,6 +294,7 @@ fn only_input_a_person_gave_counts_as_the_first_input() {
             device_id: device,
             state: ElementState::Released,
             button: MouseButton::Left,
+            time: None,
         },
         touch(WinitTouchPhase::Moved),
         WindowEvent::HoveredFile(PathBuf::from("a.txt")),
@@ -308,11 +314,13 @@ fn arrived_marks_the_first_input_only_while_startup_spans_are_on() {
     let moved = WindowEvent::CursorMoved {
         device_id: device,
         position: PhysicalPosition::new(5.0, 5.0),
+        time: None,
     };
     let press = WindowEvent::MouseInput {
         device_id: device,
         state: ElementState::Pressed,
         button: MouseButton::Left,
+        time: None,
     };
     let first = || {
         crate::marks::marks()
