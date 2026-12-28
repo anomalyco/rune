@@ -17,6 +17,7 @@ use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SpatialNo
 
 mod fade;
 mod populated;
+#[cfg(debug_assertions)] #[doc(hidden)] pub mod spill_warn;
 #[doc(hidden)] pub mod rigid;
 #[doc(hidden)] pub use rigid::{MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
 use super::damage_emit::FrameDamageHints;
@@ -241,9 +242,8 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
 /// Spill cooldown entry suppressing repeated open-and-retry passes across consecutive full paint passes.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct SpilledScope {
-    #[doc(hidden)] pub id: NodeId,
-    #[doc(hidden)] pub ttl: u16,
-    #[doc(hidden)] pub backoff: u16,
+    #[doc(hidden)] pub id: NodeId, #[doc(hidden)] pub ttl: u16, #[doc(hidden)] pub backoff: u16,
+    #[cfg(debug_assertions)] #[doc(hidden)] pub warn: spill_warn::SpillWarnState,
 }
 
 /// Per-frame CPU spatial hierarchy and flattened GPU/CPU [`SpatialNode`] uniform table.
@@ -481,10 +481,10 @@ impl SpatialTree {
         if let Some(s) = self.spilled_nodes.iter_mut().find(|s| s.id == id) {
             if s.ttl > 0 { return false; }
             s.backoff = s.backoff.saturating_mul(2).clamp(SPILL_INITIAL_TTL, SPILL_MAX_TTL);
-            s.ttl = s.backoff;
+            s.ttl = s.backoff; #[cfg(debug_assertions)] { s.warn.cause = None; }
             return true;
         }
-        self.spilled_nodes.push(SpilledScope { id, ttl: SPILL_INITIAL_TTL, backoff: SPILL_INITIAL_TTL });
+        self.spilled_nodes.push(SpilledScope { id, ttl: SPILL_INITIAL_TTL, backoff: SPILL_INITIAL_TTL, #[cfg(debug_assertions)] warn: Default::default() });
         true
     }
 

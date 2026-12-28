@@ -59,6 +59,8 @@ use crate::time::Instant;
     #[doc(hidden)] pub dev_tooling_enabled: fn() -> bool,
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub perf_warn_warm: fn(),
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub perf_warn_enabled: fn() -> bool,
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
     #[doc(hidden)] pub record_first_view: fn(Duration),
     #[cfg(debug_assertions)]
@@ -67,6 +69,8 @@ use crate::time::Instant;
     #[doc(hidden)] pub overbuilt: fn(&str, Option<&Location<'_>>, usize, usize),
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub virtual_remount_fallback: fn(&str, &str),
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub scroll_spill: fn(&str, Option<&Location<'_>>, &str, &str, u32, u32),
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub virtual_list_feature_disabled: fn(&str, Option<&Location<'_>>, bool),
     #[cfg(debug_assertions)]
@@ -260,9 +264,30 @@ impl Drop for FirstView {
 
 #[cfg(debug_assertions)]
 #[inline]
+#[doc(hidden)] pub fn perf_warn_enabled() -> bool {
+    get().is_some_and(|hooks| (hooks.perf_warn_enabled)())
+}
+
+#[cfg(debug_assertions)]
+#[inline]
 #[doc(hidden)] pub fn virtual_remount_fallback(path: &str, reason: &str) {
     if let Some(hooks) = get() {
         (hooks.virtual_remount_fallback)(path, reason);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn scroll_spill(
+    viewport: &str,
+    site: Option<&Location<'_>>,
+    culprit: &str,
+    reason: &str,
+    count: u32,
+    frames: u32,
+) {
+    if let Some(hooks) = get() {
+        (hooks.scroll_spill)(viewport, site, culprit, reason, count, frames);
     }
 }
 

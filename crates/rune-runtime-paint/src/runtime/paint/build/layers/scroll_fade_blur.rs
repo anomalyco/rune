@@ -458,7 +458,7 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
             active_cache,
             glyph_count,
         };
-        self.paint.close_one_layer(&mut sink, start, surface_start);
+        self.paint.close_one_layer(&mut sink, owner, start, surface_start);
     }
 
     /// Records a nested sticky descendant (inside a non-sticky wrapper under viewport `v`) as an
