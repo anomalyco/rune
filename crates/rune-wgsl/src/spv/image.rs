@@ -174,7 +174,11 @@ fn resolve_ast_type_depth(
                 let len = resolve_array_len(module, args.get(1))?;
                 Ok(Type::Array { elem: Box::new(elem), len, stride: 0 })
             }
-            "texture_2d" | "texture_multisampled_2d" | "texture_2d_array" | "texture_3d" => {
+            "texture_2d"
+            | "texture_multisampled_2d"
+            | "texture_2d_array"
+            | "texture_3d"
+            | "texture_cube" => {
                 let s = match args.first() {
                     Some(TemplateArg::Type(t)) => {
                         match resolve_ast_type_depth(module, t, depth + 1)? {
@@ -187,19 +191,20 @@ fn resolve_ast_type_depth(
                 Ok(match name.as_str() {
                     "texture_2d_array" => Type::Texture2dArray(s),
                     "texture_3d" => Type::Texture3d(s),
+                    "texture_cube" => Type::TextureCube(s),
                     _ => Type::Texture2d(s),
                 })
             }
-            "texture_storage_2d" => {
+            "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
                 if args.len() != 2 {
-                    return Err(WgslError::msg(
-                        "SPIR-V: texture_storage_2d requires (format, access) arguments",
-                    ));
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: {name} requires (format, access) arguments"
+                    )));
                 }
                 let Some(TemplateArg::Type(TypeExpr::Named(format))) = args.first() else {
-                    return Err(WgslError::msg(
-                        "SPIR-V: texture_storage_2d requires a texel format name",
-                    ));
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: {name} requires a texel format name"
+                    )));
                 };
                 let access = match args.get(1) {
                     Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read" => AccessMode::Read,
@@ -210,9 +215,9 @@ fn resolve_ast_type_depth(
                         AccessMode::ReadWrite
                     }
                     _ => {
-                        return Err(WgslError::msg(
-                            "SPIR-V: texture_storage_2d access must be 'read', 'write', or 'read_write'",
-                        ));
+                        return Err(WgslError::msg(format!(
+                            "SPIR-V: {name} access must be 'read', 'write', or 'read_write'"
+                        )));
                     }
                 };
                 Ok(Type::TextureStorage2d { format: format.clone(), access })

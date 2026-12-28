@@ -43,7 +43,7 @@ pub(super) enum LocalSlot {
     /// Mutable `OpVariable ... Function` pointer.
     Var { ptr_id: u32, ty: Type },
     /// `OpTypePointer UniformConstant` handle parameter (texture or sampler passed to helper fn).
-    HandlePtr { ptr_id: u32, ty: Type, arrayed: bool, ms: bool },
+    HandlePtr { ptr_id: u32, ty: Type, flags: HandleFlags },
     /// `OpTypePointer` helper parameter or local pointer alias.
     Ptr { ptr_id: u32, sc: u32, ty: Type, is_mem_obj: bool },
 }
@@ -84,9 +84,9 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let mut param_flags = Vec::with_capacity(f.params.len());
     for p in &f.params {
         let pt = b.resolve_type(&p.ty)?;
-        let (arrayed, ms) = (is_ast_depth_array_2d(b.module, &p.ty), is_ast_ms_2d(b.module, &p.ty));
+        let flags = ast_handle_flags(b.module, &p.ty);
         let spt = if is_handle_type(&pt) {
-            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, arrayed, ms)?))
+            SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, flags)?))
         } else if let Type::Ptr { space, inner, .. } = &pt {
             ptr_wg::ptr_param_spv_type(b, *space, inner)?
         } else {
@@ -94,7 +94,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         };
         spv_param_tys.push(spt);
         param_tys.push(pt);
-        param_flags.push((arrayed, ms));
+        param_flags.push(flags);
     }
     let spv_ret = b.spv_type_for(&ret_ty, false)?;
     let ret_ty_id = b.intern_type(spv_ret.clone())?;
@@ -109,12 +109,12 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     push_inst(&mut b.functions, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
     let mut param_ptr_roots = HashSet::new();
-    for ((p, (arrayed, ms)), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
+    for ((p, flags), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
         push_inst(&mut b.functions, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
         let slot = if is_handle_type(&pt) {
-            LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms }
+            LocalSlot::HandlePtr { ptr_id: pid, ty: pt, flags }
         } else if let Type::Ptr { space, inner, .. } = pt {
             param_ptr_roots.insert(pid);
             LocalSlot::Ptr { ptr_id: pid, sc: ptr_wg::ptr_param_storage_class(space)?, ty: *inner, is_mem_obj: true }
@@ -362,7 +362,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         let g = self.b.globals.get(name)?;
         (g.storage_class == SC_UNIFORM_CONSTANT && is_handle_type(&g.ty)).then(|| {
-            LocalSlot::HandlePtr { ptr_id: g.var_id, ty: g.ty.clone(), arrayed: g.arrayed, ms: g.ms }
+            LocalSlot::HandlePtr { ptr_id: g.var_id, ty: g.ty.clone(), flags: g.flags }
         })
     }
 
@@ -587,8 +587,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return match slot {
                         LocalSlot::Value(v) | LocalSlot::Const { val: v, .. } => Ok(v),
                         LocalSlot::Var { ptr_id, ty } => self.load_from_ptr(ptr_id, &ty, SC_FUNCTION),
-                        LocalSlot::HandlePtr { ptr_id, ty, arrayed, ms } => {
-                            let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, arrayed, ms)?)?;
+                        LocalSlot::HandlePtr { ptr_id, ty, flags } => {
+                            let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, flags)?)?;
                             let id = self.b.alloc_id();
                             push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, ptr_id]);
                             Ok(Val { id, ty })
@@ -599,8 +599,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
-                    if g.ms || g.arrayed {
-                        let spv_ty = self.b.intern_type(self.b.handle_spv_type(&g.ty, g.arrayed, g.ms)?)?;
+                    if g.flags.any() {
+                        let spv_ty = self.b.intern_type(self.b.handle_spv_type(&g.ty, g.flags)?)?;
                         let id = self.b.alloc_id();
                         push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, g.var_id]);
                         return Ok(Val { id, ty: g.ty });

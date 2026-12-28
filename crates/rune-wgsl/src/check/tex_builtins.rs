@@ -76,20 +76,36 @@ fn storage_format_scalar(format: &str) -> Scalar {
     }
 }
 
-pub(super) fn is_ast_multisampled_tex<'a>(ast: &'a Module, mut ty: &'a TypeExpr) -> bool {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AstTexTag {
+    #[default]
+    Other,
+    Multisampled,
+    Storage3d,
+}
+
+pub(super) fn ast_tex_tag<'a>(ast: &'a Module, mut ty: &'a TypeExpr) -> AstTexTag {
     for _ in 0..=ast.aliases.len() {
         match ty {
-            TypeExpr::Template { name, .. } => return name == "texture_multisampled_2d",
-            TypeExpr::Named(n) if n == "texture_depth_multisampled_2d" => return true,
+            TypeExpr::Template { name, .. } if name == "texture_multisampled_2d" => {
+                return AstTexTag::Multisampled;
+            }
+            TypeExpr::Template { name, .. } if name == "texture_storage_3d" => {
+                return AstTexTag::Storage3d;
+            }
+            TypeExpr::Template { .. } => return AstTexTag::Other,
+            TypeExpr::Named(n) if n == "texture_depth_multisampled_2d" => {
+                return AstTexTag::Multisampled;
+            }
             TypeExpr::Named(n) => {
                 let Some(a) = ast.aliases.iter().find(|a| a.name == *n) else {
-                    return false;
+                    return AstTexTag::Other;
                 };
                 ty = &a.ty;
             }
         }
     }
-    false
+    AstTexTag::Other
 }
 
 fn reject_ms_tex(callee: &str, is_ms: bool, span: Span) -> Result<(), WgslError> {
@@ -106,10 +122,11 @@ pub(super) fn resolve_texture_builtin_return(
     callee: &str,
     args: &[Expr],
     arg_tys: &[Type],
-    is_ms: &dyn Fn(&Expr) -> bool,
+    tex_tag: &dyn Fn(&Expr) -> AstTexTag,
     span: Span,
 ) -> Result<Option<Type>, WgslError> {
-    let tex_is_ms = |idx: usize| args.get(idx).is_some_and(is_ms);
+    let tex_is_ms =
+        |idx: usize| args.get(idx).is_some_and(|e| tex_tag(e) == AstTexTag::Multisampled);
     let ty = match callee {
         "textureSampleCompare" | "textureSampleCompareLevel" => {
             reject_ms_tex(callee, tex_is_ms(0), span)?;
@@ -149,6 +166,11 @@ pub(super) fn resolve_texture_builtin_return(
                     span,
                     "textureDimensions() does not accept a level argument for multisampled textures",
                 ));
+            }
+            if arg_tys.len() == 1
+                && args.first().is_some_and(|e| tex_tag(e) == AstTexTag::Storage3d)
+            {
+                return Ok(Some(Type::Vec(3, Scalar::U32)));
             }
             return Ok(None);
         }
