@@ -920,3 +920,25 @@ fn android_present_mode_forwards_builder_and_ignores_env_and_no_vsync() {
     assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(Immediate), Some(Fifo), Some(false), false, 2), Mailbox);
     assert_eq!(resolve_present_mode(modes, ANDROID_FRAME_CALLBACK_PACED, false, Some(AutoNoVsync), None, None, false, 2), Mailbox);
 }
+
+#[test]
+fn android_prepare_draw_reuses_cached_swapchain_view() {
+    let draw = include_str!("surface/draw.rs").replace("\r\n", "\n");
+    assert!(
+        draw.contains(
+            "#[cfg(not(feature = \"test-gpu-noop\"))]\n            let target = frame.cached_view(view_format);"
+        ),
+        "Android prepare_draw must reuse SurfaceTexture::cached_view on Vulkan",
+    );
+    assert!(
+        draw.contains(
+            "#[cfg(feature = \"test-gpu-noop\")]\n            let target = frame.texture.create_view("
+        ),
+        "Android prepare_draw must only call frame.texture.create_view under test-gpu-noop",
+    );
+    assert_eq!(
+        draw.matches("frame.texture.create_view(").count(),
+        1,
+        "Android draw.rs must not create an uncached swapchain view on the Vulkan path",
+    );
+}

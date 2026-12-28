@@ -510,3 +510,58 @@ fn concurrent_flush_waits_for_mid_flight_image_view_destroy() {
     sync.flush_image_views_with(None, || true, |_| lock_unpoison(&lost_log).push(1), |_| lock_unpoison(&lost_log).push(2));
     assert_eq!(*lock_unpoison(&lost_log), vec![1, 2]);
 }
+
+#[test]
+fn swapchain_view_cache_clears_on_surface_drop_without_unconfigure() {
+    let Some((device, _queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+    let base_views = shared.counters.texture_views.load(Ordering::Relaxed);
+    let fmt = TextureFormat::Rgba8Unorm;
+    let usage = TextureUsages::RENDER_ATTACHMENT;
+    let ext = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    let vf: Arc<[TextureFormat]> = Arc::from(&[] as &[TextureFormat]);
+
+    let backing = device.create_texture(&TextureDescriptor {
+        label: Some("swapchain_view_cache_drop_backing"),
+        size: ext,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: fmt,
+        usage,
+        view_formats: &[],
+    });
+    let img = backing.raw_vulkan().expect("backing").raw();
+    let gen1 = make_generation(shared, vec![img], fmt, 0x6A04);
+    let weak_gen1 = Arc::downgrade(&gen1);
+    let exp_surf = Surface::new(
+        VulkanSurface::new_for_test(Arc::clone(&shared.instance), Arc::clone(&gen1.surface_handle)),
+        None,
+    );
+    *lock_unpoison(&exp_surf.inner.bound_device) = Some((device.0.clone(), usage, Arc::clone(&vf)));
+    let inner = Arc::clone(&exp_surf.inner);
+
+    let (frame, _) = acquire_test_frame(
+        &exp_surf, &device, &gen1, 0, img, usage, &vf, vk::ImageLayout::UNDEFINED, true, true, true,
+    );
+    let view = frame.cached_view(None);
+    let weak_owner = Arc::downgrade(&view.raw.as_ref().expect("native view").inner);
+    assert_eq!(shared.counters.texture_views.load(Ordering::Relaxed), base_views + 1);
+    drop(view);
+    frame.present();
+    drop(gen1);
+    assert!(weak_owner.upgrade().is_some(), "cached view stays alive across present");
+    assert!(weak_gen1.upgrade().is_some(), "cache retains its swapchain generation while live");
+
+    // Dropping `Surface` directly (as Android surface detach/drop does) must retire cached views
+    // immediately even without a prior `unconfigure()` and while another `SurfaceInner` ref lives.
+    drop(exp_surf);
+    assert!(lock_unpoison(&inner.cached_views).is_none());
+    assert!(weak_owner.upgrade().is_none());
+    assert!(weak_gen1.upgrade().is_none());
+    drop(inner);
+
+    device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+    assert_eq!(shared.counters.texture_views.load(Ordering::Relaxed), base_views);
+    drop(backing);
+}
