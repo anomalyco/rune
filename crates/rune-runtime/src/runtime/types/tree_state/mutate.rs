@@ -27,6 +27,7 @@ impl TreeState {
         self.implicit_static_count = 0;
         self.implicit_unpresented_gen = u64::MAX;
         self.implicit_all_unpresented = false;
+        self.implicit_materialized = false;
         self.implicit_unpresented_slots.clear();
         self.exiting_slots.clear();
         self.topo.clear();

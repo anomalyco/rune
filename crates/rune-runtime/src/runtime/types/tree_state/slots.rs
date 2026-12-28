@@ -414,7 +414,15 @@ impl TreeState {
         } else {
             debug_assert!(self.implicit_static_count > 0);
             self.implicit_static_count -= 1;
+            self.implicit_materialized = true;
         }
+    }
+
+    /// Clears and returns whether any live present slot left `IMPLICIT_STATIC` since the last call.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn take_implicit_materialized(&mut self) -> bool {
+        std::mem::take(&mut self.implicit_materialized)
     }
 
     /// Records that newly mounted implicit-static `slot` has not yet been presented at
@@ -1147,6 +1155,7 @@ impl TreeState {
         self.implicit_static_count = 0;
         self.implicit_unpresented_gen = u64::MAX;
         self.implicit_all_unpresented = false;
+        self.implicit_materialized = false;
         self.implicit_unpresented_slots.clear();
         self.topo_needs_rebuild = true;
         self.nodes_replaced();

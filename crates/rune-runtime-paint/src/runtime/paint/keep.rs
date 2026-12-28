@@ -532,6 +532,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         if !self.paint.keep.or_init().on {
             let has_flights = flying || !self.motion.flights().is_empty();
             self.paint.origin_moved.clear();
+            let _ = self.tree.take_implicit_materialized();
             self.paint.deferred_width_rows.clear();
             self.paint.deferred_width_spans.clear();
             self.paint.keep.or_insert().clear_dirty_slots();
@@ -550,6 +551,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let swapped_from_bank = k.swapped_from_bank;
         if swapped_from_bank {
             self.paint.origin_moved.clear();
+            let _ = self.tree.take_implicit_materialized();
             self.paint.deferred_width_rows.clear();
             self.paint.deferred_width_spans.clear();
             // `k.moved` tracks deltas against the outgoing frame, not the swapped-in banked frame.
@@ -558,40 +560,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             for id in &k.moved {
                 if let Some(i) = self.tree.slot_of_id(*id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
             }
-            if self.tree.implicit_static_count() != 0 && self.tree.topo_is_synced() && !self.paint.origin_moved.is_empty() {
-                const CASCADED: u8 = SCAN_CLEAN;
-                let state::PaintState { origin_moved, keep, .. } = &mut self.paint;
-                let k = keep.or_insert();
-                for &id in origin_moved.iter() {
-                    if let Some(i) = self.tree.slot_of_id(id) && i < n && (k.scan_flags[i] & CASCADED) == 0 && self.tree.first_present_child(i).is_some() {
-                        k.scan_flags[i] |= CASCADED;
-                        let mut cursor = self.tree.walk_present_from_skip(i);
-                        while let Some(c) = cursor.next() {
-                            if c == i { continue; }
-                            if c >= n || !self.tree.node(c).is_implicit_static() || (k.scan_flags[c] & CASCADED) != 0 {
-                                cursor.skip_subtree(c);
-                                continue;
-                            }
-                            k.scan_flags[c] |= SCAN_MOVED | CASCADED;
-                        }
-                    }
-                }
-                for &id in origin_moved.iter() {
-                    if let Some(i) = self.tree.slot_of_id(id) && i < n && (k.scan_flags[i] & CASCADED) != 0 {
-                        k.scan_flags[i] &= !CASCADED;
-                        let mut cursor = self.tree.walk_present_from_skip(i);
-                        while let Some(c) = cursor.next() {
-                            if c == i { continue; }
-                            if c >= n || (k.scan_flags[c] & CASCADED) == 0 {
-                                cursor.skip_subtree(c);
-                                continue;
-                            }
-                            k.scan_flags[c] &= !CASCADED;
-                        }
-                    }
-                }
-            }
-            self.paint.origin_moved.clear();
+            scan::cascade_origin_moved(self, n);
             if !self.paint.deferred_width_rows.is_empty() {
                 layout_shift::offscreen::sync_deferred_width_rows_cold(self, n, same_topo);
             }

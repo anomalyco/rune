@@ -1,0 +1,1 @@
+- **Paint keep (#12995):** Cascade ancestor origin-move invalidation through nodes materialized from implicit-static into the motion scene between a move and the next paint, preventing unchanged children (and the newly mounted node itself) from staying painted at their old position.

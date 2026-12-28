@@ -439,6 +439,10 @@ impl SmallBuiltPrevIds {
     implicit_unpresented_gen: u64,
     /// `true` when every current implicit-static node is awaiting its first `Scene::present`.
     implicit_all_unpresented: bool,
+    /// `true` when a live present slot left `IMPLICIT_STATIC` since the last `PaintKeep`
+    /// `origin_moved` cascade (so a newly scene-mounted node cannot stop an earlier ancestor move
+    /// from cascading `SCAN_MOVED` into it and its descendants).
+    implicit_materialized: bool,
     /// Sparse list of implicit-static slots inserted at `implicit_unpresented_gen` when not all
     /// implicit-static nodes are unpresented (`0 B` cap on initial mount and steady state).
     implicit_unpresented_slots: Vec<u32>,
@@ -666,6 +670,7 @@ impl TreeState {
             implicit_static_count: 0,
             implicit_unpresented_gen: u64::MAX,
             implicit_all_unpresented: false,
+            implicit_materialized: false,
             implicit_unpresented_slots: Vec::new(),
             parked_exiting_backup: HashMap::default(),
             pending_scene_unmounts: Vec::new(),
