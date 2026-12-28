@@ -454,6 +454,9 @@ impl Renderer<'_> {
                 }
             }
         }
+        if summary.flags & memo::HAS_QUOTE != 0 {
+            self.alert_title.as_ref().map(|w| (w.type_id, self.alert_title_key)).hash(&mut h);
+        }
         if summary.src_n > 0 {
             (src_at, summary.sources_digest).hash(&mut h);
         }

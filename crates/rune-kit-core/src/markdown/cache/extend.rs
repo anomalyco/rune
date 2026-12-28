@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::super::memo::{self, PreBlock, PreItem};
-use super::super::parser::{self, BlockMap, Cut, ParsedDoc, Source};
+use super::super::parser::{self, BlockMap, Cut, ParsedDoc, QuoteMeta, Source};
 use super::super::transform;
 use super::super::{Block, Dialect, InputTransform, TaskState};
 #[cfg(test)]
@@ -78,7 +78,7 @@ pub(super) fn plan_extend(
 /// untouched.
 #[inline(never)]
 fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[BlockMap]) -> Option<Rc<PreBlock>> {
-    enum Spine<'a> { Quote(&'a PreBlock), List(Option<u64>, &'a PreBlock, &'a PreItem) }
+    enum Spine<'a> { Quote(&'a PreBlock, &'a QuoteMeta), List(Option<u64>, &'a PreBlock, &'a PreItem) }
     if blocks.is_empty() || base_meta.len() != blocks.len() || maps.len() != blocks.len() { return None; }
     let last = blocks.len() - 1;
     let (mut b, mut m, mut pb) = (&blocks[last], &maps[last], base_meta[last].as_ref());
@@ -95,10 +95,10 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
                 m = item_maps.last()?;
                 pb = item_pb.inner.last()?.as_ref();
             }
-            (Block::Quote(inner), BlockMap::Quote(imaps, _)) => {
+            (Block::Quote(inner), BlockMap::Quote(imaps, qm)) => {
                 let pb_inner = pb.inner();
                 if pb_inner.len() != inner.len() { return None; }
-                spine.push(Spine::Quote(pb));
+                spine.push(Spine::Quote(pb, qm));
                 b = inner.last()?;
                 m = imaps.last()?;
                 pb = pb_inner.last()?.as_ref();
@@ -109,11 +109,11 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
     };
     while let Some(step) = spine.pop() {
         cur = match step {
-            Spine::Quote(old_q) => {
+            Spine::Quote(old_q, qm) => {
                 let old_inner = old_q.inner();
                 let mut children: Vec<_> = old_inner[..old_inner.len() - 1].to_vec();
                 children.push(cur);
-                memo::rebuild_quote_meta(children.into_boxed_slice())
+                memo::rebuild_quote_meta(children.into_boxed_slice(), qm)
             }
             Spine::List(start, old_l, old_it) => {
                 let mut item_children: Vec<_> = old_it.inner[..old_it.inner.len() - 1].to_vec();

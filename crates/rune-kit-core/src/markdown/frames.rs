@@ -13,6 +13,12 @@ pub(super) type CodeFrameFn = Rc<dyn Fn(El, &CodeFrame<'_>) -> El>;
 pub(super) type DiffFrameFn = Rc<dyn Fn(El, &DiffFrame<'_>) -> El>;
 pub(super) type CodeWrapFn = Rc<dyn Fn(usize, &str) -> bool>;
 pub(super) type QuoteWire = Rc<dyn Fn(El, &QuoteFrame<'_>) -> El>;
+
+#[derive(Clone)]
+pub(super) struct AlertTitleWire {
+    pub(super) run: Rc<dyn Fn(El, AlertKind) -> El>,
+    pub(super) type_id: std::any::TypeId,
+}
 pub(super) type DetailsOpenFn = Rc<dyn Fn(usize, bool) -> bool>;
 pub(super) type DetailsToggleWire = Rc<dyn Fn(El, usize, bool) -> El>;
 

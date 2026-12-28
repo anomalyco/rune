@@ -235,6 +235,14 @@ impl QuoteMeta {
             None => Self::Plain,
         }
     }
+
+    #[inline]
+    pub(in crate::markdown) const fn alert(&self) -> Option<crate::markdown::AlertKind> {
+        match self {
+            Self::Alert(kind) => Some(*kind),
+            Self::Plain | Self::Details(_) => None,
+        }
+    }
 }
 
 /// Source-to-rendered byte mappings parallel to [`Block`], kept beside `Block` so `Block` keeps

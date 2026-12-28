@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use super::super::cache::Meta;
 use super::super::memo::{self, PreBlock, PreItem, PreRow};
+use super::super::parser::QuoteMeta;
 use super::super::{Block, BlockMap, Inline, SpanMap, Table};
 use super::cache::{self, BlockEdits, cache_key};
 use super::inline::{link_inline, remap_block_map};
@@ -84,7 +85,7 @@ enum ItemOut {
 
 enum Step<'a> {
     Enter(&'a Block, &'a BlockMap, &'a Rc<PreBlock>),
-    FinishQuote(&'a Block, &'a Rc<PreBlock>, usize),
+    FinishQuote(&'a Block, &'a Rc<PreBlock>, usize, &'a QuoteMeta),
     FinishItem(&'a [Block], &'a PreItem, usize),
     FinishList(Option<u64>, &'a Block, &'a Rc<PreBlock>, usize),
 }
@@ -176,9 +177,9 @@ fn transform_block(
                     }
                     Block::Table(t) => block_vals.push(transform_table(t, map, pre, key, wire)),
                     Block::Quote(inner) => {
-                        let inner_maps = if let BlockMap::Quote(m, _) = map { m.as_slice() } else { &[][..] };
+                        let (inner_maps, qm) = if let BlockMap::Quote(m, qm) = map { (m.as_slice(), qm) } else { (&[][..], &QuoteMeta::PLAIN) };
                         let pre_inner = pre.inner();
-                        stack.push(Step::FinishQuote(b, pre, inner.len()));
+                        stack.push(Step::FinishQuote(b, pre, inner.len(), qm));
                         for (i, child) in inner.iter().enumerate().rev() {
                             if let Some(cpre) = pre_inner.get(i) {
                                 stack.push(Step::Enter(child, inner_maps.get(i).unwrap_or(EMPTY_MAP), cpre));
@@ -204,7 +205,7 @@ fn transform_block(
                     _ => block_vals.push(BlockOut::Unchanged),
                 }
             }
-            Step::FinishQuote(orig_b, orig_pre, n) => {
+            Step::FinishQuote(orig_b, orig_pre, n, qm) => {
                 let children = block_vals.split_off(block_vals.len() - n);
                 let key = cache_key(0, orig_pre.digest, wire.id);
                 let out = if children.iter().all(|c| matches!(c, BlockOut::Unchanged)) {
@@ -212,7 +213,7 @@ fn transform_block(
                 } else {
                     let Block::Quote(orig_inner) = orig_b else { unreachable!() };
                     let merged = merge_block_children(children, orig_inner, orig_pre.inner());
-                    let new_pre = memo::rebuild_quote_meta(merged.pres);
+                    let new_pre = memo::rebuild_quote_meta(merged.pres, qm);
                     let block_edits = edits_if(merged.any_edits, || BlockEdits::Quote(merged.edits));
                     BlockOut::Changed(Block::Quote(merged.blocks), new_pre, block_edits)
                 };
