@@ -46,6 +46,7 @@ members = [
     "crates/rune-sha",
     "crates/rune-shape",
     "crates/rune-shell",
+    "crates/rune-skops",
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
@@ -280,6 +281,7 @@ rune-runtime-paint = { path = "crates/rune-runtime-paint", default-features = fa
 rune-sha = { path = "crates/rune-sha", default-features = false }
 rune-shape = { path = "crates/rune-shape" }
 rune-shell = { path = "crates/rune-shell", default-features = false }
+rune-skops = { path = "crates/rune-skops", default-features = false }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }

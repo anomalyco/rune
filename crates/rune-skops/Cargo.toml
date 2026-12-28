@@ -1,0 +1,25 @@
+[package]
+name = "rune-skops"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Skia canvas command-set recording, playback into Rune's instance stream, and CPU/GPU conformance harness."
+
+[features]
+default = []
+gpu = ["dep:rune-gpu", "dep:rune-host"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-cpu-boot = { workspace = true }
+rune-font = { workspace = true }
+rune-gpu = { workspace = true, optional = true }
+rune-host = { workspace = true, default-features = true, optional = true }
+rune-image = { workspace = true, features = ["png", "runtime"] }
+rune-paint = { workspace = true }
+rune-shape = { workspace = true }
+rune-text = { workspace = true, features = ["text-full"] }
+
+[lints]
+workspace = true
