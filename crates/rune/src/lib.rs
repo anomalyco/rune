@@ -2,12 +2,9 @@
 //! analytic springs, `rune-text`/Windfoil text, direct GPU backends, overlays, owned `rune-a11y`
 //! accessibility, media, and headless tooling.
 
-#[cfg(all(
-    target_arch = "wasm32",
-    any(feature = "hot", feature = "native-file-dialog")
-))]
+#[cfg(all(target_arch = "wasm32", feature = "native-file-dialog"))]
 compile_error!(
-    "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
+    "web does not support Rune's native-file-dialog feature; disable it for wasm32"
 );
 
 #[cfg(feature = "full-runtime")]

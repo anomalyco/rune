@@ -224,6 +224,7 @@ test('--help documents new flags and invalid combinations fail fast', () => {
         const cases = [
             [['--fast'], /--fast requires --split/],
             [['--split', '--fast', '--size'], /--fast cannot be combined with --size/],
+            [['--split', '--fast', '--dev'], /--fast cannot be combined with --dev/],
             [['--instrument'], /--instrument requires --split/],
             [['--profile', prof], /require --split/],
             [['--split', '--keep', '*foo*'], /require --profile/],
@@ -346,6 +347,224 @@ test('--split --fast uses web-split-fast profile and skips wasm-opt, esbuild, an
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
+});
+
+test('--split --dev uses web-dev profile and skips wasm-opt, esbuild, and Brotli-11 measurement (#12822)', () => {
+    const ws = makeStubWorkspace({ withOptTools: true });
+    try {
+        runBuild(ws, ['--split', '--dev']);
+
+        const cargoArgs = readFileSync(join(ws.dir, 'cargo-args'), 'utf8').trim().split('\n');
+        const profIdx = cargoArgs.indexOf('--profile');
+        assert.ok(profIdx !== -1 && cargoArgs[profIdx + 1] === 'web-dev');
+        assert.ok(cargoArgs.includes('profile.web-dev.inherits="dev"'));
+
+        assert.equal(existsSync(join(ws.dir, 'wasm-opt-called')), false);
+        assert.equal(existsSync(join(ws.dir, 'esbuild-called')), false);
+        assert.ok(existsSync(join(ws.out, 'settings.aaaaaaaaaaaa.wasm')));
+
+        const manifest = JSON.parse(readFileSync(join(ws.out, 'split-manifest.json'), 'utf8'));
+        assert.equal(manifest.build_id, 'aaaaaaaaaaaaaaaa');
+        assert.equal(manifest.main.brotli_bytes, null);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+function encodeUleb(value) {
+    const out = [];
+    let v = value >>> 0;
+    do {
+        let byte = v & 0x7f;
+        v >>>= 7;
+        if (v !== 0) byte |= 0x80;
+        out.push(byte);
+    } while (v !== 0);
+    return out;
+}
+
+function encodeSleb(value) {
+    const out = [];
+    let v = value | 0;
+    let more = true;
+    while (more) {
+        let byte = v & 0x7f;
+        v >>= 7;
+        if ((v === 0 && (byte & 0x40) === 0) || (v === -1 && (byte & 0x40) !== 0)) {
+            more = false;
+        } else {
+            byte |= 0x80;
+        }
+        out.push(byte);
+    }
+    return out;
+}
+
+function encodeStr(str) {
+    const bytes = [...Buffer.from(str, 'utf8')];
+    return [...encodeUleb(bytes.length), ...bytes];
+}
+
+function wasmSection(id, payload) {
+    return [id, ...encodeUleb(payload.length), ...payload];
+}
+
+function makeColdChunkWasm({ retVal, slot = 1, dataOffset = 16, dataBytes = [0x41, 0x42], extraImportFn = null }) {
+    const typeSec = wasmSection(1, [0x01, 0x60, 0x00, 0x01, 0x7f]); // () -> i32
+    const imports = [
+        [...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 0x01],
+        [...encodeStr('m'), ...encodeStr('__indirect_function_table'), 0x01, 0x70, 0x00, 0x02],
+    ];
+    if (extraImportFn) {
+        imports.push([...encodeStr('m'), ...encodeStr(extraImportFn), 0x00, 0x00]);
+    }
+    const importSec = wasmSection(2, [...encodeUleb(imports.length), ...imports.flat()]);
+    const funcSec = wasmSection(3, [0x01, 0x00]);
+    const defIdx = extraImportFn ? 1 : 0;
+    const elemSec = wasmSection(9, [0x01, 0x00, 0x41, ...encodeSleb(slot), 0x0b, 0x01, ...encodeUleb(defIdx)]);
+    const body = [0x00, 0x41, ...encodeSleb(retVal), 0x0b];
+    const codeSec = wasmSection(10, [0x01, ...encodeUleb(body.length), ...body]);
+    const dataSec = dataBytes.length > 0
+        ? wasmSection(11, [0x01, 0x00, 0x41, ...encodeSleb(dataOffset), 0x0b, ...encodeUleb(dataBytes.length), ...dataBytes])
+        : [];
+    return new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...typeSec,
+        ...importSec,
+        ...funcSec,
+        ...elemSec,
+        ...codeSec,
+        ...dataSec,
+    ]);
+}
+
+test('web-chunk-loader hotSwap updates a cold chunk in live Table(0) and fails closed on incompatible changes (#12822)', async () => {
+    const { createSplitLoader, planChunkHotSwap, readActiveDataRangesFromBytes } = await import('./web-chunk-loader.mjs');
+    const mainHash = '1'.repeat(64);
+    const settingsV1 = makeColdChunkWasm({ retVal: 11, slot: 1, dataOffset: 16, dataBytes: [0x41, 0x42] });
+    const settingsV2 = makeColdChunkWasm({ retVal: 42, slot: 1, dataOffset: 16, dataBytes: [0x43, 0x44] });
+    const settingsGrown = makeColdChunkWasm({ retVal: 99, slot: 1, dataOffset: 16, dataBytes: [0x43, 0x44, 0x45] });
+    const settingsBadSlot = makeColdChunkWasm({ retVal: 99, slot: 5, dataOffset: 16, dataBytes: [0x43, 0x44] });
+    const settingsMissingImp = makeColdChunkWasm({ retVal: 99, slot: 1, dataOffset: 16, dataBytes: [0x43, 0x44], extraImportFn: 'missing_fn' });
+    const aboutV1 = makeColdChunkWasm({ retVal: 7, slot: 0, dataBytes: [] });
+    const aboutV2 = makeColdChunkWasm({ retVal: 8, slot: 0, dataBytes: [] });
+
+    assert.deepEqual(readActiveDataRangesFromBytes(settingsV1), [{ memory: 0, start: 16, end: 18 }]);
+
+    const files = new Map([
+        ['settings.111111111111.wasm', settingsV1],
+        ['settings.222222222222.wasm', settingsV2],
+        ['settings.333333333333.wasm', settingsGrown],
+        ['settings.444444444444.wasm', settingsBadSlot],
+        ['settings.555555555555.wasm', settingsMissingImp],
+        ['about.111111111111.wasm', aboutV1],
+        ['about.222222222222.wasm', aboutV2],
+    ]);
+    const fetched = [];
+    const fetchMock = async (url) => {
+        const clean = String(url).split('?')[0].split('/').pop();
+        fetched.push(clean);
+        const bytes = files.get(clean);
+        if (!bytes) return { ok: false, status: 404 };
+        return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/wasm' },
+            arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        };
+    };
+
+    const makeManifest = (buildId, settingsFile, settingsHash, aboutFile = 'about.111111111111.wasm', aboutHash = 'a'.repeat(64), overrides = {}) => ({
+        build_id: buildId,
+        main: { file: 'app_bg.wasm', hash: overrides.mainHash ?? mainHash, raw_bytes: 64, brotli_bytes: null },
+        shared: overrides.shared ?? null,
+        chunks: overrides.chunks ?? [
+            {
+                name: 'settings',
+                file: settingsFile,
+                hash: settingsHash,
+                raw_bytes: files.get(settingsFile).byteLength,
+                brotli_bytes: null,
+                imports: overrides.settingsImports ?? [],
+                split_points: overrides.settingsPoints ?? ['settings'],
+            },
+            {
+                name: 'about',
+                file: aboutFile,
+                hash: aboutHash,
+                raw_bytes: files.get(aboutFile).byteLength,
+                brotli_bytes: null,
+                imports: [],
+                split_points: ['about'],
+            },
+        ],
+    });
+
+    const m1 = makeManifest('aaaaaaaaaaaaaaaa', 'settings.111111111111.wasm', '2'.repeat(64));
+    const m2 = makeManifest('bbbbbbbbbbbbbbbb', 'settings.222222222222.wasm', '3'.repeat(64), 'about.222222222222.wasm', 'b'.repeat(64));
+
+    assert.deepEqual(planChunkHotSwap(m1, m2), { ok: true, changed: ['settings', 'about'] });
+    assert.equal(planChunkHotSwap(m1, makeManifest('cccccccccccccccc', 'settings.222222222222.wasm', '3'.repeat(64), undefined, undefined, { mainHash: 'f'.repeat(64) })).reason, 'main-changed');
+    assert.equal(planChunkHotSwap(m1, makeManifest('cccccccccccccccc', 'settings.222222222222.wasm', '3'.repeat(64), undefined, undefined, { shared: { name: 'shared', file: 'shared.111111111111.wasm', hash: '9'.repeat(64) } })).reason, 'shared-changed');
+    assert.equal(planChunkHotSwap(m1, makeManifest('cccccccccccccccc', 'settings.222222222222.wasm', '3'.repeat(64), undefined, undefined, { settingsImports: ['shared'] })).reason, 'imports-changed');
+    assert.equal(planChunkHotSwap(m1, makeManifest('cccccccccccccccc', 'settings.222222222222.wasm', '3'.repeat(64), undefined, undefined, { settingsPoints: ['settings_v2'] })).reason, 'split-points-changed');
+    assert.equal(planChunkHotSwap(m1, makeManifest('cccccccccccccccc', 'settings.222222222222.wasm', '3'.repeat(64), undefined, undefined, { chunks: [m1.chunks[1], m1.chunks[0]] })).reason, 'chunk-list-changed');
+
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const memView = new Uint8Array(memory.buffer);
+    memView[0] = 0x77; // Simulated live in-memory app state.
+    const table = new WebAssembly.Table({ initial: 2, element: 'anyfunc' });
+    const fakeGlobal = {};
+
+    const loader = createSplitLoader({
+        manifest: m1,
+        mainBuildId: 'aaaaaaaaaaaaaaaa',
+        baseUrl: 'https://example.test/',
+        fetch: fetchMock,
+        global: fakeGlobal,
+    });
+    loader.bindMain({ memory, __indirect_function_table: table }, { mainBuildId: 'aaaaaaaaaaaaaaaa' });
+
+    await loader.load('settings');
+    assert.equal(table.get(1)(), 11);
+    assert.deepEqual([...memView.slice(16, 18)], [0x41, 0x42]);
+    assert.equal(fakeGlobal.__runeBuildId, 'aaaaaaaaaaaaaaaa');
+
+    // Incompatible Wasm-level changes fail closed without mutating Table(0) or memory.
+    const grownRes = await loader.hotSwap(makeManifest('cccccccccccccccc', 'settings.333333333333.wasm', '4'.repeat(64)));
+    assert.deepEqual({ swapped: grownRes.swapped, reason: grownRes.reason }, { swapped: false, reason: 'memory-layout-changed' });
+    assert.equal(table.get(1)(), 11);
+    assert.equal(memView[18], 0);
+
+    const slotRes = await loader.hotSwap(makeManifest('dddddddddddddddd', 'settings.444444444444.wasm', '5'.repeat(64)));
+    assert.deepEqual({ swapped: slotRes.swapped, reason: slotRes.reason }, { swapped: false, reason: 'table-layout-changed' });
+    assert.equal(table.get(1)(), 11);
+
+    const impRes = await loader.hotSwap(makeManifest('eeeeeeeeeeeeeeee', 'settings.555555555555.wasm', '6'.repeat(64)));
+    assert.deepEqual({ swapped: impRes.swapped, reason: impRes.reason }, { swapped: false, reason: 'imports-changed' });
+    assert.equal(table.get(1)(), 11);
+    assert.equal(fakeGlobal.__runeBuildId, 'aaaaaaaaaaaaaaaa');
+
+    // Compatible cold-chunk swap updates loaded `settings` in place and defers unloaded `about`.
+    fetched.length = 0;
+    const okRes = await loader.hotSwap(m2, { cacheBust: 'rev2' });
+    assert.deepEqual(okRes, {
+        swapped: true,
+        chunks: ['settings'],
+        updated: ['settings', 'about'],
+        buildId: 'bbbbbbbbbbbbbbbb',
+    });
+    assert.deepEqual(fetched, ['settings.222222222222.wasm']);
+    assert.equal(table.get(1)(), 42);
+    assert.deepEqual([...memView.slice(16, 18)], [0x43, 0x44]);
+    assert.equal(memView[0], 0x77, 'live app state in main memory must stay untouched');
+    assert.equal(fakeGlobal.__runeBuildId, 'bbbbbbbbbbbbbbbb');
+
+    // Subsequent lazy load of `about` picks up the refreshed v2 chunk under the new build_id.
+    const aboutLoaded = await loader.load('about');
+    assert.equal(aboutLoaded.buildId, 'bbbbbbbbbbbbbbbb');
+    assert.equal(table.get(0)(), 8);
+    loader.destroy();
 });
 
 test('--precompress writes matching .br/.gz siblings, records encodings in assets.json, and prunes with --keep-releases (#12817)', () => {

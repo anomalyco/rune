@@ -28,8 +28,10 @@ Options:
                          -Z build-std-features=optimize_for_size,
                          -Z unstable-options -C panic=immediate-abort, and
                          -Z location-detail=none (requires nightly rustc + rust-src)
-  --split                Release-only code-split build: --size preset + relocs, rune split,
-                         main-only wasm-bindgen, shared chunk-loader.js, and split-manifest.json
+  --split                Code-split build: relocs, rune split, main-only wasm-bindgen, shared
+                         chunk-loader.js, and split-manifest.json (implies --size in release;
+                         combine with --fast for quick release checks or --dev [--watch] for
+                         web-dev builds with in-place cold-chunk hot-swapping)
   --fast                 Fast --split preset for checking chunk boundaries and loading: uses a
                          separate web-split-fast Cargo profile (opt-level=1, thin LTO,
                          codegen-units=16, panic=abort) and skips wasm-opt, esbuild, and
@@ -226,16 +228,16 @@ fi
 if $immutable && ! $keep_releases_explicit; then
     keep_releases=1
 fi
-if $split && $dev; then
-    echo "--split is release-only and cannot be combined with --dev" >&2
-    exit 2
-fi
 if $split_fast && ! $split; then
     echo "--fast requires --split" >&2
     exit 2
 fi
 if $split_fast && $size; then
     echo "--fast cannot be combined with --size" >&2
+    exit 2
+fi
+if $split_fast && $dev; then
+    echo "--fast cannot be combined with --dev" >&2
     exit 2
 fi
 has_profile_opts=false
@@ -575,7 +577,40 @@ import { captureSplitProfile } from '${chunk_loader_url}';"
     elif $split; then
         if $watch; then
             reload='<script src="reload.js"></script>'
-            load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); const splitLoader = createSplitLoader({ manifestUrl: './split-manifest.json?v=' + v, cacheBust: v }); const [{ default: init }, mainModule] = await Promise.all([import('./app.js?v=' + v), splitLoader.compileMain('./app_bg.wasm?v=' + v), splitLoader.getManifest()]); const mainExports = await init({ module_or_path: mainModule }); splitLoader.bindMain(mainExports, { mainModule });"
+            if $dev; then
+                load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); let splitLoader = createSplitLoader({ manifestUrl: './split-manifest.json?v=' + v, cacheBust: v }); const [{ default: init }, mainModule] = await Promise.all([import('./app.js?v=' + v), splitLoader.compileMain('./app_bg.wasm?v=' + v), splitLoader.getManifest()]); const mainExports = await init({ module_or_path: mainModule }); splitLoader.bindMain(mainExports, { mainModule });
+    globalThis.__runeDevReload = async (stamp) => {
+        const next = encodeURIComponent(String(stamp).trim() || String(Date.now()));
+        const manifestUrl = './split-manifest.json?v=' + next;
+        if (typeof splitLoader.hotSwap === 'function' && typeof globalThis.__runeDevRebuild === 'function') {
+            try {
+                const swapped = await splitLoader.hotSwap(manifestUrl, { cacheBust: next });
+                if (swapped && swapped.swapped && globalThis.__runeDevRebuild(swapped.buildId) === true) return true;
+            } catch {}
+        }
+        if (typeof globalThis.__runeDevTeardown !== 'function') return false;
+        const wasmUrl = './app_bg.wasm?v=' + next;
+        const [{ createSplitLoader: nextCreate }, { default: nextInit }, nextManifest, nextMainModule] = await Promise.all([
+            import('./chunk-loader.js?v=' + next),
+            import('./app.js?v=' + next),
+            fetch(manifestUrl, { cache: 'no-store' }).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
+            (typeof WebAssembly !== 'undefined' && typeof WebAssembly.compileStreaming === 'function' && typeof fetch === 'function')
+                ? Promise.resolve().then(() => WebAssembly.compileStreaming(fetch(wasmUrl, { cache: 'no-store' }))).catch(() => null)
+                : Promise.resolve(null),
+        ]);
+        try { globalThis.__runeDevSave?.(); } catch {}
+        if (!(await globalThis.__runeDevTeardown())) return false;
+        splitLoader.destroy();
+        const nextLoader = nextCreate({ manifest: nextManifest, manifestUrl, cacheBust: next });
+        const compiledMain = nextMainModule ?? await nextLoader.compileMain(wasmUrl);
+        const nextExports = await nextInit({ module_or_path: compiledMain });
+        nextLoader.bindMain(nextExports, { mainModule: compiledMain });
+        splitLoader = nextLoader;
+        return true;
+    };"
+            else
+                load="const v = Date.now(); const { createSplitLoader } = await import('./chunk-loader.js?v=' + v); const splitLoader = createSplitLoader({ manifestUrl: './split-manifest.json?v=' + v, cacheBust: v }); const [{ default: init }, mainModule] = await Promise.all([import('./app.js?v=' + v), splitLoader.compileMain('./app_bg.wasm?v=' + v), splitLoader.getManifest()]); const mainExports = await init({ module_or_path: mainModule }); splitLoader.bindMain(mainExports, { mainModule });"
+            fi
         else
             local js_hash wasm_hash chunk_loader_hash manifest_hash
             local js_url wasm_url chunk_loader_url manifest_url
@@ -2296,7 +2331,7 @@ PY
     # brotli_bytes populated for every artifact.
     local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
     local br_runner=()
-    if ! ($split_fast && ! $size_report && ! $precompress_br); then
+    if ! { ( $split_fast || $dev ) && ! $size_report && ! $precompress_br; }; then
         if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
             br_runner=(node "$helper")
         elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
@@ -2692,7 +2727,11 @@ PY
     # Synchronize post-opt main wasm into $split_stage, finalize content hashes + build_id,
     # then pull the stamped main wasm and finalized chunks into $next_dir.
     cp "$next_dir/${out_name}_bg.wasm" "$split_stage/$main_file" || { rm -rf "$split_stage"; return 1; }
-    run_rune_split --finalize-manifest "$split_stage" ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    if ( $dev || $split_fast ) && ! $size_report && ! $precompress_br; then
+        RUNE_SPLIT_SKIP_BROTLI=1 run_rune_split --finalize-manifest "$split_stage" ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    else
+        run_rune_split --finalize-manifest "$split_stage" ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    fi
     cp "$split_stage/$main_file" "$next_dir/${out_name}_bg.wasm" || { rm -rf "$split_stage"; return 1; }
     publish_split_artifacts_to_stage "$split_stage" "$next_dir" "$out_name" "$manifest_name" || { rm -rf "$split_stage"; return 1; }
     rm -rf "$split_stage" || return 1
@@ -4001,7 +4040,7 @@ build_once() {
         fi
     elif $opt; then
         run_wasm_opt=true
-    elif $size || ($split && ! $split_fast && ! $split_instrument); then
+    elif $size || ($split && ! $dev && ! $split_fast && ! $split_instrument); then
         if command -v wasm-opt >/dev/null 2>&1; then
             run_wasm_opt=true
         else
@@ -4009,7 +4048,7 @@ build_once() {
         fi
     fi
     local run_esbuild=false
-    if $size || ($split && ! $split_fast && ! $split_instrument); then
+    if $size || ($split && ! $dev && ! $split_fast && ! $split_instrument); then
         if command -v esbuild >/dev/null 2>&1; then
             run_esbuild=true
         else

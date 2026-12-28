@@ -6,7 +6,9 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
@@ -167,7 +169,17 @@ macro_rules! patched_or_original {
     }};
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+/// Direct call on `wasm32`, where `subsecond` jump-table patching is not used (web live reload
+/// uses `scripts/web-build.sh --dev --watch` module and cold split-chunk swaps instead).
+#[cfg(target_arch = "wasm32")]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! patched_or_original {
+    ($what:literal, $f:expr, $($arg:expr),+ $(,)?) => {
+        ($f)($($arg),+)
+    };
+}
+
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use crate::patched_or_original;
@@ -251,6 +263,7 @@ impl Hub {
         Hub::default()
     });
     if fresh {
+        #[cfg(not(target_arch = "wasm32"))]
         subsecond::register_handler(Arc::new(|| hub.patched()));
         connect(hub);
     }

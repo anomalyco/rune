@@ -70,11 +70,9 @@ impl WebSplitRuntime {
     }
 
     fn refresh_main_build_id(&mut self) {
-        if self.expected_build_id.is_none() {
-            if let Some(main_build) = read_main_build_id() {
-                self.loader.set_build_id(main_build.clone());
-                self.expected_build_id = Some(main_build);
-            }
+        if self.expected_build_id.is_none() && let Some(id) = read_main_build_id() {
+            self.loader.set_build_id(id.clone());
+            self.expected_build_id = Some(id);
         }
     }
 
@@ -101,6 +99,12 @@ fn with_runtime<R>(f: impl FnOnce(&mut WebSplitRuntime) -> R) -> R {
         let rt = borrow.get_or_insert_with(WebSplitRuntime::new);
         f(rt)
     })
+}
+
+/// Updates the pinned build ID after a verified dev-only cold split-chunk hot swap.
+#[cfg(debug_assertions)]
+pub(crate) fn accept_dev_build_id(build_id: &str) {
+    if is_valid_build_id(build_id) { RUNTIME.with(|s| if let Some(rt) = s.borrow_mut().as_mut() { rt.loader.set_build_id(build_id); rt.expected_build_id = Some(build_id.into()); }); }
 }
 
 /// Configures the timeout applied to subsequent browser split-chunk loads.

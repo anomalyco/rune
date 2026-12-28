@@ -1744,7 +1744,7 @@ test('--help documents --opt-level, --opt-by, and --split and rejects invalid fl
             [['demo', '--opt-by', 'gzip'], /invalid --opt-by: gzip/],
             [['demo', '--opt-by', 'brotli', '--opt-level', 'z'], /--opt-by brotli cannot be combined with --opt-level/],
             [['demo', '--opt-by', 'raw', '--opt-level', 'z'], /--opt-by raw cannot be combined with --opt-level/],
-            [['demo', '--split', '--dev'], /--split is release-only and cannot be combined with --dev/],
+            [['demo', '--split', '--fast', '--dev'], /--fast cannot be combined with --dev/],
             [['demo', '--webgl-lto', 'full'], /invalid --webgl-lto: full/],
             [['demo', '--keep-chunks', '-1'], /invalid --keep-chunks: -1/],
         ]) {

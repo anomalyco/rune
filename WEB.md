@@ -167,15 +167,45 @@ when a build changes it, and the generated page dynamically cache-busts `app.js`
 instead). A failed build leaves the page as it was. Each build stages its files in `.next`,
 renames them into place, and prunes stale build-managed artifacts while preserving custom files
 (such as an unmarked `index.html`, `favicon.ico`, or `_headers`), so a page loading mid-build
-gets one build's `app.js` and `app_bg.wasm`. Under `--dev --watch` (single-module builds), the
-generated page swaps the rebuilt Wasm module in place without calling `location.reload()`: it
-pre-fetches `app.js` and streams/compiles `app_bg.wasm` while the current frame stays visible,
-saves `App::dev_state`, cleanly exits the running instance through `window.__runeDevTeardown`,
-and boots the new module while keeping the document and loaded `document.fonts` intact (falling
-back to a full page reload if teardown or startup fails). Swapping still resets app state unless
-the app opts in with `App::dev_state(save, restore)`, which carries opaque bytes across
-`--dev --watch` swaps and reloads via `sessionStorage` (no-op in release builds; see
-`examples/web-hello`).
+gets one build's `app.js` and `app_bg.wasm`.
+
+Under `--dev --watch`, the generated page updates without calling `location.reload()`:
+
+- **In-page module swap with live WebGPU reuse (single-module and `--split` fallback):** The page
+  pre-fetches `app.js` and streams/compiles `app_bg.wasm` while the current frame stays visible,
+  saves `App::dev_state`, and exits the running instance through `window.__runeDevTeardown`. In
+  debug builds, teardown parks the live WebGPU `GPUAdapter`, `GPUDevice` (after releasing the old
+  module's scratch pools and mipmap cache, and keeping its negotiated canvas profile), and
+  Rune-owned `<canvas>` on `globalThis.__runeDevGpu` for one-shot adoption by the next module. The
+  new module adopts them synchronously via the same path as `App::with_gpu`, skipping
+  `requestAdapter`, `requestDevice`, swapchain probing, and `CpuCanvas` boot while keeping the
+  document and loaded `document.fonts` intact. If the parked device was lost, lacks a newly
+  required feature, or the app switches to `CpuFirst::Only` / supplies its own `App::with_gpu`,
+  Rune destroys the parked handle and initializes cleanly. Full-module swaps still re-run
+  `App::init` and reset in-memory state unless the app opts in with `App::dev_state(save, restore)`,
+  which carries opaque bytes across swaps and reloads via `sessionStorage` (no-op in release
+  builds; see `examples/web-hello`). If teardown or startup fails, `reload.js` falls back to
+  `location.reload()`.
+- **Cold split-chunk hot-swap (`--split --dev --watch`):** Before tearing down `main`, the page
+  calls `splitLoader.hotSwap(manifestUrl, { cacheBust })`. When `main.hash` (canonical `main`
+  bytes excluding `rune_build_id`), `shared.hash`, `chunk_tag`, chunk order, and every chunk's
+  declared `imports` and `split_points` are unchanged, only changed cold chunks are updated:
+  already-loaded changed chunks are fetched, verified, checked for compatible Wasm imports,
+  in-bounds `Table(0)` active element ranges, and active data-segment ranges contained within the
+  previously loaded chunk's ranges, then re-instantiated directly into the live `Table(0)`. The
+  page then calls `window.__runeDevRebuild(buildId)` to advance the Rust split loader's pinned
+  `build_id`, clear cached memos, invalidate layout and the view tree (and notify `rune::hot`'s
+  hub when the `hot` feature is enabled), and request an urgent redraw — keeping `main`, the GPU
+  device, and all in-memory app state alive without re-running `App::init`. Unloaded changed
+  chunks simply have their manifest entry refreshed for their next lazy load. Whenever `main`,
+  `shared`, imports, `Table(0)` bounds, or active data-segment layout change, it falls back
+  automatically to the in-page module swap above with `App::dev_state` and the adopted WebGPU
+  device/canvas.
+- **Relationship to `rune dev` and `rune/hot`:** `rune dev` (with `dx`/`subsecond` function-body
+  patching and native `cdylib` reload) remains the desktop dev loop; web builds use
+  `scripts/web-build.sh --dev --watch` (or `--split --dev --watch`). The `rune/hot` Cargo feature
+  compiles cleanly on `wasm32-unknown-unknown` so shared desktop+web crates do not have to strip
+  it, with `subsecond` jump-table patching and the TCP devserver listener disabled on `wasm32`.
 
 ## Dual-variant compatibility builds (`--dual-gpu`, deprecated)
 
@@ -274,7 +304,9 @@ scripts/web-build.sh web-split --split --out target/web-split
 node scripts/check-web-split.mjs
 ```
 
-`--split` is a release-only build that implies `--size`, runs `rune split`, optimizes `app_bg.wasm`
+`--split` implies `--size` in release builds (combine with `--fast` for quick release-profile
+chunk checks, or `--dev` / `--dev --watch` for `web-dev` builds with cold-chunk hot-swapping),
+runs `rune split`, optimizes `app_bg.wasm`
 and each chunk independently (comparing 1x `wasm-opt -Oz` against the unoptimized module by
 Brotli-11 size, or gzip-9 fallback, unless `--opt-by` or `--opt-level` overrides it; on split
 builds, `app_bg.wasm` is compared before `--finalize-manifest` hashes `main` and stamps the
@@ -533,8 +565,9 @@ pub fn start() {
 From your app's workspace, run `path/to/rune/scripts/web-build.sh your-package`. The script
 selects one cdylib, or one binary if there is no cdylib. `--example NAME` selects a Cargo
 example. `--features LIST` and `--no-default-features` go to the app's build as cargo takes
-them, so an app can turn off for the web what a browser can't do. Disable Rune's `hot` and
-`native-file-dialog` features on wasm; apps targeting browsers without WebAssembly JSPI and
+them, so an app can turn off for the web what a browser can't do. Disable Rune's
+`native-file-dialog` feature on wasm (`hot` compiles cleanly on `wasm32` without `subsecond`
+patching; use `scripts/web-build.sh --dev --watch` for web live reload); apps targeting browsers without WebAssembly JSPI and
 `exnref` must also disable Rune's default `jspi` feature (`default-features = false` on `rune`,
 re-enabling the browser features they need as shown in
 [All browsers: `spawn_local` and `AppHandle::update`](#all-browsers-spawn_local-and-apphandleupdate)).
@@ -1266,7 +1299,10 @@ fall back to `CpuPainter` (a page made with `--html` stays readable without eith
 in-canvas windows and overlays over the main canvas (on both CPU 2D and WebGPU) with z-order,
 click-to-focus, draggable title bars, edge resize handles, close buttons, and `WindowHandle`
 placement/close support. It has no native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
-built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
+built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)), or desktop `subsecond`
+function-body patching (instead, `scripts/web-build.sh --dev --watch` performs in-page Wasm module
+swaps reusing the live WebGPU device/adapter/canvas, and `--split --dev --watch` hot-swaps changed
+cold chunks into the live `Table(0)` when `main`, `shared`, imports, and data layout are unchanged).
 Browser notifications (`rune-notify`) use the `Notification` API in secure `Window` contexts
 (`permission`, `request_permission`, `post`, `remove`, and `on_click` focusing the window), and
 `rune::taskbar::set_app_badge` calls `navigator.setAppBadge` / `clearAppBadge` where supported

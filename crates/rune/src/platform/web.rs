@@ -242,6 +242,9 @@ enum Wake {
     /// Dev-only in-page Wasm module swap teardown request (`window.__runeDevTeardown`).
     #[cfg(debug_assertions)]
     DevTeardown,
+    /// Dev-only view rebuild after an in-place split-chunk hot swap (`window.__runeDevRebuild`).
+    #[cfg(debug_assertions)]
+    DevRebuild,
 }
 
 /// How a page's or island's frames start (`crate::window::WebStart`): on the CPU until
