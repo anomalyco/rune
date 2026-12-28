@@ -186,6 +186,8 @@ pub mod a11y {
             pub use rune_runtime_a11y::a11y::ios::tree::*;
             #[path = "ios/tree_tests.rs"]
             mod tree_tests;
+            #[path = "ios/hit_test_tests.rs"]
+            mod hit_test_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod walk {

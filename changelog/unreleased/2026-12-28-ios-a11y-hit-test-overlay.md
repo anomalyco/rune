@@ -1,0 +1,1 @@
+- Fix iOS accessibility hit testing returning a covered element beneath an overlay by implementing UIKit's `accessibilityHitTest:withEvent:` on `RuneView` backed by topmost-first `IosTreeState::hit_test` (#13251).

@@ -119,6 +119,14 @@ impl IosFrame {
         Self::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
     }
 
+    /// True when `(x, y)` lies inside this non-empty frame (`[x, x + width) × [y, y + height)`).
+    #[inline]
+    #[doc(hidden)] pub fn contains(self, x: f64, y: f64) -> bool {
+        !self.is_empty() && x.is_finite() && y.is_finite()
+            && x >= self.x && x < self.x + self.width
+            && y >= self.y && y < self.y + self.height
+    }
+
     /// Translates this view-local point frame into screen point coordinates given `view_origin`.
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
@@ -414,6 +422,12 @@ impl IosAdapter {
     #[inline]
     #[doc(hidden)] pub fn element_by_node(&self, id: NodeId) -> Option<&IosElement> {
         self.tree.element_by_node(id)
+    }
+
+    /// Returns the topmost visible accessibility element at `(x, y)` in `RuneView` logical points.
+    #[inline]
+    #[doc(hidden)] pub fn hit_test(&self, x: f64, y: f64) -> Option<NodeId> {
+        self.tree.hit_test(x, y)
     }
 
     #[inline]

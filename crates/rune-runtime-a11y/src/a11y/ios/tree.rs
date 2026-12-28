@@ -372,6 +372,27 @@ impl IosTreeState {
             .and_then(|&idx| self.elements.get(idx))
     }
 
+    /// Returns the topmost visible exported element at `(x, y)` in `RuneView` logical points.
+    ///
+    /// `elements` are stored in forward reading/paint order (earlier siblings before later
+    /// siblings, parents before inline/interactive children), so scanning in reverse matches
+    /// pointer hit-testing and `rune-a11y`'s `node_at_point` while skipping offscreen focused
+    /// elements whose frames were clamped to their enclosing clip viewport.
+    #[doc(hidden)] pub fn hit_test(&self, x: f64, y: f64) -> Option<NodeId> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        self.elements
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(idx, el)| {
+                !self.element_ctx.get(idx).is_some_and(|ctx| ctx.clipped_empty)
+                    && el.frame.contains(x, y)
+            })
+            .map(|(_, el)| el.node_id)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn has_modal(&self) -> bool {
         self.had_modal
