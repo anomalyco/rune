@@ -296,10 +296,8 @@ impl PopupGpuSurface {
             .ok_or(PopupFallbackReason::SurfaceCreationFailed)?
             .format;
         let target_format = crate::window::blend_target(config_format, rt.srgb_blend());
-        let view = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
-            format: (target_format != config_format).then_some(target_format),
-            ..Default::default()
-        });
+        let view_format = (target_format != config_format).then_some(target_format);
+        let view = frame.cached_view(view_format);
 
         let Some(renderer) = self.renderer.as_mut() else {
             drop((view, frame));

@@ -846,3 +846,30 @@ fn buffer_and_texture_destroy_reclaim_backing_memory_and_ignore_post_destroy_ops
     assert_eq!(&*live_buf.slice(..).get_mapped_range().unwrap(), &[0x44; 16]);
     live_buf.unmap();
 }
+
+#[test]
+fn surface_texture_cached_view_applies_format_override() {
+    let (_adapter, device, _queue) = open_device(&enabled_instance());
+    let tex = device.create_texture(&exports::TextureDescriptor {
+        label: Some("swap"),
+        size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[TextureFormat::Rgba8Unorm],
+    });
+    let frame = exports::SurfaceTexture { texture: tex, suboptimal: false };
+
+    let default_view = frame.cached_view(None);
+    assert_eq!(default_view.format(), TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(default_view.texture(), &frame.texture);
+
+    let same_view = frame.cached_view(Some(TextureFormat::Rgba8UnormSrgb));
+    assert_eq!(same_view.format(), TextureFormat::Rgba8UnormSrgb);
+
+    let alias_view = frame.cached_view(Some(TextureFormat::Rgba8Unorm));
+    assert_eq!(alias_view.format(), TextureFormat::Rgba8Unorm);
+    assert_eq!(alias_view.texture(), &frame.texture);
+}

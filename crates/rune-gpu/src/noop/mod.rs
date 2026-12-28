@@ -31,7 +31,7 @@ use crate::types::{
     RequestAdapterOptions, RequestDeviceError, SamplerDescriptor, ShaderModuleDescriptor,
     SubmissionIndex, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, SurfaceTargetUnsafe,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureFormat,
-    TextureFormatFeatures, TextureUsages, WgslLanguageFeatures,
+    TextureFormatFeatures, TextureUsages, TextureViewDescriptor, WgslLanguageFeatures,
 };
 
 use command::{
@@ -638,6 +638,17 @@ pub struct NoopSurfaceTexture {
 impl PartialEq for NoopSurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
 impl Eq for NoopSurfaceTexture {}
 impl NoopSurfaceTexture {
+    /// Returns a whole-image 2D [`NoopTextureView`] for this swapchain image and optional format
+    /// override.
+    #[inline]
+    #[must_use]
+    pub fn cached_view(&self, format: Option<TextureFormat>) -> NoopTextureView {
+        self.texture.create_view(&TextureViewDescriptor {
+            format: format.filter(|&f| f != self.texture.format()),
+            ..Default::default()
+        })
+    }
+
     #[inline]
     pub fn present(self) {}
 }

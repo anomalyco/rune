@@ -103,13 +103,7 @@ fn arm_window_part_damage(
     l.native.wayland_hdr10.resize(&gpu.device, size);
     let target_format = l.composition_target_format(srgb_blend);
     let view_format = (swap_format != l.config.format).then_some(swap_format);
-    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
     let view = drawable.cached_view(view_format);
-    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))))]
-    let view = drawable.texture.create_view(&rune_gpu::TextureViewDescriptor {
-        format: view_format,
-        ..Default::default()
-    });
     // A client-side frame's rounded bottom corners: the content outside them is cleared off
     // this drawable, right after everything else that draws there.
     if corners > 0. {

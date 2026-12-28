@@ -97,12 +97,20 @@ impl AndroidSurface {
         present_returned: &mut Option<Instant>,
         force_inline: bool,
     ) -> (Instant, bool) {
+        let PreparedPageFrame {
+            encoder,
+            target,
+            frame,
+            capture,
+            ..
+        } = prepared;
+        drop(target);
         let backend = if self.is_vulkan {
             rune_gpu::Backend::Vulkan
         } else {
             rune_gpu::Backend::Noop
         };
-        let mode = if force_inline || prepared.capture.is_some() {
+        let mode = if force_inline || capture.is_some() {
             PresentOffload::Inline
         } else {
             select_present_offload(
@@ -122,11 +130,10 @@ impl AndroidSurface {
             offloaded = true;
             {
                 let _submit = StageGuard::enter(FrameStage::Submit);
-                let mut encoder = prepared.encoder;
+                let mut encoder = encoder;
                 renderer.before_submit(&mut encoder);
                 let submit_pins = renderer.note_plain_submit();
                 let queue = self.gpu.queue.clone();
-                let frame = prepared.frame;
                 let submit_nanos = Arc::clone(&self.last_submit_nanos);
                 let worker_origin = capture_worker_origin(worker.is_inline(), frame_reports);
                 worker.run(move || {
@@ -149,10 +156,10 @@ impl AndroidSurface {
             self.last_submit_nanos.store(0, Ordering::Release);
             {
                 let _submit = StageGuard::enter(FrameStage::Submit);
-                renderer.core.submit_tracked(&self.gpu.queue, prepared.encoder);
+                renderer.core.submit_tracked(&self.gpu.queue, encoder);
                 renderer.finish_gpu_timer_submit(&self.gpu.queue);
             }
-            if let Some(batch) = prepared.capture {
+            if let Some(batch) = capture {
                 batch.spawn_native(Arc::clone(&self.gpu), capture_sink);
             }
             if mode == PresentOffload::PresentOnly
@@ -160,7 +167,6 @@ impl AndroidSurface {
             {
                 offloaded = true;
                 let queue = self.gpu.queue.clone();
-                let frame = prepared.frame;
                 let worker_origin = capture_worker_origin(worker.is_inline(), frame_reports);
                 worker.run(move || {
                     let t1 = crate::time::now();
@@ -175,7 +181,7 @@ impl AndroidSurface {
                 *encoded = frame_reports.stamp();
                 {
                     let _present = StageGuard::enter(FrameStage::Present);
-                    self.gpu.queue.present(prepared.frame);
+                    self.gpu.queue.present(frame);
                 }
                 *present_returned = frame_reports.stamp();
             }

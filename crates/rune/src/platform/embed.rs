@@ -55,9 +55,9 @@ impl From<FrameSummary> for EmbedFrame {
 }
 
 pub(crate) struct PreparedEmbedFrame {
-    frame: rune_gpu::SurfaceTexture,
-    target: rune_gpu::TextureView,
     encoder: rune_gpu::CommandEncoder,
+    target: rune_gpu::TextureView,
+    frame: rune_gpu::SurfaceTexture,
     size: (u32, u32),
     format: rune_gpu::TextureFormat,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
@@ -423,15 +423,13 @@ impl LayerHostCore {
     fn prepare_draw(&mut self, rt: &mut RuntimeCore, frame: rune_gpu::SurfaceTexture, has_compositor: bool) -> PreparedEmbedFrame {
         let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
         let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
-        let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
-            format: (target_format != attached.config.format).then_some(target_format),
-            ..Default::default()
-        });
+        let view_format = (target_format != attached.config.format).then_some(target_format);
+        let target = frame.cached_view(view_format);
         let size = (attached.config.width, attached.config.height);
         let dmg_target = EmbedDamageTarget::for_surface(&attached.surface, &attached.config, has_compositor, false);
         self.damage.prepare(&mut self.renderer, &self.gpu, rt, dmg_target);
         let encoder = self.gpu.device.create_command_encoder(&Default::default());
-        PreparedEmbedFrame { frame, target, encoder, size, format: target_format, capture: None }
+        PreparedEmbedFrame { encoder, target, frame, size, format: target_format, capture: None }
     }
 
     fn draw_default(&mut self, rt: &mut RuntimeCore, prepared: &mut PreparedEmbedFrame) {
@@ -446,11 +444,13 @@ impl LayerHostCore {
         capture_sink: crate::frame::capture::ReplySink,
         on_release_gpu: &mut dyn FnMut(),
     ) -> Instant {
-        self.renderer.submit(&self.gpu.queue, prepared.encoder);
-        if let Some(batch) = prepared.capture {
+        let PreparedEmbedFrame { encoder, target, frame, capture, .. } = prepared;
+        drop(target);
+        self.renderer.submit(&self.gpu.queue, encoder);
+        if let Some(batch) = capture {
             batch.spawn_native(Arc::clone(&self.gpu), capture_sink);
         }
-        self.gpu.queue.present(prepared.frame);
+        self.gpu.queue.present(frame);
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
             #[cfg(target_os = "android")]

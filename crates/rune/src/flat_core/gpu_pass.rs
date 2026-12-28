@@ -331,11 +331,12 @@ mod imp {
             );
             self.upload_styles(styles);
 
-            let view = frame.texture.create_view(&Default::default());
+            let view = frame.cached_view(None);
             let mut enc = self
                 .device
                 .create_command_encoder(&g::CommandEncoderDescriptor { label: None });
             self.record_pass(&mut enc, &view, rects.len(), glyphs.len(), cmds);
+            drop(view);
             self.queue.submit([enc.finish()]);
             frame.present();
             if suboptimal {

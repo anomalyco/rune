@@ -13,7 +13,7 @@ use rune_objc::AnyObject;
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferSize, DisplayHdrInfo, ErrorFilter, Extent3d,
     SubmissionIndex, SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget,
-    TexelCopyBufferLayout, TexelCopyTextureInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureFormat, TextureViewDescriptor,
 };
 
 use super::super::queue::MetalQueue;
@@ -23,7 +23,7 @@ use super::super::surface::{MetalOutput, MetalSurface};
 use super::super::upload_ring::RING_MAX_SLICE;
 use super::super::write_check::{BufferSide, check_write_buffer};
 use super::command::CommandBuffer;
-use super::resources::{Buffer, MetalMapState, QueueWriteBufferView, Texture};
+use super::resources::{Buffer, MetalMapState, QueueWriteBufferView, Texture, TextureView};
 use super::{Adapter, Device};
 
 /// Stack-inline capacity for multi-CB submit batches and deferred callback lists.
@@ -439,6 +439,18 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 impl SurfaceTexture {
+    /// Returns a whole-image 2D [`TextureView`] for this swapchain image and optional format
+    /// override (`MetalTexture::create_view` already reuses the backing `MTLTexture` and pools
+    /// view handles for matching-format whole-texture views).
+    #[inline]
+    #[must_use]
+    pub fn cached_view(&self, format: Option<TextureFormat>) -> TextureView {
+        self.texture.create_view(&TextureViewDescriptor {
+            format: format.filter(|&f| f != self.texture.format()),
+            ..Default::default()
+        })
+    }
+
     /// Direct borrow of the underlying `CAMetalDrawable` (conforming to `MTLDrawable`), if live.
     #[inline]
     #[must_use]

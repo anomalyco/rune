@@ -17,9 +17,9 @@ use crate::window::win32::handover;
 static FIRST_ENCODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[doc(hidden)] pub struct PreparedWindowFrame {
-    #[doc(hidden)] pub frame: rune_gpu::SurfaceTexture,
-    #[doc(hidden)] pub view: rune_gpu::TextureView,
     #[doc(hidden)] pub encoder: rune_render_core::draw::TrackedEncoder,
+    #[doc(hidden)] pub view: rune_gpu::TextureView,
+    #[doc(hidden)] pub frame: rune_gpu::SurfaceTexture,
     #[doc(hidden)] pub target_format: rune_gpu::TextureFormat,
     #[doc(hidden)] pub size: (u32, u32),
     #[doc(hidden)] pub part: Option<damage::RectList<[i32; 4]>>,

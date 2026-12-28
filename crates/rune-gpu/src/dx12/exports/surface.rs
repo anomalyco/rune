@@ -12,7 +12,7 @@ use crate::win_com::{DXGI_FRAME_STATISTICS, ID3D12Fence, IDXGISwapChain3};
 use crate::types::{
     BufferAddress, BufferSize, CommandEncoderDescriptor, DisplayHdrInfo, Extent3d, SubmissionIndex,
     SurfaceCapabilities, SurfaceConfiguration, SurfaceTarget, TexelCopyBufferLayout,
-    TexelCopyTextureInfo,
+    TexelCopyTextureInfo, TextureFormat, TextureViewDescriptor,
 };
 
 use super::super::{Dx12CommandBuffer, Dx12Error, UploadSlice};
@@ -20,7 +20,7 @@ use super::super::device::Dx12Device;
 use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError, TryPresentError};
 use super::super::sync::{Dx12Queue, Dx12SyncState};
 use super::command::CommandBuffer;
-use super::resources::{self, Buffer, QueueWriteBufferView, Texture};
+use super::resources::{self, Buffer, QueueWriteBufferView, Texture, TextureView};
 use super::{Adapter, Device};
 
 #[derive(Clone)]
@@ -184,6 +184,18 @@ fn mark_sync_device_lost(sync: &Dx12SyncState, message: String) {
 }
 
 impl SurfaceTexture {
+    /// Returns a whole-image 2D [`TextureView`] for this swapchain image and optional format
+    /// override (DX12 caches default back-buffer views inside `ConfiguredSwapchain` so no extra
+    /// host-side view reference is held across `ResizeBuffers`).
+    #[inline]
+    #[must_use]
+    pub fn cached_view(&self, format: Option<TextureFormat>) -> TextureView {
+        self.texture.create_view(&TextureViewDescriptor {
+            format: format.filter(|&f| f != self.texture.format()),
+            ..Default::default()
+        })
+    }
+
     fn report_transition_error(&self, err: &Dx12Error) {
         if err.is_device_lost() {
             mark_sync_device_lost(&self.device.sync, format!("In SurfaceTexture::present: {err}"));

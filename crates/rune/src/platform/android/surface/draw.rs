@@ -36,9 +36,9 @@ use super::{
 };
 
 pub(super) struct PreparedPageFrame {
-    pub(super) frame: rune_gpu::SurfaceTexture,
-    target: rune_gpu::TextureView,
     pub(super) encoder: rune_render_core::draw::TrackedEncoder,
+    pub(super) target: rune_gpu::TextureView,
+    pub(super) frame: rune_gpu::SurfaceTexture,
     size: (u32, u32),
     format: rune_gpu::TextureFormat,
     pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
@@ -239,10 +239,8 @@ impl AndroidSurface {
         let (target_format, target, size, dmg_target) = {
             let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
-            let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
-                format: (target_format != attached.config.format).then_some(target_format),
-                ..Default::default()
-            });
+            let view_format = (target_format != attached.config.format).then_some(target_format);
+            let target = frame.cached_view(view_format);
             let size = (attached.config.width, attached.config.height);
             let dmg_target = EmbedDamageTarget::for_surface(
                 &attached.surface,

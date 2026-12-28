@@ -13,7 +13,7 @@ use wasm_bindgen::JsCast;
 use crate::types::{
     CompositeAlphaMode, CreateSurfaceError, DeviceKey, DisplayHdrInfo, Features, PresentMode,
     SurfaceCapabilities, SurfaceColorSpaces, SurfaceConfiguration, SurfaceFormatCapabilities,
-    SurfaceTarget, TextureFormat, TextureUsages,
+    SurfaceTarget, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use super::bindings::{
@@ -22,7 +22,7 @@ use super::bindings::{
 };
 use super::cache::{Atom, with_cached_str};
 use super::device::{WebGpuAdapter, WebGpuDevice};
-use super::resources::WebGpuTexture;
+use super::resources::{WebGpuTexture, WebGpuTextureView};
 use super::{
     AcquireExceptionStatus, canvas_dimension_updates, classify_acquire_exception,
     texture_format_to_webgpu, webgpu_alpha_mode, webgpu_color_space, webgpu_to_texture_format,
@@ -51,6 +51,17 @@ pub struct WebGpuSurfaceTexture {
 impl PartialEq for WebGpuSurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
 impl Eq for WebGpuSurfaceTexture {}
 impl WebGpuSurfaceTexture {
+    /// Returns a whole-image 2D [`WebGpuTextureView`] for this swapchain image and optional format
+    /// override.
+    #[inline]
+    #[must_use]
+    pub fn cached_view(&self, format: Option<TextureFormat>) -> WebGpuTextureView {
+        self.texture.create_view(&TextureViewDescriptor {
+            format: format.filter(|&f| f != self.texture.format()),
+            ..Default::default()
+        })
+    }
+
     /// Browser WebGPU automatically presents the swapchain texture at the end of the animation task.
     #[inline]
     pub fn present(self) {}
