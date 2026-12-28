@@ -611,6 +611,8 @@ impl Host {
             window_backdrop,
             backdrop_wants_transparent: false,
             recreating_for_transparency: false,
+            #[cfg(target_os = "windows")]
+            transparent_cpu_fallback: Default::default(),
             resize_anchor,
             aspect_ratio,
             frame_latency,

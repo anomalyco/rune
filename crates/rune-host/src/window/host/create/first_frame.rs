@@ -126,6 +126,9 @@ impl Host {
         {
             let presents = self.meter.totals().presents;
             self.redraw();
+            if self.flush_transparent_cpu_fallback(event_loop) {
+                return;
+            }
             drew = self.meter.totals().presents > presents;
             if drew {
                 self.shell(event_loop);

@@ -483,6 +483,10 @@ impl Host {
 
     #[doc(hidden)] pub fn about_to_wait_in_turn(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.poll_gpu_loss() { return false; }
+        #[cfg(target_os = "windows")]
+        if self.flush_transparent_cpu_fallback(event_loop) && self.life.finished() {
+            return false;
+        }
         crate::window::host::draw::gpu_telemetry::release_gpu_timer_if_unobserved(self);
         if self.idle_geometry(event_loop) { return false; }
         if self.idle_placement(event_loop) { return false; }

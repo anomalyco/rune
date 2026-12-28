@@ -223,6 +223,13 @@ impl Host {
         // (`Cloak`), so it never comes on screen empty. The show doesn't activate it: the cloak
         // does as it lifts, so the text services' start-up follows the frame.
         #[cfg(target_os = "windows")]
+        if self.options.transparent && self.transparent_cpu_fallback.is_active() {
+            // `WS_EX_NOREDIRECTIONBITMAP` is fixed at `CreateWindowExW` time and blocks GDI
+            // `BitBlt`. Clearing it while keeping `transparent = true` lets `rune-window` enable
+            // DWM per-pixel alpha via `DwmEnableBlurBehindWindow` for `CpuPainter`'s BGRA DIB.
+            attrs = winit::platform::windows::WindowAttributesExtWindows::with_no_redirection_bitmap(attrs, false);
+        }
+        #[cfg(target_os = "windows")]
         let focus = focus && !self.no_activate();
         #[cfg(target_os = "windows")]
         let attrs = self.windows_window.apply_attributes(crate::platform::app_icon::with_icon(winit::platform::windows::WindowAttributesExtWindows::with_drag_and_drop(attrs.with_visible(false).with_active(false), false)));

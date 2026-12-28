@@ -333,7 +333,7 @@ impl Host {
     /// `on_open_failed` then `on_close` once, freeing its key, and closing its handles) unless
     /// this is a startup `keep_running` / `windowless` host or a window that already showed.
     #[doc(hidden)] pub fn create(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) {
-        let result = self.try_create(event_loop, token, focus);
+        let result = self.try_create_with_fallback(event_loop, token, focus);
         if let Err(ref error) = result && self.is_terminal_gpu_policy() {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, error.clone());
         }

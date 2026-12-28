@@ -497,7 +497,14 @@ fn log_and_start_gpu(
     }
 }
 
-#[doc(hidden)] pub use crate::window::cpu_first::opens_on_cpu;
+/// Whether a Windows window opens on `CpuPainter`: opaque windows follow
+/// [`crate::window::cpu_first::opens_on_cpu`], and transparent windows also open on `CpuPainter`
+/// once [`TransparentCpuFallback::Active`](crate::window::host::create::recovery::TransparentCpuFallback::Active)
+/// pins them there after GPU startup or surface recovery fails.
+#[doc(hidden)] pub fn opens_on_cpu(host: &Host) -> bool {
+    (host.options.transparent && host.transparent_cpu_fallback.is_active())
+        || crate::window::cpu_first::opens_on_cpu(host)
+}
 
 /// Whether a Windows window may open on `CpuPainter`, including hidden-start (`visible(false)`)
 /// windows (which stay `Life::Unopened` without showing or painting until `open()` / `show()`).
@@ -574,7 +581,10 @@ impl Host {
             None => return Err("no memory for the window's frame buffer".into()),
         };
         let scale = window.scale_factor() as f32;
-        self.app.rt_mut().set_transparent(false);
+        let transparent_fallback =
+            self.options.transparent && self.transparent_cpu_fallback.is_active();
+        let gpu_failed = !cfg!(feature = "dx12-backend") || transparent_fallback;
+        self.app.rt_mut().set_transparent(transparent_fallback);
         let native = {
             let mode = SurfaceMode::Cpu {
                 cpu: Cpu {
@@ -593,10 +603,10 @@ impl Host {
                     last_frame: CpuLastFrame::None,
                     needs_gpu_log: NeedsGpuLogGate::default(),
                 },
-                job: if cfg!(feature = "dx12-backend") {
-                    GpuJob::Waiting { tries: 0, retry_at: None }
-                } else {
+                job: if gpu_failed {
                     GpuJob::Failed
+                } else {
+                    GpuJob::Waiting { tries: 0, retry_at: None }
                 },
             };
             let aspect_ratio = self
@@ -638,13 +648,16 @@ impl Host {
             size,
             scale,
             usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
-            has_alpha: false,
+            has_alpha: transparent_fallback,
             visible,
             settle_reveal: self.shown && !built,
             launcher: false,
-            render_tier: initial_cpu_render_tier(self.effective_cpu_first(), !cfg!(feature = "dx12-backend"), cfg!(feature = "dx12-backend")),
+            render_tier: initial_cpu_render_tier(self.effective_cpu_first(), gpu_failed, !gpu_failed),
         };
         install_cpu_win(self, window, a11y, native, init);
+        if transparent_fallback {
+            self.sync_window_backdrop(false);
+        }
         self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
