@@ -59,6 +59,8 @@ pub(super) trait Port {
     fn hold_seek(&self) -> bool { false }
     /// Whether the native player is currently loading or waiting for buffered media to play.
     fn buffering(&self) -> bool { false }
+    /// Whether `at` lies outside every non-empty picture segment of the ready video track.
+    fn in_picture_gap(&self, _at: f64) -> bool { false }
 }
 
 /// How a turn ended.
@@ -209,7 +211,11 @@ pub(super) fn turn(c: &mut Control, port: &mut impl Port, now: Instant) -> Turn 
                     Ok(Some(shown)) => {
                         step(c, Event::Framed { shown });
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if c.presented.is_none() && port.in_picture_gap(item_time) {
+                            send(c, port, Event::PictureGap { at: item_time });
+                        }
+                    }
                     Err(e) => {
                         c.fail(e);
                         send(c, port, Event::Release);

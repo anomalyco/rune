@@ -189,13 +189,15 @@ pub(super) fn run_poster_job(job: PosterJob) {
         kind,
         decoded,
     } = job;
-    // Keep the stream's resource-loader delegate alive until after `generator` drops (tuple
-    // fields drop in order), because `AVAssetResourceLoader` holds its delegate weakly.
-    let mut opened: Option<(
-        Option<Retained<AVAssetImageGenerator>>,
-        Meta,
-        Option<stream::StreamHandle>,
-    )> = None;
+    // Keep the stream's resource-loader delegate alive until after `generator` drops (struct
+    // fields drop in declaration order), because `AVAssetResourceLoader` holds its delegate weakly.
+    struct OpenedPoster {
+        generator: Option<Retained<AVAssetImageGenerator>>,
+        ranges: Vec<(f64, f64)>,
+        meta: Meta,
+        _stream: Option<stream::StreamHandle>,
+    }
+    let mut opened: Option<OpenedPoster> = None;
     while let Some((at, attempt)) = {
         let mut slot = lock(&posters);
         let want = slot.want.take();
@@ -212,21 +214,31 @@ pub(super) fn run_poster_job(job: PosterJob) {
         let result = rune_objc::autoreleasepool(|| {
             if opened.is_none() {
                 let (mut asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
-                let generator = (kind == Kind::Video && !asset::is_hls_source(&source))
-                    .then(|| asset::generator(&asset, Some(POSTER_MAX)));
+                let (generator, ranges) = if kind == Kind::Video && !asset::is_hls_source(&source) {
+                    let ranges = asset::picture_ranges(&asset);
+                    (Some(asset::generator(&asset, Some(POSTER_MAX))), ranges)
+                } else {
+                    (None, Vec::new())
+                };
                 let stream = if generator.is_some() {
                     asset.take_handle()
                 } else {
                     None
                 };
-                opened = Some((generator, meta, stream));
+                opened = Some(OpenedPoster { generator, ranges, meta, _stream: stream });
             }
-            let (generator, meta, _) = opened.as_ref().unwrap();
-            let frame = match generator {
-                Some(g) => Some(asset::image(g, meta.frame_time(meta.frame_index(at)))?),
+            let opened = opened.as_ref().unwrap();
+            let meta = opened.meta;
+            let frame = match &opened.generator {
+                Some(g) => Some(asset::poster_image(
+                    g,
+                    &opened.ranges,
+                    meta.frame_step(),
+                    meta.frame_time(meta.frame_index(at)),
+                )?),
                 None => None,
             };
-            Ok((frame, *meta))
+            Ok((frame, meta))
         });
         let prev = lock(&posters).done.replace((attempt, result));
         drop(prev);
@@ -268,8 +280,8 @@ pub(super) fn fail_poster_job(job: PosterJob) {
 
 /// Enqueues a clip on the bounded poster worker pool so it opens and decodes the newest
 /// requested poster (none for audio), then wakes its windows, or for audio drives it on the
-/// main queue. Called only while no player runs, with no clip locks held, so a video's poster
-/// may land.
+/// main queue. Called with no clip locks held (while no player runs, or once for a gap-fill still
+/// when a ready player sits in a pictureless span with an empty surface).
 pub(super) fn request_poster(
     shared: &Arc<Shared>,
     posters: &Arc<Mutex<Posters>>,

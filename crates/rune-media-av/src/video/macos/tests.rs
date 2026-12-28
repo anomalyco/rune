@@ -814,3 +814,75 @@ fn has_alpha_detects_hevc_with_alpha_and_rejects_opaque_mp4() {
     assert!(asset::has_alpha(&alpha_asset), "hevc-alpha.mov must report alpha channel");
     assert!(!asset::has_alpha(&opaque_asset), "rgbw.mp4 must stay opaque");
 }
+
+#[test]
+fn picture_range_helpers_clamp_gaps_and_break_ties_earlier() {
+    assert!(asset::has_picture_at(&[], 1.0));
+    assert_eq!(asset::nearest_picture_time(&[], 1.0), 1.0);
+
+    let ranges = [(0.5, 1.5), (2.5, 3.0)];
+    assert!(!asset::has_picture_at(&ranges, 0.0));
+    assert!(asset::has_picture_at(&ranges, 0.5));
+    assert!(asset::has_picture_at(&ranges, 1.2));
+    assert!(!asset::has_picture_at(&ranges, 1.5));
+    assert!(!asset::has_picture_at(&ranges, 2.0));
+    assert!(asset::has_picture_at(&ranges, 2.5));
+    assert!(!asset::has_picture_at(&ranges, 3.0));
+    assert!(asset::has_picture_at(&ranges, f64::NAN));
+
+    assert_eq!(asset::nearest_picture_time(&ranges, 0.0), 0.5);
+    assert_eq!(asset::nearest_picture_time(&ranges, 1.2), 1.2);
+    let end_first = asset::nearest_picture_time(&ranges, 1.8);
+    assert!(end_first < 1.5 && end_first > 1.499, "got {end_first}");
+    // Equidistant between 1.5 and 2.5 prefers the earlier segment.
+    let tie = asset::nearest_picture_time(&ranges, 2.0);
+    assert!(tie < 1.5 && tie > 1.499, "got {tie}");
+    assert_eq!(asset::nearest_picture_time(&ranges, 2.2), 2.5);
+    let end_second = asset::nearest_picture_time(&ranges, 4.0);
+    assert!(end_second < 3.0 && end_second > 2.999, "got {end_second}");
+}
+
+#[test]
+fn poster_in_picture_gap_decodes_nearest_frame() {
+    // 3 s silent audio with 1 s of video at [0.5, 1.5): red [0.5, 1.0), blue [1.0, 1.5).
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rune/tests/fixtures/picture-inside-sound.mp4");
+    assert!(path.is_file(), "missing fixture: {}", path.display());
+
+    let src = crate::video::MediaSource::File(path.clone());
+    let av = asset::asset(&src, &[]).expect("open picture-inside-sound.mp4");
+    let ranges = asset::picture_ranges(&av);
+    assert_eq!(ranges.len(), 1, "expected one non-empty video segment, got {ranges:?}");
+    assert!((ranges[0].0 - 0.5).abs() < 0.05, "start near 0.5, got {ranges:?}");
+    assert!((ranges[0].1 - 1.5).abs() < 0.05, "end near 1.5, got {ranges:?}");
+
+    for (at, expect_pts, expect_blue) in [(0.0, 0.5, false), (1.2, 1.2, true), (2.5, 1.45, true)] {
+        let player = Player::file(&path);
+        let (posters, decoded) = {
+            let native = player.shared.native.lock().unwrap();
+            let mut slot = native.posters.lock().unwrap();
+            slot.want = Some((at, Attempt(1)));
+            slot.busy = true;
+            (native.posters.clone(), native.decoded.clone())
+        };
+        run_poster_job(PosterJob {
+            posters: Arc::clone(&posters),
+            clip: Arc::downgrade(&player.shared),
+            source: player.shared.source.clone(),
+            headers: Vec::new(),
+            kind: player.shared.kind,
+            decoded,
+        });
+        let (_, done) = posters.lock().unwrap().done.take().expect("poster job must answer");
+        let (frame, meta) = done.unwrap_or_else(|e| panic!("poster at {at} failed: {e}"));
+        let (frame, pts) = frame.expect("video poster must carry a frame");
+        assert!(
+            (pts - expect_pts).abs() < 0.1,
+            "at {at}: expected PTS near {expect_pts}, got {pts}"
+        );
+        // BGRA byte order: index 0 is blue, index 2 is red.
+        let px = &frame.planes[0][..4];
+        assert_eq!(px[0] > px[2], expect_blue, "at {at}: unexpected BGRA pixel {px:?}");
+        assert!(meta.duration > 2.5, "duration must cover audio track, got {}", meta.duration);
+    }
+}

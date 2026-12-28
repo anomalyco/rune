@@ -163,8 +163,14 @@ impl Port for Av<'_> {
             let asset = o.item.asset();
             let orient = asset::orient(&asset);
             let has_alpha = asset::has_alpha(&asset);
+            let picture_ranges = if asset::is_hls_source(&self.shared.source) {
+                Vec::new()
+            } else {
+                asset::picture_ranges(&asset)
+            };
             looper::set_output_alpha(o, has_alpha);
             p.orient = orient;
+            p.picture_ranges = picture_ranges;
         }
     }
 
@@ -538,5 +544,10 @@ impl Port for Av<'_> {
 
     fn buffering(&self) -> bool {
         self.is_buffering()
+    }
+
+    fn in_picture_gap(&self, at: f64) -> bool {
+        let Some(p) = self.native.player.as_ref() else { return false };
+        p.pending_seek.is_none() && !asset::has_picture_at(&p.picture_ranges, at)
     }
 }

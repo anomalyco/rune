@@ -97,6 +97,10 @@ define_objc_type! {
     pub struct AVAssetTrack;
 }
 define_objc_type! {
+    /// Opaque `AVAssetTrackSegment` instance.
+    pub struct AVAssetTrackSegment;
+}
+define_objc_type! {
     /// Opaque `AVAssetImageGenerator` instance.
     pub struct AVAssetImageGenerator;
 }
@@ -190,6 +194,8 @@ impl_objc_deref!(AVPlayerLayer => CALayer);
 impl_objc_deref!(AVAsset => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVAssetTrack => NSObject);
+#[cfg(feature = "foundation")]
+impl_objc_deref!(AVAssetTrackSegment => NSObject);
 #[cfg(feature = "foundation")]
 impl_objc_deref!(AVAssetImageGenerator => NSObject);
 #[cfg(feature = "foundation")]
