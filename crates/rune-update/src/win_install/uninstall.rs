@@ -249,12 +249,21 @@ fn execute_verified_removal(
             verified.safe_root.display()
         ));
     }
+    let adopted = receipt::read_receipt_adoption(&verified.safe_root);
     let _ = ops::unregister_in(targets, &verified.spec, &verified.safe_root);
     sweep_install_siblings(&verified.safe_root);
     if !ops::remove_dir(&verified.safe_root) {
         return Err(format!("could not remove {}", verified.safe_root.display()));
     }
     sweep_install_siblings(&verified.safe_root);
+    if let Some(ref adopted) = adopted {
+        super::adopt::cleanup_adopted_on_uninstall(
+            &verified.spec,
+            &verified.safe_root,
+            adopted,
+            targets,
+        );
+    }
     if let Some(ref purge_dir) = verified.safe_purge_dir
         && !ops::remove_dir(purge_dir)
     {

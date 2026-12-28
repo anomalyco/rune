@@ -61,6 +61,10 @@ mod uninstall_temp;
 mod zip;
 
 #[cfg(all(windows, feature = "win-install"))]
+pub mod adopt;
+#[cfg(all(test, windows, feature = "win-install", feature = "runtime"))]
+mod adopt_tests;
+#[cfg(all(windows, feature = "win-install"))]
 pub mod assoc;
 #[cfg(all(windows, feature = "win-install"))]
 pub mod cli;
@@ -98,6 +102,17 @@ pub use overlay::{
     verify_overlay_payload_at_path,
 };
 
+#[cfg(all(windows, feature = "win-install"))]
+pub use adopt::{AdoptOutcome, ForeignInstall};
+#[cfg(all(windows, feature = "win-install", feature = "runtime"))]
+pub use adopt::adopt;
+#[cfg(all(
+    windows,
+    feature = "win-install",
+    feature = "runtime",
+    any(test, feature = "test-hooks")
+))]
+pub use adopt::adopt_in;
 #[cfg(all(windows, feature = "win-install"))]
 pub use assoc::{CLASSES_KEY, command_points_inside};
 #[cfg(all(windows, feature = "win-install"))]
@@ -636,7 +651,7 @@ mod ops {
         false
     }
 
-    fn size_kb(root: &Path) -> u32 {
+    pub(super) fn size_kb(root: &Path) -> u32 {
         fn walk(dir: &Path) -> u64 {
             std::fs::read_dir(dir)
                 .into_iter()

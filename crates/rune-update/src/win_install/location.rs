@@ -124,8 +124,20 @@ fn owned_by_other_install_under(
     spec: &ProductSpec,
     root: &Path,
 ) -> Option<String> {
+    owned_by_other_install_excluding_under(uninstall_base, spec, root, None)
+}
+
+/// Like `owned_by_other_install_under`, optionally ignoring one exact foreign uninstall key (used
+/// while adopting that foreign install in place).
+pub(crate) fn owned_by_other_install_excluding_under(
+    uninstall_base: &str,
+    spec: &ProductSpec,
+    root: &Path,
+    exclude_key: Option<&str>,
+) -> Option<String> {
     registry::all_other_entries_under(uninstall_base, &spec.app_id)
         .into_iter()
+        .filter(|(id, _, _)| !exclude_key.is_some_and(|ex| id.eq_ignore_ascii_case(ex)))
         .find_map(|(id, loc, entry_exe)| {
             let actual = physical(&loc).ok();
             if !overlaps_path(&loc, actual.as_deref(), root) {

@@ -48,6 +48,17 @@ pub(super) fn finalize_cleanup(
     if swept > 0 {
         log.line(&format!("swept {swept} superseded update bundle(s)"));
     }
+    #[cfg(feature = "win-install")]
+    {
+        let removed =
+            crate::win_install::adopt::cleanup_adopted_leftovers_after_update(&args.root);
+        if !removed.is_empty() {
+            log.line(&format!(
+                "removed {} adopted installer leftover(s)",
+                removed.len()
+            ));
+        }
+    }
 }
 
 fn refresh_uninstall_entry(args: &WindowsApplyArgs, cfg: &SupervisorConfig, log: &ApplyLog) {

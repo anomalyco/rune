@@ -41,8 +41,8 @@ struct IShellLinkWVtbl {
     SetDescription: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HResult,
     _get_working_directory: usize,
     SetWorkingDirectory: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HResult,
-    _get_arguments: usize,
-    _set_arguments: usize,
+    GetArguments: unsafe extern "system" fn(*mut c_void, PWSTR, i32) -> HResult,
+    SetArguments: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HResult,
     _get_hotkey: usize,
     _set_hotkey: usize,
     _get_show_cmd: usize,
@@ -95,7 +95,8 @@ struct IPropertyStoreVtbl {
     base: IUnknownVtbl,
     _get_count: usize,
     _get_at: usize,
-    _get_value: usize,
+    GetValue:
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut PROPVARIANT) -> HResult,
     SetValue:
         unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *const PROPVARIANT) -> HResult,
     Commit: unsafe extern "system" fn(*mut c_void) -> HResult,
@@ -116,6 +117,8 @@ const _: () = {
     assert!(offset_of!(IShellLinkWVtbl, GetPath) == 3 * PTR);
     assert!(offset_of!(IShellLinkWVtbl, SetDescription) == 7 * PTR);
     assert!(offset_of!(IShellLinkWVtbl, SetWorkingDirectory) == 9 * PTR);
+    assert!(offset_of!(IShellLinkWVtbl, GetArguments) == 10 * PTR);
+    assert!(offset_of!(IShellLinkWVtbl, SetArguments) == 11 * PTR);
     assert!(offset_of!(IShellLinkWVtbl, SetIconLocation) == 17 * PTR);
     assert!(offset_of!(IShellLinkWVtbl, SetPath) == 20 * PTR);
     assert!(size_of::<IPersistVtbl>() == 4 * PTR);
@@ -123,6 +126,7 @@ const _: () = {
     assert!(offset_of!(IPersistFileVtbl, Load) == 5 * PTR);
     assert!(offset_of!(IPersistFileVtbl, Save) == 6 * PTR);
     assert!(size_of::<IPropertyStoreVtbl>() == 8 * PTR);
+    assert!(offset_of!(IPropertyStoreVtbl, GetValue) == 5 * PTR);
     assert!(offset_of!(IPropertyStoreVtbl, SetValue) == 6 * PTR);
     assert!(offset_of!(IPropertyStoreVtbl, Commit) == 7 * PTR);
 };
@@ -308,5 +312,211 @@ pub fn target_of(path: &Path) -> Option<PathBuf> {
         .ok()?;
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    }
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) struct ShortcutRepair {
+    pub(crate) modified: bool,
+    pub(crate) preserved_app_id: Option<String>,
+}
+
+#[cfg(feature = "runtime")]
+fn has_uninstall_arg(args: &str) -> bool {
+    args.split_whitespace()
+        .any(|tok| tok.trim_matches('"').eq_ignore_ascii_case("--uninstall"))
+}
+
+/// Repairs an existing `.lnk` shortcut in place during foreign-install adoption, retargeting
+/// launcher stubs (such as Velopack/Squirrel `Update.exe --processStart ...`) to `new_target`
+/// while preserving any existing non-empty `PKEY_AppUserModel_ID`.
+///
+/// Returns `Ok(None)` for shortcuts whose arguments invoke `--uninstall` on a different target so
+/// an uninstaller shortcut is never turned into an app launcher.
+#[cfg(feature = "runtime")]
+#[allow(unsafe_code)]
+pub(crate) fn repair_for_adopt(
+    path: &Path,
+    new_target: &Path,
+    workdir: &Path,
+    default_app_id: &str,
+    toast_clsid: &str,
+) -> Result<Option<ShortcutRepair>, String> {
+    let err =
+        |what: &'static str| move |e: HResult| format!("shortcut {}: {what}: {e}", path.display());
+    let path_w = wide_nul(path.as_os_str()).map_err(err("load"))?;
+    let target_w = wide_nul(new_target.as_os_str()).map_err(err("target"))?;
+    let workdir_w = wide_nul(workdir.as_os_str()).map_err(err("working folder"))?;
+    let empty_w = [0u16];
+    if default_app_id.contains('\0') {
+        return Err(err("app id")(HResult::E_INVALIDARG));
+    }
+    let _com = CoGuard::init().map_err(err("com"))?;
+    // SAFETY: COM calls on an owned `IShellLinkW` created on this thread; all wide buffers outlive
+    // their calls and every `PropVariant` clears itself on drop.
+    unsafe {
+        let link: ComPtr<IShellLinkW> =
+            co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER).map_err(err("create"))?;
+        let file: ComPtr<IPersistFile> = link.cast().map_err(err("file"))?;
+        (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READWRITE)
+            .ok()
+            .map_err(err("load"))?;
+
+        let mut cur_buf = [0u16; 1024];
+        (link.vtbl().GetPath)(
+            link.as_raw(),
+            cur_buf.as_mut_ptr(),
+            cur_buf.len() as i32,
+            ptr::null_mut(),
+            0,
+        )
+        .ok()
+        .map_err(err("get target"))?;
+        let cur_len = cur_buf.iter().position(|&c| c == 0).unwrap_or(cur_buf.len());
+        let cur_target = PathBuf::from(String::from_utf16_lossy(&cur_buf[..cur_len]));
+        let retarget = !super::scheme::same_path(&cur_target, new_target);
+
+        let mut arg_buf = [0u16; 1024];
+        (link.vtbl().GetArguments)(link.as_raw(), arg_buf.as_mut_ptr(), arg_buf.len() as i32)
+            .ok()
+            .map_err(err("get arguments"))?;
+        let arg_len = arg_buf.iter().position(|&c| c == 0).unwrap_or(arg_buf.len());
+        let cur_args = String::from_utf16_lossy(&arg_buf[..arg_len]);
+        if retarget && has_uninstall_arg(&cur_args) {
+            return Ok(None);
+        }
+
+        let mut modified = false;
+        if retarget {
+            (link.vtbl().SetPath)(link.as_raw(), target_w.as_ptr())
+                .ok()
+                .map_err(err("target"))?;
+            (link.vtbl().SetArguments)(link.as_raw(), empty_w.as_ptr())
+                .ok()
+                .map_err(err("arguments"))?;
+            (link.vtbl().SetWorkingDirectory)(link.as_raw(), workdir_w.as_ptr())
+                .ok()
+                .map_err(err("working folder"))?;
+            (link.vtbl().SetIconLocation)(link.as_raw(), target_w.as_ptr(), 0)
+                .ok()
+                .map_err(err("icon"))?;
+            modified = true;
+        }
+
+        let store: ComPtr<IPropertyStore> = link.cast().map_err(err("properties"))?;
+        let mut existing_pv = PropVariant::empty();
+        (store.vtbl().GetValue)(
+            store.as_raw(),
+            &PKEY_APP_USER_MODEL_ID,
+            existing_pv.out_ptr(),
+        )
+        .ok()
+        .map_err(err("read app id"))?;
+        let existing_id = existing_pv
+            .as_wide_string()
+            .filter(|s| !s.trim().is_empty());
+
+        let (preserved_app_id, matches_default) = match existing_id {
+            Some(id) => {
+                let is_default = id == default_app_id;
+                (Some(id), is_default)
+            }
+            None => {
+                let value = PropVariant::from_wide(default_app_id).map_err(err("app id"))?;
+                (store.vtbl().SetValue)(
+                    store.as_raw(),
+                    &PKEY_APP_USER_MODEL_ID,
+                    value.as_raw_ptr(),
+                )
+                .ok()
+                .map_err(err("app id"))?;
+                modified = true;
+                (None, true)
+            }
+        };
+
+        if matches_default {
+            set_toast_activator(&store, toast_clsid).map_err(err("toast activator"))?;
+            modified = true;
+        }
+
+        if modified {
+            (store.vtbl().Commit)(store.as_raw())
+                .ok()
+                .map_err(err("commit"))?;
+            (file.vtbl().Save)(file.as_raw(), ptr::null(), 1)
+                .ok()
+                .map_err(err("save"))?;
+        }
+        Ok(Some(ShortcutRepair {
+            modified,
+            preserved_app_id,
+        }))
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn set_arguments_for_test(path: &Path, args: &str) -> Result<(), String> {
+    let path_w = wide_nul(path.as_os_str()).map_err(|e| e.to_string())?;
+    let args_w = wide_nul(OsStr::new(args)).map_err(|e| e.to_string())?;
+    let _com = CoGuard::init().map_err(|e| e.to_string())?;
+    // SAFETY: COM calls on an owned `IShellLinkW` instance with NUL-terminated wide buffers.
+    unsafe {
+        let link: ComPtr<IShellLinkW> =
+            co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        let file: ComPtr<IPersistFile> = link.cast().map_err(|e| e.to_string())?;
+        (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READWRITE)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        (link.vtbl().SetArguments)(link.as_raw(), args_w.as_ptr())
+            .ok()
+            .map_err(|e| e.to_string())?;
+        (file.vtbl().Save)(file.as_raw(), ptr::null(), 1)
+            .ok()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn arguments_of_for_test(path: &Path) -> Option<String> {
+    let path_w = wide_nul(path.as_os_str()).ok()?;
+    let _com = CoGuard::init().ok()?;
+    // SAFETY: COM calls on an owned `IShellLinkW` instance; `buf` outlives `GetArguments`.
+    unsafe {
+        let link: ComPtr<IShellLinkW> = co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER).ok()?;
+        let file: ComPtr<IPersistFile> = link.cast().ok()?;
+        (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READ)
+            .ok()
+            .ok()?;
+        let mut buf = [0u16; 1024];
+        (link.vtbl().GetArguments)(link.as_raw(), buf.as_mut_ptr(), buf.len() as i32)
+            .ok()
+            .ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn app_id_of_for_test(path: &Path) -> Option<String> {
+    let path_w = wide_nul(path.as_os_str()).ok()?;
+    let _com = CoGuard::init().ok()?;
+    // SAFETY: COM calls on an owned `IShellLinkW` instance; `pv` clears itself on drop.
+    unsafe {
+        let link: ComPtr<IShellLinkW> = co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER).ok()?;
+        let file: ComPtr<IPersistFile> = link.cast().ok()?;
+        (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READ)
+            .ok()
+            .ok()?;
+        let store: ComPtr<IPropertyStore> = link.cast().ok()?;
+        let mut pv = PropVariant::empty();
+        (store.vtbl().GetValue)(store.as_raw(), &PKEY_APP_USER_MODEL_ID, pv.out_ptr())
+            .ok()
+            .ok()?;
+        pv.as_wide_string()
     }
 }
