@@ -746,10 +746,11 @@ fn map_buffer_on_submit_invokes_error_callback_outside_locks_when_unavailable() 
     use std::sync::{Arc, Mutex};
     use crate::dx12::exports::command::CommandEncoder;
     use crate::error_hub::ErrorHub;
-    use crate::types::{BufferAsyncError, MapMode};
+    use crate::types::{BufferAsyncError, ErrorFilter, MapMode};
 
     for active_pass in [false, true] {
         let hub = ErrorHub::new();
+        let scope = hub.push_error_scope(ErrorFilter::Validation);
         let before = hub.error_gen();
         let (enc, lock) = CommandEncoder::new_for_test(Arc::clone(&hub), active_pass);
         let mut got = None;
@@ -761,10 +762,13 @@ fn map_buffer_on_submit_invokes_error_callback_outside_locks_when_unavailable() 
             |_, _| panic!("stage closure must not run when encoder is unavailable"),
         );
         assert_eq!(got, Some(Err(BufferAsyncError)));
+        let captured = rune_core::task::block_on(scope.pop());
         if active_pass {
             assert!(hub.error_gen() > before, "active pass must report validation error");
+            assert!(captured.is_some(), "active pass must capture validation error");
         } else {
             assert_eq!(hub.error_gen(), before, "finished encoder must not report validation error");
+            assert!(captured.is_none(), "finished encoder must not capture validation error");
         }
     }
 
