@@ -37,8 +37,8 @@ fn outline_glyph(mode: f32) -> Instance {
 }
 
 const MASK_NONE: [bool; super::variant::PINNED_SLOTS] = [false; super::variant::PINNED_SLOTS];
-const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false, false, false];
-const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false, false, false];
+const MASK_DX12: [bool; super::variant::PINNED_SLOTS] = [true, true, true, false, false, false, false, false, false, false, false];
+const MASK_VULKAN: [bool; super::variant::PINNED_SLOTS] = [true, true, true, true, true, true, true, false, false, false, false];
 
 fn collect_draws_with(
     kinds: &[RunKind],

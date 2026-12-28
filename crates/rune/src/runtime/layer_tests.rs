@@ -671,3 +671,84 @@ fn pinned_layer_composite_matches_uber_shader_pixels() {
         assert!(max_diff <= 1, "{format:?}: pinned layer composite drifted by {max_diff} LSB");
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pinned_opaque_layer_composite_matches_blended_and_fails_closed() {
+    use std::sync::atomic::Ordering;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let wgsl = variant::pinned_classic_wgsl(Kind::Layer.as_u32()).expect("pinned classic layer wgsl");
+
+    let bg = rect([0.0, 0.0, 48.0, 32.0], [0.15, 0.2, 0.3, 1.0]);
+    let card_bounds = [6.0, 4.0, 36.0, 24.0];
+    let card_fill = rect(card_bounds, [0.9, 0.3, 0.2, 1.0]);
+    let inner = rect([12.0, 8.0, 20.0, 12.0], [0.2, 0.8, 0.4, 0.7]);
+
+    // 1. Unclipped cached opaque card (includes 1 px `GROW_RECT_PAD` transparent halo).
+    let mut cached_unclipped = Instance::begin_layer([5.0, 3.0, 38.0, 26.0], NO_CLIP, LayerSpec::default());
+    cached_unclipped.params[3] = 1.0;
+    cached_unclipped.radii = pack_u64_f32(101);
+    cached_unclipped.uv = pack_u64_f32(1);
+
+    // 2. Hard integer-clipped cached opaque card (clip cuts into the card).
+    let mut cached_clipped = Instance::begin_layer(card_bounds, [10.0, 6.0, 34.0, 22.0], LayerSpec::default());
+    cached_clipped.params[3] = 1.0;
+    cached_clipped.radii = pack_u64_f32(102);
+    cached_clipped.uv = pack_u64_f32(2);
+
+    // 3. Full-rect isolated opaque layer (no halo, no clip).
+    let isolated_full = Instance::begin_layer(card_bounds, [6.0, 4.0, 42.0, 28.0], LayerSpec::default()).isolated();
+
+    // 4. Fail-closed cases: opacity < 1, rounded clip, fractional clip, non-opaque interior,
+    //    and circular cutout hole.
+    let dim_layer = Instance::begin_layer(card_bounds, NO_CLIP, LayerSpec { opacity: 0.7, ..Default::default() });
+    let mut round_layer = Instance::begin_layer(card_bounds, [6.0, 4.0, 42.0, 28.0], LayerSpec::default());
+    round_layer.fade[3] = pack_clip_radii([6.0, 4.0, 42.0, 28.0], [6.0; 4]);
+    let frac_clip = Instance::begin_layer(card_bounds, [8.5, 4.0, 40.0, 28.0], LayerSpec::default()).isolated();
+    let mut hole_layer = Instance::begin_layer(card_bounds, NO_CLIP, LayerSpec::default());
+    hole_layer.radii = [20.0, 16.0, 3.0, 6.0];
+    let semi_layer = Instance::begin_layer(card_bounds, NO_CLIP, LayerSpec::default()).isolated();
+
+    let cases: [(&str, Vec<Instance>, u64); 8] = [
+        ("cached_unclipped_halo", vec![bg, cached_unclipped, card_fill, inner, Instance::end_layer()], 1),
+        ("cached_hard_clipped", vec![bg, cached_clipped, card_fill, inner, Instance::end_layer()], 1),
+        ("isolated_full", vec![bg, isolated_full, card_fill, inner, Instance::end_layer()], 1),
+        ("opacity_lt_1", vec![bg, dim_layer, card_fill, inner, Instance::end_layer()], 0),
+        ("rounded_clip", vec![bg, round_layer, card_fill, inner, Instance::end_layer()], 0),
+        ("fractional_clip", vec![bg, frac_clip, card_fill, inner, Instance::end_layer()], 0),
+        ("hole_cutout", vec![bg, hole_layer, card_fill, inner, Instance::end_layer()], 0),
+        ("semi_interior", vec![bg, semi_layer, rect(card_bounds, [0.4, 0.1, 0.1, 0.5]), Instance::end_layer()], 0),
+    ];
+
+    for format in [OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR] {
+        for (name, instances, want_opaque) in &cases {
+            let mut renderer = Renderer::new(device, format);
+            let target = Offscreen::with_format(device, 48, 32, format);
+            renderer.pinned_building.cancel_and_join();
+            renderer.pinned = Some(Vec::new());
+            renderer.prepare(device, queue, &mut atlas, instances, (48, 32));
+            let reference = pixels(&gpu, &renderer, &target);
+
+            let shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+                label: Some("test pinned layer opaque"),
+                source: rune_gpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+            }));
+            let opaque_pipe = Renderer::pipeline_with_blend(
+                device, &renderer.layout, &shader, format, renderer.vertex_entry, "test pinned layer opaque", None,
+            );
+            let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
+            slots[variant::PINNED_SLOT_LAYER_OPAQUE] = Some(opaque_pipe);
+            renderer.pinned = Some(slots);
+            renderer.layers_fx().opaque_composites.store(0, Ordering::Relaxed);
+            let actual = pixels(&gpu, &renderer, &target);
+            let used = renderer.layers_fx().opaque_composites.load(Ordering::Relaxed);
+            assert_eq!(used, *want_opaque, "{format:?} {name}: unexpected opaque composite count");
+
+            let max_diff = reference.iter().zip(&actual).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+            assert!(max_diff <= 1, "{format:?} {name}: opaque layer composite drifted by {max_diff} LSB");
+        }
+    }
+}

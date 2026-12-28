@@ -13,6 +13,7 @@ use super::*;
 mod blend;
 mod cull;
 pub(super) mod mip_guard;
+pub(super) mod opaque;
 use cull::{compute_node_depths, inline_clip_scissor, layer_encode_mask, layers_have_dirty_offscreen_work};
 pub use crate::layers_core::encode_tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
@@ -531,16 +532,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared blend mode layer composite pipeline");
                     }
                 } else {
-                    let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                        &self.layers.additive.as_ref().expect("prepared dissolve").1
-                    } else { self.layer_composite_pipeline(format) };
-                    if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, &t.composite, &[]);
-                        pass.set_vertex_buffer(0, quad);
-                        self.frame_draw_counters.add_draws(1);
-                        pass.draw(0..4, 0..1);
-                    }
+                    opaque::draw_plain_composite(self, fx, pass, format, target, &l, disposition.rect(), t);
                 }
             } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
                 if let Some((page_idx, start_slot)) = fx.blur_atlas.lookup(index)
@@ -592,23 +584,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             } else if let (Disposition::Tiled { .. }, Some(al)) = (disposition, fx.tiled.get(index))
                 && !al.tiles.is_empty()
             {
-                let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
-                    &self.layers.additive.as_ref().expect("prepared dissolve").1
-                } else { self.layer_composite_pipeline(format) };
-                pass.set_pipeline(pipeline);
-                let mut drew_tile = false;
-                for tile in &al.tiles {
-                    if let Some(quad) = fx.slabs.quad_slice(tile.target.slab_slot.index()) {
-                        pass.set_bind_group(0, &tile.target.composite, &[]);
-                        pass.set_vertex_buffer(0, quad);
-                        self.frame_draw_counters.add_draws(1);
-                        pass.draw(0..4, 0..1);
-                        drew_tile = true;
-                    }
-                }
-                if drew_tile {
-                    pass.mark_read_tiled();
-                }
+                opaque::draw_tiled_composite(self, fx, pass, format, target, &l, al);
             } else if let Disposition::InlineCutout(slot) = disposition {
                 self.draw_inline_cutout(pass, format, slot, target);
             } else if disposition == Disposition::Inline {

@@ -815,7 +815,8 @@ fn layer_effect_dxbc_loads_and_respects_disable_toggle() {
 fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
     use crate::render::variant::{
         DXBC_PINNED, PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE,
-        PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST,
+        PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_LAYER, PINNED_SLOT_LAYER_OPAQUE, PINNED_SLOT_RECT,
+        PINNED_SLOT_RECT_FAST,
         PINNED_SLOT_RECT_OPAQUE, PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
     };
 
@@ -850,6 +851,7 @@ fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
         PINNED_SLOT_IMAGE_FAST,
         PINNED_SLOT_RECT_OPAQUE,
         PINNED_SLOT_RECT_FAST,
+        PINNED_SLOT_LAYER_OPAQUE,
         PINNED_SLOTS,
     ] {
         assert_eq!(super::pinned_spec_index(non_dxbc_slot), None, "slot {non_dxbc_slot} must not map to DXBC");

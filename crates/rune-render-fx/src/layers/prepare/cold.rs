@@ -116,6 +116,7 @@ pub(super) fn finish_tiled_and_trim(
     instances: &[Instance], tiled_plan: tiles::TiledFramePlan, spare_cap: u64, max_targets: usize,
 ) {
     renderer.commit_tiled_layers(device, staging, instances, tiled_plan, spare_cap);
+    encode::opaque::refresh_tiled_opaque_rects(renderer, instances);
     {
         let fx = renderer.layers.fx.layers_mut().unwrap();
         fx.drop_tiled_for_monolithic(spare_cap, max_targets);
