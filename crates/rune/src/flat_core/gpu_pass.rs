@@ -24,7 +24,7 @@ mod imp {
 
     const RECT_FAST_VERTICES: u32 = 14;
     const RECT_FAST_SENTINEL: &str =
-        "b3:918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff";
+        "b3:79147f988c72afb4dcbc0e49de2872baa44b913e9c928165398ec5509cc24465";
     const GLYPH_COMPACT_UNFADED_SENTINEL: &str =
         "b3:a489e435363cf745a1a58b57501fb7971367023261e4af170df150154ae7f676";
     const STYLE_BLOCK_BYTES: u64 = 4096;
