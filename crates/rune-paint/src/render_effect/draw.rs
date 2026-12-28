@@ -286,6 +286,12 @@ impl RenderEffectChain {
         h.finish()
     }
 
+    /// Returns `true` when any active blur stage uses a non-`Decal` [`TileMode`] (`Clamp`,
+    /// `Repeat`, or `Mirror`).
+    pub fn has_tiled_blur(&self) -> bool {
+        self.steps.iter().any(step_has_tiled_blur)
+    }
+
     /// Heap bytes owned by this chain's `steps` buffer and nested effects (excluding
     /// `size_of::<Self>()`).
     pub fn retained_bytes(&self) -> usize {
@@ -294,6 +300,20 @@ impl RenderEffectChain {
             bytes = bytes.saturating_add(step.retained_bytes());
         }
         bytes
+    }
+}
+
+fn step_has_tiled_blur(step: &RenderEffect) -> bool {
+    if step.is_noop() {
+        return false;
+    }
+    match step {
+        RenderEffect::Blur { tile, .. } => *tile != TileMode::Decal,
+        RenderEffect::Compose { outer, inner } => {
+            step_has_tiled_blur(inner) || step_has_tiled_blur(outer)
+        }
+        RenderEffect::Blend { dst, src, .. } => dst.has_tiled_blur() || src.has_tiled_blur(),
+        _ => false,
     }
 }
 
@@ -372,6 +392,27 @@ impl LayerRenderEffectDraw {
             self.box_rect[0] - target_origin[0],
             self.box_rect[1] - target_origin[1],
         )
+    }
+
+    /// Returns `[x0, y0, x1, y1]` matching `self.box_rect` when this effect uses a non-`Decal`
+    /// blur with zero outward reach, so the offscreen layer target is not padded by child AA
+    /// margins (`GROW_FLAT`) whose transparent texels would otherwise be clamped or tiled.
+    #[inline]
+    pub fn tight_tile_edges(&self) -> Option<[f32; 4]> {
+        if self.reach_px == [0.0; 4]
+            && self.box_rect[2] > 0.0
+            && self.box_rect[3] > 0.0
+            && self.effect.has_tiled_blur()
+        {
+            Some([
+                self.box_rect[0],
+                self.box_rect[1],
+                self.box_rect[0] + self.box_rect[2],
+                self.box_rect[1] + self.box_rect[3],
+            ])
+        } else {
+            None
+        }
     }
 
     /// Translates `box_rect` in device pixels.

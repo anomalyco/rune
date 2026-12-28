@@ -667,7 +667,7 @@ impl LayersScanPrivFxExt for crate::Renderer {
             let [rel, ret, rer, reb] = l.render_effect_reach.map(f32::ceil);
             // Retain off-viewport sources that can contribute through this or an ancestor's
             // filter. Clipping to the destination viewport before filtering loses those taps.
-            let e = l.edges;
+            let e = l.render_effect.and_then(|idx| core.pending_render_effects.get(idx)).and_then(LayerRenderEffectDraw::tight_tile_edges).unwrap_or(l.edges);
             let raw_vis = if l.planned == Planned::Hidden {
                 [0.0; 4]
             } else if l.free {

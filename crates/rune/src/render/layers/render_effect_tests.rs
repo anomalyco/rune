@@ -19,8 +19,16 @@ fn pixel_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
 }
 
-fn max_diff(a: &[u8], b: &[u8]) -> u8 {
-    a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
+fn max_diff(a: &[u8], b: &[u8], w: u32) -> (u8, u32, u32, [u8; 4], [u8; 4]) {
+    let mut best = (0u8, 0u32, 0u32, [0u8; 4], [0u8; 4]);
+    for (i, (pa, pb)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+        let d = (0..4).map(|k| pa[k].abs_diff(pb[k])).max().unwrap_or(0);
+        if d > best.0 {
+            let px = i as u32;
+            best = (d, px % w, px / w, [pa[0], pa[1], pa[2], pa[3]], [pb[0], pb[1], pb[2], pb[3]]);
+        }
+    }
+    best
 }
 
 fn render_el_rgba(
@@ -57,6 +65,7 @@ fn render_el_rgba(
         (w, h),
         Env::new(true, 1.0),
     );
+    rt.set_transparent(true);
     rt.set_srgb_blend(true);
     rt.frame(0.0);
     renderer.set_srgb_blend(true);
@@ -180,8 +189,8 @@ fn gpu_el_blur_mask_styles_conformance() {
         let chain = RenderEffectChain::new().then(RenderEffect::blur_mask_radius(style, radius));
         let gpu_px = render_el_rgba(&gpu, &mut renderer, &target, chain.clone(), [20.0, 20.0, 24.0, 24.0], Color::WHITE, 1.0);
         let cpu_px = chain.apply_rgba_premul_u8(&src, w, h, true);
-        let diff = max_diff(&gpu_px, &cpu_px);
-        assert!(diff <= 3, "{style:?}: GPU vs CPU max diff {diff} > 3");
+        let (diff, x, y, gp, cp) = max_diff(&gpu_px, &cpu_px, w);
+        assert!(diff <= 3, "{style:?}: GPU vs CPU max diff {diff} > 3 at ({x},{y}) gpu={gp:?} cpu={cp:?}");
         rendered.push(gpu_px);
     }
     let [normal, solid, outer, inner] = [&rendered[0], &rendered[1], &rendered[2], &rendered[3]];
@@ -290,8 +299,8 @@ fn gpu_el_render_effect_shadow_offset_color_clip_alpha_and_android_chain() {
         // Shift element-local clip_rect into full-canvas coordinates for the CPU reference.
         let cpu_chain = chain.with_clip_offset(bx[0], bx[1]);
         let cpu_px = cpu_chain.apply_rgba_premul_u8(&src, w, h, true);
-        let diff = max_diff(&gpu_px, &cpu_px);
-        assert!(diff <= *tol, "{name}: GPU vs CPU max diff {diff} > {tol}");
+        let (diff, x, y, gp, cp) = max_diff(&gpu_px, &cpu_px, w);
+        assert!(diff <= *tol, "{name}: GPU vs CPU max diff {diff} > {tol} at ({x},{y}) gpu={gp:?} cpu={cp:?}");
         if *name == "clip_to_layer" {
             // Strictly transparent outside [28..52, 28..52].
             assert_eq!(pixel_at(&gpu_px, w, 27, 40), [0, 0, 0, 0]);
@@ -325,6 +334,7 @@ fn gpu_el_render_effect_shadow_offset_color_clip_alpha_and_android_chain() {
         (96.0, 96.0),
         Env::new(true, 1.0),
     );
+    rt_multi.set_transparent(true);
     rt_multi.set_srgb_blend(true);
     rt_multi.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt_multi);
