@@ -231,7 +231,8 @@ pub(super) fn queue(
             )
         }
         Ak::ReplaceSelectedText => match &request.data {
-            Some(ActionData::Value(v)) if v.len() <= MAX_DELEGATED_TEXT_BYTES => (
+            Some(ActionData::Value(v) | ActionData::Edit(rune_a11y::TextEdit::Replace(v)))
+                if v.len() <= MAX_DELEGATED_TEXT_BYTES => (
                 DelegateTextPayload::ReplaceSelectedText(rune_core::zeroize::Zeroizing::new(
                     v.to_string(),
                 )),

@@ -510,6 +510,20 @@ fn register_edit_cold() {
 }
 
 #[inline]
+#[doc(hidden)] pub fn a11y_edit_op(
+    host: &mut SemanticHost<'_>,
+    app: &mut dyn AppDriver,
+    path: String,
+    op: crate::runtime::semantic::hooks::TextEditAct,
+    tx: &mut Tx,
+) -> bool {
+    let Some(h) = a11y::edit_a11y() else {
+        return false;
+    };
+    (h.a11y_edit_op)(host, app, path, op, tx)
+}
+
+#[inline]
 #[doc(hidden)] pub fn a11y_field_display_misspelled(
     view: SemanticView<'_>,
     i: usize,

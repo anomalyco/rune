@@ -71,6 +71,7 @@ pub use roles::ScrollHint;
 pub use roles::ScrollUnit;
 pub use roles::SortDirection;
 pub use roles::TextDirection;
+pub use roles::TextEdit;
 pub use roles::TextPosition;
 pub use roles::TextSelection;
 pub use roles::Toggled;

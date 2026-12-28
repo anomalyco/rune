@@ -535,3 +535,91 @@ fn application_role_maps_to_embedded_78_not_application_75() {
     assert_eq!(adapter.platform_root().role(), AtspiRole::Application);
     assert_eq!(AtspiRole::Application as u32, 75);
 }
+
+#[test]
+fn popup_menu_emits_showing_after_registration_and_before_defunct() {
+    let mut root = bounded(Role::Window, 0.0, 300.0);
+    root.set_children(vec![NodeId(1)]);
+    let field = bounded(Role::Button, 0.0, 40.0);
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![(NodeId(0), root), (NodeId(1), field)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+        kind: UpdateKind::Full,
+    });
+    log.lock().unwrap().clear();
+
+    // Open a menu containing a menu item, alongside a plain non-popup button.
+    let mut root_open = bounded(Role::Window, 0.0, 300.0);
+    root_open.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+    let plain_btn = bounded(Role::Button, 40.0, 80.0);
+    let mut menu = bounded(Role::Menu, 0.0, 100.0);
+    menu.set_label("Menu");
+    menu.set_children(vec![NodeId(4)]);
+    let mut item = bounded(Role::MenuItem, 0.0, 30.0);
+    item.set_label("Open");
+    adapter.update(update(vec![
+        (NodeId(0), root_open),
+        (NodeId(2), plain_btn),
+        (NodeId(3), menu),
+        (NodeId(4), item),
+    ]));
+
+    let showing_pos = |sigs: &[TestSignal], id: NodeId, want: bool| {
+        sigs.iter().position(|sig| {
+            matches!(
+                sig,
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(t),
+                    event: ObjectEvent::StateChanged(State::Showing, active),
+                }) if *t == id && *active == want
+            )
+        })
+    };
+    let reg_pos = |sigs: &[TestSignal], id: NodeId| {
+        sigs.iter().position(|sig| {
+            matches!(sig, TestSignal::RegisterInterfaces { id: t, .. } if *t == id)
+        })
+    };
+
+    {
+        let sigs = log.lock().unwrap();
+        let menu_reg = reg_pos(&sigs, NodeId(3)).expect("menu registered");
+        let item_reg = reg_pos(&sigs, NodeId(4)).expect("item registered");
+        let child_add = sigs
+            .iter()
+            .position(|sig| {
+                matches!(
+                    sig,
+                    TestSignal::Event(Event::Object {
+                        target: NodeIdOrRoot::Node(NodeId(0)),
+                        event: ObjectEvent::ChildAdded(_, NodeId(3)),
+                    })
+                )
+            })
+            .expect("menu ChildAdded");
+        let menu_show = showing_pos(&sigs, NodeId(3), true).expect("menu showing=1");
+        let item_show = showing_pos(&sigs, NodeId(4), true).expect("item showing=1");
+        assert!(menu_show > menu_reg && menu_show > item_reg && menu_show > child_add);
+        assert!(item_show > item_reg && item_show > child_add);
+        assert_eq!(showing_pos(&sigs, NodeId(2), true), None, "plain button must not emit showing");
+    }
+    log.lock().unwrap().clear();
+
+    // Close (remove) the menu and the plain button.
+    let mut root_closed = bounded(Role::Window, 0.0, 300.0);
+    root_closed.set_children(vec![NodeId(1)]);
+    adapter.update(update(vec![(NodeId(0), root_closed)]));
+
+    {
+        let sigs = log.lock().unwrap();
+        let menu_hide = showing_pos(&sigs, NodeId(3), false).expect("menu showing=0");
+        let menu_defunct = sigs.iter().position(|s| is_defunct(s, NodeId(3))).expect("menu defunct");
+        let item_hide = showing_pos(&sigs, NodeId(4), false).expect("item showing=0");
+        let item_defunct = sigs.iter().position(|s| is_defunct(s, NodeId(4))).expect("item defunct");
+        assert!(menu_hide < menu_defunct);
+        assert!(item_hide < item_defunct);
+        assert_eq!(showing_pos(&sigs, NodeId(2), false), None, "plain button must not emit showing=0");
+    }
+}

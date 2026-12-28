@@ -17,7 +17,7 @@ use crate::tree::{A11yTree, SharedA11yTree};
 use super::adapter::{AdapterState, EventSink, TreeAdapter};
 use super::bus::{Bus, RPC_TIMEOUT};
 use super::node::PlatformNode;
-use super::wire::{Event, InterfaceSet, WindowBounds};
+use super::wire::{Event, InterfaceSet, NodeIdOrRoot, ObjectEvent, Property, WindowBounds};
 
 const A11Y_BUS_DEST: &str = "org.a11y.Bus";
 const MAX_ADAPTER_BATCH: usize = 64;
@@ -135,6 +135,14 @@ impl AppContext {
             self.adapters.remove(index);
         }
     }
+
+    pub(crate) fn set_name(&mut self, name: &str) -> bool {
+        if self.name.as_deref() == Some(name) {
+            return false;
+        }
+        self.name = Some(name.to_owned());
+        true
+    }
 }
 
 pub(crate) enum Message {
@@ -181,6 +189,29 @@ fn app_name() -> Option<String> {
 
 pub(crate) fn get_or_init_app_context<'a>() -> &'a Arc<RwLock<AppContext>> {
     APP_CONTEXT.get_or_init(|| AppContext::new(app_name()))
+}
+
+/// Sets the application name reported on the AT-SPI2 root accessible
+/// (`/org/a11y/atspi/accessible/root`).
+///
+/// May be called before or after creating an [`Adapter`](super::Adapter). When the AT-SPI2 worker
+/// is already running and the name changes, an `accessible-name` `PropertyChange` signal is queued
+/// asynchronously without blocking the caller.
+pub fn set_application_name(name: &str) {
+    let app_context = get_or_init_app_context();
+    let changed = app_context
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_name(name);
+    if changed && let Some(tx) = MESSAGES.get() {
+        drop(tx.send(Message::EmitEvent {
+            adapter_id: 0,
+            event: Event::Object {
+                target: NodeIdOrRoot::Root,
+                event: ObjectEvent::PropertyChanged(Property::Name(name.to_owned())),
+            },
+        }));
+    }
 }
 
 pub(crate) fn get_or_init_messages() -> WakeSender<Message> {

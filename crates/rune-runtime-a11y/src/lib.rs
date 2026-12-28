@@ -180,6 +180,7 @@ mod a11y_bootstrap {
             a11y_edit_set_value: crate::a11y::actions::edit_set_value,
             a11y_edit_replace: crate::a11y::actions::edit_replace,
             a11y_edit_select: crate::a11y::actions::edit_select,
+            a11y_edit_op: crate::a11y::actions::edit_op,
             a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
             a11y_field_display_misspelled_in_bands:
                 crate::a11y::text::field_display_misspelled_in_bands,

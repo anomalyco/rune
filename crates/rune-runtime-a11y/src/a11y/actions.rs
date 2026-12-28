@@ -24,6 +24,8 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
 
 mod text_delegate;
+mod text_edit;
+#[doc(hidden)] pub use text_edit::edit_op;
 pub(crate) use text_delegate::{
     delegates_text_edit, emitted_text_hash as emitted_delegated_text_hash,
 };
@@ -283,6 +285,13 @@ const LINE: f64 = 40.0;
                 return if had_steps { Ok(()) } else { Err(SemanticActionRejection::Unsupported) };
             }
             host.queue_a11y(path.to_string(), A11yAct::Step(delta), queued_fence);
+        }
+        (Ak::ReplaceSelectedText, None) if has_access && matches!(request.data, Some(ActionData::Edit(_))) => {
+            let Some(ActionData::Edit(op)) = &request.data else {
+                return Err(SemanticActionRejection::Unsupported);
+            };
+            let secure = n.is_secure();
+            return text_edit::queue(host, &path, op, has_access, editable, secure, queued_fence);
         }
         (Ak::ReplaceSelectedText, None) if editable => match &request.data {
             Some(ActionData::Value(v)) => host.queue_a11y(path.to_string(), A11yAct::Replace(rune_core::zeroize::Zeroizing::new(v.to_string())), queued_fence),
@@ -556,6 +565,7 @@ fn queue_delegate_to(
         }
         A11yAct::SetValue(value) => crate::runtime::hooks::a11y_edit_set_value(host, app, path, value, tx),
         A11yAct::Replace(value) => crate::runtime::hooks::a11y_edit_replace(host, app, path, value, tx),
+        A11yAct::Edit(op) => crate::runtime::hooks::a11y_edit_op(host, app, path, *op, tx),
         A11yAct::Select(a, b) => crate::runtime::hooks::a11y_edit_select(host, app, path, a, b, tx),
         A11yAct::SelectText(sel) => {
             let SelectTextAct { anchor_path, anchor, focus_path, focus } = *sel;

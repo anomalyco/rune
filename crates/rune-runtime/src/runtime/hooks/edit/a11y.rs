@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use super::edit;
 use crate::el::{Flow, InputSpec, TextSpec, Tx};
 use crate::runtime::AppDriver;
-use crate::runtime::semantic::hooks::Line;
+use crate::runtime::semantic::hooks::{Line, TextEditAct};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 /// Accessibility dispatch sub-table registered alongside `EDIT_HOOK` before the primary slot is
@@ -35,6 +35,9 @@ pub struct EditA11yHooks {
     #[doc(hidden)]
     pub a11y_edit_select:
         fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, usize, usize, &mut Tx) -> bool,
+    #[doc(hidden)]
+    pub a11y_edit_op:
+        fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, TextEditAct, &mut Tx) -> bool,
     #[doc(hidden)]
     pub a11y_field_display_misspelled: fn(SemanticView<'_>, usize, &str) -> Vec<(usize, usize)>,
     #[doc(hidden)]
@@ -103,6 +106,7 @@ pub const DEFAULT_EDIT_A11Y: EditA11yHooks = EditA11yHooks {
     a11y_edit_set_value: |_, _, _, _, _| false,
     a11y_edit_replace: |_, _, _, _, _| false,
     a11y_edit_select: |_, _, _, _, _, _| false,
+    a11y_edit_op: |_, _, _, _, _| false,
     a11y_field_display_misspelled: |_, _, _| Vec::new(),
     a11y_field_display_misspelled_in_bands: |_, _, _, _| Vec::new(),
     a11y_split_lines_for_spelling: |_, lines, _, _| lines,

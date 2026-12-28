@@ -193,10 +193,6 @@ impl Interface for TextInterface {
     }
 }
 
-fn edit_unsupported() -> MethodError {
-    MethodError::not_supported("editing operation is not supported")
-}
-
 pub(crate) struct EditableTextInterface(PlatformNode);
 
 impl EditableTextInterface {
@@ -206,6 +202,47 @@ impl EditableTextInterface {
 
     fn map_err(&self) -> impl '_ + FnOnce(Error) -> MethodError {
         |error| map_node_error(&self.0, error)
+    }
+
+    pub(crate) fn dispatch(&self, member: &str, args: &mut Decoder<'_>) -> fdo::Result<EncodedBody> {
+        match member {
+            "SetTextContents" => {
+                let new_contents = args.read_str()?;
+                let ok = self.0.set_text_contents(new_contents).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "InsertText" => {
+                let position = args.read_i32()?;
+                let text = args.read_str()?;
+                let length = args.read_i32()?;
+                let ok = self.0.insert_text(position, text, length).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "CopyText" => {
+                let start_pos = args.read_i32()?;
+                let end_pos = args.read_i32()?;
+                self.0.copy_text(start_pos, end_pos).map_err(self.map_err())?;
+                Ok(EncodedBody::empty())
+            }
+            "CutText" => {
+                let start_pos = args.read_i32()?;
+                let end_pos = args.read_i32()?;
+                let ok = self.0.cut_text(start_pos, end_pos).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "DeleteText" => {
+                let start_pos = args.read_i32()?;
+                let end_pos = args.read_i32()?;
+                let ok = self.0.delete_text(start_pos, end_pos).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            "PasteText" => {
+                let position = args.read_i32()?;
+                let ok = self.0.paste_text(position).map_err(self.map_err())?;
+                Ok(EncodedBody::encode(&(ok,))?)
+            }
+            other => Err(MethodError::unknown_method(other)),
+        }
     }
 }
 
@@ -240,16 +277,6 @@ impl Interface for EditableTextInterface {
         member: &str,
         args: &mut Decoder<'_>,
     ) -> fdo::Result<EncodedBody> {
-        match member {
-            "SetTextContents" => {
-                let new_contents = args.read_str()?;
-                let ok = self.0.set_text_contents(new_contents).map_err(self.map_err())?;
-                Ok(EncodedBody::encode(&(ok,))?)
-            }
-            "InsertText" | "CopyText" | "CutText" | "DeleteText" | "PasteText" => {
-                Err(edit_unsupported())
-            }
-            other => Err(MethodError::unknown_method(other)),
-        }
+        self.dispatch(member, args)
     }
 }
