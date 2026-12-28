@@ -37,6 +37,9 @@ class RuneMediaSession private constructor(
     private var lastEffectiveSpeed = 0f
     private var lastUpdateElapsedMs = 0L
     private var lastActionsMask = 0
+    private var reservePrevious = false
+    private var reserveNext = false
+    private var customActionSpecs: List<RuneCustomActionSpec> = emptyList()
     private var customActions: List<PlaybackState.CustomAction> = emptyList()
 
     init {
@@ -146,7 +149,7 @@ class RuneMediaSession private constructor(
         synchronized(lock) {
             if (closed.get()) return
             val count = minOf(ids.size, labels.size, iconNames.size, iconResIds.size)
-            val resolved = ArrayList<PlaybackState.CustomAction>(count)
+            val resolved = ArrayList<RuneCustomActionSpec>(count)
             val resources = appContext.resources
             val pkg = appContext.packageName
             for (i in 0 until count) {
@@ -161,9 +164,10 @@ class RuneMediaSession private constructor(
                 if (resId == 0) continue
                 val unsignedId = ids[i].toLong() and 0xFFFF_FFFFL
                 val actionKey = "$CUSTOM_ACTION_PREFIX$unsignedId"
-                resolved.add(PlaybackState.CustomAction.Builder(actionKey, label, resId).build())
+                resolved.add(RuneCustomActionSpec(actionKey, label, resId))
             }
-            customActions = resolved
+            customActionSpecs = resolved
+            rebuildCustomActionsLocked()
             if (hasPlayback) {
                 publishPlaybackStateLocked()
             }
@@ -173,14 +177,31 @@ class RuneMediaSession private constructor(
     fun updateReservedSlots(reservePrevious: Boolean, reserveNext: Boolean) {
         synchronized(lock) {
             if (closed.get()) return
-            val extras = Bundle()
-            extras.putBoolean(EXTRA_RESERVE_PREVIOUS, reservePrevious)
-            extras.putBoolean(EXTRA_RESERVE_NEXT, reserveNext)
-            mediaSession.setExtras(extras)
+            this.reservePrevious = reservePrevious
+            this.reserveNext = reserveNext
+            mediaSession.setExtras(toBooleanBundle(reservedSlotExtras(reservePrevious, reserveNext)))
+            rebuildCustomActionsLocked()
             if (hasPlayback) {
                 publishPlaybackStateLocked()
             }
         }
+    }
+
+    private fun rebuildCustomActionsLocked() {
+        val published = attachReservedSlotExtras(customActionSpecs, reservePrevious, reserveNext)
+        if (published.isEmpty()) {
+            customActions = emptyList()
+            return
+        }
+        val built = ArrayList<PlaybackState.CustomAction>(published.size)
+        for (item in published) {
+            built.add(
+                PlaybackState.CustomAction.Builder(item.actionKey, item.label, item.iconResId)
+                    .setExtras(toBooleanBundle(item.extras))
+                    .build(),
+            )
+        }
+        customActions = built
     }
 
     private fun publishPlaybackStateLocked() {
@@ -222,10 +243,6 @@ class RuneMediaSession private constructor(
         private const val CMD_SKIP_BACKWARD = 8
         private const val CMD_CUSTOM = 9
         private const val CUSTOM_ACTION_PREFIX = "dev.rune.action."
-        private const val EXTRA_RESERVE_PREVIOUS =
-            "android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_PREVIOUS"
-        private const val EXTRA_RESERVE_NEXT =
-            "android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_NEXT"
 
         private const val BIT_PLAY = 1 shl 0
         private const val BIT_PAUSE = 1 shl 1
@@ -246,6 +263,14 @@ class RuneMediaSession private constructor(
         fun open(context: Context, tag: String, callbackHandle: Long): RuneMediaSession {
             val safeTag = tag.ifEmpty { "rune" }
             return RuneMediaSession(context, safeTag, callbackHandle)
+        }
+
+        private fun toBooleanBundle(entries: Map<String, Boolean>): Bundle {
+            val bundle = Bundle(entries.size)
+            for ((key, value) in entries) {
+                bundle.putBoolean(key, value)
+            }
+            return bundle
         }
 
         private fun mapActions(mask: Int): Long {
