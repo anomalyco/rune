@@ -719,3 +719,180 @@ fn focusing_element_taller_than_viewport_keeps_nearest_edge_in_view() {
     let (offset, top) = run(20.0, 1400.0, via_tx);
     assert!((offset - 1220.0).abs() < 0.5 && (top + 1500.0 - 300.0).abs() < 0.5, "end in view: top={top} offset={offset}");
 }
+
+#[test]
+fn tx_focus_when_shown_and_reveal_waits_and_reveals_on_mount() {
+    #[derive(Default)]
+    struct State {
+        tick: u32,
+        show_late: bool,
+        show_scoped: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut vp = col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .scroll_margin(10.0)
+            .child(col().key("row-a").child(button("cell", 30.0)))
+            .children((0..8).map(|i| button(format!("r{i}"), 30.0)));
+        if s.show_late {
+            vp = vp.child(button("late", 30.0).focus_ring(2.0, 2.0, Color::WHITE));
+        }
+        if s.show_scoped {
+            vp = vp.child(col().key("row-b").child(button("cell", 30.0)));
+        }
+        let _ = s.tick;
+        vp
+    }
+
+    // Waits across multiple commits, then focuses and reveals on the frame the element mounts.
+    let mut rt = Runtime::new(State::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_when_shown_and_reveal("late", false));
+    rt.frame(0.0);
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+
+    rt.update(|s, _| s.show_late = true);
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "late");
+    assert_inside_y("late", rect, rect_of(&rt, "vp"), 0.0);
+
+    // Already-shown element focuses and reveals immediately, matching Tx::focus_and_reveal.
+    rt.update(|_, tx| tx.focus_when_shown_and_reveal("r0", true));
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "r0");
+    assert_inside_y("r0", rect, rect_of(&rt, "vp"), 10.0);
+
+    // Scoped variant waits for the matching ancestor scope instead of hitting an earlier sibling.
+    rt.update(|_, tx| tx.focus_when_shown_in_and_reveal("row-b", "cell", true));
+    rt.frame(0.0);
+    assert_eq!(focused_of(&rt).0, "r0");
+    rt.update(|s, _| s.show_scoped = true);
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "cell");
+    assert_inside_y("row-b/cell", rect, rect_of(&rt, "vp"), 0.0);
+    assert!(rt.scroll_offset_f64("vp").unwrap().1 > 150.0);
+
+    // Plain Tx::focus_when_shown keeps its non-scrolling behavior.
+    let mut plain = Runtime::new(State::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    plain.frame(0.0);
+    plain.update(|_, tx| tx.focus_when_shown("late", false));
+    plain.frame(0.0);
+    plain.update(|s, _| s.show_late = true);
+    plain.frame(0.0);
+    assert_eq!(focused_of(&plain).0, "late");
+    assert_eq!(plain.scroll_offset_f64("vp").unwrap().1, 0.0);
+}
+
+#[test]
+fn tx_focus_when_shown_and_reveal_dropped_requests_do_not_scroll() {
+    fn view(show_late: &bool, _: &mut Cx<bool>) -> El {
+        let vp = col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .children((0..8).map(|i| button(format!("r{i}"), 30.0)));
+        if *show_late { vp.child(button("late", 30.0)) } else { vp }
+    }
+
+    let check_dropped = |label: &str, cancel: fn(&mut Runtime<bool>)| {
+        let mut rt = Runtime::new(false, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus_when_shown_and_reveal("late", true));
+        rt.frame(0.0);
+        cancel(&mut rt);
+        rt.frame(0.0);
+        rt.update(|show, _| *show = true);
+        rt.frame(0.0);
+        let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+        assert_ne!(focused.as_deref(), Some("late"), "{label}: dropped request should not focus");
+        assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0, "{label}: dropped request should not scroll");
+    };
+
+    check_dropped("key", |rt| rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() }));
+    check_dropped("pointer", |rt| {
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+    });
+    check_dropped("other focus", |rt| rt.update(|_, tx| tx.focus("r0", false)));
+}
+
+#[test]
+fn tx_focus_when_shown_and_reveal_respects_popover_and_caret_reveal() {
+    fn pop_view(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut doc = col()
+            .key("doc")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .child(el().size(200.0, 60.0))
+            .child(button("trigger", 30.0));
+        if *open {
+            let pop_list = col()
+                .key("pop_list")
+                .size(150.0, 60.0)
+                .scroll(SCROLL)
+                .children((0..6).map(|i| button(format!("p{i}"), 30.0).no_focus_ring()));
+            doc = doc.child(
+                col()
+                    .key("pop")
+                    .anchored("trigger", Side::Bottom, Align::Start, 4.0)
+                    .child(pop_list),
+            );
+        }
+        col().size(200.0, 300.0).child(doc.child(el().size(200.0, 300.0)))
+    }
+
+    let mut prt = Runtime::new(false, pop_view, (200.0, 300.0), Env::new(true, 1.0));
+    prt.frame(0.0);
+    prt.update(|_, tx| tx.focus_when_shown_and_reveal("p5", true));
+    prt.frame(0.0);
+    prt.update(|open, _| *open = true);
+    prt.frame(0.0);
+    let (key, rect) = focused_of(&prt);
+    assert_eq!(key, "p5");
+    assert_eq!(prt.scroll_offset_f64("doc").unwrap().1, 0.0);
+    assert_inside_y("p5", rect, rect_of(&prt, "pop_list"), 0.0);
+
+    struct CaretState {
+        show: bool,
+        edit: TextEdit,
+    }
+    fn caret_view(s: &CaretState, cx: &mut Cx<CaretState>) -> El {
+        cx.reduced_motion(true);
+        let vp = col().key("vp").size(300.0, 160.0).scroll(SCROLL);
+        if s.show {
+            vp.child(
+                text_input(&s.edit, TextStyle::new(13.0, 400.0).lh(20.0))
+                    .key("field")
+                    .label("Notes")
+                    .w_full()
+                    .on_edit(|s: &mut CaretState| &mut s.edit)
+                    .reveal_caret_on_focus(true),
+            )
+        } else {
+            vp
+        }
+    }
+
+    let text = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    let mut crt = Runtime::new(
+        CaretState { show: false, edit: TextEdit::new(text) },
+        caret_view,
+        (300.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    crt.frame(0.0);
+    crt.update(|_, tx| tx.focus_when_shown_and_reveal("field", true));
+    crt.frame(1.0 / 120.0);
+    crt.update(|s, _| s.show = true);
+    crt.frame(1.0 / 120.0);
+    assert_eq!(focused_of(&crt).0, "field");
+    assert!(crt.scroll_offset_f64("vp").unwrap().1 > 500.0);
+}

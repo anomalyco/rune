@@ -195,7 +195,7 @@ impl RuntimeCore {
         }
         // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
-        let owed = self.kbd.focus_owed.take().map(|(scope, key, ring)| (scope, key, ring, crate::el::FocusAsk::WhenShown));
+        let owed = self.kbd.focus_owed.take().map(|(scope, key, ring, reveal)| (scope, key, ring, if reveal { crate::el::FocusAsk::WhenShownReveal } else { crate::el::FocusAsk::WhenShown }));
         let request = self.kbd.focus_request.take();
         let had_explicit_request = request.is_some();
         if had_explicit_request { self.kbd.pending_virtual_focus = None; }
@@ -209,8 +209,8 @@ impl RuntimeCore {
         if blurred { self.kbd.focus_before_commit = None; }
         let waits = asked
             .as_ref()
-            .filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown)
-            .map(|(scope, key, ring, _)| (scope.clone(), key.clone(), *ring));
+            .filter(|(.., ask)| matches!(ask, crate::el::FocusAsk::WhenShown | crate::el::FocusAsk::WhenShownReveal))
+            .map(|(scope, key, ring, ask)| (scope.clone(), key.clone(), *ring, *ask == crate::el::FocusAsk::WhenShownReveal));
         let has_old_inputs = !summary_ready || has_old_exiting || !self.commit.prev_summary_inputs().is_empty();
         if has_old_inputs {
             let old_view = self.tree.old_tree_view(&old_scratch, undo);
@@ -288,7 +288,7 @@ impl RuntimeCore {
                 .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
                     let sel = match ask {
                         crate::el::FocusAsk::Focus | crate::el::FocusAsk::FocusReveal | crate::el::FocusAsk::FocusPath
-                        | crate::el::FocusAsk::WhenShown | crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => true,
+                        | crate::el::FocusAsk::WhenShown | crate::el::FocusAsk::WhenShownReveal | crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => true,
                         crate::el::FocusAsk::Return => *ring || kbd_active,
                     };
                     (p.clone(), sel)
@@ -370,7 +370,7 @@ impl RuntimeCore {
             if cb.is_some() || space_cb.is_some() || link_cb.is_some() {
                 changed |= self.finish_focus_callbacks(app, [cb, space_cb, link_cb]);
             }
-            if moved && let Some((path, _, _, crate::el::FocusAsk::FocusReveal)) = explicit {
+            if moved && let Some((path, _, _, crate::el::FocusAsk::FocusReveal | crate::el::FocusAsk::WhenShownReveal)) = explicit {
                 self.frame.pending.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.clone()));
             }
         }

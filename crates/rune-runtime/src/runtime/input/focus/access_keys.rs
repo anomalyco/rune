@@ -210,7 +210,7 @@ impl RuntimeCore {
             Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => {
                 None
             }
-            None => self.kbd.focus_owed.as_ref().map(|(_, key, _)| key.clone()),
+            None => self.kbd.focus_owed.as_ref().map(|(_, key, _, _)| key.clone()),
         };
         FocusTargetKeysGuard(FOCUS_TARGET_KEYS.with(|cell| cell.replace((focused, requested))))
     }

@@ -255,7 +255,7 @@ impl RuntimeCore {
                 action,
                 Action::Key { stage: false, .. }
                     | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _)
-                    | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)
+                    | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..) | Action::FocusControl(_)
             ) {
                 self.kbd.focus_owed = None;
                 self.kbd.pending_virtual_focus = None;
