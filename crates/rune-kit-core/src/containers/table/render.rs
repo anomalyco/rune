@@ -577,6 +577,24 @@ impl<S: 'static> Table<S> {
         self
     }
 
+    /// Enables opt-in per-row memoization so mounted body rows whose version and table inputs are
+    /// unchanged are kept across commits instead of rebuilding their cells and handlers.
+    ///
+    /// The table combines the value returned by `f(state, i)` with the table's key, row id, row
+    /// index (covering `aria-rowindex`, zebra parity, and press-handler indices), selection,
+    /// multi-select cursor outline, sort, mounted column order/widths/window/frozen pins, resolved
+    /// row height, tree nesting, and row-facing theme/style tokens. Include any other data read by
+    /// [`Self::cell`] or [`Self::row`]—and any mutable captures held by [`Self::on_select`],
+    /// [`Self::on_open`], or [`Self::on_toggle`]—in the returned version.
+    ///
+    /// Unlike [`Self::version`] (which skips rescanning row keys across the whole table),
+    /// `row_version` runs only for currently mounted rows and skips rebuilding unchanged rows.
+    /// Pair both on large tables for minimal commit work.
+    pub fn row_version<V: Hash>(mut self, f: impl Fn(&S, usize) -> V + 'static) -> Self {
+        self.handlers.row_version = Some(Rc::new(move |s, i| rune::memo::digest(&f(s, i))));
+        self
+    }
+
     /// Forwards a version hash to [`El::virtual_row_heights_version`] so steady frames skip the
     /// `0..count` height scan when `version` (along with row count, keys, scale, cross-axis size,
     /// and any tracked reads inside the callback) is unchanged. Bump `version` whenever any
