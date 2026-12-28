@@ -292,6 +292,10 @@ impl ActivationTokens {
     /// The `setup` waker fired.
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub woken: bool,
+    /// A poll-only wake fired (for example, a child popup event on a layer-shell overlay); runs
+    /// `poll` without invalidating or redrawing the overlay unless `poll` changes visible state.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    pub poll: bool,
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -309,7 +313,7 @@ impl Requests {
             || self.suspend_during_file_dialog.is_some()
             || self.outside.is_some() || self.wayland_layer.is_some()
             || self.exclusive_zone.is_some() || self.span_edge.is_some()
-            || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken
+            || self.span_insets.is_some() || !self.tokens.is_empty() || self.woken || self.poll
     }
 }
 

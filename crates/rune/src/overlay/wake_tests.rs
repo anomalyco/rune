@@ -399,3 +399,86 @@ fn overlay_setup_runs_once_with_a_waker_that_redraws_the_overlay() {
     assert!(take(&mut overlay).0.woken);
     assert!(loop_wakes.load(Ordering::SeqCst) >= 2);
 }
+
+#[test]
+fn overlay_poll_wake_polls_without_drawing_and_coalesces() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicUsize;
+
+    struct State {
+        polls: u32,
+        builds: Cell<u32>,
+        report_change: bool,
+        arm_timer: bool,
+    }
+    fn init() -> State {
+        State { polls: 0, builds: Cell::new(0), report_change: false, arm_timer: false }
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        crate::el().size(40.0, 20.0)
+    }
+    fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+        s.polls += 1;
+        if std::mem::take(&mut s.arm_timer) {
+            tx.wake_after(Duration::from_millis(250));
+        }
+        std::mem::take(&mut s.report_change)
+    }
+
+    let app = AppSpec::new("poll wake", (40.0, 20.0), init, view);
+    let spec = OverlaySpec::new("poll wake", app.size, view).options(Default::default()).poll(poll);
+    let (mut overlay, handle) = Overlay::new(spec, init(), &app);
+    let loop_wakes = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&loop_wakes);
+    *overlay.shared.core.wake.lock().unwrap() = Some(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.wall_start = None;
+    let start = crate::time::now();
+    present(&mut overlay, start);
+    let builds = overlay.rt.state.builds.get();
+    let commits = overlay.rt.stats.commits;
+    let polls = overlay.rt.state.polls;
+
+    // Repeated poll wakes before the loop drains coalesce into one loop wake and never set `woken`.
+    handle.shared.core.wake_poll();
+    handle.shared.core.wake_poll();
+    assert_eq!(loop_wakes.load(Ordering::SeqCst), 1);
+    let req = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
+    assert!(req.poll && !req.woken && req.has_pending());
+
+    // Resting shown overlay: polls immediately, schedules `wake_after`, and does not dirty/rebuild.
+    overlay.rt.state.arm_timer = true;
+    overlay.apply_wake(req.woken, Vec::new());
+    overlay.apply_poll_wake();
+    assert_eq!(overlay.rt.state.polls, polls + 1);
+    assert!(!overlay.dirty, "poll returning false must not mark the overlay dirty");
+    assert!(!overlay.rt.needs_commit(), "poll returning false must not invalidate the overlay");
+    assert_eq!(overlay.rt.state.builds.get(), builds, "overlay view must not rebuild");
+    assert_eq!(overlay.rt.stats.commits, commits, "overlay must not commit a frame");
+    assert_eq!(overlay.rt.wake_deadline(), Some(overlay.rt.clock() + 0.25));
+
+    // Awaiting the overlay's own Wayland layer-shell frame callback: still polls immediately
+    // without dirtying the overlay for a follow-up redraw.
+    overlay.layer_frame_pending = true;
+    overlay.apply_poll_wake();
+    assert_eq!(overlay.rt.state.polls, polls + 2);
+    assert!(!overlay.dirty);
+    assert_eq!(overlay.rt.state.builds.get(), builds);
+    overlay.layer_frame_pending = false;
+
+    // When `poll` reports a visible change, the overlay is marked dirty to draw normally.
+    overlay.rt.state.report_change = true;
+    overlay.apply_poll_wake();
+    assert_eq!(overlay.rt.state.polls, polls + 3);
+    assert!(overlay.dirty && overlay.rt.needs_commit());
+
+    // Closed overlays ignore further poll wakes.
+    handle.close();
+    let after_close = loop_wakes.load(Ordering::SeqCst);
+    handle.shared.core.wake_poll();
+    assert_eq!(loop_wakes.load(Ordering::SeqCst), after_close);
+}

@@ -1,0 +1,1 @@
+- Popups: kept smooth mouse-wheel notch gliding enabled by default, applied native trackpad momentum defaults (with quiescent logical-clock tracking for fling velocity) on popup child runtimes, and routed Wayland layer-shell popup wakes through a coalesced poll-only overlay wake so animating popups poll at full rate without redrawing the parent overlay (#13290).

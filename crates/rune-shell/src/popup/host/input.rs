@@ -480,6 +480,14 @@ impl PopupHost {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn content_core_mut(
+        &mut self,
+        id: PopupId,
+    ) -> Option<&mut crate::runtime::RuntimeCore> {
+        Some(self.entries.get_mut(&id)?.content.as_deref_mut()?.core_mut())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn content_has_action_queue(&self) -> bool {
         self.actions.is_some()
     }

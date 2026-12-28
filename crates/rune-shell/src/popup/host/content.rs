@@ -44,6 +44,7 @@ use super::{PendingFrameWait, PopupHost, PresentOutcome};
     last_srgb: bool,
     dirty: ContentDirty,
     motion: PopupMotionState,
+    last_clock: Option<Instant>,
     autofocus_applied: bool,
 }
 
@@ -102,6 +103,7 @@ impl PopupContent {
             last_srgb: srgb_blend,
             dirty: ContentDirty::NeedsRebuild,
             motion: PopupMotionState::Idle,
+            last_clock: None,
             autofocus_applied: false,
         }
     }
@@ -249,6 +251,7 @@ impl PopupContent {
         let _ = self.apply_initial_autofocus();
         self.motion
             .record_after_frame(now, self.inner.animating(), self.inner.next_wake());
+        self.last_clock = Some(now);
         let paint_changed = self.inner.paint_count() != before
             || self.inner.core_mut().images.pages.iter().any(|p| p.dirty.is_some());
         self.last_rect = Some(rect);
@@ -305,10 +308,37 @@ impl PopupContent {
         if stepped {
             self.motion
                 .record_after_frame(now, self.inner.animating(), self.inner.next_wake());
+            self.last_clock = Some(now);
         }
         self.last_rect = Some(rect);
         self.last_scale = scale;
         self.dirty = ContentDirty::Clean;
+    }
+
+    /// Advances the child runtime's logical clock to `now` while quiescent (`Idle` or `Waiting`)
+    /// so gesture velocity trackers (such as phased trackpad flings) measure real elapsed time
+    /// between input events without jumping freshly started animations across idle time.
+    #[doc(hidden)] pub fn sync_idle_clock(&mut self, now: Instant) {
+        match &mut self.motion {
+            PopupMotionState::Idle => {
+                if let Some(prev) = self.last_clock {
+                    let dt = now.saturating_duration_since(prev).as_secs_f64();
+                    if dt.is_finite() && dt > 0.0 {
+                        self.inner.core_mut().clock += dt;
+                    }
+                }
+                self.last_clock = Some(now);
+            }
+            PopupMotionState::Waiting { last, .. } => {
+                let dt = now.saturating_duration_since(*last).as_secs_f64();
+                if dt.is_finite() && dt > 0.0 {
+                    self.inner.core_mut().clock += dt;
+                    *last = now;
+                }
+                self.last_clock = Some(now);
+            }
+            PopupMotionState::Running { .. } => {}
+        }
     }
 
     #[doc(hidden)] pub fn window_focus(&mut self, focused: bool) {

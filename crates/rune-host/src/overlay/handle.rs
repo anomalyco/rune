@@ -62,6 +62,22 @@ impl SharedCore {
         }
     }
 
+    /// Wakes the overlay to run its `poll` callback without invalidating or redrawing its view
+    /// unless `poll` itself reports a change. Repeated calls before the loop drains coalesce.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[doc(hidden)] pub fn wake_poll(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let first = !std::mem::replace(
+            &mut self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).poll,
+            true,
+        );
+        if first {
+            self.wake();
+        }
+    }
+
     #[doc(hidden)] pub fn request(&self, f: impl FnOnce(&mut Requests)) {
         if self.is_closed() {
             return;

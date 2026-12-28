@@ -384,6 +384,10 @@ impl<T: 'static> Overlay<T> {
             .apply_wake_drained(&mut app, woken, queued, updated));
     }
 
+    pub(in crate::overlay) fn apply_poll_wake(&mut self) {
+        with_app!(self, |core, app| core.apply_poll_wake(&mut app));
+    }
+
     pub(in crate::overlay) fn step_frame(&mut self, at: Instant, prewarm: bool) -> (bool, f64) {
         with_app!(self, |core, app| frame::step(
             &mut app,

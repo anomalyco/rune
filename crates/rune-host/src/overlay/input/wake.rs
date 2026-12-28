@@ -215,6 +215,55 @@ impl OverlayCore {
         }
     }
 
+    /// Runs a poll-only wake (such as a child Wayland popup event on a layer-shell overlay)
+    /// without invalidating or redrawing the overlay unless `poll` itself changes visible state,
+    /// and without waiting for an in-flight overlay `wl_surface.frame` callback.
+    #[doc(hidden)] pub fn apply_poll_wake(&mut self, app: &mut dyn OverlayApp) {
+        if self.closed || self.dialog_suspend.is_suspended() {
+            return;
+        }
+        let now = crate::time::now();
+        if !self.frameless() && !self.backing_off(now) && (!self.idle || self.dirty) {
+            // A drawn frame is already queued or animating on this overlay and will run `poll`.
+            return;
+        }
+        let (stale, needs_input) = app.driver(|rt, drv| {
+            let stale = rt.poll_alone(drv);
+            if rt.has_pending_input() || rt.drag_ends_pending() {
+                let polled = rt.clock;
+                rt.frame.set_follow_up_poll(polled);
+                return (stale, true);
+            }
+            rt.frame.schedule_pending_wakes_from(rt.clock);
+            (stale, false)
+        });
+        let _ = app.rt_mut().take_hold_frame();
+        let closed = self.take_shell_close(app);
+        self.take_window_requests(app.rt_mut());
+        self.clipboard.flush_core(app.rt_mut());
+        if closed {
+            return;
+        }
+        self.begin_drag_out(app.rt_mut());
+        self.open_popup(app);
+        let dialog_answered = self.open_file_dialog(app);
+        if needs_input && self.frameless() {
+            self.commit_at(app, now);
+            return;
+        }
+        if stale
+            || needs_input
+            || dialog_answered
+            || app.rt().needs_commit()
+            || app.rt().has_pending_input()
+        {
+            self.dirty = true;
+            if !self.presence.drawing() && self.retained() && app.rt().needs_commit() {
+                self.hidden_pace.changed(now);
+            }
+        }
+    }
+
     /// Wayland layer-shell: true while a presented frame's `wl_surface.frame` callback is
     /// outstanding and the GPU device is still live, so the overlay must not acquire or present
     /// again until the compositor answers.
