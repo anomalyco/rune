@@ -23,21 +23,9 @@ use crate::types;
 
 /// D3D12 Tier 1-3 baseline ceiling for shader-visible sampler heaps (`2048` unique samplers).
 pub const SAMPLER_HEAP_CAPACITY: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
-/// Maximum shader-visible CBV/SRV/UAV heap capacity (`65_536` descriptors, 2 MiB at 32 B/slot).
-/// `Dx12Adapter::request_device` sizes each heap from `required_limits.max_non_sampler_bindings`
-/// clamped to `1..=GENERAL_HEAP_CAPACITY` (so callers requesting `32_768` allocate a 1 MiB heap).
-/// Note: each bind group with one or more samplers also consumes `+1` hidden SRV slot for its
-/// `SamplerIndexBuffer` indirection table.
-pub const GENERAL_HEAP_CAPACITY: u32 = 65_536;
-
-/// Returns DX12 limits with `max_non_sampler_bindings` clamped to `1..=GENERAL_HEAP_CAPACITY`
-/// (each bind group containing samplers also consumes `+1` hidden `SamplerIndexBuffer` SRV slot).
-pub(crate) fn device_limits(requested_non_sampler_bindings: u32) -> types::Limits {
-    types::Limits {
-        max_non_sampler_bindings: requested_non_sampler_bindings.clamp(1, GENERAL_HEAP_CAPACITY),
-        ..types::Limits::default()
-    }
-}
+pub use super::limits::GENERAL_HEAP_CAPACITY;
+#[cfg(test)]
+pub(crate) use super::limits::device_limits;
 const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
 
 /// A single CPU descriptor handle allocated from a [`CpuPool`], carrying its owning chunk index.

@@ -141,9 +141,10 @@ impl Dx12Texture {
         allocator: &Arc<Dx12MemoryAllocator>,
         heaps: &Arc<DescriptorHeaps>,
         sync: &Arc<Dx12SyncState>,
+        limits: &types::Limits,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Self, Dx12Error> {
-        super::validate::validate_texture_desc(desc)?;
+        super::validate::validate_texture_desc(desc, limits)?;
         let is_depth = desc.format.has_depth_aspect() || desc.format.has_stencil_aspect();
         let needs_typeless = !desc.view_formats.is_empty()
             || (is_depth && desc.usage.contains(types::TextureUsages::TEXTURE_BINDING));

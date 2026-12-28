@@ -46,13 +46,14 @@ fn is_aspect_specific_format(
     )
 }
 
-/// Validates a DX12 [`types::TextureDescriptor`] before allocating a `D3D12_RESOURCE_DESC`.
+/// Validates a DX12 [`types::TextureDescriptor`] against `limits` before allocating a
+/// `D3D12_RESOURCE_DESC`.
 pub(super) fn validate_texture_desc(
     desc: &types::TextureDescriptor<types::Label<'_>, &[TextureFormat]>,
+    limits: &types::Limits,
 ) -> Result<(), Dx12Error> {
-    if desc.size.width == 0 || desc.size.height == 0 || desc.size.depth_or_array_layers == 0 {
-        return Err(Dx12Error::InvalidArgument("texture dimensions must be non-zero".into()));
-    }
+    crate::dx12::limits::validate_texture_extent(desc.dimension, desc.size, limits)
+        .map_err(Dx12Error::InvalidArgument)?;
     if desc.mip_level_count == 0 {
         return Err(Dx12Error::InvalidArgument("texture mip_level_count must be non-zero".into()));
     }
@@ -71,9 +72,6 @@ pub(super) fn validate_texture_desc(
     }
     let is_depth = desc.format.has_depth_aspect() || desc.format.has_stencil_aspect();
     if desc.dimension == TextureDimension::D1 {
-        if desc.size.height != 1 {
-            return Err(Dx12Error::InvalidArgument("D1 texture requires height == 1".into()));
-        }
         if is_depth || desc.format.is_compressed() {
             return Err(Dx12Error::InvalidArgument(format!(
                 "D1 texture does not support format {:?}",
@@ -211,49 +209,56 @@ mod tests {
 
     #[test]
     fn rejects_invalid_texture_descriptors() {
+        let limits = crate::dx12::limits::adapter_limits();
         let mut d = base_desc(TextureFormat::Rgba8Unorm, TextureUsages::TEXTURE_BINDING, &[]);
-        assert!(validate_texture_desc(&d).is_ok());
+        assert!(validate_texture_desc(&d, &limits).is_ok());
 
         d.mip_level_count = 0;
-        assert!(validate_texture_desc(&d).is_err());
+        assert!(validate_texture_desc(&d, &limits).is_err());
         d.mip_level_count = 6; // max_mips for 16x16 is 5
-        assert!(validate_texture_desc(&d).is_err());
+        assert!(validate_texture_desc(&d, &limits).is_err());
         d.mip_level_count = 5;
-        assert!(validate_texture_desc(&d).is_ok());
+        assert!(validate_texture_desc(&d, &limits).is_ok());
 
         d.mip_level_count = 1;
         d.sample_count = 0;
-        assert!(validate_texture_desc(&d).is_err());
+        assert!(validate_texture_desc(&d, &limits).is_err());
         d.sample_count = 3;
-        assert!(validate_texture_desc(&d).is_err());
+        assert!(validate_texture_desc(&d, &limits).is_err());
         d.sample_count = 4;
         d.mip_level_count = 2;
-        assert!(validate_texture_desc(&d).is_err());
+        assert!(validate_texture_desc(&d, &limits).is_err());
         d.mip_level_count = 1;
         d.usage = TextureUsages::STORAGE_BINDING;
-        assert!(validate_texture_desc(&d).is_err());
+        assert!(validate_texture_desc(&d, &limits).is_err());
 
         let bad_vf = base_desc(
             TextureFormat::Rgba8Unorm,
             TextureUsages::TEXTURE_BINDING,
             &[TextureFormat::Depth32Float],
         );
-        assert!(validate_texture_desc(&bad_vf).is_err());
+        assert!(validate_texture_desc(&bad_vf, &limits).is_err());
 
         let ok_vf = base_desc(
             TextureFormat::Rgba8Unorm,
             TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
             &[TextureFormat::Rgba8UnormSrgb],
         );
-        assert!(validate_texture_desc(&ok_vf).is_ok());
+        assert!(validate_texture_desc(&ok_vf, &limits).is_ok());
 
         let srgb_storage = base_desc(TextureFormat::Rgba8UnormSrgb, TextureUsages::STORAGE_BINDING, &[]);
-        assert!(validate_texture_desc(&srgb_storage).is_err());
+        assert!(validate_texture_desc(&srgb_storage, &limits).is_err());
 
         let mut d1 = base_desc(TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT, &[]);
         d1.dimension = TextureDimension::D1;
         d1.size.height = 1;
-        assert!(validate_texture_desc(&d1).is_err());
+        assert!(validate_texture_desc(&d1, &limits).is_err());
+
+        let mut max_2d = base_desc(TextureFormat::Rgba8Unorm, TextureUsages::TEXTURE_BINDING, &[]);
+        max_2d.size = Extent3d { width: 16_384, height: 16, depth_or_array_layers: 1 };
+        assert!(validate_texture_desc(&max_2d, &limits).is_ok());
+        max_2d.size.width = 16_385;
+        assert!(validate_texture_desc(&max_2d, &limits).is_err());
     }
 
     #[test]

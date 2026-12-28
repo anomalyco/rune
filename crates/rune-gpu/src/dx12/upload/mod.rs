@@ -472,7 +472,7 @@ pub(crate) fn plan_buffer_texture_copy(
     buf_size: u64,
     layout: types::TexelCopyBufferLayout,
 ) -> Result<BufferTextureCopyPlan, Dx12Error> {
-    const D3D12_MAX_TEXTURE3D_DIM: u32 = 2048;
+    let d3d12_max_texture3d_dim = crate::dx12::limits::D3D12_MAX_TEXTURE_DIMENSION_3D;
     let (bw, bh) = block_dim;
     let width_blocks = size.width / bw;
     let height_blocks = size.height / bh;
@@ -543,7 +543,7 @@ pub(crate) fn plan_buffer_texture_copy(
         ));
     } else {
         let padded_height =
-            rows_per_image.checked_mul(bh).filter(|&h| h <= D3D12_MAX_TEXTURE3D_DIM);
+            rows_per_image.checked_mul(bh).filter(|&h| h <= d3d12_max_texture3d_dim);
         let full_end = u64::from(size.depth_or_array_layers)
             .checked_mul(u64::from(rows_per_image))
             .and_then(|rows| rows.checked_sub(1))

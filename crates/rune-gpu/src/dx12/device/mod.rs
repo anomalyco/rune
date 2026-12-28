@@ -238,7 +238,7 @@ impl Dx12Device {
         &self,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Dx12Texture, Dx12Error> {
-        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, &self.sync, desc)
+        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, &self.sync, &self.limits, desc)
     }
 
     pub fn create_sampler(

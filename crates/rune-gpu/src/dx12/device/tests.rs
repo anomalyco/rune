@@ -207,15 +207,25 @@ fn general_heap_capacity_and_device_limits_clamp_requested_views() {
         })
         .expect("select WARP adapter");
     assert_eq!(adapter.limits().max_non_sampler_bindings, GENERAL_HEAP_CAPACITY);
+    assert_eq!(adapter.limits().max_texture_dimension_1d, 16_384);
+    assert_eq!(adapter.limits().max_texture_dimension_2d, 16_384);
+    assert_eq!(adapter.limits().max_texture_dimension_3d, 2_048);
+    assert_eq!(adapter.limits().max_texture_array_layers, 2_048);
 
     let (device, _queue) = adapter
         .request_device(&DeviceDescriptor {
             label: Some("dx12_general_heap_32k"),
-            required_limits: Limits { max_non_sampler_bindings: 32_768, ..Limits::default() },
+            required_limits: Limits {
+                max_non_sampler_bindings: 32_768,
+                max_texture_dimension_2d: 16_384,
+                ..Limits::default()
+            },
             ..Default::default()
         })
         .expect("create WARP D3D12 device");
     assert_eq!(device.limits().max_non_sampler_bindings, 32_768);
+    assert_eq!(device.limits().max_texture_dimension_2d, 16_384);
+    assert_eq!(device.limits().max_texture_array_layers, 256);
     assert_eq!(device.descriptor_heap_stats().general_capacity, 32_768);
 }
 

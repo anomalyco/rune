@@ -18,6 +18,7 @@ pub mod descriptor_heap;
 pub mod device;
 mod dxc;
 pub mod exports;
+pub(crate) mod limits;
 pub mod pipeline;
 pub mod readback;
 pub mod shader;

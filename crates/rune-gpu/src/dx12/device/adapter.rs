@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_win32::Win32::Foundation::{HWND, LUID};
 
-use crate::dx12::descriptor_heap::{DescriptorHeaps, device_limits};
+use crate::dx12::descriptor_heap::DescriptorHeaps;
+use crate::dx12::limits::{adapter_limits, resolve_device_limits};
 use crate::dx12::pipeline::RootSignatureCache;
 use crate::dx12::swapchain::Dx12Surface;
 use crate::dx12::sync::{Dx12Queue, Dx12SyncState};
@@ -426,7 +427,7 @@ impl Dx12Adapter {
 
     #[must_use]
     pub fn limits(&self) -> types::Limits {
-        device_limits(u32::MAX)
+        adapter_limits()
     }
 
     #[must_use]
@@ -493,7 +494,7 @@ impl Dx12Adapter {
             .map_err(|e| Dx12Error::from_win("CreateCommandQueue", &e))?;
 
         let removed = Arc::new(AtomicBool::new(false));
-        let limits = device_limits(desc.required_limits.max_non_sampler_bindings);
+        let limits = resolve_device_limits(&desc.required_limits);
         let heaps = Arc::new(DescriptorHeaps::new(&raw, limits.max_non_sampler_bindings)?);
         let allocator = Dx12MemoryAllocator::new(placed_suballoc_safe);
         let upload_ring = UploadRing::new();

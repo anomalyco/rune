@@ -25,6 +25,9 @@ pub mod dx12;
 #[cfg(all(test, not(all(target_os = "windows", feature = "dx12-backend"))))]
 #[path = "dx12/blob.rs"]
 mod dx12_blob;
+#[cfg(all(test, not(all(target_os = "windows", feature = "dx12-backend"))))]
+#[path = "dx12/limits.rs"]
+mod dx12_limits;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_win_com as win_com;
