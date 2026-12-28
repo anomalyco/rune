@@ -23,7 +23,7 @@ use super::estimate::{
 use super::stack::RenderFrame;
 use super::{ProseCap, apply_prose_cap, block_cap};
 use crate::budget::Budget;
-use crate::markdown::render::{ChunkIndex, Flow, Renderer, VerifiedStream, hash_of, rendered_keys};
+use crate::markdown::render::{ChunkIndex, Renderer, VerifiedStream, hash_of, rendered_keys};
 use crate::markdown::table::WINDOW_TABLE_MIN_ROWS;
 use crate::markdown::{
     Block, BlockMap, CopySourceOwner, Markdown, MarkdownStyle, Source, TaskState, bidi, cache, memo, plain,
@@ -635,17 +635,8 @@ impl WindowedBlocks {
             let mut qpc = plain::QuotePlainCache::default();
             let child_el = match b {
                 Block::Quote(inner) => {
-                    let (inner_maps, meta) = match map { BlockMap::Quote(m, qm) => (m.as_slice(), qm), _ => (&[][..], &crate::markdown::parser::QuoteMeta::PLAIN) };
-                    let (q, saved, first_task) = (r.s.quote, r.flow.get(), r.next_task.get());
                     let own = pb.map_or_else(|| own_block_dir(b), |p| p.dir);
-                    if !matches!(meta, crate::markdown::parser::QuoteMeta::Details(_)) { r.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved }); }
-                    r.run_frames(
-                        vec![
-                            RenderFrame::quote(b, own, inner, inner_maps, meta, saved, first_task),
-                            RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, child_open_tail, true, col().w_full()),
-                        ],
-                        &dirs, &mut qpc, None,
-                    )
+                    r.quote_block(b, pb, inner, map, own, child_open_tail, true, &dirs, &mut qpc)
                 }
                 Block::List { start, items } => {
                     let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };

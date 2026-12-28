@@ -12,7 +12,8 @@ use super::{RenderedBlock, visible};
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextStep {
-    /// Zero-based block index inside the document root, a list item, or a block quote.
+    /// Zero-based block index inside the document root, a list item, a block quote, or a
+    /// `<details>` block (where a `<summary>`, when present, is `Block(0)`).
     Block(usize),
     /// Zero-based item index inside a list block.
     Item(usize),
@@ -412,7 +413,7 @@ fn resolve_node(mut cur: &PlaceNode, rest: &str) -> Option<(usize, Option<usize>
             PlaceNode::Quote(children) => {
                 let idx = loop {
                     let seg = segs.next()?;
-                    if matches!(seg, "alert-title" | "details-summary" | "details-title" | "details-mark") {
+                    if matches!(seg, "alert-title" | "details-title" | "details-mark") {
                         return None;
                     }
                     if let Some(b) = parse_prefixed(seg, "b") {

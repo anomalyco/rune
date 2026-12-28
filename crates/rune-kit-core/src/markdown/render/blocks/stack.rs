@@ -322,27 +322,8 @@ impl Renderer<'_> {
     ) -> El {
         match b {
             Block::Quote(inner) => {
-                let (inner_maps, meta) = match map { BlockMap::Quote(m, qm) => (m.as_slice(), qm), _ => (&[][..], &QuoteMeta::PLAIN) };
                 let quote_dir = pb.map_or_else(|| dirs.of(b), |p| p.dir);
-                if let QuoteMeta::Details(d) = meta && !self.details_is_open(d) {
-                    self.skip_block_counters(b, pb);
-                    return super::details::build_details(self.s, self.details.as_ref(), d, false, None, quote_dir, self.word_break);
-                }
-                let q = self.s.quote;
-                let saved = self.flow.get();
-                let first_task = self.next_task.get();
-                if !matches!(meta, QuoteMeta::Details(_)) {
-                    self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
-                }
-                self.run_frames(
-                    vec![
-                        RenderFrame::quote(b, quote_dir, inner, inner_maps, meta, saved, first_task),
-                        RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, false, false, col().w_full()),
-                    ],
-                    dirs,
-                    quote_plain_cache,
-                    None,
-                )
+                self.quote_block(b, pb, inner, map, quote_dir, false, false, dirs, quote_plain_cache)
             }
             Block::List { start, items } => {
                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
@@ -404,9 +385,10 @@ impl Renderer<'_> {
                             }
                         }
                         let abs_i = *base_idx + i;
-                        let (mt, mb) = collapsed(b, self.s, abs_i, *in_item);
+                        let layout_i = if *top_level { abs_i } else { i };
+                        let (mt, mb) = collapsed(b, self.s, layout_i, *in_item);
                         let top = match b {
-                            _ if abs_i == 0 => {
+                            _ if layout_i == 0 => {
                                 if *top_level && self.s.lead_heading_margin && matches!(b, Block::Heading(..)) {
                                     mt
                                 } else {
@@ -486,7 +468,7 @@ impl Renderer<'_> {
                                 let (inner_maps, meta) = match map { BlockMap::Quote(m, qm) => (m.as_slice(), qm), _ => (&[][..], &QuoteMeta::PLAIN) };
                                 if let QuoteMeta::Details(d) = meta && !self.details_is_open(d) {
                                     self.skip_block_counters(b, pb);
-                                    let child_el = super::details::build_details(self.s, self.details.as_ref(), d, false, None, own, self.word_break);
+                                    let child_el = super::details::build_details(self, d, inner, inner_maps, false, None, own);
                                     let closed_cap = if matches!(cap, ProseCap::TopOpenEnd) { ProseCap::Top { text: false } } else { cap };
                                     let drawn = finish_block_el(child_el, dir, self.s, closed_cap, key, top);
                                     if own.is_some() { *last_dir = own; }
@@ -501,7 +483,7 @@ impl Renderer<'_> {
                                     self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
                                 }
                                 stack.push(RenderFrame::quote(b, own, inner, inner_maps, meta, saved, first_task));
-                                stack.push(RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, child_open_tail, am, col().w_full()));
+                                stack.push(super::details::quote_body_frame(inner, pb.map(memo::PreBlock::inner), inner_maps, meta, child_open_tail, am));
                                 descended = true;
                                 break;
                             }
@@ -548,7 +530,8 @@ impl Renderer<'_> {
                     self.flow.set(saved_flow);
                     let alert = match meta {
                         QuoteMeta::Details(d) => {
-                            ret = Some(super::details::build_details(self.s, self.details.as_ref(), d, true, Some(drawn), quote_dir, self.word_break));
+                            let has_body = inner.len() > usize::from(d.has_summary);
+                            ret = Some(super::details::build_details(self, d, inner, inner_maps, true, has_body.then_some(drawn), quote_dir));
                             continue;
                         }
                         QuoteMeta::Alert(kind) => Some(*kind),
@@ -701,7 +684,7 @@ impl Renderer<'_> {
 
 impl Renderer<'_> {
     #[inline]
-    fn details_is_open(&self, d: &DetailsMeta) -> bool {
+    pub(super) fn details_is_open(&self, d: &DetailsMeta) -> bool {
         if d.unclosed && self.streaming {
             return true;
         }
@@ -712,7 +695,7 @@ impl Renderer<'_> {
     }
 
     #[inline]
-    fn skip_block_counters(&self, b: &Block, pb: Option<&memo::PreBlock>) {
+    pub(super) fn skip_block_counters(&self, b: &Block, pb: Option<&memo::PreBlock>) {
         let src_n = pb.map_or_else(|| memo::source_count(b), |p| p.src_n() as usize);
         let diff_n = pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n() as usize);
         let task_n = pb.map_or_else(|| memo::task_count(b), |p| p.task_n() as usize);

@@ -171,11 +171,22 @@ pub(super) fn start(
     }
 }
 
-pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
+pub(super) fn end(
+    b: &mut Builder,
+    tag: TagEnd,
+    src: &str,
+    dialect: Dialect,
+    footnotes: Option<&super::footnote::FootnoteNumbers>,
+) {
     match tag {
-        TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => b.flush_inline(),
+        TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => {
+            if dialect.details && matches!(b.in_summary, Some(super::details::SummaryBuf::Inline)) {
+                super::details::finish_summary(b, src, dialect, footnotes);
+            }
+            b.flush_inline();
+        }
         TagEnd::HtmlBlock if dialect.details || dialect.html_as_text => {
-            if dialect.details { super::details::finish_summary(b); }
+            if dialect.details { super::details::finish_summary(b, src, dialect, footnotes); }
             b.flush_inline();
         }
         TagEnd::CodeBlock => {
@@ -187,7 +198,7 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         TagEnd::TableRow => b.finish_table_row(),
         TagEnd::BlockQuote(_) => {
             if matches!(b.quote_slots.pop(), Some(QuoteSlot::Nested)) {
-                if dialect.details { super::details::close_open_details(b); }
+                if dialect.details { super::details::close_open_details(b, src, dialect, footnotes); }
                 b.pop_container();
             } else {
                 b.flush_inline();
@@ -198,15 +209,15 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         }
         TagEnd::Item => {
             b.drop_active();
+            if dialect.details { super::details::close_open_details(b, src, dialect, footnotes); }
             b.flush_inline();
-            if dialect.details { super::details::close_open_details(b); }
             if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                 b.pop_container();
             }
         }
         TagEnd::List(_) => match b.list_slots.pop().unwrap_or(ListSlot::Nested) {
             ListSlot::Nested => {
-                if dialect.details { super::details::close_open_details(b); }
+                if dialect.details { super::details::close_open_details(b, src, dialect, footnotes); }
                 if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                     b.pop_container();
                 }

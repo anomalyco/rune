@@ -131,7 +131,8 @@ pub(super) struct Builder {
     pub(super) skip_cell: bool,
     pub(super) tail: Tail,
     pub(super) next_details: usize,
-    pub(super) in_summary: Option<String>,
+    pub(super) in_summary: Option<super::details::SummaryBuf>,
+    pub(super) keep_inline_images: bool,
 }
 
 impl Builder {
@@ -160,6 +161,7 @@ impl Builder {
             tail: Tail::None,
             next_details: 0,
             in_summary: None,
+            keep_inline_images: false,
         }
     }
 
@@ -401,6 +403,7 @@ impl Builder {
     /// [`Block::Image`] of its own, the text before it ending a paragraph and the text after it
     /// starting one. An image in a heading, a table cell, a link or emphasis stays in the line.
     pub(super) fn lift_image(&mut self, start: usize, end: usize, src: String, title: String) -> bool {
+        if self.keep_inline_images || self.in_summary.is_some() { return false; }
         let Some((InlineKind::Para, inl, open, map)) = self.inline.as_mut() else { return false };
         // An image still arriving (no source yet) stays its alt text until it is whole.
         if !open.is_empty() || end > inl.text.len() || src.is_empty() {
