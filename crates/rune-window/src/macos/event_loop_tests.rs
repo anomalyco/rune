@@ -76,6 +76,10 @@ const CHILD_TESTS: &[ChildBody] = &[
         "internal_exit_is_idempotent_and_suppresses_post_exit_events",
         internal_exit_is_idempotent_and_suppresses_post_exit_events_on_main,
     ),
+    (
+        "unmark_text_commits_and_preserves_ime_document",
+        super::ime_tests::unmark_text_commits_and_preserves_ime_document_on_main,
+    ),
     #[cfg(not(feature = "apple-private-apis"))]
     ("ctrl_tab_and_ctrl_shift_tab_deliver_to_rune_view", ctrl_tab::deliver_to_rune_view),
     #[cfg(not(feature = "apple-private-apis"))]
@@ -112,7 +116,7 @@ extern "C" fn run_event_loop_child() {
 #[unsafe(link_section = "__DATA,__mod_init_func")]
 static RUN_EVENT_LOOP_CHILD: extern "C" fn() = run_event_loop_child;
 
-fn run_child_expect(case: &str, expected_code: i32, requires_window_server: bool) {
+pub(super) fn run_child_expect(case: &str, expected_code: i32, requires_window_server: bool) {
     if requires_window_server && !window_server_session() {
         return;
     }

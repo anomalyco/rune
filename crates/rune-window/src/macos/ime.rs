@@ -45,6 +45,14 @@ pub(crate) enum InsertTextAction {
     None,
 }
 
+/// Decision returned by [`MacosIme::unmark_text`].
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum UnmarkTextAction {
+    None,
+    ClearOnly,
+    Commit,
+}
+
 /// Lifecycle state of `RuneView`'s lazy `NSTextInputContext`.
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
 pub(crate) enum InputContextState {
@@ -260,12 +268,30 @@ impl MacosIme {
         emit_enabled
     }
 
-    pub(crate) fn unmark_text(&mut self) -> bool {
+    pub(crate) fn discard_marked_text(&mut self) {
         if self.is_enabled() {
             self.state = ImeState::Ground;
-            true
+        }
+    }
+
+    pub(crate) fn unmark_text(&mut self, text: &str) -> UnmarkTextAction {
+        if !self.is_enabled() {
+            return UnmarkTextAction::None;
+        }
+        if !text.is_empty() && is_text_insertion(text) {
+            if self.key_down_phase == KeyDownPhase::Idle {
+                self.state = ImeState::Ground;
+            } else {
+                self.state = ImeState::Committed;
+                self.key_down_phase = KeyDownPhase::Committed;
+            }
+            if self.mouse_down_phase == MouseDownPhase::Active {
+                self.mouse_down_phase = MouseDownPhase::Committed;
+            }
+            UnmarkTextAction::Commit
         } else {
-            false
+            self.state = ImeState::Ground;
+            UnmarkTextAction::ClearOnly
         }
     }
 

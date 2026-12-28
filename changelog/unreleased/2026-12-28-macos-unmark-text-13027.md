@@ -1,0 +1,1 @@
+- Fix macOS `NSTextInputClient::unmarkText` in `rune-window` to commit active marked text after clearing preedit instead of dropping it, and preserve the `set_ime_document` snapshot across `unmarkText` and `discard_marked_text` (clearing it on `set_ime_allowed(false)` and after `discard_marked_text` in `rune-host` IME cancellation) (#13027).
