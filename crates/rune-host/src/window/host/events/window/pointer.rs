@@ -215,6 +215,11 @@ impl Host {
 
     /// Cancels active pointer presses/drags on OS capture loss without synthesizing a button-up
     /// click, then syncs the OS cursor and requests a redraw.
+    ///
+    /// On Wayland, `wl_data_device.start_drag` causes the compositor to revoke pointer focus
+    /// (`wl_pointer.leave` while the button is still held), which arrives as `CaptureLost`. Keep
+    /// an active in-app payload drag owned by this window alive while the compositor's DnD grab
+    /// owns drop and cancellation, matching `on_focus_prologue` and `on_touch`.
     #[doc(hidden)] pub fn on_capture_lost(&mut self) {
         self.control_click = false;
         super::super::clear_suppressed_scroll_hover(self.app.rt().residency_window_id());
@@ -223,7 +228,17 @@ impl Host {
             return;
         };
         let app = &mut *self.app;
-        app.rt_mut().cancel_pointer();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let keep_app_drag = self.wayland
+            && app.rt().owns_active_app_drag()
+            && crate::platform::wayland::drop::owns_active_app_drag(&l.window);
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let keep_app_drag = false;
+        if keep_app_drag {
+            app.rt_mut().cancel_pointer_keep_app_drag();
+        } else {
+            app.rt_mut().cancel_pointer();
+        }
         let focused = l.window.has_focus();
         l.apply_cursor_core(app.rt(), focused);
         l.request_redraw();

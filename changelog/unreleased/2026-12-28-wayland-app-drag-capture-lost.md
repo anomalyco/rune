@@ -1,0 +1,1 @@
+- Wayland: keep an active in-app payload drag (`El::drag_payload`) alive when `wl_data_device.start_drag` triggers `wl_pointer.leave` with the button still held (`WindowEvent::CaptureLost`), matching keyboard-blur and touch-cancel handling so drags on GNOME/Mutter no longer cancel as soon as they start (#13091).
