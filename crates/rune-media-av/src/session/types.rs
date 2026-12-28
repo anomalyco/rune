@@ -83,7 +83,8 @@ impl std::error::Error for MediaSessionError {}
 pub enum MediaArtwork {
     /// Artwork referenced by a URL (`http(s)://`, `file://`, or `data:`).
     ///
-    /// Used by Linux MPRIS2 (`mpris:artUrl`), Web (`MediaMetadata.artwork`), and Android
+    /// Used by Linux MPRIS2 (`mpris:artUrl`), Windows SMTC (`RandomAccessStreamReference::CreateFromUri`
+    /// for `http(s)://` URLs), Web (`MediaMetadata.artwork`), and Android
     /// (`METADATA_KEY_ALBUM_ART_URI`).
     Url {
         /// Artwork URL.
@@ -93,7 +94,8 @@ pub enum MediaArtwork {
     },
     /// Encoded image bytes (PNG, JPEG, or WebP).
     ///
-    /// Used by macOS/iOS (`MPMediaItemArtwork`), Android (`BitmapFactory`), and Web (via a
+    /// Used by macOS/iOS (`MPMediaItemArtwork`), Windows SMTC
+    /// (`RandomAccessStreamReference::CreateFromStream`), Android (`BitmapFactory`), and Web (via a
     /// managed `blob:` object URL revoked when replaced or dropped). Payloads larger than 16 MiB
     /// are ignored by platform decoders.
     Bytes {
@@ -559,4 +561,87 @@ pub(super) fn sanitize_mpris_name(app_id: &str) -> String {
         clean.truncate(128);
     }
     clean
+}
+
+/// Subset of [`NowPlaying`] fields rendered by Windows SMTC `DisplayUpdater`.
+///
+/// Excludes `duration`, `queue_index`, and `queue_count` so timeline-only updates (such as
+/// `MediaSession::sync_player` filling in `duration`) do not force SMTC to redraw the panel.
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WindowsDisplayFields {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    album_artist: Option<String>,
+    track_number: Option<u32>,
+    artwork: Option<MediaArtwork>,
+}
+
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+impl WindowsDisplayFields {
+    pub(super) fn from_now_playing(meta: &NowPlaying) -> Self {
+        Self {
+            title: meta.title.clone(),
+            artist: meta.artist.clone(),
+            album: meta.album.clone(),
+            album_artist: meta.album_artist.clone(),
+            track_number: meta.track_number,
+            artwork: meta.artwork.clone(),
+        }
+    }
+
+    pub(super) fn matches_now_playing(&self, meta: &NowPlaying) -> bool {
+        self.title == meta.title
+            && self.artist == meta.artist
+            && self.album == meta.album
+            && self.album_artist == meta.album_artist
+            && self.track_number == meta.track_number
+            && self.artwork == meta.artwork
+    }
+}
+
+/// Returns `true` when Windows SMTC `DisplayUpdater` must be updated for `next`.
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+pub(super) fn windows_display_changed(
+    prev: Option<&WindowsDisplayFields>,
+    next: Option<&NowPlaying>,
+) -> bool {
+    match (prev, next) {
+        (None, None) => false,
+        (Some(p), Some(n)) => !p.matches_now_playing(n),
+        (None, Some(_)) | (Some(_), None) => true,
+    }
+}
+
+/// Validated artwork input accepted by the Windows SMTC thumbnail builder.
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowsArtworkInput<'a> {
+    Bytes(&'a [u8]),
+    HttpUrl(&'a str),
+}
+
+/// Classifies `artwork` for Windows SMTC `RandomAccessStreamReference`, enforcing `max_bytes`.
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+pub(super) fn windows_artwork_input(
+    artwork: &MediaArtwork,
+    max_bytes: usize,
+) -> Option<WindowsArtworkInput<'_>> {
+    match artwork {
+        MediaArtwork::Bytes { data, .. } if !data.is_empty() && data.len() <= max_bytes => {
+            Some(WindowsArtworkInput::Bytes(data))
+        }
+        MediaArtwork::Url { url, .. } if is_http_or_https_url(url) => {
+            Some(WindowsArtworkInput::HttpUrl(url))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+fn is_http_or_https_url(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    (bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
 }

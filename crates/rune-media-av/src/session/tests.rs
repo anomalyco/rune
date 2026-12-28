@@ -188,6 +188,86 @@ fn config_builders_ignore_empty_and_zero() {
     assert_eq!(cfg.windows_hwnd, Some(42));
 }
 
+#[test]
+fn windows_display_changed_skips_timeline_only_updates_and_tracks_artwork() {
+    let base = NowPlaying::new()
+        .title("Song")
+        .artist("Artist")
+        .album("Album")
+        .album_artist("Album Artist")
+        .track_number(3);
+
+    // Redundant clear does not trigger a redraw; first metadata does.
+    assert!(!windows_display_changed(None, None));
+    assert!(windows_display_changed(None, Some(&base)));
+
+    let snap = WindowsDisplayFields::from_now_playing(&base);
+
+    // Filling in duration or queue position does not change SMTC DisplayUpdater fields.
+    let with_duration = base.clone().duration(210.0).queue(1, 10);
+    assert!(!windows_display_changed(Some(&snap), Some(&with_duration)));
+
+    // Cover arriving later triggers a display update.
+    let with_cover = with_duration
+        .clone()
+        .artwork(MediaArtwork::bytes(vec![0x89, b'P', b'N', b'G'], "image/png"));
+    assert!(windows_display_changed(Some(&snap), Some(&with_cover)));
+
+    // Same cover + new duration skips redraw; different cover or cleared cover triggers redraw.
+    let cover_snap = WindowsDisplayFields::from_now_playing(&with_cover);
+    assert!(!windows_display_changed(Some(&cover_snap), Some(&with_cover.clone().duration(215.0))));
+    let new_cover = with_duration
+        .clone()
+        .artwork(MediaArtwork::bytes(vec![0xFF, 0xD8, 0xFF], "image/jpeg"));
+    assert!(windows_display_changed(Some(&cover_snap), Some(&new_cover)));
+    assert!(windows_display_changed(Some(&cover_snap), Some(&with_duration)));
+
+    // Clearing metadata triggers a display update.
+    assert!(windows_display_changed(Some(&cover_snap), None));
+}
+
+#[test]
+fn windows_artwork_input_validates_bytes_and_http_urls() {
+    let bytes = vec![1u8, 2, 3, 4];
+    let art = MediaArtwork::bytes(bytes.clone(), "image/png");
+    assert_eq!(
+        windows_artwork_input(&art, MAX_ARTWORK_BYTES),
+        Some(WindowsArtworkInput::Bytes(bytes.as_slice()))
+    );
+
+    // Empty and oversized byte buffers are rejected; exact limit is accepted.
+    assert_eq!(
+        windows_artwork_input(&MediaArtwork::bytes(Vec::new(), "image/png"), MAX_ARTWORK_BYTES),
+        None
+    );
+    assert_eq!(
+        windows_artwork_input(&MediaArtwork::bytes(vec![0u8; 4], "image/png"), 4),
+        Some(WindowsArtworkInput::Bytes(&[0u8; 4]))
+    );
+    assert_eq!(windows_artwork_input(&MediaArtwork::bytes(vec![0u8; 5], "image/png"), 4), None);
+
+    // Only non-empty http(s):// URLs are passed to Windows.Foundation.Uri.
+    assert_eq!(
+        windows_artwork_input(&MediaArtwork::url("https://example.com/art.jpg"), MAX_ARTWORK_BYTES),
+        Some(WindowsArtworkInput::HttpUrl("https://example.com/art.jpg"))
+    );
+    assert_eq!(
+        windows_artwork_input(&MediaArtwork::url("HTTP://example.com/art.png"), MAX_ARTWORK_BYTES),
+        Some(WindowsArtworkInput::HttpUrl("HTTP://example.com/art.png"))
+    );
+    assert_eq!(windows_artwork_input(&MediaArtwork::url("http://"), MAX_ARTWORK_BYTES), None);
+    assert_eq!(windows_artwork_input(&MediaArtwork::url("https://"), MAX_ARTWORK_BYTES), None);
+    assert_eq!(
+        windows_artwork_input(&MediaArtwork::url("file:///C:/cover.png"), MAX_ARTWORK_BYTES),
+        None
+    );
+    assert_eq!(
+        windows_artwork_input(&MediaArtwork::url("data:image/png;base64,AA=="), MAX_ARTWORK_BYTES),
+        None
+    );
+    assert_eq!(windows_artwork_input(&MediaArtwork::url(""), MAX_ARTWORK_BYTES), None);
+}
+
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn macos_session_opens_updates_and_drops_cleanly() {

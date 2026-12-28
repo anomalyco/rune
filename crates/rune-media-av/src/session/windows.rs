@@ -6,39 +6,49 @@
 mod vtbl;
 
 use self::vtbl::{
-    BUTTON_FAST_FORWARD, BUTTON_NEXT, BUTTON_PAUSE, BUTTON_PLAY, BUTTON_PREVIOUS, BUTTON_REWIND,
-    BUTTON_STOP, EventRegistrationToken, IID_BUTTON_PRESSED_HANDLER, IID_POSITION_CHANGE_HANDLER,
-    IMusicDisplayProperties, IMusicDisplayProperties2,
-    IPlaybackPositionChangeRequestedEventArgsVtbl, ISystemMediaTransportControls,
-    ISystemMediaTransportControls2, ISystemMediaTransportControlsButtonPressedEventArgsVtbl,
+    BSOS_DEFAULT, BUTTON_FAST_FORWARD, BUTTON_NEXT, BUTTON_PAUSE, BUTTON_PLAY, BUTTON_PREVIOUS,
+    BUTTON_REWIND, BUTTON_STOP, EventRegistrationToken, IID_BUTTON_PRESSED_HANDLER,
+    IID_POSITION_CHANGE_HANDLER, IMusicDisplayProperties, IMusicDisplayProperties2,
+    IPlaybackPositionChangeRequestedEventArgsVtbl, IRandomAccessStream,
+    IRandomAccessStreamReference, IRandomAccessStreamReferenceStatics,
+    ISystemMediaTransportControls, ISystemMediaTransportControls2,
+    ISystemMediaTransportControlsButtonPressedEventArgsVtbl,
     ISystemMediaTransportControlsDisplayUpdater, ISystemMediaTransportControlsInterop,
-    ISystemMediaTransportControlsTimelineProperties, PLAYBACK_STATUS_PAUSED,
-    PLAYBACK_STATUS_PLAYING, PLAYBACK_STATUS_STOPPED, PLAYBACK_TYPE_MUSIC, TimeSpan,
+    ISystemMediaTransportControlsTimelineProperties, IUriRuntimeClassFactory,
+    PLAYBACK_STATUS_PAUSED, PLAYBACK_STATUS_PLAYING, PLAYBACK_STATUS_STOPPED, PLAYBACK_TYPE_MUSIC,
+    TimeSpan,
 };
 use super::{
-    ActionSet, CommandSink, MediaAction, MediaCommand, MediaPlayback, MediaPlaybackState,
-    MediaSessionConfig, MediaSessionError, NowPlaying, SessionBackend, SkipIntervals,
+    ActionSet, CommandSink, MAX_ARTWORK_BYTES, MediaAction, MediaArtwork, MediaCommand,
+    MediaPlayback, MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying,
+    SessionBackend, SkipIntervals, WindowsArtworkInput, WindowsDisplayFields,
+    windows_artwork_input, windows_display_changed,
 };
 use crate::lock::lock;
 use core::ffi::c_void;
+use core::mem::transmute;
 use core::ptr;
 use rune_core::com::winrt::{
     RO_INIT_MULTITHREADED, TypedEventHandlerCom, ro_activate_instance, ro_get_activation_factory,
     ro_initialize, with_hstring_ref,
 };
-use rune_core::com::{ComInterface, ComPtr, ComResult, HResult};
+use rune_core::com::{ComInterface, ComPtr, ComResult, Guid, HResult, IUnknown};
+use rune_gpu::win_com::load_system_dll;
 use rune_win32::Win32::Foundation::{HWND, LPARAM};
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 use rune_win32::Win32::System::Threading::GetCurrentProcessId;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
 use rune_win32::core::BOOL;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
 const SMTC_CLASS: &str = "Windows.Media.SystemMediaTransportControls";
 const TIMELINE_CLASS: &str = "Windows.Media.SystemMediaTransportControlsTimelineProperties";
+const RAS_REF_CLASS: &str = "Windows.Storage.Streams.RandomAccessStreamReference";
+const URI_CLASS: &str = "Windows.Foundation.Uri";
 const TICKS_PER_SEC: f64 = 10_000_000.0;
 
 enum WorkerMsg {
@@ -158,6 +168,7 @@ struct SmtcState {
     controls2: Option<ComPtr<ISystemMediaTransportControls2>>,
     button_token: Option<EventRegistrationToken>,
     position_token: Option<EventRegistrationToken>,
+    display: Option<WindowsDisplayFields>,
     duration: Option<f64>,
     playback: MediaPlayback,
     actions: ActionSet,
@@ -279,6 +290,7 @@ impl SmtcState {
             controls2,
             button_token,
             position_token,
+            display: None,
             duration: None,
             playback: MediaPlayback::stopped(),
             actions: ActionSet::default(),
@@ -319,33 +331,47 @@ impl SmtcState {
 
     fn apply_metadata(&mut self, metadata: Option<&NowPlaying>) {
         self.duration = metadata.and_then(|m| m.duration);
+        if !windows_display_changed(self.display.as_ref(), metadata) {
+            self.update_timeline();
+            return;
+        }
         let mut raw_updater = ptr::null_mut();
         // SAFETY: `self.controls` is a live `ISystemMediaTransportControls*`.
         if unsafe { (self.controls.vtbl().get_DisplayUpdater)(self.controls.as_raw(), &mut raw_updater) }
             .ok()
             .is_err()
         {
+            self.update_timeline();
             return;
         }
         // SAFETY: `get_DisplayUpdater` succeeded and returned an owned reference.
         let Some(updater) = (unsafe {
             ComPtr::<ISystemMediaTransportControlsDisplayUpdater>::from_raw(raw_updater)
         }) else {
-            return;
-        };
-        let Some(meta) = metadata else {
-            // SAFETY: `updater` is a live `ISystemMediaTransportControlsDisplayUpdater*`.
-            unsafe {
-                let _res = (updater.vtbl().ClearAll)(updater.as_raw());
-                let _res = (updater.vtbl().Update)(updater.as_raw());
-            }
             self.update_timeline();
             return;
         };
-        // SAFETY: `updater` is live; setting `Type = Music` enables `get_MusicProperties`.
+        let Some(meta) = metadata else {
+            // SAFETY: `updater` is a live `ISystemMediaTransportControlsDisplayUpdater*`;
+            // passing null to `put_Thumbnail` clears any previous track cover.
+            unsafe {
+                let _res = (updater.vtbl().ClearAll)(updater.as_raw());
+                let _res = (updater.vtbl().put_Thumbnail)(updater.as_raw(), ptr::null_mut());
+                let _res = (updater.vtbl().Update)(updater.as_raw());
+            }
+            self.display = None;
+            self.update_timeline();
+            return;
+        };
+        let thumb = meta.artwork.as_ref().and_then(build_thumbnail);
+        let thumb_raw = thumb.as_ref().map_or(ptr::null_mut(), ComPtr::as_raw);
+        // SAFETY: `updater` is live; setting `Type = Music` enables `get_MusicProperties`;
+        // `thumb_raw` is either null or a live `IRandomAccessStreamReference*` kept alive by
+        // `thumb` across `put_Thumbnail` and `Update`.
         unsafe {
             let _res = (updater.vtbl().ClearAll)(updater.as_raw());
             let _res = (updater.vtbl().put_Type)(updater.as_raw(), PLAYBACK_TYPE_MUSIC);
+            let _res = (updater.vtbl().put_Thumbnail)(updater.as_raw(), thumb_raw);
             let mut raw_music = ptr::null_mut();
             if (updater.vtbl().get_MusicProperties)(updater.as_raw(), &mut raw_music).ok().is_ok()
                 && let Some(music) = ComPtr::<IMusicDisplayProperties>::from_raw(raw_music)
@@ -371,6 +397,7 @@ impl SmtcState {
             let _res = (updater.vtbl().Update)(updater.as_raw());
             let _res = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), 1);
         }
+        self.display = Some(WindowsDisplayFields::from_now_playing(meta));
         self.update_timeline();
     }
 
@@ -437,6 +464,17 @@ impl Drop for SmtcState {
             if let (Some(c2), Some(tok)) = (&self.controls2, self.position_token.take()) {
                 let _res = (c2.vtbl().remove_PlaybackPositionChangeRequested)(c2.as_raw(), tok);
             }
+            let mut raw_updater = ptr::null_mut();
+            if (self.controls.vtbl().get_DisplayUpdater)(self.controls.as_raw(), &mut raw_updater)
+                .ok()
+                .is_ok()
+                && let Some(updater) =
+                    ComPtr::<ISystemMediaTransportControlsDisplayUpdater>::from_raw(raw_updater)
+            {
+                let _res = (updater.vtbl().ClearAll)(updater.as_raw());
+                let _res = (updater.vtbl().put_Thumbnail)(updater.as_raw(), ptr::null_mut());
+                let _res = (updater.vtbl().Update)(updater.as_raw());
+            }
             let _res = (self.controls.vtbl().put_PlaybackStatus)(
                 self.controls.as_raw(),
                 PLAYBACK_STATUS_STOPPED,
@@ -444,6 +482,109 @@ impl Drop for SmtcState {
             let _res = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), 0);
         }
     }
+}
+
+type FnShCreateMemStream = unsafe extern "system" fn(*const u8, u32) -> *mut c_void;
+type FnCreateRandomAccessStreamOverStream =
+    unsafe extern "system" fn(*mut c_void, i32, *const Guid, *mut *mut c_void) -> HResult;
+
+struct StreamApis {
+    sh_create_mem_stream: FnShCreateMemStream,
+    create_ras_over_stream: FnCreateRandomAccessStreamOverStream,
+}
+
+fn stream_apis() -> Option<&'static StreamApis> {
+    static APIS: OnceLock<Option<StreamApis>> = OnceLock::new();
+    APIS.get_or_init(|| {
+        let shlwapi = load_system_dll("shlwapi.dll")?;
+        let shcore = load_system_dll("shcore.dll")?;
+        // SAFETY: `shlwapi` and `shcore` are process-lifetime System32 handles; each symbol name
+        // and signature matches `shlwapi.h` (`SHCreateMemStream`) and `shcore.h`
+        // (`CreateRandomAccessStreamOverStream`).
+        unsafe {
+            let mem = GetProcAddress(shlwapi, c"SHCreateMemStream".as_ptr().cast())?;
+            let ras =
+                GetProcAddress(shcore, c"CreateRandomAccessStreamOverStream".as_ptr().cast())?;
+            Some(StreamApis {
+                sh_create_mem_stream: transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    FnShCreateMemStream,
+                >(mem),
+                create_ras_over_stream: transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    FnCreateRandomAccessStreamOverStream,
+                >(ras),
+            })
+        }
+    })
+    .as_ref()
+}
+
+fn build_thumbnail(artwork: &MediaArtwork) -> Option<ComPtr<IRandomAccessStreamReference>> {
+    match windows_artwork_input(artwork, MAX_ARTWORK_BYTES)? {
+        WindowsArtworkInput::Bytes(data) => build_thumbnail_from_bytes(data),
+        WindowsArtworkInput::HttpUrl(url) => build_thumbnail_from_url(url),
+    }
+}
+
+fn build_thumbnail_from_bytes(data: &[u8]) -> Option<ComPtr<IRandomAccessStreamReference>> {
+    let len = u32::try_from(data.len()).ok()?;
+    let apis = stream_apis()?;
+    // SAFETY: `data` is non-empty with `len` readable bytes; `SHCreateMemStream` copies them into
+    // a new COM `IStream` (refcount 1, seek position 0) or returns null on allocation failure.
+    let raw_stream = unsafe { (apis.sh_create_mem_stream)(data.as_ptr(), len) };
+    // SAFETY: `SHCreateMemStream` transfers one owned `IStream` (inherits `IUnknown`) reference.
+    let mem_stream = unsafe { ComPtr::<IUnknown>::from_raw(raw_stream) }?;
+
+    let mut raw_ras = ptr::null_mut();
+    // SAFETY: `mem_stream` is a live `IStream*`, `IRandomAccessStream::IID` matches the output
+    // interface, and `raw_ras` receives one owned reference on success.
+    unsafe {
+        (apis.create_ras_over_stream)(
+            mem_stream.as_raw(),
+            BSOS_DEFAULT,
+            &IRandomAccessStream::IID,
+            &mut raw_ras,
+        )
+    }
+    .ok()
+    .ok()?;
+    // SAFETY: `CreateRandomAccessStreamOverStream` succeeded and transferred one owned reference.
+    let ras = unsafe { ComPtr::<IRandomAccessStream>::from_raw(raw_ras) }?;
+
+    let factory =
+        ro_get_activation_factory::<IRandomAccessStreamReferenceStatics>(RAS_REF_CLASS).ok()?;
+    let mut raw_ref = ptr::null_mut();
+    // SAFETY: `factory` and `ras` are live WinRT interfaces matching `CreateFromStream`.
+    unsafe { (factory.vtbl().CreateFromStream)(factory.as_raw(), ras.as_raw(), &mut raw_ref) }
+        .ok()
+        .ok()?;
+    // SAFETY: `CreateFromStream` succeeded and transferred one owned reference.
+    unsafe { ComPtr::<IRandomAccessStreamReference>::from_raw(raw_ref) }
+}
+
+fn build_thumbnail_from_url(url: &str) -> Option<ComPtr<IRandomAccessStreamReference>> {
+    let uri_factory = ro_get_activation_factory::<IUriRuntimeClassFactory>(URI_CLASS).ok()?;
+    let uri = with_hstring_ref(url, |hstr| {
+        let mut raw_uri = ptr::null_mut();
+        // SAFETY: `uri_factory` is a live `IUriRuntimeClassFactory*` and `hstr` is valid for the
+        // duration of `CreateUri`.
+        unsafe { (uri_factory.vtbl().CreateUri)(uri_factory.as_raw(), hstr, &mut raw_uri) }.ok()?;
+        // SAFETY: `CreateUri` succeeded and transferred one owned `IUriRuntimeClass` reference.
+        unsafe { ComPtr::<IUnknown>::from_raw(raw_uri) }.ok_or(HResult::E_NOINTERFACE)
+    })
+    .ok()?;
+
+    let ref_factory =
+        ro_get_activation_factory::<IRandomAccessStreamReferenceStatics>(RAS_REF_CLASS).ok()?;
+    let mut raw_ref = ptr::null_mut();
+    // SAFETY: `ref_factory` is a live `IRandomAccessStreamReferenceStatics*` and `uri` is a live
+    // `IUriRuntimeClass*` returned by `IUriRuntimeClassFactory::CreateUri`.
+    unsafe { (ref_factory.vtbl().CreateFromUri)(ref_factory.as_raw(), uri.as_raw(), &mut raw_ref) }
+        .ok()
+        .ok()?;
+    // SAFETY: `CreateFromUri` succeeded and transferred one owned reference.
+    unsafe { ComPtr::<IRandomAccessStreamReference>::from_raw(raw_ref) }
 }
 
 /// # Safety
@@ -495,9 +636,9 @@ fn resolve_hwnd(explicit: Option<isize>) -> Option<usize> {
         // SAFETY: `lparam` was exposed from the stack-allocated `Search` in `resolve_hwnd` and
         // `EnumWindows` invokes `visit` synchronously before returning.
         let search = unsafe { &mut *ptr };
-        // SAFETY: `IsWindowVisible` safely queries any non-null `HWND`.
         if !hwnd.is_null()
             && hwnd_belongs_to(hwnd, search.pid)
+            // SAFETY: `IsWindowVisible` safely queries any non-null `HWND`.
             && unsafe { IsWindowVisible(hwnd) } != 0
         {
             search.found = hwnd.expose_provenance();

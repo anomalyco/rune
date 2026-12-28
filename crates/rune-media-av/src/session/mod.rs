@@ -97,6 +97,10 @@ pub use types::{
 };
 #[cfg(any(target_os = "linux", test))]
 use types::sanitize_mpris_name;
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+use types::{
+    WindowsArtworkInput, WindowsDisplayFields, windows_artwork_input, windows_display_changed,
+};
 use types::{ActionSet, SkipIntervals, sanitize_non_neg, sanitize_positive};
 
 /// Maximum number of queued remote commands retained before dropping the oldest entry.
