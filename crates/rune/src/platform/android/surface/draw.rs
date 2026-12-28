@@ -239,8 +239,14 @@ impl AndroidSurface {
         let (target_format, target, size, dmg_target) = {
             let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
+            let view_format = (target_format != attached.config.format).then_some(target_format);
+            // Reuse one view per swapchain image and format so Vulkan's framebuffer cache hits
+            // across frames; `Surface` invalidates cached views on reconfigure, discard, and drop.
+            #[cfg(not(feature = "test-gpu-noop"))]
+            let target = frame.cached_view(view_format);
+            #[cfg(feature = "test-gpu-noop")]
             let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
-                format: (target_format != attached.config.format).then_some(target_format),
+                format: view_format,
                 ..Default::default()
             });
             let size = (attached.config.width, attached.config.height);

@@ -1,0 +1,1 @@
+- Android: reuse the cached Vulkan swapchain image view (`SurfaceTexture::cached_view`) per frame in `AndroidSurface` instead of creating a new view every frame, matching desktop windows and overlays so Vulkan's framebuffer cache hits across frames and avoids per-frame driver allocations while scrolling (#13160).
