@@ -18,7 +18,7 @@ use super::audit::{AuditState, GposVar};
 use super::context::{ContextRule, MAX_CONTEXT_RULES, push_or_merge_rule};
 use super::index::SlotReach;
 use super::punct::PunctAuditCache;
-use super::{ASCII_COUNT, TOTAL_SLOTS, slot_to_byte};
+use super::{ASCII_BIT_LUT, ASCII_COUNT, TOTAL_SLOTS, slot_to_byte};
 
 pub(super) const MAX_ENTRIES: usize = 32;
 const NO_VAR: u16 = u16::MAX;
@@ -88,7 +88,7 @@ pub(super) fn resolve_step_delta(
     if ivs_cache[h].0 == key {
         return Some(ivs_cache[h].1);
     }
-    let d = var.ivs?.compute_delta(outer, inner, var.coords);
+    let d = var.compute_delta(outer, inner)?;
     if !d.is_finite() {
         return None;
     }
@@ -339,7 +339,7 @@ impl GposSnapshot {
                         return false;
                     }
                     advs[s1 * ASCII_COUNT + s2] = next;
-                    pair_first_mask |= 1_u128 << slot_to_byte(s1);
+                    pair_first_mask |= ASCII_BIT_LUT[usize::from(slot_to_byte(s1))];
                 }
             }
             Some(advs)
@@ -362,6 +362,7 @@ impl GposSnapshot {
         st.max_look = st.max_look.max(self.max_look);
         st.max_input_tail = st.max_input_tail.max(self.max_input_tail);
         st.pair_advances = pair_advances;
+        st.pair_dirty_rows = pair_first_mask;
         st.gpos_active = active;
         true
     }

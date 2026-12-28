@@ -12,9 +12,43 @@ use rune_font::{
 use super::index::{GlyphIndex, SlotReach};
 use super::{
     ALL_AUDITED_MASK, ASCII_COUNT, AsciiShapeTable, FaceAuditCache, MIN_ELIGIBLE_PRINTABLE,
-    PRINTABLE_MASK, PunctSeed, TOTAL_SLOTS, audit, context, direct_advance, face_cache,
-    gpos_var_mode, has_byte, punct, slot_to_byte,
+    PRINTABLE_MASK, PunctSeed, TOTAL_SLOTS, audit, context, face_cache, gpos_var_mode, has_byte,
+    punct, round_font_f32_to_i32, slot_to_byte,
 };
+
+/// Upper bound on variation regions eagerly cached per `AsciiShapeTable` build (16 KiB of `f32`).
+const MAX_CACHED_IVS_REGIONS: u16 = 4096;
+
+#[inline]
+pub(super) fn compute_ivs_scalars(
+    ivs: Option<ItemVariationStore<'_>>,
+    coords: &[F2Dot14],
+) -> Option<Vec<f32>> {
+    let ivs = ivs?;
+    if ivs.region_count() > MAX_CACHED_IVS_REGIONS {
+        return None;
+    }
+    ivs.all_region_scalars(coords).ok()
+}
+
+#[inline]
+fn direct_advance_cached(
+    hmtx: &Hmtx<'_>,
+    hvar: Option<Hvar<'_>>,
+    coords: &[F2Dot14],
+    hvar_scalars: Option<&[f32]>,
+    sg: GlyphId,
+) -> i32 {
+    let base = i32::from(hmtx.advance(sg).unwrap_or(0));
+    let delta = hvar.map_or(0, |h| {
+        let d = match hvar_scalars {
+            Some(scalars) => h.advance_delta_with_scalars(sg, scalars),
+            None => h.advance_delta(sg, coords),
+        };
+        round_font_f32_to_i32(d)
+    });
+    round_font_f32_to_i32(base.saturating_add(delta) as f32)
+}
 
 pub(super) struct PunctBuildCtx<'a, 'f, 's> {
     pub font: &'a FontRef<'f>,
@@ -66,7 +100,10 @@ pub(super) fn ensure_punct_cold(
         let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
         let gsub = Gsub::from_font(ctx.font).ok()?;
         let gpos = Gpos::from_font(ctx.font).ok()?;
-        let gpos_var = build_gpos_var(ctx.font, item_var_store, ctx.harf_shaper.coords());
+        let coords = ctx.harf_shaper.coords();
+        let mut gpos_var = build_gpos_var(ctx.font, item_var_store, coords);
+        let gpos_scalars = if gpos.is_some() { compute_ivs_scalars(gpos_var.ivs, coords) } else { None };
+        gpos_var.region_scalars = gpos_scalars.as_deref();
         let ascii_view = punct::AsciiAuditView {
             gsub_active: &seed.gsub_active, gpos_active: &seed.gpos_active,
             has_legacy_kern_active: seed.has_legacy_kern_active,
@@ -101,6 +138,7 @@ pub(super) fn build_gpos_var<'a>(
         has_nonzero_coords,
         ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
         coords,
+        region_scalars: None,
     }
 }
 
@@ -133,6 +171,7 @@ fn replay_cached_probe(
     env: &ProbeEnv<'_, '_, '_>,
     snap: face_cache::ProbeSnapshot,
     hmtx_ref: &Hmtx<'_>,
+    hvar_scalars: Option<&[f32]>,
     out: &mut ProbeOut,
     buffer: &mut UnicodeBuffer,
 ) {
@@ -170,7 +209,8 @@ fn replay_cached_probe(
                 out.reachable[slot].push(cg);
                 if has_byte(out.eligible, byte) {
                     if sg != cg { out.reachable[slot].push(sg); }
-                    out.base_x_advance[slot] = direct_advance(hmtx_ref, env.hvar, env.coords, sg);
+                    out.base_x_advance[slot] =
+                        direct_advance_cached(hmtx_ref, env.hvar, env.coords, hvar_scalars, sg);
                 }
             } else {
                 out.reachable[slot].push(sg);
@@ -181,7 +221,12 @@ fn replay_cached_probe(
 
 #[cold]
 #[inline(never)]
-fn probe_uncached(env: &ProbeEnv<'_, '_, '_>, out: &mut ProbeOut, buffer: &mut UnicodeBuffer) -> u128 {
+fn probe_uncached(
+    env: &ProbeEnv<'_, '_, '_>,
+    hvar_scalars: Option<&[f32]>,
+    out: &mut ProbeOut,
+    buffer: &mut UnicodeBuffer,
+) -> u128 {
     let charmap = env.font.cmap().ok();
     if let Some(cm) = charmap.as_ref() {
         for (slot, dst) in out.cmap_gids.iter_mut().enumerate() {
@@ -206,15 +251,18 @@ fn probe_uncached(env: &ProbeEnv<'_, '_, '_>, out: &mut ProbeOut, buffer: &mut U
         };
         out.slot_gid[slot] = cmap_gid;
         out.reachable[slot].push(cmap_gid);
-        let probed = if slot < ASCII_COUNT
+        let (probed, was_direct) = if slot < ASCII_COUNT
             && cmap_gid != GlyphId::NOTDEF
             && !(env.is_mark)(cmap_gid)
             && !has_byte(must_probe, byte)
             && let Some(hmtx_ref) = env.hmtx.as_ref()
         {
-            Some((cmap_gid, direct_advance(hmtx_ref, env.hvar, env.coords, cmap_gid)))
+            (
+                Some((cmap_gid, direct_advance_cached(hmtx_ref, env.hvar, env.coords, hvar_scalars, cmap_gid))),
+                true,
+            )
         } else {
-            probe_one(env, byte, cmap_gid, buffer)
+            (probe_one(env, byte, cmap_gid, buffer), false)
         };
         if let Some((sg, adv)) = probed {
             out.eligible |= 1_u128 << byte;
@@ -222,9 +270,10 @@ fn probe_uncached(env: &ProbeEnv<'_, '_, '_>, out: &mut ProbeOut, buffer: &mut U
             if slot < ASCII_COUNT {
                 out.glyph_id[slot] = sg.0;
                 out.base_x_advance[slot] = adv;
-                if env.can_cache_probe
+                if !was_direct
+                    && env.can_cache_probe
                     && let Some(hmtx_ref) = env.hmtx.as_ref()
-                    && direct_advance(hmtx_ref, env.hvar, env.coords, sg) != adv
+                    && direct_advance_cached(hmtx_ref, env.hvar, env.coords, hvar_scalars, sg) != adv
                 {
                     mismatch |= 1_u128 << byte;
                 }
@@ -308,11 +357,15 @@ pub(super) fn probe_ascii_slots(
         reachable: vec![SlotReach::new(); TOTAL_SLOTS],
         eligible: 0,
     };
+    let hvar_scalars = env
+        .hvar
+        .filter(|h| h.region_count() <= MAX_CACHED_IVS_REGIONS)
+        .and_then(|h| h.all_region_scalars(env.coords).ok());
     let mismatch = if let (Some(snap), Some(hmtx_ref)) = (cached_probe, env.hmtx.as_ref()) {
-        replay_cached_probe(env, snap, hmtx_ref, &mut out, buffer);
+        replay_cached_probe(env, snap, hmtx_ref, hvar_scalars.as_deref(), &mut out, buffer);
         0
     } else {
-        probe_uncached(env, &mut out, buffer)
+        probe_uncached(env, hvar_scalars.as_deref(), &mut out, buffer)
     };
     if let (Some(key), Some((blob_id, cache))) = (probe_key.take(), audit_cache.as_mut()) {
         store_cached_probe(env, &out, mismatch, key, *blob_id, cache);
@@ -412,6 +465,7 @@ pub(super) fn audit_gpos_stage(
                             st.max_look = st.max_look.max(gpos_st.max_look);
                             st.max_input_tail = st.max_input_tail.max(gpos_st.max_input_tail);
                             st.pair_advances = gpos_st.pair_advances;
+                            st.pair_dirty_rows = gpos_st.pair_dirty_rows;
                             st.gpos_active = gpos_st.gpos_active;
                         } else {
                             audit::audit_gpos_lookups(

@@ -23,6 +23,8 @@ mod context_tests;
 #[cfg(test)]
 mod ivar_tests;
 #[cfg(test)]
+mod kern_csr_tests;
+#[cfg(test)]
 mod punct_tests;
 #[cfg(test)]
 mod tests;
@@ -658,7 +660,9 @@ fn build_inner(
         return None;
     }
 
-    let gpos_var = cold::build_gpos_var(&font, item_var_store, coords);
+    let mut gpos_var = cold::build_gpos_var(&font, item_var_store, coords);
+    let gpos_scalars = if gpos.is_some() { cold::compute_ivs_scalars(gpos_var.ivs, coords) } else { None };
+    gpos_var.region_scalars = gpos_scalars.as_deref();
     let (has_opt_gpos_kern, has_any_gpos_kern) = match (gpos.as_ref(), gpos_resolved) {
         (Some(gpos_ref), Some(resolved)) => cold::audit_gpos_stage(
             gpos_ref, resolved, gpos_var, font_index, &probed, &mut st,
@@ -750,7 +754,7 @@ fn build_inner(
     let closed_neighbor_unsafe_mask = raw_neighbor_unsafe
         | pair_first_mask | pair_second_mask | ctx_anchor_mask | st.ignore_neighbor_unsafe;
     let (kern_first_mask, kern_second_mask, kern_offsets, kern_right, kern_delta) =
-        build_kern_csr(st.pair_advances, st.eligible, &probed.base_x_advance)?;
+        build_kern_csr(st.pair_advances, st.pair_dirty_rows, st.eligible, &probed.base_x_advance)?;
     let mut notdef_mask = 0_u128;
     for s in 0..ASCII_COUNT {
         let b = slot_to_byte(s);
@@ -824,6 +828,7 @@ type KernCsr = (u128, u128, [u16; ASCII_COUNT + 1], Box<[u8]>, Box<[i32]>);
 #[inline(never)]
 fn build_kern_csr(
     pair_advances: Option<Vec<f32>>,
+    dirty_rows: u128,
     eligible: u128,
     base_x_advance: &[i32; ASCII_COUNT],
 ) -> Option<KernCsr> {
@@ -831,21 +836,31 @@ fn build_kern_csr(
     let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
     let (mut kern_right, mut kern_delta) = (Vec::new(), Vec::new());
     if let Some(advances) = pair_advances {
+        // Hoist the 95 eligibility bit tests out of the 95x95 loop to avoid inner-loop u128 shifts.
+        let eligible_slots: [bool; ASCII_COUNT] =
+            std::array::from_fn(|s| has_byte(eligible, ASCII_START + s as u8));
         for s1 in 0..ASCII_COUNT {
-            kern_offsets[s1] = u16::try_from(kern_right.len()).ok()?;
-            let b1 = slot_to_byte(s1);
-            if !has_byte(eligible, b1) { continue; }
+            let row_start = kern_right.len();
+            kern_offsets[s1] = u16::try_from(row_start).ok()?;
+            if !eligible_slots[s1] { continue; }
+            let b1 = ASCII_START + s1 as u8;
             let base = base_x_advance[s1];
-            for s2 in 0..ASCII_COUNT {
-                let b2 = slot_to_byte(s2);
-                if !has_byte(eligible, b2) { continue; }
-                let d = round_f32_to_i32(advances[s1 * ASCII_COUNT + s2]).checked_sub(base)?;
+            let base_f32 = base as f32;
+            let base_exact = round_f32_to_i32(base_f32) == base;
+            if base_exact && !has_byte(dirty_rows, b1) { continue; }
+            let row = &advances[s1 * ASCII_COUNT..][..ASCII_COUNT];
+            for (s2, &adv) in row.iter().enumerate() {
+                if (base_exact && adv == base_f32) || !eligible_slots[s2] { continue; }
+                let d = round_f32_to_i32(adv).checked_sub(base)?;
                 if d != 0 {
-                    kern_first_mask |= 1_u128 << b1;
-                    kern_second_mask |= 1_u128 << b2;
+                    let b2 = ASCII_START + s2 as u8;
+                    kern_second_mask |= ASCII_BIT_LUT[usize::from(b2)];
                     kern_right.push(b2);
                     kern_delta.push(d);
                 }
+            }
+            if kern_right.len() != row_start {
+                kern_first_mask |= ASCII_BIT_LUT[usize::from(b1)];
             }
         }
         kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;

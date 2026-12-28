@@ -699,7 +699,7 @@ pub(in super::super) fn audit_gpos_for_test(
         };
         assert!(push_or_merge_rule(&mut st.context_rules, rule), "prefill rule {k} must fit");
     }
-    let var = GposVar { has_nonzero_coords: false, ivs: None, coords: &[] };
+    let var = GposVar { has_nonzero_coords: false, ivs: None, coords: &[], region_scalars: None };
     drop(audit_gpos_cached(gpos, 0, var, all_gids, &ascii, &base_punct, audit_cache, false, &mut st)?);
     Some((
         st.punct_eligible,
