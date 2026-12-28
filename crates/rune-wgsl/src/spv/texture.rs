@@ -1,7 +1,7 @@
 //! SPIR-V 1.3 texture type helpers and builtin emission (`textureSample*`, `textureLoad`,
 //! `textureGather`, `textureStore`, `textureDimensions`, `textureNumLayers`), including typed
-//! 2D, 2D-array (`Arrayed = 1`), 3D (`Dim = 3D`), and multisampled 2D images (`MS = 1` with `Sample` operand
-//! `0x40`).
+//! 2D, 2D-array (`Arrayed = 1`), 3D (`Dim = 3D`), cube (`Dim = Cube`), storage, and multisampled
+//! 2D images (`MS = 1` with `Sample` operand `0x40`).
 
 #![forbid(unsafe_code)]
 
@@ -10,13 +10,12 @@ use super::fn_emit::{FnCtx, LocalSlot};
 use super::image::module_const_only;
 use super::{
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT_COMPOSITE, OP_IMAGE_FETCH,
-    OP_IMAGE_QUERY_SAMPLES, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_READ,
-    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-    OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMAGE_WRITE, OP_SAMPLED_IMAGE, OP_TYPE_IMAGE,
+    OP_IMAGE_QUERY_SAMPLES, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
+    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_SAMPLED_IMAGE, OP_TYPE_IMAGE,
     OP_TYPE_SAMPLED_IMAGE, OP_VECTOR_SHUFFLE, SpvBuilder, SpvType, Val, push_inst,
 };
 use crate::WgslError;
-use crate::ast::{AccessMode, BinOp, Expr, Literal, TypeExpr, UnOp};
+use crate::ast::{BinOp, Expr, Literal, TypeExpr, UnOp};
 use crate::check::{ConstValue, Scalar, Type, ValidatedModule};
 
 pub(super) const MAX_CONST_DEPTH: usize = 64;
@@ -93,22 +92,44 @@ fn resolve_ast_alias<'a>(module: &'a ValidatedModule, mut ty: &'a TypeExpr) -> &
     ty
 }
 
-pub(crate) fn is_ast_ms_2d<'a>(module: &'a ValidatedModule, ty: &'a TypeExpr) -> bool {
-    match resolve_ast_alias(module, ty) {
-        TypeExpr::Template { name, .. } => name == "texture_multisampled_2d",
-        TypeExpr::Named(n) => n == "texture_depth_multisampled_2d",
+/// AST-level texture shape qualifiers not distinguished by `check::Type`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HandleFlags {
+    pub(crate) arrayed: bool,
+    pub(crate) ms: bool,
+    pub(crate) is_3d: bool,
+}
+
+impl HandleFlags {
+    pub(crate) const fn any(self) -> bool {
+        self.arrayed || self.ms || self.is_3d
     }
 }
 
-pub(crate) fn is_ast_depth_array_2d<'a>(module: &'a ValidatedModule, ty: &'a TypeExpr) -> bool {
-    matches!(resolve_ast_alias(module, ty), TypeExpr::Named(n) if n == "texture_depth_2d_array")
+pub(crate) fn ast_handle_flags(module: &ValidatedModule, ty: &TypeExpr) -> HandleFlags {
+    let mut flags = HandleFlags::default();
+    match resolve_ast_alias(module, ty) {
+        TypeExpr::Template { name, .. } => match name.as_str() {
+            "texture_multisampled_2d" => flags.ms = true,
+            "texture_storage_2d_array" | "texture_cube_array" => flags.arrayed = true,
+            "texture_storage_3d" => flags.is_3d = true,
+            _ => {}
+        },
+        TypeExpr::Named(n) => match n.as_str() {
+            "texture_depth_multisampled_2d" => flags.ms = true,
+            "texture_depth_2d_array" => flags.arrayed = true,
+            _ => {}
+        },
+    }
+    flags
 }
 
 fn spv_tex_scalar(ty: &Type) -> Result<Scalar, WgslError> {
     match ty {
-        Type::Texture2d(s) | Type::Texture2dArray(s) | Type::Texture3d(s) => {
-            Ok(spv_sampled_scalar(*s))
-        }
+        Type::Texture2d(s)
+        | Type::Texture2dArray(s)
+        | Type::Texture3d(s)
+        | Type::TextureCube(s) => Ok(spv_sampled_scalar(*s)),
         Type::TextureStorage2d { format, .. } => Ok(storage_format_info(format)?.0),
         _ => Ok(Scalar::F32),
     }
@@ -130,7 +151,7 @@ impl<'a> SpvBuilder<'a> {
         };
         let elem = self.intern_type(st)?;
         let id = self.alloc_id();
-        // Dim=2D(1)|3D(2), Depth=0|1, Arrayed=0|1, MS=0|1, Sampled=1, Format=Unknown(0)
+        // Dim=2D(1)|3D(2)|Cube(3), Depth=0|1, Arrayed=0|1, MS=0|1, Sampled=1, Format=Unknown(0)
         push_inst(
             &mut self.types_consts,
             OP_TYPE_IMAGE,
@@ -139,7 +160,13 @@ impl<'a> SpvBuilder<'a> {
         Ok(id)
     }
 
-    pub(super) fn intern_storage_image_2d(&mut self, s: Scalar, fmt: u32) -> Result<u32, WgslError> {
+    pub(super) fn intern_storage_image(
+        &mut self,
+        s: Scalar,
+        fmt: u32,
+        dim: u32,
+        arrayed: bool,
+    ) -> Result<u32, WgslError> {
         if is_extended_storage_format(fmt) {
             self.need_storage_ext_formats = true;
         }
@@ -149,8 +176,12 @@ impl<'a> SpvBuilder<'a> {
             _ => SpvType::F32,
         })?;
         let id = self.alloc_id();
-        // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2(storage), Format=fmt
-        push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, elem, 1, 0, 0, 0, 2, fmt]);
+        // Dim=2D(1)|3D(2), Depth=0, Arrayed=0|1, MS=0, Sampled=2(storage), Format=fmt
+        push_inst(
+            &mut self.types_consts,
+            OP_TYPE_IMAGE,
+            &[id, elem, dim, 0, u32::from(arrayed), 0, 2, fmt],
+        );
         Ok(id)
     }
 
@@ -165,43 +196,67 @@ impl<'a> SpvBuilder<'a> {
         self.module.ast.globals.iter().find(|g| g.name == name).and_then(|g| g.ty.as_ref())
     }
 
-    pub(crate) fn global_is_ms_2d(&self, name: &str) -> bool {
-        self.global_ty_expr(name).is_some_and(|te| is_ast_ms_2d(self.module, te))
-    }
-
-    pub(crate) fn global_is_depth_array_2d(&self, name: &str) -> bool {
-        self.global_ty_expr(name).is_some_and(|te| is_ast_depth_array_2d(self.module, te))
+    pub(crate) fn global_handle_flags(&self, name: &str) -> HandleFlags {
+        self.global_ty_expr(name).map_or_else(HandleFlags::default, |te| {
+            ast_handle_flags(self.module, te)
+        })
     }
 
     pub(crate) fn handle_spv_type(
         &self,
         ty: &Type,
-        arrayed: bool,
-        ms: bool,
+        flags: HandleFlags,
     ) -> Result<SpvType, WgslError> {
-        match *ty {
-            Type::Texture2d(s) if ms => Ok(SpvType::Image2dSampled(spv_sampled_scalar(s), true)),
-            Type::TextureDepth2d => Ok(SpvType::Image2dDepth { arrayed, ms }),
+        match ty {
+            Type::Texture2d(s) if flags.ms => {
+                Ok(SpvType::Image2dSampled(spv_sampled_scalar(*s), true))
+            }
+            Type::TextureCube(_) if flags.arrayed => {
+                Err(WgslError::msg("SPIR-V emitter: unsupported type texture_cube_array"))
+            }
+            Type::TextureDepth2d => {
+                Ok(SpvType::Image2dDepth { arrayed: flags.arrayed, ms: flags.ms })
+            }
+            Type::TextureStorage2d { format, .. } => {
+                let (scalar, fmt, _) = storage_format_info(format)?;
+                let dim = if flags.is_3d { 2 } else { 1 };
+                Ok(SpvType::ImageStorage { scalar, fmt, dim, arrayed: flags.arrayed })
+            }
             _ => self.spv_type_for(ty, false),
         }
     }
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
-    fn is_ms_texture_expr(&self, expr: &Expr) -> bool {
-        matches!(self.handle_slot_for(expr), Some(LocalSlot::HandlePtr { ms: true, .. }))
+    fn handle_flags_for(&self, expr: &Expr) -> HandleFlags {
+        match self.handle_slot_for(expr) {
+            Some(LocalSlot::HandlePtr { flags, .. }) => flags,
+            _ => HandleFlags::default(),
+        }
     }
 
-    fn is_arrayed_depth_expr(&self, expr: &Expr) -> bool {
-        matches!(self.handle_slot_for(expr), Some(LocalSlot::HandlePtr { arrayed: true, .. }))
+    fn is_ms_texture_expr(&self, expr: &Expr) -> bool {
+        self.handle_flags_for(expr).ms
+    }
+
+    fn is_arrayed_handle_expr(&self, expr: &Expr) -> bool {
+        self.handle_flags_for(expr).arrayed
+    }
+
+    fn is_3d_handle_expr(&self, expr: &Expr) -> bool {
+        self.handle_flags_for(expr).is_3d
     }
 
     fn emit_sampled_image(&mut self, img_expr: &Expr, img: &Val, smp: &Val) -> Result<u32, WgslError> {
         if self.is_ms_texture_expr(img_expr) {
             return Err(WgslError::msg("SPIR-V: multisampled textures cannot be sampled"));
         }
-        let arrayed = matches!(img.ty, Type::TextureDepth2d) && self.is_arrayed_depth_expr(img_expr);
-        let img_ty = self.b.handle_spv_type(&img.ty, arrayed, false)?;
+        let flags = HandleFlags {
+            arrayed: matches!(img.ty, Type::TextureDepth2d)
+                && self.is_arrayed_handle_expr(img_expr),
+            ..HandleFlags::default()
+        };
+        let img_ty = self.b.handle_spv_type(&img.ty, flags)?;
         let si_ty = self.b.intern_type(SpvType::SampledImage(Box::new(img_ty)))?;
         let si = self.b.alloc_id();
         push_inst(&mut self.body, OP_SAMPLED_IMAGE, &[si_ty, si, img.id, smp.id]);
@@ -218,11 +273,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(Some(Val { id, ty: Type::Vec(4, scalar) }))
     }
 
-    fn coerce_int_coord_2d(&mut self, coord: Val) -> Result<Val, WgslError> {
-        if matches!(coord.ty, Type::Vec(2, Scalar::I32 | Scalar::U32)) {
+    fn coerce_int_coord(&self, coord: Val, dim: u8, callee: &str) -> Result<Val, WgslError> {
+        if matches!(coord.ty, Type::Vec(n, Scalar::I32 | Scalar::U32) if n == dim) {
             Ok(coord)
         } else {
-            self.coerce(coord, &Type::Vec(2, Scalar::I32))
+            Err(WgslError::msg(format!(
+                "SPIR-V: {callee} requires vec{dim}<i32> or vec{dim}<u32> coordinates, got {:?}",
+                coord.ty
+            )))
         }
     }
 
@@ -478,10 +536,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(id)
     }
 
-    fn emit_query_size_lod_2d_array(&mut self, img_id: u32, lod_id: u32) -> Result<u32, WgslError> {
+    fn emit_query_size_vec3(&mut self, img_id: u32, lod_id: Option<u32>) -> Result<u32, WgslError> {
         let vec3_ty = self.b.intern_type(SpvType::Vec(3, Scalar::U32))?;
         let id = self.b.alloc_id();
-        push_inst(&mut self.body, OP_IMAGE_QUERY_SIZE_LOD, &[vec3_ty, id, img_id, lod_id]);
+        if let Some(lod) = lod_id {
+            push_inst(&mut self.body, OP_IMAGE_QUERY_SIZE_LOD, &[vec3_ty, id, img_id, lod]);
+        } else {
+            push_inst(&mut self.body, OP_IMAGE_QUERY_SIZE, &[vec3_ty, id, img_id]);
+        }
         Ok(id)
     }
 
@@ -495,15 +557,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let img = self.emit_expr(&args[0], None)?;
                 let is_depth = matches!(img.ty, Type::TextureDepth2d);
                 let is_array = matches!(img.ty, Type::Texture2dArray(_))
-                    || (is_depth && self.is_arrayed_depth_expr(&args[0]));
+                    || (is_depth && self.is_arrayed_handle_expr(&args[0]));
                 if is_array && args.len() < 4 {
                     return Err(WgslError::msg(
                         "SPIR-V: textureSample on texture_2d_array requires array index",
                     ));
                 }
                 let is_3d = matches!(img.ty, Type::Texture3d(_));
+                let is_cube = matches!(img.ty, Type::TextureCube(_));
                 let smp = self.emit_expr(&args[1], None)?;
-                let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d)?;
+                let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d || is_cube)?;
+                if is_cube && args.get(next).is_some() {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureSample on texture_cube does not support an offset",
+                    ));
+                }
                 let off_id = args.get(next).map(|e| self.emit_const_offset(e, is_3d)).transpose()?;
                 let si = self.emit_sampled_image(&args[0], &img, &smp)?;
                 let (out_id_ty, id) =
@@ -527,17 +595,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let img = self.emit_expr(&args[0], None)?;
                 let is_depth = matches!(img.ty, Type::TextureDepth2d);
                 let is_array = matches!(img.ty, Type::Texture2dArray(_))
-                    || (is_depth && self.is_arrayed_depth_expr(&args[0]));
+                    || (is_depth && self.is_arrayed_handle_expr(&args[0]));
                 if is_array && args.len() < 5 {
                     return Err(WgslError::msg(
                         "SPIR-V: textureSampleLevel on texture_2d_array requires array index and level",
                     ));
                 }
                 let is_3d = matches!(img.ty, Type::Texture3d(_));
+                let is_cube = matches!(img.ty, Type::TextureCube(_));
                 let smp = self.emit_expr(&args[1], None)?;
-                let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d)?;
+                let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d || is_cube)?;
                 let lod = self.emit_expr(&args[next], Some(&Type::Scalar(Scalar::F32)))?;
                 let lod = self.coerce(lod, &Type::Scalar(Scalar::F32))?;
+                if is_cube && args.get(next + 1).is_some() {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureSampleLevel on texture_cube does not support an offset",
+                    ));
+                }
                 let off_id =
                     args.get(next + 1).map(|e| self.emit_const_offset(e, is_3d)).transpose()?;
                 let si = self.emit_sampled_image(&args[0], &img, &smp)?;
@@ -558,39 +632,24 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 self.finish_image_sample(id, Scalar::F32, is_depth)
             }
-            "textureLoad" if args.len() == 2 => {
-                let img = self.emit_expr(&args[0], None)?;
-                let Type::TextureStorage2d { format, access } = &img.ty else {
-                    return Err(WgslError::msg(
-                        "SPIR-V: 2-argument textureLoad requires a texture_storage_2d",
-                    ));
-                };
-                if *access == AccessMode::Write {
-                    return Err(WgslError::msg(
-                        "SPIR-V: textureLoad cannot read from a write-only storage texture",
-                    ));
-                }
-                let (scalar, spv_fmt, _) = storage_format_info(format)?;
-                if spv_fmt == 0 {
-                    self.b.need_storage_read_without_fmt = true;
-                }
-                let coord = self.emit_expr(&args[1], Some(&Type::Vec(2, Scalar::I32)))?;
-                let coord = self.coerce_int_coord_2d(coord)?;
-                let (out_id_ty, id) =
-                    (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
-                push_inst(&mut self.body, OP_IMAGE_READ, &[out_id_ty, id, img.id, coord.id]);
-                Ok(Some(Val { id, ty: Type::Vec(4, scalar) }))
-            }
-            "textureLoad" if args.len() >= 3 => {
+            "textureLoad" if args.len() >= 2 => {
                 let img = self.emit_expr(&args[0], None)?;
                 if matches!(img.ty, Type::TextureStorage2d { .. }) {
+                    return self.emit_storage_load(img, args);
+                }
+                if args.len() == 2 {
                     return Err(WgslError::msg(
-                        "SPIR-V: textureLoad on texture_storage_2d takes 2 arguments",
+                        "SPIR-V: 2-argument textureLoad requires a storage texture",
+                    ));
+                }
+                if matches!(img.ty, Type::TextureCube(_)) {
+                    return Err(WgslError::msg(
+                        "SPIR-V: textureLoad does not support texture_cube",
                     ));
                 }
                 let is_depth = matches!(img.ty, Type::TextureDepth2d);
                 let is_array = matches!(img.ty, Type::Texture2dArray(_))
-                    || (is_depth && self.is_arrayed_depth_expr(&args[0]));
+                    || (is_depth && self.is_arrayed_handle_expr(&args[0]));
                 if is_array && args.len() < 4 {
                     return Err(WgslError::msg(
                         "SPIR-V: textureLoad on texture_2d_array requires array index and level",
@@ -625,113 +684,33 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 );
                 self.finish_image_sample(id, scalar, is_depth)
             }
-            "textureGather" if (4..=6).contains(&args.len()) => {
-                let comp_val = match self.resolve_const_i32(&args[0], false, 0) {
-                    Ok(v) => v,
-                    Err(ConstEvalErr::Depth) => {
-                        return Err(WgslError::msg(
-                            "SPIR-V: textureGather component exceeded maximum resolution depth",
-                        ));
-                    }
-                    Err(ConstEvalErr::Override) => {
-                        return Err(WgslError::msg(
-                            "SPIR-V: textureGather component must be a constant integer in 0..=3, not an override",
-                        ));
-                    }
-                    Err(ConstEvalErr::NonConst) => {
-                        return Err(WgslError::msg(
-                            "SPIR-V: textureGather component must be a constant integer in 0..=3",
-                        ));
-                    }
-                };
-                if !(0..=3).contains(&comp_val) {
-                    return Err(WgslError::msg(format!(
-                        "SPIR-V: textureGather component {comp_val} out of range 0..=3"
-                    )));
-                }
-                let comp_id = self.b.intern_const_i32(comp_val)?;
-                let img = self.emit_expr(&args[1], None)?;
-                let (s, is_array) = match img.ty {
-                    Type::Texture2d(s) => (s, false),
-                    Type::Texture2dArray(s) => (s, true),
-                    _ => {
-                        return Err(WgslError::msg(
-                            "SPIR-V: textureGather only supports texture_2d and texture_2d_array",
-                        ));
-                    }
-                };
-                if !is_array && self.is_ms_texture_expr(&args[1]) {
-                    return Err(WgslError::msg(
-                        "SPIR-V: textureGather does not support multisampled textures",
-                    ));
-                }
-                let smp = self.emit_expr(&args[2], None)?;
-                let uv = self.emit_expr(&args[3], Some(&Type::Vec(2, Scalar::F32)))?;
-                let (coord_id, off_expr) = if is_array {
-                    if args.len() < 5 {
-                        return Err(WgslError::msg(
-                            "SPIR-V: textureGather on texture_2d_array requires array index",
-                        ));
-                    }
-                    let layer = self.emit_expr(&args[4], Some(&Type::Scalar(Scalar::I32)))?;
-                    (self.emit_array_coord(uv, layer, Scalar::F32)?.id, args.get(5))
-                } else {
-                    if args.len() > 5 {
-                        return Err(WgslError::msg(
-                            "SPIR-V: textureGather on texture_2d takes 4 or 5 arguments",
-                        ));
-                    }
-                    (self.coerce(uv, &Type::Vec(2, Scalar::F32))?.id, args.get(4))
-                };
-                let off_id = off_expr.map(|e| self.emit_const_offset(e, false)).transpose()?;
-                let si = self.emit_sampled_image(&args[1], &img, &smp)?;
-                let scalar = spv_sampled_scalar(s);
-                let (out_id_ty, id) =
-                    (self.b.intern_type(SpvType::Vec(4, scalar))?, self.b.alloc_id());
-                if let Some(off) = off_id {
-                    push_inst(
-                        &mut self.body,
-                        OP_IMAGE_GATHER,
-                        &[out_id_ty, id, si, coord_id, comp_id, IMG_OP_CONST_OFFSET, off],
-                    );
-                } else {
-                    push_inst(&mut self.body, OP_IMAGE_GATHER, &[out_id_ty, id, si, coord_id, comp_id]);
-                }
-                Ok(Some(Val { id, ty: Type::Vec(4, scalar) }))
-            }
-            "textureStore" if args.len() == 3 => {
-                let img = self.emit_expr(&args[0], None)?;
-                let Type::TextureStorage2d { format, access } = &img.ty else {
-                    return Err(WgslError::msg("SPIR-V: textureStore requires a texture_storage_2d"));
-                };
-                if *access == AccessMode::Read {
-                    return Err(WgslError::msg(
-                        "SPIR-V: textureStore cannot write to a read-only storage texture",
-                    ));
-                }
-                let (scalar, spv_fmt, _) = storage_format_info(format)?;
-                if spv_fmt == 0 {
-                    self.b.need_storage_write_without_fmt = true;
-                }
-                let coord = self.emit_expr(&args[1], Some(&Type::Vec(2, Scalar::I32)))?;
-                let coord = self.coerce_int_coord_2d(coord)?;
-                let val_ty = Type::Vec(4, scalar);
-                let val = self.emit_expr(&args[2], Some(&val_ty))?;
-                let val = self.coerce(val, &val_ty)?;
-                push_inst(&mut self.body, OP_IMAGE_WRITE, &[img.id, coord.id, val.id]);
-                Ok(Some(Val { id: 0, ty: Type::Void }))
-            }
             "textureDimensions" if !args.is_empty() => {
                 self.b.need_image_query = true;
                 let img = self.emit_expr(&args[0], None)?;
-                let dim = if matches!(img.ty, Type::Texture3d(_)) { 3 } else { 2 };
+                let is_storage = matches!(img.ty, Type::TextureStorage2d { .. });
+                let is_3d = matches!(img.ty, Type::Texture3d(_))
+                    || (is_storage && self.is_3d_handle_expr(&args[0]));
+                let dim = if is_3d { 3 } else { 2 };
                 let out_ty = Type::Vec(dim, Scalar::U32);
                 let out_id_ty = self.b.intern_type(SpvType::Vec(dim, Scalar::U32))?;
                 let id = self.b.alloc_id();
-                if matches!(img.ty, Type::TextureStorage2d { .. })
-                    || self.is_ms_texture_expr(&args[0])
-                {
-                    push_inst(&mut self.body, OP_IMAGE_QUERY_SIZE, &[out_id_ty, id, img.id]);
+                if is_storage || self.is_ms_texture_expr(&args[0]) {
+                    if is_storage && args.len() > 1 {
+                        return Err(WgslError::msg(
+                            "SPIR-V: textureDimensions on storage textures does not accept a level argument",
+                        ));
+                    }
+                    if is_storage && self.is_arrayed_handle_expr(&args[0]) {
+                        // SPIR-V requires vec3<u32> (w, h, layers) for arrayed 2D images; drop .z.
+                        let size3 = self.emit_query_size_vec3(img.id, None)?;
+                        push_inst(
+                            &mut self.body,
+                            OP_VECTOR_SHUFFLE,
+                            &[out_id_ty, id, size3, size3, 0, 1],
+                        );
+                    } else {
+                        push_inst(&mut self.body, OP_IMAGE_QUERY_SIZE, &[out_id_ty, id, img.id]);
+                    }
                 } else {
                     let lod_id = if let Some(level_expr) = args.get(1) {
                         let lv = self.emit_expr(level_expr, Some(&Type::Scalar(Scalar::I32)))?;
@@ -741,10 +720,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                     if matches!(img.ty, Type::Texture2dArray(_))
                         || (matches!(img.ty, Type::TextureDepth2d)
-                            && self.is_arrayed_depth_expr(&args[0]))
+                            && self.is_arrayed_handle_expr(&args[0]))
                     {
                         // SPIR-V requires vec3<u32> (w, h, layers) for arrayed 2D images; drop .z.
-                        let size3 = self.emit_query_size_lod_2d_array(img.id, lod_id)?;
+                        let size3 = self.emit_query_size_vec3(img.id, Some(lod_id))?;
                         push_inst(
                             &mut self.body,
                             OP_VECTOR_SHUFFLE,
@@ -776,13 +755,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "textureNumLayers" if args.len() == 1 => {
                 self.b.need_image_query = true;
                 let img = self.emit_expr(&args[0], None)?;
-                if !matches!(img.ty, Type::Texture2dArray(_)) {
+                let is_storage_arr = matches!(img.ty, Type::TextureStorage2d { .. })
+                    && self.is_arrayed_handle_expr(&args[0]);
+                let size3 = if matches!(img.ty, Type::Texture2dArray(_)) {
+                    let lod0 = self.b.intern_const_i32(0)?;
+                    self.emit_query_size_vec3(img.id, Some(lod0))?
+                } else if is_storage_arr {
+                    self.emit_query_size_vec3(img.id, None)?
+                } else {
                     return Err(WgslError::msg(
-                        "SPIR-V: textureNumLayers only supports texture_2d_array",
+                        "SPIR-V: textureNumLayers only supports texture_2d_array and texture_storage_2d_array",
                     ));
-                }
-                let lod0 = self.b.intern_const_i32(0)?;
-                let size3 = self.emit_query_size_lod_2d_array(img.id, lod0)?;
+                };
                 let u32_ty = self.b.intern_type(SpvType::U32)?;
                 let id = self.b.alloc_id();
                 push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[u32_ty, id, size3, 2]);
