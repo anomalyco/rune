@@ -6,6 +6,10 @@ use super::*;
 
 /// How long a frame shapes waiting paragraphs.
 const BUDGET: std::time::Duration = std::time::Duration::from_micros(1_500);
+/// Non-expiring budget for headless background eviction: distinct from `Duration::MAX`, which
+/// `evict_offscreen_paragraphs_in_place` reserves for `trim_unused`/`rest` (clearing
+/// `recent_narrow_width` and evicting spared rows).
+const HEADLESS_EVICT_BUDGET: std::time::Duration = std::time::Duration::from_secs(u64::MAX / 2);
 #[doc(hidden)] pub use types::tree_state::{
     AUTO_VIEWPORT_FILL_MIN_BYTES, effective_reach, has_waiting_in_reach, has_waiting_in_rows,
 };
@@ -59,7 +63,12 @@ impl PaintTextFillCoreExt for RuntimeCore {
     /// focused fields and rotating across waiting candidates so no field starves. True while some
     /// still wait, so another frame comes.
     fn fill_text(&mut self) -> bool {
-        self.fill_text_within(BUDGET, None, TextFillScope::All)
+        let budget = if self.uses_wall_clock_budgets() {
+            BUDGET
+        } else {
+            std::time::Duration::MAX
+        };
+        self.fill_text_with_evict(budget, None, TextFillScope::All, true)
     }
 
     /// Before an untargeted text-offset query: shapes every waiting paragraph within a window's
@@ -155,6 +164,10 @@ impl PaintTextFillCoreExt for RuntimeCore {
         }
         let _text_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
+        if !self.uses_wall_clock_budgets() {
+            self.text.flush_retired_paragraphs();
+            return false;
+        }
         let budget = if quiet_skip {
             std::time::Duration::from_micros(1_000)
         } else {
@@ -311,6 +324,16 @@ impl PaintTextFillCoreExt for RuntimeCore {
         reach: Option<f32>,
         scope: TextFillScope,
     ) -> bool {
+        self.fill_text_with_evict(budget, reach, scope, budget != std::time::Duration::MAX)
+    }
+
+    fn fill_text_with_evict(
+        &mut self,
+        budget: std::time::Duration,
+        reach: Option<f32>,
+        scope: TextFillScope,
+        allow_evict: bool,
+    ) -> bool {
         // Candidate entry: `(node_idx, rows, eff_reach, priority_tier)`.
         // Tier 0: visible painted nodes (`paint.text_rows`) and the focused node.
         // Tier 1: unpainted off-screen waiting `input` nodes.
@@ -325,7 +348,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
         };
         let pre_paint_rows = (0.0, self.viewport.1.max(0.0) * scale);
         let bounded = budget != std::time::Duration::MAX;
-        let run_evict = bounded && !pre_first_paint && reach.is_none();
+        let run_evict = allow_evict && !pre_first_paint && reach.is_none();
         let focused = self.kbd.focused_index(&self.tree);
         let mut candidates: Vec<(usize, (f32, f32), f32, u8)> = Vec::new();
         let mut evict_candidates: Vec<(usize, (f32, f32))> = Vec::new();
@@ -519,7 +542,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                     }
                     budget.saturating_sub(elapsed)
                 } else {
-                    std::time::Duration::MAX
+                    HEADLESS_EVICT_BUDGET
                 };
                 evicted_any |= self.evict_node_offscreen(i, rows, EVICT_VIEWPORTS, rem_budget);
                 evict_worked = true;
@@ -624,6 +647,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
     fn fill_visible_by_line(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
     fn fill_visible_by_line_cold(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
     fn fill_text_within(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: TextFillScope) -> bool;
+    fn fill_text_with_evict(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: TextFillScope, allow_evict: bool) -> bool;
     fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool;
     fn evict_node_offscreen(&mut self, i: usize, rows: (f32, f32), viewports: f32, budget: std::time::Duration) -> bool;
     fn prune_text_rows(&mut self);

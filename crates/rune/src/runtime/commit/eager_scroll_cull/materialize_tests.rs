@@ -914,3 +914,41 @@ fn scoped_reveal_and_request_pin_merging_stay_isolated() {
     merge_scroll_request_pins(tree, list_idx, &rows, &vp_a_path, &reqs, &mut dup_pinned);
     assert_eq!(dup_pinned, vec![150, 180, 200, 210, 260, 320]);
 }
+
+#[test]
+fn headless_frame_completes_eager_scroll_cull_overscan_in_one_frame() {
+    let count = 1_000usize;
+    let vp_h = 340.0_f32;
+    let (mut culled, _reference) = paired_runtimes(make_list_state(count), (960.0, vp_h));
+    let vp_id = viewport_id(&culled);
+    assert!(!culled.core().uses_wall_clock_budgets());
+
+    // Simulate a truncated overscan slice at row 500 (zero budget, zero extra rows), then step
+    // one headless frame: it must finish the entire overscan band without yielding on wall time.
+    let jump = 500.0 * ROW_H;
+    culled.core_mut().scroll.scrolls.entry(vp_id).or_default().offset = f64::from(jump);
+    assert!(culled.core_mut().materialize_eager_scroll_culls_within(Duration::ZERO, 0));
+    assert!(culled.core().commit.eager_scroll_cull.has_incomplete_overscan());
+
+    let busy = culled.frame(DT);
+    assert!(!culled.core().commit.eager_scroll_cull.has_incomplete_overscan());
+    assert!(
+        !busy && culled.animating_reasons().is_empty(),
+        "headless overscan drain must settle in 1 frame, got busy={busy} reasons={:?}",
+        culled.animating_reasons(),
+    );
+
+    // Jumping directly to row 900 must likewise complete overscan in one headless frame.
+    culled.update_if(|_, tx| {
+        tx.scroll_to_y("vp", 900.0 * ROW_H);
+        tx.instant();
+        false
+    });
+    let jump_busy = culled.frame(DT);
+    assert!(!culled.core().commit.eager_scroll_cull.has_incomplete_overscan());
+    assert!(
+        !jump_busy && culled.animating_reasons().is_empty(),
+        "headless scroll jump must settle overscan in 1 frame, got busy={jump_busy} reasons={:?}",
+        culled.animating_reasons(),
+    );
+}

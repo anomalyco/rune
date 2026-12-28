@@ -76,6 +76,10 @@ mod cold;
     /// the last frame animating.
     non_text_fill_animating: bool,
     live_latched: bool,
+    /// Forces live wall-clock slicing budgets even while `wall_start` is `None`, so tests can
+    /// exercise multi-frame slicing alongside virtual-clock timer sub-stepping.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub force_wall_clock_budgets: bool,
     #[doc(hidden)] pub loops: HashMap<NodeId, rune_motion::LoopTrack>,
     /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
     #[doc(hidden)] pub retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
@@ -167,6 +171,8 @@ impl MotionState {
             has_secure_nodes: false,
             non_text_fill_animating: false,
             live_latched: false,
+            #[cfg(any(test, feature = "test-helpers"))]
+            force_wall_clock_budgets: false,
             loops: HashMap::default(),
             retreating_shadows: HashMap::default(),
             loop_wake: None,

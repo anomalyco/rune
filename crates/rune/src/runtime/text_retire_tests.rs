@@ -118,6 +118,9 @@ fn setup_settled_editor_doc(doc: String, lines: usize, animate_exit: bool) -> Ru
         pinned_text(),
     );
     rt.set_system_reduced_motion(false);
+    // Exercise live-window wall-clock retirement slicing while keeping `wall_start` unset so
+    // virtual-clock timer sub-stepping stays active.
+    rt.core_mut().set_force_wall_clock_budgets(true);
     rt.frame(0.0);
     settle_all_text(&mut rt);
     // Advance text cache generation past the fill commit while the editor remains mounted
@@ -506,4 +509,219 @@ fn runtime_frame_with_commit_and_timer_substep_runs_single_retirement_slice_with
         assert!(steps < 2_000);
     }
     assert!(!rt.core().text.has_retired_paragraphs());
+}
+
+#[test]
+fn headless_default_flushes_retired_paragraphs_and_fill_in_one_frame() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let lines = 4_000;
+    let mut rt = Runtime::with_text(
+        SwitchState {
+            route: Route::Editor,
+            edit: TextEdit::new(make_editor_doc(lines)),
+            animate_exit: false,
+            time_scale: None,
+        },
+        switch_view,
+        (400.0, 260.0),
+        Env::new(true, 1.0),
+        pinned_text(),
+    );
+    rt.set_system_reduced_motion(false);
+    assert!(!rt.core().uses_wall_clock_budgets(), "headless Runtime must disable wall-clock slicing");
+
+    // Frame 0 paints the initial visible band; frame 1 must drain all remaining waiting
+    // paragraphs in a single deterministic step regardless of CPU speed.
+    rt.frame(0.0);
+    let fill_busy = rt.frame(1.0 / 60.0);
+    assert!(
+        !editor_layout(&rt, "editor").waiting(),
+        "headless fill_text must finish all waiting in-reach paragraphs in one frame",
+    );
+    assert!(
+        !fill_busy && rt.animating_reasons().is_empty(),
+        "headless fill_text must settle in one frame, got reasons={:?}",
+        rt.animating_reasons(),
+    );
+
+    // Unmounting the large layout must also flush retired paragraphs in a single frame.
+    rt.core_mut().text.end_commit();
+    rt.update(|s, tx| {
+        s.route = Route::Home;
+        tx.instant();
+    });
+    let swap_busy = rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.core().text.has_retired_paragraphs(),
+        "headless Runtime must not leave retired paragraphs queued across frames",
+    );
+    assert!(
+        !swap_busy && rt.animating_reasons().is_empty(),
+        "headless swap away from large layout must settle in one frame, got reasons={:?}",
+        rt.animating_reasons(),
+    );
+
+    // Live hosts set `wall_start` and keep interactive wall-clock slicing enabled.
+    rt.core_mut().wall_start = Some(crate::time::now());
+    assert!(rt.core().uses_wall_clock_budgets());
+}
+
+#[test]
+fn headless_pinned_virtual_list_swap_and_background_rows_settle_in_one_frame() {
+    use std::borrow::Cow;
+    use crate::{App, AppSpec, el::VirtualFill};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Which {
+        A,
+        B,
+        C,
+    }
+
+    struct ListState {
+        which: Which,
+        a: Vec<String>,
+        b: Vec<String>,
+        c: Vec<String>,
+        fill: VirtualFill,
+    }
+
+    impl ListState {
+        fn active(&self) -> (&'static str, &[String]) {
+            match self.which {
+                Which::A => ("list-a", &self.a),
+                Which::B => ("list-b", &self.b),
+                Which::C => ("list-c", &self.c),
+            }
+        }
+    }
+
+    fn list_view(s: &ListState, _: &mut Cx<ListState>) -> El {
+        let (key, rows) = s.active();
+        let list = col()
+            .key(key)
+            .w(440.0)
+            .transition(Transition::none())
+            .virtual_rows(
+                rows.len(),
+                24.0,
+                |st: &ListState, i| {
+                    let (tag, _) = st.active();
+                    Cow::Owned(format!("{tag}-row-{i}"))
+                },
+                |st: &ListState, i| {
+                    let (_, items) = st.active();
+                    col()
+                        .h(24.0)
+                        .w(440.0)
+                        .child(text(items[i].as_str()).font(TextStyle::new(13.0, 400.0).lh(18.0)))
+                },
+            )
+            .virtual_fill(s.fill);
+        col()
+            .key("root")
+            .size(480.0, 320.0)
+            .child(
+                col()
+                    .key("swap-b")
+                    .size(120.0, 28.0)
+                    .on_press(|st: &mut ListState| st.which = Which::B),
+            )
+            .child(
+                col()
+                    .key("scroller")
+                    .size(460.0, 280.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(list),
+            )
+    }
+
+    fn make_rows(tag: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{tag} message {i:04} pinned to end")).collect()
+    }
+    fn init_state(fill: VirtualFill) -> ListState {
+        ListState {
+            which: Which::A,
+            a: make_rows("alpha", 200),
+            b: make_rows("beta", 200),
+            c: Vec::new(),
+            fill,
+        }
+    }
+    fn init_eager() -> ListState { init_state(VirtualFill::Eager) }
+    fn init_lazy() -> ListState { init_state(VirtualFill::Lazy) }
+    fn init_budgeted() -> ListState { init_state(VirtualFill::Budgeted) }
+
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    for (fill, init_fn) in [
+        (VirtualFill::Eager, init_eager as fn() -> ListState),
+        (VirtualFill::Lazy, init_lazy as fn() -> ListState),
+        (VirtualFill::Budgeted, init_budgeted as fn() -> ListState),
+    ] {
+        let app = App::new(AppSpec::new("pinned-list-swap", (480.0, 320.0), init_fn, list_view));
+        let handle = app.handle();
+        let mut rt = app.headless_runtime((480.0, 320.0), Env::new(true, 1.0));
+        assert!(!rt.core().uses_wall_clock_budgets());
+
+        // Settle list A, then swap to list B.
+        rt.frame(0.0);
+        for _ in 0..16 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(!rt.animating(), "fill={fill:?} initial A: {:?}", rt.animating_reasons());
+
+        let assert_settles = |rt: &mut Runtime<ListState>, label: &str| {
+            let mut busy = rt.frame(1.0 / 60.0);
+            if fill != VirtualFill::Budgeted {
+                assert!(
+                    !busy && rt.animating_reasons().is_empty(),
+                    "fill={fill:?} {label} must settle in 1 frame, got busy={busy} reasons={:?}",
+                    rt.animating_reasons(),
+                );
+                return;
+            }
+            // `VirtualFill::Budgeted` intentionally mounts offscreen overscan across deterministic
+            // point-budgeted frames; it must never stay busy on wall-clock `text-fill`.
+            let mut extra = 0usize;
+            while busy {
+                assert_eq!(
+                    rt.animating_reasons(),
+                    vec!["virtual-fill"],
+                    "fill={fill:?} {label} unexpected animating reason",
+                );
+                extra += 1;
+                assert!(extra <= 12, "fill={fill:?} {label} did not settle within 12 frames");
+                busy = rt.frame(1.0 / 60.0);
+            }
+            assert!(rt.animating_reasons().is_empty());
+        };
+
+        rt.update(|s, tx| {
+            s.which = Which::B;
+            tx.instant();
+        });
+        assert_settles(&mut rt, "swap A->B");
+
+        // Swap to empty list C, then deliver rows from a background handle with no input.
+        rt.update(|s, tx| {
+            s.which = Which::C;
+            tx.instant();
+        });
+        let busy_c_empty = rt.frame(1.0 / 60.0);
+        assert!(
+            !busy_c_empty && rt.animating_reasons().is_empty(),
+            "fill={fill:?} swap B->C(empty) must settle in 1 frame, got busy={busy_c_empty} reasons={:?}",
+            rt.animating_reasons(),
+        );
+
+        let bg_rows: Vec<String> = (0..200)
+            .map(|i| format!("gamma message {i:04} delivered in background"))
+            .collect();
+        handle.update(move |s, _| {
+            s.c = bg_rows;
+        });
+        assert_settles(&mut rt, "background delivery into pinned list C");
+    }
 }

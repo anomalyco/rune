@@ -217,6 +217,28 @@ impl RuntimeCore {
             && !self.motion.non_text_fill_animating()
     }
 
+    /// Whether per-frame background work (`fill_text`, `step_retired_text`, and
+    /// `materialize_eager_scroll_culls`) slices against real wall-clock budgets.
+    ///
+    /// Live window, overlay, web, and embed hosts set `wall_start` and keep their interactive
+    /// frame budgets. Headless runtimes (`wall_start.is_none()`) run those passes without
+    /// wall-clock slicing so `Runtime::frame` settles in the same number of frames regardless of
+    /// CPU speed or CI load.
+    #[inline]
+    #[doc(hidden)] pub fn uses_wall_clock_budgets(&self) -> bool {
+        #[cfg(any(test, feature = "test-helpers"))]
+        if self.motion.force_wall_clock_budgets {
+            return true;
+        }
+        self.wall_start.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn set_force_wall_clock_budgets(&mut self, force: bool) {
+        self.motion.force_wall_clock_budgets = force;
+    }
+
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
