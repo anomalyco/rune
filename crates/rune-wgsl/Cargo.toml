@@ -9,11 +9,13 @@ description = "Zero-dependency, pure-Rust WGSL parser, semantic validator, struc
 doctest = false
 
 [features]
-default = ["hlsl", "msl", "spv"]
+default = ["hlsl", "msl", "sksl", "spv"]
 # Windows DX12 HLSL SM 5.1 translator (`hlsl`, `compile_to_hlsl`).
 hlsl = []
 # Apple Metal MSL 2.3–3.1 translator (`msl`, `compile_to_msl`).
 msl = []
+# Bounded SkSL / Android AGSL to WGSL runtime-shader frontend (`sksl`).
+sksl = []
 # Vulkan SPIR-V 1.3 translator (`spv`, `compile_to_spv`).
 spv = []
 
