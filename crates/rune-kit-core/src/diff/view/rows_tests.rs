@@ -745,8 +745,8 @@ fn handlers_version_rebuilds_memoised_rows_keeping_focus_and_scroll() {
     });
     stale.frame(0.0);
     settle(&mut stale);
-    assert!(stale.find("diff/scroll/rows/df0.g0/inner/all").is_some());
-    stale.click("diff/scroll/rows/df0.g0/inner/all");
+    assert!(stale.find("diff/scroll/rows/df0.g0/inner/expand/All").is_some());
+    stale.click("diff/scroll/rows/df0.g0/inner/expand/All");
     assert!(stale.state.fetches.is_empty(), "without handlers_version, stale pane-0 closure sees no diff");
 
     // With handlers_version, gap and line rows pick up pane 1's closures while focus and scroll stay.
@@ -778,7 +778,7 @@ fn handlers_version_rebuilds_memoised_rows_keeping_focus_and_scroll() {
     settle(&mut rt);
     assert!(diff_focused(&rt), "changing handlers_version must keep focus");
 
-    rt.click("diff/scroll/rows/df0.g0/inner/all");
+    rt.click("diff/scroll/rows/df0.g0/inner/expand/All");
     assert_eq!(rt.state.fetches, vec![(1, 0)], "gap row must invoke pane 1's on_fetch_text");
 
     let plus = rt

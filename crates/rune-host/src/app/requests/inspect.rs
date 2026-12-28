@@ -54,7 +54,7 @@ fn needs_inspect_flush(core: &RuntimeCore) -> bool {
         || core.mounts_pending()
         || core.has_pending_input()
         || core.drag_ends_pending()
-        || core.pointer.hover_dirty
+        || core.has_pending_hover_interaction()
 }
 
 /// Commits pending updates and drains queued input with a zero-dt frame without acquiring or
