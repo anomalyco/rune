@@ -437,7 +437,8 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn materialize_eager_scroll_culls_cold(&mut self) -> bool {
-        self.materialize_eager_scroll_culls_within(OVERSCAN_BUDGET, usize::MAX)
+        let budget = if self.uses_wall_clock_budgets() { OVERSCAN_BUDGET } else { Duration::MAX };
+        self.materialize_eager_scroll_culls_within(budget, usize::MAX)
     }
 
     /// Updates active culled eager scroll viewports using `O(log R)` binary-search windowing,
@@ -450,7 +451,7 @@ impl RuntimeCore {
         if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout() {
             return false;
         }
-        let started = rune_core::time::now();
+        let started = (budget != Duration::MAX).then(rune_core::time::now);
         let mut entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
         let (mut any_materialized, mut any_released, mut any_meta_changed) = (false, false, false);
         let epoch_before = self.text.text_epoch();
@@ -596,7 +597,11 @@ impl RuntimeCore {
                 if self.ensure_row_materialized(r.row_slot as usize) {
                     any_materialized = true;
                     extra_rows += 1;
-                    if extra_rows >= MIN_EXTRA_OVERSCAN_ROWS && started.elapsed() >= budget { break; }
+                    if extra_rows >= MIN_EXTRA_OVERSCAN_ROWS
+                        && started.is_some_and(|t| t.elapsed() >= budget)
+                    {
+                        break;
+                    }
                 }
             }
 
