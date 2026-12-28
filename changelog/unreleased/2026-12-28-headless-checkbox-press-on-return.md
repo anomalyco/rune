@@ -1,0 +1,1 @@
+- **Added `Checkbox::press_on_return(bool)` (`rune-headless`).** Matches `Button`, `Toggle`, and `Switch` while keeping the `false` default (WAI-ARIA APG `Space`-only activation); enables `Enter` activation when interactive and swallows `Enter` when `aria_disabled`. (#13052)
