@@ -311,7 +311,7 @@ impl<S: 'static> App<S> {
         let Some(cfg) = self.crash.0.take() else {
             return;
         };
-        let app_id = self.app_id.as_deref().or_else(super::app_id);
+        let app_id = self.app_id.as_deref().or_else(|| super::app_id());
         let Some(dir) = resolve_dir(cfg.dir.as_deref(), app_id) else {
             return;
         };
