@@ -1,0 +1,1 @@
+- **Paint keep (#13192):** Reuse unchanged visible subtrees that stay clear of moved `SpatialTree` cull-window edges, and reuse unchanged `Scroll` scope subtrees by remapping their `spatial_id` when an earlier scope opens or closes.

@@ -333,7 +333,23 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let mut differ = Vec::new();
         let len = k.subtree_len[r] as usize;
-        if !self.keep_check_instances_match(o, len, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
+        let now_insts = &self.instances[range(now.inst(&k.rec_extras))];
+        let (prev_sid, cur_sid) = (self.paint.spatial.prev_sid_of(o), self.paint.spatial.cur_sid_of(r));
+        let inst_ok = if prev_sid != 0 && cur_sid != 0 && prev_sid != cur_sid && self.paint.spatial.came_from_of(cur_sid) == Some(prev_sid) {
+            let bytes = bytemuck::cast_slice::<Instance, u8>;
+            now_insts.len() == prev.instances.len()
+                && now_insts.iter().zip(prev.instances).all(|(p, q)| {
+                    let exp = if q.spatial_id() == prev_sid { q.with_spatial_id(cur_sid) } else { *q };
+                    bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
+                })
+                && (0..len).all(|d| {
+                    let (ps, cs) = (self.paint.spatial.prev_sid_of(o + d), self.paint.spatial.cur_sid_of(r + d));
+                    if ps == prev_sid { cs == cur_sid } else { ps == 0 && (cs == 0 || cs == cur_sid) }
+                })
+        } else {
+            self.keep_check_instances_match(o, len, was.inst_start, now_insts, prev.instances)
+        };
+        if !inst_ok { differ.push("instances"); }
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
         if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
         if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_mods, &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }

@@ -55,3 +55,70 @@ pub(super) fn offscreen_empty_across_cull_shift(
         b[3] < cur_cull[1] - CULL_SHIFT_PAD_PX || b[1] > cur_cull[3] + CULL_SHIFT_PAD_PX;
     y_out_cur || !shift::has_x_expanding_text(tree, i..end)
 }
+
+/// Returns `true` when clean, keepable `r` (`sr`) was visible and lies at least `3.0 px` inside
+/// every edge of `prev_cull` and `cur_cull` that changed, so neither pass culls or clips it
+/// differently (matching `shift::contain::visible_safe_bounds` for unchanged `r.inh == inh`).
+#[inline(always)]
+pub(super) fn whole_across_cull_shift(
+    tree: &TreeState,
+    i: usize,
+    end: usize,
+    r: PaintRec,
+    sr: shift::ShiftRec,
+    prev_cull: [f32; 4],
+    cur_cull: [f32; 4],
+) -> bool {
+    const BLOCKED_VIS: u16 =
+        shift::HAS_LAYER | shift::HAS_UNBOXED_SHAPE | shift::HAS_NON_UNIFORM_SCROLL_CHILD;
+    const NEED_VIS: u16 = shift::ANY_SEEN | shift::SHIFT_VIS;
+    if r.capture_slot() != 0
+        || (sr.flags & NEED_VIS) != NEED_VIS
+        || (sr.flags & BLOCKED_VIS) != 0
+        || (sr.extra_flags & BLOCKED_EXTRA) != 0
+        || sr.contain != 0
+    {
+        return false;
+    }
+    let b = sr.bounds;
+    if !(b[2] >= b[0] && b[3] >= b[1]) || !b.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let mut x_moved = false;
+    for axis in 0..2 {
+        if prev_cull[axis].to_bits() != cur_cull[axis].to_bits() {
+            x_moved |= axis == 0;
+            if b[axis] < prev_cull[axis] + CULL_SHIFT_PAD_PX
+                || b[axis] < cur_cull[axis] + CULL_SHIFT_PAD_PX
+            {
+                return false;
+            }
+        }
+        if prev_cull[axis + 2].to_bits() != cur_cull[axis + 2].to_bits() {
+            x_moved |= axis == 0;
+            if b[axis + 2] > prev_cull[axis + 2] - CULL_SHIFT_PAD_PX
+                || b[axis + 2] > cur_cull[axis + 2] - CULL_SHIFT_PAD_PX
+            {
+                return false;
+            }
+        }
+    }
+    !x_moved || !shift::has_x_expanding_text(tree, i..end)
+}
+
+/// Returns `true` when clean, keepable `r` (`sr`) paints identically across a bounded
+/// `SpatialKind::Scroll` `cull_local_rect` shift (either wholly inside every moved edge or
+/// provably offscreen and empty in both windows).
+#[inline(always)]
+pub(super) fn reusable_across_cull_shift(
+    tree: &TreeState,
+    i: usize,
+    end: usize,
+    r: PaintRec,
+    sr: shift::ShiftRec,
+    prev_cull: [f32; 4],
+    cur_cull: [f32; 4],
+) -> bool {
+    whole_across_cull_shift(tree, i, end, r, sr, prev_cull, cur_cull)
+        || offscreen_empty_across_cull_shift(tree, i, end, r, sr, prev_cull, cur_cull)
+}

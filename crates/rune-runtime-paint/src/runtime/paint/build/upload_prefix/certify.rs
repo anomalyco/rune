@@ -672,6 +672,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
             || now.epoch != was.epoch
             || now.own != was.own
             || now.inh != was.inh
+            || self.paint.spatial.cur_sid_of(i) != self.paint.spatial.prev_sid_of(o)
             || now_inst != was_inst
             || now_inst[1] < now_inst[0]
             || (now_inst[1] as usize) > max_inst
