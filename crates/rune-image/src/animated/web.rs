@@ -23,7 +23,8 @@ pub(crate) const fn allow_browser_animation(max_raster_px: Option<u32>, limits: 
 }
 
 /// Returns the canonical MIME type for a browser-decoded format that can animate (GIF, animated
-/// WebP, or APNG), or `None` for still formats so they go straight to `createImageBitmap`.
+/// WebP, APNG, or animated AVIF `avis`), or `None` for still formats so they go straight to
+/// `createImageBitmap`.
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn animated_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
@@ -34,6 +35,9 @@ pub(crate) fn animated_mime(bytes: &[u8]) -> Option<&'static str> {
     }
     if is_apng(bytes) {
         return Some("image/png");
+    }
+    if crate::header::bmff::is_avif_sequence(bytes) {
+        return Some("image/avif");
     }
     None
 }

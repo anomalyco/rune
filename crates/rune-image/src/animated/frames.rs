@@ -84,6 +84,11 @@ pub(crate) enum CodecFrames {
     WebP(WebPFrames),
     #[cfg(feature = "png")]
     Apng(ApngFrames),
+    #[cfg(all(
+        feature = "avif",
+        not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+    ))]
+    Avif(Box<crate::avif::AvifFrames>),
     #[cfg(all(feature = "heif", any(unix, windows)))]
     Heif(crate::heif::HeifFrames),
 }
@@ -99,6 +104,11 @@ impl Iterator for CodecFrames {
             Self::WebP(w) => w.next(),
             #[cfg(feature = "png")]
             Self::Apng(p) => p.next_frame(),
+            #[cfg(all(
+                feature = "avif",
+                not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+            ))]
+            Self::Avif(a) => a.next_frame(),
             #[cfg(all(feature = "heif", any(unix, windows)))]
             Self::Heif(h) => h.next_frame().map(|res| {
                 res.map(|f| RawAnimFrame {

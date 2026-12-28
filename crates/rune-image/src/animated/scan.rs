@@ -6,7 +6,7 @@
 
 /// Converts a frame delay in milliseconds to seconds using browser timing rules:
 /// delays of 10 ms or less display for 100 ms so "as fast as possible" files do not spin.
-#[cfg_attr(not(any(test, feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows)), all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)), all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn frame_duration_secs(ms: f64) -> f64 {
     if !ms.is_finite() || ms <= 10.0 { 0.1 } else { ms / 1000.0 }
 }
@@ -158,4 +158,14 @@ pub(super) fn scan_apng_ends(bytes: &[u8]) -> Option<Vec<f64>> {
         pos = next;
     }
     Some(ends)
+}
+
+/// Scans an animated AVIF (`avis`) sequence's `moov` sample table for cumulative frame end times
+/// without loading a decoder backend or decompressing AV1 samples.
+#[cfg(all(
+    feature = "avif",
+    not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+))]
+pub(super) fn scan_avif_ends(bytes: &[u8]) -> Option<Vec<f64>> {
+    crate::avif::scan_sequence_ends(bytes)
 }

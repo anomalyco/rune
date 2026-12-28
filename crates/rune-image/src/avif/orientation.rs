@@ -31,6 +31,39 @@ impl AvifOrientation {
     /// Identity transform (no rotation or mirroring).
     pub(crate) const IDENTITY: Self = Self { cw_turns: 0, flip_h: false };
 
+    /// Maps an ISO-BMFF `tkhd` 3x3 transformation matrix (16.16 fixed-point `a, b, c, d`) to the
+    /// matching `D4` rotation/mirror orientation, returning [`Self::IDENTITY`] for identity or
+    /// non-orthogonal matrices.
+    #[cfg_attr(
+        not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn from_tkhd_matrix(m: [i32; 9]) -> Self {
+        const ONE: i32 = 0x0001_0000;
+        const NEG: i32 = -0x0001_0000;
+        // Row-vector convention: [x', y'] = [x, y] * [[a, b], [c, d]] where a=m[0], b=m[1], c=m[3], d=m[4].
+        match (m[0], m[1], m[3], m[4]) {
+            (ONE, 0, 0, ONE) => Self { cw_turns: 0, flip_h: false },
+            (0, ONE, NEG, 0) => Self { cw_turns: 1, flip_h: false },
+            (NEG, 0, 0, NEG) => Self { cw_turns: 2, flip_h: false },
+            (0, NEG, ONE, 0) => Self { cw_turns: 3, flip_h: false },
+            (NEG, 0, 0, ONE) => Self { cw_turns: 0, flip_h: true },
+            (0, ONE, ONE, 0) => Self { cw_turns: 1, flip_h: true },
+            (ONE, 0, 0, NEG) => Self { cw_turns: 2, flip_h: true },
+            (0, NEG, NEG, 0) => Self { cw_turns: 3, flip_h: true },
+            _ => Self::IDENTITY,
+        }
+    }
+
+    /// Returns `true` when this orientation swaps image width and height (90° or 270° rotation).
+    #[cfg_attr(
+        not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn swaps_axes(self) -> bool {
+        (self.cw_turns & 1) != 0
+    }
+
     /// Composes an `irot` property (ISO/IEC 23008-12 §6.5.10) after the current transform.
     ///
     /// `angle` (2 LSBs, `0..=3`) specifies `angle * 90°` **counter-clockwise**.

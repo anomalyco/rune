@@ -674,16 +674,16 @@ pub(crate) fn decode_alive(
     }
     let src_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
     if bmff::is_avif(&bytes) {
+        #[cfg(all(feature = "avif", any(feature = "animated", test), not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+        let bytes = match avif::try_decode_animated_alive(bytes, resize, max_px, limits, alive) {
+            Ok(done) => return done,
+            Err(bytes) => bytes,
+        };
         #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
-        let (w, h, rgba, gamut) = match avif::rgba_with_gamut_and_limits(&bytes, src_limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
+        let res = avif::rgba_with_gamut_and_limits(&bytes, src_limits);
         #[cfg(not(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))))]
-        let (w, h, rgba, gamut) = match avif::rgba_with_limits(&bytes, src_limits) {
-            Ok((w, h, rgba)) => (w, h, rgba, ColorGamut::Srgb),
-            Err(e) => return Some(Err(e)),
-        };
+        let res = avif::rgba_with_limits(&bytes, src_limits).map(|(w, h, rgba)| (w, h, rgba, ColorGamut::Srgb));
+        let (w, h, rgba, gamut) = match res { Ok(v) => v, Err(e) => return Some(Err(e)) };
         return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
     }
     if jxl_probe::is_jxl(&bytes) {

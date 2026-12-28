@@ -145,7 +145,7 @@ impl<'a> Meta<'a> {
     }
 }
 
-pub(super) fn parse_meta<'a>(
+pub(crate) fn parse_meta<'a>(
     payload: &'a [u8],
     file_offset: u64,
     depth: usize,

@@ -16,6 +16,12 @@
 pub(crate) mod avif {
     use crate::{ImageError, ImageLimits};
 
+    /// Returns `false` when native animated AVIF (`avis`) decoding is not compiled into this build.
+    #[inline]
+    pub fn avif_sequences_available() -> bool {
+        false
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn rgba_with_limits(

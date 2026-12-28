@@ -377,7 +377,8 @@ svg-raster = ["svg", "rune-image/svg-raster"]
 svg-text = ["svg", "rune-image/svg-text", "rune-host?/svg-text"]
 # AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively via `rune-image/avif`
 # (OS-native `ImageIO` on Apple, runtime-loaded `libdav1d.so.7` or `libheif` on non-Apple Unix,
-# and `dav1d.dll` / `heif.dll` / WIC on Windows); animated AVIF (`avis`) is rejected natively.
+# and `dav1d.dll` / `heif.dll` / WIC on Windows); animated AVIF (`avis`) plays via `animated`
+# (`ImageIO` on Apple, `libdav1d` 7.x on non-Apple Unix/Windows) or decodes frame 0 as a still.
 # Off, on 32-bit `arm`, or when no runtime codec is available, AVIF bytes resolve gracefully to
 # `Image::error`. No effect on web, where the browser decodes AVIF.
 avif = ["rune-image?/avif"]

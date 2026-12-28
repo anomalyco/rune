@@ -272,7 +272,6 @@ fn load() -> Result<&'static LibDav1d, String> {
     LIB.get_or_init(try_load).as_ref().map_err(Clone::clone)
 }
 
-#[cfg(test)]
 pub(super) fn is_available() -> bool {
     load().is_ok()
 }
@@ -420,6 +419,142 @@ pub(super) fn decode_avif(
         gamut,
         cicp: effective,
     })
+}
+
+/// Stateful `libdav1d` API 7.x decoder for animated AVIF (`avis`) sequences.
+///
+/// Keeps separate `Dav1dContext` instances for the colour and optional auxiliary alpha tracks so
+/// inter-frame reference buffers remain isolated across sequential frames.
+pub(super) struct Dav1dSequenceDecoder {
+    color: Dav1dDecoder,
+    alpha: Option<Dav1dDecoder>,
+    color_config: Vec<u8>,
+    alpha_config: Vec<u8>,
+    sent_color_cfg: bool,
+    sent_alpha_cfg: bool,
+}
+
+impl Dav1dSequenceDecoder {
+    pub(super) fn open(
+        frame_size_limit: u32,
+        has_alpha: bool,
+        color_config: Vec<u8>,
+        alpha_config: Vec<u8>,
+    ) -> Result<Self, BackendError> {
+        let lib = load().map_err(BackendError::Unavailable)?;
+        let color = Dav1dDecoder::open(lib, frame_size_limit).map_err(BackendError::Fatal)?;
+        let alpha = if has_alpha {
+            Some(Dav1dDecoder::open(lib, frame_size_limit).map_err(BackendError::Fatal)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            color,
+            alpha,
+            color_config,
+            alpha_config,
+            sent_color_cfg: false,
+            sent_alpha_cfg: false,
+        })
+    }
+
+    pub(super) fn decode_frame(
+        &mut self,
+        color_sample: &[u8],
+        alpha_sample: Option<&[u8]>,
+        container_nclx: Option<NclxColor>,
+        premultiplied_alpha: bool,
+        has_icc: bool,
+        limits: ImageLimits,
+    ) -> Result<DecodedAvif, ImageError> {
+        let color_data =
+            with_config_obus(color_sample, &self.color_config, &mut self.sent_color_cfg)?;
+        let alpha_data = match alpha_sample {
+            Some(sample) => Some(with_config_obus(
+                sample,
+                &self.alpha_config,
+                &mut self.sent_alpha_cfg,
+            )?),
+            None => None,
+        };
+        let mut alpha_buf = if premultiplied_alpha
+            && !has_icc
+            && let (Some(alpha_dec), Some(alpha_av1)) = (self.alpha.as_mut(), alpha_data.as_deref())
+        {
+            let alpha_pic = alpha_dec.decode_still(alpha_av1)?;
+            Some(extract_alpha(alpha_pic, limits)?)
+        } else {
+            None
+        };
+        let primary = self.color.decode_still(&color_data)?;
+        let color_mc = seq_hdr(primary).map(|h| h.mtrx);
+        let seq_color = picture_color(primary).or_else(|| parse_av1_seq_hdr_color(&color_data));
+        let effective = resolve_cicp(container_nclx, seq_color);
+        let cicp_override = container_nclx.map(|_| effective);
+        let (transform, gamut, color_applied) = if has_icc {
+            (None, ColorGamut::Srgb, false)
+        } else {
+            match effective.action() {
+                ColorAction::SrgbFastPath => (None, ColorGamut::Srgb, true),
+                ColorAction::PreserveGamut(gamut) => (None, gamut, true),
+                ColorAction::Transform(tf) => (Some(tf), tf.output_gamut(), true),
+            }
+        };
+        let premul_alpha = if transform.is_some() {
+            alpha_buf.take()
+        } else {
+            None
+        };
+        let (width, height, mut pixels) =
+            picture_to_rgba(primary, limits, cicp_override, transform, premul_alpha.as_ref())?;
+        drop(premul_alpha);
+
+        if let Some(alpha) = alpha_buf {
+            alpha.apply(width, height, &mut pixels, color_mc)?;
+        } else if let (Some(alpha_dec), Some(alpha_av1)) =
+            (self.alpha.as_mut(), alpha_data.as_deref())
+        {
+            let alpha_pic = alpha_dec.decode_still(alpha_av1)?;
+            apply_alpha(
+                alpha_pic,
+                width,
+                height,
+                &mut pixels,
+                color_mc,
+                premultiplied_alpha,
+            )?;
+        }
+        Ok(DecodedAvif {
+            width,
+            height,
+            pixels,
+            color_applied,
+            orientation_applied: false,
+            gamut,
+            cicp: effective,
+        })
+    }
+}
+
+fn with_config_obus<'a>(
+    sample: &'a [u8],
+    config_obus: &[u8],
+    sent: &mut bool,
+) -> Result<std::borrow::Cow<'a, [u8]>, ImageError> {
+    if *sent || config_obus.is_empty() || parse_av1_seq_hdr_color(sample).is_some() {
+        *sent = true;
+        return Ok(std::borrow::Cow::Borrowed(sample));
+    }
+    *sent = true;
+    let total = config_obus
+        .len()
+        .checked_add(sample.len())
+        .ok_or_else(too_large)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total).map_err(|_| too_large())?;
+    buf.extend_from_slice(config_obus);
+    buf.extend_from_slice(sample);
+    Ok(std::borrow::Cow::Owned(buf))
 }
 
 #[cfg(test)]

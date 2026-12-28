@@ -147,11 +147,11 @@ fn avif_ftyp_brand(bytes: &[u8]) -> Option<AvifBrand> {
     }
 }
 
-/// Whether `bytes` begin with an ISO-BMFF `ftyp` box of an AVIF brand (major or first 32
-/// compatible brands).
-pub(crate) fn is_avif(bytes: &[u8]) -> bool {
-    avif_ftyp_brand(bytes).is_some()
-}
+/// Whether `bytes` begin with an AVIF `ftyp` brand (major or first 32 compatible brands).
+pub(crate) fn is_avif(bytes: &[u8]) -> bool { avif_ftyp_brand(bytes).is_some() }
+
+/// Whether `bytes` begin with an `avis` sequence `ftyp` brand (major or first 32 compatible).
+pub(crate) fn is_avif_sequence(bytes: &[u8]) -> bool { avif_ftyp_brand(bytes) == Some(AvifBrand::Sequence) }
 
 /// Whether `bytes` begin with a well-formed ISO-BMFF `ftyp` box advertising a HEIF/HEIC brand
 /// without advertising `avif` or `avis`.

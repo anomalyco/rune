@@ -29,10 +29,19 @@ mod dynlib;
 mod libheif;
 #[cfg(all(any(unix, windows), not(target_vendor = "apple")))]
 mod picture;
+mod sequence;
 #[cfg(target_os = "windows")]
 mod wic;
 #[cfg(test)]
 mod validate_tests;
+
+#[cfg(any(feature = "animated", test))]
+pub(crate) use sequence::AvifFrames;
+#[cfg(any(feature = "animated", test))]
+pub(super) use sequence::scan_sequence_ends;
+#[cfg(feature = "animated")]
+pub(super) use sequence::sequences_available;
+pub(super) use sequence::{decode_sequence_first_frame, sequence_dimensions_with_limits};
 
 /// Prefix shared by all graceful codec-unavailable errors returned when no OS/runtime AVIF
 /// decoder is present (mirrors `HeifError::CodecUnavailable`).

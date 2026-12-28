@@ -28,6 +28,13 @@ fn sniff(bytes: &[u8]) -> Option<Kind> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(Kind::Png);
     }
+    #[cfg(all(
+        feature = "avif",
+        not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+    ))]
+    if crate::header::bmff::is_avif_sequence(bytes) {
+        return Some(Kind::Avif);
+    }
     #[cfg(all(feature = "heif", any(unix, windows)))]
     if crate::header::heif_seq::is_heif_sequence(bytes) {
         return Some(Kind::Heif);
@@ -63,6 +70,11 @@ pub(crate) fn open_frames(
                 return Err(ImageError("PNG image is not animated".into()));
             };
             Ok((CodecFrames::Apng(frames), size))
+        }
+        #[cfg(all(feature = "avif", not(target_arch = "arm")))]
+        Kind::Avif => {
+            let (frames, size, _) = crate::avif::AvifFrames::open(bytes, limits, scaled)?;
+            Ok((CodecFrames::Avif(Box::new(frames)), size))
         }
         #[cfg(all(feature = "heif", any(unix, windows)))]
         Kind::Heif => {
@@ -176,6 +188,11 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
                 limits,
             )
         }
+        #[cfg(all(
+            feature = "avif",
+            not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+        ))]
+        Kind::Avif => AnimatedFirstFrame::Done(crate::avif::rgba_with_gamut_and_limits(bytes, limits)),
         #[cfg(all(feature = "heif", any(unix, windows)))]
         Kind::Heif => {
             match crate::heif::decode_sequence_first_frame(bytes, limits.for_source_decode()) {
@@ -237,6 +254,7 @@ pub(super) fn has_png_actl(bytes: &[u8]) -> bool {
     false
 }
 
+#[allow(dead_code)]
 fn finish_first_frame_rgba(
     size: (u32, u32),
     mut raw: Vec<u8>,
@@ -368,6 +386,14 @@ pub(crate) fn decode_with_limits(
             Ok(Some((f, size, icc, _, plays))) => (size, icc, None, CodecFrames::Apng(f), plays),
             Ok(None) | Err(_) => return AnimatedDecode::NotAnimated,
         },
+        #[cfg(all(
+            feature = "avif",
+            not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+        ))]
+        Kind::Avif => match crate::avif::AvifFrames::open(Arc::clone(bytes), limits, scaled) {
+            Ok((f, size, plays)) => (size, None::<Vec<u8>>, None, CodecFrames::Avif(Box::new(f)), plays),
+            Err(e) => return AnimatedDecode::Done(Err(e)),
+        },
         #[cfg(all(feature = "heif", any(unix, windows)))]
         Kind::Heif => match crate::heif::HeifFrames::open(Arc::clone(bytes), limits, scaled) {
             Ok(opened) => (
@@ -443,6 +469,8 @@ pub(crate) fn decode_with_limits(
             Kind::WebP => scan::scan_webp_ends(bytes),
             #[cfg(feature = "png")]
             Kind::Png => scan::scan_apng_ends(bytes),
+            #[cfg(all(feature = "avif", not(target_arch = "arm")))]
+            Kind::Avif => scan::scan_avif_ends(bytes),
             #[cfg(all(feature = "heif", any(unix, windows)))]
             Kind::Heif => match &frames {
                 CodecFrames::Heif(h) => h.scan_delays_ms().map(|delays| {

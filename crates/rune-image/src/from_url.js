@@ -421,6 +421,7 @@ export async function openAnimatedDecoder(bytes, mime) {
             data: copy,
             type: mime,
             colorSpaceConversion: 'default',
+            preferAnimation: true,
         });
         await decoder.tracks.ready;
         const track = decoder.tracks.selectedTrack;

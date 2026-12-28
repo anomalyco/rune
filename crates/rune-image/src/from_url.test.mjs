@@ -129,6 +129,7 @@ test('openAnimatedDecoder + decodeAnimatedFrame decodes multi-frame GIF/WebP, co
         assert.equal(repetitionCount, Infinity);
         assert.equal(receivedInit.type, 'image/gif');
         assert.equal(receivedInit.colorSpaceConversion, 'default');
+        assert.equal(receivedInit.preferAnimation, true);
         assert.deepEqual([...receivedData], [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]);
 
         const f0 = await decodeAnimatedFrame(session, 0, 8192);

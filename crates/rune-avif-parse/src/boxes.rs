@@ -20,6 +20,7 @@ use crate::error::try_vec_with_capacity;
 pub(crate) use meta::ConstructionMethod;
 pub(crate) use meta::ItemExtent;
 pub(crate) use meta::Meta;
+pub(crate) use meta::parse_meta;
 
 /// Four-character code identifying an ISOBMFF box type, brand, handler, or reference kind.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -105,19 +106,19 @@ impl FourCc {
     /// Pixel aspect ratio property (`pasp`).
     pub const PASP: Self = Self(*b"pasp");
 
-    const DINF: Self = Self(*b"dinf");
-    const EDTS: Self = Self(*b"edts");
+    pub(crate) const DINF: Self = Self(*b"dinf");
+    pub(crate) const EDTS: Self = Self(*b"edts");
     const GRPL: Self = Self(*b"grpl");
-    const MDIA: Self = Self(*b"mdia");
+    pub(crate) const MDIA: Self = Self(*b"mdia");
     const MECO: Self = Self(*b"meco");
-    const MINF: Self = Self(*b"minf");
-    const MOOV: Self = Self(*b"moov");
+    pub(crate) const MINF: Self = Self(*b"minf");
+    pub(crate) const MOOV: Self = Self(*b"moov");
     const SCHI: Self = Self(*b"schi");
     const SINF: Self = Self(*b"sinf");
-    const STBL: Self = Self(*b"stbl");
+    pub(crate) const STBL: Self = Self(*b"stbl");
     const STRK: Self = Self(*b"strk");
-    const TRAK: Self = Self(*b"trak");
-    const TREF: Self = Self(*b"tref");
+    pub(crate) const TRAK: Self = Self(*b"trak");
+    pub(crate) const TREF: Self = Self(*b"tref");
 
     /// Creates a `FourCc` from 4 raw bytes.
     #[inline]
@@ -218,10 +219,10 @@ impl FileType {
 }
 
 #[derive(Clone, Copy)]
-struct RawBox<'a> {
-    kind: FourCc,
-    payload: &'a [u8],
-    file_offset: u64,
+pub(crate) struct RawBox<'a> {
+    pub(crate) kind: FourCc,
+    pub(crate) payload: &'a [u8],
+    pub(crate) file_offset: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -231,7 +232,7 @@ pub(crate) struct FullBox<'a> {
     pub(crate) body: &'a [u8],
 }
 
-struct BoxIter<'a> {
+pub(crate) struct BoxIter<'a> {
     bytes: &'a [u8],
     pos: usize,
     base_offset: u64,
@@ -239,11 +240,11 @@ struct BoxIter<'a> {
 }
 
 impl<'a> BoxIter<'a> {
-    const fn new(bytes: &'a [u8], base_offset: u64, depth: usize) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8], base_offset: u64, depth: usize) -> Self {
         Self { bytes, pos: 0, base_offset, depth }
     }
 
-    fn next_box(&mut self, budget: &mut BoxBudget) -> Result<Option<RawBox<'a>>> {
+    pub(crate) fn next_box(&mut self, budget: &mut BoxBudget) -> Result<Option<RawBox<'a>>> {
         if self.pos == self.bytes.len() {
             return Ok(None);
         }
@@ -355,7 +356,7 @@ pub(crate) fn parse_file<'a>(bytes: &'a [u8], limits: &ParseLimits) -> Result<Pa
     Ok(ParsedFile { file_type, meta, mdats })
 }
 
-fn is_plain_container(kind: FourCc) -> bool {
+pub(crate) fn is_plain_container(kind: FourCc) -> bool {
     matches!(
         kind,
         FourCc::DINF
@@ -378,7 +379,7 @@ fn is_plain_container(kind: FourCc) -> bool {
 
 /// Iteratively walks known pure-box container subtrees so depth and box-count caps
 /// cannot be bypassed or overflow the call stack.
-fn validate_nested_container(
+pub(crate) fn validate_nested_container(
     payload: &[u8],
     base_offset: u64,
     depth: usize,
@@ -400,7 +401,7 @@ fn validate_nested_container(
     Ok(())
 }
 
-fn parse_ftyp(payload: &[u8], limits: &ParseLimits) -> Result<FileType> {
+pub(crate) fn parse_ftyp(payload: &[u8], limits: &ParseLimits) -> Result<FileType> {
     if payload.len() > limits.max_metadata_bytes {
         return Err(AvifError::LimitExceeded("ftyp box exceeds metadata limit"));
     }
@@ -463,7 +464,7 @@ pub(crate) fn read_i32(data: &mut &[u8]) -> Result<i32> {
     Ok(i32::from_be_bytes([a, b, c, d]))
 }
 
-fn read_u64(data: &mut &[u8]) -> Result<u64> {
+pub(crate) fn read_u64(data: &mut &[u8]) -> Result<u64> {
     let (head, rest) = data.split_at_checked(8).ok_or(AvifError::UnexpectedEof)?;
     let [a, b, c, d, e, f, g, h] = *head else {
         return Err(AvifError::UnexpectedEof);

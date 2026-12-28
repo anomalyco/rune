@@ -33,8 +33,42 @@ struct SeqHdr {
     monochrome: bool,
 }
 
-pub(super) fn check_bitstream(mut data: &[u8], is_alpha: bool, has_alpha: bool, limits: ImageLimits) -> Result<(), ImageError> {
+pub(super) fn check_bitstream(data: &[u8], is_alpha: bool, has_alpha: bool, limits: ImageLimits) -> Result<(), ImageError> {
     let mut seq: Option<(SeqHdr, u64)> = None;
+    check_obus(data, &mut seq, is_alpha, has_alpha, limits)?;
+    if seq.is_none() { return Err(invalid("missing AV1 sequence header")); }
+    Ok(())
+}
+
+/// Validates optional `av1C` configuration OBUs followed by every sample in an `avis` track,
+/// carrying the active AV1 sequence header across inter-frames and rejecting any oversized
+/// sequence header or `frame_size_override` before invoking a native decoder.
+#[cfg_attr(not(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
+pub(crate) fn check_sequence_samples<'a>(
+    config_obus: &[u8],
+    samples: impl IntoIterator<Item = &'a [u8]>,
+    is_alpha: bool,
+    has_alpha: bool,
+    limits: ImageLimits,
+) -> Result<(), ImageError> {
+    let mut seq: Option<(SeqHdr, u64)> = None;
+    if !config_obus.is_empty() {
+        check_obus(config_obus, &mut seq, is_alpha, has_alpha, limits)?;
+    }
+    for sample in samples {
+        check_obus(sample, &mut seq, is_alpha, has_alpha, limits)?;
+    }
+    if seq.is_none() { return Err(invalid("missing AV1 sequence header")); }
+    Ok(())
+}
+
+fn check_obus(
+    mut data: &[u8],
+    seq: &mut Option<(SeqHdr, u64)>,
+    is_alpha: bool,
+    has_alpha: bool,
+    limits: ImageLimits,
+) -> Result<(), ImageError> {
     while !data.is_empty() {
         let b0 = read_u8(&mut data)?;
         if b0 & 0x80 != 0 { return Err(invalid("invalid AV1 OBU forbidden bit")); }
@@ -69,7 +103,7 @@ pub(super) fn check_bitstream(mut data: &[u8], is_alpha: bool, has_alpha: bool, 
                     ((plane_channels + u64::from(has_alpha)) * sample_bytes).max(4)
                 };
                 check_dimensions(hdr.max_width, hdr.max_height, bpp, limits)?;
-                seq = Some((hdr, bpp));
+                *seq = Some((hdr, bpp));
             }
             3 | 6 | 7 => {
                 let (hdr, bpp) = seq.as_ref().ok_or_else(|| invalid("AV1 frame before sequence header"))?;
@@ -78,7 +112,6 @@ pub(super) fn check_bitstream(mut data: &[u8], is_alpha: bool, has_alpha: bool, 
             _ => {}
         }
     }
-    if seq.is_none() { return Err(invalid("missing AV1 sequence header")); }
     Ok(())
 }
 

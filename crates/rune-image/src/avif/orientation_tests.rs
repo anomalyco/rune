@@ -5,17 +5,6 @@ use super::orientation::{
 };
 
 impl AvifOrientation {
-    const fn swaps_axes(self) -> bool {
-        use crate::decode::orient::Orientation;
-        matches!(
-            self.to_image_orientation(),
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        )
-    }
-
     const fn upright_dimensions(self, w: u32, h: u32) -> [u32; 2] {
         if self.swaps_axes() { [h, w] } else { [w, h] }
     }
