@@ -1,0 +1,1 @@
+- Runtime: allow horizontal-only (`scroll_x`) scrollers inside a vertical virtual-remount layout boundary so a sideways-scrolling row beside or inside `virtual_rows` / `virtual_grid` no longer forces a full-page layout when new rows mount (#13193).
