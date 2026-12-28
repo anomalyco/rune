@@ -611,6 +611,7 @@ fn event_sink_coalesces_92_configure_burst_preserving_interleaved_events_and_slo
             WindowEvent::CursorMoved {
                 device_id: DeviceId::dummy(),
                 position: PhysicalPosition::new(f64::from(i), f64::from(i) * 2.0),
+                time: None,
             },
             win,
         );
@@ -623,6 +624,7 @@ fn event_sink_coalesces_92_configure_burst_preserving_interleaved_events_and_slo
         WindowEvent::CursorMoved {
             device_id: DeviceId::dummy(),
             position: PhysicalPosition::new(999.0, 999.0),
+            time: None,
         },
         win,
     );

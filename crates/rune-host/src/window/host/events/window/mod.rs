@@ -808,12 +808,13 @@ mod tests {
     fn macos_stale_system_cover_probe_matches_user_input_only() {
         let dev = DeviceId::dummy();
         let probes = [
-            WindowEvent::CursorMoved { device_id: dev, position: PhysicalPosition::new(1.0, 2.0) },
+            WindowEvent::CursorMoved { device_id: dev, position: PhysicalPosition::new(1.0, 2.0), time: None },
             WindowEvent::CursorEntered { device_id: dev },
             WindowEvent::MouseInput {
                 device_id: dev,
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
+                time: None,
             },
             WindowEvent::MouseWheel {
                 device_id: dev,
@@ -822,6 +823,9 @@ mod tests {
                 source: MouseScrollSource::Unknown,
                 inverted: None,
                 momentum: None,
+                may_begin: None,
+                momentum_follows: None,
+                time: None,
             },
             WindowEvent::PinchGesture { device_id: dev, delta: 0.1, phase: TouchPhase::Moved },
             WindowEvent::RotationGesture { device_id: dev, delta: 1.0, phase: TouchPhase::Moved },

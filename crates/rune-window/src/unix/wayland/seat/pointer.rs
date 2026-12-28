@@ -1,5 +1,7 @@
 //! Wayland `wl_pointer` (v1..=9 with `AxisValue120`), relative pointer, and pointer constraints.
 
+use std::time::Duration;
+
 use rune_wayland::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
 use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::protocol::wl_surface::WlSurface;
@@ -64,6 +66,7 @@ pub(crate) struct PointerState {
     pub(crate) latest_button_serial: u32,
     pub(crate) held_buttons: Vec<u32>,
     pub(crate) pending_axis: PendingAxisFrame,
+    pub(crate) pending_axis_time_ms: Option<u32>,
     pub(crate) has_pending_axis: bool,
     pub(crate) scroll_phase: TouchPhase,
 }
@@ -90,6 +93,7 @@ impl PointerState {
             latest_button_serial: 0,
             held_buttons: Vec::new(),
             pending_axis: PendingAxisFrame::default(),
+            pending_axis_time_ms: None,
             has_pending_axis: false,
             scroll_phase: TouchPhase::Ended,
         }
@@ -109,6 +113,7 @@ impl PointerState {
         self.held_buttons.clear();
         self.scroll_phase = TouchPhase::Ended;
         self.pending_axis = PendingAxisFrame::default();
+        self.pending_axis_time_ms = None;
         self.has_pending_axis = false;
         self.cursor_buffer.clear();
         prev
@@ -200,6 +205,7 @@ fn flush_axis_frame(state: &mut WaylandState, seat_id: &rune_wayland::backend::O
     }
     ptr.has_pending_axis = false;
     let frame = std::mem::take(&mut ptr.pending_axis);
+    let time = ptr.pending_axis_time_ms.take().map(|ms| Duration::from_millis(u64::from(ms)));
     let Some(window_id) = ptr.surface else {
         return;
     };
@@ -212,7 +218,7 @@ fn flush_axis_frame(state: &mut WaylandState, seat_id: &rune_wayland::backend::O
         translate_axis_frame(frame, scale, framed, &mut ptr.scroll_phase)
     {
         state.events_sink.push_window_event(
-            WindowEvent::MouseWheel { device_id: WAYLAND_DEVICE_ID, delta, phase, source, inverted: None, momentum: None },
+            WindowEvent::MouseWheel { device_id: WAYLAND_DEVICE_ID, delta, phase, source, inverted: None, momentum: None, may_begin: None, momentum_follows: None, time },
             window_id,
         );
     }
@@ -311,6 +317,7 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     WindowEvent::CursorMoved {
                         device_id: WAYLAND_DEVICE_ID,
                         position: position.to_physical(scale),
+                        time: None,
                     },
                     window_id,
                 );
@@ -355,7 +362,7 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     }
                 }
             }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+            wl_pointer::Event::Motion { time, surface_x, surface_y } => {
                 let position = LogicalPosition::new(surface_x, surface_y);
                 let window_id = state
                     .seats
@@ -380,11 +387,12 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     WindowEvent::CursorMoved {
                         device_id: WAYLAND_DEVICE_ID,
                         position: position.to_physical(scale),
+                        time: Some(Duration::from_millis(u64::from(time))),
                     },
                     window_id,
                 );
             }
-            wl_pointer::Event::Button { serial, button, state: WEnum::Value(btn_state), .. } => {
+            wl_pointer::Event::Button { serial, time, button, state: WEnum::Value(btn_state) } => {
                 let pressed = matches!(btn_state, ButtonState::Pressed);
                 if let Some(seat_name) = seat_global {
                     state.serial_tracker.lock().unwrap().on_pointer_button(seat_name, serial, pressed);
@@ -418,6 +426,7 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                         WindowEvent::CursorMoved {
                             device_id: WAYLAND_DEVICE_ID,
                             position: position.to_physical(scale),
+                            time: None,
                         },
                         window_id,
                     );
@@ -427,17 +436,19 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                         device_id: WAYLAND_DEVICE_ID,
                         state: el_state,
                         button: wayland_button_to_mouse(button),
+                        time: Some(Duration::from_millis(u64::from(time))),
                     },
                     window_id,
                 );
             }
-            wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. } => {
+            wl_pointer::Event::Axis { time, axis: WEnum::Value(axis), value } => {
                 if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
                     match axis {
                         Axis::HorizontalScroll => ptr.pending_axis.horizontal.add_absolute(value),
                         Axis::VerticalScroll => ptr.pending_axis.vertical.add_absolute(value),
                         _ => {}
                     }
+                    ptr.pending_axis_time_ms = Some(time);
                     ptr.has_pending_axis = true;
                 }
                 if !framed {
@@ -450,13 +461,14 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                     ptr.has_pending_axis = true;
                 }
             }
-            wl_pointer::Event::AxisStop { axis: WEnum::Value(axis), .. } => {
+            wl_pointer::Event::AxisStop { time, axis: WEnum::Value(axis) } => {
                 if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
                     match axis {
                         Axis::HorizontalScroll => ptr.pending_axis.horizontal.stop = true,
                         Axis::VerticalScroll => ptr.pending_axis.vertical.stop = true,
                         _ => {}
                     }
+                    ptr.pending_axis_time_ms = Some(time);
                     ptr.has_pending_axis = true;
                 }
             }

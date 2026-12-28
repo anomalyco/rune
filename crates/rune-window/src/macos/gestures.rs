@@ -3,15 +3,17 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use rune_objc::app_kit::{
-    NSApplication, NSEvent, NSEventPhase, NSEventType, NSTrackingAreaOptions, NSWindowStyleMask,
+    NSApplication, NSEvent, NSEventMask, NSEventPhase, NSEventType, NSTrackingAreaOptions,
+    NSWindowStyleMask,
 };
-use rune_objc::{NSPoint, NSRect, NSSize};
+use rune_objc::{NSPoint, NSRect, NSSize, NSString, autoreleasepool};
 
 use super::MainThreadMarker;
 use crate::dpi::PhysicalPosition;
-use crate::event::{MouseButton, TouchPhase};
+use crate::event::{MouseButton, MouseScrollDelta, MouseScrollSource, TouchPhase, WindowEvent};
 
 /// Width (in points) of AppKit's inner `NSThemeFrame` edge-resize hit zone on titled, resizable
 /// macOS windows.
@@ -132,6 +134,102 @@ pub(crate) fn scroll_wheel_step(
     (touch_phase, momentum_phase.map(|m| m != NSEventPhase::None))
 }
 
+/// Returns whether an AppKit scroll event represents resting fingers prior to scrolling
+/// (`NSEventPhase::MayBegin` outside of momentum), or `None` when `phase` is unavailable.
+#[inline]
+pub(crate) fn scroll_wheel_may_begin(
+    momentum_phase: Option<NSEventPhase>,
+    phase: Option<NSEventPhase>,
+) -> Option<bool> {
+    let in_momentum = momentum_phase.is_some_and(|m| m != NSEventPhase::None);
+    phase.map(|p| !in_momentum && p == NSEventPhase::MayBegin)
+}
+
+/// Returns whether `handle_scroll_wheel` should peek AppKit's queue for a following momentum
+/// scroll event (only when direct finger contact ends).
+#[inline]
+pub(crate) fn should_peek_momentum_follows(
+    momentum_phase: Option<NSEventPhase>,
+    phase: Option<NSEventPhase>,
+) -> bool {
+    phase == Some(NSEventPhase::Ended)
+        && momentum_phase.unwrap_or(NSEventPhase::None) == NSEventPhase::None
+}
+
+/// Returns whether a peeked `ScrollWheel` event targets the same window and begins or continues
+/// post-lift OS inertial momentum.
+#[inline]
+pub(crate) fn is_following_momentum(
+    window_number: isize,
+    next_window_number: isize,
+    next_momentum_phase: Option<NSEventPhase>,
+) -> bool {
+    window_number == next_window_number
+        && next_momentum_phase.is_some_and(|m| {
+            m.contains(NSEventPhase::Began)
+                || m.contains(NSEventPhase::MayBegin)
+                || m.contains(NSEventPhase::Changed)
+        })
+}
+
+/// Non-blockingly peeks `NSApp`'s event queue for a queued `ScrollWheel` momentum event targeting
+/// `window_number` without dequeuing it.
+pub(crate) fn peek_momentum_follows(window_number: isize) -> Option<bool> {
+    if MainThreadMarker::new().is_none() || !super::hooks::has_shared_application() {
+        return None;
+    }
+    Some(autoreleasepool(|| {
+        // SAFETY: `MainThreadMarker::new()` and `has_shared_application()` verified main-thread
+        // execution and an initialized `NSApp`.
+        let app = unsafe { NSApplication::shared_application() };
+        // Use `NSEventTrackingRunLoopMode` with `untilDate: nil` and `dequeue: NO` so the peek
+        // returns immediately without blocking, removing the event, or draining
+        // `kCFRunLoopDefaultMode`-only deferred closures.
+        let mode = NSString::from_str("NSEventTrackingRunLoopMode");
+        let Some(next) =
+            app.next_event_matching_mask(NSEventMask::ScrollWheel, None, &mode, false)
+        else {
+            return false;
+        };
+        is_following_momentum(window_number, next.window_number(), next.momentum_phase())
+    }))
+}
+
+/// Converts an AppKit `NSEvent.timestamp` (`NSTimeInterval`, seconds since system startup) to a
+/// [`Duration`], returning `None` for negative, non-finite, or overflowing values.
+#[inline]
+pub(crate) fn event_time_from_secs(secs: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(secs).ok()
+}
+
+/// Returns `event`'s AppKit timestamp as a [`Duration`] since system startup, when valid.
+#[inline]
+pub(crate) fn event_time(event: &NSEvent) -> Option<Duration> {
+    event_time_from_secs(event.timestamp())
+}
+
+/// Builds a [`WindowEvent::MouseWheel`] from an AppKit `ScrollWheel` `NSEvent`.
+pub(crate) fn scroll_wheel_event(event: &NSEvent, delta: MouseScrollDelta) -> WindowEvent {
+    let momentum_phase = event.momentum_phase();
+    let raw_phase = event.phase();
+    let (phase, momentum) = scroll_wheel_step(momentum_phase, raw_phase);
+    let may_begin = scroll_wheel_may_begin(momentum_phase, raw_phase);
+    let momentum_follows = should_peek_momentum_follows(momentum_phase, raw_phase)
+        .then(|| peek_momentum_follows(event.window_number()))
+        .flatten();
+    WindowEvent::MouseWheel {
+        device_id: super::DEVICE_ID,
+        delta,
+        phase,
+        source: MouseScrollSource::Unknown,
+        inverted: event.is_direction_inverted_from_device(),
+        momentum,
+        may_begin,
+        momentum_follows,
+        time: event_time(event),
+    }
+}
+
 pub(crate) fn gesture_phase(phase: NSEventPhase) -> Option<TouchPhase> {
     match phase {
         NSEventPhase::Began => Some(TouchPhase::Started),
@@ -174,3 +272,7 @@ pub(crate) fn current_event_is_first_mouse() -> bool {
 pub(crate) fn record_first_mouse(event: Option<&NSEvent>) {
     FIRST_MOUSE.set(event.and_then(first_mouse_key));
 }
+
+#[cfg(test)]
+#[path = "gestures_tests.rs"]
+mod tests;

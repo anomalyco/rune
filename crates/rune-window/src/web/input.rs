@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use rune_alloc::bitflags;
 use wasm_bindgen::closure::Closure;
@@ -30,6 +31,11 @@ use super::{BrowserEngine, browser_engine, keyboard, scale_factor};
 #[inline]
 const fn web_pointer_id(raw: i32) -> u64 {
     raw as u32 as u64
+}
+
+#[inline]
+fn event_time(event: &Event) -> Option<Duration> {
+    Duration::try_from_secs_f64(event.time_stamp() / 1000.0).ok()
 }
 
 #[inline]
@@ -368,6 +374,7 @@ fn emit_chorded_button_diff(
     next: ButtonsState,
     skip: Option<MouseButton>,
     device_id: DeviceId,
+    time: Option<Duration>,
     emit: &dyn Fn(WindowEvent),
 ) {
     let diff = prev ^ next;
@@ -377,7 +384,7 @@ fn emit_chorded_button_diff(
     for (bit, btn) in STANDARD_BUTTON_BITS {
         if diff.contains(bit) && skip != Some(btn) {
             let state = if next.contains(bit) { ElementState::Pressed } else { ElementState::Released };
-            emit(WindowEvent::MouseInput { device_id, state, button: btn });
+            emit(WindowEvent::MouseInput { device_id, state, button: btn, time });
         }
     }
 }
@@ -485,11 +492,13 @@ impl CanvasInputListeners {
                         }));
                     } else if let Some(button) = mouse_button(&e) {
                         let pos = mouse_offset_position(&e).to_physical(scale);
-                        emit(WindowEvent::CursorMoved { device_id, position: pos });
+                        let time = event_time(&e);
+                        emit(WindowEvent::CursorMoved { device_id, position: pos, time });
                         emit(WindowEvent::MouseInput {
                             device_id,
                             state: if pressed { ElementState::Pressed } else { ElementState::Released },
                             button,
+                            time,
                         });
                         if pressed && is_mouse {
                             canvas.set_pointer_capture(raw_id).ok();
@@ -519,14 +528,15 @@ impl CanvasInputListeners {
                         canvas.focus().ok();
                     }
                     let pos = mouse_offset_position(&e).to_physical(scale);
+                    let time = event_time(&e);
                     let state = if next_buttons.contains(button.into()) { ElementState::Pressed } else { ElementState::Released };
-                    emit(WindowEvent::CursorMoved { device_id, position: pos });
-                    emit(WindowEvent::MouseInput { device_id, state, button });
-                    emit_chorded_button_diff(prev_buttons, next_buttons, Some(button), device_id, emit.as_ref());
+                    emit(WindowEvent::CursorMoved { device_id, position: pos, time });
+                    emit(WindowEvent::MouseInput { device_id, state, button, time });
+                    emit_chorded_button_diff(prev_buttons, next_buttons, Some(button), device_id, time, emit.as_ref());
                     return;
                 }
                 if !is_touch {
-                    emit_chorded_button_diff(prev_buttons, next_buttons, None, device_id, emit.as_ref());
+                    emit_chorded_button_diff(prev_buttons, next_buttons, None, device_id, event_time(&e), emit.as_ref());
                 }
                 let origin = canvas_origin(&canvas);
                 for_each_pointer_move(e, |sample| {
@@ -537,7 +547,7 @@ impl CanvasInputListeners {
                             force: Some(Force::Normalized(f64::from(sample.pressure()))), id,
                         }));
                     } else {
-                        emit(WindowEvent::CursorMoved { device_id, position: pos });
+                        emit(WindowEvent::CursorMoved { device_id, position: pos, time: event_time(&sample) });
                     }
                 });
             }
@@ -565,7 +575,7 @@ impl CanvasInputListeners {
                     if prevent.get() { e.prevent_default(); }
                     sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
                     if let Some(delta) = wheel_delta(&window, &e) {
-                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: wheel_inverted(&e), momentum: None });
+                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: wheel_inverted(&e), momentum: None, may_begin: None, momentum_follows: None, time: event_time(&e) });
                     }
                 }
             }),
