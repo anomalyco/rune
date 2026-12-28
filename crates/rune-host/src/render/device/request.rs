@@ -96,7 +96,9 @@ impl Gpu {
     ///
     /// Returns `Some(choice)` unconditionally (including `Some(None)` when no selector is
     /// installed or `WGPU_ADAPTER_NAME` overrides it) so a selector installed concurrently on
-    /// another thread can never execute while `GPU_INIT` is held.
+    /// another thread can never execute while `GPU_INIT` is held. On Linux, `DRI_PRIME` still
+    /// takes precedence when it matches; the pre-evaluated choice is kept in case `DRI_PRIME`
+    /// matches no adapter and falls through.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn evaluate_app_selector_unlocked(instance: &rune_gpu::Instance) -> Option<Option<usize>> {
         if rune_core::env::var("WGPU_ADAPTER_NAME").is_some() {

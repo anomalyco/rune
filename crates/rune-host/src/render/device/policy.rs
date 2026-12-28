@@ -157,10 +157,11 @@ pub fn set_gpu_limits(modify: impl Fn(&rune_gpu::Limits, &mut rune_gpu::Limits) 
 /// adapter under the new preference.
 ///
 /// On native targets, an explicit preference (`HighPerformance` or `LowPower`) applies after
-/// `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` (so users can still override it via environment
-/// variables) and before the Wayland compositor's device, the primary display's GPU, and the
-/// default `LowPower` fallback. Unlike `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF`, a translucent
-/// window may still move to a GPU that composites alpha and automatic fallback stays enabled.
+/// `WGPU_ADAPTER_NAME`, Linux `DRI_PRIME`, and `WGPU_POWER_PREF` (so users can still override it
+/// via environment variables) and before the Wayland compositor's device, the primary display's
+/// GPU, and the default `LowPower` fallback. Unlike `WGPU_ADAPTER_NAME`, `DRI_PRIME`, and
+/// `WGPU_POWER_PREF`, a translucent window may still move to a GPU that composites alpha and
+/// automatic fallback stays enabled.
 /// Passing [`wgpu::PowerPreference::None`] restores Rune's default automatic selection (leaving
 /// the choice to the browser on the web). Live devices keep their existing adapter; devices
 /// recreated after loss follow the active preference.
@@ -243,8 +244,9 @@ pub fn gpu_adapters() -> Vec<rune_gpu::AdapterInfo> {
 ///
 /// `select(adapters)` receives candidate [`wgpu::AdapterInfo`] entries in the same order as
 /// [`gpu_adapters`] and returns the index of the adapter to use, or `None` to fall back to Rune's
-/// automatic selection. Evaluated right after `WGPU_ADAPTER_NAME` (so user environment overrides
-/// always win) and ahead of `WGPU_POWER_PREF` and [`set_gpu_power_preference`]. If the returned
+/// automatic selection. Evaluated right after `WGPU_ADAPTER_NAME` and, on Linux, `DRI_PRIME` (so
+/// user environment overrides always win) and ahead of `WGPU_POWER_PREF` and
+/// [`set_gpu_power_preference`]. If the returned
 /// index is `None`, out of bounds (for example an unplugged eGPU), or incompatible with the target
 /// surface or Wayland compositor, Rune falls back cleanly to normal automatic selection without
 /// failing.

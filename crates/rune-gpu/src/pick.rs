@@ -24,9 +24,11 @@
 //! 6 ms.
 //!
 //! `WGPU_ADAPTER_NAME` (a case-insensitive part of the adapter's name, software adapters
-//! included: `Microsoft Basic Render Driver` is WARP) overrides the choice first, followed by an
-//! app's adapter selector (`set_gpu_adapter_selector` / `App::gpu_adapter`, which falls back to
-//! normal automatic selection if it returns `None` or an out-of-bounds/incompatible index), then
+//! included: `Microsoft Basic Render Driver` is WARP) overrides the choice first, followed on
+//! Linux by `DRI_PRIME` (Mesa's `1`/`2`/…, `pci-DDDD_BB_DD_F`, or `VVVV:DDDD`, ignoring a
+//! trailing `!` and falling through when nothing matches), then an app's adapter selector
+//! (`set_gpu_adapter_selector` / `App::gpu_adapter`, which falls back to normal automatic
+//! selection if it returns `None` or an out-of-bounds/incompatible index), then
 //! `WGPU_POWER_PREF` (`low`, `high` or `none`), and then an app's startup power preference
 //! (`set_gpu_power_preference` / `App::gpu_power_preference`). A named adapter is picked or the
 //! pick fails with an error: Rune never falls through to another GPU, and on Windows DX12 finds
@@ -42,6 +44,8 @@ use crate::fallback::same_pci;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     EnvName,
+    /// Linux `DRI_PRIME` environment override (Mesa syntax).
+    DriPrime,
     /// App-configured adapter selector (`set_gpu_adapter_selector` / `App::gpu_adapter`).
     AppAdapter,
     EnvPower,
@@ -60,6 +64,7 @@ impl Reason {
     pub(crate) fn describe(self) -> &'static str {
         match self {
             Reason::EnvName => "WGPU_ADAPTER_NAME",
+            Reason::DriPrime => "DRI_PRIME",
             Reason::AppAdapter => "app adapter selector",
             Reason::EnvPower => "WGPU_POWER_PREF",
             Reason::AppPower(crate::PowerPreference::HighPerformance) => "app power preference (HighPerformance)",
@@ -74,7 +79,7 @@ impl Reason {
     }
 
     pub(crate) fn is_from_env(self) -> bool {
-        matches!(self, Reason::EnvName | Reason::EnvPower)
+        matches!(self, Reason::EnvName | Reason::DriPrime | Reason::EnvPower)
     }
 
     pub(crate) fn policy(self) -> crate::fallback::Policy {
@@ -208,8 +213,9 @@ pub(crate) enum AppSelector<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_with_selector_and_requirement<A, E, D, R, S>(
+pub(crate) fn pick_with_dri_prime_and_requirement<A, E, D, R, S>(
     env_name: Option<&str>,
+    env_dri_prime: Option<&str>,
     app_selector: AppSelector<'_>,
     env_power: Option<crate::PowerPreference>,
     app_power: Option<crate::PowerPreference>,
@@ -238,6 +244,15 @@ where
             return Err(PickError::Unavailable(format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}")));
         };
         return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
+    }
+    if let Some(prime) = env_dri_prime.and_then(dri_prime::DriPrime::parse) {
+        let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
+        enumerated = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
+        if let Some(index) = prime.pick(compositor, infos)
+            && (!hardware_only || !is_auto_deferred_info(&infos[index].0))
+        {
+            return Ok((adapters.swap_remove(index), Reason::DriPrime, enumerated));
+        }
     }
     let no_hw_msg = |infos: &[(crate::AdapterInfo, bool)], label: &str| if infos.iter().any(|(i, u)| *u && crate::present_policy::is_nvidia_kepler_nvk(i)) { format!("only deferred NVIDIA Kepler NVK GPU adapter available ({label})") } else { format!("only software GPU adapter available ({label})") };
     let mut check_hw = |adapter: A, reason: Reason, power: crate::PowerPreference, count: Option<usize>, cached: &mut Option<(Vec<A>, Vec<(crate::AdapterInfo, bool)>)>, enumerate: &mut E| {
@@ -300,6 +315,45 @@ where
         }
     }
     try_request(crate::PowerPreference::LowPower, Reason::LowPower, enumerated, &mut cached, &mut enumerate)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_with_selector_and_requirement<A, E, D, R, S>(
+    env_name: Option<&str>,
+    app_selector: AppSelector<'_>,
+    env_power: Option<crate::PowerPreference>,
+    app_power: Option<crate::PowerPreference>,
+    compositor: Option<&str>,
+    displays: D,
+    has_surface: bool,
+    presented: bool,
+    hardware_only: bool,
+    enumerate: E,
+    request: R,
+    software_label: S,
+) -> Result<(A, Reason, Option<usize>), PickError>
+where
+    E: FnMut() -> (Vec<A>, Vec<(crate::AdapterInfo, bool)>),
+    D: FnOnce() -> Vec<(u32, u32)>,
+    R: FnMut(crate::PowerPreference) -> Result<A, String>,
+    S: FnMut(&A) -> Option<String>,
+{
+    pick_with_dri_prime_and_requirement(
+        env_name,
+        None,
+        app_selector,
+        env_power,
+        app_power,
+        compositor,
+        displays,
+        has_surface,
+        presented,
+        hardware_only,
+        enumerate,
+        request,
+        software_label,
+    )
 }
 
 #[cfg(test)]
@@ -415,6 +469,10 @@ pub fn pick_quiet_with_requirement_and_choice(
     let usable = |adapter: &crate::Adapter| surface.is_none_or(|s| adapter.is_surface_supported(s));
     let compositor = compositor_pci();
     let env_name = rune_core::env::var("WGPU_ADAPTER_NAME");
+    #[cfg(target_os = "linux")]
+    let env_dri_prime = rune_core::env::var("DRI_PRIME");
+    #[cfg(not(target_os = "linux"))]
+    let env_dri_prime: Option<String> = None;
     let live_selector = if app_choice.is_none() { crate::selector::current() } else { None };
     let app_selector = match (app_choice, live_selector.as_ref()) {
         (Some(choice), _) => AppSelector::Preselected(choice),
@@ -424,8 +482,9 @@ pub fn pick_quiet_with_requirement_and_choice(
     #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     if env_name.is_none() && let Some((p, n)) = dxgi::pick_with_selector(instance, surface, presented, hardware_only, &app_selector, compositor.as_deref())? { return Ok(log(p, n)); }
     let mut request_probe_failed = false;
-    let (adapter, reason, enumerated) = pick_with_selector_and_requirement(
+    let (adapter, reason, enumerated) = pick_with_dri_prime_and_requirement(
         env_name.as_deref(),
+        env_dri_prime.as_deref(),
         app_selector,
         crate::PowerPreference::from_env(),
         crate::power::preferred(),
@@ -820,6 +879,7 @@ fn driver_name(link: &std::path::Path) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 mod dmabuf;
+mod dri_prime;
 #[doc(hidden)]
 pub mod vulkan_icd;
 pub use vulkan_icd::{compositor_instance, compositor_instance_for_device};

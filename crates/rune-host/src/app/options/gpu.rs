@@ -75,8 +75,9 @@ impl<S: 'static> App<S> {
     /// created from now on, process-wide (see [`crate::set_gpu_adapter_selector`] and
     /// [`crate::gpu_adapters`]).
     ///
-    /// `select(adapters)` is evaluated after `WGPU_ADAPTER_NAME` (preserving user environment
-    /// overrides) and ahead of `WGPU_POWER_PREF` and [`Self::gpu_power_preference`]. Returning
+    /// `select(adapters)` is evaluated right after `WGPU_ADAPTER_NAME` and, on Linux, `DRI_PRIME`
+    /// (preserving user environment overrides) and ahead of `WGPU_POWER_PREF` and
+    /// [`Self::gpu_power_preference`]. Returning
     /// `None`, an out-of-bounds index, or an index incompatible with the target surface or Wayland
     /// compositor falls back cleanly to Rune's automatic selection without failing. Restarts
     /// (macOS) or discards (Windows/Linux) any prewarmed or parked GPU so windows and overlays
@@ -105,9 +106,9 @@ impl<S: 'static> App<S> {
     /// Without a call (or with [`wgpu::PowerPreference::None`]), Rune keeps its default automatic
     /// selection (compositor device, primary display GPU, then `LowPower` on native; browser
     /// default on the web). Passing [`wgpu::PowerPreference::HighPerformance`] or
-    /// [`wgpu::PowerPreference::LowPower`] applies right after `WGPU_ADAPTER_NAME` and
-    /// `WGPU_POWER_PREF` so users can still override it, and restarts or discards any prewarmed or
-    /// parked device built under a different preference.
+    /// [`wgpu::PowerPreference::LowPower`] applies right after `WGPU_ADAPTER_NAME`, Linux
+    /// `DRI_PRIME`, and `WGPU_POWER_PREF` so users can still override it, and restarts or discards
+    /// any prewarmed or parked device built under a different preference.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el, wgpu};
