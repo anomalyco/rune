@@ -30,7 +30,8 @@ mod vsync;
 pub use headless::{LayerStatus, LayerSurface};
 pub(crate) use headless::{layer, layer_showing, unlayer};
 pub(super) use headless::{
-    created, decode, due, enable, is_seeking, live_time, preload, presented_time, probe,
+    created, decode, due, enable, is_buffering, is_seeking, live_time, preload, presented_time,
+    probe,
 };
 pub(super) use self::probe::probe_info;
 
@@ -119,9 +120,10 @@ pub(super) fn apply(shared: &Arc<Shared>) {
     let target = vsync::snap(rune_core::time::now());
     // Video opens when a frame draws it.
     native.reconcile(shared, &mut c, target, false);
+    let buffering_changed = native.sync_buffering(&mut c);
     drop(c);
     drop(native);
-    shared.settle(false);
+    shared.settle(buffering_changed);
 }
 
 /// Audio, from any thread (an edit, or its decoder's news): fold everything in. Sound has no
@@ -158,9 +160,10 @@ pub(super) fn drive(shared: &Arc<Shared>) {
         }
         _ => {}
     }
+    let buffering_changed = native.sync_buffering(&mut c);
     drop(c);
     drop(native);
-    shared.settle(false);
+    shared.settle(buffering_changed);
 }
 
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instant) -> bool {
@@ -175,6 +178,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     }
     native.reconcile(shared, &mut c, target, true);
     if c.failed() {
+        native.sync_buffering(&mut c);
         native.due = None;
         return false;
     }
@@ -189,6 +193,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     }
     let shown = native.shown;
     native.show(shared, &mut c, surface, target, lead);
+    native.sync_buffering(&mut c);
     let (active, due) = native.next(&c, now);
     native.due = due;
     let cost = now.elapsed().as_nanos();
@@ -271,6 +276,11 @@ impl Native {
         };
         self.opened = Some(job.started);
         self.pipe = Some(decoder::start(job));
+    }
+
+    /// Mirrors the current phase's buffering state into `Control`, bumping `generation` on change.
+    fn sync_buffering(&self, c: &mut Control) -> bool {
+        c.sync_buffering(self.phase.is_buffering())
     }
 
     /// Sound is playing: the clip's clock runs on whether or not it's drawn.
@@ -694,5 +704,7 @@ fn clip_time(c: &Control, pts: f64) -> f64 {
     }
 }
 
+#[cfg(test)]
+mod buffering_tests;
 #[cfg(test)]
 mod tests;

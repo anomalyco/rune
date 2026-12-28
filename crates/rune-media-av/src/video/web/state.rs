@@ -20,6 +20,8 @@ use crate::video::Kind;
 pub(super) const HAVE_METADATA: u16 = 1;
 /// Minimum `HTMLMediaElement.readyState` for a decodable current video frame (`HAVE_CURRENT_DATA`).
 pub(super) const HAVE_CURRENT_DATA: u16 = 2;
+/// Minimum `HTMLMediaElement.readyState` to advance playback past the current frame (`HAVE_FUTURE_DATA`).
+pub(super) const HAVE_FUTURE_DATA: u16 = 3;
 
 /// Snapshot of a `<video>` element's frame readiness and callback tokens for upload deduplication.
 #[derive(Clone, Copy, Debug)]

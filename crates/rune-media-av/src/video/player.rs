@@ -400,26 +400,12 @@ impl Player {
     ///
     /// [`state`](Self::state) stays [`PlayerState::Playing`] while buffering so play/pause
     /// controls keep reflecting playback intent; changes wake [`set_waker`](Self::set_waker) and
-    /// views drawing the clip. Currently reported on macOS and iOS (`AVPlayer`) and on Android
-    /// for [`MediaSource::Stream`] playback; returns `false` while paused, ended, failed, in
-    /// headless runs, and on other backends.
+    /// views drawing the clip. Reported on macOS and iOS (`AVPlayer`), Windows (Media Foundation),
+    /// Linux (GStreamer), web (`HTMLMediaElement`), and Android (for [`MediaSource::Stream`]
+    /// playback); returns `false` while paused, ended, failed, in headless runs, and on
+    /// unsupported backends.
     pub fn is_buffering(&self) -> bool {
-        #[cfg(any(
-            target_os = "android",
-            all(target_os = "macos", feature = "macos-media"),
-            all(target_os = "ios", feature = "ios-media"),
-        ))]
-        {
-            backend::is_buffering(&self.shared)
-        }
-        #[cfg(not(any(
-            target_os = "android",
-            all(target_os = "macos", feature = "macos-media"),
-            all(target_os = "ios", feature = "ios-media"),
-        )))]
-        {
-            false
-        }
+        backend::is_buffering(&self.shared)
     }
     /// Playback position in seconds. Video: as of the last drawn frame (or the last `seek`).
     /// Audio: read from the player when called on the main thread while it plays.

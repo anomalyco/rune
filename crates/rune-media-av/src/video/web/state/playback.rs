@@ -1,6 +1,6 @@
 //! Drives one web media element through the shared playback state machine.
 
-use super::{HAVE_METADATA, sanitize_time};
+use super::{HAVE_FUTURE_DATA, HAVE_METADATA, sanitize_time};
 use crate::video::phases::{Effect, Event, Item, LOAD_PATIENCE, Run, Stage, step};
 use crate::video::{Control, Kind, MediaSource, MediaStream, Meta};
 use rune_core::time::Instant;
@@ -251,6 +251,30 @@ pub(in crate::video::web) fn item_from_dom(
     }
 }
 
+/// Classifies whether an `HTMLMediaElement` is waiting for more media data to play.
+///
+/// Returns `false` once the element has errored or ended. Otherwise returns `true` while
+/// `readyState < HAVE_FUTURE_DATA` (still loading or lacking the next frame, including after a
+/// seek into unbuffered bytes) or while a `waiting` event has not yet been cleared by `playing`,
+/// `canplay`, `canplaythrough`, `pause`, `ended`, or `error`.
+pub(in crate::video::web) const fn classify_buffering(
+    has_error: bool,
+    ended: bool,
+    ready_state: u16,
+    waiting_event: bool,
+) -> bool {
+    !has_error && !ended && (waiting_event || ready_state < HAVE_FUTURE_DATA)
+}
+
+/// Updates the latched DOM `waiting` flag for a received `HTMLMediaElement` event name.
+pub(in crate::video::web) fn next_waiting_flag(current: bool, event_type: &str) -> bool {
+    match event_type {
+        "waiting" => true,
+        "playing" | "canplay" | "canplaythrough" | "pause" | "ended" | "error" => false,
+        _ => current,
+    }
+}
+
 /// How to respond when `HTMLMediaElement.play()` rejects its promise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::video::web) enum PlayErrorAction {
@@ -321,6 +345,10 @@ pub(in crate::video::web) trait WebMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    /// Whether the media element is currently loading or stalled waiting for data to play.
+    fn buffering(&self) -> bool {
+        false
+    }
     /// Arms `requestVideoFrameCallback` when playing on screen; no-op for audio or when armed.
     fn arm_video_frame(&mut self);
     /// Pushes the current `<video>` frame to `NativeSurface` if a new frame is available,
@@ -399,6 +427,7 @@ pub(in crate::video::web) fn run_web_turn(
     push_video: bool,
 ) -> bool {
     let active = run_web_turn_inner(c, source, headers, host, now, push_video);
+    c.sync_buffering(host.has_element() && host.buffering());
     if c.live_stream {
         host.set_live_liveness_poll(needs_live_liveness_poll(c));
     }
@@ -564,6 +593,7 @@ pub(in crate::video::web) fn apply_play_error(c: &mut Control, action: PlayError
                     *rate = 0.0;
                 }
                 c.autoplay_blocked = true;
+                c.buffering = false;
                 c.generation += 1;
                 true
             } else {

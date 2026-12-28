@@ -35,6 +35,8 @@ pub(crate) mod abi;
 mod audio_sink;
 #[cfg(test)]
 mod autoplug_tests;
+#[cfg(test)]
+mod buffering_tests;
 pub(crate) mod caps;
 mod diagnostics;
 #[cfg(test)]
@@ -187,6 +189,10 @@ impl LinuxMediaHost for GstHost<'_> {
         self.native.worker.as_ref().is_some_and(WorkerHandle::ended)
     }
 
+    fn buffering(&self) -> bool {
+        self.native.worker.as_ref().is_some_and(WorkerHandle::buffering)
+    }
+
     fn note_pulled(&mut self, now: Instant) {
         if let Some(worker) = &self.native.worker {
             worker.note_pulled(now);
@@ -297,6 +303,15 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
         return false;
     }
     ctl.is_seeking() || worker_seeking
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_buffering(shared: &Shared) -> bool {
+    if !playback_enabled() {
+        return false;
+    }
+    let ctl = lock(&shared.ctl);
+    ctl.playing() && !ctl.failed() && !ctl.ended() && ctl.buffering
 }
 
 #[cfg(target_os = "linux")]

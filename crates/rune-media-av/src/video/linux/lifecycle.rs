@@ -3,7 +3,7 @@
 //!
 //! Kept free of `unsafe` and Linux-only FFI so every unit test runs on every host OS.
 
-use super::super::MediaStream;
+use super::super::{MediaSource, MediaStream};
 use super::gpu::{RenderGpuInfo, prefers_playbin};
 use super::state::ResolvedSource;
 use rune_core::time::Instant;
@@ -522,6 +522,125 @@ pub(super) fn drive_still_preroll<P>(
                 PrerollAction::TimedOut => return Err(PREROLL_TIMEOUT_ERROR.into()),
             }
         }
+    }
+}
+
+/// Minimum stall window before a playing non-file Linux stream with no new samples or position
+/// progress is reported as buffering.
+pub(super) const MIN_STALL_WAIT: Duration = Duration::from_millis(350);
+
+/// Returns `true` when `source` refers to a local filesystem path or `file://` URL.
+///
+/// Remote URLs and caller-supplied [`MediaSource::Stream`] byte streams return `false` because
+/// their reads can block waiting for more bytes.
+pub(super) fn is_local_file_media_source(source: &MediaSource) -> bool {
+    match source {
+        MediaSource::File(_) => true,
+        MediaSource::Url(url) => url
+            .trim()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")),
+        MediaSource::Stream(_) => false,
+    }
+}
+
+/// Returns `true` when a GStreamer `GST_MESSAGE_BUFFERING` percentage indicates active buffering.
+#[inline]
+pub(super) const fn is_buffering_percent(percent: i32) -> bool {
+    percent < 100
+}
+
+/// Snapshot of Linux GStreamer worker state used to classify `Player::is_buffering`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BufferingInput {
+    pub(super) has_error: bool,
+    pub(super) eos: bool,
+    pub(super) ready: bool,
+    pub(super) reopening: bool,
+    pub(super) undrawn_paused: bool,
+    pub(super) local_file: bool,
+    pub(super) seeking: bool,
+    pub(super) gst_buffering: bool,
+    pub(super) stalled: bool,
+}
+
+/// Classifies whether an actively playing Linux GStreamer worker is waiting for media data.
+///
+/// Returns `false` on error, EOS, or while a muted video is intentionally auto-paused because it
+/// is undrawn. Otherwise returns `true` while prerolling or reopening, while GStreamer reports
+/// `GST_MESSAGE_BUFFERING` below 100%, while a non-file seek is in flight, or while a non-file
+/// stream has stalled with no new samples or position progress.
+pub(super) const fn classify_buffering(input: BufferingInput) -> bool {
+    if input.has_error || input.eos || input.undrawn_paused {
+        return false;
+    }
+    !input.ready
+        || input.reopening
+        || input.gst_buffering
+        || (!input.local_file && (input.seeking || input.stalled))
+}
+
+/// Computes how long an active non-file Linux stream may go without new output before reporting a
+/// buffering stall. Scales with nominal video frame duration and playback rate so low-fps clips do
+/// not falsely report buffering between frames.
+pub(super) fn stall_threshold(frame_duration: Option<f64>, rate: f32) -> Duration {
+    let step = frame_duration
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(crate::video::DEFAULT_FRAME);
+    let speed = if rate.is_finite() && rate > 0.01 { f64::from(rate) } else { 1.0 };
+    let secs = (step * 2.0 / speed + 0.25).clamp(MIN_STALL_WAIT.as_secs_f64(), 10.0);
+    Duration::from_secs_f64(secs)
+}
+
+/// Tracks steady-state output progress on a playing non-file Linux GStreamer pipeline so a stream
+/// that runs dry without emitting `GST_MESSAGE_BUFFERING` still reports buffering.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct StallWatch {
+    last_progress_at: Option<Instant>,
+    last_position: Option<f64>,
+    stalled: bool,
+}
+
+impl StallWatch {
+    pub(super) fn reset(&mut self) {
+        self.last_progress_at = None;
+        self.last_position = None;
+        self.stalled = false;
+    }
+
+    /// Records a newly produced sample; returns `true` if this cleared a prior stall.
+    pub(super) fn note_sample(&mut self, now: Instant) -> bool {
+        self.last_progress_at = Some(now);
+        let was = self.stalled;
+        self.stalled = false;
+        was
+    }
+
+    /// Records a queried playback position (for audio); returns `true` if stall state flipped.
+    pub(super) fn note_position(&mut self, pos: f64, now: Instant, threshold: Duration) -> bool {
+        let advanced =
+            self.last_position.is_none_or(|prev| pos > prev + 1e-3 || pos + 0.05 < prev);
+        if advanced {
+            self.last_position = Some(pos);
+            return self.note_sample(now);
+        }
+        self.poll_idle(now, threshold)
+    }
+
+    /// Polls after an idle interval with no new sample; returns `true` on entering a stall.
+    pub(super) fn poll_idle(&mut self, now: Instant, threshold: Duration) -> bool {
+        let since = *self.last_progress_at.get_or_insert(now);
+        if !self.stalled && now.saturating_duration_since(since) >= threshold {
+            self.stalled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) const fn is_stalled(&self) -> bool {
+        self.stalled
     }
 }
 

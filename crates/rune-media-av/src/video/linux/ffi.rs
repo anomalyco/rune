@@ -14,7 +14,8 @@ mod seek_pts_tests;
 pub(crate) use element::GstElementRef;
 
 use super::abi::{
-    GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_DURATION_CHANGED,
+    GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_BUFFERING,
+    GST_MESSAGE_DURATION_CHANGED,
     GST_MESSAGE_ELEMENT, GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi,
     GstBuffer, GstMapInfo, GstMessage, take_gerror,
 };
@@ -39,6 +40,7 @@ pub(crate) enum BusEvent {
     Eos,
     Error { message: String, not_negotiated: bool },
     AsyncDone,
+    Buffering { percent: i32 },
     DurationChanged,
     StreamCollection { has_audio: bool },
     Other,
@@ -102,6 +104,17 @@ impl GstBusRef {
         match msg_type {
             GST_MESSAGE_EOS => BusEvent::Eos,
             GST_MESSAGE_ASYNC_DONE => BusEvent::AsyncDone,
+            GST_MESSAGE_BUFFERING => {
+                if let Some(parse) = self.api.gst_message_parse_buffering {
+                    let mut percent: c_int = 100;
+                    // SAFETY: `msg` is a `GST_MESSAGE_BUFFERING` message and `percent` is a valid
+                    // writable `gint` (`c_int`) out-parameter.
+                    unsafe { parse(msg, &mut percent) };
+                    BusEvent::Buffering { percent }
+                } else {
+                    BusEvent::Other
+                }
+            }
             GST_MESSAGE_DURATION_CHANGED => BusEvent::DurationChanged,
             GST_MESSAGE_ERROR => {
                 let mut gerr: *mut GError = ptr::null_mut();
