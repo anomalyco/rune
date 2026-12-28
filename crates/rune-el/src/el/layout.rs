@@ -4,6 +4,7 @@
 use super::*;
 
 mod animated;
+mod contents;
 mod place;
 mod pointer;
 mod spacing;

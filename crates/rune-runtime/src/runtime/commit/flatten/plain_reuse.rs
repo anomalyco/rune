@@ -258,6 +258,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && !r.instant_entrances
         && !r.mount_whole
         && !r.modal_exempt
+        && !r.contents
         && r.option_as_alt == crate::el::OptionAsAlt::None
         && r.ime_purpose == crate::ImePurpose::Normal
         && r.window_drag_cold == crate::el::WindowDrag::None

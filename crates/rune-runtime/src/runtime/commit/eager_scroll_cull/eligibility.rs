@@ -481,6 +481,7 @@ fn node_is_live_focus_target(
                 || r.above.is_some()
                 || r.portal.is_some()
                 || r.span_y_of.is_some()
+                || r.contents
                 || r.sticky.is_some()
                 || r.growth.is_some()
                 || r.aspect_fit.is_some()

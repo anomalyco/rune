@@ -179,7 +179,7 @@ pub(super) fn enter_node_prefix(
             let reused = !dirty
                 && (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len())
                     == delta_before;
-            return Err(DoneNode { slot, dirty, count, reused });
+            return Err(DoneNode { slot, dirty, count, reused, contents: false });
         }
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
@@ -213,7 +213,7 @@ pub(super) fn enter_node_prefix(
                 let reused = !dirty
                     && (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len())
                         == delta_before;
-                return Err(DoneNode { slot, dirty, count, reused });
+                return Err(DoneNode { slot, dirty, count, reused, contents: false });
             }
         }
         t.memo_ctx.missed_virtual_memo = true;
@@ -735,7 +735,7 @@ pub(super) fn push_flattened_node(
     {
         node.cold_mut().focus.enabled = true;
     }
-    let attach_taffy = node.text().is_none_or(|t| {
+    let attach_taffy = !node.is_contents_active() && node.text().is_none_or(|t| {
         t.cold.inline_boxes.is_empty()
             && t.cold.trailing_last_line.is_none()
             && t.cold.ellipsis_el.is_none()

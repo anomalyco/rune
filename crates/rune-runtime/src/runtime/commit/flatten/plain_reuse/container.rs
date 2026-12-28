@@ -109,10 +109,10 @@ fn record_non_contiguous(
         *all_reused = false;
         *child_mark = Some(t.taffy.begin_children());
         for s in plain_kids.drain(kids_start..) {
-            t.taffy.push_child(s);
+            push_layout_slot(t.tree, t.taffy, s);
         }
     }
-    t.taffy.push_child(slot);
+    push_layout_slot(t.tree, t.taffy, slot);
 }
 
 #[doc(hidden)] pub struct PlainContainerFrame<'e> {
@@ -368,14 +368,14 @@ impl<'e> PlainContainerFrame<'e> {
                 touch_reused_plain_slot(t.tree, self.me, self.matched.new_vm, t.undo, t.delta);
             }
             record_plain_reuse_hit();
-            DoneNode { slot: self.old_taffy, dirty: false, count: self.node_count, reused: true }
+            DoneNode { slot: self.old_taffy, dirty: false, count: self.node_count, reused: true, contents: false }
         } else {
             self.reuse_run.flush(t.taffy);
             t.tree.replace_children(self.me, new_children, t.undo, t.delta);
             let mark = self.child_mark.unwrap_or_else(|| {
                 let m = t.taffy.begin_children();
                 for s in plain_kids.drain(self.kids_start..) {
-                    t.taffy.push_child(s);
+                    push_layout_slot(t.tree, t.taffy, s);
                 }
                 m
             });
@@ -396,7 +396,7 @@ impl<'e> PlainContainerFrame<'e> {
                 self.children_dirty,
             );
             debug_assert_eq!(slot, self.old_taffy);
-            DoneNode { slot, dirty, count: self.node_count, reused: false }
+            DoneNode { slot, dirty, count: self.node_count, reused: false, contents: false }
         };
         if let PlainContainerChildren::Owned(children) = self.children {
             crate::el::pool::recycle_children(children);

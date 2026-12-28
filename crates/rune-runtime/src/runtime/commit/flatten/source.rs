@@ -270,6 +270,7 @@ impl Place {
     #[doc(hidden)] pub dirty: bool,
     #[doc(hidden)] pub count: usize,
     #[doc(hidden)] pub reused: bool,
+    #[doc(hidden)] pub contents: bool,
 }
 
 /// Active retained-sibling miss range tracked while flattening its direct children.

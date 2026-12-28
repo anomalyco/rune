@@ -586,9 +586,14 @@ impl WebExportHelpers for RuntimeCore {
             Cow::Owned(attrs)
         };
         writer.reserve(export_shell_min_bytes(tag, depth, attrs.len()))?;
-        let mut decls = css::layout(&self.export_style(i), root_box);
         let [x0, y0, x1, y1] = self.node_target(i);
-        css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
+        let mut decls = if n.is_contents_active() {
+            vec![("display", Cow::Borrowed("contents"))]
+        } else {
+            let mut d = css::layout(&self.export_style(i), root_box);
+            css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut d);
+            d
+        };
         if let Some(spec) = n.text_spec().filter(|t| !t.redacted && !n.is_secure()) {
             css::text(spec, &mut decls);
             if tag != "img" {

@@ -262,6 +262,7 @@ impl FlattenedMemo {
             r.aspect_fit.is_none()
                 && r.above.is_none()
                 && r.portal.is_none()
+                && !r.contents
                 && (r.growth.is_none() || n.virtual_list())
         })
 }

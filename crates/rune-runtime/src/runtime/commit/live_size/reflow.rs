@@ -389,7 +389,7 @@ fn subtree_has_layout_dependency(
         let n = tree.node(s);
         n.deferred_offscreen()
             || n.cold.get().is_some_and(|c| {
-                c.above.is_some() || c.span_y_of.is_some() || c.aspect_fit.is_some()
+                c.above.is_some() || c.span_y_of.is_some() || c.aspect_fit.is_some() || c.contents
             })
     }) {
         return true;

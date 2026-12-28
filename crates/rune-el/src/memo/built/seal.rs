@@ -590,7 +590,8 @@ fn seal_memo_node(
                 && (r.growth.is_none() || indexed)
                 && r.aspect_fit <= 0.0
                 && r.above.is_none()
-                && r.portal.is_none();
+                && r.portal.is_none()
+                && !r.contents;
             if r.on_path.is_some() {
                 flags.insert_if(SealFlags::HAS_PATH_BIND, true);
             }

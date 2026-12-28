@@ -447,7 +447,7 @@ fn drive_borrowed_slice(
     for (i, child) in slice.iter().enumerate() {
         let done = drive_with_stack(FlattenInput::Borrowed(child), env.place(i), true, *next_old_child, &mut stack, side, t, 1);
         if env.attach_taffy {
-            t.taffy.push_child(done.slot);
+            super::push_layout_child(t, done);
         }
         let kid_slot = done.slot.0 as usize;
         side.child_slots.push(kid_slot);
@@ -519,7 +519,7 @@ fn record_frame_child(
     match frame {
         FlattenFrame::Node { exit, .. } => {
             if exit.env.attach_taffy {
-                t.taffy.push_child(res.slot);
+                super::push_layout_child(t, res);
             }
             let kid_slot = res.slot.0 as usize;
             side.child_slots.push(kid_slot);

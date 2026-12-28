@@ -29,7 +29,7 @@ const BOUNDS_EPS: f32 = 1e-4;
     n.cold
         .get()
         .and_then(|c| c.rare.get())
-        .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some())
+        .is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() || r.contents)
 }
 
 #[inline]

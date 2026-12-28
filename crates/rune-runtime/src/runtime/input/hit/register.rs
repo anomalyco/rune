@@ -15,6 +15,9 @@ impl RuntimeCore {
             return;
         }
         let n = self.tree.node(i);
+        if n.is_contents_active() {
+            return;
+        }
         let may_hit = n.vis_flags.hit()
             || n.vis_flags.raise()
             || n.handlers.get().is_some()

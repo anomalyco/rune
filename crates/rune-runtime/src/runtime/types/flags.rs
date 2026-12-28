@@ -377,6 +377,9 @@ impl NodeGeomFlags {
     #[doc(hidden)] pub const ZERO_BOX: u8 = 1 << 3;
     #[doc(hidden)] pub const HIDDEN_BOX: u8 = 1 << 4;
     #[doc(hidden)] pub const ZERO_TARGET: u8 = 1 << 5;
+    /// Forces resolved padding+border `inset` to `[0.0; 4]` (used by active `El::contents()` nodes
+    /// whose union bounds live in `local_overrides` while their `LayoutStore` slot is detached).
+    #[doc(hidden)] pub const ZERO_INSET: u8 = 1 << 6;
     #[doc(hidden)] pub const ZERO: Self = Self(Self::ZERO_BOX);
 
     const NON_RAW_SIZE_MASK: u8 =

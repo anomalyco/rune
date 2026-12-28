@@ -58,6 +58,7 @@ impl Clone for ElRare {
             instant_entrances: self.instant_entrances,
             mount_whole: self.mount_whole,
             modal_exempt: self.modal_exempt,
+            contents: self.contents,
             option_as_alt: self.option_as_alt,
             ime_purpose: self.ime_purpose,
             window_drag_cold: self.window_drag_cold,

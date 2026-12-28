@@ -121,6 +121,16 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
     #[inline(always)] #[doc(hidden)] pub fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
     #[inline(always)] #[doc(hidden)] pub fn modal_exempt(&self) -> bool { self.cold.modal_exempt }
+    #[inline(always)] #[doc(hidden)] pub fn is_contents(&self) -> bool {
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.contents)
+    }
+    /// Whether this node currently acts as a CSS `display: contents` wrapper (has a parent box to
+    /// promote children into, is not an anchored overlay, and is not inside a hidden subtree).
+    #[inline(always)] #[doc(hidden)] pub fn is_contents_active(&self) -> bool {
+        !self.hidden()
+            && self.parent().is_some()
+            && self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.contents && r.above.is_none())
+    }
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }

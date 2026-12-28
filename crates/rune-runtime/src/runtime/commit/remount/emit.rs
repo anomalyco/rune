@@ -292,7 +292,7 @@ impl EmitCtx<'_> {
         debug_assert_eq!(expected_taffy.0 as usize, container_slot);
         let child_mark = self.taffy.begin_children();
         for &s in child_slots {
-            self.taffy.push_child(s);
+            super::super::flatten::push_layout_slot(self.tree, &mut self.taffy, s);
         }
         let (slot, dirty) = self.taffy.sync_node_hinted(
             id.0,
