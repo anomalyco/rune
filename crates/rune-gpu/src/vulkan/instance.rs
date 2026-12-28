@@ -610,7 +610,7 @@ impl VulkanAdapter {
         if vk_features.texture_compression_bc == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_BC; }
         if vk_features.texture_compression_etc2 == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_ETC2; }
         if vk_features.texture_compression_astc_ldr == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_ASTC; }
-        if supported_extensions.iter().any(|e| e.as_c_str() == vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+        if device_api_version >= vk::API_VERSION_1_1 && supported_extensions.iter().any(|e| e.as_c_str() == vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
             && supported_extensions.iter().any(|e| e.as_c_str() == vk::KHR_EXTERNAL_MEMORY_FD_NAME)
         {
             features |= Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
@@ -631,6 +631,7 @@ impl VulkanAdapter {
             },
         );
         if shader_f16_support.supports_shader_f16() { features |= Features::SHADER_F16; }
+        features |= super::format_features::probe(&instance, physical_device, device_api_version, &supported_extensions);
         features |= Features::PIPELINE_CACHE;
 
         Ok(Some(Self {

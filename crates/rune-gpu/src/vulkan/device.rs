@@ -206,8 +206,7 @@ impl VulkanDevice {
         adapter: &VulkanAdapter,
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
-        let enable_shader_f16 = super::shader_f16::resolve_requested(adapter.features(), desc.required_features)
-            .map_err(VulkanError::Unsupported)?;
+        let enable_shader_f16 = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
         let mut enabled_extensions = collect_device_extensions(adapter);
         if let Some(ext) = super::shader_f16::required_device_extension(enable_shader_f16, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
             enabled_extensions.push(ext);

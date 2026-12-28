@@ -21,6 +21,9 @@ pub mod device;
 pub mod instance;
 pub mod exports;
 pub(crate) mod external_barrier;
+pub(crate) mod format_features;
+#[cfg(test)]
+mod format_features_tests;
 pub(crate) mod pass_state;
 #[cfg(test)]
 #[path = "command_soundness_tests.rs"]
