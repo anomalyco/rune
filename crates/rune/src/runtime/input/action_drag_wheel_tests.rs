@@ -313,7 +313,7 @@ fn drag_and_long_press_actions_share_node_path() {
     rt.pointer_move(hx + 16.0, hy);
     rt.pointer_up(hx + 16.0, hy);
     let lp_ptr = rt.frame.queue.iter().find_map(|a| match a {
-        Action::LongPress(p, _) => Some(p.as_str().as_ptr()),
+        Action::LongPress(p, ..) => Some(p.as_str().as_ptr()),
         _ => None,
     });
     assert_eq!(lp_ptr, Some(hptr));

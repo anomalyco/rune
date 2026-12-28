@@ -104,7 +104,7 @@ use super::*;
         | Action::DragRepeat(path, ..)
         | Action::DragStart(path)
         | Action::DragEnd(path, _)
-        | Action::LongPress(path, _)
+        | Action::LongPress(path, ..)
         | Action::LongPressDrag(path, _)
         | Action::EdgeDrag(path, _)
         | Action::AnyPress(path, ..)

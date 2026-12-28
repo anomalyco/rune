@@ -474,7 +474,7 @@ impl RuntimeCore {
         self.pointer.press.take_first();
 
         if let Some(ev) = point {
-            self.frame.queue.push_press(Action::LongPress(target_path.clone(), ev), activation);
+            self.frame.queue.push_press(Action::LongPress(target_path.clone(), ev, false), activation);
         }
 
         if let Some(handler) = drag_handler {
@@ -731,13 +731,18 @@ impl RuntimeCore {
         self.cancel_long_press_drag_with(false);
     }
 
-    #[doc(hidden)] pub fn run_long_press(&mut self, app: &mut dyn AppDriver, path: &str, point: PointerEvent, one: &mut Tx) -> bool {
-        let Some(i) = self.live_long_press_index(path, point.pointer_kind()) else { return false };
+    #[doc(hidden)] pub fn run_long_press(&mut self, app: &mut dyn AppDriver, path: &str, point: PointerEvent, by_keys: bool, one: &mut Tx) -> bool {
+        let Some(i) = (if by_keys {
+            self.live_index(path).filter(|&i| self.allowed(i) && !self.node_disabled(i) && !self.node_press_disabled(i))
+        } else {
+            self.live_long_press_index(path, point.pointer_kind())
+        }) else { return false };
         let Some(f) = self.tree.node(i).handlers.long_press.as_deref().and_then(|s| s.on_press.clone()) else {
             return false;
         };
         log_event!(self, "long press {path}");
-        one.touch_tap = point.touch();
+        if by_keys { one.by_keys = true; }
+        one.touch_tap = !by_keys && point.touch();
         one.press_point = Some(Box::new(point));
         f(app.states(), point, one);
         true

@@ -123,10 +123,8 @@ impl RuntimeCore {
                 .pointer
                 .touch_press_delay_deadline()
                 .is_some_and(|d| d <= self.clock)
-            || self
-                .pointer
-                .mouse_long_press_deadline()
-                .is_some_and(|d| d <= self.clock);
+            || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock)
+            || self.kbd.armed_space.long_press_deadline().is_some_and(|d| d <= self.clock);
         let due_arena = self
             .pointer
             .gesture_arena_deadline()

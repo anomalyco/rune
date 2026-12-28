@@ -471,7 +471,7 @@ impl RuntimeCore {
         let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local, &mut retained);
         let earlier = consumed || observed || chord;
         let space_disarm = (matches!(event, PhysicalInput::FocusLost)
-            || (matches!(event, PhysicalInput::Key { key: Code::Space, pressed: false, .. })
+            || (matches!(event, PhysicalInput::Key { key, pressed: false, .. } if self.kbd.armed_space.matches_physical(key))
                 && (earlier || fallback.as_ref().and_then(|f| f.key.as_ref()).is_none())))
             && self.kbd.armed_space.is_held();
         let space_disarmed = if space_disarm {

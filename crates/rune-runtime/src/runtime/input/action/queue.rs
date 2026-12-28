@@ -112,7 +112,7 @@ impl RuntimeCore {
             | Action::DragRepeat(p, ..)
             | Action::DragStart(p)
             | Action::DragEnd(p, _)
-            | Action::LongPress(p, _)
+            | Action::LongPress(p, ..)
             | Action::LongPressDrag(p, _)
             | Action::EdgeDrag(p, _)
             | Action::ScrollSnap(p, _)
@@ -346,36 +346,48 @@ impl ActionQueue {
         }
         false
     }
-    /// Marks only an outstanding (not yet followed by Space key-up) queued Space key-down as
-    /// superseded by a subsequent pointer or touch press, preserving any already-completed
-    /// `Space-down -> Space-up` pair queued ahead of an independent click in the same frame.
+    /// Marks only an outstanding (not yet followed by its matching key-up) queued Space or Enter
+    /// key-down as superseded by a subsequent pointer or touch press, preserving any
+    /// already-completed down/up pair queued ahead of an independent click in the same frame.
     #[doc(hidden)] pub fn suppress_queued_space(&mut self) {
+        let (mut space_done, mut enter_done) = (false, false);
         for q in self.items.iter_mut().rev() {
-            let is_space_up = match &q.action {
-                Action::KeyUp(ev) => matches!(&ev.key, crate::Key::Text(t) if t == " "),
-                Action::Physical(crate::PhysicalInput::Key { key, pressed: false, .. }, fb, _) => {
-                    *key == crate::PhysicalKeyCode::Space
-                        || fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| matches!(&ev.key, crate::Key::Text(t) if t == " "))
+            match &q.action {
+                Action::Physical(crate::PhysicalInput::FocusLost, _, _) => break,
+                Action::KeyUp(ev) => {
+                    if matches!(&ev.key, crate::Key::Text(t) if t == " ") { space_done = true; }
+                    if ev.key == crate::Key::Enter { enter_done = true; }
                 }
-                Action::Physical(crate::PhysicalInput::FocusLost, _, _) => true,
-                _ => false,
-            };
-            if is_space_up {
-                break;
-            }
-            let is_space_down = match &q.action {
-                Action::Key { ev, repeat: false, .. } => {
-                    ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
+                Action::Physical(crate::PhysicalInput::Key { key, pressed: false, .. }, fb, _) => {
+                    let lk = fb.as_ref().and_then(|f| f.key()).map(|ev| &ev.key);
+                    if *key == crate::PhysicalKeyCode::Space || matches!(lk, Some(crate::Key::Text(t)) if t == " ") {
+                        space_done = true;
+                    }
+                    if matches!(*key, crate::PhysicalKeyCode::Enter | crate::PhysicalKeyCode::NumpadEnter)
+                        || matches!(lk, Some(crate::Key::Enter))
+                    {
+                        enter_done = true;
+                    }
+                }
+                Action::Key { ev, repeat: false, .. } if ev.mods == crate::Mods::default() => {
+                    if (!space_done && matches!(&ev.key, crate::Key::Text(t) if t == " "))
+                        || (!enter_done && ev.key == crate::Key::Enter)
+                    {
+                        q.space_suppressed = true;
+                    }
                 }
                 Action::Physical(crate::PhysicalInput::Key { pressed: true, repeat: false, .. }, fb, _) => {
-                    fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| {
-                        ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
-                    })
+                    if let Some(ev) = fb.as_ref().and_then(|f| f.key()).filter(|ev| ev.mods == crate::Mods::default())
+                        && ((!space_done && matches!(&ev.key, crate::Key::Text(t) if t == " "))
+                            || (!enter_done && ev.key == crate::Key::Enter))
+                    {
+                        q.space_suppressed = true;
+                    }
                 }
-                _ => false,
-            };
-            if is_space_down {
-                q.space_suppressed = true;
+                _ => {}
+            }
+            if space_done && enter_done {
+                break;
             }
         }
     }

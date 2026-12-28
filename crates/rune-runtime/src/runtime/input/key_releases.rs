@@ -491,8 +491,7 @@ impl RuntimeCore {
                 .as_ref()
                 .is_some_and(|input| input.edit.is_secure())
         }) || self.virtual_focus_is_secure();
-        let is_space_release = ev.key == crate::Key::Text(" ".into())
-            || tx.physical_key == Some(PhysicalKeyCode::Space);
+        let is_space_release = self.kbd.armed_space.matches_release(&ev.key, tx.physical_key);
         if app.has_on_key_up_capture()
             && !app.playground_typing()
             && Tx::took(app.on_key_up_capture(ev, tx), tx)
@@ -654,17 +653,21 @@ impl RuntimeCore {
         ev: &KeyEvent,
     ) -> bool {
         let focus_machine::ArmedSpace::Held {
+            key,
             node,
             path,
             link_index,
             on_pressing_change,
             delivered,
+            long_press_due,
+            space_release,
         } = std::mem::take(&mut self.kbd.armed_space)
         else {
             return false;
         };
         self.pointer.hover_dirty = true;
         tx.by_keys = true;
+        let is_space_release = key == focus_machine::ArmedKey::Space && space_release;
         let target = self.focused_index().filter(|&i| {
             self.armed_space_matches_mounted(node, path.as_deref(), i)
                 && self.focused_link_index_on(i) == link_index
@@ -673,9 +676,10 @@ impl RuntimeCore {
                 && self.can_focus(i)
                 && !self.node_disabled(i)
                 && !self.subtree_exiting(i)
-                && self.space_activates_on_release(i)
+                && ((is_space_release && self.space_activates_on_release(i))
+                    || long_press_due.is_some())
         });
-        let virtual_target = (target.is_none() && link_index.is_none())
+        let virtual_target = (target.is_none() && link_index.is_none() && is_space_release && long_press_due.is_none())
             .then(|| {
                 let vl = self.reachable_virtual_focus_host()?;
                 let vf = self.active_virtual_focus()?;
@@ -726,7 +730,9 @@ impl RuntimeCore {
                     tx.local_only = true;
                 }
                 press_ran = true;
-            } else if let Some(f) = self.tree.node(i).handlers.on_press.clone() {
+            } else if !(long_press_due.is_some() && self.node_press_disabled(i))
+                && let Some(f) = self.tree.node(i).handlers.on_press.clone()
+            {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) {
                     tx.local_only = true;

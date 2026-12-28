@@ -32,7 +32,7 @@ impl RuntimeCore {
                 | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::PressWithin(..) | Action::Link(..)
                 | Action::LinkSecondary(_, _, _, true, _) | Action::SecondaryPress(..)
                 | Action::PrimaryRepost(_) | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..)
-                | Action::EdgeDrag(..) | Action::LongPress(..) | Action::LongPressDrag(..)
+                | Action::EdgeDrag(..) | Action::LongPress(_, _, false) | Action::LongPressDrag(..)
                 | Action::DragStart(_) | Action::DragEnd(..) | Action::Wheel(_)
                 | Action::WheelRepost(_) | Action::Gesture(..) | Action::Touch(_)
                 | Action::GestureArena(_) | Action::Focus(..) | Action::FieldMenu(..)
@@ -429,7 +429,7 @@ impl RuntimeCore {
                 }
                 true
             }
-            Action::LongPress(path, point) => self.run_long_press(app, &path, point, one),
+            Action::LongPress(path, point, by_keys) => self.run_long_press(app, &path, point, by_keys, one),
             Action::LongPressDrag(path, d) => self.run_long_press_drag(app, &path, d, one),
             Action::DragStart(path) => {
                 let fallback = self.pointer.app_drag.take_handoff_drag_start(&path);

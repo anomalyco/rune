@@ -113,7 +113,8 @@ use queue::{handler_name_for, stall_path};
     DragEnd(types::NodePath, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(types::NodePath, Drag),
-    LongPress(types::NodePath, PointerEvent),
+    /// Trailing `bool` is `true` when fired from a held keyboard/remote activation key.
+    LongPress(types::NodePath, PointerEvent, bool),
     LongPressDrag(types::NodePath, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),

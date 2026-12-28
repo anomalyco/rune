@@ -598,8 +598,8 @@ impl RuntimeCore {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
             if self.tree.node(i).focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Local; }
             if repeat { tx.local_only = true; return Local; }
-            if space && self.space_activates_on_release(i) {
-                return self.arm_space(app, i, tx);
+            if let Some(outcome) = self.try_arm_activation_key(app, i, space, tx) {
+                return outcome;
             }
             if tx.with_physical_key(physical_key, |tx| self.link_key(app, i, tx)) {
                 if self.is_node_local_only(i) { tx.local_only = true; }

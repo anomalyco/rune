@@ -475,6 +475,8 @@ pub mod runtime {
             use crate::runtime::types::TreeState;
             #[allow(unused_imports)]
             pub use rune_runtime::runtime::input::long_press::*;
+            #[path = "input/long_press_key_tests.rs"]
+            mod key_tests;
             #[path = "input/long_press_pointer_kinds_tests.rs"]
             mod pointer_kinds_tests;
             #[path = "input/long_press_tests.rs"]

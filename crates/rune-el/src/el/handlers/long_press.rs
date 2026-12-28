@@ -18,6 +18,13 @@ impl El {
     /// suppresses [`El::on_press`] / [`El::on_double_press`] when the pointer lifts. Use existing
     /// `press_fill` / `press_motion` for pre-threshold visual feedback.
     ///
+    /// Also fires from the keyboard or a TV remote when this focused non-input element is held with
+    /// unmodified `Enter` (including Android `KEYCODE_DPAD_CENTER` and tvOS `Select`, when the
+    /// element accepts Return) or `Space`: `on_press` waits for key-up, holding past the threshold
+    /// fires `on_long_press` once at the element's centre with [`Tx::by_keys`] set to `true` and
+    /// suppresses `on_press` on release, and moving focus, pressing another key, losing window
+    /// focus, or pressing a pointer cancels the hold.
+    ///
     /// Replacing an existing handler overwrites it; use [`El::on_long_press_handler`] to attach a
     /// pre-erased [`PointerHandler`] without an extra `Rc`.
     #[inline] pub fn on_long_press<S: 'static>(

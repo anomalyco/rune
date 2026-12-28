@@ -52,7 +52,7 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         | Action::DragRepeat(p, ..)
         | Action::DragStart(p)
         | Action::DragEnd(p, _)
-        | Action::LongPress(p, _)
+        | Action::LongPress(p, _, false)
         | Action::LongPressDrag(p, _)
         | Action::EdgeDrag(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
         Action::GestureArena(ev) => (PointerHandled::Handler, false, Some(ev.path.as_str())),
