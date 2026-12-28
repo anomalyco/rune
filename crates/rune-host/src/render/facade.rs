@@ -56,6 +56,9 @@ impl Renderer {
         self.core.set_retained_damage_policy(
             rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
         );
+        self.core.set_mobile_tbdr(
+            rune_render_core::renderer_kind::is_mobile_tbdr_adapter(&gpu.adapter.get_info()),
+        );
         self.core
             .set_host_hooks(Some(std::sync::Arc::new(AttachedHostHooks {
                 callbacks: gpu.callbacks.clone(),

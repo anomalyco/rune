@@ -157,6 +157,7 @@ pub use rune_render_core::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render_core::PINNED_KINDS;
 pub use rune_render_core::PrewarmEffects;
+pub use rune_render_core::BackdropBlurBatching;
 pub use rune_render_core::BlurPolicy;
 pub use rune_render_core::RenderTier;
 pub use rune_render_core::RendererKind;

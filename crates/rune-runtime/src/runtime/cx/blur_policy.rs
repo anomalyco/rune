@@ -3,7 +3,7 @@
 //! `Cx::blur_allowed` cell updated on policy, renderer, tier, adapter, and Reduce Transparency
 //! transitions).
 
-use crate::BlurPolicy;
+use crate::{BackdropBlurBatching, BlurPolicy};
 use crate::runtime::window_requests::HostState;
 use crate::runtime::{Runtime, RuntimeCore, hooks};
 
@@ -13,6 +13,14 @@ impl HostState {
     #[doc(hidden)]
     pub fn blur_policy(&self) -> BlurPolicy {
         self.blur_policy
+    }
+
+    /// Configured [`BackdropBlurBatching`] policy for this window (defaults to
+    /// [`BackdropBlurBatching::Exact`]).
+    #[inline]
+    #[doc(hidden)]
+    pub fn backdrop_blur_batching(&self) -> BackdropBlurBatching {
+        self.backdrop_blur_batching
     }
 
     /// Cached resolved boolean indicating whether blur passes are allowed for this window.
@@ -97,6 +105,28 @@ impl RuntimeCore {
         self.host.blur_policy()
     }
 
+    /// Configured [`BackdropBlurBatching`] policy for this runtime (defaults to
+    /// [`BackdropBlurBatching::Exact`]).
+    #[inline]
+    pub fn backdrop_blur_batching(&self) -> BackdropBlurBatching {
+        self.host.backdrop_blur_batching()
+    }
+
+    /// Updates the window-scoped [`BackdropBlurBatching`] policy, returning `true` when the stored
+    /// policy changed.
+    #[inline]
+    pub fn set_backdrop_blur_batching(&mut self, policy: BackdropBlurBatching) -> bool {
+        if self.host.backdrop_blur_batching == policy {
+            return false;
+        }
+        self.host.backdrop_blur_batching = policy;
+        self.paint.repaint_pending = true;
+        if self.commit.commits > 0 {
+            self.live_wake().notify();
+        }
+        true
+    }
+
     /// Whether multi-pass blur effects are currently allowed for this runtime, matching
     /// [`Cx::blur_allowed`](crate::Cx::blur_allowed).
     #[inline]
@@ -160,5 +190,21 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_blur_policy(&mut self, policy: BlurPolicy) -> bool {
         self.core_mut().set_blur_policy(policy)
+    }
+
+    /// Configured [`BackdropBlurBatching`] policy for this window (defaults to
+    /// [`BackdropBlurBatching::Exact`]).
+    #[inline(always)]
+    pub fn backdrop_blur_batching(&self) -> BackdropBlurBatching {
+        self.core().backdrop_blur_batching()
+    }
+
+    /// Sets this window's [`BackdropBlurBatching`] policy (as
+    /// [`App::backdrop_blur_batching`](crate::App::backdrop_blur_batching) or
+    /// [`WindowOptions::backdrop_blur_batching`](crate::WindowOptions::backdrop_blur_batching)
+    /// does at startup), returning `true` when the stored policy changed.
+    #[inline(always)]
+    pub fn set_backdrop_blur_batching(&mut self, policy: BackdropBlurBatching) -> bool {
+        self.core_mut().set_backdrop_blur_batching(policy)
     }
 }

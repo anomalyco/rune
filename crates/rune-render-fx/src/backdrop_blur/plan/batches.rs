@@ -273,6 +273,33 @@ pub(super) fn indexed_gap_touches_region(
     false
 }
 
+/// Candidate overlap-test region when `element_bounds_only` is enabled: the blurring element's
+/// own clipped write bounds (including the conservative AA guard from [`instance_write_bounds`])
+/// intersected with `region`, falling back to the full `region` (fail-closed) whenever the
+/// instance is missing, empty, or produces a barrier or non-finite rect.
+#[inline]
+fn element_overlap_region(at: u32, region: [f32; 4], instances: &[Instance]) -> [f32; 4] {
+    if !rect_is_finite(region) {
+        return region;
+    }
+    match instances.get(at as usize).map(instance_write_bounds) {
+        Some(WriteBounds::Rect(r)) => {
+            let under = [
+                region[0].max(r[0]),
+                region[1].max(r[1]),
+                region[2].min(r[2]),
+                region[3].min(r[3]),
+            ];
+            if rect_is_finite(under) && under[2] > under[0] && under[3] > under[1] {
+                under
+            } else {
+                region
+            }
+        }
+        _ => region,
+    }
+}
+
 /// Groups eligible `BackdropBlur` records by render pass (`target`) and merges consecutive
 /// records into shared split batches whenever no intervening draw in that pass touches the
 /// candidate's copied blur region and the packed tiles fit within `(max_dim, max_area)`.
@@ -283,6 +310,33 @@ pub fn plan_batches(
     allow_batching: bool,
     max_dim: u32,
     max_area: u64,
+    layer_at: impl Fn(u32) -> Option<LayerStep>,
+) -> Vec<BatchGroup> {
+    plan_batches_with_bounds(
+        inputs,
+        instances,
+        surfaces,
+        allow_batching,
+        max_dim,
+        max_area,
+        false,
+        layer_at,
+    )
+}
+
+/// Like [`plan_batches`], optionally testing intervening draws against only each candidate's own
+/// clipped element bounds (`element_bounds_only = true`) instead of its full `3σ + 2` blur-reach
+/// region. Directly overlapping glass, draws beneath the element, barriers, custom effects, native
+/// surfaces, and non-finite bounds still split into separate batches.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_batches_with_bounds(
+    inputs: &[PreparedInput],
+    instances: &[Instance],
+    surfaces: &[u32],
+    allow_batching: bool,
+    max_dim: u32,
+    max_area: u64,
+    element_bounds_only: bool,
     layer_at: impl Fn(u32) -> Option<LayerStep>,
 ) -> Vec<BatchGroup> {
     if inputs.is_empty() { return Vec::new(); }
@@ -376,6 +430,11 @@ pub fn plan_batches(
                     }
                 }
                 let r = inputs[list[pos]].plan.region;
+                let r = if element_bounds_only {
+                    element_overlap_region(inputs[list[pos]].at, r, instances)
+                } else {
+                    r
+                };
                 let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
                 (!batch_has_barrier
                     && rect_is_finite(region_px)

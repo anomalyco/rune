@@ -93,7 +93,7 @@ pub mod platform {
 pub mod render {
     pub use rune_core::Blend;
     pub use rune_core::gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
-    pub use rune_core::renderer_kind::{BlurPolicy, RenderTier, RendererKind};
+    pub use rune_core::renderer_kind::{BackdropBlurBatching, BlurPolicy, RenderTier, RendererKind};
     pub use rune_paint::{Instance, Kind, invert_affine_2x3, pack_fade};
     pub mod layer_blur {
         pub const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;
@@ -153,7 +153,7 @@ pub mod live {
     pub use rune_shape::LiveShape;
 }
 pub use rune_core::{
-    BackGestureEvent, BackSwipeEdge, BlendMode, BlurPolicy, Color, ColorMatrix, DateFieldFormat, DateOrder,
+    BackGestureEvent, BackSwipeEdge, BackdropBlurBatching, BlendMode, BlurPolicy, Color, ColorMatrix, DateFieldFormat, DateOrder,
     DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
     DiagnosticSubsystem, GpuResourceUsage, Gradient, HourCycle, InputConversionMode, InputSource, NetworkKind, NetworkStatus,
     RenderTier, RendererKind, Selector, SelectorInvalidator, Waker, Weekday, back_gesture,

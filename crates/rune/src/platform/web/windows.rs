@@ -410,7 +410,7 @@ impl WebWindows {
             slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
             slot_gpu.renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             slot_gpu.renderer.set_layer_render_effects(rt.layer_render_effects());
-            slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
+            slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters()); slot_gpu.renderer.set_backdrop_blur_batching(rt.backdrop_blur_batching());
             slot_gpu.renderer.set_effect_backdrops(rt.effect_backdrops());
             compose::shift_window_spatial_nodes(rt.spatial_nodes(), compose::content_rect_px(style), spatial);
             slot_gpu.renderer.set_spatial_nodes(spatial);

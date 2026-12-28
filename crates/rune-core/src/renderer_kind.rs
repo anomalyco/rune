@@ -210,3 +210,58 @@ impl BlurPolicy {
         }
     }
 }
+
+/// Controls how `El::backdrop_blur` groups sibling blurred elements in the same render pass into a
+/// shared backdrop snapshot and blur-pyramid batch.
+///
+/// Each separate batch ends and reloads the main render pass, which is expensive on tile-based
+/// deferred rendering (TBDR) GPUs. Defaults to [`BackdropBlurBatching::Exact`] so rendering stays
+/// pixel-exact unless an app opts into [`BackdropBlurBatching::Auto`] or
+/// [`BackdropBlurBatching::ElementBounds`]. Configure per app via `App::backdrop_blur_batching` or
+/// override per window via `WindowOptions::backdrop_blur_batching`.
+///
+/// ```
+/// use rune_core::BackdropBlurBatching;
+///
+/// assert_eq!(BackdropBlurBatching::default(), BackdropBlurBatching::Exact);
+/// assert!(!BackdropBlurBatching::Exact.uses_element_bounds(true));
+/// assert!(!BackdropBlurBatching::Auto.uses_element_bounds(false));
+/// assert!(BackdropBlurBatching::Auto.uses_element_bounds(true));
+/// assert!(BackdropBlurBatching::ElementBounds.uses_element_bounds(false));
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackdropBlurBatching {
+    /// Share a backdrop snapshot only when no intervening draw touches the later element's full
+    /// padded sample region (`rect` plus `3σ + 2` blur reach). Preserves exact painter order,
+    /// including faint halo glow from adjacent siblings (the default).
+    #[default]
+    Exact,
+    /// Use [`Self::ElementBounds`] on mobile tile-based GPUs (Android and iOS hardware GPUs, plus
+    /// Vulkan/GLES adapters identified as mobile GPUs) and [`Self::Exact`] everywhere else,
+    /// including desktop Apple Silicon, discrete GPUs, and software rasterizers.
+    Auto,
+    /// Share a backdrop snapshot whenever no intervening draw touches the later element's own
+    /// clipped bounds (plus a conservative anti-aliasing guard), ignoring draws that fall only
+    /// inside its surrounding `3σ + 2` blur-reach halo.
+    ///
+    /// Side-by-side glass controls collapse into one pass split, while directly overlapping glass,
+    /// draws underneath a glass element, custom effects, native surfaces, and non-finite bounds
+    /// still split into separate batches. Neighbouring draws inside the halo are omitted from the
+    /// blurred sample.
+    ElementBounds,
+}
+
+impl BackdropBlurBatching {
+    /// Returns `true` when batch independence should test only the blurring element's own clipped
+    /// bounds instead of its full `3σ + 2` blur-reach region.
+    #[inline]
+    #[must_use]
+    pub const fn uses_element_bounds(self, is_mobile_tbdr: bool) -> bool {
+        match self {
+            Self::Exact => false,
+            Self::Auto => is_mobile_tbdr,
+            Self::ElementBounds => true,
+        }
+    }
+}

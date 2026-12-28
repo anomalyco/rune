@@ -322,7 +322,7 @@ pub(crate) use render::gpu_events::{GpuEvent, gpu_ready_instant, on_gpu};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use render::{
-    BlurPolicy, GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
+    BackdropBlurBatching, BlurPolicy, GpuLossPolicy, PrewarmEffects, RenderTier, RendererKind,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]

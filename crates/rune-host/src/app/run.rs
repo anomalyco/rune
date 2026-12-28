@@ -491,6 +491,9 @@ impl<S: 'static> App<S> {
         if let Some(policy) = self.window_options.blur_policy_override() {
             self.runtime.blur_policy = policy;
         }
+        if let Some(policy) = self.window_options.backdrop_blur_batching_override() {
+            self.runtime.backdrop_blur_batching = policy;
+        }
         if let Some(on) = self.window_options.text_drag_and_drop_override() {
             self.runtime.text_drag_and_drop = on;
         }

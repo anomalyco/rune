@@ -326,7 +326,7 @@ impl Renderer {
         );
         let spare_policy = super::layers_core::policy::SparePolicy::for_adapter_info(&adapter_info);
         #[cfg(any(test, feature = "test-hooks"))]
-        let (effect_warm, layers) = {
+        let (effect_warm, mut layers) = {
             let mut ew = super::layers_core::EffectWarmSlot::default();
             let mut l = super::layers_core::LayersCore::with_spare_policy(spare_policy);
             crate::ensure_fx_bootstrap();
@@ -336,10 +336,11 @@ impl Renderer {
             (ew, l)
         };
         #[cfg(not(any(test, feature = "test-hooks")))]
-        let (effect_warm, layers) = (
+        let (effect_warm, mut layers) = (
             super::layers_core::EffectWarmSlot::default(),
             super::layers_core::LayersCore::with_spare_policy(spare_policy),
         );
+        layers.mobile_tbdr = crate::renderer_kind::is_mobile_tbdr_adapter(&adapter_info);
         Ok(WarmRenderer {
             effect_warm,
             first_frame_submitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
