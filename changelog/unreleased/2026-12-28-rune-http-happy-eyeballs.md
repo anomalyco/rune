@@ -1,0 +1,1 @@
+- **Stagger dual-stack TCP connects in `rune-http` (#13239):** Interleaved IPv6 and IPv4 resolved addresses (RFC 8305) and staggered fallback attempts every 250 ms (scaled down for shorter deadlines) across a bounded, idle-retiring worker pool, so a stalled IPv6 address no longer consumes the full connect timeout before IPv4 is tried.

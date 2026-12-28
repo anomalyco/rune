@@ -22,6 +22,9 @@
 
 mod chunked;
 mod client;
+mod connect;
+#[cfg(test)]
+mod connect_tests;
 mod error;
 mod headers;
 mod message;
