@@ -1,4 +1,5 @@
-//! Incremental [`Lang::AUTO`](crate::Lang::AUTO) session document: compact per-line lexical state,
+//! Incremental pure-Rust session document for [`Lang::AUTO`](crate::Lang::AUTO) and
+//! [`Lang::BLOOD`](crate::Lang::BLOOD): compact per-line lexical state,
 //! flat shared initial source text and pooled token runs, 64-line byte-offset checkpoints, early
 //! state convergence, sub-line byte-budget preemption, stale-token preservation on untouched lines
 //! below an edit, and exact `O(1)` `memory_bytes()` accounting with zero Wasm arena overhead.
@@ -9,7 +10,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::Token;
-use crate::auto::{AutoRun, LexCtx, LineState, ScanState, lex_line_slice, next_line_span};
+use crate::auto::{self, AutoRun, LexCtx, ScanState, next_line_span};
+use crate::blood;
 
 use super::edit::{
     ByteLoc, ResolvedEdit, append_merged, checked_byte_to_utf16, checked_utf16_to_byte,
@@ -23,16 +25,98 @@ use super::{
 
 use store::{AutoLine, LineAcc};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocMode {
+    Auto,
+    Blood,
+}
+
+impl DocMode {
+    #[inline]
+    const fn initial_state(self) -> DocLineState {
+        match self {
+            Self::Auto => DocLineState::Auto(auto::LineState::Normal),
+            Self::Blood => DocLineState::Blood(blood::LineState::StartOfFile),
+        }
+    }
+
+    #[inline]
+    const fn empty_out_state(self) -> DocLineState {
+        match self {
+            Self::Auto => DocLineState::Auto(auto::LineState::Normal),
+            Self::Blood => DocLineState::Blood(blood::LineState::Normal),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum DocLineState {
+    Auto(auto::LineState),
+    Blood(blood::LineState),
+}
+
+impl Default for DocLineState {
+    #[inline]
+    fn default() -> Self {
+        Self::Auto(auto::LineState::Normal)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocScanState {
+    Auto(ScanState, LexCtx),
+    Blood(blood::ScanState),
+}
+
+impl DocScanState {
+    #[inline]
+    fn from_line(state: DocLineState) -> Self {
+        match state {
+            DocLineState::Auto(s) => Self::Auto(ScanState::Line(s), LexCtx::default()),
+            DocLineState::Blood(s) => Self::Blood(blood::ScanState::from_line(s)),
+        }
+    }
+
+    #[inline]
+    fn lex_slice(
+        self,
+        line: &str,
+        start_byte: usize,
+        max_bytes: Option<usize>,
+        runs: &mut Vec<AutoRun>,
+    ) -> (usize, Self) {
+        match self {
+            Self::Auto(state, ctx) => {
+                let (next, st, cx) =
+                    auto::lex_line_slice(line, start_byte, state, ctx, max_bytes, Some(runs));
+                (next, Self::Auto(st, cx))
+            }
+            Self::Blood(state) => {
+                let (next, st) = blood::lex_line_slice(line, start_byte, state, max_bytes, runs);
+                (next, Self::Blood(st))
+            }
+        }
+    }
+
+    #[inline]
+    const fn finish_line(self) -> DocLineState {
+        match self {
+            Self::Auto(state, _) => DocLineState::Auto(state.finish_line()),
+            Self::Blood(state) => DocLineState::Blood(state.finish_line()),
+        }
+    }
+}
+
 struct AutoMidLine {
     line: usize,
     byte_offset: usize,
-    state: ScanState,
-    ctx: LexCtx,
-    in_state: LineState,
+    state: DocScanState,
+    in_state: DocLineState,
     runs: Vec<AutoRun>,
 }
 
 pub(super) struct AutoDoc {
+    mode: DocMode,
     lines: Vec<AutoLine>,
     base_text: Box<str>,
     base_ref_lines: usize,
@@ -48,9 +132,22 @@ pub(super) struct AutoDoc {
 
 impl AutoDoc {
     pub(super) fn new(src: &str) -> Self {
+        Self::with_mode(DocMode::Auto, src)
+    }
+
+    pub(super) fn new_blood(src: &str) -> Self {
+        Self::with_mode(DocMode::Blood, src)
+    }
+
+    fn with_mode(mode: DocMode, src: &str) -> Self {
         if src.is_empty() {
             return Self {
-                lines: vec![AutoLine::new_settled_empty(LineEnding::None)],
+                mode,
+                lines: vec![AutoLine::new_settled_empty(
+                    LineEnding::None,
+                    mode.initial_state(),
+                    mode.empty_out_state(),
+                )],
                 base_text: "".into(),
                 base_ref_lines: 0,
                 owned_text_bytes: 0,
@@ -65,6 +162,7 @@ impl AutoDoc {
         }
         let built = store::build_lines(src);
         Self {
+            mode,
             lines: built.lines,
             base_text: built.base_text,
             base_ref_lines: built.base_ref_lines,
@@ -216,7 +314,7 @@ impl AutoDoc {
             return;
         };
         let lc = self.lines.len();
-        let mut incoming = if idx == 0 { LineState::Normal } else { self.lines[idx - 1].out_state };
+        let mut incoming = if idx == 0 { self.mode.initial_state() } else { self.lines[idx - 1].out_state };
         while idx < lc {
             let l = &self.lines[idx];
             if !l.dirty && l.tokenized && l.in_state == incoming {
@@ -268,7 +366,7 @@ impl AutoDoc {
             }
 
             let rem_bytes = budget.max_bytes - bytes_done;
-            let incoming = if cur == 0 { LineState::Normal } else { self.lines[cur - 1].out_state };
+            let incoming = if cur == 0 { self.mode.initial_state() } else { self.lines[cur - 1].out_state };
             let line_len = self.lines[cur].text_len();
             let term_len = self.lines[cur].ending.len_bytes();
             let total_line_bytes = line_len.saturating_add(term_len);
@@ -276,19 +374,16 @@ impl AutoDoc {
             if let Some(mut mid) = self.mid_line.take() {
                 if mid.line == cur && mid.in_state == incoming {
                     let prev_off = mid.byte_offset;
-                    let (next_off, next_state, next_ctx) = lex_line_slice(
+                    let (next_off, next_state) = mid.state.lex_slice(
                         self.lines[cur].as_str(&self.base_text),
                         prev_off,
-                        mid.state,
-                        mid.ctx,
                         Some(rem_bytes),
-                        Some(&mut mid.runs),
+                        &mut mid.runs,
                     );
                     if next_off < line_len {
                         bytes_done = bytes_done.saturating_add(next_off - prev_off);
                         mid.byte_offset = next_off;
                         mid.state = next_state;
-                        mid.ctx = next_ctx;
                         self.mid_line = Some(mid);
                         break;
                     }
@@ -303,13 +398,11 @@ impl AutoDoc {
 
             scratch_runs.clear();
             let slice_limit = (total_line_bytes > rem_bytes).then_some(rem_bytes);
-            let (next_off, next_state, next_ctx) = lex_line_slice(
+            let (next_off, next_state) = DocScanState::from_line(incoming).lex_slice(
                 self.lines[cur].as_str(&self.base_text),
                 0,
-                ScanState::Line(incoming),
-                LexCtx::default(),
                 slice_limit,
-                Some(&mut scratch_runs),
+                &mut scratch_runs,
             );
             if slice_limit.is_some() && next_off < line_len {
                 bytes_done = bytes_done.saturating_add(next_off);
@@ -317,7 +410,6 @@ impl AutoDoc {
                     line: cur,
                     byte_offset: next_off,
                     state: next_state,
-                    ctx: next_ctx,
                     in_state: incoming,
                     runs: std::mem::take(&mut scratch_runs),
                 });
@@ -359,8 +451,8 @@ impl AutoDoc {
     fn commit_line(
         &mut self,
         line: usize,
-        in_state: LineState,
-        out_state: LineState,
+        in_state: DocLineState,
+        out_state: DocLineState,
         runs: &[AutoRun],
     ) {
         self.live_runs -= self.lines[line].run_len as usize;

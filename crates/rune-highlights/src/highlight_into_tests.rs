@@ -27,11 +27,19 @@ fn highlight_into_reuses_buffer_and_matches_highlight() {
     assert_eq!(buf.as_ptr(), ptr);
     assert_eq!(buf.capacity(), cap);
 
-    // `Lang::AUTO` writes directly into the caller's buffer.
+    // `Lang::AUTO` and `Lang::BLOOD` write directly into the caller's buffer.
     let auto_src = "fn foo(x: Int) -> Int { x + 1 }";
     let want_auto = h.highlight(Lang::AUTO, auto_src);
     assert!(!h.highlight_checked_into(Lang::AUTO, auto_src, &mut buf));
     assert_eq!(buf, want_auto);
+    assert!(!buf.is_empty());
+    assert_eq!(buf.as_ptr(), ptr);
+    assert_eq!(buf.capacity(), cap);
+
+    let blood_src = "pub fn foo(x: u32) -> Option<u32> { .Some(x + 1) }";
+    let want_blood = h.highlight(Lang::BLOOD, blood_src);
+    assert!(!h.highlight_checked_into(Lang::BLOOD, blood_src, &mut buf));
+    assert_eq!(buf, want_blood);
     assert!(!buf.is_empty());
     assert_eq!(buf.as_ptr(), ptr);
     assert_eq!(buf.capacity(), cap);
@@ -85,6 +93,7 @@ fn alias_table_constants_match_web_js() {
             .parse()
             .unwrap_or_else(|e| panic!("invalid {name} in src/web.js ({raw:?}): {e}"))
     };
+    assert_eq!(parse_export("NAME_COUNT"), crate::langs::NAME_COUNT);
     assert_eq!(parse_export("ALIAS_TABLE_OFFSET"), rt::ALIAS_TABLE_OFFSET);
     assert_eq!(parse_export("ALIAS_TABLE_LEN"), rt::ALIAS_TABLE_LEN);
 }

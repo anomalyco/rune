@@ -719,7 +719,11 @@ impl Wasm {
     /// Runs one-shot `highlight()` directly against guest memory and returns the raw 8-byte
     /// `(utf16_end, token_type)` record slice in `aux_buf`.
     pub(crate) fn highlight_records(&mut self, lang: crate::Lang, src: &str) -> &[u8] {
-        if self.poisoned || lang.is_disabled() {
+        if self.poisoned
+            || lang.0 == 0
+            || lang.is_disabled()
+            || (lang.0 as usize) >= crate::langs::NAME_COUNT
+        {
             crate::rt::trap();
         }
         let input_ptr = with_instance(self.id, |inst| inst.input_ptr);
@@ -773,7 +777,11 @@ impl Wasm {
     pub(crate) fn live_stats(&mut self, a0: i32) -> i32 { self.call1_i32(|i| &i.live_stats, a0) }
 
     pub(crate) fn live_init_doc(&mut self, a0: i32, a1: i32, a2: i32) {
-        if u8::try_from(a2).is_ok_and(crate::is_disabled_lang_id) {
+        if !u8::try_from(a2).is_ok_and(|id| {
+            id != 0
+                && !crate::is_disabled_lang_id(id)
+                && (id as usize) < crate::langs::NAME_COUNT
+        }) {
             crate::rt::trap();
         }
         drop(self.invoke(|i| i.live_init_doc.call3(&JsValue::UNDEFINED, &js_i32(a0), &js_i32(a1), &js_i32(a2))));

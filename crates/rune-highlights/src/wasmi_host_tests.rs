@@ -87,7 +87,7 @@ fn wasmi_highlights_rust_js_and_python_samples() {
         ]
     );
 
-    for invalid in [Lang::PLAIN, Lang::AUTO] {
+    for invalid in [Lang::PLAIN, Lang::BLOOD, Lang::AUTO] {
         let err = catch_unwind(AssertUnwindSafe(|| {
             let _ = wasm.highlight_records(invalid, "let x = 1;");
         }));

@@ -37,6 +37,7 @@ export const MAX_WORKER_REPLY_BYTES = 4 * 1024 * 1024;
 
 export const DISABLED_LANG_IDS = Object.freeze([9, 80, 105, 143]);
 // Must match `ALIAS_TABLE_OFFSET` and `ALIAS_TABLE_LEN` in `src/rt.rs` (checked by `web.test.mjs` and Rust tests).
+export const NAME_COUNT = 191;
 export const ALIAS_TABLE_OFFSET = 6976;
 export const ALIAS_TABLE_LEN = 2698;
 const DISABLED_LANG_ID_SET = new Set(DISABLED_LANG_IDS);
@@ -427,6 +428,7 @@ const ERR_OVER_MEMORY = ${ERR_OVER_MEMORY};
 const RECYCLE_MEMORY_BYTES = ${WORKER_RECYCLE_MEMORY_BYTES};
 const MAX_MEMORY_BYTES = ${WORKER_MAX_MEMORY_BYTES};
 const MAX_REPLY_BYTES = ${MAX_WORKER_REPLY_BYTES};
+const NAME_COUNT = ${NAME_COUNT};
 const DISABLED_LANG_IDS = new Set([${DISABLED_LANG_IDS.join(',')}]);
 const FUEL_BASE = ${FUEL_BASE};
 const FUEL_PER_BYTE = ${FUEL_PER_BYTE};
@@ -627,7 +629,7 @@ async function handleHighlight(id, body) {
   if (body.byteLength < 8) return sendErr(id, ERR_REJECTED, false);
   const langId = body[1];
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
-  if (langId === 0 || langId === 255 || DISABLED_LANG_IDS.has(langId) || dv.getUint16(2, true) !== 0) {
+  if (langId === 0 || langId >= NAME_COUNT || DISABLED_LANG_IDS.has(langId) || dv.getUint16(2, true) !== 0) {
     return sendErr(id, ERR_REJECTED, false);
   }
   const srcLen = dv.getUint32(4, true);
@@ -677,7 +679,7 @@ async function handleHighlightLines(id, body) {
   if (body.byteLength < 8) return sendErr(id, ERR_REJECTED, false);
   const langId = body[1];
   const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
-  if (langId === 0 || langId === 255 || DISABLED_LANG_IDS.has(langId) || dv.getUint16(2, true) !== 0) {
+  if (langId === 0 || langId >= NAME_COUNT || DISABLED_LANG_IDS.has(langId) || dv.getUint16(2, true) !== 0) {
     return sendErr(id, ERR_REJECTED, false);
   }
   const srcLen = dv.getUint32(4, true);

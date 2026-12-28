@@ -32,8 +32,9 @@
 //! under the same names and aliases (see [`known`]): C, C++, C#, Java, Kotlin, Go, Rust, Swift,
 //! Python, Ruby, PHP, Lua, shell, PowerShell, SQL, the web and template languages (Twig, Jinja,
 //! Liquid, Blade, Handlebars, Haml, Pug, ERB, Razor), BSL/1C, data and config formats,
-//! Dockerfiles and Makefiles, and more. Unrecognized non-empty code tags and code file extensions
-//! (`.blood`, `.capnp`, `.purs`, ...) fall back to `"auto"` (`Lang::AUTO`), while bare fences
+//! Dockerfiles and Makefiles, plus a dedicated pure-Rust Blood lexer (`Lang::BLOOD`, `.blood`).
+//! Unrecognized non-empty code tags and code file extensions (`.capnp`, `.purs`, `.jison`, ...)
+//! fall back to `"auto"` (`Lang::AUTO`), while bare fences
 //! and explicit plain tags (`text`, `plain`, `logs`, `raw`, ...) stay plain.
 //!
 //! **Kinds.** Each lexer token (a Zed capture name such as `keyword.control`) maps to the
@@ -161,8 +162,9 @@ pub(crate) const MAX_TOKENS: usize = 32 * 1024;
 /// Whether the built-in highlighter colours `lang`, a fence's language name or alias
 /// (case-insensitive): Highlights' 190 dedicated lexers (`rust`/`rs`, `ts`/`typescript`,
 /// `c++`/`cpp`, `kotlin`/`kt`, `sh`/`bash`/`zsh`, `dockerfile`, `makefile`, `yml`,
-/// `twig`, `bsl`/`1c`, `jinja`, `liquid`, `blade`, `hbs`, ...) plus any other non-plain code
-/// tag via [`Lang::AUTO`] (`blood`, `capnp`, `purs`, ...). Empty tags and explicit plain tags
+/// `twig`, `bsl`/`1c`, `jinja`, `liquid`, `blade`, `hbs`, ...), the dedicated pure-Rust
+/// [`Lang::BLOOD`] lexer (`blood`), plus any other non-plain code tag via [`Lang::AUTO`]
+/// (`capnp`, `purs`, ...). Empty tags and explicit plain tags
 /// (`text`, `txt`, `plain`, `plaintext`, `logs`, `raw`, `none`, `output`, `ansi`) return
 /// `false`. Returns `false` when the `syntax` feature is disabled.
 pub fn known(lang: &str) -> bool {

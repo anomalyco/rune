@@ -449,7 +449,11 @@ impl Wasm {
     }
 
     pub(crate) fn live_init_doc(&mut self, a0: i32, a1: i32, a2: i32) {
-        if u8::try_from(a2).is_ok_and(crate::is_disabled_lang_id) {
+        if !u8::try_from(a2).is_ok_and(|id| {
+            id != 0
+                && !crate::is_disabled_lang_id(id)
+                && (id as usize) < crate::langs::NAME_COUNT
+        }) {
             trap();
         }
         self.invoke(self.live_init_doc, (a0, a1, a2));

@@ -825,13 +825,16 @@ fn code_editor_span_cache_shares_rc_str_with_syntax_cache_and_caches_over_max_so
         assert!(weak_src.upgrade().is_none(), "SharedSource lease must drop once SPAN_CACHE also rests");
 
         // Builtin highlighter skips caching plain/non-code tags in SPAN_CACHE, while unknown
-        // code tags resolve through Lang::AUTO.
+        // code tags resolve through Lang::AUTO and `blood` uses Lang::BLOOD.
         for lang in [None, Some(""), Some("plain"), Some("text"), Some("logs")] {
             assert!(highlight::resolve_spans(None, None, lang, &theme, &src).is_empty());
         }
         assert_eq!(highlight::span_cache_stats().0, 0);
         #[cfg(feature = "syntax")]
-        assert!(!highlight::resolve_spans(None, None, Some("blood"), &theme, &src).is_empty());
+        {
+            assert!(!highlight::resolve_spans(None, None, Some("capnp"), &theme, &src).is_empty());
+            assert!(!highlight::resolve_spans(None, None, Some("blood"), &theme, &src).is_empty());
+        }
         highlight::rest_span_cache();
         crate::syntax::rest_syntax_cache();
 

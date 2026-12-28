@@ -5,9 +5,9 @@ use core::cmp::Ordering;
 /// The Highlights language name for the file at `path` (`/` or `\` separated): the whole file
 /// name (`Makefile`, `CMakeLists.txt`), else a two-part extension (`component.ts`), else the
 /// extension, matched case-insensitively against Desktop's path table and Highlights' dedicated
-/// language aliases (`.svg`, `.xsd`, `.cu`, `.c3`, `.zon`, `.gradle`, `.sbt`, `.edn`, ...),
-/// falling back to `"auto"` (`Lang::AUTO`) for unrecognized code-like file extensions (`.blood`,
-/// `.capnp`, `.purs`, `.jison`, `.soy`, ...).
+/// language aliases (`.blood`, `.svg`, `.xsd`, `.cu`, `.c3`, `.zon`, `.gradle`, `.sbt`, `.edn`, ...),
+/// falling back to `"auto"` (`Lang::AUTO`) for unrecognized code-like file extensions (`.capnp`,
+/// `.purs`, `.jison`, `.soy`, ...).
 ///
 /// Returns `None` for extensionless or license prose files (`LICENSE`, `LICENSE.MIT`,
 /// `COPYING.LESSER`, `README`, `AUTHORS`, `CHANGELOG`, `CODEOWNERS`), editor backups (`foo.rs~`),
@@ -79,6 +79,9 @@ fn find_upper_ignore_ascii_case(name: &[u8]) -> Option<usize> {
 }
 
 fn dedicated_lang_for_ext(ext: &str) -> Option<&'static str> {
+    if ext.eq_ignore_ascii_case("blood") {
+        return Some("blood");
+    }
     #[cfg(feature = "syntax")]
     {
         let lang = rune_highlights::Lang::from_name(ext)?;

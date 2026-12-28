@@ -604,7 +604,10 @@ mod host_state {
 
     /// Encodes an `OP_HIGHLIGHT` payload: `[op:1][lang_id:1][reserved:2][src_len:4][src_utf8:src_len]`.
     pub(crate) fn encode_highlight_payload(lang_id: u8, src: &str) -> Option<Vec<u8>> {
-        if lang_id == 0 || lang_id == u8::MAX || src.len() > WORKER_MAX_MEMORY_BYTES / 2 {
+        if lang_id == 0
+            || (lang_id as usize) >= crate::langs::NAME_COUNT
+            || src.len() > WORKER_MAX_MEMORY_BYTES / 2
+        {
             return None;
         }
         let src_len = u32::try_from(src.len()).ok()?;
@@ -629,7 +632,10 @@ mod host_state {
     /// Encodes an `OP_HIGHLIGHT_LINES` payload: `[op:1][lang_id:1][reserved:2][src_len:4][src_utf8:src_len]`.
     #[cfg(test)]
     pub(crate) fn encode_highlight_lines_payload(lang_id: u8, src: &str) -> Option<Vec<u8>> {
-        if lang_id == 0 || lang_id == u8::MAX || src.len() > WORKER_MAX_MEMORY_BYTES / 2 {
+        if lang_id == 0
+            || (lang_id as usize) >= crate::langs::NAME_COUNT
+            || src.len() > WORKER_MAX_MEMORY_BYTES / 2
+        {
             return None;
         }
         let src_len = u32::try_from(src.len()).ok()?;
