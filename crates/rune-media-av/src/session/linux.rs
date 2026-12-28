@@ -339,10 +339,10 @@ impl Interface for PlayerInterface {
             "CanControl": "b" => Ok::<_, MethodError>(true),
         },
         set: {
-            "LoopStatus": Value::Str(raw) => {
+            "LoopStatus": Value::Str(ref raw) => {
                 if !self.sink.actions().contains(MediaAction::Repeat) {
                     Err(MethodError::not_supported("LoopStatus is not enabled"))
-                } else if let Some(mode) = parse_loop_status(&raw) {
+                } else if let Some(mode) = parse_loop_status(raw) {
                     self.sink.push(MediaCommand::SetRepeatMode(mode));
                     Ok(())
                 } else {
