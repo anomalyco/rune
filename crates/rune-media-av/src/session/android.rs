@@ -65,7 +65,7 @@ pub(super) fn open(
         MediaSessionError::Unavailable("Android MediaSession JNI bridge is not installed".into())
     })?;
     let tag = if config.app_id.is_empty() { "rune" } else { config.app_id.as_str() };
-    let on_command = Arc::new(move |cmd: MediaCommand| sink.push(cmd));
+    let on_command = Arc::new(move |cmd: MediaCommand| sink.push_or_toggle(cmd));
     let handle = factory.open(tag, on_command).map_err(MediaSessionError::Unavailable)?;
     Ok(Box::new(AndroidBackend {
         handle,

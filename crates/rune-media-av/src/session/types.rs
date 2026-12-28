@@ -84,7 +84,9 @@ pub enum MediaArtwork {
     /// Artwork referenced by a URL (`http(s)://`, `file://`, or `data:`).
     ///
     /// Used by Linux MPRIS2 (`mpris:artUrl`), Web (`MediaMetadata.artwork`), and Android
-    /// (`METADATA_KEY_ALBUM_ART_URI`).
+    /// (`METADATA_KEY_ALBUM_ART_URI`). On Android, the system media panel does not fetch
+    /// `http(s)://` URIs (only local URIs such as `content://`, `file://`, or
+    /// `android.resource://`), so pass [`MediaArtwork::Bytes`] for remote cover art on Android.
     Url {
         /// Artwork URL.
         url: String,
@@ -144,6 +146,12 @@ pub struct NowPlaying {
     pub queue_index: Option<u32>,
     /// Optional total number of items in the playback queue.
     pub queue_count: Option<u32>,
+    /// Optional caller-chosen identifier for the current track (for example, a queue-entry ID).
+    ///
+    /// On Linux MPRIS2, `mpris:trackid` stays unchanged while `track_id` matches, and advances when
+    /// it changes (such as playing the same song twice in a row). When unset, track identity falls
+    /// back to `title`, `artist`, `album`, and `track_number`.
+    pub track_id: Option<String>,
 }
 
 impl NowPlaying {
@@ -206,9 +214,19 @@ impl NowPlaying {
         self
     }
 
+    /// Sets an optional caller-chosen identifier for the current track.
+    ///
+    /// Empty strings clear the identifier. See the `track_id` field for how Linux MPRIS2 uses it.
+    pub fn track_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.track_id = (!id.is_empty()).then_some(id);
+        self
+    }
+
     pub(super) fn sanitized(mut self) -> Self {
         self.duration = self.duration.and_then(sanitize_non_neg);
         self.track_number = self.track_number.filter(|&n| n > 0);
+        self.track_id = self.track_id.filter(|id| !id.is_empty());
         if let Some(count) = self.queue_count {
             if count == 0 {
                 self.queue_index = None;
@@ -233,7 +251,9 @@ pub enum MediaPlaybackState {
     /// Paused at a known position.
     Paused,
     /// Waiting for media data to buffer. Reported with an effective speed of `0.0` so system
-    /// lock-screen clocks do not drift ahead during a stall.
+    /// lock-screen clocks do not drift ahead during a stall. On Android and Linux, this is reported
+    /// as playing at speed `0.0` so the pause button and play/pause media key pause the stalled
+    /// track.
     Buffering,
 }
 
@@ -535,6 +555,38 @@ fn sanitize_rate(rate: f32) -> f32 {
         rate.clamp(0.01, 64.0)
     } else {
         1.0
+    }
+}
+
+/// Whether `prev` and `next` refer to the same logical track for MPRIS2 `mpris:trackid`.
+///
+/// Later updates that only fill in duration, artwork, or queue position keep the same track ID so
+/// in-flight `SetPosition` calls are not dropped.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn same_track(prev: Option<&NowPlaying>, next: &NowPlaying) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    if prev.track_id.is_some() || next.track_id.is_some() {
+        return prev.track_id == next.track_id;
+    }
+    prev.title == next.title
+        && prev.artist == next.artist
+        && prev.album == next.album
+        && prev.track_number == next.track_number
+}
+
+/// Resolves an MPRIS2 `PlayPause` call against the enabled actions and current playback state.
+///
+/// A buffering track still counts as active playback so pressing play/pause pauses the stall.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn resolve_play_pause(actions: ActionSet, state: MediaPlaybackState) -> MediaCommand {
+    if actions.contains(MediaAction::TogglePlayPause) {
+        MediaCommand::TogglePlayPause
+    } else if matches!(state, MediaPlaybackState::Playing | MediaPlaybackState::Buffering) {
+        MediaCommand::Pause
+    } else {
+        MediaCommand::Play
     }
 }
 
