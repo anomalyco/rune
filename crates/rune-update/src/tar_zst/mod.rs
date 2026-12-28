@@ -18,7 +18,10 @@ pub(crate) mod symlink;
 pub mod unpack;
 
 #[cfg(feature = "packaging")]
-pub use pack::{PackOptions, PackStats, pack_dir, pack_dir_to_writer};
+pub use pack::{
+    PackOptions, PackStats, pack_dir, pack_dir_to_writer, pack_dir_to_writer_with_threads,
+    pack_dir_with_threads,
+};
 pub use unpack::{
     Hooks, Policy, is_portable_component, is_zstd, unpack, unpack_file, unpack_file_with,
     unpack_reader_with, unpack_slice, unpack_with,

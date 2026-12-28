@@ -9,6 +9,8 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
+#[cfg(feature = "fast-diff")]
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use super::symlink::SymlinkTracker;
@@ -17,6 +19,15 @@ use super::{Error, MAX_WINDOW_LOG};
 
 const PACK_IO_BUF_BYTES: usize = 64 * 1024;
 const MAX_USTAR_OCTAL_SIZE: u64 = 0o77_777_777_777;
+#[cfg(feature = "fast-diff")]
+const MAX_PACK_WORKERS: usize = 8;
+
+#[cfg(feature = "fast-diff")]
+fn default_pack_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_PACK_WORKERS)
+}
 
 /// Options controlling deterministic `.tar.zst` archive creation.
 #[derive(Clone, Debug)]
@@ -60,6 +71,21 @@ pub fn pack_dir(
     archive_path: &Path,
     opts: &PackOptions<'_>,
 ) -> Result<PackStats, Error> {
+    pack_dir_with_threads(src_dir, archive_path, opts, None)
+}
+
+/// Deterministically packs `src_dir` into a `.tar.zst` file at `archive_path`, optionally
+/// overriding the `zstdmt` worker count used under `feature = "fast-diff"`.
+///
+/// `None` uses available parallelism capped at `8`; `Some(n)` is clamped to `1..=8`. The thread
+/// count only affects compression speed, never the output bytes. Ignored when `fast-diff` is
+/// disabled (pure-Rust `rune-zstd` is single-threaded).
+pub fn pack_dir_with_threads(
+    src_dir: &Path,
+    archive_path: &Path,
+    opts: &PackOptions<'_>,
+    zstd_threads: Option<u32>,
+) -> Result<PackStats, Error> {
     if let Some(parent) = archive_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -69,7 +95,7 @@ pub fn pack_dir(
     let file =
         File::create(archive_path).map_err(|e| Error::write("could not create archive file", e))?;
     let mut writer = BufWriter::with_capacity(PACK_IO_BUF_BYTES, file);
-    let stats = pack_dir_to_writer_inner(src_dir, &mut writer, opts)?;
+    let stats = pack_dir_to_writer_inner(src_dir, &mut writer, opts, zstd_threads)?;
     writer
         .flush()
         .map_err(|e| Error::write("could not flush archive file", e))?;
@@ -79,10 +105,23 @@ pub fn pack_dir(
 /// Deterministically packs `src_dir` into any [`Write`] sink as a `.tar.zst` stream.
 pub fn pack_dir_to_writer<W: Write>(
     src_dir: &Path,
-    mut writer: W,
+    writer: W,
     opts: &PackOptions<'_>,
 ) -> Result<PackStats, Error> {
-    pack_dir_to_writer_inner(src_dir, &mut writer, opts)
+    pack_dir_to_writer_with_threads(src_dir, writer, opts, None)
+}
+
+/// Deterministically packs `src_dir` into any [`Write`] sink as a `.tar.zst` stream, optionally
+/// overriding the `zstdmt` worker count used under `feature = "fast-diff"` (clamped to `1..=8`).
+///
+/// The thread count only affects compression speed, never the output bytes.
+pub fn pack_dir_to_writer_with_threads<W: Write>(
+    src_dir: &Path,
+    mut writer: W,
+    opts: &PackOptions<'_>,
+    zstd_threads: Option<u32>,
+) -> Result<PackStats, Error> {
+    pack_dir_to_writer_inner(src_dir, &mut writer, opts, zstd_threads)
 }
 
 #[inline(never)]
@@ -90,6 +129,7 @@ fn pack_dir_to_writer_inner(
     src_dir: &Path,
     writer: &mut dyn Write,
     opts: &PackOptions<'_>,
+    zstd_threads: Option<u32>,
 ) -> Result<PackStats, Error> {
     let meta = fs::symlink_metadata(src_dir)
         .map_err(|e| Error::write("could not inspect pack source dir", e))?;
@@ -102,20 +142,50 @@ fn pack_dir_to_writer_inner(
         return Err(Error::format(format!("invalid pack root prefix: {root:?}")));
     }
 
-    // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
-    let level = if opts.zstd_level == 0 {
-        rune_zstd::DEFAULT_LEVEL
+    // Never pass window_log == 0 to libzstd (which would allow level-default windows > 23,
+    // such as 128 MiB at level 22, that pure-Rust `tar_zst::unpack` rejects).
+    let wlog = if opts.window_log == 0 {
+        rune_zstd::DEFAULT_WINDOW_LOG.min(MAX_WINDOW_LOG)
     } else {
-        opts.zstd_level
+        opts.window_log.min(MAX_WINDOW_LOG)
     };
-    let mut encoder = rune_zstd::Encoder::new(writer, level);
-    let wlog = opts.window_log.min(MAX_WINDOW_LOG);
-    encoder
-        .window_log(wlog)
-        .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
-    encoder
-        .include_checksum(true)
-        .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+
+    #[cfg(feature = "fast-diff")]
+    let mut encoder = {
+        let mut enc = zstd::stream::write::Encoder::new(writer, opts.zstd_level)
+            .map_err(|e| Error::format(format!("could not create zstd encoder: {e}")))?;
+        enc.window_log(wlog)
+            .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
+        enc.include_checksum(true)
+            .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+        // Always enable `zstdmt` clamped to `1..=MAX_PACK_WORKERS` (matching `delta::diff`) so
+        // values > `i32::MAX` never wrap negative in `c_int` and silently drop to non-MT mode,
+        // memory stays bounded, and output bytes are identical across all `--threads` / CPU counts.
+        let workers = zstd_threads
+            .unwrap_or_else(|| u32::try_from(default_pack_workers()).unwrap_or(1))
+            .clamp(1, MAX_PACK_WORKERS as u32);
+        enc.multithread(workers).map_err(|e| {
+            Error::format(format!("could not enable {workers} zstd threads: {e}"))
+        })?;
+        enc
+    };
+    #[cfg(not(feature = "fast-diff"))]
+    let mut encoder = {
+        // `rune-zstd` is strictly single-threaded.
+        let _ = zstd_threads;
+        // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
+        let level = if opts.zstd_level == 0 {
+            rune_zstd::DEFAULT_LEVEL
+        } else {
+            opts.zstd_level
+        };
+        let mut enc = rune_zstd::Encoder::new(writer, level);
+        enc.window_log(wlog)
+            .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
+        enc.include_checksum(true)
+            .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+        enc
+    };
 
     let mut stats = PackStats::default();
     let mut io_buf = vec![0u8; PACK_IO_BUF_BYTES];

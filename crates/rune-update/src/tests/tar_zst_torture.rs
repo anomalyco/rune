@@ -900,3 +900,100 @@ fn tar_zst_rejects_overlong_and_overdeep_paths() {
     .expect_err("required_root counts toward max depth");
     assert!(matches!(err.kind(), ErrorKind::Format(_)), "got {err:?}");
 }
+
+#[cfg(all(feature = "packaging", feature = "fast-diff"))]
+#[test]
+fn tar_zst_fast_diff_libzstd_ratio_parity_window_clamp_and_determinism() {
+    use std::io::Read as _;
+    use crate::tests::rng::SplitMix64;
+
+    let src = TempDir::new("tz-fast-diff-pack");
+    let mut rng = SplitMix64::new(0xfa57_0a0c_0001);
+    // Skewed payload with a 4 KiB high-entropy block repeated past a 176 KiB gap so libzstd -19
+    // exercises Huffman literals, custom FSE tables, and >64 KiB back-references.
+    let mut repeat = vec![0u8; 4 * 1024];
+    rng.fill_bytes(&mut repeat);
+    let mut blob = Vec::with_capacity(200 * 1024);
+    blob.extend_from_slice(&repeat);
+    for i in 0..176 * 1024usize {
+        let r = rng.next_u64();
+        blob.push(if (r & 3) != 0 {
+            b"chromium-framework-symbol-table-0123\n"[(i + (i / 257)) % 37]
+        } else {
+            (r >> 8) as u8
+        });
+    }
+    blob.extend_from_slice(&repeat);
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/payload.bin"), &blob).unwrap();
+
+    let opts = tar_zst::PackOptions {
+        root_prefix: Some("App.app"),
+        zstd_level: 19,
+        window_log: MAX_WINDOW_LOG,
+        symlinks: cfg!(unix),
+        portable_names: true,
+    };
+    let mut packed_l19 = Vec::new();
+    tar_zst::pack_dir_to_writer_with_threads(src.path(), &mut packed_l19, &opts, Some(2)).unwrap();
+    assert_eq!(&packed_l19[..4], &rune_zstd::ZSTD_MAGIC_BYTES);
+    assert_ne!(packed_l19[4] & 0x04, 0, "expected RFC 8878 content checksum flag");
+
+    // Recompress the exact tar stream with rune-zstd vs libzstd -19 (window_log = 23).
+    let mut raw_tar = Vec::new();
+    rune_zstd::Decoder::new(&packed_l19[..]).read_to_end(&mut raw_tar).unwrap();
+    let mut rune_enc = rune_zstd::Encoder::new(Vec::new(), 19);
+    rune_enc.window_log(MAX_WINDOW_LOG).unwrap();
+    rune_enc.include_checksum(true).unwrap();
+    rune_enc.write_all(&raw_tar).unwrap();
+    let rune_bytes = rune_enc.finish().unwrap();
+    assert!(
+        packed_l19.len() * 100 <= rune_bytes.len() * 80,
+        "expected libzstd pack ({}) to be >=20% smaller than rune-zstd ({})",
+        packed_l19.len(),
+        rune_bytes.len(),
+    );
+
+    // Pure-Rust unpack must accept level 19, level 22 with window_log > 23 (clamped to 23),
+    // and level 22 with window_log == 0 (defaulted <= 23), and reject corrupted checksums.
+    let policy = Policy { required_root: Some("App.app"), ..Policy::default() };
+    for (tag, extra_opts) in [
+        ("l19", opts.clone()),
+        ("l22-w27", tar_zst::PackOptions { zstd_level: 22, window_log: 27, ..opts.clone() }),
+        ("l22-w0", tar_zst::PackOptions { zstd_level: 22, window_log: 0, ..opts.clone() }),
+    ] {
+        let mut buf = Vec::new();
+        tar_zst::pack_dir_to_writer_with_threads(src.path(), &mut buf, &extra_opts, Some(2))
+            .unwrap();
+        let dst = TempDir::new(&format!("tz-fast-diff-out-{tag}"));
+        tar_zst::unpack_slice(&buf, dst.path(), policy).unwrap();
+        assert_eq!(fs::read(dst.join("App.app/bin/payload.bin")).unwrap(), blob, "{tag}");
+        if tag == "l19" {
+            let last = buf.len() - 1;
+            buf[last] ^= 0x01;
+            expect_format_err(&buf, policy, "corrupted libzstd checksum");
+        }
+    }
+
+    // Multi-job input (>1 zstdmt job at window_log = 17, 128 KiB window -> 1 MiB jobs):
+    // output must be byte-for-byte identical across all thread counts including over-cap values.
+    let multi = TempDir::new("tz-fast-diff-multijob");
+    let mut big = vec![0u8; 3 * 1024 * 1024];
+    for (idx, chunk) in big.chunks_exact_mut(64 * 1024).enumerate() {
+        chunk[..4096].copy_from_slice(&repeat);
+        for (j, b) in chunk[4096..].iter_mut().enumerate() {
+            *b = ((idx * 31 + j) ^ (j >> 5)) as u8;
+        }
+    }
+    fs::write(multi.join("big.bin"), &big).unwrap();
+    let mt_opts = tar_zst::PackOptions { zstd_level: 3, window_log: 17, ..opts };
+    let mut baseline = Vec::new();
+    tar_zst::pack_dir_to_writer_with_threads(multi.path(), &mut baseline, &mt_opts, Some(2))
+        .unwrap();
+    for threads in [Some(0), Some(1), Some(2), Some(4), Some(256), Some(u32::MAX), None] {
+        let mut out = Vec::new();
+        tar_zst::pack_dir_to_writer_with_threads(multi.path(), &mut out, &mt_opts, threads)
+            .unwrap();
+        assert_eq!(out, baseline, "pack bytes must not depend on zstd_threads={threads:?}");
+    }
+}

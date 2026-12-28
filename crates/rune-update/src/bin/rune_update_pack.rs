@@ -3,8 +3,9 @@
 //! patches from one or more previous `.tar.zst` payloads, and emitting a `schema: 1`
 //! `.bundle.json` receipt ready for `rune-update-sign manifest --from-bundle`.
 //!
-//! Build with `--features packaging,fast-diff` in release CI to enable parallel `bidiff` and
-//! multithreaded `zstdmt` patch generation.
+//! Build with `--features packaging,fast-diff` in release CI to enable multithreaded `libzstd`
+//! (`zstdmt`) compression for full `.tar.zst` payloads and parallel `bidiff` + `zstdmt` delta
+//! patch generation.
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune_update::delta::{DiffOptions, create_patch};
 use rune_update::model::PatchFormat;
 use rune_update::packaging::manifest::sha256_reader;
-use rune_update::tar_zst::{PackOptions, Policy, pack_dir, unpack_file};
+use rune_update::tar_zst::{PackOptions, Policy, pack_dir_with_threads, unpack_file};
 
 const HELP: &str = "\
 Usage: rune-update-pack --app-dir <dir> --out <payload.tar.zst> --target <triple> [options]
@@ -35,7 +36,7 @@ Optional options:
   --target-key <key>          Explicit manifest target key override (e.g. macos-arm64-zst)
   --root-prefix <name>        Single top-level directory prefix inside the .tar.zst
   --zstd-level <1..22>        Zstandard compression level (default: 19 for pack)
-  --threads <n>               Worker thread cap for delta generation (default: auto)
+  --threads <n>               Worker thread cap for packing and delta generation (default: auto)
   --no-symlinks               Reject symbolic links when packing
   --version <ver>             Release version recorded in the receipt
   --build-version <ver>       Build version recorded in the receipt
@@ -367,7 +368,7 @@ fn run_cli(args: &[String], out: &mut dyn Write) -> Result<(), CliError> {
     if let Some(lvl) = cfg.zstd_level {
         pack_opts.zstd_level = lvl;
     }
-    pack_dir(&cfg.app_dir, &cfg.out, &pack_opts).map_err(|e| {
+    pack_dir_with_threads(&cfg.app_dir, &cfg.out, &pack_opts, cfg.threads).map_err(|e| {
         CliError::Runtime(format!(
             "packing '{}' -> '{}': {e}",
             cfg.app_dir.display(),
@@ -516,6 +517,8 @@ mod tests {
                 "Demo.app".into(),
                 "--zstd-level".into(),
                 "3".into(),
+                "--threads".into(),
+                "2".into(),
                 "--from".into(),
                 v1_zst.to_string_lossy().into_owned(),
                 "--receipt".into(),
