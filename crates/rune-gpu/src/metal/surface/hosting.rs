@@ -1,8 +1,5 @@
 //! Look up the hosting window, display HDR headroom, and drawable occlusion for a Metal layer.
 
-#[cfg(target_os = "macos")]
-use std::sync::atomic::Ordering;
-
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use rune_objc::foundation::{NSObject, NSThread};
 use rune_objc::quartz_core::CALayer;
@@ -54,15 +51,12 @@ impl MetalSurface {
     /// `nextDrawable` would wait out its timeout for a vsync that never comes. On iOS the host
     /// stops its display link while the app is in the background, so there is nothing to check.
     #[cfg(target_os = "macos")]
-    pub(super) fn is_occluded(&self) -> bool {
-        if self.off_main_lease.load(Ordering::Acquire) {
-            return self.host_occluded.load(Ordering::Acquire);
-        }
-        let Some(_mtm) = occlusion_main_thread() else {
-            return false;
-        };
-        // SAFETY: `_mtm` proves main-thread access for AppKit views and windows.
-        unsafe { self.is_occluded_on_main() }
+    pub(super) fn is_occluded(&self, off_main: bool) -> bool {
+        self.host_occlusion.resolve_macos(off_main, || {
+            let _mtm = occlusion_main_thread()?;
+            // SAFETY: `_mtm` proves main-thread access for AppKit views and windows.
+            Some(unsafe { self.is_occluded_on_main() })
+        })
     }
 
     /// Cached occlusion check running inside a single autorelease pool.
@@ -109,7 +103,7 @@ impl MetalSurface {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn is_occluded(&self) -> bool { false }
+    pub(super) fn is_occluded(&self, _off_main: bool) -> bool { false }
 }
 
 /// The `NSWindow` (macOS) or `UIWindow` (iOS) hosting `layer`: the first ancestor layer whose

@@ -16,6 +16,7 @@ use rune_objc::quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction};
 use rune_objc::{CGSize, CfRef, Retained, autoreleasepool};
 use rune_core::sync::Mutex;
 
+use crate::host_occlusion::HostOcclusion;
 use crate::present_gate::PresentGate;
 
 use crate::surface_hdr::{
@@ -99,10 +100,9 @@ pub(crate) struct MetalSurface {
     needs_reconfigure: AtomicBool,
     /// Set by `release_hidden_drawables` until restored (with drawable count applied) or reconfigured.
     drawables_released: AtomicBool,
-    /// Main-thread-maintained occlusion/hidden/minimized flag read while `off_main_lease` is set
-    /// so off-main-thread acquires never touch AppKit `NSView`/`NSWindow`.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) host_occluded: AtomicBool,
+    /// Host-controlled occlusion override (`Auto`, `Visible`, `Occluded`) honored on both main
+    /// thread and off-main-thread `MetalSurfaceLease` acquires.
+    pub(super) host_occlusion: HostOcclusion,
     /// `true` while an exclusive off-main-thread `MetalSurfaceLease` owns drawable acquisition.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) off_main_lease: AtomicBool,
@@ -122,7 +122,7 @@ impl Drop for MetalSurface {
         self.wake_armed.store(false, Ordering::Relaxed);
         self.needs_reconfigure.store(false, Ordering::Relaxed);
         self.drawables_released.store(false, Ordering::Relaxed);
-        self.host_occluded.store(false, Ordering::Relaxed);
+        self.host_occlusion.reset_relaxed();
         self.off_main_lease.store(false, Ordering::Relaxed);
         self.present_gate.allow();
         if let Some(cfg) = self.configured.get_mut().take() {
@@ -196,7 +196,7 @@ pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
         compact_wide_color: AtomicBool::new(false),
         needs_reconfigure: AtomicBool::new(false),
         drawables_released: AtomicBool::new(false),
-        host_occluded: AtomicBool::new(false),
+        host_occlusion: HostOcclusion::new(),
         off_main_lease: AtomicBool::new(false),
         present_gate: Arc::new(PresentGate::new()),
     }
@@ -235,8 +235,8 @@ impl MetalSurface {
         self.compact_wide_color.store(compact, Ordering::Release);
     }
 
-    pub(super) fn set_host_occluded(&self, occluded: bool) {
-        self.host_occluded.store(occluded, Ordering::Release);
+    pub(super) fn set_host_occluded(&self, occluded: Option<bool>) {
+        self.host_occlusion.set(occluded);
     }
 
     pub(super) fn set_off_main_lease(&self, active: bool) {
@@ -617,7 +617,7 @@ impl MetalSurface {
             drop(layer_guard);
             return none(crate::types::SurfaceStatus::Occluded, shared);
         };
-        if self.is_occluded() {
+        if self.is_occluded(off_main) {
             drop(layer_guard);
             return none(crate::types::SurfaceStatus::Occluded, shared);
         }
@@ -752,8 +752,18 @@ pub fn set_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flight: u3
     }
 }
 
-/// Updates the main-thread-maintained atomic occlusion flag on a native Metal surface.
-pub fn set_surface_host_occluded(surface: &crate::Surface<'_>, occluded: bool) -> bool {
+/// Sets or clears the host occlusion hint on a native Metal surface (`Some(false)` allows
+/// main-thread acquire while AppKit reports occluded until AppKit reports visible, `Some(true)`
+/// marks off-main leases occluded while keeping live AppKit checks on the main thread, and `None`
+/// immediately clears back to automatic checks).
+pub fn set_surface_host_occluded(
+    surface: &crate::Surface<'_>,
+    occluded: impl Into<Option<bool>>,
+) -> bool {
+    set_surface_host_occluded_inner(surface, occluded.into())
+}
+
+fn set_surface_host_occluded_inner(surface: &crate::Surface<'_>, occluded: Option<bool>) -> bool {
     #[cfg(not(feature = "test-gpu-noop"))]
     {
         surface.raw.set_host_occluded(occluded);

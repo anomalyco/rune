@@ -39,6 +39,8 @@ pub mod fallback;
 mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+pub(crate) mod host_occlusion;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;
 #[cfg(any(test, all(target_os = "windows", feature = "dx12-backend"), all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
@@ -739,11 +741,30 @@ pub fn set_metal_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flig
     }
 }
 
-/// Updates the main-thread-maintained atomic occlusion flag on a native Metal surface so an
-/// off-main-thread `MetalSurfaceLease` can check occlusion without touching AppKit off-thread.
-#[doc(hidden)]
+/// Sets or clears the host occlusion hint on a native Metal surface.
+///
+/// - Passing `false` (or `Some(false)`) lets main-thread `Surface::get_current_texture` acquire a
+///   drawable even while AppKit still reports the window as occluded (for example, drawing a
+///   window's first frame before ordering it in, or redrawing a covered window after a resize). The
+///   override automatically returns to live AppKit `NSWindow.occlusionState` checks the first time
+///   AppKit reports the window visible, so a later genuine occlusion still returns
+///   `CurrentSurfaceTexture::Occluded` without stalling in `nextDrawable`.
+/// - Passing `true` (or `Some(true)`) marks the surface occluded for an active off-main-thread
+///   `MetalSurfaceLease` while keeping main-thread acquires on live AppKit `NSWindow.occlusionState`
+///   checks (so a stale `true` cannot freeze a visible window).
+/// - Passing `None` immediately clears any override back to automatic AppKit checks on the main
+///   thread (and non-occluded on an off-main lease).
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+pub fn set_metal_surface_occluded(
+    surface: &crate::Surface<'_>,
+    occluded: impl Into<Option<bool>>,
+) -> bool {
+    set_metal_surface_occluded_inner(surface, occluded.into())
+}
+
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(unused_variables))]
-pub fn set_metal_surface_occluded(surface: &crate::Surface<'_>, occluded: bool) -> bool {
+fn set_metal_surface_occluded_inner(surface: &crate::Surface<'_>, occluded: Option<bool>) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     {
         metal::set_surface_host_occluded(surface, occluded)
