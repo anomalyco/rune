@@ -437,9 +437,9 @@ impl<'a> MslWriter<'a> {
                     let len = self.resolve_array_ctor_len(template_args, args.len());
                     Some(Type::Array { elem: Box::new(elem), len, stride: 0 })
                 }
-                "arrayLength" | "textureNumLayers" | "textureNumLevels" | "textureNumSamples"
-                | "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
-                | "pack4x8unorm" => Some(Type::Scalar(Scalar::U32)),
+                "arrayLength" | "textureNumLayers" | "textureNumLevels" | "textureNumSamples" => {
+                    Some(Type::Scalar(Scalar::U32))
+                }
                 "textureDimensions" => {
                     Some(Type::Vec(if self.is_texture_3d(args.first()) { 3 } else { 2 }, Scalar::U32))
                 }
