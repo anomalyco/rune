@@ -492,7 +492,7 @@ impl fmt::Debug for MetalSurfaceLease {
 impl MetalSurfaceLease {
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        acquire_current_texture(&self.raw, &self.bound)
+        acquire_current_texture(&self.raw, &self.bound, true)
     }
 
     pub fn present(&self, texture: SurfaceTexture) {
@@ -503,9 +503,10 @@ impl MetalSurfaceLease {
 fn acquire_current_texture(
     raw: &MetalSurface,
     bound: &std::sync::Mutex<Option<Arc<MetalQueue>>>,
+    check_occlusion: bool,
 ) -> CurrentSurfaceTexture {
     let queue = bound.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (tex, status, output) = raw.get_current_texture_direct();
+    let (tex, status, output) = raw.get_current_texture_direct(check_occlusion);
     match (tex, status) {
         (Some(t), crate::types::SurfaceStatus::Good) => CurrentSurfaceTexture::Success(SurfaceTexture {
             texture: Texture::new(t),
@@ -619,7 +620,12 @@ impl Surface<'_> {
 
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        acquire_current_texture(&self.raw, &self.bound)
+        acquire_current_texture(&self.raw, &self.bound, true)
+    }
+
+    #[must_use]
+    pub(in crate::metal) fn get_current_texture_ignoring_occlusion(&self) -> CurrentSurfaceTexture {
+        acquire_current_texture(&self.raw, &self.bound, false)
     }
 }
 

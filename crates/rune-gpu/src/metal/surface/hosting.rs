@@ -49,14 +49,38 @@ impl std::fmt::Debug for CachedWindow {
     }
 }
 
+/// Default host occlusion state: consult AppKit `NSWindow.occlusionState` on the main thread
+/// (or treat as non-occluded while an off-main-thread lease is active).
+pub(super) const HOST_OCCLUSION_AUTO: u8 = 0;
+/// Host explicitly marked the surface visible via `set_metal_surface_occluded(surface, false)`.
+pub(super) const HOST_OCCLUSION_VISIBLE: u8 = 1;
+/// Host explicitly marked the surface occluded via `set_metal_surface_occluded(surface, true)`.
+pub(super) const HOST_OCCLUSION_OCCLUDED: u8 = 2;
+
+/// Resolves an explicit host occlusion override or active off-main-thread lease without touching
+/// AppKit, returning `None` when the caller should fall back to `-[NSWindow occlusionState]`.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(super) const fn resolve_host_occlusion(host: u8, off_main_lease: bool) -> Option<bool> {
+    match host {
+        HOST_OCCLUSION_VISIBLE => Some(false),
+        HOST_OCCLUSION_OCCLUDED => Some(true),
+        _ if off_main_lease => Some(false),
+        _ => None,
+    }
+}
+
 impl MetalSurface {
     /// Whether the window hosting this surface's layer is fully covered or hidden, where
     /// `nextDrawable` would wait out its timeout for a vsync that never comes. On iOS the host
     /// stops its display link while the app is in the background, so there is nothing to check.
     #[cfg(target_os = "macos")]
     pub(super) fn is_occluded(&self) -> bool {
-        if self.off_main_lease.load(Ordering::Acquire) {
-            return self.host_occluded.load(Ordering::Acquire);
+        if let Some(occluded) = resolve_host_occlusion(
+            self.host_occluded.load(Ordering::Acquire),
+            self.off_main_lease.load(Ordering::Acquire),
+        ) {
+            return occluded;
         }
         let Some(_mtm) = occlusion_main_thread() else {
             return false;
