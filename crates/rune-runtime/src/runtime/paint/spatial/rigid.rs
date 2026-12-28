@@ -300,6 +300,7 @@ impl SpatialRigidState {
             self.from_scene_scratch = Vec::new();
             self.prev_had_layer_effects = false;
             self.motion = false;
+            self.offset_motion = false;
         } else {
             shrink_live_vec(&mut self.promoted, 8, false);
             shrink_live_vec(&mut self.scopes, 8, false);

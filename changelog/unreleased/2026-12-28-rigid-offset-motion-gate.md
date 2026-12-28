@@ -1,0 +1,1 @@
+- Only check nodes for `prop::OFFSET` `RigidTranslate` promotion on frames where an offset track is active or changed, avoiding per-node offset lookups while unrelated animations run (#13152).

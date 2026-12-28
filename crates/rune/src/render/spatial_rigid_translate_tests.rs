@@ -928,3 +928,65 @@ fn rigid_translate_glyph_panel_matches_fresh_draw_after_slowing_to_rest() {
         }
     }
 }
+
+#[test]
+fn resting_offsets_do_not_set_offset_motion_during_unrelated_animation() {
+    struct State {
+        moved: bool,
+        alpha: Live<f32>,
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let aside = el()
+            .key("aside")
+            .size(8.0, 8.0)
+            .fill(Color::WHITE)
+            .offset(if s.moved { 3.0 } else { 0.0 }, 0.0)
+            .offset_motion(Spring::new(0.08, 0.0));
+        let dot = el()
+            .key("dot")
+            .size(8.0, 8.0)
+            .fill(Color::WHITE)
+            .opacity(if s.moved { 1.0 } else { 0.1 })
+            .opacity_motion(Spring::new(60.0, 0.0));
+        let live = el().key("live").size(8.0, 8.0).fill(Color::WHITE).live_opacity(&s.alpha);
+        let rows = (0..5).map(|i| el().key(format!("r{i}")).size(120.0, 12.0).fill(palette(i)));
+        let list = col().key("list").size(120.0, 60.0).live_offset(&s.off).children(rows);
+        col().size(200.0, 160.0).fill(rgb(0.05, 0.06, 0.08)).child(aside).child(dot).child(live).child(list)
+    }
+    with_spatial_nodes_enabled(true, || {
+        let init = State { moved: false, alpha: Live::new(0.5), off: Live::new([0.0, 0.0]) };
+        let mut rt = Runtime::new(init, view, (200.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.core().paint.spatial.rigid.offset_motion);
+
+        rt.update(|s, tx| {
+            s.moved = true;
+            tx.animated();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().paint.spatial.rigid.offset_motion, "active offset spring sets offset_motion");
+
+        // Let the short offset spring settle and any promoted scope's TTL expire while opacity keeps running.
+        for step in 0..(usize::from(RIGID_PROMOTE_TTL) + 40) {
+            rt.state.alpha.set(if step % 2 == 0 { 0.3 } else { 0.7 });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.core().scene.store().has_prop_bucket(rune_motion::prop::OFFSET.id));
+        assert!(rt.animating(), "unrelated opacity spring should still be running");
+        assert!(!rt.core().paint.spatial.rigid.offset_motion, "resting offset must not keep offset_motion set");
+        assert!(!rt.core().paint.spatial.needs_promoted_scope_check(), "no per-node promoted-scope check at rest");
+
+        // A subsequent direct live_offset change re-enables offset_motion and promotes the list.
+        rt.state.off.set([0.0, -12.0]);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().paint.spatial.rigid.offset_motion);
+        assert!(entry_sid_of(&rt, "list").is_some_and(|(_, k, _)| k == SpatialKind::RigidTranslate));
+
+        // Next frame with only live_opacity changing clears offset_motion while keeping the promoted scope.
+        rt.state.alpha.set(0.4);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.core().paint.spatial.rigid.offset_motion);
+        assert!(entry_sid_of(&rt, "list").is_some_and(|(_, k, _)| k == SpatialKind::RigidTranslate));
+    });
+}

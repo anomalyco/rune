@@ -102,9 +102,7 @@ fn scope_has_glyphs(tree: &crate::runtime::types::TreeState, root: usize, sub_le
 /// unmounted nodes.
 #[inline]
 pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
-    let store = rt.scene.store();
-    let offset_motion = store.has_prop_bucket(prop::OFFSET.id)
-        && (store.active_len() > 0 || !rt.scene.paint_changed().is_empty());
+    let offset_motion = rt.scene.store().has_active_or_touched_prop(prop::OFFSET.id);
     let sp = &mut rt.paint.spatial;
     let live_resize_x = sp.live_resize_x;
     sp.rigid.sync_motion(live_resize_x, rt.frame.live_size_springs, rt.frame.live_layout_gen);
