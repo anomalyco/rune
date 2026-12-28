@@ -267,6 +267,92 @@ fn custom_data_enforces_entry_and_byte_bounds() {
 }
 
 #[test]
+fn try_insert_data_reports_rejection_reasons_and_leaves_item_intact() {
+    let mut item = DragItem::new();
+    let too_long = "a".repeat(256);
+    for bad in [
+        "",
+        " text/plain",
+        "text/plain ",
+        "text/plain\0",
+        "text/plain\n",
+        "text/plain\x7f",
+        "text/caf\u{00e9}",
+        too_long.as_str(),
+    ] {
+        assert_eq!(item.try_insert_data(bad, b"x".as_slice()), Err(DragDataError::InvalidMime));
+    }
+    assert!(item.is_empty());
+
+    // Single-entry one-byte overflow leaves the item empty.
+    assert_eq!(
+        item.try_insert_data("text/uri-list", vec![0u8; MAX_CUSTOM_DATA_BYTES + 1]),
+        Err(DragDataError::TooLarge {
+            len: MAX_CUSTOM_DATA_BYTES + 1,
+            used: 0,
+            limit: MAX_CUSTOM_DATA_BYTES,
+        })
+    );
+    assert!(item.is_empty());
+
+    // Exact fit across two entries succeeds; a one-byte third entry fails without losing either.
+    let half = MAX_CUSTOM_DATA_BYTES / 2;
+    let rest = MAX_CUSTOM_DATA_BYTES - half;
+    item.try_insert_data("application/x-a", vec![1u8; half]).unwrap();
+    item.try_insert_data("application/x-b", vec![2u8; rest]).unwrap();
+    assert_eq!(
+        item.try_insert_data("application/x-c", b"x".as_slice()),
+        Err(DragDataError::TooLarge {
+            len: 1,
+            used: MAX_CUSTOM_DATA_BYTES,
+            limit: MAX_CUSTOM_DATA_BYTES,
+        })
+    );
+    assert_eq!(item.data_for("application/x-c"), None);
+
+    // Failed replacement of an existing entry preserves its old bytes, order, and sibling entries.
+    assert_eq!(
+        item.try_insert_data("application/x-a", vec![9u8; half + 1]),
+        Err(DragDataError::TooLarge {
+            len: half + 1,
+            used: rest,
+            limit: MAX_CUSTOM_DATA_BYTES,
+        })
+    );
+    let mimes: Vec<&str> = item.custom_data().map(|(m, _)| m).collect();
+    assert_eq!(mimes, ["application/x-a", "application/x-b"]);
+    assert_eq!(item.data_for("application/x-a").map(<[u8]>::len), Some(half));
+    assert_eq!(item.data_for("application/x-a").unwrap()[0], 1);
+    assert_eq!(item.data_for("application/x-b").unwrap()[0], 2);
+
+    // Exact-fit replacement succeeds in place, and a zero-byte marker still fits at full budget.
+    item.try_insert_data("application/x-a", vec![7u8; half]).unwrap();
+    assert_eq!(item.data_for("application/x-a").unwrap()[0], 7);
+    item.try_insert_data("application/x-marker", b"".as_slice()).unwrap();
+    let mimes: Vec<&str> = item.custom_data().map(|(m, _)| m).collect();
+    assert_eq!(mimes, ["application/x-a", "application/x-b", "application/x-marker"]);
+
+    // Entry cap rejects the 65th distinct MIME while still allowing in-place replacement.
+    let mut full = DragItem::new();
+    for i in 0..MAX_CUSTOM_DATA_ENTRIES {
+        full.try_insert_data(format!("application/x-entry-{i}"), [i as u8]).unwrap();
+    }
+    let err = full.try_insert_data("application/x-overflow", b"nope".as_slice()).unwrap_err();
+    assert_eq!(err, DragDataError::TooManyEntries { limit: MAX_CUSTOM_DATA_ENTRIES });
+    assert_eq!(full.custom_data().len(), MAX_CUSTOM_DATA_ENTRIES);
+    assert_eq!(full.data_for("application/x-overflow"), None);
+    full.try_insert_data("application/x-entry-0", b"updated".as_slice()).unwrap();
+    assert_eq!(full.data_for("application/x-entry-0"), Some(b"updated".as_slice()));
+
+    // Error messages and std::error::Error conformance.
+    let as_err: &dyn std::error::Error = &err;
+    assert!(as_err.to_string().contains(&MAX_CUSTOM_DATA_ENTRIES.to_string()));
+    assert!(!DragDataError::InvalidMime.to_string().is_empty());
+    let size_err = DragDataError::TooLarge { len: 4, used: 10, limit: 12 };
+    assert!(size_err.to_string().contains("10/12"));
+}
+
+#[test]
 fn drag_image_hotspot_places_frame_and_survives_backing() {
     let rect = [20.0, 40.0, 200.0, 32.0];
     let press = (50.0, 60.0);

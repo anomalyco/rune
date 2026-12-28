@@ -1,0 +1,1 @@
+- **Drag-out: add `DragItem::try_insert_data` and `DragDataError` (#13108).** Callers can now insert or replace custom MIME payloads with explicit `InvalidMime`, `TooManyEntries`, and `TooLarge` errors while leaving the `DragItem` unchanged on failure, alongside the existing `DragItem::data` builder.
