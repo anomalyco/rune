@@ -18,8 +18,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use rune_core::time::now;
-use rune_objc::app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-use rune_objc::foundation::{NSArray, NSError, NSURL};
+use rune_objc::app_kit::{
+    NSApplication, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+};
+use rune_objc::foundation::{NSArray, NSError, NSThread, NSURL};
 use rune_objc::{AnyObject, NSString, RcBlock, Retained, autoreleasepool, msg_send};
 
 use crate::tx::macos as tx_mac;
@@ -47,9 +49,88 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+const YIELD_ACTIVATION_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[link(name = "AppKit", kind = "framework")]
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    static NSApp: *mut AnyObject;
+}
+
+#[link(name = "System", kind = "dylib")]
+#[allow(clashing_extern_declarations)]
+unsafe extern "C" {
+    static _dispatch_main_q: u8;
+    fn dispatch_async_f(
+        queue: *const u8,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
 /// Whether the running app currently holds OS focus (thread-safe via `NSRunningApplication`).
 pub fn current_app_is_active() -> bool {
     autoreleasepool(|| NSRunningApplication::current_application().is_active())
+}
+
+/// Yields macOS 14+ cooperative activation to `bundle_id` before an active relaunch exits.
+///
+/// Safe to call from any thread: runs inline on the main thread, or dispatches onto the main queue
+/// with a bounded wait so a blocked or headless main thread never deadlocks. Does nothing when
+/// `bundle_id` is empty, `NSApp` has not been initialized, the app is not active, or the OS
+/// predates macOS 14.
+pub fn yield_activation_to_bundle(bundle_id: &str) {
+    if bundle_id.is_empty() {
+        return;
+    }
+    if NSThread::is_main_thread() {
+        // SAFETY: Verified main-thread execution above.
+        unsafe { yield_activation_on_main(bundle_id) };
+        return;
+    }
+
+    struct YieldCtx {
+        bundle_id: String,
+        done: mpsc::SyncSender<()>,
+    }
+
+    extern "C" fn run_yield(raw: *mut c_void) {
+        // SAFETY: `raw` is the uniquely owned `Box<YieldCtx>` handed to `dispatch_async_f` below,
+        // delivered on the main queue (main thread).
+        let ctx = unsafe { Box::from_raw(raw.cast::<YieldCtx>()) };
+        // SAFETY: `dispatch_async_f` on `_dispatch_main_q` executes on the macOS main thread.
+        unsafe { yield_activation_on_main(&ctx.bundle_id) };
+        ctx.done.send(()).ok();
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let ctx = Box::into_raw(Box::new(YieldCtx {
+        bundle_id: bundle_id.to_owned(),
+        done: tx,
+    }));
+    // SAFETY: `_dispatch_main_q` is libdispatch's process-wide main queue; `run_yield` takes
+    // exclusive ownership of `ctx` and never unwinds across the C ABI.
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, ctx.cast::<c_void>(), run_yield) };
+    rx.recv_timeout(YIELD_ACTIVATION_TIMEOUT).ok();
+}
+
+/// # Safety
+///
+/// Must be called on the macOS main thread.
+unsafe fn yield_activation_on_main(bundle_id: &str) {
+    // SAFETY: Caller guarantees main-thread execution; reading `NSApp` checks whether AppKit has
+    // already initialized `NSApplication` without instantiating it in headless CLI tools or tests.
+    let raw: *mut AnyObject = unsafe { (&raw const NSApp).read() };
+    if raw.is_null() {
+        return;
+    }
+    autoreleasepool(|| {
+        // SAFETY: Caller guarantees main-thread execution and `NSApp` is already initialized.
+        let app = unsafe { NSApplication::shared_application() };
+        if app.is_active() {
+            let _ = app.yield_activation_to_bundle_identifier(&NSString::from_str(bundle_id));
+        }
+    });
 }
 
 /// Waits briefly for Launch Services to retire `prev_pid`'s ASN before AppKit registers the
@@ -485,5 +566,19 @@ fn open_bundle_once(
         // SAFETY: runs the current thread's run loop in default mode for up to 50 ms so callbacks
         // dispatched to XPC queues or the main run loop complete promptly.
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, step, 1) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::yield_activation_to_bundle;
+
+    #[test]
+    fn yield_activation_is_bounded_noop_without_nsapp() {
+        yield_activation_to_bundle("");
+        let handle = std::thread::spawn(|| {
+            yield_activation_to_bundle("dev.rune.test.relaunch");
+        });
+        assert!(handle.join().is_ok());
     }
 }

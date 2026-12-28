@@ -105,6 +105,31 @@ impl NSApplication {
         }
     }
 
+    /// Yields cooperative activation to an application with `bundle_identifier`
+    /// (`-[NSApplication yieldActivationToApplicationWithBundleIdentifier:]`, macOS 14+), even if
+    /// that application is not yet running.
+    ///
+    /// Returns `true` when the selector is available and invoked, or `false` on older releases.
+    #[inline]
+    pub fn yield_activation_to_bundle_identifier(&self, bundle_identifier: &NSString) -> bool {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSApplication`.
+        if unsafe { responds_to(obj, sel!(yieldActivationToApplicationWithBundleIdentifier:)) } {
+            // SAFETY: Verified above that `obj` responds to
+            // `yieldActivationToApplicationWithBundleIdentifier:`, and `bundle_identifier` is a
+            // valid non-null `NSString`.
+            unsafe {
+                let (): () = msg_send![
+                    obj,
+                    yieldActivationToApplicationWithBundleIdentifier: bundle_identifier.as_objc_ptr()
+                ];
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Hides the application's windows (`hide:`).
     #[inline]
     pub fn hide(&self, sender: Option<&AnyObject>) {

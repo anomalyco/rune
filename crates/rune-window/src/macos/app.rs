@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use rune_core::time::{self, Instant};
 use rune_objc::app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSMenu, NSRunningApplication, NSWindow,
+    NSApplication, NSApplicationActivationPolicy, NSMenu, NSRunningApplication,
 };
 use rune_objc::foundation::{NSNotification, NSObject};
 use rune_objc::{
@@ -39,7 +39,9 @@ use super::objc::{
 pub(crate) use super::send_event::override_send_event;
 use super::send_event::store_device_events_mode;
 use super::view::RuneView;
-use super::window_delegate::RuneWindowDelegate;
+use super::activation::{
+    LaunchActivationAction, activate_on_launch, decide_launch_activation, has_visible_window,
+};
 use super::{DEVICE_ID, MainThreadMarker};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents};
@@ -50,6 +52,7 @@ pub(crate) struct AppState {
     activation_policy: Option<NSApplicationActivationPolicy>,
     default_menu: bool,
     activate_ignoring_other_apps: bool,
+    pending_launch_activation: Cell<bool>,
     init_before_finish_launching: bool,
     init_dispatched: Cell<bool>,
     run_loop: RunLoop,
@@ -322,6 +325,7 @@ impl RuneApplicationDelegate {
             activation_policy,
             default_menu,
             activate_ignoring_other_apps,
+            pending_launch_activation: Cell::new(false),
             init_before_finish_launching,
             init_dispatched: Cell::new(false),
             run_loop: RunLoop::main(mtm),
@@ -394,19 +398,33 @@ impl RuneApplicationDelegate {
             }
         }
 
-        if self.ivars().activate_ignoring_other_apps {
-            window_activation_hack(&app);
-            app.activate();
-        }
-
         if !self.ivars().init_dispatched.get() {
             if self.ivars().default_menu {
                 initialize_default_menu(&app);
             }
             self.ivars().waker.borrow_mut().start();
             self.set_is_running(true);
+            self.ivars().init_dispatched.set(true);
             self.dispatch_init_events();
         }
+
+        let activate = self.ivars().activate_ignoring_other_apps;
+        let panicking = self.ivars().panic_info.is_panicking();
+        let exiting = self.ivars().exit.get();
+        let has_visible = activate && !panicking && !exiting && has_visible_window(&app);
+        match decide_launch_activation(activate, panicking, exiting, has_visible) {
+            LaunchActivationAction::Skip => {}
+            LaunchActivationAction::ActivateNow => activate_on_launch(&app),
+            LaunchActivationAction::DeferUntilWindow => {
+                self.ivars().pending_launch_activation.set(true);
+            }
+        }
+    }
+
+    pub(crate) fn take_pending_launch_activation(&self) -> bool {
+        self.ivars().pending_launch_activation.replace(false)
+            && !self.ivars().panic_info.is_panicking()
+            && !self.ivars().exit.get()
     }
 
     fn will_terminate(&self) {
@@ -753,46 +771,5 @@ pub(crate) fn device_events_allowed(policy: DeviceEvents, is_active: impl FnOnce
         DeviceEvents::Never => false,
         DeviceEvents::Always => true,
         DeviceEvents::WhenFocused => is_active(),
-    }
-}
-
-#[inline]
-pub(crate) fn should_activate_window_on_launch(
-    visible: bool,
-    already_key: bool,
-    can_become_key: bool,
-    wants_initial_activation: bool,
-) -> bool {
-    visible && !already_key && can_become_key && wants_initial_activation
-}
-
-fn window_activation_hack(app: &NSApplication) {
-    for obj in app.windows().to_vec() {
-        // SAFETY: Every element of `NSApplication.windows` is an `NSWindow`.
-        let window = unsafe { obj.cast::<NSWindow>() };
-        let visible = window.is_visible();
-        let already_key = visible && window.is_key_window();
-        let can_become_key = if visible && !already_key {
-            // SAFETY: `window` is a live `NSWindow`; `canBecomeKeyWindow` returns `BOOL`.
-            let ok: BOOL = unsafe { msg_send![&*window, canBecomeKeyWindow] };
-            from_objc_bool(ok)
-        } else {
-            false
-        };
-        if !can_become_key {
-            continue;
-        }
-        let wants_initial_activation = window.delegate().is_none_or(|delegate| {
-            RuneWindowDelegate::downcast_ref(&delegate)
-                .is_none_or(RuneWindowDelegate::wants_initial_activation)
-        });
-        if should_activate_window_on_launch(
-            visible,
-            already_key,
-            can_become_key,
-            wants_initial_activation,
-        ) {
-            window.make_key_and_order_front(None);
-        }
     }
 }

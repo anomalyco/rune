@@ -3,7 +3,8 @@
 use rune_objc::app_kit::{NSEventModifierFlags, NSEventPhase, NSWindowStyleMask};
 use rune_objc::{NSPoint, NSRect, NSSize};
 
-use super::app::{device_events_allowed, should_activate_window_on_launch};
+use super::activation::should_activate_window_on_launch;
+use super::app::device_events_allowed;
 use super::keyboard::{
     code_to_key, code_to_location, extra_function_key_to_code, modifiers_from_flags,
 };
@@ -310,6 +311,7 @@ fn device_events_and_activation_hack_gating() {
     assert!(!should_activate_window_on_launch(true, false, false, true));
     assert!(!should_activate_window_on_launch(true, false, true, false));
 }
+
 
 #[test]
 fn cleared_wake_deadline_wakes_immediately_for_pending_redraw() {
