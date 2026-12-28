@@ -716,3 +716,48 @@ fn empty_audio_eos_fails_only_for_unstarted_audio_only_clips_before_end() {
     // Video clips keep playing their pictures even if an audio track ends immediately.
     assert!(!empty_audio_eos(false, false, 0.0, 9.0));
 }
+
+#[test]
+fn next_loop_epoch_ignores_codec_padding_and_preserves_trailing_audio() {
+    // 3 s 30 fps clip with 48 kHz AAC-LC: 1024-sample priming + padded final frame yields
+    // 142 * 1024 / 48_000 = 3.029333... s. With a 2-frame B-frame composition offset, each pass
+    // spans 2/30 ..= 3 + 1/30; keeping epoch at k * 3.0 preserves exact 1/30 s seam cadence and
+    // prevents rem_euclid(duration) drift across repeated loops.
+    let duration = 3.0;
+    let aac_len = 142.0 * 1024.0 / 48_000.0;
+    let mut epoch = 0.0;
+    for pass in 1..=6 {
+        let audio_end = epoch + aac_len;
+        let last_pic = epoch + duration + FRAME;
+        let next = next_loop_epoch(epoch, duration, Some(audio_end));
+        assert_eq!(next, f64::from(pass) * duration);
+        let first_next_pic = next + 2.0 * FRAME;
+        assert!(((first_next_pic - last_pic) - FRAME).abs() < 1e-12);
+        assert!((first_next_pic.rem_euclid(duration) - 2.0 * FRAME).abs() < 1e-12);
+        // Zero-offset (no B-frames) seam also stays one frame wide.
+        let last_no_b = epoch + duration - FRAME;
+        assert!(((next - last_no_b) - FRAME).abs() < 1e-12);
+        assert_eq!(loop_audio_skip(next, Some(audio_end)), audio_end);
+        epoch = next;
+    }
+
+    // Larger lossy-codec priming/padding (e.g. 2112 + 1023 at 44.1 kHz, HE-AAC) and exact boundary.
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(3.0 + 3135.0 / 44_100.0)), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(3.128)), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(3.0 + LOOP_AUDIO_OVERRUN)), 3.0);
+
+    // Genuinely trailing audio beyond LOOP_AUDIO_OVERRUN still extends the loop epoch.
+    let past = 3.0 + LOOP_AUDIO_OVERRUN + 0.01;
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(past)), past);
+    assert_eq!(loop_audio_skip(past, Some(past)), past);
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(12.5)), 12.5);
+
+    // Shorter, missing, or non-finite audio_end stays anchored to epoch + duration.
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(8.0)), 10.0);
+    assert_eq!(loop_audio_skip(10.0, Some(8.0)), 10.0);
+    assert_eq!(loop_audio_skip(10.0, None), 10.0);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(next_loop_epoch(0.0, 10.0, Some(bad)), 10.0);
+        assert_eq!(loop_audio_skip(10.0, Some(bad)), 10.0);
+    }
+}
