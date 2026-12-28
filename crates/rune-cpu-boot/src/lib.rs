@@ -80,8 +80,11 @@ pub use pool::Pool;
 #[doc(hidden)]
 pub use scroll::{ScrollBlit, UploadPlan};
 pub use software_fx::{
-    LayerColorFilterDraw, LayerRenderEffectDraw, apply_color_filter_bgra,
-    apply_render_effect_bgra, blur_bgra_premul, rasterize_paint_shader_bgra,
+    CpuShaderEval, CpuShaderSite, InstanceBlendDraw, LayerClipMaskDraw, LayerColorFilterDraw,
+    LayerPaintShaderDraw, LayerRenderEffectDraw, PathFillRule, PathVerb, apply_color_filter_bgra,
+    apply_render_effect_bgra, blur_bgra_premul, rasterize_hairline_mask,
+    rasterize_paint_shader_bgra, rasterize_path_mask, skia_blend_bgra_u8, skia_blend_premul_f32,
+    skia_preserves_transparent_source,
 };
 pub(crate) use software_fx::{hash_spatial_nodes, shift_spatial_nodes_clips, spatial_node_at};
 #[cfg(feature = "test-hooks")]
@@ -463,7 +466,7 @@ impl<'a> Scene<'a> {
             root_index_offset: self.root_index_offset.saturating_add(index_offset),
             origin, in_layer: true, effects_unchanged: self.effects_unchanged,
             cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither,
-            spatial_nodes: self.spatial_nodes, sw_fx: self.sw_fx,
+            spatial_nodes: self.spatial_nodes, sw_fx: self.sw_fx.for_child_part(),
         }
     }
 
@@ -491,7 +494,8 @@ impl<'a> Scene<'a> {
     fn glyph_needs_gpu(&self, i: &Instance) -> bool {
         if i.radii[3] > 0.0 {
             return self.outlines.is_none()
-                || i.border[3] == rune_paint::shader_consts::OUTLINE_MODE_SLUG as f32;
+                || (!self.sw_fx.enabled
+                    && i.border[3] == rune_paint::shader_consts::OUTLINE_MODE_SLUG as f32);
         }
         let page = i.params[2];
         if !page.is_finite() || page < 0.0 {
@@ -507,9 +511,9 @@ impl<'a> Scene<'a> {
     fn hard_instance_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         self.instances.iter().enumerate().find_map(|(idx, i)| {
             let why = match i.kind() {
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx, i) => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx, i) => NeedsGpu::LayerMask,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM && !self.can_sw_layer_shader(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx) => NeedsGpu::LayerMask,
                 Some(Kind::Effect) if self.compositor && !self.cpu_effects => NeedsGpu::Effect,
                 Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
                 Some(_) => return None,
@@ -529,8 +533,8 @@ impl<'a> Scene<'a> {
     #[doc(hidden)]
     pub fn needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
-        if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
-        if !self.srgb_blend {
+        if self.smoothing == Some(FontSmoothing::Slug) && !self.sw_fx.enabled { return Some((NeedsGpu::SlugText, None)); }
+        if !self.srgb_blend && !self.sw_fx.enabled {
             return self
                 .hard_instance_needs_gpu_cause()
                 .or(Some((NeedsGpu::LinearBlend, None)));
@@ -540,17 +544,17 @@ impl<'a> Scene<'a> {
         self.instances.iter().enumerate().find_map(|(idx, i)| {
             let why = match i.kind() {
                 Some(Kind::Layer) if i.params[2] != 0.0 && !self.can_sw_layer_blur(i) => NeedsGpu::LayerBlur,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx, i) => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx, i) => NeedsGpu::LayerMask,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM => NeedsGpu::LayerMotionBlur,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
-                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM && !self.can_sw_layer_drop_shadow(idx, i) => NeedsGpu::LayerDropShadow,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM && !self.can_sw_layer_shader(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_RENDER_EFFECT_PARAM && !self.can_sw_layer_render_effect(idx) => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM && !self.can_sw_layer_mask(idx) => NeedsGpu::LayerMask,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM && !self.can_sw_layer_motion_blur(idx) => NeedsGpu::LayerMotionBlur,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM && !self.can_sw_layer_scroll_fade_blur(idx) => NeedsGpu::ScrollFadeBlur,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM && !self.can_sw_layer_drop_shadow(idx) => NeedsGpu::LayerDropShadow,
                 // A general affine, perspective, or non-quarter turn needs the GPU unless `software_effects` is on.
-                Some(Kind::Layer) if ((i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none())) && !self.can_sw_layer_transform(i)) || ((!i.layer_filter().is_linear() || i.layer_mips()) && (i.border[1] != 0.0 || i.params[3] == 1.0) && !(self.sw_fx.enabled && !i.layer_mips() && i.params[3] != 1.0)) || (i.layer_blend() == rune_core::Blend::PlusLighter && i.spatial_id() != 0 && { let off = self.spatial_node(i.spatial_id()).offset; off[0] != 0.0 || off[1] != 0.0 }) => NeedsGpu::TurnedLayer,
+                Some(Kind::Layer) if ((i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none())) && !self.can_sw_layer_transform(i)) || (!self.sw_fx.enabled && ((!i.layer_filter().is_linear() || i.layer_mips()) && (i.border[1] != 0.0 || i.params[3] == 1.0) || (i.layer_blend() == rune_core::Blend::PlusLighter && i.spatial_id() != 0 && { let off = self.spatial_node(i.spatial_id()).offset; off[0] != 0.0 || off[1] != 0.0 }))) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
                 Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
-                Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,
+                Some(Kind::BackdropBlur) if depth > 0 && !self.sw_fx.enabled => NeedsGpu::BackdropBlur,
                 Some(Kind::Effect) if self.compositor && !self.cpu_effects => NeedsGpu::Effect,
                 // Slug's rays (coverage 1), missing outline store, or absent/empty bitmap glyph pages.
                 Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
@@ -583,11 +587,11 @@ impl<'a> Scene<'a> {
     #[doc(hidden)]
     pub fn hard_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         if self.native_surfaces { return Some((NeedsGpu::NativeSurface, None)); }
-        if self.smoothing == Some(FontSmoothing::Slug) { return Some((NeedsGpu::SlugText, None)); }
+        if self.smoothing == Some(FontSmoothing::Slug) && !self.sw_fx.enabled { return Some((NeedsGpu::SlugText, None)); }
         if let Some(hard) = self.hard_instance_needs_gpu_cause() {
             return Some(hard);
         }
-        if !self.srgb_blend { return Some((NeedsGpu::LinearBlend, None)); }
+        if !self.srgb_blend && !self.sw_fx.enabled { return Some((NeedsGpu::LinearBlend, None)); }
         None
     }
 
@@ -598,7 +602,7 @@ impl<'a> Scene<'a> {
         if !self.degraded {
             return self.needs_gpu_cause();
         }
-        if self.smoothing == Some(FontSmoothing::Slug) {
+        if self.smoothing == Some(FontSmoothing::Slug) && !self.sw_fx.enabled {
             return Some((NeedsGpu::SlugText, None));
         }
         self.instances.iter().enumerate().find_map(|(idx, i)| match i.kind() {

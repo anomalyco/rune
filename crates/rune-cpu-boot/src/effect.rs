@@ -684,6 +684,9 @@ pub(super) fn prerender_one_effect_layer(
         .then(|| crate::shift_spatial_nodes_clips(scene.spatial_nodes, d));
     let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
     let mut part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
+    if l.additive && scene.sw_fx.enabled {
+        part.sw_fx.root_additive = true;
+    }
     if let Some(nodes) = shifted_spatial.as_deref() {
         part = part.spatial_nodes(nodes);
     }

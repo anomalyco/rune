@@ -362,6 +362,7 @@ impl Bins {
         scratch.first.clear();
         scratch.first.resize(tiles, 0);
         for &n_u32 in &scratch.full_tile {
+            if scene.sw_fx.root_additive || scene.instance_blend_at(n_u32).is_some() { continue; }
             let n = n_u32 as usize;
             let i = &scene.instances[n];
             if i.spatial_id() != 0 { continue; }
