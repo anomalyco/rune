@@ -91,7 +91,8 @@ impl Host {
     #[doc(hidden)] pub fn window_plan(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) -> WindowPlan {
         let size = self.args.size.unwrap_or(self.geometry.size);
         let launcher = self.launcher();
-        let visible = create_visible(launcher, self.started, self.options.visible);
+        let wanted_visible = create_visible(launcher, self.started, self.options.visible);
+        let visible = wanted_visible && !self.first_present.hold_on_create(wanted_visible, focus && !self.no_activate());
         let effective_theme = self.window_theme();
         #[allow(unused_mut)]
         let mut attrs = self.options.attributes_with_theme(

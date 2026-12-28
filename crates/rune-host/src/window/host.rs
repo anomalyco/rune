@@ -265,6 +265,8 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub in_sync_resize_draw: bool,
     /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
     #[doc(hidden)] pub frame_hold: super::state::FrameHoldState,
+    /// One-shot initial presentation hold (`WindowOptions::defer_first_present`).
+    #[doc(hidden)] pub first_present: super::state::FirstPresentHold,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     #[doc(hidden)] pub rest: Rest,
     /// Per-window idle-rest delay (`App::rest_after`, defaulting to `rest::REST_AFTER`).

@@ -334,6 +334,7 @@ impl Host {
     /// this is a startup `keep_running` / `windowless` host or a window that already showed.
     #[doc(hidden)] pub fn create(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) {
         let result = self.try_create_with_fallback(event_loop, token, focus);
+        if result.is_err() { self.first_present.create_failed(); }
         if let Err(ref error) = result && self.is_terminal_gpu_policy() {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, error.clone());
         }
@@ -428,6 +429,7 @@ impl Host {
     }
 
     fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
+        self.first_present.cancel();
         self.revoke_stall_present();
         if !already_hidden {
             self.record_live_window_state();

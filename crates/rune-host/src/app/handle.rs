@@ -54,6 +54,14 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn hide(&self) { self.shared.core.hide(); }
 
+    /// Release the initial presentation hold configured by
+    /// [`WindowOptions::defer_first_present`](crate::WindowOptions::defer_first_present),
+    /// revealing the main window and scheduling a redraw with the latest application state.
+    /// No-op when no hold is active, the window was already released or hidden, or on web, iOS,
+    /// and Android.
+    #[inline]
+    pub fn release_first_present(&self) { self.shared.core.release_first_present(); }
+
     /// Hide the entire application, matching Command-H (`[NSApp hide:nil]`) on macOS: orders out
     /// every window of the app, resigns active status, and shows the app again when its Dock icon
     /// is clicked or [`Self::unhide_app`] is called. Applied on the main thread after the current

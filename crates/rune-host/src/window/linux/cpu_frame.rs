@@ -112,6 +112,10 @@ pub const fn opens_on_cpu_with_pool(
 /// Whether `host` opens on the CPU renderer on Linux.
 #[doc(hidden)]
 pub fn opens_on_cpu(host: &Host) -> bool {
+    let mode = host.effective_cpu_first();
+    if host.first_present.bypasses_cpu_first(mode, true) {
+        return false;
+    }
     let pool_gpu = host
         .gpu_pool
         .borrow()
@@ -126,7 +130,7 @@ pub fn opens_on_cpu(host: &Host) -> bool {
         }
     });
     opens_on_cpu_with_pool(
-        host.effective_cpu_first(),
+        mode,
         crate::gpu::pick::env_policy(),
         host.wayland,
         host.options.transparent,

@@ -627,8 +627,12 @@ impl WebStart {
 /// `WindowSpec::cpu_first`).
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 #[doc(hidden)] pub fn opens_on_cpu(host: &crate::window::host::Host) -> bool {
+    let mode = host.effective_cpu_first();
+    if host.first_present.bypasses_cpu_first(mode, !cfg!(target_os = "windows") || cfg!(feature = "dx12-backend")) {
+        return false;
+    }
     let pool_gpu = host.gpu_pool.borrow().upgrade().filter(|gpu| !gpu.is_lost()).map(|gpu| gpu.adapter.get_info());
-    host.effective_cpu_first().opens_on_cpu_with_pool_info(
+    mode.opens_on_cpu_with_pool_info(
         crate::gpu::pick::env_policy(), host.options.transparent,
         host.gpu.is_some() || host.has_parked_gpu() || host.initial_gpu.is_some(), pool_gpu.as_ref(),
     )

@@ -595,6 +595,9 @@ impl Host {
             );
         }
         let idle_inhibit = crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title.as_ref());
+        let first_present = crate::window::state::FirstPresentHold::new(
+            options.is_first_present_deferred() && !(cfg!(target_os = "macos") && macos_window.launcher),
+        );
         Host {
             app_woken,
             chrome,
@@ -633,6 +636,7 @@ impl Host {
             pacing_config: PacingConfig { ambient_period, unfocused_period, focused: true },
             slot,
             life: Life::Unopened,
+            first_present,
             keeps_loop,
             geometry,
             geometry_watch: Default::default(),
