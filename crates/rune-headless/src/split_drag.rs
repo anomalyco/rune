@@ -8,7 +8,7 @@ mod ratio;
 mod transition;
 
 pub use key::{SplitKeyAxis, SplitKeyConfig, SplitKeyOutcome, step_key};
-pub use ratio::{clamp_ratio, clamp_value, ratio_bounds};
+pub use ratio::{clamp_ratio, clamp_value, ratio_bounds, snap_value};
 pub use transition::step;
 
 #[cfg(test)]
@@ -67,6 +67,11 @@ pub struct SplitDragConfig {
     pub epsilon: f32,
     /// When `true`, [`SplitDragEvent::Press`] ignores multi-click presses (`clicks > 1`).
     pub ignore_multi_click: bool,
+    /// Snap distance in value units around each detent (`0.0` disables snapping).
+    pub snap_threshold: f32,
+    /// Inline snap detent targets in value units (first `detent_len` entries are active).
+    detents: [f32; Self::MAX_DETENTS],
+    detent_len: u8,
 }
 
 impl Default for SplitDragConfig {
@@ -76,6 +81,9 @@ impl Default for SplitDragConfig {
 }
 
 impl SplitDragConfig {
+    /// Maximum number of snap detents stored inline without heap allocation.
+    pub const MAX_DETENTS: usize = 8;
+
     /// Default point-space configuration (`scale = 1.0`, `threshold = 0.0`, `Forward`).
     pub const fn new() -> Self {
         Self {
@@ -85,6 +93,9 @@ impl SplitDragConfig {
             bucket_step: None,
             epsilon: f32::EPSILON,
             ignore_multi_click: false,
+            snap_threshold: 0.0,
+            detents: [0.0; Self::MAX_DETENTS],
+            detent_len: 0,
         }
     }
     /// Alias for [`Self::new`] emphasizing point/pixel coordinates (`scale = 1.0`).
@@ -132,6 +143,36 @@ impl SplitDragConfig {
     pub const fn ignore_multi_click(mut self, ignore: bool) -> Self {
         self.ignore_multi_click = ignore;
         self
+    }
+    /// Sets [`Self::snap_threshold`] in value units (points when `scale == 1.0`, ratio units when
+    /// using [`Self::ratio`]). Non-finite or `<= 0.0` values disable snapping.
+    pub fn snap(mut self, threshold: f32) -> Self {
+        self.snap_threshold = nonneg(threshold);
+        self
+    }
+    /// Sets up to [`Self::MAX_DETENTS`] snap detent targets in value units. Non-finite values and
+    /// entries beyond [`Self::MAX_DETENTS`] are ignored.
+    pub fn detents(mut self, detents: impl AsRef<[f32]>) -> Self {
+        self.set_detents_inner(detents.as_ref());
+        self
+    }
+    /// Returns the configured finite snap detent targets.
+    pub fn snap_detents(&self) -> &[f32] {
+        &self.detents[..usize::from(self.detent_len)]
+    }
+    fn set_detents_inner(&mut self, detents: &[f32]) {
+        self.detents = [0.0; Self::MAX_DETENTS];
+        let mut len = 0;
+        for &d in detents {
+            if len == Self::MAX_DETENTS {
+                break;
+            }
+            if d.is_finite() {
+                self.detents[len] = d;
+                len += 1;
+            }
+        }
+        self.detent_len = len as u8;
     }
 }
 

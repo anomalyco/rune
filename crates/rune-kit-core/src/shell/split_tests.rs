@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use rune::runtime::ElementInfo;
-use rune::{Cx, Env, Runtime, Spring, TitlebarAction, col, el};
+use rune::{Cx, Env, Key, KeyEvent, Mods, Runtime, Spring, TitlebarAction, col, el};
 
 use super::super::pane::Peek;
 use super::{Direction, DragDirection, Page, PaneState, SidebarPeek, SidebarToggle, SplitView, Toolbar, grip_direction};
@@ -265,4 +265,161 @@ fn peek_and_dock_never_raise_and_mount_zones_inside_split() {
     rt.frame(0.0);
     assert_eq!(rt.state.sidebar.peek_phase(), Peek::Docked);
     assert_no_raise(&rt.elements(), "peek-docked", true);
+}
+
+#[test]
+fn pane_state_snap_detents_is_default_and_guards() {
+    fn assert_copy_eq<T: Copy + Clone + std::fmt::Debug + PartialEq>(_: T) {}
+
+    // Default behavior (no snap threshold) leaves nearby drags unsnapped.
+    let mut unsnapped = PaneState::new(255.0).range(180.0, 450.0);
+    assert!(unsnapped.is_default());
+    assert_eq!(unsnapped.snap_threshold(), 0.0);
+    unsnapped.drag_to(262.0);
+    assert_eq!(unsnapped.width(), 262.0);
+    assert!(!unsnapped.is_default());
+
+    // Snapping covers default + app-given detents, and detents widen with a later range().
+    let mut p = PaneState::new(255.0)
+        .snap(15.0)
+        .detents([340.0, 600.0, f32::NAN])
+        .range(180.0, 450.0);
+    assert_copy_eq(p);
+    assert_eq!(p.snap_detents(), &[340.0, 600.0]);
+    p.drag_to(262.0);
+    assert_eq!(p.width(), 255.0);
+    assert!(p.is_default());
+    p.drag_to(332.0);
+    assert_eq!(p.width(), 340.0);
+    assert!(!p.is_default());
+    // Default wins ties with an equidistant detent.
+    p.set_detents([275.0]);
+    p.drag_to(265.0);
+    assert_eq!(p.width(), 255.0);
+    assert!(p.is_default());
+    // Out-of-range detent activates once range() widens to include it.
+    let mut wide = PaneState::new(255.0).snap(15.0).detents([600.0]).range(180.0, 700.0);
+    wide.drag_to(590.0);
+    assert_eq!(wide.width(), 600.0);
+    // set_width never snaps; reset_width restores is_default().
+    wide.set_width(260.0);
+    assert_eq!(wide.width(), 260.0);
+    assert!(!wide.is_default());
+    wide.reset_width();
+    assert!(wide.is_default());
+
+    // A default near max can still be dragged free to max via the grip.
+    let mut near_max = PaneState::new(445.0).range(180.0, 450.0).snap(15.0);
+    near_max.press_grip([445.0, 100.0]);
+    assert!(!near_max.drag_grip([455.0, 100.0], 10.0, DragDirection::Forward));
+    assert_eq!(near_max.width(), 445.0);
+    assert!(near_max.drag_grip([470.0, 100.0], 25.0, DragDirection::Forward));
+    assert_eq!(near_max.width(), 450.0);
+    near_max.release_grip(false);
+
+    // Auto-collapse below half of min still wins over a wide snap threshold.
+    let mut tiny = PaneState::new(20.0).range(20.0, 200.0).snap(15.0);
+    tiny.drag_to(8.0);
+    assert!(!tiny.is_open());
+
+    // Non-finite / non-positive thresholds disable snapping; empty detents clears.
+    for bad in [0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        p.set_snap(bad);
+        assert_eq!(p.snap_threshold(), 0.0);
+    }
+    p.set_detents([]);
+    assert!(p.snap_detents().is_empty());
+}
+
+#[test]
+fn split_view_drag_snaps_to_default_and_arrow_steps_do_not() {
+    struct S {
+        sidebar: PaneState,
+        fine_step: Option<f32>,
+        changes: Vec<(f32, bool)>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> rune::El {
+        let k = Kit::neutral(true);
+        let mut split = SplitView::new(col().key("body").w_full().h_full())
+            .sidebar(&s.sidebar, |s: &mut S| &mut s.sidebar, col().key("side"))
+            .grip_tab_stop(true)
+            .on_sidebar_width_change(|st: &mut S, w| {
+                st.changes.push((w, st.sidebar.is_default()));
+            })
+            .reduced_motion(true);
+        if let Some(fine) = s.fine_step {
+            split = split.grip_step(fine, fine * 4.0);
+        }
+        split.build(&k)
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            sidebar: PaneState::new(255.0).range(180.0, 450.0).snap(15.0),
+            fine_step: None,
+            changes: Vec::new(),
+        },
+        view,
+        (900.0, 500.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+
+    // Drag to 262 (+7 pt, within 15 pt) stays snapped at 255 with is_default() true.
+    let (gx, gy) = rt.find("sidebar-grip").expect("sidebar-grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx + 7.0, gy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(gx + 7.0, gy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 255.0);
+    assert!(rt.state.sidebar.is_default());
+    assert!(rt.state.changes.is_empty());
+
+    // Drag to 280 (+25 pt, outside 15 pt) lands on 280 with is_default() false.
+    let (gx, gy) = rt.find("sidebar-grip").expect("sidebar-grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx + 25.0, gy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(gx + 25.0, gy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 280.0);
+    assert!(!rt.state.sidebar.is_default());
+    assert_eq!(rt.state.changes.last().copied(), Some((280.0, false)));
+
+    // Drag back to 262 (-18 pt from 280) snaps back to 255 and reports is_default() true.
+    let (gx, gy) = rt.find("sidebar-grip").expect("sidebar-grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx - 18.0, gy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(gx - 18.0, gy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar.width(), 255.0);
+    assert!(rt.state.sidebar.is_default());
+    assert_eq!(rt.state.changes.last().copied(), Some((255.0, true)));
+
+    // Keyboard arrow step from 255 does not snap back (default 8 pt -> 263, 10 pt -> 265).
+    rt.update(|_, tx| tx.focus("sidebar-grip", true));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.sidebar.width(), 263.0);
+    assert!(!rt.state.sidebar.is_default());
+    assert_eq!(rt.state.changes.last().copied(), Some((263.0, false)));
+
+    rt.update(|s, tx| {
+        s.sidebar.reset_width();
+        s.fine_step = Some(10.0);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.sidebar.width(), 265.0);
+    assert!(!rt.state.sidebar.is_default());
+    assert_eq!(rt.state.changes.last().copied(), Some((265.0, false)));
 }

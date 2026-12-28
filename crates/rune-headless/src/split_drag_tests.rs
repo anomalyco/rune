@@ -697,3 +697,78 @@ fn same_bits_distinguishes_signed_zero_and_reanchor_states() {
     mv(&mut a, 10.0, &cfg);
     assert!(!a.same_bits(c));
 }
+
+#[test]
+fn snap_detents_hold_within_threshold_and_release_past_it() {
+    fn assert_copy<T: Copy + Clone + core::fmt::Debug + PartialEq>(_: T) {}
+    let cfg = SplitDragConfig::points()
+        .snap(15.0)
+        .detents([255.0, 340.0]);
+    assert_copy(cfg);
+    assert_eq!(cfg.snap_detents(), &[255.0, 340.0]);
+
+    let mut s = SplitDragState::Idle;
+    dn(&mut s, 0.0, 255.0, 180.0, 450.0, &cfg);
+
+    // Within threshold (inclusive) stays snapped at 255 without emitting a value change.
+    let e = mv(&mut s, 7.0, &cfg);
+    assert!(e.became_dragging && e.live().is_none());
+    assert_eq!(s.current_value(), Some(255.0));
+    assert_eq!(mv(&mut s, 15.0, &cfg).live(), None);
+    assert_eq!(s.current_value(), Some(255.0));
+
+    // Moving past the threshold breaks free to the raw pointer-derived width.
+    assert_eq!(mv(&mut s, 25.0, &cfg).live(), Some(280.0));
+
+    // Moving back within threshold snaps back to 255 and holds until pulled past 15 again.
+    assert_eq!(mv(&mut s, 7.0, &cfg).live(), Some(255.0));
+    assert_eq!(mv(&mut s, 13.0, &cfg).live(), None);
+    assert_eq!(mv(&mut s, -15.0, &cfg).live(), None);
+    assert_eq!(mv(&mut s, -16.0, &cfg).live(), Some(239.0));
+
+    // Secondary detent snaps cleanly and commits the snapped value on release.
+    assert_eq!(mv(&mut s, 78.0, &cfg).live(), Some(340.0));
+    assert_eq!(rel(&mut s, &cfg), commit(340.0, true));
+
+    // Detent near max still allows pulling past the threshold to clamp at max.
+    let near_max = SplitDragConfig::points().snap(15.0).detents(&[445.0][..]);
+    dn(&mut s, 0.0, 445.0, 180.0, 450.0, &near_max);
+    assert_eq!(mv(&mut s, 10.0, &near_max).live(), None);
+    assert_eq!(mv(&mut s, 20.0, &near_max).live(), Some(450.0));
+    assert_eq!(rel(&mut s, &near_max), commit(450.0, true));
+}
+
+#[test]
+fn snap_detents_ratio_epsilon_ties_and_non_finite_guards() {
+    // Ratio mode uses value-unit threshold and detents.
+    let rcfg = SplitDragConfig::ratio(600.0).snap(0.05).detents([0.5]);
+    let mut s = SplitDragState::Idle;
+    dn(&mut s, 0.0, 0.3, 0.1, 0.9, &rcfg);
+    assert_eq!(mv(&mut s, 108.0, &rcfg).live(), Some(0.5)); // 0.3 + 0.18 = 0.48 -> 0.5
+    assert_eq!(rel(&mut s, &rcfg), commit(0.5, true));
+
+    // Exact detent landing emits even when within a coarse epsilon.
+    let ecfg = SplitDragConfig::points()
+        .epsilon(2.0)
+        .snap(5.0)
+        .detents([200.0]);
+    dn(&mut s, 0.0, 201.0, 100.0, 400.0, &ecfg);
+    assert_eq!(mv(&mut s, -0.5, &ecfg).live(), Some(200.0));
+
+    // Nearest wins; ties keep the earlier detent; out-of-range and non-finite entries are ignored.
+    assert_eq!(snap_value(210.0, &[200.0, 220.0], 15.0, 100.0, 400.0), 200.0);
+    assert_eq!(snap_value(211.0, &[200.0, 220.0], 15.0, 100.0, 400.0), 220.0);
+    assert_eq!(snap_value(395.0, &[405.0, f32::NAN, f32::INFINITY], 15.0, 100.0, 400.0), 395.0);
+    assert_eq!(snap_value(205.0, &[200.0], 0.0, 100.0, 400.0), 205.0);
+    assert_eq!(snap_value(205.0, &[200.0], -5.0, 100.0, 400.0), 205.0);
+    assert_eq!(snap_value(205.0, &[200.0], f32::NAN, 100.0, 400.0), 205.0);
+    assert_eq!(snap_value(205.0, &[200.0], f32::INFINITY, 100.0, 400.0), 205.0);
+    assert!(snap_value(f32::NAN, &[200.0], 15.0, 100.0, 400.0).is_nan());
+
+    // Non-finite detents are dropped, extra entries past MAX_DETENTS are truncated, and empty clears.
+    let many = [1.0, f32::NAN, 2.0, 3.0, 4.0, f32::INFINITY, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+    let capped = SplitDragConfig::points().snap(f32::NAN).detents(many);
+    assert_eq!(capped.snap_threshold, 0.0);
+    assert_eq!(capped.snap_detents(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    assert!(capped.detents([]).snap_detents().is_empty());
+}

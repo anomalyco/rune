@@ -471,6 +471,7 @@ pub use split_drag::clamp_ratio;
 pub use split_drag::clamp_value;
 pub use split_drag::is_primary_click;
 pub use split_drag::ratio_bounds;
+pub use split_drag::snap_value;
 pub use split_drag::step as step_split_drag;
 pub use split_drag::step_key as step_split_key;
 pub use swipe_row::DEFAULT_ACTION_WIDTH;
