@@ -119,7 +119,11 @@ impl PaintLeafTextInner for RuntimeCore {
             if spec.wrap && n.in_flow() && n.input.is_none() && raw_ins.map(f32::to_bits) == [0u32; 4] && cover.is_none()
                 && b.raw_size != [nw, nh]
                 && let Some(p) = n.parent()
-                && self.tree.node(p).vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
+                && self.tree.node(p).vis.clip.is_some()
+                && (self.scene.store().is_reflowing(node_id, prop::FRAME)
+                    || (n.in_row() == RowLayout::Horizontal
+                        && n.animated_changes()
+                        && self.scene.store().is_animating(node_id, prop::FRAME)))
                 && !self.motion.reflow_widths.contains_key(&node_id)
             {
                 // Parley aligned the lines at the target width. Translate

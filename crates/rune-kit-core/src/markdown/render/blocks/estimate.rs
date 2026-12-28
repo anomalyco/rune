@@ -502,6 +502,8 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
         style.table_head_pad.map(|p| p.map(f32_bits)),
         style.table_flush_left,
         style.table_full_width,
+        style.table_shrink,
+        style.table_bleed,
         f32_bits(style.table_min_column),
         style.table_body.is_some(),
         style.table_frame.map(|f| f32_bits(f.pad)),

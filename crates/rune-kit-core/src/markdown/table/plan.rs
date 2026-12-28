@@ -64,6 +64,7 @@ impl Markdown {
             rendered_keys(doc.0.len(), &keys).swap_remove(block_index)
         };
         let r = self.renderer(style, doc.1.clone(), doc.2.clone());
+        r.current_top_block.set(block_index);
         let geom = r.table_geometry(data, true);
         // As in render/blocks/stack.rs, a neutral block inherits the last
         // strong block, then the tentative direction or the document root.
@@ -254,7 +255,7 @@ impl TablePlan {
             frame = frame.max_w(pw.max(self.content_width()));
         }
         if g.center {
-            frame = super::controls::centre_nudged(frame, g.nudge);
+            frame = super::controls::centre_nudged(frame, g.nudge, g.dir.is_some());
         }
         let frame = bidi::directed(frame, p.direction);
         table_root_motion(frame, r.has_streaming_motion())
@@ -280,7 +281,7 @@ impl TablePlan {
             root = root.max_w(width);
         }
         if g.center {
-            root = super::controls::centre_nudged(root, g.nudge);
+            root = super::controls::centre_nudged(root, g.nudge, g.dir.is_some());
         }
         root = root.child(stack.w_full());
         if p.cfg.selectable && p.cfg.copy_source {
@@ -359,7 +360,7 @@ impl TablePlan {
         } else {
             0.0
         };
-        window::estimate_table_row_height(
+        window::estimate_table_row_height_padded(
             cells,
             widths,
             &g.cols.natural,
@@ -367,6 +368,7 @@ impl TablePlan {
             p.cfg.wrap_anywhere,
             !last,
             outer_bottom,
+            g.optimal.as_deref(),
         )
     }
 }

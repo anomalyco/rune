@@ -4,7 +4,7 @@ use super::*;
 
 mod batch;
 pub(in crate::markdown) use batch::CodeCellTplCache;
-use batch::RowReq;
+pub(super) use batch::RowReq;
 
 /// Estimated bytes of column widths kept beyond the tables on screen.
 const WIDTHS_BYTES: usize = 512 << 10;
@@ -104,9 +104,9 @@ pub(super) struct Columns {
 
 /// One row's unpadded `natural` and `fit` widths per column, cached so adding or editing a row
 /// measures only that row rather than every settled row in the table.
-struct RowWidths {
-    natural: Box<[f32]>,
-    fit: Box<[f32]>,
+pub(super) struct RowWidths {
+    pub(super) natural: Box<[f32]>,
+    pub(super) fit: Box<[f32]>,
 }
 
 /// Water-filling widths for [`TableShrink::WidestFirst`]: finds the common cap `t` so each column
@@ -189,7 +189,7 @@ pub(in crate::markdown) fn auto_layout(
             let k = (avail - narrowest) / (widest - narrowest);
             natural.iter().zip(fit).map(|(w, f)| f + (w - f).max(0.0) * k).collect()
         }
-        TableShrink::WidestFirst => widest_first_widths(natural, fit, avail),
+        TableShrink::WidestFirst | TableShrink::Optimal => widest_first_widths(natural, fit, avail),
     }
 }
 
@@ -203,7 +203,7 @@ struct PrefixWidths {
     fit: Box<[f32]>,
 }
 
-struct TableMetricCaches {
+pub(super) struct TableMetricCaches {
     widths: Budget<(u64, u64), Rc<Columns>>,
     row_widths: Budget<(u64, u64), Rc<RowWidths>>,
     prefix_widths: Budget<(u64, u64), PrefixWidths>,
@@ -231,7 +231,7 @@ impl TableMetricCaches {
     }
 }
 
-fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
+pub(super) fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
     rune::runtime_slot_with_trim(
         TableMetricCaches::new,
         Some(TableMetricCaches::rest),
@@ -595,11 +595,22 @@ pub(super) struct Geometry {
     pub(super) inset: f32,
     pub(super) fixed: Option<(Vec<f32>, bool)>,
     pub(super) dir: Option<rune::Direction>,
+    pub(super) optimal: Option<Box<optimal::OptimalGeom>>,
 }
 
 impl Geometry {
     pub(super) fn widths(&self) -> Option<&[f32]> {
         self.fixed.as_ref().map(|(w, _)| w.as_slice())
+    }
+
+    #[inline]
+    pub(super) fn row_digest(&self) -> u64 {
+        self.optimal.as_deref().map_or(0, |o| o.digest)
+    }
+
+    #[inline]
+    pub(super) fn live_cols(&self, r: &Renderer<'_>) -> bool {
+        r.has_streaming_motion() || self.optimal.as_deref().is_some_and(|o| o.settle_motion)
     }
 }
 
@@ -624,6 +635,27 @@ impl Renderer<'_> {
         // Sized exactly in the known text width, the rows scroll inside a frame that stays put,
         // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
         // inside it scrolls.
+        let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
+        if s.table_shrink == TableShrink::Optimal
+            && self.scroll_wide
+            && let Some(w) = s.text_width
+        {
+            let col_w = if top_level { w } else { s.nested_wide_column_width(w) };
+            let text = (col_w - self.flow.get().inset).max(0.0);
+            let out = self.solve_optimal(data, n, text, inset, top_level, center, dir);
+            return Geometry {
+                cols,
+                total,
+                center,
+                nudge: out.nudge,
+                ring,
+                fill,
+                inset,
+                fixed: Some((out.widths, out.over)),
+                dir,
+                optimal: Some(out.geom),
+            };
+        }
         let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
             let col_w = if top_level { w } else { s.nested_wide_column_width(w) };
             let text = (col_w - self.flow.get().inset).max(0.0);
@@ -641,18 +673,20 @@ impl Renderer<'_> {
             let card = widths.iter().sum::<f32>() + 2.0 * inset;
             (widths, over, text, card)
         });
-        let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
         let nudge = match (fixed.as_ref(), s.prose_width.filter(|_| center)) {
             (Some(&(_, _, text, card)), Some(pw)) => {
                 let hang = if s.table_hang_text { inset + self.pad_left(0, s.table_pad[0]) } else { 0.0 };
-                let off = start_at_measure(text, pw, card, hang);
+                let off = match s.table_bleed {
+                    TableBleed::Symmetric => start_at_measure(text, pw, card, hang),
+                    TableBleed::EndFirst => optimal::end_first_nudge(text, pw, card, hang, None),
+                };
                 if dir == Some(rune::Direction::Rtl) { -off } else { off }
             }
             _ => 0.0,
         };
         let fixed = fixed.map(|(widths, over, _, _)| (widths, over));
 
-        Geometry { cols, total, center, nudge, ring, fill, inset, fixed, dir }
+        Geometry { cols, total, center, nudge, ring, fill, inset, fixed, dir, optimal: None }
     }
 }
 

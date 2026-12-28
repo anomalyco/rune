@@ -49,14 +49,14 @@ impl CodeCellTplCache {
     }
 }
 
-pub(super) struct RowReq<'a> {
-    pub(super) rkey: (u64, u64),
-    pub(super) cells: &'a [Inline],
-    pub(super) maps: &'a [SpanMap],
-    pub(super) font: TextStyle,
-    pub(super) kind: InlineBlockKind,
-    pub(super) color: Color,
-    pub(super) store: bool,
+pub(in crate::markdown::table) struct RowReq<'a> {
+    pub(in crate::markdown::table) rkey: (u64, u64),
+    pub(in crate::markdown::table) cells: &'a [Inline],
+    pub(in crate::markdown::table) maps: &'a [SpanMap],
+    pub(in crate::markdown::table) font: TextStyle,
+    pub(in crate::markdown::table) kind: InlineBlockKind,
+    pub(in crate::markdown::table) color: Color,
+    pub(in crate::markdown::table) store: bool,
 }
 
 #[inline]
@@ -249,7 +249,7 @@ impl Renderer<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn measure_rows_batched(
+    pub(in crate::markdown::table) fn measure_rows_batched(
         &self,
         reqs: &[RowReq<'_>],
         n: usize,
