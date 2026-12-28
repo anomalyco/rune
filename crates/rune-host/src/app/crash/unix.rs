@@ -254,10 +254,9 @@ fn write_report_file(kind: CrashKind, fault_address: Option<u64>, pcs: &[usize])
         // SAFETY: `OBJC_NAME` / `OBJC_REASON` are written before publishing their lengths with
         // `Ordering::Release`.
         unsafe {
-            (
-                &(*OBJC_NAME.0.get())[..nlen],
-                &(*OBJC_REASON.0.get())[..rlen],
-            )
+            let name = &*OBJC_NAME.0.get();
+            let reason = &*OBJC_REASON.0.get();
+            (&name[..nlen], &reason[..rlen])
         }
     };
     #[cfg(not(target_os = "macos"))]

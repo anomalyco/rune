@@ -182,22 +182,23 @@ impl CrashReport {
     #[must_use]
     pub fn details(&self) -> String {
         let mut out = String::new();
-        drop(writeln!(
+        writeln!(
             out,
             "crash: {} (rune {}, {}/{})",
             self.kind, self.rune_version, self.os, self.arch
-        ));
+        )
+        .ok();
         if let Some(name) = &self.exception_name {
-            drop(writeln!(out, "exception: {name}"));
+            writeln!(out, "exception: {name}").ok();
         }
         if let Some(addr) = self.fault_address {
-            drop(writeln!(out, "fault: 0x{addr:x}"));
+            writeln!(out, "fault: 0x{addr:x}").ok();
         }
         if let Some(backend) = &self.backend {
-            drop(writeln!(out, "backend: {backend}"));
+            writeln!(out, "backend: {backend}").ok();
         }
         if let Some(stage) = self.frame_stage {
-            drop(writeln!(out, "stage: {}", stage.breadcrumb_name()));
+            writeln!(out, "stage: {}", stage.breadcrumb_name()).ok();
         }
         for (idx, frame) in self.frames.iter().enumerate() {
             let module = if frame.module.is_empty() {
@@ -207,10 +208,10 @@ impl CrashReport {
             };
             match &frame.build_id {
                 Some(id) => {
-                    drop(writeln!(out, "  #{idx:<2} {module} + 0x{:x} ({id})", frame.offset));
+                    writeln!(out, "  #{idx:<2} {module} + 0x{:x} ({id})", frame.offset).ok();
                 }
                 None => {
-                    drop(writeln!(out, "  #{idx:<2} {module} + 0x{:x}", frame.offset));
+                    writeln!(out, "  #{idx:<2} {module} + 0x{:x}", frame.offset).ok();
                 }
             }
         }

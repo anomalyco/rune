@@ -408,6 +408,7 @@ fn crash_subprocess_entry() {
         use std::os::windows::ffi::OsStrExt;
         use std::sync::atomic::AtomicPtr;
 
+        #[allow(clashing_extern_declarations)]
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn SetErrorMode(u_mode: u32) -> u32;

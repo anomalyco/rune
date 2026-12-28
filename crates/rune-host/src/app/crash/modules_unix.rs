@@ -14,7 +14,7 @@ use super::format::{ModuleEntry, basename};
 
 #[cfg(target_os = "macos")]
 pub(super) fn snapshot_modules() -> Vec<ModuleEntry> {
-    use std::ffi::{CStr, c_char};
+    use std::ffi::{CStr, c_char, c_void};
     use super::format::encode_hex;
 
     const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -61,7 +61,7 @@ pub(super) fn snapshot_modules() -> Vec<ModuleEntry> {
 
     unsafe extern "C" {
         fn _dyld_image_count() -> u32;
-        fn _dyld_get_image_header(image_index: u32) -> *const MachHeader64;
+        fn _dyld_get_image_header(image_index: u32) -> *const c_void;
         fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
         fn _dyld_get_image_name(image_index: u32) -> *const c_char;
     }
@@ -88,7 +88,7 @@ pub(super) fn snapshot_modules() -> Vec<ModuleEntry> {
 
     for i in 0..count {
         // SAFETY: `i < count`; dyld returns null if an image index became invalid.
-        let hdr_ptr = unsafe { _dyld_get_image_header(i) };
+        let hdr_ptr = unsafe { _dyld_get_image_header(i) }.cast::<MachHeader64>();
         if hdr_ptr.is_null() {
             continue;
         }
