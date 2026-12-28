@@ -497,3 +497,148 @@ fn commit_budget_emits_diagnostic_without_env_var() {
     let _disabled = app.commit_budget(Duration::ZERO);
     assert_eq!(rune_runtime::runtime::watchdog::commit_budget_ms(), None);
 }
+
+#[test]
+fn noop_on_key_up_warns_once_after_eight_unchanged_rebuilds() {
+    use crate::edit::{Key, KeyEvent, Mods};
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col()
+            .key("page")
+            .size(200.0, 200.0)
+            .on_key_up(|n: &mut u32, _, _| {
+                *n += 1;
+                true
+            })
+    }
+    let mut rt = runtime(0u32, view);
+    for _ in 0..7 {
+        rt.key_up(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    assert!(
+        take_log().into_iter().all(|l| !l.contains("nothing changed")),
+        "must not warn before 8 unchanged rebuilds"
+    );
+    for _ in 0..5 {
+        rt.key_up(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(
+        log[0].contains("`on_key_up`")
+            && log[0].contains("8 times in a row")
+            && log[0].contains("tx.live_only()"),
+        "{}",
+        log[0]
+    );
+}
+
+#[test]
+fn live_only_on_key_up_and_changing_on_key_stay_quiet() {
+    use crate::edit::{Key, KeyEvent, Mods};
+    take_log();
+    fn view(n: &u32, _: &mut Cx<u32>) -> El {
+        col()
+            .key("page")
+            .size(200.0, 200.0)
+            .child(crate::el::text(format!("{n}")).key("label"))
+            .on_key_up(|_: &mut u32, _, tx: &mut Tx| {
+                tx.live_only();
+                true
+            })
+    }
+    let mut rt = runtime(0u32, view);
+    rt.on_key = Some(|n, ev, _| {
+        if ev.key == Key::Right {
+            *n += 1;
+        }
+        true
+    });
+    for i in 0..12 {
+        rt.key_up(KeyEvent { key: Key::Up, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+        // Reset the `on_key` streak every 4th press with a visible change.
+        let key = if i % 4 == 3 { Key::Right } else { Key::Left };
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log, Vec::<String>::new());
+}
+
+#[test]
+fn noop_on_press_warns_once_and_respects_perf_warn_zero() {
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col().size(200.0, 200.0).child(
+            row()
+                .key("noop-btn")
+                .size(100.0, 40.0)
+                .fill(Color::WHITE)
+                .on_press(|n: &mut u32| *n += 1),
+        )
+    }
+    {
+        let _off = FakeEnabled::new(false);
+        let mut rt = runtime(0u32, view);
+        for _ in 0..10 {
+            rt.pointer_down(20.0, 20.0);
+            rt.pointer_up(20.0, 20.0);
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(take_log().into_iter().all(|l| !l.contains("nothing changed")));
+    }
+    let mut rt = runtime(0u32, view);
+    for _ in 0..10 {
+        rt.pointer_down(20.0, 20.0);
+        rt.pointer_up(20.0, 20.0);
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("`on_press` on ") && log[0].contains("noop-btn"), "{}", log[0]);
+}
+
+#[test]
+fn noop_on_focus_change_warns_once_without_blaming_on_key() {
+    use crate::edit::{Key, KeyEvent, Mods};
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col().size(200.0, 200.0).children((0..2).map(|k| {
+            row()
+                .key(format!("item-{k}"))
+                .size(100.0, 30.0)
+                .focusable(true)
+                .on_focus_change(|n: &mut u32, _, _| *n += 1)
+        }))
+    }
+    let mut rt = runtime(0u32, view);
+    for _ in 0..12 {
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("`on_focus_change`") && !log[0].contains("`on_key`"), "{}", log[0]);
+}
+
+#[test]
+fn noop_on_window_focus_warns_once() {
+    take_log();
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        col()
+            .key("root")
+            .size(200.0, 200.0)
+            .on_window_focus(|n: &mut u32, _, _| *n += 1)
+    }
+    let mut rt = runtime(0u32, view);
+    for i in 0..10 {
+        rt.window_focus(i % 2 == 0);
+        rt.frame(1.0 / 120.0);
+    }
+    let log: Vec<_> = take_log().into_iter().filter(|l| l.contains("nothing changed")).collect();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("`on_window_focus`"), "{}", log[0]);
+}

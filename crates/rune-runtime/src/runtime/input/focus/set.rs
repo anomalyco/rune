@@ -335,7 +335,7 @@ impl RuntimeCore {
     ) -> Option<(bool, bool, Tx)> {
         let new_path = self.kbd.focus.owned();
         let new_ref = new_path.as_deref();
-        let calls: Vec<(crate::el::WindowFocusFn, bool, bool)> = {
+        let calls: Vec<(crate::el::WindowFocusFn, bool, bool, bool, &str)> = {
             let old_view = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
             let old_nodes = old_view.as_ref();
             let find = |path: &str,
@@ -344,11 +344,7 @@ impl RuntimeCore {
              -> Option<(crate::el::WindowFocusFn, bool)> {
                 let handler = |n: &Node| {
                     let h = n.handlers.get()?;
-                    if within {
-                        h.on_focus_within_change.clone()
-                    } else {
-                        h.on_focus_change.clone()
-                    }
+                    if within { h.on_focus_within_change.clone() } else { h.on_focus_change.clone() }
                 };
                 self.tree
                     .find_path(path, |i| {
@@ -369,29 +365,17 @@ impl RuntimeCore {
             };
             let mut out = Vec::new();
             if let Some(old) = old_path {
-                if let Some((f, local)) = find(old, false, true) {
-                    out.push((f, false, local));
-                }
+                if let Some((f, local)) = find(old, false, true) { out.push((f, false, local, false, old)); }
                 for anc in ancestor_paths(old) {
-                    if new_ref.is_some_and(|n| path_holds(anc, n)) {
-                        break;
-                    }
-                    if let Some((f, local)) = find(anc, true, true) {
-                        out.push((f, false, local));
-                    }
+                    if new_ref.is_some_and(|n| path_holds(anc, n)) { break; }
+                    if let Some((f, local)) = find(anc, true, true) { out.push((f, false, local, true, anc)); }
                 }
             }
             if let Some(new) = new_ref {
-                if let Some((f, local)) = find(new, false, false) {
-                    out.push((f, true, local));
-                }
+                if let Some((f, local)) = find(new, false, false) { out.push((f, true, local, false, new)); }
                 for anc in ancestor_paths(new) {
-                    if old_path.is_some_and(|o| path_holds(anc, o)) {
-                        break;
-                    }
-                    if let Some((f, local)) = find(anc, true, false) {
-                        out.push((f, true, local));
-                    }
+                    if old_path.is_some_and(|o| path_holds(anc, o)) { break; }
+                    if let Some((f, local)) = find(anc, true, false) { out.push((f, true, local, true, anc)); }
                 }
             }
             out
@@ -402,20 +386,24 @@ impl RuntimeCore {
         let mut out = Tx::default();
         let mut dirty = false;
         let mut shared_dirty = false;
-        for (f, focused, node_local) in calls {
+        for (f, focused, node_local, within, path) in calls {
             let mut one = self.transaction(app);
             f(app.states(), focused, &mut one);
-            if node_local {
-                one.local_only = true;
-            }
+            if node_local { one.local_only = true; }
             if std::mem::take(&mut one.live_only) {
                 one.strip_live_only_motion();
             } else {
                 dirty = true;
-                if !one.local_only {
-                    shared_dirty = true;
-                }
+                if !one.local_only { shared_dirty = true; }
+                #[cfg(debug_assertions)]
+                self.commit.watch.meter.handler(
+                    if within { "on_focus_within_change" } else { "on_focus_change" },
+                    Some(path),
+                    None,
+                );
             }
+            #[cfg(not(debug_assertions))]
+            let _ = (within, path);
             merge(&mut out, one);
         }
         Some((dirty, shared_dirty, out))

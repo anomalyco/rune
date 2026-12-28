@@ -86,10 +86,10 @@ impl RuntimeCore {
             tx,
             Some(summary.node_lists.live.as_slice()),
         );
-        if !first
+        let same_scale_srgb = !first
             && self.commit.reuse.scale == self.env.scale
-            && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
-        {
+            && self.commit.reuse.srgb == Some(self.paint.srgb_blend());
+        if same_scale_srgb {
             keep_epoch::preserve_unchanged_epochs(
                 &mut self.tree,
                 &scratch.old_tree,
@@ -99,6 +99,18 @@ impl RuntimeCore {
                 &scratch.released_layouts,
                 &self.text,
             );
+        }
+        #[cfg(debug_assertions)]
+        if kind == relayout::CommitKind::Rebuild && self.commit.watch.meter.wants_noop_check() {
+            let unchanged = same_scale_srgb
+                && keep_epoch::rebuild_unchanged(
+                    &self.tree,
+                    &scratch.old_tree,
+                    &undo,
+                    &taffy,
+                    &delta,
+                );
+            self.commit.watch.meter.rebuild_done(unchanged);
         }
         if kind == relayout::CommitKind::Relayout {
             for s in 0..self.tree.slot_cap() {

@@ -61,6 +61,14 @@ impl tooling_hooks::CommitMeterBackend for super::perf_warn::CommitMeter {
         super::perf_warn::CommitMeter::read(self, key, at);
     }
 
+    fn wants_noop_check(&self) -> bool {
+        super::perf_warn::CommitMeter::wants_noop_check(self)
+    }
+
+    fn rebuild_done(&mut self, unchanged: bool) {
+        super::perf_warn::CommitMeter::rebuild_done(self, unchanged);
+    }
+
     fn frame_ends(&mut self, scrolling: bool, committed: bool, instant: Option<&str>) {
         super::perf_warn::CommitMeter::frame_ends(self, scrolling, committed, instant);
     }
