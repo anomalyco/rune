@@ -241,7 +241,7 @@ pub(crate) fn scan_opaque_summary(
 }
 
 #[inline]
-fn layer_has_effect_or_surface(renderer: &crate::Renderer, l: &Layer) -> bool {
+pub(super) fn layer_has_effect_or_surface(renderer: &crate::Renderer, l: &Layer) -> bool {
     let ef = renderer.effects.partition_point(|(at, _)| *at <= l.begin);
     if renderer.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
         return true;

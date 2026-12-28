@@ -19,6 +19,8 @@ pub struct ElementShaderRenderHooks {
         fn(&mut Renderer, &rune_gpu::Device, &rune_staging::Staging, usize, usize, [f32; 4]),
     pub encode_layer_shader:
         fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, &rune_gpu::TextureView),
+    pub can_draw_layer_shader_in_place: fn(&Cache, &Scratch, rune_gpu::TextureFormat) -> bool,
+    pub draw_layer_shader_in_place: fn(&Cache, &mut rune_gpu::RenderPass<'_>, &Scratch),
     pub cancel_worker_pending: fn(&mut CompileWorker),
     pub detach_shared_watchers: fn(&mut CompileWorker),
 }
@@ -43,6 +45,8 @@ fn register_element_shader_render_cold() {
             check_layer_shaders: Renderer::check_layer_shaders_impl,
             prepare_layer_shader: Renderer::prepare_layer_shader_impl,
             encode_layer_shader: Cache::encode,
+            can_draw_layer_shader_in_place: Cache::can_draw_in_place,
+            draw_layer_shader_in_place: Cache::draw_in_place,
             cancel_worker_pending: CompileWorker::cancel_pending_impl,
             detach_shared_watchers: CompileWorker::detach_shared_watchers_impl,
         })

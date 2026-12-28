@@ -13,6 +13,15 @@ pub use rune_paint::{
 /// per-renderer LRU caches.
 pub const MAX_SHADER_PIPELINES: usize = 64;
 
+/// Whether eligible full-window standalone `El::shader` layers may draw straight into the main
+/// frame pass instead of through two offscreen layer passes (phones and TVs, plus `test-hooks`).
+pub const IN_PLACE_ENABLED: bool = cfg!(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "tvos",
+    feature = "test-hooks",
+));
+
 /// Uniform buffer ABI for one auxiliary texture slot, matching `RuneShaderTex` in
 /// [`ELEMENT_SHADER_PRELUDE_WGSL`].
 #[repr(C)]
@@ -250,7 +259,9 @@ pub fn build_pipeline(
                     compilation_options: Default::default(),
                     targets: &[Some(rune_gpu::ColorTargetState {
                         format,
-                        blend: None,
+                        // Over a cleared transparent layer target this preserves premultiplied
+                        // output unchanged; drawn in place it matches the layer composite blend.
+                        blend: IN_PLACE_ENABLED.then(|| crate::blend_state(crate::Blend::SourceOver)),
                         write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                 }),

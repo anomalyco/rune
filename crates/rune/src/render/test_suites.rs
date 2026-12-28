@@ -160,6 +160,7 @@ mod element_shader_suite {
     use crate::render::*;
     use rune_render_core::element_shader::abi::{UniformBlock, build_base, build_pipeline};
     use rune_render_core::element_shader::*;
+    mod in_place_tests;
     mod prewarm_pending_tests;
     mod tests;
     mod textures_tests;
