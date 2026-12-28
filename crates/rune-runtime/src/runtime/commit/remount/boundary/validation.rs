@@ -593,7 +593,10 @@ fn child_definite_in_flex_parent(
     scroll_idx: usize,
     n: &Node,
 ) -> Result<(), RemountBoundaryBlocker> {
-    if n.scroll.is_some()
+    // A horizontal-only scroller (such as a chip row beside a virtual list or grid) keeps its own
+    // height and scroll range and cannot become an eager-scroll-cull viewport; `admit_pre_emit`
+    // still rejects any scroller on the ancestor chain between a remounted plan and `scroll_idx`.
+    if (n.scroll.is_some() && n.scroll_axes != crate::el::ScrollAxes::X)
         || n.input.is_some()
         || n.ime_cursor()
         || n.is_secure()

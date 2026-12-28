@@ -870,3 +870,110 @@ fn contained_pin_inside_unclipped_relative_row_admits_bounded_remount_and_escapi
         "Position::Absolute escaping above static scrollport must still be rejected"
     );
 }
+
+#[test]
+fn interior_scroll_x_admits_bounded_remount_while_y_and_xy_stay_blocked() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let chips = row()
+            .key("chips")
+            .w_full()
+            .h(36.0)
+            .scroll_x()
+            .children((0..12).map(|i| {
+                el().key(format!("chip-{i}"))
+                    .size(80.0, 28.0)
+                    .child(text(format!("Chip {i}")).font(TextStyle::new(12.0, 400.0)))
+            }));
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("row-{i}")),
+                |_: &(), i| {
+                    let mut r = row()
+                        .w_full()
+                        .h(if i % 2 == 0 { 28.0 } else { 40.0 })
+                        .child(text(format!("Item {i}")).font(TextStyle::new(13.0, 400.0)));
+                    if i == 25 {
+                        r = r.child(row().key("row-strip").size(120.0, 24.0).scroll_x().children(
+                            (0..4).map(|j| el().key(format!("pill-{j}")).size(60.0, 20.0)),
+                        ));
+                    }
+                    r
+                },
+            );
+        col().size(400.0, 300.0).child(
+            col()
+                .key("vp")
+                .size(400.0, 300.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .children([chips, list]),
+        )
+    }
+
+    let mut rt_cand = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    // Scroll the sibling horizontal chip row first so it carries a non-zero horizontal offset.
+    for _ in 0..6 {
+        rt_cand.wheel_xy(200.0, 18.0, -80.0, 0.0);
+        rt_ref.wheel_xy(200.0, 18.0, -80.0, 0.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+    }
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+    assert_bit_exact_parity(&rt_cand, &rt_ref, (400.0, 300.0), 1.0, "after chips scroll_x");
+
+    rt_cand.stats.bounded_remounts = 0;
+    rt_cand.stats.remount_cross_boundary_reasons.interior_hazard = 0;
+    let blocked_before = rt_cand.stats.remount_boundary_blocked_total();
+    for step in 0..20 {
+        rt_cand.wheel(200.0, 180.0, -110.0);
+        rt_ref.wheel(200.0, 180.0, -110.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(&rt_cand, &rt_ref, (400.0, 300.0), 1.0, &format!("scroll_x step {step}"));
+    }
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "sibling/row scroll_x must admit bounded remount: {:?}",
+            rt_cand.stats
+        );
+        assert_eq!(rt_cand.stats.remount_cross_boundary_reasons.interior_hazard, 0);
+        assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), blocked_before);
+    }
+
+    fn axes_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col()
+                .key("vp")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .children([
+                    row().key("sx").size(100.0, 20.0).scroll_x(),
+                    col().key("sy").size(100.0, 20.0).scroll(ScrollSpec { stick_bottom: false }),
+                    col().key("sxy").size(100.0, 20.0).scroll_xy(),
+                ]),
+        )
+    }
+    let mut rt_axes = Runtime::new((), axes_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_axes.frame(0.0);
+    let core = rt_axes.core();
+    let slot = |k| core.tree.find_slot(|n| n.key.as_deref() == Some(k)).expect(k);
+    let vp = slot("vp");
+    let check = |k| super::validate_interior_node(&core.commit.layout, &core.tree, vp, core.tree.node(slot(k)));
+    let blocked = Err(super::RemountBoundaryBlocker::CrossBoundary(
+        super::CrossBoundarySubreason::InteriorHazard,
+    ));
+    assert_eq!(check("sx"), Ok(()));
+    assert_eq!(check("sy"), blocked);
+    assert_eq!(check("sxy"), blocked);
+}
