@@ -1,0 +1,1 @@
+- Fix a debug-build panic in `rune-layout` when unhiding a previously hidden element in a commit that gets aborted and retried, such as mounting a new `virtual_rows` list whose first measure pass re-runs (#12974).

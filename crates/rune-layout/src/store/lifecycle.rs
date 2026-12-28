@@ -635,6 +635,7 @@ impl LayoutStore {
             let idx = u.slot as usize;
             if idx < saved_meta_len {
                 self.meta[idx] = u.meta;
+                self.meta[idx].clear_hidden_cleared(); // keep synced if count hit 0
                 self.leaf_hashes[idx] = u.leaf_hash;
                 self.born_commit[idx] = u.born_commit;
                 dirty_slots.push(u.slot);
