@@ -21,7 +21,8 @@ use crate::zlib::{
 };
 
 use super::{
-    BitReader, DIST_ROOT_BITS, FAST_OUT_MARGIN, InflateLimits, LITLEN_ROOT_BITS, decompress_raw,
+    BitReader, DIST_ROOT_BITS, FAST_IN_MARGIN, FAST_OUT_MARGIN, InflateLimits, LITLEN_ROOT_BITS,
+    decompress_raw,
     inflate_huffman, inflate_huffman_fast, inflate_raw_stream, inflate_raw_stream_with_limits,
 };
 
@@ -419,7 +420,9 @@ fn inflate_fast_path_subtable_redirects_and_reentry() {
     }
     bp12.push(u32::from(lc12[usize::from(END_OF_BLOCK)]), 12);
     let raw12 = bp12.finish();
-    let stream12 = padded(&raw12, 16);
+    // Stop early via a tight `fast_in_end` to verify the zero-masked handoff invariant, then
+    // finish the 12-bit subtable stream via `inflate_huffman`.
+    let stream12 = padded(&raw12, 24);
     let mut bits12 = BitReader::new(&stream12, 0);
     let mut out12 = Vec::with_capacity(4096);
     let no_dist = HuffmanView {
@@ -433,7 +436,7 @@ fn inflate_fast_path_subtable_redirects_and_reentry() {
         &mut out12,
         0,
         32_768,
-        stream12.len() - 8,
+        0,
         4096 - FAST_OUT_MARGIN,
     )
     .unwrap();
@@ -540,7 +543,7 @@ fn inflate_fast_path_eob_alignment_and_zlib_trailing_checksum() {
         }
         bp.push_fixed_eob();
         let raw = bp.finish();
-        let stream = padded(&raw, 16);
+        let stream = padded(&raw, 24);
         let mut bits = BitReader::new(&stream, 0);
         assert_eq!(bits.read_bits(3).unwrap(), 0b011);
         let mut out = Vec::with_capacity(1024);
@@ -551,7 +554,7 @@ fn inflate_fast_path_eob_alignment_and_zlib_trailing_checksum() {
             &mut out,
             0,
             32_768,
-            stream.len() - 8,
+            stream.len() - FAST_IN_MARGIN,
             1024 - FAST_OUT_MARGIN,
         )
         .unwrap();
@@ -659,7 +662,7 @@ fn inflate_fast_path_limits_growth_and_truncations() {
     ));
 
     // `max_output_bytes` right at `FAST_OUT_MARGIN` boundaries with large backing capacity.
-    for cap in [259usize, 260, 261] {
+    for cap in [259usize, 260, 261, FAST_OUT_MARGIN - 1, FAST_OUT_MARGIN, FAST_OUT_MARGIN + 1] {
         let payload = prng_bytes(cap, 0x3333 + cap as u64);
         let raw = compress_raw(&payload, 6);
         let mut dst = Vec::with_capacity(4096);
@@ -789,4 +792,117 @@ fn decompress_zlib_with_retired_pipelines_safely_and_verifies_checksum() {
             Err(DeflateError::ChecksumMismatch)
         );
     }
+}
+
+#[test]
+fn inflate_fast_multilit_and_wildcard_match_distances() {
+    // Skewed literal lengths (1, 2, 3, 4, 5, 11, 12 bits) exercise 1-, 2-, and 3-literal packed
+    // `fast_lit` entries interleaved with inline subtable literals and EOB.
+    let mut ll = [0u8; MAX_LITLEN_SYMS];
+    for i in 0..11 {
+        ll[usize::from(b'a') + i] = (i + 1) as u8;
+    }
+    ll[usize::from(b'z')] = 12;
+    ll[usize::from(END_OF_BLOCK)] = 12;
+    let mut lt = HuffmanTable::default();
+    lt.build(&ll, MAX_BITS, LITLEN_ROOT_BITS, TableKind::LitLen).unwrap();
+    let mut lc = [0u16; MAX_LITLEN_SYMS];
+    build_enc_codes(&ll, MAX_BITS, &mut lc);
+
+    let mut expected = Vec::new();
+    for i in 0..600usize {
+        let ch = match i % 13 {
+            0..=4 => b'a',
+            5..=7 => b'b',
+            8..=9 => b'c',
+            10 => b'e',
+            11 => b'k', // 11-bit subtable literal
+            _ => b'z',  // 12-bit subtable literal
+        };
+        expected.push(ch);
+    }
+    let mut bp = BitPacker::new();
+    for &ch in &expected {
+        bp.push(u32::from(lc[usize::from(ch)]), u32::from(ll[usize::from(ch)]));
+    }
+    bp.push(u32::from(lc[usize::from(END_OF_BLOCK)]), 12);
+    let raw = bp.finish();
+    let stream = padded(&raw, 24);
+    let no_dist = HuffmanView { entries: &[], table_bits: 0 };
+    let mut bits = BitReader::new(&stream, 0);
+    let mut out = Vec::with_capacity(4096);
+    assert!(
+        inflate_huffman_fast(
+            &mut bits,
+            lt.as_view(),
+            no_dist,
+            &mut out,
+            0,
+            32_768,
+            stream.len() - FAST_IN_MARGIN,
+            4096 - FAST_OUT_MARGIN,
+        )
+        .unwrap()
+    );
+    assert!(bits.len < 64 && (bits.buf >> bits.len) == 0);
+    bits.align_byte();
+    assert_eq!(out, expected);
+    assert_eq!(bits.pos, raw.len());
+
+    // Exercise every `copy_match_fast` distance branch (1, 2..=3, 4, 5..=7, 8..=15, 16, 17, 64, 80)
+    // across short, medium, and max (258) match lengths, both overlapping and non-overlapping.
+    let mut mbp = BitPacker::new();
+    mbp.push(1, 1);
+    mbp.push(1, 2);
+    let mut mexp = Vec::new();
+    // Emit > 256 literals first so `inflate_huffman_inner` promotes into the slice fast path.
+    for i in 0..300usize {
+        let b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        mbp.push_fixed_lit(b);
+        mexp.push(b);
+    }
+    for &dist in &[1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 64, 80] {
+        for &len in &[3usize, 4, 8, 15, 16, 17, 33, 64, 65, 258] {
+            mbp.push_fixed_match(len, dist);
+            let start = mexp.len() - dist;
+            for i in 0..len {
+                let b = mexp[start + i];
+                mexp.push(b);
+            }
+        }
+    }
+    mbp.push_fixed_eob();
+    let mraw = mbp.finish();
+    let mut mout = Vec::with_capacity(mexp.len() + 1024);
+    assert_eq!(inflate_raw_stream(&mraw, 0, &mut mout, mexp.len() + 1024), Ok(mraw.len()));
+    assert_eq!(mout, mexp);
+
+    // Invalid distance inside the fast loop must truncate away the pre-sized zero tail and keep
+    // only the exact bytes emitted before the failing token.
+    let mut ebp = BitPacker::new();
+    ebp.push(1, 1);
+    ebp.push(1, 2);
+    for &b in b"hello" {
+        ebp.push_fixed_lit(b);
+    }
+    ebp.push_fixed_match(4, 100);
+    ebp.push_fixed_eob();
+    let eraw = padded(&ebp.finish(), 24);
+    let mut ebits = BitReader::new(&eraw, 0);
+    assert_eq!(ebits.read_bits(3).unwrap(), 0b011);
+    let mut eout = Vec::with_capacity(4096);
+    assert_eq!(
+        inflate_huffman_fast(
+            &mut ebits,
+            FIXED_LITLEN_VIEW,
+            FIXED_DIST_VIEW,
+            &mut eout,
+            0,
+            32_768,
+            eraw.len() - FAST_IN_MARGIN,
+            4096 - FAST_OUT_MARGIN,
+        ),
+        Err(DeflateError::InvalidDistance)
+    );
+    assert_eq!(eout, b"hello");
 }
