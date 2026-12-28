@@ -193,6 +193,8 @@ pub(super) struct Objects {
     pub(super) item: Retained<AVPlayerItem>,
     /// None for audio.
     pub(super) output: Option<Retained<AVPlayerItemVideoOutput>>,
+    /// Whether attached video outputs request `32BGRA` to preserve a track's alpha channel.
+    pub(super) has_alpha: bool,
     /// Gapless native looper when `set_looping(true)` is active (or draining after disable).
     pub(super) looper: Option<LooperState>,
     /// `NSNotificationCenter` token for `AVPlayerItemDidPlayToEndTimeNotification`, removed on drop.

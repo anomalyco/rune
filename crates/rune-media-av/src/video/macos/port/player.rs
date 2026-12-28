@@ -27,7 +27,7 @@ pub(super) fn create_player(
     // The item retains the asset, but the loader it resolves through holds its delegate weakly.
     let stream = asset.take_handle();
     let output = (kind == Kind::Video).then(|| {
-        let output = make_video_output(true);
+        let output = make_video_output(true, false);
         item.add_output(&output);
         output
     });
@@ -59,6 +59,7 @@ pub(super) fn create_player(
             queue,
             item,
             output,
+            has_alpha: false,
             looper: None,
             end_observer,
             ended,

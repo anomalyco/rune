@@ -13,16 +13,31 @@ use rune_objc::av_foundation::{
 use rune_objc::cf::{CFBoolean, CFDictionary, CFNumber};
 use rune_objc::core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use rune_objc::foundation::NSDictionary;
 use std::sync::atomic::Ordering;
 
-/// Allocates an IOSurface-backed, Metal-compatible NV12 `AVPlayerItemVideoOutput`.
-pub(super) fn make_video_output(suppress_rendering: bool) -> Retained<AVPlayerItemVideoOutput> {
+/// Selects the `AVPlayerItemVideoOutput` pixel format: `32BGRA` when the video track carries an
+/// alpha channel (such as HEVC-with-Alpha `.mov`), otherwise the fast opaque NV12 format.
+pub(in super::super) fn output_pixel_format(has_alpha: bool) -> u32 {
+    if has_alpha {
+        kCVPixelFormatType_32BGRA
+    } else {
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+}
+
+/// Allocates an IOSurface-backed, Metal-compatible `AVPlayerItemVideoOutput` (`32BGRA` for alpha
+/// tracks, NV12 for opaque tracks).
+pub(super) fn make_video_output(
+    suppress_rendering: bool,
+    has_alpha: bool,
+) -> Retained<AVPlayerItemVideoOutput> {
     // SAFETY: empty key/value slices contain no invalid CoreFoundation pointers.
     let empty = unsafe { CFDictionary::from_pairs(&[], &[]) };
-    let format = CFNumber::from_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
+    let format = CFNumber::from_i32(output_pixel_format(has_alpha) as i32);
     let metal = CFBoolean::from_bool(true);
     // SAFETY: the three `kCVPixelBuffer*` keys are immutable static `CFStringRef` constants and
     // values are live CF objects.
@@ -43,6 +58,31 @@ pub(super) fn make_video_output(suppress_rendering: bool) -> Retained<AVPlayerIt
     let output = unsafe { AVPlayerItemVideoOutput::with_pixel_buffer_attributes(Some(attributes)) };
     output.set_suppresses_player_rendering(suppress_rendering);
     output
+}
+
+/// Switches attached `AVPlayerItemVideoOutput` instances between NV12 and `32BGRA` once the ready
+/// asset's alpha characteristic is known. No-op when `objects.has_alpha` already matches (so
+/// opaque videos keep their initial NV12 output untouched). Main thread only.
+pub(super) fn set_output_alpha(objects: &mut Objects, has_alpha: bool) {
+    if objects.has_alpha == has_alpha {
+        return;
+    }
+    objects.has_alpha = has_alpha;
+    let suppress = objects.pip.is_none();
+    if let Some(old) = objects.output.take() {
+        objects.item.remove_output(&old);
+        let next = make_video_output(suppress, has_alpha);
+        objects.item.add_output(&next);
+        objects.output = Some(next);
+    }
+    if let Some(state) = objects.looper.as_mut() {
+        for (replica, out) in &mut state.outputs {
+            replica.remove_output(out);
+            let next = make_video_output(suppress, has_alpha);
+            replica.add_output(&next);
+            *out = next;
+        }
+    }
 }
 
 /// Returns the currently playing `AVPlayerItem` (the active looper replica when a looper is
@@ -86,6 +126,7 @@ fn sync_outputs(objects: &mut Objects, is_video: bool) {
         return;
     }
     let suppress = objects.pip.is_none();
+    let has_alpha = objects.has_alpha;
     let Some(state) = objects.looper.as_mut() else { return };
     let Some(items) = state.looper.looping_player_items() else { return };
     let count = items.count();
@@ -98,7 +139,7 @@ fn sync_outputs(objects: &mut Objects, is_video: bool) {
             .iter()
             .any(|(existing, _)| std::ptr::eq(existing.as_ptr(), replica.as_ptr()));
         if !known {
-            let out = make_video_output(suppress);
+            let out = make_video_output(suppress, has_alpha);
             replica.add_output(&out);
             state.outputs.push((replica, out));
         }

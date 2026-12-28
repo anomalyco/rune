@@ -79,7 +79,7 @@ impl TrackedSurfaceDraw {
             Format::P010Full => 5,
             Format::Rgbx => 6,
             Format::Bgrx => 7,
-        };
+        } | (u8::from(f.premultiplied_alpha) << 7);
         Self {
             key,
             draw_index,

@@ -393,6 +393,8 @@ pub struct Frame {
     pub format: Format,
     pub color: ColorInfo,
     pub(crate) hdr_peak_nits: Option<f32>,
+    /// True when RGB channels are already premultiplied by alpha in their encoded transfer space.
+    pub(crate) premultiplied_alpha: bool,
     pub orient: Orient,
     pub(crate) meta: crate::frame::FrameMeta,
     pub(crate) release: Option<Arc<release::ReleaseGuard>>,
@@ -601,6 +603,19 @@ impl Frame {
     pub fn bytes(&self) -> Option<&ByteFrame> {
         #[allow(irrefutable_let_patterns)]
         if let Source::Bytes(bytes) = &self.source { Some(bytes) } else { None }
+    }
+
+    /// Returns the CoreVideo pixel buffer when this frame wraps [`Source::PixelBuffer`].
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[doc(hidden)]
+    pub fn pixel_buffer(&self) -> Option<&macos::PixelBuffer> {
+        if let Source::PixelBuffer(buffer) = &self.source { Some(buffer) } else { None }
+    }
+
+    /// Returns whether this frame's RGB channels are premultiplied by alpha.
+    #[doc(hidden)]
+    pub fn is_premultiplied_alpha(&self) -> bool {
+        self.premultiplied_alpha
     }
 }
 

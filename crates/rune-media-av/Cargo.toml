@@ -102,6 +102,11 @@ libc = { workspace = true, features = ["std"] }
 rune-dbus = { workspace = true }
 
 [[test]]
+name = "hevc_alpha_macos"
+harness = false
+required-features = ["macos-media"]
+
+[[test]]
 name = "media_stream_macos"
 harness = false
 required-features = ["macos-media"]

@@ -231,6 +231,7 @@ unsafe extern "C" {
     pub static AVMediaTypeTimecode: *const AnyObject;
     pub static AVMediaTypeMetadata: *const AnyObject;
     pub static AVMediaTypeMuxed: *const AnyObject;
+    pub static AVMediaCharacteristicContainsAlphaChannel: *const AnyObject;
 
     pub static AVURLAssetPreferPreciseDurationAndTimingKey: *const AnyObject;
     pub static AVURLAssetReferenceRestrictionsKey: *const AnyObject;

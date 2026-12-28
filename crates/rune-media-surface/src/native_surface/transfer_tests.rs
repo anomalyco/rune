@@ -555,3 +555,129 @@ fn display_p3_renders_unclamped_on_rgba16float_and_clamps_on_srgb_blend_on(gpu: 
         }
     }
 }
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal-backend"))]
+#[test]
+#[allow(unsafe_code)]
+fn premultiplied_alpha_pixel_buffer_blends_without_dark_fringe() {
+    use rune_objc::core_video::{
+        CVAttachmentMode, kCVImageBufferAlphaChannelMode_PremultipliedAlpha,
+        kCVImageBufferAlphaChannelMode_StraightAlpha, kCVImageBufferAlphaChannelModeKey,
+    };
+
+    let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    let mut lin_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    let mut srgb_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+
+    let backdrop = NativeSurface::new();
+    backdrop
+        .push_bytes(
+            ByteFrame {
+                width: 8,
+                height: 8,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [[255u8, 255, 255, 255].repeat(64), Vec::new()],
+            },
+            1,
+        )
+        .unwrap();
+
+    let fg = NativeSurface::new();
+    let mut id = 1u64;
+    for transfer in [Transfer::Srgb, Transfer::Bt709] {
+        let color = ColorInfo { matrix: Matrix::Bt709, transfer, gamut: ColorGamut::Srgb };
+
+        // Premultiplied 50% white (128, 128, 128, 128), as emitted by default HEVC-with-Alpha.
+        let pb = macos::PixelBuffer::from_bytes(&ByteFrame {
+            width: 8,
+            height: 8,
+            format: Format::Bgra,
+            color,
+            planes: [[128u8, 128, 128, 128].repeat(64), Vec::new()],
+        })
+        .unwrap();
+        assert!(!pb.is_premultiplied_alpha(), "untagged BGRA defaults to straight alpha");
+        // SAFETY: `pb` is uniquely owned before pushing; CoreVideo key/value are static CFStrings.
+        unsafe {
+            pb.cv_pixel_buffer().set_attachment(
+                kCVImageBufferAlphaChannelModeKey,
+                kCVImageBufferAlphaChannelMode_PremultipliedAlpha.cast(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+        }
+        assert!(pb.is_premultiplied_alpha());
+        id += 1;
+        fg.push(pb, id).unwrap();
+        assert!(fg.latest().unwrap().is_premultiplied_alpha());
+
+        // Over transparent clear: premultiplied RGB must stay ~0.5 (not double-multiplied to 0.25/0.13).
+        let solo = [draw(&fg, [0.0, 0.0, 8.0, 8.0])];
+        let lin_solo = pixel(&render_into(&gpu, &mut lin_renderer, &solo, (8, 8), rune_gpu::TextureFormat::Rgba8UnormSrgb), 8, 4, 4);
+        let srgb_solo = pixel(&render_into(&gpu, &mut srgb_renderer, &solo, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+        let want_lin = srgb_u8(128.0 / 255.0);
+        for c in 0..3 {
+            assert!(lin_solo[c].abs_diff(want_lin) <= 2, "premul solo linear {transfer:?}: got {lin_solo:?}, want {want_lin}");
+            assert!(srgb_solo[c].abs_diff(128) <= 2, "premul solo srgb {transfer:?}: got {srgb_solo:?}, want 128");
+        }
+        assert_eq!(lin_solo[3], 128);
+        assert_eq!(srgb_solo[3], 128);
+
+        // Over an opaque white backdrop: 50% white stays pure white (no dark fringe).
+        let over_white = [draw(&backdrop, [0.0, 0.0, 8.0, 8.0]), draw(&fg, [0.0, 0.0, 8.0, 8.0])];
+        let lin_over = pixel(&render_into(&gpu, &mut lin_renderer, &over_white, (8, 8), rune_gpu::TextureFormat::Rgba8UnormSrgb), 8, 4, 4);
+        let srgb_over = pixel(&render_into(&gpu, &mut srgb_renderer, &over_white, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+        for c in 0..3 {
+            assert!(lin_over[c] >= 253, "premul over white linear {transfer:?}: got {lin_over:?}");
+            assert!(srgb_over[c] >= 253, "premul over white srgb {transfer:?}: got {srgb_over:?}");
+        }
+
+        // Straight-alpha 50% white (255, 255, 255, 128) tagged StraightAlpha also blends cleanly.
+        let straight = macos::PixelBuffer::from_bytes(&ByteFrame {
+            width: 8,
+            height: 8,
+            format: Format::Bgra,
+            color,
+            planes: [[255u8, 255, 255, 128].repeat(64), Vec::new()],
+        })
+        .unwrap();
+        // SAFETY: `straight` is uniquely owned before pushing; CoreVideo key/value are static CFStrings.
+        unsafe {
+            straight.cv_pixel_buffer().set_attachment(
+                kCVImageBufferAlphaChannelModeKey,
+                kCVImageBufferAlphaChannelMode_StraightAlpha.cast(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+        }
+        assert!(!straight.is_premultiplied_alpha());
+        id += 1;
+        fg.push(straight, id).unwrap();
+        assert!(!fg.latest().unwrap().is_premultiplied_alpha());
+        let srgb_str = pixel(&render_into(&gpu, &mut srgb_renderer, &over_white, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+        for c in 0..3 {
+            assert!(srgb_str[c] >= 253, "straight over white srgb {transfer:?}: got {srgb_str:?}");
+        }
+    }
+
+    // Zero-alpha premultiplied pixel with lossy non-zero RGB must output exact (0, 0, 0, 0).
+    let zero = macos::PixelBuffer::from_bytes(&ByteFrame {
+        width: 8,
+        height: 8,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [[10u8, 20, 30, 0].repeat(64), Vec::new()],
+    })
+    .unwrap();
+    // SAFETY: `zero` is uniquely owned before pushing; CoreVideo key/value are static CFStrings.
+    unsafe {
+        zero.cv_pixel_buffer().set_attachment(
+            kCVImageBufferAlphaChannelModeKey,
+            kCVImageBufferAlphaChannelMode_PremultipliedAlpha.cast(),
+            CVAttachmentMode::ShouldPropagate,
+        );
+    }
+    fg.push(zero, id + 1).unwrap();
+    let solo = [draw(&fg, [0.0, 0.0, 8.0, 8.0])];
+    let z = pixel(&render_into(&gpu, &mut srgb_renderer, &solo, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
+    assert_eq!(z, [0, 0, 0, 0]);
+}

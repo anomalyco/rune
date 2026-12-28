@@ -29,6 +29,7 @@ use rune_objc::core_graphics::{
 use rune_objc::core_media::CMTimeRange;
 use rune_objc::core_video::{
     CVAttachmentMode, CVImageBuffer, CVPixelBuffer, CVPixelBufferLockFlags,
+    kCVImageBufferAlphaChannelMode_PremultipliedAlpha, kCVImageBufferAlphaChannelModeKey,
     kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
     kCVPixelFormatType_32BGRA,
@@ -387,13 +388,16 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
     let base = unsafe { buf.base_address() };
     // SAFETY: `buf` stays locked read-only until `drop(lock)`; CoreVideo guarantees active BGRA
     // pixel bytes `[y * stride .. y * stride + w * 4]` are initialized and readable for `0..h`.
-    let (layout, out) = unsafe { copy_strided_bgra(base.cast::<u8>().cast_const(), w, h, stride) }?;
+    let (layout, mut out) = unsafe { copy_strided_bgra(base.cast::<u8>().cast_const(), w, h, stride) }?;
     drop(lock);
     if let Some(src_space) = buffer_color_space(buf)
         && !is_srgb_space(&src_space)
     {
         return convert_bgra_with_color_space(w, h, layout.row_bytes, &out, &src_space)
             .map(SharedBytes::from_byte_frame);
+    }
+    if is_premultiplied_alpha(buf) {
+        asset::unpremultiply_bgra(&mut out);
     }
     Ok(SharedBytes {
         width: layout.width,
@@ -402,6 +406,18 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
         color: ColorInfo::default(),
         planes: [out, Vec::new()],
     })
+}
+
+fn is_premultiplied_alpha(buf: &CVPixelBuffer) -> bool {
+    // SAFETY: `buf` is a live `CVPixelBuffer`, and `kCVImageBufferAlphaChannelModeKey` and
+    // `kCVImageBufferAlphaChannelMode_PremultipliedAlpha` are immutable static `CFStringRef`s.
+    unsafe {
+        let premul = kCVImageBufferAlphaChannelMode_PremultipliedAlpha;
+        !premul.is_null()
+            && buf
+                .copy_attachment(kCVImageBufferAlphaChannelModeKey, None)
+                .is_some_and(|v| CFEqual(std::ptr::from_ref(&*v).cast(), premul.cast()) != 0)
+    }
 }
 
 fn buffer_color_space(buf: &CVPixelBuffer) -> Option<CfRef<CGColorSpace>> {

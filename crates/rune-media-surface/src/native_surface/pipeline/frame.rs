@@ -16,7 +16,7 @@ struct Uniforms {
     clip: [f32; 4],
     fade: [u32; 4],
     // format (0 RGB [BGRA/Rgba16Float], 1 NV12 video, 2 NV12 full, 3 P010 video, 4 P010 full),
-    // matrix+gamut+invert flags (bit 0 BT.709, bit 1 Display P3, bit 2 BT.2020 matrix, bit 3 BT.2020 gamut, bit 6 Smart Invert),
+    // matrix+gamut+alpha+invert flags (bit 0 BT.709, bit 1 Display P3, bit 2 BT.2020 matrix, bit 3 BT.2020 gamut, bit 4 premultiplied alpha, bit 6 Smart Invert),
     // transfer (0/1 lin sRGB/BT.709, 2/3 srgb_blend sRGB/BT.709, 4/5 lin/srgb Linear, 6/7 lin/srgb PQ, 8/9 lin/srgb HLG),
     // alpha.
     color: [f32; 4],
@@ -86,6 +86,10 @@ pub(super) fn surface_draw_visible(rect: [f32; 4], clip: [f32; 4], viewport: [f3
     let y1 = (rect[1] + rect[3]).min(clip[3]).min(viewport[1] + viewport[3]);
     x1 > x0 && y1 > y0
 }
+
+/// Color-flag bit in `video.wgsl` (`u.color.y`) marking RGB frames whose channels are already
+/// premultiplied by alpha in their encoded transfer space (e.g. CoreVideo `PremultipliedAlpha`).
+pub(super) const COLOR_FLAG_PREMULTIPLIED: u32 = 16;
 
 pub(super) fn color_uniform(
     format: Format,
@@ -332,7 +336,13 @@ impl SurfaceRenderer {
                 radii: d.radii,
                 clip: d.clip,
                 fade: d.fade,
-                color: color_uniform(f.format, f.color, self.srgb_blend, d.opacity),
+                color: {
+                    let mut c = color_uniform(f.format, f.color, self.srgb_blend, d.opacity);
+                    if f.premultiplied_alpha {
+                        c[1] += COLOR_FLAG_PREMULTIPLIED as f32;
+                    }
+                    c
+                },
                 sampling: [
                     if exact { 1.0 } else { 0.0 },
                     sampling_dims[0],

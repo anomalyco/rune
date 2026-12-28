@@ -181,6 +181,17 @@ impl AVAssetTrack {
         from_objc_bool(ok)
     }
 
+    /// Returns `true` if this track carries `characteristic`
+    /// (`-[AVAssetTrack hasMediaCharacteristic:]`).
+    #[inline]
+    pub fn has_media_characteristic(&self, characteristic: &NSString) -> bool {
+        // SAFETY: `self` is a valid `AVAssetTrack` and `characteristic` is a live `NSString`.
+        let ok: BOOL = unsafe {
+            msg_send![self.as_objc_ptr(), hasMediaCharacteristic: characteristic.as_objc_ptr()]
+        };
+        from_objc_bool(ok)
+    }
+
     /// Returns the track's time range (`-[AVAssetTrack timeRange]`;
     /// requires `core-media`).
     #[cfg(feature = "core-media")]
