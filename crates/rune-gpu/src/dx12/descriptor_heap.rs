@@ -30,10 +30,14 @@ pub const SAMPLER_HEAP_CAPACITY: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZ
 /// `SamplerIndexBuffer` indirection table.
 pub const GENERAL_HEAP_CAPACITY: u32 = 65_536;
 
-/// Returns DX12 limits with `max_non_sampler_bindings` clamped to `1..=GENERAL_HEAP_CAPACITY`
-/// (each bind group containing samplers also consumes `+1` hidden `SamplerIndexBuffer` SRV slot).
+/// Returns DX12 limits for `D3D_FEATURE_LEVEL_11_0`+ devices (16,384 1D/2D and 2,048 3D texture
+/// dimensions) with `max_non_sampler_bindings` clamped to `1..=GENERAL_HEAP_CAPACITY` (each bind
+/// group containing samplers also consumes `+1` hidden `SamplerIndexBuffer` SRV slot).
 pub(crate) fn device_limits(requested_non_sampler_bindings: u32) -> types::Limits {
     types::Limits {
+        max_texture_dimension_1d: D3D12_REQ_TEXTURE1D_U_DIMENSION,
+        max_texture_dimension_2d: D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+        max_texture_dimension_3d: D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION,
         max_non_sampler_bindings: requested_non_sampler_bindings.clamp(1, GENERAL_HEAP_CAPACITY),
         ..types::Limits::default()
     }

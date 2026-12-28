@@ -220,6 +220,82 @@ fn general_heap_capacity_and_device_limits_clamp_requested_views() {
 }
 
 #[test]
+fn device_limits_report_fl11_texture_dimensions_and_allow_16k_textures() {
+    use super::Dx12Instance;
+    use crate::dx12::descriptor_heap::device_limits;
+    use crate::types::{
+        DeviceDescriptor, Extent3d, InstanceFlags, TextureDescriptor, TextureDimension,
+        TextureFormat, TextureUsages,
+    };
+
+    let reported = device_limits(u32::MAX);
+    assert_eq!(reported.max_texture_dimension_1d, 16_384);
+    assert_eq!(reported.max_texture_dimension_2d, 16_384);
+    assert_eq!(reported.max_texture_dimension_3d, 2_048);
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance.request_warp_adapter().expect("select WARP adapter");
+    let adapter_limits = adapter.limits();
+    assert_eq!(adapter_limits.max_texture_dimension_1d, 16_384);
+    assert_eq!(adapter_limits.max_texture_dimension_2d, 16_384);
+    assert_eq!(adapter_limits.max_texture_dimension_3d, 2_048);
+
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_16k_texture_limits"),
+            required_limits: adapter_limits,
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    assert_eq!(device.limits().max_texture_dimension_1d, 16_384);
+    assert_eq!(device.limits().max_texture_dimension_2d, 16_384);
+    assert_eq!(device.limits().max_texture_dimension_3d, 2_048);
+
+    let make_desc = |dimension, width, height, usage| TextureDescriptor {
+        label: Some("dx12_16k_probe"),
+        size: Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension,
+        format: TextureFormat::Rgba8Unorm,
+        usage,
+        view_formats: &[][..],
+    };
+    let tex_1d = device.create_texture(&make_desc(
+        TextureDimension::D1,
+        16_384,
+        1,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    ));
+    assert!(tex_1d.is_ok(), "16384 1D texture should succeed: {:?}", tex_1d.err());
+
+    let usage_2d = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
+    for (width, height) in [(16_384, 4), (4, 16_384)] {
+        let tex = device.create_texture(&make_desc(TextureDimension::D2, width, height, usage_2d));
+        assert!(tex.is_ok(), "{width}x{height} 2D texture should succeed: {:?}", tex.err());
+    }
+    let over_1d = device.create_texture(&make_desc(
+        TextureDimension::D1,
+        16_385,
+        1,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    ));
+    assert!(matches!(over_1d, Err(Dx12Error::InvalidArgument(_))), "16385 1D texture should fail validation");
+    for (width, height) in [(16_385, 4), (4, 16_385)] {
+        let tex = device.create_texture(&make_desc(TextureDimension::D2, width, height, usage_2d));
+        assert!(
+            matches!(tex, Err(Dx12Error::InvalidArgument(_))),
+            "{width}x{height} 2D texture should fail validation",
+        );
+    }
+    let over_3d = device.create_texture(&TextureDescriptor {
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 2_049 },
+        ..make_desc(TextureDimension::D3, 4, 4, TextureUsages::TEXTURE_BINDING)
+    });
+    assert!(matches!(over_3d, Err(Dx12Error::InvalidArgument(_))), "2049 3D texture should fail validation");
+}
+
+#[test]
 fn resource_binding_tier_predicate_and_error_display() {
     use super::adapter::supports_d3d12_resource_binding_tier;
     use crate::win_com::d3d12::{
