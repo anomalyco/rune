@@ -2198,6 +2198,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-skops"
+version = "0.0.1"
+dependencies = [
+ "rune-core",
+ "rune-cpu-boot",
+ "rune-font",
+ "rune-gpu",
+ "rune-host",
+ "rune-image",
+ "rune-paint",
+ "rune-render-fx",
+ "rune-shape",
+ "rune-text",
+]
+
+[[package]]
 name = "rune-speech"
 version = "0.0.1"
 dependencies = [
