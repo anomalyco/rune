@@ -312,3 +312,156 @@ fn encode_decode_roundtrip_and_eof_match_boundaries() {
     let encoded = compress_with_options(&multi, opts);
     assert_eq!(decompress(&encoded).unwrap(), multi);
 }
+#[test]
+fn huffman_and_custom_fse_roundtrip_across_distributions() {
+    let mut state = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    // 1. ASCII-only skewed literals (direct 4-bit or FSE weights): 1-stream (<1024) and 4-stream.
+    for len in [128usize, 700, 1024, 4096, 20_000] {
+        let mut buf = Vec::with_capacity(len);
+        let alphabet = b"eeeeaaaaiiiioooonnnrrrtttlssscdupmhbgfywk";
+        for _ in 0..len {
+            buf.push(alphabet[(next_u64() as usize) % alphabet.len()]);
+        }
+        for level in [3, 6, 19] {
+            let enc = compress_with_options(&buf, EncodeOptions::new(level).with_checksum(true));
+            assert_eq!(decompress(&enc).unwrap(), buf, "ascii len={len} level={level}");
+            if len >= 700 {
+                assert!(enc.len() < buf.len(), "expected Huffman shrinkage for len={len}");
+            }
+        }
+    }
+
+    // 2. Full-byte skewed binary exercising FSE-compressed Huffman weights for both even and odd
+    // `max_sym` above the 128-weight direct-table limit (including 129, 130, 254, 255).
+    for max_sym in [129u8, 130, 199, 200, 254, 255] {
+        let mut buf = Vec::with_capacity(6000);
+        for s in 0..=max_sym {
+            buf.push(s);
+        }
+        while buf.len() < 6000 {
+            let r = next_u64();
+            let b = if (r & 3) != 0 {
+                (r >> 8) as u8 & 0x07
+            } else {
+                ((r >> 8) as usize % (usize::from(max_sym) + 1)) as u8
+            };
+            buf.push(b);
+        }
+        buf.push(max_sym);
+        for level in [3, 6, 19] {
+            let enc = compress_with_options(&buf, EncodeOptions::new(level).with_checksum(true));
+            assert_eq!(decompress(&enc).unwrap(), buf, "max_sym={max_sym} level={level}");
+            assert!(enc.len() < buf.len(), "expected binary shrinkage for max_sym={max_sym}");
+        }
+    }
+
+    // 3. Fibonacci-like skewed frequencies that force >11-bit unconstrained Huffman depth (Kraft
+    // overflow redistribution) with symbols shuffled to keep literals non-trivial.
+    let mut fib = Vec::new();
+    let (mut a, mut b) = (1usize, 1usize);
+    for sym in 0u8..20 {
+        fib.extend(core::iter::repeat_n(sym, a));
+        let next = a + b;
+        a = b;
+        b = next;
+    }
+    for i in (1..fib.len()).rev() {
+        let j = (next_u64() as usize) % (i + 1);
+        fib.swap(i, j);
+    }
+    let enc_fib = compress_with_options(&fib, EncodeOptions::new(19).with_checksum(true));
+    assert_eq!(decompress(&enc_fib).unwrap(), fib);
+    assert!(enc_fib.len() < fib.len());
+
+    // 4. Zero-sequence Huffman-only block (16-symbol pseudo-random stream, no 4-byte repeats).
+    let mut no_seq = Vec::with_capacity(2048);
+    for _ in 0..2048 {
+        no_seq.push((next_u64() as u8) & 0x0F);
+    }
+    let enc_ns = compress_with_options(&no_seq, EncodeOptions::new(6).with_checksum(true));
+    assert_eq!(decompress(&enc_ns).unwrap(), no_seq);
+    assert!(enc_ns.len() < no_seq.len() * 3 / 4);
+
+    // 5. Reuse a single `EncodeScratch` across changing levels and window logs.
+    let mut scratch = super::EncodeScratch::new();
+    let mut out = Vec::new();
+    for (level, wlog) in [(1, 10), (19, 20), (3, 12), (6, 18), (0, 16), (22, 23)] {
+        out.clear();
+        super::compress_with_scratch(
+            &fib,
+            EncodeOptions::new(level).with_window_log(wlog).with_checksum(true),
+            &mut out,
+            &mut scratch,
+        );
+        assert_eq!(decompress(&out).unwrap(), fib, "scratch reuse level={level} wlog={wlog}");
+    }
+}
+
+#[test]
+fn high_level_matches_past_64k_window_and_streams_cleanly() {
+    let mut state = 0xCAFE_BABE_DEAD_BEEFu64;
+    let mut next_byte = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    };
+
+    let anchor: Vec<u8> = (0..8 * 1024).map(|_| next_byte()).collect();
+    let gap: Vec<u8> = (0..192 * 1024).map(|_| next_byte()).collect();
+    let mut data = Vec::with_capacity(anchor.len() * 2 + gap.len());
+    data.extend_from_slice(&anchor);
+    data.extend_from_slice(&gap);
+    data.extend_from_slice(&anchor);
+
+    let l1 = compress_with_options(&data, EncodeOptions::new(1).with_window_log(20));
+    let l6 = compress_with_options(
+        &data,
+        EncodeOptions::new(6).with_window_log(20).with_checksum(true),
+    );
+    let l19 = compress_with_options(
+        &data,
+        EncodeOptions::new(19).with_window_log(23).with_checksum(true),
+    );
+    assert_eq!(decompress(&l1).unwrap(), data);
+    assert_eq!(decompress(&l6).unwrap(), data);
+    assert_eq!(decompress(&l19).unwrap(), data);
+    assert!(
+        l6.len() + 7000 < l1.len(),
+        "expected level 6 ({}) to match 8 KiB anchor past 192 KiB gap vs level 1 ({})",
+        l6.len(),
+        l1.len()
+    );
+    assert!(
+        l19.len() + 7000 < l1.len(),
+        "expected level 19 ({}) to match 8 KiB anchor past 192 KiB gap vs level 1 ({})",
+        l19.len(),
+        l1.len()
+    );
+
+    #[cfg(feature = "std")]
+    {
+        use std::io::Write as _;
+        // Exercise streaming window compaction (`enc_win = 256 KiB` at level 6, `> 2 * enc_win`).
+        let mut stream_in = Vec::with_capacity(600 * 1024);
+        for i in 0..3 {
+            stream_in.extend_from_slice(&data);
+            stream_in.push(i as u8);
+        }
+        let mut enc = crate::Encoder::new(Vec::new(), 6);
+        enc.window_log(20).unwrap();
+        enc.include_checksum(true).unwrap();
+        for chunk in stream_in.chunks(37 * 1024) {
+            enc.write_all(chunk).unwrap();
+        }
+        let compressed = enc.finish().unwrap();
+        assert_eq!(decompress(&compressed).unwrap(), stream_in);
+    }
+}

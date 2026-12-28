@@ -9,7 +9,12 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
+#[cfg(feature = "fast-diff")]
+use std::num::NonZeroUsize;
 use std::path::Path;
+
+#[cfg(feature = "fast-diff")]
+use zstd::stream::raw::CParameter;
 
 use super::symlink::SymlinkTracker;
 use super::unpack::safe_component;
@@ -17,6 +22,14 @@ use super::{Error, MAX_WINDOW_LOG};
 
 const PACK_IO_BUF_BYTES: usize = 64 * 1024;
 const MAX_USTAR_OCTAL_SIZE: u64 = 0o77_777_777_777;
+#[cfg(feature = "fast-diff")]
+const MAX_PACK_WORKERS: u32 = 8;
+/// Fixed `zstdmt` job size (32 MiB = 4x the 8 MiB `MAX_WINDOW_LOG`) and full-window overlap so
+/// `fast-diff` output stays byte-for-byte deterministic regardless of host CPU count.
+#[cfg(feature = "fast-diff")]
+const PACK_ZSTD_MT_JOB_BYTES: u32 = 32 * 1024 * 1024;
+#[cfg(feature = "fast-diff")]
+const PACK_ZSTD_MT_OVERLAP_LOG: u32 = 9;
 
 /// Options controlling deterministic `.tar.zst` archive creation.
 #[derive(Clone, Debug)]
@@ -85,11 +98,37 @@ pub fn pack_dir_to_writer<W: Write>(
     pack_dir_to_writer_inner(src_dir, &mut writer, opts)
 }
 
+#[cfg(feature = "fast-diff")]
+fn default_pack_workers() -> u32 {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .try_into()
+        .unwrap_or(MAX_PACK_WORKERS)
+        .clamp(1, MAX_PACK_WORKERS)
+}
+
 #[inline(never)]
 fn pack_dir_to_writer_inner(
     src_dir: &Path,
     writer: &mut dyn Write,
     opts: &PackOptions<'_>,
+) -> Result<PackStats, Error> {
+    #[cfg(feature = "fast-diff")]
+    {
+        pack_dir_to_writer_with_workers(src_dir, writer, opts, default_pack_workers())
+    }
+    #[cfg(not(feature = "fast-diff"))]
+    {
+        pack_dir_to_writer_with_workers(src_dir, writer, opts, 1)
+    }
+}
+
+#[inline(never)]
+pub(crate) fn pack_dir_to_writer_with_workers(
+    src_dir: &Path,
+    writer: &mut dyn Write,
+    opts: &PackOptions<'_>,
+    workers: u32,
 ) -> Result<PackStats, Error> {
     let meta = fs::symlink_metadata(src_dir)
         .map_err(|e| Error::write("could not inspect pack source dir", e))?;
@@ -102,20 +141,50 @@ fn pack_dir_to_writer_inner(
         return Err(Error::format(format!("invalid pack root prefix: {root:?}")));
     }
 
-    // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
-    let level = if opts.zstd_level == 0 {
-        rune_zstd::DEFAULT_LEVEL
+    // Resolve `window_log == 0` explicitly so high levels (e.g. 22) can never exceed
+    // `MAX_WINDOW_LOG` (8 MiB) under libzstd's per-level defaults.
+    let wlog = if opts.window_log == 0 {
+        rune_zstd::DEFAULT_WINDOW_LOG
     } else {
-        opts.zstd_level
+        opts.window_log.min(MAX_WINDOW_LOG)
     };
-    let mut encoder = rune_zstd::Encoder::new(writer, level);
-    let wlog = opts.window_log.min(MAX_WINDOW_LOG);
-    encoder
-        .window_log(wlog)
-        .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
-    encoder
-        .include_checksum(true)
-        .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+
+    #[cfg(feature = "fast-diff")]
+    let mut encoder = {
+        let mut enc = zstd::stream::write::Encoder::new(writer, opts.zstd_level)
+            .map_err(|e| Error::format(format!("could not create zstd encoder: {e}")))?;
+        enc.window_log(wlog)
+            .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
+        enc.include_checksum(true)
+            .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+        // Always enable `zstdmt` with `>= 1` worker and fixed `OverlapSizeLog` / `JobSize` so
+        // 1-core and multi-core hosts share identical job boundaries and emit identical bytes.
+        let mt_workers = workers.clamp(1, MAX_PACK_WORKERS);
+        enc.multithread(mt_workers)
+            .map_err(|e| Error::format(format!("could not enable {mt_workers} zstd threads: {e}")))?;
+        enc.set_parameter(CParameter::OverlapSizeLog(PACK_ZSTD_MT_OVERLAP_LOG))
+            .map_err(|e| Error::format(format!("could not set zstd overlap log: {e}")))?;
+        enc.set_parameter(CParameter::JobSize(PACK_ZSTD_MT_JOB_BYTES))
+            .map_err(|e| Error::format(format!("could not set zstd job size: {e}")))?;
+        enc
+    };
+
+    #[cfg(not(feature = "fast-diff"))]
+    let mut encoder = {
+        let _ = workers;
+        // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
+        let level = if opts.zstd_level == 0 {
+            rune_zstd::DEFAULT_LEVEL
+        } else {
+            opts.zstd_level
+        };
+        let mut enc = rune_zstd::Encoder::new(writer, level);
+        enc.window_log(wlog)
+            .map_err(|e| Error::format(format!("could not set zstd window_log: {e}")))?;
+        enc.include_checksum(true)
+            .map_err(|e| Error::format(format!("could not enable zstd checksum: {e}")))?;
+        enc
+    };
 
     let mut stats = PackStats::default();
     let mut io_buf = vec![0u8; PACK_IO_BUF_BYTES];

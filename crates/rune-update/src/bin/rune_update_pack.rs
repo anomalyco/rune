@@ -4,7 +4,7 @@
 //! `.bundle.json` receipt ready for `rune-update-sign manifest --from-bundle`.
 //!
 //! Build with `--features packaging,fast-diff` in release CI to enable parallel `bidiff` and
-//! multithreaded `zstdmt` patch generation.
+//! multithreaded `zstdmt` compression for both full `.tar.zst` payloads and delta patches.
 
 #![forbid(unsafe_code)]
 
