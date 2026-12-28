@@ -69,8 +69,8 @@ pub struct DndState {
     pending_fds: FxHashMap<FdId, OwnedFd>,
     pending_done: FxHashMap<DragId, Done>,
     sources: FxHashMap<DragId, LiveSource>,
-    writer_done_tx: mpsc::Sender<DragId>,
-    writer_done_rx: mpsc::Receiver<DragId>,
+    writer_done_tx: mpsc::Sender<(DragId, bool)>,
+    writer_done_rx: mpsc::Receiver<(DragId, bool)>,
     reply_pending: Arc<AtomicBool>,
     wake: Option<Waker>,
     needs_flush: bool,
@@ -290,24 +290,7 @@ impl LayerSurface {
 
     pub(super) fn pump_dnd_inner(&mut self, deliver: bool) {
         self.state.dnd.reply_pending.store(false, Ordering::Release);
-        let mut reaped_writers = 0usize;
-        for _ in 0..64 {
-            let Ok(drag_id) = self.state.dnd.writer_done_rx.try_recv() else {
-                break;
-            };
-            reaped_writers += 1;
-            if let Some(live) = self.state.dnd.sources.get_mut(&drag_id) {
-                ActiveWriter::reap_done(&mut live.writers);
-            }
-            let effects = src_machine::step(
-                &mut self.state.dnd.source_state,
-                SrcEvent::WriterFinished { drag_id },
-            );
-            for effect in effects {
-                self.state.dnd.apply_source_effect(effect);
-            }
-            self.state.dnd.sync_muted();
-        }
+        let reaped_writers = self.state.dnd.pump_source_writers();
         if reaped_writers == 64 {
             self.state.dnd.reply_pending.store(true, Ordering::Release);
         }

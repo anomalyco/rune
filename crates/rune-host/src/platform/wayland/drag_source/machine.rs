@@ -90,6 +90,7 @@ impl SourceAction {
     pub accepted_mime: Option<String>,
     pub selected_action: SourceAction,
     pub sent_any: bool,
+    pub transfer_failed: bool,
     pub active_writers: usize,
 }
 
@@ -143,8 +144,11 @@ impl State {
     Action { drag_id: DragId, mask: u32 },
     /// `wl_data_source.send(mime, fd)`.
     Send { drag_id: DragId, mime: String, fd_id: FdId },
-    /// Background pipe writer for `drag_id` finished.
+    /// Background pipe writer for `drag_id` finished without a reportable producer/I/O failure.
     WriterFinished { drag_id: DragId },
+    /// Background streaming pipe writer for `drag_id` failed (producer error, panic, byte-limit
+    /// overflow, timeout, or I/O error) so truncated output must not be reported as success.
+    WriterFailed { drag_id: DragId },
     /// `wl_data_source.dnd_drop_performed` (v3+).
     DropPerformed { drag_id: DragId },
     /// `wl_data_source.dnd_finished` (v3+).
@@ -223,6 +227,7 @@ impl State {
                 accepted_mime: None,
                 selected_action: SourceAction::None,
                 sent_any: false,
+                transfer_failed: false,
                 active_writers: 0,
             });
             out.push(Effect::StartDrag {
@@ -270,6 +275,12 @@ impl State {
                 s.active_writers = s.active_writers.saturating_sub(1);
             }
         }
+        Event::WriterFailed { drag_id } => {
+            if let Some(s) = session_mut(state, drag_id) {
+                s.active_writers = s.active_writers.saturating_sub(1);
+                s.transfer_failed = true;
+            }
+        }
         Event::DropPerformed { drag_id } => {
             if matches!(state, State::Active(s) if s.drag_id == drag_id && s.version >= 3)
                 && let State::Active(s) = std::mem::take(state)
@@ -281,7 +292,9 @@ impl State {
             if state.active_drag_id() == Some(drag_id)
                 && let Some(s) = take_session(state)
             {
-                let outcome = if s.version >= 3 {
+                let outcome = if s.transfer_failed {
+                    DragOutcome::Cancelled
+                } else if s.version >= 3 {
                     s.selected_action.finished_outcome(s.offered_actions)
                 } else {
                     DragOutcome::Copied
@@ -298,7 +311,7 @@ impl State {
                 };
                 let outcome = if dropped {
                     DragOutcome::NotAccepted
-                } else if s.version < 3 && s.sent_any {
+                } else if s.version < 3 && s.sent_any && !s.transfer_failed {
                     DragOutcome::Copied
                 } else {
                     DragOutcome::Cancelled

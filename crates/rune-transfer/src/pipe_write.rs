@@ -20,6 +20,10 @@ pub const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hard upper bound on a single drag-out pipe transfer (32 MiB).
 pub const MAX_PIPE_WRITE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Chunk buffer cap used by [`stream_bounded`] so streaming producers keep peak memory bounded
+/// and small failures abort before writing any bytes to the pipe (64 KiB).
+pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Readiness returned by [`Driver::poll_writable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Poll {
@@ -79,6 +83,14 @@ pub fn write_bounded(
     }
     let start = driver.now();
     let deadline = start.checked_add(timeout);
+    write_slice_until(driver, payload, deadline)
+}
+
+fn write_slice_until(
+    driver: &mut impl Driver,
+    payload: &[u8],
+    deadline: Option<Instant>,
+) -> WriteOutcome {
     let mut offset = 0usize;
     while offset < payload.len() {
         if driver.cancelled() {
@@ -125,6 +137,152 @@ pub fn write_bounded(
     WriteOutcome::Complete
 }
 
+#[cold]
+#[inline(never)]
+fn outcome_error(outcome: WriteOutcome) -> std::io::Error {
+    use std::io::{Error, ErrorKind};
+    match outcome {
+        WriteOutcome::Complete => Error::other("pipe write already complete"),
+        WriteOutcome::PeerClosed => Error::new(ErrorKind::BrokenPipe, "drag pipe reader closed"),
+        WriteOutcome::Cancelled => Error::new(ErrorKind::Interrupted, "drag pipe write cancelled"),
+        WriteOutcome::TimedOut => Error::new(ErrorKind::TimedOut, "drag pipe write timed out"),
+        WriteOutcome::TooLarge => {
+            Error::new(ErrorKind::FileTooLarge, "drag pipe payload exceeded byte limit")
+        }
+        WriteOutcome::Error => Error::other("drag pipe write failed"),
+    }
+}
+
+#[inline]
+fn is_reportable_failure(outcome: WriteOutcome) -> bool {
+    matches!(outcome, WriteOutcome::TooLarge | WriteOutcome::TimedOut | WriteOutcome::Error)
+}
+
+struct BoundedPipeWriter<'a, D> {
+    driver: &'a mut D,
+    deadline: Option<Instant>,
+    max_bytes: usize,
+    total_accepted: usize,
+    buf: Vec<u8>,
+    failed: Option<WriteOutcome>,
+}
+
+impl<D: Driver> BoundedPipeWriter<'_, D> {
+    fn flush_buf(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let outcome = write_slice_until(self.driver, &self.buf, self.deadline);
+        self.buf.clear();
+        if outcome != WriteOutcome::Complete {
+            self.failed = Some(outcome);
+            return Err(outcome_error(outcome));
+        }
+        Ok(())
+    }
+}
+
+impl<D: Driver> std::io::Write for BoundedPipeWriter<'_, D> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Some(outcome) = self.failed {
+            return Err(outcome_error(outcome));
+        }
+        if self.driver.cancelled() {
+            self.failed = Some(WriteOutcome::Cancelled);
+            return Err(outcome_error(WriteOutcome::Cancelled));
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let Some(next_total) = self.total_accepted.checked_add(data.len()) else {
+            self.failed = Some(WriteOutcome::TooLarge);
+            return Err(outcome_error(WriteOutcome::TooLarge));
+        };
+        if next_total > self.max_bytes {
+            self.failed = Some(WriteOutcome::TooLarge);
+            return Err(outcome_error(WriteOutcome::TooLarge));
+        }
+        self.total_accepted = next_total;
+        if self.buf.len() + data.len() <= STREAM_CHUNK_BYTES {
+            self.buf.extend_from_slice(data);
+            return Ok(data.len());
+        }
+        self.flush_buf()?;
+        if data.len() >= STREAM_CHUNK_BYTES {
+            let outcome = write_slice_until(self.driver, data, self.deadline);
+            if outcome != WriteOutcome::Complete {
+                self.failed = Some(outcome);
+                return Err(outcome_error(outcome));
+            }
+        } else {
+            self.buf.extend_from_slice(data);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(outcome) = self.failed {
+            return Err(outcome_error(outcome));
+        }
+        if self.driver.cancelled() {
+            self.failed = Some(WriteOutcome::Cancelled);
+            return Err(outcome_error(WriteOutcome::Cancelled));
+        }
+        self.flush_buf()
+    }
+}
+
+/// Streams bytes produced by `produce` through `driver` using at most one [`STREAM_CHUNK_BYTES`]
+/// buffer, enforcing `max_bytes`, `timeout`, backpressure, and cancellation.
+///
+/// Returns `(outcome, reportable_error)`. Even if `produce` ignores a `write` error and returns
+/// `Ok(())`, the recorded failure outcome wins so truncated output is never reported as
+/// [`WriteOutcome::Complete`]. Buffered bytes are discarded without flushing when `produce` fails.
+/// `reportable_error` is `None` for [`WriteOutcome::Complete`], [`WriteOutcome::Cancelled`], and
+/// [`WriteOutcome::PeerClosed`].
+pub fn stream_bounded(
+    driver: &mut impl Driver,
+    max_bytes: usize,
+    timeout: Duration,
+    produce: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> (WriteOutcome, Option<std::io::Error>) {
+    if driver.cancelled() {
+        return (WriteOutcome::Cancelled, None);
+    }
+    let start = driver.now();
+    let deadline = start.checked_add(timeout);
+    let mut writer = BoundedPipeWriter {
+        driver,
+        deadline,
+        max_bytes,
+        total_accepted: 0,
+        buf: Vec::new(),
+        failed: None,
+    };
+    let res = produce(&mut writer);
+    if let Some(outcome) = writer.failed {
+        let err = is_reportable_failure(outcome).then(|| outcome_error(outcome));
+        return (outcome, err);
+    }
+    match res {
+        Err(err) => {
+            if writer.driver.cancelled() {
+                (WriteOutcome::Cancelled, None)
+            } else {
+                (WriteOutcome::Error, Some(err))
+            }
+        }
+        Ok(()) => match std::io::Write::flush(&mut writer) {
+            Ok(()) => (WriteOutcome::Complete, None),
+            Err(err) => {
+                let outcome = writer.failed.unwrap_or(WriteOutcome::Error);
+                let report = is_reportable_failure(outcome).then_some(err);
+                (outcome, report)
+            }
+        },
+    }
+}
+
 #[cfg(unix)]
 pub mod unix {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -135,7 +293,7 @@ pub mod unix {
         CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded,
     };
 
-    use super::{Driver, Poll, Write, WriteOutcome, write_bounded};
+    use super::{Driver, Poll, Write, WriteOutcome, stream_bounded, write_bounded};
 
     /// The pipe writer shares the pipe reader's cancellation token (its eventfd/pipe wakes
     /// `poll(2)` the same way), so there is one cancel implementation in this platform.
@@ -205,18 +363,9 @@ pub mod unix {
         }
     }
 
-    /// Configures `fd` as non-blocking (and `F_SETNOSIGPIPE` on Apple platforms), writes `payload` up to
-    /// `max_bytes` within `timeout`, and closes `fd` when finished or aborted.
     #[allow(unsafe_code)]
-    pub fn write_fd_bounded(
-        fd: OwnedFd,
-        payload: &[u8],
-        cancel: &WriteCancel,
-        max_bytes: usize,
-        timeout: Duration,
-    ) -> WriteOutcome {
-        let raw = fd.as_raw_fd();
-        // SAFETY: `raw` is a live open descriptor owned exclusively by `fd`.
+    fn configure_nonblocking(raw: RawFd) {
+        // SAFETY: caller passes a live open descriptor owned exclusively for this transfer.
         unsafe {
             let flags = libc::fcntl(raw, libc::F_GETFL);
             if flags >= 0 {
@@ -225,10 +374,49 @@ pub mod unix {
             #[cfg(target_vendor = "apple")]
             libc::fcntl(raw, libc::F_SETNOSIGPIPE, 1);
         }
+    }
+
+    /// Configures `fd` as non-blocking (and `F_SETNOSIGPIPE` on Apple platforms), writes `payload` up to
+    /// `max_bytes` within `timeout`, and closes `fd` when finished or aborted.
+    pub fn write_fd_bounded(
+        fd: OwnedFd,
+        payload: &[u8],
+        cancel: &WriteCancel,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> WriteOutcome {
+        let raw = fd.as_raw_fd();
+        configure_nonblocking(raw);
         let mut driver = FdWriteDriver { fd: raw, cancel };
         let outcome = write_bounded(&mut driver, payload, max_bytes, timeout);
         drop(fd);
         outcome
+    }
+
+    fn stream_fd_bounded_raw(
+        raw: RawFd,
+        cancel: &WriteCancel,
+        max_bytes: usize,
+        timeout: Duration,
+        produce: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> (WriteOutcome, Option<std::io::Error>) {
+        configure_nonblocking(raw);
+        let mut driver = FdWriteDriver { fd: raw, cancel };
+        stream_bounded(&mut driver, max_bytes, timeout, produce)
+    }
+
+    /// Configures `fd` as non-blocking, streams `produce` up to `max_bytes` within `timeout`, and
+    /// closes `fd` when finished or aborted.
+    pub fn stream_fd_bounded(
+        fd: OwnedFd,
+        cancel: &WriteCancel,
+        max_bytes: usize,
+        timeout: Duration,
+        produce: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> (WriteOutcome, Option<std::io::Error>) {
+        let res = stream_fd_bounded_raw(fd.as_raw_fd(), cancel, max_bytes, timeout, produce);
+        drop(fd);
+        res
     }
 
     /// Running bounded pipe-writer worker thread paired with its cancellation token and
@@ -294,6 +482,48 @@ pub mod unix {
                                 timeout,
                             );
                         }
+                    }
+                    on_done();
+                })
+                .ok()?;
+            Some(Self {
+                cancel,
+                done,
+                thread: Some(thread),
+            })
+        }
+
+        /// Spawns a named background writer thread that streams `produce` into `fd` through a
+        /// bounded chunk buffer with backpressure. `on_result` runs **before** `fd` is closed so
+        /// callers can record failures before the peer observes EOF; `on_done` runs after the
+        /// completion flag is set.
+        #[allow(clippy::too_many_arguments)]
+        pub fn spawn_stream(
+            name: &str,
+            fd: OwnedFd,
+            max_bytes: usize,
+            timeout: Duration,
+            produce: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send + 'static,
+            on_result: impl FnOnce(WriteOutcome, Option<std::io::Error>) + Send + 'static,
+            on_done: impl FnOnce() + Send + 'static,
+        ) -> Option<Self> {
+            let cancel = Arc::new(WriteCancel::new()?);
+            let worker_cancel = Arc::clone(&cancel);
+            let (done, signal_done) = DoneFlag::new();
+            let thread = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    {
+                        let _signal = SignalOnDrop(signal_done);
+                        let (outcome, err) = stream_fd_bounded_raw(
+                            fd.as_raw_fd(),
+                            &worker_cancel,
+                            max_bytes,
+                            timeout,
+                            produce,
+                        );
+                        on_result(outcome, err);
+                        drop(fd);
                     }
                     on_done();
                 })

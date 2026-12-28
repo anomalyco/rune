@@ -43,6 +43,11 @@ pub use windows::populate_data_object;
 #[doc(hidden)]
 pub mod windows_promise;
 pub use promise::PromisedFile;
+mod lazy;
+pub use lazy::LazyDragData;
+#[doc(hidden)]
+pub use lazy::CustomDataRef;
+use lazy::{CustomData, EagerCustomIter};
 mod png_enc;
 #[doc(hidden)]
 pub use png_enc::{encode_png, encode_png_stored};
@@ -170,7 +175,7 @@ pub struct DragItem {
     text: Option<String>,
     url: Option<String>,
     url_title: Option<String>,
-    custom: Vec<(String, Arc<[u8]>)>,
+    custom: Vec<(String, CustomData)>,
     image: Option<DragImage>,
     operations: u8,
     backing: Option<Color>,
@@ -396,14 +401,14 @@ impl DragItem {
 
     /// Non-generic body of [`Self::try_insert_data`] for a valid `mime`.
     fn try_insert_data_owned(&mut self, mime: String, bytes: Vec<u8>) -> Result<(), DragDataError> {
-        let current_total: usize = self.custom.iter().map(|(_, b)| b.len()).sum();
+        let current_total: usize = self.custom.iter().map(|(_, d)| d.eager_len()).sum();
         let len = bytes.len();
         if let Some((_, existing)) = self.custom.iter_mut().find(|(m, _)| m == &mime) {
-            let used = current_total - existing.len();
+            let used = current_total - existing.eager_len();
             if !used.checked_add(len).is_some_and(|total| total <= MAX_CUSTOM_DATA_BYTES) {
                 return Err(DragDataError::TooLarge { len, used, limit: MAX_CUSTOM_DATA_BYTES });
             }
-            *existing = Arc::from(bytes);
+            *existing = CustomData::Eager(Arc::from(bytes));
             return Ok(());
         }
         if self.custom.len() >= MAX_CUSTOM_DATA_ENTRIES {
@@ -416,7 +421,7 @@ impl DragItem {
                 limit: MAX_CUSTOM_DATA_BYTES,
             });
         }
-        self.custom.push((mime, Arc::from(bytes)));
+        self.custom.push((mime, CustomData::Eager(Arc::from(bytes))));
         Ok(())
     }
 
@@ -532,7 +537,9 @@ impl DragItem {
     /// The optional display title attached via [`DragItem::url_with_title`], if any.
     pub fn url_title(&self) -> Option<&str> { self.url_title.as_deref() }
 
-    /// The custom bytes attached for `mime` via [`DragItem::data`], if any.
+    /// The eager custom bytes attached for `mime` via [`DragItem::data`], if any. Returns `None`
+    /// for lazy entries (see [`DragItem::lazy_data_for`] and [`DragItem::has_custom_mime`]) without
+    /// invoking their producer.
     ///
     /// ```
     /// # use rune_transfer::DragItem;
@@ -541,10 +548,15 @@ impl DragItem {
     /// assert_eq!(item.data_for("text/plain"), None);
     /// ```
     pub fn data_for(&self, mime: &str) -> Option<&[u8]> {
-        self.custom.iter().find(|(m, _)| m == mime).map(|(_, b)| b.as_ref())
+        self.custom.iter().find_map(|(m, d)| match d {
+            CustomData::Eager(b) if m == mime => Some(b.as_ref()),
+            _ => None,
+        })
     }
 
-    /// Custom `(mime, bytes)` entries attached via [`DragItem::data`], in insertion order.
+    /// Eager custom `(mime, bytes)` entries attached via [`DragItem::data`], in insertion order.
+    /// Lazy entries are omitted without invoking their producers; use [`DragItem::custom_mimes`]
+    /// to inspect all advertised custom MIME names.
     ///
     /// ```
     /// # use rune_transfer::DragItem;
@@ -555,7 +567,7 @@ impl DragItem {
     /// assert_eq!(mimes, ["text/uri-list", "application/x-kde-cutselection"]);
     /// ```
     pub fn custom_data(&self) -> impl ExactSizeIterator<Item = (&str, &[u8])> {
-        self.custom.iter().map(|(m, b)| (m.as_str(), b.as_ref()))
+        EagerCustomIter::new(&self.custom)
     }
 
     pub fn drag_image(&self) -> Option<&DragImage> { self.image.as_ref() }

@@ -536,3 +536,168 @@ fn offers_from_item_files_only_omits_path_text_but_keeps_explicit_payloads() {
         assert_eq!(mixed_mimes, [MIME_URI_LIST]);
     }
 }
+
+#[test]
+fn lazy_custom_mime_advertises_both_runs_only_requested_repeats_and_flags_failures() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let uri_calls = Arc::new(AtomicUsize::new(0));
+    let gnome_calls = Arc::new(AtomicUsize::new(0));
+    let u = Arc::clone(&uri_calls);
+    let g = Arc::clone(&gnome_calls);
+    let item = DragItem::new()
+        .data_lazy(MIME_URI_LIST, move |out| {
+            let n = u.fetch_add(1, Ordering::SeqCst) + 1;
+            write!(out, "file:///tmp/{n}\r\n")
+        })
+        .data_lazy("x-special/gnome-copied-files", move |out| {
+            g.fetch_add(1, Ordering::SeqCst);
+            out.write_all(b"copy\nfile:///tmp/1")
+        })
+        .data("application/x-kde-cutselection", b"0".as_slice());
+
+    // Cancel before any read: neither producer runs.
+    let offers = offers_from_item_with_portal(&item, false);
+    let mut state = State::Idle;
+    let start_fx = step(
+        &mut state,
+        Event::Start {
+            drag_id: 1,
+            seat: 1,
+            origin_surface: 10,
+            serial: 7,
+            version: 3,
+            within_app: false,
+            offers: offers.clone(),
+            actions_mask: DND_ACTION_COPY | DND_ACTION_MOVE,
+            with_icon: false,
+        },
+    );
+    assert!(matches!(
+        &start_fx[0],
+        Effect::StartDrag { mimes, .. }
+            if mimes == &[MIME_URI_LIST, "x-special/gnome-copied-files", "application/x-kde-cutselection"]
+    ));
+    let cancel_fx = step(&mut state, Event::Cancelled { drag_id: 1 });
+    assert!(cancel_fx.contains(&Effect::Complete { drag_id: 1, outcome: DragOutcome::Cancelled }));
+    assert_eq!(uri_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gnome_calls.load(Ordering::SeqCst), 0);
+
+    // Hover request followed by drop request re-invokes only the requested producer.
+    drop(step(
+        &mut state,
+        Event::Start {
+            drag_id: 2,
+            seat: 1,
+            origin_surface: 10,
+            serial: 8,
+            version: 3,
+            within_app: false,
+            offers: offers.clone(),
+            actions_mask: DND_ACTION_COPY | DND_ACTION_MOVE,
+            with_icon: false,
+        },
+    ));
+    let hover_fx = step(&mut state, Event::Send { drag_id: 2, mime: MIME_URI_LIST.into(), fd_id: 1 });
+    let Effect::WritePipe { payload: hover_payload, .. } = &hover_fx[0] else {
+        panic!("expected WritePipe, got {hover_fx:?}");
+    };
+    assert_eq!(hover_payload.as_bytes(), None);
+    assert_eq!(hover_payload.resolve().as_deref(), Some(b"file:///tmp/1\r\n".as_slice()));
+    assert!(step(&mut state, Event::WriterFinished { drag_id: 2 }).is_empty());
+
+    drop(step(&mut state, Event::Action { drag_id: 2, mask: DND_ACTION_MOVE }));
+    drop(step(&mut state, Event::DropPerformed { drag_id: 2 }));
+    let drop_fx = step(&mut state, Event::Send { drag_id: 2, mime: MIME_URI_LIST.into(), fd_id: 2 });
+    let Effect::WritePipe { payload: drop_payload, .. } = &drop_fx[0] else {
+        panic!("expected WritePipe, got {drop_fx:?}");
+    };
+    assert_eq!(drop_payload.resolve().as_deref(), Some(b"file:///tmp/2\r\n".as_slice()));
+    assert_eq!(uri_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gnome_calls.load(Ordering::SeqCst), 0);
+
+    // A failed writer downgrades `dnd_finished` to `Cancelled` so callers never delete originals.
+    assert!(step(&mut state, Event::WriterFailed { drag_id: 2 }).is_empty());
+    let fin_fx = step(&mut state, Event::Finished { drag_id: 2 });
+    assert!(fin_fx.contains(&Effect::Complete { drag_id: 2, outcome: DragOutcome::Cancelled }));
+
+    // v1/v2 `cancelled` after a failed send also reports `Cancelled` instead of `Copied`.
+    drop(step(
+        &mut state,
+        Event::Start {
+            drag_id: 3,
+            seat: 1,
+            origin_surface: 10,
+            serial: 9,
+            version: 2,
+            within_app: false,
+            offers,
+            actions_mask: DND_ACTION_COPY,
+            with_icon: false,
+        },
+    ));
+    drop(step(&mut state, Event::Send { drag_id: 3, mime: MIME_URI_LIST.into(), fd_id: 3 }));
+    drop(step(&mut state, Event::WriterFailed { drag_id: 3 }));
+    let v2_fx = step(&mut state, Event::Cancelled { drag_id: 3 });
+    assert!(v2_fx.contains(&Effect::Complete { drag_id: 3, outcome: DragOutcome::Cancelled }));
+}
+
+#[cfg(unix)]
+#[test]
+fn offered_stream_spawn_writer_reports_failure_and_ignores_peer_disconnect() {
+    use rune_transfer::drag_out::LazyDragData;
+    use rune_transfer::pipe::unix::make_pipe;
+    use std::io::{self, Read};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    // Reader disconnect mid-transfer is not flagged as a producer failure.
+    let errs = Arc::new(AtomicUsize::new(0));
+    let e = Arc::clone(&errs);
+    let item = DragItem::new().lazy_data(
+        MIME_URI_LIST,
+        LazyDragData::new(|out| {
+            let block = vec![b'a'; 64 * 1024];
+            for _ in 0..16 {
+                out.write_all(&block)?;
+            }
+            Ok(())
+        })
+        .on_error(move |_| {
+            e.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let payload = offers_from_item_with_portal(&item, false)[0].to_payload();
+    let (read_fd, write_fd) = make_pipe().expect("pipe");
+    drop(read_fd);
+    let (tx, rx) = mpsc::channel();
+    let writer = payload
+        .spawn_writer("test-wl-disc", write_fd, move |failed| { tx.send(failed).ok(); }, || {})
+        .expect("spawn");
+    assert!(!rx.recv_timeout(Duration::from_secs(2)).expect("finished"));
+    writer.join();
+    assert_eq!(errs.load(Ordering::SeqCst), 0);
+
+    // Producer failure invokes `on_error` and reports `failed = true` before peer sees EOF.
+    let e = Arc::clone(&errs);
+    let bad = DragItem::new().lazy_data(
+        MIME_URI_LIST,
+        LazyDragData::new(|_| Err(io::Error::other("serialize failed"))).on_error(move |_| {
+            e.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let payload = offers_from_item_with_portal(&bad, false)[0].to_payload();
+    let (read_fd, write_fd) = make_pipe().expect("pipe");
+    let (tx, rx) = mpsc::channel();
+    let writer = payload
+        .spawn_writer("test-wl-fail", write_fd, move |failed| { tx.send(failed).ok(); }, || {})
+        .expect("spawn");
+    let mut buf = Vec::new();
+    std::fs::File::from(read_fd).read_to_end(&mut buf).unwrap();
+    assert!(buf.is_empty());
+    assert_eq!(rx.try_recv(), Ok(true), "failure must be sent before pipe EOF");
+    writer.join();
+    assert_eq!(errs.load(Ordering::SeqCst), 1);
+}

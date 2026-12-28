@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[doc(hidden)] pub use rune_transfer::drag_out::windows_promise;
 pub use rune_transfer::drag_out::{
     DRAG_THRESHOLD, DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome,
-    MAX_CUSTOM_DATA_BYTES, MAX_CUSTOM_DATA_ENTRIES, PromisedFile,
+    LazyDragData, MAX_CUSTOM_DATA_BYTES, MAX_CUSTOM_DATA_ENTRIES, PromisedFile,
 };
 #[doc(hidden)] pub use rune_transfer::drag_out::DragOutStart;
 #[cfg(any(test, feature = "test-hooks"))]

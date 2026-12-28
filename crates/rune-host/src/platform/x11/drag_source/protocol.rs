@@ -369,17 +369,17 @@ impl XdndAction {
         && item.paths().is_empty()
         && !offers.iter().any(|o| o.mime == TARGET_XDS)
     {
-        let insert_at = item.custom_data().len().min(offers.len());
+        let insert_at = item.custom_mimes().len().min(offers.len());
         offers.insert(insert_at, OfferedMime::eager(TARGET_XDS.to_owned(), std::sync::Arc::from([])));
     }
     let has_utf8_string = offers.iter().any(|o| o.mime == TARGET_UTF8_STRING);
     if !has_utf8_string
-        && let Some(text_bytes) = offers
+        && let Some(text_offer) = offers
             .iter()
             .find(|o| o.mime == MIME_TEXT_UTF8 || o.mime == MIME_TEXT_PLAIN)
-            .map(|o| o.bytes.clone())
+            .map(|o| o.with_mime(TARGET_UTF8_STRING.to_owned()))
     {
-        offers.push(OfferedMime::eager(TARGET_UTF8_STRING.to_owned(), text_bytes));
+        offers.push(text_offer);
     }
     offers
 }

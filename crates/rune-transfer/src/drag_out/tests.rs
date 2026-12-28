@@ -620,3 +620,144 @@ fn files_only_defaults_off_and_preserves_explicit_payloads() {
     assert!(with_text.is_files_only());
     assert_eq!(with_text.plain_text(), Some("report.pdf"));
 }
+
+#[test]
+fn lazy_custom_data_preserves_order_shares_entry_cap_and_defers_execution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let uri_calls = Arc::new(AtomicUsize::new(0));
+    let gnome_calls = Arc::new(AtomicUsize::new(0));
+    let u = Arc::clone(&uri_calls);
+    let g = Arc::clone(&gnome_calls);
+
+    let mut item = DragItem::new()
+        .data_lazy("text/uri-list", move |out| {
+            u.fetch_add(1, Ordering::SeqCst);
+            out.write_all(b"file:///tmp/a\r\n")
+        })
+        .data("application/x-kde-cutselection", b"0".as_slice())
+        .lazy_data(
+            "x-special/gnome-copied-files",
+            LazyDragData::bytes(move || {
+                g.fetch_add(1, Ordering::SeqCst);
+                Ok(b"copy\nfile:///tmp/a".to_vec())
+            })
+            .max_bytes(usize::MAX),
+        );
+
+    assert!(!item.is_empty());
+    assert!(item.has_custom_mime("text/uri-list"));
+    assert!(item.has_custom_mime("application/x-kde-cutselection"));
+    assert!(item.has_custom_mime("x-special/gnome-copied-files"));
+    assert!(!item.has_custom_mime("text/plain"));
+    assert_eq!(item.data_for("text/uri-list"), None);
+    assert_eq!(
+        item.lazy_data_for("x-special/gnome-copied-files").unwrap().byte_limit(),
+        MAX_CUSTOM_DATA_BYTES
+    );
+    assert_eq!(item.lazy_data_for("application/x-kde-cutselection"), None);
+
+    let all_mimes: Vec<&str> = item.custom_mimes().collect();
+    assert_eq!(
+        all_mimes,
+        ["text/uri-list", "application/x-kde-cutselection", "x-special/gnome-copied-files"]
+    );
+    // `custom_data()` stays an ExactSizeIterator over eager entries only.
+    let mut eager = item.custom_data();
+    assert_eq!(eager.len(), 1);
+    assert_eq!(eager.next(), Some(("application/x-kde-cutselection", b"0".as_slice())));
+    assert_eq!(eager.len(), 0);
+    assert_eq!(eager.next(), None);
+    drop(eager);
+
+    // Nothing ran while building or inspecting, and clones compare equal by pointer identity.
+    assert_eq!(item.clone(), item);
+    assert_eq!(uri_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gnome_calls.load(Ordering::SeqCst), 0);
+
+    // Invalid MIME is rejected without touching the item.
+    assert_eq!(
+        item.try_insert_lazy_data(" bad/mime", LazyDragData::new(|_| Ok(()))),
+        Err(DragDataError::InvalidMime)
+    );
+    assert_eq!(item.custom_mimes().len(), 3);
+
+    // Replacing a full-budget eager entry with a lazy entry frees the eager byte budget in place.
+    let mut budget = DragItem::new();
+    budget.try_insert_data("application/x-big", vec![1u8; MAX_CUSTOM_DATA_BYTES]).unwrap();
+    budget
+        .try_insert_lazy_data("application/x-big", LazyDragData::new(|w| w.write_all(b"lazy")))
+        .unwrap();
+    budget.try_insert_data("application/x-after", b"fits".as_slice()).unwrap();
+    let order: Vec<&str> = budget.custom_mimes().collect();
+    assert_eq!(order, ["application/x-big", "application/x-after"]);
+
+    // Lazy and eager entries share MAX_CUSTOM_DATA_ENTRIES.
+    let mut full = DragItem::new();
+    for i in 0..MAX_CUSTOM_DATA_ENTRIES {
+        let mime = format!("application/x-m-{i}");
+        if i % 2 == 0 {
+            full.try_insert_data(mime, b"e".as_slice()).unwrap();
+        } else {
+            full.try_insert_lazy_data(mime, LazyDragData::new(|_| Ok(()))).unwrap();
+        }
+    }
+    assert_eq!(
+        full.try_insert_lazy_data("application/x-over", LazyDragData::new(|_| Ok(()))),
+        Err(DragDataError::TooManyEntries { limit: MAX_CUSTOM_DATA_ENTRIES })
+    );
+    full.try_insert_lazy_data("application/x-m-0", LazyDragData::new(|_| Ok(()))).unwrap();
+    assert!(full.lazy_data_for("application/x-m-0").is_some());
+    assert_eq!(full.data_for("application/x-m-0"), None);
+}
+
+#[test]
+fn lazy_custom_data_materialize_enforces_bounds_and_reports_errors() {
+    use std::io;
+    use std::sync::Mutex;
+
+    let errors: Arc<Mutex<Vec<io::ErrorKind>>> = Arc::default();
+    let e1 = Arc::clone(&errors);
+    let e2 = Arc::clone(&errors);
+    let e3 = Arc::clone(&errors);
+
+    let item = DragItem::new()
+        .data("application/x-eager", b"ok".as_slice())
+        .lazy_data(
+            "application/x-good",
+            LazyDragData::new(|w| w.write_all(b"hello")).max_bytes(5),
+        )
+        .lazy_data(
+            "application/x-overflow",
+            LazyDragData::new(|w| {
+                let _ = w.write_all(b"123456");
+                Ok(())
+            })
+            .max_bytes(5)
+            .on_error(move |err| e1.lock().unwrap().push(err.kind())),
+        )
+        .lazy_data(
+            "application/x-fail",
+            LazyDragData::new(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "nope")))
+                .on_error(move |err| e2.lock().unwrap().push(err.kind())),
+        )
+        .lazy_data(
+            "application/x-panic",
+            LazyDragData::new(|_| panic!("boom"))
+                .on_error(move |err| e3.lock().unwrap().push(err.kind())),
+        );
+
+    let resolved = item.materialize_custom_data();
+    let got: Vec<(&str, &[u8])> = resolved.iter().map(|(m, b)| (*m, b.as_ref())).collect();
+    assert_eq!(
+        got,
+        [
+            ("application/x-eager", b"ok".as_slice()),
+            ("application/x-good", b"hello".as_slice()),
+        ]
+    );
+    assert_eq!(
+        *errors.lock().unwrap(),
+        [io::ErrorKind::FileTooLarge, io::ErrorKind::PermissionDenied, io::ErrorKind::Other]
+    );
+}
