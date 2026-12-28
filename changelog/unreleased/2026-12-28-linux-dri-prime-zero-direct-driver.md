@@ -1,0 +1,1 @@
+- `rune-gpu`: keep Linux Vulkan direct driver loading (`compositor_instance`, `compositor_instance_for_device`, and `rune-host` direct startup) active when `DRI_PRIME` is set to `0` or any other value ignored by `dri_prime::parse` (including non-UTF-8 values), so a sleeping discrete GPU is not woken when no alternate GPU was requested (#13122).

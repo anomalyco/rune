@@ -35,7 +35,7 @@ pub struct DirectDriverInput<'a> {
     /// Whether direct driver loading is bypassed for this call (explicit unlimited request or
     /// latched after an earlier adapter/surface failure on a direct-driver instance).
     pub previously_failed: bool,
-    /// Whether any variable in [`discovery::OVERRIDE_ENV_VARS`] is set.
+    /// Whether any variable in [`discovery::OVERRIDE_ENV_VARS`] is set to an active override value.
     pub env_override: bool,
     /// Whether the app set an explicit GPU power preference or adapter selector.
     pub app_power_preference: bool,
@@ -368,8 +368,8 @@ fn compositor_instance_inner(
 /// - non-Linux platforms, or `descriptor.backends` without [`crate::Backends::VULKAN`];
 /// - debug or validation bits in `descriptor.flags` (`DEBUG`, `VALIDATION`,
 ///   `GPU_BASED_VALIDATION`);
-/// - any non-empty driver, GPU, or layer override environment variable (`WGPU_ADAPTER_NAME`,
-///   `WGPU_POWER_PREF`, `DRI_PRIME`, `VK_ICD_FILENAMES`, `VK_DRIVER_FILES`,
+/// - any active driver, GPU, or layer override environment variable (`WGPU_ADAPTER_NAME`,
+///   `WGPU_POWER_PREF`, an active `DRI_PRIME` selector, `VK_ICD_FILENAMES`, `VK_DRIVER_FILES`,
 ///   `VK_ADD_DRIVER_FILES`, `VK_LOADER_DRIVERS_SELECT`, `VK_LOADER_DRIVERS_DISABLE`,
 ///   `VK_LOADER_SETTINGS_OVERRIDE`, `VK_INSTANCE_LAYERS`, `VK_LOADER_LAYERS_ENABLE`,
 ///   `VK_LOADER_LAYERS_DISABLE`);
