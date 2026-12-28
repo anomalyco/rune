@@ -2,8 +2,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::be::{
-    F2Dot14, GlyphId, Tag, f2dot14_at, i16_at, i32_at, slice_at, tags, tail_at, try_reserve, u8_at,
-    u16_at, u32_at,
+    F2Dot14, GlyphId, Tag, f2dot14_at, slice_at, tags, tail_at, try_reserve, u8_at, u16_at, u32_at,
 };
 use crate::error::FontError;
 
@@ -206,15 +205,64 @@ impl<'a> ItemVariationStore<'a> {
         Ok(Some(count))
     }
 
+    /// Returns the number of variation regions in this store.
+    #[inline]
+    pub const fn region_count(&self) -> u16 {
+        self.region_count
+    }
+
+    /// Evaluates [`Self::region_scalar`] once for every region in this store at `coords`, for
+    /// reuse across repeated [`Self::compute_delta_with_scalars`] calls.
+    ///
+    /// Returns an empty vector when `coords` is empty or the store has no regions.
+    pub fn all_region_scalars(&self, coords: &[F2Dot14]) -> Result<Vec<f32>, FontError> {
+        if coords.is_empty() || self.region_count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        try_reserve(&mut out, self.region_count as usize)?;
+        for r in 0..self.region_count {
+            out.push(self.region_scalar(r, coords));
+        }
+        Ok(out)
+    }
+
     /// Computes the accumulated delta for `(outer, inner)` at normalized `coords`.
     pub fn compute_delta(&self, outer: u16, inner: u16, coords: &[F2Dot14]) -> f32 {
         self.compute_delta_f64(outer, inner, coords) as f32
     }
 
+    /// Computes the accumulated delta for `(outer, inner)` using region scalars previously
+    /// returned by [`Self::all_region_scalars`].
+    #[inline]
+    pub fn compute_delta_with_scalars(&self, outer: u16, inner: u16, scalars: &[f32]) -> f32 {
+        if scalars.is_empty() {
+            return 0.0;
+        }
+        self.compute_delta_f64_with(outer, inner, |region_idx| {
+            scalars.get(region_idx as usize).copied().unwrap_or(0.0)
+        }) as f32
+    }
+
     /// Computes the accumulated delta for `(outer, inner)` with `f64` accumulation (matching
     /// `read-fonts-0.41.0/src/tables/variations.rs:1517-1545`).
     pub(crate) fn compute_delta_f64(&self, outer: u16, inner: u16, coords: &[F2Dot14]) -> f64 {
-        if outer >= self.data_count || coords.is_empty() {
+        if coords.is_empty() {
+            return 0.0;
+        }
+        self.compute_delta_f64_with(outer, inner, |region_idx| {
+            self.region_scalar(region_idx, coords)
+        })
+    }
+
+    #[inline]
+    fn compute_delta_f64_with(
+        &self,
+        outer: u16,
+        inner: u16,
+        mut scalar_of: impl FnMut(u16) -> f32,
+    ) -> f64 {
+        if outer >= self.data_count {
             return 0.0;
         }
         let Some(sub_off) = u32_at(self.data, 8 + outer as usize * 4).map(|o| o as usize) else {
@@ -261,38 +309,54 @@ impl<'a> ItemVariationStore<'a> {
         else {
             return 0.0;
         };
+        let Some(indices) = slice_at(sub, 6, region_idx_count * 2) else {
+            return 0.0;
+        };
         let Some(row) = slice_at(sub, row_off, row_size) else {
             return 0.0;
         };
 
+        let (wide_idx, narrow_idx) = indices.split_at(word_count * 2);
+        let (wide_row, narrow_row) = row.split_at(word_count * wide_size);
         let mut total = 0.0f64;
-        let mut pos = 0usize;
-        for r in 0..region_idx_count {
-            let delta = if r < word_count {
-                let v = if is_long {
-                    i32_at(row, pos).unwrap_or(0)
-                } else {
-                    i16_at(row, pos).unwrap_or(0) as i32
-                };
-                pos += wide_size;
-                v
-            } else {
-                let v = if is_long {
-                    i16_at(row, pos).unwrap_or(0) as i32
-                } else {
-                    row.get(pos).copied().unwrap_or(0) as i8 as i32
-                };
-                pos += narrow_size;
-                v
-            };
-            if delta == 0 {
-                continue;
+        if is_long {
+            for (d, r) in wide_row.chunks_exact(4).zip(wide_idx.chunks_exact(2)) {
+                let delta = i32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+                if delta != 0 {
+                    let scalar = scalar_of(u16::from_be_bytes([r[0], r[1]]));
+                    if scalar != 0.0 {
+                        total += delta as f64 * scalar as f64;
+                    }
+                }
             }
-            let Some(region_idx) = u16_at(sub, 6 + r * 2) else {
-                return 0.0;
-            };
-            let scalar = self.region_scalar(region_idx, coords);
-            total += delta as f64 * scalar as f64;
+            for (d, r) in narrow_row.chunks_exact(2).zip(narrow_idx.chunks_exact(2)) {
+                let delta = i16::from_be_bytes([d[0], d[1]]) as i32;
+                if delta != 0 {
+                    let scalar = scalar_of(u16::from_be_bytes([r[0], r[1]]));
+                    if scalar != 0.0 {
+                        total += delta as f64 * scalar as f64;
+                    }
+                }
+            }
+        } else {
+            for (d, r) in wide_row.chunks_exact(2).zip(wide_idx.chunks_exact(2)) {
+                let delta = i16::from_be_bytes([d[0], d[1]]) as i32;
+                if delta != 0 {
+                    let scalar = scalar_of(u16::from_be_bytes([r[0], r[1]]));
+                    if scalar != 0.0 {
+                        total += delta as f64 * scalar as f64;
+                    }
+                }
+            }
+            for (&d, r) in narrow_row.iter().zip(narrow_idx.chunks_exact(2)) {
+                let delta = d as i8 as i32;
+                if delta != 0 {
+                    let scalar = scalar_of(u16::from_be_bytes([r[0], r[1]]));
+                    if scalar != 0.0 {
+                        total += delta as f64 * scalar as f64;
+                    }
+                }
+            }
         }
         total
     }
@@ -338,6 +402,19 @@ impl<'a> Hvar<'a> {
         })
     }
 
+    /// Returns the number of variation regions in this `HVAR` table's variation store.
+    #[inline]
+    pub const fn region_count(&self) -> u16 {
+        self.store.region_count()
+    }
+
+    /// Evaluates region scalars once for this `HVAR` table's variation store at `coords`, for
+    /// reuse across repeated [`Self::advance_delta_with_scalars`] calls.
+    #[inline]
+    pub fn all_region_scalars(&self, coords: &[F2Dot14]) -> Result<Vec<f32>, FontError> {
+        self.store.all_region_scalars(coords)
+    }
+
     /// Returns the advance-width delta in font units for `gid` at normalized `coords`.
     pub fn advance_delta(&self, gid: GlyphId, coords: &[F2Dot14]) -> f32 {
         let (outer, inner) = match self.advance_map {
@@ -345,6 +422,17 @@ impl<'a> Hvar<'a> {
             None => (0, gid.0),
         };
         self.store.compute_delta(outer, inner, coords)
+    }
+
+    /// Returns the advance-width delta in font units for `gid` using region scalars previously
+    /// returned by [`Self::all_region_scalars`].
+    #[inline]
+    pub fn advance_delta_with_scalars(&self, gid: GlyphId, scalars: &[f32]) -> f32 {
+        let (outer, inner) = match self.advance_map {
+            Some(map) => map.get(gid.0 as u32),
+            None => (0, gid.0),
+        };
+        self.store.compute_delta_with_scalars(outer, inner, scalars)
     }
 
     /// Returns the left-side-bearing delta if an explicit `lsbMap` is present in `HVAR`.

@@ -18,7 +18,10 @@ use super::context::{
 };
 use super::face_cache::PairRecorder;
 use super::index::{GlyphIndex, SlotByGid, SlotReach};
-use super::{ALL_AUDITED_MASK, ASCII_COUNT, PRINTABLE_MASK, TOTAL_SLOTS, has_byte, slot_to_byte};
+use super::{
+    ALL_AUDITED_MASK, ASCII_BIT_LUT, ASCII_COUNT, PRINTABLE_MASK, TOTAL_SLOTS, has_byte,
+    slot_to_byte,
+};
 
 pub(super) struct AuditState {
     pub eligible: u128,
@@ -30,6 +33,7 @@ pub(super) struct AuditState {
     pub ignore_anchor_unsafe: u128,
     pub ignore_neighbor_unsafe: u128,
     pub pair_advances: Option<Vec<f32>>,
+    pub pair_dirty_rows: u128,
     pub any_skip_non_marks: bool,
     pub nested_unsafe: bool,
     pub max_back: u8,
@@ -44,7 +48,7 @@ impl AuditState {
     pub fn new() -> Self {
         Self {
             eligible: 0, ctx_unsafe: 0, edge_unsafe: 0, fallback_next_mask: [0; ASCII_COUNT],
-            context_rules: Vec::new(), ignore_rules: Vec::new(), pair_advances: None,
+            context_rules: Vec::new(), ignore_rules: Vec::new(), pair_advances: None, pair_dirty_rows: 0,
             ignore_anchor_unsafe: 0, ignore_neighbor_unsafe: 0, any_skip_non_marks: false,
             nested_unsafe: false, max_back: 0, max_look: 0, max_input_tail: 0,
             gsub_active: Vec::new(), gsub_nested: Vec::new(), gpos_active: Vec::new(),
@@ -491,7 +495,23 @@ fn audit_gsub_lookups_inner(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct GposVar<'a> { pub has_nonzero_coords: bool, pub ivs: Option<ItemVariationStore<'a>>, pub coords: &'a [F2Dot14] }
+pub(super) struct GposVar<'a> {
+    pub has_nonzero_coords: bool,
+    pub ivs: Option<ItemVariationStore<'a>>,
+    pub coords: &'a [F2Dot14],
+    pub region_scalars: Option<&'a [f32]>,
+}
+
+impl GposVar<'_> {
+    #[inline]
+    pub(super) fn compute_delta(self, outer: u16, inner: u16) -> Option<f32> {
+        let ivs = self.ivs?;
+        Some(match self.region_scalars {
+            Some(scalars) => ivs.compute_delta_with_scalars(outer, inner, scalars),
+            None => ivs.compute_delta(outer, inner, self.coords),
+        })
+    }
+}
 
 fn record_pair(
     s1: usize, s2: usize, val1: ValueRecord, var_x_adv: f32,
@@ -507,7 +527,7 @@ fn record_pair(
             let next = advances[s1 * ASCII_COUNT + s2] + step;
             if !next.is_finite() { return true; }
             advances[s1 * ASCII_COUNT + s2] = next;
-            *pair_first_mask |= 1_u128 << slot_to_byte(s1);
+            *pair_first_mask |= ASCII_BIT_LUT[usize::from(slot_to_byte(s1))];
         }
     }
     false
@@ -655,6 +675,7 @@ pub(super) fn audit_gpos_lookups(
     // Evict paired bytes whose probe-rounded or post-pair SinglePos advance could skew f32 rounding.
     let eligible_after_loop = st.eligible;
     st.eligible &= !(var_single_mask & pair_first_mask);
+    st.pair_dirty_rows |= pair_first_mask;
     st.gpos_active = active;
     Some((eligible_after_loop, var_single_mask))
 }
@@ -681,7 +702,7 @@ pub(super) fn resolve_var_x_advance_idx(
     match parse_device_table(parent, offset).ok()? {
         None => Some((0.0, None)),
         Some(DeviceOrVariationIndex::VariationIndex { outer, inner }) => {
-            let d = var.ivs?.compute_delta(outer, inner, var.coords);
+            let d = var.compute_delta(outer, inner)?;
             if d.is_finite() {
                 Some((d, Some((outer, inner))))
             } else {
@@ -717,9 +738,12 @@ fn audit_pair_format2(
         if !has_byte(cov_m, b1) || !has_byte(*out.eligible, b1) { continue; }
         let c1 = cd1.get(g1);
         if c1 >= c1_count { return None; }
+        let mut row_matched = out.matched[s1];
+        let pending = *out.eligible & !row_matched;
+        if pending == 0 { continue; }
         for (s2, &c2) in slot_c2.iter().enumerate() {
-            let b2 = slot_to_byte(s2);
-            if !has_byte(*out.eligible, b2) || has_byte(out.matched[s1], b2) { continue; }
+            let bit2 = ASCII_BIT_LUT[usize::from(slot_to_byte(s2))];
+            if (pending & bit2) == 0 { continue; }
             if c2 >= c2_count { return None; }
             let ckey = (u32::from(c1) << 16) | u32::from(c2);
             let ch = (usize::from(c1).wrapping_mul(131) ^ usize::from(c2)) & 255;
@@ -736,7 +760,7 @@ fn audit_pair_format2(
                     (val1, vd, vidx)
                 }
             };
-            out.matched[s1] |= 1_u128 << b2;
+            row_matched |= bit2;
             if record_pair(s1, s2, val1, vd, out.eligible, out.advances, out.pair_first_mask) {
                 if val1.x_placement == 0 && val1.y_placement == 0
                     && let Some(r) = out.recorder.as_deref_mut()
@@ -749,6 +773,7 @@ fn audit_pair_format2(
                 r.record(s1, s2, val1.x_advance, vidx);
             }
         }
+        out.matched[s1] = row_matched;
     }
     Some(())
 }
