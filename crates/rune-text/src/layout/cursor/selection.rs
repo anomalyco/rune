@@ -294,16 +294,19 @@ fn range_boxes_unclamped_with(layout: &BrokenParagraph, a: usize, b: usize, pill
                     intervals.push((ib.x as f64, (ib.x + ib.width) as f64, line_min, line_max));
                 }
             });
-            if pill_boxes {
+            if pill_boxes && !plain {
                 for item in line.items() {
-                    if let PositionedItem::InlineBox(ib) = item && ib.id & INLINE_BOX != 0 && ib.width > 0.0 {
+                    if let PositionedItem::InlineBox(ib) = item && ib.id & (INLINE_BOX | SPAN_BOX) != 0 && ib.width > 0.0 {
                         let map = inline_lookup.get_or_insert_with(|| {
-                            layout.inline_boxes().filter(|b| b.id & INLINE_BOX != 0).map(|b| (b.id, b.index)).collect::<FxHashMap<_, _>>()
+                            layout.inline_boxes().filter(|b| b.id & (INLINE_BOX | SPAN_BOX) != 0).map(|b| (b.id, b.index)).collect::<FxHashMap<_, _>>()
                         });
-                        if let Some(&index) = map.get(&ib.id)
-                            && let Some(cl) = replaced_inline_cluster(layout, index)
-                            && index < b && a < cl.text_range().end
-                        {
+                        let Some(&index) = map.get(&ib.id) else { continue };
+                        if ib.id & SPAN_BOX != 0 {
+                            // Bridge SpanBox padding only when the selection crosses that edge.
+                            if a < index && index < b {
+                                intervals.push((ib.x as f64, (ib.x + ib.width) as f64, line_min, line_max));
+                            }
+                        } else if let Some(cl) = replaced_inline_cluster(layout, index) && index < b && a < cl.text_range().end {
                             intervals.push((ib.x as f64, (ib.x + ib.width) as f64, line_min.min(ib.y as f64), line_max.max((ib.y + ib.height) as f64)));
                         }
                     }

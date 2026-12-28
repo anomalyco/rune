@@ -176,6 +176,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.decoration_double_underlines != ib.decoration_double_underlines
         || ia.decoration_overlines != ib.decoration_overlines
         || ia.decoration_lines != ib.decoration_lines
+        || ia.decoration_span_boxes != ib.decoration_span_boxes
         || ia.highlights != ib.highlights
         || ia.line_fills != ib.line_fills
         || ia.line_widgets != ib.line_widgets
@@ -184,6 +185,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.span_styles != ib.span_styles
         || ia.rich_style != ib.rich_style
         || ia.code_block_style != ib.code_block_style
+        || ia.inline_code_box != ib.inline_code_box
         || ia.field_menu_disabled != ib.field_menu_disabled
         || ia.spellcheck != ib.spellcheck
         || ia.spellcheck_skip != ib.spellcheck_skip

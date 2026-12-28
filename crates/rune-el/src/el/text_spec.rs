@@ -473,6 +473,7 @@ impl TextSpec {
         out.spans = &[];
         out.no_wrap_ranges = &[];
         out.span_styles = &[];
+        out.span_boxes = &[];
         out.style = style;
         out
     }

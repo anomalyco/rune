@@ -368,6 +368,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     #[doc(hidden)] pub decoration_lines: Vec<crate::text::TextDecoration>,
+    /// [`El::span_box`] / [`El::span_boxes`] ranges over `edit.text`, mapped onto the drawn text.
+    #[doc(hidden)] pub decoration_span_boxes: Vec<crate::text::SpanBoxRun>,
     /// [`El::text_highlight`] ranges and collapsed caret markers over `edit.text`, shifted across
     /// concealed ranges and active IME preedit.
     #[doc(hidden)] pub highlights: Vec<crate::text::TextHighlight>,
@@ -383,6 +385,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub span_styles: Vec<crate::text::SpanStyle>,
     pub rich_style: crate::edit::RichStyle,
     #[doc(hidden)] pub code_block_style: crate::edit::CodeBlockStyle,
+    /// Optional [`SpanBox`](crate::SpanBox) drawn around [`Mark::Code`](crate::Mark::Code) ranges.
+    #[doc(hidden)] pub inline_code_box: Option<crate::text::SpanBox>,
     pub pill_icon: Option<PillIconFn>,
     #[doc(hidden)] pub pill_image: Option<PillImageFn>,
     pub pill_inline_image: Option<PillInlineImageFn>,
@@ -644,6 +648,7 @@ impl InputSpec {
             decoration_double_underlines: Vec::new(),
             decoration_overlines: Vec::new(),
             decoration_lines: Vec::new(),
+            decoration_span_boxes: Vec::new(),
             highlights: Vec::new(),
             line_fills: Vec::new(),
             line_widgets: Vec::new(),
@@ -652,6 +657,7 @@ impl InputSpec {
             span_styles: Vec::new(),
             rich_style: crate::edit::RichStyle::default(),
             code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
+            inline_code_box: None,
             pill_icon: None,
             pill_image: None,
             pill_inline_image: None,

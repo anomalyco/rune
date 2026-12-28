@@ -193,8 +193,8 @@ pub struct LineWidgetRun {
 /// Default vertical padding in points above ascent and below descent for a [`SpanBox`].
 const DEFAULT_SPAN_BOX_PAD_Y: f32 = 1.0;
 
-/// Style for a padded inline box drawn around a UTF-8 byte range of static text via
-/// `El::span_box` or `El::span_boxes`.
+/// Style for a padded inline box drawn around a UTF-8 byte range of text (including
+/// `text_input` fields) via `El::span_box`, `El::span_boxes`, or `El::inline_code_box`.
 ///
 /// Unlike [`Span::bg`](super::Span::bg), horizontal padding (`pad` / `pad_x`) reserves layout room in the line so
 /// adjacent inline chips (such as a search filter's `from:` key and `ada` value) meet without

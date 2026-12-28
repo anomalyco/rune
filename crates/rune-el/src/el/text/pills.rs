@@ -382,6 +382,7 @@ impl El {
             && inp.decoration_double_underlines.is_empty()
             && inp.decoration_overlines.is_empty()
             && inp.decoration_lines.is_empty()
+            && inp.decoration_span_boxes.is_empty()
             && inp.line_fills.is_empty()
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
@@ -420,6 +421,10 @@ impl El {
                     extra.double_underlines.clear();
                     extra.overlines.clear();
                     extra.text_decorations.clear();
+                    if !extra.span_boxes.is_empty() {
+                        extra.span_boxes.clear();
+                        cleared_shape = true;
+                    }
                     extra.line_fills.clear();
                     extra.line_widgets.clear();
                     extra.line_layouts.clear();
@@ -435,8 +440,14 @@ impl El {
             return;
         }
         #[cfg(feature = "text-edit")]
+        let code_box = inp.inline_code_box.map(|sb| {
+            if sb.bg_color().is_some() { sb } else { sb.bg(inp.rich_style.code_bg) }
+        });
+        #[cfg(feature = "text-edit")]
+        let mut code_ranges = Vec::new();
+        #[cfg(feature = "text-edit")]
         let (mut base_spans, mut strikes, rich_links, blocks) =
-            inp.edit.rich_display_specs_for_el(t.style, inp.rich_style);
+            inp.edit.rich_display_specs_for_el(t.style, inp.rich_style, code_box.is_some().then_some(&mut code_ranges));
         #[cfg(not(feature = "text-edit"))]
         let (mut base_spans, mut strikes, rich_links, blocks) =
             inp.edit.rich_display_specs(t.style, inp.rich_style);
@@ -447,6 +458,7 @@ impl El {
                 || !inp.decoration_double_underlines.is_empty()
                 || !inp.decoration_overlines.is_empty()
                 || !inp.decoration_lines.is_empty()
+                || !inp.decoration_span_boxes.is_empty()
                 || !inp.line_fills.is_empty()
                 || !inp.no_wrap_ranges.is_empty()
                 || !inp.span_styles.is_empty());
@@ -459,6 +471,7 @@ impl El {
         let mut double_underlines = Vec::new();
         let mut overlines = Vec::new();
         let mut text_decorations = Vec::new();
+        let mut span_boxes = Vec::new();
         let mut line_fills = Vec::new();
         let mut no_wrap_ranges = Vec::new();
         let mut span_styles = Vec::new();
@@ -611,6 +624,27 @@ impl El {
                     },
                 );
             }
+            span_boxes.reserve(inp.decoration_span_boxes.len());
+            for b in &inp.decoration_span_boxes {
+                let (mut pending, mut had_prev) = (None, false);
+                inp.edit.for_each_display_range_in(map, b.start as usize, b.end as usize, |ds, de| {
+                    if let Some((ps, pe)) = pending.replace((ds, de)) {
+                        let pl = if had_prev { 0.0 } else { b.style.pad_left() };
+                        insert_span_box(&mut span_boxes, ps, pe, b.style.pad_x(pl, 0.0).with_open_edges(had_prev, true));
+                        had_prev = true;
+                    }
+                });
+                if let Some((ps, pe)) = pending {
+                    let style = if had_prev { b.style.pad_x(0.0, b.style.pad_right()).with_open_edges(true, false) } else { b.style };
+                    insert_span_box(&mut span_boxes, ps, pe, style);
+                }
+            }
+        }
+        #[cfg(feature = "text-edit")]
+        if let Some(cb) = code_box.filter(crate::text::SpanBox::has_effect) {
+            for (ds, de) in code_ranges {
+                insert_span_box(&mut span_boxes, ds, de, cb);
+            }
         }
         let pill_fg = t.cold.pill_colors.and_then(|(_, fg)| fg);
         base_spans.extend(t.cold.pills.iter().filter(|p| p.bare.is_none()).filter_map(|p| {
@@ -662,6 +696,10 @@ impl El {
             t.cold.span_styles = span_styles;
             t.clear_shape();
         }
+        if t.cold.span_boxes != span_boxes {
+            t.cold.span_boxes = span_boxes;
+            t.clear_shape();
+        }
         if blocks.is_empty() {
             if t.cold.get().is_some_and(|c| !c.blocks.is_empty()) {
                 t.cold.blocks.clear();
@@ -709,6 +747,14 @@ impl El {
             }
         }
         t.cold.highlights = highlights;
+    }
+}
+
+fn insert_span_box(out: &mut Vec<crate::text::SpanBoxRun>, start: u32, end: u32, style: crate::text::SpanBox) {
+    if start < end
+        && let Some(at) = crate::el::pills::disjoint_insert_at(out, start, end, |b| (b.start, b.end))
+    {
+        crate::el::pills::insert_at(out, at, crate::text::SpanBoxRun { start, end, style });
     }
 }
 

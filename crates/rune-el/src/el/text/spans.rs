@@ -249,15 +249,18 @@ impl El {
         }
         self
     }
-    /// Draws bytes `range` of a [`text`](crate::text()) or [`rich`] element inside a
-    /// padded [`SpanBox`](crate::SpanBox) with its own layout-affecting horizontal padding,
-    /// per-corner radii, and optional inset border.
+    /// Draws bytes `range` of a [`text`](crate::text()), [`rich`], or [`text_input`] element
+    /// inside a padded [`SpanBox`](crate::SpanBox) with its own layout-affecting horizontal
+    /// padding, per-corner radii, and optional inset border.
     ///
     /// Unlike [`Span::bg`], `SpanBox` padding reserves horizontal room in the line so adjacent
     /// inline chips (such as a search filter's `from:` key and `ada` value) meet without
     /// overlapping, and distinct adjacent ranges are never merged. UTF-8 byte offsets, selection
     /// and copy remain unchanged. Ranges are authored UTF-8 bytes on char boundaries; empty,
-    /// out-of-range, or overlapping ones are skipped. Ignored on [`text_input`] fields.
+    /// out-of-range, or overlapping ones are skipped. On a [`text_input`], byte offsets are
+    /// relative to `edit.text`, map across display transforms and any active IME preedit, and are
+    /// omitted while masked (use [`El::inline_code_box`] to style [`Mark::Code`](crate::Mark::Code)
+    /// ranges directly without restating them).
     ///
     /// ```no_run
     /// # use rune::{Color, SpanBox, text};
@@ -282,26 +285,21 @@ impl El {
         mut self,
         boxes: &mut dyn Iterator<Item = (std::ops::Range<usize>, crate::text::SpanBox)>,
     ) -> Self {
-        if self.cold.input.is_some() {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if insert_valid_span_boxes(&inp.edit.text, &mut inp.decoration_span_boxes, boxes) {
+                self.sync_input_rich();
+            }
             return self;
         }
         let Some(t) = &mut self.text else { return self };
         crate::el::TextSpec::ensure_unsealed_isolates(t);
         for (r, style) in boxes {
-            let ok = r.start < r.end
-                && r.end <= t.content.len()
-                && t.content.is_char_boundary(r.start)
-                && t.content.is_char_boundary(r.end)
-                && style.has_effect();
-            if !ok {
-                continue;
-            }
+            if !valid_span_box(&t.content, &r, style) { continue; }
             let (start, end) = (r.start as u32, r.end as u32);
-            let Some(at) = crate::el::pills::disjoint_insert_at(&t.cold.span_boxes, start, end, |b| (b.start, b.end)) else {
-                continue;
-            };
-            crate::el::pills::insert_at(&mut t.cold.span_boxes, at, crate::text::SpanBoxRun { start, end, style });
-            t.clear_shape();
+            if let Some(at) = crate::el::pills::disjoint_insert_at(&t.cold.span_boxes, start, end, |b| (b.start, b.end)) {
+                crate::el::pills::insert_at(&mut t.cold.span_boxes, at, crate::text::SpanBoxRun { start, end, style });
+                t.clear_shape();
+            }
         }
         self
     }
@@ -752,6 +750,44 @@ impl El {
     pub fn code_gutter_divider(self, color: Color) -> Self {
         self.update_code_block_style(|s| s.gutter_divider(color))
     }
+    /// Draw [`Mark::Code`](crate::Mark::Code) ranges inside a rich [`text_input`] with a padded
+    /// [`SpanBox`](crate::SpanBox) instead of the default paint-only 2 pt background overhang.
+    ///
+    /// Horizontal padding reserves layout room so neighbouring text, wrapping, caret placement,
+    /// selection, and hit-testing follow the box while the text stays editable. When `style` has
+    /// no fill set, [`RichStyle::code_bg`](crate::RichStyle::code_bg) is used (pass
+    /// `.bg(Color::TRANSPARENT)` for no fill). Explicit [`El::span_box`] ranges win on overlap.
+    pub fn inline_code_box(mut self, style: crate::text::SpanBox) -> Self {
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
+            && inp.inline_code_box != Some(style)
+        {
+            inp.inline_code_box = Some(style);
+            self.sync_input_rich();
+        }
+        self
+    }
+}
+
+#[inline]
+fn valid_span_box(text: &str, r: &std::ops::Range<usize>, style: crate::text::SpanBox) -> bool {
+    r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end) && style.has_effect()
+}
+
+fn insert_valid_span_boxes(
+    text: &str,
+    dst: &mut Vec<crate::text::SpanBoxRun>,
+    boxes: &mut dyn Iterator<Item = (std::ops::Range<usize>, crate::text::SpanBox)>,
+) -> bool {
+    let mut added = false;
+    for (r, style) in boxes {
+        if !valid_span_box(text, &r, style) { continue; }
+        let (start, end) = (r.start as u32, r.end as u32);
+        if let Some(at) = crate::el::pills::disjoint_insert_at(dst, start, end, |b| (b.start, b.end)) {
+            crate::el::pills::insert_at(dst, at, crate::text::SpanBoxRun { start, end, style });
+            added = true;
+        }
+    }
+    added
 }
 
 #[cfg(test)]

@@ -387,7 +387,7 @@ fn shaped_paragraph_prefix_width(
         if ib.kind != crate::engine::InlineBoxKind::InFlow {
             continue;
         }
-        let is_trailing_pill = ib.id & PILL_BOX != 0 && ib.id & 1 == 1;
+        let is_trailing_pill = ib.id & (PILL_BOX | SPAN_BOX) != 0 && ib.id & 1 == 1;
         let in_para = if is_trailing_pill {
             ib.index > p_start && ib.index <= p_end
         } else {

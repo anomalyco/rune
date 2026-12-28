@@ -555,6 +555,7 @@ impl NodeRare {
                 .saturating_add(vec_cap_bytes(&inp.decoration_double_underlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_overlines))
                 .saturating_add(vec_cap_bytes(&inp.decoration_lines))
+                .saturating_add(vec_cap_bytes(&inp.decoration_span_boxes))
                 .saturating_add(vec_cap_bytes(&inp.highlights))
                 .saturating_add(vec_cap_bytes(&inp.line_fills))
                 .saturating_add(vec_cap_bytes(&inp.line_widgets))

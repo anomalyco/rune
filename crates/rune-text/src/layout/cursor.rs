@@ -326,10 +326,13 @@ fn primary_x(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> f32 {
     primary_x_unidirectional(line, base_rtl, at).unwrap_or_else(|| primary_x_on_line(line, base_rtl, at))
 }
 
-/// Caret x on `line` at byte `at`, moving carets outside pill chips when inline boxes exist.
+/// Caret x on `line` at byte `at`, moving carets outside pill chips and inside leading `SpanBox`
+/// padding on `Affinity::Downstream` when inline boxes exist.
 #[inline]
-fn caret_x_on_line(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> f32 {
-    pill_edge(layout, line, at).unwrap_or_else(|| primary_x(layout, line, at))
+fn caret_x_on_line(layout: &BrokenParagraph, line: &LineView<'_>, at: usize, side: Affinity) -> f32 {
+    pill_edge(layout, line, at)
+        .or_else(|| span_box_edge(layout, line, at, side))
+        .unwrap_or_else(|| primary_x(layout, line, at))
 }
 
 /// Vertical line-box extent `(block_min_coord, block_max_coord)` in layout device px of the visual
@@ -342,20 +345,31 @@ pub(crate) fn line_block_bounds(cursor: &Cursor, layout: &BrokenParagraph) -> Op
 
 /// Caret rectangle in layout device px, resolving the line by byte range and affinity and placing
 /// bidi boundaries at their primary (enclosing-direction) visual edge. Also adds
-/// `line.metrics().inline_min_coord` for indented blocks and moves carets outside pill chips.
+/// `line.metrics().inline_min_coord` for indented blocks, moves carets outside pill chips, and
+/// places `Affinity::Downstream` carets inside a padded `SpanBox`'s leading edge.
 #[doc(hidden)]
 pub fn cursor_geometry(cursor: &Cursor, layout: &BrokenParagraph, size: f32) -> BoundingBox {
     let at = cursor.index();
     let Some((_, line)) = line_for_cursor(layout, at, cursor.affinity()) else { return BoundingBox::default(); };
     let m = line.metrics();
     let (y0, y1) = line_vertical_bounds(&m);
-    let mut x = primary_x(layout, &line, at);
-    if let Some(px) = pill_edge(layout, &line, at) {
-        x = px;
-    }
+    let mut x = caret_x_on_line(layout, &line, at, cursor.affinity());
     let w = if size.is_finite() && size > 0.0 { size } else { 0.0 };
     x = selection::clamp_post_pill_caret_x(layout, &line, at, x, w, &m);
     BoundingBox::new(x, y0 as f32, x + w, y1 as f32)
+}
+
+/// Inner (glyph-facing) edge of a padded `SpanBox`'s leading spacer at `at` for a downstream
+/// caret; trailing edges already resolve to the inner edge via `primary_x`.
+fn span_box_edge(layout: &BrokenParagraph, line: &LineView<'_>, at: usize, side: Affinity) -> Option<f32> {
+    if side != Affinity::Downstream { return None; }
+    let lead_id = layout.inline_boxes().find(|b| b.index == at && b.id & SPAN_BOX != 0 && b.id & 1 == 0)?.id;
+    let lead = line.items().find_map(|it| match it {
+        PositionedItem::InlineBox(b) if b.id == lead_id && b.width > 0.0 => Some(b),
+        _ => None,
+    })?;
+    let rtl = line.runs().find(|r| r.text_range().contains(&at)).map_or_else(|| line_is_rtl(layout, line), |r| r.is_rtl());
+    Some(if rtl { lead.x } else { lead.x + lead.width })
 }
 
 /// The x just outside the pill chip whose label starts or ends at byte `at`, on `line`: after
@@ -711,7 +725,7 @@ pub fn move_line(layout: &BrokenParagraph, byte: usize, down: bool, goal: Option
             } else {
                 Cursor::from_byte_index(layout, byte, crate::Affinity::Downstream).index()
             };
-            caret_x_on_line(layout, &line, at)
+            caret_x_on_line(layout, &line, at, crate::Affinity::Downstream)
         }
     };
     if !down && idx == 0 { return Some((0, x)); }
@@ -742,7 +756,7 @@ pub fn move_line_strict(layout: &BrokenParagraph, byte: usize, side: crate::Affi
             } else {
                 Cursor::from_byte_index(layout, byte, side).index()
             };
-            caret_x_on_line(layout, &line, at)
+            caret_x_on_line(layout, &line, at, side)
         }
     };
     let target_idx = if down { idx + 1 } else { idx - 1 };
