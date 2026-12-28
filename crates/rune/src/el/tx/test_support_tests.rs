@@ -177,6 +177,18 @@ fn focus_kind_precedence_and_blur() {
         Some(FocusRequest::from_parts(Some("row-3"), "grip", false, FocusKind::WhenShown)),
     );
 
+    tx.focus_when_shown_and_reveal("new-block", true);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest::from_parts(None, "new-block", true, FocusKind::WhenShownAndReveal)),
+    );
+
+    tx.focus_when_shown_in_and_reveal("row-4", "cell", false);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest::from_parts(Some("row-4"), "cell", false, FocusKind::WhenShownAndReveal)),
+    );
+
     tx.focus_next_in("settings", true);
     assert_eq!(
         tx.requested().focus(),

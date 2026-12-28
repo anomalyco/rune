@@ -1,0 +1,1 @@
+- Focus and scroll: added `Tx::focus_when_shown_and_reveal` and `Tx::focus_when_shown_in_and_reveal` (plus `FocusKind::WhenShownAndReveal` under `test-support`) to wait until a target element mounts and scroll it into view on the frame it takes focus with the same rules as `Tx::focus_and_reveal`, leaving `Tx::focus_when_shown` and `Tx::focus_when_shown_in` unchanged (#13117).

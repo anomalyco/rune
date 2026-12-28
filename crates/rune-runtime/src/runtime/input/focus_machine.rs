@@ -561,8 +561,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub focus_before_commit: Option<String>,
     /// `Tx::focus*` or `Tx::blur`: the focus change the next commit applies.
     #[doc(hidden)] pub focus_request: Option<FocusRequest>,
-    /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
-    #[doc(hidden)] pub focus_owed: Option<(Option<String>, String, bool)>,
+    /// `Tx::focus_when_shown*` still waiting for its element: `(scope, key, ring, reveal)`.
+    #[doc(hidden)] pub focus_owed: Option<(Option<String>, String, bool, bool)>,
     /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
     #[doc(hidden)] pub pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Pending `Tx::focus_next_in` / `Tx::focus_previous_in` deferred to `finalize_apply`:
