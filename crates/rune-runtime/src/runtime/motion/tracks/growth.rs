@@ -17,7 +17,7 @@ impl MotionState {
     /// cached settled-prefix cursors so any external track/stack mutation is re-checked.
     #[inline]
     #[doc(hidden)] pub fn mark_growth_active(&mut self) {
-        self.growth_active = true;
+        self.growth_active = !self.stacks.is_empty();
         for stack in self.stacks.values_mut() {
             stack.invalidate_prefixes();
         }
@@ -27,7 +27,7 @@ impl MotionState {
     /// stack's settled-prefix cursors.
     #[inline]
     pub(crate) fn mark_growth_active_preserving_prefixes(&mut self) {
-        self.growth_active = true;
+        self.growth_active = !self.stacks.is_empty();
     }
 
     /// Whether `step_growth` will inspect growth stacks on the next frame.
@@ -108,7 +108,11 @@ impl MotionState {
 impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn step_growth(&mut self, dt: f32) -> bool {
-        if !self.motion.growth_active || self.motion.stacks.is_empty() {
+        if !self.motion.growth_active {
+            return false;
+        }
+        if self.motion.stacks.is_empty() {
+            self.motion.growth_active = false;
             return false;
         }
         self.step_growth_cold(dt)

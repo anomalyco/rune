@@ -100,6 +100,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             if (lift || raised) && (self.paint.spatial.has_open() || self.paint.spatial.is_active_entries()) {
                 cold::close_spatial_scopes_lifted_cold(self, node_parent);
             } else if self.paint.spatial.has_open() { self.close_spatial_scopes_for_node(node_parent, false); }
+            if self.paint.spatial.needs_retry { break; }
             if !tree_order && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
                 && let Some(len) = self.try_skip_deferred_cull_run(i, node_parent, vp, tree_order)
             {
@@ -703,6 +704,9 @@ impl PaintBuildCoreExt for RuntimeCore {
                 in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso, loop_drawn, layers: &mut layers,
             });
             if self.paint.spatial.needs_retry { break; }
+        }
+        if !layers.is_empty() && self.paint.spatial.has_open() && !self.paint.spatial.needs_retry {
+            cold::close_all_for_lifted_cold(self, &mut layers, &mut active_cache, &mut glyph_count);
         }
         if self.paint.spatial.needs_retry && cold::should_retry_paint_frame_cold(self, &mut layers, &mut active_cache) { retry = true; continue; }
         break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);

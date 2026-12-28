@@ -153,9 +153,65 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
             }
         } else if self.end_paint_layer(sink.tree, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
             if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
+        } else if self.spatial.has_open() {
+            self.spatial.mark_active_spilled();
+            #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
+            if self.spatial.needs_retry { self.keep.or_insert().recording = false; }
         }
     }
 
+}
+
+/// Maximum direct leaf primitives `render::end_layer` folds inline when pairwise disjoint.
+const MAX_SPATIAL_FOLD_PRIMITIVES: usize = 8;
+
+/// Returns `true` when every currently open paint layer is a plain `SourceOver` opacity or
+/// hard-clip scope that `render::end_layer` can still fold away on close (empty, single primitive,
+/// or up to 8 pairwise-disjoint non-LCD leaf primitives).
+///
+/// Deferring the spatial spill until close keeps scroll chunks alive for translucent wrappers whose
+/// layer disappears; if a layer does not fold on close, `close_one_layer` / `keep_close` spills the
+/// enclosing spatial scope and retries the frame on the flat (`sid = 0`) path.
+#[inline]
+pub(super) fn open_layers_spatial_foldable(
+    spatial: &spatial::SpatialTree,
+    instances: &[Instance],
+    layers: &[(usize, usize, usize)],
+    surfaces_len: usize,
+) -> bool {
+    if layers.is_empty() || spatial.needs_retry || !spatial.has_open() {
+        return false;
+    }
+    let snap_all = spatial.active_stack.iter().all(|&(_, sid)| {
+        spatial.entries.get(usize::from(sid)).is_some_and(|e| e.snap_int == [true, true])
+    });
+    let len = instances.len();
+    let depth = layers.len();
+    for (idx, &(_, start, surface_start)) in layers.iter().enumerate() {
+        if surfaces_len != surface_start {
+            return false;
+        }
+        let Some(scope) = instances.get(start) else {
+            return false;
+        };
+        if scope.kind() != Some(crate::render::Kind::Layer)
+            || scope.params[0] != 0.0
+            || scope.params[2] != 0.0
+            || scope.params[3] != 0.0
+            || scope.border[1] != 0.0
+            || scope.radii != [0.0; 4]
+            || scope.fade != [0; 4]
+            || (scope.clip != NO_CLIP && !(snap_all && scope.clip.iter().all(|v| v.is_finite())))
+        {
+            return false;
+        }
+        // Inner open markers sit inside `start + 1..len` and disappear if they fold.
+        let inner_markers = depth - 1 - idx;
+        if len.saturating_sub(start + 1) > MAX_SPATIAL_FOLD_PRIMITIVES + inner_markers {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
