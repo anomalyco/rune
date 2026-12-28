@@ -57,10 +57,10 @@ impl Tx {
     /// Deliver a synthetic primary press (click) at window point `at` inside `within` (a key or
     /// key path), without moving the user's real pointer, hover looks, cursor, focus, or selection.
     ///
-    /// Only `within` and its non-disabled, non-inert descendants are hit-tested; elements outside
-    /// `within` (including overlays drawn over it) hear nothing and do not block it. If the topmost
-    /// target also has an `on_drag` handler, it receives `Down` and `Up` in place before
-    /// `on_press`. Native dialogs, menus, and URLs requested by the synthetic handler are
+    /// First moves the scoped pointer to `at` as [`Tx::point_in`] does (even when nothing handles
+    /// presses). Only `within` and its non-inert descendants are hit-tested; elements outside
+    /// `within` (including overlays) hear nothing and do not block it. A non-disabled target's
+    /// `on_drag` receives `Down` and `Up` before `on_press`. Native dialogs, menus, and URLs are
     /// suppressed. A missing key or miss is a quiet no-op.
     pub fn press_in(&mut self, within: impl Into<String>, at: [f32; 2]) {
         let cold = self.cold_mut();
@@ -71,10 +71,10 @@ impl Tx {
     /// Deliver a synthetic primary drag from window point `from` to `to` inside `within` (a key or
     /// key path), without moving the user's real pointer, hover looks, cursor, focus, or selection.
     ///
-    /// Sends `Down` at `from`, `Move` at `to`, and `Up` at `to` to the topmost non-disabled,
-    /// non-inert descendant with an `on_drag` handler at `from`. Elements outside `within` hear
-    /// nothing and do not block it, and native dialogs, menus, and URLs requested by the synthetic
-    /// handler are suppressed. A missing key or miss is a quiet no-op.
+    /// Moves the scoped pointer to `from` (`pressing: false`), to `to` (`pressing: true`), and
+    /// releases at `to` (`pressing: false`), interleaving `Down`, `Move`, and `Up` on the topmost
+    /// non-disabled, non-inert `on_drag` target at `from` if any. Elements outside `within` are
+    /// ignored; native dialogs, menus, and URLs are suppressed. A missing key or miss is a no-op.
     pub fn drag_in(&mut self, within: impl Into<String>, from: [f32; 2], to: [f32; 2]) {
         let cold = self.cold_mut();
         let tag = cold.outgoing_input_tag.clone();

@@ -95,6 +95,11 @@ impl RuntimeCore {
         for read in reads {
             let outer_live = std::mem::replace(&mut tx.live_only, false);
             let outer_local = std::mem::replace(&mut tx.local_only, false);
+            let outer_mods = (
+                std::mem::replace(&mut tx.mods, self.kbd.held_mods),
+                std::mem::replace(&mut tx.key_modifier_state, self.kbd.key_modifier_state),
+                std::mem::replace(&mut tx.key_platform, Some(self.kbd.key_platform)),
+            );
             let ok = self.run_guarded_handler(app, tx, |this, app, out| {
                 if let Some(f) = read.take() {
                     f(app.states(), usage, out);
@@ -105,6 +110,7 @@ impl RuntimeCore {
             let stayed_local = tx.stays_local();
             tx.live_only = outer_live;
             tx.local_only = outer_local;
+            (tx.mods, tx.key_modifier_state, tx.key_platform) = outer_mods;
             if !ok {
                 *ran_shared = true;
                 break;

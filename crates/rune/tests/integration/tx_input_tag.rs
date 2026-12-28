@@ -103,13 +103,21 @@ fn scoped_pointer_tags_reach_every_handler_of_their_request() {
         vec![
             tag("btn:move", Some("agent-a")),
             tag("tile:move", Some("agent-a")),
+            tag("tile:move", Some("agent-a")),
             tag("combo:drag:down", Some("agent-a")),
             tag("combo:drag:up", Some("agent-a")),
             tag("combo:press", Some("agent-a")),
+            tag("tile:move", Some("agent-b")),
             tag("slider:drag:down", Some("agent-b")),
+            tag("tile:move", Some("agent-b")),
             tag("slider:drag:move", Some("agent-b")),
+            tag("tile:move", Some("agent-b")),
             tag("slider:drag:up", Some("agent-b")),
+            tag("btn:move", Some("agent-b")),
+            tag("tile:move", Some("agent-b")),
             tag("btn:press", Some("agent-b")),
+            tag("btn:move", None),
+            tag("tile:move", None),
             tag("btn:press", None),
         ]
     );

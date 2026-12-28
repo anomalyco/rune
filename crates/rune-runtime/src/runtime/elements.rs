@@ -509,16 +509,16 @@ impl RuntimeCore {
     #[inline(never)]
     fn run_pick_reads_cold(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
         self.capture_highlight_read_anchors(tx);
-        let mut elements: Option<Vec<ElementInfo>> = None;
-        let mut frame_damage: Option<FrameDamage> = None;
-        let mut ran_shared = false;
-        let mut dirtied = false;
+        let (mut elements, mut frame_damage) = (None::<Vec<ElementInfo>>, None::<FrameDamage>);
+        let (mut ran_shared, mut dirtied) = (false, false);
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
             // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
             // motion on `live_only`) so neither suppresses outer peer wakes or alters outer motion.
             let outer = (tx.live_only, tx.local_only, tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion);
+            let outer_mods = (tx.mods, tx.key_modifier_state, tx.key_platform);
             (tx.live_only, tx.local_only) = (false, false);
+            (tx.mods, tx.key_modifier_state, tx.key_platform) = (self.kbd.held_mods, self.kbd.key_modifier_state, Some(self.kbd.key_platform));
             let mut ran_cb = false;
             let ok = self.run_guarded_handler(app, tx, |this, app, out| {
                 use crate::el::PickRead as P;
@@ -544,7 +544,7 @@ impl RuntimeCore {
                 }
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
-            (tx.live_only, tx.local_only) = (outer.0, outer.1);
+            (tx.live_only, tx.local_only, tx.mods, tx.key_modifier_state, tx.key_platform) = (outer.0, outer.1, outer_mods.0, outer_mods.1, outer_mods.2);
             if !ok { self.commit.note_state_mutated(); ran_shared = true; dirtied = true; break; }
             if ran_cb {
                 if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
