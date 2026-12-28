@@ -461,6 +461,43 @@ impl Windows {
         );
     }
 
+    /// Drains any `Tx::in_window(key, f)` callbacks queued this turn and runs each against the
+    /// matching live host, bounded to avoid infinite cross-window ping-pong loops.
+    #[doc(hidden)] pub fn dispatch_window_txs(&mut self, event_loop: &ActiveEventLoop) {
+        const MAX_WINDOW_TX_PASSES: usize = 8;
+        if self.factory.is_some() { return; }
+        for _ in 0..MAX_WINDOW_TX_PASSES {
+            if event_loop.exiting() {
+                self.drop_pending_window_txs();
+                break;
+            }
+            let delivered = app_events::dispatch_window_txs_hosts(
+                &mut self.hosts,
+                |h| h.take_pending_window_txs(),
+                |h| h.finished(),
+                |h| h.key(),
+                |h, f| h.apply_window_tx(event_loop, f),
+            );
+            if !delivered { break; }
+            if !event_loop.exiting()
+                && !self.quit_cleanup.is_active()
+                && !crate::quit::quitting()
+                && !crate::quit::cleanup::has_pending_quit()
+                && (crate::windows::has_opened()
+                    || self.hosts.iter().flatten().any(|h| h.has_pending_shared_windows()))
+            {
+                self.open_requested(event_loop);
+            }
+        }
+    }
+
+    /// Drops any queued `Tx::in_window` callbacks when the event loop is exiting.
+    #[doc(hidden)] pub fn drop_pending_window_txs(&mut self) {
+        for host in self.hosts.iter_mut().flatten() {
+            drop(host.take_pending_window_txs());
+        }
+    }
+
     /// Drains any `Tx::focus_window(key)` requests queued this turn and activates the latest
     /// matching live shown host via `Host::focus`.
     #[doc(hidden)] pub fn focus_requested(&mut self, event_loop: &ActiveEventLoop) {

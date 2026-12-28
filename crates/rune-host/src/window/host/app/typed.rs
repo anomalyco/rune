@@ -513,6 +513,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         drain_window_dyn(self, shortcuts, menus)
     }
 
+    fn run_window_tx(&mut self, f: Box<dyn FnOnce(&mut Tx)>) -> bool {
+        self.rt.update_if(move |_, tx| { f(tx); false })
+    }
+
     fn has_updates(&self) -> bool {
         self.shared.has_updates()
             || self.rt.is_shared_stale()

@@ -265,7 +265,9 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
 
     fn remove_secondary(&mut self, idx: usize) {
         if let Some(host) = self.headless_host_mut() {
-            host.windows.remove(idx);
+            let win = host.windows.remove(idx);
+            win.handle.mark_closed(None);
+            win.shared.close_host();
         }
     }
 }
@@ -629,6 +631,7 @@ fn close_secondary_by_index_dyn(ops: &mut dyn SecondaryHostOps, idx: usize) -> (
         return (true, false);
     };
     let pending_opens = std::mem::take(&mut core.host.pending_shared_windows);
+    let pending_txs = std::mem::take(&mut core.host.pending_window_txs);
     let pending_focus = core.host.pending_focus_window.take();
     let pending_app_hide = core.host.take_app_hide_ordered();
     let quit_req = match core.shell_request.take() {
@@ -639,6 +642,9 @@ fn close_secondary_by_index_dyn(ops: &mut dyn SecondaryHostOps, idx: usize) -> (
     let primary = ops.primary_core_mut();
     if !pending_opens.is_empty() {
         primary.host.pending_shared_windows.extend(pending_opens);
+    }
+    if !pending_txs.is_empty() {
+        primary.host.pending_window_txs.extend(pending_txs);
     }
     if let Some((order, key)) = pending_focus {
         primary.host.queue_focus_window(order, key);

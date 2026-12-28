@@ -19,9 +19,11 @@ impl Windows {
             } else {
                 self.reject_requested_opens();
             }
+            self.dispatch_window_txs(event_loop);
             self.focus_requested(event_loop);
         } else {
             self.reject_requested_opens();
+            self.drop_pending_window_txs();
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();

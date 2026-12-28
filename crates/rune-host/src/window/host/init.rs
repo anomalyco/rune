@@ -335,6 +335,7 @@ impl Host {
             &shared.core,
             &prep.base.prepared.waker,
         );
+        prep.base.native_handle.bind_update_sink(shared.core.id(), &shared);
         let shortcuts = ShortcutsGuard::attach(&shared, prep.base.prepared.waker.clone(), false, prep.base.wayland);
         let mut menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
         menus.sync_app_menu_title(rt.core_mut());

@@ -744,6 +744,71 @@ fn focus_requested_host_routes_by_key_honors_latest_order_and_closing_sender() {
 }
 
 #[test]
+fn dispatch_window_txs_hosts_routes_fifo_and_drops_invalid_targets() {
+    struct FakeHost {
+        key: Option<&'static str>,
+        finished: bool,
+        pending: Vec<crate::el::WindowTxRequest>,
+        received: Vec<usize>,
+    }
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mk = |key: &str, id: usize| {
+        let log = Rc::clone(&log);
+        crate::el::WindowTxRequest::new(key, Box::new(move |_: &mut Tx| log.borrow_mut().push(id)))
+    };
+
+    let mut hosts: Vec<Option<Box<FakeHost>>> = vec![
+        Some(Box::new(FakeHost {
+            key: Some("main"),
+            finished: false,
+            pending: vec![mk("inspector", 1), mk("missing", 99), mk("", 98), mk("inspector", 2)],
+            received: Vec::new(),
+        })),
+        Some(Box::new(FakeHost { key: None, finished: false, pending: Vec::new(), received: Vec::new() })),
+        Some(Box::new(FakeHost {
+            key: Some("inspector"),
+            finished: false,
+            pending: vec![mk("main", 3)],
+            received: Vec::new(),
+        })),
+    ];
+
+    let delivered = super::dispatch_window_txs_hosts(
+        &mut hosts,
+        |h| std::mem::take(&mut h.pending),
+        |h| h.finished,
+        |h| h.key,
+        |h, f| {
+            let mut tx = Tx::default();
+            f(&mut tx);
+            h.received.push(log.borrow().len());
+        },
+    );
+    assert!(delivered);
+    assert_eq!(*log.borrow(), vec![1, 2, 3]);
+    assert_eq!(hosts[2].as_deref().unwrap().received.len(), 2);
+    assert_eq!(hosts[0].as_deref().unwrap().received.len(), 1);
+
+    // Finished sender still delivers to a live target; finished target drops the callback.
+    hosts[2].as_deref_mut().unwrap().finished = true;
+    hosts[2].as_deref_mut().unwrap().pending.push(mk("main", 4));
+    hosts[0].as_deref_mut().unwrap().pending.push(mk("inspector", 5));
+    let delivered = super::dispatch_window_txs_hosts(
+        &mut hosts,
+        |h| std::mem::take(&mut h.pending),
+        |h| h.finished,
+        |h| h.key,
+        |_, f| {
+            let mut tx = Tx::default();
+            f(&mut tx);
+        },
+    );
+    assert!(delivered);
+    assert_eq!(*log.borrow(), vec![1, 2, 3, 4]);
+}
+
+#[test]
 fn hide_before_quit_hooks_only_defers_for_fast_exit_handoff() {
     use super::exit::hide_before_quit_hooks;
     assert!(hide_before_quit_hooks(true, false));

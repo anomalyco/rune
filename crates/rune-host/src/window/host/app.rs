@@ -251,6 +251,8 @@ pub(super) fn memory_warning_app_with_drop(
     fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
     fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard);
     fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool);
+    /// Runs a [`Tx::in_window`](crate::Tx::in_window) callback against this window's runtime.
+    fn run_window_tx(&mut self, f: Box<dyn FnOnce(&mut crate::Tx)>) -> bool;
     fn has_updates(&self) -> bool;
     /// Syncs this window's dirty flag against any shared-state mutation from a peer window.
     fn sync_shared_state(&mut self) -> bool;

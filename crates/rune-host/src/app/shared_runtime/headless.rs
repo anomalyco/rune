@@ -190,6 +190,7 @@ impl<S: 'static> HeadlessSharedDriver<S> for HeadlessSharedState<S> {
 
 impl<S: 'static> Drop for HeadlessSharedWindows<S> {
     fn drop(&mut self) {
+        for win in &self.windows { win.handle.mark_closed(None); win.shared.close_host(); }
         #[cfg(not(target_arch = "wasm32"))]
         self.shared.close_shared_windows();
     }
@@ -271,6 +272,7 @@ impl<S: 'static> HeadlessSharedWindows<S> {
     #[doc(hidden)] pub hidden: bool,
     seen_revision: u64,
     #[doc(hidden)] pub handle: WindowHandle,
+    #[doc(hidden)] pub shared: Arc<crate::app::Shared<S>>,
 }
 
 impl<S: 'static> HeadlessSecondaryWindow<S> {
@@ -297,6 +299,8 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
             initial_network, initial_virtual_wall,
         });
         hooks.shared_windows = Some(Box::new(HeadlessSharedState::Secondary { mutated: false }));
+        let shared: Arc<crate::app::Shared<S>> = Arc::default();
+        #[cfg(not(target_arch = "wasm32"))] handle.bind_update_sink(defaults.owner_app_id, &shared);
         Self {
             key: spec.key,
             core,
@@ -309,6 +313,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
             hidden,
             seen_revision: revision,
             handle,
+            shared,
         }
     }
 
@@ -496,6 +501,8 @@ trait HeadlessHostOps {
     fn for_each_secondary_core_mut(&mut self, f: &mut dyn FnMut(&mut RuntimeCore));
     fn drain_pending_opens_step(&mut self) -> bool;
     fn drain_secondary_handles_step(&mut self) -> bool;
+    fn drain_secondary_updates_step(&mut self) -> bool;
+    fn drain_pending_window_txs_step(&mut self) -> bool;
     fn drain_secondary_shell_step(&mut self) -> bool;
     fn request_close_by_index_step(&mut self, idx: usize) -> bool;
 }
@@ -523,6 +530,8 @@ impl<S: 'static> HeadlessHostOps for Runtime<S> {
     fn for_each_secondary_core_mut(&mut self, f: &mut dyn FnMut(&mut RuntimeCore)) { if let Some(host) = self.headless_host_mut() { for win in &mut host.windows { f(&mut win.core); } } }
     fn drain_pending_opens_step(&mut self) -> bool { self.drain_pending_shared_opens() }
     fn drain_secondary_handles_step(&mut self) -> bool { self.drain_secondary_handles() }
+    fn drain_secondary_updates_step(&mut self) -> bool { targeted::drain_secondary_updates(self) }
+    fn drain_pending_window_txs_step(&mut self) -> bool { targeted::drain_pending_window_txs(self) }
     fn drain_secondary_shell_step(&mut self) -> bool { self.drain_secondary_shell_requests() }
     fn request_close_by_index_step(&mut self, idx: usize) -> bool { self.request_close_by_index(idx) }
 }
@@ -578,6 +587,8 @@ fn drain_headless_shared_windows_cold_dyn(ops: &mut dyn HeadlessHostOps) {
         let mut changed = false;
         changed |= ops.drain_pending_opens_step();
         changed |= ops.drain_secondary_handles_step();
+        changed |= ops.drain_secondary_updates_step();
+        changed |= ops.drain_pending_window_txs_step();
         changed |= ops.drain_secondary_shell_step();
         drain_pending_app_hide_dyn(ops);
         changed |= drain_pending_focus_window_dyn(ops);
@@ -766,3 +777,4 @@ impl<S: 'static> HeadlessSharedPriv<S> for Runtime<S> {
 }
 
 #[doc(hidden)] pub mod secondary;
+mod targeted;

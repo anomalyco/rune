@@ -118,6 +118,7 @@ fn needs_turn_cleanup_reconciles_pending_shared_and_opened_windows_before_waitin
     );
     assert!(needs_turn_cleanup([TurnCleanupHostFlags { finished: true, ..idle }], false, false, false));
     assert!(needs_turn_cleanup([TurnCleanupHostFlags { pending_overlays: true, ..idle }], false, false, false));
+    assert!(needs_turn_cleanup([TurnCleanupHostFlags { pending_window_txs: true, ..idle }], false, false, false));
     assert!(needs_turn_cleanup([TurnCleanupHostFlags { pending_focus_window: true, ..idle }], false, false, false));
     assert!(needs_turn_cleanup([idle], false, true, false));
     assert!(needs_turn_cleanup([idle], false, false, true));

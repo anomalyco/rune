@@ -141,6 +141,7 @@ pub enum Attention {
     /// Why the window could not be opened or created, when known.
     #[doc(hidden)] pub failure: Mutex<Option<String>>,
     #[doc(hidden)] pub gpu_adapter_info: Mutex<Option<Arc<rune_gpu::AdapterInfo>>>,
+    #[cfg(not(target_arch = "wasm32"))] #[doc(hidden)] pub updates: Mutex<updates::WindowUpdateRoute>,
 }
 
 impl NativeWindow {
@@ -466,6 +467,7 @@ impl WindowHandle {
         self.native.closed.store(true, Ordering::Release);
         let dropped = std::mem::replace(&mut *crate::sync::lock_unpoisoned(&self.native.route), Route::Closed);
         drop(dropped);
+        #[cfg(not(target_arch = "wasm32"))] self.close_updates();
     }
     pub fn key(&self) -> &str { &self.key }
     /// The window's frame counts: redraws, presents, failed drawable acquisitions, loop turns
@@ -781,6 +783,7 @@ mod appearance;
 #[doc(hidden)] pub mod requests;
 #[doc(hidden)] pub mod tabbing;
 #[doc(hidden)] pub mod transient;
+#[cfg(not(target_arch = "wasm32"))] #[doc(hidden)] pub mod updates;
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use frame::{MacZoomAction, macos_zoom_action};
 #[cfg(any(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32", target_os = "ios", target_os = "android")), test, feature = "test-hooks"))]

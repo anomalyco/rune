@@ -343,6 +343,8 @@ impl RuntimeCore {
         }
         let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
         if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
+        let in_window = tx.take_cold(|cold| &mut cold.in_window);
+        if !in_window.is_empty() { self.host.pending_window_txs.extend(in_window); }
         if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {
             self.host.queue_focus_window(order, key);
         }
