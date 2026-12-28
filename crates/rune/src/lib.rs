@@ -516,6 +516,8 @@ pub use image::ImageId;
 #[cfg(feature = "full-runtime")]
 pub use image::ImageLimits;
 #[cfg(feature = "full-runtime")]
+pub use image::ImageSlot;
+#[cfg(feature = "full-runtime")]
 pub use image::Lottie;
 #[cfg(feature = "full-runtime")]
 pub use image::LottieCache;

@@ -343,7 +343,7 @@ pub fn avif_sequences_available() -> bool {
 #[doc(hidden)]
 pub use blocks::BlockPageMeta;
 pub use blocks::{BlockFormat, Blocks};
-pub use cache::{ImageCache, RgbaError};
+pub use cache::{ImageCache, ImageSlot, RgbaError};
 pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,

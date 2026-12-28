@@ -4,8 +4,10 @@
 mod fetch;
 mod load;
 mod persistent;
+mod reserve;
 pub(crate) mod svg_fonts;
 
+pub use reserve::ImageSlot;
 pub(crate) use svg_fonts::SvgFontSnapshot;
 
 use std::collections::HashMap;
@@ -127,6 +129,13 @@ impl CacheEntries {
 
     pub(crate) fn get(&self, id: &ImageId) -> Option<&Weak<State>> {
         self.map.get(id)
+    }
+
+    pub(crate) fn remove_if_same(&mut self, id: &ImageId, expected: &Weak<State>) {
+        if self.map.get(id).is_some_and(|entry| Weak::ptr_eq(entry, expected)) {
+            self.map.remove(id);
+            self.sync_gauge();
+        }
     }
 
     pub(crate) fn remove(&mut self, id: &ImageId) -> bool {
