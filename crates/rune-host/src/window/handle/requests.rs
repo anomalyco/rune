@@ -498,6 +498,14 @@ impl WindowHandle {
     }
     pub fn show(&self) { self.set_visible(true); }
     pub fn hide(&self) { self.set_visible(false); }
+    /// Releases the initial presentation hold configured by
+    /// [`WindowOptions::defer_first_present`](crate::WindowOptions::defer_first_present),
+    /// revealing the window and scheduling a redraw with the latest application state.
+    ///
+    /// Safe to call from any thread, before the event loop starts, or from `on_created`.
+    /// No-op when no hold is active, the window was already released or hidden, or on platforms
+    /// without deferred first presentation (web, iOS, Android).
+    pub fn release_first_present(&self) { self.send(WakeEvent::ReleaseFirstPresent); }
     /// [`hide`](Self::hide), with the native window off the screen before this returns, so a
     /// screen grab made next in the same handler doesn't see it. Call it on the UI thread.
     ///

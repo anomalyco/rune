@@ -102,6 +102,7 @@ pub fn wake_event_leads_to_frame(event: &crate::window::WakeEvent) -> bool {
         WakeEvent::App(_)
             | WakeEvent::Live(_)
             | WakeEvent::Window(_, _)
+            | WakeEvent::ReleaseFirstPresent(_)
             | WakeEvent::Frame(_, _)
             | WakeEvent::OuterFrame(_, _, _)
             | WakeEvent::Zoom(_)
@@ -262,6 +263,7 @@ mod tests {
 
         assert!(wake_event_leads_to_frame(&WakeEvent::App(0)));
         assert!(wake_event_leads_to_frame(&WakeEvent::Live(0)));
+        assert!(wake_event_leads_to_frame(&WakeEvent::ReleaseFirstPresent(0)));
         assert!(wake_event_leads_to_frame(&WakeEvent::Zoom(0)));
         assert!(wake_event_leads_to_frame(&WakeEvent::EdrChanged(0)));
         assert!(wake_event_leads_to_frame(&WakeEvent::WindowTransparent(0, true)));

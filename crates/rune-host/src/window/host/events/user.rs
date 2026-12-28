@@ -66,6 +66,8 @@ impl Host {
         if !self.started {
             if matches!(event, WakeEvent::App(_)) {
                 self.app_woken.clear();
+            } else if matches!(event, WakeEvent::ReleaseFirstPresent(_)) {
+                let _ = self.first_present.step(crate::window::state::FirstPresentEvent::Release);
             }
             return;
         }
@@ -239,6 +241,10 @@ impl Host {
             }
             WakeEvent::Window(_, request) => {
                 self.handle_window_wake(event_loop, request);
+                self.shell(event_loop);
+            }
+            WakeEvent::ReleaseFirstPresent(_) => {
+                self.release_first_present(event_loop);
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),

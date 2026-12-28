@@ -99,6 +99,8 @@ fn replace_handle_quit_consent(
 #[doc(hidden)] pub struct WindowRequests {
     last_cancel: Option<NonZeroU64>,
     pub window: Option<WindowRequest>,
+    /// `AppHandle::release_first_present`: releases a deferred initial presentation hold.
+    pub release_first_present: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub dock: Option<bool>,
     /// `AppHandle::hide_app` / `AppHandle::unhide_app`: monotonic order and action; last-wins.

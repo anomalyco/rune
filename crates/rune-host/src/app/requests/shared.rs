@@ -666,6 +666,7 @@ impl WindowRequests {
             || self.logical_position.is_some()
             || self.place.is_some()
             || self.app_hide.is_some()
+            || self.release_first_present
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -680,6 +681,10 @@ impl WindowRequests {
 impl SharedCore {
     #[doc(hidden)] pub fn set_app_hide(&self, req: crate::AppHideRequest) {
         self.request(|q| q.app_hide = Some((window_request_order(), req)));
+    }
+
+    #[doc(hidden)] pub fn release_first_present(&self) {
+        self.request(|q| q.release_first_present = true);
     }
 }
 

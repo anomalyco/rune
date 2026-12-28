@@ -198,6 +198,7 @@ impl Host {
                 RevealEffect::Shown { live } => {
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     let was_shown = self.life.shown();
+                    self.first_present.cancel();
                     self.life.show();
                     self.native_handle.set_shown(true);
                     #[cfg(target_os = "macos")]

@@ -22,6 +22,8 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     Live(usize),
     Window(usize, WindowRequest),
+    /// Releases a window's deferred first presentation (`WindowOptions::defer_first_present`).
+    ReleaseFirstPresent(usize),
     Focus(usize),
     #[cfg(not(target_arch = "wasm32"))]
     Flash(usize, Option<Attention>),

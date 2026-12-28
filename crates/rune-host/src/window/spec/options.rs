@@ -56,6 +56,7 @@ pub fn wrap_send_window_pointer(
     #[doc(hidden)] pub transient: super::TransientSpec,
     #[doc(hidden)] pub inspect_deny_input: bool,
     #[doc(hidden)] pub whole_frames: bool,
+    #[doc(hidden)] pub defer_first_present: bool,
     #[doc(hidden)] pub rest_after: Option<std::time::Duration>,
     #[doc(hidden)] pub blur_policy: Option<crate::BlurPolicy>,
     #[doc(hidden)] pub backdrop_blur_batching: Option<crate::BackdropBlurBatching>,
@@ -239,7 +240,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() && extra.backdrop_blur_batching.is_none() && extra.text_drag_and_drop.is_none() { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames && !extra.defer_first_present && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() && extra.backdrop_blur_batching.is_none() && extra.text_drag_and_drop.is_none() { self.extra = None; }
         rest_after
     }
 
@@ -762,6 +763,7 @@ const _: () = {
 
 #[doc(hidden)] pub mod linux;
 #[doc(hidden)] pub mod macos;
+mod present;
 #[doc(hidden)] pub mod windows;
 pub use linux::LinuxWindowOptions;
 pub use windows::WindowsWindowOptions;

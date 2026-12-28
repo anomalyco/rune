@@ -133,7 +133,8 @@ impl Host {
         if let Some(scheme) = requests.color_scheme {
             self.set_app_color_scheme(scheme);
         }
-        let shows = matches!(requests.window, Some(WindowRequest::Show | WindowRequest::Open(_)));
+        let shows = matches!(requests.window, Some(WindowRequest::Show | WindowRequest::Open(_)))
+            || (requests.release_first_present && self.first_present.is_held());
         let polled = wake && !quiet && self.poll_hidden(event_loop, shows);
         if let Some(position) = requests.position { self.set_position(event_loop, position); }
         if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
@@ -141,6 +142,9 @@ impl Host {
         if let Some(request) = requests.window {
             self.native_handle.record_host_visibility_applied(&request);
             self.window_request(event_loop, request);
+        }
+        if requests.release_first_present {
+            self.release_first_present(event_loop);
         }
         if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
         // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
@@ -328,5 +332,23 @@ impl Host {
             self.a11y_turn();
         }
         self.publish();
+    }
+
+    /// Releases an active [`WindowOptions::defer_first_present`](crate::WindowOptions::defer_first_present)
+    /// hold, revealing the already-created window and scheduling a redraw with the latest state.
+    /// No-op when no hold is active, the window is already shown, or no native window exists.
+    #[doc(hidden)] pub fn release_first_present(&mut self, event_loop: &ActiveEventLoop) {
+        if self.life.finished() || self.poll_gpu_loss() {
+            self.first_present.cancel();
+            return;
+        }
+        for effect in self.first_present.step(crate::window::state::FirstPresentEvent::Release) {
+            let crate::window::state::FirstPresentEffect::Reveal { focus } = effect;
+            if self.win.is_some() && !self.life.shown() {
+                let reveal = crate::window::state::first_present_reveal(focus, self.wayland);
+                self.reveal(event_loop, reveal, None);
+                self.publish();
+            }
+        }
     }
 }
