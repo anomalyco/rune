@@ -526,3 +526,82 @@ fn san_francisco_overlapping_strokes_match_exact_nonzero() {
         assert_masks_close(&got, &want, 2);
     }
 }
+#[test]
+fn touching_frame_and_plate_contours_count_shared_edges_once() {
+    let ppem = 24.0;
+    let r = radius_for_bucket(ppem, 0);
+    let draw = |path: &[Cmd]| {
+        mask(&prepare_outline(path, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None))
+    };
+
+    // Outer frame with an inner opening, plus a plate filling that opening and its own hole that
+    // leaves a vertical bar on the right. Every seam touches without overlapping pre-dilation.
+    let mut touching: Path = rect_ccw(2.0, 2.0, 14.0, 14.0).into();
+    touching.extend(rect_cw(5.0, 5.0, 11.0, 11.0));
+    touching.extend(rect_ccw(5.0, 5.0, 11.0, 11.0));
+    touching.extend(rect_cw(5.0, 5.0, 9.0, 11.0));
+
+    let mut plain: Path = rect_ccw(2.0, 2.0, 14.0, 14.0).into();
+    plain.extend(rect_cw(5.0, 5.0, 9.0, 11.0));
+    assert_masks_close(&draw(&touching), &draw(&plain), 2);
+}
+
+#[test]
+fn touching_horizontal_vertical_and_diagonal_contours_count_once() {
+    let ppem = 24.0;
+    let r = radius_for_bucket(ppem, 0);
+    let draw = |path: &[Cmd]| {
+        mask(&prepare_outline(path, ApplePipeline::SMOOTHED, ppem, r, [0.0, 0.0], None))
+    };
+
+    // Stacked rectangles touching strictly along a horizontal edge (fractional vertical sides).
+    let mut stacked: Path = rect_ccw(1.35, 1.0, 9.65, 6.0).into();
+    stacked.extend(rect_ccw(1.35, 6.0, 9.65, 11.0));
+    let tall: Path = rect_ccw(1.35, 1.0, 9.65, 11.0).into();
+    assert_masks_close(&draw(&stacked), &draw(&tall), 2);
+
+    // Side-by-side rectangles touching strictly along a vertical edge (fractional horizontal sides).
+    let mut beside: Path = rect_ccw(1.0, 1.35, 6.0, 9.65).into();
+    beside.extend(rect_ccw(6.0, 1.35, 11.0, 9.65));
+    let wide: Path = rect_ccw(1.0, 1.35, 11.0, 9.65).into();
+    assert_masks_close(&draw(&beside), &draw(&wide), 2);
+
+    // Two right triangles sharing a diagonal hypotenuse.
+    let diag: Path = vec![
+        Cmd::Move([1.35, 1.25]),
+        Cmd::Line([9.65, 1.25]),
+        Cmd::Line([9.65, 9.75]),
+        Cmd::Close,
+        Cmd::Move([1.35, 1.25]),
+        Cmd::Line([9.65, 9.75]),
+        Cmd::Line([1.35, 9.75]),
+        Cmd::Close,
+    ];
+    let mut probe = SmoothingScratch { path_a: diag.clone(), ..Default::default() };
+    assert!(!resolve_into(&mut probe, false), "shared diagonal edge must trigger post-dilation union");
+    assert_masks_close(&draw(&diag), &exact_nonzero_mask(&dilate(&diag, r, r)), 2);
+}
+
+#[test]
+fn collapsed_touching_contour_and_unsmoothed_touch_stay_plain() {
+    // A zero-area contour lying along a real contour's edge is dropped without forcing a union.
+    let base: Path = rect_ccw(1.0, 1.0, 9.0, 9.0).into();
+    let mut with_collapsed = base.clone();
+    with_collapsed.extend(rect_ccw(9.0, 1.0, 9.0, 9.0));
+    let mut scratch = SmoothingScratch { path_a: with_collapsed, ..Default::default() };
+    assert!(resolve_into(&mut scratch, false));
+    assert_eq!(scratch.path_a, base);
+
+    // Well-separated contours stay plain.
+    let mut separate = base;
+    separate.extend(rect_ccw(12.0, 1.0, 18.0, 9.0));
+    let mut scratch = SmoothingScratch { path_a: separate, ..Default::default() };
+    assert!(resolve_into(&mut scratch, false));
+
+    // Without dilation (`unite = true`), touching non-overlapping contours are left untouched.
+    let mut stacked: Path = rect_ccw(1.0, 1.0, 9.0, 5.0).into();
+    stacked.extend(rect_ccw(1.0, 5.0, 9.0, 9.0));
+    let mut scratch = SmoothingScratch { path_a: stacked.clone(), ..Default::default() };
+    assert!(resolve_into(&mut scratch, true));
+    assert_eq!(scratch.path_a, stacked);
+}

@@ -229,8 +229,8 @@ fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16>
 }
 
 /// The stemH CoreGraphics' font descriptor reports, which moves the hinter's lowest band. It
-/// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values
-/// macOS 15.3 reports for the faces measured; other TrueType faces, Inter among them, report 0.
+/// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values measured against
+/// CoreGraphics; other TrueType faces, Inter among them, report 0.
 fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
     let Ok(name) = font.name() else {
         return 0.0;
@@ -238,13 +238,83 @@ fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
     let Some(ps) = name.localized_strings(name_id::POSTSCRIPT_NAME).next() else {
         return 0.0;
     };
-    // SF Pro (SFNS.ttf) at every weight and optical size tried, and Helvetica Regular. iOS's
-    // file names the same design `.SFUI-...`; its stemH is unmeasured, so it reports 0 here.
+    // macOS 15.3 reported 79 for `.SFNS*` (SFNS.ttf), whereas macOS 27 draws San Francisco as
+    // stemH 0 (matching `.SFUI-*` on iOS and ordinary TrueType faces; macOS 26 is unmeasured and
+    // follows the 0 default). Helvetica Regular still reports 85.
     if ps.chars().take(5).eq(".SFNS".chars()) {
-        79.0
+        sfns_stem_height(macos_major_version())
     } else if ps.chars().eq("Helvetica".chars()) {
         85.0
     } else {
         0.0
+    }
+}
+
+#[inline]
+fn sfns_stem_height(macos_major: Option<u32>) -> f64 {
+    if macos_major.is_some_and(|major| major <= 15) { 79.0 } else { 0.0 }
+}
+
+#[inline]
+fn macos_major_version() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        procwatch::os_version().and_then(procwatch::OsVersion::major)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sfns_stem_height_keeps_legacy_value_only_through_macos_15() {
+        assert_eq!(sfns_stem_height(Some(14)), 79.0);
+        assert_eq!(sfns_stem_height(Some(15)), 79.0);
+        assert_eq!(sfns_stem_height(Some(26)), 0.0);
+        assert_eq!(sfns_stem_height(Some(27)), 0.0);
+        assert_eq!(sfns_stem_height(None), 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn san_francisco_and_helvetica_stem_heights_and_15px_cap_snap() {
+        use rune_font::Tag;
+
+        if let Ok(data) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
+            let font = FontRef::from_index(&data, 0).expect("SFNS face");
+            let mut coords = Vec::new();
+            font.normalize_coords(
+                &[(Tag::new(*b"opsz"), 17.0), (Tag::new(*b"wght"), 400.0)],
+                &mut coords,
+            )
+            .expect("normalize SFNS coords");
+            let raw: Vec<i16> = coords.iter().map(|c| c.to_raw()).collect();
+            let m = truetype_metrics(&font, &raw).expect("SFNS hint metrics");
+            let major = macos_major_version();
+            assert_eq!(m.stem_height, sfns_stem_height(major));
+            if major.is_some_and(|v| v >= 26) {
+                assert_eq!(m.stem_height, 0.0);
+            }
+
+            // At 15 px (dark ink), stemH 0 leaves San Francisco's cap height unsnapped while
+            // legacy stemH 79 snaps it to a whole pixel.
+            let r = super::super::radius_for_bucket(15.0, 0);
+            let t0 = autohint(HintMetrics { stem_height: 0.0, ..m }, 15.0, r).expect("hint 0");
+            let t79 = autohint(HintMetrics { stem_height: 79.0, ..m }, 15.0, r).expect("hint 79");
+            assert_eq!(t0.values[6], t0.values[7], "expected unsnapped cap height with stemH 0");
+            assert_eq!(t0.values[10], 1.0);
+            assert_ne!(t79.values[6], t79.values[7], "expected snapped cap height with stemH 79");
+        }
+
+        if let Ok(data) = std::fs::read("/System/Library/Fonts/Helvetica.ttc") {
+            let font = FontRef::from_index(&data, 0).expect("Helvetica face");
+            let m = truetype_metrics(&font, &[]).expect("Helvetica hint metrics");
+            assert_eq!(m.stem_height, 85.0);
+        }
     }
 }
