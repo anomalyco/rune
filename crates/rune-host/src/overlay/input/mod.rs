@@ -435,6 +435,9 @@ impl OverlayCore {
             self.sync_native_follow();
         }
         self.apply_wake(app, requests.woken);
+        if requests.poll {
+            self.apply_poll_wake(app);
+        }
         let mut at = self.at;
         at.edge = requests.edge.unwrap_or(at.edge);
         at.margin = requests.margin.unwrap_or(at.margin);

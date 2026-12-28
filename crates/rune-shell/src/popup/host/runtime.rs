@@ -70,8 +70,14 @@ fn to_view_point(rt: &RuntimeCore, x: f32, y: f32) -> Option<(f32, f32)> {
     let mut rt = Runtime::with_text_hosted(state, view, size, Env::new(system_dark, scale), text);
     rt.set_srgb_blend(srgb_blend);
     rt.set_renderer_kind(crate::RendererKind::Gpu);
-    // Apply discrete wheel notches immediately during `poll_events()` without an idle timer.
-    rt.set_wheel_glide(false);
+    // Keep the default smooth mouse-wheel glide (paced by `PopupMotionState`) and match native
+    // window/overlay trackpad momentum defaults so touchpad flings coast on platforms without
+    // OS-supplied momentum phases (such as Linux).
+    #[cfg(not(target_arch = "wasm32"))]
+    rt.core_mut()
+        .apply_trackpad_momentum(None, crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
+    rt.core_mut()
+        .set_host_trackpad_momentum(cfg!(target_os = "macos"));
     rt.core_mut().transparent = true;
     rt
 }

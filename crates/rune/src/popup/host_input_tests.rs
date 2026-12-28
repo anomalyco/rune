@@ -245,7 +245,7 @@ fn pointer_hover_and_buttons_route_in_logical_coords_at_fractional_125x_scale() 
 
 #[test]
 fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
-    let (mut host, shared) = host_with_mock();
+    let (mut host, shared, clock) = host_with_mock_and_clock();
     let popup = host
         .open_with(&PopupSpec::new(sample_placement()), |rect, _| {
             let mut list = col().w_full();
@@ -311,13 +311,18 @@ fn scroll_wheel_discrete_and_continuous_scrolls_popup_list_without_idle_loop() {
         },
     );
     let _ = host.poll_events();
+    for _ in 0..30 {
+        if host.next_motion_delay().is_none() { break; }
+        clock.set(clock.get() + std::time::Duration::from_millis(16));
+        let _ = host.poll_events();
+    }
     let after_discrete = host
         .content_scroll_offset_f64(popup.id(), "menu-scroll")
         .expect("scroll offset")
         .1;
     assert!(
-        after_discrete > 0.0,
-        "discrete wheel scroll down must advance scroll offset immediately, got {after_discrete}"
+        after_discrete > 0.0 && host.next_motion_delay().is_none(),
+        "discrete wheel scroll down must glide and settle idle, got {after_discrete}"
     );
 
     // Continuous touchpad wheel delta advances further in the same viewport.

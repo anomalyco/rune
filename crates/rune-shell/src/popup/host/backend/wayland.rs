@@ -63,7 +63,7 @@ impl WaylandBackend {
             return Some(Rc::new(move || handle.wake_app()));
         }
         let core = std::sync::Arc::clone(self.overlay.as_ref()?);
-        Some(Rc::new(move || core.wake()))
+        Some(Rc::new(move || core.wake_poll()))
     }
 
     fn ensure_serial_guard(&mut self, window: &winit::window::Window) {

@@ -627,6 +627,7 @@ impl HeadlessOverlay {
         if let Some(level) = req.macos_level { self.host.core.macos_level = Some(level); }
         if let Some(backdrop) = req.window_backdrop { self.host.core.window_backdrop = backdrop; }
         if req.woken { self.host.core.dirty = true; }
+        if req.poll { self.host.core.apply_poll_wake(&mut *self.host.app); }
 
         if let Some(vis) = req.visibility {
             match vis {
