@@ -19,6 +19,19 @@ pub enum RovingAxis {
     Both,
 }
 
+impl RovingAxis {
+    pub(crate) fn matches_unmodified_arrow(self, ev: &KeyEvent) -> bool {
+        if ev.mods != rune::Mods::default() {
+            return false;
+        }
+        match ev.key {
+            Key::Up | Key::Down => matches!(self, Self::Vertical | Self::Both),
+            Key::Left | Key::Right => matches!(self, Self::Horizontal | Self::Both),
+            _ => false,
+        }
+    }
+}
+
 /// The result of feeding a [`KeyEvent`] into [`RovingFocus::handle_key`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RovingOutcome {
@@ -45,6 +58,7 @@ pub struct RovingFocus {
     wrap: bool,
     page_size: usize,
     space_activates: bool,
+    require_active: bool,
     type_ahead_enabled: bool,
     type_ahead: TypeAhead,
 }
@@ -68,6 +82,7 @@ impl RovingFocus {
             wrap: true,
             page_size: 10,
             space_activates: false,
+            require_active: false,
             type_ahead_enabled: true,
             type_ahead: TypeAhead::default(),
         }
@@ -116,6 +131,13 @@ impl RovingFocus {
     /// Whether pressing `Space` emits [`RovingOutcome::Activate`] in addition to `Enter`.
     pub fn space_activates(mut self, enabled: bool) -> Self {
         self.space_activates = enabled;
+        self
+    }
+
+    /// Whether `Enter` (and `Space` when [`Self::space_activates`] is enabled) requires an already
+    /// active, enabled item instead of falling back to the first enabled item (default `false`).
+    pub fn require_active(mut self, required: bool) -> Self {
+        self.require_active = required;
         self
     }
 
@@ -302,7 +324,11 @@ impl RovingFocus {
             let target = self
                 .active
                 .filter(|&i| i < len && !is_disabled(i))
-                .or_else(|| Self::first_enabled(len, is_disabled));
+                .or_else(|| {
+                    (!self.require_active)
+                        .then(|| Self::first_enabled(len, is_disabled))
+                        .flatten()
+                });
             return match target {
                 Some(idx) => {
                     self.active = Some(idx);

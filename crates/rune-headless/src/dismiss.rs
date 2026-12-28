@@ -51,6 +51,7 @@ enum DismissMode {
 pub struct Dismiss {
     mode: DismissMode,
     wheel_outside: bool,
+    hover_passes_below: bool,
     transition: Option<Transition>,
 }
 
@@ -80,7 +81,7 @@ impl fmt::Debug for Dismiss {
 
 impl Dismiss {
     fn from_mode(mode: DismissMode) -> Self {
-        Self { mode, wheel_outside: false, transition: None }
+        Self { mode, wheel_outside: false, hover_passes_below: false, transition: None }
     }
 
     /// Creates a modal dismissal: mounts an outside-press scrim and traps focus inside the
@@ -167,6 +168,11 @@ impl Dismiss {
         self
     }
 
+    pub(crate) fn hover_passes_below(mut self, enabled: bool) -> Self {
+        self.hover_passes_below = enabled;
+        self
+    }
+
     /// Sets an enter/exit [`Transition`] on the mounted outside-press scrim (no-op for
     /// Escape-only dismissal without a scrim).
     pub fn transition(mut self, transition: Transition) -> Self {
@@ -218,6 +224,9 @@ impl Dismiss {
                 }
                 if self.wheel_outside {
                     s = s.wheel_dismiss_below(true);
+                }
+                if self.hover_passes_below {
+                    s = s.hover_passes_below();
                 }
             }
             if let Some(t) = self.transition {

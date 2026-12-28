@@ -10,6 +10,7 @@ impl El {
     fn set_modal_inner(mut self, click_outside: bool, dismiss: Option<PressFn>) -> Self {
         rune_core::render_used::mark_layer_isolation(); self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
+            escape: true,
             wheel_outside: false,
             primary_repost: false,
             secondary_repost: None,
@@ -182,6 +183,16 @@ impl El {
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
         if let Some(m) = self.modal_mut() { m.outside = enabled; }
+        self
+    }
+    /// Whether pressing `Escape` is intercepted by this modal to request dismissal (`true` by
+    /// default).
+    ///
+    /// When `false`, the modal keeps its focus trap, background isolation, and optional
+    /// outside-click dismissal while leaving `Escape` to fall through to window-level fallback
+    /// bindings and the app's `on_key` handler.
+    pub fn modal_escape_dismiss(mut self, enabled: bool) -> Self {
+        if let Some(m) = self.modal_mut() { m.escape = enabled; }
         self
     }
     /// Dismiss this modal on a non-momentum wheel event outside its scope and route that wheel

@@ -211,7 +211,7 @@ impl crate::cold::Empty for FocusSpec {
 #[derive(Clone)]
 #[doc(hidden)] pub struct ModalSpec {
     pub dismiss: Option<PressFn>,
-    pub outside: bool,
+    pub outside: bool, pub escape: bool,
     pub wheel_outside: bool,
     pub primary_repost: bool,
     pub secondary_repost: Option<bool>,

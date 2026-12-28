@@ -181,6 +181,33 @@ macro_rules! delegate_builder_methods {
 }
 pub(crate) use delegate_builder_methods;
 
+/// Resolves the anchor key and returned trigger element for [`Popover`] and [`crate::Menu`].
+///
+/// When `wrap_trigger` is `false` and `trigger` is `Some`, anchoring attaches directly to the
+/// trigger element (preserving its existing non-empty key, or stamping `{key}-trigger`) without an
+/// extra `row()` wrapper.
+pub(crate) fn resolve_trigger_anchor(
+    key: &str,
+    wrap_trigger: bool,
+    trigger: Option<El>,
+) -> (String, El) {
+    match (wrap_trigger, trigger) {
+        (false, Some(t)) => match t.key_ref().filter(|k| !k.is_empty()).map(str::to_owned) {
+            Some(existing) => (existing, t),
+            None => {
+                let k = trigger_key(key);
+                let t = t.key(k.clone());
+                (k, t)
+            }
+        },
+        (_, trigger) => {
+            let k = trigger_key(key);
+            let anchor = row().key(k.clone()).children(trigger);
+            (k, anchor)
+        }
+    }
+}
+
 /// Headless anchored popover builder.
 ///
 /// Renders the trigger in place (wrapped in a keyed anchor with `aria-expanded`, `aria-haspopup`,
@@ -200,6 +227,7 @@ pub struct Popover {
     modal: bool,
     modal_wheel_outside: bool,
     focus_return: bool,
+    wrap_trigger: bool,
     dismiss: Option<Dismiss>,
     on_close: Option<TxHandler>,
     transition: Option<Transition>,
@@ -229,6 +257,7 @@ impl Popover {
             modal: true,
             modal_wheel_outside: false,
             focus_return: true,
+            wrap_trigger: true,
             dismiss: None,
             on_close: None,
             transition: None,
@@ -243,6 +272,17 @@ impl Popover {
         (nonblank: label)
         (some_into(String): description)
     );
+
+    /// Whether [`Self::build`] wraps the trigger in a keyed `row()` anchor (`true` by default).
+    ///
+    /// When `false`, anchoring and ARIA popup attributes attach directly to the caller's trigger
+    /// element so layout modifiers chained onto the returned [`El`] (such as `w_full()`) apply to
+    /// the trigger itself. A non-empty key already on the trigger is preserved and used as the
+    /// anchor; otherwise `{key}-trigger` is stamped onto it.
+    pub fn wrap_trigger(mut self, wrap: bool) -> Self {
+        self.wrap_trigger = wrap;
+        self
+    }
 
     /// Supplies a custom [`Dismiss`] strategy directly.
     pub fn dismiss(mut self, dismiss: Dismiss) -> Self {
@@ -287,7 +327,6 @@ impl Popover {
     /// Returns the keyed trigger wrapper and, when open, pushes the anchored floating surface (and
     /// any dismiss scrim) into `layer`.
     pub fn build(self, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
         let panel_key = content_key(&self.key);
         let open = self.open;
         let has_popup = self.has_popup;
@@ -301,7 +340,7 @@ impl Popover {
             }
             t
         });
-        let anchor = row().key(anchor_key.clone()).children(trigger);
+        let (anchor_key, anchor) = resolve_trigger_anchor(&self.key, self.wrap_trigger, trigger);
         if !open {
             return anchor;
         }

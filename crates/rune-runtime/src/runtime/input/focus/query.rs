@@ -366,7 +366,7 @@ impl RuntimeCore {
     /// modal when nothing is focused.
     #[inline]
     #[doc(hidden)] pub fn escape_modal(&self) -> Option<usize> {
-        if self.focused_or_virtual_host_index().is_some() {
+        let candidate = if self.focused_or_virtual_host_index().is_some() {
             self.focused_modal_layer().or_else(|| self.window_modal())
         } else {
             self.kbd.modal_scope.as_ref().and_then(|scope| {
@@ -386,7 +386,15 @@ impl RuntimeCore {
                     })
                     .map(|(_, layer)| layer.index)
             })
-        }
+        };
+        candidate.filter(|&i| {
+            self.tree
+                .node(i)
+                .handlers
+                .modal
+                .as_ref()
+                .is_some_and(|m| m.escape)
+        })
     }
 
     /// Whether node `i` is blocked by modal(s), all of which are menu modals.

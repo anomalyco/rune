@@ -897,3 +897,86 @@ fn dialog_and_alert_on_key_fire_under_web_focus_on_open_and_button_disable() {
         assert_eq!(rt.state.log, ["enter", "escape", "escape", "closed"], "alert={alert}");
     }
 }
+
+#[test]
+fn build_panel_decorates_standalone_dialog_without_layer_or_scrim() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let card = Dialog::new("preview")
+            .label("Command bar")
+            .description("Run an action")
+            .labelled_by("hdr")
+            .described_by("sub")
+            .focus_return("opener")
+            .content_with(|| col().size(200.0, 80.0).child(text("Body")))
+            .build_panel();
+        let alert = AlertDialog::new("warn")
+            .content_key("custom-warn")
+            .label("Heads up")
+            .content(col().size(160.0, 60.0))
+            .build_panel();
+        col().size(400.0, 300.0)
+            .child(text("Title").key("hdr"))
+            .child(text("Detail").key("sub"))
+            .child(card)
+            .child(alert)
+    }
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    let dlg = find_a11y(&tree, "preview-dialog").expect("standalone dialog node");
+    assert_eq!(dlg["role"], "dialog");
+    assert!(!has_state(dlg, "modal"));
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("preview-scrim")));
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("preview-layer")));
+    let alert = find_a11y(&tree, "custom-warn").expect("standalone alertdialog node");
+    assert_eq!(alert["role"], "alertdialog");
+    assert_eq!(alert["name"], "Heads up");
+    assert!(!has_state(alert, "modal"));
+}
+
+#[test]
+fn escape_dismiss_false_leaves_escape_to_host_while_keeping_trap_and_outside_click() {
+    #[derive(Default)]
+    struct App { open: bool, modal: bool, closes: usize, host_escapes: usize }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let panel = col().size(200.0, 100.0)
+            .child(Button::new(text("A").size(60.0, 24.0)).label("A").build().key("a"))
+            .child(Button::new(text("B").size(60.0, 24.0)).label("B").build().key("b"));
+        Dialog::new("esc")
+            .open(s.open)
+            .modal(s.modal)
+            .click_outside(true)
+            .escape_dismiss(false)
+            .label("Layered")
+            .on_close(|s: &mut App| { s.closes += 1; s.open = false; })
+            .content(panel)
+            .build(&mut layer);
+        crate::root(col().child(Button::new(text("Bg").size(60.0, 24.0)).label("Bg").build().key("bg")), layer)
+    }
+    let mut rt = Runtime::new(App { open: true, modal: true, ..Default::default() }, view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, _| if ev.key == Key::Escape { s.host_escapes += 1; true } else { false });
+    settle(&mut rt);
+
+    // Modal focus trap stays active.
+    assert_eq!(focused_key(&rt).as_deref(), Some("a"));
+    press_key(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("b"));
+    press_key(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("a"));
+
+    // Escape reaches the host app handler instead of dismissing the modal.
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.open && rt.state.closes == 0 && rt.state.host_escapes == 1);
+
+    // Outside click still dismisses.
+    click(&mut rt, 10.0, 10.0);
+    settle(&mut rt);
+    assert!(!rt.state.open && rt.state.closes == 1);
+
+    // Non-modal dialog with escape_dismiss(false) also leaves Escape to the host.
+    rt.update(|s, _| { s.modal = false; s.open = true; });
+    settle(&mut rt);
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.open && rt.state.closes == 1 && rt.state.host_escapes == 2);
+}

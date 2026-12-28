@@ -1,13 +1,11 @@
 //! Composable headless [`Listbox`] and [`Menu`] primitives with full ARIA roles, disabled-aware
 //! roving keyboard navigation, type-ahead, and render-prop / slot-based custom visuals.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use rune::{El, HasPopup, Key, KeyHandler, Mods, Orientation, Tx, TxHandler, col, el, row};
 
-use super::list_nav::{TypeAhead, allows_list_mods};
+use super::list_nav::{allows_list_mods, type_ahead_slot};
 use super::menu::{MenuEntry, is_submenu_close_key, submenu_arrows};
 use super::popover::{apply_opt, builder_setters, handler_pair_setters};
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
@@ -19,55 +17,6 @@ pub use crate::menu::Menu;
 type RenderItem = Box<dyn Fn(ListboxItemState<'_>) -> El>;
 pub(crate) type RenderSeparator = Box<dyn Fn() -> El>;
 pub(crate) type RenderLabel = Box<dyn Fn(&str) -> El>;
-
-const MAX_TRACKED_TYPE_AHEAD_SLOTS: usize = 64;
-
-struct TypeAheadStore {
-    slots: HashMap<String, Weak<RefCell<TypeAhead>>>,
-    prune_at: usize,
-}
-
-impl Default for TypeAheadStore {
-    fn default() -> Self {
-        Self { slots: HashMap::new(), prune_at: MAX_TRACKED_TYPE_AHEAD_SLOTS }
-    }
-}
-
-impl TypeAheadStore {
-    fn sweep_dead(&mut self) {
-        self.slots.retain(|_, slot| slot.strong_count() > 0);
-        self.prune_at = self.slots.len().saturating_mul(2).max(MAX_TRACKED_TYPE_AHEAD_SLOTS);
-    }
-}
-
-fn rest_type_ahead_store(store: &mut TypeAheadStore, _commit_gen: u64) {
-    store.sweep_dead();
-    if store.slots.is_empty() {
-        store.slots.shrink_to_fit();
-    } else {
-        let cap = store.slots.len().saturating_mul(2).max(8);
-        if store.slots.capacity() > cap {
-            store.slots.shrink_to(cap);
-        }
-    }
-}
-
-fn type_ahead_slot(key: &str) -> Rc<RefCell<TypeAhead>> {
-    if key.is_empty() {
-        return Rc::new(RefCell::new(TypeAhead::default()));
-    }
-    let store = rune::runtime_slot(TypeAheadStore::default, Some(rest_type_ahead_store));
-    let mut store = store.borrow_mut();
-    if let Some(existing) = store.slots.get(key).and_then(Weak::upgrade) {
-        return existing;
-    }
-    if store.slots.len() >= store.prune_at {
-        store.sweep_dead();
-    }
-    let created = Rc::new(RefCell::new(TypeAhead::default()));
-    store.slots.insert(key.to_owned(), Rc::downgrade(&created));
-    created
-}
 
 enum ActiveTarget {
     Index(usize),
@@ -346,6 +295,8 @@ pub struct Listbox {
     multiselectable: bool,
     wrap: bool,
     space_activates: bool,
+    require_active: bool,
+    pub(crate) passive: bool,
     focus_group: bool,
     emit_orientation: bool,
     emit_position_in_set: bool,
@@ -358,7 +309,7 @@ pub struct Listbox {
     on_active: Option<Notify<usize>>,
     on_active_id: Option<StrHandler>,
     on_choose: Option<ItemHandler>,
-    on_escape: Option<TxHandler>,
+    pub(crate) on_escape: Option<TxHandler>,
     pub(crate) on_open_submenu: Option<ItemHandler>,
     pub(crate) on_close_submenu: Option<TxHandler>,
 }
@@ -383,6 +334,8 @@ impl Listbox {
             multiselectable: false,
             wrap: true,
             space_activates: true,
+            require_active: false,
+            passive: false,
             focus_group: true,
             emit_orientation: true,
             emit_position_in_set: true,
@@ -438,6 +391,27 @@ impl Listbox {
         )
         (boxed: render_item: impl Fn(ListboxItemState<'_>) -> El + 'static)
     );
+
+    /// Whether `Enter` (and `Space` when [`Self::space_activates`] is enabled) requires an active
+    /// highlighted item instead of falling back to the first enabled item (`false` by default).
+    ///
+    /// Also leaves all items unhighlighted (and omits `aria-activedescendant`) while no active
+    /// item is set, so pull-down menus can pass `Enter` through to their trigger button.
+    pub fn require_active(mut self, required: bool) -> Self {
+        self.require_active = required;
+        self
+    }
+
+    /// Enables passive / hover-opened ("glanced") keyboard mode (`false` by default).
+    ///
+    /// While no item is active, leaves all items unhighlighted and listens via
+    /// [`El::key_layer_handler`] so only unmodified axis arrow keys engage selection; unrelated
+    /// keys (`Enter`, `Space`, `Home`/`End`, `PageUp`/`PageDown`, type-ahead, and `Escape`) pass
+    /// through to the focused element. Once an item is active, normal roving navigation applies.
+    pub fn passive(mut self, passive: bool) -> Self {
+        self.passive = passive;
+        self
+    }
 
     /// Appends one item to the listbox.
     pub fn item(mut self, item: ListboxItem) -> Self {
@@ -535,10 +509,14 @@ impl Listbox {
             count,
             |i| meta_vec[i].disabled,
         );
-        let active_idx = controlled_active
-            .or(first_selected)
-            .or(first_interactive)
-            .or(first_enabled);
+        let active_idx = if self.require_active || self.passive {
+            controlled_active
+        } else {
+            controlled_active
+                .or(first_selected)
+                .or(first_interactive)
+                .or(first_enabled)
+        };
 
         let mut root = self.container.unwrap_or_else(|| match self.orientation {
             Orientation::Horizontal => row(),
@@ -573,6 +551,9 @@ impl Listbox {
             let axis = orientation_to_axis(self.orientation);
             let wrap = self.wrap;
             let space_activates = self.space_activates;
+            let require_active = self.require_active;
+            let passive = self.passive;
+            let layer_meta = passive.then(|| Rc::clone(&nav_meta));
             let on_active = self.on_active.clone();
             let on_active_id = self.on_active_id.clone();
             let on_choose = self.on_choose.clone();
@@ -583,6 +564,9 @@ impl Listbox {
 
             let handler = KeyHandler::from_erased(move |mut s, ev, tx| -> bool {
                 let current = controlled_active.or_else(|| focused_nav_index(&nav_meta, tx));
+                if passive && current.is_none() && !axis.matches_unmodified_arrow(ev) {
+                    return false;
+                }
                 let dir = tx.key_direction();
 
                 if let Some(cb) = &on_close_submenu
@@ -621,6 +605,7 @@ impl Listbox {
                     .axis(axis)
                     .wrap(wrap)
                     .space_activates(space_activates)
+                    .require_active(require_active || passive)
                     .type_ahead_enabled(true)
                     .active(current)
                     .with_type_ahead(prior_ta);
@@ -689,6 +674,18 @@ impl Listbox {
                     }
                 }
             });
+            if let Some(layer_meta) = layer_meta {
+                let layer_handler = handler.clone();
+                let layer_key = self.key.clone();
+                root = root.key_layer_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                    if focused_nav_index(&layer_meta, tx).is_some()
+                        || tx.focused() == Some(layer_key.as_str())
+                    {
+                        return false;
+                    }
+                    layer_handler.call(s, ev, tx)
+                }));
+            }
             root = root.on_key_handler(handler);
         }
 

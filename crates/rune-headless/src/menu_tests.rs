@@ -449,3 +449,222 @@ fn hover_gate_suppresses_stationary_and_scroll_hover_and_shares_slot() {
     assert_eq!(slot.get(), None);
     assert!(!gate.has_moved());
 }
+
+#[test]
+fn popover_wrap_trigger_false_attaches_directly_without_extra_row() {
+    use crate::{Placement, Popover};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        let keyed = Popover::new("k")
+            .trigger(el().key("my-btn").h(28.0))
+            .wrap_trigger(false)
+            .open(true)
+            .modal(false)
+            .placement(Placement::BottomStart)
+            .gap(4.0)
+            .content(col().size(120.0, 50.0))
+            .build(&mut layer)
+            .w(220.0);
+        let unkeyed = Popover::new("u")
+            .trigger(el().h(28.0))
+            .wrap_trigger(false)
+            .open(true)
+            .modal(false)
+            .placement(Placement::BottomStart)
+            .gap(4.0)
+            .content(col().size(120.0, 50.0))
+            .build(&mut layer)
+            .w(180.0);
+        assert_eq!(keyed.key_ref(), Some("my-btn"));
+        assert_eq!(unkeyed.key_ref(), Some("u-trigger"));
+        root(col().padding(16.0).gap(80.0).child(keyed).child(unkeyed), layer)
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // No extra `k-trigger` wrapper row is inserted, and `.w(220.0)` lands on `my-btn` directly.
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("k-trigger")));
+    let my_btn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("my-btn")).unwrap();
+    assert_eq!(my_btn.rect[2], 220.0);
+    let k_panel = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("k-content")).unwrap();
+    assert!(k_panel.target[1] >= my_btn.target[1] + my_btn.target[3] + 3.5);
+
+    let u_btn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("u-trigger")).unwrap();
+    assert_eq!(u_btn.rect[2], 180.0);
+    let u_panel = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("u-content")).unwrap();
+    assert!(u_panel.target[1] >= u_btn.target[1] + u_btn.target[3] + 3.5);
+}
+
+#[test]
+fn require_active_ignores_enter_until_an_item_is_highlighted() {
+    let labels = ["Alpha", "Beta"];
+    let mut rf = RovingFocus::vertical().space_activates(true).require_active(true);
+    assert_eq!(
+        rf.handle_key(&key(Key::Enter), Direction::Ltr, 0.0, 2, |i| labels[i], |_| false),
+        RovingOutcome::Ignored,
+    );
+    assert_eq!(
+        rf.handle_key(&text_key(" "), Direction::Ltr, 0.0, 2, |i| labels[i], |_| false),
+        RovingOutcome::Ignored,
+    );
+    assert_eq!(
+        rf.handle_key(&key(Key::Down), Direction::Ltr, 0.0, 2, |i| labels[i], |_| false),
+        RovingOutcome::Moved(0),
+    );
+    assert_eq!(
+        rf.handle_key(&key(Key::Enter), Direction::Ltr, 0.0, 2, |i| labels[i], |_| false),
+        RovingOutcome::Activate(0),
+    );
+
+    #[derive(Default)]
+    struct App {
+        chosen: Vec<String>,
+        host_enters: usize,
+        saw_active: Rc<Cell<bool>>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let saw = Rc::clone(&s.saw_active);
+        saw.set(false);
+        let list = Listbox::new("pull")
+            .require_active(true)
+            .container(col().focusable(true))
+            .item(ListboxItem::new("a", "Alpha"))
+            .item(ListboxItem::new("b", "Beta"))
+            .render_item(move |st| {
+                if st.active {
+                    saw.set(true);
+                }
+                row().size(120.0, 24.0).child(text(st.label))
+            })
+            .on_choose(|s: &mut App, _, id| s.chosen.push(id.to_owned()))
+            .build();
+        col().size(300.0, 200.0).child(list)
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, _| {
+        if ev.key == Key::Enter {
+            s.host_enters += 1;
+            true
+        } else {
+            false
+        }
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.saw_active.get(), "no item should be highlighted initially");
+
+    // Focus the container with no highlighted item: Enter passes through.
+    rt.update(|_, tx| tx.focus("pull", true));
+    rt.frame(0.05);
+    rt.key(key(Key::Enter));
+    rt.frame(0.05);
+    assert!(rt.state.chosen.is_empty());
+    assert_eq!(rt.state.host_enters, 1);
+
+    // Arrow Down highlights the first item; Enter now activates it.
+    rt.key(key(Key::Down));
+    rt.frame(0.05);
+    assert_eq!(focused_key(&rt).as_deref(), Some("pull-item-a"));
+    rt.key(key(Key::Enter));
+    rt.frame(0.05);
+    assert_eq!(rt.state.chosen, ["a"]);
+}
+
+#[test]
+fn menu_passive_mode_engages_only_on_arrows_and_passes_unrelated_keys() {
+    #[derive(Default)]
+    struct App {
+        open: bool,
+        active: Vec<usize>,
+        chosen: Vec<String>,
+        closes: usize,
+        host_keys: Vec<&'static str>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let trigger = el().key("trig").size(100.0, 28.0).focusable(true).child(text("File"));
+        let menu_trigger = Menu::new("glance")
+            .trigger(trigger)
+            .wrap_trigger(false)
+            .open(s.open)
+            .passive(true)
+            .item(MenuItem::new("alpha", "Alpha"))
+            .item(MenuItem::new("beta", "Beta"))
+            .render_item(|st| row().size(120.0, 24.0).child(text(st.label)))
+            .on_active(|s: &mut App, i| s.active.push(i))
+            .on_choose(|s: &mut App, _, id| s.chosen.push(id.to_owned()))
+            .on_close(|s: &mut App| {
+                s.closes += 1;
+                s.open = false;
+            })
+            .build_anchored(&mut layer);
+        root(col().padding(16.0).child(menu_trigger), layer)
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.on_key = Some(|s, ev, _| {
+        let tag = match &ev.key {
+            Key::Text(t) if t == "a" => "a",
+            Key::Home => "home",
+            Key::Enter => "enter",
+            Key::Escape => "escape",
+            _ => return false,
+        };
+        s.host_keys.push(tag);
+        true
+    });
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("trig", true));
+    rt.frame(0.05);
+
+    // Opening passively keeps focus on the trigger and does not wrap it.
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.05);
+    assert_eq!(focused_key(&rt).as_deref(), Some("trig"));
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("glance-trigger")));
+
+    // Unrelated keys pass through without engaging selection or closing the menu.
+    for ev in [text_key("a"), key(Key::Home), key(Key::Enter), key(Key::Escape)] {
+        rt.key(ev);
+        rt.frame(0.05);
+    }
+    assert!(rt.state.open);
+    assert!(rt.state.active.is_empty());
+    assert!(rt.state.chosen.is_empty());
+    assert_eq!(rt.state.closes, 0);
+    assert_eq!(rt.state.host_keys, ["a", "home", "enter", "escape"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("trig"));
+
+    // Arrow Down engages selection and moves focus into the menu; Escape then dismisses it.
+    rt.key(key(Key::Down));
+    rt.frame(0.05);
+    assert_eq!(focused_key(&rt).as_deref(), Some("glance-content-item-alpha"));
+    assert_eq!(rt.state.active, [0]);
+    rt.key(key(Key::Escape));
+    rt.frame(0.05);
+    assert!(!rt.state.open && rt.state.closes == 1);
+
+    // Reopen passively, engage with Arrow Up (last item), and activate with Enter.
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.focus("trig", true);
+    });
+    rt.frame(0.05);
+    rt.key(key(Key::Up));
+    rt.frame(0.05);
+    assert_eq!(focused_key(&rt).as_deref(), Some("glance-content-item-beta"));
+    rt.key(key(Key::Enter));
+    rt.frame(0.05);
+    assert_eq!(rt.state.chosen, ["beta"]);
+
+    // Outside click dismisses the passive menu via its non-modal scrim.
+    rt.pointer_move(350.0, 250.0);
+    rt.pointer_down(350.0, 250.0);
+    rt.pointer_up(350.0, 250.0);
+    rt.frame(0.05);
+    assert!(!rt.state.open && rt.state.closes == 2);
+}
