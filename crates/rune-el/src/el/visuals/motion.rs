@@ -57,7 +57,8 @@ impl El {
     ///
     /// Multiplies with [`Self::scale`] and composes in CSS order
     /// (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about [`Self::origin`].
-    /// Non-finite components default to `1.0`.
+    /// Non-finite components default to `1.0`. Non-uniform and negative scales require the
+    /// default-on `layer-effects` feature on `rune` (otherwise drawn untransformed, warning once).
     pub fn scale_xy(mut self, sx: f32, sy: f32) -> Self {
         let clean = |v: f32| if v.is_finite() { if v == 0.0 { 0.0 } else { v } } else { 1.0 };
         let next = [clean(sx), clean(sy)];
@@ -84,7 +85,8 @@ impl El {
     /// `tan(ax) * tan(ay) == 1.0`) collapse cleanly to an empty, non-hittable rect.
     ///
     /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn skew_xy(mut self, ax: f32, ay: f32) -> Self {
         let clean = |rad: f32| {
             if rad.is_finite() && rad.abs() < std::f32::consts::FRAC_PI_2 {
@@ -118,7 +120,8 @@ impl El {
     /// collapse the subtree cleanly to an empty, non-hittable rect without `NaN` or panics.
     ///
     /// Composes in CSS order (`translate * rotate * skew_xy * scale_xy * transform_matrix`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn transform_matrix(mut self, matrix: [f32; 6]) -> Self {
         let next = if matrix.iter().all(|v| v.is_finite()) {
             let clean = matrix.map(|v| if v == 0.0 { 0.0 } else { v });
@@ -152,6 +155,10 @@ impl El {
     /// [`Self::system_material`] backdrop views and any external child view (such as a platform
     /// web view) positioned from the reported rect—stay upright. Hit testing follows the turned
     /// box; the reported rect uses its upright bounding box. Anything not finite is `0.0`.
+    ///
+    /// Offscreen-layer rotation (anything other than a pure vector [`Shape`] or plain solid-box
+    /// leaf) requires the default-on `layer-effects` feature on `rune`; under
+    /// `default-features = false` without it, the subtree draws upright with a one-time warning.
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
         if r != 0.0 {
@@ -186,7 +193,8 @@ impl El {
     /// A change springs on the element's layout spring (or [`Self::rotate_y_motion`]); under
     /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
     /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_y`]. Non-finite
-    /// values and `-0.0` normalize to `0.0`.
+    /// values and `-0.0` normalize to `0.0`. Requires the default-on `layer-effects` feature on
+    /// `rune` (otherwise drawn untransformed with a one-time warning).
     pub fn rotate_y(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
         if r != 0.0 {
@@ -219,7 +227,8 @@ impl El {
     /// A change springs on the element's layout spring (or [`Self::rotate_x_motion`]); under
     /// Reduce Motion, and in an instant transaction, it lands at once. For scroll- or
     /// gesture-driven updates without rebuilding views, use [`Self::live_rotate_x`]. Non-finite
-    /// values and `-0.0` normalize to `0.0`.
+    /// values and `-0.0` normalize to `0.0`. Requires the default-on `layer-effects` feature on
+    /// `rune` (otherwise drawn untransformed with a one-time warning).
     pub fn rotate_x(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() && radians != 0.0 { radians } else { 0.0 };
         if r != 0.0 {
@@ -247,7 +256,8 @@ impl El {
     /// normalized safely in `f64`; a zero-length axis, zero angle, or any non-finite input is a
     /// no-op with zero cold allocation. Composes in order
     /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn rotate_3d(mut self, x: f32, y: f32, z: f32, radians: f32) -> Self {
         let next = if x.is_finite() && y.is_finite() && z.is_finite() && radians.is_finite() && radians != 0.0 {
             let (ax, ay, az) = (f64::from(x), f64::from(y), f64::from(z));
@@ -291,7 +301,8 @@ impl El {
     ///
     /// Composes in order
     /// (`perspective * rotate * rotate_y * rotate_x * rotate_3d * transform_4x4 * affine`) about
-    /// [`Self::origin`].
+    /// [`Self::origin`]. Requires the default-on `layer-effects` feature on `rune` (otherwise
+    /// drawn untransformed with a one-time warning).
     pub fn transform_4x4(mut self, m: [f32; 16]) -> Self {
         const IDENTITY_4X4: [f32; 16] = [
             1.0, 0.0, 0.0, 0.0,
