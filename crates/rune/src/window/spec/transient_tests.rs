@@ -221,3 +221,45 @@ fn place_in_parent_returns_false_without_live_window_or_parent() {
     assert!(!handle.place_in_parent(None));
     assert!(!handle.headless_pending());
 }
+
+#[test]
+fn needs_child_attach_skips_only_visible_child_attached_to_same_parent() {
+    use crate::window::handle::transient::needs_child_attach;
+
+    assert!(!needs_child_attach(true, true));
+    assert!(needs_child_attach(false, true));
+    assert!(needs_child_attach(true, false));
+    assert!(needs_child_attach(false, false));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_place_and_show_keeps_already_attached_visible_child_without_reattaching() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(
+        manifest.join("../rune-host/src/platform/macos/transient.rs"),
+    )
+    .expect("read platform/macos/transient.rs");
+    let place_body = src
+        .split("pub fn place_and_show(")
+        .nth(1)
+        .and_then(|s| s.split("pub fn hide_now(").next())
+        .expect("place_and_show body");
+    assert!(
+        place_body.contains("ensure_attached_ns(&child_ns, &parent_ns)"),
+        "place_and_show must reuse ensure_attached_ns so moving a visible attached child does not detach or reorder it",
+    );
+    assert!(
+        !place_body.contains("attach_and_order_above_ns("),
+        "place_and_show must not unconditionally call attach_and_order_above_ns",
+    );
+    let raise_body = src
+        .split("pub fn raise_without_focus(")
+        .nth(1)
+        .and_then(|s| s.split("pub fn current_content_size(").next())
+        .expect("raise_without_focus body");
+    assert!(
+        raise_body.contains("attach_and_order_above_ns(&w, &parent)"),
+        "raise_without_focus must continue reordering a visible attached child above siblings",
+    );
+}

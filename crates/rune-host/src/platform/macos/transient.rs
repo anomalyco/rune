@@ -13,7 +13,7 @@ use winit::platform::macos::WindowExtMacOS;
 use winit::window::Window;
 
 use crate::window::handle::transient::{
-    child_content_rect_in_appkit, pick_top_sibling_window_number,
+    child_content_rect_in_appkit, needs_child_attach, pick_top_sibling_window_number,
 };
 use crate::window::handle::{NativeWindow, WindowHandle};
 use crate::{TransientOutcome, TransientParent};
@@ -81,14 +81,13 @@ fn attach_and_order_above_ns(child: &NSWindow, parent: &NSWindow) -> bool {
 }
 
 /// Attaches and orders `child` above `parent`'s siblings unless it is already visibly attached to
-/// `parent`, so a deferred host `Show` following a synchronous `place_in_parent` does not disturb
-/// newer sibling ordering (such as a subsequent `raise()` or native window order-in).
+/// `parent`, so repeated `place_in_parent` moves (for example during a drag) and deferred host
+/// `Show` syncs do not detach/re-attach or disturb newer sibling ordering.
 fn ensure_attached_ns(child: &NSWindow, parent: &NSWindow) -> bool {
-    if child.is_visible()
-        && child
-            .parent_window()
-            .is_some_and(|current| ptr::eq(&*current, parent))
-    {
+    let attached_to_parent = child
+        .parent_window()
+        .is_some_and(|current| ptr::eq(&*current, parent));
+    if !needs_child_attach(child.is_visible(), attached_to_parent) {
         return true;
     }
     attach_and_order_above_ns(child, parent)
@@ -223,9 +222,11 @@ pub fn show_attached_without_focus(window: &Window, parent: &Weak<NativeWindow>)
     ensure_attached_ns(&child_ns, &parent_ns)
 }
 
-/// Synchronously sets `child`'s content rect (in logical points from `parent`'s content top-left),
-/// restores `alpha` and pointer hit-testing, attaches `child` to `parent`, and orders it above all
-/// of `parent`'s other visible child windows without taking key focus.
+/// Synchronously sets `child`'s content rect (in logical points from `parent`'s content top-left)
+/// and restores `alpha` and pointer hit-testing. If `child` is hidden or not yet attached to
+/// `parent`, attaches it and orders it above all of `parent`'s other visible child windows without
+/// taking key focus; if already visible and attached to `parent`, leaves attachment and z-order
+/// untouched.
 #[doc(hidden)]
 pub fn place_and_show(
     child: &Window,
@@ -259,7 +260,7 @@ pub fn place_and_show(
     child_ns.set_alpha_value(alpha);
     child_ns.set_ignores_mouse_events(!hittest);
     child.cancel_pending_hide();
-    attach_and_order_above_ns(&child_ns, &parent_ns)
+    ensure_attached_ns(&child_ns, &parent_ns)
 }
 
 /// Synchronously detaches `window` (or its adopting `NSPanel`) from any parent window and orders
