@@ -14,6 +14,9 @@ use super::super::color::{ColorTransform, NclxColor};
 use super::super::limits::too_large;
 use super::super::{checked_rgba_bytes_with, unpremultiply_row};
 use super::{DecodedAvif, codec_unavailable, invalid};
+use prem::strip_prem_iref;
+
+mod prem;
 use crate::{ColorGamut, ImageError, ImageLimits, MAX_ALLOC};
 use rune_objc::cf::{CFEqual, CFGetTypeID, CFNumberGetTypeID, CFRelease};
 use rune_objc::{
@@ -251,27 +254,34 @@ impl Drop for CgContext {
     }
 }
 
-fn is_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        // SAFETY: `CGImageSourceCopyTypeIdentifiers` returns a `+1` retained `CFArrayRef` or NULL.
-        let Some(types) = (unsafe { CfRef::from_create_rule(CGImageSourceCopyTypeIdentifiers()) })
-        else {
-            return false;
-        };
-        let target = CFString::from_str("public.avif");
-        for i in 0..types.len() {
-            if let Some(entry) = types.get_raw(i)
-                && !entry.is_null()
-            {
-                // SAFETY: Both `entry` (from `types`) and `target` are live non-null CF objects.
-                if unsafe { CFEqual(entry, target.as_type_ref()) != 0 } {
-                    return true;
-                }
+fn has_type_identifier(uti: &str) -> bool {
+    // SAFETY: `CGImageSourceCopyTypeIdentifiers` returns a `+1` retained `CFArrayRef` or NULL.
+    let Some(types) = (unsafe { CfRef::from_create_rule(CGImageSourceCopyTypeIdentifiers()) })
+    else {
+        return false;
+    };
+    let target = CFString::from_str(uti);
+    for i in 0..types.len() {
+        if let Some(entry) = types.get_raw(i)
+            && !entry.is_null()
+        {
+            // SAFETY: Both `entry` (from `types`) and `target` are live non-null CF objects.
+            if unsafe { CFEqual(entry, target.as_type_ref()) != 0 } {
+                return true;
             }
         }
-        false
-    })
+    }
+    false
+}
+
+fn is_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| has_type_identifier("public.avif"))
+}
+
+pub(super) fn sequences_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| has_type_identifier("public.avis"))
 }
 
 fn cf_u32(dict: &CFDictionary, key: *const CFString) -> Option<u32> {
@@ -362,9 +372,82 @@ pub(super) fn decode_avif(
     // SAFETY: `source` is live with `count > 0`.
     let primary = unsafe { CGImageSourceGetPrimaryImageIndex(source.as_ptr()) };
     let index = if primary < count { primary } else { 0 };
+    decode_image_at_index(&source, index, limits, stripped_prem, retag_raw_rgb, transform)
+}
 
-    // Validate primary header dimensions before decoding pixels so direct `decode_avif` calls stay
-    // bounded even when preflight is bypassed.
+/// Multi-frame `ImageIO` decoder for pre-validated animated AVIF (`avis`) sequences.
+pub(super) struct AppleSequenceDecoder {
+    source: CfOwned,
+    count: usize,
+    stripped_prem: bool,
+}
+
+impl AppleSequenceDecoder {
+    pub(super) fn open(
+        bytes: &[u8],
+        limits: ImageLimits,
+        premultiplied_alpha: bool,
+    ) -> Result<Self, ImageError> {
+        if bytes.is_empty() {
+            return Err(invalid("empty AVIF input"));
+        }
+        let max_encoded = limits.max_encoded_bytes().min(MAX_ENCODED_BYTES as u64) as usize;
+        if bytes.len() > max_encoded {
+            return Err(too_large());
+        }
+        if !sequences_available() {
+            return Err(codec_unavailable(
+                "ImageIO does not support animated AVIF on this OS version",
+            ));
+        }
+        let (source, count) = open_image_source(bytes)?;
+        let (source, count, stripped_prem) = if count == 0 {
+            drop(source);
+            let retry = if premultiplied_alpha {
+                strip_prem_iref(bytes, max_encoded)
+                    .and_then(|stripped| open_image_source(&stripped).ok())
+                    .filter(|(_, retry_count)| *retry_count > 0)
+            } else {
+                None
+            };
+            let Some((retry_source, retry_count)) = retry else {
+                return Err(invalid("AVIF sequence contains no images"));
+            };
+            (retry_source, retry_count, true)
+        } else {
+            (source, count, false)
+        };
+        Ok(Self { source, count, stripped_prem })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn decode_frame(
+        &self,
+        index: usize,
+        limits: ImageLimits,
+        retag_raw_rgb: bool,
+        transform: Option<ColorTransform>,
+    ) -> Result<DecodedAvif, ImageError> {
+        if index >= self.count {
+            return Err(invalid("AVIF sequence frame index out of range"));
+        }
+        decode_image_at_index(&self.source, index, limits, self.stripped_prem, retag_raw_rgb, transform)
+    }
+}
+
+fn decode_image_at_index(
+    source: &CfOwned,
+    index: usize,
+    limits: ImageLimits,
+    stripped_prem: bool,
+    retag_raw_rgb: bool,
+    transform: Option<ColorTransform>,
+) -> Result<DecodedAvif, ImageError> {
+    // Validate frame header dimensions before decoding pixels so direct calls stay bounded even
+    // when preflight is bypassed.
     // SAFETY: `source` is live and `index < count`; returns NULL or a `+1` retained `CFDictionary`.
     let props = unsafe {
         CfRef::from_create_rule(CGImageSourceCopyPropertiesAtIndex(
@@ -642,117 +725,6 @@ fn retag_premultiplied_alpha(image: CgImage, w: usize, h: usize) -> Result<CgIma
     };
     CgImage::from_raw(rewrapped)
         .ok_or_else(|| invalid("CoreGraphics failed to re-tag premultiplied AVIF alpha"))
-}
-
-fn read_box_header(bytes: &[u8], pos: usize, limit: usize) -> Option<(usize, usize, [u8; 4])> {
-    let head_end = pos.checked_add(8)?;
-    if head_end > limit {
-        return None;
-    }
-    let size32 = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?);
-    let kind: [u8; 4] = bytes[pos + 4..head_end].try_into().ok()?;
-    let (hdr, end) = match size32 {
-        0 => (8, limit),
-        1 => {
-            let large_end = pos.checked_add(16)?;
-            if large_end > limit {
-                return None;
-            }
-            let size = usize::try_from(u64::from_be_bytes(
-                bytes[head_end..large_end].try_into().ok()?,
-            ))
-            .ok()?;
-            if size < 16 {
-                return None;
-            }
-            (16, pos.checked_add(size)?)
-        }
-        n => {
-            let size = usize::try_from(n).ok()?;
-            if size < 8 {
-                return None;
-            }
-            (8, pos.checked_add(size)?)
-        }
-    };
-    (end <= limit).then_some((hdr, end, kind))
-}
-
-/// Removes `prem` entries from the first `meta` box's `iref` and fills the reclaimed bytes right
-/// after `iref` with a `free` box of the exact same length so `meta`'s size and every `iloc` and
-/// `mdat` byte offset stay unchanged. Returns `None` when `bytes` exceeds
-/// `max_bytes.min(MAX_ENCODED_BYTES)`.
-fn strip_prem_iref(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    if bytes.len() > max_bytes.min(MAX_ENCODED_BYTES) {
-        return None;
-    }
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let (meta_hdr, meta_end, kind) = read_box_header(bytes, pos, bytes.len())?;
-        if kind != *b"meta" {
-            pos = meta_end;
-            continue;
-        }
-        let mut cpos = pos.checked_add(meta_hdr)?.checked_add(4)?;
-        if cpos > meta_end {
-            return None;
-        }
-        while cpos < meta_end {
-            let (iref_hdr, iref_end, ckind) = read_box_header(bytes, cpos, meta_end)?;
-            if ckind != *b"iref" {
-                cpos = iref_end;
-                continue;
-            }
-            let body_start = cpos.checked_add(iref_hdr)?.checked_add(4)?;
-            if body_start > iref_end {
-                return None;
-            }
-            let mut kept = Vec::new();
-            let mut removed = 0usize;
-            let mut rpos = body_start;
-            while rpos < iref_end {
-                let (_, rend, rkind) = read_box_header(bytes, rpos, iref_end)?;
-                if rkind == *b"prem" {
-                    removed = removed.checked_add(rend - rpos)?;
-                } else {
-                    kept.push(rpos..rend);
-                }
-                rpos = rend;
-            }
-            if removed < 8 {
-                return None;
-            }
-            let new_iref_size = (iref_end - cpos).checked_sub(removed)?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(bytes.len()).ok()?;
-            out.extend_from_slice(bytes);
-            if iref_hdr == 8 {
-                let sz32 = u32::try_from(new_iref_size).ok()?;
-                out[cpos..cpos + 4].copy_from_slice(&sz32.to_be_bytes());
-            } else {
-                out[cpos + 8..cpos + 16].copy_from_slice(&(new_iref_size as u64).to_be_bytes());
-            }
-            let mut wpos = body_start;
-            for range in kept {
-                let len = range.len();
-                out[wpos..wpos + len].copy_from_slice(&bytes[range]);
-                wpos += len;
-            }
-            if let Ok(rem32) = u32::try_from(removed) {
-                out[wpos..wpos + 4].copy_from_slice(&rem32.to_be_bytes());
-                out[wpos + 4..wpos + 8].copy_from_slice(b"free");
-                out[wpos + 8..iref_end].fill(0);
-            } else {
-                out[wpos..wpos + 4].copy_from_slice(&1u32.to_be_bytes());
-                out[wpos + 4..wpos + 8].copy_from_slice(b"free");
-                out[wpos + 8..wpos + 16].copy_from_slice(&(removed as u64).to_be_bytes());
-                out[wpos + 16..iref_end].fill(0);
-            }
-            return Some(out);
-        }
-        return None;
-    }
-    None
 }
 
 #[cfg(test)]

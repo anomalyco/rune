@@ -332,6 +332,14 @@ mod webp {
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
+#[cfg(feature = "runtime")]
+pub use avif::avif_sequences_available;
+#[cfg(not(feature = "runtime"))]
+/// Returns `false` when `rune-image`'s `runtime` feature is disabled.
+#[inline]
+pub fn avif_sequences_available() -> bool {
+    false
+}
 #[doc(hidden)]
 pub use blocks::BlockPageMeta;
 pub use blocks::{BlockFormat, Blocks};
@@ -466,7 +474,7 @@ use mips::mip_chain;
 #[cfg(all(
     test,
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows)))
+    any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))
 ))]
 #[allow(unused_imports)]
 use mips::mip_chain_eager;

@@ -15,7 +15,7 @@ use std::time::Duration;
 use rune_core::HashMap;
 
 use super::stream::{BeginDecision, FinishOutcome, SlotEffect, StreamMotion};
-#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows))))]
+#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))]
 use super::{CodecFrames, RawAnimFrame, decode_frame_mips, open_frames};
 use crate::{ImageError, Mip};
 
@@ -31,7 +31,7 @@ pub(crate) const MAX_DECODERS: usize = 32;
 pub(crate) const MAX_DECODER_BYTES: usize = 64 * 1024 * 1024;
 /// Full-canvas RGBA buffers a codec keeps between frames: the composited canvas, and the
 /// previous one an APNG `dispose_op` restores.
-#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows))))]
+#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))]
 const CODEC_CANVASES: usize = 2;
 
 /// Command sent to the `rune-anim` worker.
@@ -56,13 +56,13 @@ pub(crate) trait FrameSource {
     fn open(&self, stream: &StreamMotion) -> Result<Self::Cursor, ImageError>;
 }
 
-#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows))))]
+#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))]
 struct RealCursor {
     frames: CodecFrames,
     retained: usize,
 }
 
-#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows))))]
+#[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))]
 impl FrameCursor for RealCursor {
     type RawFrame = RawAnimFrame;
 
@@ -84,10 +84,10 @@ impl FrameCursor for RealCursor {
     }
 }
 
-#[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows)))))]
+#[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))))]
 struct RealCursor;
 
-#[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows)))))]
+#[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))))]
 impl FrameCursor for RealCursor {
     type RawFrame = ();
 
@@ -110,13 +110,13 @@ impl FrameSource for RealFrameSource {
     type Cursor = RealCursor;
 
     fn open(&self, stream: &StreamMotion) -> Result<Self::Cursor, ImageError> {
-        #[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows))))]
+        #[cfg(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows))))]
         {
             let (frames, (w, h)) = open_frames(stream.kind, Arc::clone(&stream.bytes), stream.limits, stream.max_px.is_some())?;
             let retained = (w as usize).saturating_mul(h as usize).saturating_mul(4 * CODEC_CANVASES);
             Ok(RealCursor { frames, retained })
         }
-        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "heif", any(unix, windows)))))]
+        #[cfg(not(any(feature = "gif", feature = "webp", feature = "png", all(feature = "avif", not(target_arch = "arm")), all(feature = "heif", any(unix, windows)))))]
         {
             let _ = stream;
             Err(ImageError("no animated image codecs enabled".into()))

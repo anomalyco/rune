@@ -30,6 +30,7 @@ extern crate alloc;
 mod boxes;
 mod error;
 mod props;
+mod sequence;
 
 pub use boxes::FileType;
 pub use boxes::FourCc;
@@ -57,6 +58,16 @@ pub use props::NclxColor;
 pub use props::PixelAspectRatio;
 pub use props::PixelInformation;
 pub use props::Transform;
+pub use sequence::AvifSample;
+pub use sequence::AvifSequence;
+pub use sequence::AvifTrack;
+pub use sequence::DEFAULT_MAX_SEQUENCE_DURATION_SECS;
+pub use sequence::DEFAULT_MAX_SEQUENCE_SAMPLES;
+pub use sequence::DEFAULT_MAX_SEQUENCE_TRACKS;
+pub use sequence::IDENTITY_MATRIX;
+pub use sequence::SequenceLimits;
+pub use sequence::read_avif_sequence;
+pub use sequence::read_avif_sequence_with_limits;
 
 use alloc::vec::Vec;
 

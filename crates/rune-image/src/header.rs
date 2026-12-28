@@ -11,7 +11,7 @@
 //! browser instead of relying on browser-specific decoders such as TIFF, HEIC/HEIF or JPEG 2000.
 use super::{ImageError, ImageLimits, RasterFormat};
 
-mod av1;
+pub(crate) mod av1;
 pub(crate) mod bmff;
 pub(crate) mod exr_probe;
 pub(crate) mod heif_seq;
@@ -35,9 +35,9 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(byte
 ///
 /// Web accepts what Chrome decodes (PNG, JPEG, GIF, WebP, BMP, ICO/CUR, AVIF stills and
 /// sequences, and JPEG XL) in every browser, including Safari and Firefox, so format support is
-/// uniform across browsers. Animated GIF, WebP and APNG decode every frame via WebCodecs
-/// `ImageDecoder` where available and fall back to their first frame via `createImageBitmap`
-/// otherwise; animated AVIF and animated JPEG XL show their first frame on the web. Rejects
+/// uniform across browsers. Animated GIF, WebP, APNG and AVIF (`avis`) decode every frame via
+/// WebCodecs `ImageDecoder` where available and fall back to their first frame via
+/// `createImageBitmap` otherwise; animated JPEG XL shows its first frame on the web. Rejects
 /// oversized, zero-sized, malformed and non-Chrome formats so no unvalidated raster reaches
 /// `ImageDecoder` or `createImageBitmap`.
 #[cfg(test)]

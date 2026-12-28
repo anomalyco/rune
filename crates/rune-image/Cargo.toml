@@ -104,11 +104,13 @@ native-svg-text = ["svg-text"]
 # and decoded via OS-native or runtime-loaded decoders: `ImageIO` / `CoreGraphics` on Apple,
 # runtime-loaded `libdav1d.so.7` (API 7.x, with `rune-avif-parse` and safe-Rust YUV conversion) or
 # shared `libheif` fallback on non-Apple Unix, and `dav1d.dll` -> `heif.dll` -> WIC on Windows.
-# Per-load pixel budgets are enforced pre-decode, in-decoder, and before RGBA allocation; animated
-# AVIF (`avis`, major or compatible brand) is rejected natively, and missing runtime codecs or
-# 32-bit `arm` targets resolve gracefully to `Image::error` while container probing stays active.
-# Off, AVIF bytes resolve to `Image::error`. No effect on web, where the browser decodes AVIF
-# stills and the first frame of AVIF sequences.
+# Per-load pixel budgets are enforced pre-decode, in-decoder, and before RGBA allocation. Animated
+# AVIF (`avis`, major or compatible brand) plays all frames (including per-frame alpha) when
+# `animated` is also enabled (via `ImageIO` on Apple or `libdav1d` 7.x on non-Apple Unix/Windows),
+# and decodes frame 0 as a still when `animated` is off or `first_frame_only` is set. Missing
+# runtime codecs or 32-bit `arm` targets resolve gracefully to `Image::error` while container
+# probing stays active. Off, AVIF bytes resolve to `Image::error`. No effect on web, where the
+# browser decodes AVIF stills and animates `avis` via WebCodecs `ImageDecoder` when supported.
 avif = ["runtime", "dep:libc", "dep:rune-avif-parse"]
 # JPEG XL images (`ImageCache::load` on bare codestream or ISO-BMFF container JXL bytes), decoded
 # natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and

@@ -555,6 +555,8 @@ pub use image::SvgRasterOptions;
 #[cfg(feature = "full-runtime")]
 pub use image::admit_icon_svg;
 #[cfg(feature = "full-runtime")]
+pub use image::avif_sequences_available;
+#[cfg(feature = "full-runtime")]
 pub use image::{crop_and_encode, decode_rgba_scaled, downsample_rgba, to_png};
 #[cfg(feature = "full-runtime")]
 pub use image::{encode_jpeg_rgb8, encode_png_rgba8, encode_webp_lossless};
