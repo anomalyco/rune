@@ -6,8 +6,7 @@
 use super::{
     ActionSet, CommandSink, MediaAction, MediaArtwork, MediaCommand, MediaPlayback,
     MediaPlaybackState, MediaRepeatMode, MediaSessionConfig, MediaSessionError, NowPlaying,
-    SessionBackend,
-    SkipIntervals, resolve_play_pause, same_track, sanitize_mpris_name,
+    RateRange, SessionBackend, SkipIntervals, resolve_play_pause, same_track, sanitize_mpris_name,
 };
 use crate::lock::lock;
 use rune_dbus::{
@@ -33,6 +32,7 @@ pub(super) struct Model {
     track_seq: u64,
     pub(super) playback: MediaPlayback,
     pub(super) repeat_mode: MediaRepeatMode,
+    pub(super) rate_range: RateRange,
     anchor_at: Instant,
 }
 
@@ -47,6 +47,7 @@ impl Model {
             track_seq: 0,
             playback: MediaPlayback::stopped(),
             repeat_mode: MediaRepeatMode::Off,
+            rate_range: RateRange::default(),
             anchor_at: rune_core::time::now(),
         }
     }
@@ -329,8 +330,8 @@ impl Interface for PlayerInterface {
             "Metadata": "a{sv}" => Ok::<_, MethodError>(lock(&self.model).metadata_dict()),
             "Volume": "d" => Ok::<_, MethodError>(1.0_f64),
             "Position": "x" => Ok::<_, MethodError>(lock(&self.model).current_position_us()),
-            "MinimumRate": "d" => Ok::<_, MethodError>(0.01_f64),
-            "MaximumRate": "d" => Ok::<_, MethodError>(64.0_f64),
+            "MinimumRate": "d" => Ok::<_, MethodError>(f64::from(lock(&self.model).rate_range.min)),
+            "MaximumRate": "d" => Ok::<_, MethodError>(f64::from(lock(&self.model).rate_range.max)),
             "CanGoNext": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::NextTrack)),
             "CanGoPrevious": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::PreviousTrack)),
             "CanPlay": "b" => Ok::<_, MethodError>(lock(&self.model).can_play()),
@@ -339,6 +340,22 @@ impl Interface for PlayerInterface {
             "CanControl": "b" => Ok::<_, MethodError>(true),
         },
         set: {
+            "Rate": Value::F64(raw) => {
+                if !raw.is_finite() || raw < 0.0 {
+                    Err(MethodError::invalid_args(format!("invalid Rate: {raw}")))
+                } else if raw == 0.0 {
+                    // MPRIS2 specifies that setting `Rate` to 0 acts like calling `Pause`.
+                    self.sink.push_or_toggle(MediaCommand::Pause);
+                    Ok(())
+                } else if !self.sink.actions().contains(MediaAction::PlaybackRate) {
+                    Err(MethodError::not_supported("Rate changes are not enabled"))
+                } else {
+                    let range = lock(&self.model).rate_range;
+                    let clamped = (raw as f32).clamp(range.min, range.max);
+                    self.sink.push(MediaCommand::SetPlaybackRate(clamped));
+                    Ok(())
+                }
+            },
             "LoopStatus": Value::Str(ref raw) => {
                 if !self.sink.actions().contains(MediaAction::Repeat) {
                     Err(MethodError::not_supported("LoopStatus is not enabled"))
@@ -411,6 +428,7 @@ pub(super) fn open(
         track_seq: 0,
         playback: MediaPlayback::stopped(),
         repeat_mode: MediaRepeatMode::Off,
+        rate_range: RateRange::default(),
         anchor_at: rune_core::time::now(),
     }));
     let (tx, rx) = wake_channel::<WorkerMsg>()
@@ -630,6 +648,32 @@ impl SessionBackend for LinuxBackend {
             })
         };
         if let Some(changed) = changed {
+            self.send(WorkerMsg::PropertiesChanged {
+                iface: PLAYER_IFACE,
+                changed,
+                invalidated: &[],
+            });
+        }
+    }
+
+    fn set_rate_range(&self, range: RateRange) {
+        let changed = {
+            let mut m = lock(&self.model);
+            let prev = m.rate_range;
+            if prev == range {
+                return;
+            }
+            m.rate_range = range;
+            let mut dict = VarDict::new();
+            if prev.min != range.min {
+                dict.insert("MinimumRate".to_owned(), Value::F64(f64::from(range.min)));
+            }
+            if prev.max != range.max {
+                dict.insert("MaximumRate".to_owned(), Value::F64(f64::from(range.max)));
+            }
+            dict
+        };
+        if !changed.is_empty() {
             self.send(WorkerMsg::PropertiesChanged {
                 iface: PLAYER_IFACE,
                 changed,

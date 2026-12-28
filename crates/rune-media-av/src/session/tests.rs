@@ -7,6 +7,7 @@ struct Recorded {
     metadata: Vec<Option<NowPlaying>>,
     playback: Vec<MediaPlayback>,
     repeat_modes: Vec<MediaRepeatMode>,
+    rate_ranges: Vec<RateRange>,
     custom_actions: Vec<Vec<MediaCustomAction>>,
     reserved_actions: Vec<ActionSet>,
 }
@@ -30,6 +31,10 @@ impl SessionBackend for MockBackend {
 
     fn set_repeat_mode(&self, mode: MediaRepeatMode) {
         lock(&self.recorded).repeat_modes.push(mode);
+    }
+
+    fn set_rate_range(&self, range: RateRange) {
+        lock(&self.recorded).rate_ranges.push(range);
     }
 
     fn set_custom_actions(&self, actions: &[MediaCustomAction]) {
@@ -177,6 +182,7 @@ fn command_apply_handles_single_track_and_defers_queue_commands() {
     assert!(MediaCommand::SeekTo(5.0).apply(&player));
     assert!(MediaCommand::SkipForward(Some(10.0)).apply(&player));
     assert!(MediaCommand::SkipBackward(None).apply(&player));
+    assert!(MediaCommand::SetPlaybackRate(1.5).apply(&player));
     assert!(MediaCommand::Stop.apply(&player));
     assert!(!MediaCommand::NextTrack.apply(&player));
     assert!(!MediaCommand::PreviousTrack.apply(&player));
@@ -421,6 +427,102 @@ fn reserved_actions_filter_deduplicate_and_survive_clear() {
     assert_eq!(lock(&recorded).reserved_actions.len(), 3);
 }
 
+#[test]
+fn rate_range_defaults_sanitizes_clamps_and_gates_commands() {
+    let (session, sink, recorded) = mock_session();
+    assert_eq!(session.rate_range(), (1.0, 1.0));
+
+    // Invalid or default ranges are ignored.
+    session.set_rate_range(1.0, 1.0);
+    session.set_rate_range(0.0, 2.0);
+    session.set_rate_range(-1.0, 2.0);
+    session.set_rate_range(f32::NAN, 2.0);
+    session.set_rate_range(0.5, f32::INFINITY);
+    session.set_rate_range(2.0, 0.5);
+    assert_eq!(session.rate_range(), (1.0, 1.0));
+    assert!(lock(&recorded).rate_ranges.is_empty());
+
+    // Valid range is clamped to 0.01..=64.0 and deduplicated.
+    session.set_rate_range(0.001, 100.0);
+    assert_eq!(session.rate_range(), (0.01, 64.0));
+    session.set_rate_range(0.5, 2.0);
+    session.set_rate_range(0.5, 2.0);
+    assert_eq!(session.rate_range(), (0.5, 2.0));
+    assert_eq!(lock(&recorded).rate_ranges.len(), 2);
+
+    // Commands are dropped until `MediaAction::PlaybackRate` is enabled.
+    sink.push(MediaCommand::SetPlaybackRate(1.5));
+    assert!(session.drain_commands().is_empty());
+
+    session.set_actions(&[MediaAction::PlaybackRate]);
+    sink.push(MediaCommand::SetPlaybackRate(f32::NAN));
+    sink.push(MediaCommand::SetPlaybackRate(0.0));
+    sink.push(MediaCommand::SetPlaybackRate(-1.0));
+    sink.push(MediaCommand::SetPlaybackRate(0.25));
+    sink.push(MediaCommand::SetPlaybackRate(1.5));
+    sink.push(MediaCommand::SetPlaybackRate(4.0));
+    assert_eq!(
+        session.drain_commands(),
+        vec![
+            MediaCommand::SetPlaybackRate(0.5),
+            MediaCommand::SetPlaybackRate(1.5),
+            MediaCommand::SetPlaybackRate(2.0),
+        ]
+    );
+    assert_eq!(MediaCommand::SetPlaybackRate(1.5).action(), MediaAction::PlaybackRate);
+
+    // `clear()` preserves the configured rate range.
+    session.clear();
+    assert_eq!(session.rate_range(), (0.5, 2.0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mpris_rate_range_and_setter() {
+    use rune_dbus::{Interface, Value};
+
+    let model = Arc::new(Mutex::new(linux::Model::for_test()));
+    let sink = CommandSink::default();
+    let player = linux::PlayerInterface { model: Arc::clone(&model), sink: sink.clone() };
+
+    // Defaults to 1.0..=1.0 per MPRIS2 spec, and rejects rate changes while disabled.
+    assert!(matches!(player.get_property("MinimumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(1.5)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(-0.5)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(f64::NAN)), Some(Err(_))));
+
+    // Setting `Rate` to 0.0 acts like `Pause` (including toggle fallback).
+    sink.set_actions(ActionSet::from_slice(&[MediaAction::Pause]));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.0)), Some(Ok(()))));
+    assert_eq!(sink.drain(), vec![MediaCommand::Pause]);
+
+    // Configure 0.5..=2.0 and enable `PlaybackRate`.
+    let range = RateRange::from_bounds(0.5, 2.0).expect("valid range");
+    let enabled = ActionSet::from_slice(&[MediaAction::Pause, MediaAction::PlaybackRate]);
+    {
+        let mut m = lock(&model);
+        m.rate_range = range;
+        m.actions = enabled;
+    }
+    sink.set_rate_range(range);
+    sink.set_actions(enabled);
+
+    assert!(matches!(player.get_property("MinimumRate"), Some(Ok(Value::F64(v))) if v == 0.5));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 2.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(1.25)), Some(Ok(()))));
+    assert!(matches!(player.set_property("Rate", Value::F64(8.0)), Some(Ok(()))));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.1)), Some(Ok(()))));
+    assert_eq!(
+        sink.drain(),
+        vec![
+            MediaCommand::SetPlaybackRate(1.25),
+            MediaCommand::SetPlaybackRate(2.0),
+            MediaCommand::SetPlaybackRate(0.5),
+        ]
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_mpris_loop_status_and_root_flags() {
@@ -572,7 +674,15 @@ fn macos_session_opens_updates_and_drops_cleanly() {
         MediaAction::PreviousTrack,
         MediaAction::SeekTo,
         MediaAction::Repeat,
+        MediaAction::PlaybackRate,
     ]);
+    assert_eq!(apple::discrete_playback_rates(RateRange::default()), vec![1.0]);
+    assert_eq!(
+        apple::discrete_playback_rates(RateRange::from_bounds(0.5, 2.0).expect("valid range")),
+        vec![0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    );
+    session.set_rate_range(0.5, 2.0);
+    assert_eq!(apple::current_macos_supported_rate_count(), Some(7));
     assert_eq!(apple::mp_repeat_type(MediaRepeatMode::Off), apple::REPEAT_TYPE_OFF);
     assert_eq!(apple::mp_repeat_type(MediaRepeatMode::One), apple::REPEAT_TYPE_ONE);
     assert_eq!(apple::mp_repeat_type(MediaRepeatMode::All), apple::REPEAT_TYPE_ALL);

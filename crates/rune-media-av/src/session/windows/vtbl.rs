@@ -57,6 +57,10 @@ pub(super) const IID_BUTTON_PRESSED_HANDLER: Guid =
 pub(super) const IID_POSITION_CHANGE_HANDLER: Guid =
     Guid::from_u128(0x44e34f15_bdc0_50a7_ace4_39e91fb753f1);
 
+/// `ITypedEventHandler<SystemMediaTransportControls, PlaybackRateChangeRequestedEventArgs>`.
+pub(super) const IID_PLAYBACK_RATE_CHANGE_HANDLER: Guid =
+    Guid::from_u128(0x15eb0182_6366_5b9f_bd8c_8ab4fa9d7cd9);
+
 /// `ITypedEventHandler<SystemMediaTransportControls, AutoRepeatModeChangeRequestedEventArgs>`.
 pub(super) const IID_AUTO_REPEAT_CHANGE_HANDLER: Guid =
     Guid::from_u128(0xa6214bde_02d5_55b3_ab0d_c6031be70da1);
@@ -132,7 +136,14 @@ pub(super) struct ISystemMediaTransportControls2Vtbl {
     ) -> HResult,
     pub remove_PlaybackPositionChangeRequested:
         unsafe extern "system" fn(*mut c_void, EventRegistrationToken) -> HResult,
-    pub _rate_and_shuffle_events: [RawFn; 4],
+    pub add_PlaybackRateChangeRequested: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut EventRegistrationToken,
+    ) -> HResult,
+    pub remove_PlaybackRateChangeRequested:
+        unsafe extern "system" fn(*mut c_void, EventRegistrationToken) -> HResult,
+    pub _shuffle_events: [RawFn; 2],
     pub add_AutoRepeatModeChangeRequested: unsafe extern "system" fn(
         *mut c_void,
         *mut c_void,
@@ -211,6 +222,12 @@ pub(super) struct IPlaybackPositionChangeRequestedEventArgsVtbl {
     pub base: IInspectableVtbl,
     pub get_RequestedPlaybackPosition:
         unsafe extern "system" fn(*mut c_void, *mut TimeSpan) -> HResult,
+}
+
+#[repr(C)]
+pub(super) struct IPlaybackRateChangeRequestedEventArgsVtbl {
+    pub base: IInspectableVtbl,
+    pub get_RequestedPlaybackRate: unsafe extern "system" fn(*mut c_void, *mut f64) -> HResult,
 }
 
 #[repr(C)]
@@ -320,6 +337,14 @@ const _: () = {
         offset_of!(ISystemMediaTransportControls2Vtbl, remove_AutoRepeatModeChangeRequested)
             == 20 * P
     );
+    assert!(
+        offset_of!(ISystemMediaTransportControls2Vtbl, add_PlaybackRateChangeRequested) == 15 * P
+    );
+    assert!(
+        offset_of!(ISystemMediaTransportControls2Vtbl, remove_PlaybackRateChangeRequested)
+            == 16 * P
+    );
+    assert!(size_of::<IPlaybackRateChangeRequestedEventArgsVtbl>() == 7 * P);
     assert!(size_of::<IAutoRepeatModeChangeRequestedEventArgsVtbl>() == 7 * P);
     assert!(size_of::<ISystemMediaTransportControlsDisplayUpdaterVtbl>() == 18 * P);
     assert!(offset_of!(ISystemMediaTransportControlsDisplayUpdaterVtbl, put_Thumbnail) == 11 * P);

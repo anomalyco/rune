@@ -11,8 +11,9 @@ use self::vtbl::{
     AUTO_REPEAT_LIST, AUTO_REPEAT_NONE, AUTO_REPEAT_TRACK, BUTTON_FAST_FORWARD, BUTTON_NEXT,
     BUTTON_PAUSE, BUTTON_PLAY, BUTTON_PREVIOUS, BUTTON_REWIND, BUTTON_STOP, EventRegistrationToken,
     IAutoRepeatModeChangeRequestedEventArgsVtbl, IID_AUTO_REPEAT_CHANGE_HANDLER,
-    IID_BUTTON_PRESSED_HANDLER, IID_POSITION_CHANGE_HANDLER, IMusicDisplayProperties,
-    IMusicDisplayProperties2, IPlaybackPositionChangeRequestedEventArgsVtbl,
+    IID_BUTTON_PRESSED_HANDLER, IID_PLAYBACK_RATE_CHANGE_HANDLER, IID_POSITION_CHANGE_HANDLER,
+    IMusicDisplayProperties, IMusicDisplayProperties2,
+    IPlaybackPositionChangeRequestedEventArgsVtbl, IPlaybackRateChangeRequestedEventArgsVtbl,
     IRandomAccessStreamReference, ISystemMediaTransportControls, ISystemMediaTransportControls2,
     ISystemMediaTransportControlsButtonPressedEventArgsVtbl,
     ISystemMediaTransportControlsDisplayUpdater, ISystemMediaTransportControlsInterop,
@@ -170,6 +171,7 @@ struct SmtcState {
     sink: CommandSink,
     button_token: Option<EventRegistrationToken>,
     position_token: Option<EventRegistrationToken>,
+    rate_token: Option<EventRegistrationToken>,
     repeat_token: Option<EventRegistrationToken>,
     duration: Option<f64>,
     display: Option<DisplaySnapshot>,
@@ -296,6 +298,7 @@ impl SmtcState {
             sink,
             button_token,
             position_token,
+            rate_token: None,
             repeat_token: None,
             duration: None,
             display: None,
@@ -335,8 +338,61 @@ impl SmtcState {
                 u8::from(actions.contains(MediaAction::SkipBackward)),
             );
         }
+        self.sync_rate_handler(actions.contains(MediaAction::PlaybackRate));
         self.sync_repeat_handler(actions.contains(MediaAction::Repeat));
         self.update_timeline();
+    }
+
+    fn sync_rate_handler(&mut self, enabled: bool) {
+        let Some(c2) = &self.controls2 else {
+            return;
+        };
+        if !enabled {
+            if let Some(tok) = self.rate_token.take() {
+                // SAFETY: `tok` was returned by `add_PlaybackRateChangeRequested` on `c2`.
+                unsafe {
+                    let _res =
+                        (c2.vtbl().remove_PlaybackRateChangeRequested)(c2.as_raw(), tok);
+                }
+            }
+            return;
+        }
+        if self.rate_token.is_some() {
+            return;
+        }
+        let rate_sink = self.sink.clone();
+        let on_rate = move |_sender: *mut c_void, args: *mut c_void| -> ComResult<()> {
+            if args.is_null() {
+                return Ok(());
+            }
+            let mut raw = 0.0_f64;
+            // SAFETY: `args` is a live `IPlaybackRateChangeRequestedEventArgs*` supplied by WinRT
+            // for the duration of `Invoke`.
+            let hr = unsafe {
+                let vtbl = *args.cast::<*const IPlaybackRateChangeRequestedEventArgsVtbl>();
+                ((*vtbl).get_RequestedPlaybackRate)(args, &mut raw)
+            };
+            hr.ok()?;
+            if raw == 0.0 {
+                rate_sink.push_or_toggle(MediaCommand::Pause);
+            } else if raw.is_finite() && raw > 0.0 {
+                rate_sink.push(MediaCommand::SetPlaybackRate(raw as f32));
+            }
+            Ok(())
+        };
+        // SAFETY: `IID_PLAYBACK_RATE_CHANGE_HANDLER` is the exact parameterized IID for
+        // `TypedEventHandler<SystemMediaTransportControls, PlaybackRateChangeRequestedEventArgs>`.
+        let handler =
+            unsafe { TypedEventHandlerCom::create(IID_PLAYBACK_RATE_CHANGE_HANDLER, on_rate) };
+        let mut tok = EventRegistrationToken::default();
+        // SAFETY: `c2` and `handler` are live COM interfaces matching
+        // `add_PlaybackRateChangeRequested`.
+        self.rate_token = unsafe {
+            (c2.vtbl().add_PlaybackRateChangeRequested)(c2.as_raw(), handler.as_raw(), &mut tok)
+        }
+        .ok()
+        .ok()
+        .map(|()| tok);
     }
 
     fn sync_repeat_handler(&mut self, enabled: bool) {
@@ -537,6 +593,9 @@ impl Drop for SmtcState {
             }
             if let (Some(c2), Some(tok)) = (&self.controls2, self.position_token.take()) {
                 let _res = (c2.vtbl().remove_PlaybackPositionChangeRequested)(c2.as_raw(), tok);
+            }
+            if let (Some(c2), Some(tok)) = (&self.controls2, self.rate_token.take()) {
+                let _res = (c2.vtbl().remove_PlaybackRateChangeRequested)(c2.as_raw(), tok);
             }
             if let (Some(c2), Some(tok)) = (&self.controls2, self.repeat_token.take()) {
                 let _res = (c2.vtbl().remove_AutoRepeatModeChangeRequested)(c2.as_raw(), tok);

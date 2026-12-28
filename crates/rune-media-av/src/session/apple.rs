@@ -6,8 +6,7 @@
 use super::{
     ActionSet, CommandSink, MAX_ARTWORK_BYTES, MediaAction, MediaArtwork, MediaCommand,
     MediaPlayback, MediaPlaybackState, MediaRepeatMode, MediaSessionConfig, MediaSessionError,
-    NowPlaying,
-    SessionBackend, SkipIntervals,
+    NowPlaying, RateRange, SessionBackend, SkipIntervals,
 };
 use crate::lock::lock;
 use rune_objc::foundation::{NSData, NSMutableDictionary, NSNumber, NSSize, NSString};
@@ -61,6 +60,7 @@ struct AppleState {
     artwork: Option<Retained<AnyObject>>,
     playback: MediaPlayback,
     repeat_mode: MediaRepeatMode,
+    rate_range: RateRange,
     #[cfg(target_os = "ios")]
     ios_lease: Option<crate::audio::ios::IosSessionLease>,
 }
@@ -98,6 +98,7 @@ pub(super) fn open(
             artwork: None,
             playback: MediaPlayback::stopped(),
             repeat_mode: MediaRepeatMode::Off,
+            rate_range: RateRange::default(),
             #[cfg(target_os = "ios")]
             ios_lease: None,
         }),
@@ -142,6 +143,7 @@ impl SessionBackend for AppleBackend {
                     MediaAction::SkipForward => set_preferred_interval(&cmd, intervals.forward),
                     MediaAction::SkipBackward => set_preferred_interval(&cmd, intervals.backward),
                     MediaAction::Repeat => set_current_repeat_type(&cmd, state.repeat_mode),
+                    MediaAction::PlaybackRate => set_supported_playback_rates(&cmd, state.rate_range),
                     _ => {}
                 }
                 let already = state.registered.iter().any(|r| r.action == action);
@@ -201,6 +203,18 @@ impl SessionBackend for AppleBackend {
                 && let Some(cmd) = command_for_action(&center, MediaAction::Repeat)
             {
                 set_current_repeat_type(&cmd, mode);
+            }
+        });
+    }
+
+    fn set_rate_range(&self, range: RateRange) {
+        let mut state = lock(&self.state);
+        state.rate_range = range;
+        autoreleasepool(|| {
+            if let Some(center) = shared_command_center()
+                && let Some(cmd) = command_for_action(&center, MediaAction::PlaybackRate)
+            {
+                set_supported_playback_rates(&cmd, range);
             }
         });
     }
@@ -269,6 +283,7 @@ fn command_for_action(center: &Retained<AnyObject>, action: MediaAction) -> Opti
             MediaAction::SkipForward => msg_send![ptr, skipForwardCommand],
             MediaAction::SkipBackward => msg_send![ptr, skipBackwardCommand],
             MediaAction::Repeat => msg_send![ptr, changeRepeatModeCommand],
+            MediaAction::PlaybackRate => msg_send![ptr, changePlaybackRateCommand],
             MediaAction::Raise | MediaAction::Quit | MediaAction::Custom => return None,
         }
     };
@@ -288,6 +303,58 @@ fn set_preferred_interval(cmd: &Retained<AnyObject>, seconds: f64) {
         if !arr.is_null() {
             let (): () = msg_send![cmd.as_ptr(), setPreferredIntervals: arr];
         }
+    }
+}
+
+/// Discrete rates sampled inside `range` for `MPChangePlaybackRateCommand.supportedPlaybackRates`.
+pub(super) fn discrete_playback_rates(range: RateRange) -> Vec<f32> {
+    const STANDARD: &[f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
+    const EPS: f32 = 1e-3;
+    let mut out = Vec::with_capacity(STANDARD.len() + 2);
+    out.push(range.min);
+    for &r in STANDARD {
+        if r > range.min + EPS && r < range.max - EPS {
+            out.push(r);
+        }
+    }
+    if range.max - range.min > EPS {
+        out.push(range.max);
+    }
+    out
+}
+
+fn set_supported_playback_rates(cmd: &Retained<AnyObject>, range: RateRange) {
+    let Some(array_cls) = lookup_class(c"NSMutableArray") else {
+        return;
+    };
+    let rates = discrete_playback_rates(range);
+    // SAFETY: `arrayWithCapacity:` returns a `+0` autoreleased `NSMutableArray *`, `addObject:`
+    // retains each `NSNumber`, and `MPChangePlaybackRateCommand.setSupportedPlaybackRates:` is a
+    // public property (iOS 7.1+ / macOS 10.12.2+) that copies the array.
+    unsafe {
+        let arr: *mut AnyObject = msg_send![array_cls, arrayWithCapacity: rates.len()];
+        if arr.is_null() {
+            return;
+        }
+        for rate in rates {
+            let num = NSNumber::new_f32(rate);
+            let (): () = msg_send![arr, addObject: num.as_objc_ptr()];
+        }
+        let (): () = msg_send![cmd.as_ptr(), setSupportedPlaybackRates: arr];
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(super) fn current_macos_supported_rate_count() -> Option<usize> {
+    let center = shared_command_center()?;
+    let cmd = command_for_action(&center, MediaAction::PlaybackRate)?;
+    // SAFETY: `supportedPlaybackRates` is a public `NSArray<NSNumber *> *` property.
+    unsafe {
+        let arr: *mut AnyObject = msg_send![cmd.as_ptr(), supportedPlaybackRates];
+        if arr.is_null() {
+            return Some(0);
+        }
+        Some(msg_send![arr, count])
     }
 }
 
@@ -365,6 +432,16 @@ fn install_handler(
                         return;
                     };
                     MediaCommand::SetRepeatMode(mode)
+                }
+                MediaAction::PlaybackRate => {
+                    // SAFETY: `changePlaybackRateCommand` passes an
+                    // `MPChangePlaybackRateCommandEvent` whose `playbackRate` is `float` (`f32`).
+                    let rate: f32 = unsafe { msg_send![event.as_ptr(), playbackRate] };
+                    if rate == 0.0 {
+                        sink.push_or_toggle(MediaCommand::Pause);
+                        return;
+                    }
+                    MediaCommand::SetPlaybackRate(rate)
                 }
                 MediaAction::Raise | MediaAction::Quit | MediaAction::Custom => return,
             };
