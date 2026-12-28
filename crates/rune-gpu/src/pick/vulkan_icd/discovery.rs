@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 #[doc(hidden)] pub const MAX_CANDIDATE_LIBS: usize = 8;
 
 /// Process environment variables that explicitly override adapter, driver, or layer selection.
-/// When any of these is set and non-empty, direct driver loading is bypassed completely so the
-/// user's configuration takes full effect.
+/// When any of these is actively set (non-empty, or for `DRI_PRIME` a selector accepted by
+/// `dri_prime::parse`), direct driver loading is bypassed completely so the user's configuration
+/// takes full effect.
 #[doc(hidden)] pub const OVERRIDE_ENV_VARS: &[&str] = &[
     "WGPU_ADAPTER_NAME",
     "WGPU_POWER_PREF",
@@ -33,11 +34,21 @@ use std::path::{Path, PathBuf};
     "VK_LOADER_LAYERS_DISABLE",
 ];
 
-/// Returns `true` if any variable in [`OVERRIDE_ENV_VARS`] is set to a non-empty value.
+/// Returns `true` if any variable in [`OVERRIDE_ENV_VARS`] is actively set.
+///
+/// Most variables count whenever non-empty. `DRI_PRIME` counts only when it parses as an active
+/// selector, so empty, `0`, non-UTF-8, and malformed values that leave adapter selection unchanged
+/// still allow direct driver loading without waking other GPUs.
 #[doc(hidden)] pub fn has_override_env(lookup: impl Fn(&str) -> Option<OsString>) -> bool {
-    OVERRIDE_ENV_VARS
-        .iter()
-        .any(|name| lookup(name).is_some_and(|val| !val.is_empty()))
+    OVERRIDE_ENV_VARS.iter().any(|&name| {
+        lookup(name).is_some_and(|val| {
+            if name == "DRI_PRIME" {
+                val.to_str().and_then(super::super::dri_prime::parse).is_some()
+            } else {
+                !val.is_empty()
+            }
+        })
+    })
 }
 
 /// Checks [`has_override_env`] against the current process environment.

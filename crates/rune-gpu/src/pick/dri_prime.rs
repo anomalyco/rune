@@ -1,9 +1,9 @@
 //! Mesa `DRI_PRIME` adapter selection for Linux.
 //!
-//! When `DRI_PRIME` is set, exclusive Vulkan direct driver loading (`compositor_instance`) yields
-//! `None` so the full loader runs. Mesa's Vulkan device-select layer only reorders the returned
-//! physical devices, so [`select`] interprets the same forms directly against Rune's enumerated
-//! adapters:
+//! When `DRI_PRIME` parses as an active selector, exclusive Vulkan direct driver loading
+//! (`compositor_instance`) yields `None` so the full loader runs. Mesa's Vulkan device-select layer
+//! only reorders the returned physical devices, so [`select`] interprets the same forms directly
+//! against Rune's enumerated adapters:
 //! - `1`, `2`, ...: the 1-based `n`-th usable hardware GPU besides the compositor's (or, when no
 //!   compositor PCI address is known, besides the default lowest-power hardware GPU);
 //! - `pci-dddd_bb_dd_f`: a PCI bus address (case-insensitive);
