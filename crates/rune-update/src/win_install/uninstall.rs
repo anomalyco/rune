@@ -147,11 +147,24 @@ fn resolve_and_verify_uninstall(
 }
 
 /// Executes `--uninstall [--root <dir>] [--quiet] [--purge]`.
+#[cfg(test)]
 pub(crate) fn run_uninstall(
     host_spec: Option<ProductSpec>,
     data_dir: Option<&Path>,
     opts: &UninstallCliOptions,
     targets: &InstallTargets,
+) -> Result<(), String> {
+    run_uninstall_with_hook(host_spec, data_dir, opts, targets, None)
+}
+
+/// Executes `--uninstall [--root <dir>] [--quiet] [--purge]` with an optional host
+/// `before_remove` callback.
+pub(crate) fn run_uninstall_with_hook(
+    host_spec: Option<ProductSpec>,
+    data_dir: Option<&Path>,
+    opts: &UninstallCliOptions,
+    targets: &InstallTargets,
+    before_remove: Option<BeforeRemoveHook<'_>>,
 ) -> Result<(), String> {
     let self_exe =
         std::env::current_exe().map_err(|e| format!("locating current executable: {e}"))?;
@@ -195,6 +208,9 @@ pub(crate) fn run_uninstall(
         if opts.purge {
             cmd.arg("--purge");
         }
+        if opts.quiet {
+            cmd.arg("--quiet");
+        }
         cmd.current_dir(&staged.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -206,7 +222,14 @@ pub(crate) fn run_uninstall(
         return Ok(());
     }
 
-    execute_verified_removal(&verified, targets, Duration::from_secs(10))
+    execute_verified_removal(
+        &verified,
+        targets,
+        Duration::from_secs(10),
+        opts.purge,
+        opts.quiet,
+        before_remove,
+    )
 }
 
 /// Executes detached `%TEMP%` `--uninstall-cleanup --wait <pid> --root <dir> [--purge]`,
@@ -216,7 +239,9 @@ pub(crate) fn run_uninstall_cleanup(
     host_spec: Option<ProductSpec>,
     data_dir: Option<&Path>,
     opts: &UninstallCleanupOptions,
+    quiet: bool,
     targets: &InstallTargets,
+    before_remove: Option<BeforeRemoveHook<'_>>,
 ) -> Result<(), String> {
     if opts.wait_pid != 0 {
         let _ = wait_pid_exit(opts.wait_pid, 30_000);
@@ -232,7 +257,14 @@ pub(crate) fn run_uninstall_cleanup(
             verified.safe_root.display()
         ));
     }
-    execute_verified_removal(&verified, targets, Duration::from_secs(5))?;
+    execute_verified_removal(
+        &verified,
+        targets,
+        Duration::from_secs(5),
+        opts.purge,
+        quiet,
+        before_remove,
+    )?;
     sweep_dead_temp_uninstallers(&self_exe, &canon_self);
     Ok(())
 }
@@ -241,6 +273,9 @@ fn execute_verified_removal(
     verified: &VerifiedUninstall,
     targets: &InstallTargets,
     close_grace: Duration,
+    purge: bool,
+    quiet: bool,
+    before_remove: Option<BeforeRemoveHook<'_>>,
 ) -> Result<(), String> {
     if !process::close_running(&verified.safe_root, close_grace) {
         return Err(format!(
@@ -248,6 +283,9 @@ fn execute_verified_removal(
             verified.spec.name,
             verified.safe_root.display()
         ));
+    }
+    if let Some(hook) = before_remove {
+        invoke_before_remove(hook, &verified.safe_root, purge, quiet);
     }
     let adopted = receipt::read_receipt_adoption(&verified.safe_root);
     let _ = ops::unregister_in(targets, &verified.spec, &verified.safe_root);
@@ -383,5 +421,308 @@ fn wait_pid_exit(pid: u32, timeout_ms: u32) -> bool {
     } else {
         // SAFETY: reads this thread's last Win32 error set by the failed `OpenProcess` call above.
         unsafe { GetLastError() == ERROR_INVALID_PARAMETER }
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct BeforeRemoveHook<'a> {
+    pub(crate) callback: &'a super::cli::BeforeRemoveFn,
+    pub(crate) timeout: Duration,
+}
+
+fn invoke_before_remove(hook: BeforeRemoveHook<'_>, root: &Path, purge: bool, quiet: bool) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let callback = std::sync::Arc::clone(hook.callback);
+    let root_buf = root.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("rune-uninstall-hook".to_owned())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let ctx = super::cli::UninstallContext {
+                    root: &root_buf,
+                    purge,
+                    quiet,
+                };
+                callback(&ctx)
+            }));
+            tx.send(outcome).ok();
+        });
+    if let Err(e) = spawned {
+        eprintln!("warning: couldn't start uninstall cleanup callback: {e}");
+        return;
+    }
+    match rx.recv_timeout(hook.timeout) {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(msg))) => {
+            eprintln!("warning: uninstall cleanup callback failed: {msg}");
+        }
+        Ok(Err(payload)) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            eprintln!("warning: uninstall cleanup callback panicked: {detail}");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "warning: uninstall cleanup callback timed out after {} ms; continuing uninstall",
+                hook.timeout.as_millis()
+            );
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("warning: uninstall cleanup callback exited unexpectedly");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use rune_core::win_reg::CURRENT_USER;
+
+    use super::*;
+    use crate::win_install::cli::{BeforeRemoveFn, DEFAULT_BEFORE_REMOVE_TIMEOUT};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct Sandbox {
+        dir: PathBuf,
+        root: PathBuf,
+        reg_root: String,
+        targets: InstallTargets,
+        spec: ProductSpec,
+    }
+
+    impl Sandbox {
+        fn new(tag: &str) -> Self {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("rune-update-uninst-{tag}-{pid}-{seq}"));
+            fs::remove_dir_all(&dir).ok();
+            let root = dir.join("App");
+            let start = dir.join("StartMenu");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(&start).unwrap();
+            fs::write(root.join("Demo.exe"), b"MZ").unwrap();
+
+            let reg_root = format!(r"Software\RuneUpdateTest\Uninst-{tag}-{pid}-{seq}");
+            CURRENT_USER.remove_tree(&reg_root).ok();
+            let targets = InstallTargets {
+                uninstall_key: format!(r"{reg_root}\Uninstall"),
+                classes_key: format!(r"{reg_root}\Classes"),
+                start_menu_dir: Some(start),
+                desktop_dir: None,
+                taskbar_pins_dir: None,
+                notify_shell: false,
+                clear_toast_history: false,
+            };
+            let spec = ProductSpec::new("Demo", "com.example.demo", "Demo.exe", "1.0.0")
+                .with_app_artifact("demo", "desktop");
+            receipt::write_receipt(&spec, &root).unwrap();
+            registry::write_entry_under(&targets.uninstall_key, &spec, &root, 10).unwrap();
+            Self {
+                dir,
+                root,
+                reg_root,
+                targets,
+                spec,
+            }
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            CURRENT_USER.remove_tree(&self.reg_root).ok();
+            fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    #[test]
+    fn before_remove_runs_once_before_removal_with_context() {
+        let sb = Sandbox::new("once");
+        let data_dir = sb.dir.join("UserData");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("prefs.json"), b"{}").unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let uninstall_key = sb.targets.uninstall_key.clone();
+        let app_id = sb.spec.app_id.clone();
+        let cb: BeforeRemoveFn = Arc::new(move |ctx| {
+            let root_exists = ctx.root.join("Demo.exe").is_file();
+            let entry_exists = registry::entry_root_under(&uninstall_key, &app_id).is_some();
+            seen_cb.lock().unwrap().push((
+                ctx.root.to_path_buf(),
+                ctx.purge,
+                ctx.quiet,
+                root_exists,
+                entry_exists,
+            ));
+            Ok(())
+        });
+
+        let opts = UninstallCliOptions {
+            root: Some(sb.root.clone()),
+            quiet: true,
+            purge: true,
+        };
+        let hook = BeforeRemoveHook {
+            callback: &cb,
+            timeout: DEFAULT_BEFORE_REMOVE_TIMEOUT,
+        };
+        run_uninstall_with_hook(
+            Some(sb.spec.clone()),
+            Some(&data_dir),
+            &opts,
+            &sb.targets,
+            Some(hook),
+        )
+        .unwrap();
+
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(same_path(&calls[0].0, &sb.root));
+        assert_eq!((calls[0].1, calls[0].2, calls[0].3, calls[0].4), (true, true, true, true));
+        assert!(!sb.root.exists());
+        assert!(!data_dir.exists());
+        assert!(registry::entry_root_under(&sb.targets.uninstall_key, &sb.spec.app_id).is_none());
+    }
+
+    #[test]
+    fn before_remove_runs_in_cleanup_helper_with_forwarded_quiet_flag() {
+        let sb = Sandbox::new("cleanup");
+        let seen = Arc::new(Mutex::new(None));
+        let seen_cb = Arc::clone(&seen);
+        let cb: BeforeRemoveFn = Arc::new(move |ctx| {
+            *seen_cb.lock().unwrap() = Some((ctx.purge, ctx.quiet));
+            Ok(())
+        });
+        let opts = UninstallCleanupOptions {
+            wait_pid: 0,
+            root: sb.root.clone(),
+            purge: false,
+        };
+        let hook = BeforeRemoveHook {
+            callback: &cb,
+            timeout: DEFAULT_BEFORE_REMOVE_TIMEOUT,
+        };
+        run_uninstall_cleanup(
+            Some(sb.spec.clone()),
+            None,
+            &opts,
+            true,
+            &sb.targets,
+            Some(hook),
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some((false, true)));
+        assert!(!sb.root.exists());
+    }
+
+    #[test]
+    fn before_remove_does_not_run_when_ownership_check_fails() {
+        let sb = Sandbox::new("unowned");
+        let other = ProductSpec::new("Other", "com.other.app", "Demo.exe", "1.0.0");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let cb: BeforeRemoveFn = Arc::new(move |_| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let opts = UninstallCliOptions {
+            root: Some(sb.root.clone()),
+            quiet: true,
+            purge: false,
+        };
+        let hook = BeforeRemoveHook {
+            callback: &cb,
+            timeout: DEFAULT_BEFORE_REMOVE_TIMEOUT,
+        };
+        assert!(
+            run_uninstall_with_hook(Some(other), None, &opts, &sb.targets, Some(hook)).is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(sb.root.join("Demo.exe").is_file());
+    }
+
+    #[test]
+    fn before_remove_error_panic_and_timeout_do_not_block_uninstall() {
+        // 1. Error
+        let sb_err = Sandbox::new("err");
+        let err_cb: BeforeRemoveFn = Arc::new(|_| Err("boom".to_owned()));
+        let opts = UninstallCliOptions {
+            root: Some(sb_err.root.clone()),
+            quiet: true,
+            purge: false,
+        };
+        run_uninstall_with_hook(
+            Some(sb_err.spec.clone()),
+            None,
+            &opts,
+            &sb_err.targets,
+            Some(BeforeRemoveHook {
+                callback: &err_cb,
+                timeout: DEFAULT_BEFORE_REMOVE_TIMEOUT,
+            }),
+        )
+        .unwrap();
+        assert!(!sb_err.root.exists());
+
+        // 2. Panic
+        let sb_panic = Sandbox::new("panic");
+        let panic_cb: BeforeRemoveFn = Arc::new(|_| panic!("callback panic"));
+        let opts = UninstallCliOptions {
+            root: Some(sb_panic.root.clone()),
+            quiet: true,
+            purge: false,
+        };
+        run_uninstall_with_hook(
+            Some(sb_panic.spec.clone()),
+            None,
+            &opts,
+            &sb_panic.targets,
+            Some(BeforeRemoveHook {
+                callback: &panic_cb,
+                timeout: DEFAULT_BEFORE_REMOVE_TIMEOUT,
+            }),
+        )
+        .unwrap();
+        assert!(!sb_panic.root.exists());
+
+        // 3. Timeout (released cleanly after uninstall finishes)
+        let sb_hang = Sandbox::new("hang");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_cb = Arc::clone(&gate);
+        let hang_cb: BeforeRemoveFn = Arc::new(move |_| {
+            let (lock, cv) = &*gate_cb;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+            Ok(())
+        });
+        let opts = UninstallCliOptions {
+            root: Some(sb_hang.root.clone()),
+            quiet: true,
+            purge: false,
+        };
+        let began = rune_core::time::now();
+        run_uninstall_with_hook(
+            Some(sb_hang.spec.clone()),
+            None,
+            &opts,
+            &sb_hang.targets,
+            Some(BeforeRemoveHook {
+                callback: &hang_cb,
+                timeout: Duration::from_millis(50),
+            }),
+        )
+        .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(!sb_hang.root.exists());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
     }
 }

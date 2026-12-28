@@ -117,8 +117,9 @@ pub use adopt::adopt_in;
 pub use assoc::{CLASSES_KEY, command_points_inside};
 #[cfg(all(windows, feature = "win-install"))]
 pub use cli::{
-    InstallCliOptions, UninstallCleanupOptions, UninstallCliOptions, WIN_INSTALL_MARKER,
-    run_if_asked_with_product, run_if_asked_with_ui,
+    BeforeRemoveFn, DEFAULT_BEFORE_REMOVE_TIMEOUT, InstallCliOptions, UninstallCleanupOptions,
+    UninstallCliOptions, UninstallContext, WIN_INSTALL_MARKER, WinInstallHostOptions,
+    run_if_asked_with_options, run_if_asked_with_product, run_if_asked_with_ui,
 };
 #[cfg(all(windows, feature = "win-install"))]
 pub use ui::{DEFAULT_ICON_RESOURCE_ID, InstallUiText};

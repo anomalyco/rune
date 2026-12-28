@@ -20,7 +20,9 @@ use super::ops::{self, InstallTargets};
 use super::overlay::{self, OverlayInfo};
 use super::product::ProductSpec;
 use super::ui::{self, InstallUiText, ProgressWindow};
-use super::uninstall::{run_uninstall, run_uninstall_cleanup, validate_plain_filename};
+use super::uninstall::{
+    BeforeRemoveHook, run_uninstall_cleanup, run_uninstall_with_hook, validate_plain_filename,
+};
 use super::{folders, receipt};
 
 /// Capability marker embedded in Windows binaries compiled with `win-install` so `rune bundle`
@@ -64,11 +66,77 @@ pub struct UninstallCleanupOptions {
     pub purge: bool,
 }
 
+/// Default time limit for a host [`BeforeRemoveFn`] callback before uninstall proceeds anyway.
+pub const DEFAULT_BEFORE_REMOVE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Context passed to a host [`BeforeRemoveFn`] callback during a verified Windows uninstall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UninstallContext<'a> {
+    /// Validated install root about to be removed.
+    pub root: &'a Path,
+    /// `true` when `--purge` was passed (remove the app and its user data).
+    pub purge: bool,
+    /// `true` when `--quiet` was passed.
+    pub quiet: bool,
+}
+
+/// Optional host cleanup callback invoked once during a verified Windows uninstall, after
+/// ownership is verified and running copies under `root` have exited, and before Rune removes
+/// shortcuts, registry entries, or files.
+///
+/// When `--uninstall` runs from inside the install folder (including from Apps & features), this
+/// callback executes inside the detached helper copy staged in a private `%TEMP%` directory, once,
+/// with no window and no app running. Errors, panics, and timeouts are logged and ignored so a
+/// failing cleanup hook can never prevent uninstalling the app.
+pub type BeforeRemoveFn =
+    std::sync::Arc<dyn Fn(&UninstallContext<'_>) -> Result<(), String> + Send + Sync>;
+
+/// Optional UI strings and host lifecycle hooks for [`run_if_asked_with_options`].
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct WinInstallHostOptions {
+    /// Strings and icon resource ID for the interactive Win32 progress window and error dialog.
+    pub ui_text: InstallUiText,
+    /// Optional cleanup callback invoked once before removing a verified installation.
+    pub before_remove: Option<BeforeRemoveFn>,
+    /// Optional timeout for [`Self::before_remove`] (defaults to
+    /// [`DEFAULT_BEFORE_REMOVE_TIMEOUT`]).
+    pub before_remove_timeout: Option<Duration>,
+}
+
+impl WinInstallHostOptions {
+    /// Creates default options with default UI text and no host callbacks.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets custom UI text and icon resource ID for interactive install/uninstall dialogs.
+    pub fn with_ui_text(mut self, ui_text: InstallUiText) -> Self {
+        self.ui_text = ui_text;
+        self
+    }
+
+    /// Registers a callback run once before removing a verified installation.
+    pub fn with_before_remove(mut self, callback: BeforeRemoveFn) -> Self {
+        self.before_remove = Some(callback);
+        self
+    }
+
+    /// Overrides the timeout applied to [`Self::before_remove`] (default: 15 seconds).
+    pub fn with_before_remove_timeout(mut self, timeout: Duration) -> Self {
+        self.before_remove_timeout = Some(timeout);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ParsedAction {
     Install(InstallCliOptions),
     Uninstall(UninstallCliOptions),
-    UninstallCleanup(UninstallCleanupOptions),
+    UninstallCleanup {
+        opts: UninstallCleanupOptions,
+        quiet: bool,
+    },
     /// No explicit mode flag, but all flags are valid setup options (e.g. double-clicked
     /// `setup.exe` with no args, or `setup.exe --quiet --no-launch --root <dir>`). Intercepts
     /// ONLY when `current_exe` carries an `RNWINSETUP_V1` overlay.
@@ -108,6 +176,31 @@ pub fn run_if_asked_with_ui(
     data_dir: impl FnOnce() -> Option<PathBuf>,
     ui_text: InstallUiText,
 ) {
+    run_if_asked_with_options(
+        make_product,
+        data_dir,
+        WinInstallHostOptions::new().with_ui_text(ui_text),
+    );
+}
+
+/// Like [`run_if_asked_with_ui`], also accepting optional host hooks such as
+/// [`WinInstallHostOptions::with_before_remove`] for cleaning up app-owned files or registry
+/// entries during `--uninstall`.
+///
+/// Call this before `apply::run_if_asked_with` in `main` when combining `win-install` hooks with
+/// `--apply-update`; `--apply-update` is ignored here and never triggers `before_remove`.
+pub fn run_if_asked_with_options(
+    make_product: impl FnOnce() -> Option<ProductSpec>,
+    data_dir: impl FnOnce() -> Option<PathBuf>,
+    options: WinInstallHostOptions,
+) {
+    let ui_text = options.ui_text;
+    let before_remove = options.before_remove.as_ref().map(|cb| BeforeRemoveHook {
+        callback: cb,
+        timeout: options
+            .before_remove_timeout
+            .unwrap_or(DEFAULT_BEFORE_REMOVE_TIMEOUT),
+    });
     // Keep `WIN_INSTALL_MARKER` live in the final PE image across LTO/linker GC.
     let _ = std::hint::black_box(&WIN_INSTALL_MARKER);
 
@@ -238,21 +331,34 @@ pub fn run_if_asked_with_ui(
                 ui_text.resolved_icon_id(),
             );
             let user_data = if opts.purge { data_dir() } else { None };
-            let res = run_uninstall(host_spec, user_data.as_deref(), &opts, &targets);
+            let res = run_uninstall_with_hook(
+                host_spec,
+                user_data.as_deref(),
+                &opts,
+                &targets,
+                before_remove,
+            );
             drop(progress);
             match res {
                 Ok(()) => std::process::exit(0),
                 Err(msg) => exit_err(opts.quiet, true, &err_title, &msg),
             }
         }
-        ParsedAction::UninstallCleanup(opts) => {
+        ParsedAction::UninstallCleanup { opts, quiet } => {
             let targets = match active_targets() {
                 Ok(t) => t,
                 Err(msg) => exit_err(false, false, "", &msg),
             };
             let host_spec = make_product();
             let user_data = if opts.purge { data_dir() } else { None };
-            match run_uninstall_cleanup(host_spec, user_data.as_deref(), &opts, &targets) {
+            match run_uninstall_cleanup(
+                host_spec,
+                user_data.as_deref(),
+                &opts,
+                quiet,
+                &targets,
+                before_remove,
+            ) {
                 Ok(()) => std::process::exit(0),
                 Err(msg) => exit_err(false, false, "", &msg),
             }
@@ -288,9 +394,10 @@ fn parse_action(args: &[OsString]) -> Result<ParsedAction, String> {
     match first.to_str() {
         Some("--install-windows") => Ok(ParsedAction::Install(parse_install_opts(&args[1..])?)),
         Some("--uninstall") => Ok(ParsedAction::Uninstall(parse_uninstall_opts(&args[1..])?)),
-        Some("--uninstall-cleanup") => Ok(ParsedAction::UninstallCleanup(
-            parse_uninstall_cleanup_opts(&args[1..])?,
-        )),
+        Some("--uninstall-cleanup") => {
+            let (opts, quiet) = parse_uninstall_cleanup_opts(&args[1..])?;
+            Ok(ParsedAction::UninstallCleanup { opts, quiet })
+        }
         Some("--root" | "--payload" | "--desktop-shortcut" | "--no-launch" | "--quiet") => {
             match parse_install_opts(args) {
                 Ok(opts) => Ok(ParsedAction::MaybeOverlay(opts)),
@@ -350,8 +457,11 @@ fn parse_uninstall_opts(args: &[OsString]) -> Result<UninstallCliOptions, String
     Ok(opts)
 }
 
-fn parse_uninstall_cleanup_opts(args: &[OsString]) -> Result<UninstallCleanupOptions, String> {
+fn parse_uninstall_cleanup_opts(
+    args: &[OsString],
+) -> Result<(UninstallCleanupOptions, bool), String> {
     let mut opts = UninstallCleanupOptions::default();
+    let mut quiet = false;
     let mut it = args.iter();
     while let Some(raw) = it.next() {
         match raw.to_str() {
@@ -369,6 +479,7 @@ fn parse_uninstall_cleanup_opts(args: &[OsString]) -> Result<UninstallCleanupOpt
                 opts.root = PathBuf::from(val);
             }
             Some("--purge") => opts.purge = true,
+            Some("--quiet") => quiet = true,
             _ => {
                 return Err(format!(
                     "unknown --uninstall-cleanup argument {:?}",
@@ -380,7 +491,7 @@ fn parse_uninstall_cleanup_opts(args: &[OsString]) -> Result<UninstallCleanupOpt
     if opts.root.as_os_str().is_empty() {
         return Err("--uninstall-cleanup requires --root <dir>".to_owned());
     }
-    Ok(opts)
+    Ok((opts, quiet))
 }
 
 /// Executes a per-user Windows install from an attached `RNWINSETUP_V1` overlay or `--payload`
@@ -571,5 +682,36 @@ fn swap_staged_into_root(
         }
         ops::remove_dir(old_dir);
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uninstall_cleanup_accepts_quiet_and_purge() {
+        let args: Vec<OsString> = [
+            "--uninstall-cleanup",
+            "--wait",
+            "42",
+            "--root",
+            r"C:\Apps\Demo",
+            "--purge",
+            "--quiet",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            parse_action(&args).unwrap(),
+            ParsedAction::UninstallCleanup {
+                opts: UninstallCleanupOptions {
+                    wait_pid: 42,
+                    root: PathBuf::from(r"C:\Apps\Demo"),
+                    purge: true,
+                },
+                quiet: true,
+            }
+        );
     }
 }
