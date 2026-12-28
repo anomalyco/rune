@@ -1,0 +1,1 @@
+- Web: stopped cancelling open `<input type="file">` pickers 300 ms after the window regains focus and instead wait for the input's own `change` or `cancel` event (removing both listeners on cleanup), so slow picks from dialog fade-outs, busy pages, or cloud and network drives are no longer dropped as cancels (#13273).

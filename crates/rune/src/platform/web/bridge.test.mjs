@@ -5731,6 +5731,148 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
     }
 });
 
+test('openFilePicker waits for change or cancel after window focus and cleans up listeners', async () => {
+    const { doc, win, body, events, h } = setup();
+    let destroyed = false;
+    const origSend = h.send;
+    const claimedIds = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    try {
+        let clickedInput = null;
+        let throwOnClick = false;
+        const origCreate = doc.createElement;
+        doc.createElement = tag => {
+            const node = origCreate.call(doc, tag);
+            node.click = () => {
+                clickedInput = node;
+                if (throwOnClick) throw new Error('blocked');
+            };
+            return node;
+        };
+        h.send = (ev, after) => {
+            events.push(ev);
+            if (ev.files) {
+                for (const f of ev.files) {
+                    assert.equal(bridge.claimPickedFile(f.id), true);
+                    claimedIds.push(f.id);
+                }
+            }
+            after?.();
+        };
+
+        const listenerCount = (node, name) => (node.listeners.get(name) ?? []).length;
+        const baseFocusListeners = listenerCount(win, 'focus');
+
+        // 1. Regaining window focus does not schedule a cancel timer or drop a late pick,
+        //    and the picked file remains readable when arrayBuffer() resolves asynchronously.
+        let scheduledTimers = 0;
+        globalThis.setTimeout = fn => {
+            scheduledTimers += 1;
+            fn();
+            return scheduledTimers;
+        };
+        globalThis.clearTimeout = () => {};
+        let releaseRead;
+        const slowFile = {
+            name: 'late.mp4',
+            type: 'video/mp4',
+            size: 5,
+            arrayBuffer: () => new Promise(resolve => {
+                releaseRead = () => resolve(new TextEncoder().encode('video').buffer);
+            }),
+        };
+        bridge.openFilePicker(h, 81, 'open', true, '[]', '');
+        const firstInput = clickedInput;
+        assert.equal(listenerCount(win, 'focus'), baseFocusListeners, 'no window focus listener added');
+        win.dispatchEvent({ type: 'focus' });
+        assert.equal(scheduledTimers, 0, 'no focus cancel timer scheduled');
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 81).length, 0);
+        assert.equal(firstInput.parentElement, body, 'input stays attached while awaiting change/cancel');
+
+        firstInput.files = [slowFile];
+        firstInput.dispatchEvent({ type: 'change' });
+        firstInput.dispatchEvent({ type: 'cancel' });
+        const late = events.filter(e => e.kind === 'file_dialog' && e.id === 81);
+        assert.equal(late.length, 1);
+        assert.deepEqual(late[0].files.map(f => f.name), ['late.mp4']);
+        assert.equal(firstInput.parentElement, null);
+        assert.equal(listenerCount(firstInput, 'change'), 0);
+        assert.equal(listenerCount(firstInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+
+        const readPromise = bridge.readPickedFile(claimedIds[0]);
+        await Promise.resolve();
+        releaseRead();
+        assert.equal(new TextDecoder().decode(await readPromise), 'video');
+
+        // 2. A cancel event arriving after window focus resolves once as cancel and cleans up.
+        clickedInput = null;
+        bridge.openFilePicker(h, 82, 'open', false, '[]', '');
+        const cancelInput = clickedInput;
+        win.dispatchEvent({ type: 'focus' });
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 82).length, 0);
+        cancelInput.dispatchEvent({ type: 'cancel' });
+        cancelInput.files = [{ name: 'ignored.txt' }];
+        cancelInput.dispatchEvent({ type: 'change' });
+        assert.deepEqual(
+            events.filter(e => e.kind === 'file_dialog' && e.id === 82),
+            [{ kind: 'file_dialog', id: 82, cancel: true }],
+        );
+        assert.equal(cancelInput.parentElement, null);
+        assert.equal(listenerCount(cancelInput, 'change'), 0);
+        assert.equal(listenerCount(cancelInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+
+        // 3. A synchronous error from input.click() removes listeners and reports the error.
+        clickedInput = null;
+        throwOnClick = true;
+        bridge.openFilePicker(h, 83, 'open', false, '[]', '');
+        throwOnClick = false;
+        const failedInput = clickedInput;
+        assert.equal(failedInput.parentElement, null);
+        assert.equal(listenerCount(failedInput, 'change'), 0);
+        assert.equal(listenerCount(failedInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'file_dialog' && e.id === 83),
+            [{ kind: 'file_dialog', id: 83, error: 'blocked' }],
+        );
+
+        // 4. Superseding a pending picker detaches and unsubscribes the earlier input.
+        clickedInput = null;
+        bridge.openFilePicker(h, 84, 'open', false, '[]', '');
+        const supersededInput = clickedInput;
+        clickedInput = null;
+        bridge.openFilePicker(h, 85, 'open', false, '[]', '');
+        const pendingInput = clickedInput;
+        assert.equal(supersededInput.parentElement, null);
+        assert.equal(listenerCount(supersededInput, 'change'), 0);
+        assert.equal(listenerCount(supersededInput, 'cancel'), 0);
+        supersededInput.files = [{ name: 'stale.txt' }];
+        supersededInput.dispatchEvent({ type: 'change' });
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 84).length, 0);
+
+        // 5. Destroying the bridge while a picker is open cleans up without emitting an event.
+        bridge.destroy(h);
+        destroyed = true;
+        assert.equal(pendingInput.parentElement, null);
+        assert.equal(listenerCount(pendingInput, 'change'), 0);
+        assert.equal(listenerCount(pendingInput, 'cancel'), 0);
+        assert.equal(h.cancelFilePicker, null);
+        pendingInput.dispatchEvent({ type: 'cancel' });
+        assert.equal(events.filter(e => e.kind === 'file_dialog' && e.id === 85).length, 0);
+        assert.equal(scheduledTimers, 0);
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        for (const id of claimedIds) bridge.releasePickedFile(id);
+        h.send = origSend;
+        if (!destroyed) bridge.destroy(h);
+    }
+});
+
 test('readPickedFileRange slices Blob without reading the whole file', async () => {
     const { doc, events, h } = setup();
     try {
