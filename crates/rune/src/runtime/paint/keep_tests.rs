@@ -456,13 +456,16 @@ fn exiting_child_in_tree_order_never_leaks_ghost_instances_after_unmount() {
         rt_dbg.frame(1.0 / 60.0);
         assert_eq!(rt_dbg.paint_keep_mismatches(), 0, "frame {f}: unexpected PaintKeep mismatch");
     }
+    assert_eq!(rt_dbg.core().instances.len(), 1, "exiting child must not remain after unmount");
 
     // 2. Release-like mode (force_copy = true) must match a fresh unskipped paint byte-for-byte
-    //    on every frame, including the frame right after the exiting child unmounts.
+    //    on every frame, including unmount and spatial spill re-probe (`off_once` bypasses idle
+    //    skip and ticks per-pass spill TTL, so keep `rt_copy`'s pass count aligned).
     let mut rt_copy = make();
     let mut rt_fresh = make();
     rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
     for f in 0..40 {
+        rt_copy.core_mut().paint.repaint_pending = true;
         rt_copy.frame(1.0 / 60.0);
         rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt_fresh.frame(1.0 / 60.0);
