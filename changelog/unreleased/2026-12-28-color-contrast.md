@@ -1,0 +1,1 @@
+- `rune-core`: add `Color::contrast(self, other)` returning the symmetric WCAG 2 contrast ratio in `1.0..=21.0` (clamping each linear RGB channel to `0.0..=1.0`, `NaN` as `0.0`, and ignoring alpha), and reuse it across the kit, accessibility audit, and internal contrast helpers.

@@ -502,6 +502,19 @@ impl Color {
         0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
     }
 
+    /// WCAG 2 contrast ratio with `other` in `1.0..=21.0`, symmetric in argument order.
+    ///
+    /// Each linear RGB channel is clamped to `0.0..=1.0` (`NaN` as `0.0`) before taking
+    /// [`Self::luminance`], matching WCAG 2's sRGB definition and keeping extended-range or
+    /// out-of-gamut colours within `1.0..=21.0`. Alpha is ignored; composite a translucent colour
+    /// over its background first.
+    #[inline]
+    pub fn contrast(self, other: Color) -> f32 {
+        let a = sanitize_non_finite_rgb(self).luminance();
+        let b = sanitize_non_finite_rgb(other).luminance();
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     /// `#rrggbbaa` in sRGB, for trees and traces.
     pub fn hex(self) -> String {
         const HEX: [u8; 16] = *b"0123456789abcdef";

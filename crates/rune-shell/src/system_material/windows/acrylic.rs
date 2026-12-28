@@ -338,10 +338,13 @@ impl AcrylicRecipe {
 /// WCAG 2.1 contrast ratio between two sRGB colours `[r, g, b]` in `0.0..=1.0`.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn wcag_contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let la = wcag_luminance(a);
-    let lb = wcag_luminance(b);
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
+    let to_linear = |[r, g, b]: [f32; 3]| Color {
+        r: rune_core::color::srgb_decode(r),
+        g: rune_core::color::srgb_decode(g),
+        b: rune_core::color::srgb_decode(b),
+        a: 1.0,
+    };
+    to_linear(a).contrast(to_linear(b))
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

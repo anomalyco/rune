@@ -301,11 +301,6 @@ mod tests {
         );
     }
 
-    fn contrast(a: Color, b: Color) -> f32 {
-        let (la, lb) = (a.luminance(), b.luminance());
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
     #[test]
     fn system_decodes_srgb_greys_to_linear_with_wcag_contrast() {
         let dark = HelpLook::system(true);
@@ -313,7 +308,7 @@ mod tests {
         assert_linear_grey(dark.ink, 0.93, 0.8481);
         assert_eq!(dark.key.fill, dark.ink.alpha(0.08));
         assert_eq!(dark.key.ink, dark.ink.alpha(0.7));
-        let dark_ratio = contrast(dark.ink, dark.fill);
+        let dark_ratio = dark.ink.contrast(dark.fill);
         assert!(dark_ratio > 12.0, "expected dark contrast > 12.0, got {dark_ratio:.2}");
 
         let light = HelpLook::system(false);
@@ -321,7 +316,7 @@ mod tests {
         assert_linear_grey(light.ink, 0.11, 0.0116);
         assert_eq!(light.key.fill, light.ink.alpha(0.08));
         assert_eq!(light.key.ink, light.ink.alpha(0.7));
-        let light_ratio = contrast(light.ink, light.fill);
+        let light_ratio = light.ink.contrast(light.fill);
         assert!(light_ratio > 16.0, "expected light contrast > 16.0, got {light_ratio:.2}");
     }
 }

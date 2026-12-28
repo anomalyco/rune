@@ -6,11 +6,6 @@ use rune::color::hex;
 use super::tests::{frames, info, rect};
 use super::*;
 
-fn wcag(a: Color, b: Color) -> f32 {
-    let (la, lb) = (a.luminance(), b.luminance());
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
 fn c(code: &str) -> Color {
     hex(code).unwrap()
 }
@@ -479,13 +474,13 @@ fn windows11_contrast_themes_maintain_high_contrast_ratios() {
         let border = s.track_border.unwrap().1;
         let a = s.arrows.unwrap();
 
-        assert!(wcag(track, s.thumb) >= 4.5, "{name}: thumb on track");
-        assert!(wcag(track, s.thumb_hover) >= 4.5, "{name}: thumb_hover on track");
-        assert!(wcag(track, s.thumb_press.unwrap()) >= 4.5, "{name}: thumb_press on track");
-        assert!(wcag(track, border) >= 4.5, "{name}: border on track");
-        assert!(wcag(track, a.ink) >= 4.5, "{name}: arrow rest ink on track");
-        assert!(wcag(a.hover, a.ink_hover) >= 4.5, "{name}: arrow hover ink on hover fill");
-        assert!(wcag(a.press, a.ink_press.unwrap()) >= 4.5, "{name}: arrow press ink on press fill");
+        assert!(track.contrast(s.thumb) >= 4.5, "{name}: thumb on track");
+        assert!(track.contrast(s.thumb_hover) >= 4.5, "{name}: thumb_hover on track");
+        assert!(track.contrast(s.thumb_press.unwrap()) >= 4.5, "{name}: thumb_press on track");
+        assert!(track.contrast(border) >= 4.5, "{name}: border on track");
+        assert!(track.contrast(a.ink) >= 4.5, "{name}: arrow rest ink on track");
+        assert!(a.hover.contrast(a.ink_hover) >= 4.5, "{name}: arrow hover ink on hover fill");
+        assert!(a.press.contrast(a.ink_press.unwrap()) >= 4.5, "{name}: arrow press ink on press fill");
     }
 }
 
