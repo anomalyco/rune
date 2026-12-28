@@ -287,6 +287,18 @@ impl<S: 'static> App<S> {
         /// [`WindowOptions::blur_policy`](crate::WindowOptions::blur_policy), and query the
         /// resolved state inside views via [`Cx::blur_allowed`](crate::Cx::blur_allowed).
         blur_policy(policy: crate::BlurPolicy) => runtime.blur_policy = policy;
+        /// Controls how `El::backdrop_blur` groups sibling blurred elements in the same render pass
+        /// into a shared backdrop snapshot (defaults to
+        /// [`BackdropBlurBatching::Exact`](crate::BackdropBlurBatching::Exact)).
+        ///
+        /// Pass [`BackdropBlurBatching::Auto`](crate::BackdropBlurBatching::Auto) to coalesce
+        /// side-by-side glass elements on mobile tile-based GPUs while keeping exact `3σ + 2` reach
+        /// splitting elsewhere, or
+        /// [`BackdropBlurBatching::ElementBounds`](crate::BackdropBlurBatching::ElementBounds) to
+        /// opt in on every GPU. Directly overlapping glass and draws beneath a blurred element
+        /// always stay in separate batches. Override per window with
+        /// [`WindowOptions::backdrop_blur_batching`](crate::WindowOptions::backdrop_blur_batching).
+        backdrop_blur_batching(policy: crate::BackdropBlurBatching) => runtime.backdrop_blur_batching = policy;
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
         /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
         /// non-positive or non-finite values normalize to `0.0`).

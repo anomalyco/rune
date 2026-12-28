@@ -2,7 +2,7 @@ use bytemuck::Zeroable;
 
 use super::plan::{
     LayerStep, MAX_BATCH_MEMBERS, PreparedInput, batch_pyramid_passes, composite_within_viewport,
-    pack_area_limit, pack_batch, plan_batches, pyramid_cap, tile_level_scissor,
+    pack_area_limit, pack_batch, plan_batches, plan_batches_with_bounds, pyramid_cap, tile_level_scissor,
 };
 use super::{
     MAX_BACKDROP_BLURS, MIPS, SIGMAS, SLOT, SLOTS, STEP, levels, plan_region, pyramid_target_size,
@@ -773,4 +773,123 @@ fn gpu_overlapping_and_intervening_draws_and_clipped_leader_preserve_correctness
     renderer.submit(queue, encoder);
     let px = target.read(device);
     assert!(px[seam] > 20 && px[seam + 2] > 20, "mid-batch range draw still encodes sibling: {:?}", &px[seam..seam + 4]);
+}
+
+#[test]
+fn element_bounds_batching_coalesces_adjacent_glass_and_fails_closed_on_overlap() {
+    let vp = (1440, 3120);
+    let (max_dim, max_area) = pack_area_limit(vp.0, vp.1, 8192);
+    let count = |insts: &[Instance], surfaces: &[u32], element_bounds_only: bool| {
+        let inputs = collect_inputs(insts, vp);
+        plan_batches_with_bounds(
+            &inputs,
+            insts,
+            surfaces,
+            true,
+            max_dim,
+            max_area,
+            element_bounds_only,
+            |_| None,
+        )
+        .len()
+    };
+
+    // 1. Phone chrome: three adjacent top buttons plus a bottom bar and adjacent button, each
+    //    inside the next element's 3*sigma + 2 reach (sigma = 90 -> reach = 272 px).
+    let rects = [
+        [830.0, 170.0, 160.0, 160.0],
+        [1025.0, 170.0, 160.0, 160.0],
+        [1220.0, 170.0, 160.0, 160.0],
+        [48.0, 2690.0, 1100.0, 200.0],
+        [1186.0, 2690.0, 206.0, 200.0],
+    ];
+    let mut chrome = Vec::with_capacity(rects.len() * 2);
+    for r in rects {
+        chrome.push(blur_inst(r, 90.0));
+        chrome.push(rect_inst(r, [1.0, 1.0, 1.0, 0.2]));
+    }
+    assert!(count(&chrome, &[], false) > 1, "exact mode keeps halo-adjacent glass split");
+    assert_eq!(count(&chrome, &[], true), 1, "element-bounds mode shares one pass split");
+
+    // 2. Glass directly over glass still splits so the upper element blurs the lower one.
+    let over = [
+        blur_inst(rects[3], 90.0),
+        blur_inst([400.0, 2720.0, 200.0, 140.0], 90.0),
+    ];
+    assert_eq!(count(&over, &[], true), 2);
+
+    // 3. Intervening draw in the halo only vs directly underneath the later glass element.
+    let halo_only = [
+        blur_inst([100.0, 100.0, 100.0, 100.0], 20.0),
+        rect_inst([470.0, 500.0, 10.0, 100.0], [1.0, 0.0, 0.0, 1.0]), // 20 px gap < 62 px reach
+        blur_inst([500.0, 500.0, 100.0, 100.0], 20.0),
+    ];
+    assert_eq!(count(&halo_only, &[], false), 2);
+    assert_eq!(count(&halo_only, &[], true), 1);
+
+    let under = [
+        blur_inst([100.0, 100.0, 100.0, 100.0], 20.0),
+        rect_inst([520.0, 520.0, 20.0, 20.0], [1.0, 0.0, 0.0, 1.0]),
+        blur_inst([500.0, 500.0, 100.0, 100.0], 20.0),
+    ];
+    assert_eq!(count(&under, &[], true), 2);
+
+    // 4. Barriers (custom effect, native surface, non-finite intervening draw) still fail closed.
+    let with_effect = [
+        blur_inst([100.0, 100.0, 100.0, 100.0], 20.0),
+        effect_inst([10.0, 10.0, 20.0, 20.0], false),
+        blur_inst([500.0, 500.0, 100.0, 100.0], 20.0),
+    ];
+    assert_eq!(count(&with_effect, &[], true), 2);
+
+    let pair = [
+        blur_inst([100.0, 100.0, 100.0, 100.0], 20.0),
+        blur_inst([500.0, 500.0, 100.0, 100.0], 20.0),
+    ];
+    assert_eq!(count(&pair, &[1], true), 2);
+
+    let mut nan_rect = rect_inst([10.0, 10.0, 20.0, 20.0], [1.0, 0.0, 0.0, 1.0]);
+    nan_rect.rect[0] = f32::NAN;
+    let with_nan = [pair[0], nan_rect, pair[1]];
+    assert_eq!(count(&with_nan, &[], true), 2);
+
+    // 5. Non-finite candidate clip fails closed back to the full padded blur region.
+    let mut nan_clip_blur = blur_inst([220.0, 100.0, 100.0, 100.0], 20.0);
+    nan_clip_blur.clip[0] = f32::NAN;
+    let nan_cand = [blur_inst([100.0, 100.0, 100.0, 100.0], 20.0), nan_clip_blur];
+    assert_eq!(count(&nan_cand, &[], true), 2);
+}
+
+#[test]
+fn mobile_tbdr_adapter_selector_matches_mobile_hardware_only() {
+    use rune_gpu::present_policy::{ARM_VENDOR_ID, QUALCOMM_VENDOR_ID};
+    use rune_gpu::{AdapterInfo, Backend, DeviceType};
+    use rune_render_core::renderer_kind::is_mobile_tbdr_adapter_for_target;
+
+    let info = |backend, device_type, vendor, name: &str| AdapterInfo {
+        name: name.into(),
+        vendor,
+        ..AdapterInfo::new(device_type, backend)
+    };
+
+    let vk_adreno = info(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, "Adreno (TM) 750");
+    let gl_mali = info(Backend::Gl, DeviceType::IntegratedGpu, ARM_VENDOR_ID, "Mali-G78");
+    let dx12_adreno = info(Backend::Dx12, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, "Adreno X1-85");
+    let apple_a = info(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, "Apple A18 Pro GPU");
+    let apple_m = info(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, "Apple M4");
+    let desktop_nv = info(Backend::Vulkan, DeviceType::DiscreteGpu, 0x10DE, "NVIDIA GeForce RTX 4090");
+    let other_mali = info(Backend::Vulkan, DeviceType::Other, ARM_VENDOR_ID, "Mali-G52");
+    let other_unknown = info(Backend::Vulkan, DeviceType::Other, 0, "Unknown");
+    let cpu_sw = info(Backend::Vulkan, DeviceType::Cpu, ARM_VENDOR_ID, "SwiftShader Mali");
+
+    assert!(is_mobile_tbdr_adapter_for_target(&vk_adreno, false));
+    assert!(is_mobile_tbdr_adapter_for_target(&gl_mali, false));
+    assert!(!is_mobile_tbdr_adapter_for_target(&dx12_adreno, false));
+    assert!(is_mobile_tbdr_adapter_for_target(&apple_a, true));
+    assert!(!is_mobile_tbdr_adapter_for_target(&apple_m, false));
+    assert!(!is_mobile_tbdr_adapter_for_target(&desktop_nv, false));
+    assert!(is_mobile_tbdr_adapter_for_target(&other_mali, true));
+    assert!(!is_mobile_tbdr_adapter_for_target(&other_unknown, true));
+    assert!(!is_mobile_tbdr_adapter_for_target(&cpu_sw, true));
+    assert!(!is_mobile_tbdr_adapter_for_target(&cpu_sw, false));
 }

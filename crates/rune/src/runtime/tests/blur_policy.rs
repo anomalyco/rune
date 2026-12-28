@@ -13,7 +13,7 @@ use rune_core::{AdapterInfo, Backend, DeviceType};
 use crate::app::shared_runtime::SharedWindowDefaults;
 use crate::app::shared_runtime::window_parts::shared_window_parts;
 use crate::{
-    App, AppSpec, BlurPolicy, Color, Cx, El, ElementInfo, Env, Live, RenderTier, RendererKind,
+    App, AppSpec, BackdropBlurBatching, BlurPolicy, Color, Cx, El, ElementInfo, Env, Live, RenderTier, RendererKind,
     RetainedRegion, Runtime, ScrollFade, ScrollSpec, SharedWindowSpec, Transition, WindowOptions,
     col, el, memo, region, text,
 };
@@ -725,4 +725,79 @@ fn blur_allowed_read_tracks_retained_regions_across_splices_and_unmount() {
     rt.update(|s, _| s.mount_a = false);
     rt.frame(1.0 / 60.0);
     assert!(!rt.core().blur_allowed_read());
+}
+
+#[test]
+fn app_and_window_options_backdrop_blur_batching_defaults_and_overrides() {
+    assert_eq!(BackdropBlurBatching::default(), BackdropBlurBatching::Exact);
+    assert!(!BackdropBlurBatching::Exact.uses_element_bounds(true));
+    assert!(!BackdropBlurBatching::Auto.uses_element_bounds(false));
+    assert!(BackdropBlurBatching::Auto.uses_element_bounds(true));
+    assert!(BackdropBlurBatching::ElementBounds.uses_element_bounds(false));
+
+    let default_opts = WindowOptions::default();
+    assert!(default_opts.extra.is_none());
+    assert_eq!(default_opts.backdrop_blur_batching_override(), None);
+
+    let mut opts = WindowOptions::default().backdrop_blur_batching(BackdropBlurBatching::Auto);
+    assert_eq!(opts.backdrop_blur_batching_override(), Some(BackdropBlurBatching::Auto));
+    let (mut mac, mut win, mut linux, mut edges, mut tr) = Default::default();
+    opts.apply_pending_extra(&mut mac, &mut win, &mut linux, &mut edges, &mut tr);
+    assert_eq!(
+        opts.backdrop_blur_batching_override(),
+        Some(BackdropBlurBatching::Auto),
+        "backdrop_blur_batching must survive apply_pending_extra",
+    );
+
+    let make_spec = || AppSpec::new("BlurBatch", (120.0, 80.0), || (), unit_view);
+    let (_, _, _, default_cfg) = App::new(make_spec()).into_parts(None);
+    assert_eq!(default_cfg.backdrop_blur_batching, BackdropBlurBatching::Exact);
+
+    let overridden = App::new(make_spec())
+        .backdrop_blur_batching(BackdropBlurBatching::Auto)
+        .window_options(WindowOptions::default().backdrop_blur_batching(BackdropBlurBatching::ElementBounds));
+    let shared_defaults = SharedWindowDefaults::from_app(&overridden);
+    assert_eq!(shared_defaults.backdrop_blur_batching, BackdropBlurBatching::Auto);
+    let (_, _, _, overridden_cfg) = overridden.into_parts(None);
+    assert_eq!(overridden_cfg.backdrop_blur_batching, BackdropBlurBatching::ElementBounds);
+
+    let window_first = App::new(make_spec())
+        .window_options(WindowOptions::default().backdrop_blur_batching(BackdropBlurBatching::Exact))
+        .backdrop_blur_batching(BackdropBlurBatching::ElementBounds);
+    let (_, _, _, window_first_cfg) = window_first.into_parts(None);
+    assert_eq!(window_first_cfg.backdrop_blur_batching, BackdropBlurBatching::Exact);
+
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let inherited_spec = SharedWindowSpec::new("b1", "B1", (100.0, 80.0), unit_view);
+    let (inherited_core, _) = shared_window_parts(
+        &inherited_spec,
+        &shared_defaults,
+        None,
+        (100.0, 80.0),
+        Env::default(),
+        Arc::clone(&wake),
+        None,
+        false,
+    );
+    assert_eq!(inherited_core.backdrop_blur_batching(), BackdropBlurBatching::Auto);
+
+    let override_spec = SharedWindowSpec::new("b2", "B2", (100.0, 80.0), unit_view)
+        .options(WindowOptions::default().backdrop_blur_batching(BackdropBlurBatching::Exact));
+    let (override_core, _) = shared_window_parts(
+        &override_spec,
+        &shared_defaults,
+        None,
+        (100.0, 80.0),
+        Env::default(),
+        wake,
+        None,
+        false,
+    );
+    assert_eq!(override_core.backdrop_blur_batching(), BackdropBlurBatching::Exact);
+
+    let mut rt = Runtime::new((), unit_view, (100.0, 80.0), Env::default());
+    assert_eq!(rt.backdrop_blur_batching(), BackdropBlurBatching::Exact);
+    assert!(!rt.set_backdrop_blur_batching(BackdropBlurBatching::Exact));
+    assert!(rt.set_backdrop_blur_batching(BackdropBlurBatching::Auto));
+    assert_eq!(rt.backdrop_blur_batching(), BackdropBlurBatching::Auto);
 }

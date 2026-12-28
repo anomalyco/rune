@@ -27,6 +27,7 @@
     #[doc(hidden)] pub text_drag_and_drop: bool,
     #[doc(hidden)] pub max_native_materials: usize,
     #[doc(hidden)] pub blur_policy: crate::BlurPolicy,
+    #[doc(hidden)] pub backdrop_blur_batching: crate::BackdropBlurBatching,
     #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
     #[doc(hidden)] pub reveal_fps: f32,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -73,6 +74,7 @@ impl Default for SharedWindowDefaults {
             text_drag_and_drop: true,
             max_native_materials: rune_el::system_material::MAX_NATIVE_MATERIALS,
             blur_policy: crate::BlurPolicy::default(),
+            backdrop_blur_batching: crate::BackdropBlurBatching::default(),
             virtual_row_cold_budget: (
                 rune_el::memo::VIRTUAL_ROW_COLD_MAX_BYTES,
                 rune_el::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES,
@@ -117,6 +119,7 @@ impl SharedWindowDefaults {
             text_drag_and_drop: app.runtime.text_drag_and_drop,
             max_native_materials: app.runtime.max_native_materials,
             blur_policy: app.runtime.blur_policy,
+            backdrop_blur_batching: app.runtime.backdrop_blur_batching,
             virtual_row_cold_budget: app.runtime.virtual_row_cold_budget,
             reveal_fps: app.runtime.reveal_fps,
             ambient_period: app.ambient_period,

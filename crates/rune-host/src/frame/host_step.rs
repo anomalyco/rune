@@ -440,6 +440,7 @@ fn run_step<H: FrameHost>(host: &mut H) -> Result<Outcome, Outcome> {
     );
     renderer.set_layer_render_effects(rt.layer_render_effects());
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
+    renderer.set_backdrop_blur_batching(rt.backdrop_blur_batching());
     renderer.set_effect_backdrops(rt.effect_backdrops());
     renderer.set_spatial_nodes(rt.spatial_nodes());
 }

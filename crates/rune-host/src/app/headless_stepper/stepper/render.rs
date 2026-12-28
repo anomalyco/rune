@@ -189,6 +189,7 @@ use super::resolve_stepper_capture_plan;
     renderer.set_layer_render_effects(rt_core.layer_render_effects());
     renderer.set_presence_blur_cohort(rt_core.presence_blur_cohort());
     renderer.set_backdrop_filters(rt_core.backdrop_filters());
+    renderer.set_backdrop_blur_batching(rt_core.backdrop_blur_batching());
     renderer.set_effect_backdrops(rt_core.effect_backdrops());
     renderer.set_spatial_nodes(rt_core.spatial_nodes());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt_core.text.atlas, &rt_core.instances, (wp, hp));

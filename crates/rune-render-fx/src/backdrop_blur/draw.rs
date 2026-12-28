@@ -207,13 +207,15 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
             blur.prefix_sig_cache = None; blur.prefix_sig_prepare_seq = cur_prepare_seq;
             blur.sync_cpu_gauge(); return;
         }
-        let groups = plan::plan_batches(
+        let element_bounds_only = layers.backdrop_blur_batching.uses_element_bounds(layers.mobile_tbdr);
+        let groups = plan::plan_batches_with_bounds(
             &inputs,
             instances,
             &surface_positions,
             allow_batching,
             max_dim,
             max_area,
+            element_bounds_only,
             |begin| layers.layer_step_at(begin),
         );
         let mut need = [STEP; 2];

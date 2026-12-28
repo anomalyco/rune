@@ -125,6 +125,7 @@ impl RuntimeCore {
             lazy_pua_fonts,
             max_native_materials,
             blur_policy,
+            backdrop_blur_batching,
             virtual_row_cold_budget,
             wheel_glide,
             wheel_curve,
@@ -172,6 +173,7 @@ impl RuntimeCore {
         }
         self.set_max_native_materials(max_native_materials);
         self.set_blur_policy(blur_policy);
+        self.set_backdrop_blur_batching(backdrop_blur_batching);
         self.set_virtual_row_cold_budget(virtual_row_cold_budget.0, virtual_row_cold_budget.1);
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_curve(wheel_curve);
