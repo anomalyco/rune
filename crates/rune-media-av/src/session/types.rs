@@ -445,6 +445,10 @@ pub enum MediaAction {
     SkipBackward,
     /// Change the repeat (loop) mode (Windows SMTC, Linux MPRIS2, macOS/iOS).
     Repeat,
+    /// Change the playback speed (Linux MPRIS2, Windows SMTC, macOS/iOS). Pair with
+    /// [`MediaSession::set_rate_range`](super::MediaSession::set_rate_range) to advertise bounds
+    /// other than the default `1.0..=1.0`.
+    PlaybackRate,
     /// Bring the application window to the front (Linux MPRIS2 `Raise`).
     Raise,
     /// Quit the application (Linux MPRIS2 `Quit`).
@@ -458,7 +462,7 @@ pub enum MediaAction {
 }
 
 impl MediaAction {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Play,
         Self::Pause,
         Self::TogglePlayPause,
@@ -469,6 +473,7 @@ impl MediaAction {
         Self::SkipForward,
         Self::SkipBackward,
         Self::Repeat,
+        Self::PlaybackRate,
         Self::Raise,
         Self::Quit,
         Self::Custom,
@@ -489,6 +494,7 @@ impl MediaAction {
             Self::Raise => 1 << 10,
             Self::Quit => 1 << 11,
             Self::Custom => 1 << 12,
+            Self::PlaybackRate => 1 << 13,
         }
     }
 }
@@ -544,6 +550,9 @@ pub enum MediaCommand {
     SkipBackward(Option<f64>),
     /// Change the repeat (loop) mode to the requested value.
     SetRepeatMode(MediaRepeatMode),
+    /// Change the playback rate to the requested multiplier (finite, `> 0.0`, clamped to the
+    /// session's [`rate_range`](super::MediaSession::rate_range)).
+    SetPlaybackRate(f32),
     /// Bring the application window to the front (Linux MPRIS2 `Raise`).
     Raise,
     /// Quit the application (Linux MPRIS2 `Quit`).
@@ -567,6 +576,7 @@ impl MediaCommand {
             Self::SkipForward(_) => MediaAction::SkipForward,
             Self::SkipBackward(_) => MediaAction::SkipBackward,
             Self::SetRepeatMode(_) => MediaAction::Repeat,
+            Self::SetPlaybackRate(_) => MediaAction::PlaybackRate,
             Self::Raise => MediaAction::Raise,
             Self::Quit => MediaAction::Quit,
             Self::Custom(_) => MediaAction::Custom,
@@ -576,7 +586,7 @@ impl MediaCommand {
     /// Applies a single-track transport command directly to `player`.
     ///
     /// Returns `true` if handled (`Play`, `Pause`, `TogglePlayPause`, `Stop`, `SeekTo`,
-    /// `SkipForward`, `SkipBackward`), or `false` for queue- or app-level commands (`NextTrack`,
+    /// `SkipForward`, `SkipBackward`, `SetPlaybackRate`), or `false` for queue- or app-level commands (`NextTrack`,
     /// `PreviousTrack`, `SetRepeatMode`, `Raise`, `Quit`, `Custom`) that the application handles
     /// itself.
     pub fn apply(&self, player: &Player) -> bool {
@@ -607,6 +617,7 @@ impl MediaCommand {
                 let step = delta.and_then(sanitize_positive).unwrap_or(DEFAULT_SKIP_INTERVAL_SECS);
                 player.seek((player.time() - step).max(0.0));
             }
+            Self::SetPlaybackRate(rate) => player.set_rate(rate),
             Self::NextTrack
             | Self::PreviousTrack
             | Self::SetRepeatMode(_)
@@ -624,6 +635,8 @@ impl MediaCommand {
             Self::SkipBackward(delta) => {
                 Some(Self::SkipBackward(delta.and_then(sanitize_positive)))
             }
+            Self::SetPlaybackRate(rate) => (rate.is_finite() && rate > 0.0)
+                .then(|| Self::SetPlaybackRate(rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE))),
             other => Some(other),
         }
     }
@@ -650,9 +663,37 @@ pub(super) fn sanitize_positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
+pub(super) const MIN_PLAYBACK_RATE: f32 = 0.01;
+pub(super) const MAX_PLAYBACK_RATE: f32 = 64.0;
+
+/// Supported playback-rate bounds reported to the operating system (default `1.0..=1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RateRange {
+    pub(super) min: f32,
+    pub(super) max: f32,
+}
+
+impl Default for RateRange {
+    fn default() -> Self {
+        Self { min: 1.0, max: 1.0 }
+    }
+}
+
+impl RateRange {
+    pub(super) fn from_bounds(min: f32, max: f32) -> Option<Self> {
+        if !min.is_finite() || !max.is_finite() || min <= 0.0 || max <= 0.0 || min > max {
+            return None;
+        }
+        Some(Self {
+            min: min.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE),
+            max: max.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE),
+        })
+    }
+}
+
 fn sanitize_rate(rate: f32) -> f32 {
     if rate.is_finite() && rate > 0.0 {
-        rate.clamp(0.01, 64.0)
+        rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
     } else {
         1.0
     }
