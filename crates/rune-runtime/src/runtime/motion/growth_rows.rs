@@ -7,13 +7,40 @@ mod cold;
 pub(crate) use cold::ride_bottom_total_shift;
 
 #[inline]
-fn settled_top_tol(y: f64, top_rel: f64) -> f32 {
-    (1e-3_f32).max((y.abs().max(top_rel.abs()) as f32) * (8.0 * f32::EPSILON))
+fn settled_top_tol(y: f64, top_rel: f64, top_raw: f64) -> f32 {
+    let mag = y.abs().max(top_rel.abs()).max(top_raw.abs());
+    if mag.is_finite() {
+        (1e-3_f32).max((mag as f32) * (8.0 * f32::EPSILON))
+    } else {
+        1e-3
+    }
 }
 
 #[inline]
-fn is_within_settled_top_tol(diff: f32, y: f64, top_rel: f64) -> bool {
-    diff.is_finite() && y.is_finite() && top_rel.is_finite() && diff.abs() <= settled_top_tol(y, top_rel)
+fn is_within_settled_top_tol(diff: f32, y: f64, top_rel: f64, top_raw: f64) -> bool {
+    diff.is_finite()
+        && y.is_finite()
+        && top_rel.is_finite()
+        && top_raw.is_finite()
+        && diff.abs() <= settled_top_tol(y, top_rel, top_raw)
+}
+
+/// Scale-aware tolerance for comparing heights when either side comes from subtracting two `f32`
+/// vertical edges (such as `target[3] - target[1]`). Far down a tall page, adjacent `f32` values
+/// exceed a fixed `1e-4` (around 8,192 pt, 1 ULP is ~0.001 pt), which would otherwise keep a
+/// stationary row unsettled and block scroll-only spatial frames.
+#[inline]
+fn settled_height_tol(edge: f32) -> f32 {
+    if edge.is_finite() {
+        (1e-4_f32).max(edge.abs() * (4.0 * f32::EPSILON))
+    } else {
+        1e-4
+    }
+}
+
+#[inline]
+fn is_within_height_tol(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
 }
 
 #[inline]
@@ -355,16 +382,19 @@ impl RuntimeCore {
                     let dri_h = geom.h(drn);
                     let dpres_h = f64::from(dg.h).max(0.0);
                     let dpres_f = dpres_h as f32;
-                    let dtop_rel = f64::from(stack.tops.get(did).copied().unwrap_or(0.0)) - scene_before;
-                    debug_assert!(is_within_settled_top_tol((dbg_y - dtop_rel) as f32, dbg_y, dtop_rel));
-                    debug_assert!((dpres_f - (dt[3] - dt[1])).abs() <= 1e-4 && (dpres_f - dri_h).abs() <= 1e-4);
+                    let dtop_raw = f64::from(stack.tops.get(did).copied().unwrap_or(0.0));
+                    let dtop_rel = dtop_raw - scene_before;
+                    let dtol = settled_height_tol(dt[1].abs().max(dt[3].abs()));
+                    let drel_tol = f64::from(settled_top_tol(dbg_y, dtop_rel, dtop_raw).max(dtol));
+                    debug_assert!(is_within_settled_top_tol((dbg_y - dtop_rel) as f32, dbg_y, dtop_rel, dtop_raw));
+                    debug_assert!((dpres_f - (dt[3] - dt[1])).abs() <= dtol && (dpres_f - dri_h).abs() <= dtol);
                     debug_assert!(dg.is_fully_idle() && !dg.streaming && !dg.shut());
                     debug_assert!(!self.is_exiting(drn.id) && (self.paint.edge_top.is_empty() || !self.paint.edge_top.contains_key(did)));
                     debug_assert!(!drn.has_live_rect() && !node_has_spatial_anim(self.scene.store(), drn.id) && self.scene_rest_at(dri, drn.id).is_none());
                     let drp = self.scene_exact_rect_at(dri, drn.id).expect("cached place_prefix missing exact_rect");
-                    debug_assert!((drp.h - dpres_f).abs() <= 1e-4);
+                    debug_assert!((drp.h - dpres_f).abs() <= dtol);
                     let drel_y = f64::from(drp.y) - f64::from(dbg_cp.y);
-                    debug_assert!((drel_y - dtop_rel).abs() <= 1e-3 || (drel_y - dbg_y).abs() <= 1e-3);
+                    debug_assert!((drel_y - dtop_rel).abs() <= drel_tol || (drel_y - dbg_y).abs() <= drel_tol);
                     dbg_max_ri = dbg_max_ri.max(dri);
                     dbg_y += dpres_h;
                 }
@@ -400,17 +430,19 @@ impl RuntimeCore {
                 let presented_h64 = (f64::from(g.h) - nested_d).max(0.0);
                 let presented_h = presented_h64 as f32;
                 y += f64::from(mt);
-                let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
+                let top_raw = f64::from(stack.tops.get(id).copied().unwrap_or(0.0));
+                let top_rel = top_raw - scene_before;
                 let cur = y;
                 if let Some(ri) = self.tree.slot_of_id(*id) {
                     let geom = self.tree.geom(&self.commit.layout);
                     let target = geom.target_of(self.tree.node(ri), geom.origin(ri));
-                    let row_unsettled = (presented_h - (target[3] - target[1])).abs() > 1e-4
+                    let row_tol = settled_height_tol(target[1].abs().max(target[3].abs()));
+                    let row_unsettled = !is_within_height_tol(presented_h, target[3] - target[1], row_tol)
                         || stack.row_margin_unsettled(id, g.h);
                     any_row_unsettled |= row_unsettled;
                     let diff64 = cur - top_rel;
                     let diff = diff64 as f32;
-                    let top_ok = is_within_settled_top_tol(diff, cur, top_rel);
+                    let top_ok = is_within_settled_top_tol(diff, cur, top_rel, top_raw);
                     if !(settled_prefix && top_ok) {
                         self.paint.row_dy[ri] += diff;
                         self.paint.mark_growth_dirty(ri);
@@ -441,7 +473,7 @@ impl RuntimeCore {
                         && k < stack.settled_prefix
                         && !rewrap
                         && (!has_closing || !stack.closing.contains_key(id))
-                        && (presented_h - ri_h).abs() <= 1e-4
+                        && (presented_h - ri_h).abs() <= row_tol
                         && !g.streaming
                         && !g.shut()
                         && g.is_fully_idle()
@@ -452,8 +484,9 @@ impl RuntimeCore {
                         && self.scene_rest_at(ri, rn.id).is_none()
                         && cp_exact.zip(self.scene_exact_rect_at(ri, rn.id)).is_some_and(|(cp, rp)| {
                             let rel_y = f64::from(rp.y) - f64::from(cp.y);
-                            (rp.h - presented_h).abs() <= 1e-4
-                                && ((rel_y - top_rel).abs() <= 1e-3 || (rel_y - cur).abs() <= 1e-3)
+                            let rel_tol = f64::from(settled_top_tol(cur, top_rel, top_raw).max(row_tol));
+                            (rp.h - presented_h).abs() <= row_tol
+                                && ((rel_y - top_rel).abs() <= rel_tol || (rel_y - cur).abs() <= rel_tol)
                         });
                     if elide_row {
                         new_place_prefix += 1;
@@ -626,7 +659,8 @@ impl RuntimeCore {
         let Some(cp) = self.scene_exact_rect_at(ci, cn.id) else { return false };
         let ct = self.node_target(ci);
         let c_layout_h = ct[3] - ct[1];
-        if (cp.h - c_layout_h).abs() > 1e-4 { return false; }
+        let c_tol = settled_height_tol(ct[1].abs().max(ct[3].abs()));
+        if !is_within_height_tol(cp.h, c_layout_h, c_tol) { return false; }
         let scene_before = self.commit.virtuals
             .get(cn.path.as_str())
             .filter(|v| v.uses_growth_rows())
@@ -659,22 +693,25 @@ impl RuntimeCore {
             let Some(rp) = self.scene_exact_rect_at(ri, rn.id) else { return false };
             let rt = self.node_target(ri);
             let target_h = rt[3] - rt[1];
-            if (g.h - g.target).abs() > 1e-4
-                || (g.h - target_h).abs() > 1e-4
-                || (rp.h - g.h).abs() > 1e-4
+            let tol = settled_height_tol(rt[1].abs().max(rt[3].abs()));
+            if !is_within_height_tol(g.h, g.target, tol)
+                || !is_within_height_tol(g.h, target_h, tol)
+                || !is_within_height_tol(rp.h, g.h, tol)
                 || (!stack.pending_heights.is_empty() && stack.pending_heights.contains_key(id) && self.node_h(rn) > g.h + 0.01)
             {
                 return false;
             }
-            let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
+            let top_raw = f64::from(stack.tops.get(id).copied().unwrap_or(0.0));
+            let top_rel = top_raw - scene_before;
             let diff = (y - top_rel) as f32;
-            if !is_within_settled_top_tol(diff, y, top_rel) { return false; }
+            if !is_within_settled_top_tol(diff, y, top_rel, top_raw) { return false; }
             let rel_y = f64::from(rp.y) - f64::from(cp.y);
-            if (rel_y - top_rel).abs() > 1e-3 && (rel_y - y).abs() > 1e-3 { return false; }
+            let rel_tol = f64::from(settled_top_tol(y, top_rel, top_raw).max(tol));
+            if !((rel_y - top_rel).abs() <= rel_tol || (rel_y - y).abs() <= rel_tol) { return false; }
             y += f64::from(g.h) + f64::from(mb);
         }
         let stack_h = (y + f64::from(stack.pad_bottom) + scene_before) as f32;
-        (stack_h - c_layout_h).abs() <= 1e-4 && (stack_h - cp.h).abs() <= 1e-4
+        (stack_h - c_layout_h).abs() <= c_tol && (stack_h - cp.h).abs() <= c_tol
     }
 
     /// Something inside row `ri` is leaving. Leaving nodes follow the ones that stay, so they
