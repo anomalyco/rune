@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -18,7 +19,7 @@ pub use crate::plist_read::{
     validate_plist_key,
 };
 
-use super::clone::removexattr_quarantine;
+use super::clone::{check_writable_access, is_read_only_mount, removexattr_quarantine};
 use super::siblings::wait_child_timeout;
 
 const STAGE_WARM_TIMEOUT: Duration = Duration::from_secs(20);
@@ -112,8 +113,88 @@ pub fn bundle_info_with_key(app: &Path, version_key: &str) -> Result<BundleInfo,
     })
 }
 
-/// Probes whether `dir` is writable by creating and immediately removing a hidden temp file.
-pub fn probe_writable_dir(dir: &Path) -> Result<(), String> {
+/// Why a macOS `.app` bundle cannot be replaced in place by the current user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplaceableError {
+    /// The bundle is running from a macOS `AppTranslocation` path.
+    Translocated { app_name: String },
+    /// The bundle path has no parent directory.
+    NoParent,
+    /// The bundle or its parent directory resides on a read-only filesystem (`EROFS` / `MNT_RDONLY`).
+    ReadOnlyVolume { path: PathBuf },
+    /// The current user lacks write permission on the bundle or its parent directory
+    /// (`EACCES` or `EPERM`).
+    PermissionDenied { path: PathBuf },
+    /// Another I/O error prevented confirming write access (for example a missing path).
+    NotWritable { path: PathBuf, detail: String },
+}
+
+impl ReplaceableError {
+    /// Returns `true` when in-place replacement failed solely due to `EACCES`/`EPERM` on a
+    /// writable volume (the only case an opt-in privileged helper could serve).
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::PermissionDenied { .. })
+    }
+
+    /// Returns `true` when the bundle or its parent folder is on a read-only volume.
+    pub fn is_read_only_volume(&self) -> bool {
+        matches!(self, Self::ReadOnlyVolume { .. })
+    }
+
+    /// Returns `true` when the bundle is running under macOS `AppTranslocation`.
+    pub fn is_translocated(&self) -> bool {
+        matches!(self, Self::Translocated { .. })
+    }
+}
+
+impl fmt::Display for ReplaceableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Translocated { app_name } => {
+                write!(f, "Move {app_name} to Applications so it can update itself.")
+            }
+            Self::NoParent => f.write_str("App bundle has no parent folder."),
+            Self::ReadOnlyVolume { path } => {
+                write!(f, "{} is on a read-only volume.", path.display())
+            }
+            Self::PermissionDenied { path } => write!(f, "{} is not writable.", path.display()),
+            Self::NotWritable { path, detail } => {
+                write!(f, "{} is not writable: {detail}.", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplaceableError {}
+
+pub(super) fn classify_write_error(
+    path: &Path,
+    err: &io::Error,
+    read_only_mount: bool,
+) -> ReplaceableError {
+    if read_only_mount
+        || err.raw_os_error() == Some(libc::EROFS)
+        || err.kind() == io::ErrorKind::ReadOnlyFilesystem
+    {
+        return ReplaceableError::ReadOnlyVolume {
+            path: path.to_path_buf(),
+        };
+    }
+    if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+        || err.kind() == io::ErrorKind::PermissionDenied
+    {
+        return ReplaceableError::PermissionDenied {
+            path: path.to_path_buf(),
+        };
+    }
+    ReplaceableError::NotWritable {
+        path: path.to_path_buf(),
+        detail: err.to_string(),
+    }
+}
+
+fn probe_writable_dir_io(dir: &Path) -> io::Result<()> {
     let probe = dir.join(format!(
         ".rune-update-write-probe-{}-{}",
         std::process::id(),
@@ -122,37 +203,49 @@ pub fn probe_writable_dir(dir: &Path) -> Result<(), String> {
     let file = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(&probe)
-        .map_err(|e| format!("{} is not writable: {e}", dir.display()))?;
+        .open(&probe)?;
     drop(file);
     std::fs::remove_file(&probe).ok();
+    Ok(())
+}
+
+/// Probes whether `dir` is writable by creating and immediately removing a hidden temp file.
+pub fn probe_writable_dir(dir: &Path) -> Result<(), String> {
+    probe_writable_dir_io(dir).map_err(|e| format!("{} is not writable: {e}", dir.display()))
+}
+
+/// Verifies `app` is not running under macOS `AppTranslocation` and that both its parent folder
+/// and bundle root are writable by this user, returning a typed [`ReplaceableError`] on failure.
+///
+/// The parent folder is probed with a short-lived hidden file; the `.app` root is checked via
+/// `faccessat(W_OK, AT_EACCESS)` so a signed bundle directory is never mutated during a check.
+pub fn check_replaceable_reason(app: &Path, app_name: &str) -> Result<(), ReplaceableError> {
+    if app
+        .components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+    {
+        return Err(ReplaceableError::Translocated {
+            app_name: app_name.to_owned(),
+        });
+    }
+    let parent = app.parent().ok_or(ReplaceableError::NoParent)?;
+    if let Err(err) = probe_writable_dir_io(parent) {
+        return Err(classify_write_error(
+            parent,
+            &err,
+            is_read_only_mount(parent),
+        ));
+    }
+    if let Err(err) = check_writable_access(app) {
+        return Err(classify_write_error(app, &err, is_read_only_mount(app)));
+    }
     Ok(())
 }
 
 /// Verifies `app` is not running under macOS `AppTranslocation` and that both its parent folder
 /// and bundle root are writable by this user.
 pub fn check_replaceable(app: &Path, app_name: &str) -> Result<(), String> {
-    if app
-        .components()
-        .any(|c| c.as_os_str() == "AppTranslocation")
-    {
-        return Err(format!(
-            "Move {app_name} to Applications so it can update itself."
-        ));
-    }
-    let parent = app
-        .parent()
-        .ok_or_else(|| "App bundle has no parent folder.".to_owned())?;
-    probe_writable_dir(parent).map_err(|_| format!("{} is not writable.", parent.display()))?;
-    if !Command::new("/bin/test")
-        .arg("-w")
-        .arg(app)
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Err(format!("{} is not writable.", app.display()));
-    }
-    Ok(())
+    check_replaceable_reason(app, app_name).map_err(|e| e.to_string())
 }
 
 /// Strips `com.apple.quarantine` from the staged bundle root, main executable, and any

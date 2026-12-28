@@ -27,6 +27,8 @@ use crate::store::{FileUpdateStore, UpdateStore};
 use crate::tx::macos::DestDirLock;
 
 pub mod bundle;
+#[cfg(test)]
+mod bundle_tests;
 pub mod clone;
 pub mod ls_fallback;
 pub mod receipt;
@@ -38,8 +40,8 @@ mod timing;
 pub mod warm;
 
 pub use self::bundle::{
-    BundleInfo, DEFAULT_VERSION_KEY, bundle_info, bundle_info_with_key, bundle_root_from_exe,
-    verify_bundle,
+    BundleInfo, DEFAULT_VERSION_KEY, ReplaceableError, bundle_info, bundle_info_with_key,
+    bundle_root_from_exe, check_replaceable_reason, verify_bundle,
 };
 pub use self::ls_fallback::drain_prev_pid_asn;
 pub use self::receipt::updates_disabled_by_policy;
@@ -269,6 +271,11 @@ impl MacPlatform {
     }
     pub fn set_install_on_quit(&self, enabled: bool) {
         self.install_on_quit_flag.store(enabled, Ordering::Release);
+    }
+    /// Checks whether the running `.app` bundle can be replaced in place by the current user,
+    /// returning a typed [`ReplaceableError`] explaining why a manual download is required.
+    pub fn replaceability(&self) -> Result<(), ReplaceableError> {
+        bundle::check_replaceable_reason(&self.bundle.path, &self.config.app_name)
     }
 
     pub(super) fn active_feed_channel(&self) -> String {
