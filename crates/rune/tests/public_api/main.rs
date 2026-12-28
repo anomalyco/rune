@@ -3,6 +3,7 @@ mod virtual_rows_overscan;
 mod virtual_rows_reveal;
 mod focus_no_rescue;
 mod focus_nested_reveal;
+mod focus_reveal_axes;
 mod canvas_input;
 mod bounded_copy;
 mod field_geometry;

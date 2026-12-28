@@ -19,40 +19,53 @@
     pub all_ancestors: bool,
     /// Expand each viewport's reveal margin to clear any active explicit focus ring.
     pub focus_ring: bool,
+    /// Which scroll axes this reveal may move.
+    pub axes: crate::el::ScrollAxes,
 }
 
 impl ScrollReveal {
     pub fn into_view(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: false, focus_ring: false, axes: crate::el::ScrollAxes::Both }
     }
 
     pub fn into_view_all(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: true, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: true, focus_ring: false, axes: crate::el::ScrollAxes::Both }
     }
 
     pub fn for_focus(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: true, focus_ring: true }
+        ScrollReveal { scope, key, highlight: None, center: false, align: None, glide: None, unless_visible: false, animated: false, all_ancestors: true, focus_ring: true, axes: crate::el::ScrollAxes::Both }
     }
 
     pub fn center(scope: Option<String>, key: String, animated: bool) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: true, align: None, glide: None, unless_visible: false, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: true, align: None, glide: None, unless_visible: false, animated, all_ancestors: false, focus_ring: false, axes: crate::el::ScrollAxes::Both }
     }
 
     pub fn center_unless_visible(scope: Option<String>, key: String, animated: bool) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: true, align: None, glide: None, unless_visible: true, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center: true, align: None, glide: None, unless_visible: true, animated, all_ancestors: false, focus_ring: false, axes: crate::el::ScrollAxes::Both }
     }
 
     pub fn center_highlight(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, align: None, glide: None, unless_visible: false, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, align: None, glide: None, unless_visible: false, animated, all_ancestors: false, focus_ring: false, axes: crate::el::ScrollAxes::Both }
     }
 
     pub fn center_highlight_unless_visible(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, align: None, glide: None, unless_visible: true, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, align: None, glide: None, unless_visible: true, animated, all_ancestors: false, focus_ring: false, axes: crate::el::ScrollAxes::Both }
     }
 
     pub fn aligned(scope: Option<String>, key: String, align: crate::ScrollAlign, glide: crate::ScrollGlide) -> Self {
         let center = matches!(align, crate::ScrollAlign::Center);
         let animated = !glide.motion_curve().is_instant();
-        ScrollReveal { scope, key, highlight: None, center, align: Some(align), glide: Some(glide), unless_visible: false, animated, all_ancestors: false, focus_ring: false }
+        ScrollReveal { scope, key, highlight: None, center, align: Some(align), glide: Some(glide), unless_visible: false, animated, all_ancestors: false, focus_ring: false, axes: crate::el::ScrollAxes::Both }
+    }
+
+    /// Drops the requested axes, returning `None` when neither axis remains.
+    pub fn without_axes(mut self, skip_x: bool, skip_y: bool) -> Option<Self> {
+        self.axes = match (self.axes.x() && !skip_x, self.axes.y() && !skip_y) {
+            (true, true) => crate::el::ScrollAxes::Both,
+            (true, false) => crate::el::ScrollAxes::X,
+            (false, true) => crate::el::ScrollAxes::Y,
+            (false, false) => return None,
+        };
+        Some(self)
     }
 }

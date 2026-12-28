@@ -74,7 +74,7 @@ impl Tx {
     /// axes on the frame that focuses it, leaving room for its active focus ring as Tab does.
     ///
     /// Scrolls nothing when the element already has focus or is already in view (ring included),
-    /// yields to a scroll requested by the same handler or an `on_focus_change` callback, stops at
+    /// yields per axis to a scroll requested by the same handler or an `on_focus_change` callback, stops at
     /// out-of-flow anchored overlays (such as popovers), and lets a text field with
     /// [`El::reveal_caret_on_focus`] reveal its caret instead.
     pub fn focus_and_reveal(&mut self, key: impl Into<String>, ring: bool) {

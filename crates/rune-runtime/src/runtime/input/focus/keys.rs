@@ -273,57 +273,11 @@ impl RuntimeCore {
         true
     }
 
-    /// Whether `cb_tx` asks to scroll (or halt) any ancestor scroll viewport of `target`.
-    pub(crate) fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
-        let Some(cold) = cb_tx.cold() else { return false };
-        if !cold.scrolls() { return false; }
-        let hits_ancestor_viewport = |selector: &str| {
-            let mut up = self.tree.parent_of(target);
-            while let Some(s) = up {
-                if self.tree.node(s).scroll.is_some() && self.tree.node(s).named(selector) {
-                    return true;
-                }
-                up = self.tree.parent_of(s);
-            }
-            self.tree.walk_present()
-                .find(|&i| self.tree.node(i).named(selector) && !self.subtree_exiting(i))
-                .and_then(|i| {
-                    std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
-                        .find(|&p| self.tree.node(p).scroll.is_some())
-                })
-                .is_some_and(|v| path_inside(&self.tree, target, v))
-        };
-        let reveal_hits_ancestor = |r: &crate::runtime::ScrollReveal| {
-            if let Some(scope) = r.scope.as_deref()
-                && !std::iter::successors(Some(target), |&p| self.tree.parent_of(p))
-                    .any(|p| self.tree.node(p).named(scope))
-            {
-                return false;
-            }
-            if let Some(i) = self.tree.walk_present()
-                .find(|&i| self.tree.node(i).named(&r.key) && !self.subtree_exiting(i))
-            {
-                return std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
-                    .find(|&p| self.tree.node(p).scroll.is_some())
-                    .is_some_and(|v| path_inside(&self.tree, target, v));
-            }
-            // Unmounted virtual row key: treat as targeting `target`'s viewport (already
-            // narrowed by `r.scope` above when specified).
-            std::iter::successors(self.tree.parent_of(target), |&p| self.tree.parent_of(p))
-                .any(|p| self.tree.node(p).scroll.is_some())
-        };
-        cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
-            || cold.scroll_flings.iter().any(|(k, ..)| hits_ancestor_viewport(k))
-            || cold.scroll_bottom.iter().any(|(k, _)| hits_ancestor_viewport(k))
-            || cold.scroll_pages.iter().any(|(k, ..)| hits_ancestor_viewport(k))
-            || cold.scroll_stops.iter().any(|k| hits_ancestor_viewport(k))
-            || cold.scroll_to.iter().any(reveal_hits_ancestor)
-    }
-
     /// Focuses element `target`, and scrolls it into view unless it reveals its own caret
     /// ([`El::reveal_caret_on_focus`]) or an `on_focus_change` / `on_focus_within_change` handler
     /// redirects focus (`Tx::focus*`, `Tx::blur`, `Tx::return_focus`,
-    /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
+    /// `Tx::restore_menu_return_focus`); a handler scroll on an ancestor viewport suppresses only
+    /// the axis it scrolls. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     #[doc(hidden)] pub fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
         self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::None, tx);
@@ -370,9 +324,11 @@ impl RuntimeCore {
                     }
                     None => false,
                 };
-            let scrolled_viewport = self.scroll_overrides_target(&cb_tx, target);
-            if !reveal_caret && !redirected && !scrolled_viewport {
-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
+            if !reveal_caret && !redirected {
+                let (skip_x, skip_y) = self.scroll_overrides_target_axes(&cb_tx, target);
+                if let Some(r) = crate::runtime::ScrollReveal::for_focus(None, path.to_string()).without_axes(skip_x, skip_y) {
+                    tx.cold_mut().scroll_to.push(r);
+                }
             }
             merge(tx, cb_tx);
         } else if !reveal_caret {
