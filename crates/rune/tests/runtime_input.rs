@@ -257,6 +257,8 @@ pub mod runtime {
             mod tracked_tests;
             #[path = "input/focus/type_select_tests.rs"]
             mod type_select_tests;
+            #[path = "input/focus/mounted_redirect_tests.rs"]
+            mod mounted_redirect_tests;
             #[path = "input/focus/virtual_group_tests.rs"]
             mod virtual_group_tests;
             #[doc(hidden)]

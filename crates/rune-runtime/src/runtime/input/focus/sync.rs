@@ -546,7 +546,7 @@ impl RuntimeCore {
     /// Resolves programmatic `Tx::focus`: first shown element with `key`, or its first focusable
     /// child, else a shown text's `Link` with that id.
     #[cold] #[inline(never)]
-    fn resolve_asked_focus(
+    pub(super) fn resolve_asked_focus(
         &self, new_geom: types::NodeGeom<'_>,
         req: (Option<String>, String, bool, crate::el::FocusAsk), return_suppressed: &mut bool,
     ) -> Option<(String, Option<usize>, bool, crate::el::FocusAsk)> {
