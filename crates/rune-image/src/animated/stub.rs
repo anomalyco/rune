@@ -126,7 +126,7 @@ impl AnimationControl {
             feature = "png",
             all(
                 not(all(target_arch = "wasm32", target_os = "unknown")),
-                any(feature = "gif", feature = "webp")
+                any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows)))
             ),
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
         )
@@ -452,7 +452,7 @@ mod disabled {
             feature = "png",
             all(
                 not(all(target_arch = "wasm32", target_os = "unknown")),
-                any(feature = "gif", feature = "webp")
+                any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows)))
             ),
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
         )

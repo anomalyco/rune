@@ -139,7 +139,7 @@ pub fn raster_rgba_contain(
     } else if bmff::is_heif(bytes) {
         #[cfg(all(feature = "heif", any(unix, windows)))]
         {
-            let (cw, ch) = bmff::heif_dimensions_with_limits(bytes, limits.for_source_decode())?;
+            let (cw, ch) = crate::header::heif_seq::dimensions_with_limits(bytes, limits.for_source_decode())?;
             if let Some([up_w, up_h]) = bmff::heif_upright_size(bytes, cw, ch) {
                 let (out_w, out_h) = contain_dimensions(up_w, up_h, max_width, max_height);
                 if !limits.fits(out_w, out_h, 4) {

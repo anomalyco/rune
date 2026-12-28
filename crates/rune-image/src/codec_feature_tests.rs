@@ -762,6 +762,7 @@ fn runtime_disabled_stubs_preserve_pixels_urls_and_font_file() {
 
     assert!(!crate::gpu_budget_active());
     assert!(!crate::heif_available());
+    assert!(!crate::heif_sequences_available());
     assert!(crate::downsample_rgba(1, 1, &[0; 4], 1, 1).is_err());
     assert!(crate::probe_raster(b"", crate::ImageLimits::new()).is_err());
     let _ = (crate::CropRect::new(0, 0, 1, 1), crate::EncodeFormat::jpeg(80));

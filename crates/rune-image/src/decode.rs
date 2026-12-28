@@ -595,7 +595,9 @@ fn may_be_animated(bytes: &[u8]) -> bool {
             match &bytes[pos + 4..pos + 8] { b"acTL" => return true, b"IDAT" | b"IEND" => break, _ => pos = next }
         }
     }
-    #[cfg(not(any(feature = "png", all(any(feature = "animated", test), not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")))))]
+    #[cfg(all(any(feature = "animated", test), feature = "heif", any(unix, windows)))]
+    if crate::header::heif_seq::is_heif_sequence(bytes) { return true; }
+    #[cfg(not(any(feature = "png", all(any(feature = "animated", test), not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows)))))))]
     let _ = bytes;
     false
 }
@@ -691,13 +693,6 @@ pub(crate) fn decode_alive(
         };
         return finish_rgba_decoded_alive(w, h, rgba, ColorGamut::Srgb, resize, limits, alive);
     }
-    if bmff::is_heif(&bytes) {
-        let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, src_limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e.into())),
-        };
-        return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
-    }
     let raster = {
         let mut bytes = if bytes.starts_with(b"icns") {
             match icns_png_with_limits(&bytes, src_limits) {
@@ -709,7 +704,7 @@ pub(crate) fn decode_alive(
         };
         #[cfg(any(
             feature = "png",
-            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", all(feature = "heif", any(unix, windows))))
         ))]
         if let Some(target) = resize
             && target.preserve_intrinsic
@@ -755,6 +750,13 @@ pub(crate) fn decode_alive(
             }
         }
         if !alive() { return None; }
+        if bmff::is_heif(&bytes) {
+            let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, src_limits) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e.into())),
+            };
+            return finish_rgba_decoded_alive(w, h, rgba, gamut, resize, limits, alive);
+        }
         match raster::decode_still_raster_with_limits(&bytes, limits, resize, alive) {
             Some(Ok(v)) => v,
             Some(Err(e)) => return Some(Err(e)),

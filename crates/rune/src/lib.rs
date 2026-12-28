@@ -563,6 +563,8 @@ pub use image::heif_available;
 #[cfg(feature = "full-runtime")]
 pub use image::heif_release;
 #[cfg(feature = "full-runtime")]
+pub use image::heif_sequences_available;
+#[cfg(feature = "full-runtime")]
 pub use image::probe_raster;
 #[cfg(feature = "full-runtime")]
 pub use image::probe_raster_with_format;
