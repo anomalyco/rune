@@ -3,12 +3,23 @@ use std::sync::{Arc, Mutex};
 
 use crate::types::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, DeviceLostReason,
-    ErrorFilter, Extent3d, InstanceDescriptor, MapMode, PollType, QuerySetDescriptor, QueryType,
+    ErrorFilter, Extent3d, Features, InstanceDescriptor, MapMode, PollType, QuerySetDescriptor,
+    QueryType,
     RequestAdapterOptions, TexelCopyBufferInfo, TexelCopyBufferLayout, TextureDimension,
     TextureFormat, TextureUsages,
 };
 
 use super::{self as exports, util::DeviceExt as _};
+
+fn open_timestamp_device(adapter: &exports::Adapter) -> (exports::Device, exports::Queue) {
+    let required_features =
+        adapter.features() & (Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features,
+        ..Default::default()
+    }))
+    .expect("open vulkan device")
+}
 
 #[test]
 fn vulkan_exports_facade_copy_clear_query_and_deferred_destroy() {
@@ -56,9 +67,7 @@ fn vulkan_exports_facade_copy_clear_query_and_deferred_destroy() {
     }
     let _props = adapter.pipeline_cache_props();
 
-    let (device, queue) =
-        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
-            .expect("open vulkan device");
+    let (device, queue) = open_timestamp_device(&adapter);
     let (device2, _queue2) =
         rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
             .expect("open second vulkan device");
@@ -181,9 +190,7 @@ fn vulkan_exports_offscreen_render_readback_forget_lifetime_and_validation() {
     ) else {
         return;
     };
-    let (device, queue) =
-        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
-            .expect("open vulkan device");
+    let (device, queue) = open_timestamp_device(&adapter);
 
     // 1. Real offscreen render pass clearing to (0, 255, 0, 255) using forget_lifetime() + readback!
     let target = device.create_texture(&exports::TextureDescriptor {
@@ -380,9 +387,7 @@ fn vulkan_exports_real_pipeline_draw_green_over_red_active_pass_push_constants_a
     ) else {
         return;
     };
-    let (device, queue) =
-        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
-            .expect("open vulkan device");
+    let (device, queue) = open_timestamp_device(&adapter);
 
     // P0-3: Oversized push-constant range must be rejected by create_pipeline_layout!
     let scope_pc = device.push_error_scope(ErrorFilter::Validation);
