@@ -20,6 +20,7 @@ fn render_rt<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Ve
     };
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(rt.srgb_blend());
+    renderer.set_dither(rt.dither());
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     #[cfg(feature = "media")]
@@ -68,6 +69,7 @@ fn radial_gradient_centre_edge_and_monotonic_falloff() {
 
     let mut rt = Runtime::new((), view, (120.0, 120.0), Env::new(true, 1.0));
     rt.set_srgb_blend(false);
+    rt.set_dither(false);
     rt.frame(0.0);
     assert_eq!(rt.instances.len(), 1);
     let inst = rt.instances[0];
@@ -236,12 +238,16 @@ fn srgb_blend_matches_css_and_core_animation_glow_reference() {
     }
 
     let (_, _, px_linear) = snap_app(
-        App::new(AppSpec::new("glow-lin", (240.0, 240.0), || (), shadow_glow_view)).srgb_blend(false),
+        App::new(AppSpec::new("glow-lin", (240.0, 240.0), || (), shadow_glow_view))
+            .srgb_blend(false)
+            .dither(false),
         "glow-lin",
         &[],
     );
     let (_, _, px_srgb) = snap_app(
-        App::new(AppSpec::new("glow-srgb", (240.0, 240.0), || (), shadow_glow_view)).srgb_blend(true),
+        App::new(AppSpec::new("glow-srgb", (240.0, 240.0), || (), shadow_glow_view))
+            .srgb_blend(true)
+            .dither(false),
         "glow-srgb",
         &[],
     );
@@ -312,7 +318,9 @@ fn srgb_blend_matches_css_and_core_animation_glow_reference() {
         )
     }
     let (_, _, px_blur_srgb) = snap_app(
-        App::new(AppSpec::new("blur-srgb", (240.0, 240.0), || (), blur_glow_view)).srgb_blend(true),
+        App::new(AppSpec::new("blur-srgb", (240.0, 240.0), || (), blur_glow_view))
+            .srgb_blend(true)
+            .dither(false),
         "blur-srgb",
         &[],
     );

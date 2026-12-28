@@ -74,12 +74,14 @@ fn cache_matches_uncached_at_rest_and_skips_rerasterize_on_ancestor_live_offset(
     for delta in [[4.0, 2.0], [10.0, 6.0], [3.0, 8.0], [0.0, 0.0]] {
         off_uncached.set(delta);
         rt_uncached.frame(1.0 / 60.0);
+        ren_uncached.set_spatial_nodes(rt_uncached.spatial_nodes());
         ren_uncached.prepare(&gpu.device, &gpu.queue, &mut rt_uncached.text.atlas, &rt_uncached.instances, (64, 48));
         let want = pixels(&gpu, &ren_uncached, &target);
 
         off_cached.set(delta);
         rt_cached.frame(1.0 / 60.0);
         assert_eq!(rt_cached.instances.len(), 2, "cached subtree elides to [KIND_LAYER, KIND_LAYER_END]");
+        ren_cached.set_spatial_nodes(rt_cached.spatial_nodes());
         ren_cached.prepare(&gpu.device, &gpu.queue, &mut rt_cached.text.atlas, &rt_cached.instances, (64, 48));
         assert_eq!(ren_cached.layer_stats().extra_passes, 0, "ancestor live_offset must not re-rasterize");
         assert_eq!(ren_cached.layer_stats().allocations, 1);
