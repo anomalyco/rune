@@ -14,6 +14,8 @@ mod dxbc_gen;
 mod inventory;
 mod spirv_fix;
 #[cfg(test)]
+mod spv_tests;
+#[cfg(test)]
 mod webgl_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -401,20 +403,24 @@ fn lower_external_texture_for_spv(wgsl: &str) -> String {
 }
 
 fn spv_options() -> spv::Options<'static> {
-    let mut opts = spv::Options {
+    // Built-in shaders are trusted first-party WGSL and guard their own bounds and loops, matching
+    // runtime `rune-wgsl` SPIR-V emission (no per-`textureLoad` `OpImageQueryLevels` /
+    // `OpImageQuerySizeLod` clamping, no 64-bit `force_loop_bounding` counters, and no unused
+    // `PointSize` output). Keep `emit_int_div_checks` to match `rune-wgsl` divisor sanitization.
+    spv::Options {
         lang_version: (1, 3),
-        flags: spv::WriterFlags::FORCE_POINT_SIZE,
+        flags: spv::WriterFlags::empty(),
         fake_missing_bindings: true,
         binding_map: BTreeMap::new(),
         capabilities: None,
         bounds_check_policies: BoundsCheckPolicies {
-            index: BoundsCheckPolicy::Restrict,
-            buffer: BoundsCheckPolicy::Restrict,
-            image_load: BoundsCheckPolicy::Restrict,
+            index: BoundsCheckPolicy::Unchecked,
+            buffer: BoundsCheckPolicy::Unchecked,
+            image_load: BoundsCheckPolicy::Unchecked,
             binding_array: BoundsCheckPolicy::Unchecked,
         },
         zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::Polyfill,
-        force_loop_bounding: true,
+        force_loop_bounding: false,
         ray_query_initialization_tracking: true,
         trace_ray_argument_validation: true,
         use_storage_input_output_16: false,
@@ -422,11 +428,7 @@ fn spv_options() -> spv::Options<'static> {
         task_dispatch_limits: None,
         mesh_shader_primitive_indices_clamp: true,
         emit_int_div_checks: true,
-    };
-    opts.flags.remove(spv::WriterFlags::DEBUG);
-    opts.flags.remove(spv::WriterFlags::ADJUST_COORDINATE_SPACE);
-    opts.flags.remove(spv::WriterFlags::LABEL_VARYINGS);
-    opts
+    }
 }
 
 fn collect_entry_points(module: &naga::Module) -> BTreeSet<(naga::ShaderStage, String)> {

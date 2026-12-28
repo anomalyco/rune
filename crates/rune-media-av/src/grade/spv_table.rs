@@ -5,12 +5,12 @@ use rune_gpu::BuiltinSpvEntry;
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[rustfmt::skip]
-pub(crate) const ARCHIVE_BLAKE3: &str = "76c22e1411c3b0f1485bf538d904edf1f108ebaa052a1bd267b8a1f2a58d7795";
+pub(crate) const ARCHIVE_BLAKE3: &str = "fdb89feed2c3d0ee2e6500b554b61872f7554d2febb44c03d3ed348894335c09";
 
 #[rustfmt::skip]
 pub(crate) const ENTRIES: &[BuiltinSpvEntry] = &[
-    BuiltinSpvEntry { key: "84f1d2a690f1ee7bd8efeb00abcef449", word_offset: 0, word_len: 2023 },
-    BuiltinSpvEntry { key: "95b5d7a2222eb9942692cf3939e066a9", word_offset: 2023, word_len: 3327 },
-    BuiltinSpvEntry { key: "a868d26c07b8c6fcc0ebc7086e0068fa", word_offset: 5350, word_len: 2611 },
-    BuiltinSpvEntry { key: "b74dcfb365b5b3d4a8af3932674f5434", word_offset: 7961, word_len: 1615 },
+    BuiltinSpvEntry { key: "84f1d2a690f1ee7bd8efeb00abcef449", word_offset: 0, word_len: 1966 },
+    BuiltinSpvEntry { key: "95b5d7a2222eb9942692cf3939e066a9", word_offset: 1966, word_len: 3311 },
+    BuiltinSpvEntry { key: "a868d26c07b8c6fcc0ebc7086e0068fa", word_offset: 5277, word_len: 2513 },
+    BuiltinSpvEntry { key: "b74dcfb365b5b3d4a8af3932674f5434", word_offset: 7790, word_len: 1599 },
 ];
