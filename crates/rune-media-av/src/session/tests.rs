@@ -188,6 +188,134 @@ fn config_builders_ignore_empty_and_zero() {
     assert_eq!(cfg.windows_hwnd, Some(42));
 }
 
+#[test]
+fn push_or_toggle_falls_back_only_for_play_and_pause() {
+    let (session, sink, _) = mock_session();
+    session.set_actions(&[MediaAction::TogglePlayPause]);
+    sink.push(MediaCommand::Play);
+    sink.push_or_toggle(MediaCommand::Play);
+    sink.push_or_toggle(MediaCommand::Pause);
+    sink.push_or_toggle(MediaCommand::Stop);
+    sink.push_or_toggle(MediaCommand::NextTrack);
+    assert_eq!(
+        session.drain_commands(),
+        vec![MediaCommand::TogglePlayPause, MediaCommand::TogglePlayPause]
+    );
+
+    session.set_actions(&[MediaAction::Play, MediaAction::TogglePlayPause]);
+    sink.push_or_toggle(MediaCommand::Play);
+    sink.push_or_toggle(MediaCommand::Pause);
+    assert_eq!(
+        session.drain_commands(),
+        vec![MediaCommand::Play, MediaCommand::TogglePlayPause]
+    );
+
+    session.set_actions(&[MediaAction::Play, MediaAction::Pause]);
+    sink.push_or_toggle(MediaCommand::Play);
+    sink.push_or_toggle(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::Play, MediaCommand::Pause]);
+
+    session.set_actions(&[MediaAction::NextTrack]);
+    sink.push_or_toggle(MediaCommand::Play);
+    sink.push_or_toggle(MediaCommand::Pause);
+    assert!(session.drain_commands().is_empty());
+}
+
+#[test]
+fn resolve_play_pause_pauses_while_playing_or_buffering() {
+    let discrete = ActionSet::from_slice(&[MediaAction::Play, MediaAction::Pause]);
+    assert_eq!(resolve_play_pause(discrete, MediaPlaybackState::Playing), MediaCommand::Pause);
+    assert_eq!(resolve_play_pause(discrete, MediaPlaybackState::Buffering), MediaCommand::Pause);
+    assert_eq!(resolve_play_pause(discrete, MediaPlaybackState::Paused), MediaCommand::Play);
+    assert_eq!(resolve_play_pause(discrete, MediaPlaybackState::Stopped), MediaCommand::Play);
+
+    let with_toggle = ActionSet::from_slice(&[
+        MediaAction::Play,
+        MediaAction::Pause,
+        MediaAction::TogglePlayPause,
+    ]);
+    assert_eq!(
+        resolve_play_pause(with_toggle, MediaPlaybackState::Buffering),
+        MediaCommand::TogglePlayPause
+    );
+    assert_eq!(
+        resolve_play_pause(with_toggle, MediaPlaybackState::Paused),
+        MediaCommand::TogglePlayPause
+    );
+}
+
+#[test]
+fn same_track_keeps_identity_across_duration_and_artwork_updates() {
+    let base = NowPlaying::new().title("Song").artist("Artist").album("Album").track_number(2);
+    assert!(!same_track(None, &base));
+
+    let with_duration = base.clone().duration(200.0);
+    let with_art = with_duration
+        .clone()
+        .artwork(MediaArtwork::url("https://example.com/cover.png"))
+        .queue(1, 4);
+    assert!(same_track(Some(&base), &with_duration));
+    assert!(same_track(Some(&with_duration), &with_art));
+
+    assert!(!same_track(Some(&base), &base.clone().title("Other")));
+    assert!(!same_track(Some(&base), &base.clone().artist("Other")));
+    assert!(!same_track(Some(&base), &base.clone().album("Other")));
+    assert!(!same_track(Some(&base), &base.clone().track_number(3)));
+
+    let q1 = base.clone().track_id("q-1");
+    let q1_renamed = q1.clone().title("Song (Remastered)").duration(210.0);
+    let q2 = base.clone().track_id("q-2");
+    assert!(same_track(Some(&q1), &q1_renamed));
+    assert!(!same_track(Some(&q1), &q2));
+    assert!(!same_track(Some(&base), &q1));
+    assert!(!same_track(Some(&q1), &base));
+
+    assert_eq!(NowPlaying::new().track_id("").track_id, None);
+    let mut raw = NowPlaying::new();
+    raw.track_id = Some(String::new());
+    assert_eq!(raw.sanitized().track_id, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_model_buffering_and_stable_track_id() {
+    let mut model = linux::Model::for_test();
+    assert_eq!(model.track_path().as_str(), "/org/mpris/MediaPlayer2/TrackList/NoTrack");
+
+    let song = NowPlaying::new().title("Song").artist("Artist");
+    model.set_metadata(Some(&song));
+    assert_eq!(model.track_path().as_str(), "/dev/rune/MediaPlayer2/Track/1");
+
+    let with_dur = song.clone().duration(200.0);
+    model.set_metadata(Some(&with_dur));
+    assert_eq!(model.track_path().as_str(), "/dev/rune/MediaPlayer2/Track/1");
+
+    let with_art = with_dur.artwork(MediaArtwork::url("https://example.com/cover.png"));
+    model.set_metadata(Some(&with_art));
+    assert_eq!(model.track_path().as_str(), "/dev/rune/MediaPlayer2/Track/1");
+
+    let next = NowPlaying::new().title("Next").artist("Artist");
+    model.set_metadata(Some(&next));
+    assert_eq!(model.track_path().as_str(), "/dev/rune/MediaPlayer2/Track/2");
+
+    model.set_metadata(None);
+    assert_eq!(model.track_path().as_str(), "/org/mpris/MediaPlayer2/TrackList/NoTrack");
+
+    model.set_metadata(Some(&next));
+    assert_eq!(model.track_path().as_str(), "/dev/rune/MediaPlayer2/Track/3");
+
+    model.playback = MediaPlayback::buffering(5.0);
+    assert_eq!(model.playback_status(), "Playing");
+    assert_eq!(model.playback.effective_rate(), 0.0);
+    assert_eq!(model.current_position_secs(), 5.0);
+
+    model.playback = MediaPlayback::paused(5.0);
+    assert_eq!(model.playback_status(), "Paused");
+
+    model.playback = MediaPlayback::stopped();
+    assert_eq!(model.playback_status(), "Stopped");
+}
+
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn macos_session_opens_updates_and_drops_cleanly() {

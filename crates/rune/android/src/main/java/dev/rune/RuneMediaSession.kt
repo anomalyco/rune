@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Apps that need uninterrupted background playback own their foreground `mediaPlayback` service
  * and `MediaStyle` notification, and can read the current session token via [activeToken].
+ * Re-post that notification after updating metadata for a track change so the shade refreshes.
  */
 class RuneMediaSession private constructor(
     context: Context,
@@ -98,13 +99,14 @@ class RuneMediaSession private constructor(
     fun updatePlayback(stateCode: Int, positionMs: Long, speed: Float, actionsMask: Int) {
         synchronized(lock) {
             if (closed.get()) return
+            // Report buffering as STATE_PLAYING at speed 0 so Android keeps the pause button and
+            // routes play/pause and headset presses to onPause() while freezing the progress clock.
             val pbState = when (stateCode) {
-                STATE_PLAYING -> PlaybackState.STATE_PLAYING
+                STATE_PLAYING, STATE_BUFFERING -> PlaybackState.STATE_PLAYING
                 STATE_PAUSED -> PlaybackState.STATE_PAUSED
-                STATE_BUFFERING -> PlaybackState.STATE_BUFFERING
                 else -> PlaybackState.STATE_STOPPED
             }
-            val effectiveSpeed = if (pbState == PlaybackState.STATE_PLAYING && speed.isFinite() && speed > 0f) {
+            val effectiveSpeed = if (stateCode == STATE_PLAYING && speed.isFinite() && speed > 0f) {
                 speed
             } else {
                 0f

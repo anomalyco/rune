@@ -6,7 +6,7 @@
 use super::{
     ActionSet, CommandSink, MediaAction, MediaArtwork, MediaCommand, MediaPlayback,
     MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying, SessionBackend,
-    SkipIntervals, sanitize_mpris_name,
+    SkipIntervals, resolve_play_pause, same_track, sanitize_mpris_name,
 };
 use crate::lock::lock;
 use rune_dbus::{
@@ -24,18 +24,31 @@ const NO_TRACK_PATH: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const SEEK_SIGNAL_THRESHOLD_SECS: f64 = 0.5;
 
-struct Model {
+pub(super) struct Model {
     identity: String,
     desktop_entry: Option<String>,
     actions: ActionSet,
     metadata: Option<NowPlaying>,
     track_seq: u64,
-    playback: MediaPlayback,
+    pub(super) playback: MediaPlayback,
     anchor_at: Instant,
 }
 
 impl Model {
-    fn current_position_secs(&self) -> f64 {
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self {
+            identity: "Test".to_owned(),
+            desktop_entry: None,
+            actions: ActionSet::default(),
+            metadata: None,
+            track_seq: 0,
+            playback: MediaPlayback::stopped(),
+            anchor_at: rune_core::time::now(),
+        }
+    }
+
+    pub(super) fn current_position_secs(&self) -> f64 {
         let rate = self.playback.effective_rate();
         let pos = if rate > 0.0 {
             self.playback.position + self.anchor_at.elapsed().as_secs_f64() * rate
@@ -53,15 +66,26 @@ impl Model {
         secs_to_us(self.current_position_secs())
     }
 
-    fn playback_status(&self) -> &'static str {
+    pub(super) fn playback_status(&self) -> &'static str {
         match self.playback.state {
-            MediaPlaybackState::Playing => "Playing",
-            MediaPlaybackState::Paused | MediaPlaybackState::Buffering => "Paused",
+            // Report buffering as "Playing" (with `Rate` = 0.0) so panels keep the pause button
+            // and freeze the position clock during a stall.
+            MediaPlaybackState::Playing | MediaPlaybackState::Buffering => "Playing",
+            MediaPlaybackState::Paused => "Paused",
             MediaPlaybackState::Stopped => "Stopped",
         }
     }
 
-    fn track_path(&self) -> ObjectPath {
+    pub(super) fn set_metadata(&mut self, metadata: Option<&NowPlaying>) {
+        if let Some(next) = metadata
+            && !same_track(self.metadata.as_ref(), next)
+        {
+            self.track_seq = self.track_seq.wrapping_add(1);
+        }
+        self.metadata = metadata.cloned();
+    }
+
+    pub(super) fn track_path(&self) -> ObjectPath {
         if self.metadata.is_none() {
             ObjectPath::from_static(NO_TRACK_PATH)
         } else {
@@ -204,31 +228,12 @@ impl Interface for PlayerInterface {
             "Next" => self.sink.push(MediaCommand::NextTrack),
             "Previous" => self.sink.push(MediaCommand::PreviousTrack),
             "Stop" => self.sink.push(MediaCommand::Stop),
-            "Play" => {
-                let actions = self.sink.actions();
-                if actions.contains(MediaAction::Play) {
-                    self.sink.push(MediaCommand::Play);
-                } else {
-                    self.sink.push(MediaCommand::TogglePlayPause);
-                }
-            }
-            "Pause" => {
-                let actions = self.sink.actions();
-                if actions.contains(MediaAction::Pause) {
-                    self.sink.push(MediaCommand::Pause);
-                } else {
-                    self.sink.push(MediaCommand::TogglePlayPause);
-                }
-            }
+            "Play" => self.sink.push_or_toggle(MediaCommand::Play),
+            "Pause" => self.sink.push_or_toggle(MediaCommand::Pause),
             "PlayPause" => {
                 let actions = self.sink.actions();
-                if actions.contains(MediaAction::TogglePlayPause) {
-                    self.sink.push(MediaCommand::TogglePlayPause);
-                } else if lock(&self.model).playback.state == MediaPlaybackState::Playing {
-                    self.sink.push(MediaCommand::Pause);
-                } else {
-                    self.sink.push(MediaCommand::Play);
-                }
+                let state = lock(&self.model).playback.state;
+                self.sink.push(resolve_play_pause(actions, state));
             }
             "Seek" => {
                 let offset_us = args
@@ -471,8 +476,7 @@ impl SessionBackend for LinuxBackend {
     fn set_now_playing(&self, metadata: Option<&NowPlaying>) {
         let changed = {
             let mut m = lock(&self.model);
-            m.metadata = metadata.cloned();
-            m.track_seq = m.track_seq.wrapping_add(1);
+            m.set_metadata(metadata);
             VarDict::from([("Metadata".to_owned(), Value::from(m.metadata_dict()))])
         };
         self.send(WorkerMsg::PropertiesChanged(changed));

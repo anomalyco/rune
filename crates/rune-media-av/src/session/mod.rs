@@ -18,8 +18,11 @@
 //! - **Web** (`wasm32-unknown-unknown`, `web-audio`): `navigator.mediaSession`.
 //! - **Android**: `android.media.session.MediaSession` via `dev.rune.RuneMediaSession` (API 21+,
 //!   AndroidX-free). Apps that need uninterrupted background playback manage their own foreground
-//!   `mediaPlayback` service and notification, and can read the active token from
-//!   `dev.rune.RuneMediaSession.activeToken()`.
+//!   `mediaPlayback` service and `MediaStyle` notification, and can read the active token from
+//!   `dev.rune.RuneMediaSession.activeToken()`. Re-post that notification after calling
+//!   [`MediaSession::set_now_playing`] for a track change so the system media panel in the
+//!   notification shade refreshes its metadata. Pass remote cover art as [`MediaArtwork::Bytes`]
+//!   rather than an `http(s)://` URL (see [`MediaArtwork::Url`]).
 //!
 //! # Explicit command registration
 //!
@@ -96,7 +99,7 @@ pub use types::{
     MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying,
 };
 #[cfg(any(target_os = "linux", test))]
-use types::sanitize_mpris_name;
+use types::{resolve_play_pause, same_track, sanitize_mpris_name};
 use types::{ActionSet, SkipIntervals, sanitize_non_neg, sanitize_positive};
 
 /// Maximum number of queued remote commands retained before dropping the oldest entry.
@@ -123,14 +126,34 @@ impl CommandSink {
     /// Enqueues `command` if its [`MediaAction`] is currently enabled and wakes the app.
     #[allow(dead_code)]
     fn push(&self, command: MediaCommand) {
+        self.push_inner(command, false);
+    }
+
+    /// Enqueues `command`, falling back from [`MediaCommand::Play`] or [`MediaCommand::Pause`] to
+    /// [`MediaCommand::TogglePlayPause`] when the discrete action is disabled and the toggle is
+    /// enabled.
+    #[cfg(any(target_os = "android", target_os = "linux", test))]
+    fn push_or_toggle(&self, command: MediaCommand) {
+        self.push_inner(command, true);
+    }
+
+    #[allow(dead_code)]
+    fn push_inner(&self, command: MediaCommand, toggle_fallback: bool) {
         let Some(command) = command.sanitized() else {
             return;
         };
         let waker = {
             let mut g = lock(&self.inner);
-            if !g.actions.contains(command.action()) {
+            let command = if g.actions.contains(command.action()) {
+                command
+            } else if toggle_fallback
+                && matches!(command, MediaCommand::Play | MediaCommand::Pause)
+                && g.actions.contains(MediaAction::TogglePlayPause)
+            {
+                MediaCommand::TogglePlayPause
+            } else {
                 return;
-            }
+            };
             if g.queue.len() >= MAX_QUEUED_COMMANDS {
                 g.queue.pop_front();
             }
