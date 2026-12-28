@@ -246,7 +246,13 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
             || long_text(node).is_some()
             || node.text_selection().is_some();
     }
+    if selector == sel!(setAccessibilitySelectedText:) {
+        return !node.is_disabled()
+            && !node.is_read_only()
+            && node.supports_action(Action::ReplaceSelectedText, &filter);
+    }
     if selector == sel!(accessibilityNumberOfCharacters)
+        || selector == sel!(accessibilityVisibleCharacterRange)
         || selector == sel!(accessibilityInsertionPointLineNumber)
         || selector == sel!(accessibilityRangeForLine:)
         || selector == sel!(accessibilityRangeForPosition:)

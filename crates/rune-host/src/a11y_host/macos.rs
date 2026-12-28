@@ -111,7 +111,10 @@ mod native {
             };
             // Both `self.state` RefCell borrow and `SharedA11yTree` lock are released before
             // `query.hit_test` runs AppKit coordinate conversion on `view`.
-            MacosA11yQuery::Handled(query.hit_test(view, point))
+            match query.hit_test(view, point) {
+                Some(hit) => MacosA11yQuery::Handled(Some(hit)),
+                None => MacosA11yQuery::FallbackToSuper,
+            }
         }
     }
 

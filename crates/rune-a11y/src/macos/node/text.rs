@@ -8,15 +8,21 @@ use rune_objc::app_kit::{
 use rune_objc::foundation::{
     NSAttributedString, NSMutableAttributedString, NSMutableDictionary, NSNumber,
 };
-use rune_objc::{NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send};
+use rune_objc::{
+    AnyObject, NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send,
+};
 
+use crate::filter::{VisibleClip, visible_clip_rect};
 use crate::long_text::{
     DrawnLine, Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text,
 };
 use crate::text::{TextPosition as ResolvedPosition, TextRange};
-use crate::{Action, ActionData, ActionRequest, NodeRef, Point, Rect, TextPosition, TextSelection};
+use crate::{
+    Action, ActionData, ActionRequest, NodeId, NodeRef, Point, Rect, TextPosition, TextSelection,
+    common_filter as filter,
+};
 
-use super::super::ns_string;
+use super::super::{is_kind_of, ns_string};
 use super::PlatformNode;
 
 pub(crate) fn from_ns_range<'a>(node: &'a NodeRef<'a>, ns_range: NSRange) -> Option<TextRange<'a>> {
@@ -221,6 +227,43 @@ fn long_char(text: Text<'_>, index: usize, key: u64) -> NSRange {
     long_ns_range(text, at, text.next(at, Unit::Character), key)
 }
 
+fn is_run_visible(run: &NodeRef<'_>, root_id: NodeId, doc_clip: Option<Rect>) -> bool {
+    if run.is_hidden() {
+        return false;
+    }
+    let Some(bounds) = run.bounding_box() else {
+        return false;
+    };
+    if bounds.is_empty() {
+        return false;
+    }
+    let mut visible = match doc_clip {
+        Some(clip) => bounds.intersect(clip),
+        None => bounds,
+    };
+    if visible.is_empty() {
+        return false;
+    }
+    let mut cur = run.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.id() == root_id {
+            break;
+        }
+        if ancestor.is_hidden() {
+            return false;
+        }
+        if ancestor.clips_children()
+            && let Some(clip) = ancestor.bounding_box()
+        {
+            visible = visible.intersect(clip);
+            if visible.is_empty() {
+                return false;
+            }
+        }
+        cur = ancestor.parent();
+    }
+    true
+}
 impl PlatformNode {
     pub(super) fn text_number_of_characters(&self) -> NSInteger {
         self.resolve(|node| {
@@ -572,6 +615,83 @@ impl PlatformNode {
         .unwrap_or_else(|| NSRange::new(0, 0))
     }
 
+    pub(super) fn text_visible_character_range(&self) -> NSRange {
+        self.resolve(|node| {
+            let doc_clip = match visible_clip_rect(node) {
+                VisibleClip::Hidden => return NSRange::new(0, 0),
+                VisibleClip::Unbounded => None,
+                VisibleClip::Rect(rect) => Some(rect),
+            };
+            let root_id = node.id();
+            if let Some((text, _)) = long_text(node) {
+                if text.is_empty() {
+                    return NSRange::new(0, 0);
+                }
+                let state = drawn_state(node, text);
+                let mut first = None;
+                let mut last = None;
+                for line in &state.lines {
+                    if line.start < line.end && is_run_visible(&line.node, root_id, doc_clip) {
+                        first.get_or_insert(line.start);
+                        last = Some(line.end);
+                    }
+                }
+                return match (first, last) {
+                    (Some(a), Some(b)) => long_ns_range(text, a, b, state.content_key),
+                    _ => NSRange::new(0, 0),
+                };
+            }
+            if node.supports_text_ranges() {
+                let mut at = 0usize;
+                let mut first = None;
+                let mut last = None;
+                node.document_range().traverse_text::<_, ()>(|run_node, slice| {
+                    let len = slice.encode_utf16().count();
+                    let next = at + len;
+                    if len > 0 && is_run_visible(run_node, root_id, doc_clip) {
+                        first.get_or_insert(at);
+                        last = Some(next);
+                    }
+                    at = next;
+                    None
+                });
+                if let (Some(start), Some(end)) = (first, last) {
+                    return NSRange::new(start, end.saturating_sub(start));
+                }
+            }
+            NSRange::new(0, 0)
+        })
+        .unwrap_or_else(|| NSRange::new(0, 0))
+    }
+
+    pub(super) fn text_set_selected_text(&self, value: Option<&AnyObject>) {
+        if !self.on_main_thread() {
+            return;
+        }
+        let Some(value) = value else {
+            return;
+        };
+        if !is_kind_of(value, rune_objc::class!(NSString)) {
+            return;
+        }
+        // SAFETY: Verified above via `isKindOfClass:` that `value` is an `NSString`.
+        let text = unsafe { NSString::read_ptr(std::ptr::from_ref(value)) };
+        let _ = self.resolve_action(|node, tree| {
+            if node.is_disabled()
+                || node.is_read_only()
+                || !node.supports_action(Action::ReplaceSelectedText, &filter)
+            {
+                return None;
+            }
+            let (target_node, target_tree) = tree.locate_node(node.id())?;
+            Some(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Value(text.into())),
+            })
+        });
+    }
     pub(super) fn text_set_selected_text_range(&self, range: NSRange) {
         let _ = self.resolve_action(|node, tree| {
             if let Some((text, _)) = long_text(node) {
@@ -607,3 +727,6 @@ impl PlatformNode {
 #[cfg(test)]
 #[path = "../text_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "../text_edit_tests.rs"]
+mod edit_tests;

@@ -415,6 +415,19 @@ unsafe extern "C-unwind" fn imp_attributed_string_for_range(
         .map_or_else(ptr::null_mut, |r| r.autorelease().cast::<AnyObject>())
 }
 
+unsafe extern "C-unwind" fn imp_set_selected_text(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    value: *const AnyObject,
+) {
+    // SAFETY: `this` is a live `RuneA11yNode` instance dispatched by `objc_msgSend`.
+    if let Some(node) = unsafe { node_ref(this) } {
+        // SAFETY: `value` is null or a valid Objective-C object alive for the duration of this call.
+        let value = unsafe { value.as_ref() };
+        node.text_set_selected_text(value);
+    }
+}
+
 unsafe extern "C-unwind" fn imp_set_selected_text_range(
     this: *mut AnyObject,
     _cmd: Sel,
@@ -542,7 +555,19 @@ pub(super) fn class_and_offset() -> (&'static Class, isize) {
                 // Text and attributed-string selectors.
                 add_isize_ret!(b, sel!(accessibilityNumberOfCharacters), text_number_of_characters);
                 add_opt_nsstr!(b, sel!(accessibilitySelectedText), text_selected_text);
+                add_imp!(
+                    b,
+                    sel!(setAccessibilitySelectedText:),
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject),
+                    imp_set_selected_text,
+                    c"v@:@"
+                );
                 add_range_ret!(b, sel!(accessibilitySelectedTextRange), text_selected_text_range);
+                add_range_ret!(
+                    b,
+                    sel!(accessibilityVisibleCharacterRange),
+                    text_visible_character_range
+                );
                 add_isize_ret!(
                     b,
                     sel!(accessibilityInsertionPointLineNumber),

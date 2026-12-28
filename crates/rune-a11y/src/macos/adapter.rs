@@ -19,7 +19,7 @@ use rune_objc::{Retained, Weak};
 
 use crate::{
     A11yTree, ActionHandler, ActionRequest, ActivationHandler, BridgeChangeHandler, FilterResult,
-    NoopChangeHandler, Node, NodeId, Role, SharedA11yTree, TreeId, TreeInfo, TreeUpdate,
+    NoopChangeHandler, Node, NodeId, Point, Role, SharedA11yTree, TreeId, TreeInfo, TreeUpdate,
     UpdateKind, common_filter as filter,
 };
 
@@ -141,15 +141,26 @@ impl QueryContext {
     ///
     /// Converts `point` through AppKit on `view` BEFORE acquiring the `SharedA11yTree` read lock.
     pub fn hit_test(&self, view: &NSView, point: NSPoint) -> Option<Retained<NSObject>> {
+        if view.window().is_none() {
+            return None;
+        }
         let view_point = view_point_from_ns_point(view, point);
         let tree = self.0.read_tree();
-        let root = tree.root();
-        let root_point = root.transform().inverse() * view_point;
-        let node = root.node_at_point(root_point, &filter).unwrap_or(root);
-        let platform_node = self.0.get_or_create_platform_node(node.id());
+        let node_id = hit_test_in_tree(&tree, view_point)?;
+        let platform_node = self.0.get_or_create_platform_node(node_id);
         // SAFETY: `PlatformNode` (`RuneA11yNode`) subclasses `NSAccessibilityElement` / `NSObject`.
         Some(unsafe { platform_node.cast::<NSObject>() })
     }
+}
+
+pub(super) fn hit_test_in_tree(tree: &A11yTree, view_point: Point) -> Option<NodeId> {
+    let root = tree.root();
+    let root_point = root.transform().inverse() * view_point;
+    let node = root.node_at_point(root_point, &filter)?;
+    if node.is_root() && node.role() == Role::Window {
+        return None;
+    }
+    Some(node.id())
 }
 
 enum State {

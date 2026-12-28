@@ -26,6 +26,7 @@ use crate::{
 };
 
 use super::context::Context;
+use super::ns_string;
 use super::roles::{NodeWrapper, Value};
 use super::text_change::{
     TextSelectionChange, build_text_selection_user_info, derive_text_selection_change,
@@ -41,12 +42,16 @@ pub enum MacNotificationKind {
     SelectedRowsChanged = 3,
     RowExpanded = 4,
     RowCollapsed = 5,
+    MenuOpened = 6,
+    MenuClosed = 7,
 }
 
 impl MacNotificationKind {
     #[inline]
     pub(crate) fn as_ns_notification(self) -> *const AnyObject {
-        // SAFETY: every variant resolves to an immutable AppKit `NSString *` static.
+        // SAFETY: every variant resolves to an immutable AppKit `NSString *` static or a
+        // process-lifetime `NSString *` matching the public HIServices `kAXMenu*Notification`
+        // constants (`AXMenuOpened` / `AXMenuClosed`).
         unsafe {
             match self {
                 Self::FocusedUIElementChanged => {
@@ -57,6 +62,8 @@ impl MacNotificationKind {
                 Self::SelectedRowsChanged => NSAccessibilitySelectedRowsChangedNotification,
                 Self::RowExpanded => NSAccessibilityRowExpandedNotification,
                 Self::RowCollapsed => NSAccessibilityRowCollapsedNotification,
+                Self::MenuOpened => ns_string!("AXMenuOpened"),
+                Self::MenuClosed => ns_string!("AXMenuClosed"),
             }
         }
     }
@@ -265,6 +272,12 @@ impl MacEventDiff {
             for child in cur.filtered_children(&filter) {
                 to_remove.push_back(child);
             }
+            if cur.role() == Role::Menu && filter(&cur) == FilterResult::Include {
+                self.events.push(QueuedEvent::Generic {
+                    node_id: cur.id(),
+                    notification: MacNotificationKind::MenuClosed,
+                });
+            }
             self.events.push(QueuedEvent::NodeDestroyed(cur.id()));
         }
     }
@@ -319,6 +332,12 @@ impl BridgeChangeHandler for MacEventDiff {
         if filter(node) != FilterResult::Include {
             return;
         }
+        if node.role() == Role::Menu {
+            self.events.push(QueuedEvent::Generic {
+                node_id: node.id(),
+                notification: MacNotificationKind::MenuOpened,
+            });
+        }
         if node.is_selected() == Some(true) {
             self.enqueue_selected_rows_change_if_needed(node);
         }
@@ -348,11 +367,38 @@ impl BridgeChangeHandler for MacEventDiff {
             if new_filter_result == FilterResult::ExcludeSubtree {
                 self.remove_subtree(old_node);
             } else {
+                if old_filter_result == FilterResult::Include && old_node.role() == Role::Menu {
+                    self.events.push(QueuedEvent::Generic {
+                        node_id: old_node.id(),
+                        notification: MacNotificationKind::MenuClosed,
+                    });
+                }
                 self.events.push(QueuedEvent::NodeDestroyed(new_node.id()));
             }
             return;
         }
         let node_id = new_node.id();
+        if old_filter_result != FilterResult::Include {
+            if new_node.role() == Role::Menu {
+                self.events.push(QueuedEvent::Generic {
+                    node_id,
+                    notification: MacNotificationKind::MenuOpened,
+                });
+            }
+        } else if old_node.role() != new_node.role() {
+            if old_node.role() == Role::Menu {
+                self.events.push(QueuedEvent::Generic {
+                    node_id,
+                    notification: MacNotificationKind::MenuClosed,
+                });
+            }
+            if new_node.role() == Role::Menu {
+                self.events.push(QueuedEvent::Generic {
+                    node_id,
+                    notification: MacNotificationKind::MenuOpened,
+                });
+            }
+        }
         let old_wrapper = NodeWrapper(old_node);
         let new_wrapper = NodeWrapper(new_node);
         if old_wrapper.title() != new_wrapper.title() {
@@ -433,6 +479,12 @@ impl BridgeChangeHandler for MacEventDiff {
         self.insert_text_change_if_needed(node);
         if node.is_selected() == Some(true) {
             self.enqueue_selected_rows_change_if_needed(node);
+        }
+        if node.role() == Role::Menu && filter(node) == FilterResult::Include {
+            self.events.push(QueuedEvent::Generic {
+                node_id: node.id(),
+                notification: MacNotificationKind::MenuClosed,
+            });
         }
         self.events.push(QueuedEvent::NodeDestroyed(node.id()));
     }
