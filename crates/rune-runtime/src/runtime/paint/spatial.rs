@@ -16,6 +16,7 @@ use rune_motion::NodeId;
 use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SpatialNode, pack_clip_radii, pack_fade};
 
 mod fade;
+mod populated;
 #[doc(hidden)] pub mod rigid;
 #[doc(hidden)] pub use rigid::{MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
 use super::damage_emit::FrameDamageHints;
@@ -559,51 +560,8 @@ impl SpatialTree {
             self.mark_chained_fade(sid as u16);
         }
         self.has_non_identity |= !self.nodes[sid].is_identity();
-        let vw = self.scratch[sid].vis_win;
-        let (pop, cull) = if vw[2] > vw[0] && vw[3] > vw[1] {
-            let off = self.nodes[sid].offset;
-            let vis = [vw[0] - off[0], vw[1] - off[1], vw[2] - off[0], vw[3] - off[1]];
-            let pad = |span: f32, on: bool| if on { (span * 0.5).max(32.0 * scale).min(2048.0 * scale) } else { 0.0 };
-            let is_rigid = entry.is_rigid_translate();
-            let preserve_x = entry.is_container() && !entry.anc_scroll[0];
-            let preserve_y = is_rigid && !entry.anc_scroll[1] && entry.offset_pt[1] != 0.0;
-            let (px, py) = (pad(vw[2] - vw[0], entry.anc_scroll[0]), if preserve_y { 512.0 * scale } else { pad(vw[3] - vw[1], entry.anc_scroll[1]) });
-            let max_rigid_w = (self.frame_vp[2] - self.frame_vp[0]).max(0.0) + 1024.0 * scale;
-            let x_overhang = if is_rigid { max_rigid_w } else if preserve_x && p_idx != 0 && parent.is_rigid_translate() { (parent.populated_local_rect[2] - parent.populated_local_rect[0]).max(1024.0 * scale) } else if preserve_x { 1024.0 * scale } else { px * 3.0 };
-            let prev_scope = self.prev_scopes.get(sid)
-                .filter(|ps| ps.node_id == entry.node_id && ps.parent == entry.parent && ps.kind == entry.kind)
-                .or_else(|| self.prev_scopes.iter().skip(1).find(|ps| ps.node_id == entry.node_id && ps.parent == entry.parent && ps.kind == entry.kind))
-                .copied();
-            let prev_hit = prev_scope.filter(|ps| {
-                let pp = ps.populated_local_rect;
-                pp[2] > pp[0] && pp[3] > pp[1]
-                    && vis[0] >= pp[0] && vis[1] >= pp[1] && vis[2] <= pp[2] && vis[3] <= pp[3]
-                    && (pp[2] - pp[0]) <= (vw[2] - vw[0]) + x_overhang + 8.0
-                    && (pp[3] - pp[1]) <= (vw[3] - vw[1]) + py * 3.0 + 8.0
-                    && (entry.anc_scroll[0] || preserve_x || (pp[0].to_bits() == vis[0].to_bits() && pp[2].to_bits() == vis[2].to_bits()))
-                    && (entry.anc_scroll[1] || preserve_y || (pp[1].to_bits() == vis[1].to_bits() && pp[3].to_bits() == vis[3].to_bits()))
-            });
-            if let Some(ps) = prev_hit {
-                (ps.populated_local_rect, ps.cull_local_rect)
-            } else {
-                let (mx, my) = (if entry.anc_scroll[0] { 2.0 } else { 0.0 }, if entry.anc_scroll[1] { 2.0 } else { 0.0 });
-                let (pop_x0, pop_x1) = if is_rigid && !entry.anc_scroll[0] {
-                    rigid::rigid_pop_x(vis, entry.own_bounds_px, scale, max_rigid_w)
-                } else if preserve_x && p_idx != 0 && parent.is_rigid_translate() && entry.own_bounds_px[0].is_finite() && entry.own_bounds_px[2].is_finite() && entry.own_bounds_px[2] > entry.own_bounds_px[0] {
-                    let pp = parent.populated_local_rect;
-                    (entry.own_bounds_px[0].max(pp[0]).min(vis[0]), entry.own_bounds_px[2].min(pp[2]).max(vis[2]))
-                } else if preserve_x && self.live_resize_x && prev_scope.is_none_or(|ps| {
-                    let pp = ps.populated_local_rect;
-                    pp[2] <= pp[0] || !pp[0].is_finite() || !pp[2].is_finite() || vis[0] < pp[0] || vis[2] > pp[2]
-                }) {
-                    let pad_x = 512.0 * scale;
-                    ((vis[0] - pad_x).max(self.frame_vp[0] - off[0]), (vis[2] + pad_x).min(self.frame_vp[2] - off[0]))
-                } else { (vis[0] - px, vis[2] + px) };
-                let pop = [pop_x0, vis[1] - py, pop_x1, vis[3] + py];
-                (pop, [pop[0] - mx, pop[1] - my, pop[2] + mx, pop[3] + my])
-            }
-        } else { ([0.0; 4], [0.0; 4]) };
-        (self.entries[sid].populated_local_rect, self.entries[sid].cull_local_rect) = (pop, cull);
+        (self.entries[sid].populated_local_rect, self.entries[sid].cull_local_rect) =
+            populated::compute_rects(self, sid, scale);
         Some(sid as u16)
     }
 
