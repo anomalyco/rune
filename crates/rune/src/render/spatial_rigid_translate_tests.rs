@@ -824,3 +824,107 @@ fn live_offset_spring_text_free_card_opens_rigid_scope_under_atlas_smoothing() {
         assert!(!e.outline_glide && e.snap_int == [false, false]);
     });
 }
+
+#[test]
+fn rigid_translate_glyph_panel_matches_fresh_draw_across_live_resize() {
+    static TRI: crate::Icon = crate::Icon {
+        name: "rigid_translate_glyph_tri",
+        view: 16.0,
+        body: r#"<path d="M2 14 L8 2 L14 14 Z" fill="currentColor"/>"#,
+    };
+    struct State {
+        w: Live<f32>,
+        self_origin: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let card = col()
+            .key("card")
+            .size(160.0, 64.0)
+            .shrink_by(0.0)
+            .child(crate::text("Calm water").key("words").color(Color::WHITE))
+            .child(col().w_full().center().child(crate::text("Centered label").color(Color::WHITE)))
+            .child(crate::icon(&TRI, 13.0).color(Color::WHITE))
+            .child(el().size(40.0, 10.0).fill(rgb(0.92, 0.94, 0.98)));
+        let card = if s.self_origin { card.paint_contained_self() } else { card };
+        let pane = col().key("pane").grow(1.0).min_w(0.0).h_full().center().child(card);
+        row()
+            .size(360.0, 80.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(&s.w))
+            .child(pane)
+    }
+    let mk = |scale: f32, w: f32, self_origin: bool, copies: bool| {
+        with_spatial_nodes_enabled(true, || {
+            let mut rt = Runtime::new(State { w: Live::new(w), self_origin }, view, (360.0, 80.0), Env::new(true, scale));
+            rt.set_paint_keep_copies(copies);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    // `card.x` shifts by `dw / 2`; `dw = 8.0` is a whole device pixel at 1.0, 1.25, 1.5, and 2.0.
+    let widths = [48.0_f32, 56.0, 57.0, 58.3, 61.7, 68.0, 76.0, 84.0, 83.0, 71.2, 40.0];
+    for self_origin in [false, true] {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let (pw, ph) = ((360.0 * scale) as u32, (80.0 * scale) as u32);
+            let mut live = mk(scale, 40.0, self_origin, true);
+            let mut dbg = mk(scale, 40.0, self_origin, false);
+            let mut translated = 0usize;
+            for w in widths {
+                for rt in [&mut live, &mut dbg] {
+                    with_spatial_nodes_enabled(true, || {
+                        rt.state.w.set(w);
+                        rt.frame(1.0 / 60.0);
+                    });
+                }
+                if live.core().paint.spatial.rigid.scopes.iter().any(|rs| rs.delta_px != [0.0, 0.0]) {
+                    translated += 1;
+                }
+                let label = format!("self_origin={self_origin} scale={scale} w={w}");
+                assert_eq!(dbg.core().paint.keep_check_mismatches(), 0, "keep_check {label}");
+                assert_pixels_eq(&render_cpu(&live, pw, ph), &render_cpu(&mk(scale, w, self_origin, true), pw, ph), pw, &label);
+            }
+            assert!(translated > 0, "whole-pixel moves must still slide via RigidTranslate (self_origin={self_origin} scale={scale})");
+        }
+    }
+}
+
+#[test]
+fn rigid_translate_glyph_panel_matches_fresh_draw_after_slowing_to_rest() {
+    fn view(w: &Live<f32>, _: &mut Cx<Live<f32>>) -> El {
+        let card = col()
+            .key("card")
+            .size(160.0, 48.0)
+            .shrink_by(0.0)
+            .child(crate::text("Settled sidebar text").color(Color::WHITE))
+            .child(el().size(32.0, 10.0).fill(rgb(0.85, 0.90, 0.95)));
+        row()
+            .size(360.0, 64.0)
+            .fill(rgb(0.05, 0.06, 0.08))
+            .child(el().key("side").w(40.0).h_full().shrink_by(0.0).live_width(w))
+            .child(col().grow(1.0).min_w(0.0).h_full().center().child(card))
+    }
+    let mk = |scale: f32, w: f32| {
+        with_spatial_nodes_enabled(true, || {
+            let mut rt = Runtime::new(Live::new(w), view, (360.0, 64.0), Env::new(true, scale));
+            rt.set_paint_keep_copies(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    // Whole-pixel drag decelerating through sub-pixel and sub-1/64 px steps into quiet rest.
+    let steps = [48.0_f32, 56.0, 56.5, 56.75, 56.875, 56.92, 56.95, 56.97, 56.98, 56.98, 56.98, 56.98];
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let (pw, ph) = ((360.0 * scale) as u32, (64.0 * scale) as u32);
+        let mut live = mk(scale, 40.0);
+        for (idx, w) in steps.into_iter().enumerate() {
+            with_spatial_nodes_enabled(true, || {
+                live.state.set(w);
+                live.frame(1.0 / 60.0);
+            });
+            let label = format!("settle scale={scale} step={idx} w={w}");
+            assert_pixels_eq(&render_cpu(&live, pw, ph), &render_cpu(&mk(scale, w), pw, ph), pw, &label);
+        }
+    }
+}
