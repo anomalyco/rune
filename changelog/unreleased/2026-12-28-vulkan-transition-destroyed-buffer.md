@@ -1,0 +1,1 @@
+- `rune-gpu`: on the direct Vulkan backend, `CommandEncoder::transition_resources` now reports a `Validation` error when any buffer transition references a buffer destroyed via `Buffer::destroy()`, while leaving inert failed-creation handles and valid sibling transitions unaffected (#13315).
