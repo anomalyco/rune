@@ -185,6 +185,10 @@ impl Gpu {
                 return Err(Self::classify_pick_error(err, cfg!(target_os = "windows")));
             }
         };
+        if let Some(msg) = pick.selector_rejection_message() {
+            rune_core::eprintln_lossy!("rune: {msg}");
+            pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
+        }
         let policy = pick.policy();
         let effective_hardware_only = hardware_only && policy == Policy::Automatic;
         let compositor = pick.compositor().map(str::to_owned);
@@ -506,34 +510,41 @@ impl Gpu {
         use crate::gpu::pick::PickError;
         use crate::render::surface_setup::SurfaceSetupFailure;
         let app_choice = Self::evaluate_app_selector_unlocked(instance);
-        let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
-        let effective_hardware_only = hardware_only && policy_override != Some(Policy::Pinned);
-        let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
-            instance, surface, false, effective_hardware_only, app_choice,
-        )
-        .map_err(|err| match err {
-            PickError::NoHardwareAdapter(msg) => SurfaceSetupFailure::NoHardwareAdapter(msg),
-            PickError::Unavailable(message) | PickError::ProbeFailed(message) => {
-                SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message }.into()
+        let (adapter, policy, compositor, rejection) = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
+            let effective_hardware_only = hardware_only && policy_override != Some(Policy::Pinned);
+            let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
+                instance, surface, false, effective_hardware_only, app_choice,
+            )
+            .map_err(|err| match err {
+                PickError::NoHardwareAdapter(msg) => SurfaceSetupFailure::NoHardwareAdapter(msg),
+                PickError::Unavailable(message) | PickError::ProbeFailed(message) => {
+                    SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message }.into()
+                }
+            })?;
+            let rejection = pick.selector_rejection_message();
+            let policy = policy_override.unwrap_or_else(|| pick.policy());
+            let compositor = pick.compositor().map(str::to_owned);
+            let adapter = match surface {
+                Some(s) if translucent && !pick.from_env() => crate::render::translucency::prefer(instance, s, &pick),
+                _ => pick.adapter,
+            };
+            if effective_hardware_only && policy == Policy::Automatic {
+                let info = adapter.get_info();
+                if crate::gpu::pick::is_auto_deferred_info(&info) {
+                    let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
+                    return Err(SurfaceSetupFailure::NoHardwareAdapter(format!("only software GPU adapter available ({label})")));
+                }
             }
-        })?;
-        let policy = policy_override.unwrap_or_else(|| pick.policy());
-        let compositor = pick.compositor().map(str::to_owned);
-        let adapter = match surface {
-            Some(s) if translucent && !pick.from_env() => crate::render::translucency::prefer(instance, s, &pick),
-            _ => pick.adapter,
+            crate::marks::mark("gpu.adapter");
+            if !crate::marks::noted("adapter") {
+                crate::marks::note("adapter", Box::leak(adapter.get_info().name.into_boxed_str()));
+            }
+            (adapter, policy, compositor, rejection)
         };
-        if effective_hardware_only && policy == Policy::Automatic {
-            let info = adapter.get_info();
-            if crate::gpu::pick::is_auto_deferred_info(&info) {
-                let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name };
-                return Err(SurfaceSetupFailure::NoHardwareAdapter(format!("only software GPU adapter available ({label})")));
-            }
-        }
-        crate::marks::mark("gpu.adapter");
-        if !crate::marks::noted("adapter") {
-            crate::marks::note("adapter", Box::leak(adapter.get_info().name.into_boxed_str()));
+        if let Some(msg) = rejection {
+            crate::gpu::pick::report_selector_rejection(&msg);
         }
         Ok((adapter, policy, compositor))
     }

@@ -103,7 +103,7 @@ fn pick_inner(
                 Ok(adapter)
             },
         )?;
-        return Ok(Some((Pick { adapter, reason: Reason::EnvName, compositor: None }, count)));
+        return Ok(Some((Pick { adapter, reason: Reason::EnvName, compositor: None, selector_rejection: None }, count)));
     }
     let primary: Vec<((u32, i32), IDXGIAdapter1, Reason)> = if let Some((power, reason)) =
         super::explicit_power(crate::PowerPreference::from_env(), crate::power::preferred())
@@ -153,7 +153,7 @@ fn pick_inner(
             .map_or(err, PickError::NoHardwareAdapter),
         other => other,
     })?;
-    Ok(Some((Pick { adapter, reason, compositor: None }, count)))
+    Ok(Some((Pick { adapter, reason, compositor: None, selector_rejection: None }, count)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,14 +241,26 @@ pub(super) fn pick_with_selector(
         .map(|a| (a.get_info(), surface.is_none_or(|s| a.is_surface_supported(s))))
         .collect();
     let count = Some(infos.iter().filter(|(info, _)| !super::is_software_info(info)).count());
+    let policy = super::CompositorPolicy::from_main(compositor);
     let chosen = match app_selector {
-        super::AppSelector::Callback(selector) => super::by_selector((*selector).as_ref(), compositor, &infos),
-        super::AppSelector::Preselected(index) => super::by_selected_index(*index, compositor, &infos),
-        super::AppSelector::None => None,
+        super::AppSelector::Callback(selector) => super::by_selector((*selector).as_ref(), policy, &infos),
+        super::AppSelector::Preselected(index) => super::by_selected_index(*index, policy, &infos),
+        super::AppSelector::None => Ok(None),
     };
-    let selected = chosen
-        .filter(|&index| !hardware_only || !super::is_auto_deferred_info(&infos[index].0))
-        .map(|index| adapters.swap_remove(index));
+    let (selected, selector_rejection) = match chosen {
+        Ok(Some(index)) if !hardware_only || !super::is_auto_deferred_info(&infos[index].0) => {
+            (Some(adapters.swap_remove(index)), None)
+        }
+        Ok(Some(index)) => (
+            None,
+            Some(super::SelectorRejection::HardwareOnly {
+                index,
+                name: infos[index].0.name.clone(),
+            }),
+        ),
+        Ok(None) => (None, None),
+        Err(rejection) => (None, Some(rejection)),
+    };
     let selected_luid = selected.as_ref().map(|a| {
         let l = a.luid();
         (l.LowPart, l.HighPart)
@@ -270,7 +282,7 @@ pub(super) fn pick_with_selector(
         }
     }
     let pick_compositor = if reason == Reason::AppAdapter { compositor.map(str::to_owned) } else { None };
-    Ok(Some((Pick { adapter, reason, compositor: pick_compositor }, fallback_count.or(count))))
+    Ok(Some((Pick { adapter, reason, compositor: pick_compositor, selector_rejection }, fallback_count.or(count))))
 }
 
 fn luid_key(desc: &DXGI_ADAPTER_DESC1) -> (u32, i32) {
@@ -431,6 +443,7 @@ pub(super) fn pick_software(
             adapter,
             reason: Reason::SoftwareFallback,
             compositor: None,
+            selector_rejection: None,
         }));
     }
     Some(Err("no usable DXGI software adapter (WARP) is available".to_owned()))
