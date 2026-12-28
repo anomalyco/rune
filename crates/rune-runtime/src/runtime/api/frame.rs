@@ -213,6 +213,9 @@ impl<S: 'static> Runtime<S> {
     #[doc(hidden)] pub fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] {
         self.core().layer_drop_shadows()
     }
+    #[doc(hidden)] pub fn layer_render_effects(&self) -> &[crate::render::LayerRenderEffectDraw] {
+        self.core().layer_render_effects()
+    }
     #[doc(hidden)] pub fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.core().backdrop_filters()
     }

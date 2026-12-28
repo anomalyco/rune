@@ -110,6 +110,7 @@ fn layer_has_spatial_spread(inst: &Instance) -> bool {
         || inst.layer_transform().is_some()
         || inst.params[3] == crate::LAYER_MOTION_BLUR_PARAM
         || inst.params[3] == crate::LAYER_DROP_SHADOW_PARAM
+        || inst.params[3] == crate::LAYER_RENDER_EFFECT_PARAM
 }
 
 #[derive(Clone, Copy)]
@@ -188,7 +189,8 @@ fn project_layer_frame(layer: &Instance, frame: LayerUnitFrame, has_spatial_node
     };
     let turn = layer.layer_transform();
     let is_motion_blur = layer.params[3] == crate::LAYER_MOTION_BLUR_PARAM;
-    let is_drop_shadow = layer.params[3] == crate::LAYER_DROP_SHADOW_PARAM;
+    let is_drop_shadow = layer.params[3] == crate::LAYER_DROP_SHADOW_PARAM
+        || layer.params[3] == crate::LAYER_RENDER_EFFECT_PARAM;
     let any_spatial = frame.has_spatial || sigma > 0.0 || turn.is_some() || is_motion_blur || is_drop_shadow;
     if full_vp {
         return (None, any_spatial, true);

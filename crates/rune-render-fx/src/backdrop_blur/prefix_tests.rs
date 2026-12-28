@@ -37,7 +37,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         fade: [0; 4], opacity: 1.0, blend: Blend::SourceOver, blend_mode: BlendMode::Normal,
         isolated: false, filter: LayerFilter::Linear, mips: false, blur: 0.0, blur_atlas: false,
         shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2],
-        scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4],
+        scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         fade_stops: None, support: 0.0, cache: None, cached_hit: false, planned: Planned::Inline,
         turn: None, free: false, hw_bilinear: false, frame: [0.0; 4], hole: [0.0; 4],
         inline_cutout: InlineCutout::None, dither: Default::default(),

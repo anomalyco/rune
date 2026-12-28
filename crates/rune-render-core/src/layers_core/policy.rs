@@ -1,6 +1,7 @@
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
 use rune_paint::{
     Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM,
+    LAYER_RENDER_EFFECT_PARAM,
     LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM,
 };
 use rune_paint::{Blend, NO_CLIP};
@@ -361,6 +362,7 @@ pub fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool) {
                         || i.params[3] == LAYER_MOTION_BLUR_PARAM
                         || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
                         || i.params[3] == LAYER_DROP_SHADOW_PARAM
+                        || i.params[3] == LAYER_RENDER_EFFECT_PARAM
                         || i.layer_fade_stops().is_some();
                     let turn = i.layer_transform().is_some();
                     let hole = if cache { [0.0; 4] } else { i.radii };

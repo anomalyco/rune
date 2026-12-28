@@ -697,6 +697,9 @@ impl Renderer {
         for d in &ly.pending_drop_shadows {
             note_idx(d.layer_instance);
         }
+        for d in &ly.pending_render_effects {
+            note_idx(d.layer_instance);
+        }
         for d in &ly.pending_backdrop_filters {
             note_idx(d.instance);
         }
@@ -756,6 +759,7 @@ impl Renderer {
             && self.layers.pending_motion_blurs.is_empty()
             && self.layers.pending_scroll_fade_blurs.is_empty()
             && self.layers.pending_drop_shadows.is_empty()
+            && self.layers.pending_render_effects.is_empty()
             && self.layers.pending_backdrop_filters.is_empty()
             && self.layers.effect_backdrops.pending.is_empty();
         self.uploads.shadow_stamp = Some(ShadowPrefixStamp {

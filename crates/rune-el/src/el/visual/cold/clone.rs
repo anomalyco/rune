@@ -156,6 +156,7 @@ impl Clone for VisualRareExtra {
             transform_3d: self.transform_3d.clone(),
             mask: self.mask.clone(),
             motion_blur: self.motion_blur.clone(),
+            render_effect: self.render_effect.clone(),
             mark: self.mark,
             screen_units: self.screen_units,
             screen_box: self.screen_box,

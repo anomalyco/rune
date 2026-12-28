@@ -39,6 +39,9 @@ pub(super) fn release_empty_plan_targets(renderer: &mut crate::Renderer, cache_b
         fx.drop_shadow.release_targets();
     }
     fx.blur_atlas.release_targets();
+    if let Some(re) = fx.render_effect.as_mut() {
+        re.release();
+    }
     fx.release_blur_pool();
     fx.trim_retained(0, cache_budget);
     if let Some(dev) = device.as_ref()
@@ -266,7 +269,7 @@ fn degrade_unsupported_layers(renderer: &mut crate::Renderer, isolate: bool, add
                 }
             }
             let l = &mut fx.plan[i];
-            l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false; l.filter = LayerFilter::Linear; l.mips = false;
+            l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.render_effect = None; l.render_effect_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal; l.isolated = false; l.filter = LayerFilter::Linear; l.mips = false;
         }
     }
     }

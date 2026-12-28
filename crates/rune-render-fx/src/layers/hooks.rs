@@ -628,6 +628,7 @@ pub(crate) fn ensure_shader_layer_pipelines(
                         || l.motion_blur.is_some()
                         || l.scroll_fade_blur.is_some()
                         || l.drop_shadow.is_some()
+                        || l.render_effect.is_some()
                         || !l.filter.is_linear()
                         || l.mips)
             }),
@@ -640,6 +641,8 @@ pub(crate) fn ensure_shader_layer_pipelines(
             l.scroll_fade_blur = None;
             l.drop_shadow = None;
             l.drop_shadow_reach = [0.0; 4];
+            l.render_effect = None;
+            l.render_effect_reach = [0.0; 4];
             l.filter = crate::LayerFilter::Linear;
             l.mips = false;
         }

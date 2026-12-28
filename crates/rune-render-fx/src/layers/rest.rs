@@ -57,6 +57,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.drop_shadow.release_targets();
+        if let Some(re) = self.render_effect.as_mut() { re.release(); }
         self.blur_atlas.release_targets();
         self.release_blur_pool();
         self.spare.clear();
@@ -118,6 +119,7 @@ impl LayersRestFxExt for crate::Renderer {
             fx.motion_blur = None;
             fx.scroll_fade_blur.pipelines = None;
             fx.drop_shadow.pipelines = None;
+            fx.render_effect = None;
             fx.blur_atlas.pipelines = None;
             if targets {
                 fx.targets.clear();

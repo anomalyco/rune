@@ -183,6 +183,9 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         while self.layer_drop_shadows.last().is_some_and(|d| d.layer_instance >= cut) {
             self.layer_drop_shadows.pop();
         }
+        while self.layer_render_effects.last().is_some_and(|d| d.layer_instance >= cut) {
+            self.layer_render_effects.pop();
+        }
         while self.backdrop_filters.last().is_some_and(|d| d.instance >= cut) {
             self.backdrop_filters.pop();
         }

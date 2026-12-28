@@ -62,6 +62,7 @@ impl super::Renderer {
         self.set_layer_motion_blurs(rt.layer_motion_blurs());
         self.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         self.set_layer_drop_shadows(rt.layer_drop_shadows());
+        self.set_layer_render_effects(rt.layer_render_effects());
         self.set_backdrop_filters(rt.backdrop_filters());
         self.set_presence_blur_cohort(rt.presence_blur_cohort());
         self.set_effect_backdrops(rt.effect_backdrops());

@@ -110,7 +110,7 @@ fn plan_of(scene: &[Spec], held: &[Held]) -> Vec<Layer> {
             begin: begin[index], end: end[index], parent: spec.parent,
             edges: spec.edges, vis: spec.vis, clip: spec.clip, limit: NO_CLIP,
             fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blend_mode: BlendMode::Normal, isolated: false, filter: crate::LayerFilter::Linear, mips: false, blur: spec.blur, blur_atlas: false,
-            shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4], fade_stops: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
+            shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], scroll_fade_blur: None, drop_shadow: None, drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4], fade_stops: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
             free: spec.turn.is_some(), hw_bilinear: false, frame: spec.edges, hole: spec.hole,
             inline_cutout: cutout::InlineCutout::None, dither: Default::default(),
         }

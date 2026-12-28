@@ -68,6 +68,7 @@ pub struct Layers {
     pub motion_blur: Option<motion_blur::MotionBlurPipelines>,
     pub scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
     pub drop_shadow: drop_shadow::DropShadowState,
+    pub render_effect: Option<Box<crate::render_effect::LayerRenderEffectState>>,
     pub blur: Option<layer_blur::Pipeline>,
     /// Shared blur intermediate textures reused sequentially across all blurred layers in a frame.
     pub blur_pool: layer_blur::ScratchPool,
@@ -211,6 +212,7 @@ impl Layers {
         if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
         if let Some(sfb) = &mut self.scroll_fade_blur.pipelines { sfb.drop_shader_modules(); }
         if let Some(ds) = &mut self.drop_shadow.pipelines { ds.drop_shader_modules(); }
+        if let Some(re) = &mut self.render_effect { re.drop_shader_module(); }
         if let Some(ba) = &mut self.blur_atlas.pipelines { ba.drop_shader_modules(); }
     }
 
@@ -263,7 +265,7 @@ impl Layers {
     pub fn has_active_render_blur(&self) -> bool {
         self.blur_atlas.has_active_scratch_blur()
             || self.plan.iter().enumerate().any(|(i, l)| {
-                l.blur > 0.0
+                (l.blur > 0.0 || l.render_effect.is_some())
                     && matches!(self.planner.dispositions.get(i), Some(Disposition::Render { .. }))
                     && self.targets.get(i).is_some_and(Option::is_some)
             })
@@ -278,6 +280,9 @@ impl Layers {
             }
         }
         self.blur_atlas.clear_pool_bindings();
+        if let Some(re) = self.render_effect.as_mut() {
+            re.clear_prepared();
+        }
     }
 
     /// Clears any cached `ScratchPool` bind groups whose generation no longer matches
@@ -290,6 +295,9 @@ impl Layers {
             }
         }
         self.blur_atlas.clear_stale_pool_bindings(pool);
+        if let Some(re) = self.render_effect.as_mut() {
+            re.clear_prepared();
+        }
     }
 
     /// Drops shared blur scratch textures and clears every target's cached blur pool bind groups
@@ -506,6 +514,7 @@ impl Default for Layers {
             motion_blur: None,
             scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState::default(),
             drop_shadow: drop_shadow::DropShadowState::default(),
+            render_effect: None,
             blur: None,
             blur_pool: layer_blur::ScratchPool::default(),
             blur_atlas: blur_atlas::BlurAtlasState::default(),

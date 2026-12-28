@@ -65,6 +65,7 @@ pub struct PendingEffectSlices<'a> {
     pub masks: &'a [rune_paint::LayerMaskDraw],
     pub motion_blurs: &'a [rune_paint::LayerMotionBlurDraw],
     pub drop_shadows: &'a [rune_paint::LayerDropShadowDraw],
+    pub render_effects: &'a [rune_paint::LayerRenderEffectDraw],
     pub scroll_fade_blurs: &'a [rune_paint::LayerScrollFadeBlurDraw],
 }
 

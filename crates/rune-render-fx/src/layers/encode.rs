@@ -372,6 +372,15 @@ impl LayersEncodeFxExt for crate::Renderer {
                 }
                 fx.blur.as_ref().unwrap().encode(encoder, blur, &fx.blur_pool, &target.view);
             }
+            if l.render_effect.is_some()
+                && let Some(re) = fx.render_effect.as_ref()
+            {
+                let passes = re.encode_layer(encoder, index, &fx.blur_pool, &target.view);
+                for _ in 0..passes {
+                    self.frame_draw_counters.add_pass();
+                    self.frame_draw_counters.add_draws(1);
+                }
+            }
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
             }

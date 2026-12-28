@@ -186,6 +186,7 @@ use super::resolve_stepper_capture_plan;
     renderer.set_layer_masks(rt_core.layer_masks());
     renderer.set_layer_motion_blurs(rt_core.layer_motion_blurs());
     renderer.set_layer_drop_shadows(rt_core.layer_drop_shadows());
+    renderer.set_layer_render_effects(rt_core.layer_render_effects());
     renderer.set_presence_blur_cohort(rt_core.presence_blur_cohort());
     renderer.set_backdrop_filters(rt_core.backdrop_filters());
     renderer.set_effect_backdrops(rt_core.effect_backdrops());

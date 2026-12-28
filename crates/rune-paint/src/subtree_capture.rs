@@ -10,6 +10,7 @@ use std::hash::Hasher;
 pub use crate::ResidentTileEntry;
 use crate::{
     BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, LayerDropShadowDraw,
+    LayerRenderEffectDraw,
     LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, MAX_SHADER_TEXTURES, NO_CLIP,
     ShaderPending, ShaderSpec, shader_consts,
 };
@@ -164,6 +165,7 @@ pub struct SubtreeCapture<S = ()> {
     pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
     pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
     pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
+    pub layer_render_effects: Vec<LayerRenderEffectDraw>,
     pub backdrop_filters: Vec<BackdropFilterDraw>,
     pub effect_backdrops: Vec<EffectBackdropDraw>,
 }

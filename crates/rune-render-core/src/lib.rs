@@ -376,6 +376,7 @@ pub use instance::PaintSurfaceDraw;
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 pub use layers::isolated_surfaces;
 pub use layers::drop_shadow::{DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS};
+pub use rune_paint::{LAYER_RENDER_EFFECT_PARAM, LayerRenderEffectDraw};
 pub use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS};
 pub use layers::motion_blur::{LAYER_MOTION_BLUR_PARAM, LayerMotionBlurDraw, MAX_MOTION_BLUR_RADIUS};
 pub use layers::scroll_fade_blur::{LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge, ScrollFadeExemptRange};
@@ -914,6 +915,13 @@ impl Renderer {
     #[doc(hidden)]
     pub fn set_layer_drop_shadows(&mut self, shadows: &[LayerDropShadowDraw]) {
         self.layers.pending_drop_shadows.clear(); self.layers.pending_drop_shadows.extend_from_slice(shadows);
+    }
+    #[doc(hidden)]
+    pub fn set_layer_render_effects(&mut self, effects: &[LayerRenderEffectDraw]) {
+        if self.layers.pending_render_effects.as_slice() != effects {
+            self.layers.pending_render_effects.clear();
+            self.layers.pending_render_effects.extend_from_slice(effects);
+        }
     }
 
     #[doc(hidden)]

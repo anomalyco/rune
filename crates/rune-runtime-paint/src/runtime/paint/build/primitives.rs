@@ -742,7 +742,7 @@ fn is_ca_caret_eligible_cold(rt: &RuntimeCore, a: &CaCaretCheck<'_>) -> bool {
             e.brightness == 1.0 && e.hover_brightness.is_none() && e.press_brightness.is_none()
                 && e.blur == 0.0 && e.backdrop_blur == 0.0 && e.clip_corners.is_none()
                 && e.slant == 0.0 && e.rotate == 0.0 && e.blend_mode.is_normal()
-                && e.cutouts.is_empty() && e.mask.is_none() && e.motion_blur.is_none()
+                && e.cutouts.is_empty() && e.mask.is_none() && e.motion_blur.is_none() && e.render_effect.is_none()
                 && e.shader.is_none() && e.effect.is_none()
         })
         && !nc.vis.has_layer_affine() && !nc.vis.has_3d_static()

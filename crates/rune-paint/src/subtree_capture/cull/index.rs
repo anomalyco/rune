@@ -51,6 +51,7 @@ pub(super) fn sidecar_meta<S>(capture: &SubtreeCapture<S>) -> (bool, SidecarOrde
         && capture.layer_motion_blurs.is_empty()
         && capture.layer_scroll_fade_blurs.is_empty()
         && capture.layer_drop_shadows.is_empty()
+        && capture.layer_render_effects.is_empty()
         && capture.backdrop_filters.is_empty()
         && capture.effect_backdrops.is_empty());
     let order = if has_sidecars {

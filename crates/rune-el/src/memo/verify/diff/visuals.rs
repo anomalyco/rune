@@ -223,6 +223,7 @@ fn diff_visual_rare_extra(
         transform_3d,
         mask,
         motion_blur,
+        render_effect,
         mark,
         screen_units,
         screen_box,
@@ -362,6 +363,7 @@ fn diff_visual_rare_extra(
     cmp_opt_box!(a.transform_3d, transform_3d, "transform_3d");
     cmp_opt_box!(a.mask, mask, "mask");
     cmp_opt_box!(a.motion_blur, motion_blur, "motion_blur");
+    cmp_opt_box!(a.render_effect, render_effect, "render_effect");
     cmp_eq!(a.mark, mark, "mark");
     cmp_eq!(a.screen_units, screen_units, "screen_units");
     cmp_eq!(a.screen_box, screen_box, "screen_box");

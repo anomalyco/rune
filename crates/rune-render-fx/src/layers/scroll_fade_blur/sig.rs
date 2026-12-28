@@ -145,6 +145,7 @@ pub(in crate::layers) fn compute_strip_render_sig(
             || child.mask.is_some()
             || child.motion_blur.is_some()
             || child.drop_shadow.is_some()
+            || child.render_effect.is_some()
             || child.scroll_fade_blur.is_some()
             || child.fade_stops.is_some()
         {

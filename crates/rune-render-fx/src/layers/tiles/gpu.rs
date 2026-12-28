@@ -93,6 +93,7 @@ pub fn scope_is_tileable(
             && c.mask.is_none()
             && c.motion_blur.is_none()
             && c.drop_shadow.is_none()
+            && c.render_effect.is_none()
             && c.scroll_fade_blur.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver

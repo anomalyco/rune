@@ -7,9 +7,13 @@
 //! pooled `aux` texture only when a multi-step chain must preserve an intermediate source across
 //! a `BlurMask` or `DropShadow` blur.
 
+mod layer;
 mod wgsl;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+pub use layer::LayerRenderEffectState;
+pub(crate) use layer::{prepare_layer_render_effects, scratch_needs_in_place};
 
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
@@ -31,6 +35,8 @@ const OP_COLOR_MATRIX: u32 = 5;
 const OP_COLOR_BLEND: u32 = 6;
 const OP_OFFSET: u32 = 7;
 const OP_CLIP_ALPHA: u32 = 8;
+const OP_BLEND_IMAGES: u32 = 9;
+const MAX_AUX_SLOTS: u8 = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,7 +73,7 @@ enum Slot {
     Source,
     Primary,
     Work,
-    Aux,
+    Aux(u8),
     Dest,
 }
 
@@ -75,6 +81,11 @@ impl Slot {
     #[inline]
     fn other_ping(self) -> Self {
         if self == Self::Primary { Self::Work } else { Self::Primary }
+    }
+
+    #[inline]
+    fn is_preserved(self) -> bool {
+        matches!(self, Self::Source | Self::Aux(_))
     }
 }
 
@@ -93,7 +104,7 @@ pub struct RenderEffectPass {
     pipeline_layout: Option<rune_gpu::PipelineLayout>,
     shader: Option<crate::dxbc::Shaders>,
     pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
-    aux: Option<(rune_gpu::TextureFormat, rune_staging::OwnedTexture, rune_gpu::TextureView)>,
+    aux: Vec<(rune_gpu::TextureFormat, rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     uniform_buf: Option<rune_staging::OwnedBuffer>,
     uniform_cursor: u64,
     retired_uniforms: Vec<rune_staging::OwnedBuffer>,
@@ -123,17 +134,31 @@ impl RenderEffectPass {
     /// Call `ScratchPool::release` separately to release the shared `layer_blur` pool.
     pub fn release(&mut self) {
         self.shader = None;
-        self.aux = None;
+        self.aux.clear();
         self.uniform_buf = None;
         self.uniform_cursor = 0;
         self.retired_uniforms.clear();
     }
 
-    /// Logical GPU bytes held by this pass's optional `aux` texture (excluding `ScratchPool`).
+    /// Logical GPU bytes held by this pass's optional `aux` textures (excluding `ScratchPool`).
     pub fn aux_bytes(&self) -> u64 {
         self.aux
-            .as_ref()
-            .map_or(0, |(_, t, _)| crate::residency::texture_logical_bytes(t))
+            .iter()
+            .map(|(_, t, _)| crate::residency::texture_logical_bytes(t))
+            .sum()
+    }
+
+    /// Number of auxiliary scratch textures currently held by this pass.
+    #[inline]
+    pub fn aux_allocations(&self) -> u32 {
+        self.aux.len() as u32
+    }
+
+    /// Logical GPU bytes held by this pass's uniform buffers (active and retired this frame).
+    pub fn uniform_bytes(&self) -> u64 {
+        let active = self.uniform_buf.as_ref().map_or(0, |b| b.size());
+        let retired: u64 = self.retired_uniforms.iter().map(|b| b.size()).sum();
+        active.saturating_add(retired)
     }
 
     fn ensure_pipeline(
@@ -237,25 +262,32 @@ impl RenderEffectPass {
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
         size: [u32; 2],
+        count: usize,
     ) {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
-        let have = self
-            .aux
-            .as_ref()
-            .filter(|(f, _, _)| *f == format)
-            .map(|(_, t, _)| [t.width(), t.height()]);
-        let want = work_target_size(have, [size[0] as f32, size[1] as f32], [max_dim, max_dim]);
-        if have != Some(want) {
-            let (tex, view) = make_scratch_texture(device, format, "render effect aux", want);
-            self.aux = Some((format, tex, view));
+        for i in 0..count {
+            let have = self
+                .aux
+                .get(i)
+                .filter(|(f, _, _)| *f == format)
+                .map(|(_, t, _)| [t.width(), t.height()]);
+            let want = work_target_size(have, [size[0] as f32, size[1] as f32], [max_dim, max_dim]);
+            if have != Some(want) {
+                let (tex, view) = make_scratch_texture(device, format, "render effect aux", want);
+                if i < self.aux.len() {
+                    self.aux[i] = (format, tex, view);
+                } else {
+                    self.aux.push((format, tex, view));
+                }
+            }
         }
     }
 
-    fn alloc_uniforms(
+    fn alloc_uniforms_with(
         &mut self,
         device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
         passes: &[PlannedPass],
+        mut write: impl FnMut(&rune_gpu::Buffer, u64, &[u8]),
     ) -> (u64, u64) {
         let stride = packed_uniform_stride(
             size_of::<EffectUniforms>() as u64,
@@ -284,7 +316,7 @@ impl RenderEffectPass {
         let base = self.uniform_cursor;
         if let Some(buf) = self.uniform_buf.as_ref() {
             for (i, p) in passes.iter().enumerate() {
-                queue.write_buffer(buf, base + (i as u64) * stride, bytemuck::bytes_of(&p.uniforms));
+                write(buf, base + (i as u64) * stride, bytemuck::bytes_of(&p.uniforms));
             }
         }
         self.uniform_cursor = base + total;
@@ -349,27 +381,19 @@ impl RenderEffectPass {
         if size[0] == 0 || size[1] == 0 || size[0] > max_dim || size[1] > max_dim {
             return false;
         }
-        let Some(mut passes) = plan_chain(size, chain, srgb, in_place) else {
+        let Some((mut passes, aux_used)) = plan_chain(size, chain, srgb, in_place) else {
             return false;
         };
         if passes.is_empty() {
             return true;
         }
-        if let Some(last) = passes.last_mut() {
-            if !(in_place && (last.a == Slot::Source || last.b == Slot::Source)) {
-                last.dst = Slot::Dest;
-            } else {
-                let from = last.dst;
-                passes.push(clip_alpha_pass(from, Slot::Dest, size, None, 1.0));
-            }
-        }
+        finalize_dest(&mut passes, size, in_place);
         if !self.ensure_pipeline(device, format) {
             return false;
         }
         let uses = |slot: Slot| passes.iter().any(|p| p.a == slot || p.b == slot || p.dst == slot);
         let need_primary = uses(Slot::Primary);
         let need_work = uses(Slot::Work);
-        let need_aux = uses(Slot::Aux);
         if need_primary || need_work {
             let need = [size[0] as f32, size[1] as f32];
             let cap = [max_dim, max_dim];
@@ -381,10 +405,12 @@ impl RenderEffectPass {
                 need_work.then_some((need, cap)),
             );
         }
-        if need_aux {
-            self.ensure_aux(device, format, size);
+        if aux_used > 0 {
+            self.ensure_aux(device, format, size, usize::from(aux_used));
         }
-        let (base, stride) = self.alloc_uniforms(device, queue, &passes);
+        let (base, stride) = self.alloc_uniforms_with(device, &passes, |buf, off, bytes| {
+            queue.write_buffer(buf, off, bytes);
+        });
         let Some(bind_layout) = self.bind_layout.as_ref() else { return false };
         let Some(ubuf) = self.uniform_buf.as_ref() else { return false };
         let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == format) else {
@@ -395,7 +421,7 @@ impl RenderEffectPass {
                 Slot::Source => Some(source),
                 Slot::Primary => pool.primary_view(),
                 Slot::Work => pool.work_view(),
-                Slot::Aux => self.aux.as_ref().map(|(_, _, v)| v),
+                Slot::Aux(idx) => self.aux.get(usize::from(idx)).map(|(_, _, v)| v),
                 Slot::Dest => Some(destination),
             }
         };
@@ -512,110 +538,203 @@ fn push_blur(
     cur
 }
 
+fn finalize_dest(passes: &mut Vec<PlannedPass>, size: [u32; 2], in_place: bool) {
+    if let Some(last) = passes.last_mut() {
+        if !(in_place && (last.a == Slot::Source || last.b == Slot::Source)) {
+            last.dst = Slot::Dest;
+        } else {
+            let from = last.dst;
+            passes.push(clip_alpha_pass(from, Slot::Dest, size, None, 1.0));
+        }
+    }
+}
+
+#[inline]
+fn alloc_aux(depth: &mut u8, max_aux: &mut u8) -> Option<Slot> {
+    if *depth >= MAX_AUX_SLOTS {
+        return None;
+    }
+    let idx = *depth;
+    *depth += 1;
+    *max_aux = (*max_aux).max(*depth);
+    Some(Slot::Aux(idx))
+}
+
+fn plan_step(
+    passes: &mut Vec<PlannedPass>,
+    mut cur: Slot,
+    size: [u32; 2],
+    step: &RenderEffect,
+    srgb: bool,
+    aux_depth: &mut u8,
+    max_aux: &mut u8,
+) -> Option<Slot> {
+    if step.is_noop() {
+        return Some(cur);
+    }
+    let sz = [size[0] as f32, size[1] as f32, size[0] as f32, size[1] as f32];
+    match step {
+        RenderEffect::Blur { sigma_x, sigma_y, tile } => {
+            Some(push_blur(passes, cur, size, *sigma_x, *sigma_y, *tile))
+        }
+        RenderEffect::BlurMask { style, sigma_x, sigma_y } => {
+            let saved_depth = *aux_depth;
+            let orig = if cur.is_preserved() {
+                cur
+            } else {
+                let slot = alloc_aux(aux_depth, max_aux)?;
+                passes.push(clip_alpha_pass(cur, slot, size, None, 1.0));
+                slot
+            };
+            let blurred = push_blur(passes, orig, size, *sigma_x, *sigma_y, TileMode::Decal);
+            let dst = blurred.other_ping();
+            let mut u = EffectUniforms::zeroed();
+            u.meta = [OP_BLUR_MASK, style.as_u32(), 0, 0];
+            u.sizes = sz;
+            passes.push(PlannedPass { a: blurred, b: orig, dst, viewport: size, uniforms: u });
+            *aux_depth = saved_depth;
+            Some(dst)
+        }
+        RenderEffect::DropShadow { dx, dy, sigma_x, sigma_y, color, shadow_only } => {
+            let saved_depth = *aux_depth;
+            let orig = if cur.is_preserved() || *shadow_only {
+                cur
+            } else {
+                let slot = alloc_aux(aux_depth, max_aux)?;
+                passes.push(clip_alpha_pass(cur, slot, size, None, 1.0));
+                slot
+            };
+            let blurred = push_blur(passes, orig, size, *sigma_x, *sigma_y, TileMode::Decal);
+            let dst = blurred.other_ping();
+            let mut u = EffectUniforms::zeroed();
+            u.meta = [OP_DROP_SHADOW, u32::from(*shadow_only), 0, 0];
+            u.sizes = sz;
+            u.params0 = [
+                if dx.is_finite() { *dx } else { 0.0 },
+                if dy.is_finite() { *dy } else { 0.0 },
+                0.0,
+                0.0,
+            ];
+            u.params1 = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+            let b_slot = if *shadow_only { blurred } else { orig };
+            passes.push(PlannedPass { a: blurred, b: b_slot, dst, viewport: size, uniforms: u });
+            *aux_depth = saved_depth;
+            Some(dst)
+        }
+        RenderEffect::ColorFilter(filter) => {
+            let mut flat = Vec::new();
+            filter.flatten_into(&mut flat);
+            for f in flat {
+                let dst = cur.other_ping();
+                let mut u = EffectUniforms::zeroed();
+                u.sizes = sz;
+                match f {
+                    ColorFilterStep::Matrix(m) => {
+                        let rows = m.to_rows();
+                        u.meta = [OP_COLOR_MATRIX, u32::from(srgb), 0, 0];
+                        u.params0 = [rows[0][0], rows[0][1], rows[0][2], rows[0][3]];
+                        u.params1 = [rows[1][0], rows[1][1], rows[1][2], rows[1][3]];
+                        u.params2 = [rows[2][0], rows[2][1], rows[2][2], rows[2][3]];
+                        u.params3 = [rows[3][0], rows[3][1], rows[3][2], rows[3][3]];
+                        u.params4 = [rows[0][4], rows[1][4], rows[2][4], rows[3][4]];
+                    }
+                    ColorFilterStep::Blend { color, mode } => {
+                        if mode.as_u8() > MAX_INLINE_WGSL_BLEND_MODE {
+                            return None;
+                        }
+                        u.meta = [OP_COLOR_BLEND, u32::from(mode.as_u8()), u32::from(srgb), 0];
+                        u.params1 = color;
+                    }
+                }
+                passes.push(PlannedPass { a: cur, b: cur, dst, viewport: size, uniforms: u });
+                cur = dst;
+            }
+            Some(cur)
+        }
+        RenderEffect::Offset { dx, dy } => {
+            let dst = cur.other_ping();
+            let mut u = EffectUniforms::zeroed();
+            u.meta = [OP_OFFSET, 0, 0, 0];
+            u.sizes = sz;
+            u.params0 = [
+                if dx.is_finite() { *dx } else { 0.0 },
+                if dy.is_finite() { *dy } else { 0.0 },
+                0.0,
+                0.0,
+            ];
+            passes.push(PlannedPass { a: cur, b: cur, dst, viewport: size, uniforms: u });
+            Some(dst)
+        }
+        RenderEffect::Compose { outer, inner } => {
+            let mid = plan_step(passes, cur, size, inner, srgb, aux_depth, max_aux)?;
+            plan_step(passes, mid, size, outer, srgb, aux_depth, max_aux)
+        }
+        RenderEffect::Blend { dst, src, mode } => {
+            if mode.as_u8() > MAX_INLINE_WGSL_BLEND_MODE {
+                return None;
+            }
+            let saved_depth = *aux_depth;
+            let saved_in = if cur.is_preserved() {
+                cur
+            } else {
+                let slot = alloc_aux(aux_depth, max_aux)?;
+                passes.push(clip_alpha_pass(cur, slot, size, None, 1.0));
+                slot
+            };
+            let dst_out = plan_chain_inner(passes, saved_in, size, dst, srgb, aux_depth, max_aux)?;
+            let saved_dst = if dst_out.is_preserved() {
+                dst_out
+            } else {
+                let slot = alloc_aux(aux_depth, max_aux)?;
+                passes.push(clip_alpha_pass(dst_out, slot, size, None, 1.0));
+                slot
+            };
+            let src_out = plan_chain_inner(passes, saved_in, size, src, srgb, aux_depth, max_aux)?;
+            let out = src_out.other_ping();
+            let mut u = EffectUniforms::zeroed();
+            u.meta = [OP_BLEND_IMAGES, u32::from(mode.as_u8()), 0, 0];
+            u.sizes = sz;
+            passes.push(PlannedPass { a: src_out, b: saved_dst, dst: out, viewport: size, uniforms: u });
+            *aux_depth = saved_depth;
+            Some(out)
+        }
+    }
+}
+
+fn plan_chain_inner(
+    passes: &mut Vec<PlannedPass>,
+    mut cur: Slot,
+    size: [u32; 2],
+    chain: &RenderEffectChain,
+    srgb: bool,
+    aux_depth: &mut u8,
+    max_aux: &mut u8,
+) -> Option<Slot> {
+    for step in &chain.steps {
+        cur = plan_step(passes, cur, size, step, srgb, aux_depth, max_aux)?;
+    }
+    let alpha = if chain.alpha.is_finite() { chain.alpha.clamp(0.0, 1.0) } else { 0.0 };
+    if chain.clip_rect.is_some() || alpha < 1.0 {
+        let dst = cur.other_ping();
+        passes.push(clip_alpha_pass(cur, dst, size, chain.clip_rect, alpha));
+        cur = dst;
+    }
+    Some(cur)
+}
+
 fn plan_chain(
     size: [u32; 2],
     chain: &RenderEffectChain,
     srgb: bool,
     in_place: bool,
-) -> Option<Vec<PlannedPass>> {
+) -> Option<(Vec<PlannedPass>, u8)> {
     let mut passes = Vec::new();
-    let mut cur = Slot::Source;
-    let sz = [size[0] as f32, size[1] as f32, size[0] as f32, size[1] as f32];
-    for step in &chain.steps {
-        if step.is_noop() {
-            continue;
-        }
-        match step {
-            RenderEffect::Blur { sigma_x, sigma_y, tile } => {
-                cur = push_blur(&mut passes, cur, size, *sigma_x, *sigma_y, *tile);
-            }
-            RenderEffect::BlurMask { style, sigma_x, sigma_y } => {
-                let orig = if cur == Slot::Source {
-                    Slot::Source
-                } else {
-                    passes.push(clip_alpha_pass(cur, Slot::Aux, size, None, 1.0));
-                    Slot::Aux
-                };
-                let blurred = push_blur(&mut passes, orig, size, *sigma_x, *sigma_y, TileMode::Decal);
-                let dst = blurred.other_ping();
-                let mut u = EffectUniforms::zeroed();
-                u.meta = [OP_BLUR_MASK, style.as_u32(), 0, 0];
-                u.sizes = sz;
-                passes.push(PlannedPass { a: blurred, b: orig, dst, viewport: size, uniforms: u });
-                cur = dst;
-            }
-            RenderEffect::DropShadow { dx, dy, sigma_x, sigma_y, color, shadow_only } => {
-                let orig = if cur == Slot::Source || *shadow_only {
-                    cur
-                } else {
-                    passes.push(clip_alpha_pass(cur, Slot::Aux, size, None, 1.0));
-                    Slot::Aux
-                };
-                let blurred = push_blur(&mut passes, orig, size, *sigma_x, *sigma_y, TileMode::Decal);
-                let dst = blurred.other_ping();
-                let mut u = EffectUniforms::zeroed();
-                u.meta = [OP_DROP_SHADOW, u32::from(*shadow_only), 0, 0];
-                u.sizes = sz;
-                u.params0 = [
-                    if dx.is_finite() { *dx } else { 0.0 },
-                    if dy.is_finite() { *dy } else { 0.0 },
-                    0.0,
-                    0.0,
-                ];
-                u.params1 = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-                let b_slot = if *shadow_only { blurred } else { orig };
-                passes.push(PlannedPass { a: blurred, b: b_slot, dst, viewport: size, uniforms: u });
-                cur = dst;
-            }
-            RenderEffect::ColorFilter(filter) => {
-                let mut flat = Vec::new();
-                filter.flatten_into(&mut flat);
-                for f in flat {
-                    let dst = cur.other_ping();
-                    let mut u = EffectUniforms::zeroed();
-                    u.sizes = sz;
-                    match f {
-                        ColorFilterStep::Matrix(m) => {
-                            let rows = m.to_rows();
-                            u.meta = [OP_COLOR_MATRIX, u32::from(srgb), 0, 0];
-                            u.params0 = [rows[0][0], rows[0][1], rows[0][2], rows[0][3]];
-                            u.params1 = [rows[1][0], rows[1][1], rows[1][2], rows[1][3]];
-                            u.params2 = [rows[2][0], rows[2][1], rows[2][2], rows[2][3]];
-                            u.params3 = [rows[3][0], rows[3][1], rows[3][2], rows[3][3]];
-                            u.params4 = [rows[0][4], rows[1][4], rows[2][4], rows[3][4]];
-                        }
-                        ColorFilterStep::Blend { color, mode } => {
-                            if mode.as_u8() > MAX_INLINE_WGSL_BLEND_MODE {
-                                return None;
-                            }
-                            u.meta = [OP_COLOR_BLEND, u32::from(mode.as_u8()), u32::from(srgb), 0];
-                            u.params1 = color;
-                        }
-                    }
-                    passes.push(PlannedPass { a: cur, b: cur, dst, viewport: size, uniforms: u });
-                    cur = dst;
-                }
-            }
-            RenderEffect::Offset { dx, dy } => {
-                let dst = cur.other_ping();
-                let mut u = EffectUniforms::zeroed();
-                u.meta = [OP_OFFSET, 0, 0, 0];
-                u.sizes = sz;
-                u.params0 = [
-                    if dx.is_finite() { *dx } else { 0.0 },
-                    if dy.is_finite() { *dy } else { 0.0 },
-                    0.0,
-                    0.0,
-                ];
-                passes.push(PlannedPass { a: cur, b: cur, dst, viewport: size, uniforms: u });
-                cur = dst;
-            }
-        }
-    }
-    let alpha = if chain.alpha.is_finite() { chain.alpha.clamp(0.0, 1.0) } else { 0.0 };
-    if chain.clip_rect.is_some() || alpha < 1.0 || (passes.is_empty() && !in_place) {
+    let mut aux_depth = 0u8;
+    let mut max_aux = 0u8;
+    let cur = plan_chain_inner(&mut passes, Slot::Source, size, chain, srgb, &mut aux_depth, &mut max_aux)?;
+    if passes.is_empty() && !in_place {
         let dst = cur.other_ping();
-        passes.push(clip_alpha_pass(cur, dst, size, chain.clip_rect, alpha));
+        passes.push(clip_alpha_pass(cur, dst, size, None, 1.0));
     }
-    Some(passes)
+    Some((passes, max_aux))
 }

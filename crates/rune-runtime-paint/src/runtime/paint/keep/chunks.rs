@@ -300,7 +300,7 @@ pub fn rebuild_spatial_draw_chunks(rt: &mut RuntimeCore) {
     let eligible_frame = rt.paint.spatial.is_active() && !rt.instances.is_empty() && !rt.paint.is_snapshot()
         && !rt.paint.is_masked_snapshot_pass() && rt.surfaces.is_empty() && rt.paint.element_shaders.is_empty()
         && rt.paint.layer_masks.is_empty() && rt.paint.layer_motion_blurs.is_empty()
-        && rt.paint.layer_scroll_fade_blurs.is_empty() && rt.paint.layer_drop_shadows.is_empty()
+        && rt.paint.layer_scroll_fade_blurs.is_empty() && rt.paint.layer_drop_shadows.is_empty() && rt.paint.layer_render_effects.is_empty()
         && rt.paint.backdrop_filters.is_empty() && rt.paint.effect_backdrops.is_empty();
     if !eligible_frame {
         rt.paint.spatial.clear_draw_chunks(true);

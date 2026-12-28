@@ -115,7 +115,7 @@ fn bump_atlas_page(
         && info.unmasked
         && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
-        && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
+        && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none() && c.render_effect.is_none())
         && n.growth.is_none()
         && !(n.virtual_list()
             && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))

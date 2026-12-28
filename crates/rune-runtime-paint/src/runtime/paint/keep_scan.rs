@@ -848,7 +848,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
             && !vc.clip_in_scroll
             && !vc.clip_fade_while_moving
             && vc.effect.is_none_or(|e| !e.backdrop_bounded)
-            && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.alpha_cast == 0
+            && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.render_effect.is_none() && vc.alpha_cast == 0
             && vc.web_image.is_none()
     }) && !n.scroll_edges.fade_style.has_blur();
     let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {

@@ -196,6 +196,8 @@ mod layers_suite {
     mod blur_pool_tests;
     #[path = "layers/drop_shadow_tests.rs"]
     mod drop_shadow_tests;
+    #[path = "layers/render_effect_tests.rs"]
+    mod render_effect_tests;
     #[path = "layers/mask_tests.rs"]
     mod mask_tests;
     #[path = "layers/motion_blur_tests.rs"]

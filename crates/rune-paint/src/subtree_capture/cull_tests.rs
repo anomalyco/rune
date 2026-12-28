@@ -30,6 +30,7 @@ fn empty_capture(size: (u32, u32)) -> SubtreeCapture<u8> {
         layer_motion_blurs: Vec::new(),
         layer_scroll_fade_blurs: Vec::new(),
         layer_drop_shadows: Vec::new(),
+        layer_render_effects: Vec::new(),
         backdrop_filters: Vec::new(),
         effect_backdrops: Vec::new(),
     }

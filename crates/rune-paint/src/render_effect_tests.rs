@@ -138,3 +138,92 @@ fn render_effect_chain_offset_shadow_color_filter_clip_and_alpha() {
     // Outside clip is strictly transparent.
     assert_eq!(px(28, 8), [0, 0, 0, 0]);
 }
+
+#[test]
+fn compose_blend_and_layer_draw_helpers() {
+    use rune_core::BlendMode;
+    use super::{LAYER_RENDER_EFFECT_PARAM, LayerRenderEffectDraw};
+    use crate::{Instance, NO_CLIP, pack_u64_f32};
+
+    let (w, h) = (32u32, 32u32);
+    let mut src = vec![0u8; (w * h * 4) as usize];
+    for y in 8..20 {
+        for x in 8..20 {
+            let at = ((y * w + x) * 4) as usize;
+            src[at..at + 4].copy_from_slice(&[200, 80, 40, 255]);
+        }
+    }
+    // Compose(outer, inner) matches sequential inner then outer.
+    let inner = RenderEffect::Offset { dx: 4.0, dy: 2.0 };
+    let outer = RenderEffect::ColorFilter(ColorFilter::Matrix(ColorMatrix::brightness(0.5)));
+    let composed = RenderEffectChain::new()
+        .then(RenderEffect::compose(outer.clone(), inner.clone()))
+        .apply_rgba_premul_u8(&src, w, h, true);
+    let sequential = RenderEffectChain::new()
+        .then(inner)
+        .then(outer)
+        .apply_rgba_premul_u8(&src, w, h, true);
+    assert_eq!(composed, sequential);
+
+    // Blend(dst, src, SrcOver) combines two distinct sub-chains over the same input.
+    let dst_chain = RenderEffectChain::new().then(RenderEffect::Offset { dx: -4.0, dy: 0.0 });
+    let src_chain = RenderEffectChain::new()
+        .then(RenderEffect::Offset { dx: 4.0, dy: 0.0 })
+        .then(RenderEffect::ColorFilter(ColorFilter::Blend {
+            color: [0.0, 0.0, 1.0, 1.0],
+            mode: BlendMode::SrcIn,
+        }));
+    let blended = RenderEffectChain::new()
+        .then(RenderEffect::blend(dst_chain, src_chain, BlendMode::Normal))
+        .apply_rgba_premul_u8(&src, w, h, true);
+    let px = |x: u32, y: u32| {
+        let at = ((y * w + x) * 4) as usize;
+        [blended[at], blended[at + 1], blended[at + 2], blended[at + 3]]
+    };
+    assert_eq!(px(6, 12), [200, 80, 40, 255]);
+    assert_eq!(px(22, 12), [0, 0, 255, 255]);
+
+    // Non-Decal blurs and Inner blur masks do not expand offscreen reach; Decal and intermediate
+    // offsets do.
+    assert_eq!(
+        RenderEffectChain::new()
+            .then(RenderEffect::Blur { sigma_x: 10.0, sigma_y: 10.0, tile: TileMode::Clamp })
+            .reach_px(),
+        [0.0; 4]
+    );
+    assert_eq!(
+        RenderEffectChain::new()
+            .then(RenderEffect::blur_mask_radius(BlurStyle::Inner, 8.0))
+            .reach_px(),
+        [0.0; 4]
+    );
+    assert_eq!(
+        RenderEffectChain::new()
+            .then(RenderEffect::Offset { dx: 10.0, dy: 0.0 })
+            .then(RenderEffect::Offset { dx: -10.0, dy: 0.0 })
+            .reach_px(),
+        [0.0, 0.0, 10.0, 0.0]
+    );
+
+    // LayerRenderEffectDraw rejects no-op chains, tags markers, and shifts clip_rect into target
+    // coordinates.
+    assert!(LayerRenderEffectDraw::new(0, [10.0, 20.0, 30.0, 40.0], RenderEffectChain::new()).is_none());
+    let chain = RenderEffectChain::new()
+        .then(RenderEffect::blur_mask(BlurStyle::Outer, 2.0))
+        .clip([0.0, 0.0, 30.0, 40.0])
+        .scaled(2.0);
+    let mut draw = LayerRenderEffectDraw::new(3, [20.0, 40.0, 60.0, 80.0], chain).unwrap();
+    assert_eq!(draw.reach_px, [12.0; 4]);
+    let mut marker = Instance::begin_layer(draw.box_rect, NO_CLIP, Default::default());
+    draw.tag_marker(&mut marker);
+    assert_eq!(marker.params[3], LAYER_RENDER_EFFECT_PARAM);
+    assert_eq!(marker.uv, pack_u64_f32(draw.state_hash));
+    let shifted = draw.effect_for_target([8.0, 28.0]);
+    assert_eq!(shifted.clip_rect, Some([12.0, 12.0, 72.0, 92.0]));
+    let h_before = draw.state_hash;
+    draw.translate(5.0, -3.0);
+    assert_eq!(draw.box_rect, [25.0, 37.0, 60.0, 80.0]);
+    assert_eq!(draw.state_hash, h_before);
+    draw.shift_instances_from(3, 2);
+    assert_eq!(draw.layer_instance, 5);
+}

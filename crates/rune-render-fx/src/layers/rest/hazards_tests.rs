@@ -38,7 +38,7 @@ fn cached_layer(begin: u32, end: u32, node: u64) -> Layer {
         motion_blur_reach: [0.0; 2],
         scroll_fade_blur: None,
         drop_shadow: None,
-        drop_shadow_reach: [0.0; 4],
+        drop_shadow_reach: [0.0; 4], render_effect: None, render_effect_reach: [0.0; 4],
         fade_stops: None,
         support: 0.0,
         cache: Some((node, 1)),
@@ -81,6 +81,7 @@ fn record_two_overlapping(
         masks: &[],
         motion_blurs: &[],
         drop_shadows: &[],
+        render_effects: &[],
         scroll_fade_blurs: &[],
     };
     let mut out = LayerHazards::default();

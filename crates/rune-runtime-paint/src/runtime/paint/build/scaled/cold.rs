@@ -199,6 +199,7 @@ pub(super) fn clone_same_scale_paint_cold(
         dst.layer_motion_blurs.clone_from(&core.paint.layer_motion_blurs);
         dst.layer_scroll_fade_blurs.clone_from(&core.paint.layer_scroll_fade_blurs);
         dst.layer_drop_shadows.clone_from(&core.paint.layer_drop_shadows);
+        dst.layer_render_effects.clone_from(&core.paint.layer_render_effects);
         dst.backdrop_filters.clone_from(&core.paint.backdrop_filters);
         dst.effect_backdrops.clone_from(&core.paint.effect_backdrops);
         return None;
@@ -209,6 +210,7 @@ pub(super) fn clone_same_scale_paint_cold(
         layer_motion_blurs: core.paint.layer_motion_blurs.clone(),
         layer_scroll_fade_blurs: core.paint.layer_scroll_fade_blurs.clone(),
         layer_drop_shadows: core.paint.layer_drop_shadows.clone(),
+        layer_render_effects: core.paint.layer_render_effects.clone(),
         backdrop_filters: core.paint.backdrop_filters.clone(),
         effect_backdrops: core.paint.effect_backdrops.clone(),
         ..core.empty_scaled_paint_parts(size, scale)

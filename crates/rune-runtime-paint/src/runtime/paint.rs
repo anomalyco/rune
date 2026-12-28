@@ -75,6 +75,7 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::build::layers::cold::PaintBuildLayersColdCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::layers::PaintBuildLayersCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::layers::drop_shadow::PaintBuildLayersDropShadowCoreExt;
+    #[doc(hidden)] pub use crate::runtime::paint::build::layers::render_effect::PaintBuildLayersRenderEffectCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::layers::motion_blur::PaintBuildLayersMotionBlurCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::layers::scroll_fade_blur::PaintBuildLayersScrollFadeBlurCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::pose::PaintBuildPoseCoreExt;

@@ -350,6 +350,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub mask: Option<Box<LinearMask>>,
     /// Cold shutter motion-blur configuration (`El::motion_blur`, `live_motion_blur`).
     #[doc(hidden)] pub motion_blur: Option<Box<crate::el::motion::MotionBlur>>,
+    /// Cold composable layer/image effect chain (`El::render_effect`, `El::blur_mask`).
+    #[doc(hidden)] pub render_effect: Option<Box<rune_paint::RenderEffectChain>>,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// Per-element tri-state overrides for screen-unit scaling (`El::scale_mode`,
@@ -644,6 +646,7 @@ impl Empty for VisualRareExtra {
         transform_3d: None,
         mask: None,
         motion_blur: None,
+        render_effect: None,
         mark: 0,
         screen_units: crate::el::ScreenUnitOverride::INHERIT,
         screen_box: false,

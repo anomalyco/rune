@@ -50,6 +50,7 @@ fn eligible_layer_rect(l: &Layer, atlas_max_dim: u32, has_additive: bool) -> Opt
         || l.motion_blur.is_some()
         || l.scroll_fade_blur.is_some()
         || l.drop_shadow.is_some()
+        || l.render_effect.is_some()
         || l.fade_stops.is_some()
         || !blend_ok
         || !l.blend_mode.is_normal()
@@ -88,6 +89,7 @@ fn layer_isolates(plan: &[Layer], index: usize, scopes_blend: bool) -> bool {
                 || l.motion_blur.is_some()
                 || l.scroll_fade_blur.is_some()
                 || l.drop_shadow.is_some()
+                || l.render_effect.is_some()
                 || l.fade_stops.is_some(),
             l.opacity,
             l.blend,

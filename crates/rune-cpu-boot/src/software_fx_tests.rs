@@ -146,10 +146,12 @@ fn layer_blur_mask_drop_shadow_color_filter_and_render_effect_on_cpu() {
     assert_eq!(bgra_at(&cpx, w, 28, 28), [255, 255, 0, 255]);
 
     // 5. LayerRenderEffectDraw (outer blur mask)
-    let res = [LayerRenderEffectDraw {
-        layer_instance: 0,
-        effect: RenderEffectChain::new().then(RenderEffect::blur_mask(BlurStyle::Outer, 2.5)),
-    }];
+    let res = [LayerRenderEffectDraw::new(
+        0,
+        cf_insts[0].rect,
+        RenderEffectChain::new().then(RenderEffect::blur_mask(BlurStyle::Outer, 2.5)),
+    )
+    .unwrap()];
     let mut rpx = vec![0u8; (w * h * 4) as usize];
     let rs = Scene::new(&cf_insts, &atlas, &images, (w, h), [0.0; 4])
         .software_effects(true)

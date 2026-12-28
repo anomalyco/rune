@@ -101,6 +101,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
         || l.mask.is_some()
         || l.motion_blur.is_some()
         || l.drop_shadow.is_some()
+        || l.render_effect.is_some()
         || l.fade_stops.is_some()
         || l.inline_cutout != InlineCutout::None
         || draw.layer_instance != l.begin
@@ -188,6 +189,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
             || child.mask.is_some()
             || child.motion_blur.is_some()
             || child.drop_shadow.is_some()
+            || child.render_effect.is_some()
             || child.scroll_fade_blur.is_some()
             || child.fade_stops.is_some()
         {
@@ -300,6 +302,7 @@ pub(super) fn can_keep_stationary_tiled_layer(
         || l.motion_blur.is_some()
         || l.scroll_fade_blur.is_some()
         || l.drop_shadow.is_some()
+        || l.render_effect.is_some()
         || l.fade_stops.is_some()
         || l.inline_cutout != InlineCutout::None
         || l.blend != Blend::SourceOver

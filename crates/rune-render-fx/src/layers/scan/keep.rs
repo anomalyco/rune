@@ -364,6 +364,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         || l.motion_blur.is_some()
                         || l.scroll_fade_blur.is_some()
                         || l.drop_shadow.is_some()
+                        || l.render_effect.is_some()
                         || l.fade_stops.is_some()
                         || !l.parent.is_none_or(|p| {
                             p < i && layers.planner.dispositions[p] == Disposition::Inline
@@ -530,6 +531,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             || !core.pending_shaders.is_empty()
             || !core.pending_motion_blurs.is_empty()
             || !core.pending_drop_shadows.is_empty()
+            || !core.pending_render_effects.is_empty()
             || !core.pending_masks.is_sorted_by_key(|m| m.layer_instance)
             || !core
                 .pending_scroll_fade_blurs
@@ -577,6 +579,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             if l.shader.is_some()
                 || l.motion_blur.is_some()
                 || l.drop_shadow.is_some()
+                || l.render_effect.is_some()
                 || (l.mask.is_some() && l.scroll_fade_blur.is_some())
             {
                 return false;

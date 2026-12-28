@@ -32,6 +32,7 @@ use super::ALPHA_EPS;
         renderer.set_layer_motion_blurs(&[]);
         renderer.set_layer_scroll_fade_blurs(&[]);
         renderer.set_layer_drop_shadows(&[]);
+        renderer.set_layer_render_effects(&[]);
         renderer.set_backdrop_filters(&[]);
         renderer.set_effect_backdrops(&[]);
         renderer.set_spatial_nodes(&[]);
@@ -78,6 +79,12 @@ use super::ALPHA_EPS;
     } else {
         let shifted: Vec<_> = rt.layer_drop_shadows().iter().cloned().map(|mut d| { d.shift_instances_from(0, 1); d }).collect();
         renderer.set_layer_drop_shadows(&shifted);
+    }
+    if rt.layer_render_effects().is_empty() {
+        renderer.set_layer_render_effects(&[]);
+    } else {
+        let shifted: Vec<_> = rt.layer_render_effects().iter().cloned().map(|mut d| { d.shift_instances_from(0, 1); d }).collect();
+        renderer.set_layer_render_effects(&shifted);
     }
     if rt.backdrop_filters().is_empty() {
         renderer.set_backdrop_filters(&[]);
