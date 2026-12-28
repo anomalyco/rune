@@ -16,6 +16,7 @@ pub struct HostedNativeView {
     inner: Rc<dyn HostedNativeViewSlot>,
     id: u64,
     under: bool,
+    runtime_gated: bool,
 }
 
 impl HostedNativeView {
@@ -27,6 +28,7 @@ impl HostedNativeView {
             inner: Rc::new(view),
             id,
             under,
+            runtime_gated: false,
         }
     }
 
@@ -60,7 +62,7 @@ impl HostedNativeView {
 impl PartialEq for HostedNativeView {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.under == other.under
+        self.id == other.id && self.under == other.under && self.runtime_gated == other.runtime_gated
     }
 }
 
@@ -71,6 +73,7 @@ impl Hash for HostedNativeView {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.id.hash(state);
         self.under.hash(state);
+        self.runtime_gated.hash(state);
     }
 }
 
@@ -103,6 +106,7 @@ impl AsHostedNativeView for HostedNativeView {
             inner: Rc::clone(&self.inner),
             id: self.id,
             under: under && self.inner.under_supported(),
+            runtime_gated: under && self.inner.under_runtime_gated(),
         }
     }
 }
@@ -153,7 +157,9 @@ impl El {
     /// Hosts an app-owned platform view beneath Rune's canvas so Rune's UI, borders, overlays,
     /// and glass draw over it on targets where
     /// [`NativeView::under_supported`](crate::NativeView::under_supported) is `true` (macOS,
-    /// Windows, and web).
+    /// Windows, and web) or where
+    /// [`Cx::native_view_under_supported`](crate::Cx::native_view_under_supported) is `true` at
+    /// runtime (Linux/Wayland `xdg_toplevel`).
     ///
     /// Punches a transparent hole through Rune's canvas at this element's paint position (after
     /// ancestor backgrounds and outer shadows, before borders, outlines, and children). While
@@ -180,11 +186,22 @@ impl El {
     /// [`NativeViewPlacement::Above`](crate::NativeViewPlacement::Above) and suppress the hole
     /// punch (request `WindowOptions::transparent(true)` if under-hosting is needed without WebGPU).
     ///
-    /// On Linux, [`NativeView::under_supported`](crate::NativeView::under_supported) currently
-    /// returns `false` and records [`NativeViewPlacement::Above`](crate::NativeViewPlacement::Above):
-    /// X11 cannot composite a child window beneath its parent, and Wayland
-    /// `wl_subsurface.place_below` is deferred behind a runtime Wayland/X11 capability check and
-    /// Wayland scroll-clipping support.
+    /// On Linux and desktop Unix, support depends on the active display backend, so the
+    /// compile-time [`NativeView::under_supported`](crate::NativeView::under_supported) check stays
+    /// `false`; query [`Cx::native_view_under_supported`](crate::Cx::native_view_under_supported)
+    /// at runtime. On a Wayland `xdg_toplevel` with `wl_subcompositor` and a translucent-capable
+    /// surface, Rune stacks the child `wl_subsurface` beneath the parent via
+    /// `wl_subsurface.place_below`, promotes opaque windows to translucent alpha (clearing the
+    /// parent opaque region while active and restoring both once the last under-host leaves), and
+    /// settles the child to desynchronized mode after the parent commit so video frames present
+    /// without forcing parent commits. Wayland under-hosts are non-interactive: Rune sets an empty
+    /// `wl_region` input mask on the child while keeping the parent's input region intact so
+    /// pointer and wheel events reach Rune (pass [`El::inert`](Self::inert) for matching behavior
+    /// on macOS and web). Rune never attaches `wp_viewport` to the embedder's `wl_surface`, and
+    /// under-hosting is rectangular (use `NativeView::set_self_clipped(true)` for partial scroll
+    /// clipping; transparent parent edges and rounded corners do not clip the child). On X11,
+    /// layer-shell overlays, and opaque-only surfaces, this degrades automatically to
+    /// [`NativeViewPlacement::Above`](crate::NativeViewPlacement::Above) without punching a hole.
     pub fn native_view_under(self, view: &(impl AsHostedNativeView + ?Sized)) -> Self {
         self.native_view_inner(view.to_hosted_native_view(true))
     }
@@ -209,13 +226,38 @@ pub trait HostedNativeViewSlot: Any {
 
     /// Whether the host target supports placing the slot beneath Rune's canvas.
     fn under_supported(&self) -> bool;
+
+    /// Whether `Under` placement must be gated on the live window's
+    /// `Cx::native_view_under_supported` capability at paint time (Linux/desktop Unix).
+    fn under_runtime_gated(&self) -> bool {
+        false
+    }
 }
 
 impl HostedNativeView {
     /// Wraps a shared native-view slot directly without allocating an extra `Rc` wrapper.
     #[inline]
     pub fn from_slot(inner: Rc<dyn HostedNativeViewSlot>, id: u64, under: bool) -> Self {
-        Self { inner, id, under }
+        Self { inner, id, under, runtime_gated: false }
+    }
+
+    /// Like [`Self::from_slot`], marking `under` as gated on the live window's runtime capability.
+    #[inline]
+    pub fn from_slot_runtime_gated(
+        inner: Rc<dyn HostedNativeViewSlot>,
+        id: u64,
+        under: bool,
+        runtime_gated: bool,
+    ) -> Self {
+        Self { inner, id, under, runtime_gated }
+    }
+
+    /// Whether `Under` placement degrades to `Above` unless the active window reports
+    /// `native_view_under_supported`.
+    #[inline]
+    #[must_use]
+    pub const fn requires_runtime_under(&self) -> bool {
+        self.under && self.runtime_gated
     }
 
     #[inline]

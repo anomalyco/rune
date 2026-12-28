@@ -86,6 +86,10 @@ impl WaylandWindow {
         NonNull::new(self.conn.backend().display_ptr().cast())
     }
 
+    pub(crate) fn has_subcompositor(&self) -> bool {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_subcompositor.load(Ordering::Acquire)
+    }
+
     pub(crate) fn wayland_surface_ptr(&self) -> Option<NonNull<c_void>> {
         let guard = self.state.lock().unwrap();
         NonNull::new(guard.wl_surface.id().as_ptr().cast())

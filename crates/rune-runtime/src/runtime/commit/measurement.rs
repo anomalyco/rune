@@ -154,6 +154,7 @@ impl std::ops::DerefMut for MeasureTree<'_> {
     #[doc(hidden)] pub system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     #[doc(hidden)] pub window_backdrop: crate::WindowBackdrop,
     #[doc(hidden)] pub window_backdrop_supported: u8,
+    #[doc(hidden)] pub native_view_under_supported: bool,
     #[doc(hidden)] pub renderer_kind: crate::RendererKind,
     #[doc(hidden)] pub render_tier: Option<crate::RenderTier>,
     #[doc(hidden)] pub gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,

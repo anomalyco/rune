@@ -296,6 +296,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         // The display threw away what the window showed and asks for it again: the window is in
         // sight, so this frame is drawn and sent whole. Never let a pending X11 Expose override
         // hiding or minimization (which would draw off-screen and emit `RestEvent::Drew`).
+        let cpu_has_alpha = cpu.frames.has_alpha();
         let owed = host.life.shown() && !minimized && cpu.frames.exposed(false);
         let backing_mismatch = cpu.frames.painted_size() != Some(size)
             || !cpu.painter.has_retained_size(size)
@@ -305,7 +306,10 @@ impl CpuFrameBackend for LinuxCpuFrame {
         }
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
+        let under_state = l.native.wayland_under_alpha;
         let meter_paced = l.paced_for_stats();
+        let suppress = !host.wayland || !cpu_has_alpha || under_state.is_unsupported();
+        host.app.rt_mut().paint.set_suppress_under_punch(suppress);
         state.finish_gate(host, false, owed, meter_paced, backing_mismatch)
     }
 
@@ -340,6 +344,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
             cpu.frames.forget();
         }
         let Cpu { frames, painter, needs_gpu_log, .. } = &mut *cpu;
+        let has_alpha = frames.has_alpha();
         let opts = CpuPaintOpts { size, dt: state.dt, update_ms: state.update_ms, sync_resident_caches: true, report_degraded_blocker: true };
         match paint_cpu_frames(
             frames, painter, &mut *host.app, &host.frame_capture, opts,
@@ -371,6 +376,14 @@ impl CpuFrameBackend for LinuxCpuFrame {
                 }
                 if !kept { state.owed = true; }
                 if radius > 0. { plan.clear_scroll_blit(); }
+                if host.wayland
+                    && !has_alpha
+                    && !gpu_failed
+                    && !matches!(mode, crate::window::CpuFirst::Only)
+                    && !host.app.rt().native_views().is_empty()
+                {
+                    host.start_gpu_probe_hardware_only(first_frame_ready);
+                }
                 RenderPrep::Ready(Some(plan))
             }
             Err(None) => {
@@ -420,6 +433,26 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let visible = host.life.shown() && !l.minimized();
         {
             let (nv_draws, nv_scale) = crate::window::shell_hooks::native_view_present_draws(host.app.rt());
+            if host.wayland && !host.options.transparent && !l.is_panel() {
+                use crate::window::surface::under_alpha::{
+                    WaylandUnderAlphaEffect, WaylandUnderAlphaEvent, draws_need_under_alpha,
+                };
+                let needed = draws_need_under_alpha(nv_draws);
+                let cpu_alpha = l.native.mode.cpu().is_some_and(|c| c.frames.has_alpha());
+                if cpu_alpha {
+                    for eff in l.native.wayland_under_alpha.step(WaylandUnderAlphaEvent::Observe {
+                        needed,
+                        alpha_is_opaque: false,
+                        client_frame: true,
+                    }) {
+                        match eff {
+                            WaylandUnderAlphaEffect::Enable { .. } => l.window.set_transparent(true),
+                            WaylandUnderAlphaEffect::Restore { .. } => l.window.set_transparent(false),
+                        }
+                        state.owed = true;
+                    }
+                }
+            }
             l.native.native_views.sync(&l.window, nv_draws, nv_scale);
         }
         let Some(cpu) = l.native.mode.cpu() else { return false };

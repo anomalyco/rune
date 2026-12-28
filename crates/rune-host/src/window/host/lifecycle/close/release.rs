@@ -169,6 +169,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         rt.set_keyboard_inset(0.0);
         rt.set_window_backdrop(crate::WindowBackdrop::None);
+        rt.set_native_view_under_supported(false);
         #[cfg(any(
             target_os = "windows",
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))

@@ -106,6 +106,7 @@ impl window_requests::HostState {
         set_has_native_menubar(bool) => has_native_menubar;
         set_window_backdrop(crate::WindowBackdrop) => window_backdrop;
         set_window_backdrop_supported_mask(u8) => window_backdrop_supported;
+        set_native_view_under_supported(bool) => native_view_under_supported;
         set_backdrop_opaque_fallback(bool) => backdrop_opaque_fallback;
         set_system_accent(crate::SystemAccent) => system_accent;
         set_system_contrast(Option<crate::SystemContrast>) => system_contrast;
@@ -658,6 +659,22 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.host.window_backdrop_supported)
+    }
+
+    /// Sets what [`Cx::native_view_under_supported`] reports; a change re-runs the view, its
+    /// memos, and forces a fresh paint so runtime-gated `El::native_view_under` draws update.
+    #[inline]
+    pub fn set_native_view_under_supported(&mut self, supported: bool) {
+        if self.host.set_native_view_under_supported(supported) {
+            self.commit.dirty = true;
+            crate::runtime::hooks::paint::set_keep_off_once(&mut self.paint);
+        }
+    }
+
+    /// Whether `El::native_view_under` is currently reported supported on this window.
+    #[inline]
+    #[doc(hidden)] pub fn native_view_under_supported(&self) -> bool {
+        self.host.native_view_under_supported
     }
 
     /// What [`Cx::renderer_kind`] reports; a change re-runs the view and its memos. The image

@@ -448,6 +448,8 @@ impl Host {
         }
         #[cfg(target_os = "macos")]
         { w.native.present = present; if !preserve_prime { w.native.prime.stop(); } w.native.launch_drawables = launch_drawables; w.native.demote_expose.clear(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        Self::reset_wayland_under_alpha_on(w, transparent);
         self.reset_hidden_surface();
         self.sync_window_backdrop(true);
         SameDeviceRecreate::Recreated

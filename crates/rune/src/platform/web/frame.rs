@@ -185,7 +185,9 @@ impl FrameHost for WebFrameHost<'_> {
             self.frame_decision = web_math::present::WebFrameDecision::Full;
         }
         let sup = !self.r.draw.supports_under_alpha(self.r.app.rt().transparent);
-        self.r.app.rt_mut().paint.set_suppress_under_punch(sup);
+        let rt = self.r.app.rt_mut();
+        rt.paint.set_suppress_under_punch(sup);
+        rt.set_native_view_under_supported(cfg!(feature = "desktop-shell") && !sup);
         let (_, quit) = self.r.drain_in_canvas();
         if quit { self.should_end = true; }
         if let Draw::Cpu { reason, .. } = &self.r.draw { self.r.in_canvas.set_cpu_render_tier(reason.render_tier()); }

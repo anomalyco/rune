@@ -426,6 +426,7 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
             h: 80,
             hit_enabled: true,
             input_clip: None,
+            under: false,
         })
     );
 
@@ -441,6 +442,7 @@ fn wayland_hides_on_partial_clip_or_occluder_and_positions_logical_coords() {
             h: 80,
             hit_enabled: false,
             input_clip: None,
+            under: false,
         })
     );
 
@@ -528,6 +530,7 @@ fn wayland_self_clipped_keeps_partial_clip_visible_and_clips_input_region() {
                 h,
                 hit_enabled: true,
                 input_clip: Some((w, h)),
+                under: false,
             })
         );
     }
@@ -544,6 +547,7 @@ fn wayland_self_clipped_keeps_partial_clip_visible_and_clips_input_region() {
             h: 80,
             hit_enabled: true,
             input_clip: None,
+            under: false,
         })
     );
 
@@ -559,6 +563,7 @@ fn wayland_self_clipped_keeps_partial_clip_visible_and_clips_input_region() {
             h: 40,
             hit_enabled: false,
             input_clip: Some((160, 40)),
+            under: false,
         })
     );
 

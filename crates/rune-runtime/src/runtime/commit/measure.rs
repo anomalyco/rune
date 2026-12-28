@@ -223,6 +223,7 @@ impl Measurement<'_> {
             system_chrome: self.system_chrome.clone(),
             window_backdrop: self.window_backdrop,
             window_backdrop_supported: self.window_backdrop_supported,
+            native_view_under_supported: self.native_view_under_supported,
             renderer_kind: self.renderer_kind,
             render_tier: self.render_tier,
             gpu_adapter_info: self.gpu_adapter_info.clone(),
@@ -489,6 +490,7 @@ impl Measurement<'_> {
             | (u32::from(self.renderer_kind.to_u8()) << 6)
             | (u32::from(self.window_backdrop_supported) << 25)
             | (u32::from(self.pointer_mode.to_u8()) << 26)
+            | (u32::from(self.native_view_under_supported) << 30)
             | (u32::from(self.has_native_menubar) << 31);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }

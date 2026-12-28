@@ -13,7 +13,9 @@
 
 use crate::Occluder;
 
-use super::super::{NativeViewDraw, NativeViewId, dedup_last_indices, upgrade_inner};
+use super::super::{
+    NativeViewDraw, NativeViewId, NativeViewPlacement, dedup_last_indices, upgrade_inner,
+};
 use super::plan::sanitize_px;
 
 /// Edge tolerance in physical pixels when checking whether a clip rect cuts into a draw rect on
@@ -61,6 +63,8 @@ const PARTIAL_CLIP_EPS: f32 = 0.5;
     /// `self_clipped` slot is partially clipped, or `None` to leave the full surface interactive
     /// (`set_input_region(None)`). Ignored when `hit_enabled` is `false`.
     #[doc(hidden)] pub input_clip: Option<(i32, i32)>,
+    /// `true` when stacked beneath the parent `wl_surface` via `wl_subsurface.place_below`.
+    #[doc(hidden)] pub under: bool,
 }
 
 /// Per-slot Wayland presentation decision for one frame.
@@ -114,7 +118,22 @@ const PARTIAL_CLIP_EPS: f32 = 0.5;
 /// stays mapped at the visible clip origin `(clip.x, clip.y)` with a clip-sized input region
 /// `(0, 0, w, h)` while the embedder crops its own buffer or `wp_viewport`. Non-modal occluders
 /// intersecting the visible portion still hide the slot until they close.
+#[inline]
 #[doc(hidden)] pub fn plan_wayland_slot(draw: &NativeViewDraw, scale: f32) -> WaylandSlotPlan {
+    plan_wayland_slot_with_under(draw, scale, true)
+}
+
+/// Like [`plan_wayland_slot`], degrading [`NativeViewPlacement::Under`] to `Above` when
+/// `allow_under` is `false` (for example, on layer-shell overlays).
+///
+/// Under-hosted slots stay mapped beneath the parent when non-modal Rune occluders intersect them
+/// (Rune draws those overlays over the punched hole) and are always non-interactive
+/// (`hit_enabled: false`, empty child `wl_region`) so pointer input reaches Rune's parent surface.
+#[doc(hidden)] pub fn plan_wayland_slot_with_under(
+    draw: &NativeViewDraw,
+    scale: f32,
+    allow_under: bool,
+) -> WaylandSlotPlan {
     if !draw.rect.iter().all(|v| v.is_finite()) || draw.rect[2] <= 0.0 || draw.rect[3] <= 0.0 {
         return WaylandSlotPlan::Hidden(WaylandHideReason::EmptyRect);
     }
@@ -141,7 +160,8 @@ const PARTIAL_CLIP_EPS: f32 = 0.5;
     } else {
         draw.rect
     };
-    if has_intersecting_occluder(visible_px, &draw.occluders) {
+    let under = allow_under && draw.placement == NativeViewPlacement::Under;
+    if !under && has_intersecting_occluder(visible_px, &draw.occluders) {
         return WaylandSlotPlan::Hidden(WaylandHideReason::Occluded);
     }
     let (x, y, w, h) = if partially_clipped {
@@ -169,22 +189,86 @@ const PARTIAL_CLIP_EPS: f32 = 0.5;
         y,
         w,
         h,
-        hit_enabled: !draw.inert,
-        input_clip: partially_clipped.then_some((w, h)),
+        hit_enabled: !under && !draw.inert,
+        input_clip: (!under && partially_clipped).then_some((w, h)),
+        under,
     })
+}
+
+/// Sibling target referenced by a [`WaylandStackOp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum WaylandStackAnchor {
+    /// The host window's parent `wl_surface`.
+    Parent,
+    /// Another visible subsurface, by index in the `states` slice passed to [`wayland_stack_steps`].
+    Slot(usize),
+}
+
+/// One `wl_subsurface` stacking request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum WaylandStackOp {
+    /// `wl_subsurface.place_below(anchor)`.
+    PlaceBelow(WaylandStackAnchor),
+    /// `wl_subsurface.place_above(anchor)`.
+    PlaceAbove(WaylandStackAnchor),
+}
+
+/// One ordered stacking step targeting `states[index]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct WaylandStackStep {
+    #[doc(hidden)] pub index: usize,
+    #[doc(hidden)] pub op: WaylandStackOp,
+}
+
+/// Computes `wl_subsurface` stacking requests for `states` (given in back-to-front paint order)
+/// so that all `under` slots sit below the parent in back-to-front order and all `above` slots sit
+/// above the parent in back-to-front order (`U0, U1, ..., parent, A0, A1, ...`).
+#[doc(hidden)] pub fn wayland_stack_steps(states: &[WaylandAppliedState]) -> Vec<WaylandStackStep> {
+    let mut steps = Vec::with_capacity(states.len());
+    // Walk under-hosted slots front-to-back so each `place_below` inserts immediately beneath the
+    // previous closer-to-parent sibling, preserving back-to-front paint order under `parent`.
+    let mut below_anchor = WaylandStackAnchor::Parent;
+    for (index, state) in states.iter().enumerate().rev() {
+        if state.under {
+            steps.push(WaylandStackStep { index, op: WaylandStackOp::PlaceBelow(below_anchor) });
+            below_anchor = WaylandStackAnchor::Slot(index);
+        }
+    }
+    let mut above_anchor = WaylandStackAnchor::Parent;
+    for (index, state) in states.iter().enumerate() {
+        if !state.under {
+            steps.push(WaylandStackStep { index, op: WaylandStackOp::PlaceAbove(above_anchor) });
+            above_anchor = WaylandStackAnchor::Slot(index);
+        }
+    }
+    steps
 }
 
 /// Whether `shown` (currently mapped Wayland subsurfaces in back-to-front paint order) exactly
 /// matches `draws` at `scale`.
+#[inline]
 #[doc(hidden)] pub fn shown_matches_wayland_draws(
     shown: &[WaylandAppliedState],
     draws: &[NativeViewDraw],
     scale: f32,
 ) -> bool {
+    shown_matches_wayland_draws_with_under(shown, draws, scale, true)
+}
+
+/// Like [`shown_matches_wayland_draws`], degrading [`NativeViewPlacement::Under`] to `Above` when
+/// `allow_under` is `false`.
+#[doc(hidden)] pub fn shown_matches_wayland_draws_with_under(
+    shown: &[WaylandAppliedState],
+    draws: &[NativeViewDraw],
+    scale: f32,
+    allow_under: bool,
+) -> bool {
     let winners = dedup_last_indices(draws);
     let mut visible_count = 0usize;
     for idx in winners {
-        if let WaylandSlotPlan::Visible(state) = plan_wayland_slot(&draws[idx], scale) {
+        if let WaylandSlotPlan::Visible(state) =
+            plan_wayland_slot_with_under(&draws[idx], scale, allow_under)
+        {
             if shown.get(visible_count) != Some(&state) {
                 return false;
             }

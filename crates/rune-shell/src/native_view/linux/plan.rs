@@ -655,6 +655,8 @@ pub(super) fn edge_rounded_rect(r: [f32; 4]) -> X11Rect {
 }
 
 #[doc(hidden)] pub use super::wayland_plan::{
-    WaylandAppliedState, WaylandHideReason, WaylandSlotPlan, has_intersecting_occluder,
-    is_partially_clipped, plan_wayland_slot, shown_matches_wayland_draws,
+    WaylandAppliedState, WaylandHideReason, WaylandSlotPlan, WaylandStackAnchor, WaylandStackOp,
+    WaylandStackStep, has_intersecting_occluder, is_partially_clipped, plan_wayland_slot,
+    plan_wayland_slot_with_under, shown_matches_wayland_draws,
+    shown_matches_wayland_draws_with_under, wayland_stack_steps,
 };

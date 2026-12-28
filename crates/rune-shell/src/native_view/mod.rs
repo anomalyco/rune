@@ -169,7 +169,12 @@ impl crate::el::HostedNativeViewSlot for NativeViewInner {
 
     #[inline]
     fn under_supported(&self) -> bool {
-        NativeView::under_supported()
+        NativeView::under_supported() || NativeView::under_runtime_gated()
+    }
+
+    #[inline]
+    fn under_runtime_gated(&self) -> bool {
+        NativeView::under_runtime_gated()
     }
 }
 
@@ -264,14 +269,29 @@ impl NativeView {
     ///
     /// On web (`wasm32`), opaque WebGPU canvases dynamically promote to premultiplied alpha while an
     /// under-host is active, whereas opaque 2D/WebGL2 fallback canvases degrade to
-    /// [`NativeViewPlacement::Above`] and suppress the hole punch. Linux currently stays
-    /// [`NativeViewPlacement::Above`]-only (X11 cannot stack a child window beneath its parent, and
-    /// Wayland `wl_subsurface.place_below` awaits a runtime capability query and scroll clipping).
+    /// [`NativeViewPlacement::Above`] and suppress the hole punch. On Linux and desktop Unix, this
+    /// compile-time check remains `false` because support depends on the active display backend:
+    /// Wayland `xdg_toplevel` windows with `wl_subcompositor` and a translucent-capable surface
+    /// support `El::native_view_under` at runtime, while X11 and layer-shell overlays remain
+    /// [`NativeViewPlacement::Above`]-only. Query
+    /// [`Cx::native_view_under_supported`](crate::Cx::native_view_under_supported) for the live
+    /// window capability.
     #[inline]
     pub const fn under_supported() -> bool {
         cfg!(all(
             feature = "desktop-shell",
             any(target_os = "macos", target_os = "windows", target_arch = "wasm32")
+        ))
+    }
+
+    #[inline]
+    const fn under_runtime_gated() -> bool {
+        cfg!(all(
+            feature = "desktop-shell",
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android"),
         ))
     }
 
@@ -551,10 +571,12 @@ impl crate::el::AsHostedNativeView for NativeView {
     fn to_hosted_native_view(&self, under: bool) -> crate::el::HostedNativeView {
         register_native_view();
         let slot: Rc<dyn crate::el::HostedNativeViewSlot> = self.inner.clone();
-        crate::el::HostedNativeView::from_slot(
+        let runtime_gated = under && NativeView::under_runtime_gated();
+        crate::el::HostedNativeView::from_slot_runtime_gated(
             slot,
             self.inner.id.get(),
-            under && NativeView::under_supported(),
+            under && (NativeView::under_supported() || runtime_gated),
+            runtime_gated,
         )
     }
 }

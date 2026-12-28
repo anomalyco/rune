@@ -181,11 +181,13 @@ impl Host {
                 let rt = self.app.rt_mut();
                 rt.clear_window_backdrop();
                 rt.set_backdrop_opaque_fallback(false);
+                rt.set_native_view_under_supported(false);
                 return;
             };
             let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
                 let rt = self.app.rt_mut();
                 rt.clear_window_backdrop();
+                rt.set_native_view_under_supported(false);
                 rt.set_backdrop_opaque_fallback(
                     crate::platform::win32::backdrop::needs_opaque_fallback(
                         false,
@@ -228,6 +230,11 @@ impl Host {
             rt.set_window_backdrop(outcome.active);
             rt.set_window_backdrop_supported_mask(supported);
             rt.set_backdrop_opaque_fallback(outcome.opaque_fallback);
+            rt.set_native_view_under_supported(
+                cfg!(feature = "desktop-shell")
+                    && w.native.mode.handover().is_some()
+                    && !w.native.under_alpha.is_refused(),
+            );
             if rt.stale() {
                 w.request_redraw();
             }
@@ -245,9 +252,10 @@ impl Host {
                 let rt = self.app.rt_mut();
                 rt.clear_wayland_backdrop();
                 rt.set_backdrop_opaque_fallback(false);
+                rt.set_native_view_under_supported(false);
                 return;
             };
-            // X11/XWayland sessions never bind Wayland blur globals.
+            // X11/XWayland sessions never bind Wayland blur globals or under-host native views.
             if !wayland {
                 let fallback = crate::platform::wayland::backdrop::policy::needs_opaque_fallback(
                     false,
@@ -258,6 +266,7 @@ impl Host {
                 let rt = self.app.rt_mut();
                 rt.clear_wayland_backdrop();
                 rt.set_backdrop_opaque_fallback(fallback);
+                rt.set_native_view_under_supported(false);
                 if rt.stale() {
                     w.request_redraw();
                 }
@@ -282,6 +291,22 @@ impl Host {
             } else {
                 false
             };
+            #[cfg(target_os = "linux")]
+            let cpu_has_alpha = match &w.native.mode {
+                crate::window::linux::handover::SurfaceMode::Cpu { cpu, .. } => cpu.frames.has_alpha(),
+                _ => false,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let cpu_has_alpha = false;
+            let under_supported = {
+                use winit::platform::wayland::WindowExtWayland;
+                cfg!(feature = "desktop-shell")
+                    && !w.is_panel()
+                    && w.window.wayland_has_subcompositor()
+                    && (surface_can_translucent || (cpu_painter && cpu_has_alpha))
+                    && !w.native.wayland_under_alpha.is_unsupported()
+            };
+            self.app.rt_mut().set_native_view_under_supported(under_supported);
             // When WindowBackdrop::Blur is requested at creation or runtime, bind immediately so
             // capability is known (and the first presented frame of a transparent window is
             // blurred); when WindowBackdrop::None is active before frame 1, defer binding until
@@ -342,7 +367,17 @@ impl Host {
         )))]
         {
             let _ = force_reapply;
-            self.app.rt_mut().set_window_backdrop(crate::WindowBackdrop::None);
+            #[cfg(target_os = "macos")]
+            let under_supported = cfg!(feature = "desktop-shell")
+                && self.win.as_ref().is_some_and(|w| {
+                    self.options.transparent
+                        || w.native.metal_alpha != crate::window::MetalAlpha::Unsupported
+                });
+            #[cfg(not(target_os = "macos"))]
+            let under_supported = false;
+            let rt = self.app.rt_mut();
+            rt.set_window_backdrop(crate::WindowBackdrop::None);
+            rt.set_native_view_under_supported(under_supported);
         }
     }
 

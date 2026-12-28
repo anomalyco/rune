@@ -194,6 +194,10 @@ impl WindowFrame<'_> {
         if self.needs_copy_src_upgrade() || self.needs_metal_alpha_upgrade() {
             return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.host.wayland_under_alpha_post_step() {
+            return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
+        }
         // Windows DX12 and macOS Metal: dropping an unpresented drawable preserves the displayed
         // front buffer without presenting (`Dx12SurfaceTexture` calls `on_drop_unpresented` without
         // rotating the swapchain; `MetalOutput::drop` releases the `CAMetalDrawable` back to its
@@ -300,9 +304,22 @@ impl WindowFrame<'_> {
             ReacquireReason::ContentResize => true,
             #[cfg(target_os = "macos")]
             ReacquireReason::SurfaceUsage => self.upgrade_surface_usage(),
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            ReacquireReason::SurfaceUsage => {
+                let (ok, needs_reframe) = self.host.apply_wayland_under_alpha_reacquire();
+                if needs_reframe {
+                    self.state.ran_loop_step = false;
+                    self.state.clear_looped();
+                    let more = self.host.app.frame(0.0);
+                    info.runtime_animating |= more;
+                    info.animating |= more;
+                }
+                ok
+            }
             #[cfg(all(
                 any(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")), target_vendor = "apple"),
-                not(target_os = "macos")
+                not(target_os = "macos"),
+                not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))),
             ))]
             ReacquireReason::SurfaceUsage => true,
         }
