@@ -74,3 +74,26 @@ fn without_a_named_row_reveal_selected_still_does_nothing() {
     settle(&mut rt);
     assert!(rect(&rt, "r300").is_none());
 }
+
+#[test]
+fn showing_a_hidden_panel_with_a_new_virtual_list_does_not_panic() {
+    let build = |visible: &bool, _: &mut Cx<bool>| -> El {
+        let content = visible.then(|| {
+            let items = col().key("items").w_full().virtual_rows(
+                200,
+                120.0,
+                |_: &bool, i| Cow::Owned(format!("item-{i}")),
+                |_: &bool, _| row().w_full().h(20.0),
+            );
+            col().key("scroller").w_full().h(300.0).scroll(ScrollSpec::default()).child(items)
+        });
+        col().w_full().h_full().child(col().key("drawer").hidden(!*visible).children(content))
+    };
+    let mut rt = Runtime::new(false, build, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|visible, _| *visible = true);
+    for _ in 0..8 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() { break; }
+    }
+    assert!(rt.find("item-0").is_some());
+}
