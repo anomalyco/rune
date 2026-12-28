@@ -93,6 +93,7 @@ impl NodeFlags {
     const SELECTED_VAL: u32 = 1 << 13;
     pub const MULTILINE: u32 = 1 << 14;
     pub const TEXT_RUNS_SUPPRESSED: u32 = 1 << 15;
+    pub const HIGHLIGHTED: u32 = 1 << 16;
 
     #[inline]
     pub const fn has(self, bit: u32) -> bool {

@@ -126,7 +126,7 @@ pub(super) const ROLES_DATA: [RoleSpec; ROLES_LEN] = [
     RoleSpec::role("tab", Role::Tab).control(),
     RoleSpec::role("region", Role::Region).container("section"),
     RoleSpec::role("alert", Role::Alert).live(LiveRegion::Assertive),
-    RoleSpec::role("mark", Role::Label),
+    RoleSpec::role("mark", Role::Mark).aria_container(),
     RoleSpec::role("switch", Role::Switch).control(),
     RoleSpec::role("link", Role::Link).control(),
     RoleSpec::role("menuitem", Role::MenuItem).control(),

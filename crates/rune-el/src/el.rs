@@ -87,7 +87,7 @@ pub use crate::states::{StateAccess, StateRef};
 pub use direction::Direction;
 #[doc(hidden)] pub use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 #[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use direction::flatten_lang_ranges;
+#[doc(hidden)] pub use direction::{flatten_lang_ranges, flatten_mark_ranges, has_marked_highlight};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, DropOffer, DropReadError, DropReadRequest, FileDragId};
 #[doc(hidden)] pub use drop::{DropHoverFn, DropSpec};
 pub use focus::{FocusGroupAxis, FocusGroupMove};

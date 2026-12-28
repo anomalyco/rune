@@ -433,11 +433,37 @@ pub(crate) fn page_lines_from_bounds(container: &NodeRef<'_>, line_height: Optio
     }
 }
 
+impl<'a> NodeRef<'a> {
+    /// Whether this node is directly highlighted (`is_highlighted()`) or lies inside a `Role::Mark`
+    /// ancestor within the enclosing text-range boundary.
+    #[allow(dead_code)]
+    pub(crate) fn is_marked_text(&self) -> bool {
+        if self.data().is_highlighted() {
+            return true;
+        }
+        let mut cur = Some(*self);
+        for _ in 0..tree_node_cap(self.tree) {
+            let Some(n) = cur else { break };
+            if n.is_text_input()
+                || matches!(n.role(), Role::Document | Role::RootWebArea | Role::Terminal)
+            {
+                break;
+            }
+            if n.role() == Role::Mark {
+                return true;
+            }
+            cur = n.parent();
+        }
+        false
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TextFormatKey<'a> {
     language: Option<&'a str>,
     direction: Option<TextDirection>,
     spelling_error: bool,
+    highlighted: bool,
     heading: Option<Option<usize>>,
     in_code: bool,
     in_blockquote: bool,
@@ -450,6 +476,7 @@ fn text_format_key<'a>(node: &NodeRef<'a>) -> TextFormatKey<'a> {
     let mut heading = None;
     let mut in_code = false;
     let mut in_blockquote = false;
+    let mut in_mark = false;
     let mut list_item = None;
     let mut link_url = None;
     let mut cur = Some(*node);
@@ -463,6 +490,7 @@ fn text_format_key<'a>(node: &NodeRef<'a>) -> TextFormatKey<'a> {
         match n.role() {
             Role::Link if link_url.is_none() => link_url = Some(n.url()),
             Role::Code => in_code = true,
+            Role::Mark => in_mark = true,
             Role::Heading if heading.is_none() => heading = Some(n.level()),
             Role::Blockquote => in_blockquote = true,
             Role::ListItem if list_item.is_none() => {
@@ -481,6 +509,7 @@ fn text_format_key<'a>(node: &NodeRef<'a>) -> TextFormatKey<'a> {
         language: node.language(),
         direction: node.text_direction(),
         spelling_error: node.data().is_spelling_error(),
+        highlighted: node.data().is_highlighted() || in_mark,
         heading,
         in_code,
         in_blockquote,

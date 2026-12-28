@@ -277,6 +277,7 @@ pub(crate) fn push_waiting_ascii_line(
         rtl: false,
         continues_line: false,
         spelling_error: false,
+        highlighted: false,
         lang: None,
     });
     true

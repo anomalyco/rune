@@ -113,3 +113,37 @@ fn mirror_blocks_inline_and_flow_merging_across_lang_and_splits_span_lang() {
         json!([{ "t": "Hello " }, { "t": "monde", "lg": "fr" }])
     );
 }
+
+#[test]
+fn web_mirror_exposes_mark_role_and_marked_text_highlight_runs() {
+    use crate::{Color, TextHighlight};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(400.0, 200.0)
+            .child(col().key("mark-box").role("mark").child(text("boxed")))
+            .child(text("leaf").key("mark-leaf").role("mark"))
+            .child(
+                text("Hello world!")
+                    .key("marked")
+                    .text_highlight(TextHighlight::new(6..11, Color::WHITE).mark(true)),
+            )
+            .child(
+                text("Plain hit")
+                    .key("unmarked")
+                    .text_highlight(TextHighlight::new(0..5, Color::WHITE)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let items = items_json(&rt);
+    assert_eq!(find_key(&items, "mark-box")["o"], "mark");
+    assert_eq!(find_key(&items, "mark-leaf")["o"], "mark");
+    assert_eq!(
+        find_key(&items, "marked")["u"],
+        json!([{ "t": "Hello " }, { "t": "world", "mk": true }, { "t": "!" }])
+    );
+    assert_eq!(find_key(&items, "unmarked")["t"], "Plain hit");
+    assert_eq!(find_key(&items, "unmarked").get("u"), None);
+}

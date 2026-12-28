@@ -44,7 +44,7 @@ pub use crate::runtime::semantic::hooks::Line;
             rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
             lengths, positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
             widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
-            word_starts, rtl: false, continues_line: false, spelling_error: false, lang: None,
+            word_starts, rtl: false, continues_line: false, spelling_error: false, highlighted: false, lang: None,
         }, content, &mut out);
     }
     out
@@ -243,7 +243,7 @@ fn build_visual_line_with(
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
     let rect = [origin[0] + line_start / s, origin[1] + top, (max_right - line_start).max(0.0) / s, height];
-    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false, lang: None })
+    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false, highlighted: false, lang: None })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,7 +261,7 @@ fn build_visual_line_with(
     let blank_dx = layout.blank_line_layout_x(&p) / s;
     let origin = [origin[0] + p.x / s, origin[1]];
     let first = out.len();
-    let blank = |rect| Line { range: p.start..p.start, text: None, raw_offsets: None, rect, lengths: Vec::new(), positions: Vec::new(), widths: Vec::new(), word_starts: Vec::new(), rtl: p.flow == crate::el::Flow::Rtl, continues_line: false, spelling_error: false, lang: None };
+    let blank = |rect| Line { range: p.start..p.start, text: None, raw_offsets: None, rect, lengths: Vec::new(), positions: Vec::new(), widths: Vec::new(), word_starts: Vec::new(), rtl: p.flow == crate::el::Flow::Rtl, continues_line: false, spelling_error: false, highlighted: false, lang: None };
     if p.is_blank() {
         if band.is_none_or(|(top_px, bot_px)| p.y + p.height >= top_px && p.y <= bot_px) {
             out.push(blank([origin[0] + blank_dx, origin[1] + p.y / s, 0.0, p.height / s]));
@@ -594,7 +594,7 @@ fn custom_line_break_len(
         word_starts,
         rtl,
         continues_line: false,
-        spelling_error: false, lang: None,
+        spelling_error: false, highlighted: false, lang: None,
     })
 }
 

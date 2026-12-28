@@ -162,6 +162,40 @@ impl El {
 }
 
 
+/// Whether any [`TextHighlight`](crate::text::TextHighlight) carries a non-empty semantic `mark`
+/// range for assistive technologies.
+#[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
+#[inline]
+#[doc(hidden)] pub fn has_marked_highlight(highlights: &[crate::text::TextHighlight]) -> bool {
+    highlights.iter().any(|h| h.mark && h.start < h.end)
+}
+
+/// Flattens overlapping marked [`TextHighlight`](crate::text::TextHighlight) intervals into sorted,
+/// disjoint, coalesced `(start, end)` UTF-8 byte ranges.
+#[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub fn flatten_mark_ranges(highlights: &[crate::text::TextHighlight]) -> Vec<(usize, usize)> {
+    let mut raw: Vec<(usize, usize)> = highlights
+        .iter()
+        .filter(|h| h.mark && h.start < h.end)
+        .map(|h| (h.start as usize, h.end as usize))
+        .collect();
+    if raw.len() <= 1 {
+        return raw;
+    }
+    rune_core::sort::small_sort_unstable_by(&mut raw, |a, b| a < b);
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (a, b) in raw {
+        if let Some(last) = out.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
 /// Where an element sits in its parent: where its parent's flow puts it, or where left-to-right
 /// layout does whatever the flow (`El::unmirrored`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

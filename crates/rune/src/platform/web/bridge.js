@@ -5351,14 +5351,17 @@ function runs(h, el, item) {
             }
         }
         const posCss = pos ? (posLs !== null ? `${posBefore}${posLs}${posAfter}` : posBefore) : '';
+        const mkTag = run.mk ? 'mark' : 'span';
+        const mkCss = run.mk ? 'background:transparent;color:transparent;' : '';
         const appendPlain = () => {
             if (pos) {
-                const span = document.createElement('span');
+                const span = document.createElement(mkTag);
                 span.textContent = run.t;
                 if (run.lg !== undefined) span.setAttribute('lang', run.lg);
-                span.style.cssText = `${posCss}color:transparent;`;
+                const tail = run.mk ? mkCss : 'color:transparent;';
+                span.style.cssText = `${posCss}${tail}`;
                 if (posLs !== null) {
-                    calRuns.push({ node: span, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}color:transparent;`, ls: posLs });
+                    calRuns.push({ node: span, text: run.t, fs: posFs, font: item.f, targetW: pos[2], before: posBefore, after: `${posAfter}${tail}`, ls: posLs });
                 }
                 target.append(span);
             } else if (run.tw > 0 || run.sw > 0) {
@@ -5374,30 +5377,31 @@ function runs(h, el, item) {
                     }
                 }
                 if (body || !trail) {
-                    const span = document.createElement('span');
+                    const span = document.createElement(mkTag);
                     span.textContent = body;
                     if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                     if (run.tw > 0) {
                         const ls = calibrateLetterSpacing(h, body, baseFs, item.f, run.tw);
-                        const before = 'display:inline;letter-spacing:';
+                        const before = `display:inline;${mkCss}letter-spacing:`;
                         const after = sw > 0 && !trail ? `px;padding-right:${sw}px;` : 'px;';
                         span.style.cssText = `${before}${ls}${after}`;
                         calRuns.push({ node: span, text: body, fs: baseFs, font: item.f, targetW: run.tw, before, after, ls });
                     } else {
-                        span.style.cssText = `display:inline;padding-right:${sw}px;`;
+                        span.style.cssText = `display:inline;${mkCss}padding-right:${sw}px;`;
                     }
                     target.append(span);
                 }
                 if (trail) {
-                    const pad = document.createElement('span');
+                    const pad = document.createElement(mkTag);
                     pad.textContent = trail;
-                    pad.style.cssText = `display:inline;padding-right:${sw}px;`;
+                    pad.style.cssText = `display:inline;${mkCss}padding-right:${sw}px;`;
                     target.append(pad);
                 }
-            } else if (run.lg !== undefined) {
-                const span = document.createElement('span');
+            } else if (run.mk || run.lg !== undefined) {
+                const span = document.createElement(mkTag);
                 span.textContent = run.t;
-                span.setAttribute('lang', run.lg);
+                if (run.lg !== undefined) span.setAttribute('lang', run.lg);
+                if (run.mk) span.style.cssText = mkCss;
                 target.append(span);
             } else {
                 target.append(document.createTextNode(run.t));
@@ -5408,7 +5412,14 @@ function runs(h, el, item) {
         if (!href && !hasAction) { appendPlain(); continue; }
         const a = document.createElement('a');
         if (h.preserveHostFocus && !h.page) a.tabIndex = -1;
-        a.textContent = run.t;
+        if (run.mk) {
+            const mk = document.createElement('mark');
+            mk.textContent = run.t;
+            mk.style.cssText = mkCss;
+            a.append(mk);
+        } else {
+            a.textContent = run.t;
+        }
         if (run.d) a.setAttribute('aria-description', run.d);
         if (run.lg !== undefined) a.setAttribute('lang', run.lg);
         const linkTail = `color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;

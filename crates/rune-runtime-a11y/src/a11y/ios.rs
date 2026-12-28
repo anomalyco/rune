@@ -490,6 +490,7 @@ impl IosAdapter {
         }
         Role::Label
         | Role::Code
+        | Role::Mark
         | Role::Note
         | Role::Paragraph
         | Role::Blockquote
@@ -707,6 +708,7 @@ const fn is_status_or_meter(role: Role) -> bool {
             | Role::Log
             | Role::Note
             | Role::Code
+            | Role::Mark
             | Role::Blockquote
     )
 }

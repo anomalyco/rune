@@ -66,6 +66,7 @@ pub(crate) fn aria_current_str(node: &NodeRef<'_>) -> Option<&'static str> {
 pub(crate) fn default_role_description(role: Role) -> Option<&'static str> {
     match role {
         Role::Feed => Some("feed"),
+        Role::Mark => Some("highlight"),
         _ => None,
     }
 }
@@ -150,6 +151,7 @@ pub(crate) fn ns_role(node: &NodeRef<'_>) -> *const AnyObject {
             Role::ListBox => NSAccessibilityListRole,
             Role::Log => NSAccessibilityGroupRole,
             Role::Main => NSAccessibilityGroupRole,
+            Role::Mark => NSAccessibilityGroupRole,
             Role::MenuBar => NSAccessibilityMenuBarRole,
             Role::MenuItemCheckBox => NSAccessibilityMenuItemRole,
             Role::MenuItemRadio => NSAccessibilityMenuItemRole,

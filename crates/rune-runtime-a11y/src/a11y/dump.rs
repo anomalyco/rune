@@ -292,6 +292,7 @@ impl<'t> Tree<'t> {
         if n.is_multiselectable() { states.push("multiselectable"); }
         if n.invalid().is_some() { states.push("invalid"); }
         if !secure && n.is_spelling_error() { states.push("spelling-error"); }
+        if !secure && n.is_highlighted() { states.push("highlighted"); }
         if n.is_modal() { states.push("modal"); }
         if n.is_busy() { states.push("busy"); }
         match n.toggled() {

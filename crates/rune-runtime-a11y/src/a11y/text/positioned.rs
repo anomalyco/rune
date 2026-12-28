@@ -302,7 +302,7 @@ fn build_word_starts(text: &str, chunks: &[PositionedA11yChunk]) -> WordStarts {
             word_starts: word_starts.chunk(idx).to_vec(),
             rtl: chunk.rtl,
             continues_line: chunk.continues_line,
-            spelling_error: false, lang: None,
+            spelling_error: false, highlighted: false, lang: None,
         });
     }
     Some(out)

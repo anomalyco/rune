@@ -18,7 +18,7 @@ pub enum Role {
     TimeInput, EmailInput, NumberInput, PasswordInput, PhoneNumberInput, UrlInput, Alert,
     AlertDialog, Application, Article, Banner, Blockquote, Canvas, Code, ColorWell, ComboBox, EditableComboBox,
     Complementary, Comment, ContentInfo, Definition, DescriptionList, Details, Dialog, Document,
-    Feed, Figure, Footer, Form, Grid, GridCell, Group, Header, Heading, ListBox, Log, Main,
+    Feed, Figure, Footer, Form, Grid, GridCell, Group, Header, Heading, ListBox, Log, Main, Mark,
     MenuBar, MenuItemCheckBox, MenuItemRadio, Meter, Navigation, Note, ProgressIndicator,
     RadioGroup, Region, RootWebArea, ScrollBar, ScrollView, Search, Section, SectionFooter,
     SectionHeader, Slider, SpinButton, Splitter, Status, SvgRoot, Tab, TabList, TabPanel, Term,

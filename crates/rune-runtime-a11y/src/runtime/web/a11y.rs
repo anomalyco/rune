@@ -364,6 +364,8 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
     /// Explicit per-span BCP 47 language override (`SpanStyle::lang`), when differing from the
     /// enclosing item's language.
     pub lang: Option<crate::text::Language>,
+    /// Whether this run is inside a semantic `mark` highlight (`TextHighlight::mark(true)`).
+    pub mark: bool,
     /// Shaped glyph advance in zoomed CSS pixels for an inline calibrated line run.
     pub shaped_width: Option<f32>,
     /// Remaining width in zoomed CSS pixels to the wrap boundary after a soft-wrapped inline line.
@@ -376,11 +378,11 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 impl A11yRun {
     #[doc(hidden)] pub fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, shaped_width: None, soft_wrap_slack: None, sep_before: false }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, mark: false, shaped_width: None, soft_wrap_slack: None, sep_before: false }
     }
 
     #[doc(hidden)] pub fn is_plain(&self) -> bool {
-        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none()
+        self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none() && !self.mark
             && self.shaped_width.is_none() && self.soft_wrap_slack.is_none() && !self.sep_before
     }
 }

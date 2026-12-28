@@ -312,6 +312,7 @@ fn consts0() {
     check_val!(Win32::System::Variant::VT_UI8);
     check_val!(Win32::System::Variant::VT_UNKNOWN);
     check_val!(Win32::System::Variant::VT_VECTOR);
+    check_val!(Win32::UI::Accessibility::AnnotationType_Highlighted);
     check_val!(Win32::UI::Accessibility::AnnotationType_SpellingError);
     check_val!(Win32::UI::Accessibility::Assertive);
     check_val!(Win32::UI::Accessibility::AutomationIdentifierType_Property);

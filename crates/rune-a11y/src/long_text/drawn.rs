@@ -249,6 +249,18 @@ pub fn spelling_run_at(drawn: &[DrawnLine<'_>], text_len: usize, at: usize) -> (
     )
 }
 
+/// Contiguous `(start, end, is_highlighted)` UTF-8 byte span containing byte offset `at` over
+/// sorted, non-overlapping `drawn` lines (as returned by [`drawn_state`]).
+pub fn highlight_run_at(drawn: &[DrawnLine<'_>], text_len: usize, at: usize) -> (usize, usize, bool) {
+    marked_run_at(
+        drawn,
+        text_len,
+        at,
+        |d| d.node.data().is_highlighted(),
+        |_, d| d.node.data().is_highlighted(),
+    )
+}
+
 /// Contiguous `(start, end)` UTF-8 byte span containing `at` with uniform formatting attributes
 /// per [`NodeRef::text_attributes_differ`] over sorted, non-overlapping `drawn` lines; bytes
 /// outside `drawn` inherit `default_node`.
@@ -359,17 +371,16 @@ pub(crate) fn move_page_range(
     if forward { moved } else { -moved }
 }
 
-/// Spelling state across byte range `a..b` over sorted, non-overlapping `drawn` lines:
-/// `Some(true)` = all misspelled, `Some(false)` = all clean, `None` = mixed.
-pub fn spelling_in_range(
+fn flag_in_range(
     drawn: &[DrawnLine<'_>],
     text_len: usize,
     a: usize,
     b: usize,
+    is_set: impl Fn(&DrawnLine<'_>) -> bool,
 ) -> Option<bool> {
     let (a, b) = (a.min(b).min(text_len), a.max(b).min(text_len));
     if a == b {
-        return Some(spelling_run_at(drawn, text_len, a).2);
+        return Some(marked_run_at(drawn, text_len, a, &is_set, |_, d| is_set(d)).2);
     }
     let idx = drawn.partition_point(|d| d.end <= a);
     let mut cursor = a;
@@ -377,7 +388,7 @@ pub fn spelling_in_range(
         if d.start >= b {
             break;
         }
-        if d.start >= d.end || !d.node.data().is_spelling_error() {
+        if d.start >= d.end || !is_set(d) {
             continue;
         }
         if d.start > cursor {
@@ -389,6 +400,18 @@ pub fn spelling_in_range(
         }
     }
     if cursor > a { None } else { Some(false) }
+}
+
+/// Spelling state across byte range `a..b` over sorted, non-overlapping `drawn` lines:
+/// `Some(true)` = all misspelled, `Some(false)` = all clean, `None` = mixed.
+pub fn spelling_in_range(drawn: &[DrawnLine<'_>], text_len: usize, a: usize, b: usize) -> Option<bool> {
+    flag_in_range(drawn, text_len, a, b, |d| d.node.data().is_spelling_error())
+}
+
+/// Highlight (`mark`) state across byte range `a..b` over sorted, non-overlapping `drawn` lines:
+/// `Some(true)` = all highlighted, `Some(false)` = all plain, `None` = mixed.
+pub fn highlight_in_range(drawn: &[DrawnLine<'_>], text_len: usize, a: usize, b: usize) -> Option<bool> {
+    flag_in_range(drawn, text_len, a, b, |d| d.node.data().is_highlighted())
 }
 
 /// Whether byte `at` sits at the end of a non-empty drawn visual line.

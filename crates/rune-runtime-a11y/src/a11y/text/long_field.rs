@@ -156,7 +156,10 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
     let secure = n.is_secure() || view.node_is_secure(i);
     let read_only = view.is_node_read_only(i);
     (secure, read_only).hash(&mut h);
-    if !secure && let Some(spec) = n.text_spec() { for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } } }
+    if !secure && let Some(spec) = n.text_spec() {
+        for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } }
+        if !spec.redacted { super::lang::hash_marked_highlights(&spec.cold.highlights, &mut h); }
+    }
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;
         let upstream = e.focused && e.anchor == e.focus && e.affinity == rune_core::Affinity::Upstream;
@@ -331,6 +334,32 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
             drawn = super::lang::split_lines_for_lang_ranges(None, drawn, &flat, MAX_DRAWN_RUNS, false);
         }
     }
+    if !drawn.is_empty()
+        && !n.is_secure()
+        && !view.node_is_secure(i)
+        && let Some(spec) = n.text_spec()
+        && !spec.redacted
+        && super::lang::has_marked_highlight(&spec.cold.highlights)
+    {
+        let flat = super::lang::flatten_mark_ranges(&spec.cold.highlights);
+        if let Some(el) = n.elided {
+            let drawn_len = drawn_text.len();
+            let mut mapped = Vec::with_capacity(flat.len());
+            for (da, db) in flat {
+                for (pa, pb) in el.visible_parts(da, db).into_iter().flatten() {
+                    if pb <= drawn_len
+                        && drawn_text.floor_char_boundary(pa) == pa
+                        && drawn_text.floor_char_boundary(pb) == pb
+                    {
+                        mapped.push((pa, pb));
+                    }
+                }
+            }
+            drawn = super::lang::split_lines_for_mark_ranges(None, drawn, &mapped, MAX_DRAWN_RUNS, false);
+        } else {
+            drawn = super::lang::split_lines_for_mark_ranges(None, drawn, &flat, MAX_DRAWN_RUNS, false);
+        }
+    }
     drawn.truncate(MAX_DRAWN_RUNS);
 
     let preedit_info = input.edit.preedit().map(|(p, cur)| {
@@ -383,6 +412,9 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
         }
         if l.spelling_error {
             line_node.set_is_spelling_error();
+        }
+        if l.highlighted {
+            line_node.set_is_highlighted();
         }
         if let Some(lang) = l.lang {
             line_node.set_language(lang.as_str());

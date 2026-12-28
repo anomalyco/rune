@@ -7,7 +7,8 @@ use crate::geometry::{Point, Rect};
 use crate::long_text::{
     Text as LongText, Unit, bounding_boxes as long_bounding_boxes,
     byte_at_point as long_byte_at_point, content_key as long_content_key,
-    drawn_state as long_drawn_state, long_text, spelling_run_at as long_spelling_run_at,
+    drawn_state as long_drawn_state, highlight_run_at as long_highlight_run_at, long_text,
+    spelling_run_at as long_spelling_run_at,
 };
 use crate::roles::{Action, ActionData, ActionRequest, TextEdit, TextPosition, TextSelection};
 use crate::text::{TextPosition as TreeTextPosition, TextRange};
@@ -20,12 +21,13 @@ use super::wire::{
 };
 use super::wrapper::NodeWrapper;
 
-const TEXT_ATTRIBUTE_NAMES: [&str; 2] = ["language", "invalid"];
+const TEXT_ATTRIBUTE_NAMES: [&str; 3] = ["language", "invalid", "mark"];
 
 fn text_attribute_by_name(node: &NodeRef<'_>, name: &str) -> Option<String> {
     match name {
         "language" => node.language().map(String::from),
         "invalid" => node.data().is_spelling_error().then(|| "spelling".into()),
+        "mark" => node.is_marked_text().then(|| "true".into()),
         _ => None,
     }
 }
@@ -220,6 +222,11 @@ impl PlatformNode {
                     if long_spelling_run_at(&state.lines, text.len(), at).2 {
                         return Ok("spelling".into());
                     }
+                } else if attribute_name == "mark" {
+                    let state = long_drawn_state(&node, text);
+                    if long_highlight_run_at(&state.lines, text.len(), at).2 {
+                        return Ok("true".into());
+                    }
                 }
                 return Ok(text_attribute_by_name(&node, attribute_name).unwrap_or_default());
             }
@@ -391,7 +398,9 @@ impl PlatformNode {
                 let key = long_content_key(&node);
                 let at = long_byte_at_offset(text, offset, key).ok_or(Error::IndexOutOfRange)?;
                 let state = long_drawn_state(&node, text);
-                let (span_a, span_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
+                let (sp_a, sp_b, is_err) = long_spelling_run_at(&state.lines, text.len(), at);
+                let (hl_a, hl_b, is_hl) = long_highlight_run_at(&state.lines, text.len(), at);
+                let (span_a, span_b) = (sp_a.max(hl_a), sp_b.min(hl_b));
                 let mut result = FxHashMap::default();
                 if include_defaults {
                     for name in TEXT_ATTRIBUTE_NAMES {
@@ -402,6 +411,9 @@ impl PlatformNode {
                 }
                 if is_err && (include_defaults || !node.data().is_spelling_error()) {
                     result.insert("invalid", "spelling".into());
+                }
+                if is_hl && (include_defaults || !node.data().is_highlighted()) {
+                    result.insert("mark", "true".into());
                 }
                 let (usv_start, usv_end) = long_usv_span(text, span_a, span_b, key);
                 return Ok((result, to_atspi_offset(usv_start)?, to_atspi_offset(usv_end)?));
@@ -420,6 +432,7 @@ impl PlatformNode {
             let end = pos.forward_to_format_end();
             let (mut run_start, mut run_end, cur) = (start.to_global_usv_index(), end.to_global_usv_index(), pos.to_global_usv_index());
             let want_spelling = pos.inner_node().data().is_spelling_error();
+            let want_highlighted = pos.inner_node().is_marked_text();
             let want_lang = pos.inner_node().language();
             let mut fmt_range = pos.to_degenerate_range();
             fmt_range.set_start(start);
@@ -427,7 +440,7 @@ impl PlatformNode {
             let (mut at, mut past_cur) = (run_start, false);
             fmt_range.traverse_text::<_, ()>(|run_node, slice| {
                 let next = at + slice.chars().count();
-                let matches = run_node.data().is_spelling_error() == want_spelling && run_node.language() == want_lang;
+                let matches = run_node.data().is_spelling_error() == want_spelling && run_node.is_marked_text() == want_highlighted && run_node.language() == want_lang;
                 if !past_cur {
                     if next <= cur {
                         if !matches { run_start = next; }

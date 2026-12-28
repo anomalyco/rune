@@ -542,6 +542,7 @@ node_flag_methods! {
     (DISABLED, is_disabled, set_disabled, clear_disabled),
     (CLIPS_CHILDREN, clips_children, set_clips_children, clear_clips_children),
     (SPELLING_ERROR, is_spelling_error, set_is_spelling_error, clear_is_spelling_error),
+    (HIGHLIGHTED, is_highlighted, set_is_highlighted, clear_is_highlighted),
     (MULTILINE, is_multiline, set_multiline, clear_multiline),
     (TEXT_RUNS_SUPPRESSED, is_text_runs_suppressed, set_text_runs_suppressed, clear_text_runs_suppressed),
 }

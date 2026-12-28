@@ -724,7 +724,7 @@ impl NodePrint {
                 (
                     hl.bg, hl.fg, hl.pad.to_bits(), &hl.key,
                     hl.ring.map(|(c, w)| (c, w.to_bits())),
-                    hl.caret_width.to_bits(), hl.caret_inset.to_bits(), hl.caret_upstream,
+                    hl.caret_width.to_bits(), hl.caret_inset.to_bits(), hl.caret_upstream, hl.mark,
                 ).hash(h);
             }), None),
             ("line fills", |t| key(|h| t.cold.line_fills.hash(h)), None),

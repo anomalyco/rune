@@ -192,6 +192,7 @@ fn canonical_aria_role(role: Role) -> Option<&'static str> {
         Role::Figure => "figure",
         Role::Application => "application",
         Role::Document => "document",
+        Role::Mark => "mark",
         Role::Note => "note",
         Role::Image => "img",
         Role::Splitter => "separator",

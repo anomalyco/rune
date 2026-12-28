@@ -51,6 +51,7 @@ pub type WindowInteractionState = i32;
 pub type WindowVisualState = i32;
 pub type WINEVENTPROC = Option<unsafe extern "system" fn(hwineventhook: HWINEVENTHOOK, event: u32, hwnd: crate::Win32::Foundation::HWND, idobject: i32, idchild: i32, ideventthread: u32, dwmseventtime: u32)>;
 
+pub const AnnotationType_Highlighted: UIA_ANNOTATIONTYPE = 60008i32;
 pub const AnnotationType_SpellingError: UIA_ANNOTATIONTYPE = 60001i32;
 pub const Assertive: LiveSetting = 2i32;
 pub const AutomationIdentifierType_Property: AutomationIdentifierType = 0i32;

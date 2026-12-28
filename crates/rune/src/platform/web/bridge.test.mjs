@@ -14203,6 +14203,30 @@ test('syncA11y applies item.lg (including empty reset) and wraps span_lang runs'
         bridge.destroy(h);
     }
 });
+test('syncA11y wraps marked runs in transparent <mark> elements', () => {
+    const { h } = setup({ page: true });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'text', p: '0/m', r: [0, 0, 200, 20], u: [
+                { t: 'Hi ' },
+                { t: 'world', mk: true },
+                { t: 'link', h: 'https://example.com', p: '0/m', i: 0, mk: true },
+            ] },
+        ]));
+        const m = h.a11yByPath.get('0/m');
+        assert.equal(m.children.length, 3);
+        assert.equal(m.children[0].tagName, '#TEXT');
+        assert.equal(m.children[1].tagName, 'MARK');
+        assert.equal(m.children[1].textContent, 'world');
+        assert.match(m.children[1].style.cssText, /background:transparent/);
+        assert.equal(m.children[2].tagName, 'A');
+        assert.equal(m.children[2].children.length, 1);
+        assert.equal(m.children[2].children[0].tagName, 'MARK');
+        assert.equal(m.children[2].children[0].textContent, 'link');
+    } finally {
+        bridge.destroy(h);
+    }
+});
 test('focused Rune fields receive native document/a11y/canvas paste, non-Latin KeyV and Shift+Insert stay un-prevented, and Shift+right-click arms app_field', () => {
     const makePaste = (target, text, html = '', files = [], items = []) => {
         let prevented = false;

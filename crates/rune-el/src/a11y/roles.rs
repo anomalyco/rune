@@ -564,6 +564,7 @@ const fn ak_meta(role: Role) -> AkRoleMeta {
         Role::TreeGrid => D.focus("treegrid"),
         Role::Document => D.focus("document"),
         Role::Region => D.focus("region"),
+        Role::Mark => D.focus("mark"),
         Role::Term => D.focus("term"),
         Role::Definition => D.focus("definition"),
         Role::Image => D.focus("img"),

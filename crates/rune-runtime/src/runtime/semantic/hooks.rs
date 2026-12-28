@@ -301,6 +301,7 @@ impl A11yModalMask {
     pub rtl: bool,
     pub continues_line: bool,
     pub spelling_error: bool,
+    pub highlighted: bool,
     pub lang: Option<crate::text::Language>,
 }
 

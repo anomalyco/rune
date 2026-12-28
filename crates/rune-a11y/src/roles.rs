@@ -81,6 +81,7 @@ pub enum Role {
     ListBox,
     Log,
     Main,
+    Mark,
     MenuBar,
     MenuItemCheckBox,
     MenuItemRadio,
