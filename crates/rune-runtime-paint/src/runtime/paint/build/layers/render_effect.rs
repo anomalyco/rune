@@ -2,6 +2,7 @@
 
 use crate::render::{Instance, LayerRenderEffectDraw, NO_CLIP};
 use crate::runtime::RuntimeCore;
+use crate::runtime::paint::caches::PaintSlotExt as _;
 use crate::runtime::paint::intersect;
 
 impl PaintBuildLayersRenderEffectCoreExt for RuntimeCore {
