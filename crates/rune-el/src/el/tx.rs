@@ -336,6 +336,7 @@ impl Tx {
             && cold.scroll_shifts.is_empty()
             && cold.scroll_stops.is_empty()
             && cold.scroll_releases.is_empty()
+            && cold.scroll_holds.is_empty()
             && cold.keep_on_screen.is_empty()
             && cold.text_flights.is_empty()
             && cold.launches.is_empty()

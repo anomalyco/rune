@@ -197,6 +197,8 @@ tx_cold_fields! {
             scroll_stops: Vec<String>,
             /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).
             scroll_releases: Vec<String>,
+            /// Ordered `Tx::hold_key_at` (`Some((key, at))`) and `Tx::release_hold` (`None`) requests.
+            scroll_holds: Vec<(String, Option<(String, f64)>)>,
             /// Elements to hold where they show across this commit (`Tx::keep_on_screen`).
             keep_on_screen: Vec<String>,
             /// `Tx::fly_text`: (source, destination).
@@ -516,11 +518,12 @@ impl TxCold {
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
             || !self.scroll_shifts.is_empty()
+            || self.scroll_holds.iter().any(|(_, op)| op.is_some())
     }
 
-    /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.
+    /// Whether a stop, a stick-bottom release, a hold, a reveal or a destination waits for `finish_scroll_requests`.
     #[doc(hidden)] pub fn scrolls(&self) -> bool {
-        self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
+        self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty() || !self.scroll_holds.is_empty()
     }
 
     /// Whether any queued scroll request may affect `scroll_path` (fail-closed).
@@ -561,6 +564,7 @@ impl TxCold {
             || self.scroll_shifts.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
             || self.scroll_stops.iter().any(|k| scroll_selector_targets(scroll_path, k))
             || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
+            || self.scroll_holds.iter().any(|(k, _)| scroll_selector_targets(scroll_path, k))
     }
 
     /// Whether any non-reveal scroll request is queued (failing closed across selector targets).
@@ -572,6 +576,7 @@ impl TxCold {
             || !self.scroll_shifts.is_empty()
             || !self.scroll_stops.is_empty()
             || !self.scroll_releases.is_empty()
+            || !self.scroll_holds.is_empty()
     }
 
     /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves

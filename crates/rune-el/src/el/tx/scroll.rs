@@ -452,6 +452,34 @@ impl Tx {
     #[inline] pub fn scroll_key_center_at(&mut self, key: impl Into<String>, center_y: f32) {
         self.push_scroll_anchored(key.into(), f64::from(center_y), crate::runtime::ScrollKeyAnchor::CenterSnapped);
     }
+    /// Move the vertical scroll viewport keyed `viewport` (or the nearest one containing it) so
+    /// the element, virtual row, or [`crate::TextHighlight`] keyed `key` inside it sits with its
+    /// top `at` points below the viewport's top (clamped to the content's ends), and keep holding
+    /// it there across subsequent commits, virtual-row mounts and measurements, prepends, row
+    /// height changes, and viewport resizes.
+    ///
+    /// Detaches `stick_bottom` while active (including when clamped at the bottom or before the
+    /// content overflows) and also holds at the top of the content. If `key` is not in the
+    /// viewport yet (for example while a page is still loading), the hold waits and lands once it
+    /// appears. `"row/mark"` targets an element or highlight inside `row`, including an unmounted
+    /// virtual row.
+    ///
+    /// The hold ends on the first vertical user scroll gesture (wheel, trackpad, touch, or
+    /// scrollbar drag), key scroll, another vertical programmatic scroll on that viewport,
+    /// [`Tx::release_hold`], or when the viewport unmounts; sibling viewports are unaffected.
+    /// Observe whether a hold is active via [`crate::ScrollPos::held`] (from
+    /// [`El::on_scroll_offset`], [`El::on_scroll_offset_state`], or [`Tx::read_scroll_offset`]).
+    /// Missing viewports, empty keys, and non-finite `at` values are quiet no-ops.
+    #[inline] pub fn hold_key_at(&mut self, viewport: impl Into<String>, key: impl Into<String>, at: f32) {
+        self.push_scroll_hold(viewport.into(), Some((key.into(), f64::from(at))));
+    }
+    /// Release any active [`Tx::hold_key_at`] anchor on the vertical scroll viewport keyed
+    /// `viewport` (or the nearest one containing it) without changing its current scroll offset.
+    /// A `stick_bottom` viewport stays detached where it stands until scrolled back to its end.
+    /// Missing viewports and viewports without an active hold are quiet no-ops.
+    #[inline] pub fn release_hold(&mut self, viewport: impl Into<String>) {
+        self.push_scroll_hold(viewport.into(), None);
+    }
     /// Stop any running glide, momentum or wheel ease on both axes of the scroll viewport keyed
     /// `key` (or the nearest one containing it), holding it at its current offset, and drop any
     /// pending reveal ([`Tx::scroll_into_view`] or [`Tx::scroll_center`]) targeting it. A
@@ -715,5 +743,8 @@ impl Tx {
         self.cold_mut().scroll_flings.push((key, velocity, options));
     }
     #[inline(never)] fn push_scroll_release(&mut self, key: String) { self.cold_mut().scroll_releases.push(key); }
+    #[inline(never)] fn push_scroll_hold(&mut self, viewport: String, op: Option<(String, f64)>) {
+        self.cold_mut().scroll_holds.push((viewport, op));
+    }
     #[inline(never)] fn push_keep_on_screen(&mut self, key: String) { self.cold_mut().keep_on_screen.push(key); }
 }

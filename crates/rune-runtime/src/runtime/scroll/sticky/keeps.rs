@@ -321,6 +321,9 @@ impl RuntimeCore {
     /// the commit, clamped to the content, re-pinning a `stick_bottom` end, and remounting any
     /// virtual rows the jump brings into view.
     #[doc(hidden)] pub fn apply_keeps(&mut self, app: &mut dyn AppDriver) {
+        if !self.scroll.requests.holds.is_empty() {
+            self.apply_scroll_holds(app);
+        }
         if !self.scroll.requests.has_keeps() { return; }
         let mut keeps = self.scroll.requests.take_keeps();
         for pass in 0..4 {
@@ -404,9 +407,12 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn follow_keeps_cold(&mut self) -> bool {
+        let mut moved = self.follow_scroll_holds();
+        if !self.scroll.requests.has_keeps() && self.scroll.requests.reveals.is_empty() {
+            return moved;
+        }
         self.end_takes_over();
         let deadband = keep_deadband_pt(self.env.scale);
-        let mut moved = false;
         for k in self.scroll.requests.keeps() {
             let Some(i) = self.live_index(&k.path) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.node(s).path == k.viewport) else { continue };
@@ -608,7 +614,7 @@ impl RuntimeCore {
     /// Colour, hover or decorative motion must not extend the anchor's lifetime.
     #[inline]
     #[doc(hidden)] pub fn finish_keeps(&mut self) {
-        if self.scroll.requests.is_empty() {
+        if !self.scroll.requests.has_keeps() && self.scroll.requests.reveals.is_empty() {
             return;
         }
         self.finish_keeps_cold();
