@@ -95,8 +95,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 pub use types::{
-    DEFAULT_SKIP_INTERVAL_SECS, MediaAction, MediaArtwork, MediaCommand, MediaPlayback,
-    MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying,
+    DEFAULT_SKIP_INTERVAL_SECS, MediaAction, MediaArtwork, MediaCommand, MediaCustomAction,
+    MediaPlayback, MediaPlaybackState, MediaRepeatMode, MediaSessionConfig, MediaSessionError,
+    NowPlaying,
 };
 #[cfg(any(target_os = "linux", test))]
 use types::{resolve_play_pause, same_track, sanitize_mpris_name};
@@ -105,6 +106,9 @@ use types::{ActionSet, SkipIntervals, sanitize_non_neg, sanitize_positive};
 /// Maximum number of queued remote commands retained before dropping the oldest entry.
 const MAX_QUEUED_COMMANDS: usize = 64;
 
+/// Maximum number of custom actions retained by [`MediaSession::set_custom_actions`].
+const MAX_CUSTOM_ACTIONS: usize = 16;
+
 /// Maximum encoded artwork byte length passed to native image decoders (16 MiB).
 #[allow(dead_code)]
 const MAX_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
@@ -112,6 +116,7 @@ const MAX_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 struct SinkInner {
     actions: ActionSet,
+    custom_ids: Vec<u32>,
     queue: VecDeque<MediaCommand>,
     waker: Option<Waker>,
 }
@@ -144,15 +149,16 @@ impl CommandSink {
         };
         let waker = {
             let mut g = lock(&self.inner);
-            let command = if g.actions.contains(command.action()) {
-                command
-            } else if toggle_fallback
-                && matches!(command, MediaCommand::Play | MediaCommand::Pause)
-                && g.actions.contains(MediaAction::TogglePlayPause)
-            {
-                MediaCommand::TogglePlayPause
-            } else {
-                return;
+            let command = match command {
+                MediaCommand::Custom(id) if g.custom_ids.contains(&id) => command,
+                MediaCommand::Custom(_) => return,
+                _ if g.actions.contains(command.action()) => command,
+                MediaCommand::Play | MediaCommand::Pause
+                    if toggle_fallback && g.actions.contains(MediaAction::TogglePlayPause) =>
+                {
+                    MediaCommand::TogglePlayPause
+                }
+                _ => return,
             };
             if g.queue.len() >= MAX_QUEUED_COMMANDS {
                 g.queue.pop_front();
@@ -168,6 +174,11 @@ impl CommandSink {
     fn set_actions(&self, actions: ActionSet) {
         let mut g = lock(&self.inner);
         g.actions = actions;
+    }
+
+    fn set_custom_ids(&self, ids: Vec<u32>) {
+        let mut g = lock(&self.inner);
+        g.custom_ids = ids;
     }
 
     #[allow(dead_code)]
@@ -199,6 +210,8 @@ trait SessionBackend: Send + Sync {
     fn set_actions(&self, actions: ActionSet, intervals: SkipIntervals);
     fn set_now_playing(&self, metadata: Option<&NowPlaying>);
     fn set_playback(&self, playback: MediaPlayback);
+    fn set_repeat_mode(&self, _mode: MediaRepeatMode) {}
+    fn set_custom_actions(&self, _actions: &[MediaCustomAction]) {}
 }
 
 #[derive(Default)]
@@ -207,6 +220,8 @@ struct SessionState {
     intervals: SkipIntervals,
     now_playing: Option<NowPlaying>,
     playback: MediaPlayback,
+    repeat_mode: MediaRepeatMode,
+    custom_actions: Vec<MediaCustomAction>,
 }
 
 struct Shared {
@@ -231,6 +246,8 @@ impl fmt::Debug for MediaSession {
         f.debug_struct("MediaSession")
             .field("actions", &s.actions.to_vec())
             .field("playback", &s.playback)
+            .field("repeat_mode", &s.repeat_mode)
+            .field("custom_actions", &s.custom_actions.len())
             .field("has_now_playing", &s.now_playing.is_some())
             .finish_non_exhaustive()
     }
@@ -325,6 +342,54 @@ impl MediaSession {
         self.shared.backend.set_playback(playback);
     }
 
+    /// Updates the repeat (loop) mode shown by the operating system.
+    ///
+    /// Published on Windows (SMTC `AutoRepeatMode`), Linux (MPRIS2 `LoopStatus`), and macOS/iOS
+    /// (`MPChangeRepeatModeCommand.currentRepeatType`). Enable [`MediaAction::Repeat`] via
+    /// [`set_actions`](Self::set_actions) to advertise the control and receive
+    /// [`MediaCommand::SetRepeatMode`].
+    pub fn set_repeat_mode(&self, mode: MediaRepeatMode) {
+        {
+            let mut s = lock(&self.shared.state);
+            if s.repeat_mode == mode {
+                return;
+            }
+            s.repeat_mode = mode;
+        }
+        self.shared.backend.set_repeat_mode(mode);
+    }
+
+    /// Replaces the app-defined custom action buttons displayed in the system media panel.
+    ///
+    /// Currently rendered on Android via `PlaybackState.CustomAction` (API 21+); ignored on other
+    /// platforms. Entries with an empty label or missing icon are skipped, duplicate IDs keep the
+    /// first entry, and at most 16 actions are retained. Pressing a registered button delivers
+    /// [`MediaCommand::Custom`] without needing [`MediaAction::Custom`] in
+    /// [`set_actions`](Self::set_actions).
+    pub fn set_custom_actions(&self, actions: &[MediaCustomAction]) {
+        let mut sanitized = Vec::with_capacity(actions.len().min(MAX_CUSTOM_ACTIONS));
+        for action in actions {
+            if sanitized.len() >= MAX_CUSTOM_ACTIONS {
+                break;
+            }
+            if !action.is_valid()
+                || sanitized.iter().any(|existing: &MediaCustomAction| existing.id == action.id)
+            {
+                continue;
+            }
+            sanitized.push(action.clone());
+        }
+        {
+            let mut s = lock(&self.shared.state);
+            if s.custom_actions == sanitized {
+                return;
+            }
+            s.custom_actions.clone_from(&sanitized);
+        }
+        self.shared.sink.set_custom_ids(sanitized.iter().map(|a| a.id).collect());
+        self.shared.backend.set_custom_actions(&sanitized);
+    }
+
     /// Syncs playback state, position, buffering stall, and rate from `player`.
     ///
     /// If Now Playing metadata is already set without a duration and `player.duration()` is now
@@ -378,5 +443,15 @@ impl MediaSession {
     /// Returns the last published playback state and position anchor.
     pub fn playback(&self) -> MediaPlayback {
         lock(&self.shared.state).playback
+    }
+
+    /// Returns the last published repeat (loop) mode.
+    pub fn repeat_mode(&self) -> MediaRepeatMode {
+        lock(&self.shared.state).repeat_mode
+    }
+
+    /// Returns the currently registered custom actions.
+    pub fn custom_actions(&self) -> Vec<MediaCustomAction> {
+        lock(&self.shared.state).custom_actions.clone()
     }
 }

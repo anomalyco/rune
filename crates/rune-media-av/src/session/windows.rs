@@ -8,11 +8,12 @@ mod vtbl;
 
 use self::artwork::{DisplaySnapshot, create_thumbnail};
 use self::vtbl::{
-    BUTTON_FAST_FORWARD, BUTTON_NEXT, BUTTON_PAUSE, BUTTON_PLAY, BUTTON_PREVIOUS, BUTTON_REWIND,
-    BUTTON_STOP, EventRegistrationToken, IID_BUTTON_PRESSED_HANDLER, IID_POSITION_CHANGE_HANDLER,
-    IMusicDisplayProperties, IMusicDisplayProperties2,
-    IPlaybackPositionChangeRequestedEventArgsVtbl, IRandomAccessStreamReference,
-    ISystemMediaTransportControls, ISystemMediaTransportControls2,
+    AUTO_REPEAT_LIST, AUTO_REPEAT_NONE, AUTO_REPEAT_TRACK, BUTTON_FAST_FORWARD, BUTTON_NEXT,
+    BUTTON_PAUSE, BUTTON_PLAY, BUTTON_PREVIOUS, BUTTON_REWIND, BUTTON_STOP, EventRegistrationToken,
+    IAutoRepeatModeChangeRequestedEventArgsVtbl, IID_AUTO_REPEAT_CHANGE_HANDLER,
+    IID_BUTTON_PRESSED_HANDLER, IID_POSITION_CHANGE_HANDLER, IMusicDisplayProperties,
+    IMusicDisplayProperties2, IPlaybackPositionChangeRequestedEventArgsVtbl,
+    IRandomAccessStreamReference, ISystemMediaTransportControls, ISystemMediaTransportControls2,
     ISystemMediaTransportControlsButtonPressedEventArgsVtbl,
     ISystemMediaTransportControlsDisplayUpdater, ISystemMediaTransportControlsInterop,
     ISystemMediaTransportControlsTimelineProperties, PLAYBACK_STATUS_PAUSED,
@@ -20,7 +21,8 @@ use self::vtbl::{
 };
 use super::{
     ActionSet, CommandSink, MediaAction, MediaCommand, MediaPlayback, MediaPlaybackState,
-    MediaSessionConfig, MediaSessionError, NowPlaying, SessionBackend, SkipIntervals,
+    MediaRepeatMode, MediaSessionConfig, MediaSessionError, NowPlaying, SessionBackend,
+    SkipIntervals,
 };
 use crate::lock::lock;
 use core::ffi::c_void;
@@ -48,6 +50,7 @@ enum WorkerMsg {
     Actions(ActionSet),
     Metadata(Option<NowPlaying>),
     Playback(MediaPlayback),
+    RepeatMode(MediaRepeatMode),
 }
 
 struct WindowsBackend {
@@ -102,6 +105,7 @@ pub(super) fn open(
                     WorkerMsg::Actions(actions) => smtc.apply_actions(actions),
                     WorkerMsg::Metadata(meta) => smtc.apply_metadata(meta.as_ref()),
                     WorkerMsg::Playback(playback) => smtc.apply_playback(playback),
+                    WorkerMsg::RepeatMode(mode) => smtc.apply_repeat_mode(mode),
                 }
             }
             // `smtc` drops before `_ro` so all COM references release prior to `RoUninitialize`.
@@ -145,6 +149,10 @@ impl SessionBackend for WindowsBackend {
     fn set_playback(&self, playback: MediaPlayback) {
         self.send(WorkerMsg::Playback(playback));
     }
+
+    fn set_repeat_mode(&self, mode: MediaRepeatMode) {
+        self.send(WorkerMsg::RepeatMode(mode));
+    }
 }
 
 impl Drop for WindowsBackend {
@@ -159,12 +167,15 @@ impl Drop for WindowsBackend {
 struct SmtcState {
     controls: ComPtr<ISystemMediaTransportControls>,
     controls2: Option<ComPtr<ISystemMediaTransportControls2>>,
+    sink: CommandSink,
     button_token: Option<EventRegistrationToken>,
     position_token: Option<EventRegistrationToken>,
+    repeat_token: Option<EventRegistrationToken>,
     duration: Option<f64>,
     display: Option<DisplaySnapshot>,
     thumbnail: Option<ComPtr<IRandomAccessStreamReference>>,
     playback: MediaPlayback,
+    repeat_mode: MediaRepeatMode,
     actions: ActionSet,
 }
 
@@ -282,12 +293,15 @@ impl SmtcState {
         let mut state = Self {
             controls,
             controls2,
+            sink,
             button_token,
             position_token,
+            repeat_token: None,
             duration: None,
             display: None,
             thumbnail: None,
             playback: MediaPlayback::stopped(),
+            repeat_mode: MediaRepeatMode::Off,
             actions: ActionSet::default(),
         };
         state.apply_actions(ActionSet::default());
@@ -321,7 +335,70 @@ impl SmtcState {
                 u8::from(actions.contains(MediaAction::SkipBackward)),
             );
         }
+        self.sync_repeat_handler(actions.contains(MediaAction::Repeat));
         self.update_timeline();
+    }
+
+    fn sync_repeat_handler(&mut self, enabled: bool) {
+        let Some(c2) = &self.controls2 else {
+            return;
+        };
+        if !enabled {
+            if let Some(tok) = self.repeat_token.take() {
+                // SAFETY: `tok` was returned by `add_AutoRepeatModeChangeRequested` on `c2`.
+                unsafe {
+                    let _res =
+                        (c2.vtbl().remove_AutoRepeatModeChangeRequested)(c2.as_raw(), tok);
+                }
+            }
+            return;
+        }
+        if self.repeat_token.is_some() {
+            return;
+        }
+        let repeat_sink = self.sink.clone();
+        let on_repeat = move |_sender: *mut c_void, args: *mut c_void| -> ComResult<()> {
+            if args.is_null() {
+                return Ok(());
+            }
+            let mut raw = -1i32;
+            // SAFETY: `args` is a live `IAutoRepeatModeChangeRequestedEventArgs*` supplied by
+            // WinRT for the duration of `Invoke`.
+            let hr = unsafe {
+                let vtbl = *args.cast::<*const IAutoRepeatModeChangeRequestedEventArgsVtbl>();
+                ((*vtbl).get_RequestedAutoRepeatMode)(args, &mut raw)
+            };
+            hr.ok()?;
+            if let Some(mode) = repeat_mode_from_smtc(raw) {
+                repeat_sink.push(MediaCommand::SetRepeatMode(mode));
+            }
+            Ok(())
+        };
+        // SAFETY: `IID_AUTO_REPEAT_CHANGE_HANDLER` is the exact parameterized IID for
+        // `TypedEventHandler<SystemMediaTransportControls, AutoRepeatModeChangeRequestedEventArgs>`.
+        let handler =
+            unsafe { TypedEventHandlerCom::create(IID_AUTO_REPEAT_CHANGE_HANDLER, on_repeat) };
+        let mut tok = EventRegistrationToken::default();
+        // SAFETY: `c2` and `handler` are live COM interfaces matching
+        // `add_AutoRepeatModeChangeRequested` and `put_AutoRepeatMode`.
+        self.repeat_token = unsafe {
+            let _res =
+                (c2.vtbl().put_AutoRepeatMode)(c2.as_raw(), auto_repeat_mode(self.repeat_mode));
+            (c2.vtbl().add_AutoRepeatModeChangeRequested)(c2.as_raw(), handler.as_raw(), &mut tok)
+        }
+        .ok()
+        .ok()
+        .map(|()| tok);
+    }
+
+    fn apply_repeat_mode(&mut self, mode: MediaRepeatMode) {
+        self.repeat_mode = mode;
+        if let Some(c2) = &self.controls2 {
+            // SAFETY: `c2` is a live `ISystemMediaTransportControls2*`.
+            unsafe {
+                let _res = (c2.vtbl().put_AutoRepeatMode)(c2.as_raw(), auto_repeat_mode(mode));
+            }
+        }
     }
 
     fn apply_metadata(&mut self, metadata: Option<&NowPlaying>) {
@@ -461,6 +538,9 @@ impl Drop for SmtcState {
             if let (Some(c2), Some(tok)) = (&self.controls2, self.position_token.take()) {
                 let _res = (c2.vtbl().remove_PlaybackPositionChangeRequested)(c2.as_raw(), tok);
             }
+            if let (Some(c2), Some(tok)) = (&self.controls2, self.repeat_token.take()) {
+                let _res = (c2.vtbl().remove_AutoRepeatModeChangeRequested)(c2.as_raw(), tok);
+            }
             let _res = (self.controls.vtbl().put_PlaybackStatus)(
                 self.controls.as_raw(),
                 PLAYBACK_STATUS_STOPPED,
@@ -490,6 +570,23 @@ pub(super) const fn playback_status(state: MediaPlaybackState) -> i32 {
         MediaPlaybackState::Playing | MediaPlaybackState::Buffering => PLAYBACK_STATUS_PLAYING,
         MediaPlaybackState::Paused => PLAYBACK_STATUS_PAUSED,
         MediaPlaybackState::Stopped => PLAYBACK_STATUS_STOPPED,
+    }
+}
+
+pub(super) const fn auto_repeat_mode(mode: MediaRepeatMode) -> i32 {
+    match mode {
+        MediaRepeatMode::Off => AUTO_REPEAT_NONE,
+        MediaRepeatMode::One => AUTO_REPEAT_TRACK,
+        MediaRepeatMode::All => AUTO_REPEAT_LIST,
+    }
+}
+
+pub(super) const fn repeat_mode_from_smtc(raw: i32) -> Option<MediaRepeatMode> {
+    match raw {
+        AUTO_REPEAT_NONE => Some(MediaRepeatMode::Off),
+        AUTO_REPEAT_TRACK => Some(MediaRepeatMode::One),
+        AUTO_REPEAT_LIST => Some(MediaRepeatMode::All),
+        _ => None,
     }
 }
 

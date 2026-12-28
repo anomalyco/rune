@@ -35,6 +35,11 @@ pub(super) const PLAYBACK_STATUS_PAUSED: i32 = 4;
 /// `Windows.Media.MediaPlaybackType::Music`.
 pub(super) const PLAYBACK_TYPE_MUSIC: i32 = 1;
 
+/// `Windows.Media.MediaPlaybackAutoRepeatMode`.
+pub(super) const AUTO_REPEAT_NONE: i32 = 0;
+pub(super) const AUTO_REPEAT_TRACK: i32 = 1;
+pub(super) const AUTO_REPEAT_LIST: i32 = 2;
+
 /// `Windows.Media.SystemMediaTransportControlsButton`.
 pub(super) const BUTTON_PLAY: i32 = 0;
 pub(super) const BUTTON_PAUSE: i32 = 1;
@@ -51,6 +56,10 @@ pub(super) const IID_BUTTON_PRESSED_HANDLER: Guid =
 /// `ITypedEventHandler<SystemMediaTransportControls, PlaybackPositionChangeRequestedEventArgs>`.
 pub(super) const IID_POSITION_CHANGE_HANDLER: Guid =
     Guid::from_u128(0x44e34f15_bdc0_50a7_ace4_39e91fb753f1);
+
+/// `ITypedEventHandler<SystemMediaTransportControls, AutoRepeatModeChangeRequestedEventArgs>`.
+pub(super) const IID_AUTO_REPEAT_CHANGE_HANDLER: Guid =
+    Guid::from_u128(0xa6214bde_02d5_55b3_ab0d_c6031be70da1);
 
 #[repr(C)]
 pub(super) struct ISystemMediaTransportControlsInteropVtbl {
@@ -110,7 +119,9 @@ unsafe impl ComInterface for ISystemMediaTransportControls {
 #[repr(C)]
 pub(super) struct ISystemMediaTransportControls2Vtbl {
     pub base: IInspectableVtbl,
-    pub _repeat_and_shuffle: [RawFn; 4],
+    pub _get_auto_repeat_mode: RawFn,
+    pub put_AutoRepeatMode: unsafe extern "system" fn(*mut c_void, i32) -> HResult,
+    pub _shuffle: [RawFn; 2],
     pub _get_playback_rate: RawFn,
     pub put_PlaybackRate: unsafe extern "system" fn(*mut c_void, f64) -> HResult,
     pub UpdateTimelineProperties: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
@@ -121,7 +132,14 @@ pub(super) struct ISystemMediaTransportControls2Vtbl {
     ) -> HResult,
     pub remove_PlaybackPositionChangeRequested:
         unsafe extern "system" fn(*mut c_void, EventRegistrationToken) -> HResult,
-    pub _rest: [RawFn; 6],
+    pub _rate_and_shuffle_events: [RawFn; 4],
+    pub add_AutoRepeatModeChangeRequested: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut EventRegistrationToken,
+    ) -> HResult,
+    pub remove_AutoRepeatModeChangeRequested:
+        unsafe extern "system" fn(*mut c_void, EventRegistrationToken) -> HResult,
 }
 pub(super) struct ISystemMediaTransportControls2;
 // SAFETY: Matches `ISystemMediaTransportControls2` (21 slots) in `windows.media.h`.
@@ -193,6 +211,12 @@ pub(super) struct IPlaybackPositionChangeRequestedEventArgsVtbl {
     pub base: IInspectableVtbl,
     pub get_RequestedPlaybackPosition:
         unsafe extern "system" fn(*mut c_void, *mut TimeSpan) -> HResult,
+}
+
+#[repr(C)]
+pub(super) struct IAutoRepeatModeChangeRequestedEventArgsVtbl {
+    pub base: IInspectableVtbl,
+    pub get_RequestedAutoRepeatMode: unsafe extern "system" fn(*mut c_void, *mut i32) -> HResult,
 }
 
 #[repr(C)]
@@ -281,12 +305,22 @@ const _: () = {
     assert!(offset_of!(ISystemMediaTransportControlsVtbl, add_ButtonPressed) == 32 * P);
     assert!(offset_of!(ISystemMediaTransportControlsVtbl, remove_ButtonPressed) == 33 * P);
     assert!(size_of::<ISystemMediaTransportControls2Vtbl>() == 21 * P);
+    assert!(offset_of!(ISystemMediaTransportControls2Vtbl, put_AutoRepeatMode) == 7 * P);
     assert!(offset_of!(ISystemMediaTransportControls2Vtbl, put_PlaybackRate) == 11 * P);
     assert!(offset_of!(ISystemMediaTransportControls2Vtbl, UpdateTimelineProperties) == 12 * P);
     assert!(
         offset_of!(ISystemMediaTransportControls2Vtbl, add_PlaybackPositionChangeRequested)
             == 13 * P
     );
+    assert!(
+        offset_of!(ISystemMediaTransportControls2Vtbl, add_AutoRepeatModeChangeRequested)
+            == 19 * P
+    );
+    assert!(
+        offset_of!(ISystemMediaTransportControls2Vtbl, remove_AutoRepeatModeChangeRequested)
+            == 20 * P
+    );
+    assert!(size_of::<IAutoRepeatModeChangeRequestedEventArgsVtbl>() == 7 * P);
     assert!(size_of::<ISystemMediaTransportControlsDisplayUpdaterVtbl>() == 18 * P);
     assert!(offset_of!(ISystemMediaTransportControlsDisplayUpdaterVtbl, put_Thumbnail) == 11 * P);
     assert!(
