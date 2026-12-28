@@ -114,8 +114,16 @@ pub(super) fn classify(
             if tree.drawn_gen == drawn_gen {
                 return FastOutcome::Unchanged;
             }
-            if !flush_bounds && tree.drawn_gen != 0 && check_live_geom_clean() {
-                return FastOutcome::UpdateDrawnGen(drawn_gen);
+            if !flush_bounds && check_live_geom_clean() {
+                // `live_geom_watch` only covers `Live<T>` bindings, not spring/track motion.
+                // Mark `tree.drawn_gen` stale (0) while spatial motion runs so a slide landing
+                // before `animating` clears is not skipped by `UpdateStampOnly`.
+                if !stamp.animating && tree.drawn_gen != 0 {
+                    return FastOutcome::UpdateDrawnGen(drawn_gen);
+                }
+                if stamp.animating && (defer_mode || view.spatial_non_streaming_motion_active()) {
+                    return if tree.drawn_gen == 0 { FastOutcome::Unchanged } else { FastOutcome::UpdateDrawnGen(0) };
+                }
             }
         } else if tree
             .stamp
@@ -135,8 +143,14 @@ pub(super) fn classify(
     };
 
     let live_geom_clean = check_live_geom_clean();
+    let non_scroll_spatial = stamp.animating && {
+        use crate::runtime::AnimSource as A;
+        const MASK: u16 = A::TRACKS | A::GROWTH | A::SCALE_SETTLE | A::TEXT_FLIGHT;
+        (view.anim_sources() & MASK) != 0
+    };
     if tree.drawn_gen != 0
         && live_geom_clean
+        && !non_scroll_spatial
         && (Stamp {
             scrolls: stamp.scrolls,
             text_fills: stamp.text_fills,

@@ -497,3 +497,238 @@ fn text_out_trim_does_not_flush_line_cache() {
     tree.rest();
     assert_eq!(tree.build_scratch.capacities()[5], 0);
 }
+
+#[test]
+fn per_frame_sync_commits_final_bounds_when_slide_lands_before_animating_clears() {
+    use crate::Spring;
+    use crate::runtime::AnimSource;
+
+    struct FoldApp {
+        h: f32,
+        bottom: f32,
+        dim: bool,
+    }
+    fn view(s: &FoldApp, _: &mut Cx<FoldApp>) -> El {
+        let mut tabs = row()
+            .key("tabs")
+            .absolute(0.0, s.h - 56.0 - s.bottom)
+            .w_full()
+            .h(56.0 + s.bottom);
+        for i in 0..5 {
+            tabs = tabs.child(
+                el().key(format!("tab-{i}"))
+                    .role("tab")
+                    .label(format!("Tab {i}"))
+                    .size(64.0, 56.0),
+            );
+        }
+        el().key("root")
+            .size(360.0, s.h)
+            .child(
+                el().key("header")
+                    .role("heading")
+                    .label("Header")
+                    .size(360.0, 44.0)
+                    .opacity(if s.dim { 0.5 } else { 1.0 }),
+            )
+            .child(tabs)
+    }
+
+    // Start unfolded in portrait and activate the canonical tree via `sync_in_place`
+    // (the `BoundsMode::Emit` path used on every Android and iOS frame).
+    let mut rt = Runtime::new(
+        FoldApp { h: 700.0, bottom: 0.0, dim: false },
+        view,
+        (400.0, 700.0),
+        Env::new(true, 2.5),
+    );
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "Fold");
+    let mut rec = RecordingCommitTarget::new();
+    assert!(link.sync_in_place(rt.core_mut(), &mut rec));
+
+    // Fold to a taller cover display with a scale change and animate the tab bar downward.
+    rt.set_viewport((360.0, 800.0), 2.75);
+    rt.update(|s, tx| {
+        s.h = 800.0;
+        tx.animated();
+        tx.motion(Spring::new(0.2, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().animating, "fold slide must animate");
+    let _ = link.sync_in_place(rt.core_mut(), &mut rec);
+
+    // Advance a couple of frames, then land a mid-slide commit (e.g. safe-area inset update)
+    // alongside a slower non-geometry opacity transition so `animating` outlives the slide.
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+        let _ = link.sync_in_place(rt.core_mut(), &mut rec);
+    }
+    rt.update(|s, tx| {
+        s.bottom = 16.0;
+        s.dim = true;
+        tx.motion(Spring::new(0.2, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    let _ = link.sync_in_place(rt.core_mut(), &mut rec);
+
+    // Sync on every frame (like Android's `sync_on_frame`), holding `animating = true` with a
+    // trailing `SCALE_SETTLE` on the exact frame the slide finishes so `drawn_gen` stays constant
+    // across the later `animating: true -> false` transition.
+    rec.updated.clear();
+    let mut settled_drawn_gen = None;
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if !rt.core().animating {
+            settled_drawn_gen = Some(rt.core().semantic_view().drawn_gen());
+            rt.core_mut().set_anim_state_for_test(true, AnimSource::SCALE_SETTLE, true);
+            let _ = link.sync_in_place(rt.core_mut(), &mut rec);
+            break;
+        }
+        let _ = link.sync_in_place(rt.core_mut(), &mut rec);
+    }
+    let gen_at_land = settled_drawn_gen.expect("fold slide must settle");
+
+    // Next frame: `animating` flips `true -> false` without bumping `drawn_gen`.
+    rt.core_mut().set_anim_state_for_test(false, 0, false);
+    assert_eq!(rt.core().semantic_view().drawn_gen(), gen_at_land);
+    let synced_on_settle = link.sync_in_place(rt.core_mut(), &mut rec);
+    assert!(synced_on_settle, "final settled bounds must commit when animating clears");
+
+    let expected_y0_px = (800.0 - 56.0 - 16.0) * 2.75;
+    let shared = rt.core().semantic_view().a11y().expect("active tree").shared.clone();
+    let tree = shared.read();
+    let full = crate::a11y::tree::accessibility_tree(rt.core().semantic_view());
+    let mut saw_tabs = 0usize;
+    for (id, expected) in &full.nodes {
+        let actual = tree.node_by_id(*id).expect("node in canonical tree");
+        assert_eq!(actual.data().bounds(), expected.bounds(), "node {id:?} bounds diverged");
+        assert_eq!(actual.data().transform(), expected.transform(), "node {id:?} transform diverged");
+        let Some(key) = expected.author_id() else { continue };
+        if key.starts_with("tab-") {
+            saw_tabs += 1;
+            let bbox = actual.bounding_box().expect("tab bounding_box");
+            assert!(
+                (bbox.y0 - expected_y0_px).abs() < 2.0,
+                "{key} stuck at y0_px={}, expected ~{expected_y0_px}",
+                bbox.y0,
+            );
+        }
+    }
+    assert_eq!(saw_tabs, 5);
+    assert!(
+        rec.updated.iter().any(|&(_, flags)| (flags.0 & ChangeFlags::BOUNDS_OR_TRANSFORM.0) != 0),
+        "settle commit must report BOUNDS_OR_TRANSFORM to the platform bridge",
+    );
+    drop(tree);
+    // Steady frame after settle emits nothing.
+    assert!(!link.sync_in_place(rt.core_mut(), &mut rec));
+}
+
+#[test]
+fn per_frame_sync_flushes_settled_slide_while_non_spatial_anim_continues() {
+    use crate::Spring;
+    use crate::runtime::AnimSource;
+
+    struct App {
+        y: f32,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        el().key("root").size(300.0, 400.0).child(
+            el().key("bar")
+                .absolute(0.0, s.y)
+                .role("tab")
+                .label("Home")
+                .size(100.0, 40.0),
+        )
+    }
+
+    let mut rt = Runtime::new(App { y: 100.0 }, view, (300.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    rt.update(|s, tx| {
+        s.y = 300.0;
+        tx.motion(Spring::new(0.2, 0.0));
+    });
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if !rt.core().animating {
+            // Simulate a continuous non-spatial animation (e.g. caret pulse or retired text fill)
+            // keeping `animating == true` after the spatial slide finishes.
+            rt.core_mut().set_anim_state_for_test(true, AnimSource::CARET_PULSE, true);
+            if let Some(upd) = link.service(&mut rt, "Window") {
+                mirror.apply(upd);
+            }
+            break;
+        }
+        if let Some(upd) = link.service(&mut rt, "Window") {
+            mirror.apply(upd);
+        }
+    }
+    assert!(rt.core().animating, "slide must have settled into CARET_PULSE");
+    mirror.assert_matches_full(&rt, "settled slide during CARET_PULSE");
+    let bar_y0 = mirror.by_key("bar").expect("bar").1.bounds().expect("bounds").y0;
+    assert!((bar_y0 - 300.0).abs() < 1.0, "bar stuck at y0={bar_y0}, expected 300");
+}
+
+#[test]
+fn per_frame_sync_with_concurrent_scroll_keeps_final_slide_bounds() {
+    use crate::Spring;
+
+    struct App {
+        y: f32,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut list = col()
+            .key("list")
+            .size(300.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false });
+        for i in 0..20 {
+            list = list.child(text(format!("Row {i}")).h(24.0));
+        }
+        el().key("root")
+            .size(300.0, 400.0)
+            .child(list)
+            .child(
+                el().key("bar")
+                    .absolute(0.0, s.y)
+                    .role("tab")
+                    .label("Home")
+                    .size(100.0, 40.0),
+            )
+    }
+
+    let mut rt = Runtime::new(App { y: 220.0 }, view, (300.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    rt.update(|s, tx| {
+        s.y = 340.0;
+        tx.motion(Spring::new(0.2, 0.0));
+    });
+    rt.frame(1.0 / 60.0);
+    if let Some(upd) = link.service(&mut rt, "Window") {
+        mirror.apply(upd);
+    }
+    // Scroll mid-slide on the very next frame so `stamp.scrolls` changes while `TRACKS` runs.
+    let _ = rt.update_if(|_, tx| {
+        tx.scroll_to_instant("list", 0.0, 48.0);
+        false
+    });
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if let Some(upd) = link.service(&mut rt, "Window") {
+            mirror.apply(upd);
+        }
+        if !rt.core().animating {
+            break;
+        }
+    }
+    assert!(!rt.core().animating, "slide must settle");
+    mirror.assert_matches_full(&rt, "settled slide after concurrent scroll");
+    let bar_y0 = mirror.by_key("bar").expect("bar").1.bounds().expect("bounds").y0;
+    assert!((bar_y0 - 340.0).abs() < 1.0, "bar stuck at y0={bar_y0}, expected 340");
+}
