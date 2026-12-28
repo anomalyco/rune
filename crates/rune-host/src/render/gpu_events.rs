@@ -75,6 +75,9 @@ pub fn gpu_ready_instant() -> Option<crate::time::Instant> {
 }
 
 #[doc(hidden)] pub fn record_ready(draws_surfaces: bool, backend: rune_gpu::Backend) {
+    if draws_surfaces {
+        crate::app::crash::record_backend(backend);
+    }
     let _ = READY_INSTANT.record_if(draws_surfaces, backend, crate::time::now);
 }
 
