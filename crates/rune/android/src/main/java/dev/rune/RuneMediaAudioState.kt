@@ -30,6 +30,136 @@ internal fun shouldReportBuffering(
     return previousLeftFrames >= 0L && leftFrames >= previousLeftFrames
 }
 
+/** Clamps a finite linear audio volume into `0f..=1f`, mapping non-finite values to `0f`. */
+internal fun sanitizeAudioVolume(value: Float): Float =
+    if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+
+/** Computes the clamped linear `AudioTrack` gain from mute, volume, and audio-focus ducking. */
+internal fun computeEffectiveGain(muted: Boolean, volume: Float, duckFactor: Float): Float {
+    if (muted) return 0f
+    val cleanVolume = sanitizeAudioVolume(volume)
+    val cleanDuck = if (duckFactor.isFinite()) duckFactor.coerceIn(0f, 1f) else 1f
+    return (cleanVolume * cleanDuck).coerceIn(0f, 1f)
+}
+
+/**
+ * Thread-safe owner of the active audio output track reference and its live gain (zero `android.*`
+ * imports).
+ *
+ * Serializes gain updates against track replacement and release so callers (`setVolume`,
+ * `setMuted`, and audio-focus ducking) apply `AudioTrack.setVolume` immediately on the calling
+ * thread without waiting for a blocking `AudioTrack.write`, never touch a released track, and never
+ * overwrite a newer gain with a stale one.
+ *
+ * [releaseTrack] always runs outside the internal lock after the track is detached, while any
+ * in-flight [applyGain] completes before [releaseTrack] begins.
+ */
+internal class RuneAudioTrackSlot<T : Any>(
+    initialMuted: Boolean,
+    initialVolume: Float,
+    private val applyGain: (T, Float) -> Unit,
+    private val releaseTrack: (T) -> Unit,
+) {
+    private val lock = Any()
+    private var track: T? = null
+    private var released = false
+    private var muted = initialMuted
+    private var volume = sanitizeAudioVolume(initialVolume)
+    private var duckFactor = 1f
+
+    fun snapshot(): T? = synchronized(lock) {
+        if (released) null else track
+    }
+
+    fun effectiveGain(): Float = synchronized(lock) {
+        currentGainLocked()
+    }
+
+    fun setVolume(value: Float) {
+        val clean = sanitizeAudioVolume(value)
+        synchronized(lock) {
+            if (released) return
+            volume = clean
+            applyCurrentGainLocked()
+        }
+    }
+
+    fun setMuted(value: Boolean) {
+        synchronized(lock) {
+            if (released) return
+            muted = value
+            applyCurrentGainLocked()
+        }
+    }
+
+    fun setDuckFactor(value: Float) {
+        val clean = if (value.isFinite()) value.coerceIn(0f, 1f) else 1f
+        synchronized(lock) {
+            if (released) return
+            duckFactor = clean
+            applyCurrentGainLocked()
+        }
+    }
+
+    fun syncGain() {
+        synchronized(lock) {
+            if (released) return
+            applyCurrentGainLocked()
+        }
+    }
+
+    /**
+     * Installs [next] (applying the current gain before returning) and releases any replaced track
+     * outside the lock. If the slot has already been closed via [detachForRelease], [next] is
+     * released outside the lock and `null` is returned.
+     */
+    fun replace(next: T?): T? {
+        var previous: T? = null
+        var rejected = false
+        try {
+            synchronized(lock) {
+                if (released) {
+                    rejected = true
+                } else {
+                    previous = track
+                    track = next
+                    if (next != null) {
+                        applyGain(next, currentGainLocked())
+                    }
+                }
+            }
+        } finally {
+            previous?.let { old ->
+                if (old !== next) {
+                    releaseTrack(old)
+                }
+            }
+            if (rejected && next != null) {
+                releaseTrack(next)
+            }
+        }
+        return if (rejected) null else next
+    }
+
+    /**
+     * Permanently closes the slot and returns the previously active track (if any) so the caller
+     * can release it outside any locks. Waits for any in-flight [applyGain] to finish first.
+     */
+    fun detachForRelease(): T? = synchronized(lock) {
+        released = true
+        val previous = track
+        track = null
+        previous
+    }
+
+    private fun currentGainLocked(): Float = computeEffectiveGain(muted, volume, duckFactor)
+
+    private fun applyCurrentGainLocked() {
+        val current = track ?: return
+        applyGain(current, currentGainLocked())
+    }
+}
+
 /**
  * Pure-Kotlin audio presentation clock for `RuneMediaPlayer` (zero `android.*` imports).
  *
