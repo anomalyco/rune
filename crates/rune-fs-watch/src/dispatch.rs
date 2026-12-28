@@ -1,31 +1,12 @@
 //! Non-blocking, panic-safe callback dispatcher shared by the backend thread and the deferred
 //! watch reconciler thread.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 
 use crate::EventCallback;
 use crate::event::{Result, WatchEvent};
-
-thread_local! {
-    /// Address of the [`CallbackDispatcher`] currently executing a user callback on this thread.
-    static ACTIVE_DISPATCHER: Cell<usize> = const { Cell::new(0) };
-}
-
-struct ActiveDispatcherGuard(usize);
-
-impl ActiveDispatcherGuard {
-    fn enter(addr: usize) -> Self {
-        Self(ACTIVE_DISPATCHER.with(|cell| cell.replace(addr)))
-    }
-}
-
-impl Drop for ActiveDispatcherGuard {
-    fn drop(&mut self) {
-        ACTIVE_DISPATCHER.with(|cell| cell.set(self.0));
-    }
-}
 
 #[inline]
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -34,6 +15,9 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct DispatchInner {
     cb: Option<EventCallback>,
+    /// Thread currently invoking `cb`, if any. Stored inline instead of in `thread_local!` because
+    /// at most one thread runs `cb` at a time and `rune-fs-watch` stays free of TLS slots.
+    active_thread: Option<ThreadId>,
     queued: VecDeque<Result<WatchEvent>>,
     dropped: bool,
 }
@@ -60,6 +44,7 @@ impl Drop for CallbackRestore<'_> {
         };
         let to_drop = {
             let mut guard = lock_unpoisoned(self.inner);
+            guard.active_thread = None;
             if guard.dropped {
                 guard.queued.clear();
                 Some(cb)
@@ -77,6 +62,7 @@ impl CallbackDispatcher {
         Self {
             inner: Mutex::new(DispatchInner {
                 cb: Some(cb),
+                active_thread: None,
                 queued: VecDeque::new(),
                 dropped: false,
             }),
@@ -84,13 +70,8 @@ impl CallbackDispatcher {
     }
 
     #[inline]
-    fn addr(&self) -> usize {
-        std::ptr::from_ref(self).addr()
-    }
-
-    #[inline]
     pub(crate) fn is_current_thread_in_callback(&self) -> bool {
-        ACTIVE_DISPATCHER.with(|cell| cell.get() == self.addr())
+        lock_unpoisoned(&self.inner).active_thread == Some(thread::current().id())
     }
 
     pub(crate) fn emit(&self, item: Result<WatchEvent>) {
@@ -100,6 +81,7 @@ impl CallbackDispatcher {
                 return;
             }
             if let Some(cb) = guard.cb.take() {
+                guard.active_thread = Some(thread::current().id());
                 if let Some(first) = guard.queued.pop_front() {
                     guard.queued.push_back(item);
                     (cb, first)
@@ -112,7 +94,6 @@ impl CallbackDispatcher {
             }
         };
 
-        let _active = ActiveDispatcherGuard::enter(self.addr());
         let mut restore = CallbackRestore {
             inner: &self.inner,
             cb: Some(cb),
@@ -129,6 +110,7 @@ impl CallbackDispatcher {
                 } else if let Some(next) = guard.queued.pop_front() {
                     Some(next)
                 } else {
+                    guard.active_thread = None;
                     guard.cb = restore.cb.take();
                     return;
                 }
