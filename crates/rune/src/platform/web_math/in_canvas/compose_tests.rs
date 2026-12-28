@@ -30,7 +30,8 @@ fn shift_window_render_effects_tracks_chrome_prefix_and_origin() {
     };
     let mut staged = Vec::new();
     build_window_instances(&content, style, &mut staged);
-    let shifted = shift_window_render_effects(&[draw], staged.len(), content.len(), style);
+    let draws = [draw];
+    let shifted = shift_window_render_effects(&draws, staged.len(), content.len(), style);
     assert_eq!(shifted.len(), 1);
     let idx = shifted[0].layer_instance as usize;
     assert_eq!(staged[idx].params[3], rune_paint::LAYER_RENDER_EFFECT_PARAM);
