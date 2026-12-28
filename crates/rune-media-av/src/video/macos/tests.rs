@@ -779,3 +779,38 @@ fn poster_job_keeps_stream_delegate_alive_past_metadata_reads() {
         "poster job must release the stream loader delegate with no retain cycle or leak"
     );
 }
+
+#[test]
+fn output_pixel_format_selects_bgra_only_for_alpha_tracks() {
+    use rune_objc::core_video::{
+        kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    };
+    assert_eq!(port::output_pixel_format(false), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    assert_eq!(port::output_pixel_format(true), kCVPixelFormatType_32BGRA);
+}
+
+#[test]
+fn unpremultiply_bgra_restores_straight_alpha_and_clamps_noise() {
+    let mut bytes = [
+        10, 20, 30, 255, // opaque: untouched
+        9, 8, 7, 0, // transparent: RGB zeroed
+        128, 64, 0, 128, // 50% alpha
+        200, 10, 5, 100, // lossy overshoot (c > a): clamped to 255
+    ];
+    asset::unpremultiply_bgra(&mut bytes);
+    assert_eq!(&bytes[0..4], &[10, 20, 30, 255]);
+    assert_eq!(&bytes[4..8], &[0, 0, 0, 0]);
+    assert_eq!(&bytes[8..12], &[255, 128, 0, 128]);
+    assert_eq!(&bytes[12..16], &[255, 26, 13, 100]);
+}
+
+#[test]
+fn has_alpha_detects_hevc_with_alpha_and_rejects_opaque_mp4() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures");
+    let alpha_src = crate::video::MediaSource::File(fixtures.join("hevc-alpha.mov"));
+    let opaque_src = crate::video::MediaSource::File(fixtures.join("rgbw.mp4"));
+    let alpha_asset = asset::asset(&alpha_src, &[]).expect("open hevc-alpha.mov");
+    let opaque_asset = asset::asset(&opaque_src, &[]).expect("open rgbw.mp4");
+    assert!(asset::has_alpha(&alpha_asset), "hevc-alpha.mov must report alpha channel");
+    assert!(!asset::has_alpha(&opaque_asset), "rgbw.mp4 must stay opaque");
+}

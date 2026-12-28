@@ -132,6 +132,7 @@ impl VideoFrame {
                 format,
                 color,
                 hdr_peak_nits: None,
+                premultiplied_alpha: false,
                 orient: Orient::UP,
                 meta,
                 release: None,

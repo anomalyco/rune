@@ -15,7 +15,8 @@ use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, 
 #[cfg(target_os = "macos")]
 use rune_objc::av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
 use rune_objc::av_foundation::{
-    AVAsset, AVAssetImageGenerator, AVAssetReferenceRestrictions, AVAssetTrack, AVMediaTypeAudio,
+    AVAsset, AVAssetImageGenerator, AVAssetReferenceRestrictions, AVAssetTrack,
+    AVMediaCharacteristicContainsAlphaChannel, AVMediaTypeAudio,
     AVMediaTypeVideo, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
 };
 use rune_objc::core_graphics::{
@@ -418,6 +419,43 @@ pub(super) fn has_sound(asset: &AVAsset) -> bool {
     unsafe { first_track(asset, AVMediaTypeAudio) }.is_some()
 }
 
+/// Whether the first video track carries an alpha channel (such as HEVC-with-Alpha `.mov`).
+/// Blocks until tracks load; free once an item using the asset is ready to play.
+pub(super) fn has_alpha(asset: &AVAsset) -> bool {
+    // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+    let Some(track) = (unsafe { first_track(asset, AVMediaTypeVideo) }) else {
+        return false;
+    };
+    // SAFETY: `AVMediaCharacteristicContainsAlphaChannel` is an immutable static AVFoundation
+    // `NSString *` constant (macOS 10.15+ / iOS 13+).
+    let Some(alpha) = (unsafe { NSString::retain_ptr(AVMediaCharacteristicContainsAlphaChannel) }) else {
+        return false;
+    };
+    track.has_media_characteristic(&alpha)
+}
+
+/// Converts premultiplied 8-bit BGRA bytes to straight alpha in place, matching `ByteFrame`'s
+/// `Format::Bgra` contract in `video.wgsl`. Opaque pixels (`a == 255`) are untouched.
+pub(super) fn unpremultiply_bgra(bytes: &mut [u8]) {
+    for px in bytes.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            continue;
+        }
+        let a_u32 = u32::from(a);
+        for c in &mut px[..3] {
+            let v = (u32::from(*c) * 255 + a_u32 / 2) / a_u32;
+            *c = v.min(255) as u8;
+        }
+    }
+}
+
 /// How the first video track's buffers turn upright. Blocks until tracks load; free once an
 /// item using the asset is ready to play.
 pub(super) fn orient(asset: &AVAsset) -> Orient {
@@ -475,11 +513,13 @@ fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>, ColorG
     Ok((w as u32, h as u32, bytes, gamut))
 }
 
-/// Draws a decoded image into BGRA bytes (opaque, so premultiplied equals straight), preserving
-/// Display P3 primaries for wide-gamut sources.
+/// Draws a decoded image into straight-alpha BGRA bytes (unpremultiplying any translucent pixels
+/// to match `ByteFrame`'s `Format::Bgra` contract), preserving Display P3 primaries for wide-gamut
+/// sources.
 pub(super) fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
     let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    let (width, height, bytes, gamut) = draw_cgimage(image, info)?;
+    let (width, height, mut bytes, gamut) = draw_cgimage(image, info)?;
+    unpremultiply_bgra(&mut bytes);
     Ok(ByteFrame {
         width,
         height,

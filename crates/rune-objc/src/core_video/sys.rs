@@ -206,6 +206,9 @@ unsafe extern "C" {
 
     pub static kCVImageBufferMasteringDisplayColorVolumeKey: CFStringRef;
     pub static kCVImageBufferContentLightLevelInfoKey: CFStringRef;
+    pub static kCVImageBufferAlphaChannelModeKey: CFStringRef;
+    pub static kCVImageBufferAlphaChannelMode_StraightAlpha: CFStringRef;
+    pub static kCVImageBufferAlphaChannelMode_PremultipliedAlpha: CFStringRef;
 
     pub static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
     pub static kCVPixelBufferMemoryAllocatorKey: CFStringRef;

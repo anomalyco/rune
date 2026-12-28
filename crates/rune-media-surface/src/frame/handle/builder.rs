@@ -194,6 +194,11 @@ impl Frame {
         storage: FrameStorageKind,
     ) -> Self {
         let meta = FrameMeta::for_source(size, format, orient, storage);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let premultiplied_alpha = matches!(format, Format::Bgra | Format::Rgba16Float)
+            && matches!(&source, Source::PixelBuffer(b) if b.is_premultiplied_alpha());
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let premultiplied_alpha = false;
         Self {
             id,
             source,
@@ -201,6 +206,7 @@ impl Frame {
             format,
             color,
             hdr_peak_nits,
+            premultiplied_alpha,
             orient,
             meta,
             release: None,

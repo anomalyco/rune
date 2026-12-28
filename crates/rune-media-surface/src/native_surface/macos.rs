@@ -391,6 +391,19 @@ impl PixelBuffer {
         };
         Ok((size, format, ColorInfo { matrix, transfer, gamut }))
     }
+    /// Returns `true` when CoreVideo tags this buffer with
+    /// `kCVImageBufferAlphaChannelMode_PremultipliedAlpha` (for example, default
+    /// HEVC-with-Alpha frames decoded by VideoToolbox/AVFoundation).
+    pub fn is_premultiplied_alpha(&self) -> bool {
+        // SAFETY: `self.buffer` is a live `CVPixelBuffer`, and `kCVImageBufferAlphaChannelModeKey`
+        // and `kCVImageBufferAlphaChannelMode_PremultipliedAlpha` are immutable static
+        // `CFStringRef` constants (macOS 10.15+ / iOS 13+).
+        unsafe {
+            self.buffer
+                .copy_attachment(kCVImageBufferAlphaChannelModeKey, None)
+                .is_some_and(|v| cf_equal_ref(&v, kCVImageBufferAlphaChannelMode_PremultipliedAlpha))
+        }
+    }
     /// Reads declared HDR content peak luminance in `cd/m²` (nits) from CoreVideo HDR10
     /// attachments: non-zero `MaxCLL` (`kCVImageBufferContentLightLevelInfoKey`) takes priority,
     /// falling back to `max_display_mastering_luminance`
