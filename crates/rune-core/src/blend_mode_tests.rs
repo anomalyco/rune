@@ -44,10 +44,6 @@ fn transparent_source_invariance_matches_contract() {
                 );
             } else {
                 match mode {
-                    BlendMode::Darken => assert!(
-                        approx4(out, [0.0, 0.0, 0.0, dst[3]], 1e-6),
-                        "Darken with transparent src must zero RGB and preserve alpha: got {out:?}"
-                    ),
                     BlendMode::SrcIn
                     | BlendMode::DstIn
                     | BlendMode::Clear
@@ -73,10 +69,16 @@ fn premul_float_equations_match_exact_math_for_every_mode() {
     assert!(approx4(BlendMode::Normal.blend_premul_f32(s, d), [0.50, 0.40, 0.40, 0.90], 1e-6));
     assert!(approx4(BlendMode::PlusLighter.blend_premul_f32(s, d), [0.60, 0.60, 0.70, 1.30], 1e-6));
     assert!(approx4(BlendMode::PlusLighter.blend_premul_unorm(s, d), [0.60, 0.60, 0.70, 1.00], 1e-6));
-    assert!(approx4(BlendMode::Multiply.blend_premul_f32(s, d), [0.18, 0.28, 0.36, 0.90], 1e-6));
+    assert!(approx4(BlendMode::Multiply.blend_premul_f32(s, d), [0.26, 0.32, 0.38, 0.90], 1e-6));
     assert!(approx4(BlendMode::Screen.blend_premul_f32(s, d), [0.52, 0.52, 0.64, 0.90], 1e-6));
-    assert!(approx4(BlendMode::Darken.blend_premul_f32(s, d), [0.20, 0.20, 0.10, 0.90], 1e-6));
-    assert!(approx4(BlendMode::Lighten.blend_premul_f32(s, d), [0.40, 0.40, 0.60, 0.90], 1e-6));
+    assert!(approx4(BlendMode::Darken.blend_premul_f32(s, d), [0.28, 0.40, 0.40, 0.90], 1e-6));
+    assert!(approx4(BlendMode::Lighten.blend_premul_f32(s, d), [0.50, 0.44, 0.62, 0.90], 1e-6));
+    // Multiply, Darken, and Lighten over empty destination yield source unchanged (Skia/W3C).
+    for mode in [BlendMode::Multiply, BlendMode::Darken, BlendMode::Lighten] {
+        assert!(mode.reads_backdrop(), "{mode:?} must read backdrop for translucent operands");
+        assert!(mode.preserves_transparent_source(), "{mode:?} must preserve transparent src");
+        assert!(approx4(mode.blend_premul_unorm(s, [0.0; 4]), s, 1e-6), "{mode:?} over empty dst");
+    }
     assert!(approx4(BlendMode::DstOver.blend_premul_f32(s, d), [0.28, 0.44, 0.62, 0.90], 1e-6));
     assert!(approx4(BlendMode::SrcAtop.blend_premul_f32(s, d), [0.42, 0.36, 0.38, 0.80], 1e-6));
     assert!(approx4(BlendMode::DstOut.blend_premul_f32(s, d), [0.10, 0.20, 0.30, 0.40], 1e-6));

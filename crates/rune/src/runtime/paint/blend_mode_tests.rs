@@ -204,9 +204,37 @@ fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
             }
             continue;
         }
+        if mode == BlendMode::Multiply {
+            // Fixed-function Multiply is exact for all Sa whenever Da == 1 (opaque-backdrop fast
+            // path and non-splittable fallback); translucent backdrops run exact WGSL.
+            for &(src, dst) in &[
+                ([0.6, 0.2, 0.8, 1.0], [0.5, 0.7, 0.3, 1.0]),
+                ([0.4, 0.2, 0.1, 0.5], [0.5, 0.7, 0.3, 1.0]),
+                ([0.0, 0.0, 0.0, 0.0], [0.5, 0.7, 0.3, 1.0]),
+            ] {
+                let gpu_eval = eval_wgpu_blend_state(state, src, dst);
+                let cpu_eval = mode.blend_premul_f32(src, dst);
+                for ch in 0..4 {
+                    assert!((gpu_eval[ch] - cpu_eval[ch]).abs() <= 1e-6, "{mode:?} opaque dst ch={ch}");
+                }
+            }
+            continue;
+        }
+        if matches!(mode, BlendMode::Darken | BlendMode::Lighten) {
+            // Fixed-function Min/Max fallback is exact when both Sa == 1 and Da == 1 (and checks
+            // WebGPU's One/One factor requirement); splittable passes run exact WGSL.
+            let src = [0.6, 0.2, 0.8, 1.0];
+            let dst = [0.5, 0.5, 0.5, 1.0];
+            let gpu_eval = eval_wgpu_blend_state(state, src, dst);
+            let cpu_eval = mode.blend_premul_f32(src, dst);
+            for ch in 0..4 {
+                assert!((gpu_eval[ch] - cpu_eval[ch]).abs() <= 1e-6, "{mode:?} opaque ch={ch}");
+            }
+            continue;
+        }
         if mode.reads_backdrop() {
             // Remaining programmable modes fall back to premultiplied source-over when a pass
-            // cannot split or runtime WGSL is unavailable; splittable plain layers run exact WGSL.
+            // cannot split or runtime WGSL is unavailable; splittable layers run exact WGSL.
             assert_eq!(state, rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING, "{mode:?} fallback");
             continue;
         }

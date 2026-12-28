@@ -13,6 +13,7 @@
 
 pub mod atlas;
 pub mod backdrop_math;
+mod blend_draw;
 mod bounds;
 pub mod dither;
 pub mod effects_pod;
@@ -43,6 +44,7 @@ pub use backdrop_math::{
     gap_touches_region, jimenez_down13, level_scissor, levels, plan_effect_backdrop_batches,
     plan_region, rects_overlap, slot_scissor, slot_unclipped_rect_px, summarize_gap,
 };
+pub use blend_draw::{push_blended_draw, push_blended_draw_in_clip};
 pub use bounds::{
     LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
     unturn_point_2x3,

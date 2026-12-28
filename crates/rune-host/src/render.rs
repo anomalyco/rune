@@ -256,7 +256,8 @@ pub use rune_render_core::{
     MAX_SPATIAL_NODES, MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
     SharedAllocation, SharedHandleKey, SpatialNode, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
     WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, layer_mip_level_count, mip_chain_bytes,
-    pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
+    pack_clip_radii, pack_fade, push_blended_draw, push_blended_draw_in_clip,
+    residency_ledger_snapshot, residency_tracking_enabled,
     set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
     window_residency_snapshot,
 };

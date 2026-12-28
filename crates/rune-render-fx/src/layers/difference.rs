@@ -1,15 +1,19 @@
-//! Lazy runtime-WGSL GPU composite pipeline for backdrop-reading [`BlendMode`]s (`Difference`,
-//! `Overlay`, `ColorDodge`, `ColorBurn`, `HardLight`, `SoftLight`, `Hue`, `Saturation`, `Color`,
-//! and `Luminosity`) on plain, untransformed isolated layers.
+//! Lazy runtime-WGSL GPU composite pipeline for backdrop-reading [`BlendMode`]s (`Multiply`,
+//! `Darken`, `Lighten`, `Difference`, `Overlay`, `ColorDodge`, `ColorBurn`, `HardLight`,
+//! `SoftLight`, `Hue`, `Saturation`, `Color`, and `Luminosity`) on plain and specialized isolated
+//! layers.
 //!
 //! Kept separate from the uber shader and `layers::affine::WGSL` (following `layers::filter`) so
-//! precompiled `.dxbc`, `.spv`, and `.metallib` archives stay untouched. When a pass cannot split,
-//! runtime WGSL compilation is unavailable, or a layer uses a specialized composite path, callers
-//! fall back to the fixed-function preset in `blend_mode_state`.
+//! precompiled `.dxbc`, `.spv`, and `.metallib` archives stay untouched. `Multiply` over a
+//! provably opaque root backdrop stays on the zero-copy fixed-function fast path. When a pass
+//! cannot split or runtime WGSL compilation is unavailable, callers fall back to the
+//! fixed-function preset in `blend_mode_state`.
+
+mod scratch;
 
 use super::*;
 
-const WGSL: &str = r#"
+const PLAIN_HEAD_WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
     pad: vec2<f32>,
@@ -83,7 +87,12 @@ fn load_src(i: Out) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let cov = i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * diff_hole_alpha(screen, i.radii);
-    return textureLoad(images, t, 0) * cov;
+    let layer_flags = u32(max(i.params_x, 0.0) + 0.5);
+    var raw = textureLoad(images, t, 0);
+    if ((layer_flags & 1u) != 0u) {
+        raw = clamp(raw, vec4<f32>(0.0), vec4<f32>(1.0));
+    }
+    return raw * cov;
 }
 
 fn load_dst(i: Out) -> vec4<f32> {
@@ -93,6 +102,17 @@ fn load_dst(i: Out) -> vec4<f32> {
     return textureLoad(backdrop, bd_coord, 0);
 }
 
+fn finish_blend(i: Out, out_c: vec4<f32>) -> vec4<f32> {
+    if (dither_target_on(g.pad.y, projection.z)) {
+        let layer_flags = u32(max(i.params_x, 0.0) + 0.5);
+        let screen = i.pos.xy + projection.xy;
+        return dither_layer(out_c, layer_flags, screen - i.rect.xy, g.flags.x > 0.5);
+    }
+    return out_c;
+}
+"#;
+
+const BLEND_MATH_WGSL: &str = r#"
 fn overlay_ch(s: f32, sa: f32, d: f32, da: f32) -> f32 {
     var b: f32;
     if (2.0 * d <= da) {
@@ -184,13 +204,31 @@ fn finish_hsl(base: vec3<f32>, lum_src: vec3<f32>, src: vec4<f32>, dst: vec4<f32
     return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
 }
 
-fn finish_blend(i: Out, out_c: vec4<f32>) -> vec4<f32> {
-    if (dither_target_on(g.pad.y, projection.z)) {
-        let layer_flags = u32(max(i.params_x, 0.0) + 0.5);
-        let screen = i.pos.xy + projection.xy;
-        return dither_layer(out_c, layer_flags, screen - i.rect.xy, g.flags.x > 0.5);
-    }
-    return out_c;
+@fragment
+fn fs_multiply(i: Out) -> @location(0) vec4<f32> {
+    let src = load_src(i);
+    if (src.a <= 0.0 && all(src.rgb == vec3<f32>(0.0))) { discard; }
+    let dst = load_dst(i);
+    let rgb = src.rgb * dst.rgb + src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a);
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
+}
+
+@fragment
+fn fs_darken(i: Out) -> @location(0) vec4<f32> {
+    let src = load_src(i);
+    if (src.a <= 0.0 && all(src.rgb == vec3<f32>(0.0))) { discard; }
+    let dst = load_dst(i);
+    let rgb = min(src.rgb * dst.a, dst.rgb * src.a) + src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a);
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
+}
+
+@fragment
+fn fs_lighten(i: Out) -> @location(0) vec4<f32> {
+    let src = load_src(i);
+    if (src.a <= 0.0 && all(src.rgb == vec3<f32>(0.0))) { discard; }
+    let dst = load_dst(i);
+    let rgb = max(src.rgb * dst.a, dst.rgb * src.a) + src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a);
+    return finish_blend(i, vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a)));
 }
 
 @fragment
@@ -307,6 +345,9 @@ fn fs_luminosity(i: Out) -> @location(0) vec4<f32> {
 #[inline]
 fn fragment_entry(mode: BlendMode) -> Option<&'static str> {
     match mode {
+        BlendMode::Multiply => Some("fs_multiply"),
+        BlendMode::Darken => Some("fs_darken"),
+        BlendMode::Lighten => Some("fs_lighten"),
         BlendMode::Difference => Some("fs_difference"),
         BlendMode::Overlay => Some("fs_overlay"),
         BlendMode::ColorDodge => Some("fs_color_dodge"),
@@ -329,6 +370,7 @@ pub struct DifferencePipelines {
     shader: Option<crate::dxbc::Shaders>,
     entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     bindings: Vec<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>,
+    scratch: Option<scratch::ScratchState>,
     unavailable: bool,
 }
 
@@ -358,6 +400,7 @@ impl DifferencePipelines {
             shader: None,
             entries: Vec::new(),
             bindings: Vec::new(),
+            scratch: None,
             unavailable: false,
         }
     }
@@ -365,11 +408,27 @@ impl DifferencePipelines {
     #[inline]
     pub fn drop_shader_module(&mut self) {
         self.shader = None;
+        if let Some(s) = &mut self.scratch {
+            s.drop_shader_module();
+        }
     }
 
     #[inline]
     pub fn clear_bindings(&mut self) {
         self.bindings.clear();
+        if let Some(s) = &mut self.scratch {
+            s.clear_bindings();
+        }
+    }
+
+    /// Drops per-frame backdrop bind groups and pooled specialized-layer scratch textures while
+    /// keeping compiled pipelines cached.
+    #[inline]
+    pub fn give_back(&mut self) {
+        self.bindings.clear();
+        if let Some(s) = &mut self.scratch {
+            s.clear_targets();
+        }
     }
 
     fn ensure(
@@ -400,7 +459,7 @@ impl DifferencePipelines {
             let shaders = match &self.shader {
                 Some(existing) => existing.clone(),
                 None => {
-                    let wgsl = [crate::CLIP_WGSL, "\n", WGSL].concat();
+                    let wgsl = [crate::CLIP_WGSL, "\n", PLAIN_HEAD_WGSL, "\n", BLEND_MATH_WGSL].concat();
                     crate::dxbc::Shaders::from_flat_wgsl(
                         device,
                         Some("backdrop blend layer composite"),
@@ -462,39 +521,97 @@ impl DifferencePipelines {
     }
 }
 
+/// Returns `true` when `l` composites through a specialized pipeline (transform, drop shadow,
+/// motion blur, mask, or filtered/mipped sampling) rather than the plain 1:1 layer quad.
 #[inline]
-fn is_plain_backdrop_layer(fx: &Layers, idx: usize, l: &plan::Layer) -> bool {
-    l.blend_mode.reads_backdrop()
-        && l.turn.is_none()
-        && l.drop_shadow.is_none()
-        && l.motion_blur.is_none()
-        && l.mask.is_none()
-        && !l.uses_filtered_composite()
-        && matches!(
-            fx.planner.dispositions.get(idx),
-            Some(Disposition::Render { .. } | Disposition::Cached { .. })
-        )
+pub(super) fn is_specialized_layer(l: &plan::Layer) -> bool {
+    l.turn.is_some()
+        || l.drop_shadow.is_some()
+        || l.motion_blur.is_some()
+        || l.mask.is_some()
+        || l.uses_filtered_composite()
 }
 
-/// Returns `(main_used, layer_used)` for visible plain layers whose [`BlendMode`] reads the
-/// backdrop.
+#[inline]
+fn enclosing_render_parent(fx: &Layers, l: &plan::Layer) -> Option<usize> {
+    let mut cur = l.parent;
+    while let Some(p) = cur {
+        if matches!(fx.planner.dispositions.get(p), Some(Disposition::Render { .. })) {
+            return Some(p);
+        }
+        cur = fx.plan.get(p).and_then(|pl| pl.parent);
+    }
+    None
+}
+
+#[inline]
+fn preserves_opaque_dst_alpha(mode: BlendMode) -> bool {
+    !matches!(
+        mode,
+        BlendMode::PlusLighter
+            | BlendMode::DstOut
+            | BlendMode::Xor
+            | BlendMode::SrcIn
+            | BlendMode::DstIn
+            | BlendMode::Clear
+            | BlendMode::Src
+            | BlendMode::SrcOut
+            | BlendMode::DstAtop
+            | BlendMode::Modulate
+    )
+}
+
+/// Returns `true` when the root target is guaranteed to hold `Da == 1.0` everywhere before layer
+/// `idx` composites, making fixed-function `Multiply` (`S * D + D * (1 - Sa)`) algebraically exact
+/// for all source opacities with zero backdrop copy.
+fn root_backdrop_is_opaque_before(r: &Renderer, fx: &Layers, idx: usize) -> bool {
+    if !r.ground.is_some_and(|g| g.viewport == r.layers.viewport) || !r.effects.is_empty() {
+        return false;
+    }
+    fx.plan[..idx].iter().enumerate().all(|(i, prev)| {
+        prev.planned == plan::Planned::Hidden
+            || preserves_opaque_dst_alpha(prev.blend_mode)
+            || enclosing_render_parent(fx, prev).is_some()
+            || matches!(fx.planner.dispositions.get(i), Some(Disposition::Skip) | None)
+    })
+}
+
+/// Returns `true` when visible layer `idx` requires a backdrop-copy WGSL pass for exact Skia/W3C
+/// premultiplied blending.
+#[inline]
+pub(super) fn needs_backdrop_blend(
+    r: &Renderer,
+    fx: &Layers,
+    idx: usize,
+    l: &plan::Layer,
+    in_layer: bool,
+) -> bool {
+    if !l.blend_mode.reads_backdrop() {
+        return false;
+    }
+    if !matches!(
+        fx.planner.dispositions.get(idx),
+        Some(Disposition::Render { .. } | Disposition::Cached { .. })
+    ) {
+        return false;
+    }
+    !(l.blend_mode == BlendMode::Multiply && !in_layer && root_backdrop_is_opaque_before(r, fx, idx))
+}
+
+/// Returns `(main_used, layer_used)` for visible layers (plain or specialized) whose [`BlendMode`]
+/// requires a backdrop copy this frame.
 pub(super) fn backdrop_usage(r: &Renderer) -> (bool, bool) {
     let Some(fx) = r.layers.fx.layers_ref() else {
         return (false, false);
     };
     let (mut main_used, mut layer_used) = (false, false);
     for (idx, l) in fx.plan.iter().enumerate() {
-        if !is_plain_backdrop_layer(fx, idx, l) {
+        if !l.blend_mode.reads_backdrop() {
             continue;
         }
-        let mut cur = l.parent;
-        let mut in_layer = false;
-        while let Some(p) = cur {
-            if matches!(fx.planner.dispositions.get(p), Some(Disposition::Render { .. })) {
-                in_layer = true;
-                break;
-            }
-            cur = fx.plan.get(p).and_then(|pl| pl.parent);
+        let in_layer = enclosing_render_parent(fx, l).is_some();
+        if !needs_backdrop_blend(r, fx, idx, l, in_layer) {
+            continue;
         }
         if in_layer {
             layer_used = true;
@@ -514,58 +631,112 @@ pub(super) fn has_backdrop_blend(r: &Renderer) -> bool {
     m || l
 }
 
+fn collect_active_modes(r: &Renderer) -> (u32, u32, [u32; 2]) {
+    let Some(fx) = r.layers.fx.layers_ref() else {
+        return (0, 0, [0, 0]);
+    };
+    let (mut plain_bits, mut spec_bits) = (0u32, 0u32);
+    let mut spec_max = [0u32; 2];
+    for (idx, l) in fx.plan.iter().enumerate() {
+        if !l.blend_mode.reads_backdrop() {
+            continue;
+        }
+        let parent = enclosing_render_parent(fx, l);
+        if !needs_backdrop_blend(r, fx, idx, l, parent.is_some()) {
+            continue;
+        }
+        let bit = 1u32 << l.blend_mode.as_u8();
+        if is_specialized_layer(l) {
+            spec_bits |= bit;
+            let (_, size) = r.target_frame(parent);
+            spec_max[0] = spec_max[0].max(size[0]);
+            spec_max[1] = spec_max[1].max(size[1]);
+        } else {
+            plain_bits |= bit;
+        }
+    }
+    (plain_bits, spec_bits, spec_max)
+}
+
 /// Ensures `DifferencePipelines` for active backdrop-reading modes and refreshes per-format
-/// backdrop `BindGroup`s after `prepare_backdrops` finishes pooling/evicting `r.backdrops`.
+/// backdrop `BindGroup`s (and specialized-layer scratch targets) after `prepare_backdrops` finishes
+/// pooling/evicting `r.backdrops`.
 pub(super) fn sync_after_prepare(r: &mut Renderer, device: &rune_gpu::Device, active: bool) {
     const _: () = assert!(BlendMode::COUNT <= 32);
     if !active {
         if let Some(d) = r.layers.fx.layers_mut().and_then(|fx| fx.difference.as_mut()) {
-            d.clear_bindings();
+            d.give_back();
         }
         return;
     }
+    let (plain_bits, spec_bits, spec_max) = collect_active_modes(r);
     let (bind_layout, backdrops, layers) = (&r.bind_layout, &r.backdrops, &mut r.layers);
     let Some(fx) = layers.fx.layers_mut() else {
         return;
     };
-    let mut mode_bits = 0u32;
-    for (idx, l) in fx.plan.iter().enumerate() {
-        if is_plain_backdrop_layer(fx, idx, l) {
-            mode_bits |= 1u32 << l.blend_mode.as_u8();
-        }
-    }
     let diff = fx
         .difference
         .get_or_insert_with(|| DifferencePipelines::new(device, bind_layout));
     diff.bindings.clear();
-    if diff.unavailable || mode_bits == 0 {
-        return;
-    }
-    for bd in backdrops {
-        if bd.origin != [0, 0] {
-            continue;
-        }
-        let mut any_ready = false;
-        for mode in BlendMode::ALL {
-            if (mode_bits & (1u32 << mode.as_u8())) != 0 && diff.ensure(device, bd.format, mode) {
-                any_ready = true;
+    if !diff.unavailable && plain_bits != 0 {
+        for bd in backdrops {
+            if bd.origin != [0, 0] {
+                continue;
+            }
+            let mut any_ready = false;
+            for mode in BlendMode::ALL {
+                if (plain_bits & (1u32 << mode.as_u8())) != 0
+                    && diff.ensure(device, bd.format, mode)
+                {
+                    any_ready = true;
+                }
+            }
+            if !any_ready {
+                continue;
+            }
+            if let Some(bd_layout) = diff.bd_layout.as_ref() {
+                let bg = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+                    label: Some("backdrop blend texture"),
+                    layout: bd_layout,
+                    entries: &[rune_gpu::BindGroupEntry {
+                        binding: 0,
+                        resource: rune_gpu::BindingResource::TextureView(&bd.view),
+                    }],
+                });
+                diff.bindings.push((bd.format, bg));
             }
         }
-        if !any_ready {
-            continue;
-        }
-        if let Some(bd_layout) = diff.bd_layout.as_ref() {
-            let bg = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
-                label: Some("backdrop blend texture"),
-                layout: bd_layout,
-                entries: &[rune_gpu::BindGroupEntry {
-                    binding: 0,
-                    resource: rune_gpu::BindingResource::TextureView(&bd.view),
-                }],
-            });
-            diff.bindings.push((bd.format, bg));
-        }
     }
+    if spec_bits != 0 {
+        let scratch = diff
+            .scratch
+            .get_or_insert_with(|| scratch::ScratchState::new(device, bind_layout));
+        scratch.sync(device, backdrops, spec_bits, spec_max);
+    } else if let Some(scratch) = diff.scratch.as_mut() {
+        scratch.clear_targets();
+    }
+}
+
+/// Splits `pass`, renders a specialized layer into a transparent scratch target via `draw_into`
+/// (using `BlendMode::Normal`), and composites it over the copied backdrop with exact W3C/Skia
+/// premultiplied blending. Returns `false` if the caller should fall back to fixed-function.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_draw_specialized(
+    renderer: &Renderer,
+    fx: &Layers,
+    pass: &mut ActivePass<'_, '_>,
+    format: rune_gpu::TextureFormat,
+    mode: BlendMode,
+    target: Option<usize>,
+    l: &plan::Layer,
+    rect: [f32; 4],
+    t: &Target,
+    draw_into: impl FnOnce(&mut rune_gpu::RenderPass<'_>),
+) -> bool {
+    let Some(scratch) = fx.difference.as_ref().and_then(|d| d.scratch.as_ref()) else {
+        return false;
+    };
+    scratch.try_draw(renderer, pass, format, mode, target, l, rect, t, draw_into)
 }
 
 /// Splits `pass` to copy `rect` of the active target into the pooled backdrop and draws the layer

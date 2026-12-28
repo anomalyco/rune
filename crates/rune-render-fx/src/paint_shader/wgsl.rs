@@ -217,13 +217,13 @@ fn blend_premul_unorm(src_in: vec4<f32>, dst_in: vec4<f32>, mode: u32) -> vec4<f
     } else if (mode == 1u) {
         r = s + d;
     } else if (mode == 2u) {
-        r = vec4<f32>(s.rgb * d.rgb + d.rgb * inv_sa, out_a);
+        r = vec4<f32>(s.rgb * d.rgb + s.rgb * inv_da + d.rgb * inv_sa, out_a);
     } else if (mode == 3u) {
         r = vec4<f32>(s.rgb + d.rgb * (vec3<f32>(1.0) - s.rgb), out_a);
     } else if (mode == 4u) {
-        r = vec4<f32>(min(s.rgb, d.rgb), out_a);
+        r = vec4<f32>(min(s.rgb * d.a, d.rgb * s.a) + s.rgb * inv_da + d.rgb * inv_sa, out_a);
     } else if (mode == 5u) {
-        r = vec4<f32>(max(s.rgb, d.rgb), out_a);
+        r = vec4<f32>(max(s.rgb * d.a, d.rgb * s.a) + s.rgb * inv_da + d.rgb * inv_sa, out_a);
     } else if (mode == 6u) {
         r = s * inv_da + d;
     } else if (mode == 7u) {

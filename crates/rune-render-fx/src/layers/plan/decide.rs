@@ -279,7 +279,7 @@ impl Planner {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            if layer.scroll_fade_blur.is_some() {
+            if layer.scroll_fade_blur.is_some() && !layer.blend_mode.reads_backdrop() {
                 let mut ancestor_sfb = false;
                 let mut p = layer.parent;
                 while let Some(pi) = p {

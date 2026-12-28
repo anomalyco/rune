@@ -569,6 +569,9 @@ impl LayersRestSpare2FxExt for crate::Renderer {
         }
         self.trim_layer_slabs_impl();
         self.drop_cached_hit_scratches();
+        if let Some(d) = self.layers.fx.layers_mut().and_then(|fx| fx.difference.as_mut()) {
+            d.give_back();
+        }
         if let Some(fx) = self.layers.fx.layers_mut()
             && !fx.has_active_render_blur()
         {
