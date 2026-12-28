@@ -21,6 +21,19 @@ fn script_tags_deduplicates_major_scripts_without_property_names_short() {
 }
 
 #[test]
+fn script_tags_maps_standalone_cjk_common_chars_to_hani() {
+    for ch in ['（', '）', '＞', '＾', '＿', '｡', '･', '﹏', '︙', '⿰', '﹐'] {
+        assert!(super::super::is_cjk(ch), "{ch:?} must be treated as CJK for fallback loading");
+        assert_eq!(script_tags(&[ch]), vec![*b"Hani"], "{ch:?} alone must request Hani");
+    }
+    assert_eq!(script_tags(&['a', '（', 'b']), vec![*b"Latn", *b"Hani"]);
+    assert_eq!(script_tags(&['中', '（']), vec![*b"Hani"]);
+    assert_eq!(script_tags(&['あ', '（']), vec![*b"Hira"]);
+    assert_eq!(script_tags(&['한', '（']), vec![*b"Hang"]);
+    assert!(script_tags(&['⌘', '♪', '\u{3099}', '\u{302A}']).is_empty());
+}
+
+#[test]
 fn active_covers_nnbsp_cached_hits_and_invalidates_on_collection_change() {
     const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
     let mut state = FontState::empty();

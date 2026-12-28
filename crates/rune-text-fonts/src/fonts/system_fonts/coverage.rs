@@ -441,7 +441,9 @@ impl FontState {
     }
 }
 
-/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`.
+/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`,
+/// appending `Hani` when `chars` contains `Common`-script CJK punctuation, symbols, or
+/// fullwidth forms without any explicit CJK script letter.
 #[cfg(any(
     target_os = "android",
     all(unix, not(target_vendor = "apple"), not(target_os = "android")),
@@ -449,17 +451,24 @@ impl FontState {
 ))]
 pub fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
     let mut scripts: Vec<[u8; 4]> = Vec::new();
+    let mut has_cjk_script = false;
+    let mut has_cjk_common = false;
     for &ch in chars {
         let script = rune_unicode::script(ch);
         if script.is_neutral() {
+            has_cjk_common |= crate::fonts::script_fonts::is_cjk_common_char(ch, script);
             continue;
         }
+        has_cjk_script |= script.is_cjk();
         let Some(bytes) = crate::fonts::script_fonts::script_iso_tag(script) else {
             continue;
         };
         if !scripts.contains(&bytes) {
             scripts.push(bytes);
         }
+    }
+    if has_cjk_common && !has_cjk_script {
+        scripts.push(*b"Hani");
     }
     scripts
 }

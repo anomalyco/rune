@@ -42,6 +42,16 @@ fn preload_common_fallbacks_warms_path_caches_without_mapping_blobs() {
         });
         push_unique(&mut resolved, files);
     }
+    assert_eq!(
+        try_cached_fallback_family_files(&['（'], None),
+        try_cached_fallback_family_files(&['\u{6F22}'], None),
+        "standalone fullwidth punctuation must reuse the prewarmed Hani fallback cache entry",
+    );
+    assert_eq!(
+        try_cached_fallback_family_files(&['︙'], Some("ja")),
+        try_cached_fallback_family_files(&['\u{6F22}'], Some("ja")),
+        "standalone vertical CJK punctuation must reuse the locale-scoped Hani fallback cache entry",
+    );
     let emoji_entry = try_cached_emoji().expect("EMOJI_CACHE must be initialized after prewarm");
     if let Some((_, files)) = emoji_entry {
         push_unique(&mut resolved, files);
