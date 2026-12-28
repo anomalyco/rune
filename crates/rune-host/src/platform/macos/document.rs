@@ -112,3 +112,15 @@ impl DocumentTarget for NSWindow {
         crate::app::menu::undo::set_view_standard_undo_state(addr, text_history, window_override);
     }
 }
+
+/// Updates only the window's `Tx::set_standard_undo_state` override while preserving the last
+/// synced focused-field undo history until a stale view finishes rebuilding.
+#[doc(hidden)] pub fn sync_standard_undo_window_override(
+    window: &winit::window::Window,
+    window_override: Option<&rune_el::StandardUndoState>,
+) {
+    if let Some(view) = super::geometry::rune_content_view(window) {
+        let addr = std::ptr::from_ref::<rune_objc::app_kit::NSView>(&*view).addr();
+        crate::app::menu::undo::set_view_standard_undo_window_override(addr, window_override);
+    }
+}

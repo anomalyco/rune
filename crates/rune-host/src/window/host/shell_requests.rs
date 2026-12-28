@@ -302,8 +302,15 @@ impl Host {
         #[cfg(target_os = "macos")]
         {
             let mut text_history = None;
+            let mut view_stale = false;
             self.app.with_driver(&mut |rt, driver| {
-                text_history = rt.focused_edit_history(driver);
+                // Check inside `with_driver` so shared-state windows sync peer revisions first.
+                // Skip calling the focused field's `on_edit` accessor while the committed view is
+                // out of date; the next frame's post-redraw `shell()` call refreshes it.
+                view_stale = rt.committed_view_stale();
+                if !view_stale {
+                    text_history = rt.focused_edit_history(driver);
+                }
             });
             if let Some(w) = &self.win {
                 if let Some(path) = represented_change {
@@ -319,11 +326,18 @@ impl Host {
                     crate::platform::macos::document::set_document_edited(&w.window, edited);
                 }
                 let win_undo = self.app.rt().host.standard_undo_state.current().and_then(Option::as_ref);
-                crate::platform::macos::document::sync_standard_undo_state(
-                    &w.window,
-                    text_history,
-                    win_undo,
-                );
+                if view_stale {
+                    crate::platform::macos::document::sync_standard_undo_window_override(
+                        &w.window,
+                        win_undo,
+                    );
+                } else {
+                    crate::platform::macos::document::sync_standard_undo_state(
+                        &w.window,
+                        text_history,
+                        win_undo,
+                    );
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]

@@ -117,6 +117,24 @@ impl RuntimeCore {
             || self.scroll_tell_pending() || self.commit.retained.has_pending_live()
     }
 
+    /// Whether uncommitted app-state mutations or pending retained-region invalidations may have
+    /// made the committed view's `on_edit` accessors out of date.
+    ///
+    /// Unlike [`Self::committed_view_stale`], this stays `false` after a pure out-of-frame
+    /// responder edit (`perform_edit_action` without app callbacks) so callers such as UIKit
+    /// `selectAll:` can immediately query `can_perform_edit_action` before the next frame.
+    #[inline]
+    #[doc(hidden)] pub fn focused_edit_state_stale(&self) -> bool {
+        self.commit.state_dirty || self.commit.retained.has_pending_live()
+    }
+
+    /// Whether the committed view is out of date due to a pending rebuild, uncommitted app-state
+    /// mutation, or pending retained-region invalidation.
+    #[inline]
+    #[doc(hidden)] pub fn committed_view_stale(&self) -> bool {
+        self.commit.dirty || self.focused_edit_state_stale()
+    }
+
     /// The last frame no longer shows the window: state, its size or queued input changed since.
     #[doc(hidden)] pub fn stale(&self) -> bool {
         self.needs_commit()

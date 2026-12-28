@@ -420,9 +420,7 @@ impl RuntimeCore {
         self.cancel_pending_keymap();
         self.cancel_pending_pastes();
         self.disarm_space_notifying(app);
-        let view_stale = self.commit.dirty
-            || self.commit.state_dirty
-            || self.commit.retained.has_pending_live();
+        let view_stale = self.committed_view_stale();
         if view_stale && self.focused_input().is_some_and(|i| i.access.is_some()) {
             // The committed view is out of date (for example a covered window whose state removed
             // the focused field), so do not call its `on_edit` accessor yet. When no composition is
