@@ -1,8 +1,8 @@
 //! `#[repr(C)]` WinRT vtable layouts for `Windows.Media.SystemMediaTransportControls` and
 //! `ISystemMediaTransportControlsInterop`.
 //!
-//! IIDs and slot counts match Windows SDK `10.0.26100.0` (`systemmediatransportcontrolsinterop.h`
-//! and `windows.media.h`).
+//! IIDs and slot counts match Windows SDK `10.0.26100.0` (`systemmediatransportcontrolsinterop.h`,
+//! `windows.media.h`, `windows.storage.streams.h`, and `windows.foundation.h`).
 
 #![allow(non_snake_case, dead_code)]
 
@@ -135,7 +135,8 @@ pub(super) struct ISystemMediaTransportControlsDisplayUpdaterVtbl {
     pub base: IInspectableVtbl,
     pub _get_type: RawFn,
     pub put_Type: unsafe extern "system" fn(*mut c_void, i32) -> HResult,
-    pub _app_media_id_and_thumb: [RawFn; 4],
+    pub _app_media_id_and_get_thumb: [RawFn; 3],
+    pub put_Thumbnail: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
     pub get_MusicProperties: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
     pub _video_image_copy: [RawFn; 3],
     pub ClearAll: unsafe extern "system" fn(*mut c_void) -> HResult,
@@ -215,6 +216,61 @@ unsafe impl ComInterface for ISystemMediaTransportControlsTimelineProperties {
     const IID: Guid = Guid::from_u128(0x5125316a_c3a2_475b_8507_93534dc88f15);
 }
 
+#[repr(C)]
+pub(super) struct IRandomAccessStreamVtbl {
+    pub base: IInspectableVtbl,
+    pub get_Size: unsafe extern "system" fn(*mut c_void, *mut u64) -> HResult,
+    pub _rest: [RawFn; 8],
+}
+pub(super) struct IRandomAccessStream;
+// SAFETY: Matches `IRandomAccessStream` (15 slots) in `windows.storage.streams.h`.
+unsafe impl ComInterface for IRandomAccessStream {
+    type Vtbl = IRandomAccessStreamVtbl;
+    const IID: Guid = Guid::from_u128(0x905a0fe1_bc53_11df_8c49_001e4fc686da);
+}
+
+#[repr(C)]
+pub(super) struct IRandomAccessStreamReferenceVtbl {
+    pub base: IInspectableVtbl,
+    pub _open_read_async: RawFn,
+}
+pub(super) struct IRandomAccessStreamReference;
+// SAFETY: Matches `IRandomAccessStreamReference` (7 slots) in `windows.storage.streams.h`.
+unsafe impl ComInterface for IRandomAccessStreamReference {
+    type Vtbl = IRandomAccessStreamReferenceVtbl;
+    const IID: Guid = Guid::from_u128(0x33ee3134_1dd6_4e3a_8067_d1c162e8642b);
+}
+
+#[repr(C)]
+pub(super) struct IRandomAccessStreamReferenceStaticsVtbl {
+    pub base: IInspectableVtbl,
+    pub _create_from_file: RawFn,
+    pub CreateFromUri:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HResult,
+    pub CreateFromStream:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HResult,
+}
+pub(super) struct IRandomAccessStreamReferenceStatics;
+// SAFETY: Matches `IRandomAccessStreamReferenceStatics` (9 slots) in `windows.storage.streams.h`.
+unsafe impl ComInterface for IRandomAccessStreamReferenceStatics {
+    type Vtbl = IRandomAccessStreamReferenceStaticsVtbl;
+    const IID: Guid = Guid::from_u128(0x857309dc_3fbf_4e7d_986f_ef3b1a07a964);
+}
+
+#[repr(C)]
+pub(super) struct IUriRuntimeClassFactoryVtbl {
+    pub base: IInspectableVtbl,
+    pub CreateUri:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HResult,
+    pub _create_with_relative_uri: RawFn,
+}
+pub(super) struct IUriRuntimeClassFactory;
+// SAFETY: Matches `IUriRuntimeClassFactory` (8 slots) in `windows.foundation.h`.
+unsafe impl ComInterface for IUriRuntimeClassFactory {
+    type Vtbl = IUriRuntimeClassFactoryVtbl;
+    const IID: Guid = Guid::from_u128(0x44a9796f_723e_4fdf_a218_033e75b0c084);
+}
+
 const P: usize = size_of::<usize>();
 const _: () = {
     assert!(size_of::<ISystemMediaTransportControlsInteropVtbl>() == 7 * P);
@@ -232,6 +288,10 @@ const _: () = {
             == 13 * P
     );
     assert!(size_of::<ISystemMediaTransportControlsDisplayUpdaterVtbl>() == 18 * P);
+    assert!(offset_of!(ISystemMediaTransportControlsDisplayUpdaterVtbl, put_Thumbnail) == 11 * P);
+    assert!(
+        offset_of!(ISystemMediaTransportControlsDisplayUpdaterVtbl, get_MusicProperties) == 12 * P
+    );
     assert!(offset_of!(ISystemMediaTransportControlsDisplayUpdaterVtbl, ClearAll) == 16 * P);
     assert!(offset_of!(ISystemMediaTransportControlsDisplayUpdaterVtbl, Update) == 17 * P);
     assert!(size_of::<IMusicDisplayPropertiesVtbl>() == 12 * P);
@@ -239,4 +299,12 @@ const _: () = {
     assert!(size_of::<ISystemMediaTransportControlsButtonPressedEventArgsVtbl>() == 7 * P);
     assert!(size_of::<IPlaybackPositionChangeRequestedEventArgsVtbl>() == 7 * P);
     assert!(size_of::<ISystemMediaTransportControlsTimelinePropertiesVtbl>() == 16 * P);
+    assert!(size_of::<IRandomAccessStreamVtbl>() == 15 * P);
+    assert!(offset_of!(IRandomAccessStreamVtbl, get_Size) == 6 * P);
+    assert!(size_of::<IRandomAccessStreamReferenceVtbl>() == 7 * P);
+    assert!(size_of::<IRandomAccessStreamReferenceStaticsVtbl>() == 9 * P);
+    assert!(offset_of!(IRandomAccessStreamReferenceStaticsVtbl, CreateFromUri) == 7 * P);
+    assert!(offset_of!(IRandomAccessStreamReferenceStaticsVtbl, CreateFromStream) == 8 * P);
+    assert!(size_of::<IUriRuntimeClassFactoryVtbl>() == 8 * P);
+    assert!(offset_of!(IUriRuntimeClassFactoryVtbl, CreateUri) == 6 * P);
 };

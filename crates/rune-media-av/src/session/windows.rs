@@ -3,14 +3,17 @@
 
 #![allow(unsafe_code)]
 
+mod artwork;
 mod vtbl;
 
+use self::artwork::{DisplaySnapshot, create_thumbnail};
 use self::vtbl::{
     BUTTON_FAST_FORWARD, BUTTON_NEXT, BUTTON_PAUSE, BUTTON_PLAY, BUTTON_PREVIOUS, BUTTON_REWIND,
     BUTTON_STOP, EventRegistrationToken, IID_BUTTON_PRESSED_HANDLER, IID_POSITION_CHANGE_HANDLER,
     IMusicDisplayProperties, IMusicDisplayProperties2,
-    IPlaybackPositionChangeRequestedEventArgsVtbl, ISystemMediaTransportControls,
-    ISystemMediaTransportControls2, ISystemMediaTransportControlsButtonPressedEventArgsVtbl,
+    IPlaybackPositionChangeRequestedEventArgsVtbl, IRandomAccessStreamReference,
+    ISystemMediaTransportControls, ISystemMediaTransportControls2,
+    ISystemMediaTransportControlsButtonPressedEventArgsVtbl,
     ISystemMediaTransportControlsDisplayUpdater, ISystemMediaTransportControlsInterop,
     ISystemMediaTransportControlsTimelineProperties, PLAYBACK_STATUS_PAUSED,
     PLAYBACK_STATUS_PLAYING, PLAYBACK_STATUS_STOPPED, PLAYBACK_TYPE_MUSIC, TimeSpan,
@@ -159,6 +162,8 @@ struct SmtcState {
     button_token: Option<EventRegistrationToken>,
     position_token: Option<EventRegistrationToken>,
     duration: Option<f64>,
+    display: Option<DisplaySnapshot>,
+    thumbnail: Option<ComPtr<IRandomAccessStreamReference>>,
     playback: MediaPlayback,
     actions: ActionSet,
 }
@@ -280,6 +285,8 @@ impl SmtcState {
             button_token,
             position_token,
             duration: None,
+            display: None,
+            thumbnail: None,
             playback: MediaPlayback::stopped(),
             actions: ActionSet::default(),
         };
@@ -319,6 +326,15 @@ impl SmtcState {
 
     fn apply_metadata(&mut self, metadata: Option<&NowPlaying>) {
         self.duration = metadata.and_then(|m| m.duration);
+        let unchanged = match (self.display.as_ref(), metadata) {
+            (None, None) => true,
+            (Some(prev), Some(meta)) => prev.matches(meta),
+            _ => false,
+        };
+        if unchanged {
+            self.update_timeline();
+            return;
+        }
         let mut raw_updater = ptr::null_mut();
         // SAFETY: `self.controls` is a live `ISystemMediaTransportControls*`.
         if unsafe { (self.controls.vtbl().get_DisplayUpdater)(self.controls.as_raw(), &mut raw_updater) }
@@ -334,15 +350,26 @@ impl SmtcState {
             return;
         };
         let Some(meta) = metadata else {
+            self.display = None;
+            self.thumbnail = None;
             // SAFETY: `updater` is a live `ISystemMediaTransportControlsDisplayUpdater*`.
             unsafe {
                 let _res = (updater.vtbl().ClearAll)(updater.as_raw());
+                let _res = (updater.vtbl().put_Thumbnail)(updater.as_raw(), ptr::null_mut());
                 let _res = (updater.vtbl().Update)(updater.as_raw());
             }
             self.update_timeline();
             return;
         };
-        // SAFETY: `updater` is live; setting `Type = Music` enables `get_MusicProperties`.
+        let reuse_thumb =
+            self.display.as_ref().is_some_and(|prev| prev.same_artwork(meta.artwork.as_ref()));
+        if !reuse_thumb {
+            self.thumbnail = meta.artwork.as_ref().and_then(create_thumbnail);
+        }
+        self.display = Some(DisplaySnapshot::from_now_playing(meta));
+        let raw_thumb = self.thumbnail.as_ref().map_or(ptr::null_mut(), ComPtr::as_raw);
+        // SAFETY: `updater` is live; setting `Type = Music` enables `get_MusicProperties`, and
+        // `raw_thumb` is either null (clearing the cover) or a live `IRandomAccessStreamReference*`.
         unsafe {
             let _res = (updater.vtbl().ClearAll)(updater.as_raw());
             let _res = (updater.vtbl().put_Type)(updater.as_raw(), PLAYBACK_TYPE_MUSIC);
@@ -368,6 +395,7 @@ impl SmtcState {
                     }
                 }
             }
+            let _res = (updater.vtbl().put_Thumbnail)(updater.as_raw(), raw_thumb);
             let _res = (updater.vtbl().Update)(updater.as_raw());
             let _res = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), 1);
         }
