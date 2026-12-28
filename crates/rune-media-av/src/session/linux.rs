@@ -31,6 +31,7 @@ pub(super) struct Model {
     metadata: Option<NowPlaying>,
     track_seq: u64,
     pub(super) playback: MediaPlayback,
+    last_rate: f64,
     pub(super) repeat_mode: MediaRepeatMode,
     pub(super) rate_range: RateRange,
     anchor_at: Instant,
@@ -46,6 +47,7 @@ impl Model {
             metadata: None,
             track_seq: 0,
             playback: MediaPlayback::stopped(),
+            last_rate: 1.0,
             repeat_mode: MediaRepeatMode::Off,
             rate_range: RateRange::default(),
             anchor_at: rune_core::time::now(),
@@ -78,6 +80,67 @@ impl Model {
             MediaPlaybackState::Paused => "Paused",
             MediaPlaybackState::Stopped => "Stopped",
         }
+    }
+
+    pub(super) fn mpris_rate(&self) -> f64 {
+        match self.playback.state {
+            MediaPlaybackState::Playing => self.playback.effective_rate(),
+            // Keep `Rate` = 0.0 while buffering (reported as "Playing") so desktop panels freeze
+            // the position clock during a stall.
+            MediaPlaybackState::Buffering => 0.0,
+            // MPRIS2 forbids `Rate` = 0.0 while paused or stopped; `PlaybackStatus` conveys the
+            // pause or stop, and retaining the last playing speed avoids spurious `Rate` changes
+            // across pause and resume.
+            MediaPlaybackState::Paused | MediaPlaybackState::Stopped => self.last_rate,
+        }
+    }
+
+    pub(super) fn apply_playback(&mut self, playback: MediaPlayback) -> (VarDict, Option<i64>) {
+        let prev_status = self.playback_status();
+        let prev_rate = self.mpris_rate();
+        let projected = self.current_position_secs();
+        if playback.state == MediaPlaybackState::Playing {
+            let rate = playback.effective_rate();
+            if rate > 0.0 {
+                self.last_rate = rate;
+            }
+        }
+        self.playback = playback;
+        self.anchor_at = rune_core::time::now();
+        let next_status = self.playback_status();
+        let next_rate = self.mpris_rate();
+
+        let mut changed = VarDict::new();
+        if prev_status != next_status {
+            changed.insert("PlaybackStatus".to_owned(), Value::Str(next_status.to_owned()));
+        }
+        if (prev_rate - next_rate).abs() > f64::EPSILON {
+            changed.insert("Rate".to_owned(), Value::F64(next_rate));
+        }
+        let seeked = (playback.position - projected).abs() > SEEK_SIGNAL_THRESHOLD_SECS;
+        (changed, seeked.then(|| secs_to_us(playback.position)))
+    }
+
+    pub(super) fn apply_rate_range(&mut self, range: RateRange) -> VarDict {
+        let prev = self.rate_range;
+        if prev == range {
+            return VarDict::new();
+        }
+        let prev_rate = self.mpris_rate();
+        self.rate_range = range;
+        self.last_rate = self.last_rate.clamp(f64::from(range.min), f64::from(range.max));
+        let next_rate = self.mpris_rate();
+        let mut dict = VarDict::new();
+        if prev.min != range.min {
+            dict.insert("MinimumRate".to_owned(), Value::F64(f64::from(range.min)));
+        }
+        if prev.max != range.max {
+            dict.insert("MaximumRate".to_owned(), Value::F64(f64::from(range.max)));
+        }
+        if (prev_rate - next_rate).abs() > f64::EPSILON {
+            dict.insert("Rate".to_owned(), Value::F64(next_rate));
+        }
+        dict
     }
 
     pub(super) fn set_metadata(&mut self, metadata: Option<&NowPlaying>) {
@@ -326,7 +389,7 @@ impl Interface for PlayerInterface {
                     Err(MethodError::unknown_property("LoopStatus"))
                 }
             },
-            "Rate": "d" => Ok::<_, MethodError>(lock(&self.model).playback.effective_rate()),
+            "Rate": "d" => Ok::<_, MethodError>(lock(&self.model).mpris_rate()),
             "Metadata": "a{sv}" => Ok::<_, MethodError>(lock(&self.model).metadata_dict()),
             "Volume": "d" => Ok::<_, MethodError>(1.0_f64),
             "Position": "x" => Ok::<_, MethodError>(lock(&self.model).current_position_us()),
@@ -427,6 +490,7 @@ pub(super) fn open(
         metadata: None,
         track_seq: 0,
         playback: MediaPlayback::stopped(),
+        last_rate: 1.0,
         repeat_mode: MediaRepeatMode::Off,
         rate_range: RateRange::default(),
         anchor_at: rune_core::time::now(),
@@ -601,26 +665,7 @@ impl SessionBackend for LinuxBackend {
     }
 
     fn set_playback(&self, playback: MediaPlayback) {
-        let (changed, seeked_us) = {
-            let mut m = lock(&self.model);
-            let prev_status = m.playback_status();
-            let prev_rate = m.playback.effective_rate();
-            let projected = m.current_position_secs();
-            m.playback = playback;
-            m.anchor_at = rune_core::time::now();
-            let next_status = m.playback_status();
-            let next_rate = m.playback.effective_rate();
-
-            let mut changed = VarDict::new();
-            if prev_status != next_status {
-                changed.insert("PlaybackStatus".to_owned(), Value::Str(next_status.to_owned()));
-            }
-            if (prev_rate - next_rate).abs() > f64::EPSILON {
-                changed.insert("Rate".to_owned(), Value::F64(next_rate));
-            }
-            let seeked = (playback.position - projected).abs() > SEEK_SIGNAL_THRESHOLD_SECS;
-            (changed, seeked.then(|| secs_to_us(playback.position)))
-        };
+        let (changed, seeked_us) = lock(&self.model).apply_playback(playback);
         if !changed.is_empty() {
             self.send(WorkerMsg::PropertiesChanged {
                 iface: PLAYER_IFACE,
@@ -657,22 +702,7 @@ impl SessionBackend for LinuxBackend {
     }
 
     fn set_rate_range(&self, range: RateRange) {
-        let changed = {
-            let mut m = lock(&self.model);
-            let prev = m.rate_range;
-            if prev == range {
-                return;
-            }
-            m.rate_range = range;
-            let mut dict = VarDict::new();
-            if prev.min != range.min {
-                dict.insert("MinimumRate".to_owned(), Value::F64(f64::from(range.min)));
-            }
-            if prev.max != range.max {
-                dict.insert("MaximumRate".to_owned(), Value::F64(f64::from(range.max)));
-            }
-            dict
-        };
+        let changed = lock(&self.model).apply_rate_range(range);
         if !changed.is_empty() {
             self.send(WorkerMsg::PropertiesChanged {
                 iface: PLAYER_IFACE,
