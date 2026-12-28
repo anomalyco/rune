@@ -568,9 +568,25 @@ pub(super) fn clip_done(video: StreamTrack, audio: StreamTrack, output_open: boo
     !video.is_open() && (!audio.is_open() || (video.is_present() && !output_open))
 }
 
-/// Next loop's unwrapped start: at least `epoch + duration`, and past any trailing audio.
+/// Maximum decoded-audio overrun past `epoch + duration` treated as untrimmed lossy-codec
+/// priming and final-frame padding (for example, AAC-LC/HE-AAC encoder delay plus a padded final
+/// frame, ~29–130 ms) rather than genuinely trailing audio.
+pub(super) const LOOP_AUDIO_OVERRUN: f64 = 0.15;
+
+/// Next loop's unwrapped start: `epoch + duration`, extended past `audio_end` only when active
+/// audio genuinely trails the clip beyond [`LOOP_AUDIO_OVERRUN`]. Small overruns from untrimmed
+/// codec priming/padding stay anchored to `epoch + duration` so video pictures do not hold extra
+/// time at the loop seam and `rem_euclid(duration)` clip times do not drift across loops.
 pub(super) fn next_loop_epoch(epoch: f64, duration: f64, audio_end: Option<f64>) -> f64 {
-    audio_end.map_or(epoch + duration, |end| (epoch + duration).max(end))
+    let next = epoch + duration;
+    audio_end.filter(|end| end.is_finite() && *end > next + LOOP_AUDIO_OVERRUN).unwrap_or(next)
+}
+
+/// Unwrapped cutoff for the next loop's decoded audio: at least `epoch`, and past any
+/// already-queued tail from the previous pass so wholly overlapped priming chunks are dropped on
+/// push instead of sitting in the playout queue.
+pub(super) fn loop_audio_skip(epoch: f64, audio_end: Option<f64>) -> f64 {
+    audio_end.filter(|end| end.is_finite()).map_or(epoch, |end| epoch.max(end))
 }
 
 /// Unwrapped time when trailing audio or an audio-only clip finishes draining.

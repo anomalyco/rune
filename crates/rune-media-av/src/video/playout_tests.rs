@@ -718,3 +718,75 @@ fn fill_at_rate_stays_silent_before_gap_and_fades_out_at_eof_or_inaudible_rate()
     assert_eq!(feed.fill_at_rate(&mut playout, &mut muted, 1, sr, 0.1, 0.1, f64::NAN), None);
     assert!(muted.iter().all(|&s| s == 0.0));
 }
+
+#[test]
+fn loop_seam_with_aac_overrun_drops_overlapped_priming_and_plays_continuously() {
+    let sr = 48_000.0;
+    let packet = 1024usize;
+    let packet_secs = packet as f64 / sr;
+    let pass1_prev_pts = 140.0 * packet_secs; // 2.986667..3.008
+    let pass1_last_pts = 141.0 * packet_secs; // 3.008..3.029333
+    let epoch = 3.0;
+
+    let mut feed = Feed::new();
+    let mut playout = Playout::new(1, sr);
+    feed.push_pcm(pass1_prev_pts, dc_pcm(packet, 1, 0.25), 1, sr, 0.0).expect("pass1 prev");
+    let pass1_end =
+        feed.push_pcm(pass1_last_pts, dc_pcm(packet, 1, 0.25), 1, sr, 0.0).expect("pass1 last");
+
+    // Pass 2 starts at epoch = 3.0 while skip_before stays at pass1_end (3.029333 s).
+    // Its first 1024-sample AAC priming packet ends at 3.021333 s and is dropped on push.
+    assert_eq!(feed.push_pcm(epoch, dc_pcm(packet, 1, 0.0), 1, sr, pass1_end), None);
+    // Its second packet (3.021333..3.042667 s) overlaps pass1_end for the first 384 frames.
+    let mut pass2_first = vec![0.9_f32; 384];
+    pass2_first.resize(packet, 0.75);
+    let pass2_first_end = feed
+        .push_pcm(epoch + packet_secs, pass2_first, 1, sr, pass1_end)
+        .expect("pass2 straddling packet");
+    feed.push_pcm(epoch + 2.0 * packet_secs, dc_pcm(packet, 1, 0.75), 1, sr, pass1_end)
+        .expect("pass2 second");
+
+    // Warm up through pass1_prev so the initial de-click fade-in completes before the seam.
+    let mut warm = vec![0.0_f32; packet];
+    assert_eq!(feed.fill(&mut playout, &mut warm, 1, sr, pass1_prev_pts, pass1_prev_pts), None);
+
+    // Render across the 3.029333 s seam: 1024 frames from pass 1, then 640 frames from pass 2.
+    let mut seam = vec![0.0_f32; packet + (packet - 384)];
+    let off = feed
+        .fill(&mut playout, &mut seam, 1, sr, pass1_last_pts, pass1_last_pts)
+        .expect("continuous across seam");
+    assert!(off.abs() < 1e-9, "off={off}");
+    assert!(seam[..packet].iter().all(|&s| (s - 0.25).abs() < 1e-6));
+    assert!(seam[packet..].iter().all(|&s| (s - 0.75).abs() < 1e-6));
+
+    // Next write stays locked to the clock with zero drift.
+    let mut after = vec![0.0_f32; packet];
+    let off_after = feed
+        .fill(&mut playout, &mut after, 1, sr, pass2_first_end, pass2_first_end)
+        .expect("continuous after seam");
+    assert!(off_after.abs() < 1e-9, "off_after={off_after}");
+    assert!(after.iter().all(|&s| (s - 0.75).abs() < 1e-6));
+
+    // Pruning past pass1_end drops both pass 1 chunks and keeps both pass 2 chunks.
+    feed.discard_before(3.03, 1, sr);
+    assert_eq!(feed.chunks.len(), 2);
+
+    // Non-1x playout (read_window) also crosses the overlapping seam without dropping to silence.
+    let mut fast_feed = Feed::new();
+    let mut fast_playout = Playout::new(1, sr);
+    fast_feed.push_pcm(pass1_prev_pts, dc_pcm(packet, 1, 0.5), 1, sr, 0.0).expect("p1 prev");
+    let end = fast_feed.push_pcm(pass1_last_pts, dc_pcm(packet, 1, 0.5), 1, sr, 0.0).expect("p1 last");
+    assert_eq!(fast_feed.push_pcm(epoch, dc_pcm(packet, 1, 0.0), 1, sr, end), None);
+    for i in 1..=6 {
+        fast_feed
+            .push_pcm(epoch + i as f64 * packet_secs, dc_pcm(packet, 1, 0.5), 1, sr, end)
+            .expect("p2 chunk");
+    }
+    let mut fast_out = vec![0.0_f32; 2_048];
+    assert_eq!(
+        fast_feed.fill_at_rate(&mut fast_playout, &mut fast_out, 1, sr, pass1_prev_pts, pass1_prev_pts, 2.0),
+        None
+    );
+    let ramp = ramp_frames(sr);
+    assert!(fast_out[ramp..].iter().all(|&s| (s - 0.5).abs() < 1e-3));
+}

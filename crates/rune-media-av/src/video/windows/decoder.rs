@@ -19,7 +19,8 @@ use super::machine::Anchor;
 use super::mf::{self, Decode, Picture, Sound};
 use super::state::{
     AudioSkip, EosEvent, LAYER_LEAD, Landing, LayerAction, LayerEvent, MUTE_MARGIN, Stream, StreamTrack,
-    clip_done, drain_end, empty_audio_eos, muted_audio_target, muted_audio_want, next_loop_epoch, next_read, step_eos,
+    clip_done, drain_end, empty_audio_eos, loop_audio_skip, muted_audio_target, muted_audio_want, next_loop_epoch,
+    next_read, step_eos,
     step_layer, superseded,
 };
 #[cfg(test)]
@@ -423,7 +424,7 @@ impl Decoder {
                             epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
                             landing = Landing::at(0.0);
                             (audio_pts, audio_end, last_video_pts, audio_start) = (None, None, None, 0.0);
-                            audio_skip = AudioSkip::Before(epoch);
+                            audio_skip = AudioSkip::Before(loop_audio_skip(epoch, active_audio_end));
                             step_eos(&mut s.eos, EosEvent::Reset);
                             drop(s);
                             mf::seek(&mut self.reader, 0.0)?;
