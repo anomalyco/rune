@@ -679,8 +679,8 @@ pub(super) fn try_self_origin_contain_cold(rt: &RuntimeCore, i: usize, (s, anima
 }
 
 #[cold] #[inline(never)]
-pub(super) fn open_snap_layer_cold(pixel_snap: &mut paint_state::PixelSnapSlot, id: NodeId, pose_args: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], eff_shift: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
-    pixel_snap.or_insert().layer_with_shift(id, pose_args, rigid, eff_shift, shift_int_y, cached)
+pub(super) fn open_snap_layer_cold(pixel_snap: &mut paint_state::PixelSnapSlot, id: NodeId, pose_args: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], eff_shift: [f32; 2], shift_int_y: i64, instant: bool) -> u32 {
+    pixel_snap.or_insert().layer_with_shift(id, pose_args, rigid, eff_shift, shift_int_y, instant)
 }
 
 #[cold] #[inline(never)]
