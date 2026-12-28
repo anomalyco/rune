@@ -24,28 +24,34 @@ impl RuntimeCore {
         {
             return true;
         }
-        self.tree.walk_present().any(|i| {
-            self.allowed(i)
+        // Check handler presence before walking ancestors for modal, exit, unmount, or disabled
+        // state; hosts poll this every frame and almost no node registers a handler.
+        let is_live = |i: usize| {
+            self.tree.node(i)
+                .handlers
+                .get()
+                .is_some_and(|h| h.on_back_gesture.is_some())
+                && self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && !self.node_disabled(i)
-                && self.tree.node(i)
-                    .handlers
-                    .get()
-                    .is_some_and(|h| h.on_back_gesture.is_some())
-        })
+        };
+        match self.fresh_back_gesture_nodes() {
+            Some(nodes) => nodes.iter().copied().any(is_live),
+            None => self.tree.walk_present().any(is_live),
+        }
     }
 
     #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]
     fn has_live_escape_surface(&self) -> bool {
         let is_live = |i: usize| {
-            self.allowed(i)
+            self.tree.node(i)
+                .handlers
+                .get()
+                .is_some_and(|h| h.on_escape.is_some())
+                && self.allowed(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
-                && self.tree.node(i)
-                    .handlers
-                    .get()
-                    .is_some_and(|h| h.on_escape.is_some())
         };
         match self.tree.fresh_input_indices() {
             Some(indices) => indices.escape_nodes.iter().copied().any(is_live),
@@ -96,9 +102,16 @@ impl RuntimeCore {
         ev: crate::BackGestureEvent,
     ) -> bool {
         let mut candidates: Vec<(usize, i32, usize, usize, crate::el::BackGestureFn)> = Vec::new();
-        {
+        if !self.fresh_back_gesture_nodes().is_some_and(<[_]>::is_empty) {
             let order = self.paint.layer_paint_order();
             for (ord, i) in self.tree.walk_present().enumerate() {
+                let Some(handler) = self.tree.node(i)
+                    .handlers
+                    .get()
+                    .and_then(|h| h.on_back_gesture.as_ref())
+                else {
+                    continue;
+                };
                 if !self.allowed(i)
                     || self.subtree_exiting(i)
                     || self.subtree_unmounted(i)
@@ -106,13 +119,7 @@ impl RuntimeCore {
                 {
                     continue;
                 }
-                let Some(handler) = self.tree.node(i)
-                    .handlers
-                    .get()
-                    .and_then(|h| h.on_back_gesture.clone())
-                else {
-                    continue;
-                };
+                let handler = handler.clone();
                 let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, i)
                     .unwrap_or(crate::EscapeBand::DEFAULT)
                     .rank();
