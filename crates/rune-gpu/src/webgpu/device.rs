@@ -31,6 +31,7 @@ use super::bindings::{
 };
 use super::cache::{Atom, error_filter_atom, with_atom, with_cached_str};
 use super::resources::{QueueInner, WebGpuQueue};
+use super::staged_write::is_webkit_user_agent;
 use super::surface::WebGpuSurface;
 use super::{
     classify_adapter_device_type, features_from_webgpu_names, features_to_webgpu_names,
@@ -69,18 +70,30 @@ pub(crate) fn classify_gpu_error(err: &JsValue) -> Error {
     }
 }
 
-/// Discovers `navigator.gpu` in either a browser `Window` or a `WorkerGlobalScope`.
-fn discover_navigator_gpu() -> Option<Gpu> {
-    if let Some(window) = web_sys::window() {
-        if let Some(gpu) =
-            get_prop(window.as_ref(), Atom::Navigator).and_then(|n| get_prop(&n, Atom::Gpu))
-        {
-            return Some(gpu.unchecked_into());
-        }
+/// Discovers `navigator` in either a browser `Window` or a `WorkerGlobalScope`.
+fn discover_navigator() -> Option<JsValue> {
+    if let Some(window) = web_sys::window()
+        && let Some(nav) = get_prop(window.as_ref(), Atom::Navigator)
+    {
+        return Some(nav);
     }
     let global = js_sys::global();
-    let gpu = get_prop(global.as_ref(), Atom::Navigator).and_then(|n| get_prop(&n, Atom::Gpu))?;
-    Some(gpu.unchecked_into())
+    get_prop(global.as_ref(), Atom::Navigator)
+}
+
+/// Discovers `navigator.gpu` in either a browser `Window` or a `WorkerGlobalScope`.
+fn discover_navigator_gpu() -> Option<Gpu> {
+    let nav = discover_navigator()?;
+    Some(get_prop(&nav, Atom::Gpu)?.unchecked_into())
+}
+
+/// Builds a [`WebGpuQueue`], enabling staged `copyBufferToTexture` uploads on WebKit only.
+fn make_queue(raw_device: &GpuDevice, max_buffer_size: u64) -> WebGpuQueue {
+    let is_webkit = discover_navigator()
+        .and_then(|nav| get_string(&nav, Atom::UserAgent))
+        .is_some_and(|ua| is_webkit_user_agent(&ua));
+    let staging_device = is_webkit.then(|| raw_device.clone());
+    WebGpuQueue::new(QueueInner::new(raw_device.queue(), staging_device, max_buffer_size))
 }
 
 /// Direct WebGPU instance wrapping the browser's `navigator.gpu` entrypoint.
@@ -309,7 +322,7 @@ impl WebGpuAdapter {
             let raw_device: GpuDevice = dev_val.unchecked_into();
             let granted_features = read_feature_set(&raw_device.features());
             let granted_limits = read_supported_limits(&raw_device.limits());
-            let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+            let queue = make_queue(&raw_device, granted_limits.max_buffer_size);
             let device = WebGpuDevice::new(
                 raw_device,
                 queue.clone(),
@@ -510,7 +523,7 @@ impl WebGpuDevice {
         let raw_device: GpuDevice = value.unchecked_into();
         let granted_features = read_feature_set(&raw_device.features());
         let granted_limits = read_supported_limits(&raw_device.limits());
-        let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+        let queue = make_queue(&raw_device, granted_limits.max_buffer_size);
         let device = Self::new(
             raw_device,
             queue.clone(),
