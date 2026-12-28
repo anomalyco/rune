@@ -81,8 +81,8 @@ fn attach_and_order_above_ns(child: &NSWindow, parent: &NSWindow) -> bool {
 }
 
 /// Attaches and orders `child` above `parent`'s siblings unless it is already visibly attached to
-/// `parent`, so a deferred host `Show` following a synchronous `place_in_parent` does not disturb
-/// newer sibling ordering (such as a subsequent `raise()` or native window order-in).
+/// `parent`, so synchronous `place_in_parent` updates on an already-showing child (such as during
+/// a drag) and a deferred host `Show` do not detach it or disturb sibling ordering.
 fn ensure_attached_ns(child: &NSWindow, parent: &NSWindow) -> bool {
     if child.is_visible()
         && child
@@ -223,9 +223,11 @@ pub fn show_attached_without_focus(window: &Window, parent: &Weak<NativeWindow>)
     ensure_attached_ns(&child_ns, &parent_ns)
 }
 
-/// Synchronously sets `child`'s content rect (in logical points from `parent`'s content top-left),
-/// restores `alpha` and pointer hit-testing, attaches `child` to `parent`, and orders it above all
-/// of `parent`'s other visible child windows without taking key focus.
+/// Synchronously sets `child`'s content rect (in logical points from `parent`'s content top-left)
+/// and restores `alpha` and pointer hit-testing. When `child` is already visible and attached to
+/// `parent`, leaves its parent attachment and sibling z-order untouched; when hidden or not
+/// attached to `parent`, attaches it to `parent`, orders it above all of `parent`'s other visible
+/// child windows, and shows it without taking key focus.
 #[doc(hidden)]
 pub fn place_and_show(
     child: &Window,
@@ -259,7 +261,7 @@ pub fn place_and_show(
     child_ns.set_alpha_value(alpha);
     child_ns.set_ignores_mouse_events(!hittest);
     child.cancel_pending_hide();
-    attach_and_order_above_ns(&child_ns, &parent_ns)
+    ensure_attached_ns(&child_ns, &parent_ns)
 }
 
 /// Synchronously detaches `window` (or its adopting `NSPanel`) from any parent window and orders

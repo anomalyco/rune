@@ -266,11 +266,14 @@ impl WindowHandle {
     ///
     /// - `Some([x, y, width, height])`: moves and resizes this window's **content rect** in
     ///   logical points from the parent window's content top-left (identical to the outer frame
-    ///   for borderless windows and panels; negative `x`/`y` are allowed), restores its opacity
+    ///   for borderless windows and panels; negative `x`/`y` are allowed) and restores its opacity
     ///   and pointer hit-testing (respecting [`Self::set_opacity`], [`Self::set_concealed`], and
-    ///   [`Self::set_click_through`]), attaches it to the parent via
-    ///   `addChildWindow:ordered:NSWindowAbove`, orders it above all of the parent's other visible
-    ///   child windows (including non-Rune ones), and shows it in the same turn.
+    ///   [`Self::set_click_through`]). When the window is already visible and attached to that
+    ///   parent, it does not detach or change z-order (preserving live drags; call
+    ///   [`Self::raise`] to reorder an already-visible child above sibling child windows). When
+    ///   hidden or not attached to that parent, it attaches via
+    ///   `addChildWindow:ordered:NSWindowAbove`, orders above all of the parent's other visible
+    ///   child windows (including non-Rune ones), and shows in the same turn.
     /// - `None`: detaches the window from its parent and orders it out before returning, then
     ///   winds down the host on its next turn (like [`Self::hide_now`]).
     ///
