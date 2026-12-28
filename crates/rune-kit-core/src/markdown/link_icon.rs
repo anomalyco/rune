@@ -110,8 +110,9 @@ impl Markdown {
     /// links). `None` leaves the link as it is, falling back to [`MarkdownStyle::link_icons`] and
     /// [`Self::link_favicon`] on `http`/`https` links when enabled. `Some(icon)` draws `icon` with
     /// or without [`MarkdownStyle::link_icons`], and in place of that icon on a web link (including
-    /// `github.com`). Links drawn as [`Self::link_pill`], links inside inline code, and links with
-    /// no visible text receive none.
+    /// `github.com`). Links inside inline code (including [`Self::code_link`]) are also queried,
+    /// while [`MarkdownStyle::link_icons`] and [`Self::link_favicon`] still skip them. Links drawn
+    /// as [`Self::link_pill`] and links with no visible text receive none.
     ///
     /// Pair with [`Self::link_mark_key`] when the closure captures changing state so settled
     /// blocks, chunks and table widths stay memoised without re-querying every URL per frame.
@@ -142,9 +143,13 @@ impl Renderer<'_> {
         if (self.s.link_icon.is_none() && self.link_mark.is_none()) || inl.links.is_empty() {
             return e;
         }
-        let code_spans = CodeSpans::from_inline(inl);
+        let code_spans = if self.s.link_icon.is_some() {
+            CodeSpans::from_inline(inl)
+        } else {
+            CodeSpans::empty()
+        };
         for (a, b, url) in &inl.links {
-            if code_spans.contains(*a, *b) || links::is_link_pill(link_pills, *a, *b) {
+            if links::is_link_pill(link_pills, *a, *b) {
                 continue;
             }
             if inl.text.get(*a..*b).is_none_or(|t| t.trim().is_empty()) {
@@ -154,6 +159,9 @@ impl Renderer<'_> {
                 mark
             } else {
                 let Some([size, gap]) = self.s.link_icon else { continue };
+                if code_spans.contains(*a, *b) {
+                    continue;
+                }
                 let Some(host) = link_host(url) else { continue };
                 let is_github = host.eq_ignore_ascii_case("github.com");
                 let icon = match self.link_favicon.as_ref().filter(|_| !is_github).and_then(|(f, _)| f(url)) {
@@ -184,11 +192,15 @@ impl Renderer<'_> {
         if self.link_mark.is_none() && !default_extra.is_some_and(|x| x > 0.0 && x.is_finite()) {
             return (min, max);
         }
-        let code_spans = CodeSpans::from_inline(resolved);
+        let code_spans = if default_extra.is_some() {
+            CodeSpans::from_inline(resolved)
+        } else {
+            CodeSpans::empty()
+        };
         let mut max = max;
         let mut widest = 0.0f32;
         for (a, b, url) in &resolved.links {
-            if code_spans.contains(*a, *b) || links::is_link_pill(link_pills, *a, *b) {
+            if links::is_link_pill(link_pills, *a, *b) {
                 continue;
             }
             let Some(label) = resolved.text.get(*a..*b) else { continue };
@@ -199,7 +211,7 @@ impl Renderer<'_> {
                 mark.extra_width()
             } else {
                 let Some(extra) = default_extra else { continue };
-                if link_host(url).is_none() {
+                if code_spans.contains(*a, *b) || link_host(url).is_none() {
                     continue;
                 }
                 extra

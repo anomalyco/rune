@@ -1,6 +1,6 @@
 //! Explicit stack for rendering nested blocks, block quotes and lists.
 
-use super::{cap_prose_width, caps_top_level_block, is_prose_block, list_container, list_item_gap, list_real_count};
+use super::{ProseCap, apply_prose_cap, block_cap, list_container, list_item_gap, list_real_count};
 use crate::markdown::render::chunks::{BlockCursor, LEAF_SIZE, note_memo_lookup};
 use crate::markdown::render::{Flow, Lead, Renderer, collapsed, fmt_prefixed_usize};
 use crate::markdown::parser::{DetailsMeta, QuoteMeta};
@@ -68,8 +68,7 @@ fn finish_block_el(
     child_el: El,
     dir: Option<rune::Direction>,
     s: &MarkdownStyle,
-    capped: bool,
-    prose: bool,
+    cap: ProseCap,
     key: &str,
     top: f32,
 ) -> El {
@@ -79,7 +78,7 @@ fn finish_block_el(
         child_el
     };
     let drawn = bidi::directed(drawn, dir);
-    cap_prose_width(drawn, s, capped, prose).key(key).mt(top)
+    apply_prose_cap(drawn, s, cap, dir).key(key).mt(top)
 }
 
 pub(super) enum RenderFrame<'a> {
@@ -100,7 +99,7 @@ pub(super) enum RenderFrame<'a> {
         after_heading: bool,
         last_dir: Option<rune::Direction>,
         col: El,
-        pending: Option<(BlockKey, f32, bool, bool, Option<rune::Direction>)>,
+        pending: Option<(BlockKey, f32, bool, ProseCap, Option<rune::Direction>)>,
     },
     Quote {
         quote_block: &'a Block,
@@ -374,7 +373,7 @@ impl Renderer<'_> {
             match top_frame {
                 RenderFrame::Blocks { blocks, pre, maps, names, base_idx, top_level, trailing_end, trailing_row: _, in_item, open_tail, allow_memo, idx, prev_mb, after_heading, last_dir, col: cur_col, pending } => {
                     if let Some(child_el) = ret.take() {
-                        let (key_slot, top, prose, cap_prose, own) = pending.take().unwrap();
+                        let (key_slot, top, prose, cap, own) = pending.take().unwrap();
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         if own.is_some() { *last_dir = own; }
                         let mut key_buf = [0u8; 24];
@@ -382,8 +381,7 @@ impl Renderer<'_> {
                             child_el,
                             dir,
                             self.s,
-                            cap_prose,
-                            true, // only lists and quotes are ever pending
+                            cap,
                             key_slot.as_str(&mut key_buf),
                             top,
                         );
@@ -442,7 +440,7 @@ impl Renderer<'_> {
                         let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
                         // With centred prose, every top-level block but a table is capped and
                         // centred; a table sizes and centres itself (see `style::prose_center`).
-                        let cap_prose = *top_level && caps_top_level_block(b, self.s);
+                        let cap = block_cap(b, pb, self.s, *top_level, self.flow.get().inset);
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         let child_open_tail = *open_tail && i + 1 == blocks_slice.len();
                         let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
@@ -459,7 +457,7 @@ impl Renderer<'_> {
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n() as usize));
                             let (diff_at, diff_n) = (self.next_diff.get(), pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n() as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n() as usize));
-                            if let Some(digest) = self.settled_block_digest(b, pb, map, key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
+                            if let Some(digest) = self.settled_block_digest(b, pb, map, key, top, dir, cap, (src_at, src_n), (task_at, task_n)) {
                                 note_memo_lookup();
                                 let cached_el = rune::memo::cached(digest, || {
                                     memo::note_block_build();
@@ -472,15 +470,7 @@ impl Renderer<'_> {
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                     debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
-                                    finish_block_el(
-                                        child_el,
-                                        dir,
-                                        self.s,
-                                        cap_prose,
-                                        is_prose_block(b),
-                                        key,
-                                        top,
-                                    )
+                                    finish_block_el(child_el, dir, self.s, cap, key, top)
                                 });
                                 self.next_source.set(src_at + src_n);
                                 self.next_diff.set(diff_at + diff_n);
@@ -497,12 +487,13 @@ impl Renderer<'_> {
                                 if let QuoteMeta::Details(d) = meta && !self.details_is_open(d) {
                                     self.skip_block_counters(b, pb);
                                     let child_el = super::details::build_details(self.s, self.details.as_ref(), d, false, None, own, self.word_break);
-                                    let drawn = finish_block_el(child_el, dir, self.s, cap_prose, is_prose_block(b), key, top);
+                                    let closed_cap = if matches!(cap, ProseCap::TopOpenEnd) { ProseCap::Top { text: false } } else { cap };
+                                    let drawn = finish_block_el(child_el, dir, self.s, closed_cap, key, top);
                                     if own.is_some() { *last_dir = own; }
                                     push_child_hinted(cur_col, drawn, blocks_slice.len() - i);
                                     continue;
                                 }
-                                *pending = Some((key_slot, top, prose, cap_prose, own));
+                                *pending = Some((key_slot, top, prose, cap, own));
                                 let q = self.s.quote;
                                 let saved = self.flow.get();
                                 let first_task = self.next_task.get();
@@ -515,7 +506,7 @@ impl Renderer<'_> {
                                 break;
                             }
                             Block::List { start, items } => {
-                                *pending = Some((key_slot, top, prose, cap_prose, own));
+                                *pending = Some((key_slot, top, prose, cap, own));
                                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
                                 let saved = self.flow.get();
                                 stack.push(RenderFrame::list(self.s, own, *start, items, pb.map(memo::PreBlock::items), item_maps, saved, child_open_tail, am));
@@ -532,15 +523,7 @@ impl Renderer<'_> {
                                 {
                                     child_el = child_el.trailing_on_last_line(gap, trailing_child);
                                 }
-                                let drawn = finish_block_el(
-                                    child_el,
-                                    dir,
-                                    self.s,
-                                    cap_prose,
-                                    is_prose_block(b),
-                                    key,
-                                    top,
-                                );
+                                let drawn = finish_block_el(child_el, dir, self.s, cap, key, top);
                                 if own.is_some() { *last_dir = own; }
                                 push_child_hinted(cur_col, drawn, blocks_slice.len() - i);
                             }
