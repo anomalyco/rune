@@ -305,6 +305,7 @@ fn has_active_or_dirty_live_size(
         r.above.is_some()
             || r.span_y_of.is_some()
             || r.aspect_fit.is_some()
+            || r.contents
             || has_live_size(&r.live)
     })
 }

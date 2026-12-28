@@ -274,7 +274,7 @@ fn node_has_plain_place_flags(n: &Node, slot: usize) -> bool {
     }
     n.cold.extra().is_none_or(|e| {
         !e.text.as_ref().is_some_and(|tn| needs_inline_placement(&tn.spec))
-            && e.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none() && r.span_y_of.is_none())
+            && e.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none() && r.span_y_of.is_none() && !r.contents)
     })
 }
 

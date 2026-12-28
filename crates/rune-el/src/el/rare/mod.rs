@@ -128,6 +128,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub mount_whole: bool,
     /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
     #[doc(hidden)] pub modal_exempt: bool,
+    /// `El::contents`: drop this element's own layout box (CSS `display: contents`).
+    #[doc(hidden)] pub contents: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     #[doc(hidden)] pub option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.

@@ -334,7 +334,7 @@ impl Measurement<'_> {
         let new_children = [kid_slot.0 as usize];
         tree.replace_children(container_slot, &new_children, &mut self.undo, &mut self.delta);
         let child_mark = bufs.taffy.begin_children();
-        bufs.taffy.push_child(kid_slot);
+        super::super::flatten::push_layout_slot(tree, bufs.taffy, kid_slot);
         let (synced_slot, dirty) = bufs.taffy.sync_node_hinted(
             container_id.0,
             Some(container_taffy),

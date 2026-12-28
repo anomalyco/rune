@@ -398,5 +398,5 @@ pub(super) fn commit_plain_match(
             ctx.scale_bits, ctx.foreground, undo_guard, take_spec,
         );
     }
-    source::DoneNode { slot: root_taffy, dirty: false, count: 1 + child_len, reused: true }
+    source::DoneNode { slot: root_taffy, dirty: false, count: 1 + child_len, reused: true, contents: false }
 }

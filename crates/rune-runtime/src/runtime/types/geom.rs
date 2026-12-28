@@ -132,7 +132,7 @@ impl<'a> NodeGeom<'a> {
             return [0.0; 4];
         }
         let gf = n.geom_flags.0;
-        if gf & (NodeGeomFlags::ZERO_BOX | NodeGeomFlags::EXITING | NodeGeomFlags::HIDDEN_BOX) != 0
+        if gf & (NodeGeomFlags::ZERO_BOX | NodeGeomFlags::EXITING | NodeGeomFlags::HIDDEN_BOX | NodeGeomFlags::ZERO_INSET) != 0
         {
             return self.inset_cold(n, gf);
         }
@@ -146,7 +146,7 @@ impl<'a> NodeGeom<'a> {
     #[cold]
     #[inline(never)]
     fn inset_cold(self, n: &Node, gf: u8) -> [f32; 4] {
-        if gf & NodeGeomFlags::ZERO_BOX != 0 {
+        if gf & (NodeGeomFlags::ZERO_BOX | NodeGeomFlags::ZERO_INSET) != 0 {
             return [0.0; 4];
         }
         if gf & NodeGeomFlags::EXITING != 0 {

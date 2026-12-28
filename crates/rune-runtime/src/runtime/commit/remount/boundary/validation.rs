@@ -614,7 +614,7 @@ fn child_definite_in_flex_parent(
             return Err(RemountBoundaryBlocker::SizingOrEpoch);
         }
         if let Some(r) = c.rare.get() {
-            if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() {
+            if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() || r.contents {
                 return Err(RemountBoundaryBlocker::InteriorHazard);
             }
             if has_live_size(&r.live) {

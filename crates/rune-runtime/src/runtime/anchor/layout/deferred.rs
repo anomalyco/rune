@@ -710,6 +710,18 @@ impl Measurement<'_> {
         }
         if y0_changed || y1_changed { moved_roots.push(i); }
     }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn place_span_y(&mut self, taffy: &LayoutEngine, i: usize) {
+        if !self.tree.topo_is_synced() { self.tree.sync_topo(); }
+        self.tree.ensure_origins();
+        let mut skip_node_undo = Vec::new();
+        populate_skip_node_undo(&mut skip_node_undo, &self.undo, &self.delta);
+        let mut moved_roots = Vec::new();
+        self.apply_span_y(taffy, i, &mut moved_roots, &mut skip_node_undo);
+        if !moved_roots.is_empty() {
+            self.re_resolve_moved_overlays_with(taffy, &moved_roots, &mut skip_node_undo);
+        }
+    }
 }
 
 /// Whether `cur` is in `moved` or descends from a node in `moved` without crossing an unmoved

@@ -107,13 +107,20 @@ fn enter_node<E: FlattenEl>(
         memo_record,
         old_slot,
         lang,
-        header,
+        mut header,
     } = match enter::enter_node_prefix(el.as_el(), at, hint_slot, t) {
         Ok(state) => state,
         Err(done) => return NodeOutcome::Done(done),
     };
+    let is_contents = parent.is_some()
+        && !header.hidden
+        && el.as_el().cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.contents && r.above.is_none());
+    if is_contents {
+        use crate::el::VisualFlags as VF;
+        header.vis_flags.set(VF::HIT | VF::CONTINUOUS_CORNERS | VF::PLUS_LIGHTER | VF::CACHE | VF::RAISE | VF::RIDE_TRAILING, false);
+    }
     let (mut s, mut input) = el.new_scratch(header.in_secure);
-    if let Some(sx) = parent_sx {
+    if !is_contents && let Some(sx) = parent_sx {
         apply_scroll_x_child(el.style_mut(&mut s), sx);
     }
     if header.inherited_whole_rows
@@ -138,11 +145,11 @@ fn enter_node<E: FlattenEl>(
     if let Some(link) = el.vis(&s).cold.get().and_then(|v| v.shape_builder.as_deref()).and_then(crate::runtime::hooks::mount_shape_link) {
         el.vis_mut(&mut s).cold_mut().shape_builder = Some(link);
     }
-    if el.vis(&s).border_layout {
+    if !is_contents && el.vis(&s).border_layout {
         let (style, vis) = el.style_mut_and_vis(&mut s);
         device::border(style, vis, scale);
     }
-    if let Some(metrics) = el.as_el().cold.list_disc {
+    if !is_contents && let Some(metrics) = el.as_el().cold.list_disc {
         device::disc(el.style_mut(&mut s), metrics, scale);
     }
     if header.mirror {
@@ -160,7 +167,7 @@ fn enter_node<E: FlattenEl>(
         parent,
         t.tree,
     );
-    let pixel_aspect = if el.vis(&s).pixels.is_some() {
+    let pixel_aspect = if !is_contents && el.vis(&s).pixels.is_some() {
         resolve_pixel_aspect(el.vis(&s), el.style(&s))
     } else {
         None
@@ -169,14 +176,18 @@ fn enter_node<E: FlattenEl>(
         let pic_measure = apply_picture_ratio(el.style_mut(&mut s), ratio);
         measure = measure.or(pic_measure);
     }
-    let aspect_fit = {
+    let aspect_fit = if is_contents {
+        None
+    } else {
         let af = el.as_el().cold.aspect_fit;
         (af > 0.0).then(|| {
             let room = fit_room(el.style(&s), parent_row);
             Box::new((af, el.replace_style(&mut s, room)))
         })
     };
-    let child_sx = if el
+    let child_sx = if is_contents {
+        parent_sx
+    } else if el
         .as_el()
         .cold
         .get()
@@ -190,7 +201,8 @@ fn enter_node<E: FlattenEl>(
     } else {
         None
     };
-    if parent.is_some()
+    if !is_contents
+        && parent.is_some()
         && let Some(c) = el.as_el().cold.get()
         && !c.live.is_empty()
     {
@@ -217,6 +229,11 @@ fn enter_node<E: FlattenEl>(
     })
     .flatten();
     let (key, handlers, text, vis, cold, style, children) = el.finish(s);
+    let (vis, style, measure) = if is_contents {
+        (Visual::default(), contents_placeholder_style(parent_row), None)
+    } else {
+        (vis, style.into_owned(), measure)
+    };
     let cold_is_empty = E::cold_is_empty(&cold);
     let mut cold = Some(cold);
     let exit = enter::push_flattened_node(
@@ -228,7 +245,7 @@ fn enter_node<E: FlattenEl>(
             text,
             vis,
             cold_is_empty,
-            style: style.into_owned(),
+            style,
             demoted,
             input,
             pixel_aspect,
@@ -464,6 +481,58 @@ fn resolve_live_size(
     (live_w, live_h)
 }
 
+#[cold]
+#[inline(never)]
+fn contents_placeholder_style(parent_row: bool) -> CompactStyle {
+    let mut s = CompactStyle::default();
+    s.set_flex_direction(if parent_row { FlexDirection::Row } else { FlexDirection::Column });
+    s.set_hidden(true);
+    s
+}
+
+/// Pushes a completed child's layout slot onto `t.taffy`, or splices its descendants directly
+/// when the child is an active `El::contents()` wrapper.
+#[inline(always)]
+pub(super) fn push_layout_child(t: &mut FlattenTarget<'_, '_>, done: DoneNode) {
+    if !done.contents {
+        t.taffy.push_child(done.slot);
+    } else {
+        push_contents_children_cold(t.tree, t.taffy, done.slot.0 as usize);
+    }
+}
+
+/// Pushes `slot` onto `taffy`, or splices its descendants directly when `slot` is an active
+/// `El::contents()` wrapper.
+#[inline(always)]
+pub(super) fn push_layout_slot(tree: &types::TreeState, taffy: &mut LayoutEngine, slot: SlotId) {
+    let idx = slot.0 as usize;
+    if !tree.node(idx).is_contents_active() {
+        taffy.push_child(slot);
+    } else {
+        push_contents_children_cold(tree, taffy, idx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_contents_children_cold(
+    tree: &types::TreeState,
+    taffy: &mut LayoutEngine,
+    slot: usize,
+) {
+    let mut stack: Vec<usize> = tree.children(slot).filter(|&c| tree.is_present(c)).collect();
+    stack.reverse();
+    while let Some(c) = stack.pop() {
+        if tree.node(c).is_contents_active() {
+            let start = stack.len();
+            stack.extend(tree.children(c).filter(|&k| tree.is_present(k)));
+            stack[start..].reverse();
+        } else {
+            taffy.push_child(SlotId(c as u32));
+        }
+    }
+}
+
 #[inline]
 pub(super) fn node_is_reusable(n: &Node) -> bool {
     !n.is_secure()
@@ -473,6 +542,7 @@ pub(super) fn node_is_reusable(n: &Node) -> bool {
             r.aspect_fit.is_none()
                 && r.above.is_none()
                 && r.portal.is_none()
+                && !r.contents
                 && (r.growth.is_none() || n.virtual_list())
         })
 }
@@ -552,5 +622,7 @@ fn finish_node(
             }
         }
     }
-    DoneNode { slot: synced_slot, dirty, count: node_count, reused: false }
+    let contents = t.tree.node(me).is_contents_active();
+    let dirty = dirty || (contents && children_dirty);
+    DoneNode { slot: synced_slot, dirty, count: node_count, reused: false, contents }
 }

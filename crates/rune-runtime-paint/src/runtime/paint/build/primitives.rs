@@ -103,6 +103,9 @@ impl PaintNodeBoxInner for RuntimeCore {
         } = node;
         let turned = turn_index != 0;
         let n = self.tree.node(i);
+        if n.is_contents_active() {
+            return (None, None, [0.0; 4]);
+        }
         let vc = n.vis.cold.get();
         let vr = vc.and_then(|c| c.rare.get());
         let vre = vr.and_then(|r| r.extra.get());

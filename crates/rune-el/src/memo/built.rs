@@ -184,6 +184,7 @@ impl El {
         && c.aspect_fit <= 0.0
         && c.above.is_none()
         && c.portal.is_none()
+        && !c.contents
         && !c.a11y.secure
         && c.input.as_ref().is_none_or(|i| !i.edit.is_secure())
         && e.handlers.get().is_none_or(|h| h.modal.is_none())
@@ -344,6 +345,7 @@ fn root_allows_retained_sibling_reuse(root: &El, shared: &Shared) -> bool {
         && c.aspect_fit <= 0.0
         && c.above.is_none()
         && c.portal.is_none()
+        && !c.contents
         && c.on_path.is_none()
         && c.input.is_none()
         && !c.a11y.secure

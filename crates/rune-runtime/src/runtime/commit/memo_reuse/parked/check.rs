@@ -179,6 +179,7 @@ fn node_is_parkable(
                 && r.aspect_fit.is_none()
                 && r.above.is_none()
                 && r.portal.is_none()
+                && !r.contents
                 && r.native_view.is_none()
                 && (r.growth.is_none() || is_vlist)
         })

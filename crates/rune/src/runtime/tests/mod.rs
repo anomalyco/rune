@@ -8,6 +8,7 @@ mod app_ime;
 mod blur_policy;
 mod child_exit_motion;
 mod click_key;
+mod contents;
 mod context_menu_key;
 mod dead_key;
 mod disabled_builder_order;

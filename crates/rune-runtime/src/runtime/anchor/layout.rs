@@ -1,5 +1,6 @@
 //! Places anchored overlays during layout and constrains them to their boundary.
 
+mod contents;
 #[doc(hidden)] pub mod deferred;
 #[doc(hidden)] pub mod incremental;
 #[doc(hidden)] pub use deferred::PlaceScratch;
@@ -174,7 +175,7 @@ pub(super) fn write_local_override_slot(
 }
 
 #[inline]
-fn write_plain_geom_slot(
+pub(super) fn write_plain_geom_slot(
     overrides: &mut HashMap<NodeId, MRect>, n: &mut Node, slot: usize,
     target: GF, mut undo: Option<&mut UndoRecorder<'_>>,
 ) {
@@ -424,7 +425,7 @@ impl Measurement<'_> {
         if n.id == NodeId(0) || n.flow() == Flow::Rtl { return false; }
         if let Some(e) = n.cold.extra()
             && (e.text.as_ref().is_some_and(|tn| needs_inline_placement(&tn.spec))
-                || e.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.above.is_some() || r.span_y_of.is_some()))
+                || e.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.above.is_some() || r.span_y_of.is_some() || r.contents))
         {
             return false;
         }
@@ -499,6 +500,7 @@ impl Measurement<'_> {
             deferred::populate_skip_node_undo(&mut scratch.skip_node_undo, &self.undo, &self.delta);
         }
         let mut deferred_roots: HashSet<usize> = HashSet::default();
+        let mut contents_nodes: Vec<usize> = Vec::new();
         let (mut above_count, mut has_above_fit, mut clean_sorted) = (0usize, false, true);
         #[cfg(any(test, feature = "test-helpers"))]
         let mut deferred_fast_copies = 0u64;
@@ -574,18 +576,27 @@ impl Measurement<'_> {
                 cur = next_i;
                 continue;
             }
-            let (mut l, rtl_parent, node_flow, has_above, has_span_y_here, has_inline, has_text) = {
+            if self.tree.node(i).is_contents_active() {
+                contents::place_contents_placeholder(self, i, parent_origin, &mut scratch.skip_node_undo);
+                contents_nodes.push(i);
+                can_stamp = false;
+                if track_visited { bit_set(&mut scratch.visited, i); }
+                cur = next_i;
+                continue;
+            }
+            let (mut l, layout_p, rtl_parent, node_flow, has_above, has_span_y_here, has_inline, has_text) = {
                 let tree: &types::TreeState = &self.tree;
                 let n = tree.node(i);
-                let rtl_p = parent.is_some_and(|p| tree.node(p).flow() == Flow::Rtl && n.pin() == Pin::Flowing);
+                let lp = parent.map(|p| contents::layout_parent(tree, p));
+                let rtl_p = lp.is_some_and(|p| tree.node(p).flow() == Flow::Rtl && n.pin() == Pin::Flowing);
                 (
-                    taffy.box_layout(n.taffy), rtl_p, n.flow(), n.above.is_some(),
+                    taffy.box_layout(n.taffy), lp, rtl_p, n.flow(), n.above.is_some(),
                     n.cold.get().is_some_and(|c| c.span_y_of.is_some()),
                     n.text_spec().is_some_and(needs_inline_placement), n.cold.text_ref().is_some(),
                 )
             };
             // Right to left: laid out left to right, then mirrored inside the parent (`El::dir`).
-            if rtl_parent && let Some(p) = parent {
+            if rtl_parent && let Some(p) = layout_p {
                 let pw = types::NodeGeom::with_overrides(taffy, &self.tree.local_overrides).w(self.tree.node(p));
                 l.x = pw - l.x - l.w;
             }
@@ -673,6 +684,9 @@ impl Measurement<'_> {
         #[cfg(any(test, feature = "test-helpers"))]
         if deferred_fast_copies > 0 { deferred::note_deferred_fast_copy(deferred_fast_copies); }
         if !clean_sorted { deferred::normalize_clean_text_spans(&mut scratch.clean_text_spans); }
+        if !contents_nodes.is_empty() {
+            contents::apply_contents_bounds(self, taffy, &contents_nodes, &mut scratch.skip_node_undo);
+        }
         if !scratch.deferred.is_empty() {
             let mut deferred_next = Vec::new();
             self.place_deferred_with(taffy, &mut scratch.deferred, &mut deferred_next, &mut deferred_roots, &mut scratch.skip_node_undo, &mut |_| {});
@@ -722,7 +736,7 @@ impl Measurement<'_> {
                     return None;
                 }
                 for c in tree.walk_present_from(fit_idx) {
-                    if c != fit_idx && tree.node(c).above.is_some() { return None; }
+                    if (c != fit_idx && tree.node(c).above.is_some()) || tree.node(c).is_contents_active() { return None; }
                     placed += 1;
                 }
                 fit_roots.push(fit_idx);
@@ -777,18 +791,5 @@ impl Measurement<'_> {
             self.re_resolve_moved_overlays_with(taffy, &fit_roots, &mut skip_node_undo);
         }
         Some(placed)
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn place_span_y(&mut self, taffy: &LayoutEngine, i: usize) {
-        if !self.tree.topo_is_synced() { self.tree.sync_topo(); }
-        self.tree.ensure_origins();
-        let mut skip_node_undo = Vec::new();
-        deferred::populate_skip_node_undo(&mut skip_node_undo, &self.undo, &self.delta);
-        let mut moved_roots = Vec::new();
-        self.apply_span_y(taffy, i, &mut moved_roots, &mut skip_node_undo);
-        if !moved_roots.is_empty() {
-            self.re_resolve_moved_overlays_with(taffy, &moved_roots, &mut skip_node_undo);
-        }
     }
 }
