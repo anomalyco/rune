@@ -3,6 +3,8 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+use super::NativePlaybackStatus;
 use super::{
     ActionSet, CommandSink, MAX_ARTWORK_BYTES, MediaAction, MediaArtwork, MediaCommand,
     MediaPlayback, MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying,
@@ -387,16 +389,25 @@ unsafe fn put_obj(dict: &NSMutableDictionary, value: *const AnyObject, key: *con
     }
 }
 
+/// Maps [`MediaPlaybackState`] to `MPNowPlayingPlaybackState` on macOS.
+///
+/// `Buffering` maps to `Playing` (paired with `MPNowPlayingInfoPropertyPlaybackRate = 0.0`) so
+/// Control Center and media keys keep the pause button while the elapsed clock holds still.
+#[cfg(target_os = "macos")]
+pub(super) const fn macos_playback_state(state: MediaPlaybackState) -> usize {
+    match state.native_status() {
+        NativePlaybackStatus::Playing => PLAYBACK_STATE_PLAYING,
+        NativePlaybackStatus::Paused => PLAYBACK_STATE_PAUSED,
+        NativePlaybackStatus::Stopped => PLAYBACK_STATE_STOPPED,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn publish_macos_playback_state(state: MediaPlaybackState) {
     let Some(center) = default_info_center() else {
         return;
     };
-    let raw = match state {
-        MediaPlaybackState::Playing => PLAYBACK_STATE_PLAYING,
-        MediaPlaybackState::Paused | MediaPlaybackState::Buffering => PLAYBACK_STATE_PAUSED,
-        MediaPlaybackState::Stopped => PLAYBACK_STATE_STOPPED,
-    };
+    let raw = macos_playback_state(state);
     // SAFETY: `MPNowPlayingInfoCenter.playbackState` is a public macOS 10.12.2+ `NSUInteger` property.
     unsafe {
         let (): () = msg_send![center.as_ptr(), setPlaybackState: raw];

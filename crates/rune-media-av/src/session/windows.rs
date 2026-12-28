@@ -20,7 +20,8 @@ use self::vtbl::{
 };
 use super::{
     ActionSet, CommandSink, MediaAction, MediaCommand, MediaPlayback, MediaPlaybackState,
-    MediaSessionConfig, MediaSessionError, NowPlaying, SessionBackend, SkipIntervals,
+    MediaSessionConfig, MediaSessionError, NativePlaybackStatus, NowPlaying, SessionBackend,
+    SkipIntervals,
 };
 use crate::lock::lock;
 use core::ffi::c_void;
@@ -404,11 +405,7 @@ impl SmtcState {
 
     fn apply_playback(&mut self, playback: MediaPlayback) {
         self.playback = playback;
-        let status = match playback.state {
-            MediaPlaybackState::Playing => PLAYBACK_STATUS_PLAYING,
-            MediaPlaybackState::Paused | MediaPlaybackState::Buffering => PLAYBACK_STATUS_PAUSED,
-            MediaPlaybackState::Stopped => PLAYBACK_STATUS_STOPPED,
-        };
+        let status = smtc_playback_status(playback.state);
         let enabled = playback.state != MediaPlaybackState::Stopped;
         // SAFETY: `self.controls` is a live `ISystemMediaTransportControls*`.
         unsafe {
@@ -485,6 +482,18 @@ unsafe fn put_hstring(
         // SAFETY: caller guarantees `this` matches `setter` and `hstr` is valid for the call.
         unsafe { setter(this, hstr) }.ok()
     });
+}
+
+/// Maps [`MediaPlaybackState`] to `Windows.Media.MediaPlaybackStatus`.
+///
+/// `Buffering` maps to `Playing` (paired with `PlaybackRate = 0.0`) so SMTC keeps the pause button
+/// and routes play/pause toggles to pause while holding the timeline clock still.
+pub(super) const fn smtc_playback_status(state: MediaPlaybackState) -> i32 {
+    match state.native_status() {
+        NativePlaybackStatus::Playing => PLAYBACK_STATUS_PLAYING,
+        NativePlaybackStatus::Paused => PLAYBACK_STATUS_PAUSED,
+        NativePlaybackStatus::Stopped => PLAYBACK_STATUS_STOPPED,
+    }
 }
 
 fn secs_to_timespan(secs: f64) -> TimeSpan {

@@ -1,0 +1,1 @@
+- **`MediaSession` buffering state on Windows and macOS (`rune-media-av`).** Windows SMTC (`PlaybackStatus`) and macOS `MPNowPlayingInfoCenter` (`playbackState`) now report `MediaPlaybackState::Buffering` as playing at `effective_rate() == 0.0`, matching Android and Linux (#12976) so play/pause toggles send pause instead of play while the progress clock holds still (#12996).

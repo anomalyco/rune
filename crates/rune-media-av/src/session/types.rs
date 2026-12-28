@@ -251,10 +251,46 @@ pub enum MediaPlaybackState {
     /// Paused at a known position.
     Paused,
     /// Waiting for media data to buffer. Reported with an effective speed of `0.0` so system
-    /// lock-screen clocks do not drift ahead during a stall. On Android and Linux, this is reported
-    /// as playing at speed `0.0` so the pause button and play/pause media key pause the stalled
-    /// track.
+    /// lock-screen clocks do not drift ahead during a stall. On Android, Linux, macOS, and
+    /// Windows, this is reported as playing at speed `0.0` so the pause button and play/pause
+    /// media key pause the stalled track.
     Buffering,
+}
+
+/// Effective OS playback status used by native backends that support zero-rate playing
+/// (Linux MPRIS2, macOS `MPNowPlayingInfoCenter`, and Windows SMTC).
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    test,
+))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativePlaybackStatus {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    test,
+))]
+impl MediaPlaybackState {
+    /// Maps the high-level playback state to the native OS transport status.
+    ///
+    /// `Buffering` maps to [`NativePlaybackStatus::Playing`] (paired with `effective_rate() == 0.0`)
+    /// so system media panels keep the pause button and route play/pause presses to pause while
+    /// holding the progress clock still.
+    pub(super) const fn native_status(self) -> NativePlaybackStatus {
+        match self {
+            Self::Playing | Self::Buffering => NativePlaybackStatus::Playing,
+            Self::Paused => NativePlaybackStatus::Paused,
+            Self::Stopped => NativePlaybackStatus::Stopped,
+        }
+    }
 }
 
 /// Playback state and position anchor reported to the operating system.
@@ -583,7 +619,7 @@ pub(super) fn same_track(prev: Option<&NowPlaying>, next: &NowPlaying) -> bool {
 pub(super) fn resolve_play_pause(actions: ActionSet, state: MediaPlaybackState) -> MediaCommand {
     if actions.contains(MediaAction::TogglePlayPause) {
         MediaCommand::TogglePlayPause
-    } else if matches!(state, MediaPlaybackState::Playing | MediaPlaybackState::Buffering) {
+    } else if state.native_status() == NativePlaybackStatus::Playing {
         MediaCommand::Pause
     } else {
         MediaCommand::Play

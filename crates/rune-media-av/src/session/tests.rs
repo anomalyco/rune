@@ -276,6 +276,54 @@ fn same_track_keeps_identity_across_duration_and_artwork_updates() {
     assert_eq!(raw.sanitized().track_id, None);
 }
 
+#[test]
+fn native_status_reports_buffering_as_playing_with_zero_rate() {
+    assert_eq!(MediaPlaybackState::Playing.native_status(), NativePlaybackStatus::Playing);
+    assert_eq!(MediaPlaybackState::Buffering.native_status(), NativePlaybackStatus::Playing);
+    assert_eq!(MediaPlaybackState::Paused.native_status(), NativePlaybackStatus::Paused);
+    assert_eq!(MediaPlaybackState::Stopped.native_status(), NativePlaybackStatus::Stopped);
+
+    let buffering = MediaPlayback::buffering(20.0);
+    assert_eq!(buffering.state.native_status(), NativePlaybackStatus::Playing);
+    assert_eq!(buffering.effective_rate(), 0.0);
+    assert_eq!(buffering.position, 20.0);
+    assert_eq!(buffering.rate, 1.0);
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[test]
+fn windows_smtc_maps_buffering_to_playing() {
+    assert_eq!(
+        windows::smtc_playback_status(MediaPlaybackState::Playing),
+        windows::smtc_playback_status(MediaPlaybackState::Buffering),
+    );
+    assert_ne!(
+        windows::smtc_playback_status(MediaPlaybackState::Buffering),
+        windows::smtc_playback_status(MediaPlaybackState::Paused),
+    );
+    assert_ne!(
+        windows::smtc_playback_status(MediaPlaybackState::Paused),
+        windows::smtc_playback_status(MediaPlaybackState::Stopped),
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
+#[test]
+fn macos_now_playing_maps_buffering_to_playing() {
+    assert_eq!(
+        apple::macos_playback_state(MediaPlaybackState::Playing),
+        apple::macos_playback_state(MediaPlaybackState::Buffering),
+    );
+    assert_ne!(
+        apple::macos_playback_state(MediaPlaybackState::Buffering),
+        apple::macos_playback_state(MediaPlaybackState::Paused),
+    );
+    assert_ne!(
+        apple::macos_playback_state(MediaPlaybackState::Paused),
+        apple::macos_playback_state(MediaPlaybackState::Stopped),
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_model_buffering_and_stable_track_id() {

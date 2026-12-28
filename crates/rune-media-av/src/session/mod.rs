@@ -98,6 +98,13 @@ pub use types::{
     DEFAULT_SKIP_INTERVAL_SECS, MediaAction, MediaArtwork, MediaCommand, MediaPlayback,
     MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying,
 };
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    test,
+))]
+use types::NativePlaybackStatus;
 #[cfg(any(target_os = "linux", test))]
 use types::{resolve_play_pause, same_track, sanitize_mpris_name};
 use types::{ActionSet, SkipIntervals, sanitize_non_neg, sanitize_positive};

@@ -5,7 +5,7 @@
 
 use super::{
     ActionSet, CommandSink, MediaAction, MediaArtwork, MediaCommand, MediaPlayback,
-    MediaPlaybackState, MediaSessionConfig, MediaSessionError, NowPlaying, SessionBackend,
+    MediaSessionConfig, MediaSessionError, NativePlaybackStatus, NowPlaying, SessionBackend,
     SkipIntervals, resolve_play_pause, same_track, sanitize_mpris_name,
 };
 use crate::lock::lock;
@@ -67,12 +67,12 @@ impl Model {
     }
 
     pub(super) fn playback_status(&self) -> &'static str {
-        match self.playback.state {
+        match self.playback.state.native_status() {
             // Report buffering as "Playing" (with `Rate` = 0.0) so panels keep the pause button
             // and freeze the position clock during a stall.
-            MediaPlaybackState::Playing | MediaPlaybackState::Buffering => "Playing",
-            MediaPlaybackState::Paused => "Paused",
-            MediaPlaybackState::Stopped => "Stopped",
+            NativePlaybackStatus::Playing => "Playing",
+            NativePlaybackStatus::Paused => "Paused",
+            NativePlaybackStatus::Stopped => "Stopped",
         }
     }
 
