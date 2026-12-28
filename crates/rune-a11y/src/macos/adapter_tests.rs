@@ -369,6 +369,45 @@ fn platform_nodes_shrinks_with_2x_hysteresis_after_removals_on_main() {
     drop(retained);
 }
 
+
+#[test]
+fn hit_test_in_tree_returns_none_for_empty_window_and_outside_points() {
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(crate::Rect::new(0.0, 0.0, 400.0, 300.0));
+    root.set_children(vec![NodeId(1)]);
+    let mut field = Node::new(Role::TextInput);
+    field.set_bounds(crate::Rect::new(10.0, 10.0, 200.0, 40.0));
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), field)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+
+    assert_eq!(hit_test_in_tree(&tree, Point::new(50.0, 25.0)), Some(NodeId(1)));
+    assert_eq!(hit_test_in_tree(&tree, Point::new(300.0, 200.0)), None);
+    assert_eq!(hit_test_in_tree(&tree, Point::new(-5000.0, -5000.0)), None);
+
+    let mut doc_root = Node::new(Role::Document);
+    doc_root.set_bounds(crate::Rect::new(0.0, 0.0, 400.0, 300.0));
+    let doc_tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), doc_root)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    assert_eq!(hit_test_in_tree(&doc_tree, Point::new(50.0, 50.0)), Some(NodeId(0)));
+    assert_eq!(hit_test_in_tree(&doc_tree, Point::new(-10.0, -10.0)), None);
+}
+
 register_main_thread_tests! {
     placeholder_promotion_focused_retires_outside_borrow_and_under_guard => placeholder_promotion_focused_on_main,
     placeholder_promotion_unfocused_and_deactivate_retire_under_guard => placeholder_promotion_unfocused_on_main,

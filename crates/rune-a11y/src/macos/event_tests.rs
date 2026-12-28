@@ -771,3 +771,109 @@ fn user_info_dictionary_populates_expected_ax_keys() {
         Some(true)
     );
 }
+
+#[test]
+fn menu_open_and_close_emit_ax_menu_notifications() {
+    use super::MacNotificationKind;
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![]);
+    let ctx = make_context(TreeUpdate {
+        nodes: vec![(NodeId(0), root)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+
+    // Adding a menu emits AXMenuOpened.
+    let mut root_with_menu = Node::new(Role::Window);
+    root_with_menu.set_children(vec![NodeId(1)]);
+    let mut menu = Node::new(Role::Menu);
+    menu.set_label("File");
+    let opened = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root_with_menu), (NodeId(1), menu)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(opened.contains(&(NodeId(1), "AXMenuOpened".to_string())), "got {opened:?}");
+
+    // Hiding a menu emits AXMenuClosed before NodeDestroyed.
+    let mut hidden_menu = Node::new(Role::Menu);
+    hidden_menu.set_label("File");
+    hidden_menu.set_hidden();
+    let hidden_events = collect_events(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(1), hidden_menu)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let close_pos = hidden_events.iter().position(|ev| {
+        matches!(
+            ev,
+            QueuedEvent::Generic {
+                node_id: NodeId(1),
+                notification: MacNotificationKind::MenuClosed,
+            }
+        )
+    });
+    let destroy_pos = hidden_events
+        .iter()
+        .position(|ev| matches!(ev, QueuedEvent::NodeDestroyed(NodeId(1))));
+    assert!(close_pos.is_some() && destroy_pos.is_some() && close_pos < destroy_pos);
+
+    // Unhiding emits AXMenuOpened again.
+    let mut shown_menu = Node::new(Role::Menu);
+    shown_menu.set_label("File");
+    let reopened = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(1), shown_menu)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(reopened.contains(&(NodeId(1), "AXMenuOpened".to_string())), "got {reopened:?}");
+
+    // Removing the menu emits AXMenuClosed before NodeDestroyed.
+    let mut root_empty = Node::new(Role::Window);
+    root_empty.set_children(vec![]);
+    let removed_events = collect_events(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root_empty)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let close_pos = removed_events.iter().position(|ev| {
+        matches!(
+            ev,
+            QueuedEvent::Generic {
+                node_id: NodeId(1),
+                notification: MacNotificationKind::MenuClosed,
+            }
+        )
+    });
+    let destroy_pos = removed_events
+        .iter()
+        .position(|ev| matches!(ev, QueuedEvent::NodeDestroyed(NodeId(1))));
+    assert!(close_pos.is_some() && destroy_pos.is_some() && close_pos < destroy_pos);
+    assert_eq!(
+        unsafe { NSString::read_ptr(MacNotificationKind::MenuClosed.as_ns_notification()) },
+        "AXMenuClosed"
+    );
+}
