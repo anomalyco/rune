@@ -7,6 +7,7 @@ struct Recorded {
     metadata: Vec<Option<NowPlaying>>,
     playback: Vec<MediaPlayback>,
     repeat_modes: Vec<MediaRepeatMode>,
+    rate_ranges: Vec<PlaybackRateRange>,
     custom_actions: Vec<Vec<MediaCustomAction>>,
 }
 
@@ -29,6 +30,10 @@ impl SessionBackend for MockBackend {
 
     fn set_repeat_mode(&self, mode: MediaRepeatMode) {
         lock(&self.recorded).repeat_modes.push(mode);
+    }
+
+    fn set_playback_rate_range(&self, range: PlaybackRateRange) {
+        lock(&self.recorded).rate_ranges.push(range);
     }
 
     fn set_custom_actions(&self, actions: &[MediaCustomAction]) {
@@ -173,6 +178,7 @@ fn command_apply_handles_single_track_and_defers_queue_commands() {
     assert!(MediaCommand::SkipForward(Some(10.0)).apply(&player));
     assert!(MediaCommand::SkipBackward(None).apply(&player));
     assert!(MediaCommand::Stop.apply(&player));
+    assert!(MediaCommand::SetPlaybackRate(1.5).apply(&player));
     assert!(!MediaCommand::NextTrack.apply(&player));
     assert!(!MediaCommand::PreviousTrack.apply(&player));
     assert!(!MediaCommand::SetRepeatMode(MediaRepeatMode::One).apply(&player));
@@ -331,6 +337,67 @@ fn repeat_mode_and_raise_quit_are_gated_and_deduplicated() {
 }
 
 #[test]
+fn playback_rate_range_sanitizes_deduplicates_gates_and_clamps() {
+    let (session, sink, recorded) = mock_session();
+    assert_eq!(session.playback_rate_range(), (0.5, 2.0));
+
+    // Setting the default range is deduplicated.
+    session.set_playback_rate_range(0.5, 2.0);
+    assert!(lock(&recorded).rate_ranges.is_empty());
+
+    // Non-finite and non-positive bounds keep the existing bound; out-of-range values clamp.
+    session.set_playback_rate_range(f32::NAN, 4.0);
+    assert_eq!(session.playback_rate_range(), (0.5, 4.0));
+    session.set_playback_rate_range(-1.0, 0.0);
+    assert_eq!(session.playback_rate_range(), (0.5, 4.0));
+    session.set_playback_rate_range(0.001, 100.0);
+    assert_eq!(session.playback_rate_range(), (0.01, 64.0));
+    session.set_playback_rate_range(1.5, 0.5);
+    assert_eq!(session.playback_rate_range(), (1.0, 1.0));
+    session.set_playback_rate_range(0.5, 2.0);
+    session.set_playback_rate_range(0.5, 2.0);
+    assert_eq!(session.playback_rate_range(), (0.5, 2.0));
+    assert_eq!(lock(&recorded).rate_ranges.len(), 4);
+
+    // Commands are dropped until `MediaAction::PlaybackRate` is enabled.
+    sink.push(MediaCommand::SetPlaybackRate(1.5));
+    assert!(session.drain_commands().is_empty());
+    assert_eq!(MediaCommand::SetPlaybackRate(1.5).action(), MediaAction::PlaybackRate);
+
+    // When enabled, invalid rates are dropped and out-of-range positive rates clamp.
+    session.set_actions(&[MediaAction::PlaybackRate]);
+    sink.push(MediaCommand::SetPlaybackRate(f32::NAN));
+    sink.push(MediaCommand::SetPlaybackRate(0.0));
+    sink.push(MediaCommand::SetPlaybackRate(-1.0));
+    sink.push(MediaCommand::SetPlaybackRate(0.25));
+    sink.push(MediaCommand::SetPlaybackRate(1.25));
+    sink.push(MediaCommand::SetPlaybackRate(3.0));
+    assert_eq!(
+        session.drain_commands(),
+        vec![
+            MediaCommand::SetPlaybackRate(0.5),
+            MediaCommand::SetPlaybackRate(1.25),
+            MediaCommand::SetPlaybackRate(2.0),
+        ]
+    );
+
+    // `clear()` preserves session-level playback rate range.
+    session.clear();
+    assert_eq!(session.playback_rate_range(), (0.5, 2.0));
+
+    // Discrete stops for Apple `supportedPlaybackRates`.
+    assert_eq!(
+        supported_playback_rates(PlaybackRateRange { min: 0.5, max: 2.0 }),
+        vec![0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    );
+    assert_eq!(supported_playback_rates(PlaybackRateRange { min: 1.0, max: 1.0 }), vec![1.0]);
+    assert_eq!(
+        supported_playback_rates(PlaybackRateRange { min: 0.6, max: 1.8 }),
+        vec![0.6, 0.75, 1.0, 1.25, 1.5, 1.8]
+    );
+}
+
+#[test]
 fn custom_actions_sanitize_deduplicate_cap_and_gate_commands() {
     let (session, sink, recorded) = mock_session();
     assert!(session.custom_actions().is_empty());
@@ -436,6 +503,77 @@ fn linux_mpris_loop_status_and_root_flags() {
         Some(Err(_))
     ));
     assert_eq!(sink.drain(), vec![MediaCommand::SetRepeatMode(MediaRepeatMode::One)]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mpris_rate_and_bounds() {
+    use rune_dbus::{Interface, Value};
+
+    let model = Arc::new(Mutex::new(linux::Model::for_test()));
+    let sink = CommandSink::default();
+    let player = linux::PlayerInterface { model: Arc::clone(&model), sink: sink.clone() };
+
+    // Introspection advertises `Rate` as `readwrite`.
+    let mut xml = String::new();
+    player.introspect_properties(&mut xml);
+    assert!(xml.contains(r#"<property name="Rate" type="d" access="readwrite"/>"#));
+
+    // With `PlaybackRate` disabled, `MinimumRate` and `MaximumRate` are both `1.0`.
+    assert!(matches!(player.get_property("MinimumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(1.5)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(-1.0)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(f64::NAN)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::Str("1.5".to_owned())), Some(Err(_))));
+
+    // Setting `Rate` to `0.0` acts like `Pause` (including `TogglePlayPause` fallback).
+    let toggle_only = ActionSet::from_slice(&[MediaAction::TogglePlayPause]);
+    lock(&model).actions = toggle_only;
+    sink.set_actions(toggle_only);
+    assert!(matches!(player.set_property("Rate", Value::F64(0.0)), Some(Ok(()))));
+    assert_eq!(sink.drain(), vec![MediaCommand::TogglePlayPause]);
+
+    // Enabling `PlaybackRate` exposes the configured range and accepts in-range rates.
+    let enabled = ActionSet::from_slice(&[MediaAction::Pause, MediaAction::PlaybackRate]);
+    lock(&model).actions = enabled;
+    sink.set_actions(enabled);
+    assert!(matches!(player.get_property("MinimumRate"), Some(Ok(Value::F64(v))) if v == 0.5));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 2.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(1.5)), Some(Ok(()))));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.25)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(2.5)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.0)), Some(Ok(()))));
+    assert_eq!(
+        sink.drain(),
+        vec![MediaCommand::SetPlaybackRate(1.5), MediaCommand::Pause]
+    );
+
+    // Custom decimal bounds (`0.1..=3.0`) accept both literal `f64` and echoed `f32` values.
+    let custom = PlaybackRateRange { min: 0.1, max: 3.0 };
+    lock(&model).rate_range = custom;
+    sink.set_rate_range(custom);
+    assert!(matches!(
+        player.get_property("MinimumRate"),
+        Some(Ok(Value::F64(v))) if (v - f64::from(0.1_f32)).abs() < 1e-12
+    ));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 3.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.1)), Some(Ok(()))));
+    assert!(matches!(player.set_property("Rate", Value::F64(3.0)), Some(Ok(()))));
+    assert!(matches!(player.set_property("Rate", Value::F64(0.05)), Some(Err(_))));
+    assert!(matches!(player.set_property("Rate", Value::F64(3.5)), Some(Err(_))));
+    assert_eq!(
+        sink.drain(),
+        vec![MediaCommand::SetPlaybackRate(0.1), MediaCommand::SetPlaybackRate(3.0)]
+    );
+
+    // Disabling `PlaybackRate` reverts `MinimumRate` and `MaximumRate` to `1.0`.
+    let disabled = ActionSet::from_slice(&[MediaAction::Pause]);
+    lock(&model).actions = disabled;
+    sink.set_actions(disabled);
+    assert!(matches!(player.get_property("MinimumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.get_property("MaximumRate"), Some(Ok(Value::F64(v))) if v == 1.0));
+    assert!(matches!(player.set_property("Rate", Value::F64(1.5)), Some(Err(_))));
 }
 
 #[cfg(target_os = "linux")]

@@ -42,6 +42,7 @@ const CMD_SEEK_TO: jint = 6;
 const CMD_SKIP_FORWARD: jint = 7;
 const CMD_SKIP_BACKWARD: jint = 8;
 const CMD_CUSTOM: jint = 9;
+const CMD_SET_PLAYBACK_RATE: jint = 10;
 
 type CommandCallback = Arc<dyn Fn(MediaCommand) + Send + Sync>;
 
@@ -177,6 +178,10 @@ unsafe extern "system" fn native_on_command(
             CMD_CUSTOM => {
                 let Ok(custom_id) = u32::try_from(value_ms) else { return };
                 MediaCommand::Custom(custom_id)
+            }
+            CMD_SET_PLAYBACK_RATE => {
+                let Ok(bits) = u32::try_from(value_ms) else { return };
+                MediaCommand::SetPlaybackRate(f32::from_bits(bits))
             }
             _ => return,
         };

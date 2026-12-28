@@ -9,6 +9,15 @@ use std::sync::Arc;
 /// Default skip-forward / skip-backward interval in seconds.
 pub const DEFAULT_SKIP_INTERVAL_SECS: f64 = 15.0;
 
+/// Minimum playback speed supported by [`MediaSession`](super::MediaSession) and [`Player`].
+pub(super) const MIN_PLAYBACK_RATE: f32 = 0.01;
+/// Maximum playback speed supported by [`MediaSession`](super::MediaSession) and [`Player`].
+pub(super) const MAX_PLAYBACK_RATE: f32 = 64.0;
+/// Default lower playback speed bound when [`MediaAction::PlaybackRate`] is enabled.
+pub(super) const DEFAULT_MIN_PLAYBACK_RATE: f32 = 0.5;
+/// Default upper playback speed bound when [`MediaAction::PlaybackRate`] is enabled.
+pub(super) const DEFAULT_MAX_PLAYBACK_RATE: f32 = 2.0;
+
 /// Configuration for opening a [`MediaSession`](super::MediaSession).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -455,10 +464,18 @@ pub enum MediaAction {
     /// [`MediaSession::set_custom_actions`](super::MediaSession::set_custom_actions); callers do
     /// not need to also include this variant in `set_actions`.
     Custom,
+    /// Change playback speed (Linux MPRIS2 `Rate`, Windows SMTC `PlaybackRateChangeRequested`,
+    /// macOS/iOS `changePlaybackRateCommand`, Android API 29+ `ACTION_SET_PLAYBACK_SPEED`).
+    ///
+    /// Bounds are configured with
+    /// [`MediaSession::set_playback_rate_range`](super::MediaSession::set_playback_rate_range)
+    /// (default `0.5..=2.0`). While disabled, Linux MPRIS2 advertises `MinimumRate = 1.0` and
+    /// `MaximumRate = 1.0`.
+    PlaybackRate,
 }
 
 impl MediaAction {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Play,
         Self::Pause,
         Self::TogglePlayPause,
@@ -472,6 +489,7 @@ impl MediaAction {
         Self::Raise,
         Self::Quit,
         Self::Custom,
+        Self::PlaybackRate,
     ];
 
     pub(super) const fn bit(self) -> u16 {
@@ -489,6 +507,7 @@ impl MediaAction {
             Self::Raise => 1 << 10,
             Self::Quit => 1 << 11,
             Self::Custom => 1 << 12,
+            Self::PlaybackRate => 1 << 13,
         }
     }
 }
@@ -551,6 +570,9 @@ pub enum MediaCommand {
     /// Trigger an app-defined custom action registered via
     /// [`MediaSession::set_custom_actions`](super::MediaSession::set_custom_actions).
     Custom(u32),
+    /// Change the playback speed multiplier (finite and `> 0.0`, clamped to the session's
+    /// configured playback rate range).
+    SetPlaybackRate(f32),
 }
 
 impl MediaCommand {
@@ -570,15 +592,16 @@ impl MediaCommand {
             Self::Raise => MediaAction::Raise,
             Self::Quit => MediaAction::Quit,
             Self::Custom(_) => MediaAction::Custom,
+            Self::SetPlaybackRate(_) => MediaAction::PlaybackRate,
         }
     }
 
     /// Applies a single-track transport command directly to `player`.
     ///
     /// Returns `true` if handled (`Play`, `Pause`, `TogglePlayPause`, `Stop`, `SeekTo`,
-    /// `SkipForward`, `SkipBackward`), or `false` for queue- or app-level commands (`NextTrack`,
-    /// `PreviousTrack`, `SetRepeatMode`, `Raise`, `Quit`, `Custom`) that the application handles
-    /// itself.
+    /// `SkipForward`, `SkipBackward`, `SetPlaybackRate`), or `false` for queue- or app-level
+    /// commands (`NextTrack`, `PreviousTrack`, `SetRepeatMode`, `Raise`, `Quit`, `Custom`) that
+    /// the application handles itself.
     pub fn apply(&self, player: &Player) -> bool {
         match *self {
             Self::Play => player.play(),
@@ -607,6 +630,11 @@ impl MediaCommand {
                 let step = delta.and_then(sanitize_positive).unwrap_or(DEFAULT_SKIP_INTERVAL_SECS);
                 player.seek((player.time() - step).max(0.0));
             }
+            Self::SetPlaybackRate(rate) => {
+                if let Some(rate) = sanitize_positive_rate(rate) {
+                    player.set_rate(rate);
+                }
+            }
             Self::NextTrack
             | Self::PreviousTrack
             | Self::SetRepeatMode(_)
@@ -624,6 +652,7 @@ impl MediaCommand {
             Self::SkipBackward(delta) => {
                 Some(Self::SkipBackward(delta.and_then(sanitize_positive)))
             }
+            Self::SetPlaybackRate(rate) => sanitize_positive_rate(rate).map(Self::SetPlaybackRate),
             other => Some(other),
         }
     }
@@ -642,6 +671,48 @@ impl Default for SkipIntervals {
     }
 }
 
+/// Allowed playback speed range (`MIN_PLAYBACK_RATE <= min <= 1.0 <= max <= MAX_PLAYBACK_RATE`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PlaybackRateRange {
+    pub(super) min: f32,
+    pub(super) max: f32,
+}
+
+impl Default for PlaybackRateRange {
+    fn default() -> Self {
+        Self { min: DEFAULT_MIN_PLAYBACK_RATE, max: DEFAULT_MAX_PLAYBACK_RATE }
+    }
+}
+
+impl PlaybackRateRange {
+    #[allow(dead_code)]
+    pub(super) fn clamp(self, rate: f32) -> f32 {
+        rate.clamp(self.min, self.max)
+    }
+}
+
+/// Discrete playback rate stops intersected with `range` (always including `min`, `1.0`, and
+/// `max`) for platform APIs such as Apple's `MPChangePlaybackRateCommand.supportedPlaybackRates`.
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media"),
+    test
+))]
+pub(super) fn supported_playback_rates(range: PlaybackRateRange) -> Vec<f32> {
+    const STANDARD_STOPS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+    let mut rates = Vec::with_capacity(STANDARD_STOPS.len() + 2);
+    rates.push(range.min);
+    for &stop in &STANDARD_STOPS {
+        if stop >= range.min && stop <= range.max {
+            rates.push(stop);
+        }
+    }
+    rates.push(range.max);
+    rates.sort_by(f32::total_cmp);
+    rates.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    rates
+}
+
 pub(super) fn sanitize_non_neg(value: f64) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
@@ -650,12 +721,20 @@ pub(super) fn sanitize_positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
+pub(super) fn sanitize_positive_rate(rate: f32) -> Option<f32> {
+    (rate.is_finite() && rate > 0.0).then(|| rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE))
+}
+
+pub(super) fn sanitize_min_rate(rate: f32) -> Option<f32> {
+    (rate.is_finite() && rate > 0.0).then(|| rate.clamp(MIN_PLAYBACK_RATE, 1.0))
+}
+
+pub(super) fn sanitize_max_rate(rate: f32) -> Option<f32> {
+    (rate.is_finite() && rate > 0.0).then(|| rate.clamp(1.0, MAX_PLAYBACK_RATE))
+}
+
 fn sanitize_rate(rate: f32) -> f32 {
-    if rate.is_finite() && rate > 0.0 {
-        rate.clamp(0.01, 64.0)
-    } else {
-        1.0
-    }
+    sanitize_positive_rate(rate).unwrap_or(1.0)
 }
 
 /// Whether `prev` and `next` refer to the same logical track for MPRIS2 `mpris:trackid`.

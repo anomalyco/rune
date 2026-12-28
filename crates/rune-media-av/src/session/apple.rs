@@ -6,11 +6,12 @@
 use super::{
     ActionSet, CommandSink, MAX_ARTWORK_BYTES, MediaAction, MediaArtwork, MediaCommand,
     MediaPlayback, MediaPlaybackState, MediaRepeatMode, MediaSessionConfig, MediaSessionError,
-    NowPlaying,
-    SessionBackend, SkipIntervals,
+    NowPlaying, PlaybackRateRange, SessionBackend, SkipIntervals, supported_playback_rates,
 };
 use crate::lock::lock;
-use rune_objc::foundation::{NSData, NSMutableDictionary, NSNumber, NSSize, NSString};
+use rune_objc::foundation::{
+    NSData, NSMutableArray, NSMutableDictionary, NSNumber, NSSize, NSString,
+};
 use rune_objc::{
     AnyObject, NO, RcBlock, Retained, YES, autoreleasepool, lookup_class, msg_send,
 };
@@ -61,6 +62,7 @@ struct AppleState {
     artwork: Option<Retained<AnyObject>>,
     playback: MediaPlayback,
     repeat_mode: MediaRepeatMode,
+    rate_range: PlaybackRateRange,
     #[cfg(target_os = "ios")]
     ios_lease: Option<crate::audio::ios::IosSessionLease>,
 }
@@ -98,6 +100,7 @@ pub(super) fn open(
             artwork: None,
             playback: MediaPlayback::stopped(),
             repeat_mode: MediaRepeatMode::Off,
+            rate_range: PlaybackRateRange::default(),
             #[cfg(target_os = "ios")]
             ios_lease: None,
         }),
@@ -117,6 +120,9 @@ impl SessionBackend for AppleBackend {
                 if actions.contains(entry.action) {
                     kept.push(entry);
                 } else {
+                    if entry.action == MediaAction::PlaybackRate {
+                        clear_supported_playback_rates(&entry.command);
+                    }
                     // SAFETY: `entry.command` is a live `MPRemoteCommand` and `entry.token` was
                     // returned by its `addTargetWithHandler:`.
                     unsafe {
@@ -142,6 +148,7 @@ impl SessionBackend for AppleBackend {
                     MediaAction::SkipForward => set_preferred_interval(&cmd, intervals.forward),
                     MediaAction::SkipBackward => set_preferred_interval(&cmd, intervals.backward),
                     MediaAction::Repeat => set_current_repeat_type(&cmd, state.repeat_mode),
+                    MediaAction::PlaybackRate => set_supported_playback_rates(&cmd, state.rate_range),
                     _ => {}
                 }
                 let already = state.registered.iter().any(|r| r.action == action);
@@ -204,6 +211,21 @@ impl SessionBackend for AppleBackend {
             }
         });
     }
+
+    fn set_playback_rate_range(&self, range: PlaybackRateRange) {
+        let mut state = lock(&self.state);
+        state.rate_range = range;
+        if !state.registered.iter().any(|r| r.action == MediaAction::PlaybackRate) {
+            return;
+        }
+        autoreleasepool(|| {
+            if let Some(center) = shared_command_center()
+                && let Some(cmd) = command_for_action(&center, MediaAction::PlaybackRate)
+            {
+                set_supported_playback_rates(&cmd, range);
+            }
+        });
+    }
 }
 
 impl Drop for AppleBackend {
@@ -211,6 +233,9 @@ impl Drop for AppleBackend {
         let mut state = lock(&self.state);
         autoreleasepool(|| {
             for entry in state.registered.drain(..) {
+                if entry.action == MediaAction::PlaybackRate {
+                    clear_supported_playback_rates(&entry.command);
+                }
                 // SAFETY: `entry.command` is a live `MPRemoteCommand` and `entry.token` is the
                 // target token registered by `install_handler`.
                 unsafe {
@@ -269,11 +294,34 @@ fn command_for_action(center: &Retained<AnyObject>, action: MediaAction) -> Opti
             MediaAction::SkipForward => msg_send![ptr, skipForwardCommand],
             MediaAction::SkipBackward => msg_send![ptr, skipBackwardCommand],
             MediaAction::Repeat => msg_send![ptr, changeRepeatModeCommand],
+            MediaAction::PlaybackRate => msg_send![ptr, changePlaybackRateCommand],
             MediaAction::Raise | MediaAction::Quit | MediaAction::Custom => return None,
         }
     };
     // SAFETY: `raw` is a `+0` Objective-C object pointer or null.
     unsafe { Retained::retain_raw(raw) }
+}
+
+fn set_supported_playback_rates(cmd: &Retained<AnyObject>, range: PlaybackRateRange) {
+    let rates = supported_playback_rates(range);
+    let arr = NSMutableArray::with_capacity(rates.len());
+    for rate in rates {
+        let num = NSNumber::new_f32(rate);
+        arr.add_object(num.as_any_object());
+    }
+    // SAFETY: `cmd` is an `MPChangePlaybackRateCommand` and `arr` is a valid `NSArray<NSNumber *>`
+    // copied by `setSupportedPlaybackRates:`.
+    unsafe {
+        let (): () = msg_send![cmd.as_ptr(), setSupportedPlaybackRates: arr.as_objc_ptr()];
+    }
+}
+
+fn clear_supported_playback_rates(cmd: &Retained<AnyObject>) {
+    let arr = NSMutableArray::with_capacity(0);
+    // SAFETY: `cmd` is an `MPChangePlaybackRateCommand` and `arr` is an empty `NSArray`.
+    unsafe {
+        let (): () = msg_send![cmd.as_ptr(), setSupportedPlaybackRates: arr.as_objc_ptr()];
+    }
 }
 
 fn set_preferred_interval(cmd: &Retained<AnyObject>, seconds: f64) {
@@ -365,6 +413,12 @@ fn install_handler(
                         return;
                     };
                     MediaCommand::SetRepeatMode(mode)
+                }
+                MediaAction::PlaybackRate => {
+                    // SAFETY: `changePlaybackRateCommand` passes an
+                    // `MPChangePlaybackRateCommandEvent` whose `playbackRate` is `float` (`f32`).
+                    let rate: f32 = unsafe { msg_send![event.as_ptr(), playbackRate] };
+                    MediaCommand::SetPlaybackRate(rate)
                 }
                 MediaAction::Raise | MediaAction::Quit | MediaAction::Custom => return,
             };

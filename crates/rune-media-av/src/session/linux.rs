@@ -6,8 +6,8 @@
 use super::{
     ActionSet, CommandSink, MediaAction, MediaArtwork, MediaCommand, MediaPlayback,
     MediaPlaybackState, MediaRepeatMode, MediaSessionConfig, MediaSessionError, NowPlaying,
-    SessionBackend,
-    SkipIntervals, resolve_play_pause, same_track, sanitize_mpris_name,
+    PlaybackRateRange, SessionBackend, SkipIntervals, resolve_play_pause, same_track,
+    sanitize_mpris_name,
 };
 use crate::lock::lock;
 use rune_dbus::{
@@ -29,6 +29,7 @@ pub(super) struct Model {
     identity: String,
     desktop_entry: Option<String>,
     pub(super) actions: ActionSet,
+    pub(super) rate_range: PlaybackRateRange,
     metadata: Option<NowPlaying>,
     track_seq: u64,
     pub(super) playback: MediaPlayback,
@@ -43,12 +44,26 @@ impl Model {
             identity: "Test".to_owned(),
             desktop_entry: None,
             actions: ActionSet::default(),
+            rate_range: PlaybackRateRange::default(),
             metadata: None,
             track_seq: 0,
             playback: MediaPlayback::stopped(),
             repeat_mode: MediaRepeatMode::Off,
             anchor_at: rune_core::time::now(),
         }
+    }
+
+    pub(super) fn effective_rate_range_f32(&self) -> (f32, f32) {
+        if self.actions.contains(MediaAction::PlaybackRate) {
+            (self.rate_range.min, self.rate_range.max)
+        } else {
+            (1.0, 1.0)
+        }
+    }
+
+    pub(super) fn effective_rate_range(&self) -> (f64, f64) {
+        let (min, max) = self.effective_rate_range_f32();
+        (f64::from(min), f64::from(max))
     }
 
     pub(super) fn current_position_secs(&self) -> f64 {
@@ -329,8 +344,8 @@ impl Interface for PlayerInterface {
             "Metadata": "a{sv}" => Ok::<_, MethodError>(lock(&self.model).metadata_dict()),
             "Volume": "d" => Ok::<_, MethodError>(1.0_f64),
             "Position": "x" => Ok::<_, MethodError>(lock(&self.model).current_position_us()),
-            "MinimumRate": "d" => Ok::<_, MethodError>(0.01_f64),
-            "MaximumRate": "d" => Ok::<_, MethodError>(64.0_f64),
+            "MinimumRate": "d" => Ok::<_, MethodError>(lock(&self.model).effective_rate_range().0),
+            "MaximumRate": "d" => Ok::<_, MethodError>(lock(&self.model).effective_rate_range().1),
             "CanGoNext": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::NextTrack)),
             "CanGoPrevious": "b" => Ok::<_, MethodError>(lock(&self.model).actions.contains(MediaAction::PreviousTrack)),
             "CanPlay": "b" => Ok::<_, MethodError>(lock(&self.model).can_play()),
@@ -347,6 +362,27 @@ impl Interface for PlayerInterface {
                     Ok(())
                 } else {
                     Err(MethodError::invalid_args(format!("invalid LoopStatus: {raw}")))
+                }
+            },
+            "Rate": Value::F64(rate) => {
+                if !rate.is_finite() || rate < 0.0 {
+                    Err(MethodError::invalid_args(format!("invalid Rate: {rate}")))
+                } else if rate == 0.0 {
+                    self.sink.push_or_toggle(MediaCommand::Pause);
+                    Ok(())
+                } else if !self.sink.actions().contains(MediaAction::PlaybackRate) {
+                    Err(MethodError::not_supported("Rate is not enabled"))
+                } else {
+                    let (min, max) = lock(&self.model).effective_rate_range_f32();
+                    let requested = rate as f32;
+                    if !requested.is_finite() || requested < min || requested > max {
+                        Err(MethodError::invalid_args(format!(
+                            "Rate {rate} outside [{min}, {max}]"
+                        )))
+                    } else {
+                        self.sink.push(MediaCommand::SetPlaybackRate(requested));
+                        Ok(())
+                    }
                 }
             },
         }
@@ -407,6 +443,7 @@ pub(super) fn open(
         identity,
         desktop_entry: config.desktop_entry.clone(),
         actions: ActionSet::default(),
+        rate_range: PlaybackRateRange::default(),
         metadata: None,
         track_seq: 0,
         playback: MediaPlayback::stopped(),
@@ -522,7 +559,9 @@ impl SessionBackend for LinuxBackend {
         let (player_changed, invalidated, root_changed) = {
             let mut m = lock(&self.model);
             let prev = m.actions;
+            let prev_rates = m.effective_rate_range();
             m.actions = actions;
+            let next_rates = m.effective_rate_range();
             let mut player = VarDict::from([
                 ("CanGoNext".to_owned(), Value::Bool(actions.contains(MediaAction::NextTrack))),
                 (
@@ -533,6 +572,12 @@ impl SessionBackend for LinuxBackend {
                 ("CanPause".to_owned(), Value::Bool(m.can_pause())),
                 ("CanSeek".to_owned(), Value::Bool(m.can_seek())),
             ]);
+            if (prev_rates.0 - next_rates.0).abs() > f64::EPSILON {
+                player.insert("MinimumRate".to_owned(), Value::F64(next_rates.0));
+            }
+            if (prev_rates.1 - next_rates.1).abs() > f64::EPSILON {
+                player.insert("MaximumRate".to_owned(), Value::F64(next_rates.1));
+            }
             let had_repeat = prev.contains(MediaAction::Repeat);
             let has_repeat = actions.contains(MediaAction::Repeat);
             let invalidated: &'static [&'static str] = if has_repeat && !had_repeat {
@@ -630,6 +675,33 @@ impl SessionBackend for LinuxBackend {
             })
         };
         if let Some(changed) = changed {
+            self.send(WorkerMsg::PropertiesChanged {
+                iface: PLAYER_IFACE,
+                changed,
+                invalidated: &[],
+            });
+        }
+    }
+
+    fn set_playback_rate_range(&self, range: PlaybackRateRange) {
+        let changed = {
+            let mut m = lock(&self.model);
+            if m.rate_range == range {
+                return;
+            }
+            let prev = m.effective_rate_range();
+            m.rate_range = range;
+            let next = m.effective_rate_range();
+            let mut changed = VarDict::new();
+            if (prev.0 - next.0).abs() > f64::EPSILON {
+                changed.insert("MinimumRate".to_owned(), Value::F64(next.0));
+            }
+            if (prev.1 - next.1).abs() > f64::EPSILON {
+                changed.insert("MaximumRate".to_owned(), Value::F64(next.1));
+            }
+            changed
+        };
+        if !changed.is_empty() {
             self.send(WorkerMsg::PropertiesChanged {
                 iface: PLAYER_IFACE,
                 changed,

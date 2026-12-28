@@ -101,7 +101,16 @@ pub use types::{
 };
 #[cfg(any(target_os = "linux", test))]
 use types::{resolve_play_pause, same_track, sanitize_mpris_name};
-use types::{ActionSet, SkipIntervals, sanitize_non_neg, sanitize_positive};
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "ios", feature = "ios-media"),
+    test,
+))]
+use types::supported_playback_rates;
+use types::{
+    ActionSet, PlaybackRateRange, SkipIntervals, sanitize_max_rate, sanitize_min_rate,
+    sanitize_non_neg, sanitize_positive,
+};
 
 /// Maximum number of queued remote commands retained before dropping the oldest entry.
 const MAX_QUEUED_COMMANDS: usize = 64;
@@ -117,6 +126,7 @@ const MAX_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
 struct SinkInner {
     actions: ActionSet,
     custom_ids: Vec<u32>,
+    rate_range: PlaybackRateRange,
     queue: VecDeque<MediaCommand>,
     waker: Option<Waker>,
 }
@@ -152,6 +162,11 @@ impl CommandSink {
             let command = match command {
                 MediaCommand::Custom(id) if g.custom_ids.contains(&id) => command,
                 MediaCommand::Custom(_) => return,
+                MediaCommand::SetPlaybackRate(rate)
+                    if g.actions.contains(MediaAction::PlaybackRate) =>
+                {
+                    MediaCommand::SetPlaybackRate(g.rate_range.clamp(rate))
+                }
                 _ if g.actions.contains(command.action()) => command,
                 MediaCommand::Play | MediaCommand::Pause
                     if toggle_fallback && g.actions.contains(MediaAction::TogglePlayPause) =>
@@ -179,6 +194,11 @@ impl CommandSink {
     fn set_custom_ids(&self, ids: Vec<u32>) {
         let mut g = lock(&self.inner);
         g.custom_ids = ids;
+    }
+
+    fn set_rate_range(&self, range: PlaybackRateRange) {
+        let mut g = lock(&self.inner);
+        g.rate_range = range;
     }
 
     #[allow(dead_code)]
@@ -211,6 +231,7 @@ trait SessionBackend: Send + Sync {
     fn set_now_playing(&self, metadata: Option<&NowPlaying>);
     fn set_playback(&self, playback: MediaPlayback);
     fn set_repeat_mode(&self, _mode: MediaRepeatMode) {}
+    fn set_playback_rate_range(&self, _range: PlaybackRateRange) {}
     fn set_custom_actions(&self, _actions: &[MediaCustomAction]) {}
 }
 
@@ -218,6 +239,7 @@ trait SessionBackend: Send + Sync {
 struct SessionState {
     actions: ActionSet,
     intervals: SkipIntervals,
+    rate_range: PlaybackRateRange,
     now_playing: Option<NowPlaying>,
     playback: MediaPlayback,
     repeat_mode: MediaRepeatMode,
@@ -247,6 +269,7 @@ impl fmt::Debug for MediaSession {
             .field("actions", &s.actions.to_vec())
             .field("playback", &s.playback)
             .field("repeat_mode", &s.repeat_mode)
+            .field("playback_rate_range", &(s.rate_range.min, s.rate_range.max))
             .field("custom_actions", &s.custom_actions.len())
             .field("has_now_playing", &s.now_playing.is_some())
             .finish_non_exhaustive()
@@ -340,6 +363,32 @@ impl MediaSession {
             s.playback = playback;
         }
         self.shared.backend.set_playback(playback);
+    }
+
+    /// Sets the supported playback speed range `(min, max)` advertised when
+    /// [`MediaAction::PlaybackRate`] is enabled (default `(0.5, 2.0)`).
+    ///
+    /// `min` is clamped to `0.01..=1.0` and `max` to `1.0..=64.0` so normal speed (`1.0`) stays
+    /// within the range as required by MPRIS2; non-finite or non-positive values keep the existing
+    /// bound. On Linux MPRIS2, `MinimumRate` and `MaximumRate` stay `1.0` while
+    /// [`MediaAction::PlaybackRate`] is disabled. On macOS/iOS, `changePlaybackRateCommand`
+    /// advertises standard speed stops within `[min, max]`. Incoming
+    /// [`MediaCommand::SetPlaybackRate`] commands are clamped to this range.
+    pub fn set_playback_rate_range(&self, min: f32, max: f32) {
+        let next = {
+            let mut s = lock(&self.shared.state);
+            let next = PlaybackRateRange {
+                min: sanitize_min_rate(min).unwrap_or(s.rate_range.min),
+                max: sanitize_max_rate(max).unwrap_or(s.rate_range.max),
+            };
+            if s.rate_range == next {
+                return;
+            }
+            s.rate_range = next;
+            next
+        };
+        self.shared.sink.set_rate_range(next);
+        self.shared.backend.set_playback_rate_range(next);
     }
 
     /// Updates the repeat (loop) mode shown by the operating system.
@@ -448,6 +497,12 @@ impl MediaSession {
     /// Returns the last published repeat (loop) mode.
     pub fn repeat_mode(&self) -> MediaRepeatMode {
         lock(&self.shared.state).repeat_mode
+    }
+
+    /// Returns the configured playback speed range `(min, max)` (default `(0.5, 2.0)`).
+    pub fn playback_rate_range(&self) -> (f32, f32) {
+        let r = lock(&self.shared.state).rate_range;
+        (r.min, r.max)
     }
 
     /// Returns the currently registered custom actions.

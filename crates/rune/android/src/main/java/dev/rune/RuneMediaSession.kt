@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -55,6 +56,11 @@ class RuneMediaSession private constructor(
                     val id = action.removePrefix(CUSTOM_ACTION_PREFIX).toLongOrNull() ?: return
                     if (id < 0L || id > 0xFFFF_FFFFL) return
                     dispatch(CMD_CUSTOM, id)
+                }
+                override fun onSetPlaybackSpeed(speed: Float) {
+                    if (speed.isFinite() && speed > 0f) {
+                        dispatch(CMD_SET_PLAYBACK_RATE, speed.toRawBits().toLong() and 0xFFFF_FFFFL)
+                    }
                 }
             },
             mainHandler,
@@ -208,6 +214,7 @@ class RuneMediaSession private constructor(
         private const val CMD_SKIP_FORWARD = 7
         private const val CMD_SKIP_BACKWARD = 8
         private const val CMD_CUSTOM = 9
+        private const val CMD_SET_PLAYBACK_RATE = 10
         private const val CUSTOM_ACTION_PREFIX = "dev.rune.action."
 
         private const val BIT_PLAY = 1 shl 0
@@ -219,6 +226,7 @@ class RuneMediaSession private constructor(
         private const val BIT_SEEK_TO = 1 shl 6
         private const val BIT_SKIP_FORWARD = 1 shl 7
         private const val BIT_SKIP_BACKWARD = 1 shl 8
+        private const val BIT_PLAYBACK_RATE = 1 shl 13
 
         private val activeTokenRef = AtomicReference<MediaSession.Token?>(null)
 
@@ -242,6 +250,9 @@ class RuneMediaSession private constructor(
             if ((mask and BIT_SEEK_TO) != 0) actions = actions or PlaybackState.ACTION_SEEK_TO
             if ((mask and BIT_SKIP_FORWARD) != 0) actions = actions or PlaybackState.ACTION_FAST_FORWARD
             if ((mask and BIT_SKIP_BACKWARD) != 0) actions = actions or PlaybackState.ACTION_REWIND
+            if (Build.VERSION.SDK_INT >= 29 && (mask and BIT_PLAYBACK_RATE) != 0) {
+                actions = actions or PlaybackState.ACTION_SET_PLAYBACK_SPEED
+            }
             return actions
         }
 
