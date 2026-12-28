@@ -168,6 +168,24 @@ impl AnimationStore {
         })
     }
 
+    /// True when at least one live track for `prop` is currently active, was sampled or `set` in
+    /// the last [`tick`](Self::tick), or has a pending `set` awaiting the next `tick`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_active_or_touched_prop(&self, prop: PropId) -> bool {
+        if !self.has_prop_bucket(prop) {
+            return false;
+        }
+        let matches = |&id: &TrackId| {
+            self.t_meta
+                .get(id.index as usize)
+                .is_some_and(|m| m.is_alive() && m.generation == id.generation && m.prop == prop)
+        };
+        self.active.iter().any(|&t| self.t_meta[t as usize].prop == prop)
+            || self.touched.iter().any(matches)
+            || self.set_touched.iter().any(matches)
+    }
+
     /// True when `node` currently owns at least one live track in this store.
     #[inline]
     #[doc(hidden)]
@@ -286,3 +304,7 @@ impl AnimationStore {
         self.mark_set_touched(t);
     }
 }
+
+#[cfg(test)]
+#[path = "tracks_tests.rs"]
+mod tests;
