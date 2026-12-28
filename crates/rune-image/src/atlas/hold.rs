@@ -629,6 +629,7 @@ impl ImageAtlas {
     }
 
     pub(super) fn finish_gpu_pins(&mut self) {
+        self.gpu_pins.reset_sync_reupload();
         if self.gpu_pins.is_empty() {
             return;
         }

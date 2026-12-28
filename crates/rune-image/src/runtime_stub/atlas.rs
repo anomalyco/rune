@@ -687,6 +687,19 @@ impl ImageAtlas {
 
     #[doc(hidden)]
     #[inline]
+    pub fn publish_standalone_page_handle(
+        &self,
+        _index: usize,
+        _device_key: u64,
+        _generation: u64,
+        _alive: std::sync::Weak<std::sync::atomic::AtomicBool>,
+        _handle: GpuImageHandle,
+    ) -> Option<std::sync::Weak<super::gpu::gpu_upload::GpuResidentSlot>> {
+        None
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn take_standalone_upload(&self, _index: usize) -> Option<StandaloneUpload> {
         None
     }

@@ -594,3 +594,75 @@ fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
     let cpu_rgba = [cpu_bgra[at + 2], cpu_bgra[at + 1], cpu_bgra[at], cpu_bgra[at + 3]];
     assert_rgb_near(cpu_rgba, gpu_rgba, "CpuPainter gpu_only standalone parity with GPU");
 }
+
+/// An unbudgeted standalone image evicted while its view is hidden draws on the very first frame
+/// its view returns, restores `is_resident_on` without building sub-mips on the UI thread, and
+/// avoids a duplicate upload on the following frame (#13087).
+#[test]
+fn evicted_hidden_standalone_image_draws_on_first_return_frame() {
+    let _serial = lock_gpu_upload_test();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let key = gpu.device_key().as_u64();
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let w = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+    let color = [50u8, 200, 120, 255];
+    let img = cache.rgba(w, 128, color.repeat((w * 128) as usize));
+    assert_eq!(img.wait(), Ok([w, 128]));
+
+    struct State {
+        img: Image,
+        visible: bool,
+    }
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let mut rt = Runtime::new(
+        State { img: img.clone(), visible: true },
+        |s, _| {
+            let root = el().size(64.0, 64.0).fill(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 });
+            if s.visible { root.pixels(s.img.pixels()) } else { root }
+        },
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.images.set_backing(Backing::Gpu);
+    rt.images.set_gpu_device_key(Some(key));
+    let target = Offscreen::with_format(&gpu.device, 64, 64, OFFSCREEN_FORMAT);
+
+    // Initial show: uploaded off-thread by the worker (materializing sub-mips there).
+    rt.frame(0.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert!(wait_until(Duration::from_secs(5), || img.is_resident_on(key)));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_rgb_near(pixel_at(&target.read(&gpu.device), 64, 32, 32), color, "initial draw");
+
+    // Hide the view, clear the atlas, and evict the shared GPU texture (simulating idle rest).
+    rt.state.visible = false;
+    rt.invalidate();
+    rt.frame(1.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    rt.images.clear();
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    rune_render_core::evict_all_resident(key);
+    assert!(!img.is_resident_on(key));
+
+    // Return: the very first frame draws the image immediately and republishes residency.
+    let _reset_mip = rune_image::take_sub_mip_builds_on_current_thread();
+    rt.state.visible = true;
+    rt.invalidate();
+    rt.frame(4.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_rgb_near(pixel_at(&target.read(&gpu.device), 64, 32, 32), color, "first return frame");
+    assert!(img.is_resident_on(key), "sync re-upload must republish residency");
+    assert_eq!(rune_image::take_sub_mip_builds_on_current_thread(), 0);
+
+    // Steady next frame performs zero UI-thread texture creation or writes.
+    let _reset_gpu = rune_render_core::take_image_upload_thread_counters();
+    rt.invalidate();
+    rt.frame(4.0 + 1.0 / 60.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let ui = rune_render_core::take_image_upload_thread_counters();
+    assert_eq!(ui.textures_created, 0);
+    assert_eq!(ui.texture_writes, 0);
+}

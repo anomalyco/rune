@@ -128,6 +128,13 @@ impl GpuResidentSlot {
         evicted
     }
 
+    /// Whether `(device_key, generation)` was the most recently published live head on this slot
+    /// (retained across eviction so a returning hidden view can re-upload without a blank frame).
+    pub(crate) fn was_published_on(&self, device_key: u64, generation: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_published == Some((device_key, generation))
+    }
+
     #[cfg(test)]
     pub(crate) fn pin_count_for_device(&self, device_key: u64) -> u32 {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -155,6 +162,7 @@ pub(crate) struct GpuPinSet {
     drawn: FxHashMap<usize, PinnedSlot>,
     shown: FxHashMap<usize, PinnedSlot>,
     awaiting_replacement: FxHashSet<u64>,
+    sync_reupload_bytes: usize,
 }
 
 impl GpuPinSet {
@@ -249,6 +257,7 @@ impl GpuPinSet {
     /// Unpins every slot from the previous frame that was not drawn in the current frame, promotes
     /// `drawn` to `shown`, and returns the unpinned slots (without allocating when none left).
     pub(crate) fn finish_frame(&mut self) -> Vec<Arc<GpuResidentSlot>> {
+        self.sync_reupload_bytes = 0;
         let dk = self.device_key;
         let mut unpinned = Vec::new();
         if !self.shown.is_empty() {
@@ -266,6 +275,7 @@ impl GpuPinSet {
 
     /// Promotes `drawn` into `shown` without unpinning entries already in `shown`.
     pub(crate) fn merge_drawn_into_shown(&mut self) {
+        self.sync_reupload_bytes = 0;
         if self.drawn.is_empty() {
             return;
         }
@@ -284,6 +294,7 @@ impl GpuPinSet {
     /// adoption flags, keeping `self.device_key` intact.
     pub(crate) fn clear(&mut self) -> Vec<Arc<GpuResidentSlot>> {
         self.awaiting_replacement.clear();
+        self.sync_reupload_bytes = 0;
         if self.is_empty() {
             return Vec::new();
         }
@@ -349,6 +360,24 @@ impl GpuPinSet {
         if !self.awaiting_replacement.is_empty() {
             self.awaiting_replacement.retain(|&id| keep(id));
         }
+    }
+
+    #[inline]
+    pub(crate) fn reset_sync_reupload(&mut self) {
+        self.sync_reupload_bytes = 0;
+    }
+
+    /// Reserves `bytes` from the current frame's synchronous standalone re-upload cap.
+    #[inline]
+    pub(crate) fn try_reserve_sync_reupload(&mut self, bytes: usize, cap: usize) -> bool {
+        let Some(next) = self.sync_reupload_bytes.checked_add(bytes) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        self.sync_reupload_bytes = next;
+        true
     }
 }
 

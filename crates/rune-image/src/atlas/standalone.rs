@@ -11,6 +11,11 @@ use crate::shelf::{PendingData, PendingWrite};
 use crate::slots::{Slot, SlotExposure};
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
+/// Per-image and per-frame byte cap (32 MiB, counting the uploaded RGBA8 mip chain) for
+/// synchronously re-uploading an evicted, previously resident unbudgeted standalone image on the
+/// frame its view returns so it does not flash blank.
+pub(crate) const SYNC_REUPLOAD_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// Snapshot of a standalone RGBA8 still image's CPU mip chain handed to the renderer when no
 /// pre-uploaded off-UI-thread GPU texture is resident (for example on `wasm32` or synchronous
 /// headless first-frame draws).
@@ -112,7 +117,7 @@ impl ImageAtlas {
         idx
     }
 
-    pub(super) fn has_uploaded_standalone_sibling(&self, source_id: u64, generation: u64) -> bool {
+    fn has_standalone_sibling(&self, source_id: u64, generation: u64, uploaded_only: bool) -> bool {
         let Some(levels) = self.head_slots_by_source.get(&source_id) else {
             return false;
         };
@@ -120,7 +125,7 @@ impl ImageAtlas {
             self.slots.get(&(source_id, lv)).is_some_and(|s| {
                 self.pages.get(s.page).is_some_and(|p| {
                     p.is_active()
-                        && p.gpu_uploaded
+                        && (!uploaded_only || p.gpu_uploaded)
                         && p.standalone_meta()
                             .is_some_and(|m| m.source_id == source_id && m.generation == generation)
                 })
@@ -128,11 +133,52 @@ impl ImageAtlas {
         })
     }
 
+    pub(super) fn has_uploaded_standalone_sibling(&self, source_id: u64, generation: u64) -> bool {
+        self.has_standalone_sibling(source_id, generation, true)
+    }
+
+    /// Returns `true` when an evicted, previously resident unbudgeted standalone image should
+    /// re-upload synchronously in this frame instead of flashing blank while awaiting the worker.
+    fn try_sync_reupload_standalone(
+        &mut self,
+        pixels: &Pixels,
+        device_key: u64,
+        generation: u64,
+        decoded: &Decoded,
+    ) -> bool {
+        let Some(slot) = pixels.gpu_slot() else {
+            return false;
+        };
+        if !slot.was_published_on(device_key, generation) {
+            return false;
+        }
+        if self.has_standalone_sibling(pixels.id, generation, false) {
+            return true;
+        }
+        let limit = super::max_side();
+        let mut bytes = 0usize;
+        for lv in 0..decoded.mips.len() {
+            if let Some((w, h)) = decoded.mips.mip_dimensions(lv)
+                && w > 0
+                && h > 0
+                && w.max(h) <= limit
+            {
+                bytes = bytes.saturating_add((w as usize).saturating_mul(h as usize).saturating_mul(4));
+            }
+        }
+        if bytes == 0 || !self.gpu_pins.try_reserve_sync_reupload(bytes, SYNC_REUPLOAD_MAX_BYTES) {
+            return false;
+        }
+        self.drop_head_slots_for_source(pixels.id);
+        true
+    }
+
     /// Defers a non-resident standalone image upload to a live off-UI-thread worker when possible.
     pub(super) fn defer_standalone_upload(
         &mut self,
         pixels: &Pixels,
         generation: u64,
+        retained: Option<&Decoded>,
         pre_uploaded: &mut bool,
     ) -> bool {
         if *pre_uploaded || self.backing != Backing::Gpu {
@@ -146,6 +192,13 @@ impl ImageAtlas {
         }
         let has_sibling = self.has_uploaded_standalone_sibling(pixels.id, generation);
         if pixels.image_state().is_none() && has_sibling {
+            return false;
+        }
+        if !self.gpu_budget_active()
+            && !has_sibling
+            && let Some(decoded) = retained
+            && self.try_sync_reupload_standalone(pixels, device_key, generation, decoded)
+        {
             return false;
         }
         if !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key) {
@@ -389,6 +442,33 @@ impl ImageAtlas {
         };
         let inner = page.source_live.as_ref()?.upgrade()?;
         inner.gpu_slot()?.get_handle(device_key, generation)
+    }
+
+    /// Publishes a synchronously re-uploaded standalone RGBA8 GPU handle back into its shared
+    /// [`crate::gpu_upload::GpuResidentSlot`] when `(device_key, generation)` was previously
+    /// published there, keeping `Image::is_resident` accurate and avoiding a duplicate worker
+    /// upload on the next frame.
+    #[doc(hidden)]
+    pub fn publish_standalone_page_handle(
+        &self,
+        index: usize,
+        device_key: u64,
+        generation: u64,
+        alive: std::sync::Weak<std::sync::atomic::AtomicBool>,
+        handle: GpuImageHandle,
+    ) -> Option<std::sync::Weak<crate::gpu_upload::GpuResidentSlot>> {
+        let page = self.pages.get(index)?;
+        let meta = page.standalone_meta()?;
+        if meta.generation != generation {
+            return None;
+        }
+        let inner = page.source_live.as_ref()?.upgrade()?;
+        let slot = inner.gpu_slot()?;
+        if !slot.was_published_on(device_key, generation) {
+            return None;
+        }
+        slot.publish_entry(device_key, generation, alive, handle)
+            .then(|| Arc::downgrade(slot))
     }
 
     fn find_standalone_decoded(&self, index: usize) -> Option<(Arc<Decoded>, Option<Arc<GpuOnlyImage>>)> {

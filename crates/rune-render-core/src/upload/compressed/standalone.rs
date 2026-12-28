@@ -476,6 +476,11 @@ impl Renderer {
                 return false;
             };
             let uploaded_tex = images.is_gpu_budget_active().then(|| texture.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            let sync_republish = (!images.is_gpu_budget_active())
+                .then_some(uploader_key)
+                .flatten()
+                .map(|dev_key| (dev_key, texture.clone()));
             let Some(bound) = self.ensure_shared_standalone_entry(
                 device,
                 images,
@@ -514,6 +519,29 @@ impl Renderer {
                 );
             }
             images.finish_standalone_upload(index, upload);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((dev_key, tex)) = sync_republish
+                && bound.0 == tex
+            {
+                let logical_bytes = crate::residency::texture_logical_bytes(&tex);
+                let uploaded = crate::upload::worker::UploadedImageTexture {
+                    texture: tex,
+                    per_mip: Vec::new(),
+                    device_key: dev_key,
+                    generation: meta.generation,
+                    format,
+                    base_mip: base_mip_u32,
+                    mip_count: gpu_mips,
+                    is_block_native: false,
+                };
+                crate::upload::worker::publish_sync_standalone(
+                    dev_key,
+                    images,
+                    index,
+                    uploaded,
+                    logical_bytes,
+                );
+            }
             bound
         } else {
             images.mark_standalone_page_uploaded(index);

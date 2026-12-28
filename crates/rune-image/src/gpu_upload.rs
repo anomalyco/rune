@@ -219,6 +219,7 @@ struct GpuResidentInner {
     /// Target device awaiting an async `with_gpu_only(true)` reload before GPU upload.
     pending_reload: PendingReload,
     pins: Vec<(u64, u32)>,
+    last_published: Option<(u64, u64)>,
 }
 
 /// Per-image off-UI-thread GPU residency slot, shared by [`State`] and [`crate::Pixels`].
@@ -262,6 +263,7 @@ impl GpuResidentSlot {
             inner.in_flight.clear();
             inner.in_flight_tails.clear();
             inner.pending_reload = PendingReload::None;
+            inner.last_published = None;
             self.has_resident.store(false, Ordering::Release);
             self.has_tail.store(false, Ordering::Release);
             (
@@ -703,12 +705,8 @@ impl GpuResidentSlot {
                         i += 1;
                     }
                 }
-                inner.entries.push(ResidentEntry {
-                    device_key,
-                    generation,
-                    handle,
-                    alive,
-                });
+                inner.entries.push(ResidentEntry { device_key, generation, handle, alive });
+                inner.last_published = Some((device_key, generation));
                 self.has_resident.store(true, Ordering::Release);
                 true
             }

@@ -657,7 +657,7 @@ impl ImageAtlas {
         // 4. Head not resident: if CPU pixels exist, upload off-thread (or synchronously).
         if decoded.is_some() {
             let mut pre = pre_uploaded;
-            if self.defer_standalone_upload(pixels, generation, &mut pre) {
+            if self.defer_standalone_upload(pixels, generation, None, &mut pre) {
                 return self
                     .place_largest_resident_tail(pixels, generation, limit, true, gamut, false, opaque, true)
                     .map(|p| (p, None, None));
