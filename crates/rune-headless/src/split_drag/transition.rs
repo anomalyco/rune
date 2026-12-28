@@ -1,6 +1,6 @@
 use super::{
     DragAnchor, SplitDragConfig, SplitDragEffect, SplitDragEffects, SplitDragEvent, SplitDragState, hit_bound,
-    is_primary_click, nonneg, normalize_bounds, pos, value_changed,
+    is_primary_click, nonneg, normalize_bounds, pos, snap_value, value_changed,
 };
 
 /// Pure transition function advancing `state` for `event` under `config`.
@@ -161,10 +161,14 @@ fn apply_move(st: &mut SplitDragState, p: f32, cfg: &SplitDragConfig) -> SplitDr
     if !raw.is_finite() {
         return SplitDragEffects::EMPTY;
     }
-    let next = raw.clamp(min, max);
+    let detents = cfg.snap_detents();
+    let snap = nonneg(cfg.snap_threshold);
+    let next = snap_value(raw, detents, snap, min, max).clamp(min, max);
+    let hit_detent = snap > 0.0 && next != pc && detents.contains(&next);
     let crossed = crossed_bucket(next, pk, min, max, cfg.bucket_step, cfg.epsilon);
     let emit = value_changed(next, pc, cfg.epsilon)
         || hit_bound(next, pc, min, max)
+        || hit_detent
         || pc < min
         || pc > max
         || (crossed && next != pc);

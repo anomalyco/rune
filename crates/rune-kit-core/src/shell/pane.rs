@@ -30,6 +30,11 @@ pub struct PaneState {
     asked: [f32; 2],
     /// Whether dragging below half the minimum width collapses the pane (default `true`).
     auto_collapse: bool,
+    /// Snap distance in points around the default width and any detents (`0.0` disables snapping).
+    snap: f32,
+    /// Additional app-given snap widths in points (first `detent_len` entries are active).
+    detents: [f32; Self::MAX_DETENTS],
+    detent_len: u8,
 }
 
 /// Active resize gesture on a pane's edge, plus its starting openness for cancel rollback.
@@ -86,6 +91,8 @@ impl PaneState {
     /// Range of a sidebar unless set: 160 to 480 points.
     pub const MIN: f32 = 160.0;
     pub const MAX: f32 = 480.0;
+    /// Maximum number of additional snap detents stored inline without heap allocation.
+    pub const MAX_DETENTS: usize = SplitDragConfig::MAX_DETENTS;
 
     /// An open pane `width` points wide, which double-clicking its edge also returns to.
     pub fn new(width: f32) -> PaneState {
@@ -104,6 +111,9 @@ impl PaneState {
             grip: Grip::Idle,
             asked: [width; 2],
             auto_collapse: true,
+            snap: 0.0,
+            detents: [0.0; Self::MAX_DETENTS],
+            detent_len: 0,
         };
         p.clamp();
         p
@@ -144,6 +154,51 @@ impl PaneState {
     pub fn auto_collapse_enabled(&self) -> bool {
         self.auto_collapse
     }
+    /// Snaps dragged widths within `threshold` points (inclusive) of [`Self::default_width`] or
+    /// any width from [`Self::detents`] to the nearest one. Keyboard steps and [`Self::set_width`]
+    /// do not snap. Non-finite or `<= 0.0` values disable snapping (default `0.0`).
+    pub fn snap(mut self, threshold: f32) -> Self {
+        self.set_snap(threshold);
+        self
+    }
+    /// Updates the drag snap threshold in points (`<= 0.0` or non-finite disables snapping).
+    pub fn set_snap(&mut self, threshold: f32) {
+        self.snap = if threshold.is_finite() && threshold > 0.0 { threshold } else { 0.0 };
+    }
+    /// The drag snap threshold in points (`0.0` when disabled).
+    pub fn snap_threshold(&self) -> f32 {
+        self.snap
+    }
+    /// Sets up to [`Self::MAX_DETENTS`] additional snap widths in points alongside
+    /// [`Self::default_width`]. Non-finite entries and entries past [`Self::MAX_DETENTS`] are
+    /// ignored; detents outside the pane's range are skipped until a later [`Self::range`]
+    /// includes them.
+    pub fn detents(mut self, widths: impl AsRef<[f32]>) -> Self {
+        self.set_detents_inner(widths.as_ref());
+        self
+    }
+    /// Updates the additional snap widths in points.
+    pub fn set_detents(&mut self, widths: impl AsRef<[f32]>) {
+        self.set_detents_inner(widths.as_ref());
+    }
+    /// The configured additional snap widths in points (excluding [`Self::default_width`]).
+    pub fn snap_detents(&self) -> &[f32] {
+        &self.detents[..usize::from(self.detent_len)]
+    }
+    fn set_detents_inner(&mut self, widths: &[f32]) {
+        self.detents = [0.0; Self::MAX_DETENTS];
+        let mut len = 0;
+        for &w in widths {
+            if len == Self::MAX_DETENTS {
+                break;
+            }
+            if w.is_finite() {
+                self.detents[len] = w;
+                len += 1;
+            }
+        }
+        self.detent_len = len as u8;
+    }
 
     pub fn width(&self) -> f32 {
         self.width
@@ -159,6 +214,10 @@ impl PaneState {
     }
     pub fn default_width(&self) -> f32 {
         self.asked[1].round().clamp(self.min, self.max)
+    }
+    /// Whether the pane's current width equals [`Self::default_width`].
+    pub fn is_default(&self) -> bool {
+        self.width == self.default_width()
     }
     /// Whether its edge is being dragged.
     pub fn is_resizing(&self) -> bool {
@@ -302,7 +361,8 @@ impl PaneState {
     pub fn reset_width(&mut self) {
         self.width = self.default_width();
     }
-    /// Where dragging its edge to `width` leaves it: clamped, or collapsed (keeping its last
+    /// Where dragging its edge to `width` leaves it: snapped to [`Self::default_width`] or a
+    /// configured detent when [`Self::snap`] is set, clamped, or collapsed (keeping its last
     /// width) once dragged below half its minimum, as AppKit's split views do. Dragging back
     /// out opens it again.
     pub fn drag_to(&mut self, width: f32) {
@@ -310,16 +370,31 @@ impl PaneState {
             self.set_open(false);
         } else {
             self.set_open(true);
-            self.set_width(width);
+            self.set_width(self.snap_width(width));
         }
+    }
+    fn snap_width(&self, width: f32) -> f32 {
+        if self.snap <= 0.0 || !width.is_finite() {
+            return width;
+        }
+        let mut targets = [0.0; Self::MAX_DETENTS + 1];
+        targets[0] = self.default_width();
+        let mut len = 1;
+        for &d in self.snap_detents() {
+            targets[len] = d.round();
+            len += 1;
+        }
+        split_drag::snap_value(width, &targets[..len], self.snap, self.min, self.max)
     }
 
     /// A press on its edge at `at` (window points) starts a drag. The grip stays while a drag
     /// that collapsed the pane goes on, so the drag can open it again.
     pub(super) fn press_grip(&mut self, at: [f32; 2]) {
         let mut state = SplitDragState::Idle;
-        // Allow live values down to 0.0 so dragging below `min * 0.5` still triggers collapse.
-        let _ = split_drag::step(&mut state, SplitDragEvent::press(0.0, self.width, 0.0, self.max), &SplitDragConfig::points());
+        // Allow live values down to 0.0 so dragging below `min * 0.5` still triggers collapse,
+        // and past `max` when snapping so a detent near `max` can still be pulled free to `max`.
+        let drag_max = if self.snap > 0.0 { f32::INFINITY } else { self.max };
+        let _ = split_drag::step(&mut state, SplitDragEvent::press(0.0, self.width, 0.0, drag_max), &SplitDragConfig::points());
         self.grip.press(GripDrag { state, open: self.is_open(), collapsed_other: false }, Some(at));
     }
     /// Records that this active grip drag auto-collapsed the opposite side pane so cancelling the

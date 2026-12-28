@@ -6,6 +6,31 @@ pub fn clamp_value(value: f32, min: f32, max: f32) -> Option<f32> {
     value.is_finite().then(|| value.clamp(lo, hi))
 }
 
+/// Snaps `value` to the nearest finite detent in `detents` lying within `[min, max.max(min)]` and
+/// within `threshold` of `value` (inclusive). Ties keep the earlier detent. Returns `value`
+/// unchanged when `value` is non-finite, `threshold` is non-finite or `<= 0.0`, bounds are
+/// invalid, or no detent is within range.
+pub fn snap_value(value: f32, detents: &[f32], threshold: f32, min: f32, max: f32) -> f32 {
+    let thresh = nonneg(threshold);
+    if !value.is_finite() || thresh == 0.0 || detents.is_empty() {
+        return value;
+    }
+    let Some((lo, hi)) = normalize_bounds(min, max) else {
+        return value;
+    };
+    let mut best: Option<(f32, f32)> = None;
+    for &d in detents {
+        if !d.is_finite() || d < lo || d > hi {
+            continue;
+        }
+        let dist = (value - d).abs();
+        if dist <= thresh && best.is_none_or(|(_, best_dist)| dist < best_dist) {
+            best = Some((d, dist));
+        }
+    }
+    best.map_or(value, |(d, _)| d)
+}
+
 /// Inclusive ratio bounds `(min, max)` in `0.0..=1.0` for `available` points and per-side minima.
 pub fn ratio_bounds(available: f32, min_first: f32, min_second: f32) -> (f32, f32) {
     if !available.is_finite() || available <= 0.0 {
