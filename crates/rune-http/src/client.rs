@@ -36,6 +36,7 @@ pub struct ClientConfig {
     pub connect_timeout: Option<Duration>,
     pub header_timeout: Option<Duration>,
     pub timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
     pub max_header_bytes: usize,
     pub max_headers: usize,
     pub max_chunk_line_bytes: usize,
@@ -50,6 +51,7 @@ impl Default for ClientConfig {
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             header_timeout: Some(DEFAULT_HEADER_TIMEOUT),
             timeout: Some(DEFAULT_TIMEOUT),
+            read_timeout: None,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             max_headers: DEFAULT_MAX_HEADERS,
             max_chunk_line_bytes: DEFAULT_MAX_CHUNK_LINE_BYTES,
@@ -78,6 +80,12 @@ impl ClientConfig {
 
     pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets the default per-read body idle timeout (`None` disables idle timeouts).
+    pub fn read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.read_timeout = timeout;
         self
     }
 
@@ -196,6 +204,10 @@ impl Client {
         )?;
 
         let started = monotonic_now();
+        let read_timeout = request.read_timeout.or(self.config.read_timeout);
+        if read_timeout == Some(Duration::ZERO) {
+            return Err(Error::Timeout("read timeout".to_owned()));
+        }
         let global_deadline = request
             .timeout
             .or(self.config.timeout)
@@ -293,6 +305,11 @@ impl Client {
         )?;
 
         shared.set(global_deadline);
+        if request.method != Method::Head
+            && let Some(idle) = read_timeout
+        {
+            stream.set_read_timeout(Some(idle))?;
+        }
 
         let body = if request.method == Method::Head {
             BodyReader::empty()

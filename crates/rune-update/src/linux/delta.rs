@@ -249,8 +249,8 @@ pub(super) fn apply_appimage_delta_with_cancel(
         .map_err(|e| format!("could not prepare AppImage delta base: {e}"))?;
     fs::hard_link(&primary_base, base_dir.join(APPIMAGE_DELTA_ALIAS)).ok();
 
-    let resp = transport
-        .get(&engine.download_request(&patch.url))
+    let resp = engine
+        .get_download_with(transport, &patch.url)
         .map_err(|e| format!("AppImage delta download failed: {e}"))?;
     engine
         .check_cancelled(cancel_gen)
@@ -435,8 +435,8 @@ pub(super) fn stage_appimage_attempt(
                     &mut |done, total| report(StageStep::Downloading { delta: false }, done, total),
                 )?;
             } else {
-                let resp = transport
-                    .get(&engine.download_request(&payload.url))
+                let resp = engine
+                    .get_download_with(transport, &payload.url)
                     .map_err(|e| UpdateError::io(format!("AppImage download failed: {e}")))?;
                 engine.check_cancelled(cancel_gen)?;
                 if resp.status != 200 {

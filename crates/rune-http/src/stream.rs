@@ -165,7 +165,7 @@ impl DeadlineStream {
     fn effective_timeout(&self, override_dur: Option<Duration>) -> io::Result<Option<Duration>> {
         match self.deadline.remaining() {
             Remaining::Expired => Err(timeout_io_error("request timeout")),
-            Remaining::None => Ok(override_dur),
+            Remaining::None => Ok(override_dur.map(|ov| ov.max(MIN_SOCKET_TIMEOUT))),
             Remaining::Left(rem) => {
                 let clamped = rem.max(MIN_SOCKET_TIMEOUT);
                 let chosen = match override_dur {

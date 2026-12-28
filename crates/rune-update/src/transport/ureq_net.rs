@@ -31,7 +31,7 @@ fn build_https_client() -> Client {
         .max_header_bytes(MAX_RESPONSE_HEADER_SIZE)
         .connect_timeout(Some(DEFAULT_CONNECT_TIMEOUT))
         .header_timeout(Some(DEFAULT_HEADER_TIMEOUT))
-        .timeout(Some(DEFAULT_TIMEOUT))
+        .timeout(None)
         .proxy(ProxyConfig::FromEnv);
     Client::with_config(config).with_tls(Arc::new(NativeTlsConnector))
 }
@@ -105,17 +105,100 @@ impl UreqTransport {
         &self,
         url: &str,
         headers: &[(String, String)],
-        total_timeout: Duration,
+        total_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
     ) -> Result<Response, TransportError> {
         let client = self.https_client.get_or_init(build_https_client);
-        let connect_timeout = total_timeout.min(DEFAULT_CONNECT_TIMEOUT);
-        let header_timeout = total_timeout.min(DEFAULT_HEADER_TIMEOUT);
+        let connect_timeout =
+            total_timeout.map_or(DEFAULT_CONNECT_TIMEOUT, |t| t.min(DEFAULT_CONNECT_TIMEOUT));
+        let header_timeout =
+            total_timeout.map_or(DEFAULT_HEADER_TIMEOUT, |t| t.min(DEFAULT_HEADER_TIMEOUT));
         let mut request = Request::get(url)
             .connect_timeout(connect_timeout)
-            .header_timeout(header_timeout)
-            .timeout(total_timeout);
+            .header_timeout(header_timeout);
+        if let Some(total) = total_timeout {
+            request = request.timeout(total);
+        }
+        if let Some(idle) = idle_timeout {
+            request = request.read_timeout(idle);
+        }
         request.headers = headers.to_vec();
         client.send(&request).map_err(map_http_err)
+    }
+
+    fn send_request(
+        &self,
+        req: &HttpRequest,
+        idle_timeout: Option<Duration>,
+    ) -> Result<HttpResponse, TransportError> {
+        if !allowed_update_url(&req.url) {
+            return Err(TransportError::Policy(format!(
+                "refusing disallowed update URL: {}",
+                req.url
+            )));
+        }
+        if idle_timeout == Some(Duration::ZERO) {
+            return Err(TransportError::Network(
+                "HTTP timeout: read timeout".to_owned(),
+            ));
+        }
+
+        let total_timeout = match idle_timeout {
+            Some(_) => req.timeout,
+            None => Some(req.timeout.unwrap_or(self.timeout)),
+        };
+
+        #[cfg(debug_assertions)]
+        if is_loopback_http(&req.url) {
+            let pool = self.loopback_pool.get_or_init(loopback::LoopbackPool::new);
+            return loopback::send(pool, &req.url, &req.headers, total_timeout, idle_timeout);
+        }
+
+        let deadline = total_timeout.and_then(|d| monotonic_now().checked_add(d));
+        let mut current_url = req.url.clone();
+        let mut active_headers = req.headers.clone();
+        let mut crossed_origin = false;
+        for _ in 0..=MAX_HTTPS_REDIRECTS {
+            if requires_https(&current_url) && !current_url.starts_with("https://") {
+                return Err(TransportError::RedirectRefused(format!(
+                    "refusing HTTPS downgrade to {current_url}"
+                )));
+            }
+            let remaining = match (total_timeout, deadline) {
+                (Some(_), Some(limit)) => {
+                    let rem = limit.saturating_duration_since(monotonic_now());
+                    if rem.is_zero() {
+                        return Err(TransportError::Network(
+                            "HTTP timeout: request timeout".to_owned(),
+                        ));
+                    }
+                    Some(rem)
+                }
+                (Some(total), None) => Some(total),
+                (None, _) => None,
+            };
+            let resp = self.execute_https(&current_url, &active_headers, remaining, idle_timeout)?;
+            let status = resp.status();
+            if !is_redirect_status(status) {
+                return Ok(Self::into_http_response(resp));
+            }
+            let Some(loc) = resp.header("location") else {
+                return Err(TransportError::RedirectRefused(format!(
+                    "redirect {status} missing Location header"
+                )));
+            };
+            let next_url = resolve_https_redirect(&current_url, loc)?;
+            advance_redirect_headers(
+                &current_url,
+                &next_url,
+                &mut crossed_origin,
+                &mut active_headers,
+            );
+            current_url = next_url;
+        }
+        Err(TransportError::RedirectRefused(
+            "too many HTTPS redirects".to_owned(),
+        ))
     }
 
     fn into_http_response(resp: Response) -> HttpResponse {
@@ -208,59 +291,14 @@ impl UreqTransport {
 
 impl Transport for UreqTransport {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        if !allowed_update_url(&req.url) {
-            return Err(TransportError::Policy(format!(
-                "refusing disallowed update URL: {}",
-                req.url
-            )));
-        }
+        self.send_request(req, None)
+    }
 
-        let total_timeout = req.timeout.unwrap_or(self.timeout);
-
-        #[cfg(debug_assertions)]
-        if is_loopback_http(&req.url) {
-            let pool = self.loopback_pool.get_or_init(loopback::LoopbackPool::new);
-            return loopback::send(pool, &req.url, &req.headers, total_timeout);
-        }
-
-        let deadline = monotonic_now().checked_add(total_timeout);
-        let mut current_url = req.url.clone();
-        let mut active_headers = req.headers.clone();
-        let mut crossed_origin = false;
-        for _ in 0..=MAX_HTTPS_REDIRECTS {
-            if requires_https(&current_url) && !current_url.starts_with("https://") {
-                return Err(TransportError::RedirectRefused(format!(
-                    "refusing HTTPS downgrade to {current_url}"
-                )));
-            }
-            let remaining = match deadline {
-                Some(limit) => {
-                    let rem = limit.saturating_duration_since(monotonic_now());
-                    if rem.is_zero() {
-                        return Err(TransportError::Network(
-                            "HTTP timeout: request timeout".to_owned(),
-                        ));
-                    }
-                    rem
-                }
-                None => total_timeout,
-            };
-            let resp = self.execute_https(&current_url, &active_headers, remaining)?;
-            let status = resp.status();
-            if !is_redirect_status(status) {
-                return Ok(Self::into_http_response(resp));
-            }
-            let Some(loc) = resp.header("location") else {
-                return Err(TransportError::RedirectRefused(format!(
-                    "redirect {status} missing Location header"
-                )));
-            };
-            let next_url = resolve_https_redirect(&current_url, loc)?;
-            advance_redirect_headers(&current_url, &next_url, &mut crossed_origin, &mut active_headers);
-            current_url = next_url;
-        }
-        Err(TransportError::RedirectRefused(
-            "too many HTTPS redirects".to_owned(),
-        ))
+    fn get_with_idle_timeout(
+        &self,
+        req: &HttpRequest,
+        idle_timeout: Option<Duration>,
+    ) -> Result<HttpResponse, TransportError> {
+        self.send_request(req, idle_timeout)
     }
 }

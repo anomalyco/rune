@@ -152,10 +152,7 @@ impl UpdateEngine {
         self.check_cancelled(cancel_gen)?;
         fs::create_dir_all(dest_dir)
             .map_err(|e| UpdateError::io(format!("creating download dir: {e}")))?;
-        let resp = self
-            .transport
-            .get(&self.download_request(&payload.url))
-            .map_err(UpdateError::from)?;
+        let resp = self.get_download(&payload.url).map_err(UpdateError::from)?;
         self.check_cancelled(cancel_gen)?;
         if resp.status != 200 {
             return Err(UpdateError::io(format!(
@@ -333,7 +330,9 @@ impl UpdateEngine {
                 }
             }
 
-            let resp = self.transport.get(&req).map_err(UpdateError::from)?;
+            let resp = self
+                .send_download_request(self.transport.as_ref(), &req)
+                .map_err(UpdateError::from)?;
             self.check_cancelled(cancel_gen)?;
 
             let (mut file, start_offset, hasher, resumed) = match partial {

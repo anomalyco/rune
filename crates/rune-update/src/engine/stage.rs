@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::feed::FeedCandidate;
 use crate::model::{DeltaPatch, Payload, PayloadFormat, UpdateError, UpdateErrorKind};
+use crate::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 
 use super::UpdateEngine;
 
@@ -20,6 +21,30 @@ pub struct DeltaBase<'a> {
 }
 
 impl UpdateEngine {
+    pub(crate) fn send_download_request(
+        &self,
+        transport: &dyn Transport,
+        req: &HttpRequest,
+    ) -> Result<HttpResponse, TransportError> {
+        match self.config.effective_download_idle_timeout() {
+            Some(idle) => transport.get_with_idle_timeout(req, Some(idle)),
+            None => transport.get(req),
+        }
+    }
+
+    pub(crate) fn get_download(&self, url: &str) -> Result<HttpResponse, TransportError> {
+        self.get_download_with(self.transport.as_ref(), url)
+    }
+
+    pub(crate) fn get_download_with(
+        &self,
+        transport: &dyn Transport,
+        url: &str,
+    ) -> Result<HttpResponse, TransportError> {
+        let req = self.download_request(url);
+        self.send_download_request(transport, &req)
+    }
+
     /// Orchestrates staging a verified [`FeedCandidate`] with three-tier fallback:
     /// 1. Delta patch chained from `staged_base` (if present, smaller than full payload, and
     ///    passing `verify_delta`).
@@ -186,10 +211,7 @@ impl UpdateEngine {
 
         let cancel_gen = self.cancellation_generation();
         self.check_cancelled(cancel_gen)?;
-        let resp = self
-            .transport
-            .get(&self.download_request(&patch.url))
-            .map_err(UpdateError::from)?;
+        let resp = self.get_download(&patch.url).map_err(UpdateError::from)?;
         self.check_cancelled(cancel_gen)?;
         if resp.status != 200 {
             return Err(UpdateError::io(format!(
@@ -341,10 +363,7 @@ impl UpdateEngine {
 
                 let cancel_gen = self.cancellation_generation();
                 self.check_cancelled(cancel_gen)?;
-                let resp = self
-                    .transport
-                    .get(&self.download_request(&payload.url))
-                    .map_err(UpdateError::from)?;
+                let resp = self.get_download(&payload.url).map_err(UpdateError::from)?;
                 self.check_cancelled(cancel_gen)?;
                 if resp.status != 200 {
                     return Err(UpdateError::io(format!(

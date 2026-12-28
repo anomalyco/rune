@@ -51,6 +51,7 @@ pub struct Request {
     pub connect_timeout: Option<Duration>,
     pub header_timeout: Option<Duration>,
     pub timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
 }
 
 impl Request {
@@ -64,6 +65,7 @@ impl Request {
             connect_timeout: None,
             header_timeout: None,
             timeout: None,
+            read_timeout: None,
         }
     }
 
@@ -132,6 +134,14 @@ impl Request {
     /// Overrides the response-header timeout for this request.
     pub fn header_timeout(mut self, timeout: Duration) -> Self {
         self.header_timeout = Some(timeout);
+        self
+    }
+
+    /// Overrides the per-read body idle timeout for this request.
+    ///
+    /// Any bytes received reset the timer. Applies to response body reads after headers arrive.
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
         self
     }
 }

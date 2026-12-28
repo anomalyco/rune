@@ -64,6 +64,12 @@ mod engine_stage_torture;
 mod feed_crypto_torture;
 #[cfg(all(
     feature = "net",
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod idle_timeout_tests;
+#[cfg(all(
+    feature = "net",
     feature = "ed25519-sign",
     feature = "electron-yaml",
     feature = "in-app",

@@ -43,8 +43,8 @@ struct ConfiguredTransport<'a> {
     default_timeout: Duration,
 }
 
-impl Transport for ConfiguredTransport<'_> {
-    fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+impl ConfiguredTransport<'_> {
+    fn prepare(&self, req: &HttpRequest, idle_timeout: Option<Duration>) -> HttpRequest {
         let mut headers = req.headers.clone();
         if !headers
             .iter()
@@ -52,12 +52,29 @@ impl Transport for ConfiguredTransport<'_> {
         {
             headers.push(("User-Agent".to_owned(), self.user_agent.clone()));
         }
-        let configured = HttpRequest {
+        let timeout = match idle_timeout {
+            Some(_) => req.timeout,
+            None => Some(req.timeout.unwrap_or(self.default_timeout)),
+        };
+        HttpRequest {
             url: req.url.clone(),
             headers,
-            timeout: Some(req.timeout.unwrap_or(self.default_timeout)),
-        };
-        self.inner.get(&configured)
+            timeout,
+        }
+    }
+}
+
+impl Transport for ConfiguredTransport<'_> {
+    fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.inner.get(&self.prepare(req, None))
+    }
+
+    fn get_with_idle_timeout(
+        &self,
+        req: &HttpRequest,
+        idle_timeout: Option<Duration>,
+    ) -> Result<HttpResponse, TransportError> {
+        self.inner.get_with_idle_timeout(&self.prepare(req, idle_timeout), idle_timeout)
     }
 }
 
@@ -323,7 +340,7 @@ impl UpdateEngine {
         HttpRequest {
             url: url.to_owned(),
             headers: vec![("User-Agent".to_owned(), self.config.effective_user_agent())],
-            timeout: Some(self.config.effective_download_timeout()),
+            timeout: self.config.effective_download_total_timeout(),
         }
     }
 

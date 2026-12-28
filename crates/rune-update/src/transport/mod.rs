@@ -110,6 +110,25 @@ impl From<TransportError> for UpdateError {
 /// `feature = "net"` and inject their own [`Transport`] with zero duplicate TLS roots.
 pub trait Transport: Send + Sync {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError>;
+
+    /// Executes an HTTP GET request with an optional per-read body idle timeout.
+    ///
+    /// When `idle_timeout` is `Some(limit)`:
+    /// - Failing to receive response body bytes for `limit` aborts the download with a timeout
+    ///   error; any bytes received reset the timer.
+    /// - `req.timeout` acts as an optional total transfer cap (`None` disables the total limit
+    ///   rather than applying the transport's default timeout; `Some(total)` enforces both).
+    ///
+    /// When `idle_timeout` is `None`, behaves identically to [`Self::get`]. The default
+    /// implementation delegates to [`Self::get`] so existing custom transports stay compatible.
+    fn get_with_idle_timeout(
+        &self,
+        req: &HttpRequest,
+        idle_timeout: Option<Duration>,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = idle_timeout;
+        self.get(req)
+    }
 }
 
 /// Streaming reader wrapper that enforces exact byte length (`size`) and cryptographic checksum

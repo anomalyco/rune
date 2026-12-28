@@ -74,8 +74,19 @@ pub struct UpdaterConfig {
     pub user_agent: Option<String>,
     /// Optional timeout for manifest HTTP checks (defaults to [`DEFAULT_MANIFEST_TIMEOUT`]).
     pub manifest_timeout: Option<Duration>,
-    /// Optional timeout for payload/delta downloads (defaults to [`DEFAULT_DOWNLOAD_TIMEOUT`]).
+    /// Optional total timeout for payload/delta downloads.
+    ///
+    /// When [`Self::download_idle_timeout`] is `None`, defaults to [`DEFAULT_DOWNLOAD_TIMEOUT`].
+    /// When [`Self::download_idle_timeout`] is `Some(_)`, leaving this `None` disables the total
+    /// transfer cap so slow downloads that keep receiving bytes can finish; setting `Some(_)`
+    /// enforces both limits.
     pub download_timeout: Option<Duration>,
+    /// Optional per-read idle timeout for payload and delta patch downloads.
+    ///
+    /// Fails a download when no bytes arrive for this duration; any bytes received reset the
+    /// timer. When `None` (default), behaviour is unchanged and [`Self::download_timeout`]
+    /// (defaulting to [`DEFAULT_DOWNLOAD_TIMEOUT`]) governs the transfer.
+    pub download_idle_timeout: Option<Duration>,
     /// Whether interrupted full-payload downloads are persisted as `.part` files and resumed on
     /// subsequent attempts via HTTP `Range` and `If-Range` (defaults to `false`, keeping the
     /// zero-temp-file streaming path).
@@ -116,6 +127,7 @@ impl UpdaterConfig {
             user_agent: None,
             manifest_timeout: None,
             download_timeout: None,
+            download_idle_timeout: None,
             resume_downloads: false,
             trust: TrustPolicy::default(),
         }
@@ -175,6 +187,15 @@ impl UpdaterConfig {
         self
     }
 
+    /// Sets the per-read idle timeout for payload and delta patch downloads.
+    ///
+    /// Any bytes received reset the timer. When set, [`Self::download_timeout`] becomes an
+    /// optional total cap (`None` turns off the default 1-hour total limit).
+    pub fn with_download_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.download_idle_timeout = Some(timeout);
+        self
+    }
+
     /// Enables or disables persisting and resuming interrupted full-payload downloads via HTTP
     /// `Range` / `If-Range`.
     pub fn with_resume_downloads(mut self, enabled: bool) -> Self {
@@ -200,6 +221,23 @@ impl UpdaterConfig {
 
     pub fn effective_download_timeout(&self) -> Duration {
         self.download_timeout.unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT)
+    }
+
+    /// Returns the effective total transfer timeout for payload and delta patch downloads.
+    ///
+    /// When [`Self::download_idle_timeout`] is `None`, defaults to [`DEFAULT_DOWNLOAD_TIMEOUT`].
+    /// When [`Self::download_idle_timeout`] is `Some(_)`, returns [`Self::download_timeout`]
+    /// directly so `None` turns off the total transfer limit.
+    pub fn effective_download_total_timeout(&self) -> Option<Duration> {
+        match self.download_idle_timeout {
+            Some(_) => self.download_timeout,
+            None => Some(self.effective_download_timeout()),
+        }
+    }
+
+    /// Returns the configured per-read idle timeout for payload and delta patch downloads.
+    pub fn effective_download_idle_timeout(&self) -> Option<Duration> {
+        self.download_idle_timeout
     }
 
     /// Validates required identity fields and rejects control characters in prefixes or names.
@@ -232,6 +270,11 @@ impl UpdaterConfig {
         {
             return Err(UpdateError::format(
                 "UpdaterConfig.companion_dll is invalid",
+            ));
+        }
+        if self.download_idle_timeout == Some(Duration::ZERO) {
+            return Err(UpdateError::format(
+                "UpdaterConfig.download_idle_timeout must be non-zero",
             ));
         }
         Ok(())
