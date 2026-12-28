@@ -500,7 +500,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             );
             let mut r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
-            let snap_layer = if can_snap && opens_snap_layer { cold::open_snap_layer_cold(&mut self.paint.pixel_snap, n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, eff_shift, pcold_snap.snap_shift_int, pinh.in_cache() || n.vis_flags.cache()) } else { pcold_snap.snap_layer };
+            let snap_layer = if can_snap && opens_snap_layer { cold::open_snap_layer_cold(&mut self.paint.pixel_snap, n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, eff_shift, pcold_snap.snap_shift_int, pinh.in_cache() || n.vis_flags.cache() || pixel_snap::layer::enclosing_scroll_moving(&self.tree, &self.scroll.scrolls, i)) } else { pcold_snap.snap_layer };
             let cap_thin = !n.in_flow();
             let (mut r, snap_rest) = if !snaps {
                 (r_paint_exact, None)

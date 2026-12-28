@@ -317,3 +317,236 @@ fn preview_kept_x_glide_matches_glide_when_from_ne_to_and_rejects_diverging_span
     assert_eq!(coinc_out1[0] - coinc_out0[0], -0.5);
     assert_eq!(coinc_out1[2] - coinc_out0[2], -0.5);
 }
+
+#[test]
+fn instant_layer_lands_at_once_and_stays_landed_when_instant_clears() {
+    let (id, frame, size) = (NodeId(80), 1.0 / 60.0, [800.0, 600.0]);
+    let u = [10.3, 10.3, 110.3, 50.3];
+    let a = [10.3, 10.3, 115.3, 52.3];
+    let b = [12.6, 10.3, 127.6, 56.3];
+    let c = [16.4, 10.3, 141.4, 60.3];
+    let d = [20.2, 10.3, 155.2, 64.3];
+    let e = [24.7, 10.3, 169.7, 68.3];
+    let mut g = Glides::default();
+
+    g.begin_frame(0.0, size);
+    let _ = g.layer(id, (a, u, 1.05), [0.0; 2], 0, false);
+
+    // While actively moving, `instant` still draws exact sub-pixel edges (`to == 0.0`).
+    g.begin_frame(frame, size);
+    let l1 = g.layer(id, (b, u, 1.15), [0.0; 2], 0, true);
+    assert_eq!(g.layers[&id].phase, LayerPhase::Moving { last: frame });
+    assert_eq!(g.now[(l1 - 1) as usize].to, 0.0);
+
+    // First still frame with `instant == true` lands immediately at `to == 1.0` with no easing.
+    g.begin_frame(2.0 * frame, size);
+    let l2 = g.layer(id, (b, u, 1.15), [0.0; 2], 0, true);
+    assert_eq!(g.layers[&id].phase, LayerPhase::Rest { since: f64::NEG_INFINITY });
+    assert_eq!(g.now[(l2 - 1) as usize].to, 1.0);
+    assert_eq!(g.layers[&id].outs[0].1, 0.0);
+    assert!(g.layer_settled(l2));
+    let _ = g.snapped(id, None, (b, u), RigidSnap::default(), (l2, 1.15), None);
+    assert!(!g.easing(), "instant landing must not request another easing frame");
+
+    // Clearing `instant` before `SETTLE` elapses (scroller stops) must not rewind `to` below 1.0.
+    assert!(2.0 * frame < SETTLE);
+    g.begin_frame(3.0 * frame, size);
+    let l3 = g.layer(id, (b, u, 1.15), [0.0; 2], 0, false);
+    assert_eq!(g.now[(l3 - 1) as usize].to, 1.0);
+    assert!(g.layer_settled(l3) && g.layer_steady(l3));
+    let _ = g.snapped(id, None, (b, u), RigidSnap::default(), (l3, 1.15), None);
+    assert!(!g.easing());
+
+    // Starting `instant` mid-ease finishes the ease immediately on that frame.
+    g.begin_frame(1.0, size);
+    let _ = g.layer(id, (c, u, 1.25), [0.0; 2], 0, false);
+    g.begin_frame(1.0 + frame, size);
+    let lc = g.layer(id, (c, u, 1.25), [0.0; 2], 0, false);
+    let mid = g.now[(lc - 1) as usize].to;
+    assert!(mid > 0.0 && mid < 1.0, "expected mid-ease before instant, got {mid}");
+    g.begin_frame(1.0 + 2.0 * frame, size);
+    let lc2 = g.layer(id, (c, u, 1.25), [0.0; 2], 0, true);
+    assert_eq!(g.layers[&id].phase, LayerPhase::Rest { since: f64::NEG_INFINITY });
+    assert_eq!(g.now[(lc2 - 1) as usize].to, 1.0);
+    assert!(g.layer_settled(lc2));
+
+    // Leaving a mid-ease rest on the same frame `instant` turns true records the eased weight
+    // actually reached rather than 1.0.
+    g.begin_frame(2.0, size);
+    let _ = g.layer(id, (d, u, 1.35), [0.0; 2], 0, false);
+    g.begin_frame(2.0 + frame, size);
+    let _ = g.layer(id, (d, u, 1.35), [0.0; 2], 0, false);
+    g.begin_frame(2.0 + 2.0 * frame, size);
+    let _ = g.layer(id, (e, u, 1.45), [0.0; 2], 0, true);
+    let d_weight = g.layers[&id]
+        .outs
+        .iter()
+        .find(|(pose, _)| pose.rect == d)
+        .map(|(_, w)| *w)
+        .expect("previous mid-ease rest should be retained in outs");
+    assert!(d_weight > 0.0 && d_weight < 1.0, "expected partial weight for d, got {d_weight}");
+}
+
+#[test]
+fn scaled_card_in_moving_scroller_lands_without_settle_easing() {
+    use crate::runtime::paint::PaintSlotExt as _;
+    use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Spring, col, el, row};
+
+    #[derive(Clone, Copy)]
+    struct State {
+        card_scale: f32,
+        outside_scale: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let fast = Spring::new(0.08, 0.0);
+        let card = el()
+            .key("card")
+            .size(120.3, 80.3)
+            .scale(s.card_scale)
+            .scale_motion(fast)
+            .fill(Color::WHITE)
+            .child(el().size(40.3, 20.3).fill(Color::BLACK));
+        let shelf = row()
+            .key("shelf")
+            .size(320.0, 120.0)
+            .scroll_x()
+            .child(el().size(220.0, 100.0))
+            .child(card)
+            .child(el().size(900.0, 100.0));
+        let page = col()
+            .key("page")
+            .size(320.0, 240.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().size(320.0, 180.0))
+            .child(shelf)
+            .child(el().size(320.0, 900.0));
+        let outside = el()
+            .key("outside")
+            .size(60.3, 40.3)
+            .scale(s.outside_scale)
+            .scale_motion(fast)
+            .fill(Color::WHITE);
+        col().size(320.0, 320.0).child(outside).child(page)
+    }
+
+    let layer_to = |rt: &Runtime<State>, key: &str| -> Option<(f32, bool)> {
+        let core = rt.core();
+        let idx = core.tree.find_slot(|n| n.key.as_deref() == Some(key))?;
+        let layer = core.paint.inh_cold_of(&core.paint.inh_scratch[idx]).snap_layer;
+        if layer == 0 {
+            return None;
+        }
+        let ps = core.paint.pixel_snap.get()?;
+        let snap = ps.now.get((layer - 1) as usize)?;
+        Some((snap.to, ps.layer_settled(layer)))
+    };
+
+    let dt = 1.0 / 120.0;
+    let make = || {
+        let mut rt = Runtime::new(
+            State { card_scale: 1.05, outside_scale: 1.05 },
+            view,
+            (320.0, 320.0),
+            Env::new(true, 2.0),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        // Position the card comfortably inside both viewports and let everything settle.
+        rt.update(|_, tx| {
+            tx.scroll_to_instant("page", 0.0, 100.0);
+            tx.scroll_to_instant("shelf", 120.0, 0.0);
+        });
+        for _ in 0..4 {
+            rt.frame(dt);
+        }
+        rt
+    };
+
+    // 1. Baseline: with both scrollers still, the card eases onto the grid (`0 < to < 1`).
+    {
+        let mut rt = make();
+        rt.update(|s, _| s.card_scale = 1.17);
+        let mut saw_partial = false;
+        let mut saw_settled = false;
+        for _ in 0..120 {
+            rt.frame(dt);
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            if let Some((to, settled)) = layer_to(&rt, "card") {
+                if to > 0.0 && to < 1.0 {
+                    saw_partial = true;
+                }
+                if saw_partial && settled {
+                    saw_settled = true;
+                }
+            }
+        }
+        assert!(saw_partial && saw_settled, "still scroller should ease scaled card over SETTLE");
+    }
+
+    // 2. Moving horizontal shelf or moving outer vertical page: the card lands directly at
+    //    `to == 1.0` once its scale stops moving, while an unrelated card outside still eases.
+    for (target_key, to_x, to_y) in [("shelf", 220.0, 0.0), ("page", 0.0, 180.0)] {
+        let mut rt = make();
+        rt.update(move |s, tx| {
+            s.card_scale = 1.17;
+            s.outside_scale = 1.17;
+            tx.scroll_to_with(target_key, to_x, to_y, Spring::new(0.8, 0.0));
+        });
+        let mut saw_card_moving = false;
+        let mut saw_card_settled_while_scrolling = false;
+        let mut saw_outside_partial = false;
+        for f in 0..120 {
+            rt.frame(dt);
+            assert_eq!(rt.paint_keep_mismatches(), 0, "{target_key} f={f}");
+            let scrolling = rt.core().scrolling();
+            if let Some((to, settled)) = layer_to(&rt, "card") {
+                if to == 0.0 {
+                    saw_card_moving = true;
+                }
+                if scrolling {
+                    assert!(
+                        to == 0.0 || to == 1.0,
+                        "{target_key} f={f}: card inside moving scroller must not ease (to={to})",
+                    );
+                }
+                if saw_card_moving && scrolling && settled {
+                    saw_card_settled_while_scrolling = true;
+                }
+            }
+            if let Some((to, _)) = layer_to(&rt, "outside")
+                && to > 0.0
+                && to < 1.0
+            {
+                saw_outside_partial = true;
+            }
+        }
+        assert!(saw_card_moving, "{target_key}: expected card scale to move");
+        assert!(
+            saw_card_settled_while_scrolling,
+            "{target_key}: expected card to land settled while scroller was still moving",
+        );
+        assert!(saw_outside_partial, "{target_key}: card outside scroller should still ease");
+
+        // 3. Once scrolling has completely stopped, a later scale change eases normally again.
+        for _ in 0..300 {
+            if !rt.frame(dt) {
+                break;
+            }
+        }
+        assert!(!rt.core().scrolling(), "{target_key}: scroller should have come to rest");
+        rt.update(|s, _| s.card_scale = 1.29);
+        let mut saw_partial_after = false;
+        for _ in 0..120 {
+            rt.frame(dt);
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            if let Some((to, _)) = layer_to(&rt, "card")
+                && to > 0.0
+                && to < 1.0
+            {
+                saw_partial_after = true;
+            }
+        }
+        assert!(saw_partial_after, "{target_key}: card should ease again after scroller stops");
+    }
+}

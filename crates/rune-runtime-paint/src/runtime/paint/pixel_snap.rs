@@ -25,7 +25,8 @@
 //! While the layer moves (a zoom, a pinch, a spring), its content draws at its exact sub-pixel
 //! edges, except that each box lets go of its resting correction over the first pixel that box
 //! moves, so content at the pivot stays put. Once the layer holds still the correction to the
-//! grid eases in over [`SETTLE`], so a zoom ends with no pop. Nothing depends on where a box
+//! grid eases in over [`SETTLE`], so a zoom ends with no pop (or lands at once when cached or
+//! inside an actively moving scroller, avoiding full-page repaints while scrolling). Nothing depends on where a box
 //! sits against the pivot: whether the layer moves is how far it moves points of the window,
 //! and how near its scale is to 1 is one value for the whole layer, how far the scale moves the
 //! layer's edges or points of the window. Two layers that draw a point in the same place snap it alike, wherever each
@@ -472,28 +473,30 @@ impl Glides {
         self.easing
     }
 
-    /// Node `id` has its own scale and heads a layer: `r` is its drawn rect and `unscaled` the
-    /// same rect before the scales on it and above it (device px edges), and `rigid` its rigid
-    /// translation (device px). `cached` content snaps without easing, as its raster isn't
-    /// redrawn while the correction eases. The returned index goes in `Inherit::layer`.
     /// Vertical rigid translation (device px) recorded when `layer` opened, if any.
     #[inline]
     #[doc(hidden)] pub fn layer_rigid_y(&self, layer: u32) -> Option<f32> {
         layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map(|l| l.rigid[1])
     }
 
+    /// Node `id` has its own scale and heads a layer: `r` is its drawn rect and `unscaled` the
+    /// same rect before the scales on it and above it (device px edges), and `rigid` its rigid
+    /// translation (device px). When `instant` is true (cached content, whose raster isn't redrawn
+    /// while easing, or a layer inside an actively moving scroller), a layer that holds still
+    /// lands on the grid at once instead of easing over [`SETTLE`]. The returned index goes in
+    /// `Inherit::layer`.
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
-    #[doc(hidden)] pub fn layer(&mut self, id: NodeId, pose: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
-        self.layer_with_shift(id, pose, rigid, [round(rigid[0]), round(rigid[1])], shift_int_y, cached)
+    #[doc(hidden)] pub fn layer(&mut self, id: NodeId, pose: ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift_int_y: i64, instant: bool) -> u32 {
+        self.layer_with_shift(id, pose, rigid, [round(rigid[0]), round(rigid[1])], shift_int_y, instant)
     }
 
-    #[doc(hidden)] pub fn layer_with_shift(&mut self, id: NodeId, (r, unscaled, sc): ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
+    #[doc(hidden)] pub fn layer_with_shift(&mut self, id: NodeId, (r, unscaled, sc): ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift: [f32; 2], shift_int_y: i64, instant: bool) -> u32 {
         let shift_y = shift_int_y as f64;
         let cur = LayerPose { rect: [r[0] - rigid[0], (f64::from(r[1]) - f64::from(rigid[1]) - shift_y) as f32, r[2] - rigid[0], (f64::from(r[3]) - f64::from(rigid[1]) - shift_y) as f32], sc };
         let (t, frame, size) = (self.t, self.frame, self.size);
         let l = self.layers.entry(id).or_insert(Layer { pose: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
         let eased = |since: f64| {
-            let x = if cached { 1.0 } else { ((t - since) / SETTLE).clamp(0.0, 1.0) as f32 };
+            let x = ((t - since) / SETTLE).clamp(0.0, 1.0) as f32;
             x * x * (3.0 - 2.0 * x)
         };
         let to;
@@ -522,10 +525,14 @@ impl Glides {
                 LayerPhase::Moving { last } => last,
                 LayerPhase::Rest { since } => since,
             };
-            l.phase = LayerPhase::Rest { since };
-            to = eased(since);
+            to = if instant { 1.0 } else { eased(since) };
             if to == 1.0 {
+                // Pin `since` so a later frame with `instant == false` (such as a surrounding
+                // scroller stopping before `SETTLE` elapses) stays snapped instead of rewinding.
+                l.phase = LayerPhase::Rest { since: f64::NEG_INFINITY };
                 l.outs = [(cur, 0.0); 2];
+            } else {
+                l.phase = LayerPhase::Rest { since };
             }
         }
         l.seen = frame;

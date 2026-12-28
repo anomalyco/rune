@@ -196,3 +196,36 @@ impl LayerSnap {
         .map(|a| map[a * 2 + 1].abs().max(((map[a * 2] - 1.0) * size[a] + map[a * 2 + 1]).abs()))
         .fold(0.0, f32::max)
 }
+
+/// Whether any enclosing scroll viewport above `node_idx` (stopping at `El::above`) is actively
+/// moving on either axis, so a scaled layer coming to rest inside it lands on the pixel grid at
+/// once instead of easing over `SETTLE` and forcing full-page repaints during the scroll.
+#[cold]
+#[inline(never)]
+#[doc(hidden)]
+pub fn enclosing_scroll_moving(
+    tree: &crate::runtime::types::TreeState,
+    scrolls: &crate::runtime::HashMap<rune_motion::NodeId, crate::runtime::types::ScrollState>,
+    node_idx: usize,
+) -> bool {
+    if scrolls.is_empty() {
+        return false;
+    }
+    let n = tree.node(node_idx);
+    let mut cur = n.parent().filter(|_| n.above.is_none());
+    while let Some(p) = cur {
+        let pn = tree.node(p);
+        let (axes_y, axes_x) = (pn.scroll.is_some(), pn.scroll_axes.x());
+        if (axes_y || axes_x)
+            && let Some(st) = scrolls.get(&pn.id)
+            && (st.direct()
+                || st.moving()
+                || (axes_y && st.coast() != 0.0)
+                || (axes_x && !matches!(st.x.motion, crate::runtime::types::XMotion::Rest)))
+        {
+            return true;
+        }
+        cur = pn.parent().filter(|_| pn.above.is_none());
+    }
+    false
+}
