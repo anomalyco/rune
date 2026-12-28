@@ -227,10 +227,17 @@ fn tx_focus_and_reveal_yields_per_axis_across_nested_and_xy_viewports() {
     crt.frame(0.0);
     crt.update(|_, tx| tx.focus_and_reveal("target", true));
     crt.frame(0.0);
+    // Focus reveal skipped X immediately while the callback's `scroll_to_x` waits in `pending`,
+    // and still scrolled the page vertically on the focusing frame.
     let (key, rect) = focused_of(&crt);
     assert_eq!(key, "target");
-    assert!((crt.scroll_offset_f64("shelf").unwrap().0 - 18.0).abs() < 0.5);
+    let shelf_x1 = crt.scroll_offset_f64("shelf").unwrap().0;
+    assert!(shelf_x1.abs() < 0.5, "frame 1 shelf x = {shelf_x1}, want 0.0");
     assert_inside_y("target", rect, rect_of(&crt, "page"));
+    crt.frame(0.0);
+    let shelf_x2 = crt.scroll_offset_f64("shelf").unwrap().0;
+    assert!((shelf_x2 - 18.0).abs() < 0.5, "frame 2 shelf x = {shelf_x2}, want 18.0");
+    assert_inside_y("target", focused_of(&crt).1, rect_of(&crt, "page"));
 
     // Two-axis `scroll_xy` viewport: overriding X still reveals Y, and overriding Y still reveals X.
     fn xy_view(_: &(), _: &mut Cx<()>) -> El {
