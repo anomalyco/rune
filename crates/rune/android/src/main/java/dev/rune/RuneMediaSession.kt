@@ -18,6 +18,9 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Apps that need uninterrupted background playback own their foreground `mediaPlayback` service
  * and `MediaStyle` notification, and can read the current session token via [activeToken].
+ * Android's shade media panel can keep the old track until the app posts its `MediaStyle`
+ * notification again, so re-post the notification (with `setOnlyAlertOnce(true)` /
+ * `FLAG_ONLY_ALERT_ONCE`, and the new title and cover for Android before 11) after a track change.
  */
 class RuneMediaSession private constructor(
     context: Context,
@@ -83,6 +86,8 @@ class RuneMediaSession private constructor(
                 builder.putLong(MediaMetadata.METADATA_KEY_TRACK_NUMBER, trackNumber.toLong())
             }
             if (!artUri.isNullOrEmpty()) {
+                // Android's media panel only resolves content://, file://, and android.resource://
+                // URIs; pass remote cover art via artBytes (MediaArtwork::Bytes).
                 builder.putString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI, artUri)
             }
             if (artBytes != null && artBytes.isNotEmpty() && artBytes.size <= MAX_ARTWORK_BYTES) {
@@ -157,6 +162,13 @@ class RuneMediaSession private constructor(
 
         private val activeTokenRef = AtomicReference<MediaSession.Token?>(null)
 
+        /**
+         * Returns the active [MediaSession.Token] for an app-owned `MediaStyle` notification, or
+         * `null` if no session is open. Android's shade media panel can keep the old track until
+         * the app posts its `MediaStyle` notification again, so re-post it (with
+         * `setOnlyAlertOnce(true)` / `FLAG_ONLY_ALERT_ONCE` and the new title and cover for
+         * Android before 11) after track changes.
+         */
         @JvmStatic
         fun activeToken(): MediaSession.Token? = activeTokenRef.get()
 

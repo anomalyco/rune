@@ -81,10 +81,14 @@ impl std::error::Error for MediaSessionError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MediaArtwork {
-    /// Artwork referenced by a URL (`http(s)://`, `file://`, or `data:`).
+    /// Artwork referenced by a URL (`http(s)://`, `file://`, `content://`, `android.resource://`,
+    /// or `data:`).
     ///
-    /// Used by Linux MPRIS2 (`mpris:artUrl`), Web (`MediaMetadata.artwork`), and Android
-    /// (`METADATA_KEY_ALBUM_ART_URI`).
+    /// Used by Linux MPRIS2 (`mpris:artUrl`) and Web (`MediaMetadata.artwork`). On Android, this
+    /// sets `METADATA_KEY_ALBUM_ART_URI`, which the system media panel only resolves for local and
+    /// content URIs (`content://`, `file://`, `android.resource://`) and does not fetch over
+    /// `http://` or `https://`; pass encoded image bytes via [`MediaArtwork::Bytes`] for remote
+    /// covers on Android (macOS, iOS, and Windows ignore `Url`).
     Url {
         /// Artwork URL.
         url: String,
@@ -93,9 +97,10 @@ pub enum MediaArtwork {
     },
     /// Encoded image bytes (PNG, JPEG, or WebP).
     ///
-    /// Used by macOS/iOS (`MPMediaItemArtwork`), Android (`BitmapFactory`), and Web (via a
-    /// managed `blob:` object URL revoked when replaced or dropped). Payloads larger than 16 MiB
-    /// are ignored by platform decoders.
+    /// Used by macOS/iOS (`MPMediaItemArtwork`), Android (`BitmapFactory` to
+    /// `METADATA_KEY_ALBUM_ART`; use this for remote cover artwork on Android), and Web (via a
+    /// managed `blob:` object URL revoked when replaced or dropped). Ignored on Linux and Windows.
+    /// Payloads larger than 16 MiB are ignored by platform decoders.
     Bytes {
         /// Encoded image bytes.
         data: Arc<[u8]>,

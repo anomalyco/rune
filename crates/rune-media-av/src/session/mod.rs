@@ -19,7 +19,11 @@
 //! - **Android**: `android.media.session.MediaSession` via `dev.rune.RuneMediaSession` (API 21+,
 //!   AndroidX-free). Apps that need uninterrupted background playback manage their own foreground
 //!   `mediaPlayback` service and notification, and can read the active token from
-//!   `dev.rune.RuneMediaSession.activeToken()`.
+//!   `dev.rune.RuneMediaSession.activeToken()`. Android's shade media panel can keep the old track
+//!   until the app posts its `MediaStyle` notification again, so re-post the notification (with
+//!   `setOnlyAlertOnce(true)` / `FLAG_ONLY_ALERT_ONCE`, and with the new title and cover since
+//!   Android before 11 displays the notification's own fields rather than the session's) after
+//!   calling [`MediaSession::set_now_playing`].
 //!
 //! # Explicit command registration
 //!
@@ -280,6 +284,11 @@ impl MediaSession {
     }
 
     /// Sets or clears the displayed Now Playing metadata.
+    ///
+    /// On Android, the shade media panel can keep the old track until the app posts its
+    /// `MediaStyle` notification again, so re-post the notification (with `setOnlyAlertOnce(true)`
+    /// / `FLAG_ONLY_ALERT_ONCE`, and with the new title and cover for Android before 11) after a
+    /// track change.
     pub fn set_now_playing(&self, metadata: Option<NowPlaying>) {
         let metadata = metadata.map(NowPlaying::sanitized);
         {
