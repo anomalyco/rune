@@ -14,7 +14,7 @@ use super::adam7::{pass_dimensions, scatter_row_bytes, scatter_row_native};
 use super::chunks::{
     ChunkCursor, ChunkIter, ChunkRun, ParseMode, inflate_run, parse_ihdr, parse_png,
 };
-use super::filter::{unfilter_row, unfilter_row_shifted};
+use super::filter::{unfilter_paeth_pair_shifted, unfilter_row, unfilter_row_shifted};
 use super::pixel::{PaletteLut, expand_row_rgb8, expand_row_rgba8, premultiply_rgba8_in_place};
 use super::stream::{RowPumpScratch, RowPumpSpec, ZlibRowPump, reuse_vec, reuse_zeroed};
 use super::{
@@ -584,18 +584,27 @@ fn unfilter_in_place_rows(
 fn unfilter_in_place_range(
     inflated: &mut [u8], start_y: usize, end_y: usize, row_bytes: usize, bpp: usize,
 ) -> Result<(), CodecError> {
-    for y in start_y..end_y {
+    let mut y = start_y;
+    while y < end_y {
         let d = y * row_bytes;
         let (done, rest) = inflated.split_at_mut(d);
-        let prev = if y == 0 { &[][..] } else { &done[d - row_bytes..d] };
         let filter = rest[y];
         let shift = y + 1;
+        if filter == 4 && bpp == 4 && y > 0 && y + 1 < end_y && row_bytes >= 4
+            && row_bytes.is_multiple_of(4) && rest[row_bytes + shift] == 4
+        {
+            unfilter_paeth_pair_shifted(&done[d - row_bytes..d], rest, row_bytes, shift);
+            y += 2;
+            continue;
+        }
+        let prev = if y == 0 { &[][..] } else { &done[d - row_bytes..d] };
         if shift >= row_bytes {
             let (dst_gap, src_tail) = rest.split_at_mut(shift);
             unfilter_row(filter, bpp, prev, &src_tail[..row_bytes], &mut dst_gap[..row_bytes])?;
         } else {
             unfilter_row_shifted(filter, bpp, prev, &mut rest[..shift + row_bytes], row_bytes, shift)?;
         }
+        y += 1;
     }
     Ok(())
 }

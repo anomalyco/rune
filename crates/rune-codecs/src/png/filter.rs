@@ -1,6 +1,12 @@
 //! PNG scanline filtering and unfiltering (all 5 RFC 2083 / ISO 15948 filter types).
 
+mod paeth;
+
 use crate::CodecError;
+
+#[cfg(test)]
+pub(crate) use paeth::paeth_stbi_i16;
+pub(crate) use paeth::unfilter_paeth_pair_shifted;
 
 /// Exact PNG scanline filter type byte (`0..=4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,13 +150,7 @@ pub(crate) fn unfilter_row_shifted(
                 unfilter_avg_noprev_chunked::<3>(s, d, &mut a);
             });
         }
-        4 if bpp == 4 && shift >= 4 => {
-            let mut a = [0u8; 4];
-            let mut c = [0u8; 4];
-            apply_shifted_blocks::<4>(buf, prev, len, shift, |p, s, d| {
-                unfilter_paeth_chunked::<4>(p, s, d, &mut a, &mut c);
-            });
-        }
+        4 if bpp == 4 => paeth::unfilter_paeth_shifted_4(prev, buf, len, shift),
         4 if bpp == 3 && shift >= 3 => {
             let mut a = [0u8; 3];
             let mut c = [0u8; 3];
