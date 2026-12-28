@@ -4,13 +4,14 @@
 use std::rc::Rc;
 
 use super::{
-    DragMeta, DragPayload, DropContent, FileDrop, FileEvent, RuntimeCore, Target, clear_tx_drag,
-    set_tx_drag,
+    DragMeta, DragPayload, DropContent, FileDrop, FileEvent, FileHover, RuntimeCore, Target,
+    clear_tx_drag, set_tx_drag,
 };
 use crate::Tx;
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::drop::{
-    DropOffer, DropReadError, DropReadFn, DropReadRequest, MAX_DROP_FORMAT_BYTES, PendingDropReadOp,
+    DropOffer, DropReadError, DropReadFn, DropReadRequest, MAX_DROP_FORMAT_BYTES,
+    MAX_DROP_URI_PREVIEW_BYTES, PendingDropReadOp,
 };
 use crate::el::FileDragId;
 use crate::runtime::{Action, AppDriver};
@@ -38,13 +39,32 @@ pub(super) fn pick_plain_text_mime(mimes: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// MIME type eligible for opt-in hover preview reads (`El::preview_drop_uris`).
+const URI_LIST_MIME: &str = "text/uri-list";
+
 struct OpenDropOffer {
     id: FileDragId,
     mimes: Rc<[String]>,
+    cached_uri_list: Option<Rc<[u8]>>,
+}
+
+/// Lifecycle of an opt-in `text/uri-list` preview for the currently hovering MIME-offer drag.
+#[derive(Default)]
+enum UriPreviewState {
+    #[default]
+    Idle,
+    Pending { drag_id: FileDragId, max_bytes: usize },
+    Ready { drag_id: FileDragId, bytes: Rc<[u8]> },
+    Failed { drag_id: FileDragId, max_bytes: usize, too_large: bool },
 }
 
 enum ActiveDropReadKind {
-    Callback(DropReadFn),
+    Callback {
+        cb: DropReadFn,
+        uri_fallback: Option<Rc<[u8]>>,
+        max_bytes: usize,
+    },
+    UriPreview,
     TextFallback {
         at: Option<(f32, f32)>,
         meta: DragMeta,
@@ -64,6 +84,7 @@ struct ActiveDropRead {
 #[derive(Default)]
 pub(super) struct DropOfferState {
     open: Option<OpenDropOffer>,
+    preview: UriPreviewState,
     next_read_id: u64,
     active_read: Option<ActiveDropRead>,
     pending_requests: Vec<DropReadRequest>,
@@ -181,14 +202,110 @@ impl RuntimeCore {
                 .pending_requests
                 .retain(|req| req.read_id != active.read_id);
         }
-        if let ActiveDropReadKind::Callback(cb) = active.kind {
+        if let ActiveDropReadKind::Callback { cb, .. } = active.kind {
             self.frame.queue.push(Action::DropFormatRead(cb, Err(DropReadError::Cancelled)));
         }
     }
 
+    /// Cancels any in-flight hover `text/uri-list` preview read while preserving a completed
+    /// preview so an immediately following `run_drop_offer` can reuse it.
+    pub(super) fn cancel_pending_uri_preview_read(&mut self) {
+        let drag_id = self
+            .pointer
+            .file_drag
+            .offer
+            .active_read
+            .as_ref()
+            .filter(|r| matches!(r.kind, ActiveDropReadKind::UriPreview))
+            .map(|r| r.drag_id);
+        if let Some(id) = drag_id {
+            self.cancel_active_drop_read(id);
+        }
+        if matches!(self.pointer.file_drag.offer.preview, UriPreviewState::Pending { .. }) {
+            self.pointer.file_drag.offer.preview = UriPreviewState::Idle;
+        }
+    }
+
+    /// Cancels any in-flight hover `text/uri-list` preview read and discards any cached preview.
+    pub(super) fn cancel_drop_uri_preview(&mut self) {
+        self.cancel_pending_uri_preview_read();
+        self.pointer.file_drag.offer.preview = UriPreviewState::Idle;
+    }
+
+    /// Returns the completed `text/uri-list` hover preview bytes for `id`, if available.
+    pub(super) fn ready_uri_preview(&self, id: FileDragId) -> Option<&[u8]> {
+        match &self.pointer.file_drag.offer.preview {
+            UriPreviewState::Ready { drag_id, bytes } if *drag_id == id => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn take_ready_uri_preview(&mut self, id: FileDragId) -> Option<Rc<[u8]>> {
+        match std::mem::take(&mut self.pointer.file_drag.offer.preview) {
+            UriPreviewState::Ready { drag_id, bytes } if drag_id == id => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Starts a bounded hover `text/uri-list` preview read when the hovered target `node_idx`
+    /// opted in via [`El::preview_drop_uris`](crate::El::preview_drop_uris) and `mimes` advertises
+    /// `text/uri-list`. Does nothing by default or when a preview is already ready/in-flight.
+    pub(super) fn maybe_request_uri_preview(
+        &mut self,
+        id: FileDragId,
+        node_idx: usize,
+        mimes: &[String],
+    ) {
+        if self.pointer.file_drag.offer.open.is_some()
+            || !self.pointer.file_drag.over.as_ref().is_some_and(|o| o.id == id)
+        {
+            return;
+        }
+        let Some(max_bytes) = self
+            .drop_spec(node_idx)
+            .map(|d| d.preview_uri_list_bytes.min(MAX_DROP_URI_PREVIEW_BYTES))
+            .filter(|&n| n > 0)
+        else {
+            return;
+        };
+        if !mimes.iter().any(|m| m == URI_LIST_MIME) {
+            return;
+        }
+        match self.pointer.file_drag.offer.preview {
+            UriPreviewState::Ready { drag_id, .. } if drag_id == id => return,
+            UriPreviewState::Pending { drag_id, max_bytes: cur }
+                if drag_id == id && cur >= max_bytes =>
+            {
+                return;
+            }
+            UriPreviewState::Failed { drag_id, max_bytes: cur, too_large }
+                if drag_id == id && (!too_large || cur >= max_bytes) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        self.cancel_pending_uri_preview_read();
+        let read_id = self.pointer.file_drag.offer.alloc_read_id();
+        self.pointer.file_drag.offer.preview = UriPreviewState::Pending { drag_id: id, max_bytes };
+        self.pointer.file_drag.offer.active_read = Some(ActiveDropRead {
+            read_id,
+            drag_id: id,
+            dispatched: false,
+            kind: ActiveDropReadKind::UriPreview,
+        });
+        self.pointer.file_drag.offer.pending_requests.push(DropReadRequest::from_parts(
+            read_id,
+            id,
+            URI_LIST_MIME.to_owned(),
+            max_bytes,
+        ));
+    }
+
     /// Closes any currently open MIME-offer drop without committing (called when a new drag enters
-    /// or another drop supersedes it).
+    /// or another drop supersedes it), and cancels any active hover URI preview.
     pub(super) fn cancel_open_drop_offer(&mut self) {
+        self.cancel_drop_uri_preview();
         if let Some(open) = self.pointer.file_drag.offer.open.take() {
             self.cancel_active_drop_read(open.id);
             self.pointer.file_drag.pending_drop_finishes.push((open.id, None));
@@ -237,11 +354,21 @@ impl RuntimeCore {
                     self.cancel_active_drop_read(drag_id);
                     let read_id = self.pointer.file_drag.offer.alloc_read_id();
                     let max_bytes = max_bytes.min(MAX_DROP_FORMAT_BYTES);
+                    let uri_fallback = (mime == URI_LIST_MIME)
+                        .then(|| {
+                            self.pointer
+                                .file_drag
+                                .offer
+                                .open
+                                .as_ref()
+                                .and_then(|o| o.cached_uri_list.clone())
+                        })
+                        .flatten();
                     self.pointer.file_drag.offer.active_read = Some(ActiveDropRead {
                         read_id,
                         drag_id,
                         dispatched: false,
-                        kind: ActiveDropReadKind::Callback(cb),
+                        kind: ActiveDropReadKind::Callback { cb, uri_fallback, max_bytes },
                     });
                     self.pointer.file_drag.offer.pending_requests.push(
                         DropReadRequest::from_parts(read_id, drag_id, mime, max_bytes),
@@ -298,9 +425,74 @@ impl RuntimeCore {
                 .retain(|r| r.read_id != read_id);
         }
         match active.kind {
-            ActiveDropReadKind::Callback(cb) => {
+            ActiveDropReadKind::Callback { cb, uri_fallback, max_bytes } => {
+                let result = match (result, uri_fallback) {
+                    (Ok(bytes), Some(cached)) if bytes.is_empty() && !cached.is_empty() => {
+                        if cached.len() <= max_bytes {
+                            Ok(cached.to_vec())
+                        } else {
+                            Err(DropReadError::TooLarge)
+                        }
+                    }
+                    (
+                        Err(
+                            DropReadError::Unavailable
+                            | DropReadError::Failed
+                            | DropReadError::TimedOut,
+                        ),
+                        Some(cached),
+                    ) => {
+                        if cached.len() <= max_bytes {
+                            Ok(cached.to_vec())
+                        } else {
+                            Err(DropReadError::TooLarge)
+                        }
+                    }
+                    (res, _) => res,
+                };
                 self.frame.queue.push(Action::DropFormatRead(cb, result));
                 true
+            }
+            ActiveDropReadKind::UriPreview => {
+                let drag_id = active.drag_id;
+                let max_bytes = match self.pointer.file_drag.offer.preview {
+                    UriPreviewState::Pending { drag_id: id, max_bytes } if id == drag_id => {
+                        max_bytes
+                    }
+                    _ => return false,
+                };
+                if !self.pointer.file_drag.over.as_ref().is_some_and(|o| o.id == drag_id) {
+                    self.pointer.file_drag.offer.preview = UriPreviewState::Idle;
+                    return false;
+                }
+                match result {
+                    Ok(bytes) if bytes.len() <= max_bytes => {
+                        self.pointer.file_drag.offer.preview =
+                            UriPreviewState::Ready { drag_id, bytes: bytes.into() };
+                        if let Some(over) = &mut self.pointer.file_drag.over {
+                            over.checked_commit = u64::MAX;
+                            self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(
+                                FileHover {
+                                    id: over.id,
+                                    payload: over.payload.clone(),
+                                    at: over.at,
+                                    meta: over.meta,
+                                },
+                            ))));
+                        }
+                        true
+                    }
+                    Ok(_) | Err(DropReadError::TooLarge) => {
+                        self.pointer.file_drag.offer.preview =
+                            UriPreviewState::Failed { drag_id, max_bytes, too_large: true };
+                        false
+                    }
+                    Err(_) => {
+                        self.pointer.file_drag.offer.preview =
+                            UriPreviewState::Failed { drag_id, max_bytes, too_large: false };
+                        false
+                    }
+                }
             }
             ActiveDropReadKind::TextFallback { at, meta, operation, prev_override } => {
                 let drag_id = active.drag_id;
@@ -344,6 +536,7 @@ impl RuntimeCore {
         prev_override: Option<(String, Option<DragOperation>)>,
         tx: &mut Tx,
     ) -> bool {
+        let preview_bytes = self.take_ready_uri_preview(id);
         self.cancel_pending_ask();
         self.edit.text_drag.set_external_caret(None);
         let chain = self.drop_hit_chain(at);
@@ -355,7 +548,8 @@ impl RuntimeCore {
         {
             let ran = self.clear_drop_hover(app, tx);
             let mime = text_mime.to_owned();
-            self.pointer.file_drag.offer.open = Some(OpenDropOffer { id, mimes });
+            self.pointer.file_drag.offer.open =
+                Some(OpenDropOffer { id, mimes, cached_uri_list: None });
             let read_id = self.pointer.file_drag.offer.alloc_read_id();
             self.pointer.file_drag.offer.active_read = Some(ActiveDropRead {
                 read_id,
@@ -372,12 +566,13 @@ impl RuntimeCore {
             self.pointer.file_drag.last_drop_claimed = true;
             return ran | self.notify_file_drag_leave(app, tx);
         }
-        let base_feedback = self.evaluate_target_feedback_with_mimes(
+        let base_feedback = self.evaluate_target_feedback_with_offer(
             app.states_ref(),
             target.as_ref(),
             id,
             &[],
             &mimes,
+            preview_bytes.as_deref(),
             at,
             meta,
         );
@@ -404,8 +599,11 @@ impl RuntimeCore {
             let refused_by_feedback =
                 override_refused || (operation.is_none() && had_override && resolved_op.is_none());
             if !refused_by_feedback && let Some(f) = &drop.on_drop_offer {
-                self.pointer.file_drag.offer.open =
-                    Some(OpenDropOffer { id, mimes: mimes.clone() });
+                self.pointer.file_drag.offer.open = Some(OpenDropOffer {
+                    id,
+                    mimes: mimes.clone(),
+                    cached_uri_list: preview_bytes,
+                });
                 let offer = DropOffer::new(id, &mimes, meta.allowed, resolved_op);
                 set_tx_drag(tx, Some(id), self.drop_point(&path, at), None, meta, resolved_op);
                 self.trace_event(format_args!("drop-offer:{}:{path}", mimes.len()));

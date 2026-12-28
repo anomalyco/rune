@@ -376,6 +376,7 @@ impl RuntimeCore {
     pub fn drag_files_leave(&mut self) {
         self.edit.text_drag.set_external_caret(None);
         if self.pointer.file_drag.over.take().is_none() { return; }
+        self.cancel_drop_uri_preview();
         self.stop_file_drag_edge_scroll();
         self.frame.queue.push(Action::Files(FileEvent::Leave));
     }

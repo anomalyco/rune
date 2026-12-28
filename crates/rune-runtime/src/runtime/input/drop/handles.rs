@@ -254,7 +254,7 @@ impl RuntimeCore {
         let Some(drop) = self.tree.node(t.i).handlers.drop.as_deref() else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
             let point = self.drop_point(&self.tree.node(t.i).path, at);
-            let info = DropInfo { id, paths: &[], point, mods: meta.mods, allowed: meta.allowed, mimes: &[] };
+            let info = DropInfo { id, paths: &[], point, mods: meta.mods, allowed: meta.allowed, mimes: &[], uri_list: None };
             return f(states, &info).constrain(meta.allowed);
         }
         let accepts_drop = !t.files.is_empty() || (!t.rejected.is_empty() && drop.on_reject_handles.is_some());

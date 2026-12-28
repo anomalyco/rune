@@ -16,6 +16,9 @@ use crate::states::{StateAccess, downcast};
 /// Hard upper bound on a single [`Tx::read_drop_format`] payload (64 MiB).
 pub const MAX_DROP_FORMAT_BYTES: usize = 64 * 1024 * 1024;
 
+/// Hard upper bound on a single [`El::preview_drop_uris`] hover preview (1 MiB).
+pub const MAX_DROP_URI_PREVIEW_BYTES: usize = 1024 * 1024;
+
 /// Why a bounded [`Tx::read_drop_format`] call did not return bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -173,12 +176,80 @@ pub enum PendingDropReadOp {
     Cancel(FileDragId),
 }
 
+impl<'a> super::DropInfo<'a> {
+    /// Raw `text/uri-list` preview bytes for the active hovering MIME-offer drag when this target
+    /// opted in via [`El::preview_drop_uris`] and the bounded read succeeded.
+    ///
+    /// Returns `None` by default, while the preview is still in flight, when `text/uri-list` is
+    /// not offered, or when the preview was unavailable, oversized, or timed out so targets can
+    /// retain provisional feedback and validate again on drop.
+    #[inline]
+    pub fn uri_list(&self) -> Option<&'a [u8]> {
+        self.uri_list
+    }
+
+    /// Iterates raw, un-decoded UTF-8 URI entries from [`Self::uri_list`] in RFC 2483 order.
+    ///
+    /// Strips trailing NUL bytes and `\r`, skips blank lines and `#` comment lines, and preserves
+    /// every scheme (such as `file://`, `sftp://`, `smb://`, and `trash:///`) along with its
+    /// original percent-encoding. Yields nothing when [`Self::uri_list`] is `None`.
+    pub fn uris(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let mut raw = self.uri_list.unwrap_or(&[]);
+        while let Some(rest) = raw.strip_suffix(&[0]) {
+            raw = rest;
+        }
+        raw.split(|&b| b == b'\n').filter_map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() || line.starts_with(b"#") {
+                return None;
+            }
+            std::str::from_utf8(line).ok()
+        })
+    }
+}
+
 impl El {
     #[inline(never)]
     fn set_on_drop_offer_inner(mut self, f: DropOfferFn) -> Self {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.drop.get_or_insert_default().on_drop_offer = Some(f);
         self
+    }
+
+    #[inline(never)]
+    fn set_preview_drop_uris_inner(mut self, max_bytes: usize) -> Self {
+        let clamped = max_bytes.min(MAX_DROP_URI_PREVIEW_BYTES);
+        if clamped == 0 {
+            if let Some(drop) = self.handlers.drop.as_deref_mut() {
+                drop.preview_uri_list_bytes = 0;
+            }
+        } else {
+            self.handlers.drop.get_or_insert_default().preview_uri_list_bytes = clamped;
+        }
+        self
+    }
+
+    /// Opt this drop target in to a bounded, asynchronous `text/uri-list` preview during hover.
+    ///
+    /// By default, external MIME-offer drags ([`El::on_drop_offer`]) read zero payload bytes while
+    /// hovering. Calling `preview_drop_uris(max_bytes)` with a non-zero cap (clamped to
+    /// [`MAX_DROP_URI_PREVIEW_BYTES`], 1 MiB) requests only `text/uri-list` when a hovering offer
+    /// advertises it, with a short per-chunk idle timeout. Pass `0` to disable previewing.
+    ///
+    /// When the preview arrives, [`El::drop_feedback`] (and [`El::on_drop_move`], if registered)
+    /// refreshes automatically even while the pointer is stationary, exposing raw bytes through
+    /// [`DropInfo::uri_list`](super::DropInfo::uri_list) and raw URI lines through
+    /// [`DropInfo::uris`](super::DropInfo::uris). If the preview is unavailable, exceeds
+    /// `max_bytes`, or times out, provisional feedback is retained. Stale results are discarded on
+    /// leave or offer replacement, previewing never accepts or finishes the drop, and a complete
+    /// preview is kept as a fallback if a single-shot source fails a post-drop
+    /// [`Tx::read_drop_format`] for `text/uri-list`.
+    ///
+    /// Supported on Linux (Wayland and X11 XDND). On other platforms this hook is a no-op and
+    /// [`DropInfo::uri_list`](super::DropInfo::uri_list) stays `None`.
+    #[inline]
+    pub fn preview_drop_uris(self, max_bytes: usize) -> Self {
+        self.set_preview_drop_uris_inner(max_bytes)
     }
 
     /// Take an external drag-and-drop MIME offer dropped on this element (for example an

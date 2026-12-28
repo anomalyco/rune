@@ -468,8 +468,9 @@ impl X11EventProcessor {
         let use_offer_mode = self.dnd.promised.is_none()
             && wants_mimes
             && (self.dnd.offer_mode || !has_uri || !wants_files);
+        let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11::CURRENT_TIME };
         if use_offer_mode && let Some(win) = win.as_ref() {
-            self.on_xdnd_offer_position(ev.window, source, pos, pos_changed, action, win);
+            self.on_xdnd_offer_position(ev.window, source, pos, pos_changed, time, action, win);
             return;
         }
         if !has_uri {
@@ -521,7 +522,6 @@ impl X11EventProcessor {
             self.xconn.xcb().flush().ok();
             return;
         }
-        let time = if self.dnd.version.unwrap_or(0) >= 1 { data[3] } else { x11::CURRENT_TIME };
         if self.dnd.result.is_none() {
             self.pending_dnd_request = Some(PendingDndRequest {
                 requestor: ev.window,
@@ -733,7 +733,7 @@ impl X11EventProcessor {
         {
             self.dnd.result = Some(parsed);
             let action = self.dnd.last_action;
-            self.on_xdnd_offer_position(ev.requestor, req.source, pos, false, action, &win);
+            self.on_xdnd_offer_position(ev.requestor, req.source, pos, false, req.time, action, &win);
             return;
         }
         self.dnd.result = Some(parsed);

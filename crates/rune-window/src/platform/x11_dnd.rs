@@ -468,7 +468,8 @@ mod offer;
 pub use offer::{X11_DND_READ_IDLE_TIMEOUT, X11DndOfferEvent, X11DndReadError};
 pub(crate) use offer::{
     ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer, X11_DND_MAX_MIME_LEN,
-    X11_DND_MAX_OFFER_MIMES, X11DndOfferChannel, X11IncrReceiver, X11IncrStep,
+    X11_DND_MAX_OFFER_MIMES, X11_DND_MAX_PREVIEW_BYTES, X11_DND_PREVIEW_IDLE_TIMEOUT,
+    X11DndOfferChannel, X11IncrReceiver, X11IncrStep,
     matches_x11_offer_notify, x11_dnd_long_length,
 };
 

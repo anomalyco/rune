@@ -30,6 +30,8 @@ use crate::window::FileStep;
 #[doc(hidden)] pub const MAX_PENDING_OFFERS: usize = 16;
 /// Per-chunk idle timeout for an external MIME-offer `wl_data_offer.receive` read.
 #[doc(hidden)] pub const OFFER_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-chunk idle timeout for an opt-in hover `text/uri-list` preview read.
+#[doc(hidden)] pub const OFFER_PREVIEW_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum number of distinct MIME types retained per `wl_data_offer`.
 #[doc(hidden)] pub const MAX_OFFER_MIMES: usize = 128;
 /// Maximum byte length of a single advertised `wl_data_offer` MIME string.
@@ -53,6 +55,8 @@ use crate::window::FileStep;
     PromisedDrop,
     /// App-requested bounded MIME-offer read using a per-chunk idle timeout.
     Offer,
+    /// Opt-in hover `text/uri-list` preview read using a short per-chunk idle timeout.
+    OfferPreview,
 }
 
 impl ReadPhase {
@@ -62,13 +66,14 @@ impl ReadPhase {
             Self::Drop => DROP_READ_TIMEOUT,
             Self::PromisedDrop => PROMISED_DROP_READ_TIMEOUT,
             Self::Offer => OFFER_READ_IDLE_TIMEOUT,
+            Self::OfferPreview => OFFER_PREVIEW_IDLE_TIMEOUT,
         }
     }
 
     /// Whether [`Self::timeout`] resets on every non-empty read chunk.
     #[inline]
     #[doc(hidden)] pub fn is_idle(self) -> bool {
-        matches!(self, Self::Offer)
+        matches!(self, Self::Offer | Self::OfferPreview)
     }
 }
 

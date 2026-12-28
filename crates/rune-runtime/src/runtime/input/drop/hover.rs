@@ -156,11 +156,17 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn evaluate_target_feedback_with_mimes(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], mimes: &[String], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
+        self.evaluate_target_feedback_with_offer(states, target, id, paths, mimes, self.ready_uri_preview(id), at, meta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn evaluate_target_feedback_with_offer(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], mimes: &[String], uri_list: Option<&[u8]>, at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
         let Some(t) = target else { return DropFeedback::none() };
         let Some(drop) = self.drop_spec(t.i) else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
             let point = self.drop_point(&self.tree.node(t.i).path, at);
-            let info = DropInfo { id, paths: if t.opaque { &[] } else { paths }, point, mods: meta.mods, allowed: meta.allowed, mimes };
+            let uri_list = uri_list.filter(|b| drop.preview_uri_list_bytes > 0 && b.len() <= drop.preview_uri_list_bytes);
+            let info = DropInfo { id, paths: if t.opaque { &[] } else { paths }, point, mods: meta.mods, allowed: meta.allowed, mimes, uri_list };
             return f(states, &info).constrain(meta.allowed);
         }
         let accepts_drop = t.accepted()
@@ -243,6 +249,9 @@ impl RuntimeCore {
             DropFeedback::new(op)
         } else {
             self.edit.text_drag.set_external_caret(None);
+            if let (DragPayload::Offer(mimes), Some(t)) = (payload, target_info.as_ref()) {
+                self.maybe_request_uri_preview(id, t.i, mimes);
+            }
             self.evaluate_target_feedback_with_mimes(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), payload.mimes_slice(), at, meta)
         };
         let observes_within = self.payload_observes_within(&chain, payload);

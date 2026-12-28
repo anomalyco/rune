@@ -116,6 +116,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn take_over_for_drop(&mut self) -> (FileDragId, Option<(String, Option<DragOperation>)>) {
+        self.cancel_pending_uri_preview_read();
         let prev = self.pointer.file_drag.over.take();
         if prev.is_some() {
             self.stop_file_drag_edge_scroll();

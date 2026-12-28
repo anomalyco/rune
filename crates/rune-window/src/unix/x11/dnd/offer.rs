@@ -10,7 +10,8 @@ use rune_x11::{self as x11, xproto::{self, AtomEnum, EventMask, Property}};
 
 use crate::platform::x11::{
     ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer, PositionDecision, X11_DND_MAX_MIME_LEN,
-    X11_DND_MAX_OFFER_MIMES, X11_DND_READ_IDLE_TIMEOUT, X11DndAction, X11DndOfferEvent,
+    X11_DND_MAX_OFFER_MIMES, X11_DND_MAX_PREVIEW_BYTES, X11_DND_PREVIEW_IDLE_TIMEOUT,
+    X11_DND_READ_IDLE_TIMEOUT, X11DndAction, X11DndOfferEvent,
     X11DndReadError, X11IncrReceiver, X11IncrStep, matches_x11_offer_notify, pack_dnd_drop_root,
     unpack_dnd_drop_root, x11_dnd_long_length,
 };
@@ -106,8 +107,22 @@ impl X11WindowInner {
     pub(crate) fn clear_dnd_session(&self) {
         self.dnd_hover_root.store(0, Ordering::Release);
         self.dnd_drop_root.store(0, Ordering::Release);
-        if let Some((source, count)) = self.dnd_feedback.clear_session() {
+        let hover_prop = {
+            let mut ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
+            let prop = ch.clear_hover();
+            if ch.active_read.is_none() {
+                self.dnd_offer_reading.store(false, Ordering::Release);
+            }
+            prop
+        };
+        if let Some(prop) = hover_prop {
+            self.delete_dnd_prop(prop);
+        }
+        let pending = self.dnd_feedback.clear_session();
+        if let Some((source, count)) = pending {
             send_xdnd_status_count(&self.xconn, self.xwindow, source, DndState::Rejected, count);
+        }
+        if hover_prop.is_some() || pending.is_some() {
             self.xconn.xcb().flush().ok();
         }
     }
@@ -129,13 +144,48 @@ impl X11WindowInner {
         action: Option<X11DndAction>,
         expected_gen: Option<u64>,
     ) {
+        let prev = self.dnd_feedback.explicit_action();
         if let Some((source, count, action)) =
             self.dnd_feedback.set_feedback_action_for_gen(expected_gen, action)
         {
             let state = action.map_or(DndState::Rejected, DndState::Accepted);
             send_xdnd_status_count(&self.xconn, self.xwindow, source, state, count);
             self.xconn.xcb().flush().ok();
+        } else if prev.is_some()
+            && prev != Some(action)
+            && self.dnd_feedback.explicit_action() == Some(action)
+            && let Some(source) = self.dnd_hover_offer_source()
+        {
+            // Feedback changed while the pointer stayed stationary (for example after an opt-in
+            // `text/uri-list` hover preview arrived); push an updated `XdndStatus`.
+            let state = action.map_or(DndState::Rejected, DndState::Accepted);
+            send_xdnd_status_count(&self.xconn, self.xwindow, source, state, 1);
+            self.xconn.xcb().flush().ok();
         }
+    }
+
+    fn dnd_hover_offer_source(&self) -> Option<u32> {
+        let ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
+        ch.hover.as_ref().map(|h| h.source).filter(|&s| s != x11::NONE)
+    }
+
+    pub(super) fn set_dnd_hover_offer(&self, source: u32, time: u32, mimes: Vec<(String, u32)>) {
+        let prop = {
+            let mut ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
+            let prop = ch.set_hover(source, time, mimes);
+            if ch.active_read.is_none() {
+                self.dnd_offer_reading.store(false, Ordering::Release);
+            }
+            prop
+        };
+        if let Some(prop) = prop {
+            self.delete_dnd_prop(prop);
+        }
+    }
+
+    pub(super) fn update_dnd_hover_time(&self, source: u32, time: u32) {
+        let mut ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
+        ch.update_hover_time(source, time);
     }
 
     pub(crate) fn dnd_feedback_gen(&self) -> u64 {
@@ -183,7 +233,9 @@ impl X11WindowInner {
     pub(super) fn open_dnd_offer(&self, source: u32, time: u32, mimes: Vec<(String, u32)>, ev: X11DndOfferEvent) {
         let (old_source, old_prop) = {
             let mut ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = ch.take_open();
+            let hover_prop = ch.clear_hover();
+            let (old_src, open_prop) = ch.take_open();
+            let prev = (old_src, hover_prop.or(open_prop));
             ch.open = Some(OpenX11Offer { source, time, mimes });
             ch.push_event(ev);
             self.dnd_offer_reading.store(false, Ordering::Release);
@@ -207,13 +259,7 @@ impl X11WindowInner {
         let (old_prop, start) = {
             let mut ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
             let old_prop = ch.cancel_active_read();
-            let target = ch.open.as_ref().and_then(|open| {
-                open.mimes
-                    .iter()
-                    .find(|(name, _)| name == mime)
-                    .map(|&(_, atom)| (atom, open.time))
-            });
-            match target {
+            match ch.resolve_read_target(mime) {
                 None => {
                     ch.events.push(X11DndOfferEvent::ReadResult {
                         read_id,
@@ -222,7 +268,12 @@ impl X11WindowInner {
                     self.dnd_offer_reading.store(false, Ordering::Release);
                     (old_prop, None)
                 }
-                Some((target, time)) => {
+                Some((target, time, is_preview)) => {
+                    let (max_bytes, idle_timeout) = if is_preview {
+                        (max_bytes.min(X11_DND_MAX_PREVIEW_BYTES), X11_DND_PREVIEW_IDLE_TIMEOUT)
+                    } else {
+                        (max_bytes, X11_DND_READ_IDLE_TIMEOUT)
+                    };
                     let prop = offer_prop_atom(atoms, ch.prop_seq);
                     ch.prop_seq = ch.prop_seq.wrapping_add(1);
                     ch.active_read = Some(ActiveX11Read {
@@ -231,8 +282,10 @@ impl X11WindowInner {
                         prop,
                         time,
                         max_bytes,
+                        is_preview,
+                        idle_timeout,
                         phase: ActiveX11ReadPhase::WaitingNotify,
-                        deadline: now + X11_DND_READ_IDLE_TIMEOUT,
+                        deadline: now + idle_timeout,
                     });
                     self.dnd_offer_reading.store(true, Ordering::Release);
                     (old_prop, Some((target, prop, time)))
@@ -284,7 +337,9 @@ impl X11WindowInner {
         let (source, prop) = {
             let mut ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
             let res = ch.take_open();
-            self.dnd_offer_reading.store(false, Ordering::Release);
+            if ch.active_read.is_none() {
+                self.dnd_offer_reading.store(false, Ordering::Release);
+            }
             res
         };
         if let Some(prop) = prop {
@@ -303,12 +358,17 @@ impl X11WindowInner {
     pub(super) fn on_dnd_offer_source_destroyed(&self, source: xproto::Window) {
         let prop = {
             let mut ch = self.dnd_offer.lock().unwrap_or_else(|e| e.into_inner());
-            if !ch.open.as_ref().is_some_and(|o| o.source == source) {
-                return;
+            let mut prop = None;
+            if ch.hover.as_ref().is_some_and(|h| h.source == source) {
+                prop = ch.clear_hover();
             }
-            ch.open = None;
-            let prop = ch.cancel_active_read();
-            self.dnd_offer_reading.store(false, Ordering::Release);
+            if ch.open.as_ref().is_some_and(|o| o.source == source) {
+                let (_, open_prop) = ch.take_open();
+                prop = prop.or(open_prop);
+            }
+            if ch.active_read.is_none() {
+                self.dnd_offer_reading.store(false, Ordering::Release);
+            }
             prop
         };
         if let Some(prop) = prop {
@@ -385,7 +445,7 @@ impl X11WindowInner {
                 Some(reply) if reply.type_ == atoms.INCR => {
                     if let Some(active) = ch.active_read.as_mut() {
                         active.phase = ActiveX11ReadPhase::Incr(X11IncrReceiver::new(max_bytes));
-                        active.deadline = rune_core::time::now() + X11_DND_READ_IDLE_TIMEOUT;
+                        active.deadline = rune_core::time::now() + active.idle_timeout;
                     }
                 }
                 Some(reply) if reply.bytes_after == 0 && reply.value.len() <= max_bytes => {
@@ -470,8 +530,7 @@ impl X11WindowInner {
                     match step {
                         X11IncrStep::NeedMore => {
                             if let Some(active) = ch.active_read.as_mut() {
-                                active.deadline =
-                                    rune_core::time::now() + X11_DND_READ_IDLE_TIMEOUT;
+                                active.deadline = rune_core::time::now() + active.idle_timeout;
                             }
                         }
                         X11IncrStep::Complete => {
@@ -537,31 +596,41 @@ impl X11WindowInner {
 }
 
 impl X11EventProcessor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_xdnd_offer_position(
         &mut self,
         window: xproto::Window,
         source: xproto::Window,
         pos: (i16, i16),
         pos_changed: bool,
+        time: u32,
         action: Option<X11DndAction>,
         win: &X11WindowInner,
     ) {
-        let mimes: Vec<String> =
-            self.dnd.resolve_mime_names().iter().map(|(n, _)| n.clone()).collect();
-        if mimes.is_empty() {
+        let need_enter = !self.dnd.offer_hover_emitted;
+        let mime_pairs = self.dnd.resolve_mime_names();
+        if mime_pairs.is_empty() {
             self.dnd.send_status(window, source, DndState::Rejected);
             self.xconn.xcb().flush().ok();
             return;
         }
+        let enter_data = need_enter.then(|| {
+            let mimes: Vec<String> = mime_pairs.iter().map(|(n, _)| n.clone()).collect();
+            (mimes, mime_pairs.to_vec())
+        });
         let action_changed = self.dnd.last_action != action;
         self.dnd.last_action = action;
         self.dnd.offer_mode = true;
         let root_pos = (i32::from(pos.0), i32::from(pos.1));
-        if !self.dnd.offer_hover_emitted {
+        if let Some((mimes, pairs)) = enter_data {
             self.dnd.offer_hover_emitted = true;
+            win.set_dnd_hover_offer(source, time, pairs);
             win.push_dnd_offer_event(X11DndOfferEvent::Enter { mimes, root_pos, action });
-        } else if pos_changed || action_changed {
-            win.push_dnd_offer_event(X11DndOfferEvent::Move { root_pos, action });
+        } else {
+            win.update_dnd_hover_time(source, time);
+            if pos_changed || action_changed {
+                win.push_dnd_offer_event(X11DndOfferEvent::Move { root_pos, action });
+            }
         }
         win.dnd_hover_root.store(pack_dnd_drop_root(pos.0, pos.1), Ordering::Release);
         let managed = win.dnd_feedback_managed.load(Ordering::Acquire);

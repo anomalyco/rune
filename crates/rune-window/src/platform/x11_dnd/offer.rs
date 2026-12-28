@@ -13,6 +13,15 @@ use super::X11DndAction;
 /// non-empty `INCR` chunk).
 pub const X11_DND_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Per-chunk idle timeout for an opt-in hover `text/uri-list` preview read on X11 XDND.
+pub(crate) const X11_DND_PREVIEW_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Hard upper bound for an opt-in hover `text/uri-list` preview read on X11 XDND (1 MiB).
+pub(crate) const X11_DND_MAX_PREVIEW_BYTES: usize = 1024 * 1024;
+
+/// The only MIME type permitted for hover preview reads on X11 XDND.
+pub(crate) const X11_DND_URI_LIST_MIME: &str = "text/uri-list";
+
 /// Maximum number of MIME atom names retained from a single `XdndEnter` / `XdndTypeList`.
 pub(crate) const X11_DND_MAX_OFFER_MIMES: usize = 128;
 
@@ -151,16 +160,19 @@ pub(crate) struct ActiveX11Read {
     pub(crate) prop: u32,
     pub(crate) time: u32,
     pub(crate) max_bytes: usize,
+    pub(crate) is_preview: bool,
+    pub(crate) idle_timeout: Duration,
     pub(crate) phase: ActiveX11ReadPhase,
     pub(crate) deadline: Instant,
 }
 
-/// Per-window XDND MIME-offer interest, event queue, and open-offer transfer state.
+/// Per-window XDND MIME-offer interest, event queue, and open/hover-offer transfer state.
 #[derive(Debug)]
 pub(crate) struct X11DndOfferChannel {
     pub(crate) wants_files: bool,
     pub(crate) wants_mimes: bool,
     pub(crate) events: Vec<X11DndOfferEvent>,
+    pub(crate) hover: Option<OpenX11Offer>,
     pub(crate) open: Option<OpenX11Offer>,
     pub(crate) active_read: Option<ActiveX11Read>,
     pub(crate) prop_seq: usize,
@@ -172,6 +184,7 @@ impl Default for X11DndOfferChannel {
             wants_files: true,
             wants_mimes: false,
             events: Vec::new(),
+            hover: None,
             open: None,
             active_read: None,
             prop_seq: 0,
@@ -204,9 +217,71 @@ impl X11DndOfferChannel {
         Some(active.prop)
     }
 
-    /// Closes any open offer (cancelling its active read) and returns `(source_window, prop_to_delete)`.
+    /// Records the active hovering MIME offer for opt-in `text/uri-list` previews, cancelling any
+    /// prior hover preview read and returning its property atom to delete.
+    pub(crate) fn set_hover(
+        &mut self,
+        source: u32,
+        time: u32,
+        mimes: Vec<(String, u32)>,
+    ) -> Option<u32> {
+        let prop = self.clear_hover();
+        self.hover = Some(OpenX11Offer { source, time, mimes });
+        prop
+    }
+
+    /// Refreshes the `XdndPosition` timestamp stored for the active hovering MIME offer.
+    pub(crate) fn update_hover_time(&mut self, source: u32, time: u32) {
+        if time != 0
+            && let Some(hover) = self.hover.as_mut()
+            && hover.source == source
+        {
+            hover.time = time;
+        }
+    }
+
+    /// Clears the hovering MIME offer and cancels any in-flight hover preview read without touching
+    /// a dropped `open` offer. Returns the property atom to delete, if any.
+    pub(crate) fn clear_hover(&mut self) -> Option<u32> {
+        self.hover = None;
+        if self.active_read.as_ref().is_some_and(|r| r.is_preview) {
+            self.cancel_active_read()
+        } else {
+            None
+        }
+    }
+
+    /// Resolves `(target_atom, timestamp, is_preview)` for a requested MIME read.
+    /// Post-drop `open` offers allow any advertised MIME; hovering offers allow only
+    /// `text/uri-list`.
+    pub(crate) fn resolve_read_target(&self, mime: &str) -> Option<(u32, u32, bool)> {
+        if let Some(open) = self.open.as_ref() {
+            return open
+                .mimes
+                .iter()
+                .find(|(name, _)| name == mime)
+                .map(|&(_, atom)| (atom, open.time, false));
+        }
+        if mime == X11_DND_URI_LIST_MIME
+            && let Some(hover) = self.hover.as_ref()
+        {
+            return hover
+                .mimes
+                .iter()
+                .find(|(name, _)| name == X11_DND_URI_LIST_MIME)
+                .map(|&(_, atom)| (atom, hover.time, true));
+        }
+        None
+    }
+
+    /// Closes any open offer (cancelling its active post-drop read) and returns
+    /// `(source_window, prop_to_delete)`. Leaves any newer hovering offer's preview untouched.
     pub(crate) fn take_open(&mut self) -> (Option<u32>, Option<u32>) {
-        let prop = self.cancel_active_read();
+        let prop = if self.active_read.as_ref().is_some_and(|r| !r.is_preview) {
+            self.cancel_active_read()
+        } else {
+            None
+        };
         let source = self.open.take().map(|o| o.source);
         (source, prop)
     }
