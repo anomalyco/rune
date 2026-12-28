@@ -603,12 +603,11 @@ impl RuneApplicationDelegate {
         };
         if panic_info.is_panicking() {
             // SAFETY: `wakeup` runs on the main thread from the main `CFRunLoop` observer.
-            stop_app_immediately(&unsafe { NSApplication::shared_application() });
+            let app = unsafe { NSApplication::shared_application() };
+            stop_app_immediately(&app);
             return;
         }
-        if !self.ivars().event_handler.ready() || !self.is_running() {
-            return;
-        }
+        if !self.ivars().event_handler.ready() || !self.is_running() { return; }
         let Some(start) = self.ivars().start_time.get() else {
             return;
         };
@@ -633,7 +632,8 @@ impl RuneApplicationDelegate {
         if panic_info.is_panicking() {
             // SAFETY: `cleared` runs on the main thread from the main `CFRunLoop` observer.
             // Retry stopping once `NSApplication.isRunning` is true or a nested mode exits.
-            stop_app_immediately(&unsafe { NSApplication::shared_application() });
+            let app = unsafe { NSApplication::shared_application() };
+            stop_app_immediately(&app);
             return;
         }
         if !self.ivars().event_handler.ready() || !self.is_running() {
