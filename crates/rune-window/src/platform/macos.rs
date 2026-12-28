@@ -787,3 +787,4 @@ pub use super::macos_quit_key::{
     QuitKeyAction, QuitKeyInput, QuitKeyTracker, is_command_only, is_quit_key_chars,
 };
 pub use super::macos_quit_key::{QuitKeyPhase, set_quit_key_interception};
+pub mod work_interval;

@@ -142,6 +142,10 @@ impl Windows {
             } else {
                 clear_pending_display_ticks();
             }
+            // Finish any turn-scoped macOS work interval after handlers and draws (including
+            // deferred display ticks) and before idle housekeeping.
+            #[cfg(target_os = "macos")]
+            crate::frame::work_interval::finish_turn();
             crate::marks::loop_waits();
             #[cfg(target_os = "macos")]
             crate::overlay::runtime_hooks::shell_presenters::native_menu_settle_standard_menus();
@@ -307,6 +311,8 @@ impl Windows {
     }
 
     #[doc(hidden)] pub fn exit_hosts(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        crate::frame::work_interval::finish_turn();
         clear_pending_display_ticks();
         clear_pending_hover();
         #[cfg(any(target_os = "macos", target_os = "windows"))]

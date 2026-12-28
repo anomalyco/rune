@@ -217,6 +217,9 @@ use super::*;
     /// Whether this host is inside a Windows modal size-move loop
     /// (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`), where winit's `about_to_wait` does not run.
     fn is_in_win32_size_move(&self) -> bool { false }
+    /// macOS CPU work-interval budget when this host is visible and unoccluded.
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> { None }
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host owns a live Wayland layer-shell surface sharing winit's `wl_display`.
