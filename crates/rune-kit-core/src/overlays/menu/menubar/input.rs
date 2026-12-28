@@ -11,6 +11,7 @@ use super::{MenubarShared, OpenChangeFn, focus_slot_menu};
 use crate::headless;
 use crate::overlays::menu::access_key::{EnabledSlot, handle_menubar_activation_key};
 use crate::overlays::menu::{plain, submenu_arrows};
+use crate::overlays::popover::is_outside_dismiss_button;
 
 /// Minimum tracked-entry count before sweeping dead menubars on insertion.
 pub(super) const MAX_TRACKED_MENUBARS: usize = 64;
@@ -408,8 +409,11 @@ pub(super) fn wire_popup_layer(
             enabled_slots.iter().map(|slot| slot.anchor_key.clone()).collect();
         let any_set = set.clone();
         popup_group = popup_group.on_any_press_handler(AnyPressHandler::any(
-            move |_, p: PointerEvent, tx: &mut Tx| {
+            move |btn, p: PointerEvent, tx: &mut Tx| {
                 tx.live_only();
+                if !is_outside_dismiss_button(btn) {
+                    return;
+                }
                 let layer_id = layer_key.clone();
                 let anchors = anchors.clone();
                 let shared = shared.clone();

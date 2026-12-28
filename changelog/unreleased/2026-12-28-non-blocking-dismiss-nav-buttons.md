@@ -1,0 +1,1 @@
+- `Popover`, `PopupList`, and `Menubar` with `non_blocking_dismiss(true)` now ignore outside mouse `Back`, `Forward`, and `Other` button presses instead of closing, matching blocking dismiss scrims; `PopupList::on_outside_press` still receives those presses (#12979).

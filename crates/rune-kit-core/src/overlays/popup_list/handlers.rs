@@ -13,7 +13,7 @@ use rune_core::FxHashMap;
 
 use super::row::{PopupItemKind, PopupRows, default_item_height};
 use crate::headless::{HoverGate, scrim_handler};
-use crate::overlays::popover::picked_matches_excluded;
+use crate::overlays::popover::{is_outside_dismiss_button, picked_matches_excluded};
 
 pub(super) type RowKey = Rc<dyn Fn(usize) -> String>;
 pub(super) type RowBuild = Rc<dyn Fn(usize, &dyn Fn() -> Option<Option<f32>>, &dyn PopupBind) -> El>;
@@ -516,7 +516,9 @@ fn fire_outside_press(
     if let Some(outside) = on_outside_press {
         outside.call(s.reborrow(), btn, p, tx);
     }
-    if let Some(close) = on_close {
+    if is_outside_dismiss_button(btn)
+        && let Some(close) = on_close
+    {
         close.call(s, tx);
     }
 }
@@ -535,8 +537,10 @@ fn outside_press_observer_inner(
     if excluded.is_empty() {
         return host.on_any_press_handler(AnyPressHandler::from_erased(move |s, btn, p, tx| {
             state.assert_state(s.as_state_ref());
-            if is_outside(p) {
+            if is_outside(p) && (on_outside_press.is_some() || is_outside_dismiss_button(btn)) {
                 fire_outside_press(s, btn, p, tx, on_outside_press.as_ref(), on_close.as_ref());
+            } else {
+                tx.live_only();
             }
         }));
     }
@@ -544,7 +548,7 @@ fn outside_press_observer_inner(
     host.on_any_press_handler(AnyPressHandler::from_erased(move |s, btn, p, tx| {
         state.assert_state(s.as_state_ref());
         tx.live_only();
-        if is_outside(p) {
+        if is_outside(p) && (on_outside_press.is_some() || is_outside_dismiss_button(btn)) {
             let excluded = Rc::clone(&excluded);
             let on_outside_press = on_outside_press.clone();
             let on_close = on_close.clone();
