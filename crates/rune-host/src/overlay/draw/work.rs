@@ -368,7 +368,7 @@ use crate::frame::host_step::{
             super::damage::resolve_windows_overlay_present_rects(drawn, prepared.part.take());
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = drawn;
+    drawn.ok();
     let captures = overlay.app.rt_mut().take_frame_captures();
     if !captures.is_empty() {
         let (src_texture, can_copy) = match &live.alpha {
