@@ -459,3 +459,39 @@ fn link_mark_key_memoises_and_invalidates_and_unkeyed_detects_changes() {
     assert_eq!(imgs.len(), 1);
     assert!((imgs[0][2] - 12.0).abs() <= 1.0, "expected 12pt mark, got {:?}", imgs[0]);
 }
+
+#[test]
+fn link_mark_draws_for_touching_links() {
+    for src in [
+        "[Alpha](agent:a) / [Beta](agent:b)",
+        "[Alpha](agent:a)/[Beta](agent:b)",
+        "[Alpha](agent:a)[Beta](agent:b)",
+    ] {
+        let px = make_icon_px(40, 200, 100);
+        let mut rt = Runtime::new(
+            (px, src),
+            |(px, src): &(Pixels, &'static str), _: &mut Cx<(Pixels, &'static str)>| {
+                let icon = px.clone();
+                col().w(400.0).child(
+                    Markdown::new(*src)
+                        .on_link(|_: &mut (Pixels, &'static str), _| {})
+                        .link_mark(move |url| {
+                            url.starts_with("agent:")
+                                .then(|| InlineIcon::image(icon.clone()).size(8.0).gap(5.0))
+                        })
+                        .render(&MarkdownStyle::neutral(true)),
+                )
+            },
+            (420.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let mut imgs = image_rects(&rt);
+        assert_eq!(imgs.len(), 2, "src={src:?}: expected 2 mark images, got {imgs:?}");
+        imgs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert!(
+            imgs[0][0] + imgs[0][2] <= imgs[1][0],
+            "src={src:?}: expected disjoint mark images, got {imgs:?}",
+        );
+    }
+}

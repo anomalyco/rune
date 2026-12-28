@@ -1,0 +1,1 @@
+- Text: `El::inline_icon` now splits an earlier inline icon's trailing word span (and clamps its own span before a later entry) when two icons share a run without whitespace, such as touching Markdown links like `[Alpha](url)/[Beta](url)` with `Markdown::link_mark`, keeping every icon drawn regardless of call order while still refusing icons at or inside a pill or inline image.
