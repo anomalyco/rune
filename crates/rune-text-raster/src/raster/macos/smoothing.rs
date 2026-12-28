@@ -473,8 +473,10 @@ fn prepare_outline_inner(
 ) -> bool {
     // Always add `phase` even when zero: IEEE-754 `-0.0 + 0.0` normalizes to `+0.0`.
     map_path_in_place(&mut scratch.path_a, |v| [v[0] + phase[0], v[1] + phase[1]]);
-    let cell_acc = overlap::resolve_into(scratch);
+    let plain = pipeline.dilate && overlap::resolve_into(scratch, false);
     let radius = if pipeline.dilate { dilate_into(scratch, radius, radius); radius } else { 0.0 };
+    // CoreText dilates each contour by its own direction, so unite mixed winding after dilation.
+    let cell_acc = plain || overlap::resolve_into(scratch, true);
     if pipeline.hint && phase[1] == 0.0 && let Some(t) = metrics.and_then(|m| autohint(m, ppem, radius)) {
         map_path_in_place(&mut scratch.path_a, |v| [v[0], t.apply(v[1])]);
     }
