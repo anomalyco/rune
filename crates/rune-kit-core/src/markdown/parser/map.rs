@@ -210,7 +210,8 @@ pub(in crate::markdown) struct TableMap {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::markdown) struct DetailsMeta {
     pub(in crate::markdown) index: usize,
-    pub(in crate::markdown) summary: String,
+    /// Whether the first child of the paired `Block::Quote` is the parsed `<summary>` paragraph.
+    pub(in crate::markdown) has_summary: bool,
     pub(in crate::markdown) open_attr: bool,
     pub(in crate::markdown) unclosed: bool,
 }

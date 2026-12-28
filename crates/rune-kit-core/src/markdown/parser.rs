@@ -413,7 +413,7 @@ impl<'a> Walk<'a> {
         }
         match ev {
             Event::Start(tag) => tags::start(b, tag, range, src, dialect, skip),
-            Event::End(tag) => tags::end(b, tag, dialect),
+            Event::End(tag) => tags::end(b, tag, src, dialect, footnotes),
             Event::Text(t) => {
                 // The `[~]` box is the item's marker, not its text.
                 let (range, t) = match b.past_active(&range) {
@@ -430,27 +430,23 @@ impl<'a> Walk<'a> {
                     }
                     code.push_str(t);
                     map.push_checked(range, start..code.len(), src.as_bytes(), code.as_bytes());
-                } else if let Some(buf) = b.in_summary.as_mut() {
-                    buf.push_str(t);
+                } else if let Some(details::SummaryBuf::Raw(buf)) = b.in_summary.as_mut() {
+                    buf.push(t, range);
                 } else {
                     push_plain_inline_text(b, src, t, range);
                 }
             }
-            Event::InlineHtml(ref t) if dialect.details && b.code.is_none() && details::handle_html(b, t) => {}
+            Event::InlineHtml(ref t) if dialect.details && b.code.is_none() && details::handle_html(b, src, t, &range, true, dialect, footnotes) => {}
             Event::InlineHtml(ref t) if dialect.html_breaks && b.code.is_none() && is_html_break(t) => {
                 let range = match b.past_active(&range) {
                     None => return,
                     Some(0) => range,
                     Some(cut) => range.start + cut..range.end,
                 };
-                if let Some(buf) = b.in_summary.as_mut() {
-                    buf.push('\n');
-                } else {
-                    let inl = b.inline();
-                    let start = inl.1.text.len();
-                    inl.1.text.push('\n');
-                    inl.3.push_checked(range, start..inl.1.text.len(), src.as_bytes(), inl.1.text.as_bytes());
-                }
+                let inl = b.inline();
+                let start = inl.1.text.len();
+                inl.1.text.push('\n');
+                inl.3.push_checked(range, start..inl.1.text.len(), src.as_bytes(), inl.1.text.as_bytes());
             }
             Event::InlineHtml(t) if dialect.html_as_text => {
                 let (range, t) = match b.past_active(&range) {
@@ -462,7 +458,7 @@ impl<'a> Walk<'a> {
                     push_inline_html(b, src, t, range, dialect.hard_breaks);
                 }
             }
-            Event::Html(ref t) if dialect.details && b.code.is_none() && details::handle_html(b, t) => {}
+            Event::Html(ref t) if dialect.details && b.code.is_none() && details::handle_html(b, src, t, &range, false, dialect, footnotes) => {}
             Event::Html(t) if dialect.html_as_text => {
                 if b.code.is_none() {
                     let inl = b.inline();
@@ -471,14 +467,10 @@ impl<'a> Walk<'a> {
             }
             Event::FootnoteReference(label) if dialect.footnotes && b.code.is_none() => {
                 if let Some(num) = footnotes.and_then(|nums| nums.get(&label)) {
-                    if let Some(buf) = b.in_summary.as_mut() {
-                        footnote::push_superscript(buf, num);
-                    } else {
-                        let inl = b.inline();
-                        let start = inl.1.text.len();
-                        footnote::push_superscript(&mut inl.1.text, num);
-                        inl.3.push_raw(range, start..inl.1.text.len());
-                    }
+                    let inl = b.inline();
+                    let start = inl.1.text.len();
+                    footnote::push_superscript(&mut inl.1.text, num);
+                    inl.3.push_raw(range, start..inl.1.text.len());
                 } else if let Some(raw) = src.get(range.clone()) {
                     push_plain_inline_text(b, src, raw, range);
                 }
@@ -539,12 +531,13 @@ impl<'a> Walk<'a> {
         if let Some(SkipMode::SiblingLists { start, .. } | SkipMode::ExtraQuotes { start, .. }) = self.skip.take() {
             self.b.emit_deep_tail(self.src, start..end);
         }
+        // Flush any open `<summary>` before `flush_inline` so an inline summary is not emitted as body text.
+        details::finish_summary(self.b, self.src, self.dialect, self.footnotes);
         self.b.flush_inline();
         if let Some((text, fence, map, verbatim)) = self.b.code.take() {
             self.b.push_code(text, fence, map, true, verbatim);
         }
         // Unwind containers left open by a partial stream.
-        details::finish_summary(self.b);
         while self.b.stack.len() > base_depth {
             if let Some((Container::Quote(QuoteMeta::Details(d)), _, _)) = self.b.stack.last_mut() {
                 d.unclosed = true;
