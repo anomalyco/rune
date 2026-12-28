@@ -57,6 +57,7 @@ const L_MODAL_EXEMPT: u32 = 1 << 13;
 const L_EL_DATA: u32 = 1 << 14;
 const L_MOUNT: u32 = 1 << 15;
 const L_UNMOUNT: u32 = 1 << 16;
+const L_BACK_GESTURE: u32 = 1 << 17;
 
 #[inline]
 fn add_flag_bits(counts: &mut [u32; 64], flag_bits: &mut u64, mut bits: u64) {
@@ -135,6 +136,8 @@ fn remove_sorted(v: &mut Vec<usize>, idx: usize) {
     #[doc(hidden)] pub mount_nodes: Vec<usize>,
     /// Sorted present slots carrying an `El::on_unmount` handler.
     #[doc(hidden)] pub unmount_nodes: Vec<usize>,
+    /// Sorted present slots carrying an `El::on_back_gesture` handler.
+    #[doc(hidden)] pub back_gesture_nodes: Vec<usize>,
 }
 
 impl Default for FlagSummary {
@@ -161,13 +164,14 @@ impl Default for FlagSummary {
             el_data_nodes: Vec::new(),
             mount_nodes: Vec::new(),
             unmount_nodes: Vec::new(),
+            back_gesture_nodes: Vec::new(),
         }
     }
 }
 
 impl FlagSummary {
     #[inline(always)]
-    fn sparse_lists_mut(&mut self) -> [&mut Vec<usize>; 17] {
+    fn sparse_lists_mut(&mut self) -> [&mut Vec<usize>; 18] {
         [
             &mut self.versioned_shape_nodes,
             &mut self.return_to,
@@ -186,6 +190,7 @@ impl FlagSummary {
             &mut self.el_data_nodes,
             &mut self.mount_nodes,
             &mut self.unmount_nodes,
+            &mut self.back_gesture_nodes,
         ]
     }
 
@@ -363,6 +368,7 @@ impl FlagSummary {
                 &self.el_data_nodes,
                 &self.mount_nodes,
                 &self.unmount_nodes,
+                &self.back_gesture_nodes,
             ]
             .into_iter()
             .map(|v| v.capacity() * size_of::<usize>())
@@ -414,6 +420,9 @@ fn inspect_node_flags(node_idx: usize, n: &Node) -> (u64, u32, Option<[f32; 2]>)
         }
         if h.on_escape.is_some() {
             list_mask |= L_ESCAPE;
+        }
+        if h.on_back_gesture.is_some() {
+            list_mask |= L_BACK_GESTURE;
         }
         if h.on_any_press.is_some() {
             list_mask |= L_ANY_PRESS;
@@ -690,6 +699,36 @@ impl RuntimeCore {
                 summary.flags.modal_exempt_nodes.as_slice(),
                 summary.flags.above_backdrops.as_slice(),
             ))
+    }
+
+    /// Returns the sorted present slots carrying `El::on_back_gesture` when the commit's sparse
+    /// `FlagSummary` matches the current `TreeState`.
+    #[inline]
+    pub(crate) fn fresh_back_gesture_nodes(&self) -> Option<&[usize]> {
+        let summary = &self.commit.apply_scratch.prev_summary;
+        if !summary.matches(
+            self.tree.nodes_gen(),
+            self.tree.present_count(),
+            self.tree.live_len(),
+            self.tree.slot_cap(),
+            self.tree.storage_ptr(),
+        ) {
+            return None;
+        }
+        let list = summary.flags.back_gesture_nodes.as_slice();
+        #[cfg(any(test, feature = "test-helpers"))]
+        debug_assert!(
+            list.iter().copied().eq(
+                self.tree
+                    .iter_present_slot_nodes()
+                    .filter(|&(_, n)| {
+                        n.handlers.get().is_some_and(|h| h.on_back_gesture.is_some())
+                    })
+                    .map(|(i, _)| i),
+            ),
+            "sparse back_gesture_nodes diverged from present nodes",
+        );
+        Some(list)
     }
 }
 
