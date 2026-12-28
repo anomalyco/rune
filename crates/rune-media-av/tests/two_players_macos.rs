@@ -295,5 +295,30 @@ fn main() {
         seek_clip.pause();
     }
 
+    // 9. Issue #13088: starting playback in a trailing audio-only span (no video segment at 1.8 s)
+    // fills the empty surface with the nearest picture instead of playing sound over nothing.
+    let gap_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rune/tests/fixtures/picture-inside-sound.mp4");
+    assert!(gap_path.is_file(), "missing fixture: {}", gap_path.display());
+    let gap_clip = Player::file(&gap_path);
+    gap_clip.set_muted(true);
+    gap_clip.preload();
+    gap_clip.seek(1.8);
+    gap_clip.play();
+    wait_until("nearest picture shows during trailing audio-only span", &gap_clip, &wake, limit, || {
+        gap_clip.surface().latest().is_some()
+    });
+    assert!(
+        !matches!(gap_clip.state(), PlayerState::Failed(_)),
+        "gap clip must not fail: {:?}",
+        gap_clip.state()
+    );
+    let shown = gap_clip.presented_time().expect("gap-fill still records presented_time");
+    assert!(
+        (shown - 1.45).abs() < 0.15,
+        "expected nearest trailing picture near 1.5 s, got {shown}"
+    );
+    gap_clip.pause();
+
     println!("two_players_macos: ok");
 }

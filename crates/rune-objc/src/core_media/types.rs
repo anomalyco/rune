@@ -295,6 +295,14 @@ impl CMTimeRange {
     }
 }
 
+/// Mapping from a source [`CMTimeRange`] to a target [`CMTimeRange`] (`CMTimeMapping`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CMTimeMapping {
+    pub source: CMTimeRange,
+    pub target: CMTimeRange,
+}
+
 /// Encoded video frame dimensions in pixels (`CMVideoDimensions`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
