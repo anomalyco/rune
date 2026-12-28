@@ -565,7 +565,37 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<std::p
     if !system_fonts_enabled() || chars.is_empty() {
         return Vec::new();
     }
-    platform::fallback_family_files(chars, locale)
+    missing_char_family_files(chars, locale)
+}
+
+/// Resolves fallback font files for characters still uncovered after the active and symbol stacks.
+/// On Linux/BSD this runs fontconfig's script fallback followed by a bounded, cached per-character
+/// `FC_CHARSET` lookup; other platforms already resolve per character in `fallback_family_files`.
+fn missing_char_family_files(chars: &[char], locale: Option<&str>) -> Vec<std::path::PathBuf> {
+    #[cfg(all(not(target_arch = "wasm32"), unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    { fontconfig::missing_char_family_files(chars, locale) }
+    #[cfg(not(all(not(target_arch = "wasm32"), unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    { platform::fallback_family_files(chars, locale) }
+}
+
+/// Non-blocking cache-only lookup of pre-mapped blobs for [`missing_char_family_files`].
+fn try_cached_missing_char_entries(
+    chars: &[char],
+    locale: Option<&str>,
+) -> Option<Vec<async_load::PreloadedFont>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (chars, locale);
+        Some(Vec::new())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    {
+        blobs::try_cached_paths(&fontconfig::try_cached_missing_char_family_files(chars, locale)?)
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(all(unix, not(target_vendor = "apple"), not(target_os = "android")))))]
+    {
+        blobs::try_cached_paths(&platform::try_cached_fallback_family_files(chars, locale)?)
+    }
 }
 
 pub use loaded_files::LoadedFiles;

@@ -1,0 +1,1 @@
+- Linux and BSD: fall back to a lazy, bounded, cached per-character fontconfig `FC_CHARSET` lookup when a missing character (such as non-CJK `Common` punctuation or a rare letter in a covered script) is absent from the script fallback font, caching misses as well as hits (#13058).

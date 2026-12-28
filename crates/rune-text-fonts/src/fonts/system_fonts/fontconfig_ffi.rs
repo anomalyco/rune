@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub(super) mod charset;
 mod samples;
 
 pub use samples::{SCRIPT_SAMPLES, script_sample};

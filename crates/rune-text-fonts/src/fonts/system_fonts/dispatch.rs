@@ -604,12 +604,12 @@ impl FontState {
         } else { false };
         self.fallbacks.asked.extend(missing.iter().copied());
         #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-        let cached = try_cached_fallback_entries(&missing, locale, usize::MAX).and_then(|e| {
+        let cached = super::try_cached_missing_char_entries(&missing, locale).and_then(|e| {
             let text = if windows_text_symbols { Some(FontSource::Preloaded(try_cached_family_entries(&WINDOWS_TEXT_SYMBOLS)?)) } else { None };
             Some((text, FontSource::Preloaded(e)))
         });
         #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
-        let (cached, win_fast_dir) = (try_cached_fallback_entries(&missing, locale, usize::MAX).map(|e| (Option::<FontSource>::None, FontSource::Preloaded(e))), Option::<PathBuf>::None);
+        let (cached, win_fast_dir) = (super::try_cached_missing_char_entries(&missing, locale).map(|e| (Option::<FontSource>::None, FontSource::Preloaded(e))), Option::<PathBuf>::None);
         self.resolve_three_tier(
             None,
             (missing, win_fast_dir),
@@ -634,7 +634,7 @@ impl FontState {
                 let text = windows_text_symbols.then(|| FontSource::Paths(super::platform::family_files(&WINDOWS_TEXT_SYMBOLS)));
                 #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
                 let text: Option<FontSource> = None;
-                (text, FontSource::Paths(super::platform::fallback_family_files(&chars, locale)))
+                (text, FontSource::Paths(super::missing_char_family_files(&chars, locale)))
             },
             |ts, (text, chars)| {
                 #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]

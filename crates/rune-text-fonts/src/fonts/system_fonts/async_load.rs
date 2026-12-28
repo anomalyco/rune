@@ -613,7 +613,7 @@ fn run_job(job: FallbackJob) -> FallbackResult {
             }
             #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
             {
-                let entries = blobs::preload_paths(platform::fallback_family_files(&chars, locale.as_deref()));
+                let entries = blobs::preload_paths(super::missing_char_family_files(&chars, locale.as_deref()));
                 FallbackResult::MissingChars(Box::new(MissingCharsResult { entries }))
             }
         }

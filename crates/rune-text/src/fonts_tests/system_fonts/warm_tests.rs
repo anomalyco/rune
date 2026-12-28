@@ -236,6 +236,58 @@ fn fontconfig_empty_queries_do_not_initialize_or_fail() {
 
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[test]
+fn fontconfig_missing_char_fallback_shapes_without_notdef_when_installed() {
+    if !crate::fonts::system_fonts::system_fonts_enabled() {
+        return;
+    }
+    use rune_core::tok::TextStyle;
+    use crate::TextSystem;
+
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    let style = TextStyle::new(20.0, 400.0);
+    for ch in ['\u{2E1C}', '\u{2E1D}', '\u{1D25}', '\u{2192}', '\u{2605}'] {
+        let paths = crate::fonts::system_fonts::fontconfig::missing_char_family_files(&[ch], None);
+        let covered = paths.iter().any(|path| {
+            let Ok(data) = std::fs::read(path) else {
+                return false;
+            };
+            let Ok(count) = rune_font::face_count(&data) else {
+                return false;
+            };
+            (0..count).any(|i| {
+                rune_font::FontRef::from_index(&data, i)
+                    .ok()
+                    .and_then(|face| face.cmap().ok())
+                    .is_some_and(|cmap| {
+                        cmap.map(ch).is_some_and(|gid| gid != rune_font::GlyphId::NOTDEF)
+                    })
+            })
+        });
+        if !covered {
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let layout = ts.layout_rich(s, &[], style, 1.0, None);
+        let (mut total, mut notdef) = (0usize, 0usize);
+        for line in layout.lines() {
+            for item in line.items() {
+                if let crate::PositionedItem::GlyphRun(gr) = item {
+                    for g in gr.glyphs() {
+                        total += 1;
+                        if g.id == 0 {
+                            notdef += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total >= 1 && notdef == 0, "U+{:04X} shaped with {notdef}/{total} .notdef glyphs", ch as u32);
+    }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[test]
 fn fontconfig_zh_hits_prewarmed_cjk_synchronously_without_async_dispatch() {
     if !crate::fonts::system_fonts::system_fonts_enabled() {
         return;
