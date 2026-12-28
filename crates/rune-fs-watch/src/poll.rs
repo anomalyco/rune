@@ -149,6 +149,38 @@ impl PollWatcher {
         let key = normalize_path(path);
         fs::symlink_metadata(&key).map_err(Error::io)?;
         let scan = scan_root(&key, mode, self.follow_symlinks);
+        self.insert_root(key, mode, scan)
+    }
+
+    /// Like [`Self::watch`], but `path` does not need to exist yet.
+    ///
+    /// While `path` is missing, its baseline is empty; once it appears, polling emits
+    /// [`EventKind::Create`] for `path` and continues watching across removal and recreation.
+    /// Returns an error if `path` is empty or has no existing ancestor directory.
+    pub fn watch_when_present(&mut self, path: &Path, mode: RecursiveMode) -> Result<()> {
+        let key = normalize_path(path);
+        if key.as_os_str().is_empty() {
+            return Err(Error::io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot watch an empty path",
+            )));
+        }
+        let scan = match fs::symlink_metadata(&key) {
+            Ok(_) => scan_root(&key, mode, self.follow_symlinks),
+            Err(err) if crate::pending::is_missing_error(&err) => {
+                crate::pending::find_nearest_existing_dir(&key)?;
+                ScanResult {
+                    entries: BTreeMap::new(),
+                    failed_prefixes: Vec::new(),
+                    root_error: false,
+                }
+            }
+            Err(err) => return Err(Error::io(err)),
+        };
+        self.insert_root(key, mode, scan)
+    }
+
+    fn insert_root(&self, key: PathBuf, mode: RecursiveMode, scan: ScanResult) -> Result<()> {
         {
             let guard = self.shared.state.lock();
             let Ok(mut state) = guard else {
@@ -358,7 +390,7 @@ fn scan_root(root: &Path, mode: RecursiveMode, follow_symlinks: bool) -> ScanRes
                     continue;
                 }
                 let failed_path = iter.last_error_path().map(Path::to_path_buf);
-                if err.kind() == io::ErrorKind::NotFound {
+                if crate::pending::is_missing_error(&err) {
                     if let Some(path) = failed_path {
                         entries.remove(&path);
                     }

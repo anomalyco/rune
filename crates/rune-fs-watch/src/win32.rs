@@ -407,13 +407,17 @@ fn watch_loop(
                 tx.send(Err(err)).ok();
                 return;
             }
-            if err
-                .io_error()
-                .and_then(io::Error::raw_os_error)
-                == Some(ERROR_NOTIFY_ENUM_DIR as i32)
-            {
+            let raw_err = err.io_error().and_then(io::Error::raw_os_error);
+            if raw_err == Some(ERROR_NOTIFY_ENUM_DIR as i32) {
                 emit_one(&callback, Ok(WatchEvent::rescan()));
                 continue;
+            }
+            // After the initial arm succeeds, `ERROR_ACCESS_DENIED` reports that the already-open
+            // directory handle was deleted (`STATUS_DELETE_PENDING`), even if a replacement was
+            // immediately created at the same path.
+            if raw_err == Some(ERROR_ACCESS_DENIED as i32) {
+                emit_one(&callback, Ok(WatchEvent::new(EventKind::Remove, vec![watched_root])));
+                return;
             }
             emit_one(&callback, Err(err));
             return;
@@ -441,7 +445,7 @@ fn watch_loop(
                 emit_batch(&callback, &mut events);
             }
             Err(ERROR_OPERATION_ABORTED) => return,
-            Err(ERROR_ACCESS_DENIED) if !watched_root.exists() => {
+            Err(ERROR_ACCESS_DENIED) => {
                 emit_one(&callback, Ok(WatchEvent::new(EventKind::Remove, vec![watched_root])));
                 return;
             }
