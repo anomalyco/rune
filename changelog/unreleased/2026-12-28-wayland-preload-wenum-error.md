@@ -1,0 +1,1 @@
+- Wayland (`rune-wayland`): add `rune_wayland::preload() -> bool` to load `libwayland-client.so.0` ahead of the first `Connection`, implement `From<WEnum<T>> for u32` for `T: Into<u32>`, and omit the trailing `: ` when formatting a `ProtocolError` with an empty message (#12988).

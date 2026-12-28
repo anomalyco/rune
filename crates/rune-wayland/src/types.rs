@@ -423,11 +423,11 @@ pub struct ProtocolError {
 
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Protocol error {} on object {}@{}: {}",
-            self.code, self.object_interface, self.object_id, self.message
-        )
+        let (code, iface, id) = (self.code, &self.object_interface, self.object_id);
+        if self.message.is_empty() {
+            return write!(f, "Protocol error {code} on object {iface}@{id}");
+        }
+        write!(f, "Protocol error {code} on object {iface}@{id}: {}", self.message)
     }
 }
 
@@ -550,6 +550,13 @@ impl<T: TryFrom<u32>> From<u32> for WEnum<T> {
             Ok(v) => Self::Value(v),
             Err(_) => Self::Unknown(value),
         }
+    }
+}
+
+impl<T: Into<u32>> From<WEnum<T>> for u32 {
+    #[inline]
+    fn from(value: WEnum<T>) -> Self {
+        value.into_result().map_or_else(|raw| raw, Into::into)
     }
 }
 

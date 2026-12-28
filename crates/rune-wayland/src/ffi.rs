@@ -208,10 +208,20 @@ unsafe fn sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
 }
 
 impl WaylandLib {
+    fn cached() -> &'static Option<Arc<Self>> {
+        static LIB: OnceLock<Option<Arc<WaylandLib>>> = OnceLock::new();
+        LIB.get_or_init(Self::load)
+    }
+
     /// Returns the lazily loaded `libwayland-client.so.0` handle, or `None` if unavailable.
     pub fn get() -> Option<Arc<Self>> {
-        static LIB: OnceLock<Option<Arc<WaylandLib>>> = OnceLock::new();
-        LIB.get_or_init(Self::load).clone()
+        Self::cached().clone()
+    }
+
+    /// Loads `libwayland-client.so.0` into the process-wide cache if not already attempted,
+    /// returning whether the library and all required symbols are available.
+    pub fn preload() -> bool {
+        Self::cached().is_some()
     }
 
     fn load() -> Option<Arc<Self>> {
