@@ -14,6 +14,7 @@ use super::{ImageError, ImageLimits, RasterFormat};
 mod av1;
 pub(crate) mod bmff;
 pub(crate) mod exr_probe;
+pub(crate) mod heif_seq;
 pub(crate) mod jxl_probe;
 pub(crate) mod ktx2_probe;
 /// Maximum file prefix (in bytes) scanned for AVIF sequence (`avis`) container metadata.
@@ -96,7 +97,7 @@ pub(crate) fn probe_with_limits(
     if let Some(res) = probe_web_with_limits(bytes, limits) {
         res
     } else if bmff::is_heif(bytes) {
-        bmff::heif_dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims))
+        heif_seq::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims)).map_err(Into::into)
     } else if exr_probe::is_exr(bytes) {
         exr_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Exr, dims))
     } else if ktx2_probe::is_ktx2(bytes) {

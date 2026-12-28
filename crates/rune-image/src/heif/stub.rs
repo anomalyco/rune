@@ -80,6 +80,13 @@ pub fn heif_available() -> bool {
     false
 }
 
+/// Reports whether animated HEIF/HEIC image-sequence decoding is available in this build and
+/// runtime environment.
+#[inline]
+pub fn heif_sequences_available() -> bool {
+    false
+}
+
 /// Attempts to unload runtime-loaded system `libheif` when no HEIF decode is currently in flight.
 #[inline]
 pub fn heif_release() -> bool {

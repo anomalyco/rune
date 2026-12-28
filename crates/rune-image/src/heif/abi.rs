@@ -186,6 +186,16 @@ impl LibHeif {
     fn can_release(&self) -> bool {
         !self.initialized || self.deinit.is_some()
     }
+
+    /// Resolves an optional symbol from this loaded `libheif` handle.
+    ///
+    /// # Safety
+    /// `F` must match `symbol`'s exact C ABI and must not outlive this `LibHeif` handle.
+    #[cfg(all(feature = "heif", not(target_vendor = "apple")))]
+    pub(super) unsafe fn lookup_symbol<F: Copy>(&self, symbol: &CStr) -> Option<F> {
+        // SAFETY: `self.handle` is a live non-null library handle; caller checks `F`'s ABI.
+        unsafe { sym_opt(self.handle, symbol) }
+    }
 }
 
 impl Drop for LibHeif {

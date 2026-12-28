@@ -28,6 +28,10 @@ fn sniff(bytes: &[u8]) -> Option<Kind> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(Kind::Png);
     }
+    #[cfg(all(feature = "heif", any(unix, windows)))]
+    if crate::header::heif_seq::is_heif_sequence(bytes) {
+        return Some(Kind::Heif);
+    }
     None
 }
 
@@ -59,6 +63,11 @@ pub(crate) fn open_frames(
                 return Err(ImageError("PNG image is not animated".into()));
             };
             Ok((CodecFrames::Apng(frames), size))
+        }
+        #[cfg(all(feature = "heif", any(unix, windows)))]
+        Kind::Heif => {
+            let opened = crate::heif::HeifFrames::open(bytes, limits, scaled)?;
+            Ok((CodecFrames::Heif(opened.frames), opened.size))
         }
         _ => {
             let _ = (bytes, limits, scaled);
@@ -166,6 +175,21 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
                 orient,
                 limits,
             )
+        }
+        #[cfg(all(feature = "heif", any(unix, windows)))]
+        Kind::Heif => {
+            match crate::heif::decode_sequence_first_frame(bytes, limits.for_source_decode()) {
+                Ok((w, h, raw, gamut)) => finish_first_frame_rgba(
+                    (w, h),
+                    raw,
+                    None,
+                    Some(gamut),
+                    crate::decode::orient::Orientation::NoTransforms,
+                    limits,
+                ),
+                Err(crate::HeifError::CodecUnavailable(_)) => AnimatedFirstFrame::NotAnimated,
+                Err(err) => AnimatedFirstFrame::Done(Err(err.into())),
+            }
         }
         _ => AnimatedFirstFrame::NotAnimated,
     }
@@ -328,21 +352,33 @@ pub(crate) fn decode_with_limits(
     let Some(kind) = sniff(bytes) else { return AnimatedDecode::NotAnimated; };
     let scaled = max_px.is_some();
     #[allow(unreachable_patterns)]
-    let (size, icc_profile, mut frames, plays) = match kind {
+    let (size, icc_profile, preset_gamut, mut frames, plays) = match kind {
         #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
         Kind::Gif => match super::frames::GifFrames::open(Arc::clone(bytes), limits, scaled) {
-            Ok((f, size, icc, plays)) => (size, icc, CodecFrames::Gif(f), plays),
+            Ok((f, size, icc, plays)) => (size, icc, None, CodecFrames::Gif(f), plays),
             Err(_) => return AnimatedDecode::NotAnimated,
         },
         #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
         Kind::WebP => match super::frames::WebPFrames::open(Arc::clone(bytes), limits, scaled) {
-            Ok(Some((f, size, icc, _, plays))) => (size, icc, CodecFrames::WebP(f), plays),
+            Ok(Some((f, size, icc, _, plays))) => (size, icc, None, CodecFrames::WebP(f), plays),
             Ok(None) | Err(_) => return AnimatedDecode::NotAnimated,
         },
         #[cfg(feature = "png")]
         Kind::Png => match super::frames::ApngFrames::open(Arc::clone(bytes), limits, scaled) {
-            Ok(Some((f, size, icc, _, plays))) => (size, icc, CodecFrames::Apng(f), plays),
+            Ok(Some((f, size, icc, _, plays))) => (size, icc, None, CodecFrames::Apng(f), plays),
             Ok(None) | Err(_) => return AnimatedDecode::NotAnimated,
+        },
+        #[cfg(all(feature = "heif", any(unix, windows)))]
+        Kind::Heif => match crate::heif::HeifFrames::open(Arc::clone(bytes), limits, scaled) {
+            Ok(opened) => (
+                opened.size,
+                None::<Vec<u8>>,
+                Some(opened.gamut),
+                CodecFrames::Heif(opened.frames),
+                opened.plays,
+            ),
+            Err(crate::HeifError::CodecUnavailable(_)) => return AnimatedDecode::NotAnimated,
+            Err(err) => return AnimatedDecode::Done(Err(err.into())),
         },
         _ => return AnimatedDecode::NotAnimated,
     };
@@ -365,7 +401,7 @@ pub(crate) fn decode_with_limits(
             (w, h)
         }
     };
-    let cicp = if kind == Kind::Png { icc::png_cicp_gamut(bytes) } else { None };
+    let cicp = if kind == Kind::Png { icc::png_cicp_gamut(bytes) } else { preset_gamut };
     let (gamut, transform) = match icc::classify_rgba(icc_profile.as_deref(), cicp) {
         icc::RgbaColorAction::Keep(gamut) => (gamut, None),
         icc::RgbaColorAction::Convert(t) => (crate::ColorGamut::Srgb, Some(t)),
@@ -407,6 +443,21 @@ pub(crate) fn decode_with_limits(
             Kind::WebP => scan::scan_webp_ends(bytes),
             #[cfg(feature = "png")]
             Kind::Png => scan::scan_apng_ends(bytes),
+            #[cfg(all(feature = "heif", any(unix, windows)))]
+            Kind::Heif => match &frames {
+                CodecFrames::Heif(h) => h.scan_delays_ms().map(|delays| {
+                    let mut elapsed = 0.0;
+                    delays
+                        .into_iter()
+                        .map(|ms| {
+                            elapsed += scan::frame_duration_secs(ms);
+                            elapsed
+                        })
+                        .collect::<Vec<f64>>()
+                }),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            },
             _ => None,
         };
         if let Some(ends) = scanned_ends

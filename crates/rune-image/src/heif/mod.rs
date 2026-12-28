@@ -19,12 +19,46 @@ use crate::{ColorGamut, ImageError, ImageLimits};
     )
 ))]
 pub(crate) mod abi;
+#[cfg(all(feature = "heif", target_vendor = "apple"))]
+#[path = "apple.rs"]
+mod seq_backend;
+#[cfg(all(feature = "heif", any(unix, windows), not(target_vendor = "apple")))]
+#[path = "sequence.rs"]
+mod seq_backend;
 #[cfg(all(feature = "heif", any(unix, windows)))]
 mod codec;
 pub(crate) mod guard;
 #[cfg(test)]
+#[path = "sequence_tests.rs"]
+mod sequence_tests;
+#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(all(feature = "heif", any(unix, windows)))]
+#[cfg_attr(not(any(feature = "animated", test)), allow(unused_imports))]
+pub(crate) use seq_backend::HeifFrames;
+
+/// One decoded straight-alpha RGBA8 frame from an animated HEIF/HEIC sequence.
+#[cfg(all(feature = "heif", any(unix, windows)))]
+pub(crate) struct HeifSeqFrame {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    #[cfg_attr(not(any(feature = "animated", test)), allow(dead_code))]
+    pub(crate) delay_ms: f64,
+}
+
+/// Opened HEIF/HEIC sequence decoder and its validated canvas metadata.
+#[cfg(all(feature = "heif", any(unix, windows)))]
+pub(crate) struct OpenedHeifSequence {
+    pub(crate) frames: HeifFrames,
+    #[cfg_attr(not(any(feature = "animated", test)), allow(dead_code))]
+    pub(crate) size: (u32, u32),
+    pub(crate) gamut: ColorGamut,
+    #[cfg_attr(not(any(feature = "animated", test)), allow(dead_code))]
+    pub(crate) plays: Option<u32>,
+}
 
 #[cfg(test)]
 pub(crate) use crate::header::bmff::{MAX_COMPATIBLE_BRANDS, is_heif};
@@ -94,6 +128,25 @@ pub fn heif_available() -> bool {
     }
 }
 
+/// Reports whether animated HEIF/HEIC image-sequence decoding is available in this build and
+/// runtime environment.
+///
+/// Requires both the opt-in `heif` feature and the default-on `animated` feature on a supported
+/// native target. On Apple platforms this probes `ImageIO` for `public.heics`; on non-Apple Unix
+/// and Windows it probes system `libheif` for an HEVC decoder plugin plus the `libheif` 1.20+
+/// sequence/track APIs, leaving [`heif_available`] intact for still HEIF support on older
+/// `libheif` 1.17–1.19 hosts.
+pub fn heif_sequences_available() -> bool {
+    #[cfg(all(feature = "heif", feature = "animated", any(unix, windows)))]
+    {
+        seq_backend::sequences_available()
+    }
+    #[cfg(not(all(feature = "heif", feature = "animated", any(unix, windows))))]
+    {
+        false
+    }
+}
+
 /// Attempts to unload runtime-loaded system `libheif` when no HEIF decode is currently in flight.
 ///
 /// Non-blocking: returns `true` if `libheif` was loaded and has been finalized (`heif_deinit`
@@ -119,7 +172,64 @@ pub(crate) fn rgba_with_limits(
     bytes: &[u8],
     limits: ImageLimits,
 ) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    if crate::header::heif_seq::is_heif_sequence(bytes) {
+        match decode_sequence_first_frame(bytes, limits) {
+            Ok(frame) => return Ok(frame),
+            Err(HeifError::CodecUnavailable(_))
+                if crate::header::heif_seq::has_top_level_meta(bytes) => {}
+            Err(err) => return Err(err),
+        }
+    }
     codec::decode_heif(bytes, limits)
+}
+
+/// Decodes frame 0 of a HEIF/HEIC image sequence as straight-alpha RGBA8 under `limits`.
+#[cfg(all(feature = "heif", any(unix, windows)))]
+pub(crate) fn decode_sequence_first_frame(
+    bytes: &[u8],
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>, ColorGamut), HeifError> {
+    let mut opened = HeifFrames::open_slice(bytes, limits.with_first_frame_only(true), false)?;
+    match opened.frames.next_frame() {
+        Some(Ok(frame)) => Ok((frame.width, frame.height, frame.rgba, opened.gamut)),
+        Some(Err(err)) => Err(err),
+        None => Err(HeifError::InvalidInput(
+            "HEIF sequence contains no decodable frames".into(),
+        )),
+    }
+}
+
+/// Places a decoded straight-alpha RGBA8 frame onto a transparent `(canvas_w, canvas_h)` buffer at
+/// `(0, 0)` when its dimensions differ from the sequence canvas, returning `rgba` unchanged when
+/// they already match.
+#[cfg(all(feature = "heif", any(unix, windows)))]
+fn fit_to_canvas(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    canvas_w: u32,
+    canvas_h: u32,
+    limits: ImageLimits,
+) -> Result<Vec<u8>, HeifError> {
+    if (width, height) == (canvas_w, canvas_h) {
+        return Ok(rgba);
+    }
+    let (_, _, total_bytes) = checked_rgba_bytes_with(canvas_w, canvas_h, limits)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_bytes).map_err(|_| HeifError::OverBudget {
+        width: canvas_w,
+        height: canvas_h,
+    })?;
+    out.resize(total_bytes, 0);
+    let copy_w = (width.min(canvas_w) as usize) * 4;
+    let copy_h = height.min(canvas_h) as usize;
+    let src_stride = (width as usize) * 4;
+    let dst_stride = (canvas_w as usize) * 4;
+    for row in 0..copy_h {
+        let src = &rgba[row * src_stride..row * src_stride + copy_w];
+        out[row * dst_stride..row * dst_stride + copy_w].copy_from_slice(src);
+    }
+    Ok(out)
 }
 
 #[cfg(all(feature = "heif", not(any(unix, windows))))]
@@ -274,7 +384,7 @@ pub(crate) fn copy_rgb_rows_to_rgba<'a>(
 
 /// Converts a single premultiplied RGBA8 row to straight-alpha RGBA8 in place.
 #[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
-fn unpremultiply_row(row: &mut [u8]) {
+pub(super) fn unpremultiply_row(row: &mut [u8]) {
     for px in row.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
