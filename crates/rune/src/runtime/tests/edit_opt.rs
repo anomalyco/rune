@@ -438,3 +438,224 @@ fn edit_lens_call_panics_when_fallible_returns_none() {
     let mut s = S { slot: None };
     let _edit = lens.call(StateAccess::new(States::one(&mut s)));
 }
+
+#[test]
+fn stale_view_skips_removed_field_on_edit_for_history_and_edit_actions() {
+    #[derive(Default)]
+    struct State {
+        rename: Option<TextEdit>,
+        other: TextEdit,
+        show_other: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(300.0, 300.0);
+        if let Some(edit) = &s.rename {
+            root = root.child(
+                text_input(edit, style())
+                    .key("field")
+                    .size(120.0, 30.0)
+                    .on_edit(|s: &mut State| {
+                        s.rename.as_mut().expect("the field shows only while renaming")
+                    }),
+            );
+        }
+        if s.show_other {
+            root = root.child(
+                text_input(&s.other, style())
+                    .key("other")
+                    .size(120.0, 30.0)
+                    .on_edit(|s: &mut State| &mut s.other),
+            );
+        }
+        root
+    }
+
+    fn history(rt: &mut Runtime<State>) -> Option<(bool, bool)> {
+        let (core, mut app) = rt.split_mut();
+        core.focused_edit_history(&mut app)
+    }
+
+    let mut other = TextEdit::default();
+    other.insert("kept");
+    let mut rt = Runtime::new(
+        State { rename: Some(TextEdit::default()), other, show_other: false, tick: 0 },
+        view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+    assert_eq!(history(&mut rt), Some((false, false)));
+
+    // Typing updates undo history once the frame commits.
+    rt.key(k(Key::Text("hello".into())));
+    rt.frame(0.0);
+    assert_eq!(history(&mut rt), Some((true, false)));
+    assert!(rt.can_perform_edit_action(EditAction::Undo));
+    assert!(!rt.can_perform_edit_action(EditAction::Redo));
+    assert!(rt.can_perform_edit_action(EditAction::SelectAll));
+
+    // A pure out-of-frame SelectAll still updates availability immediately before the next frame.
+    assert!(rt.perform_edit_action(EditAction::SelectAll));
+    assert!(rt.can_perform_edit_action(EditAction::Copy));
+    assert!(rt.can_perform_edit_action(EditAction::Cut));
+    rt.frame(0.0);
+
+    // An unrelated update while the field stays present restores its undo state after rebuild.
+    rt.update(|s, _| s.tick += 1);
+    assert!(rt.core().committed_view_stale());
+    assert!(rt.core().focused_edit_state_stale());
+    assert_eq!(history(&mut rt), None);
+    rt.frame(0.0);
+    assert!(!rt.core().committed_view_stale());
+    assert_eq!(history(&mut rt), Some((true, false)));
+
+    // Removing the focused field outside a frame must never invoke its stale `on_edit` accessor.
+    rt.update(|s, _| s.rename = None);
+    assert!(rt.core().committed_view_stale());
+    assert!(rt.core().focused_edit_state_stale());
+    assert_eq!(history(&mut rt), None);
+    for action in [
+        EditAction::Copy,
+        EditAction::Cut,
+        EditAction::SelectAll,
+        EditAction::Undo,
+        EditAction::Redo,
+    ] {
+        assert!(!rt.can_perform_edit_action(action), "{action:?} should be skipped while stale");
+        assert!(!rt.perform_edit_action(action), "{action:?} should not run while stale");
+    }
+    rt.frame(0.0);
+    assert!(!rt.core().committed_view_stale());
+    assert_eq!(history(&mut rt), None);
+
+    // Removing the focused field when a sibling field exists and receives focus reports the new
+    // field's undo history after rebuild.
+    rt.update(|s, tx| {
+        s.rename = Some(TextEdit::default());
+        s.show_other = true;
+        tx.focus("field", false);
+    });
+    rt.frame(0.0);
+    assert_eq!(history(&mut rt), Some((false, false)));
+
+    rt.update(|s, tx| {
+        s.rename = None;
+        tx.focus("other", false);
+    });
+    assert_eq!(history(&mut rt), None);
+    rt.frame(0.0);
+    let other_path = path_of(&rt, "other");
+    assert_eq!(rt.kbd.focus.path(), Some(other_path.as_str()));
+    assert_eq!(history(&mut rt), Some((true, false)));
+}
+
+#[test]
+fn stale_retained_region_skips_removed_field_on_edit() {
+    struct State {
+        region: crate::RetainedRegion,
+        rename: Option<TextEdit>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(300.0, 120.0).child(
+            s.region
+                .view("r", |s: &State, _: &mut Cx<State>| {
+                    let mut box_el = col().size(200.0, 40.0);
+                    if let Some(edit) = &s.rename {
+                        box_el = box_el.child(
+                            text_input(edit, style())
+                                .key("field")
+                                .size(120.0, 30.0)
+                                .on_edit(|s: &mut State| {
+                                    s.rename.as_mut().expect("retained field removed")
+                                }),
+                        );
+                    }
+                    box_el
+                })
+                .size(200.0, 40.0),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { region: crate::RetainedRegion::new(), rename: Some(TextEdit::new("abc")) },
+        view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+
+    rt.update_retained(|s, _| {
+        s.rename = None;
+        s.region.invalidate();
+    });
+    assert!(rt.core().focused_edit_state_stale());
+    let hist = {
+        let (core, mut app) = rt.split_mut();
+        core.focused_edit_history(&mut app)
+    };
+    assert_eq!(hist, None);
+    assert!(!rt.can_perform_edit_action(EditAction::SelectAll));
+    assert!(!rt.can_perform_edit_action(EditAction::Undo));
+
+    rt.frame(0.0);
+    assert!(!rt.core().focused_edit_state_stale());
+    let hist = {
+        let (core, mut app) = rt.split_mut();
+        core.focused_edit_history(&mut app)
+    };
+    assert_eq!(hist, None);
+}
+
+#[test]
+fn perform_edit_action_with_selection_callback_guards_subsequent_queries() {
+    struct State {
+        rename: Option<TextEdit>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(240.0, 80.0);
+        if let Some(edit) = &s.rename {
+            root = root.child(
+                text_input(edit, style())
+                    .key("field")
+                    .size(160.0, 30.0)
+                    .on_edit(|s: &mut State| {
+                        s.rename.as_mut().expect("field removed by on_input_selection")
+                    })
+                    .on_input_selection(|s: &mut State, _| {
+                        s.rename = None;
+                    }),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { rename: Some(TextEdit::new("hello")) },
+        view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+
+    assert!(rt.perform_edit_action(EditAction::SelectAll));
+    assert!(rt.state.rename.is_none());
+    assert!(rt.core().focused_edit_state_stale());
+    assert!(!rt.can_perform_edit_action(EditAction::Copy));
+    let hist = {
+        let (core, mut app) = rt.split_mut();
+        core.focused_edit_history(&mut app)
+    };
+    assert_eq!(hist, None);
+    rt.frame(0.0);
+    assert!(!rt.core().committed_view_stale());
+}

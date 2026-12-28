@@ -29,9 +29,11 @@ impl RuntimeCore {
     }
 
     /// Inspects the live focused `TextEdit` through its accessor so availability queries stay
-    /// accurate immediately after out-of-frame edits such as `selectAll:`, `cut:`, or `undo:`.
+    /// accurate immediately after pure out-of-frame edits such as `selectAll:`, `cut:`, or `undo:`.
+    /// Returns `None` without calling `on_edit` while uncommitted app-state changes leave the
+    /// committed view out of date.
     fn focused_edit_flags(&self, app: &mut dyn AppDriver) -> Option<(bool, bool, bool)> {
-        if self.focused_input_disabled() {
+        if self.focused_edit_state_stale() || self.focused_input_disabled() {
             return None;
         }
         let access = self.focused_input()?.access.clone()?;
@@ -42,9 +44,13 @@ impl RuntimeCore {
     }
 
     /// Inspects `(can_undo, can_redo)` on the live focused editable `TextEdit`.
-    /// Returns `None` when no editable non-secure field is focused.
+    /// Returns `None` when no editable field is focused or while uncommitted app-state changes
+    /// leave the committed view out of date (avoiding calling a removed field's `on_edit`).
     #[doc(hidden)] pub fn focused_edit_history(&self, app: &mut dyn AppDriver) -> Option<(bool, bool)> {
-        if self.focused_input_disabled() || self.focused_input_read_only() {
+        if self.focused_edit_state_stale()
+            || self.focused_input_disabled()
+            || self.focused_input_read_only()
+        {
             return None;
         }
         let access = self.focused_input()?.access.clone()?;
@@ -98,12 +104,16 @@ impl RuntimeCore {
                     if !self.can_perform_edit_action_impl(app, EditAction::Copy) {
                         return false;
                     }
+                    let has_copy_hook = self.focused_input().is_some_and(|i| i.copy.is_some());
                     let mut tx = self.transaction(app);
                     let ok = self.copy_or_cut_focused(app, false, &mut tx);
                     self.latch_focus(&mut tx);
                     self.latch_requests(app, &mut tx);
                     if ok {
                         self.commit.dirty = true;
+                        if has_copy_hook {
+                            self.commit.note_state_mutated();
+                        }
                     }
                     ok
                 } else if let Some((text, html)) = self.copy_content(app) {
@@ -119,12 +129,18 @@ impl RuntimeCore {
                 if !self.can_perform_edit_action_impl(app, EditAction::Cut) {
                     return false;
                 }
+                let may_run_cb = self.focused_input().is_some_and(|i| {
+                    i.copy.is_some() || i.change.is_some() || i.selection_change.is_some()
+                });
                 let mut tx = self.transaction(app);
                 let ok = self.copy_or_cut_focused(app, true, &mut tx);
                 self.latch_focus(&mut tx);
                 self.latch_requests(app, &mut tx);
                 if ok {
                     self.commit.dirty = true;
+                    if may_run_cb {
+                        self.commit.note_state_mutated();
+                    }
                 }
                 ok
             }
@@ -148,6 +164,9 @@ impl RuntimeCore {
                         key: Key::Command('a'),
                         mods: Mods { cmd: true, ..Mods::default() },
                     };
+                    let may_run_cb = self.focused_input().is_some_and(|i| {
+                        i.change.is_some() || i.selection_change.is_some()
+                    });
                     let layout = self.focused_layout();
                     let ro = self.focused_input_read_only();
                     let mut tx = self.transaction(app);
@@ -170,6 +189,9 @@ impl RuntimeCore {
                     self.latch_requests(app, &mut tx);
                     if ok {
                         self.commit.dirty = true;
+                        if may_run_cb {
+                            self.commit.note_state_mutated();
+                        }
                     }
                     ok
                 } else {
@@ -184,6 +206,9 @@ impl RuntimeCore {
                 if !self.can_perform_edit_action_impl(app, action) {
                     return false;
                 }
+                let may_run_cb = self.focused_input().is_some_and(|i| {
+                    i.change.is_some() || i.selection_change.is_some()
+                });
                 let mut tx = self.transaction(app);
                 let mut changed = false;
                 let cause = if action == EditAction::Undo { crate::InputCause::Undo } else { crate::InputCause::Redo };
@@ -208,6 +233,9 @@ impl RuntimeCore {
                 self.latch_requests(app, &mut tx);
                 if changed {
                     self.commit.dirty = true;
+                    if may_run_cb {
+                        self.commit.note_state_mutated();
+                    }
                 }
                 changed
             }

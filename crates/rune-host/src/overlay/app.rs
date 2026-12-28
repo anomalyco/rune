@@ -565,7 +565,9 @@ macro_rules! impl_overlay_app {
                         format!("no scene {name:?}; scenes: {}", SceneList(self.scenes))
                     })?;
                 f(&mut self.rt.state);
-                self.rt.core_mut().commit.dirty = true;
+                let core = self.rt.core_mut();
+                core.commit.dirty = true;
+                core.commit.note_state_mutated();
                 Ok(())
             }
 

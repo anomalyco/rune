@@ -63,6 +63,39 @@ pub fn set_view_standard_undo_state(
     }
 }
 
+/// Updates only the `window_override` for `view_addr`, preserving the last synced `text_history`
+/// while the committed view is out of date and awaiting rebuild.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[doc(hidden)]
+pub fn set_view_standard_undo_window_override(
+    view_addr: usize,
+    window_override: Option<&StandardUndoState>,
+) {
+    let mut guard = VIEW_UNDO_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(addr, _)| *addr == view_addr);
+    if let Some(i) = pos {
+        if guard[i].1.text_history.is_none() && window_override.is_none() {
+            let removed = guard.swap_remove(i);
+            drop(guard);
+            drop(removed);
+            return;
+        }
+        if guard[i].1.window_override.as_ref() != window_override {
+            let prev = std::mem::replace(&mut guard[i].1.window_override, window_override.cloned());
+            drop(guard);
+            drop(prev);
+        }
+    } else if let Some(state) = window_override {
+        guard.push((
+            view_addr,
+            ViewUndoEntry {
+                text_history: None,
+                window_override: Some(state.clone()),
+            },
+        ));
+    }
+}
+
 /// Pure precedence resolver for a standard `Undo` (`!is_redo`) or `Redo` (`is_redo`) menu item:
 /// focused editable text field > per-window `Tx` override > `AppHandle` fallback > default
 /// (enabled with `default_title`).
@@ -164,5 +197,46 @@ mod tests {
             resolve_standard_undo(true, Some((false, false)), Some(&win), Some(&app), "Redo"),
             (false, "Redo".into()),
         );
+    }
+
+    #[test]
+    fn window_override_update_preserves_text_history_until_resync() {
+        let addr = 0x1314_6001usize;
+        let win1 = StandardUndoState::new(
+            StandardUndoItem::enabled_with_title("Undo Move"),
+            StandardUndoItem::disabled(),
+        );
+        let win2 = StandardUndoState::new(
+            StandardUndoItem::enabled_with_title("Undo Close"),
+            StandardUndoItem::enabled_with_title("Redo Close"),
+        );
+
+        set_view_standard_undo_state(addr, Some((true, false)), Some(&win1));
+        assert_eq!(resolve_for_view(addr, false, "Undo"), (true, "Undo".into()));
+        assert_eq!(resolve_for_view(addr, true, "Redo"), (false, "Redo".into()));
+
+        // While the view is stale, updating the window override must not drop text_history.
+        set_view_standard_undo_window_override(addr, Some(&win2));
+        assert_eq!(resolve_for_view(addr, false, "Undo"), (true, "Undo".into()));
+        assert_eq!(resolve_for_view(addr, true, "Redo"), (false, "Redo".into()));
+
+        // Once the rebuilt view confirms the field is gone, the updated window override shows.
+        set_view_standard_undo_state(addr, None, Some(&win2));
+        assert_eq!(resolve_for_view(addr, false, "Undo"), (true, "Undo Close".into()));
+        assert_eq!(resolve_for_view(addr, true, "Redo"), (true, "Redo Close".into()));
+
+        // Clearing the window override when no text_history remains drops the entry.
+        set_view_standard_undo_window_override(addr, None);
+        let still_present = VIEW_UNDO_STATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(a, _)| *a == addr);
+        assert!(!still_present);
+
+        // Setting a window override on an absent entry creates it cleanly; clean up afterward.
+        set_view_standard_undo_window_override(addr, Some(&win1));
+        assert_eq!(resolve_for_view(addr, false, "Undo"), (true, "Undo Move".into()));
+        set_view_standard_undo_state(addr, None, None);
     }
 }

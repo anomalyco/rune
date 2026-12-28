@@ -309,7 +309,7 @@ impl RuntimeCore {
         if !crate::compose::offscreen_refusal_keys_suppressed() {
             for ev in keys { self.key(ev); }
         }
-        self.latch_keymap(tx); if tx.cold().is_some_and(|c| !c.scoped_pointers.is_empty()) && self.run_scoped_pointers(app, tx).0 { self.commit.dirty = true; }
+        self.latch_keymap(tx); if tx.cold().is_some_and(|c| !c.scoped_pointers.is_empty()) && self.run_scoped_pointers(app, tx).0 { self.commit.dirty = true; self.commit.note_state_mutated(); }
         self.latch_playground(app, tx);
         for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
         for token in tx.take_cold(|cold| &mut cold.retained_invalidations) {

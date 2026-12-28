@@ -416,6 +416,7 @@ fn sync_swap_enter_core(core: &mut RuntimeCore, seen_revision: &mut u64, host_re
     if sync_revision && *seen_revision != host_revision {
         *seen_revision = host_revision;
         core.commit.dirty = true;
+        core.commit.note_state_mutated();
     }
 }
 
@@ -424,6 +425,7 @@ fn sync_swap_drop_core(core: &mut RuntimeCore, seen_revision: &mut u64, host_rev
     *host_revision = host_revision.wrapping_add(1);
     *seen_revision = *host_revision;
     core.commit.dirty = true;
+    core.commit.note_state_mutated();
 }
 
 #[cold]
