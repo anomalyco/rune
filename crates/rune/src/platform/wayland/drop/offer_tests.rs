@@ -5,7 +5,8 @@ use std::borrow::Cow;
 
 use super::machine::{
     self, DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, DropInterest, Effect,
-    Event, OFFER_READ_IDLE_TIMEOUT, OfferSet, ReadOutcome, ReadPhase, SelectedAction, State,
+    Event, MAX_URI_LIST_BYTES, OFFER_PREVIEW_IDLE_TIMEOUT, OFFER_READ_IDLE_TIMEOUT, OfferSet,
+    ReadOutcome, ReadPhase, SelectedAction, State,
     URI_LIST_MIME, WindowMap, route_enter,
 };
 use crate::drag_out::{DragOperation, DragOperations};
@@ -230,5 +231,196 @@ fn rejected_offer_cancel_and_ask_finish_follow_protocol() {
             Effect::DestroyOffer(21),
             Effect::Flush,
         ]
+    );
+}
+#[test]
+fn hover_uri_list_preview_is_bounded_non_committing_and_cancelled_on_leave_or_drop() {
+    assert!(ReadPhase::OfferPreview.is_idle());
+    assert_eq!(ReadPhase::OfferPreview.timeout(), OFFER_PREVIEW_IDLE_TIMEOUT);
+
+    let mut windows = WindowMap::default();
+    let tok = windows.register_with_interest(
+        4,
+        DropInterest { files: false, text: false, mimes: true },
+    );
+    let mut seq = Seq::default();
+    let mut state = State::Idle;
+    let ev = route_enter(
+        1,
+        4,
+        (10.0, 10.0),
+        windows.entry_info(4),
+        false,
+        Some(make_offer(30, &[URI_LIST_MIME, "image/png"], SelectedAction::Copy)),
+    );
+    let enter = step_vec(&mut seq, &mut state, ev);
+    assert!(!enter.iter().any(|e| matches!(e, Effect::StartRead { .. })));
+
+    // Non-uri-list MIME is refused during hover without starting a read.
+    let bad = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadOffer { surface: 4, token: tok, read_id: 1, mime: "image/png".into(), max_bytes: 64 },
+    );
+    assert_eq!(
+        bad,
+        vec![Effect::EnqueueStep {
+            surface: 4,
+            token: tok,
+            step: FileStep::DropReadResult { read_id: 1, result: Err(DropReadError::Unavailable) },
+        }]
+    );
+
+    // text/uri-list preview clamps max_bytes and never emits AcceptOffer/SetActions/Finish/Destroy.
+    let start = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadOffer {
+            surface: 4,
+            token: tok,
+            read_id: 2,
+            mime: URI_LIST_MIME.into(),
+            max_bytes: usize::MAX,
+        },
+    );
+    let att = start.iter().find_map(|e| match e {
+        Effect::StartRead {
+            offer: 30,
+            mime,
+            max_bytes,
+            attempt,
+            phase: ReadPhase::OfferPreview,
+        } if mime == URI_LIST_MIME && *max_bytes == MAX_URI_LIST_BYTES => Some(*attempt),
+        _ => None,
+    }).expect("OfferPreview StartRead");
+    assert!(!start.iter().any(|e| matches!(
+        e,
+        Effect::AcceptOffer { .. } | Effect::SetActions { .. } | Effect::FinishOffer(_) | Effect::DestroyOffer(_)
+    )));
+
+    // Completion keeps the offer in Hovering; stationary SetFeedback updates actions.
+    let done = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadComplete { attempt: att, outcome: ReadOutcome::Bytes(b"sftp://h/a\r\n".to_vec()) },
+    );
+    assert_eq!(
+        done,
+        vec![Effect::EnqueueStep {
+            surface: 4,
+            token: tok,
+            step: FileStep::DropReadResult { read_id: 2, result: Ok(b"sftp://h/a\r\n".to_vec()) },
+        }]
+    );
+    assert!(matches!(state, State::Hovering { .. }));
+    let fb = step_vec(
+        &mut seq,
+        &mut state,
+        Event::SetFeedback {
+            surface: 4,
+            token: tok,
+            accepted: true,
+            actions: DND_ACTION_MOVE,
+            preferred: DND_ACTION_MOVE,
+            position_gen: 1,
+        },
+    );
+    assert_eq!(
+        fb,
+        vec![
+            Effect::SetActions { offer: 30, actions: DND_ACTION_MOVE, preferred: DND_ACTION_MOVE },
+            Effect::Flush,
+        ]
+    );
+
+    // In-flight preview is cancelled on Leave.
+    let s2 = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadOffer { surface: 4, token: tok, read_id: 3, mime: URI_LIST_MIME.into(), max_bytes: 128 },
+    );
+    let att2 = s2.iter().find_map(|e| match e {
+        Effect::StartRead { attempt, .. } => Some(*attempt),
+        _ => None,
+    }).expect("second preview");
+    let leave = step_vec(&mut seq, &mut state, Event::Leave);
+    assert!(leave.contains(&Effect::CancelRead(att2)));
+    assert!(leave.contains(&Effect::EnqueueStep {
+        surface: 4,
+        token: tok,
+        step: FileStep::DropReadResult { read_id: 3, result: Err(DropReadError::Cancelled) },
+    }));
+
+    // In-flight preview is cancelled on Drop and transitions cleanly to OpenOffer.
+    let ev2 = route_enter(
+        2,
+        4,
+        (10.0, 10.0),
+        windows.entry_info(4),
+        false,
+        Some(make_offer(31, &[URI_LIST_MIME], SelectedAction::Copy)),
+    );
+    let _ = step_vec(&mut seq, &mut state, ev2);
+    let s3 = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadOffer { surface: 4, token: tok, read_id: 4, mime: URI_LIST_MIME.into(), max_bytes: 128 },
+    );
+    let att3 = s3.iter().find_map(|e| match e {
+        Effect::StartRead { attempt, .. } => Some(*attempt),
+        _ => None,
+    }).expect("third preview");
+    let drop_fx = step_vec(&mut seq, &mut state, Event::Drop);
+    assert!(drop_fx.contains(&Effect::CancelRead(att3)));
+    assert!(matches!(state, State::OpenOffer(_)));
+
+    // Non-local fallback from Fetching serves cached bytes without a second pipe read.
+    let tok_both = windows.register_with_interest(
+        5,
+        DropInterest { files: true, text: false, mimes: true },
+    );
+    let ev3 = route_enter(
+        3,
+        5,
+        (0.0, 0.0),
+        windows.entry_info(5),
+        false,
+        Some(make_offer(32, &[URI_LIST_MIME], SelectedAction::Copy)),
+    );
+    let enter3 = step_vec(&mut seq, &mut state, ev3);
+    let fetch_att = enter3.iter().find_map(|e| match e {
+        Effect::StartRead { attempt, phase: ReadPhase::Enter, .. } => Some(*attempt),
+        _ => None,
+    }).expect("enter fetch");
+    let _ = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadComplete { attempt: fetch_att, outcome: ReadOutcome::Bytes(b"smb://srv/a\r\n".to_vec()) },
+    );
+    let too_small = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadOffer { surface: 5, token: tok_both, read_id: 5, mime: URI_LIST_MIME.into(), max_bytes: 4 },
+    );
+    assert_eq!(
+        too_small,
+        vec![Effect::EnqueueStep {
+            surface: 5,
+            token: tok_both,
+            step: FileStep::DropReadResult { read_id: 5, result: Err(DropReadError::TooLarge) },
+        }]
+    );
+    let cached = step_vec(
+        &mut seq,
+        &mut state,
+        Event::ReadOffer { surface: 5, token: tok_both, read_id: 6, mime: URI_LIST_MIME.into(), max_bytes: 64 },
+    );
+    assert_eq!(
+        cached,
+        vec![Effect::EnqueueStep {
+            surface: 5,
+            token: tok_both,
+            step: FileStep::DropReadResult { read_id: 6, result: Ok(b"smb://srv/a\r\n".to_vec()) },
+        }]
     );
 }

@@ -10,7 +10,7 @@ use super::text::{TextMime, decode_drop_text};
 #[doc(hidden)] pub use super::text::MAX_TEXT_DROP_BYTES;
 #[doc(hidden)] pub use super::types::{
     DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, DropInterest, HoverPayload,
-    MAX_URI_LIST_BYTES, OFFER_READ_IDLE_TIMEOUT, OfferId, OfferInfo, OfferSet, OpenOffer, ReadKind, ReadPhase, SelectedAction,
+    MAX_URI_LIST_BYTES, OFFER_PREVIEW_IDLE_TIMEOUT, OFFER_READ_IDLE_TIMEOUT, OfferId, OfferInfo, OfferSet, OpenOffer, ReadKind, ReadPhase, SelectedAction,
     SurfaceId, URI_LIST_MIME, WindowMap, WindowToken, drag_operations_from_wayland_mask,
     wayland_actions_from_feedback, wayland_bit_from_operation,
 };
@@ -18,7 +18,7 @@ use super::types::{can_deliver_drop, effective_allowed, normalize_feedback};
 
 mod offer;
 #[doc(hidden)] pub use offer::route_enter;
-use offer::{finish_or_destroy, reject_offer};
+use offer::{destroy_dropping, finish_or_destroy, reject_offer};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use super::types::{
     DROP_READ_TIMEOUT, ENTER_READ_TIMEOUT, MAX_PENDING_OFFERS, PROMISED_DROP_READ_TIMEOUT,
@@ -50,6 +50,8 @@ use crate::window::FileStep;
     #[doc(hidden)] pub position_gen: u64,
     /// Advertised MIME types retained when the target surface mounts `El::on_drop_offer`.
     #[doc(hidden)] pub offer_mimes: Vec<String>,
+    #[doc(hidden)] pub preview_read: Option<(u64, Attempt)>,
+    #[doc(hidden)] pub cached_uri_list: Option<Vec<u8>>,
 }
 
 /// Active drag-and-drop mode on one `wl_data_device`.
@@ -192,14 +194,6 @@ fn start_text_read(offer: OfferId, mime: String, attempt: Attempt) -> Effect {
     Effect::StartRead { offer, mime: Cow::Owned(mime), max_bytes: MAX_TEXT_DROP_BYTES, attempt, phase: ReadPhase::Drop }
 }
 
-fn destroy_dropping(surface: SurfaceId, token: WindowToken, offer: OfferId, emit_leave: bool) -> Effects<Effect> {
-    let mut effects = Effects::none();
-    if emit_leave { effects.push(Effect::EnqueueStep { surface, token, step: FileStep::Leave }); }
-    effects.push(Effect::DestroyOffer(offer));
-    effects.push(Effect::Flush);
-    effects
-}
-
 fn begin_promised_drop(seq: &mut Seq, state: &mut State, active: Box<ActiveOffer>, fallback_text: Option<Box<TextMime>>) -> Effects<Effect> {
     let (offer, attempt) = (active.offer, seq.next());
     *state = State::Dropping { active, attempt, fallback_available: false, kind: ReadKind::UriList { fallback_text, hover_emitted: true } };
@@ -241,7 +235,8 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
             effects.push(Effect::DestroyOffer(active.offer));
             effects.push(Effect::Flush);
         }
-        State::Hovering { active, .. } | State::AwaitingPromisedFeedback { active, .. } => {
+        State::Hovering { mut active, .. } | State::AwaitingPromisedFeedback { mut active, .. } => {
+            offer::cancel_hover_preview(effects, &mut active, emit_leave);
             if emit_leave {
                 effects.push(Effect::EnqueueStep { surface: active.surface, token: active.token, step: FileStep::Leave });
             }
@@ -288,6 +283,8 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 pos: (x, y),
                 position_gen: 1,
                 offer_mimes: if has_offer_mimes { info.mimes } else { Vec::new() },
+                preview_read: None,
+                cached_uri_list: None,
             });
             if info.has_uri_list {
                 effects.push(Effect::AcceptOffer { offer: info.id, serial, mime: Some(Cow::Borrowed(URI_LIST_MIME)) });
@@ -379,9 +376,9 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 *state = State::Foreign { offer, dropped: true };
                 Effects::none()
             }
-            State::Hovering { active, payload } => {
+            State::Hovering { mut active, payload } => {
                 if !active.sent_accepted || !can_deliver_drop(active.version, active.selected_action, active.sent_actions) {
-                    return destroy_dropping(active.surface, active.token, active.offer, true);
+                    return offer::destroy_hovering(&mut active);
                 }
                 match payload {
                     HoverPayload::Files(paths) => {
@@ -606,7 +603,7 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                         })
                     }
                     (Some(_), _) if !active.offer_mimes.is_empty() => {
-                        offer::fallback_hover_mime_offer(state, active)
+                        offer::fallback_hover_mime_offer(state, active, outcome)
                     }
                     (Some(_), Some(text_mime)) => {
                         active.sent_accepted = true;
@@ -726,6 +723,11 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                     }
                 }
             }
+            State::Hovering { mut active, payload } if active.preview_read.is_some_and(|(_, a)| a == attempt) => {
+                let effects = offer::complete_hover_preview_read(&mut active, outcome);
+                *state = State::Hovering { active, payload };
+                effects
+            }
             State::OpenOffer(mut open) => {
                 let effects = offer::complete_open_offer_read(&mut open, attempt, outcome);
                 *state = State::OpenOffer(open);
@@ -741,10 +743,11 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
                 *state = State::Rejected { offer: active.offer };
                 effects
             }
-            State::Deferred { active, .. } | State::Hovering { active, .. }
+            State::Deferred { mut active, .. } | State::Hovering { mut active, .. }
                 if active.surface == surface && active.token == token =>
             {
                 let mut effects = Effects::none();
+                offer::cancel_hover_preview(&mut effects, &mut active, false);
                 reject_offer(&mut effects, active.offer, active.serial, active.version);
                 *state = State::Rejected { offer: active.offer };
                 effects

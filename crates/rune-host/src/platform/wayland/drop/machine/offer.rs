@@ -6,14 +6,79 @@ use std::borrow::Cow;
 use rune_transfer::drag_out::{DragOperation, DragOperations};
 
 use super::super::types::{
-    DND_ACTION_COPY, DND_ACTION_NONE, DropInterest, HoverPayload, OfferId, OfferInfo, OpenOffer,
-    ReadPhase, SelectedAction, SurfaceId, WindowToken, effective_allowed, is_ask_drop,
-    should_auto_finish, wayland_bit_from_operation,
+    DND_ACTION_COPY, DND_ACTION_NONE, DropInterest, HoverPayload, MAX_URI_LIST_BYTES, OfferId,
+    OfferInfo, OpenOffer, ReadPhase, SelectedAction, SurfaceId, URI_LIST_MIME, WindowToken,
+    effective_allowed, is_ask_drop, should_auto_finish, wayland_bit_from_operation,
 };
 use super::{ActiveOffer, Effect, Event, ReadOutcome, State};
 use crate::el::DropReadError;
 use crate::machine::{Effects, Seq};
 use crate::window::FileStep;
+
+pub(super) fn destroy_dropping(
+    surface: SurfaceId,
+    token: WindowToken,
+    offer: OfferId,
+    emit_leave: bool,
+) -> Effects<Effect> {
+    let mut effects = Effects::none();
+    if emit_leave {
+        effects.push(Effect::EnqueueStep { surface, token, step: FileStep::Leave });
+    }
+    effects.push(Effect::DestroyOffer(offer));
+    effects.push(Effect::Flush);
+    effects
+}
+
+pub(super) fn cancel_hover_preview(
+    effects: &mut Effects<Effect>,
+    active: &mut ActiveOffer,
+    emit_cancel: bool,
+) {
+    if let Some((read_id, attempt)) = active.preview_read.take() {
+        effects.push(Effect::CancelRead(attempt));
+        if emit_cancel {
+            effects.push(Effect::EnqueueStep {
+                surface: active.surface,
+                token: active.token,
+                step: FileStep::DropReadResult {
+                    read_id,
+                    result: Err(DropReadError::Cancelled),
+                },
+            });
+        }
+    }
+}
+
+pub(super) fn destroy_hovering(active: &mut ActiveOffer) -> Effects<Effect> {
+    let mut effects = Effects::none();
+    cancel_hover_preview(&mut effects, active, true);
+    effects.push(Effect::EnqueueStep {
+        surface: active.surface,
+        token: active.token,
+        step: FileStep::Leave,
+    });
+    effects.push(Effect::DestroyOffer(active.offer));
+    effects.push(Effect::Flush);
+    effects
+}
+
+pub(super) fn complete_hover_preview_read(
+    active: &mut ActiveOffer,
+    outcome: ReadOutcome,
+) -> Effects<Effect> {
+    let Some((read_id, _)) = active.preview_read.take() else {
+        return Effects::none();
+    };
+    Effects::one(Effect::EnqueueStep {
+        surface: active.surface,
+        token: active.token,
+        step: FileStep::DropReadResult {
+            read_id,
+            result: DropReadError::from_pipe_outcome(Some(outcome)),
+        },
+    })
+}
 
 pub(super) fn reject_offer(effects: &mut Effects<Effect>, offer: OfferId, serial: u32, version: u32) {
     effects.push(Effect::AcceptOffer { offer, serial, mime: None });
@@ -133,7 +198,13 @@ pub(super) fn enter_mime_offer(
 pub(super) fn fallback_hover_mime_offer(
     state: &mut State,
     mut active: Box<ActiveOffer>,
+    outcome: ReadOutcome,
 ) -> Effects<Effect> {
+    if let ReadOutcome::Bytes(bytes) = outcome
+        && !bytes.is_empty()
+    {
+        active.cached_uri_list = Some(bytes);
+    }
     active.sent_accepted = true;
     let mimes = std::mem::take(&mut active.offer_mimes);
     let first = mimes.first().cloned().unwrap_or_default();
@@ -160,9 +231,11 @@ pub(super) fn fallback_hover_mime_offer(
 
 pub(super) fn deliver_mime_offer_drop(
     state: &mut State,
-    active: ActiveOffer,
+    mut active: ActiveOffer,
     mimes: Vec<String>,
 ) -> Effects<Effect> {
+    let mut effects = Effects::none();
+    cancel_hover_preview(&mut effects, &mut active, true);
     let ActiveOffer {
         offer,
         version,
@@ -173,7 +246,7 @@ pub(super) fn deliver_mime_offer_drop(
         pos,
         ..
     } = active;
-    let effects = Effects::one(Effect::EnqueueStep {
+    effects.push(Effect::EnqueueStep {
         surface,
         token,
         step: FileStep::DropOfferWith {
@@ -228,51 +301,96 @@ pub(super) fn read_open_offer(
     mime: String,
     max_bytes: usize,
 ) -> Effects<Effect> {
-    let State::OpenOffer(open) = state else {
-        return Effects::one(Effect::EnqueueStep {
+    let unavailable = || {
+        Effects::one(Effect::EnqueueStep {
             surface,
             token,
             step: FileStep::DropReadResult { read_id, result: Err(DropReadError::Unavailable) },
-        });
+        })
     };
-    if open.surface != surface || open.token != token {
-        return Effects::one(Effect::EnqueueStep {
-            surface,
-            token,
-            step: FileStep::DropReadResult { read_id, result: Err(DropReadError::Unavailable) },
-        });
+    match state {
+        State::OpenOffer(open) if open.surface == surface && open.token == token => {
+            let mut effects = Effects::none();
+            if let Some((old_id, old_attempt)) = open.active_read.take() {
+                effects.push(Effect::CancelRead(old_attempt));
+                effects.push(Effect::EnqueueStep {
+                    surface,
+                    token,
+                    step: FileStep::DropReadResult {
+                        read_id: old_id,
+                        result: Err(DropReadError::Cancelled),
+                    },
+                });
+            }
+            if mime.is_empty() || !open.mimes.iter().any(|m| m == &mime) {
+                effects.push(Effect::EnqueueStep {
+                    surface,
+                    token,
+                    step: FileStep::DropReadResult {
+                        read_id,
+                        result: Err(DropReadError::Unavailable),
+                    },
+                });
+                return effects;
+            }
+            let attempt = seq.next();
+            open.active_read = Some((read_id, attempt));
+            effects.push(Effect::StartRead {
+                offer: open.offer,
+                mime: Cow::Owned(mime),
+                max_bytes,
+                attempt,
+                phase: ReadPhase::Offer,
+            });
+            effects.push(Effect::Flush);
+            effects
+        }
+        State::Hovering { active, payload: HoverPayload::Offer(mimes) }
+            if active.surface == surface && active.token == token =>
+        {
+            let mut effects = Effects::none();
+            cancel_hover_preview(&mut effects, active, true);
+            // During hover, only bounded `text/uri-list` previews are permitted; never accept,
+            // change actions on, or finish the offer.
+            if mime != URI_LIST_MIME || !mimes.iter().any(|m| m == URI_LIST_MIME) {
+                effects.push(Effect::EnqueueStep {
+                    surface,
+                    token,
+                    step: FileStep::DropReadResult {
+                        read_id,
+                        result: Err(DropReadError::Unavailable),
+                    },
+                });
+                return effects;
+            }
+            let max_bytes = max_bytes.min(MAX_URI_LIST_BYTES);
+            if let Some(cached) = active.cached_uri_list.as_ref() {
+                let result = if cached.len() <= max_bytes {
+                    Ok(cached.clone())
+                } else {
+                    Err(DropReadError::TooLarge)
+                };
+                effects.push(Effect::EnqueueStep {
+                    surface,
+                    token,
+                    step: FileStep::DropReadResult { read_id, result },
+                });
+                return effects;
+            }
+            let attempt = seq.next();
+            active.preview_read = Some((read_id, attempt));
+            effects.push(Effect::StartRead {
+                offer: active.offer,
+                mime: Cow::Borrowed(URI_LIST_MIME),
+                max_bytes,
+                attempt,
+                phase: ReadPhase::OfferPreview,
+            });
+            effects.push(Effect::Flush);
+            effects
+        }
+        _ => unavailable(),
     }
-    let mut effects = Effects::none();
-    if let Some((old_id, old_attempt)) = open.active_read.take() {
-        effects.push(Effect::CancelRead(old_attempt));
-        effects.push(Effect::EnqueueStep {
-            surface,
-            token,
-            step: FileStep::DropReadResult {
-                read_id: old_id,
-                result: Err(DropReadError::Cancelled),
-            },
-        });
-    }
-    if mime.is_empty() || !open.mimes.iter().any(|m| m == &mime) {
-        effects.push(Effect::EnqueueStep {
-            surface,
-            token,
-            step: FileStep::DropReadResult { read_id, result: Err(DropReadError::Unavailable) },
-        });
-        return effects;
-    }
-    let attempt = seq.next();
-    open.active_read = Some((read_id, attempt));
-    effects.push(Effect::StartRead {
-        offer: open.offer,
-        mime: Cow::Owned(mime),
-        max_bytes,
-        attempt,
-        phase: ReadPhase::Offer,
-    });
-    effects.push(Effect::Flush);
-    effects
 }
 
 pub(super) fn cancel_open_offer_read(
@@ -280,21 +398,32 @@ pub(super) fn cancel_open_offer_read(
     surface: SurfaceId,
     token: WindowToken,
 ) -> Effects<Effect> {
-    let State::OpenOffer(open) = state else { return Effects::none() };
-    if open.surface != surface || open.token != token {
-        return Effects::none();
+    match state {
+        State::OpenOffer(open) if open.surface == surface && open.token == token => {
+            let Some((read_id, attempt)) = open.active_read.take() else {
+                return Effects::none();
+            };
+            Effects::two(
+                Effect::CancelRead(attempt),
+                Effect::EnqueueStep {
+                    surface,
+                    token,
+                    step: FileStep::DropReadResult {
+                        read_id,
+                        result: Err(DropReadError::Cancelled),
+                    },
+                },
+            )
+        }
+        State::Hovering { active, payload: HoverPayload::Offer(_) }
+            if active.surface == surface && active.token == token =>
+        {
+            let mut effects = Effects::none();
+            cancel_hover_preview(&mut effects, active, true);
+            effects
+        }
+        _ => Effects::none(),
     }
-    let Some((read_id, attempt)) = open.active_read.take() else {
-        return Effects::none();
-    };
-    Effects::two(
-        Effect::CancelRead(attempt),
-        Effect::EnqueueStep {
-            surface,
-            token,
-            step: FileStep::DropReadResult { read_id, result: Err(DropReadError::Cancelled) },
-        },
-    )
 }
 
 pub(super) fn complete_open_offer_read(

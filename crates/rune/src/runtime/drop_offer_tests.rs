@@ -229,3 +229,208 @@ fn sibling_text_target_receives_fallback_and_file_step_dispatch_routes_offers() 
     assert_eq!(rt.state.texts, vec!["notes".to_owned()]);
     assert_eq!(rt.core_mut().take_drop_finishes(), vec![(req.drag_id, Some(DragOperation::Copy))]);
 }
+#[derive(Default)]
+struct PreviewApp {
+    preview_cap: usize,
+    hover_events: Vec<bool>,
+    move_ops: Vec<Option<DragOperation>>,
+    dropped_op: Option<Option<DragOperation>>,
+    dropped_id: Option<FileDragId>,
+    read_results: Vec<(String, Result<Vec<u8>, DropReadError>)>,
+    read_cap: usize,
+}
+
+fn preview_view(s: &PreviewApp, _: &mut Cx<PreviewApp>) -> El {
+    let cap = s.preview_cap;
+    let opt_in = el()
+        .key("preview-pane")
+        .size(100.0, 100.0)
+        .preview_drop_uris(cap)
+        .on_drop_hover(|s: &mut PreviewApp, over, _| s.hover_events.push(over))
+        .on_drop_move(|s: &mut PreviewApp, _, tx| s.move_ops.push(tx.drop_operation()))
+        .drop_feedback(|_: &PreviewApp, info| {
+            let Some(raw) = info.uri_list() else {
+                // Provisional feedback while preview is pending/unavailable/oversized/timed out.
+                return DropFeedback::copy();
+            };
+            assert!(!raw.is_empty());
+            let uris: Vec<&str> = info.uris().collect();
+            if uris.iter().any(|u| *u == "file:///parent%20dir") {
+                // Dragging a folder onto its own descendant: reject.
+                DropFeedback::none()
+            } else if uris.iter().any(|u| u.starts_with("sftp://") || u.starts_with("smb://")) {
+                DropFeedback::copy()
+            } else {
+                DropFeedback::move_files()
+            }
+        })
+        .on_drop_offer(|s: &mut PreviewApp, offer, tx| {
+            let id = offer.id();
+            s.dropped_id = Some(id);
+            s.dropped_op = Some(offer.operation());
+            let read_cap = if s.read_cap == 0 { 256 } else { s.read_cap };
+            tx.read_drop_format(id, "text/uri-list", read_cap, move |s: &mut PreviewApp, res, tx| {
+                s.read_results.push(("text/uri-list".to_owned(), res));
+                tx.read_drop_format(id, "text/plain", 64, move |s: &mut PreviewApp, res2, tx| {
+                    s.read_results.push(("text/plain".to_owned(), res2));
+                    tx.finish_drop(id, Some(DragOperation::Move));
+                });
+            });
+        });
+    let plain = el()
+        .key("plain-pane")
+        .size(100.0, 100.0)
+        .drop_feedback(|_: &PreviewApp, info| {
+            assert!(info.uri_list().is_none(), "non-opt-in target must not receive preview bytes");
+            DropFeedback::copy()
+        })
+        .on_drop_offer(|_: &mut PreviewApp, _, _| {});
+    row().size(200.0, 100.0).child(opt_in).child(plain)
+}
+
+#[test]
+fn uri_preview_is_opt_in_refreshes_stationary_feedback_and_preserves_single_shot_copy() {
+    let mut rt = Runtime::new(
+        PreviewApp { preview_cap: 256, ..Default::default() },
+        preview_view,
+        (200.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    let allowed = DragOperations::COPY | DragOperations::MOVE;
+    let mimes = vec!["text/uri-list".to_owned(), "text/plain".to_owned()];
+
+    // Non-opt-in sibling reads nothing on hover.
+    rt.drag_offer_with(mimes.clone(), Some((150.0, 20.0)), Mods::default(), allowed);
+    rt.frame(0.0);
+    assert!(rt.take_drop_read_requests().is_empty());
+
+    // Non-uri-list offer on the opt-in target reads nothing on hover.
+    rt.drag_offer_with(vec!["image/png".to_owned()], Some((20.0, 20.0)), Mods::default(), allowed);
+    rt.frame(0.0);
+    assert!(rt.take_drop_read_requests().is_empty());
+    rt.drag_files_leave();
+    rt.frame(0.0);
+    rt.state.hover_events.clear();
+    rt.state.move_ops.clear();
+
+    // Opt-in target hovering a text/uri-list offer returns provisional Copy and queues one read.
+    rt.drag_offer_with(mimes.clone(), Some((20.0, 20.0)), Mods::default(), allowed);
+    rt.frame(0.0);
+    assert_eq!(rt.drop_feedback().and_then(DropFeedback::operation), Some(DragOperation::Copy));
+    assert_eq!(rt.state.hover_events, vec![true]);
+    let req = rt.take_drop_read_requests().pop().expect("uri-list preview request");
+    assert_eq!(req.mime, "text/uri-list");
+    assert_eq!(req.max_bytes, 256);
+    assert!(rt.core_mut().take_drop_finishes().is_empty());
+
+    // Moving within the same target does not queue a duplicate read while pending.
+    rt.drag_files_to(Some((25.0, 20.0)));
+    rt.frame(0.0);
+    assert!(rt.take_drop_read_requests().is_empty());
+
+    // Preview arrives while pointer is stationary -> refreshes feedback to Move and notifies
+    // on_drop_move without re-firing on_drop_hover.
+    let payload = b"# comment\r\n\r\nfile:///same-vol/a%20b.txt\r\n\0".to_vec();
+    assert!(rt.complete_drop_read(req.read_id, Ok(payload.clone())));
+    rt.frame(0.0);
+    assert_eq!(rt.drop_feedback().and_then(DropFeedback::operation), Some(DragOperation::Move));
+    assert_eq!(rt.state.hover_events, vec![true]);
+    assert_eq!(rt.state.move_ops.last(), Some(&Some(DragOperation::Move)));
+
+    // Moving to a non-opt-in sibling hides the cached preview from its DropInfo.
+    rt.drag_files_to(Some((150.0, 20.0)));
+    rt.frame(0.0);
+    assert_eq!(rt.drop_feedback().and_then(DropFeedback::operation), Some(DragOperation::Copy));
+
+    // Moving back reuses the cached preview with zero extra reads.
+    rt.drag_files_to(Some((25.0, 20.0)));
+    rt.frame(0.0);
+    assert!(rt.take_drop_read_requests().is_empty());
+    assert_eq!(rt.drop_feedback().and_then(DropFeedback::operation), Some(DragOperation::Move));
+
+    // Drop: single-shot source returns Unavailable on re-read -> cached preview is delivered, and
+    // a subsequent fallback read for text/plain still works before finish_drop.
+    rt.drop_offer_with(mimes, Some((25.0, 20.0)), Mods::default(), allowed, None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.dropped_op, Some(Some(DragOperation::Move)));
+    let id = rt.state.dropped_id.expect("dropped");
+    let drop_req = rt.take_drop_read_requests().pop().expect("post-drop uri-list read");
+    assert_eq!(drop_req.mime, "text/uri-list");
+    assert!(rt.complete_drop_read(drop_req.read_id, Err(DropReadError::Unavailable)));
+    rt.frame(0.0);
+    let plain_req = rt.take_drop_read_requests().pop().expect("post-drop text/plain read");
+    assert_eq!(plain_req.mime, "text/plain");
+    assert!(rt.complete_drop_read(plain_req.read_id, Ok(b"fallback".to_vec())));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.read_results,
+        vec![
+            ("text/uri-list".to_owned(), Ok(payload)),
+            ("text/plain".to_owned(), Ok(b"fallback".to_vec())),
+        ]
+    );
+    assert_eq!(rt.core_mut().take_drop_finishes(), vec![(id, Some(DragOperation::Move))]);
+}
+
+#[test]
+fn uri_preview_retains_provisional_on_error_and_discards_stale_on_leave_or_replace() {
+    let mut rt = Runtime::new(
+        PreviewApp { preview_cap: usize::MAX, ..Default::default() },
+        preview_view,
+        (200.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+
+    let allowed = DragOperations::COPY | DragOperations::MOVE;
+    let mimes = vec!["text/uri-list".to_owned()];
+
+    // Byte cap is clamped to MAX_DROP_URI_PREVIEW_BYTES (1 MiB); errors keep provisional feedback.
+    for err in [DropReadError::Unavailable, DropReadError::TooLarge, DropReadError::TimedOut] {
+        rt.drag_offer_with(mimes.clone(), Some((20.0, 20.0)), Mods::default(), allowed);
+        rt.frame(0.0);
+        let req = rt.take_drop_read_requests().pop().expect("preview request");
+        assert_eq!(req.max_bytes, 1024 * 1024);
+        assert!(!rt.complete_drop_read(req.read_id, Err(err)));
+        rt.drag_files_to(Some((30.0, 20.0)));
+        rt.frame(0.0);
+        assert_eq!(rt.drop_feedback().and_then(DropFeedback::operation), Some(DragOperation::Copy));
+        assert!(rt.take_drop_read_requests().is_empty(), "must not retry failed preview on move");
+        rt.drag_files_leave();
+        rt.frame(0.0);
+    }
+
+    // Leave cancels in-flight preview and discards a late reply.
+    rt.drag_offer_with(mimes.clone(), Some((20.0, 20.0)), Mods::default(), allowed);
+    rt.frame(0.0);
+    let r_leave = rt.take_drop_read_requests().pop().expect("preview before leave");
+    rt.drag_files_leave();
+    assert_eq!(rt.take_drop_read_cancels(), vec![r_leave.drag_id]);
+    assert!(!rt.complete_drop_read(r_leave.read_id, Ok(b"file:///a\r\n".to_vec())));
+    rt.frame(0.0);
+
+    // Direct offer replacement (without leave) cancels the old preview and discards its late reply.
+    rt.drag_offer_with(mimes.clone(), Some((20.0, 20.0)), Mods::default(), allowed);
+    rt.frame(0.0);
+    let r_old = rt.take_drop_read_requests().pop().expect("old preview");
+    rt.drag_offer_with(mimes.clone(), Some((20.0, 20.0)), Mods::default(), allowed);
+    assert_eq!(rt.take_drop_read_cancels(), vec![r_old.drag_id]);
+    assert!(!rt.complete_drop_read(r_old.read_id, Ok(b"file:///a\r\n".to_vec())));
+    rt.frame(0.0);
+    let r_new = rt.take_drop_read_requests().pop().expect("replacement preview");
+    assert_ne!(r_new.read_id, r_old.read_id);
+
+    // Mixed raw URIs (including percent-encoded folder) reject descendant drop on hover and drop.
+    let mixed = b"sftp://host/x\r\nfile:///parent%20dir\r\nsmb://srv/y\r\n".to_vec();
+    assert!(rt.complete_drop_read(r_new.read_id, Ok(mixed)));
+    rt.frame(0.0);
+    assert_eq!(rt.drop_feedback().and_then(DropFeedback::operation), None);
+    rt.drop_offer_with(mimes, Some((20.0, 20.0)), Mods::default(), allowed, Some(DragOperation::Copy));
+    rt.frame(0.0);
+    assert!(rt.state.dropped_id.is_none(), "preview-rejected target must refuse drop");
+    let finishes = rt.core_mut().take_drop_finishes();
+    assert_eq!(finishes.len(), 1);
+    assert_eq!(finishes[0].1, None);
+}

@@ -605,6 +605,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 on_drop_handles,
                 on_drop_text,
                 on_drop_offer,
+                preview_uri_list_bytes,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -620,6 +621,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 && opt_rc_eq(on_drop_handles, &y.on_drop_handles)
                 && opt_rc_eq(on_drop_text, &y.on_drop_text)
                 && opt_rc_eq(on_drop_offer, &y.on_drop_offer)
+                && *preview_uri_list_bytes == y.preview_uri_list_bytes
                 && opt_rc_eq(accepts, &y.accepts)
                 && opt_rc_eq(accepts_drag, &y.accepts_drag)
                 && opt_rc_eq(feedback, &y.feedback)

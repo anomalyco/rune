@@ -24,7 +24,8 @@ pub use super::x11_dnd::{
 #[allow(unused_imports)]
 pub(crate) use super::x11_dnd::{
     ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer, PositionDecision, X11_DND_MAX_MIME_LEN,
-    X11_DND_MAX_OFFER_MIMES, X11DndFeedbackState, X11DndOfferChannel, X11IncrReceiver,
+    X11_DND_MAX_OFFER_MIMES, X11_DND_MAX_PREVIEW_BYTES, X11_DND_PREVIEW_IDLE_TIMEOUT,
+    X11DndFeedbackState, X11DndOfferChannel, X11IncrReceiver,
     X11IncrStep, decode_xdnd_position_root, lookup_x11_promised_drag, matches_x11_offer_notify,
     pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root, x11_dnd_long_length,
 };

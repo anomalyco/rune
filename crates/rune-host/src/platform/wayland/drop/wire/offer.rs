@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::machine::{Event, OfferId, ReadOutcome, ReadPhase, State};
-use super::super::types::{DropInterest, SeatKeys};
+use super::super::types::{DropInterest, HoverPayload, SeatKeys};
 use super::super::watch::wayland_ids;
 use super::{CONTROLLERS, QueueState, WorkerReply, has_any_controller, with_window_seats};
 use crate::el::DropReadError;
@@ -50,7 +50,8 @@ pub fn read_offer(window: &winit::window::Window, read_id: u64, mime: String, ma
         let mut map = map.borrow_mut();
         let Some(c) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return false };
         let Some(token) = c.state.windows.token(surface_id) else { return false };
-        let owner_seat = SeatKeys::from_map(&c.state.seats)
+        let seats = SeatKeys::from_map(&c.state.seats);
+        let owner_seat = seats
             .as_slice()
             .iter()
             .copied()
@@ -59,6 +60,15 @@ pub fn read_offer(window: &winit::window::Window, read_id: u64, mime: String, ma
                     c.state.seats.get(seat).map(|s| &s.state),
                     Some(State::OpenOffer(open)) if open.surface == surface_id && open.token == token
                 )
+            })
+            .or_else(|| {
+                seats.as_slice().iter().copied().find(|seat| {
+                    matches!(
+                        c.state.seats.get(seat).map(|s| &s.state),
+                        Some(State::Hovering { active, payload: HoverPayload::Offer(_) })
+                            if active.surface == surface_id && active.token == token
+                    )
+                })
             });
         if let Some(seat) = owner_seat {
             c.state.step_seat(

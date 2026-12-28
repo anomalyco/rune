@@ -8,7 +8,8 @@ use super::{
     X11PromisedDragGuard, decode_xdnd_position_root, lookup_x11_promised_drag, pack_dnd_drop_root,
     plan_dnd_enter_cleanup, unpack_dnd_drop_root, x11_promised_drop_accepted,
     x11_promised_position_status, ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer,
-    X11_DND_READ_IDLE_TIMEOUT, X11DndAction, X11DndOfferChannel, X11DndOfferEvent,
+    X11_DND_PREVIEW_IDLE_TIMEOUT, X11_DND_READ_IDLE_TIMEOUT, X11DndAction, X11DndOfferChannel,
+    X11DndOfferEvent,
     X11DndReadError, X11IncrReceiver, X11IncrStep, matches_x11_offer_notify, x11_dnd_long_length,
 };
 
@@ -262,6 +263,8 @@ fn offer_channel_coalesces_moves_cancels_and_expires_idle_reads() {
         prop: 123,
         time: 7,
         max_bytes: 16,
+        is_preview: false,
+        idle_timeout: X11_DND_READ_IDLE_TIMEOUT,
         phase: ActiveX11ReadPhase::WaitingNotify,
         deadline: now + X11_DND_READ_IDLE_TIMEOUT,
     });
@@ -279,6 +282,8 @@ fn offer_channel_coalesces_moves_cancels_and_expires_idle_reads() {
         prop: 124,
         time: 7,
         max_bytes: 16,
+        is_preview: false,
+        idle_timeout: X11_DND_READ_IDLE_TIMEOUT,
         phase: ActiveX11ReadPhase::Incr(X11IncrReceiver::new(16)),
         deadline: now + X11_DND_READ_IDLE_TIMEOUT,
     });
@@ -287,4 +292,59 @@ fn offer_channel_coalesces_moves_cancels_and_expires_idle_reads() {
         ch.events.pop(),
         Some(X11DndOfferEvent::ReadResult { read_id: 2, result: Err(X11DndReadError::Cancelled) })
     );
+}
+#[test]
+fn offer_channel_hover_preview_allows_only_uri_list_and_stays_isolated_from_open() {
+    let mut ch = X11DndOfferChannel::default();
+    let mimes = vec![("text/uri-list".to_owned(), 11), ("image/png".to_owned(), 22)];
+    assert_eq!(ch.set_hover(50, 100, mimes.clone()), None);
+    assert_eq!(ch.resolve_read_target("text/uri-list"), Some((11, 100, true)));
+    assert_eq!(ch.resolve_read_target("image/png"), None);
+
+    ch.update_hover_time(50, 200);
+    ch.update_hover_time(50, 0);
+    ch.update_hover_time(999, 300);
+    assert_eq!(ch.resolve_read_target("text/uri-list"), Some((11, 200, true)));
+
+    let now = rune_core::time::now();
+    ch.active_read = Some(ActiveX11Read {
+        read_id: 10,
+        target: 11,
+        prop: 77,
+        time: 200,
+        max_bytes: 64,
+        is_preview: true,
+        idle_timeout: X11_DND_PREVIEW_IDLE_TIMEOUT,
+        phase: ActiveX11ReadPhase::WaitingNotify,
+        deadline: now + X11_DND_PREVIEW_IDLE_TIMEOUT,
+    });
+    // A stale finish_dnd_offer (take_open) must not cancel a hovering preview or emit a source.
+    assert_eq!(ch.take_open(), (None, None));
+    assert!(ch.active_read.is_some());
+
+    // Leaving (clear_hover) cancels the in-flight preview read.
+    assert_eq!(ch.clear_hover(), Some(77));
+    assert!(ch.hover.is_none());
+    assert_eq!(
+        ch.events.pop(),
+        Some(X11DndOfferEvent::ReadResult { read_id: 10, result: Err(X11DndReadError::Cancelled) })
+    );
+
+    // Once dropped (open), any advertised MIME resolves as a non-preview read and clear_hover
+    // does not cancel it.
+    ch.open = Some(OpenX11Offer { source: 50, time: 250, mimes });
+    assert_eq!(ch.resolve_read_target("image/png"), Some((22, 250, false)));
+    ch.active_read = Some(ActiveX11Read {
+        read_id: 11,
+        target: 22,
+        prop: 78,
+        time: 250,
+        max_bytes: 64,
+        is_preview: false,
+        idle_timeout: X11_DND_READ_IDLE_TIMEOUT,
+        phase: ActiveX11ReadPhase::WaitingNotify,
+        deadline: now + X11_DND_READ_IDLE_TIMEOUT,
+    });
+    assert_eq!(ch.clear_hover(), None);
+    assert!(ch.active_read.is_some());
 }

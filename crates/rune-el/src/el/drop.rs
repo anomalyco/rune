@@ -260,6 +260,7 @@ pub struct DropInfo<'a> {
     pub mods: crate::Mods,
     #[doc(hidden)] pub allowed: DragOperations,
     #[doc(hidden)] pub mimes: &'a [String],
+    #[doc(hidden)] pub uri_list: Option<&'a [u8]>,
 }
 
 impl<'a> DropInfo<'a> {
@@ -295,6 +296,7 @@ pub type DropFileHandlesFn = Rc<dyn Fn(crate::states::States<'_>, &[rune_transfe
     pub on_drop_handles: Option<DropFileHandlesFn>,
     pub on_drop_text: Option<DropTextFn>,
     pub on_drop_offer: Option<DropOfferFn>,
+    pub preview_uri_list_bytes: usize,
     pub accepts: Option<AcceptsFn>,
     pub accepts_drag: Option<AcceptsDragFn>,
     pub feedback: Option<DropFeedbackFn>,
@@ -752,6 +754,7 @@ impl Default for DropSpec {
             on_drop_handles: None,
             on_drop_text: None,
             on_drop_offer: None,
+            preview_uri_list_bytes: 0,
             accepts: None,
             accepts_drag: None,
             feedback: None,
