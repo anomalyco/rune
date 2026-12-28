@@ -46,6 +46,9 @@ pub(crate) trait EventLoopBackend<T: Send + 'static>: Sized {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError>;
     fn listen_device_events(&self, allowed: DeviceEvents);
     fn set_control_flow(&self, control_flow: ControlFlow);
+    fn io_source_registry(&self) -> Option<crate::io_source::IoSourceRegistry> {
+        None
+    }
     fn run_app(
         self,
         app: &mut dyn ApplicationHandler<T>,

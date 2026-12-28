@@ -256,6 +256,7 @@ impl<S: 'static> Shared<S> {
     #[inline(never)]
     #[doc(hidden)] pub fn close_host(&self) {
         self.core.close_host();
+        crate::app::io_source::remove_for_owner(self.core.id());
         let dropped_updates = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.updates));
         let dropped_islands = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands));
         #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]

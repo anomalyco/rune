@@ -28,7 +28,8 @@ use crate::event_loop::{
 use crate::monitor::MonitorHandle;
 use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
-use crate::unix::poll_loop::{WakePipe, poll_fds};
+use crate::unix::io_source::IoPollState;
+use crate::unix::poll_loop::WakePipe;
 use crate::unix::xkb;
 use crate::window::{ActivationToken, Theme, WindowAttributes, WindowId};
 
@@ -248,6 +249,7 @@ trait X11AppSink {
     fn exiting(&mut self, active: &ActiveEventLoop);
     fn has_user_events(&self) -> bool;
     fn drain_user_events(&mut self, active: &ActiveEventLoop);
+    fn io_source_event(&mut self, active: &ActiveEventLoop, ev: crate::io_source::IoSourceEvent);
     fn close_proxy(&self);
 }
 
@@ -278,6 +280,7 @@ impl<T: Send + 'static> X11AppSink for TypedX11Sink<'_, T> {
         }
         restore_scratch(self.scratch, user_events);
     }
+    fn io_source_event(&mut self, active: &ActiveEventLoop, ev: crate::io_source::IoSourceEvent) { self.app.io_source_event(active, ev); }
     fn close_proxy(&self) { self.proxy_shared.closed.store(true, Ordering::Release); }
 }
 
@@ -292,6 +295,7 @@ struct X11EventLoopCore {
     ime_tx: Sender<ImeRequest>,
     destroyed_tx: Sender<xproto::Window>,
     destroyed_rx: Receiver<xproto::Window>,
+    io: IoPollState,
     wake_pipe: Arc<WakePipe>,
     control_flow: Rc<Cell<ControlFlow>>,
     device_events: Rc<Cell<DeviceEvents>>,
@@ -353,6 +357,7 @@ impl X11EventLoopCore {
             ime_tx,
             destroyed_tx,
             destroyed_rx,
+            io: IoPollState::new(Arc::clone(&wake_pipe)),
             wake_pipe,
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             device_events: Rc::new(Cell::new(DeviceEvents::default())),
@@ -610,7 +615,7 @@ impl X11EventLoopCore {
                 };
                 let xcb_fd = self.xconn.xcb().as_raw_fd();
                 let xim_fd = self.processor.xim.as_ref().map(XimManager::fd);
-                match poll_fds(xcb_fd, self.wake_pipe.read_fd(), xim_fd, timeout) {
+                match self.io.poll(xcb_fd, self.wake_pipe.read_fd(), xim_fd, timeout) {
                     Ok(ready) => {
                         if ready.wake_readable {
                             self.wake_pipe.drain();
@@ -652,8 +657,9 @@ impl X11EventLoopCore {
             }
             self.flush_event_sink(&active, app);
 
-            // Deliver user events outside the proxy mutex and `RefCell` borrows.
+            // Deliver user and app I/O events outside the proxy mutex and `RefCell` borrows.
             app.drain_user_events(&active);
+            self.io.drain_ready(|ev| app.io_source_event(&active, ev));
 
             // Deliver RedrawRequested for every window that needs a redraw.
             let mut redraws = core::mem::take(&mut self.redraws_scratch);
@@ -692,6 +698,7 @@ impl X11EventLoopCore {
         }
 
         app.close_proxy();
+        self.io.close();
         app.exiting(&active);
         run_result
     }
@@ -720,6 +727,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
 impl<T: Send + 'static> Drop for X11EventLoop<T> {
     fn drop(&mut self) {
         self.proxy_shared.closed.store(true, Ordering::Release);
+        self.core.io.close();
     }
 }
 
@@ -746,6 +754,10 @@ impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
 
     fn set_control_flow(&self, control_flow: ControlFlow) {
         self.core.control_flow.set(control_flow);
+    }
+
+    fn io_source_registry(&self) -> Option<crate::io_source::IoSourceRegistry> {
+        Some(self.core.io.registry())
     }
 
     fn run_app(

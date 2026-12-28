@@ -119,6 +119,9 @@ impl<T: Send + 'static> EventLoopBackend<T> for UnixEventLoop<T> {
     fn set_control_flow(&self, control_flow: ControlFlow) {
         match_unix!(self, inner => inner.set_control_flow(control_flow))
     }
+    fn io_source_registry(&self) -> Option<crate::io_source::IoSourceRegistry> {
+        match_unix!(self, inner => inner.io_source_registry())
+    }
     fn run_app(self, app: &mut dyn ApplicationHandler<T>) -> Result<(), EventLoopError> {
         match_unix!(self, inner => inner.run_app(app))
     }

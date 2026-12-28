@@ -38,6 +38,7 @@ pub mod dpi;
 pub mod event;
 pub mod event_loop;
 pub mod icon;
+pub mod io_source;
 pub mod keyboard;
 #[cfg(all(target_os = "macos", feature = "macos"))]
 pub(crate) mod macos;

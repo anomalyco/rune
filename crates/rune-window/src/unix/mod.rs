@@ -5,6 +5,7 @@
 //! `BinaryHeap` timer queue — zero `smithay-client-toolkit`, zero `calloop`, zero `x11-dl`.
 
 pub(crate) mod backend;
+pub(crate) mod io_source;
 pub(crate) mod poll_loop;
 #[cfg(any(feature = "wayland", feature = "wayland-core"))]
 pub mod wayland;
@@ -17,6 +18,8 @@ pub(crate) use self::backend::{
     UnixActiveLoop, UnixDisplayHandle, UnixEventLoop, UnixProxy, UnixWindow,
 };
 
+#[cfg(test)]
+mod io_source_tests;
 #[cfg(test)]
 mod tests;
 
