@@ -9,14 +9,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::chunked::{DEFAULT_MAX_CHUNK_LINE_BYTES, DEFAULT_MAX_TRAILER_BYTES};
+use crate::dial::connect_addrs;
 use crate::error::{Error, Result};
 use crate::headers::{DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADERS};
 use crate::message::{Method, Request, Response, build_request_head, validate_request_headers};
 use crate::parse::{BodyFraming, read_final_response_head};
 use crate::proxy::{ProxyConfig, establish_connect_tunnel, resolve_proxy};
 use crate::stream::{
-    BodyReader, DeadlineStream, IoStream, PrefixedStream, SharedDeadline, TlsConnector,
-    monotonic_now, write_all_retry,
+    BodyReader, DeadlineStream, IoStream, PrefixedStream, SharedDeadline, TlsConnector, earlier,
+    monotonic_now, remaining_after, write_all_retry,
 };
 use crate::url::{Scheme, Url};
 
@@ -28,8 +29,6 @@ pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default global request timeout covering connect, headers, and streaming body (60 seconds).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-
-const MIN_CONNECT_TIMEOUT: Duration = Duration::from_millis(1);
 
 /// Configuration for [`Client`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,10 +349,6 @@ fn global_dns_pool() -> &'static Arc<DnsPool> {
     DNS_POOL.get_or_init(|| {
         Arc::new(DnsPool::new(DNS_MAX_WORKERS, DNS_MAX_QUEUE, DNS_IDLE_TIMEOUT, resolve_system))
     })
-}
-
-fn remaining_after(deadline: Instant, now: Instant) -> Option<Duration> {
-    deadline.checked_duration_since(now).filter(|d| !d.is_zero())
 }
 
 fn finish_resolve(
@@ -714,51 +709,6 @@ fn resolve_addrs(
     global_dns_pool().resolve_host(host, port, deadline, use_cache)
 }
 
-fn connect_addrs(
-    host: &str,
-    port: u16,
-    addrs: &[SocketAddr],
-    deadline: Option<Instant>,
-    is_proxy: bool,
-) -> Result<TcpStream> {
-    let mut last_err: Option<io::Error> = None;
-    for addr in addrs {
-        let attempt = match deadline {
-            Some(limit) => {
-                let Some(rem) = remaining_after(limit, monotonic_now()) else {
-                    return Err(Error::Timeout(format!("connect timeout for {host}:{port}")));
-                };
-                TcpStream::connect_timeout(addr, rem.max(MIN_CONNECT_TIMEOUT))
-            }
-            None => TcpStream::connect(*addr),
-        };
-        match attempt {
-            Ok(stream) => {
-                stream.set_nodelay(true).ok();
-                return Ok(stream);
-            }
-            Err(err) => {
-                if err.kind() == io::ErrorKind::TimedOut
-                    && deadline.is_some_and(|limit| limit <= monotonic_now())
-                {
-                    return Err(Error::Timeout(format!("connect timeout for {host}:{port}")));
-                }
-                last_err = Some(err);
-            }
-        }
-    }
-    match last_err {
-        Some(err) if err.kind() == io::ErrorKind::TimedOut => {
-            Err(Error::Timeout(format!("connect timeout for {host}:{port}")))
-        }
-        Some(err) if is_proxy => {
-            Err(Error::ProxyFailed(format!("connect to proxy {host}:{port}: {err}")))
-        }
-        Some(err) => Err(Error::Connect(format!("{host}:{port}: {err}"))),
-        None => Err(Error::Connect(format!("{host}:{port}: no addresses tried"))),
-    }
-}
-
 fn dial_tcp(host: &str, port: u16, deadline: Option<Instant>, is_proxy: bool) -> Result<TcpStream> {
     if let Some(limit) = deadline && limit <= monotonic_now() {
         return Err(Error::Timeout(format!("connect timeout for {host}:{port}")));
@@ -778,14 +728,6 @@ fn dial_tcp(host: &str, port: u16, deadline: Option<Instant>, is_proxy: bool) ->
         }
     }
     Err(first_err)
-}
-
-fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
 }
 
 #[cfg(test)]

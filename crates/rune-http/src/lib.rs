@@ -22,6 +22,9 @@
 
 mod chunked;
 mod client;
+mod dial;
+#[cfg(test)]
+mod dial_tests;
 mod error;
 mod headers;
 mod message;

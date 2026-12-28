@@ -20,6 +20,18 @@ pub(crate) fn monotonic_now() -> Instant {
     Instant::now()
 }
 
+pub(crate) fn remaining_after(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline.checked_duration_since(now).filter(|d| !d.is_zero())
+}
+
+pub(crate) fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 /// Blocking byte stream used underneath HTTP/1.1 requests and pluggable TLS wrappers.
 ///
 /// Implemented for [`TcpStream`] and `Box<T>`. Timeout setters take `&mut self` so wrappers that
