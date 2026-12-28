@@ -1,7 +1,8 @@
-use super::pipeline::VertexBufferDesc;
+use super::pipeline::{ColorTargetDesc, VertexBufferDesc};
 use super::pipeline_check::{
     RenderPipelineCaps, VulkanPipelineLimits, check_requested_raster_features,
-    clamp_pipeline_limits, mask_unsupported_raster_features, probe_raster_features,
+    clamp_pipeline_limits, first_non_renderable_color_target, mask_unsupported_raster_features,
+    probe_raster_features, resolve_device_limits, validate_color_targets,
     validate_multisample_count, validate_primitive_features, validate_vertex_input,
 };
 use super::query::validate::check_attachment_samples;
@@ -483,5 +484,168 @@ fn live_render_pipeline_rejects_truncating_vertex_layout_and_invalid_multisample
     };
     for bad_samples in [0, 3, 32] {
         check_rejected(&[Some(valid_vb.clone())], bad_samples, "bad_samples");
+    }
+}
+
+#[test]
+fn resolve_device_limits_honors_lowered_requests_and_clamps_to_adapter() {
+    let mut adapter = Limits::defaults();
+    adapter.max_texture_dimension_2d = 16_384;
+    adapter.max_non_sampler_bindings = 1_000_000;
+    adapter.max_immediate_size = 128;
+    adapter.max_color_attachments = 4;
+    adapter.min_uniform_buffer_offset_alignment = 64;
+    adapter.min_storage_buffer_offset_alignment = 128;
+
+    let mut required = Limits::defaults();
+    required.max_texture_dimension_2d = 4_096;
+    required.max_non_sampler_bindings = 32_768;
+    required.max_immediate_size = 0;
+    required.max_color_attachments = 8;
+    required.min_uniform_buffer_offset_alignment = 256;
+    required.min_storage_buffer_offset_alignment = 32;
+
+    let resolved = resolve_device_limits(&required, &adapter);
+    assert_eq!(resolved.max_texture_dimension_2d, 4_096);
+    assert_eq!(resolved.max_non_sampler_bindings, 32_768);
+    assert_eq!(resolved.max_immediate_size, 0);
+    assert_eq!(resolved.max_color_attachments, 4);
+    assert_eq!(resolved.min_uniform_buffer_offset_alignment, 256);
+    assert_eq!(resolved.min_storage_buffer_offset_alignment, 128);
+}
+
+#[test]
+fn validate_color_targets_rejects_non_renderable_and_excess_targets() {
+    use crate::types::ColorWrites;
+
+    let mk = |format| Some(ColorTargetDesc { format, blend: None, write_mask: ColorWrites::ALL });
+    let mut caps = default_caps();
+    caps.features = Features::empty();
+
+    for ok in [
+        TextureFormat::R8Unorm,
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgb10a2Unorm,
+        TextureFormat::Rgba16Float,
+    ] {
+        assert!(validate_color_targets(&[mk(ok)], &caps).is_ok(), "{ok:?} must be accepted");
+    }
+
+    for bad in [
+        TextureFormat::R8Snorm,
+        TextureFormat::Rg8Snorm,
+        TextureFormat::Rgba8Snorm,
+        TextureFormat::R16Snorm,
+        TextureFormat::Rgb9e5Ufloat,
+        TextureFormat::R64Uint,
+        TextureFormat::Depth32Float,
+        TextureFormat::Stencil8,
+        TextureFormat::Bc1RgbaUnorm,
+        TextureFormat::NV12,
+    ] {
+        assert_eq!(
+            first_non_renderable_color_target(&[None, mk(bad)], Features::all()),
+            Some((1, bad)),
+            "{bad:?} must be rejected even with all features enabled",
+        );
+        assert!(matches!(
+            validate_color_targets(&[mk(bad)], &caps),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+    }
+
+    // Rg11b10Ufloat is color-renderable only when RG11B10UFLOAT_RENDERABLE is enabled.
+    assert!(validate_color_targets(&[mk(TextureFormat::Rg11b10Ufloat)], &caps).is_err());
+    caps.features = Features::RG11B10UFLOAT_RENDERABLE;
+    assert!(validate_color_targets(&[mk(TextureFormat::Rg11b10Ufloat)], &caps).is_ok());
+
+    let too_many: Vec<Option<ColorTargetDesc>> =
+        (0..=caps.max_color_attachments).map(|_| None).collect();
+    assert!(matches!(
+        validate_color_targets(&too_many, &caps),
+        Err(VulkanError::InvalidArgument(_)),
+    ));
+}
+
+#[test]
+fn live_device_honors_required_limits_and_rejects_non_renderable_color_target() {
+    use super::exports;
+    use crate::types::{DeviceDescriptor, InstanceDescriptor, RequestAdapterOptions};
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) =
+        rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let adapter_limits = adapter.limits();
+    let mut required_limits = Limits::defaults();
+    required_limits.max_texture_dimension_2d = 1_024.min(adapter_limits.max_texture_dimension_2d);
+    required_limits.max_non_sampler_bindings = 32_768.min(adapter_limits.max_non_sampler_bindings);
+    required_limits.max_immediate_size = 0;
+    let Ok((device, _queue)) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        label: Some("limits_check"),
+        required_limits: required_limits.clone(),
+        ..DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+    let got = device.limits();
+    assert_eq!(got.max_texture_dimension_2d, required_limits.max_texture_dimension_2d);
+    assert_eq!(got.max_non_sampler_bindings, required_limits.max_non_sampler_bindings);
+    assert_eq!(got.max_immediate_size, 0);
+
+    #[cfg(feature = "wgsl-compiler")]
+    {
+        use crate::types::{
+            ColorTargetState, ColorWrites, ErrorFilter, MultisampleState,
+            PipelineCompilationOptions, ShaderSource,
+        };
+        crate::register_wgsl_compiler();
+        let wgsl = r#"
+@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+"#;
+        let shader = device.create_shader_module(crate::types::ShaderModuleDescriptor {
+            label: Some("bad_ct_wgsl"),
+            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(wgsl)),
+        });
+        let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+            label: Some("bad_ct_pl"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let pipe = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: Some("bad_ct"),
+            layout: Some(&pl),
+            vertex: exports::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(exports::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format: TextureFormat::Rgba8Snorm,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        assert!(pipe.0.raw.is_none(), "Rgba8Snorm color target must be rejected");
+        let err = rune_core::task::block_on(scope.pop()).expect("expected validation error");
+        let msg = err.to_string();
+        assert!(msg.contains("bad_ct") && msg.contains("not color-renderable"), "unexpected: {msg}");
     }
 }

@@ -8,7 +8,7 @@ use crate::types::{
 
 use super::VulkanError;
 use super::device::VulkanDeviceShared;
-use super::pipeline::VertexBufferDesc;
+use super::pipeline::{ColorTargetDesc, VertexBufferDesc};
 use super::vk_ffi as vk;
 
 /// Hardware vertex-input and framebuffer MSAA limits queried from `VkPhysicalDeviceLimits`.
@@ -32,6 +32,44 @@ impl VulkanPipelineLimits {
             framebuffer_no_attachments_sample_counts: limits.framebuffer_no_attachments_sample_counts,
         }
     }
+}
+
+/// Resolves a logical device's effective [`Limits`] from `DeviceDescriptor::required_limits`,
+/// clamped to what the Vulkan adapter supports so lowered `max_*` limits and stricter `min_*`
+/// alignments take effect without ever exceeding hardware bounds.
+#[must_use]
+pub(crate) fn resolve_device_limits(required: &Limits, adapter: &Limits) -> Limits {
+    required.clone().or_worse_values_from(adapter)
+}
+
+/// Returns the first active color-target slot whose format is not WebGPU color-renderable under
+/// `features`.
+#[must_use]
+pub(crate) fn first_non_renderable_color_target(
+    targets: &[Option<ColorTargetDesc>],
+    features: Features,
+) -> Option<(usize, TextureFormat)> {
+    targets.iter().enumerate().find_map(|(index, slot)| {
+        let format = slot.as_ref()?.format;
+        (!format.is_color_renderable(features)).then_some((index, format))
+    })
+}
+
+/// Validates color-target slot count and rejects formats that are not WebGPU color-renderable
+/// under `caps.features` (such as `Rgba8Snorm`), even when a Vulkan driver would accept them.
+pub(crate) fn validate_color_targets(
+    targets: &[Option<ColorTargetDesc>],
+    caps: &RenderPipelineCaps,
+) -> Result<(), VulkanError> {
+    if targets.len() > caps.max_color_attachments as usize {
+        return Err(VulkanError::InvalidArgument("color targets exceed max_color_attachments"));
+    }
+    if first_non_renderable_color_target(targets, caps.features).is_some() {
+        return Err(VulkanError::InvalidArgument(
+            "render pipeline color target format is not color-renderable",
+        ));
+    }
+    Ok(())
 }
 
 /// Clamps adapter pipeline limits against the physical device's Vulkan limits.

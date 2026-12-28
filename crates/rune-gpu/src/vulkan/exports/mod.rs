@@ -435,7 +435,7 @@ impl Device {
             Ok(b) => Buffer::valid(b),
             Err(err) => {
                 let hub = Arc::clone(&self.0.shared.error_hub);
-                resources::report_vk_error(&hub, &err);
+                resources::report_vk_error_for(&hub, desc.label, &err);
                 Buffer::invalid(hub, desc.size, desc.usage)
             }
         }
@@ -447,7 +447,7 @@ impl Device {
             Ok(t) => Texture::valid(t),
             Err(err) => {
                 let hub = Arc::clone(&self.0.shared.error_hub);
-                resources::report_vk_error(&hub, &err);
+                resources::report_vk_error_for(&hub, desc.label, &err);
                 Texture::invalid(hub, desc)
             }
         }
@@ -655,6 +655,11 @@ impl Device {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some((i, fmt)) = super::pipeline_check::first_non_renderable_color_target(&targets, self.features()) {
+            let label = desc.label.unwrap_or("RenderPipeline");
+            self.0.shared.error_hub.report_validation(format!("{label}: color target {i} format {fmt:?} is not color-renderable"));
+            return RenderPipeline::new(None, saved_layouts);
+        }
         let raw_desc = RenderPipelineDesc {
             layout,
             vertex_entry: vs_entry.as_str(),

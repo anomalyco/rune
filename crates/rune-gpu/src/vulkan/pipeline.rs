@@ -429,9 +429,7 @@ impl VulkanRenderPipeline {
         check_same_device(shared, &desc.layout.shared)?;
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
         let caps = super::pipeline_check::RenderPipelineCaps::from_shared(shared);
-        if desc.targets.len() > caps.max_color_attachments as usize {
-            return Err(VulkanError::InvalidArgument("color targets exceed max_color_attachments"));
-        }
+        super::pipeline_check::validate_color_targets(desc.targets, &caps)?;
         super::pipeline_check::validate_primitive_features(&desc.primitive, &caps)?;
         let raster_samples = super::pipeline_check::validate_multisample_count(
             desc.multisample.count,

@@ -22,14 +22,7 @@ use crate::types::{
 /// target pixel formats, so validate against `TextureFormat::guaranteed_format_features` before
 /// configuring render pipelines or render passes.
 pub(crate) fn is_color_renderable(format: TextureFormat, features: Features) -> bool {
-    format.has_color_aspect()
-        && !format.is_depth_stencil_format()
-        && !format.is_compressed()
-        && !format.is_multi_planar_format()
-        && format
-            .guaranteed_format_features(features)
-            .allowed_usages
-            .contains(TextureUsages::RENDER_ATTACHMENT)
+    format.is_color_renderable(features)
 }
 
 /// Device limits and features checked when opening a render pass.

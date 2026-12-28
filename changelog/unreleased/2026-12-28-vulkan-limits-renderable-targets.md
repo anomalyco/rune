@@ -1,0 +1,1 @@
+- `rune-gpu`: on the direct Vulkan backend, `Device::limits()` now honors `DeviceDescriptor::required_limits` clamped to the adapter's limits, render pipeline creation rejects non-color-renderable target formats (such as `Rgba8Snorm`) via the shared format check used by Metal, and buffer/texture creation errors include the descriptor label when present (#13156).

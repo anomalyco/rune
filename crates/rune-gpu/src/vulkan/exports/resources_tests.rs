@@ -721,3 +721,56 @@ fn non_coherent_upload_reservation_isolates_sibling_flushes() {
     assert_eq!((off0, len0, off1, len1), (64, 64, 128, 64));
     assert_eq!(off0 + len0, off1);
 }
+
+#[test]
+fn report_vk_error_for_prefixes_resource_label() {
+    use super::super::VulkanError;
+    use super::resources::report_vk_error_for;
+
+    let hub = ErrorHub::new();
+    let err = VulkanError::InvalidArgument("buffer usage must not be empty");
+
+    let scope = hub.push_error_scope(ErrorFilter::Validation);
+    report_vk_error_for(&hub, Some("glyph_atlas"), &err);
+    let msg = rune_core::task::block_on(scope.pop()).expect("labeled validation error").to_string();
+    assert!(msg.contains("glyph_atlas: invalid Vulkan argument: buffer usage must not be empty"), "{msg}");
+
+    for unlabeled in [None, Some("")] {
+        let scope = hub.push_error_scope(ErrorFilter::Validation);
+        report_vk_error_for(&hub, unlabeled, &err);
+        let msg = rune_core::task::block_on(scope.pop()).expect("unlabeled validation error").to_string();
+        assert_eq!(msg, "Validation Error: invalid Vulkan argument: buffer usage must not be empty");
+    }
+
+    let oom_scope = hub.push_error_scope(ErrorFilter::OutOfMemory);
+    report_vk_error_for(&hub, Some("staging_ring"), &VulkanError::OutOfMemory);
+    let oom_msg = rune_core::task::block_on(oom_scope.pop()).expect("labeled oom error").to_string();
+    assert!(oom_msg.contains("staging_ring: Vulkan out of memory"), "{oom_msg}");
+
+    let Some((device, _queue)) = try_create_device() else { return };
+    let buf_scope = device.push_error_scope(ErrorFilter::Validation);
+    let bad_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("bad_buf"),
+        size: 16,
+        usage: BufferUsages::empty(),
+        mapped_at_creation: false,
+    });
+    assert!(bad_buf.raw_vulkan().is_none());
+    let buf_msg = rune_core::task::block_on(buf_scope.pop()).expect("buffer error").to_string();
+    assert!(buf_msg.contains("bad_buf:"), "{buf_msg}");
+
+    let tex_scope = device.push_error_scope(ErrorFilter::Validation);
+    let bad_tex = device.create_texture(&TextureDescriptor {
+        label: Some("bad_tex"),
+        size: Extent3d { width: 0, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    assert!(bad_tex.raw_vulkan().is_none());
+    let tex_msg = rune_core::task::block_on(tex_scope.pop()).expect("texture error").to_string();
+    assert!(tex_msg.contains("bad_tex:"), "{tex_msg}");
+}
