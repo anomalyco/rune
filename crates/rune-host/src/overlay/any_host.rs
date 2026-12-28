@@ -112,6 +112,8 @@ impl AnyHost for OverlayHost {
     fn finished(&self) -> bool {
         self.core.closed
     }
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> { self.core.work_interval_budget() }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if self.core.closed || self.core.poll_terminal_gpu_loss(&mut *self.app) { return; }

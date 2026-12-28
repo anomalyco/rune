@@ -178,9 +178,12 @@ fn step_pending_hover(
     for HoverCoalesceEffect::Dispatch(pending) in effects {
         if let Some(Some(host)) = hosts.get_mut(pending.slot)
             && host.owns(pending.window)
-            && let Some(win_host) = host.as_inspect_host()
         {
-            win_host.dispatch_coalesced_hover(pending.window, pending.position, pending.arrived_at);
+            #[cfg(target_os = "macos")]
+            begin_turn_work_interval(&**host);
+            if let Some(win_host) = host.as_inspect_host() {
+                win_host.dispatch_coalesced_hover(pending.window, pending.position, pending.arrived_at);
+            }
         }
     }
 }
@@ -209,6 +212,22 @@ fn reset_device_events() {
     DEVICE_EVENT_LISTEN.with(|c| { let mut s = c.get(); let _ = step_device_event_listen(&mut s, DeviceEventListenEvent::Reset); c.set(s); });
 }
 
+#[cfg(target_os = "macos")]
+#[inline]
+fn begin_turn_work_interval(host: &dyn AnyHost) {
+    if let Some(budget) = host.work_interval_budget() {
+        crate::frame::work_interval::begin_turn(budget);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn begin_turn_work_interval_any(hosts: &[Option<Box<dyn AnyHost>>]) {
+    if let Some(budget) = hosts.iter().flatten().filter_map(|h| h.work_interval_budget()).min() {
+        crate::frame::work_interval::begin_turn(budget);
+    }
+}
+
 /// Startup spans for the launch's first `WakeEvent::GpuReady` wakes, in order
 /// (`startup.gpu.ready.<n>`); later ones aren't timed.
 #[cfg(not(target_arch = "wasm32"))]
@@ -225,6 +244,8 @@ const GPU_READY_WAKES: &[(&str, &str)] = &[
 impl ApplicationHandler<WakeEvent> for Windows {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         self.guard(event_loop, |this| {
+            #[cfg(target_os = "macos")]
+            crate::frame::work_interval::finish_turn();
             let _handling = crate::quit::handling();
             this.poll_quit_cleanup(event_loop);
             for host in this.hosts.iter_mut().flatten() { host.new_events(event_loop, cause); }
@@ -280,6 +301,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ClickThrough(i, _) | WakeEvent::CollectionBehavior(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::InhibitShortcuts(i, _) | WakeEvent::SystemChrome(i, _) | WakeEvent::Place(i, _) | WakeEvent::FullScreen(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
                     | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i, _) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::Paste(i) | WakeEvent::EdrChanged(i) => *i,
                 WakeEvent::Reopen => {
+                    #[cfg(target_os = "macos")]
+                    begin_turn_work_interval_any(&this.hosts);
                     this.reopen(event_loop);
                     this.cleanup(event_loop);
                     return;
@@ -290,11 +313,19 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
-                WakeEvent::QuitRequest => { this.quit_request(event_loop); this.cleanup(event_loop); return; }
+                WakeEvent::QuitRequest => {
+                    #[cfg(target_os = "macos")]
+                    begin_turn_work_interval_any(&this.hosts);
+                    this.quit_request(event_loop);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 WakeEvent::QuitCleanup => { this.poll_quit_cleanup(event_loop); return; }
                 WakeEvent::Turn => { #[cfg(not(target_arch = "wasm32"))] this.turn(event_loop); return; }
                 WakeEvent::FileDrop => return,
                 WakeEvent::AppColorScheme => {
+                    #[cfg(target_os = "macos")]
+                    begin_turn_work_interval_any(&this.hosts);
                     for host in this.hosts.iter_mut().flatten() {
                         host.apply_app_color_scheme();
                     }
@@ -473,6 +504,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 } else {
                     None
                 };
+                #[cfg(target_os = "macos")]
+                if crate::frame::work_interval::wake_event_leads_to_frame(&event) {
+                    begin_turn_work_interval(&**host);
+                }
                 host.user_event(event_loop, event);
                 if gpu_wake.is_some()
                     && let Some(names) = crate::marks::next_span(GPU_READY_WAKES)
@@ -511,6 +546,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 host.closing_ends_app();
             }
             let owner_slot = this.hosts.iter().position(|h| h.as_ref().is_some_and(|h| h.owns(id)));
+            #[cfg(target_os = "macos")]
+            if crate::frame::work_interval::window_event_leads_to_frame(&event)
+                && let Some(host) = owner_slot.and_then(|s| this.hosts.get(s)).and_then(Option::as_ref)
+            {
+                begin_turn_work_interval(&**host);
+            }
             if matches!(event, WindowEvent::Focused(true))
                 && let Some(slot) = owner_slot
             {
@@ -627,6 +668,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .flatten()
                 .find(|h| h.owns(id) && !h.finished() && h.has_quit_key());
             let response = if let Some(host) = target {
+                #[cfg(target_os = "macos")]
+                begin_turn_work_interval(&**host);
                 host.quit_key_hook(event_loop, event)
             } else if let Some(host) = this
                 .hosts
@@ -634,6 +677,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .flatten()
                 .find(|h| !h.finished() && h.has_quit_key())
             {
+                #[cfg(target_os = "macos")]
+                begin_turn_work_interval(&**host);
                 host.quit_key_hook(event_loop, event)
             } else {
                 None

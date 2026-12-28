@@ -353,8 +353,30 @@ impl AnyHost for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.resumed_in_turn(event_loop)) }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) { self.in_turn(|h| h.user_event_in_turn(event_loop, event)) }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) { self.in_turn(|h| h.window_event_in_turn(event_loop, id, event)) }
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.life.finished() || !self.life.shown() || !self.life.uncovered() {
+            return None;
+        }
+        let w = self.win.as_ref()?;
+        if w.minimized() {
+            return None;
+        }
+        let now = crate::time::now();
+        let period = w
+            .native
+            .pacing
+            .as_ref()
+            .map(|p| p.effective_period_at(now))
+            .or_else(|| crate::frame::work_interval::period_from_hz(w.cached_display_hz()));
+        Some(crate::frame::work_interval::frame_budget(period, None, now))
+    }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
+        #[cfg(target_os = "macos")]
+        if let Some(budget) = self.work_interval_budget() {
+            crate::frame::work_interval::begin_turn(budget);
+        }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
     fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> {

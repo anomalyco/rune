@@ -23,6 +23,7 @@ pub(crate) mod view;
 pub(crate) mod view_ime;
 pub(crate) mod window;
 pub(crate) mod window_delegate;
+pub(crate) mod work_interval;
 
 #[cfg(test)]
 mod cursor_tests;

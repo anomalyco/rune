@@ -258,6 +258,7 @@ impl Windows {
             return;
         }
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            crate::frame::work_interval::finish_turn();
             for host in self.hosts.iter_mut().flatten() { host.stop_pacing(); }
             if let Some(mode) = panic_trap::nested_run_loop_mode() {
                 eprintln!("rune: panic inside macOS nested run-loop mode {mode} cannot unwind out of run()");
