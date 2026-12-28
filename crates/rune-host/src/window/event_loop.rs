@@ -435,11 +435,13 @@ fn run_configured(
             desktop_pointer_proxy.send_event(WakeEvent::DesktopPointer).is_ok()
         }),
     );
+    let _io_source_guard = crate::app::io_source::enter_running(event_loop.io_source_registry());
     crate::marks::mark("loop.run");
     let stall_watchdog = config.stall_watchdog.and_then(crate::watchdog::StallWatchdog::start);
     let result = event_loop.run_app(&mut windows);
     drop(stall_watchdog);
     crate::marks::mark("loop.exited");
+    drop(_io_source_guard);
     drop(_desktop_pointer_guard);
     #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     drop(_app_icon_guard);

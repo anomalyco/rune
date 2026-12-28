@@ -648,6 +648,22 @@ impl ApplicationHandler<WakeEvent> for Windows {
         self.finish_event_loop_turn(event_loop);
     }
 
+    fn io_source_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: winit::io_source::IoSourceEvent,
+    ) {
+        self.guard(event_loop, |this| {
+            let _handling = crate::quit::handling();
+            if crate::app::io_source::dispatch_event(event) {
+                for host in this.hosts.iter_mut().flatten() {
+                    host.apply_pending(event_loop);
+                }
+                this.cleanup(event_loop);
+            }
+        });
+    }
+
     fn macos_quit_key(
         &mut self,
         event_loop: &ActiveEventLoop,

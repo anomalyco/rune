@@ -170,7 +170,15 @@ pub(crate) fn poll_fds(
             revents: 0,
         },
     ];
-    let nfds: libc::nfds_t = if extra_fd.is_some() { 3 } else { 2 };
+    let count = if extra_fd.is_some() { 3 } else { 2 };
+    poll_raw(&mut fds[..count], timeout)?;
+    Ok(decode_base_ready(&fds, extra_fd.is_some()))
+}
+
+/// Calls `libc::poll` on `fds`, retrying on `EINTR` against a monotonic deadline when `timeout`
+/// is `Some`.
+pub(crate) fn poll_raw(fds: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Result<()> {
+    let nfds = fds.len() as libc::nfds_t;
     let deadline = timeout.and_then(|d| rune_core::time::now().checked_add(d));
 
     loop {
@@ -182,7 +190,7 @@ pub(crate) fn poll_fds(
             }
         };
 
-        // SAFETY: `fds` contains `nfds` valid `libc::pollfd` entries.
+        // SAFETY: `fds` is a valid mutable slice of `nfds` initialized `libc::pollfd` entries.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -191,16 +199,21 @@ pub(crate) fn poll_fds(
             }
             return Err(err);
         }
+        return Ok(());
+    }
+}
 
-        let d_rev = fds[0].revents;
-        let w_rev = fds[1].revents;
-        let e_rev = if extra_fd.is_some() { fds[2].revents } else { 0 };
-        return Ok(PollReady {
-            display_readable: (d_rev & libc::POLLIN) != 0,
-            display_error: (d_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0,
-            wake_readable: (w_rev & libc::POLLIN) != 0,
-            extra_readable: (e_rev & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0,
-        });
+/// Decodes readiness for the leading `[display_fd, wake_fd, optional extra_fd]` entries of `fds`.
+#[inline]
+pub(crate) fn decode_base_ready(fds: &[libc::pollfd], has_extra: bool) -> PollReady {
+    let d_rev = fds[0].revents;
+    let w_rev = fds[1].revents;
+    let e_rev = if has_extra { fds[2].revents } else { 0 };
+    PollReady {
+        display_readable: (d_rev & libc::POLLIN) != 0,
+        display_error: (d_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0,
+        wake_readable: (w_rev & libc::POLLIN) != 0,
+        extra_readable: (e_rev & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0,
     }
 }
 

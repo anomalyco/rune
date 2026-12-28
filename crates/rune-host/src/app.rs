@@ -41,6 +41,7 @@ mod chrome_spec;
 #[doc(hidden)] pub mod handle;
 #[doc(hidden)] pub mod headless;
 #[doc(hidden)] pub mod hooks;
+#[doc(hidden)] pub mod io_source;
 mod keymap;
 mod observability;
 #[doc(hidden)] pub mod options;
@@ -73,6 +74,7 @@ pub use frame_sink::{
 };
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
+pub use io_source::{IoAction, IoControl, IoInterest, IoReadiness, IoSourceError, IoSourceHandle, NativeIoSource, io_sources_supported};
 pub use quit_request::{QuitKeyEvent, QuitKeyResponse, QuitResponse};
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};

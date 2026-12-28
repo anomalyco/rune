@@ -29,7 +29,8 @@ use crate::event_loop::{
 use crate::monitor::{MonitorHandle, MonitorNativeId};
 use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
-use crate::unix::poll_loop::{TimerId, WakePipe, poll_fds};
+use crate::unix::io_source::IoPollState;
+use crate::unix::poll_loop::{TimerId, WakePipe};
 use crate::window::{ActivationToken, Fullscreen, Theme, WindowAttributes, WindowId};
 
 use super::WaylandOwnedDisplay;
@@ -371,6 +372,7 @@ trait WaylandAppSink {
     fn exiting(&mut self, active: &ActiveEventLoop);
     fn has_user_events(&self) -> bool;
     fn drain_user_events(&mut self, active: &ActiveEventLoop);
+    fn io_source_event(&mut self, active: &ActiveEventLoop, ev: crate::io_source::IoSourceEvent);
     fn close_proxy(&self);
 }
 
@@ -400,6 +402,7 @@ impl<T: Send + 'static> WaylandAppSink for TypedWaylandSink<'_, T> {
         for ev in user_events.drain(..) { self.app.user_event(active, ev); }
         restore_scratch(self.scratch, user_events);
     }
+    fn io_source_event(&mut self, active: &ActiveEventLoop, ev: crate::io_source::IoSourceEvent) { self.app.io_source_event(active, ev); }
     fn close_proxy(&self) { self.proxy_shared.closed.store(true, Ordering::Release); }
 }
 
@@ -407,6 +410,7 @@ type WaylandLoopParts = (Connection, Rc<RefCell<WaylandState>>, WaylandEventLoop
 
 struct WaylandEventLoopCore {
     event_queue: EventQueue<WaylandState>,
+    io: IoPollState,
     wake_pipe: Arc<WakePipe>,
     control_flow: Rc<Cell<ControlFlow>>,
     exiting: Rc<Cell<bool>>,
@@ -461,6 +465,7 @@ impl WaylandEventLoopCore {
 
         let core = Self {
             event_queue,
+            io: IoPollState::new(Arc::clone(&wake_pipe)),
             wake_pipe,
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             exiting: Rc::new(Cell::new(false)),
@@ -502,13 +507,10 @@ impl WaylandEventLoopCore {
         check_wayland_flush(conn.flush())?;
         if let Some(guard) = self.event_queue.prepare_read() {
             let display_fd = guard.connection_fd().as_raw_fd();
-            let ready = poll_fds(display_fd, self.wake_pipe.read_fd(), None, timeout).map_err(|e| {
-                EventLoopError::Os(OsError::new(format!("Wayland poll failed: {e}")))
-            })?;
-            if ready.wake_readable {
-                self.wake_pipe.drain();
-                state.borrow_mut().dispatched_events = true;
-            }
+            let ready = self.io.poll(display_fd, self.wake_pipe.read_fd(), None, timeout)
+                .map_err(|e| wayland_os_error("Wayland poll failed", &e))?;
+            if ready.wake_readable { self.wake_pipe.drain(); }
+            if ready.wake_readable || self.io.has_ready() { state.borrow_mut().dispatched_events = true; }
             if ready.display_readable || ready.display_error {
                 let read_ok = match guard.read() {
                     Ok(_) => true,
@@ -681,8 +683,9 @@ impl WaylandEventLoopCore {
             }
             restore_scratch(&mut self.events_scratch, events);
 
-            // Drain user events into scratch outside the proxy mutex and `RefCell` borrows.
+            // Drain user and app I/O events outside the proxy mutex and `RefCell` borrows.
             app.drain_user_events(&active);
+            self.io.drain_ready(|ev| app.io_source_event(&active, ev));
 
             // Emit RedrawRequested only for configured windows without an in-flight frame callback.
             let mut redraws = core::mem::take(&mut self.redraws_scratch);
@@ -705,6 +708,7 @@ impl WaylandEventLoopCore {
         }
 
         app.close_proxy();
+        self.io.close();
         app.exiting(&active);
 
         // Flush destruction of all dropped Wayland windows before exit roundtrip.
@@ -760,6 +764,7 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
 impl<T: Send + 'static> Drop for WaylandEventLoop<T> {
     fn drop(&mut self) {
         self.proxy_shared.closed.store(true, Ordering::Release);
+        self.core.io.close();
         unregister_live_display(self.conn.backend().display_ptr() as usize);
     }
 }
@@ -781,6 +786,7 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
         let _ = allowed;
     }
     fn set_control_flow(&self, control_flow: ControlFlow) { self.core.control_flow.set(control_flow); }
+    fn io_source_registry(&self) -> Option<crate::io_source::IoSourceRegistry> { Some(self.core.io.registry()) }
     fn run_app(mut self, app: &mut dyn ApplicationHandler<T>) -> Result<(), EventLoopError> {
         let mut sink = TypedWaylandSink {
             app,
