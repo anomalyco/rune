@@ -221,6 +221,10 @@ fn is_handoff_env_key(key: &str, legacy_prefix: Option<&str>) -> bool {
     ) {
         return true;
     }
+    #[cfg(feature = "privileged-helper")]
+    if super::privileged::is_privileged_env_key(key) {
+        return true;
+    }
     if key
         .strip_prefix("RUNE_UPDATE_")
         .is_some_and(|r| SUFFIXES.contains(&r))

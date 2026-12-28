@@ -120,8 +120,24 @@ pub mod packaging;
 #[cfg(all(target_os = "linux", feature = "in-app"))]
 pub mod linux;
 
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "local-tx", feature = "macos-privileged-core")
+))]
+#[path = "tx/macos_files.rs"]
+pub(crate) mod macos_tx_files;
+
+#[cfg(all(
+    feature = "macos-privileged-core",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+pub mod privileged;
+
 #[cfg(any(
-    all(target_os = "macos", feature = "in-app"),
+    all(
+        target_os = "macos",
+        any(feature = "in-app", feature = "macos-privileged-core")
+    ),
     all(
         test,
         feature = "runtime",

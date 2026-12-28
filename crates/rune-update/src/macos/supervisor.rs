@@ -201,7 +201,13 @@ pub fn run_supervisor(
         .collect();
 
     // Held across swap -> verify -> commit/rollback so no competing installer can mutate `dest`.
+    // Skipped on the privileged-helper path because the daemon takes LOCK_EX on `dest.parent()`.
     let mut _install_lock: Option<DestDirLock> = None;
+    #[cfg(feature = "privileged-helper")]
+    let priv_handoff = super::privileged::PrivilegedHandoff::from_env();
+    #[cfg(feature = "privileged-helper")]
+    let mut priv_swap: Option<super::privileged::PrivilegedSwap> = None;
+    let mut suppress_fail_record = false;
     let mut state: HandoffState<SwapHandle, SpawnedChild, ReadyPipe> = HandoffState::Init;
     let mut effect = step(
         &mut state,
@@ -234,18 +240,41 @@ pub fn run_supervisor(
             }
 
             HandoffEffect::SwapBundle => {
-                if _install_lock.is_none() {
-                    match DestDirLock::acquire(&a.dest, false) {
-                        Ok(lock) => _install_lock = Some(lock),
-                        Err(e) => {
-                            let msg = format!("could not acquire install lock: {e}");
-                            timing.log(&msg);
-                            effect = step(&mut state, HandoffEvent::SwapFailed(msg));
-                            continue;
+                #[cfg(feature = "privileged-helper")]
+                let priv_res = priv_handoff.as_ref().map(|cfg| match cfg {
+                    Ok(h) => h.prepare_and_swap(&a.version).map(|ps| {
+                        priv_swap = Some(ps);
+                        SwapHandle {
+                            live_path: a.dest.clone(),
+                            staged_path: a.staged.clone(),
+                            backup_path: PathBuf::new(),
+                            strategy: "privileged_xpc",
+                        }
+                    }),
+                    Err(e) => Err((ApplyFailureKind::MechanismBlocked, false, e.clone())),
+                });
+                #[cfg(not(feature = "privileged-helper"))]
+                let priv_res: Option<Result<SwapHandle, (ApplyFailureKind, bool, String)>> = None;
+                let swap_outcome = if let Some(res) = priv_res {
+                    res.map_err(|(kind, suppress, msg)| {
+                        suppress_fail_record = suppress;
+                        (kind, msg)
+                    })
+                } else {
+                    if _install_lock.is_none() {
+                        match DestDirLock::acquire(&a.dest, false) {
+                            Ok(lock) => _install_lock = Some(lock),
+                            Err(e) => {
+                                let msg = format!("could not acquire install lock: {e}");
+                                timing.log(&msg);
+                                effect = step(&mut state, HandoffEvent::SwapFailed(msg));
+                                continue;
+                            }
                         }
                     }
-                }
-                let next_ev = match bundle::swap_atomic_typed(&a.staged, &a.dest) {
+                    bundle::swap_atomic_typed(&a.staged, &a.dest)
+                };
+                let next_ev = match swap_outcome {
                     Ok(swapped) => {
                         timing.swapped_via = Some(swapped.strategy);
                         timing.mark("helper.swapped");
@@ -467,7 +496,16 @@ pub fn run_supervisor(
                 // reads the failure immediately on boot.
                 record_fail(failure_kind, &reason);
                 let rb_res = match &state {
-                    HandoffState::RollingBack { swap, .. } => bundle::rollback_swap(swap),
+                    HandoffState::RollingBack { swap, .. } => {
+                        #[cfg(feature = "privileged-helper")]
+                        let r = match priv_swap.as_ref() {
+                            Some(ps) => ps.rollback(),
+                            None => bundle::rollback_swap(swap),
+                        };
+                        #[cfg(not(feature = "privileged-helper"))]
+                        let r = bundle::rollback_swap(swap);
+                        r
+                    }
                     _ => Err("invalid state for RollbackBundle".to_owned()),
                 };
                 let next_ev = match rb_res {
@@ -516,7 +554,9 @@ pub fn run_supervisor(
 
             HandoffEffect::FailBeforeSwap { reason, reopen_old } => {
                 timing.log(&reason);
-                record_fail(failure_kind, &reason);
+                if !suppress_fail_record {
+                    record_fail(failure_kind, &reason);
+                }
                 if reopen_old {
                     ls_fallback::drain_launch_services(
                         a.wait,
@@ -541,6 +581,12 @@ pub fn run_supervisor(
             }
 
             HandoffEffect::FinalizeQuitOnly { swap } => {
+                #[cfg(feature = "privileged-helper")]
+                if let Some(ref ps) = priv_swap
+                    && let Err(e) = ps.commit()
+                {
+                    timing.log(&format!("privileged helper commit failed: {e}"));
+                }
                 ls_fallback::ls_register_bundle(&a.dest);
                 timing.mark("helper.ls_registered");
                 timing.flush_json(true, None);
@@ -579,6 +625,12 @@ pub fn run_supervisor(
                     }
                     timing.collect_warm(warm_done.as_ref());
                     timing.flush_json(true, None);
+                }
+                #[cfg(feature = "privileged-helper")]
+                if let Some(ref ps) = priv_swap
+                    && let Err(e) = ps.commit()
+                {
+                    timing.log(&format!("privileged helper commit failed: {e}"));
                 }
                 cleanup_post_commit(&swap, &a.ready_dir);
                 return 0;

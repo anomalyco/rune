@@ -13,7 +13,6 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rune_objc::app_kit::{NSRunningApplication, NSWorkspace};
@@ -35,20 +34,16 @@ pub const STRATEGY_FRESH_INSTALL: &str = "fresh_install";
 pub const FAULT_SWAP_EXCHANGE: &str = "swap_exchange";
 /// Custom fault site name firing before moving `.incoming` into `live_path` in the 3-step path.
 pub const FAULT_SWAP_THREE_STEP_PLACE_NEW: &str = "swap_three_step_place_new";
-/// Custom fault site name firing before restoring the displaced bundle in [`rollback`].
-pub const FAULT_ROLLBACK_RENAME: &str = "rollback_rename";
-
-static SWAP_SEQ: AtomicU64 = AtomicU64::new(1);
+pub use crate::macos_tx_files::{
+    FAULT_ROLLBACK_RENAME, commit_files, is_swap_unsupported, next_swap_seq, renamex_swap,
+    rollback_files, rollback_swap_strict,
+};
+use crate::macos_tx_files::{retry_io_eintr, retry_libc_eintr};
 
 #[link(name = "CoreServices", kind = "framework")]
 #[allow(unsafe_code)]
 unsafe extern "C" {
     fn LSRegisterURL(in_url: *const c_void, in_update: u8) -> i32;
-}
-
-/// Allocates a monotonic process-local sequence number for swap sibling directories.
-pub fn next_swap_seq() -> u64 {
-    SWAP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Returns current monotonic time in nanoseconds via `clock_gettime(CLOCK_MONOTONIC)`.
@@ -66,29 +61,6 @@ fn monotonic_now_ns() -> u64 {
     } else {
         0
     }
-}
-
-/// Atomically exchanges two filesystem paths on the same volume via `renamex_np(RENAME_SWAP)`.
-#[allow(unsafe_code)]
-pub fn renamex_swap(from: &Path, to: &Path) -> io::Result<()> {
-    let from_c = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
-    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL")
-    })?;
-    // SAFETY: `from_c` and `to_c` are valid NUL-terminated POSIX paths for the syscall duration.
-    if unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_SWAP) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn is_swap_unsupported(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
-    )
 }
 
 /// Moves a `.app` bundle across directories, falling back to `/usr/bin/ditto` when crossing
@@ -289,29 +261,6 @@ fn check_three_step_place_fault() -> Option<io::Error> {
     None
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
-fn check_rollback_fault() -> Option<io::Error> {
-    use crate::fault::{FaultAction, FaultSite, check_site};
-
-    if let Some(FaultAction::Fail(msg)) = check_site(&FaultSite::RollbackFail) {
-        return Some(io::Error::other(msg));
-    }
-    if let Some(FaultAction::Fail(msg)) =
-        check_site(&FaultSite::Custom(FAULT_ROLLBACK_RENAME.to_owned()))
-    {
-        if msg.contains("ENOTSUP") {
-            return Some(io::Error::from_raw_os_error(libc::ENOTSUP));
-        }
-        return Some(io::Error::other(msg));
-    }
-    None
-}
-
-#[cfg(not(any(test, feature = "test-hooks")))]
-fn check_rollback_fault() -> Option<io::Error> {
-    None
-}
-
 /// Atomically swaps `staged_path` into `live_path` via `renamex_np(RENAME_SWAP)`, falling back
 /// to a 3-step `.incoming`/`.previous` sibling rename only when the volume returns `ENOTSUP`.
 ///
@@ -440,16 +389,7 @@ pub fn swap(live_path: &Path, staged_path: &Path) -> Result<SwapHandle, UpdateEr
 /// Finalizes a verified swap by removing the displaced backup bundle and refreshing Launch
 /// Services registration for [`SwapHandle::live_path`].
 pub fn commit(handle: &SwapHandle) -> Result<(), UpdateError> {
-    if !handle.backup_path.as_os_str().is_empty()
-        && std::fs::symlink_metadata(&handle.backup_path).is_ok()
-    {
-        std::fs::remove_dir_all(&handle.backup_path).map_err(|e| {
-            UpdateError::io(format!(
-                "could not remove displaced bundle {}: {e}",
-                handle.backup_path.display()
-            ))
-        })?;
-    }
+    commit_files(&handle.backup_path)?;
     let _ = ls_register_url(&handle.live_path);
     Ok(())
 }
@@ -458,67 +398,10 @@ pub fn commit(handle: &SwapHandle) -> Result<(), UpdateError> {
 /// [`SwapHandle::live_path`] via `renamex_np(RENAME_SWAP)` (or a 3-step rename fallback), then
 /// removing the failed replacement and refreshing Launch Services.
 pub fn rollback(handle: &SwapHandle) -> Result<(), UpdateError> {
-    let fault_err = check_rollback_fault();
-    if let Some(ref err) = fault_err
-        && !is_swap_unsupported(err)
-    {
-        return Err(UpdateError::handoff(format!("rollback swap failed: {err}")));
+    if rollback_files(&handle.live_path, &handle.backup_path, move_bundle)? {
+        let _ = ls_register_url(&handle.live_path);
     }
-
-    if handle.backup_path.as_os_str().is_empty() {
-        if std::fs::symlink_metadata(&handle.live_path).is_ok() {
-            std::fs::remove_dir_all(&handle.live_path).map_err(|e| {
-                UpdateError::handoff(format!("rollback could not remove fresh bundle: {e}"))
-            })?;
-        }
-        return Ok(());
-    }
-
-    let swap_res = match fault_err {
-        Some(err) => Err(err),
-        None => renamex_swap(&handle.backup_path, &handle.live_path),
-    };
-
-    match swap_res {
-        Ok(()) => {
-            std::fs::remove_dir_all(&handle.backup_path).ok();
-            let _ = ls_register_url(&handle.live_path);
-            Ok(())
-        }
-        Err(e) if is_swap_unsupported(&e) => {
-            let parent = handle
-                .live_path
-                .parent()
-                .ok_or_else(|| UpdateError::handoff("app bundle has no parent directory"))?;
-            let name = handle
-                .live_path
-                .file_name()
-                .ok_or_else(|| UpdateError::handoff("app bundle has no file name"))?
-                .to_string_lossy();
-            let seq = next_swap_seq();
-            let failed = parent.join(format!(".{name}.failed-{}-{seq}", std::process::id()));
-            move_bundle(&handle.live_path, &failed).map_err(|err| {
-                UpdateError::handoff(format!(
-                    "rollback could not move failed bundle aside: {err}"
-                ))
-            })?;
-            if let Err(err) = move_bundle(&handle.backup_path, &handle.live_path) {
-                let mut msg = format!("rollback could not restore previous bundle: {err}");
-                if let Err(reput_err) = move_bundle(&failed, &handle.live_path) {
-                    msg.push_str(&format!(
-                        "; failed to put {} back at {}: {reput_err}",
-                        failed.display(),
-                        handle.live_path.display()
-                    ));
-                }
-                return Err(UpdateError::handoff(msg));
-            }
-            std::fs::remove_dir_all(&failed).ok();
-            let _ = ls_register_url(&handle.live_path);
-            Ok(())
-        }
-        Err(e) => Err(UpdateError::handoff(format!("rollback swap failed: {e}"))),
-    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -774,26 +657,4 @@ fn unlock_file(file: &std::fs::File, path: &Path) -> Result<(), UpdateError> {
         ))
     })?;
     Ok(())
-}
-fn retry_io_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match op() {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
-    }
-}
-
-fn retry_libc_eintr(mut op: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
-    loop {
-        let rc = op();
-        if rc >= 0 {
-            return Ok(rc);
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        return Err(err);
-    }
 }

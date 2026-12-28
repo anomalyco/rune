@@ -115,6 +115,8 @@ DENY_PATTERNS=(
   "CAFilter"
   "CGSSetConnectionProperty"
   "_CGSDefaultConnection"
+  # Private XPC SPI (rune-update / rune-update-helper must use xpc_connection_set_peer_code_signing_requirement)
+  "xpc_connection_get_audit_token"
 )
 
 PIDS=()

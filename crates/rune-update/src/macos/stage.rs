@@ -50,6 +50,12 @@ impl MacPlatform {
             receipt::clear_staged_receipt(&self.updates_dir);
             return Ok(false);
         };
+        #[cfg(feature = "privileged-helper")]
+        if self.uses_privileged_helper()
+            && !ready_dir.join(super::privileged::ARCHIVE_FILE_NAME).is_file()
+        {
+            return Ok(false);
+        }
         let verified_app = bundle::find_app_bundle(&ready_dir.join("unpacked"))
             .ok()
             .filter(|app| {
@@ -205,21 +211,26 @@ impl MacPlatform {
         {
             return Ok(());
         }
-        bundle::check_replaceable(&self.bundle.path, &self.config.app_name)?;
+        let use_privileged = match bundle::check_replaceable_reason(&self.bundle.path, &self.config.app_name) {
+            Ok(()) => false,
+            Err(ref why) if self.can_use_privileged_for(why) => true,
+            Err(why) => return Err(why.to_string()),
+        };
 
-        let staged_base = self.current_delta_base();
+        let staged_base = if use_privileged { None } else { self.current_delta_base() };
         let delta_base = staged_base.as_ref().map(|(sha, ver, root)| DeltaBase {
             sha256: sha.as_str(),
             version: ver.as_str(),
             root: root.as_path(),
         });
+        let installed_base = (!use_privileged).then_some(self.bundle.path.as_path());
         let staged = engine
             .stage_candidate(
                 cand,
-                Some(&self.bundle.path),
+                installed_base,
                 delta_base,
                 |used_payload, delta| {
-                    self.stage_one_payload(engine, cand, used_payload, delta, report)
+                    self.stage_one_payload(engine, cand, used_payload, delta, use_privileged, report)
                 },
             )
             .map_err(|e| {
@@ -254,6 +265,7 @@ impl MacPlatform {
         cand: &FeedCandidate,
         used_payload: &Payload,
         delta: Option<(&DeltaPatch, &Path)>,
+        use_privileged: bool,
         report: Report<'_>,
     ) -> Result<Staged, UpdateError> {
         let used_sha = used_payload.checksum.to_hex();
@@ -263,7 +275,16 @@ impl MacPlatform {
             cand.channel.clone()
         };
         self.stage_in_dir(&cand.offer.version, &used_sha, Some(&stage_ch), |dir, unpacked| {
-            let _ = dir;
+            let _ = (dir, use_privileged);
+            #[cfg(feature = "privileged-helper")]
+            if use_privileged {
+                let app = super::privileged::stage_privileged_archive(
+                    engine, cand, used_payload, dir, unpacked, report,
+                )?;
+                report(StageStep::Verifying, 0, 0);
+                self.verify_full_with_version(&app, &cand.offer.version, self.check_gatekeeper())?;
+                return Ok(app);
+            }
             let app = if let Some((patch, base_root)) = delta {
                 #[cfg(feature = "delta")]
                 {

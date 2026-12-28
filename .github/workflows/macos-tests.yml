@@ -152,6 +152,7 @@ jobs:
         run: |
           cargo nextest run --profile ci --no-fail-fast -p rune-cli --all-targets
           cargo nextest run --profile ci --no-fail-fast --locked -p rune-update --all-features
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-update-helper
           cargo nextest run --profile ci --no-fail-fast -p rune-ref
           cargo nextest run --profile ci --no-fail-fast -p rune-i18n
           cargo nextest run --profile ci --no-fail-fast -p rune-psychoscript --all-features
@@ -203,9 +204,13 @@ jobs:
         run: |
           cargo build --locked --release -p hello --bin hello
           cargo build --locked -p rune-window -p rune-text --lib --features rune-window/macos
+          cargo build --locked -p rune-update --lib --features privileged-helper
+          cargo build --locked -p rune-update-helper --lib
       - name: Audit default macOS artifacts for private Apple APIs
         run: >-
           bash scripts/check-apple-private-apis.sh
           target/release/hello
           target/debug/librune_window.rlib
           target/debug/librune_text.rlib
+          target/debug/librune_update.rlib
+          target/debug/librune_update_helper.rlib
