@@ -1,6 +1,6 @@
 //! MSL lowering for WGSL integer bit builtins (`countOneBits`, `reverseBits`,
 //! `countLeadingZeros`, `countTrailingZeros`, `firstLeadingBit`, `firstTrailingBit`,
-//! `extractBits`, and `insertBits`).
+//! `extractBits`, and `insertBits`) and 2x16 / 4x8 pack/unpack builtins.
 
 #![forbid(unsafe_code)]
 
@@ -135,12 +135,30 @@ impl MslWriter<'_> {
         (cls, width)
     }
 
+    pub(super) fn resolve_pack_builtin_type(&self, callee: &str, args: &[Expr]) -> Option<Type> {
+        if args.len() != 1 || self.is_shadowed_bit_builtin(callee) {
+            return None;
+        }
+        match callee {
+            "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
+            | "pack4x8unorm" => Some(Type::Scalar(Scalar::U32)),
+            "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" => {
+                Some(Type::Vec(2, Scalar::F32))
+            }
+            "unpack4x8snorm" | "unpack4x8unorm" => Some(Type::Vec(4, Scalar::F32)),
+            _ => None,
+        }
+    }
+
     pub(super) fn resolve_bit_builtin_type(
         &self,
         callee: &str,
         args: &[Expr],
         expected: Option<Scalar>,
     ) -> Option<Type> {
+        if let Some(ty) = self.resolve_pack_builtin_type(callee, args) {
+            return Some(ty);
+        }
         let value_args = self.bit_builtin_value_args(callee, args)?;
         let expected = int_expected(expected);
         let (cls, width) = self.resolve_bit_value_args(value_args);
@@ -184,6 +202,18 @@ impl MslWriter<'_> {
             } else {
                 Some(Scalar::U32)
             }),
+            "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
+            | "pack4x8unorm"
+                if args.len() == 1 && idx == 0 =>
+            {
+                Some(Some(Scalar::F32))
+            }
+            "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" | "unpack4x8snorm"
+            | "unpack4x8unorm"
+                if args.len() == 1 && idx == 0 =>
+            {
+                Some(Some(Scalar::U32))
+            }
             _ => None,
         }
     }
@@ -288,6 +318,27 @@ impl MslWriter<'_> {
                 let o = self.msl_bit_int_arg(&args[2], &a[2], Some(Scalar::U32), false);
                 let c = self.msl_bit_int_arg(&args[3], &a[3], Some(Scalar::U32), false);
                 format!("{}({e}, {n}, {o}, {c})", self.names.bit.insert)
+            }
+            "pack2x16float" if a.len() == 1 => format!("as_type<uint>(half2({}))", a[0]),
+            "unpack2x16float" if a.len() == 1 => {
+                let x = self.msl_bit_int_arg(&args[0], &a[0], Some(Scalar::U32), false);
+                format!("float2(as_type<half2>({x}))")
+            }
+            "pack2x16unorm" if a.len() == 1 => format!("metal::pack_float_to_unorm2x16({})", a[0]),
+            "pack2x16snorm" if a.len() == 1 => format!("metal::pack_float_to_snorm2x16({})", a[0]),
+            "pack4x8unorm" if a.len() == 1 => format!("metal::pack_float_to_unorm4x8({})", a[0]),
+            "pack4x8snorm" if a.len() == 1 => format!("metal::pack_float_to_snorm4x8({})", a[0]),
+            "unpack2x16unorm" | "unpack2x16snorm" | "unpack4x8unorm" | "unpack4x8snorm"
+                if a.len() == 1 =>
+            {
+                let intrinsic = match callee {
+                    "unpack2x16unorm" => "metal::unpack_unorm2x16_to_float",
+                    "unpack2x16snorm" => "metal::unpack_snorm2x16_to_float",
+                    "unpack4x8unorm" => "metal::unpack_unorm4x8_to_float",
+                    _ => "metal::unpack_snorm4x8_to_float",
+                };
+                let x = self.msl_bit_int_arg(&args[0], &a[0], Some(Scalar::U32), false);
+                format!("{intrinsic}({x})")
             }
             _ => return None,
         })
