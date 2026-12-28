@@ -76,6 +76,10 @@ pub struct UpdaterConfig {
     pub manifest_timeout: Option<Duration>,
     /// Optional timeout for payload/delta downloads (defaults to [`DEFAULT_DOWNLOAD_TIMEOUT`]).
     pub download_timeout: Option<Duration>,
+    /// Whether interrupted full-payload downloads are persisted as `.part` files and resumed on
+    /// subsequent attempts via HTTP `Range` and `If-Range` (defaults to `false`, keeping the
+    /// zero-temp-file streaming path).
+    pub resume_downloads: bool,
     /// Cryptographic and OS code-signing trust policy.
     pub trust: TrustPolicy,
 }
@@ -112,6 +116,7 @@ impl UpdaterConfig {
             user_agent: None,
             manifest_timeout: None,
             download_timeout: None,
+            resume_downloads: false,
             trust: TrustPolicy::default(),
         }
     }
@@ -167,6 +172,13 @@ impl UpdaterConfig {
 
     pub fn with_download_timeout(mut self, timeout: Duration) -> Self {
         self.download_timeout = Some(timeout);
+        self
+    }
+
+    /// Enables or disables persisting and resuming interrupted full-payload downloads via HTTP
+    /// `Range` / `If-Range`.
+    pub fn with_resume_downloads(mut self, enabled: bool) -> Self {
+        self.resume_downloads = enabled;
         self
     }
 

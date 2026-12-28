@@ -150,6 +150,7 @@ pub(super) fn build_inner(
         .map(|u| u.trim().to_owned())
         .filter(|u| !u.is_empty());
     let engine = make_engine(config.clone(), store.clone());
+    engine.set_resume_dir(updates_dir.clone());
 
     Some(Arc::new(WindowsPlatform {
         config,

@@ -233,6 +233,9 @@ impl MacPlatform {
             store.as_ref(),
         );
 
+        if let Some(ref engine) = engine {
+            engine.set_resume_dir(updates_dir.clone());
+        }
         let install_on_quit = config.install_on_quit;
         Some(Self {
             config,

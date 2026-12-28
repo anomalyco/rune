@@ -57,6 +57,7 @@ impl UpdateEngine {
             cand.offer.payload.as_ref().ok_or_else(|| {
                 UpdateError::format("update candidate has no downloadable payload")
             })?;
+        self.prune_partials_for_candidate(cand);
 
         // Step 1: Delta chaining from an already-staged bundle.
         if let Some(base) = staged_base
@@ -291,6 +292,50 @@ impl UpdateEngine {
             UpdateError::io(format!("creating unpack dir {}: {e}", out_dir.display()))
         })?;
         match payload.format {
+            PayloadFormat::TarZst if self.config.resume_downloads => {
+                let cancel_gen = self.cancellation_generation();
+                self.check_cancelled(cancel_gen)?;
+                let fallback_dir = out_dir.parent().unwrap_or(out_dir);
+                let resume_dir = self
+                    .resolved_resume_dir()
+                    .unwrap_or_else(|| fallback_dir.to_path_buf());
+                let part_path =
+                    self.download_resumable_part(payload, &resume_dir, &mut |phase| {
+                        if let StagePhase::Downloading { downloaded, total } = phase {
+                            report(
+                                StageStep::Downloading { delta: false },
+                                downloaded,
+                                total.unwrap_or(payload.size),
+                            );
+                        }
+                    })?;
+                let _part_guard = super::resume::TempFileGuard::new(part_path.clone());
+                self.check_cancelled(cancel_gen)?;
+                let file = super::resume::open_existing_regular(&part_path, false).map_err(|e| {
+                    UpdateError::io(format!(
+                        "opening verified archive {}: {e}",
+                        part_path.display()
+                    ))
+                })?;
+                let mut reader = self.wrap_cancellable(file, cancel_gen);
+                let mut on_unpack_progress = |read_bytes: u64| {
+                    report(StageStep::Unpacking, read_bytes, payload.size);
+                };
+                let unpack_res = crate::tar_zst::unpack_reader_with(
+                    &mut reader,
+                    out_dir,
+                    policy,
+                    crate::tar_zst::Hooks {
+                        on_progress: Some(&mut on_unpack_progress),
+                        ..crate::tar_zst::Hooks::default()
+                    },
+                );
+                self.check_cancelled(cancel_gen)?;
+                unpack_res.map_err(|e| UpdateError::verification(e.to_string()))?;
+                self.check_cancelled(cancel_gen)?;
+                report(StageStep::Unpacking, payload.size, payload.size);
+                Ok(())
+            }
             PayloadFormat::TarZst => {
                 use std::sync::atomic::{AtomicBool, Ordering};
 

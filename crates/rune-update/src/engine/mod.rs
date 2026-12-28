@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -21,11 +20,11 @@ use crate::store::{StoreData, UpdateStore};
 use crate::crypto::{
     DigestProvider, Ed25519Verifier, SignatureVerifier, SigningKeySet, default_digest_provider,
 };
-use crate::transport::{
-    HttpRequest, HttpResponse, Transport, TransportError, copy_verified_with_digest,
-};
+use crate::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 use crate::trust::{PatchSigningMeta, TargetSigningMeta};
 
+mod part_file;
+mod resume;
 pub mod stage;
 
 pub use stage::DeltaBase;
@@ -100,6 +99,7 @@ pub struct UpdateEngine {
     verifier: Arc<dyn SignatureVerifier>,
     signing_keys: Option<SigningKeySet>,
     digest: Arc<dyn DigestProvider>,
+    resume_dir: RwLock<Option<PathBuf>>,
 }
 
 impl UpdateEngine {
@@ -129,6 +129,7 @@ impl UpdateEngine {
             verifier,
             signing_keys: None,
             digest: default_digest_provider(),
+            resume_dir: RwLock::new(None),
         }
     }
 
@@ -405,6 +406,7 @@ impl UpdateEngine {
                     },
                 };
                 if blocked_by_policy {
+                    self.prune_partials_for_outcome(&FeedOutcome::UpToDate);
                     return Ok(FeedOutcome::UpToDate);
                 }
             }
@@ -417,6 +419,7 @@ impl UpdateEngine {
                 store_data.sequence_for_channel(seq_channel, &self.config.feed_channel);
             self.verify_candidate(cand, prev_seq)?;
         }
+        self.prune_partials_for_outcome(&outcome);
         Ok(outcome)
     }
 
@@ -569,7 +572,12 @@ impl UpdateEngine {
 
     /// Downloads `payload` to a fresh non-executable file inside `dest_dir`, enforcing exact byte
     /// count and streaming cryptographic digest verification BEFORE returning the file path.
-    /// Deletes the partial file on any transport, size, or checksum failure.
+    ///
+    /// By default, deletes the partial file on any transport, size, or checksum failure. When
+    /// [`UpdaterConfig::resume_downloads`] is enabled, persists interrupted downloads as `.part`
+    /// files keyed by checksum, size, and URL, resumes via HTTP `Range` / `If-Range`, and always
+    /// discards `.part` on size or checksum mismatch (retrying once from byte 0 after a resumed
+    /// mismatch).
     pub fn download_verified_payload(
         &self,
         payload: &Payload,
@@ -578,173 +586,6 @@ impl UpdateEngine {
         mut on_phase: impl FnMut(StagePhase),
     ) -> Result<PathBuf, UpdateError> {
         self.download_verified_payload_inner(payload, dest_dir, filename, &mut on_phase)
-    }
-
-    #[inline(never)]
-    fn download_verified_payload_inner(
-        &self,
-        payload: &Payload,
-        dest_dir: &Path,
-        filename: &str,
-        on_phase: &mut dyn FnMut(StagePhase),
-    ) -> Result<PathBuf, UpdateError> {
-        let mut guard = self.fetch_verified_into(
-            payload,
-            dest_dir,
-            &mut |dir| {
-                let dest = dir.join(filename);
-                let file = File::create(&dest).map_err(|e| {
-                    UpdateError::io(format!("creating download file {}: {e}", dest.display()))
-                })?;
-                Ok((file, TempFileGuard::new(dest)))
-            },
-            on_phase,
-        )?;
-        Ok(guard.disarm())
-    }
-
-    #[inline(never)]
-    fn fetch_verified_into(
-        &self,
-        payload: &Payload,
-        dest_dir: &Path,
-        create_file: &mut dyn FnMut(&Path) -> Result<(File, TempFileGuard), UpdateError>,
-        on_phase: &mut dyn FnMut(StagePhase),
-    ) -> Result<TempFileGuard, UpdateError> {
-        let cancel_gen = self.cancellation_generation();
-        self.check_cancelled(cancel_gen)?;
-        std::fs::create_dir_all(dest_dir)
-            .map_err(|e| UpdateError::io(format!("creating download dir: {e}")))?;
-        let resp = self
-            .transport
-            .get(&self.download_request(&payload.url))
-            .map_err(UpdateError::from)?;
-        self.check_cancelled(cancel_gen)?;
-        if resp.status != 200 {
-            return Err(UpdateError::io(format!(
-                "payload download failed with HTTP status {}",
-                resp.status
-            )));
-        }
-
-        let (mut file, guard) = create_file(dest_dir)?;
-        let reader = self.wrap_cancellable(resp.body, cancel_gen);
-        let copy_res = copy_verified_with_digest(
-            reader,
-            &mut file,
-            payload.size,
-            payload.checksum,
-            self.digest.as_ref(),
-            |downloaded, total| {
-                on_phase(StagePhase::Downloading {
-                    downloaded,
-                    total: Some(total),
-                });
-            },
-        );
-        self.check_cancelled(cancel_gen)?;
-        copy_res?;
-        file.sync_data()
-            .map_err(|e| UpdateError::io(format!("syncing verified download: {e}")))?;
-        drop(file);
-        self.check_cancelled(cancel_gen)?;
-        on_phase(StagePhase::Verifying);
-        Ok(guard)
-    }
-
-    /// Exclusively creates a unique temporary file (`create_new(true)`, `0o600` on Unix) inside
-    /// `dest_dir`, streams and verifies `payload` into it, and returns an RAII [`TempFileGuard`]
-    /// that unlinks the file on any subsequent error, panic, or drop.
-    #[cfg(all(
-        feature = "tar-zst",
-        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-    ))]
-    pub(crate) fn download_verified_temp_payload(
-        &self,
-        payload: &Payload,
-        dest_dir: &Path,
-        prefix: &str,
-        mut on_phase: impl FnMut(StagePhase),
-    ) -> Result<TempFileGuard, UpdateError> {
-        self.download_verified_temp_payload_inner(payload, dest_dir, prefix, &mut on_phase)
-    }
-
-    #[cfg(all(
-        feature = "tar-zst",
-        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-    ))]
-    #[inline(never)]
-    fn download_verified_temp_payload_inner(
-        &self,
-        payload: &Payload,
-        dest_dir: &Path,
-        prefix: &str,
-        on_phase: &mut dyn FnMut(StagePhase),
-    ) -> Result<TempFileGuard, UpdateError> {
-        self.fetch_verified_into(
-            payload,
-            dest_dir,
-            &mut |dir| {
-                static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-                let pid = std::process::id();
-                for _ in 0..32 {
-                    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let candidate = dir.join(format!(".{prefix}-{pid}-{seq}.tmp"));
-                    let mut opts = std::fs::OpenOptions::new();
-                    opts.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt as _;
-                        opts.mode(0o600);
-                    }
-                    match opts.open(&candidate) {
-                        Ok(f) => return Ok((f, TempFileGuard::new(candidate))),
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                        Err(e) => {
-                            return Err(UpdateError::io(format!(
-                                "creating temporary download file {}: {e}",
-                                candidate.display()
-                            )));
-                        }
-                    }
-                }
-                Err(UpdateError::io(
-                    "could not allocate unique temporary download file after 32 tries",
-                ))
-            },
-            on_phase,
-        )
-    }
-}
-
-/// RAII temporary file guard that unlinks the file on drop unless disarmed.
-pub(crate) struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    #[cfg(all(
-        feature = "tar-zst",
-        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-    ))]
-    pub(crate) fn path(&self) -> &Path {
-        self.path.as_deref().unwrap_or(Path::new(""))
-    }
-
-    fn disarm(&mut self) -> PathBuf {
-        self.path.take().unwrap_or_default()
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            std::fs::remove_file(path).ok();
-        }
     }
 }
 
