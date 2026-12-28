@@ -268,6 +268,7 @@ pub(crate) enum SpvType {
     WrapBlock { elem: Box<SpvType>, non_writable: bool, uniform: bool },
     Image2dSampled(Scalar, bool),
     Image2dArraySampled(Scalar),
+    Image3dSampled(Scalar),
     Image2dDepth { arrayed: bool, ms: bool },
     Image2dStorage(Scalar, u32),
     Sampler,
@@ -443,6 +444,7 @@ impl<'a> SpvBuilder<'a> {
             }
             Type::Texture2d(s) => SpvType::Image2dSampled(spv_sampled_scalar(*s), false),
             Type::Texture2dArray(s) => SpvType::Image2dArraySampled(spv_sampled_scalar(*s)),
+            Type::Texture3d(s) => SpvType::Image3dSampled(spv_sampled_scalar(*s)),
             Type::TextureDepth2d => SpvType::Image2dDepth { arrayed: false, ms: false },
             Type::TextureStorage2d { format, .. } => {
                 let (scalar, spv_fmt, _) = storage_format_info(format)?;
@@ -531,9 +533,10 @@ impl<'a> SpvBuilder<'a> {
             SpvType::WrapBlock { elem, non_writable, uniform } => {
                 self.intern_wrap_block(elem, *non_writable, *uniform)?
             }
-            SpvType::Image2dSampled(s, ms) => self.intern_image_2d(*s, false, false, *ms)?,
-            SpvType::Image2dArraySampled(s) => self.intern_image_2d(*s, false, true, false)?,
-            SpvType::Image2dDepth { arrayed, ms } => self.intern_image_2d(Scalar::F32, true, *arrayed, *ms)?,
+            SpvType::Image2dSampled(s, ms) => self.intern_image(*s, 1, false, false, *ms)?,
+            SpvType::Image2dArraySampled(s) => self.intern_image(*s, 1, false, true, false)?,
+            SpvType::Image3dSampled(s) => self.intern_image(*s, 2, false, false, false)?,
+            SpvType::Image2dDepth { arrayed, ms } => self.intern_image(Scalar::F32, 1, true, *arrayed, *ms)?,
             SpvType::Image2dStorage(s, fmt) => self.intern_storage_image_2d(*s, *fmt)?,
             SpvType::Sampler => {
                 let id = self.alloc_id();

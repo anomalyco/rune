@@ -174,7 +174,7 @@ fn resolve_ast_type_depth(
                 let len = resolve_array_len(module, args.get(1))?;
                 Ok(Type::Array { elem: Box::new(elem), len, stride: 0 })
             }
-            "texture_2d" | "texture_multisampled_2d" | "texture_2d_array" => {
+            "texture_2d" | "texture_multisampled_2d" | "texture_2d_array" | "texture_3d" => {
                 let s = match args.first() {
                     Some(TemplateArg::Type(t)) => {
                         match resolve_ast_type_depth(module, t, depth + 1)? {
@@ -184,10 +184,10 @@ fn resolve_ast_type_depth(
                     }
                     _ => Scalar::F32,
                 };
-                Ok(if name == "texture_2d_array" {
-                    Type::Texture2dArray(s)
-                } else {
-                    Type::Texture2d(s)
+                Ok(match name.as_str() {
+                    "texture_2d_array" => Type::Texture2dArray(s),
+                    "texture_3d" => Type::Texture3d(s),
+                    _ => Type::Texture2d(s),
                 })
             }
             "texture_storage_2d" => {

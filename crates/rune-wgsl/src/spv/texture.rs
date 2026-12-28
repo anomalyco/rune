@@ -1,6 +1,6 @@
 //! SPIR-V 1.3 texture type helpers and builtin emission (`textureSample*`, `textureLoad`,
 //! `textureGather`, `textureStore`, `textureDimensions`, `textureNumLayers`), including typed
-//! 2D, 2D-array (`Arrayed = 1`), and multisampled 2D images (`MS = 1` with `Sample` operand
+//! 2D, 2D-array (`Arrayed = 1`), 3D (`Dim = 3D`), and multisampled 2D images (`MS = 1` with `Sample` operand
 //! `0x40`).
 
 #![forbid(unsafe_code)]
@@ -38,6 +38,7 @@ const IMG_OP_SAMPLE: u32 = 0x40;
 pub(super) enum LocalConst {
     I32(i32),
     Vec2I32([i32; 2]),
+    Vec3I32([i32; 3]),
 }
 
 #[derive(Clone, Copy)]
@@ -48,12 +49,14 @@ enum ConstEvalErr {
 }
 
 impl ConstEvalErr {
-    fn into_wgsl(self) -> WgslError {
+    fn into_wgsl(self, dim: u8) -> WgslError {
         match self {
-            Self::NonConst => WgslError::msg("SPIR-V: texture offset must be a constant vec2<i32>"),
-            Self::Override => WgslError::msg(
-                "SPIR-V: texture offset must be a constant vec2<i32>, not an override",
-            ),
+            Self::NonConst => {
+                WgslError::msg(format!("SPIR-V: texture offset must be a constant vec{dim}<i32>"))
+            }
+            Self::Override => WgslError::msg(format!(
+                "SPIR-V: texture offset must be a constant vec{dim}<i32>, not an override"
+            )),
             Self::Depth => {
                 WgslError::msg("SPIR-V: constant texture offset exceeded maximum resolution depth")
             }
@@ -103,16 +106,19 @@ pub(crate) fn is_ast_depth_array_2d<'a>(module: &'a ValidatedModule, ty: &'a Typ
 
 fn spv_tex_scalar(ty: &Type) -> Result<Scalar, WgslError> {
     match ty {
-        Type::Texture2d(s) | Type::Texture2dArray(s) => Ok(spv_sampled_scalar(*s)),
+        Type::Texture2d(s) | Type::Texture2dArray(s) | Type::Texture3d(s) => {
+            Ok(spv_sampled_scalar(*s))
+        }
         Type::TextureStorage2d { format, .. } => Ok(storage_format_info(format)?.0),
         _ => Ok(Scalar::F32),
     }
 }
 
 impl<'a> SpvBuilder<'a> {
-    pub(super) fn intern_image_2d(
+    pub(super) fn intern_image(
         &mut self,
         s: Scalar,
+        dim: u32,
         depth: bool,
         arrayed: bool,
         ms: bool,
@@ -124,11 +130,11 @@ impl<'a> SpvBuilder<'a> {
         };
         let elem = self.intern_type(st)?;
         let id = self.alloc_id();
-        // Dim=2D(1), Depth=0|1, Arrayed=0|1, MS=0|1, Sampled=1, Format=Unknown(0)
+        // Dim=2D(1)|3D(2), Depth=0|1, Arrayed=0|1, MS=0|1, Sampled=1, Format=Unknown(0)
         push_inst(
             &mut self.types_consts,
             OP_TYPE_IMAGE,
-            &[id, elem, 1, u32::from(depth), u32::from(arrayed), u32::from(ms), 1, 0],
+            &[id, elem, dim, u32::from(depth), u32::from(arrayed), u32::from(ms), 1, 0],
         );
         Ok(id)
     }
@@ -230,37 +236,66 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(Val { id, ty })
     }
 
-    fn emit_sample_coord(&mut self, args: &[Expr], is_array: bool) -> Result<(u32, usize), WgslError> {
-        let uv = self.emit_expr(&args[2], Some(&Type::Vec(2, Scalar::F32)))?;
+    fn emit_sample_coord(
+        &mut self,
+        args: &[Expr],
+        is_array: bool,
+        is_3d: bool,
+    ) -> Result<(u32, usize), WgslError> {
+        let dim = if is_3d { 3 } else { 2 };
+        let coord_ty = Type::Vec(dim, Scalar::F32);
+        let uv = self.emit_expr(&args[2], Some(&coord_ty))?;
+        if !matches!(uv.ty, Type::Vec(n, s) if n == dim && s != Scalar::Bool) {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: texture sample coordinates must be vec{dim} numeric, got {:?}",
+                uv.ty
+            )));
+        }
         if is_array {
             let layer = self.emit_expr(&args[3], Some(&Type::Scalar(Scalar::I32)))?;
             Ok((self.emit_array_coord(uv, layer, Scalar::F32)?.id, 4))
         } else {
-            Ok((self.coerce(uv, &Type::Vec(2, Scalar::F32))?.id, 3))
+            Ok((self.coerce(uv, &coord_ty)?.id, 3))
         }
     }
 
     pub(super) fn eval_local_const(&self, expr: &Expr) -> Result<Option<LocalConst>, WgslError> {
-        match self.resolve_const_vec2_i32(expr) {
-            Ok(v) => return Ok(Some(LocalConst::Vec2I32(v))),
-            Err(ConstEvalErr::Depth) => return Err(ConstEvalErr::Depth.into_wgsl()),
-            Err(ConstEvalErr::NonConst | ConstEvalErr::Override) => {}
+        for dim in [2, 3] {
+            match self.resolve_const_vec_i32(expr, dim) {
+                Ok([x, y, _]) if dim == 2 => return Ok(Some(LocalConst::Vec2I32([x, y]))),
+                Ok(v) => return Ok(Some(LocalConst::Vec3I32(v))),
+                Err(ConstEvalErr::Depth) => return Err(ConstEvalErr::Depth.into_wgsl(dim)),
+                Err(ConstEvalErr::NonConst | ConstEvalErr::Override) => {}
+            }
         }
         match self.resolve_const_i32(expr, false, 0) {
             Ok(v) => Ok(Some(LocalConst::I32(v))),
-            Err(ConstEvalErr::Depth) => Err(ConstEvalErr::Depth.into_wgsl()),
+            Err(ConstEvalErr::Depth) => Err(ConstEvalErr::Depth.into_wgsl(2)),
             Err(ConstEvalErr::NonConst | ConstEvalErr::Override) => Ok(None),
         }
     }
 
-    fn resolve_const_vec2_i32<'e>(&'e self, mut expr: &'e Expr) -> Result<[i32; 2], ConstEvalErr> {
+    fn resolve_const_vec_i32<'e>(
+        &'e self,
+        mut expr: &'e Expr,
+        dim: u8,
+    ) -> Result<[i32; 3], ConstEvalErr> {
         let mut from_module = false;
         for depth in 0..MAX_CONST_DEPTH {
             match expr {
                 Expr::Ident(name) => {
                     if !from_module && let Some(slot) = self.locals.get(name) {
                         return match slot {
-                            LocalSlot::Const { cval: Some(LocalConst::Vec2I32(v)), .. } => Ok(*v),
+                            LocalSlot::Const { cval: Some(LocalConst::Vec2I32([x, y])), .. }
+                                if dim == 2 =>
+                            {
+                                Ok([*x, *y, 0])
+                            }
+                            LocalSlot::Const { cval: Some(LocalConst::Vec3I32(v)), .. }
+                                if dim == 3 =>
+                            {
+                                Ok(*v)
+                            }
                             _ => Err(non_const_offset_err()),
                         };
                     }
@@ -278,24 +313,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     from_module = true;
                 }
                 Expr::Call { callee, template_args, args } => {
-                    let Some((2, scalar_opt)) =
+                    let Some((n, scalar_opt)) =
                         parse_vec_ctor(callee, template_args, self.b.module)
                     else {
                         return Err(non_const_offset_err());
                     };
-                    if !matches!(scalar_opt, None | Some(Scalar::I32)) {
+                    if n != dim || !matches!(scalar_opt, None | Some(Scalar::I32)) {
                         return Err(non_const_offset_err());
                     }
-                    return match args.as_slice() {
-                        [] => Ok([0, 0]),
-                        [a] => {
-                            let v = self.resolve_const_i32(a, from_module, depth)?;
-                            Ok([v, v])
+                    let r = |e| self.resolve_const_i32(e, from_module, depth);
+                    return match (dim, args.as_slice()) {
+                        (_, []) => Ok([0, 0, 0]),
+                        (_, [a]) => {
+                            let v = r(a)?;
+                            Ok([v, v, v])
                         }
-                        [a, b] => Ok([
-                            self.resolve_const_i32(a, from_module, depth)?,
-                            self.resolve_const_i32(b, from_module, depth)?,
-                        ]),
+                        (2, [a, b]) => Ok([r(a)?, r(b)?, 0]),
+                        (3, [a, b, c]) => Ok([r(a)?, r(b)?, r(c)?]),
                         _ => Err(non_const_offset_err()),
                     };
                 }
@@ -429,13 +463,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         i32::try_from(*v).map_err(|_| non_const_offset_err())
     }
 
-    fn emit_const_offset_2d(&mut self, expr: &Expr) -> Result<u32, WgslError> {
-        let [x, y] = self.resolve_const_vec2_i32(expr).map_err(ConstEvalErr::into_wgsl)?;
-        let vec_ty = self.b.intern_type(SpvType::Vec(2, Scalar::I32))?;
-        let cx = self.b.intern_const_i32(x)?;
-        let cy = self.b.intern_const_i32(y)?;
+    fn emit_const_offset(&mut self, expr: &Expr, is_3d: bool) -> Result<u32, WgslError> {
+        let dim = if is_3d { 3 } else { 2 };
+        let [x, y, z] = self.resolve_const_vec_i32(expr, dim).map_err(|e| e.into_wgsl(dim))?;
+        let vec_ty = self.b.intern_type(SpvType::Vec(dim, Scalar::I32))?;
+        let (cx, cy) = (self.b.intern_const_i32(x)?, self.b.intern_const_i32(y)?);
+        let cz = is_3d.then(|| self.b.intern_const_i32(z)).transpose()?;
         let id = self.b.alloc_id();
-        push_inst(&mut self.b.types_consts, OP_CONSTANT_COMPOSITE, &[vec_ty, id, cx, cy]);
+        if let Some(cz) = cz {
+            push_inst(&mut self.b.types_consts, OP_CONSTANT_COMPOSITE, &[vec_ty, id, cx, cy, cz]);
+        } else {
+            push_inst(&mut self.b.types_consts, OP_CONSTANT_COMPOSITE, &[vec_ty, id, cx, cy]);
+        }
         Ok(id)
     }
 
@@ -462,9 +501,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         "SPIR-V: textureSample on texture_2d_array requires array index",
                     ));
                 }
+                let is_3d = matches!(img.ty, Type::Texture3d(_));
                 let smp = self.emit_expr(&args[1], None)?;
-                let (coord_id, next) = self.emit_sample_coord(args, is_array)?;
-                let off_id = args.get(next).map(|e| self.emit_const_offset_2d(e)).transpose()?;
+                let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d)?;
+                let off_id = args.get(next).map(|e| self.emit_const_offset(e, is_3d)).transpose()?;
                 let si = self.emit_sampled_image(&args[0], &img, &smp)?;
                 let (out_id_ty, id) =
                     (self.b.intern_type(SpvType::Vec(4, Scalar::F32))?, self.b.alloc_id());
@@ -493,11 +533,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         "SPIR-V: textureSampleLevel on texture_2d_array requires array index and level",
                     ));
                 }
+                let is_3d = matches!(img.ty, Type::Texture3d(_));
                 let smp = self.emit_expr(&args[1], None)?;
-                let (coord_id, next) = self.emit_sample_coord(args, is_array)?;
+                let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d)?;
                 let lod = self.emit_expr(&args[next], Some(&Type::Scalar(Scalar::F32)))?;
                 let lod = self.coerce(lod, &Type::Scalar(Scalar::F32))?;
-                let off_id = args.get(next + 1).map(|e| self.emit_const_offset_2d(e)).transpose()?;
+                let off_id =
+                    args.get(next + 1).map(|e| self.emit_const_offset(e, is_3d)).transpose()?;
                 let si = self.emit_sampled_image(&args[0], &img, &smp)?;
                 let (out_id_ty, id) =
                     (self.b.intern_type(SpvType::Vec(4, Scalar::F32))?, self.b.alloc_id());
@@ -554,7 +596,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         "SPIR-V: textureLoad on texture_2d_array requires array index and level",
                     ));
                 }
-                let coord = self.emit_expr(&args[1], Some(&Type::Vec(2, Scalar::I32)))?;
+                let is_3d = matches!(img.ty, Type::Texture3d(_));
+                let coord_dim = if is_3d { 3 } else { 2 };
+                let coord = self.emit_expr(&args[1], Some(&Type::Vec(coord_dim, Scalar::I32)))?;
+                if is_3d && !matches!(coord.ty, Type::Vec(3, Scalar::I32 | Scalar::U32)) {
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: textureLoad on texture_3d requires vec3<i32> or vec3<u32> coordinates, got {:?}",
+                        coord.ty
+                    )));
+                }
                 let (coord_id, idx_expr, op_mask) = if is_array {
                     let layer = self.emit_expr(&args[2], Some(&Type::Scalar(Scalar::I32)))?;
                     (self.emit_array_coord(coord, layer, Scalar::I32)?.id, &args[3], IMG_OP_LOD)
@@ -633,7 +683,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                     (self.coerce(uv, &Type::Vec(2, Scalar::F32))?.id, args.get(4))
                 };
-                let off_id = off_expr.map(|e| self.emit_const_offset_2d(e)).transpose()?;
+                let off_id = off_expr.map(|e| self.emit_const_offset(e, false)).transpose()?;
                 let si = self.emit_sampled_image(&args[1], &img, &smp)?;
                 let scalar = spv_sampled_scalar(s);
                 let (out_id_ty, id) =
@@ -674,8 +724,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "textureDimensions" if !args.is_empty() => {
                 self.b.need_image_query = true;
                 let img = self.emit_expr(&args[0], None)?;
-                let out_ty = Type::Vec(2, Scalar::U32);
-                let out_id_ty = self.b.intern_type(SpvType::Vec(2, Scalar::U32))?;
+                let dim = if matches!(img.ty, Type::Texture3d(_)) { 3 } else { 2 };
+                let out_ty = Type::Vec(dim, Scalar::U32);
+                let out_id_ty = self.b.intern_type(SpvType::Vec(dim, Scalar::U32))?;
                 let id = self.b.alloc_id();
                 if matches!(img.ty, Type::TextureStorage2d { .. })
                     || self.is_ms_texture_expr(&args[0])

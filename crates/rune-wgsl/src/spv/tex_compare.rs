@@ -145,7 +145,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 smp.ty
             )));
         }
-        let (coord_id, next) = self.emit_sample_coord(args, is_array)?;
+        let (coord_id, next) = self.emit_sample_coord(args, is_array, false)?;
         let f32_ty = Type::Scalar(Scalar::F32);
         let dref = self.emit_expr(&args[next], Some(&f32_ty))?;
         if !matches!(dref.ty, Type::Scalar(s) if s != Scalar::Bool) {
@@ -155,7 +155,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             )));
         }
         let dref = self.coerce(dref, &f32_ty)?;
-        let off_id = args.get(next + 1).map(|e| self.emit_const_offset_2d(e)).transpose()?;
+        let off_id = args.get(next + 1).map(|e| self.emit_const_offset(e, false)).transpose()?;
         let si = self.emit_sampled_image(&args[0], &img, &smp)?;
         let (out_spv, out_ty) = if vec4_out {
             (SpvType::Vec(4, Scalar::F32), Type::Vec(4, Scalar::F32))
@@ -195,7 +195,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         callee: &str,
         args: &[Expr],
         min_2d: usize,
-    ) -> Result<(Val, Val, bool), WgslError> {
+    ) -> Result<(Val, Val, bool, bool), WgslError> {
         if args.len() < min_2d {
             return Err(WgslError::msg(format!(
                 "SPIR-V: {callee}() expects at least {min_2d} arguments, got {}",
@@ -203,17 +203,18 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             )));
         }
         let img = self.emit_expr(&args[0], None)?;
-        let is_array = match img.ty {
-            Type::Texture2d(Scalar::F32 | Scalar::F16) => false,
-            Type::Texture2dArray(Scalar::F32 | Scalar::F16) => true,
+        let (is_array, is_3d) = match img.ty {
+            Type::Texture2d(Scalar::F32 | Scalar::F16) => (false, false),
+            Type::Texture2dArray(Scalar::F32 | Scalar::F16) => (true, false),
+            Type::Texture3d(Scalar::F32 | Scalar::F16) => (false, true),
             _ => {
                 return Err(WgslError::msg(format!(
-                    "SPIR-V: {callee}() requires texture_2d<f32> or texture_2d_array<f32>, got {:?}",
+                    "SPIR-V: {callee}() requires texture_2d<f32>, texture_2d_array<f32>, or texture_3d<f32>, got {:?}",
                     img.ty
                 )));
             }
         };
-        if !is_array && self.is_ms_texture_expr(&args[0]) {
+        if !is_array && !is_3d && self.is_ms_texture_expr(&args[0]) {
             return Err(WgslError::msg(format!(
                 "SPIR-V: {callee}() does not support multisampled textures"
             )));
@@ -233,13 +234,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 smp.ty
             )));
         }
-        Ok((img, smp, is_array))
+        Ok((img, smp, is_array, is_3d))
     }
 
     fn emit_sample_bias(&mut self, args: &[Expr]) -> Result<Option<Val>, WgslError> {
         self.require_stage("textureSampleBias", WgslStage::Fragment)?;
-        let (img, smp, is_array) = self.emit_float_sampled_tex("textureSampleBias", args, 4)?;
-        let (coord_id, next) = self.emit_sample_coord(args, is_array)?;
+        let (img, smp, is_array, is_3d) =
+            self.emit_float_sampled_tex("textureSampleBias", args, 4)?;
+        let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d)?;
         let f32_ty = Type::Scalar(Scalar::F32);
         let bias = self.emit_expr(&args[next], Some(&f32_ty))?;
         if !matches!(bias.ty, Type::Scalar(s) if s != Scalar::Bool) {
@@ -249,7 +251,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             )));
         }
         let bias = self.coerce(bias, &f32_ty)?;
-        let off_id = args.get(next + 1).map(|e| self.emit_const_offset_2d(e)).transpose()?;
+        let off_id = args.get(next + 1).map(|e| self.emit_const_offset(e, is_3d)).transpose()?;
         let si = self.emit_sampled_image(&args[0], &img, &smp)?;
         let (out_tid, id) = (self.b.intern_type(SpvType::Vec(4, Scalar::F32))?, self.b.alloc_id());
         if let Some(off) = off_id {
@@ -269,21 +271,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     fn emit_sample_grad(&mut self, args: &[Expr]) -> Result<Option<Val>, WgslError> {
-        let (img, smp, is_array) = self.emit_float_sampled_tex("textureSampleGrad", args, 5)?;
-        let (coord_id, next) = self.emit_sample_coord(args, is_array)?;
-        let v2f = Type::Vec(2, Scalar::F32);
-        let ddx = self.emit_expr(&args[next], Some(&v2f))?;
-        let ddy = self.emit_expr(&args[next + 1], Some(&v2f))?;
-        if !matches!(ddx.ty, Type::Vec(2, s) if s != Scalar::Bool)
-            || !matches!(ddy.ty, Type::Vec(2, s) if s != Scalar::Bool)
+        let (img, smp, is_array, is_3d) =
+            self.emit_float_sampled_tex("textureSampleGrad", args, 5)?;
+        let (coord_id, next) = self.emit_sample_coord(args, is_array, is_3d)?;
+        let grad_dim = if is_3d { 3 } else { 2 };
+        let grad_ty = Type::Vec(grad_dim, Scalar::F32);
+        let ddx = self.emit_expr(&args[next], Some(&grad_ty))?;
+        let ddy = self.emit_expr(&args[next + 1], Some(&grad_ty))?;
+        if !matches!(ddx.ty, Type::Vec(n, s) if n == grad_dim && s != Scalar::Bool)
+            || !matches!(ddy.ty, Type::Vec(n, s) if n == grad_dim && s != Scalar::Bool)
         {
             return Err(WgslError::msg(format!(
-                "SPIR-V: textureSampleGrad() gradients must be vec2 numeric, got {:?} and {:?}",
+                "SPIR-V: textureSampleGrad() gradients must be vec{grad_dim} numeric, got {:?} and {:?}",
                 ddx.ty, ddy.ty
             )));
         }
-        let (ddx, ddy) = (self.coerce(ddx, &v2f)?, self.coerce(ddy, &v2f)?);
-        let off_id = args.get(next + 2).map(|e| self.emit_const_offset_2d(e)).transpose()?;
+        let (ddx, ddy) = (self.coerce(ddx, &grad_ty)?, self.coerce(ddy, &grad_ty)?);
+        let off_id = args.get(next + 2).map(|e| self.emit_const_offset(e, is_3d)).transpose()?;
         let si = self.emit_sampled_image(&args[0], &img, &smp)?;
         let (out_tid, id) = (self.b.intern_type(SpvType::Vec(4, Scalar::F32))?, self.b.alloc_id());
         if let Some(off) = off_id {
@@ -320,9 +324,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 "SPIR-V: textureNumLevels() does not support storage textures",
             ));
         }
-        if !matches!(img.ty, Type::Texture2d(_) | Type::Texture2dArray(_) | Type::TextureDepth2d) {
+        if !matches!(
+            img.ty,
+            Type::Texture2d(_) | Type::Texture2dArray(_) | Type::Texture3d(_) | Type::TextureDepth2d
+        ) {
             return Err(WgslError::msg(format!(
-                "SPIR-V: textureNumLevels() requires a sampled 2D, 2D-array, or depth texture, got {:?}",
+                "SPIR-V: textureNumLevels() requires a sampled 2D, 2D-array, 3D, or depth texture, got {:?}",
                 img.ty
             )));
         }

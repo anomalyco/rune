@@ -24,8 +24,9 @@ use super::super::texture::{
 };
 use super::super::{
     OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONSTANT,
-    OP_CONVERT_S_TO_F, OP_EXT_INST, OP_I_EQUAL, OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-    OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_LOAD, OP_SAMPLED_IMAGE, OP_SELECT, OP_TYPE_BOOL,
+    OP_CONSTANT_COMPOSITE, OP_CONVERT_S_TO_F, OP_EXT_INST, OP_I_EQUAL, OP_IMAGE_FETCH,
+    OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_LOAD,
+    OP_SAMPLED_IMAGE, OP_SELECT, OP_TYPE_BOOL,
     OP_TYPE_FLOAT, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_VECTOR,
     OP_VECTOR_SHUFFLE, SpvOptions,
 };
@@ -603,6 +604,163 @@ fn cs_main() {
         ("cmp wrong sampler", "@group(0) @binding(0) var t: texture_depth_2d; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { return vec4<f32>(textureSampleCompare(t, s, vec2<f32>(0.5), 0.5)); }", ""),
         ("bias wrong sampler", "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler_comparison; @fragment fn f() -> @location(0) vec4<f32> { return textureSampleBias(t, s, vec2<f32>(0.5), 1.0); }", ""),
         ("bias u32 tex", "@group(0) @binding(0) var t: texture_2d<u32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { _ = textureSampleBias(t, s, vec2<f32>(0.5), 1.0); return vec4<f32>(0.0); }", ""),
+    ] {
+        let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
+        assert!(err.message.contains(needle), "{label}: {err}");
+    }
+}
+
+#[test]
+fn texture_3d_sample_load_dims_and_levels_pass_spirv_val() {
+    let frag_src = r#"
+alias VolF = texture_3d<f32>;
+const MOD_OFF: vec3<i32> = vec3<i32>(1, -1, 2);
+
+@group(0) @binding(0) var t3f: VolF;
+@group(0) @binding(1) var t3i: texture_3d<i32>;
+@group(0) @binding(2) var t3u: texture_3d<u32>;
+@group(0) @binding(3) var smp: sampler;
+
+fn helper_levels(t: texture_3d<u32>) -> u32 {
+    return textureNumLevels(t);
+}
+
+fn helper_sample(t: texture_3d<f32>, s: sampler, uvw: vec3<f32>) -> vec4<f32> {
+    return textureSampleLevel(t, s, uvw, 0.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    const LOC_OFF = vec3i(-1, 0, 1);
+    let d0: vec3<u32> = textureDimensions(t3f);
+    let d1: vec3<u32> = textureDimensions(t3i, 1);
+    let d2: vec3<u32> = textureDimensions(t3u, 0u);
+    let dims = vec3<f32>(max(d0, vec3<u32>(1u)));
+    let uvw = (vec3<f32>(0.5) * (dims - vec3<f32>(1.0)) + vec3<f32>(0.5)) / dims;
+    let dx = vec3<f32>(0.01, 0.0, 0.0);
+    let dy = vec3<f32>(0.0, 0.01, 0.02);
+
+    let s0: vec4<f32> = textureSample(t3f, smp, uvw);
+    let s1: vec4<f32> = textureSample(t3f, smp, uvw, MOD_OFF);
+    let l0: vec4<f32> = helper_sample(t3f, smp, uvw);
+    let l1: vec4<f32> = textureSampleLevel(t3f, smp, uvw, 1.5, LOC_OFF);
+    let b0: vec4<f32> = textureSampleBias(t3f, smp, uvw, 0.5);
+    let b1: vec4<f32> = textureSampleBias(t3f, smp, uvw, -0.25, vec3<i32>(1));
+    let g0: vec4<f32> = textureSampleGrad(t3f, smp, uvw, dx, dy);
+    let g1: vec4<f32> = textureSampleGrad(t3f, smp, uvw, dx, dy, vec3<i32>(0, -2, 3));
+
+    let lf: vec4<f32> = textureLoad(t3f, vec3<i32>(0, 1, 2), 0);
+    let li: vec4<i32> = textureLoad(t3i, vec3<i32>(1, 0, 0), 1);
+    let lu: vec4<u32> = textureLoad(t3u, vec3<u32>(2u, 1u, 0u), 0u);
+    let lv: u32 = textureNumLevels(t3f) + textureNumLevels(t3i) + helper_levels(t3u);
+
+    let extra = vec4<f32>(f32(d1.z + d2.x + lv), f32(li.x), f32(lu.y), 1.0);
+    return s0 + s1 + l0 + l1 + b0 + b1 + g0 + g1 + lf + extra;
+}
+"#;
+    let spv = compile_to_spv(frag_src, &SpvOptions::default()).expect("texture_3d frag compiles");
+    let tbl = TypeTable::from_spv(&spv);
+    let mut has_image_query = false;
+    let mut img_3d_elems = Vec::new();
+    let mut const_comp_ty: HashMap<u32, u32> = HashMap::new();
+    let mut imp_masks = Vec::new();
+    let mut exp_masks = Vec::new();
+    let mut fetch_ret = Vec::new();
+    let mut query_size_lod = 0usize;
+    let mut query_levels = 0usize;
+    let mut shuffles = 0usize;
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_CAPABILITY if inst.len() >= 2 && inst[1] == 50 => has_image_query = true,
+        OP_TYPE_IMAGE if matches!(inst.get(3..9), Some([2, 0, 0, 0, 1, 0])) => {
+            img_3d_elems.push(tbl.kind_of(inst[2]));
+        }
+        OP_CONSTANT_COMPOSITE if inst.len() >= 3 => {
+            const_comp_ty.insert(inst[2], inst[1]);
+        }
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD if inst.len() >= 5 => {
+            assert_eq!(tbl.kind_of(inst[1]), Some(TyKind::VecF32(4)));
+            let mask = inst.get(5).copied().unwrap_or(0);
+            if mask & IMG_OP_CONST_OFFSET != 0 {
+                let off_id = *inst.last().expect("const offset operand");
+                assert_eq!(tbl.kind_of(const_comp_ty[&off_id]), Some(TyKind::VecI32(3)));
+            }
+            imp_masks.push(mask);
+        }
+        OP_IMAGE_SAMPLE_EXPLICIT_LOD if inst.len() >= 7 => {
+            assert_eq!(tbl.kind_of(inst[1]), Some(TyKind::VecF32(4)));
+            let mask = inst[5];
+            if mask & IMG_OP_CONST_OFFSET != 0 {
+                let off_id = *inst.last().expect("const offset operand");
+                assert_eq!(tbl.kind_of(const_comp_ty[&off_id]), Some(TyKind::VecI32(3)));
+            }
+            exp_masks.push(mask);
+        }
+        OP_IMAGE_FETCH if inst.len() == 7 => {
+            assert_eq!(inst[5], IMG_OP_LOD);
+            fetch_ret.push(tbl.kind_of(inst[1]));
+        }
+        OP_IMAGE_QUERY_SIZE_LOD if inst.len() == 5 => {
+            assert_eq!(tbl.kind_of(inst[1]), Some(TyKind::VecU32(3)));
+            query_size_lod += 1;
+        }
+        OP_IMAGE_QUERY_LEVELS if inst.len() == 4 => {
+            assert_eq!(tbl.kind_of(inst[1]), Some(TyKind::U32));
+            query_levels += 1;
+        }
+        OP_VECTOR_SHUFFLE => shuffles += 1,
+        _ => {}
+    });
+    assert!(has_image_query, "expected Capability ImageQuery (50)");
+    assert_eq!(img_3d_elems.len(), 3);
+    assert!(img_3d_elems.contains(&Some(TyKind::F32)));
+    assert!(img_3d_elems.contains(&Some(TyKind::I32)));
+    assert!(img_3d_elems.contains(&Some(TyKind::U32)));
+    assert_eq!(
+        imp_masks,
+        vec![0, IMG_OP_CONST_OFFSET, IMG_OP_BIAS, IMG_OP_BIAS | IMG_OP_CONST_OFFSET]
+    );
+    assert_eq!(
+        exp_masks,
+        vec![IMG_OP_LOD, IMG_OP_LOD | IMG_OP_CONST_OFFSET, IMG_OP_GRAD, IMG_OP_GRAD | IMG_OP_CONST_OFFSET]
+    );
+    assert_eq!(
+        fetch_ret,
+        vec![Some(TyKind::VecF32(4)), Some(TyKind::VecI32(4)), Some(TyKind::VecU32(4))]
+    );
+    assert_eq!(query_size_lod, 3);
+    assert_eq!(query_levels, 3);
+    assert_eq!(shuffles, 0, "textureDimensions on texture_3d should return vec3<u32> directly");
+    verify_spirv_with_spirv_val("texture_3d_builtins_frag", &spv);
+
+    let comp_src = r#"
+@group(0) @binding(0) var t3: texture_3d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<storage, read_write> out: vec4<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let d = textureDimensions(t3);
+    let uvw = vec3<f32>(0.5, 0.5, 0.5);
+    let a = textureSampleLevel(t3, smp, uvw, 0.0);
+    let b = textureSampleGrad(t3, smp, uvw, vec3<f32>(0.1, 0.0, 0.0), vec3<f32>(0.0, 0.1, 0.0));
+    let c = textureLoad(t3, vec3<i32>(0, 0, 0), 0);
+    out = a + b + c + vec4<f32>(f32(d.x + d.y + d.z), f32(textureNumLevels(t3)), 0.0, 0.0);
+}
+"#;
+    let comp_spv =
+        compile_to_spv(comp_src, &SpvOptions::default()).expect("texture_3d compute compiles");
+    verify_spirv_with_spirv_val("texture_3d_builtins_compute", &comp_spv);
+
+    for (label, bad, needle) in [
+        ("bias in compute", "@group(0) @binding(0) var t: texture_3d<f32>; @group(0) @binding(1) var s: sampler; @compute @workgroup_size(1) fn f() { _ = textureSampleBias(t, s, vec3<f32>(0.5), 0.0); }", "only valid in fragment shaders"),
+        ("bias u32", "@group(0) @binding(0) var t: texture_3d<u32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { _ = textureSampleBias(t, s, vec3<f32>(0.5), 0.0); return vec4<f32>(0.0); }", "texture_3d<f32>"),
+        ("grad vec2", "@group(0) @binding(0) var t: texture_3d<f32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { return textureSampleGrad(t, s, vec3<f32>(0.5), vec2<f32>(0.1), vec2<f32>(0.1)); }", "vec3 numeric"),
+        ("sample vec2 coord", "@group(0) @binding(0) var t: texture_3d<f32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { return textureSample(t, s, vec2<f32>(0.5)); }", "vec3 numeric"),
+        ("sample vec2 offset", "@group(0) @binding(0) var t: texture_3d<f32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { return textureSample(t, s, vec3<f32>(0.5), vec2<i32>(1, 0)); }", "constant vec3<i32>"),
+        ("sample non-const offset", "@group(0) @binding(0) var t: texture_3d<f32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { let o = vec3<i32>(1, 0, 0); return textureSample(t, s, vec3<f32>(0.5), o); }", "constant vec3<i32>"),
+        ("load vec2 coord", "@group(0) @binding(0) var t: texture_3d<f32>; @fragment fn f() -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0, 0), 0); }", "vec3<i32> or vec3<u32>"),
+        ("gather 3d", "@group(0) @binding(0) var t: texture_3d<f32>; @group(0) @binding(1) var s: sampler; @fragment fn f() -> @location(0) vec4<f32> { return textureGather(0, t, s, vec3<f32>(0.5)); }", "textureGather only supports"),
+        ("num layers 3d", "@group(0) @binding(0) var t: texture_3d<f32>; @compute @workgroup_size(1) fn f() { _ = textureNumLayers(t); }", "textureNumLayers only supports"),
     ] {
         let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
         assert!(err.message.contains(needle), "{label}: {err}");
