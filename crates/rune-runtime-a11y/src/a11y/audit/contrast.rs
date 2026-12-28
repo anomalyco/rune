@@ -52,7 +52,7 @@ impl AuditCx<'_> {
             }
             let fg_alpha = (spec.color.a * eff_op).clamp(0.0, 1.0);
             let composited_fg = over(spec.color.alpha(fg_alpha), bg_color);
-            let ratio = contrast_ratio(composited_fg, bg_color);
+            let ratio = composited_fg.contrast(bg_color);
             let large = spec.style.size >= 18.0
                 || (spec.style.size >= 14.0 && spec.style.weight >= 700.0);
             let threshold = if large {
@@ -131,17 +131,4 @@ fn over(fg: Color, bg: Color) -> Color {
         b: (fg.b * a + bg.b * bg.a * inv) / out_a,
         a: out_a,
     }
-}
-
-#[inline]
-fn relative_luminance(c: Color) -> f32 {
-    0.2126 * c.r.clamp(0.0, 1.0) + 0.7152 * c.g.clamp(0.0, 1.0) + 0.0722 * c.b.clamp(0.0, 1.0)
-}
-
-#[inline]
-fn contrast_ratio(fg: Color, bg: Color) -> f32 {
-    let l1 = relative_luminance(fg);
-    let l2 = relative_luminance(bg);
-    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    (hi + 0.05) / (lo + 0.05)
 }

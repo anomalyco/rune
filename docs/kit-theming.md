@@ -21,7 +21,7 @@ Use the sRGB or perceptual constructors when entering colours from a design spec
 | `Color::p3(r, g, b)` / `Color::p3a(r, g, b, a)` | Display P3 (sRGB transfer curve) | Extended-range linear sRGB for `App::wide_color(true)`. |
 | `Color::BLACK`, `Color::WHITE`, `Color::TRANSPARENT` | Constants | Endpoints (`0.0` and `1.0`) are identical in linear and sRGB. |
 
-Common colour helpers: `.alpha(a)` (replaces alpha), `.mix(other, t)` (linear interpolation), `.mix_premul(other, t)` (premultiplied alpha fade), `.brightness(factor)` (CSS-like sRGB brightness scale), `.luminance()` (WCAG relative luminance), and `.hex()` (`#rrggbbaa` sRGB string).
+Common colour helpers: `.alpha(a)` (replaces alpha), `.mix(other, t)` (linear interpolation), `.mix_premul(other, t)` (premultiplied alpha fade), `.brightness(factor)` (CSS-like sRGB brightness scale), `.luminance()` (WCAG relative luminance), `.contrast(other)` (WCAG 2 contrast ratio in `1.0..=21.0`), and `.hex()` (`#rrggbbaa` sRGB string).
 
 ### Translucent tokens and blend mode
 

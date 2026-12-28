@@ -15,8 +15,7 @@ pub struct PaletteSeed {
 }
 
 pub(crate) fn contrast(a: Color, b: Color) -> f32 {
-    let (a, b) = (a.luminance(), b.luminance());
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    a.contrast(b)
 }
 
 /// Where [`Kit::from_palette_focus`] takes the focus-ring colour from.

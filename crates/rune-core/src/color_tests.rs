@@ -770,3 +770,51 @@ fn hex_rejects_non_ascii_and_invalid_strings_without_panicking() {
     assert_eq!(hex("#ff880080"), Some(Color { a: 128.0 / 255.0, ..orange }));
     assert_eq!(hex("#00000000"), Some(Color::TRANSPARENT));
 }
+
+#[test]
+fn contrast_matches_wcag2_endpoints_symmetry_and_reference_values() {
+    let bw = Color::BLACK.contrast(Color::WHITE);
+    assert!((1.0..=21.0).contains(&bw), "expected in 1..=21, got {bw}");
+    assert!((bw - 21.0).abs() < 1e-5, "expected ~21.0, got {bw}");
+    assert_eq!(bw, Color::WHITE.contrast(Color::BLACK));
+
+    for c in [Color::BLACK, Color::WHITE, Color::srgb(0x336699), Color::srgb(0x767676)] {
+        assert_eq!(c.contrast(c), 1.0);
+    }
+
+    // Classic WCAG AA 4.5:1 boundary greys against white (#767676 passes, #777777 falls short).
+    let pass = Color::srgb(0x767676);
+    let fail = Color::srgb(0x777777);
+    assert!(pass.contrast(Color::WHITE) >= 4.5);
+    assert!(fail.contrast(Color::WHITE) < 4.5);
+    assert_eq!(pass.contrast(Color::WHITE), Color::WHITE.contrast(pass));
+
+    // Pure sRGB red on white: (1.0 + 0.05) / (0.2126 + 0.05) = 3.998476...
+    let red_on_white = Color::srgb(0xff0000).contrast(Color::WHITE);
+    assert!((red_on_white - (1.05 / 0.2626)).abs() < 1e-5, "got {red_on_white}");
+
+    // Alpha is ignored; callers composite translucent colours first.
+    assert_eq!(Color::BLACK.alpha(0.0).contrast(Color::WHITE), bw);
+    assert_eq!(Color::BLACK.contrast(Color::WHITE.alpha(0.25)), bw);
+}
+
+#[test]
+fn contrast_clamps_out_of_gamut_and_non_finite_channels() {
+    // Negative luminance at -0.05 would divide by zero without clamping.
+    let neg = Color { r: -0.05, g: -0.05, b: -0.05, a: 1.0 };
+    let hdr = Color { r: 2.5, g: 3.0, b: 1.5, a: 1.0 };
+    assert_eq!(neg.contrast(Color::WHITE), Color::BLACK.contrast(Color::WHITE));
+    assert_eq!(hdr.contrast(Color::BLACK), Color::WHITE.contrast(Color::BLACK));
+    assert_eq!(neg.contrast(hdr), Color::BLACK.contrast(Color::WHITE));
+
+    // Display P3 red has r > 1 and g, b < 0; per-channel clamping matches sRGB red.
+    let p3_red = Color::p3(1.0, 0.0, 0.0);
+    assert_eq!(p3_red.contrast(Color::WHITE), Color::srgb(0xff0000).contrast(Color::WHITE));
+
+    // Non-finite channels stay bounded in 1.0..=21.0 (NaN and -inf -> 0.0, +inf -> 1.0).
+    let nan = Color { r: f32::NAN, g: f32::NEG_INFINITY, b: f32::NAN, a: 1.0 };
+    let inf = Color { r: f32::INFINITY, g: f32::INFINITY, b: f32::INFINITY, a: 1.0 };
+    assert_eq!(nan.contrast(inf), Color::BLACK.contrast(Color::WHITE));
+    assert_eq!(nan.contrast(Color::BLACK), 1.0);
+    assert!((1.0..=21.0).contains(&nan.contrast(Color::srgb(0x4080c0))));
+}
