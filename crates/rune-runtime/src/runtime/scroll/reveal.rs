@@ -171,55 +171,59 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn reveal_row_resolved(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId], exact_virtual: Option<(&str, &str)>) {
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
-        let glide = scroll_offset::reveal_glide_curve(r, !instant && !self.reduced_motion && !self.settled).is_some();
-        if glide && r.glide.is_none_or(|g| g.uses_pre_jump() && !g.is_hand()) && self.try_begin_glide_reveal(app, r, released) {
-            return;
-        }
-        let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, !glide, released, exact_virtual);
-        for _ in 0..8 {
-            if !window { break; }
-            window = self.reveal_row_once(app, r, false, instant || glide, !glide, released, exact_virtual).0;
-        }
-        if glide {
-            if let Some(Was { id, offset: start, glide: v, viewport }) = was
-                && let Some(st) = self.scroll.scrolls.get_mut(&id)
-                && (st.offset - start).abs() > 0.5
-            {
-                let hand = scroll_offset::launch_reveal_glide(st, r, start, viewport, v.unwrap_or(0.0), released.contains(&id));
-                if hand { self.scroll_input_begins(); self.scroll_cancels_press(id); }
-                let needs_window = if self.has_unhydrated_virtual_prefix() {
-                    self.virtual_viewport_uncovered()
-                } else {
-                    self.virtual_window_changed()
-                };
-                if needs_window {
-                    self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
-                }
+        let glide = r.axes.y() && scroll_offset::reveal_glide_curve(r, !instant && !self.reduced_motion && !self.settled).is_some();
+        if r.axes.y() {
+            if glide && r.glide.is_none_or(|g| g.uses_pre_jump() && !g.is_hand()) && self.try_begin_glide_reveal(app, r, released) {
+                return;
             }
-        } else if let Some(Was { id, .. }) = was {
-            let clamped = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
-                let to = scroll_offset::clamp_axis_offset(st.offset, st.max);
-                let moved = (to - st.offset).abs() > 1e-6;
-                if moved {
-                    st.offset = to;
-                    st.note_source(crate::ScrollSource::Programmatic);
+            let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, !glide, released, exact_virtual);
+            for _ in 0..8 {
+                if !window { break; }
+                window = self.reveal_row_once(app, r, false, instant || glide, !glide, released, exact_virtual).0;
+            }
+            if glide {
+                if let Some(Was { id, offset: start, glide: v, viewport }) = was
+                    && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                    && (st.offset - start).abs() > 0.5
+                {
+                    let hand = scroll_offset::launch_reveal_glide(st, r, start, viewport, v.unwrap_or(0.0), released.contains(&id));
+                    if hand { self.scroll_input_begins(); self.scroll_cancels_press(id); }
+                    let needs_window = if self.has_unhydrated_virtual_prefix() {
+                        self.virtual_viewport_uncovered()
+                    } else {
+                        self.virtual_window_changed()
+                    };
+                    if needs_window {
+                        self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+                    }
                 }
-                moved
-            });
-            if clamped && self.virtual_viewport_uncovered() {
-                let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
-                vtx.cold_mut().full_virtual_window = true;
-                self.commit_virtual_scroll(app, &vtx);
-                if let Some(i) = self.tree.slot_of_id(id) {
-                    let max = super::snap::clamp_max(self.scroll_overflow(i));
-                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                        st.max = max;
-                        st.offset = scroll_offset::clamp_axis_offset(st.offset, max);
+            } else if let Some(Was { id, .. }) = was {
+                let clamped = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
+                    let to = scroll_offset::clamp_axis_offset(st.offset, st.max);
+                    let moved = (to - st.offset).abs() > 1e-6;
+                    if moved {
+                        st.offset = to;
+                        st.note_source(crate::ScrollSource::Programmatic);
+                    }
+                    moved
+                });
+                if clamped && self.virtual_viewport_uncovered() {
+                    let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
+                    vtx.cold_mut().full_virtual_window = true;
+                    self.commit_virtual_scroll(app, &vtx);
+                    if let Some(i) = self.tree.slot_of_id(id) {
+                        let max = super::snap::clamp_max(self.scroll_overflow(i));
+                        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                            st.max = max;
+                            st.offset = scroll_offset::clamp_axis_offset(st.offset, max);
+                        }
                     }
                 }
             }
         }
-        self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual, r.focus_ring);
+        if r.axes.x() {
+            self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual, r.focus_ring);
+        }
         if r.all_ancestors { self.reveal_ancestor_viewports(app, r, instant || glide, released, exact_virtual); }
     }
 
@@ -456,7 +460,7 @@ impl RuntimeCore {
                 }
             }
             if self.scroll.requests.glide_reveal_is_idle() {
-                if !g.estimated {
+                if !g.estimated && reveal.axes.x() {
                     self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true, None, reveal.focus_ring);
                 }
                 if g.stick && !self.viewport_growing(g.s_idx) {
