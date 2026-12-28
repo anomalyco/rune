@@ -24,6 +24,17 @@ pub(crate) fn unit(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [(b[0] - a[0]) / d, (b[1] - a[1]) / d]
 }
 
+/// `(cos, sin)` samples for `0, 15, 30, 45, 60, 75, 90` degrees (6-step quarter-circle).
+pub(super) const QUARTER_ARC: [[f32; 2]; 7] = [
+    [1.0, 0.0],
+    [0.965_925_8, 0.258_819_04],
+    [0.866_025_4, 0.5],
+    [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+    [0.5, 0.866_025_4],
+    [0.258_819_04, 0.965_925_8],
+    [0.0, 1.0],
+];
+
 /// A rectangle with corners of radius `r`, as a polygon.
 pub(crate) fn rounded_rect(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Vec<[f32; 2]> {
     let r = if r.is_finite() {
@@ -34,15 +45,19 @@ pub(crate) fn rounded_rect(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Vec<[f
     if r < 0.5 {
         return vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     }
-    let steps = 6;
-    let mut pts = Vec::with_capacity(4 * (steps + 1));
-    let corners = [([x1 - r, y0 + r], -90.0f32), ([x1 - r, y1 - r], 0.0), ([x0 + r, y1 - r], 90.0), ([x0 + r, y0 + r], 180.0)];
-    for (c, start) in corners {
-        for i in 0..=steps {
-            let a = (start + 90.0 * i as f32 / steps as f32).to_radians();
-            let (sin, cos) = a.sin_cos();
-            pts.push([c[0] + r * cos, c[1] + r * sin]);
-        }
+    let (xl, xr, yt, yb) = (x0 + r, x1 - r, y0 + r, y1 - r);
+    let mut pts = Vec::with_capacity(4 * QUARTER_ARC.len());
+    for &[c, s] in &QUARTER_ARC {
+        pts.push([xr + r * s, yt - r * c]);
+    }
+    for &[c, s] in &QUARTER_ARC {
+        pts.push([xr + r * c, yb + r * s]);
+    }
+    for &[c, s] in &QUARTER_ARC {
+        pts.push([xl - r * s, yb + r * c]);
+    }
+    for &[c, s] in &QUARTER_ARC {
+        pts.push([xl - r * c, yt - r * s]);
     }
     pts
 }

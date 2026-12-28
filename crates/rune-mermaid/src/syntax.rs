@@ -660,6 +660,7 @@ pub(crate) fn floor_pow10(x: f64) -> f64 {
 }
 
 /// Appends `b` as two lowercase hexadecimal ASCII digits without pulling in `core::fmt::LowerHex`.
+#[cfg(test)]
 pub(crate) fn push_hex_byte(out: &mut String, b: u8) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(char::from(HEX[usize::from(b >> 4)]));
