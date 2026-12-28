@@ -1,0 +1,1 @@
+- macOS: gate San Francisco's (`.SFNS*`) hardcoded `79` `stemH` override in the font-smoothing autohinter to macOS `< 26` and use `0` on macOS 26+ (matching CoreText on macOS 27.2.1 so capitals are no longer snapped at sizes like 7, 14, and 15 px while keeping Helvetica at `85` and macOS 15 at `79`) (#13060).

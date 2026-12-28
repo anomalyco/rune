@@ -228,20 +228,50 @@ fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16>
     }
 }
 
+/// First macOS major version where San Francisco (`.SFNS*`) draws with `stemH = 0` instead of
+/// macOS 15.3's `79`. Measured on macOS 15.3 (`79`) and macOS 27.2.1 (`0`); macOS 26 is unmeasured
+/// and follows the newer `0` behaviour (as do non-macOS targets).
+pub(in crate::raster::macos) const SFNS_ZERO_STEM_MACOS_MAJOR: u32 = 26;
+
+/// Returns the host macOS major version (`kern.osproductversion`), or `None` off macOS.
+#[inline]
+fn host_macos_major() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        procwatch::os_version().and_then(procwatch::OsVersion::major)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// The stemH CoreGraphics' font descriptor reports, which moves the hinter's lowest band. It
-/// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values
-/// macOS 15.3 reports for the faces measured; other TrueType faces, Inter among them, report 0.
+/// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the measured values for the
+/// faces that report a non-zero stemH; other TrueType faces, Inter among them, report 0.
 fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
+    descriptor_stem_height_for_os(font, host_macos_major())
+}
+
+pub(in crate::raster::macos) fn descriptor_stem_height_for_os(
+    font: &FontRef<'_>,
+    macos_major: Option<u32>,
+) -> f64 {
     let Ok(name) = font.name() else {
         return 0.0;
     };
     let Some(ps) = name.localized_strings(name_id::POSTSCRIPT_NAME).next() else {
         return 0.0;
     };
-    // SF Pro (SFNS.ttf) at every weight and optical size tried, and Helvetica Regular. iOS's
-    // file names the same design `.SFUI-...`; its stemH is unmeasured, so it reports 0 here.
+    // SF Pro (SFNS.ttf) reported 79 on macOS 15.3, but on macOS 27.2.1 CoreText draws it with 0;
+    // Helvetica Regular still uses 85. iOS's file names the same design `.SFUI-...`; its stemH is
+    // unmeasured, so it reports 0 here.
     if ps.chars().take(5).eq(".SFNS".chars()) {
-        79.0
+        if macos_major.is_some_and(|major| major < SFNS_ZERO_STEM_MACOS_MAJOR) {
+            79.0
+        } else {
+            0.0
+        }
     } else if ps.chars().eq("Helvetica".chars()) {
         85.0
     } else {

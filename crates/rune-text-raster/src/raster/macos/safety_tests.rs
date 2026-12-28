@@ -3,7 +3,8 @@ use rune_font::FontRef;
 use super::smoothing::{
     ApplePipeline, Cmd, HintMetrics, Job, Smoothing, SmoothingScratch, autohint, design_outline,
     flatten::{MAX_FLATTENED_SEGMENTS, flatten_into},
-    prepare_outline_into, truetype_metrics,
+    hint::{SFNS_ZERO_STEM_MACOS_MAJOR, descriptor_stem_height_for_os},
+    prepare_outline_into, radius_for_bucket, truetype_metrics,
 };
 use crate::outline::OutlineStore;
 
@@ -39,15 +40,42 @@ fn simple_triangle_glyph(top: i16) -> Vec<u8> {
     g
 }
 
+/// Builds a minimal format-0 `name` table containing a single MacRoman PostScript name record.
+fn build_name_table(ps_name: &str) -> Vec<u8> {
+    let bytes = ps_name.as_bytes();
+    let mut name = Vec::with_capacity(6 + 12 + bytes.len());
+    name.extend_from_slice(&0u16.to_be_bytes()); // format = 0
+    name.extend_from_slice(&1u16.to_be_bytes()); // count = 1
+    name.extend_from_slice(&18u16.to_be_bytes()); // stringOffset = 6 + 12
+    name.extend_from_slice(&1u16.to_be_bytes()); // platformID = Macintosh
+    name.extend_from_slice(&0u16.to_be_bytes()); // encodingID = Roman
+    name.extend_from_slice(&0u16.to_be_bytes()); // languageID = English
+    name.extend_from_slice(&6u16.to_be_bytes()); // nameID = POSTSCRIPT_NAME
+    name.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    name.extend_from_slice(&0u16.to_be_bytes()); // offset
+    name.extend_from_slice(bytes);
+    name
+}
+
 /// Builds a minimal valid TrueType SFNT (`head`, `maxp`, `loca`, `glyf`, `post` format 1)
 /// where `'o'` and `'X'` can each be populated (`Some(top)`) or valid 0-contour empty glyphs (`None`).
 fn build_test_ttf(upem: u16, o_top: Option<i16>, x_top: Option<i16>) -> Vec<u8> {
+    build_test_ttf_named(upem, o_top, x_top, 800, None)
+}
+
+fn build_test_ttf_named(
+    upem: u16,
+    o_top: Option<i16>,
+    x_top: Option<i16>,
+    y_max: i16,
+    ps_name: Option<&str>,
+) -> Vec<u8> {
     let mut head = vec![0u8; 54];
     head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
     head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
     head[18..20].copy_from_slice(&upem.to_be_bytes()); // unitsPerEm
     head[40..42].copy_from_slice(&400i16.to_be_bytes()); // xMax
-    head[42..44].copy_from_slice(&800i16.to_be_bytes()); // yMax
+    head[42..44].copy_from_slice(&y_max.to_be_bytes()); // yMax
     head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = 1 (u32)
 
     let mut maxp = vec![0u8; 32];
@@ -77,7 +105,7 @@ fn build_test_ttf(upem: u16, o_top: Option<i16>, x_top: Option<i16>) -> Vec<u8> 
     let mut post = vec![0u8; 32];
     post[0..4].copy_from_slice(&[0, 1, 0, 0]);
 
-    let mut tables: [(&[u8; 4], Vec<u8>); 7] = [
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"glyf", glyf),
         (b"head", head),
         (b"hhea", hhea),
@@ -86,15 +114,21 @@ fn build_test_ttf(upem: u16, o_top: Option<i16>, x_top: Option<i16>) -> Vec<u8> 
         (b"maxp", maxp),
         (b"post", post),
     ];
+    if let Some(ps) = ps_name {
+        tables.push((b"name", build_name_table(ps)));
+    }
     tables.sort_by_key(|(tag, _)| *tag);
 
     let header_len = 12 + tables.len() * 16;
+    let entry_selector = (tables.len() as u16).ilog2() as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = (tables.len() as u16) * 16 - search_range;
     let mut sfnt = Vec::new();
     sfnt.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // sfntVersion (TrueType)
     sfnt.extend_from_slice(&(tables.len() as u16).to_be_bytes());
-    sfnt.extend_from_slice(&64u16.to_be_bytes()); // searchRange
-    sfnt.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
-    sfnt.extend_from_slice(&48u16.to_be_bytes()); // rangeShift
+    sfnt.extend_from_slice(&search_range.to_be_bytes());
+    sfnt.extend_from_slice(&entry_selector.to_be_bytes());
+    sfnt.extend_from_slice(&range_shift.to_be_bytes());
 
     let mut offset = header_len;
     let mut padded = Vec::with_capacity(tables.len());
@@ -268,4 +302,75 @@ fn outline_store_hint_rejects_non_finite_values() {
 
     let valid = [0.0, 1.0, 5.0, 5.0, 6.0, 6.0, 8.0, 8.0, 1.0, 1.0, 1.0];
     assert_ne!(store.hint(valid), 0);
+}
+
+#[test]
+fn sfns_descriptor_stem_height_tracks_macos_version_and_keeps_helvetica() {
+    let sfns_bytes = build_test_ttf_named(2048, Some(1080), Some(1443), 2269, Some(".SFNS-Regular"));
+    let sfns = FontRef::from_index(&sfns_bytes, 0).expect("SFNS test TTF");
+    assert_eq!(descriptor_stem_height_for_os(&sfns, Some(14)), 79.0);
+    assert_eq!(descriptor_stem_height_for_os(&sfns, Some(15)), 79.0);
+    assert_eq!(descriptor_stem_height_for_os(&sfns, Some(SFNS_ZERO_STEM_MACOS_MAJOR)), 0.0);
+    assert_eq!(descriptor_stem_height_for_os(&sfns, Some(27)), 0.0);
+    assert_eq!(descriptor_stem_height_for_os(&sfns, None), 0.0);
+
+    let expected_host_sfns = if cfg!(target_os = "macos")
+        && procwatch::os_version()
+            .and_then(procwatch::OsVersion::major)
+            .is_some_and(|major| major < SFNS_ZERO_STEM_MACOS_MAJOR)
+    {
+        79.0
+    } else {
+        0.0
+    };
+    assert_eq!(truetype_metrics(&sfns, &[]).expect("SFNS metrics").stem_height, expected_host_sfns);
+
+    // Helvetica Regular keeps 85 on every macOS version and off macOS.
+    let helv_bytes = build_test_ttf_named(2048, Some(1102), Some(1469), 2297, Some("Helvetica"));
+    let helv = FontRef::from_index(&helv_bytes, 0).expect("Helvetica test TTF");
+    for ver in [Some(15), Some(SFNS_ZERO_STEM_MACOS_MAJOR), Some(27), None] {
+        assert_eq!(descriptor_stem_height_for_os(&helv, ver), 85.0);
+    }
+    assert_eq!(truetype_metrics(&helv, &[]).expect("Helvetica metrics").stem_height, 85.0);
+
+    // Other TrueType faces (including iOS `.SFUI-...` and Inter) stay at 0.
+    for ps in [".SFUI-Regular", "Inter-Regular"] {
+        let bytes = build_test_ttf_named(2048, Some(1132), Some(1490), 2269, Some(ps));
+        let font = FontRef::from_index(&bytes, 0).expect("other test TTF");
+        for ver in [Some(15), Some(SFNS_ZERO_STEM_MACOS_MAJOR), Some(27), None] {
+            assert_eq!(descriptor_stem_height_for_os(&font, ver), 0.0);
+        }
+        assert_eq!(truetype_metrics(&font, &[]).expect("other metrics").stem_height, 0.0);
+    }
+}
+
+#[test]
+fn sfns_zero_stem_height_leaves_15px_cap_height_unsnapped() {
+    let sfns_bytes = build_test_ttf_named(2048, Some(1080), Some(1443), 2269, Some(".SFNS-Regular"));
+    let sfns = FontRef::from_index(&sfns_bytes, 0).expect("SFNS test TTF");
+    let base = truetype_metrics(&sfns, &[]).expect("SFNS metrics");
+    let d = radius_for_bucket(15.0, 0);
+
+    // With macOS 15's stemH = 79, the cap height snaps to a whole pixel at 15 px.
+    let snapped = autohint(HintMetrics { stem_height: 79.0, ..base }, 15.0, d).expect("15 px hint with 79");
+    assert_ne!(snapped.values[7], snapped.values[6], "stemH=79 should snap cap height at 15 px");
+    assert_ne!(snapped.values[10], 1.0, "stemH=79 should adjust top slope at 15 px");
+
+    // With stemH = 0 (macOS 26+/27 and non-macOS), the middle-band guard rejects cap snapping.
+    let unsnapped = autohint(HintMetrics { stem_height: 0.0, ..base }, 15.0, d).expect("15 px hint with 0");
+    assert_eq!(unsnapped.values[7], unsnapped.values[6], "stemH=0 should leave cap height unsnapped at 15 px");
+    assert_eq!(unsnapped.values[10], 1.0, "stemH=0 should keep unit top slope at 15 px");
+
+    // End-to-end through `truetype_metrics`: on macOS 26+ and non-macOS, `.SFNS-Regular` leaves
+    // 15 px cap height unsnapped without needing any override.
+    let host_uses_79 = cfg!(target_os = "macos")
+        && procwatch::os_version()
+            .and_then(procwatch::OsVersion::major)
+            .is_some_and(|major| major < SFNS_ZERO_STEM_MACOS_MAJOR);
+    let actual = autohint(base, 15.0, d).expect("15 px hint from truetype_metrics");
+    if host_uses_79 {
+        assert_eq!(actual.values, snapped.values);
+    } else {
+        assert_eq!(actual.values, unsnapped.values);
+    }
 }
