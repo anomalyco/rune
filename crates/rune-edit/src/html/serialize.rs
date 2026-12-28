@@ -222,6 +222,26 @@ impl SubSweep {
     }
 }
 
+/// Returns `true` when HTML flow whitespace collapsing would alter `line` (tabs, runs of two or
+/// more spaces, or a leading/trailing space).
+fn needs_pre_wrap(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some((&first, &last)) = bytes.first().zip(bytes.last()) else {
+        return false;
+    };
+    if first == b' ' || last == b' ' {
+        return true;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if b == b'\t' || (b == b' ' && prev_space) {
+            return true;
+        }
+        prev_space = b == b' ';
+    }
+    false
+}
+
 fn emit_block(
     paras: &[(Range<usize>, Block, bool)],
     dirs_rtl: &[u8],
@@ -231,13 +251,22 @@ fn emit_block(
     inline: &mut InlineState<'_, '_, '_>,
     out: &mut String,
 ) {
+    let mut end_idx = *idx + 1;
+    let mut pre_wrap = needs_pre_wrap(&inline.text[paras[*idx].0.clone()]);
+    while end_idx < paras.len() && paras[end_idx].2 && paras[end_idx].1 == block {
+        pre_wrap |= needs_pre_wrap(&inline.text[paras[end_idx].0.clone()]);
+        end_idx += 1;
+    }
     out.push('<');
     out.push_str(tag);
     out.push_str(dir_attr(dirs_rtl, *idx));
+    if pre_wrap {
+        out.push_str(" style=\"white-space:pre-wrap\"");
+    }
     out.push('>');
     serialize_inline(inline, paras[*idx].0.clone(), out);
     *idx += 1;
-    while *idx < paras.len() && paras[*idx].2 && paras[*idx].1 == block {
+    while *idx < end_idx {
         out.push_str("<br>");
         serialize_inline(inline, paras[*idx].0.clone(), out);
         *idx += 1;

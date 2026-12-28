@@ -2,7 +2,8 @@ use std::ops::Range;
 
 use super::KnownTag;
 use crate::html::{
-    MARK_KIND_COUNT, color::parse_font_color, extract_attr, is_safe_href, parse_style_marks,
+    MARK_KIND_COUNT, WhiteSpace, color::parse_font_color, extract_attr, is_safe_href,
+    parse_style_marks,
 };
 use crate::{Mark, MarkRange};
 
@@ -124,14 +125,15 @@ impl<'a> InlineMarks<'a> {
         }
     }
 
-    /// Opens an element's inline marks outside `<pre>` (`in_pre == 0`).
+    /// Opens an element's inline marks and optional CSS whitespace override outside `<pre>`
+    /// (`in_pre == 0`).
     pub(super) fn open(
         &mut self,
         tag: Option<KnownTag>,
         attrs: &str,
         pos: usize,
         keep_data_pills: bool,
-    ) -> TagMarks {
+    ) -> (TagMarks, Option<WhiteSpace>) {
         debug_assert!(self.to_add.iter().all(Option::is_none));
         self.to_suppress = 0;
         let has_attrs = !attrs.trim_ascii().is_empty();
@@ -159,9 +161,10 @@ impl<'a> InlineMarks<'a> {
             had_add = true;
         }
         let mut had_style = false;
+        let mut white_space = None;
         if has_attrs && let Some(style) = extract_attr(attrs, "style") {
             had_style = true;
-            parse_style_marks(&style, &mut self.to_add, &mut self.to_suppress);
+            parse_style_marks(&style, &mut self.to_add, &mut self.to_suppress, &mut white_space);
             // The element's own style wins over its tag: Google Docs wraps a whole
             // paste in `<b style="font-weight:normal">`.
             let mut mask = self.to_suppress;
@@ -171,8 +174,18 @@ impl<'a> InlineMarks<'a> {
                 mask &= mask - 1;
             }
         }
+        // WebKit/AppKit HTML export encodes tabs as `<span class="Apple-tab-span">\t</span>`,
+        // often placing `span.Apple-tab-span {white-space:pre}` in the stripped `<style>` block.
+        if white_space.is_none()
+            && has_attrs
+            && tag == Some(KnownTag::Span)
+            && extract_attr(attrs, "class")
+                .is_some_and(|c| c.split_ascii_whitespace().any(|t| t == "Apple-tab-span"))
+        {
+            white_space = Some(WhiteSpace::Pre);
+        }
         if !had_add && !had_style {
-            return TagMarks::EMPTY;
+            return (TagMarks::EMPTY, white_space);
         }
 
         // `parse.rs` caps nesting at `MAX_DEPTH`, and each frame adds or suppresses at most one
@@ -218,10 +231,13 @@ impl<'a> InlineMarks<'a> {
             self.added_arena.push(mark);
         }
 
-        TagMarks {
-            added: added_start..self.added_arena.len() as u32,
-            suppressed: suppressed_start..self.suppressed_arena.len() as u32,
-        }
+        (
+            TagMarks {
+                added: added_start..self.added_arena.len() as u32,
+                suppressed: suppressed_start..self.suppressed_arena.len() as u32,
+            },
+            white_space,
+        )
     }
 
     /// Closes a frame returned by [`Self::open`]. Callers must pair `close` in strict LIFO order
