@@ -102,6 +102,13 @@ impl ApplicationHandler<Wake> for Browser {
             crate::window::set_app_color_scheme_state(scheme);
         }
         self.on_gpu_fallback = self.app.as_mut().expect("app before canvas").on_gpu_fallback.take();
+        #[cfg(debug_assertions)]
+        let (reused_canvas, adopted_from_handoff) = self.app.as_mut().map_or((None, false), |app| {
+            let has_host = app.canvas.is_some() || app.canvas_id.is_some();
+            super::dev_state::take_handoff_for_app(app, has_host)
+        });
+        #[cfg(not(debug_assertions))]
+        let (reused_canvas, adopted_from_handoff): (Option<web_sys::HtmlCanvasElement>, bool) = (None, false);
         let app = self.app.as_ref().expect("app before canvas");
         self.document = app.document;
         self.embedded = app.embedded;
@@ -134,7 +141,7 @@ impl ApplicationHandler<Wake> for Browser {
         // focused element into view, so a page landed at its foot. The bridge focuses a
         // full-window canvas itself, without scrolling.
         let mut attrs = Window::default_attributes().with_title(app.title.as_ref()).with_prevent_default(false).with_active(false);
-        attrs = match &existing {
+        attrs = match existing.as_ref().or(reused_canvas.as_ref()) {
             Some(c) => attrs.with_html_canvas(Some(c.clone())).with_append(false),
             None => attrs.with_append(true),
         };
@@ -224,9 +231,16 @@ impl ApplicationHandler<Wake> for Browser {
         // lands before `start_app`, the page starts in `Draw::Gpu` and skips `CpuCanvas`.
         // Mobile and synchronous WebGPU/WebGL2 wait until after CPU Frame 0 (or `NeedsGpu`).
         if let Some(adopted) = self.app.as_mut().and_then(|a| a.gpu.take()) {
-            *self.pending.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
-            if !fonts_empty {
-                self.proxy.send_event(Wake::Ready).ok();
+            let fallback_device = adopted_from_handoff.then(|| adopted.device.clone());
+            match gpu::adopt_canvas_gpu(adopted, &canvas) {
+                Err(_) if fallback_device.is_some() => {
+                    if let Some(dev) = fallback_device { dev.destroy(); }
+                    self.ask_gpu();
+                }
+                res => {
+                    *self.pending.borrow_mut() = Some(res);
+                    if !fonts_empty { self.proxy.send_event(Wake::Ready).ok(); }
+                }
             }
         } else if self.start == Start::GpuFirst {
             self.ask_gpu();
@@ -303,6 +317,8 @@ impl ApplicationHandler<Wake> for Browser {
             Wake::SyncTimer => { self.on_raf_stall_watchdog(event_loop); return; }
             #[cfg(debug_assertions)]
             Wake::DevTeardown => { self.end(event_loop); return; }
+            #[cfg(debug_assertions)]
+            Wake::DevRebuild => { super::dev_state::rebuild_after_chunk_swap(self); return; }
             _ => {}
         }
         if self.shared.quitting.load(Ordering::Acquire) {
@@ -386,7 +402,7 @@ impl ApplicationHandler<Wake> for Browser {
             }
             Wake::Islands | Wake::SyncGroup(_) | Wake::SyncUrl | Wake::IslandResizeRedraw(_) | Wake::SyncTimer => return,
             #[cfg(debug_assertions)]
-            Wake::DevTeardown => return,
+            Wake::DevTeardown | Wake::DevRebuild => return,
         }
         let Some(window) = self.window.as_ref() else { return };
         let (mut should_end, mut needs_redraw, mut urgent_redraw, mut newly_queued) = (false, false, false, Vec::new());
@@ -730,15 +746,21 @@ impl ApplicationHandler<Wake> for Browser {
         self.cancel_webgpu_recovery();
         self.webgl_watch = None;
         self.islands.close_all();
-        let running = self.running.try_borrow_mut().ok().and_then(|mut r| r.take());
-        if let Some(r) = running { r.close(true); }
-        let pending = self.pending.borrow_mut().take();
-        if let Some(Ok(ready)) = pending {
-            drop(ready.renderer);
-            ready.gpu.device.destroy();
+        #[cfg(debug_assertions)]
+        let handed_off = super::dev_state::stash_and_close(self);
+        #[cfg(not(debug_assertions))]
+        let handed_off = false;
+        if !handed_off {
+            let running = self.running.try_borrow_mut().ok().and_then(|mut r| r.take());
+            if let Some(r) = running { r.close(true); }
+            let pending = self.pending.borrow_mut().take();
+            if let Some(Ok(ready)) = pending {
+                drop(ready.renderer);
+                ready.gpu.device.destroy();
+            }
+            if let Some(shared) = self.shared_webgpu.take() { shared.gpu.device.destroy(); }
+            if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.html_canvas() { canvas.remove(); }
         }
-        if let Some(shared) = self.shared_webgpu.take() { shared.gpu.device.destroy(); }
-        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.html_canvas() { canvas.remove(); }
         std::mem::take(&mut self.borrowed).give_back();
         INSETS.set([0.0; 4]);
         LARGE_VIEWPORT.set(0.0);

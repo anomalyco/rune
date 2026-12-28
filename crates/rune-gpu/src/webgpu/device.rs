@@ -242,6 +242,24 @@ impl WebGpuAdapter {
     }
     #[must_use] pub fn is_surface_supported(&self, _surface: &WebGpuSurface<'_>) -> bool { true }
     #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
+    #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.raw.as_ref() }
+
+    /// Wraps an already-acquired browser `GPUAdapter` JS object without calling `requestAdapter`
+    /// (for example across an in-page `wasm32` dev-module swap). Returns `None` if `value` is not
+    /// an object.
+    #[must_use]
+    pub fn from_js_value(value: JsValue) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let raw: GpuAdapter = value.unchecked_into();
+        Some(Self {
+            features: read_feature_set(&raw.features()),
+            limits: read_supported_limits(&raw.limits()),
+            info: read_adapter_info(&raw),
+            raw,
+        })
+    }
 
     /// Requests a logical [`WebGpuDevice`] and [`WebGpuQueue`], rejecting unsupported required
     /// features or limits cleanly instead of silently downgrading required capabilities.
@@ -480,10 +498,39 @@ impl WebGpuDevice {
         }
     }
 
-    pub fn destroy(&self) {
-        self.inner.lost.set(true);
+    /// Wraps an already-acquired browser `GPUDevice` JS object and its `GPUQueue` without calling
+    /// `requestDevice` (for example across an in-page `wasm32` dev-module swap). Attaches a fresh
+    /// `uncapturederror` listener and `device.lost` watcher. Returns `None` if `value` is not an
+    /// object.
+    #[must_use]
+    pub fn from_js_value(value: JsValue, adapter_info: AdapterInfo) -> Option<(Self, WebGpuQueue)> {
+        if !value.is_object() {
+            return None;
+        }
+        let raw_device: GpuDevice = value.unchecked_into();
+        let granted_features = read_feature_set(&raw_device.features());
+        let granted_limits = read_supported_limits(&raw_device.limits());
+        let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+        let device = Self::new(
+            raw_device,
+            queue.clone(),
+            granted_features,
+            granted_limits,
+            adapter_info,
+        );
+        Some((device, queue))
+    }
+
+    /// Releases this handle's retained scratch pools and mipmap cache without destroying the
+    /// underlying browser `GPUDevice`, preparing it to be handed off to a replacement Wasm module.
+    pub fn release_caches(&self) {
         self.inner.queue.clear_retained_scratch_pool();
         self.mipmap_cache.destroy();
+    }
+
+    pub fn destroy(&self) {
+        self.inner.lost.set(true);
+        self.release_caches();
         self.inner.raw.destroy();
     }
 

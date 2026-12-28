@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    clearDevGpu,
     clearDevState,
     devStatePathname,
+    installDevRebuild,
     installDevStateSave,
     installDevTeardown,
+    stashDevGpu,
+    takeDevGpu,
     takeDevState,
     writeDevState,
 } from './dev_state.js';
@@ -172,5 +176,102 @@ test('installDevTeardown resolves true on finish(true), false on reject/dispose,
     } finally {
         if (saved === undefined) delete globalThis.__runeDevTeardown;
         else Object.defineProperty(globalThis, '__runeDevTeardown', saved);
+    }
+});
+
+test('installDevRebuild forwards buildId, handles errors, and scopes cleanup', () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, '__runeDevRebuild');
+    try {
+        const seen = [];
+        const dispose1 = installDevRebuild((id) => {
+            seen.push(id);
+            return true;
+        });
+        assert.equal(typeof globalThis.__runeDevRebuild, 'function');
+        assert.equal(globalThis.__runeDevRebuild('0123456789abcdef'), true);
+        assert.equal(globalThis.__runeDevRebuild(''), true);
+        assert.equal(globalThis.__runeDevRebuild(undefined), true);
+        assert.deepEqual(seen, ['0123456789abcdef', undefined, undefined]);
+
+        const dispose2 = installDevRebuild(() => { throw new Error('boom'); });
+        const hook2 = globalThis.__runeDevRebuild;
+        // Disposing the older registration must not delete the newer hook.
+        dispose1();
+        assert.equal(globalThis.__runeDevRebuild, hook2);
+        assert.equal(globalThis.__runeDevRebuild('aaaaaaaaaaaaaaaa'), false);
+        dispose2();
+        assert.equal(globalThis.__runeDevRebuild, undefined);
+        assert.equal(hook2('aaaaaaaaaaaaaaaa'), false);
+    } finally {
+        if (saved === undefined) delete globalThis.__runeDevRebuild;
+        else Object.defineProperty(globalThis, '__runeDevRebuild', saved);
+    }
+});
+
+test('stashDevGpu, takeDevGpu, and clearDevGpu hand off once, clean up replaced entries, and drop lost devices', async () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, '__runeDevGpu');
+    try {
+        delete globalThis.__runeDevGpu;
+        assert.equal(stashDevGpu(null, {}, null, null, true), false);
+        assert.equal(takeDevGpu(), undefined);
+
+        const makeDevice = () => {
+            let resolveLost;
+            const lost = new Promise((r) => { resolveLost = r; });
+            return {
+                destroyed: 0,
+                lost,
+                resolveLost,
+                destroy() { this.destroyed += 1; },
+            };
+        };
+        const makeCanvas = () => ({ removed: 0, remove() { this.removed += 1; } });
+
+        const adapter1 = { id: 1 };
+        const dev1 = makeDevice();
+        const canvas1 = makeCanvas();
+        assert.equal(stashDevGpu(adapter1, dev1, canvas1, 'bgra8unorm', false), true);
+
+        // One-shot take preserves profile and clears the global slot.
+        const taken = takeDevGpu();
+        assert.equal(taken.adapter, adapter1);
+        assert.equal(taken.device, dev1);
+        assert.equal(taken.canvas, canvas1);
+        assert.equal(taken.formatOverride, 'bgra8unorm');
+        assert.equal(taken.allowCopyUsage, false);
+        assert.equal(takeDevGpu(), undefined);
+        assert.equal(dev1.destroyed, 0);
+        assert.equal(canvas1.removed, 0);
+
+        // Replacing an unclaimed entry destroys the older device and removes its canvas.
+        const dev2 = makeDevice();
+        const canvas2 = makeCanvas();
+        const dev3 = makeDevice();
+        const canvas3 = makeCanvas();
+        assert.equal(stashDevGpu({}, dev2, canvas2, null, true), true);
+        assert.equal(stashDevGpu({}, dev3, canvas3, null, true), true);
+        assert.equal(dev2.destroyed, 1);
+        assert.equal(canvas2.removed, 1);
+        assert.equal(dev3.destroyed, 0);
+
+        // A device lost while parked is discarded and cleaned up on takeDevGpu.
+        dev3.resolveLost({ reason: 'unknown', message: 'lost' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(takeDevGpu(), undefined);
+        assert.equal(dev3.destroyed, 1);
+        assert.equal(canvas3.removed, 1);
+
+        // clearDevGpu disposes an unclaimed parked entry.
+        const dev4 = makeDevice();
+        const canvas4 = makeCanvas();
+        assert.equal(stashDevGpu({}, dev4, canvas4, 'rgba8unorm', true), true);
+        clearDevGpu();
+        assert.equal(dev4.destroyed, 1);
+        assert.equal(canvas4.removed, 1);
+        assert.equal(takeDevGpu(), undefined);
+    } finally {
+        if (saved === undefined) delete globalThis.__runeDevGpu;
+        else Object.defineProperty(globalThis, '__runeDevGpu', saved);
     }
 });

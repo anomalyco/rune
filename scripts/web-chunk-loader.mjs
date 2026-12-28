@@ -389,6 +389,228 @@ export function readSlotFunctionNameFromBytes(raw, targetSlot) {
 }
 
 /**
+ * Extracts active data-segment byte ranges (`{ memory, start, end }`) from raw WebAssembly bytes
+ * (Section 11). Returns `null` if the module is malformed or contains a non-constant-offset active
+ * data segment (so dev hot-swap fails closed instead of risking live memory corruption).
+ */
+export function readActiveDataRangesFromBytes(raw) {
+    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    if (
+        bytes.length < 8
+        || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d
+        || bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00
+    ) {
+        return null;
+    }
+    const ranges = [];
+    let pos = 8;
+    while (pos < bytes.length) {
+        const id = bytes[pos++];
+        const sz = readVarUint32(bytes, pos, bytes.length);
+        if (!sz) return null;
+        const payloadStart = sz.nextOffset;
+        const payloadEnd = payloadStart + sz.value;
+        if (payloadEnd > bytes.length) return null;
+        if (id === 11) {
+            const count = readVarUint32(bytes, payloadStart, payloadEnd);
+            if (!count) return null;
+            let p = count.nextOffset;
+            for (let s = 0; s < count.value; s++) {
+                const mode = readVarUint32(bytes, p, payloadEnd);
+                if (!mode) return null;
+                p = mode.nextOffset;
+                if (mode.value === 0 || mode.value === 2) {
+                    let memory = 0;
+                    if (mode.value === 2) {
+                        const mem = readVarUint32(bytes, p, payloadEnd);
+                        if (!mem) return null;
+                        memory = mem.value;
+                        p = mem.nextOffset;
+                    }
+                    if (p >= payloadEnd || bytes[p++] !== 0x41) return null;
+                    const off = readVarInt32(bytes, p, payloadEnd);
+                    if (!off || off.nextOffset >= payloadEnd || bytes[off.nextOffset] !== 0x0b) return null;
+                    p = off.nextOffset + 1;
+                    const len = readVarUint32(bytes, p, payloadEnd);
+                    if (!len || len.nextOffset + len.value > payloadEnd) return null;
+                    p = len.nextOffset + len.value;
+                    const start = off.value >>> 0;
+                    if (len.value > 0) {
+                        ranges.push({ memory, start, end: start + len.value });
+                    }
+                } else if (mode.value === 1) {
+                    const len = readVarUint32(bytes, p, payloadEnd);
+                    if (!len || len.nextOffset + len.value > payloadEnd) return null;
+                    p = len.nextOffset + len.value;
+                } else {
+                    return null;
+                }
+            }
+            if (p !== payloadEnd) return null;
+        }
+        pos = payloadEnd;
+    }
+    return ranges;
+}
+
+/**
+ * Extracts active element-segment slot ranges (`{ table, start, end }`) from raw WebAssembly bytes
+ * (Section 9). Returns `null` if malformed or if an active segment uses a non-constant offset or
+ * unsupported encoding.
+ */
+export function readActiveElementRangesFromBytes(raw) {
+    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    if (
+        bytes.length < 8
+        || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d
+        || bytes[4] !== 0x01 || bytes[5] !== 0x00 || bytes[6] !== 0x00 || bytes[7] !== 0x00
+    ) {
+        return null;
+    }
+    const ranges = [];
+    let pos = 8;
+    while (pos < bytes.length) {
+        const id = bytes[pos++];
+        const sz = readVarUint32(bytes, pos, bytes.length);
+        if (!sz) return null;
+        const payloadStart = sz.nextOffset;
+        const payloadEnd = payloadStart + sz.value;
+        if (payloadEnd > bytes.length) return null;
+        if (id === 9) {
+            const count = readVarUint32(bytes, payloadStart, payloadEnd);
+            if (!count) return null;
+            let p = count.nextOffset;
+            for (let s = 0; s < count.value; s++) {
+                const flags = readVarUint32(bytes, p, payloadEnd);
+                if (!flags) return null;
+                p = flags.nextOffset;
+                let isActive = false;
+                let table = 0;
+                let start = 0;
+                if (flags.value === 0 || flags.value === 2) {
+                    isActive = true;
+                    if (flags.value === 2) {
+                        const t = readVarUint32(bytes, p, payloadEnd);
+                        if (!t) return null;
+                        table = t.value;
+                        p = t.nextOffset;
+                    }
+                    if (p >= payloadEnd || bytes[p++] !== 0x41) return null;
+                    const off = readVarInt32(bytes, p, payloadEnd);
+                    if (!off || off.nextOffset >= payloadEnd || bytes[off.nextOffset] !== 0x0b) return null;
+                    start = off.value >>> 0;
+                    p = off.nextOffset + 1;
+                    if (flags.value === 2) {
+                        if (p >= payloadEnd) return null;
+                        p += 1;
+                    }
+                } else if (flags.value === 1 || flags.value === 3) {
+                    if (p >= payloadEnd) return null;
+                    p += 1;
+                } else {
+                    return null;
+                }
+                const n = readVarUint32(bytes, p, payloadEnd);
+                if (!n) return null;
+                p = n.nextOffset;
+                for (let i = 0; i < n.value; i++) {
+                    const fn = readVarUint32(bytes, p, payloadEnd);
+                    if (!fn) return null;
+                    p = fn.nextOffset;
+                }
+                if (isActive && n.value > 0) {
+                    ranges.push({ table, start, end: start + n.value });
+                }
+            }
+            if (p !== payloadEnd) return null;
+        }
+        pos = payloadEnd;
+    }
+    return ranges;
+}
+
+function dataRangesContained(prevRanges, nextRanges) {
+    if (!Array.isArray(nextRanges)) return false;
+    if (nextRanges.length === 0) return true;
+    if (!Array.isArray(prevRanges) || prevRanges.length === 0) return false;
+    return nextRanges.every((next) => prevRanges.some(
+        (prev) => prev.memory === next.memory && next.start >= prev.start && next.end <= prev.end,
+    ));
+}
+
+function sameStringArray(a, b) {
+    const left = Array.isArray(a) ? a : [];
+    const right = Array.isArray(b) ? b : [];
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+        if (left[i] !== right[i]) return false;
+    }
+    return true;
+}
+
+
+/**
+ * Decides whether `nextManifest` can be applied to a running `main` instance by hot-swapping only
+ * changed cold split chunks into the live `Table(0)` without tearing down `main`.
+ *
+ * Returns `{ ok: true, changed }` when `main.hash`, `shared.hash`, `chunk_tag`, chunk ordering,
+ * and every chunk's declared `imports` and `split_points` are identical; otherwise returns
+ * `{ ok: false, reason }` so the caller falls back to a full in-page module swap.
+ */
+export function planChunkHotSwap(prevManifest, nextManifest) {
+    const isBuildId = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
+    const isHash = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+    if (!prevManifest || !nextManifest || !isBuildId(prevManifest.build_id) || !isBuildId(nextManifest.build_id)) {
+        return { ok: false, reason: 'invalid-manifest' };
+    }
+    if (!isHash(prevManifest.main?.hash) || !isHash(nextManifest.main?.hash)) {
+        return { ok: false, reason: 'missing-main-hash' };
+    }
+    if (prevManifest.main.hash !== nextManifest.main.hash) {
+        return { ok: false, reason: 'main-changed' };
+    }
+    if ((prevManifest.chunk_tag ?? null) !== (nextManifest.chunk_tag ?? null)) {
+        return { ok: false, reason: 'chunk-tag-changed' };
+    }
+    const prevShared = prevManifest.shared ?? null;
+    const nextShared = nextManifest.shared ?? null;
+    if (Boolean(prevShared) !== Boolean(nextShared)) {
+        return { ok: false, reason: 'shared-changed' };
+    }
+    if (prevShared && nextShared) {
+        if (!isHash(prevShared.hash) || !isHash(nextShared.hash) || prevShared.hash !== nextShared.hash) {
+            return { ok: false, reason: 'shared-changed' };
+        }
+    }
+    const prevChunks = Array.isArray(prevManifest.chunks) ? prevManifest.chunks : null;
+    const nextChunks = Array.isArray(nextManifest.chunks) ? nextManifest.chunks : null;
+    if (!prevChunks || !nextChunks || prevChunks.length !== nextChunks.length) {
+        return { ok: false, reason: 'chunk-list-changed' };
+    }
+    const changed = [];
+    for (let i = 0; i < prevChunks.length; i++) {
+        const prev = prevChunks[i];
+        const next = nextChunks[i];
+        if (!prev || !next || typeof prev.name !== 'string' || prev.name !== next.name) {
+            return { ok: false, reason: 'chunk-list-changed' };
+        }
+        if (!sameStringArray(prev.imports, next.imports)) {
+            return { ok: false, reason: 'imports-changed' };
+        }
+        if (!sameStringArray(prev.split_points, next.split_points)) {
+            return { ok: false, reason: 'split-points-changed' };
+        }
+        if (!isHash(prev.hash) || !isHash(next.hash)) {
+            return { ok: false, reason: 'missing-chunk-hash' };
+        }
+        if (prev.hash !== next.hash || prev.file !== next.file) {
+            changed.push(next.name);
+        }
+    }
+    return { ok: true, changed };
+}
+
+/**
  * Formats synchronous early-call load records from `window.__runeSplitSyncLoads()` into a
  * human-readable summary suitable for CI failures and logs.
  */
@@ -770,6 +992,7 @@ export function createSplitLoader(options = {}) {
     const inflight = new Map();
     const compiled = new Map();
     const compiling = new Map();
+    const chunkDataRanges = new Map();
     const activeDeadlines = new Set();
     const syncLoadRecords = [];
 
@@ -1119,6 +1342,7 @@ export function createSplitLoader(options = {}) {
                         cause: error,
                     });
                 }
+                chunkDataRanges.set(canonicalName, readActiveDataRangesFromBytes(bytes));
             }
 
             // Untouched chunks stay byte-identical across unrelated edits (no global build_id
@@ -1450,6 +1674,9 @@ export function createSplitLoader(options = {}) {
         }
         const result = { exports: instance.exports, buildId: expected };
         loaded.set(canonicalName, result);
+        if (rawChunkBytes) {
+            chunkDataRanges.set(canonicalName, readActiveDataRangesFromBytes(rawChunkBytes));
+        }
         compiled.delete(canonicalName);
         const loadEnd = nowMs();
         const triggerFunction = (rawChunkBytes && triggerSlot !== null)
@@ -1530,12 +1757,165 @@ export function createSplitLoader(options = {}) {
         return load(chunkName, loadOptions).catch(() => null);
     }
 
+    /**
+     * Attempts a dev-only in-place hot swap of changed cold split chunks against the live `main`
+     * instance and its `Table(0)`. Fetches, compiles, and checks imports, `Table(0)` bounds, and
+     * active data-segment ranges for every changed already-loaded chunk before instantiating any.
+     *
+     * Returns `{ swapped: true, chunks, updated, buildId }` on success, or
+     * `{ swapped: false, reason }` when the caller must fall back to a full in-page module swap.
+     */
+    async function hotSwap(nextManifestOrUrl, swapOptions = {}) {
+        if (destroyed || !mainImportObj || !manifestValue) {
+            return { swapped: false, reason: 'not-ready' };
+        }
+        if (inflight.size > 0 || compiling.size > 0) {
+            return { swapped: false, reason: 'inflight' };
+        }
+        const swapEpoch = epoch;
+        const timeoutMs = swapOptions.timeoutMs ?? defaultTimeoutMs;
+        const deadline = trackDeadline(timeoutMs, 'hot-swapping split chunks');
+        try {
+            let nextManifest = nextManifestOrUrl;
+            if (typeof nextManifestOrUrl === 'string') {
+                if (typeof fetchImpl !== 'function') {
+                    return { swapped: false, reason: 'no-fetch' };
+                }
+                const res = await fetchWithDeadline(fetchImpl, nextManifestOrUrl, deadline);
+                if (!res || !res.ok) {
+                    return { swapped: false, reason: 'manifest-fetch-failed' };
+                }
+                nextManifest = await deadline.race(Promise.resolve().then(() => res.json()));
+            }
+            if (destroyed || epoch !== swapEpoch || inflight.size > 0 || compiling.size > 0) {
+                return { swapped: false, reason: 'inflight' };
+            }
+            const plan = planChunkHotSwap(manifestValue, nextManifest);
+            if (!plan.ok) {
+                return { swapped: false, reason: plan.reason };
+            }
+            const nextIndex = buildManifestIndex(nextManifest);
+            const swapAssetOptions = {
+                baseUrl: assetOptions.baseUrl,
+                cacheBust: swapOptions.cacheBust !== undefined ? swapOptions.cacheBust : assetOptions.cacheBust,
+            };
+            const liveTable = mainImportObj.__indirect_function_table;
+            const tableLen = liveTable && typeof liveTable.length === 'number' ? liveTable.length : 0;
+            const prepared = [];
+            for (const name of plan.changed) {
+                if (!loaded.has(name)) continue;
+                if (typeof fetchImpl !== 'function') {
+                    return { swapped: false, reason: 'no-fetch' };
+                }
+                const entry = findChunkEntry(nextManifest, name, nextIndex);
+                if (!entry) {
+                    return { swapped: false, reason: 'chunk-list-changed' };
+                }
+                const url = resolveAssetUrl(entry.file, swapAssetOptions);
+                const response = await fetchWithDeadline(fetchImpl, url, deadline);
+                const bytes = await readResponseBytes(response, url, deadline);
+                await verifyChunkBytes(entry, bytes, deadline);
+                const dataRanges = readActiveDataRangesFromBytes(bytes);
+                if (!dataRangesContained(chunkDataRanges.get(name) ?? null, dataRanges)) {
+                    return { swapped: false, reason: 'memory-layout-changed' };
+                }
+                const elemRanges = readActiveElementRangesFromBytes(bytes);
+                if (!elemRanges || elemRanges.some((r) => r.table !== 0 || r.end > tableLen)) {
+                    return { swapped: false, reason: 'table-layout-changed' };
+                }
+                const wasmModule = await deadline.race(WebAssembly.compile(bytes));
+                const chunkBuildId = readBuildIdFromModule(wasmModule);
+                if (chunkBuildId && chunkBuildId !== nextManifest.build_id) {
+                    return { swapped: false, reason: 'build-id-mismatch' };
+                }
+                const importObject = Object.create(null);
+                if (defaultExtraImports && typeof defaultExtraImports === 'object') {
+                    for (const key of Object.keys(defaultExtraImports)) {
+                        importObject[key] = defaultExtraImports[key];
+                    }
+                }
+                importObject[MAIN_IMPORT_MODULE] = mainImportObj;
+                const declaredShared = Array.isArray(entry.imports) && entry.imports.includes('shared');
+                const modImports = typeof WebAssembly.Module?.imports === 'function'
+                    ? WebAssembly.Module.imports(wasmModule)
+                    : null;
+                if (!modImports) {
+                    return { swapped: false, reason: 'imports-unknown' };
+                }
+                const needsShared = declaredShared || modImports.some((imp) => imp.module === SHARED_IMPORT_MODULE);
+                if (needsShared) {
+                    const sharedLoaded = loaded.get('shared');
+                    if (!sharedLoaded) {
+                        return { swapped: false, reason: 'imports-changed' };
+                    }
+                    importObject[SHARED_IMPORT_MODULE] = sharedLoaded.exports;
+                }
+                for (const imp of modImports) {
+                    const ns = importObject[imp.module];
+                    if (!ns || !(imp.name in ns)) {
+                        return { swapped: false, reason: 'imports-changed' };
+                    }
+                }
+                prepared.push({ name, wasmModule, importObject, dataRanges });
+            }
+            if (destroyed || epoch !== swapEpoch || inflight.size > 0 || compiling.size > 0) {
+                return { swapped: false, reason: 'inflight' };
+            }
+            const instantiated = [];
+            for (const item of prepared) {
+                let instance;
+                try {
+                    instance = await deadline.race(WebAssembly.instantiate(item.wasmModule, item.importObject));
+                } catch (error) {
+                    return { swapped: false, reason: 'instantiate-failed', error };
+                }
+                instantiated.push({ ...item, instance });
+            }
+            if (destroyed || epoch !== swapEpoch) {
+                return { swapped: false, reason: 'reset' };
+            }
+            manifestValue = nextManifest;
+            invalidateManifestIndex();
+            if (swapOptions.cacheBust !== undefined) {
+                assetOptions.cacheBust = swapOptions.cacheBust;
+            }
+            mainBuildIdKnown = nextManifest.build_id;
+            mainBuildIdVerified = true;
+            publishBuildId(nextManifest.build_id);
+            for (const [k, v] of loaded.entries()) {
+                loaded.set(k, { exports: v.exports, buildId: nextManifest.build_id });
+            }
+            for (const item of instantiated) {
+                loaded.set(item.name, { exports: item.instance.exports, buildId: nextManifest.build_id });
+                chunkDataRanges.set(item.name, item.dataRanges);
+                compiled.delete(item.name);
+            }
+            for (const name of plan.changed) {
+                if (!loaded.has(name)) {
+                    compiled.delete(name);
+                    chunkDataRanges.delete(name);
+                }
+            }
+            return {
+                swapped: true,
+                chunks: instantiated.map((item) => item.name),
+                updated: plan.changed,
+                buildId: nextManifest.build_id,
+            };
+        } catch (error) {
+            return { swapped: false, reason: 'error', error };
+        } finally {
+            deadline.clear();
+        }
+    }
+
     function reset() {
         epoch += 1;
         loaded.clear();
         inflight.clear();
         compiled.clear();
         compiling.clear();
+        chunkDataRanges.clear();
         syncLoadRecords.length = 0;
         invalidateManifestIndex();
         mainBuildIdVerified = false;
@@ -1625,6 +2005,7 @@ export function createSplitLoader(options = {}) {
         bindMain,
         compileMain,
         getManifest,
+        hotSwap,
         reset,
         destroy,
     };

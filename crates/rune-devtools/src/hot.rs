@@ -1,4 +1,7 @@
-//! Desktop development only. Use `scripts/rune-dev`: it validates edits before dx sees them.
+//! Live-reload support: on desktop, `rune dev` / `scripts/rune-dev` drives `subsecond` (`dx`) and
+//! native `cdylib` patching (validating edits before `dx` sees them). On `wasm32`, `hot` compiles
+//! without `subsecond` patching; use `scripts/web-build.sh --dev --watch` (with optional `--split`)
+//! for in-page module swaps and cold-chunk hot-swapping.
 //! Long-lived state belongs to Runtime, never to tip-crate statics or cached view trait objects.
 
 use std::any::Any;
@@ -7,7 +10,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
+use crate::time::UNIX_EPOCH;
 
 use rune_json::{Value, json};
 

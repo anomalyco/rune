@@ -153,3 +153,120 @@ export function installDevTeardown(requestExit) {
         settle(ok);
     };
 }
+
+// Registers `requestRebuild(buildId)` as `window.__runeDevRebuild(buildId) -> boolean` so
+// `scripts/web-build.sh --split --dev --watch` can notify the live Wasm instance after swapping a
+// cold split chunk into `Table(0)` in place (updating the expected `build_id`, clearing cached
+// memos, and scheduling a full view rebuild). Returns a scoped dispose function.
+export function installDevRebuild(requestRebuild) {
+    let active = true;
+    const hook = (buildId) => {
+        if (!active) return false;
+        try {
+            const id = typeof buildId === 'string' && buildId.length > 0 ? buildId : undefined;
+            return requestRebuild(id) === true;
+        } catch {
+            return false;
+        }
+    };
+    try {
+        globalThis.__runeDevRebuild = hook;
+    } catch {}
+    return () => {
+        if (!active) return;
+        active = false;
+        try {
+            if (globalThis.__runeDevRebuild === hook) {
+                delete globalThis.__runeDevRebuild;
+            }
+        } catch {}
+    };
+}
+
+function disposeParkedGpu(entry, keepDevice = null, keepCanvas = null) {
+    if (!entry || typeof entry !== 'object') return;
+    if (entry.device && entry.device !== keepDevice && typeof entry.device.destroy === 'function') {
+        try {
+            entry.device.destroy();
+        } catch {}
+    }
+    if (entry.canvas && entry.canvas !== keepCanvas && typeof entry.canvas.remove === 'function') {
+        try {
+            entry.canvas.remove();
+        } catch {}
+    }
+}
+
+// Parks a live WebGPU adapter, device, and optional Rune-owned `<canvas>` on
+// `globalThis.__runeDevGpu` across an in-page `--dev --watch` Wasm module swap so the replacement
+// module skips `requestAdapter`, `requestDevice`, swapchain probing, and `CpuCanvas` boot.
+// Returns `true` when stored.
+export function stashDevGpu(adapter, device, canvas, formatOverride, allowCopyUsage) {
+    if (!adapter || typeof adapter !== 'object' || !device || typeof device !== 'object') {
+        return false;
+    }
+    const entry = {
+        adapter,
+        device,
+        canvas: canvas && typeof canvas === 'object' ? canvas : null,
+        formatOverride: typeof formatOverride === 'string' && formatOverride ? formatOverride : null,
+        allowCopyUsage: allowCopyUsage !== false,
+        lost: false,
+    };
+    try {
+        const lostPromise = device.lost;
+        if (lostPromise && typeof lostPromise.then === 'function') {
+            Promise.resolve(lostPromise).then(
+                () => { entry.lost = true; },
+                () => { entry.lost = true; },
+            );
+        }
+    } catch {
+        entry.lost = true;
+    }
+    if (entry.lost) return false;
+    try {
+        const prev = globalThis.__runeDevGpu;
+        if (prev && prev !== entry) {
+            disposeParkedGpu(prev, device, entry.canvas);
+        }
+        globalThis.__runeDevGpu = entry;
+        return globalThis.__runeDevGpu === entry;
+    } catch {
+        return false;
+    }
+}
+
+// Reads and immediately clears the parked WebGPU handoff entry (one-shot, so a broken handle can
+// never loop across swaps). Discards and cleans up the entry if the device was lost while parked.
+export function takeDevGpu() {
+    let entry;
+    try {
+        entry = globalThis.__runeDevGpu;
+        if (entry !== undefined) {
+            delete globalThis.__runeDevGpu;
+        }
+    } catch {
+        return undefined;
+    }
+    if (!entry || typeof entry !== 'object') return undefined;
+    if (entry.lost || !entry.adapter || !entry.device) {
+        disposeParkedGpu(entry);
+        return undefined;
+    }
+    return entry;
+}
+
+// Destroys any unclaimed parked WebGPU device and removes its parked owned `<canvas>`.
+export function clearDevGpu() {
+    let entry;
+    try {
+        entry = globalThis.__runeDevGpu;
+        if (entry !== undefined) {
+            delete globalThis.__runeDevGpu;
+        }
+    } catch {
+        return;
+    }
+    disposeParkedGpu(entry);
+}

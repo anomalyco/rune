@@ -122,7 +122,7 @@ impl<X: 'static> Trigger<X> {
 
 #[allow(unsafe_code)]
 fn hot_view<X: 'static, F: Fn(&X, &mut Cx<X>) -> El + 'static>(view: &F, state: &X, cx: &mut Cx<X>) -> El {
-    #[cfg(feature = "hot")]
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     if !crate::hot::originals_only() {
         if let Some(f) = (view as &dyn Any).downcast_ref::<fn(&X, &mut Cx<X>) -> El>() { return call(*f, state, cx); }
         if size_of::<F>() == 0 && !std::mem::needs_drop::<F>() {
