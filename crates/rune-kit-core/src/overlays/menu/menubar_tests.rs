@@ -364,9 +364,17 @@ fn non_blocking_dismiss_passes_outside_clicks_through_and_keeps_menu_and_trigger
     assert_eq!(rt.state.open, None);
     assert_eq!(rt.state.changes, vec![None]);
 
-    // Clicking outside canvas dismisses AND passes the click through to the canvas.
+    // Outside Back/Forward/Other buttons leave the menu open, matching the blocking scrim.
     rt.update(|s, _| s.open = Some("file".into()));
     settle(&mut rt);
+    for btn in [PointerButton::Back, PointerButton::Forward, PointerButton::Other(6)] {
+        rt.button_down(500.0, 300.0, btn);
+        rt.button_up(500.0, 300.0, btn);
+        settle(&mut rt);
+        assert_eq!(rt.state.open.as_deref(), Some("file"), "outside {btn:?} must keep menu open");
+    }
+
+    // Clicking outside canvas dismisses AND passes the click through to the canvas.
     rt.pointer_down(500.0, 300.0);
     rt.pointer_up(500.0, 300.0);
     settle(&mut rt);

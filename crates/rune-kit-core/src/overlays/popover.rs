@@ -223,6 +223,18 @@ pub(crate) fn raised_with_shadows(
     }
 }
 
+/// Returns `true` for pointer buttons that dismiss a `non_blocking_dismiss` overlay when pressed
+/// outside its surface (`Primary`, `Secondary`, and `Middle`). Navigation and auxiliary buttons
+/// (`Back`, `Forward`, and `Other`) are ignored to match blocking dismiss scrims.
+pub(crate) fn is_outside_dismiss_button(button: rune::PointerButton) -> bool {
+    matches!(
+        button,
+        rune::PointerButton::Primary
+            | rune::PointerButton::Secondary
+            | rune::PointerButton::Middle
+    )
+}
+
 /// Returns `true` when any element in `stack` (from [`rune::Tx::elements_at`]) matches a key or
 /// key path in `excluded` either by its own [`rune::Picked::key`] or by any `/`-separated
 /// ancestor segment in [`rune::Picked::path`], so pressing a nested icon or label inside a

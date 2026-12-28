@@ -763,3 +763,88 @@ fn lazy_from_count_with_offscreen_active_and_reveal_selected_false_never_builds_
         *built
     );
 }
+
+#[test]
+fn non_blocking_popup_list_ignores_back_forward_and_other_for_close() {
+    struct S {
+        open: bool,
+        exclude_anchor: bool,
+        with_outside_cb: bool,
+        closes: usize,
+        outside_events: Vec<PointerButton>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let anchor = el().key("anc").absolute(200.0, 16.0).size(60.0, 28.0);
+        let mut list = PopupList::<S>::new("nb-nav", "anc")
+            .side(Side::Bottom)
+            .align(Align::Start)
+            .width(160.0)
+            .open(s.open)
+            .items([PopupItem::new("a", "Alpha")])
+            .non_blocking_dismiss(true)
+            .exclude_anchor_press(s.exclude_anchor)
+            .on_close(|s: &mut S| {
+                s.open = false;
+                s.closes += 1;
+            });
+        if s.with_outside_cb {
+            list = list.on_outside_press(|s: &mut S, btn, _, _| s.outside_events.push(btn));
+        }
+        list.build(&k, &mut layer);
+        root(el().size(400.0, 280.0).child(anchor), layer)
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            open: true,
+            exclude_anchor: false,
+            with_outside_cb: false,
+            closes: 0,
+            outside_events: Vec::new(),
+        },
+        view,
+        (400.0, 280.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    let ignored = [PointerButton::Back, PointerButton::Forward, PointerButton::Other(6)];
+    for exclude_anchor in [false, true] {
+        for with_outside_cb in [false, true] {
+            rt.update(|s, _| {
+                s.open = true;
+                s.exclude_anchor = exclude_anchor;
+                s.with_outside_cb = with_outside_cb;
+                s.closes = 0;
+                s.outside_events.clear();
+            });
+            settle(&mut rt);
+            assert!(live_el(&rt, "nb-nav-content").is_some());
+
+            for btn in ignored {
+                rt.button_down(20.0, 220.0, btn);
+                rt.button_up(20.0, 220.0, btn);
+                settle(&mut rt);
+                assert!(
+                    rt.state.open,
+                    "outside {btn:?} must not close PopupList (exclude_anchor={exclude_anchor}, with_outside_cb={with_outside_cb})"
+                );
+                assert_eq!(rt.state.closes, 0);
+            }
+            if with_outside_cb {
+                assert_eq!(rt.state.outside_events, ignored);
+            } else {
+                assert!(rt.state.outside_events.is_empty());
+            }
+
+            rt.pointer_down(20.0, 220.0);
+            rt.pointer_up(20.0, 220.0);
+            settle(&mut rt);
+            assert!(!rt.state.open);
+            assert_eq!(rt.state.closes, 1);
+        }
+    }
+}

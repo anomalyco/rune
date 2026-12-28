@@ -1,5 +1,6 @@
 use rune::{
-    Color, Cx, El, Env, Key, KeyEvent, KeyHandler, Mods, Runtime, Shadow, Tx, col, el, row, text,
+    Color, Cx, El, Env, Key, KeyEvent, KeyHandler, Mods, PointerButton, Runtime, Shadow, Tx, col,
+    el, row, text,
 };
 
 use super::Popover;
@@ -394,4 +395,78 @@ fn popover_content_key_escape_override_focus_return_shadows_and_on_key() {
     assert!(!rt.state.open);
     assert_ne!(rt.presented_focus_key(), Some("custom-return"));
     assert_ne!(rt.presented_focus_key(), Some("trig-btn"));
+}
+
+#[test]
+fn non_blocking_popover_ignores_back_forward_and_other_buttons() {
+    struct S {
+        open: bool,
+        non_blocking: bool,
+        exclude_anchor: bool,
+        closes: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let anchor = el().key("anc").absolute(200.0, 16.0).size(60.0, 28.0);
+        Popover::new("nav")
+            .anchor_key("anc")
+            .placement(Placement::BottomStart)
+            .width(160.0)
+            .open(s.open)
+            .non_blocking_dismiss(s.non_blocking)
+            .exclude_anchor_press(s.exclude_anchor)
+            .on_close(|s: &mut S| {
+                s.open = false;
+                s.closes += 1;
+            })
+            .child(text("Body"))
+            .build_overlay(&k, &mut layer);
+        root(el().size(400.0, 260.0).child(anchor), layer)
+    }
+
+    let mut rt = Runtime::new(
+        S { open: true, non_blocking: false, exclude_anchor: true, closes: 0 },
+        view,
+        (400.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    for (non_blocking, exclude_anchor) in [(false, true), (true, true), (true, false)] {
+        rt.update(|s, _| {
+            s.open = true;
+            s.non_blocking = non_blocking;
+            s.exclude_anchor = exclude_anchor;
+            s.closes = 0;
+        });
+        settle(&mut rt);
+        assert!(live_el(&rt, "nav-content").is_some());
+
+        for btn in [PointerButton::Back, PointerButton::Forward, PointerButton::Other(6)] {
+            rt.button_down(20.0, 220.0, btn);
+            rt.button_up(20.0, 220.0, btn);
+            settle(&mut rt);
+            assert!(
+                rt.state.open,
+                "outside {btn:?} must keep popover open (non_blocking={non_blocking}, exclude_anchor={exclude_anchor})"
+            );
+            assert_eq!(rt.state.closes, 0);
+        }
+
+        rt.pointer_down(20.0, 220.0);
+        rt.pointer_up(20.0, 220.0);
+        settle(&mut rt);
+        assert!(!rt.state.open, "outside primary press must close popover");
+        assert_eq!(rt.state.closes, 1);
+
+        rt.update(|s, _| s.open = true);
+        settle(&mut rt);
+        rt.secondary_down(20.0, 220.0);
+        rt.secondary_up(20.0, 220.0);
+        settle(&mut rt);
+        assert!(!rt.state.open, "outside secondary press must close popover");
+        assert_eq!(rt.state.closes, 2);
+    }
 }
