@@ -10,7 +10,7 @@ use std::mem;
 use std::panic::{AssertUnwindSafe, RefUnwindSafe, UnwindSafe, catch_unwind, resume_unwind};
 use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use raw_window_handle::{AppKitDisplayHandle, DisplayHandle, HandleError, RawDisplayHandle};
@@ -42,7 +42,7 @@ use crate::platform::macos::{ActivationPolicy, MacOSEventLoopConfig};
 use crate::window::{Theme, WindowAttributes};
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
-static APP_IN_RUN: AtomicBool = AtomicBool::new(false);
+static APP_RUN_STATE: AtomicU8 = AtomicU8::new(0); // 0 idle, 1 in run(), 2 stop: sent
 
 /// Claims single-instance ownership of a process-wide event-loop slot, returning
 /// [`EventLoopError::RecreationAttempt`] if already claimed.
@@ -90,15 +90,16 @@ impl PanicInfo {
 }
 
 pub(crate) fn stop_app_immediately(app: &NSApplication) {
-    // Defer `stop:` until `applicationDidFinishLaunching:` and `isRunning`: on macOS 27,
-    // `isRunning` is already true in `willFinishLaunching`, where stopping throws in AppKit.
-    if !APP_IN_RUN.load(Ordering::Relaxed) || !app.is_running() { return; }
+    // Defer `stop:` until `applicationDidFinishLaunching:` and `isRunning` (on macOS 27,
+    // `isRunning` is already true in `willFinishLaunching`, where stopping throws). Once `stop:`
+    // runs, `isRunning` flips to false; keep posting a wake event until `run()` returns.
+    let state = APP_RUN_STATE.load(Ordering::Relaxed);
+    if state == 0 || (state == 1 && !app.is_running()) { return; }
     if MainThreadMarker::new().and_then(RuneApplicationDelegate::get).is_some_and(|d| !d.is_launched()) { return; }
+    APP_RUN_STATE.store(2, Ordering::Relaxed);
     autoreleasepool(|| {
-        app.stop(None);
-        if let Some(ev) = dummy_event() {
-            app.post_event(&ev, true);
-        }
+        if app.is_running() { app.stop(None); }
+        if let Some(ev) = dummy_event() { app.post_event(&ev, true); }
     });
 }
 
@@ -778,9 +779,9 @@ impl<T: Send + 'static> EventLoopBackend<T> for MacOsEventLoop<T> {
                 if !self.panic_info.is_panicking() {
                     struct ClearInRunOnDrop;
                     impl Drop for ClearInRunOnDrop {
-                        fn drop(&mut self) { APP_IN_RUN.store(false, Ordering::Relaxed); }
+                        fn drop(&mut self) { APP_RUN_STATE.store(0, Ordering::Relaxed); }
                     }
-                    APP_IN_RUN.store(true, Ordering::Relaxed);
+                    APP_RUN_STATE.store(1, Ordering::Relaxed);
                     let _in_run = ClearInRunOnDrop;
                     self.app.run();
                 }
