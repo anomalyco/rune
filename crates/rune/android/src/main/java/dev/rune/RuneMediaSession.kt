@@ -26,6 +26,12 @@ class RuneMediaSession private constructor(
     tag: String,
     private val callbackHandle: Long,
 ) {
+    private class CustomActionSpec(
+        val actionKey: String,
+        val label: String,
+        val iconResId: Int,
+    )
+
     private val lock = Any()
     private val closed = AtomicBoolean(false)
     private val appContext = context.applicationContext
@@ -37,6 +43,9 @@ class RuneMediaSession private constructor(
     private var lastEffectiveSpeed = 0f
     private var lastUpdateElapsedMs = 0L
     private var lastActionsMask = 0
+    private var reservePrevious = false
+    private var reserveNext = false
+    private var customActionSpecs: List<CustomActionSpec> = emptyList()
     private var customActions: List<PlaybackState.CustomAction> = emptyList()
 
     init {
@@ -146,7 +155,7 @@ class RuneMediaSession private constructor(
         synchronized(lock) {
             if (closed.get()) return
             val count = minOf(ids.size, labels.size, iconNames.size, iconResIds.size)
-            val resolved = ArrayList<PlaybackState.CustomAction>(count)
+            val resolved = ArrayList<CustomActionSpec>(count)
             val resources = appContext.resources
             val pkg = appContext.packageName
             for (i in 0 until count) {
@@ -161,9 +170,10 @@ class RuneMediaSession private constructor(
                 if (resId == 0) continue
                 val unsignedId = ids[i].toLong() and 0xFFFF_FFFFL
                 val actionKey = "$CUSTOM_ACTION_PREFIX$unsignedId"
-                resolved.add(PlaybackState.CustomAction.Builder(actionKey, label, resId).build())
+                resolved.add(CustomActionSpec(actionKey, label, resId))
             }
-            customActions = resolved
+            customActionSpecs = resolved
+            rebuildCustomActionsLocked()
             if (hasPlayback) {
                 publishPlaybackStateLocked()
             }
@@ -173,14 +183,40 @@ class RuneMediaSession private constructor(
     fun updateReservedSlots(reservePrevious: Boolean, reserveNext: Boolean) {
         synchronized(lock) {
             if (closed.get()) return
-            val extras = Bundle()
+            this.reservePrevious = reservePrevious
+            this.reserveNext = reserveNext
+            val extras = Bundle(2)
             extras.putBoolean(EXTRA_RESERVE_PREVIOUS, reservePrevious)
             extras.putBoolean(EXTRA_RESERVE_NEXT, reserveNext)
             mediaSession.setExtras(extras)
+            rebuildCustomActionsLocked()
             if (hasPlayback) {
                 publishPlaybackStateLocked()
             }
         }
+    }
+
+    private fun rebuildCustomActionsLocked() {
+        if (customActionSpecs.isEmpty()) {
+            customActions = emptyList()
+            return
+        }
+        val built = ArrayList<PlaybackState.CustomAction>(customActionSpecs.size)
+        for (spec in customActionSpecs) {
+            // Android SystemUI's MediaTimeoutListener ignores a PlaybackState update when
+            // isPlaying(), actions, and customActions (including each custom action's extras)
+            // all compare equal to the previous state. Mirror the reservation flags onto each
+            // CustomAction's extras so toggling reserved slots alone triggers a panel refresh.
+            val extras = Bundle(2)
+            extras.putBoolean(EXTRA_RESERVE_PREVIOUS, reservePrevious)
+            extras.putBoolean(EXTRA_RESERVE_NEXT, reserveNext)
+            built.add(
+                PlaybackState.CustomAction.Builder(spec.actionKey, spec.label, spec.iconResId)
+                    .setExtras(extras)
+                    .build(),
+            )
+        }
+        customActions = built
     }
 
     private fun publishPlaybackStateLocked() {
