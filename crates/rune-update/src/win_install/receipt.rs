@@ -23,6 +23,45 @@ use super::scheme::same_path;
 /// Filename of the installer receipt inside the install root.
 pub const RECEIPT: &str = "install.json";
 
+/// Foreign-installer adoption state persisted in `<root>\install.json` for crash recovery,
+/// deferred leftover cleanup after the first successful update, and empty-parent removal on
+/// `--uninstall`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AdoptedInstall {
+    pub(crate) uninstall_key: String,
+    pub(crate) parent: Option<String>,
+    pub(crate) leftovers: Vec<String>,
+    pub(crate) pending: bool,
+    pub(crate) preserved_aumids: Vec<String>,
+}
+
+impl JsonEncode for AdoptedInstall {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
+        w.begin_object().map_err(jerr)?;
+        field(w, "uninstall_key", &self.uninstall_key)?;
+        field_opt(w, "parent", &self.parent)?;
+        field_slice(w, "leftovers", &self.leftovers)?;
+        if self.pending {
+            field(w, "pending", &self.pending)?;
+        }
+        field_slice(w, "preserved_aumids", &self.preserved_aumids)?;
+        w.end_object().map_err(jerr)
+    }
+}
+
+impl JsonDecode for AdoptedInstall {
+    fn decode(node: Node<'_>) -> Result<Self, String> {
+        let obj = Obj::from_node(node, "AdoptedInstall")?;
+        Ok(Self {
+            uninstall_key: obj.req("uninstall_key")?,
+            parent: obj.opt("parent")?,
+            leftovers: obj.def("leftovers")?,
+            pending: obj.def("pending")?,
+            preserved_aumids: obj.def("preserved_aumids")?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct InstallReceiptDoc {
     app: String,
@@ -35,6 +74,7 @@ struct InstallReceiptDoc {
     scheme: Option<String>,
     extra_schemes: Vec<String>,
     file_types: Vec<WinFileAssoc>,
+    adopted: Option<AdoptedInstall>,
 }
 
 impl JsonEncode for InstallReceiptDoc {
@@ -50,6 +90,7 @@ impl JsonEncode for InstallReceiptDoc {
         field_opt(w, "scheme", &self.scheme)?;
         field_slice(w, "extra_schemes", &self.extra_schemes)?;
         field_slice(w, "file_types", &self.file_types)?;
+        field_opt(w, "adopted", &self.adopted)?;
         w.end_object().map_err(jerr)
     }
 }
@@ -68,6 +109,7 @@ impl JsonDecode for InstallReceiptDoc {
             scheme: obj.opt("scheme")?,
             extra_schemes: obj.def("extra_schemes")?,
             file_types: obj.def("file_types")?,
+            adopted: obj.opt("adopted")?,
         })
     }
 }
@@ -83,6 +125,16 @@ pub struct ReceiptAssociations {
 
 /// Atomically writes `install.json` into `root` for `spec`.
 pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
+    write_receipt_with_adoption(spec, root, None)
+}
+
+/// Atomically writes `install.json` into `root` for `spec`, including optional foreign-installer
+/// adoption metadata (omitted when `None`).
+pub(crate) fn write_receipt_with_adoption(
+    spec: &ProductSpec,
+    root: &Path,
+    adopted: Option<&AdoptedInstall>,
+) -> Result<(), String> {
     let doc = InstallReceiptDoc {
         app: spec.app.clone(),
         app_id: (!spec.app_id.trim().is_empty()).then(|| spec.app_id.clone()),
@@ -99,8 +151,13 @@ pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
         scheme: (!spec.scheme.is_empty()).then(|| spec.scheme.clone()),
         extra_schemes: spec.extra_schemes.clone(),
         file_types: spec.file_types.clone(),
+        adopted: adopted.cloned(),
     };
-    let json = crate::json::to_string(&doc)
+    write_receipt_doc(root, &doc)
+}
+
+fn write_receipt_doc(root: &Path, doc: &InstallReceiptDoc) -> Result<(), String> {
+    let json = crate::json::to_string(doc)
         .map_err(|e| format!("couldn't serialize {RECEIPT}: {e}"))?;
     let path = root.join(RECEIPT);
     let partial = root.join(format!("{RECEIPT}.partial"));
@@ -110,6 +167,27 @@ pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
             std::fs::remove_file(&partial).ok();
             format!("couldn't write {}: {e}", path.display())
         })
+}
+
+/// Reads optional foreign-installer adoption metadata from `<root>\install.json`.
+pub(crate) fn read_receipt_adoption(root: &Path) -> Option<AdoptedInstall> {
+    let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
+    let doc: InstallReceiptDoc = crate::json::from_slice(&bytes).ok()?;
+    doc.adopted
+}
+
+/// Replaces only the `adopted` field in an existing `<root>\install.json` atomically.
+#[cfg(any(test, feature = "in-app"))]
+pub(crate) fn update_receipt_adoption(
+    root: &Path,
+    adopted: Option<&AdoptedInstall>,
+) -> Result<(), String> {
+    let path = root.join(RECEIPT);
+    let bytes = std::fs::read(&path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
+    let mut doc: InstallReceiptDoc = crate::json::from_slice(&bytes)
+        .map_err(|e| format!("couldn't parse {}: {e}", path.display()))?;
+    doc.adopted = adopted.cloned();
+    write_receipt_doc(root, &doc)
 }
 
 /// Returns `true` when `root\install.json` matches `spec` (`app`, `artifact`, `channel` matching
