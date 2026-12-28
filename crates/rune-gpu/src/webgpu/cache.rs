@@ -179,6 +179,7 @@ define_atoms!(
     Type => "type",
     UnclippedDepth => "unclippedDepth",
     Usage => "usage",
+    UserAgent => "userAgent",
     Vertex => "vertex",
     View => "view",
     ViewDimension => "viewDimension",

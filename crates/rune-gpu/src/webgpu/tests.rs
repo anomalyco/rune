@@ -551,6 +551,7 @@ fn webgpu_hot_paths_stay_zero_from_str_zero_inline_js_and_stateless_es_module() 
         ("resources.rs", include_str!("resources.rs")),
         ("pipeline.rs", include_str!("pipeline.rs")),
         ("device.rs", include_str!("device.rs")),
+        ("staged_write.rs", include_str!("staged_write.rs")),
         ("surface.rs", include_str!("surface.rs")),
         ("mod.rs", include_str!("mod.rs")),
     ];

@@ -16,9 +16,14 @@ pub mod external;
 pub mod pipeline;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod resources;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+mod staged_write;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod surface;
 
+#[cfg(test)]
+#[path = "staged_write_tests.rs"]
+mod staged_write_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

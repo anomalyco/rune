@@ -63,6 +63,8 @@ extern "C" {
     pub fn destroy(this: &GpuDevice);
     #[wasm_bindgen(method, js_name = createBuffer)]
     pub fn create_buffer(this: &GpuDevice, descriptor: &Object) -> GpuBuffer;
+    #[wasm_bindgen(method, catch, js_name = createBuffer)]
+    pub fn try_create_buffer(this: &GpuDevice, descriptor: &Object) -> Result<GpuBuffer, JsValue>;
     #[wasm_bindgen(method, js_name = createTexture)]
     pub fn create_texture(this: &GpuDevice, descriptor: &Object) -> GpuTexture;
     #[wasm_bindgen(method, js_name = createSampler)]
