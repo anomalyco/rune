@@ -666,3 +666,70 @@ fn multi_island_shared_core_page_hide_and_show_delivers_transitions_to_all_sibli
     assert_eq!(sibling_show, VisibilityAction::Show);
     assert!(sibling.live_visible());
 }
+
+#[test]
+fn caret_blink_event_and_init_parse_clamp_and_short_circuit() {
+    use std::time::Duration;
+
+    let _: fn(crate::CaretBlinkRate) = crate::set_caret_blink_rate;
+    assert_eq!(parse_caret_blink(&json!({})), None);
+    assert_eq!(parse_caret_blink(&json!({ "mode": "bogus" })), None);
+    assert_eq!(parse_caret_blink(&json!({ "mode": "period" })), None);
+    assert_eq!(parse_caret_blink(&json!({ "mode": "system" })), Some(crate::CaretBlinkRate::System));
+    assert_eq!(parse_caret_blink(&json!({ "mode": "off" })), Some(crate::CaretBlinkRate::Off));
+    assert_eq!(
+        parse_caret_blink(&json!({ "mode": "period", "onMs": 0.0, "offMs": 500.0 })),
+        Some(crate::CaretBlinkRate::Off),
+    );
+    assert_eq!(
+        parse_caret_blink(&json!({ "mode": "period", "onMs": 10.0, "offMs": 120_000.0 })),
+        Some(crate::CaretBlinkRate::Period {
+            on: Duration::from_millis(50),
+            off: Duration::from_secs(60),
+        }),
+    );
+
+    let (mut rt, shared, _) = test_runtime();
+    assert_eq!(rt.system_caret_blink(), Some((0.5, 0.5)));
+
+    // Unchanged default / invalid payloads are no-ops.
+    assert!(!apply_caret_blink(rt.core_mut(), &json!({ "kind": "caret_blink", "mode": "system" })));
+    assert!(!apply_caret_blink(rt.core_mut(), &json!({ "kind": "caret_blink", "mode": "unknown" })));
+
+    // Disable blinking (steady caret) and short-circuit duplicates.
+    assert!(apply_caret_blink(rt.core_mut(), &json!({ "kind": "caret_blink", "mode": "off" })));
+    assert_eq!(rt.system_caret_blink(), None);
+    assert!(!apply_caret_blink(rt.core_mut(), &json!({ "kind": "caret_blink", "mode": "off" })));
+
+    // Asymmetric period and symmetric fallback when offMs is omitted.
+    assert!(apply_caret_blink(
+        rt.core_mut(),
+        &json!({ "kind": "caret_blink", "mode": "period", "onMs": 600, "offMs": 400 }),
+    ));
+    assert_eq!(rt.system_caret_blink(), Some((0.6, 0.4)));
+    assert!(apply_caret_blink(
+        rt.core_mut(),
+        &json!({ "kind": "caret_blink", "mode": "period", "onMs": 530 }),
+    ));
+    assert_eq!(rt.system_caret_blink(), Some((0.53, 0.53)));
+
+    // Resetting to system restores the 500 ms web fallback.
+    assert!(apply_caret_blink(rt.core_mut(), &json!({ "kind": "caret_blink", "mode": "system" })));
+    assert_eq!(rt.system_caret_blink(), Some((0.5, 0.5)));
+
+    // Startup init snapshot applies an explicit host-page caretBlink override.
+    let init = json!({
+        "kind": "init",
+        "reduced": false,
+        "colors": null,
+        "caretBlink": { "mode": "off" },
+        "focused": false,
+        "visible": true
+    });
+    let outcome = {
+        let (core, mut app) = rt.split_mut();
+        apply_init(core, &mut app, &shared, &init, false, false)
+    };
+    assert_eq!(outcome.action, InitAction::CommitFrame);
+    assert_eq!(rt.system_caret_blink(), None);
+}

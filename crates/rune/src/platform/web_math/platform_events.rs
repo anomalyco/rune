@@ -145,6 +145,42 @@ pub(crate) fn apply_hour_cycle(rt: &mut RuntimeCore, event: &rune_json::Value) -
     changed
 }
 
+/// Parses a normalized browser host-page caret blink payload (`{ mode: "system" | "off" | "period",
+/// onMs?, offMs? }`) emitted by `platform.js`.
+pub(crate) fn parse_caret_blink(value: &rune_json::Value) -> Option<crate::CaretBlinkRate> {
+    use crate::platform::caret_blink::CaretBlinkTiming;
+    use std::time::Duration;
+    match value["mode"].as_str()? {
+        "system" => Some(crate::CaretBlinkRate::System),
+        "off" => Some(crate::CaretBlinkRate::Off),
+        "period" => {
+            let on_ms = value["onMs"].as_f64()?;
+            let off_ms = value["offMs"].as_f64().unwrap_or(on_ms);
+            match CaretBlinkTiming::from_millis(on_ms, off_ms) {
+                Some(t) => Some(crate::CaretBlinkRate::Period {
+                    on: Duration::from_secs_f64(t.on),
+                    off: Duration::from_secs_f64(t.off),
+                }),
+                None => Some(crate::CaretBlinkRate::Off),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Applies a browser host-page caret blink payload, preserving any process-wide Rust
+/// [`crate::set_caret_blink_rate`] override.
+pub(crate) fn apply_caret_blink(rt: &mut RuntimeCore, value: &rune_json::Value) -> bool {
+    use crate::platform::caret_blink::CaretBlinkTiming;
+    let Some(rate) = parse_caret_blink(value) else { return false };
+    let host_override = rate.override_timing();
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::caret_blink::store_web_cached(host_override);
+    let host_timing = host_override.unwrap_or(Some(CaretBlinkTiming::DEFAULT));
+    let effective = rune_core::runtime_pods::caret_blink::resolve_caret_blink(host_timing);
+    rt.set_system_caret_blink(effective)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FocusChange {
     pub focused: bool,
@@ -272,6 +308,7 @@ pub(crate) fn apply_init_scoped(
     );
     needs_frame |= apply_contrast(rt, event);
     needs_frame |= rt.set_system_text_scale(parse_text_scale(&event["textScale"]));
+    needs_frame |= apply_caret_blink(rt, &event["caretBlink"]);
     let focus = apply_focus(rt, app, event);
     needs_frame |= focus.changed;
     let vis = apply_visibility_scoped(rt, app, shared, own_visible.as_deref_mut(), event);

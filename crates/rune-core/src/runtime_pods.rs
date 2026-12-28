@@ -142,6 +142,136 @@ pub mod caret_blink {
         DEFAULT_IDLE_TIMEOUT_SECS
     }
 
+    /// Process-wide caret blink rate policy passed to [`set_caret_blink_rate`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum CaretBlinkRate {
+        /// Follow the OS or host-page caret blink rate (500 ms on / 500 ms off on web and other
+        /// platforms that expose no system setting).
+        #[default]
+        System,
+        /// Disable caret blinking and smooth pulsing (steady solid caret).
+        Off,
+        /// Explicit visible (`on`) and hidden (`off`) phase durations.
+        ///
+        /// Passing [`Duration::ZERO`](std::time::Duration::ZERO) for either phase disables
+        /// blinking (steady caret). Positive phases are clamped to `50 ms..=60 s`.
+        Period {
+            /// Visible phase duration.
+            on: std::time::Duration,
+            /// Hidden phase duration.
+            off: std::time::Duration,
+        },
+    }
+
+    impl CaretBlinkRate {
+        /// Symmetric blink rate with equal visible and hidden `phase` durations.
+        #[inline]
+        pub const fn symmetric(phase: std::time::Duration) -> Self {
+            Self::Period { on: phase, off: phase }
+        }
+
+        /// Converts this policy into an override over the platform rate: `None` follows the
+        /// platform, `Some(None)` disables blinking, and `Some(Some(timing))` uses the clamped
+        /// `(on, off)` durations.
+        #[doc(hidden)]
+        #[inline]
+        pub fn override_timing(self) -> Option<Option<CaretBlinkTiming>> {
+            match self {
+                Self::System => None,
+                Self::Off => Some(None),
+                Self::Period { on, off } => {
+                    Some(CaretBlinkTiming::from_secs(on.as_secs_f64(), off.as_secs_f64()))
+                }
+            }
+        }
+    }
+
+    const RATE_SYSTEM: u64 = 0;
+    const RATE_OFF: u64 = 1;
+    const MIN_BLINK_US: u32 = 50_000;
+    const MAX_BLINK_US: u32 = 60_000_000;
+    static APP_BLINK_RATE_BITS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(RATE_SYSTEM);
+    static APP_BLINK_RATE_GEN: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    /// Packs a caret blink override into a single `u64` for tear-free atomic storage.
+    #[doc(hidden)]
+    #[inline]
+    pub fn encode_rate_override(timing: Option<Option<CaretBlinkTiming>>) -> u64 {
+        match timing {
+            None => RATE_SYSTEM,
+            Some(None) => RATE_OFF,
+            Some(Some(t)) => {
+                let lo = f64::from(MIN_BLINK_US);
+                let hi = f64::from(MAX_BLINK_US);
+                let on = (t.on * 1_000_000.0).round().clamp(lo, hi) as u32;
+                let off = (t.off * 1_000_000.0).round().clamp(lo, hi) as u32;
+                u64::from(on) | (u64::from(off) << 32)
+            }
+        }
+    }
+
+    /// Unpacks a value produced by [`encode_rate_override`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn decode_rate_override(bits: u64) -> Option<Option<CaretBlinkTiming>> {
+        match bits {
+            RATE_SYSTEM => None,
+            RATE_OFF => Some(None),
+            _ => {
+                let on = (bits as u32).clamp(MIN_BLINK_US, MAX_BLINK_US);
+                let off = ((bits >> 32) as u32).clamp(MIN_BLINK_US, MAX_BLINK_US);
+                Some(Some(CaretBlinkTiming {
+                    on: f64::from(on) / 1_000_000.0,
+                    off: f64::from(off) / 1_000_000.0,
+                }))
+            }
+        }
+    }
+
+    /// Sets the focused text caret blink rate for the whole process.
+    ///
+    /// Overrides the OS setting (and, on web, the host page's `globalThis.rune.setCaretBlink` /
+    /// `globalThis.RUNE_CARET_BLINK` value and the 500 ms fallback) on every platform, including
+    /// when `leave_preferences_to_app` is active. Pass [`CaretBlinkRate::System`] to return to the
+    /// platform or host-page rate, or [`CaretBlinkRate::Off`] for a steady solid caret.
+    ///
+    /// Browsers expose no API to read the OS cursor blink rate (such as Windows'
+    /// `GetCaretBlinkTime`), so web apps that want a user-configured blink rate can call this
+    /// setter or supply it from the host page. Reduced motion (`prefers-reduced-motion: reduce` /
+    /// `Cx::reduced_motion`) and `El::caret_blink(false)` still keep carets steady.
+    pub fn set_caret_blink_rate(rate: CaretBlinkRate) {
+        use std::sync::atomic::Ordering;
+        let next = encode_rate_override(rate.override_timing());
+        if APP_BLINK_RATE_BITS.swap(next, Ordering::AcqRel) != next {
+            APP_BLINK_RATE_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Active process-wide caret blink override set via [`set_caret_blink_rate`], or `None` when
+    /// following the platform/host-page setting.
+    #[doc(hidden)]
+    #[inline]
+    pub fn app_caret_blink_override() -> Option<Option<CaretBlinkTiming>> {
+        decode_rate_override(APP_BLINK_RATE_BITS.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Monotonic counter incremented whenever [`set_caret_blink_rate`] changes the active value.
+    #[doc(hidden)]
+    #[inline]
+    pub fn app_caret_blink_gen() -> u64 {
+        APP_BLINK_RATE_GEN.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Resolves the effective caret blink timing by applying any process-wide
+    /// [`set_caret_blink_rate`] override ahead of `system`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn resolve_caret_blink(system: Option<CaretBlinkTiming>) -> Option<CaretBlinkTiming> {
+        app_caret_blink_override().unwrap_or(system)
+    }
+
     /// System caret blink durations in seconds: visible (`on`) followed by hidden (`off`).
     /// `None` where `Option<CaretBlinkTiming>` is stored means the user disabled blinking (steady
     /// caret).
@@ -314,5 +444,79 @@ pub mod frame_profile {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caret_blink::*;
+    use std::time::Duration;
+
+    #[test]
+    fn caret_blink_rate_encodes_clamps_and_updates_global_override() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_caret_blink_rate(CaretBlinkRate::System);
+            }
+        }
+        let _reset = Reset;
+
+        assert_eq!(CaretBlinkRate::default(), CaretBlinkRate::System);
+        assert_eq!(CaretBlinkRate::System.override_timing(), None);
+        assert_eq!(CaretBlinkRate::Off.override_timing(), Some(None));
+        assert_eq!(CaretBlinkRate::symmetric(Duration::ZERO).override_timing(), Some(None));
+        assert_eq!(
+            CaretBlinkRate::Period { on: Duration::from_millis(500), off: Duration::ZERO }
+                .override_timing(),
+            Some(None),
+        );
+        assert_eq!(
+            CaretBlinkRate::symmetric(Duration::from_millis(10)).override_timing(),
+            Some(Some(CaretBlinkTiming { on: 0.05, off: 0.05 })),
+        );
+        assert_eq!(
+            CaretBlinkRate::symmetric(Duration::MAX).override_timing(),
+            Some(Some(CaretBlinkTiming { on: 60.0, off: 60.0 })),
+        );
+
+        for sample in [
+            None,
+            Some(None),
+            Some(Some(CaretBlinkTiming { on: 0.05, off: 60.0 })),
+            Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })),
+            Some(Some(CaretBlinkTiming { on: 0.6, off: 0.4 })),
+        ] {
+            assert_eq!(decode_rate_override(encode_rate_override(sample)), sample);
+        }
+
+        let start_gen = app_caret_blink_gen();
+        set_caret_blink_rate(CaretBlinkRate::Off);
+        assert_eq!(app_caret_blink_override(), Some(None));
+        assert_eq!(resolve_caret_blink(Some(CaretBlinkTiming::DEFAULT)), None);
+        let off_gen = app_caret_blink_gen();
+        assert_eq!(off_gen, start_gen + 1);
+
+        // Setting the same effective override does not bump the generation.
+        set_caret_blink_rate(CaretBlinkRate::symmetric(Duration::ZERO));
+        assert_eq!(app_caret_blink_gen(), off_gen);
+
+        set_caret_blink_rate(CaretBlinkRate::Period {
+            on: Duration::from_millis(600),
+            off: Duration::from_millis(400),
+        });
+        assert_eq!(
+            resolve_caret_blink(None),
+            Some(CaretBlinkTiming { on: 0.6, off: 0.4 }),
+        );
+        assert_eq!(app_caret_blink_gen(), off_gen + 1);
+
+        set_caret_blink_rate(CaretBlinkRate::System);
+        assert_eq!(app_caret_blink_override(), None);
+        assert_eq!(
+            resolve_caret_blink(Some(CaretBlinkTiming::DEFAULT)),
+            Some(CaretBlinkTiming::DEFAULT),
+        );
+        assert_eq!(app_caret_blink_gen(), off_gen + 2);
     }
 }

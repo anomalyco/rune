@@ -1305,6 +1305,73 @@ export function disposeAllViewports() {
     }
 }
 
+// Host-page caret blink override (`globalThis.rune.setCaretBlink` and pre-mount
+// `globalThis.RUNE_CARET_BLINK`). Browsers expose no API to read the OS cursor blink rate, so
+// embedders can forward their own user preference here; persistence stays in the host app.
+const caretBlinkListeners = new Set();
+let installedSetCaretBlink = null;
+let hostCaretBlink;
+
+function normalizeCaretBlink(value) {
+    if (value === undefined || value === null || value === 'system') {
+        return { mode: 'system' };
+    }
+    if (value === false || value === 'off') {
+        return { mode: 'off' };
+    }
+    if (typeof value === 'number') {
+        return Number.isFinite(value) && value > 0
+            ? { mode: 'period', onMs: value, offMs: value }
+            : { mode: 'off' };
+    }
+    if (typeof value === 'object') {
+        const on = value.on;
+        const off = value.off === undefined ? on : value.off;
+        if (typeof on === 'number' && typeof off === 'number') {
+            return Number.isFinite(on) && Number.isFinite(off) && on > 0 && off > 0
+                ? { mode: 'period', onMs: on, offMs: off }
+                : { mode: 'off' };
+        }
+    }
+    return null;
+}
+
+function currentHostCaretBlink() {
+    if (hostCaretBlink !== undefined) return hostCaretBlink;
+    if (globalThis.RUNE_CARET_BLINK !== undefined) {
+        return normalizeCaretBlink(globalThis.RUNE_CARET_BLINK);
+    }
+    return null;
+}
+
+function ensureCaretBlinkGlobal() {
+    if (installedSetCaretBlink) return;
+    installedSetCaretBlink = (value) => {
+        const next = normalizeCaretBlink(value);
+        if (!next) return;
+        hostCaretBlink = next;
+        for (const listener of Array.from(caretBlinkListeners)) {
+            listener(next);
+        }
+    };
+    try {
+        if (!globalThis.rune || typeof globalThis.rune !== 'object') {
+            globalThis.rune = {};
+        }
+        globalThis.rune.setCaretBlink = installedSetCaretBlink;
+    } catch {}
+}
+
+function cleanupCaretBlinkGlobalIfEmpty() {
+    if (caretBlinkListeners.size !== 0 || !installedSetCaretBlink) return;
+    try {
+        if (globalThis.rune && globalThis.rune.setCaretBlink === installedSetCaretBlink) {
+            delete globalThis.rune.setCaretBlink;
+        }
+    } catch {}
+    installedSetCaretBlink = null;
+}
+
 export function viewport(canvas, callback, embedded) {
     const document = canvas?.ownerDocument ?? globalThis.document;
     const window = document?.defaultView ?? globalThis.window;
@@ -1646,12 +1713,19 @@ export function viewport(canvas, callback, embedded) {
     document.addEventListener('resume', visibility);
     window.addEventListener('pagehide', hidePage);
     window.addEventListener('pageshow', visibility);
+    const onCaretBlink = (payload) => {
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'caret_blink', ...payload }));
+    };
+    caretBlinkListeners.add(onCaretBlink);
+    ensureCaretBlinkGlobal();
     // Mount is called while Rust is installing the shell; enter it once after installation with a
     // single snapshot instead of six separate callbacks.
     queueMicrotask(() => {
         if (disposed) return;
         cancelVisualRaf();
         lastTextScale = readTextScale();
+        const caretBlink = currentHostCaretBlink();
         callback(JSON.stringify({
             kind: 'init',
             ...readViewport(true),
@@ -1662,6 +1736,7 @@ export function viewport(canvas, callback, embedded) {
             colors: readContrast(),
             increased: moreContrast.matches || forced.matches,
             textScale: lastTextScale,
+            ...(caretBlink && caretBlink.mode !== 'system' ? { caretBlink } : {}),
             focused: document.hasFocus(),
             visible: !document.hidden,
         }));
@@ -1672,6 +1747,8 @@ export function viewport(canvas, callback, embedded) {
         disposed = true;
         focusRetry = false;
         cancelVisualRaf();
+        caretBlinkListeners.delete(onCaretBlink);
+        cleanupCaretBlinkGlobalIfEmpty();
         activeViewportDisposers.delete(dispose);
         clearInlineCanvasStyle(canvas);
         dprMedia?.removeEventListener('change', onDpr);

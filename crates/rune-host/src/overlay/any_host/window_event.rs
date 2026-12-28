@@ -162,6 +162,8 @@ impl OverlayCore {
                         rt.set_detected_subpixel_order(crate::text::subpixel::system_order());
                     }
                 }
+                #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+                crate::platform::caret_blink::sync_if_overridden(app.rt_mut());
                 #[cfg(target_os = "linux")]
                 {
                     let rt = app.rt_mut();

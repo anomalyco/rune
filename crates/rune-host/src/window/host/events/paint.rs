@@ -113,6 +113,8 @@ impl Host {
                 rt.sync_windows_languages_if_changed();
                 rt.sync_windows_hour_cycle_if_changed();
             }
+            #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+            crate::platform::caret_blink::sync_if_overridden(rt);
             #[cfg(target_os = "linux")]
             {
                 rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());

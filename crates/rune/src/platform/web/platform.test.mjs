@@ -5015,3 +5015,81 @@ test('addFontFaceUrl registers deduplicated url() FontFace and notifies watchDoc
         else delete globalThis.FontFace;
     }
 });
+
+test('viewport honors pre-mount RUNE_CARET_BLINK and live globalThis.rune.setCaretBlink (#13293)', async () => {
+    const { doc, body } = installDom({ width: 390, height: 844 });
+    const prevGlobal = globalThis.RUNE_CARET_BLINK;
+    const hadSetterBefore = typeof globalThis.rune?.setCaretBlink === 'function';
+    Object.defineProperty(globalThis, 'matchMedia', {
+        value: () => Object.assign(new FakeEventTarget(), { matches: false }),
+        configurable: true,
+    });
+    Object.defineProperty(globalThis, 'getComputedStyle', {
+        value: () => ({ paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0', fontSize: '16px' }),
+        configurable: true,
+    });
+    doc.hidden = false;
+    doc.hasFocus = () => true;
+
+    let disposeA = null;
+    let disposeB = null;
+    try {
+        globalThis.RUNE_CARET_BLINK = 530;
+        const canvasA = doc.createElement('canvas');
+        body.append(canvasA);
+        const eventsA = [];
+        disposeA = platform.viewport(canvasA, (msg) => eventsA.push(JSON.parse(msg)), false);
+        assert.equal(typeof globalThis.rune?.setCaretBlink, 'function');
+        await Promise.resolve();
+        assert.deepEqual(eventsA[0].caretBlink, { mode: 'period', onMs: 530, offMs: 530 });
+
+        // Live updates broadcast to all mounted viewports and normalize accepted shapes.
+        eventsA.length = 0;
+        globalThis.rune.setCaretBlink(false);
+        globalThis.rune.setCaretBlink(0);
+        globalThis.rune.setCaretBlink({ on: 600, off: 400 });
+        globalThis.rune.setCaretBlink({ on: 600, off: -1 });
+        globalThis.rune.setCaretBlink('invalid');
+        globalThis.rune.setCaretBlink({ on: 'bad' });
+        globalThis.rune.setCaretBlink(700);
+        assert.deepEqual(eventsA, [
+            { kind: 'caret_blink', mode: 'off' },
+            { kind: 'caret_blink', mode: 'off' },
+            { kind: 'caret_blink', mode: 'period', onMs: 600, offMs: 400 },
+            { kind: 'caret_blink', mode: 'off' },
+            { kind: 'caret_blink', mode: 'period', onMs: 700, offMs: 700 },
+        ]);
+
+        // A second mounted island receives the latest live setting in its init snapshot.
+        const canvasB = doc.createElement('canvas');
+        body.append(canvasB);
+        const eventsB = [];
+        disposeB = platform.viewport(canvasB, (msg) => eventsB.push(JSON.parse(msg)), true);
+        await Promise.resolve();
+        assert.deepEqual(eventsB[0].caretBlink, { mode: 'period', onMs: 700, offMs: 700 });
+
+        // Disposing one viewport keeps the global installed for the remaining viewport.
+        disposeA();
+        disposeA = null;
+        assert.equal(typeof globalThis.rune?.setCaretBlink, 'function');
+
+        eventsA.length = 0;
+        eventsB.length = 0;
+        globalThis.rune.setCaretBlink(null);
+        assert.deepEqual(eventsA, []);
+        assert.deepEqual(eventsB, [{ kind: 'caret_blink', mode: 'system' }]);
+
+        // Disposing the last viewport removes globalThis.rune.setCaretBlink.
+        disposeB();
+        disposeB = null;
+        if (!hadSetterBefore) assert.equal(globalThis.rune?.setCaretBlink, undefined);
+    } finally {
+        if (typeof globalThis.rune?.setCaretBlink === 'function') {
+            globalThis.rune.setCaretBlink(null);
+        }
+        disposeA?.();
+        disposeB?.();
+        if (prevGlobal === undefined) delete globalThis.RUNE_CARET_BLINK;
+        else globalThis.RUNE_CARET_BLINK = prevGlobal;
+    }
+});

@@ -113,15 +113,65 @@
     #[doc(hidden)] pub timeout_secs: Option<u32>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+static CACHED_SYSTEM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+static CACHED_SYSTEM_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the effective caret blink timing: process-wide `set_caret_blink_rate` override first,
+/// then the OS or (on web) host-page setting, then the 500 ms fallback.
 #[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+    if let Some(timing) = rune_core::runtime_pods::caret_blink::app_caret_blink_override() {
+        return timing;
+    }
+    let timing = system_current();
+    #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+    {
+        use std::sync::atomic::Ordering;
+        let bits = rune_core::runtime_pods::caret_blink::encode_rate_override(Some(timing));
+        CACHED_SYSTEM_BITS.store(bits, Ordering::Release);
+    }
+    timing
+}
+
+/// Syncs a live runtime's caret blink timing after `set_caret_blink_rate` has been called, without
+/// re-querying OS preferences on every frame when no override has ever been set.
+#[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+#[doc(hidden)] pub fn sync_if_overridden(rt: &mut crate::runtime::RuntimeCore) {
+    use rune_core::runtime_pods::caret_blink::{
+        app_caret_blink_gen, app_caret_blink_override, decode_rate_override, encode_rate_override,
+    };
+    use std::sync::atomic::Ordering;
+    let current_gen = app_caret_blink_gen();
+    if current_gen == 0 {
+        return;
+    }
+    if let Some(timing) = app_caret_blink_override() {
+        rt.set_system_caret_blink(timing);
+        return;
+    }
+    let timing = if CACHED_SYSTEM_GEN.load(Ordering::Acquire) == current_gen {
+        decode_rate_override(CACHED_SYSTEM_BITS.load(Ordering::Acquire))
+            .unwrap_or(Some(CaretBlinkTiming::DEFAULT))
+    } else {
+        let fresh = system_current();
+        CACHED_SYSTEM_BITS.store(encode_rate_override(Some(fresh)), Ordering::Release);
+        CACHED_SYSTEM_GEN.store(current_gen, Ordering::Release);
+        fresh
+    };
+    rt.set_system_caret_blink(timing);
+}
+
+#[cfg(target_os = "windows")]
+fn system_current() -> Option<CaretBlinkTiming> {
     // SAFETY: `GetCaretBlinkTime` takes no arguments and reads the system caret blink rate.
     let ms = unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
     windows_caret_blink(ms)
 }
 
 #[cfg(target_os = "macos")]
-#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+fn system_current() -> Option<CaretBlinkTiming> {
     use rune_objc::foundation::NSUserDefaults;
     use rune_objc::{NSString, autoreleasepool};
     autoreleasepool(|| {
@@ -139,12 +189,12 @@
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+fn system_current() -> Option<CaretBlinkTiming> {
     crate::platform::portal_appearance::caret_blink().unwrap_or(Some(CaretBlinkTiming::DEFAULT))
 }
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
-#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+fn system_current() -> Option<CaretBlinkTiming> {
     let raw = CACHED_LINUX_BLINK.get_or_init_with(
         "rune-caret-blink",
         super::preferences::CachedPref::<LinuxBlinkRaw>::FIRST_ANSWER,
@@ -157,8 +207,29 @@
     linux_caret_blink(raw.enabled, raw.cycle_ms)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+#[cfg(target_arch = "wasm32")]
+static WEB_HOST_BLINK_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Updates the cached host-page caret blink timing delivered by `globalThis.rune.setCaretBlink`
+/// or `globalThis.RUNE_CARET_BLINK` (`None` restores the 500 ms web default).
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub fn store_web_cached(rate: Option<Option<CaretBlinkTiming>>) {
+    use std::sync::atomic::Ordering;
+    let bits = rune_core::runtime_pods::caret_blink::encode_rate_override(rate);
+    WEB_HOST_BLINK_BITS.store(bits, Ordering::Release);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn system_current() -> Option<CaretBlinkTiming> {
+    use std::sync::atomic::Ordering;
+    rune_core::runtime_pods::caret_blink::decode_rate_override(
+        WEB_HOST_BLINK_BITS.load(Ordering::Acquire),
+    )
+    .unwrap_or(Some(CaretBlinkTiming::DEFAULT))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux", target_arch = "wasm32")))]
+fn system_current() -> Option<CaretBlinkTiming> {
     Some(CaretBlinkTiming::DEFAULT)
 }
 

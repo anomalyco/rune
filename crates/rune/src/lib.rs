@@ -735,7 +735,8 @@ pub use platform::ios;
 pub use platform::languages::system_languages;
 #[cfg(feature = "full-runtime")]
 pub use platform::preferences::{
-    Appearance, SystemContrast, last_appearance, leave_preferences_to_app, set_caret_blink_timeout,
+    Appearance, CaretBlinkRate, SystemContrast, last_appearance, leave_preferences_to_app,
+    set_caret_blink_rate, set_caret_blink_timeout,
 };
 #[cfg(feature = "full-runtime")]
 pub use platform::promote_launch_qos;
