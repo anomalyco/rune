@@ -786,8 +786,7 @@ fn install_headless_error_policy_child() {
         restored_panics, headless_panics,
         "restored headless device must match a fresh headless device's uncaptured-error behavior",
     );
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
-    assert!(restored_panics, "restored native Metal headless device must panic on uncaptured validation errors");
+    assert!(restored_panics, "restored headless device must panic on uncaptured validation errors");
 
     // `restore_device_callbacks` must not reinstall the surface logger once cleared.
     let mut renderer = Renderer::new(&display.device, OFFSCREEN_FORMAT);

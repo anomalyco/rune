@@ -48,6 +48,17 @@ fn make_error_source(msg: String) -> ErrorSource {
     Box::new(HubErrorSource(msg))
 }
 
+#[cold]
+#[inline(never)]
+fn default_uncaptured_error(err: Error) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !std::thread::panicking() {
+        panic!("{err}");
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = err;
+}
+
 struct ScopeEntry {
     id: u64,
     thread: ThreadId,
@@ -180,72 +191,55 @@ impl ErrorHub {
         *self.uncaptured.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
     }
 
+    fn try_deliver(&self, err: Error) -> Result<(), Error> {
+        self.error_gen.fetch_add(1, Ordering::AcqRel);
+        let filter = match &err {
+            Error::OutOfMemory { .. } => ErrorFilter::OutOfMemory,
+            Error::Validation { .. } => ErrorFilter::Validation,
+            Error::Internal { .. } => ErrorFilter::Internal,
+        };
+        let tid = std::thread::current().id();
+        {
+            let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(scope) = scopes
+                .iter_mut()
+                .rev()
+                .find(|s| s.thread == tid && s.filter == filter)
+            {
+                if scope.captured.is_none() {
+                    scope.captured = Some(err);
+                }
+                return Ok(());
+            }
+        }
+        let handler = self
+            .uncaptured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = handler {
+            cb(err);
+            return Ok(());
+        }
+        Err(err)
+    }
+
     /// Attempts to deliver `err` to the innermost matching scope on the current thread or to the
     /// registered uncaptured error handler, returning `true` if handled and `false` if neither
     /// a matching scope nor an uncaptured handler is active.
     pub fn try_capture_or_dispatch(&self, err: Error) -> bool {
-        self.error_gen.fetch_add(1, Ordering::AcqRel);
-        let filter = match &err {
-            Error::OutOfMemory { .. } => ErrorFilter::OutOfMemory,
-            Error::Validation { .. } => ErrorFilter::Validation,
-            Error::Internal { .. } => ErrorFilter::Internal,
-        };
-        let tid = std::thread::current().id();
-        {
-            let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(scope) = scopes
-                .iter_mut()
-                .rev()
-                .find(|s| s.thread == tid && s.filter == filter)
-            {
-                if scope.captured.is_none() {
-                    scope.captured = Some(err);
-                }
-                return true;
-            }
-        }
-        let handler = self
-            .uncaptured
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = handler {
-            cb(err);
-            return true;
-        }
-        false
+        self.try_deliver(err).is_ok()
     }
 
     /// Reports a structured [`Error`] into the innermost matching scope on the current thread, or
     /// dispatches it to the uncaptured error handler outside all locks.
+    ///
+    /// On native targets, if neither a matching scope nor an uncaptured error handler is active,
+    /// this panics with `err` (matching Metal and `wgpu`'s default) unless the current thread is
+    /// already unwinding.
     pub fn report(&self, err: Error) {
-        self.error_gen.fetch_add(1, Ordering::AcqRel);
-        let filter = match &err {
-            Error::OutOfMemory { .. } => ErrorFilter::OutOfMemory,
-            Error::Validation { .. } => ErrorFilter::Validation,
-            Error::Internal { .. } => ErrorFilter::Internal,
-        };
-        let tid = std::thread::current().id();
-        {
-            let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(scope) = scopes
-                .iter_mut()
-                .rev()
-                .find(|s| s.thread == tid && s.filter == filter)
-            {
-                if scope.captured.is_none() {
-                    scope.captured = Some(err);
-                }
-                return;
-            }
-        }
-        let handler = self
-            .uncaptured
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = handler {
-            cb(err);
+        if let Err(err) = self.try_deliver(err) {
+            default_uncaptured_error(err);
         }
     }
 
@@ -557,5 +551,83 @@ mod tests {
         hub.report_validation("validation after unwind");
         hub.report_oom("oom after unwind");
         assert_eq!(uncaptured.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn panic_text(payload: Box<dyn core::any::Any + Send>) -> String {
+        if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = payload.downcast_ref::<&'static str>() {
+            (*s).to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn uncaptured_error_without_handler_panics() {
+        let hub = ErrorHub::new();
+
+        let val = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hub.report_validation("missing vertex module");
+        }))
+        .expect_err("uncaptured validation error must panic without a handler");
+        assert!(panic_text(val).contains("missing vertex module"));
+
+        let internal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hub.report_internal("entry point 'missing' not found");
+        }))
+        .expect_err("uncaptured internal error must panic without a handler");
+        assert!(panic_text(internal).contains("entry point 'missing' not found"));
+
+        let oom = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hub.report_oom("allocation failed");
+        }))
+        .expect_err("uncaptured OOM error must panic without a handler");
+        assert!(panic_text(oom).contains("allocation failed"));
+
+        assert_eq!(hub.error_gen(), 3);
+        assert!(hub.scopes.lock().is_ok(), "scopes lock must not be poisoned");
+        assert!(hub.uncaptured.lock().is_ok(), "uncaptured lock must not be poisoned");
+
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_cb = Arc::clone(&seen);
+        hub.on_uncaptured_error(Arc::new(move |_| {
+            seen_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        hub.report_validation("handled after panic");
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn uncaptured_error_during_unwind_does_not_double_panic() {
+        struct ReportOnDrop(Arc<ErrorHub>);
+        impl Drop for ReportOnDrop {
+            fn drop(&mut self) {
+                self.0.report_validation("error during unwind");
+            }
+        }
+
+        let hub = ErrorHub::new();
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ReportOnDrop(Arc::clone(&hub));
+            panic!("primary panic");
+        }))
+        .expect_err("primary panic must propagate");
+        assert_eq!(panic_text(err), "primary panic");
+        assert_eq!(hub.error_gen(), 1);
+    }
+
+    #[test]
+    fn try_capture_or_dispatch_returns_false_without_panicking() {
+        let hub = ErrorHub::new();
+        let err = Error::Validation {
+            source: make_error_source("unhandled".to_owned()),
+            description: "unhandled".to_owned(),
+        };
+        assert!(!hub.try_capture_or_dispatch(err));
+        assert_eq!(hub.error_gen(), 1);
     }
 }

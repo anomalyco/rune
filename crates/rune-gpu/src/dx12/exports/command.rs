@@ -658,6 +658,7 @@ impl Drop for RenderPass<'_> {
         let Some(slot) = self.slot.take() else {
             return;
         };
+        let mut ts_err = None;
         let mut guard = slot.enc.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(enc) = guard.as_mut() {
             // Run MSAA resolves via `Dx12RenderPass::drop`, then emit pass-end timestamp (P1-9).
@@ -669,13 +670,12 @@ impl Drop for RenderPass<'_> {
                 enc.graphics_state.reset();
             }
             if let Some((qs, idx)) = self.end_ts.take() {
-                if let Err(err) = enc.write_timestamp(&qs, idx) {
-                    report_dx12_error(&self.hub, &err);
-                }
+                ts_err = enc.write_timestamp(&qs, idx).err();
             }
         }
         drop(guard);
         slot.active_pass.store(false, Ordering::Release);
+        if let Some(err) = ts_err { report_dx12_error(&self.hub, &err); }
     }
 }
 
@@ -783,17 +783,17 @@ impl Drop for ComputePass<'_> {
         let Some(slot) = self.slot.take() else {
             return;
         };
+        let mut ts_err = None;
         let mut guard = slot.enc.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(enc) = guard.as_mut() {
             enc.compute_state.reset();
             if let Some((qs, idx)) = self.end_ts.take() {
-                if let Err(err) = enc.write_timestamp(&qs, idx) {
-                    report_dx12_error(&self.hub, &err);
-                }
+                ts_err = enc.write_timestamp(&qs, idx).err();
             }
         }
         drop(guard);
         slot.active_pass.store(false, Ordering::Release);
+        if let Some(err) = ts_err { report_dx12_error(&self.hub, &err); }
     }
 }
 
