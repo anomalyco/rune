@@ -752,6 +752,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
             paint_content::clip::apply_node_rounded_clip(&mut self.instances[primitive_start..], &mut self.surfaces[surface_start..], clip, rounded, layer_round, glyphs_clear, text_start.and_then(|ts| ts.checked_sub(primitive_start)));
             if let Some(at) = faded_slot { for inst in &mut self.instances[at..at + 2] { inst.fade = [0; 4]; } }
+            if let Some(matrix) = eff_color_matrix && self.tree.node(i).vis.pixels.is_some() { self.wrap_untinted_image_color_matrix_cold(i, first_instance, text_start, matrix, smart_invert_exempt); }
             border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             if self.tree.node(i).vis.clip.is_some() { clip = self.tree.node(i).clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             let full_clip = intersect(hit_clip, clip);

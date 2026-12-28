@@ -411,6 +411,7 @@ fn build_cpu_scene(
         .dither(core.dither())
         .fade_stops(core.fade_stops())
         .backdrop_filters(core.backdrop_filters())
+        .layer_render_effects(core.layer_render_effects())
         .effect_backdrops(core.effect_backdrops())
         .native_surfaces(!core.surfaces.is_empty())
         .compositor(has_compositor)

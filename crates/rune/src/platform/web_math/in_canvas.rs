@@ -29,3 +29,6 @@ pub(crate) use window::PendingInCanvasWindow;
 #[cfg(test)]
 #[path = "in_canvas/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "in_canvas/compose_tests.rs"]
+mod compose_tests;

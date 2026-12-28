@@ -313,6 +313,37 @@ pub(crate) fn build_window_instances(
     }
 }
 
+/// Shifts `LayerRenderEffectDraw` indices past the chrome prefix emitted by
+/// [`build_window_instances`] and translates `box_rect` into the staged window's content origin.
+pub(crate) fn shift_window_render_effects<'a>(
+    effects: &'a [rune_paint::LayerRenderEffectDraw],
+    staged_len: usize,
+    content_len: usize,
+    style: ChromeStyle,
+) -> std::borrow::Cow<'a, [rune_paint::LayerRenderEffectDraw]> {
+    if effects.is_empty() {
+        return std::borrow::Cow::Borrowed(effects);
+    }
+    let suffix = usize::from(style.titled);
+    let prefix = staged_len.saturating_sub(content_len.saturating_add(suffix)) as u32;
+    let content_px = content_rect_px(style);
+    if prefix == 0 && content_px[0] == 0.0 && content_px[1] == 0.0 {
+        return std::borrow::Cow::Borrowed(effects);
+    }
+    let shifted = effects
+        .iter()
+        .cloned()
+        .map(|mut d| {
+            if prefix > 0 {
+                d.shift_instances_from(0, prefix);
+            }
+            d.translate(content_px[0], content_px[1]);
+            d
+        })
+        .collect();
+    std::borrow::Cow::Owned(shifted)
+}
+
 /// Tight clamped pixel rect `[x0, y0, x1, y1)` covering a window and its drop shadow inside
 /// `canvas_px`, for sizing a per-window CPU scratch buffer.
 pub(crate) fn padded_shadow_bounds_px(

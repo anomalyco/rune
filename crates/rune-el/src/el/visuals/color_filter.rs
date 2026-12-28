@@ -45,8 +45,11 @@ impl El {
     ///
     /// Applies on the same zero-layer CPU fast path as [`Self::brightness`] across fills, borders,
     /// gradients, shadows, text, monochrome icons, vector shapes, outlines, and tinted images
-    /// (both GPU and `cpu_boot` backends); untinted raster images, colour emoji, and native video
-    /// surfaces pass through unchanged.
+    /// (both GPU and `cpu_boot` backends). Untinted raster images ([`Self::pixels`],
+    /// [`Self::pixels_fit`], [`Self::pixels_wrap`], [`Self::pixels_tile`] without
+    /// [`Self::pixels_tint`]) are wrapped in an isolated colour-filter layer pass so the same
+    /// matrix applies on GPU, CPU, and web backends; colour emoji and native video surfaces pass
+    /// through unchanged.
     ///
     /// ```
     /// use rune::{ColorMatrix, el, oklch};

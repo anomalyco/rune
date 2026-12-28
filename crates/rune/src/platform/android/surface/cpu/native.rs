@@ -401,6 +401,7 @@ impl CpuSurface {
             .dither(rt.dither())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())
+            .layer_render_effects(rt.layer_render_effects())
             .effect_backdrops(rt.effect_backdrops())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(page.has_compositor())

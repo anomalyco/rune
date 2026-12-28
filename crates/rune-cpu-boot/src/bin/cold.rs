@@ -124,12 +124,13 @@ pub(super) fn open_layer(state: &mut PlanState<'_>, index: usize, i: &Instance) 
         || !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1])
         || i.layer_transform().is_some_and(rune_paint::LayerTransform::is_singular)
         || parent.is_some_and(|p| state.plans[p].show == Show::Hidden);
-    let sw_fx_pad = if state.sw_fx.enabled && !hidden {
+    let sw_fx_pad = if !hidden && (state.sw_fx.enabled || !state.sw_fx.render_effects.is_empty()) {
         crate::software_fx::layer_fx_pad(state.sw_fx, state.root_offset, index as u32, i)
     } else {
         None
     };
-    let sw_bypass_cache = state.sw_fx.enabled && (i.layer_transform().is_some() || !i.layer_filter().is_linear() || i.layer_mips() || sw_fx_pad.is_some());
+    let sw_bypass_cache = sw_fx_pad.is_some()
+        || (state.sw_fx.enabled && (i.layer_transform().is_some() || !i.layer_filter().is_linear() || i.layer_mips()));
     let cache = is_cache_marker && sid == 0 && !sw_bypass_cache;
     let additive = i.layer_blend() == rune_core::Blend::PlusLighter;
     let blend_mode = i.layer_blend_mode();
@@ -145,7 +146,7 @@ pub(super) fn open_layer(state: &mut PlanState<'_>, index: usize, i: &Instance) 
     } else {
         None
     };
-    let fx_pad_opt = if sw_ok { sw_fx_pad } else { None };
+    let fx_pad_opt = if !hidden && !cache { sw_fx_pad } else { None };
     let fx_pad = fx_pad_opt.unwrap_or([0.0; 4]);
     let sp_moved = sp.sp_off[0] != 0.0 || sp.sp_off[1] != 0.0;
     let sp_unrotated = !hidden && !cache && (!additive || state.sw_fx.enabled) && raw_turn.is_none() && xform.is_none()

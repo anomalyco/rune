@@ -458,6 +458,9 @@ impl PaintIsolatedNodeWith for RuntimeCore {
                 instance.fade = [0; 4];
             }
         }
+        if let Some(matrix) = eff_color_matrix && self.tree.node(i).vis.pixels.is_some() {
+            self.wrap_untinted_image_color_matrix_cold(i, first_instance, text_start, matrix, smart_invert_exempt);
+        }
         if pass.track_marks {
             self.marks.resize(self.instances.len(), mark);
         }

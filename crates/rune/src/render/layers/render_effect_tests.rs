@@ -405,3 +405,53 @@ fn gpu_save_layer_instance_stream_with_layer_alpha_and_clamp_blur() {
     assert!((edge[0] as i32 - 128).abs() <= 3 && (edge[3] as i32 - 128).abs() <= 3, "edge={edge:?}");
     assert_eq!(pixel_at(&px, w, 15, 32), [0, 0, 0, 0]);
 }
+
+#[test]
+fn gpu_el_grayscale_and_color_matrix_filter_untinted_raster_images() {
+    use crate::{Pixels, SurfaceFit, col};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    if !rune_render_fx::layers::filter::can_compile_runtime_wgsl(&gpu.device) {
+        return;
+    }
+    let photo = Pixels::new();
+    photo.set(8, 8, [204, 51, 102, 255].repeat(64));
+    let expected_luma = (0.2126 * 204.0 + 0.7152 * 51.0 + 0.0722 * 102.0_f32).round() as i32;
+
+    let (w, h) = (32u32, 96u32);
+    let mut rt = Runtime::new(
+        photo,
+        |p, _: &mut Cx<Pixels>| {
+            col()
+                .size(32.0, 96.0)
+                .child(el().size(32.0, 32.0).pixels_fit(p, SurfaceFit::Fill).grayscale(1.0))
+                .child(el().size(32.0, 32.0).pixels_fit(p, SurfaceFit::Fill).grayscale(0.0))
+                .child(
+                    el().size(32.0, 32.0)
+                        .color_matrix(ColorMatrix::invert(1.0))
+                        .child(el().size(32.0, 32.0).pixels_fit(p, SurfaceFit::Fill)),
+                )
+        },
+        (w as f32, h as f32),
+        Env::new(true, 1.0),
+    );
+    rt.set_transparent(true);
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_srgb_blend(true);
+    let target = Offscreen::new(&gpu.device, w, h);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let px = target.read(&gpu.device);
+
+    let grey = pixel_at(&px, w, 16, 16);
+    assert!(grey[0].abs_diff(grey[1]) <= 1 && grey[1].abs_diff(grey[2]) <= 1, "grey={grey:?}");
+    assert!((grey[0] as i32 - expected_luma).abs() <= 2 && grey[3] == 255, "grey={grey:?}");
+
+    let raw = pixel_at(&px, w, 16, 48);
+    assert!((raw[0] as i32 - 204).abs() <= 1 && (raw[1] as i32 - 51).abs() <= 1 && (raw[2] as i32 - 102).abs() <= 1 && raw[3] == 255, "raw={raw:?}");
+
+    let inv = pixel_at(&px, w, 16, 80);
+    assert!((inv[0] as i32 - 51).abs() <= 2 && (inv[1] as i32 - 204).abs() <= 2 && (inv[2] as i32 - 153).abs() <= 2 && inv[3] == 255, "inv={inv:?}");
+}

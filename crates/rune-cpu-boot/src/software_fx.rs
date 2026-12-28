@@ -14,9 +14,10 @@ mod transform;
 use rune_core::BlendMode;
 use rune_paint::{
     ColorFilter, ColorFilterStep, ElementShaderDraw, Instance, LAYER_DROP_SHADOW_PARAM,
-    LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM,
-    LayerDropShadowDraw, LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw,
-    LayerTransform, PaintShader, RenderEffectChain, ShaderImage, TileMode,
+    LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_RENDER_EFFECT_PARAM,
+    LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
+    LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, PaintShader, RenderEffect,
+    RenderEffectChain, ShaderImage, TileMode,
     blur_premul_f32, layer_blur_sigma,
 };
 
@@ -151,6 +152,14 @@ impl<'a> SoftwareFx<'a> {
     }
 
     #[inline]
+    pub(crate) fn color_filter_render_effect_at(
+        self,
+        root_idx: u32,
+    ) -> Option<&'a LayerRenderEffectDraw> {
+        self.render_effect_at(root_idx).filter(|d| is_color_filter_only(&d.effect))
+    }
+
+    #[inline]
     pub(crate) fn instance_blend_at(self, root_idx: u32) -> Option<BlendMode> {
         if !self.enabled || self.instance_blends.is_empty() {
             return None;
@@ -166,7 +175,19 @@ impl<'a> SoftwareFx<'a> {
 
     pub(crate) fn state_hash(self) -> u64 {
         if !self.enabled {
-            return 0;
+            if self.render_effects.is_empty() {
+                return 0;
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ 2;
+            mix_hash(&mut h, self.render_effects.len() as u64);
+            for e in self.render_effects {
+                mix_hash(&mut h, u64::from(e.layer_instance));
+                mix_hash(&mut h, e.state_hash);
+                for v in e.box_rect {
+                    mix_hash(&mut h, u64::from(v.to_bits()));
+                }
+            }
+            return if h == 0 { 2 } else { h };
         }
         let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ 1;
         mix_hash(&mut h, u64::from(self.root_additive));
@@ -405,8 +426,34 @@ impl<'a> Scene<'a> {
 
     #[inline]
     pub(crate) fn can_sw_layer_render_effect(&self, local_idx: usize) -> bool {
+        let Some(draw) = self.root_idx_of(local_idx).and_then(|r| self.sw_fx.render_effect_at(r))
+        else {
+            return false;
+        };
         self.sw_fx.enabled
-            && self.root_idx_of(local_idx).and_then(|r| self.sw_fx.render_effect_at(r)).is_some()
+            || (is_color_filter_only(&draw.effect)
+                && self
+                    .instances
+                    .get(local_idx)
+                    .is_some_and(|i| i.layer_blend() != rune_core::Blend::PlusLighter))
+    }
+}
+
+/// Returns `true` when `chain` holds only per-pixel [`RenderEffect::ColorFilter`] steps (zero
+/// outward reach), so default CPU-first scenes can evaluate it without escalating to the GPU or
+/// enabling [`Scene::software_effects`].
+#[inline]
+pub(crate) fn is_color_filter_only(chain: &RenderEffectChain) -> bool {
+    chain.steps.iter().all(step_is_color_filter_only)
+}
+
+fn step_is_color_filter_only(step: &RenderEffect) -> bool {
+    match step {
+        RenderEffect::ColorFilter(_) => true,
+        RenderEffect::Compose { outer, inner } => {
+            step_is_color_filter_only(outer) && step_is_color_filter_only(inner)
+        }
+        _ => false,
     }
 }
 
@@ -418,10 +465,12 @@ pub(crate) fn layer_fx_pad(
     local_idx: u32,
     i: &Instance,
 ) -> Option<[f32; 4]> {
-    if !fx.enabled {
-        return None;
-    }
     let root_idx = root_offset.saturating_add(local_idx);
+    if !fx.enabled {
+        return (i.params[3] == LAYER_RENDER_EFFECT_PARAM
+            && fx.color_filter_render_effect_at(root_idx).is_some())
+        .then_some([0.0; 4]);
+    }
     let mut active = false;
     let mut pad = [0.0f32; 4];
     let sigma = layer_blur_sigma(i.params[2]);
