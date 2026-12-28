@@ -1,0 +1,1 @@
+- **32-bit x86 `rune-motion` build fix.** Gated the exact 48-byte `size_of::<Rest>()` assertion in `rune-motion` on 64-bit targets while keeping a `<= 48` byte ceiling on all targets, matching `Node` and `RestingNode`, so targets with 4-byte `f64` alignment such as `i686-linux-android` (where `Rest` is 44 bytes) compile without changing layout on 64-bit or `wasm32`. (#13157)
