@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::MslWriter;
+use super::bit_builtins::resolve_pack_builtin_type;
 use super::ext_sizes::scalar_of_type;
 use super::helpers::{
     MslIoRole, builtin_attr_name, collect_buffer_structs_for, entry_stage, msl_builtin_attr,
@@ -747,11 +748,10 @@ impl<'a> MslWriter<'a> {
                         Some(Type::Struct(other.to_owned()))
                     } else if let Some(t) = self.module.aliases.get(other) {
                         Some(t.clone())
+                    } else if let Some(f) = self.fn_by_name.get(other) {
+                        f.return_ty.as_ref().and_then(|rt| self.resolve_type_expr(rt))
                     } else {
-                        self.fn_by_name
-                            .get(other)
-                            .and_then(|f| f.return_ty.as_ref())
-                            .and_then(|rt| self.resolve_type_expr(rt))
+                        resolve_pack_builtin_type(other)
                     }
                 }
             },

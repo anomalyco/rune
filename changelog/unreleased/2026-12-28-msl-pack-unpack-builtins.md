@@ -1,0 +1,1 @@
+- Translate all ten WGSL 2x16 and 4x8 pack/unpack builtins (`pack2x16{float,unorm,snorm}`, `unpack2x16{float,unorm,snorm}`, `pack4x8{unorm,snorm}`, and `unpack4x8{unorm,snorm}`) to native Metal intrinsics with return-type and argument-scalar inference in `rune-wgsl`'s MSL emitter.

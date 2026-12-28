@@ -647,3 +647,120 @@ fn workgroup_zero_init_rejects_exponential_struct_dag() {
     );
     assert!(compile_to_msl(&small, &MslOptions::default()).is_ok());
 }
+
+#[test]
+fn pack_and_unpack_2x16_4x8_builtins_emit_native_msl_intrinsics() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn main() {
+    let v2 = vec2<f32>(0.5, -1.0);
+    let v4 = vec4<f32>(0.25, 0.5, -0.75, 1.0);
+    let pf = pack2x16float(v2);
+    let uf = unpack2x16float(pf);
+    let pu = pack2x16unorm(v2);
+    let uu = unpack2x16unorm(pu);
+    let ps = pack2x16snorm(v2);
+    let us = unpack2x16snorm(ps);
+    let p4u = pack4x8unorm(v4);
+    let u4u = unpack4x8unorm(p4u);
+    let p4s = pack4x8snorm(v4);
+    let u4s = unpack4x8snorm(p4s);
+    let inferred_u = vec2(pf, 0);
+    let inferred_f2 = vec4(uf, 0, 1);
+    let inferred_f4 = u4u + vec4(0);
+    let arg_f2 = pack2x16unorm(vec2(0, 1));
+    let arg_f4 = pack4x8snorm(vec4(0, 1, -1, 0));
+    let abs_u = unpack2x16float(0xbc003800);
+    let abs_u4 = unpack4x8unorm(0xffffffff);
+    let outer_i: i32 = i32(pack2x16float(vec2(0, 1)));
+    let pack_float_to_unorm2x16 = vec2<f32>(0.25, 0.75);
+    let unshadowed = pack2x16unorm(pack_float_to_unorm2x16);
+    out_buf[0u] = inferred_f2 + inferred_f4 + u4s + vec4<f32>(
+        uu.x + us.y + abs_u.x + abs_u4.w,
+        f32(inferred_u.x + arg_f2 + arg_f4 + unshadowed) + f32(outer_i),
+        0.0,
+        1.0,
+    );
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile pack/unpack MSL");
+    for forbidden in [
+        "pack2x16float",
+        "unpack2x16float",
+        "pack2x16unorm",
+        "unpack2x16unorm",
+        "pack2x16snorm",
+        "unpack2x16snorm",
+        "pack4x8unorm",
+        "unpack4x8unorm",
+        "pack4x8snorm",
+        "unpack4x8snorm",
+    ] {
+        assert!(
+            !out.source.contains(forbidden),
+            "untranslated WGSL builtin `{forbidden}` in MSL:\n{}",
+            out.source
+        );
+    }
+    for expected in [
+        "const auto pf = as_type<uint>(half2(v2));",
+        "const auto uf = float2(as_type<half2>(pf));",
+        "const auto pu = metal::pack_float_to_unorm2x16(v2);",
+        "const auto uu = metal::unpack_unorm2x16_to_float(pu);",
+        "const auto ps = metal::pack_float_to_snorm2x16(v2);",
+        "const auto us = metal::unpack_snorm2x16_to_float(ps);",
+        "const auto p4u = metal::pack_float_to_unorm4x8(v4);",
+        "const auto u4u = metal::unpack_unorm4x8_to_float(p4u);",
+        "const auto p4s = metal::pack_float_to_snorm4x8(v4);",
+        "const auto u4s = metal::unpack_snorm4x8_to_float(p4s);",
+        "const auto inferred_u = uint2(pf, 0);",
+        "const auto inferred_f2 = float4(uf, 0, 1);",
+        "const auto inferred_f4 = (u4u + float4(0));",
+        "const auto arg_f2 = metal::pack_float_to_unorm2x16(float2(0, 1));",
+        "const auto arg_f4 = metal::pack_float_to_snorm4x8(float4(0, 1, (-1), 0));",
+        "const auto abs_u = float2(as_type<half2>(uint(3154130944)));",
+        "const auto abs_u4 = metal::unpack_unorm4x8_to_float(uint(4294967295));",
+        "const int outer_i = int(as_type<uint>(half2(float2(0, 1))));",
+        "const auto unshadowed = metal::pack_float_to_unorm2x16(pack_float_to_unorm2x16);",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("issue_13285_pack_unpack", &out.source);
+}
+
+#[test]
+fn user_declarations_shadow_pack_and_unpack_builtins() {
+    let src = r#"
+fn pack2x16float(x: f32) -> f32 { return x; }
+struct unpack2x16float { x: u32 }
+alias pack4x8unorm = u32;
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let a = pack2x16float(1.5);
+    let s = unpack2x16float(7u);
+    let c = pack4x8unorm(9u);
+    let v = vec2(a, 0);
+    return vec4<f32>(v.x, v.y, f32(s.x + c), 1.0);
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile shadowed pack builtins");
+    for forbidden in ["as_type<uint>(half2(", "float2(as_type<half2>(", "pack_float_to_unorm4x8"] {
+        assert!(
+            !out.source.contains(forbidden),
+            "shadowed pack/unpack builtin must not emit `{forbidden}`:\n{}",
+            out.source
+        );
+    }
+    for expected in [
+        "const auto a = pack2x16float(1.5f);",
+        "const auto s = unpack2x16float{7u};",
+        "const auto c = uint(9u);",
+        "const auto v = float2(a, 0);",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("issue_13285_shadowed_pack_unpack", &out.source);
+}

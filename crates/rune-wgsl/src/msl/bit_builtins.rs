@@ -1,6 +1,6 @@
 //! MSL lowering for WGSL integer bit builtins (`countOneBits`, `reverseBits`,
 //! `countLeadingZeros`, `countTrailingZeros`, `firstLeadingBit`, `firstTrailingBit`,
-//! `extractBits`, and `insertBits`).
+//! `extractBits`, `insertBits`) and 2x16 / 4x8 pack/unpack builtins.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +38,19 @@ impl MslBitHelperNames {
     }
 }
 
+pub(super) fn resolve_pack_builtin_type(callee: &str) -> Option<Type> {
+    match callee {
+        "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm" | "pack4x8unorm" => {
+            Some(Type::Scalar(Scalar::U32))
+        }
+        "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" => {
+            Some(Type::Vec(2, Scalar::F32))
+        }
+        "unpack4x8snorm" | "unpack4x8unorm" => Some(Type::Vec(4, Scalar::F32)),
+        _ => None,
+    }
+}
+
 fn int_expected(expected: Option<Scalar>) -> Option<Scalar> {
     expected.filter(|s| matches!(s, Scalar::I32 | Scalar::U32))
 }
@@ -58,14 +71,14 @@ fn type_to_bit_shape(ty: Option<&Type>) -> (ScalarClass, Option<u8>) {
 }
 
 impl MslWriter<'_> {
-    fn is_shadowed_bit_builtin(&self, callee: &str) -> bool {
+    fn is_user_declared_callee(&self, callee: &str) -> bool {
         self.fn_by_name.contains_key(callee)
             || self.struct_names.contains(callee)
             || self.module.aliases.contains_key(callee)
     }
 
     fn bit_builtin_value_args<'b>(&self, callee: &str, args: &'b [Expr]) -> Option<&'b [Expr]> {
-        if self.is_shadowed_bit_builtin(callee) {
+        if self.is_user_declared_callee(callee) {
             return None;
         }
         match callee {
@@ -159,11 +172,15 @@ impl MslWriter<'_> {
         idx: usize,
         expected: Option<Scalar>,
     ) -> Option<Option<Scalar>> {
-        if self.is_shadowed_bit_builtin(callee) {
+        if self.is_user_declared_callee(callee) {
             return None;
         }
         let expected = int_expected(expected);
         match callee {
+            "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
+            | "pack4x8unorm" => Some(Some(Scalar::F32)),
+            "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" | "unpack4x8snorm"
+            | "unpack4x8unorm" => Some(Some(Scalar::U32)),
             "countOneBits" | "reverseBits" | "countLeadingZeros" | "countTrailingZeros"
             | "firstLeadingBit" | "firstTrailingBit" => {
                 Some(preferred_scalar(self.resolve_bit_value_args(args).0, expected))
@@ -223,6 +240,37 @@ impl MslWriter<'_> {
         emitted.to_owned()
     }
 
+    pub(super) fn emit_msl_pack_builtin_call(
+        &self,
+        callee: &str,
+        args: &[Expr],
+        a: &[String],
+    ) -> Option<String> {
+        if a.len() != 1 || self.is_user_declared_callee(callee) {
+            return None;
+        }
+        let unpack_arg = || {
+            if self.msl_expr_scalar_class(&args[0]) == ScalarClass::AbstractInt {
+                format!("uint({})", a[0])
+            } else {
+                a[0].clone()
+            }
+        };
+        Some(match callee {
+            "pack2x16float" => format!("as_type<uint>(half2({}))", a[0]),
+            "unpack2x16float" => format!("float2(as_type<half2>({}))", unpack_arg()),
+            "pack2x16unorm" => format!("metal::pack_float_to_unorm2x16({})", a[0]),
+            "unpack2x16unorm" => format!("metal::unpack_unorm2x16_to_float({})", unpack_arg()),
+            "pack2x16snorm" => format!("metal::pack_float_to_snorm2x16({})", a[0]),
+            "unpack2x16snorm" => format!("metal::unpack_snorm2x16_to_float({})", unpack_arg()),
+            "pack4x8unorm" => format!("metal::pack_float_to_unorm4x8({})", a[0]),
+            "unpack4x8unorm" => format!("metal::unpack_unorm4x8_to_float({})", unpack_arg()),
+            "pack4x8snorm" => format!("metal::pack_float_to_snorm4x8({})", a[0]),
+            "unpack4x8snorm" => format!("metal::unpack_snorm4x8_to_float({})", unpack_arg()),
+            _ => return None,
+        })
+    }
+
     pub(super) fn emit_msl_bit_builtin_call(
         &self,
         callee: &str,
@@ -230,7 +278,7 @@ impl MslWriter<'_> {
         a: &[String],
         expected: Option<Scalar>,
     ) -> Option<String> {
-        if self.is_shadowed_bit_builtin(callee) {
+        if self.is_user_declared_callee(callee) {
             return None;
         }
         let expected = int_expected(expected);
