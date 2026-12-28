@@ -1,5 +1,6 @@
 //! X11 `Event` processor, IME generation gating, XDND, XSync, and XI2 dispatch.
 
+pub(crate) mod ime;
 pub(crate) mod input;
 
 use std::collections::VecDeque;
@@ -37,6 +38,7 @@ use super::window::inner::{
 };
 use super::window::{Visibility, X11WindowInner, X11WindowState};
 use super::xim::{ImeEvent, ImeRequest, XimDrainedEvent, XimManager};
+use self::ime::ImeSpotGate;
 
 /// X11 core protocol `VisibilityNotify` `state` value for `VisibilityFullyObscured`.
 pub(crate) const VISIBILITY_FULLY_OBSCURED: u8 = 2;
@@ -68,6 +70,7 @@ pub(crate) struct X11EventProcessor {
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
     pub(crate) composing_windows: FxHashSet<u32>,
     pub(crate) ime_generations: FxHashMap<u32, u64>,
+    pub(crate) ime_spots: ImeSpotGate,
     pub(crate) pressed_keys: FxHashSet<u32>,
     pub(crate) active_window: Option<u32>,
     pub(crate) device_events: DeviceEvents,
@@ -97,6 +100,7 @@ impl X11EventProcessor {
             pending_xim_drained: VecDeque::new(),
             composing_windows: FxHashSet::default(),
             ime_generations: FxHashMap::default(),
+            ime_spots: ImeSpotGate::default(),
             pressed_keys: FxHashSet::default(),
             active_window: None,
             device_events: DeviceEvents::default(),
@@ -131,72 +135,6 @@ impl X11EventProcessor {
     fn bump_ime_generation(&mut self, window: u32) {
         let entry = self.ime_generations.entry(window).or_insert(0);
         *entry = entry.wrapping_add(1);
-    }
-
-    fn collect_ime_events(&mut self) {
-        if let Some(xim) = self.xim.as_ref() {
-            while let Some((win, ev)) = xim.try_recv_event() {
-                let generation = self.ime_generation(win);
-                self.pending_xim_drained
-                    .push_back((XimDrainedEvent::Ime(win, ev), generation));
-            }
-        }
-    }
-
-    pub(crate) fn process_ime_requests(&mut self) {
-        self.collect_ime_events();
-        while let Ok(req) = self.ime_rx.try_recv() {
-            match req {
-                ImeRequest::Position(win, x, y) => {
-                    if let Some(xim) = self.xim.as_mut() {
-                        xim.set_spot(win, x, y);
-                        self.xim_needs_poll = true;
-                    }
-                }
-                ImeRequest::Allow(win, allowed) => {
-                    self.collect_ime_events();
-                    let was_allowed =
-                        self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
-                    if !allowed {
-                        self.composing_windows.remove(&win);
-                    } else if !was_allowed {
-                        self.bump_ime_generation(win);
-                    }
-                    if let Some(xim) = self.xim.as_mut() {
-                        xim.set_ime_allowed(win, allowed);
-                        self.xim_needs_poll = true;
-                    }
-                    self.collect_ime_events();
-                    if !allowed {
-                        self.bump_ime_generation(win);
-                    }
-                }
-            }
-        }
-        self.collect_ime_events();
-    }
-
-    /// Collects queued XIM queue items (commits and replayed keys), tagging each with its
-    /// window's current IME generation so later permission/focus transitions can suppress stale
-    /// items per callback.
-    pub(crate) fn collect_xim_queue(&mut self) {
-        let drained = match self.xim.as_mut() {
-            Some(xim) => xim.drain_xim_events(),
-            None => {
-                self.xim_needs_poll = false;
-                return;
-            }
-        };
-        self.xim_needs_poll = false;
-        for item in drained {
-            let win = match &item {
-                XimDrainedEvent::Ime(w, _) | XimDrainedEvent::Commit(w, _) => *w,
-                XimDrainedEvent::ReplayedKey { window, .. } => *window,
-            };
-            let generation = self.ime_generation(win);
-            self.pending_xim_drained.push_back((item, generation));
-        }
-        self.collect_ime_events();
     }
 
     /// Evaluates buffered IME events, commits, and replayed keys **one callback at a time**,

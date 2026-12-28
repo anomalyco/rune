@@ -36,6 +36,9 @@ impl X11EventProcessor {
             return;
         }
         if self.xim.as_mut().is_some_and(|xim| xim.filter_key_event(ev, pressed)) {
+            if pressed {
+                self.ime_spots.on_filtered_key_press(ev.event, rune_core::time::now());
+            }
             return;
         }
         if ev.detail != 0 && !self.composing_windows.contains(&ev.event) {
@@ -149,6 +152,7 @@ impl X11EventProcessor {
     fn unfocus_window_ime(&mut self, window: u32) {
         self.collect_ime_events();
         self.composing_windows.remove(&window);
+        self.ime_spots.on_unfocused(window);
         if let Some(xim) = self.xim.as_mut() {
             xim.unfocus(window);
         }
@@ -163,6 +167,7 @@ impl X11EventProcessor {
             &mut self.composing_windows,
             xwin,
         );
+        self.ime_spots.remove_window(xwin);
     }
 
     pub(super) fn on_xi_focus_in(
