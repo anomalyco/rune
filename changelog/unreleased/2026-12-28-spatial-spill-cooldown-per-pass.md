@@ -1,0 +1,1 @@
+- Count spilled spatial scrollport cooldowns down on each spatial-eligible full paint pass (starting at 8 passes and doubling up to 240 on immediate re-spill) instead of only when the node tree generation changes, so a brief spill no longer keeps a scrollport repainting on every scroll frame (#13155).

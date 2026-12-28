@@ -351,3 +351,124 @@ fn translucent_unfoldable_and_trailing_layers_spill_or_fold_cleanly() {
     assert!(!on_fold.draw_chunks().is_empty(), "trailing foldable wrapper must keep draw chunks");
     assert!(on_fold.instances.iter().all(|q| !matches!(q.kind(), Some(Kind::Layer | Kind::LayerEnd))));
 }
+
+#[test]
+fn spilled_scrollport_cooldown_counts_down_per_pass_and_backs_off() {
+    use rune_motion::NodeId;
+    use rune_runtime::runtime::paint::spatial::SpatialTree;
+
+    let vp = [0.0, 0.0, 200.0, 200.0];
+    let id = NodeId(7);
+    let live_id = NodeId(9);
+    let mut sp = SpatialTree::default();
+    sp.begin_pass(false, vp, 1, true);
+    assert!(sp.promote_live_rect(live_id));
+    let live_ttl0 = sp.promoted_live_rects[0].ttl;
+
+    assert!(sp.record_spilled(id));
+    assert!(!sp.record_spilled(id), "already-spilled scope must not re-arm mid-cooldown");
+    assert_eq!((sp.spilled_nodes[0].ttl, sp.spilled_nodes[0].backoff), (8, 8));
+
+    // Retry and spatial-disallowed (e.g. snapshot) passes must not consume cooldown or backoff.
+    sp.begin_pass(true, vp, 1, true);
+    sp.begin_pass(false, vp, 1, false);
+    assert_eq!(sp.spilled_nodes[0].ttl, 8);
+
+    // Cooldown counts down across full paint passes even when `nodes_gen` never changes,
+    // doubling on immediate re-spill up to `SPILL_MAX_TTL` (240).
+    for expected_ttl in [8u16, 16, 32, 64, 128, 240, 240] {
+        assert_eq!((sp.spilled_nodes[0].ttl, sp.spilled_nodes[0].backoff), (expected_ttl, expected_ttl));
+        for _ in 0..(expected_ttl - 1) {
+            sp.begin_pass(false, vp, 1, true);
+            assert!(sp.is_spilled(id));
+        }
+        // Final tick reaches ttl == 0: eligible to re-probe while keeping backoff for re-spill.
+        sp.begin_pass(false, vp, 1, true);
+        assert!(!sp.is_spilled(id));
+        assert_eq!(sp.spilled_nodes[0].ttl, 0);
+        // A disallowed pass on the re-probe slot must not evict the saved backoff.
+        sp.begin_pass(false, vp, 1, false);
+        assert_eq!(sp.spilled_nodes.len(), 1);
+        assert!(sp.record_spilled(id));
+    }
+
+    // `promoted_live_rects` remains keyed to `nodes_gen` changes.
+    assert_eq!(sp.promoted_live_rects[0].ttl, live_ttl0);
+
+    // A clean re-probe (no re-spill at ttl == 0) evicts the entry on the next full pass.
+    for _ in 0..240 {
+        sp.begin_pass(false, vp, 1, true);
+    }
+    assert!(!sp.is_spilled(id));
+    assert_eq!(sp.spilled_nodes.len(), 1);
+    sp.begin_pass(false, vp, 1, true);
+    assert!(sp.spilled_nodes.is_empty());
+}
+
+#[test]
+fn spilled_scrollport_recovers_spatial_scope_while_scrolling_without_tree_changes() {
+    fn view(spill: &bool, _: &mut Cx<bool>) -> El {
+        let mut vp = col().key("vp").size(160.0, 80.0).scroll(ScrollSpec::default());
+        if *spill {
+            vp = vp.child(
+                row()
+                    .key("transient")
+                    .size(60.0, 24.0)
+                    .shrink_by(0.0)
+                    .fill(rgb(0.9, 0.2, 0.2))
+                    .opacity(0.5)
+                    .child(el().size(30.0, 16.0).fill(rgb(0.2, 0.2, 0.9))),
+            );
+        }
+        vp.children((0..24).map(|i| {
+            let shade = if i % 2 == 0 { 0.2 } else { 0.35 };
+            el().key(format!("r{i}")).size(160.0, 24.0).shrink_by(0.0).fill(rgb(shade, 0.4, 0.5))
+        }))
+    }
+
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(true, view, (160.0, 80.0), Env::new(true, 1.0));
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        let vp_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+        assert!(rt.spatial_nodes().is_empty(), "transient overlapping opacity must spill vp");
+        assert!(rt.core().paint.spatial.is_spilled(vp_id));
+
+        // Remove the transient spill in a single commit; cooldown is still active.
+        rt.update(|s, tx| {
+            *s = false;
+            tx.instant();
+        });
+        rt.frame_after_gap(1.0 / 60.0);
+        let gen_after_clear = rt.core().tree.nodes_gen();
+        let rem = rt.core().paint.spatial.spilled_nodes.iter().find(|s| s.id == vp_id).unwrap().ttl;
+        assert!(rem > 1, "expected remaining spill cooldown after one commit, got {rem}");
+        assert!(rt.spatial_nodes().is_empty());
+
+        // Plain live-only scrolls do not bump `nodes_gen`, yet must drain the cooldown and recover.
+        let mut y = 0.0;
+        for step in 1..rem {
+            y += 4.0;
+            scroll_y(&mut rt, "vp", y);
+            assert_eq!(rt.core().tree.nodes_gen(), gen_after_clear);
+            assert!(rt.spatial_nodes().is_empty(), "step {step}/{rem}: should stay in cooldown");
+        }
+
+        y += 4.0;
+        scroll_y(&mut rt, "vp", y);
+        assert_eq!(rt.core().tree.nodes_gen(), gen_after_clear);
+        assert_eq!(rt.spatial_nodes().len(), 2, "scrollport must re-enter spatial scope after cooldown");
+        assert!(!rt.draw_chunks().is_empty(), "recovered scrollport must emit draw chunks");
+
+        // Subsequent small scroll inside the overscan window hits the pure-scroll fast path.
+        let hits_before = rt.core().paint.spatial.fast_scroll_hits;
+        y += 4.0;
+        scroll_y(&mut rt, "vp", y);
+        assert_eq!(rt.core().tree.nodes_gen(), gen_after_clear);
+        assert!(
+            rt.core().paint.spatial.fast_scroll_hits > hits_before,
+            "recovered scrollport must resume pure-scroll fast path without repainting"
+        );
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    });
+}
