@@ -455,6 +455,7 @@ fn png_metadata_split_idat_post_idat_exif_and_row_reader() {
         chrm: Some(chrm),
         phys: Some(phys),
         exif: Some(exif),
+        text: &[],
     };
     let enc = encode_rgba8_with_options(8, 6, &rgba, &opts).unwrap();
     let info = read_info(&enc, limits).unwrap();
