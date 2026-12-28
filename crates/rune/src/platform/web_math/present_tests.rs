@@ -73,10 +73,12 @@ fn commit_event<S: 'static>(
     let was_animating = rt.animating || compositing_before;
     commit_web_event_frame(
         clock,
+        rt,
         was_animating,
-        || {
+        |rt| {
             rt.frame(0.0);
-            rt.animating || compositing_after
+            let now_animating = rt.animating || compositing_after;
+            (now_animating, rt.core())
         },
         || now,
     )
@@ -172,10 +174,12 @@ fn commit_web_event_frame_preserves_clock_when_already_animating_or_staying_idle
     let mut now_calls = 0u32;
     let animating = commit_web_event_frame(
         &mut clock,
+        &mut rt,
         false,
-        || {
+        |rt| {
             rt.frame(0.0);
-            rt.animating
+            let now_animating = rt.animating;
+            (now_animating, rt.core())
         },
         || {
             now_calls += 1;
@@ -211,4 +215,177 @@ fn commit_web_event_frame_preserves_clock_when_already_animating_or_staying_idle
     let t2 = t1 + Duration::from_millis(16);
     let (_, dt) = clock.advance(&mut rt, t2, false);
     assert!((dt - 0.016).abs() < 1e-6, "running motion must advance full 16 ms gap, got {dt:.6}s");
+}
+
+#[derive(Clone, Copy, Default)]
+struct MultiBars {
+    bg: bool,
+    a: f32,
+    b: f32,
+}
+
+fn multi_bar_runtime(start: crate::time::Instant) -> Runtime<MultiBars> {
+    // Each bar moves at 1 pt/ms when given a 300 pt / 0.3 s (or 3000 pt / 3.0 s) linear tween.
+    let view = |s: &MultiBars, _: &mut Cx<MultiBars>| -> El {
+        let bar = |key: &'static str, target: f32, secs: f32| {
+            el().key(key)
+                .size(20.0, 20.0)
+                .fill(Color::srgb(0x2266cc))
+                .offset(target, 0.0)
+                .offset_motion(Curve::tween(secs, Easing::LINEAR))
+        };
+        col()
+            .child(bar("bg", if s.bg { 3000.0 } else { 0.0 }, 3.0))
+            .child(bar("a", s.a, 0.3))
+            .child(bar("b", s.b, 0.3))
+    };
+    let mut rt = Runtime::new(MultiBars::default(), view, (4000.0, 120.0), Env::default());
+    rt.set_system_reduced_motion(false);
+    rt.wall_start = Some(start);
+    rt
+}
+
+fn bar_x(rt: &Runtime<MultiBars>, key: &str) -> f32 {
+    rt.find(key).expect("bar visible").0
+}
+
+#[test]
+fn commit_web_event_frame_delays_new_motion_while_other_motion_runs() {
+    let t0 = crate::time::now();
+    let mut rt = multi_bar_runtime(t0);
+    let mut clock = FrameClock::new(t0);
+    clock.advance(&mut rt, t0, false);
+    clock.presented(&mut rt, t0);
+
+    // Start the background bar and draw one 16 ms frame.
+    rt.update(|s, _| s.bg = true);
+    assert!(commit_event(&mut rt, &mut clock, t0, false, false));
+    let t1 = t0 + Duration::from_millis(16);
+    clock.advance(&mut rt, t1, false);
+    clock.presented(&mut rt, t1);
+    assert!(rt.animating);
+    let (bg1, a1) = (bar_x(&rt, "bg"), bar_x(&rt, "a"));
+
+    // Late frame: an event starts `a` 100 ms after `t1`, 2 ms before the next rAF.
+    let t_ev = t1 + Duration::from_millis(100);
+    rt.update(|s, _| s.a = 300.0);
+    assert!(commit_event(&mut rt, &mut clock, t_ev, false, false));
+    assert_eq!(clock.last(), t1, "running motion keeps the previous frame timestamp");
+    assert!(clock.has_event_starts());
+
+    let t2 = t_ev + Duration::from_millis(2);
+    let (anim, dt) = clock.advance(&mut rt, t2, false);
+    clock.presented(&mut rt, t2);
+    assert!(anim && !clock.has_event_starts());
+    assert!((dt - 0.102).abs() < 1e-6);
+    let (d_bg, d_a) = (bar_x(&rt, "bg") - bg1, bar_x(&rt, "a") - a1);
+    assert!((d_bg - 102.0).abs() < 0.5, "running bar should move ~102 pt, got {d_bg:.2}");
+    assert!((d_a - 2.0).abs() < 0.5, "new bar started 2 ms ago should move ~2 pt, got {d_a:.2}");
+
+    // Subsequent 16 ms frame advances both bars normally.
+    let t3 = t2 + Duration::from_millis(16);
+    clock.advance(&mut rt, t3, false);
+    clock.presented(&mut rt, t3);
+    let (d_bg3, d_a3) = (bar_x(&rt, "bg") - bg1, bar_x(&rt, "a") - a1);
+    assert!((d_bg3 - 118.0).abs() < 0.5, "running bar should reach ~118 pt, got {d_bg3:.2}");
+    assert!((d_a3 - 18.0).abs() < 0.5, "new bar should reach ~18 pt, got {d_a3:.2}");
+}
+
+#[test]
+fn commit_web_event_frame_handles_max_gap_post_event_hitch_and_retarget() {
+    let t0 = crate::time::now();
+
+    // Case 1: gap exceeds MAX_GAP (250 ms); new bar must still move ~2 ms, not stall in the future.
+    let mut rt = multi_bar_runtime(t0);
+    let mut clock = FrameClock::new(t0);
+    clock.advance(&mut rt, t0, false);
+    clock.presented(&mut rt, t0);
+    rt.update(|s, _| s.bg = true);
+    commit_event(&mut rt, &mut clock, t0, false, false);
+    let t1 = t0 + Duration::from_millis(16);
+    clock.advance(&mut rt, t1, false);
+    clock.presented(&mut rt, t1);
+    let (bg1, a1) = (bar_x(&rt, "bg"), bar_x(&rt, "a"));
+
+    let t_ev = t1 + Duration::from_millis(500);
+    rt.update(|s, _| s.a = 300.0);
+    commit_event(&mut rt, &mut clock, t_ev, false, false);
+    let t2 = t_ev + Duration::from_millis(2);
+    clock.advance(&mut rt, t2, false);
+    clock.presented(&mut rt, t2);
+    assert!((bar_x(&rt, "bg") - bg1 - 250.0).abs() < 0.5, "running bar clamps to MAX_GAP");
+    let d_a = bar_x(&rt, "a") - a1;
+    assert!((d_a - 2.0).abs() < 0.5, "new bar after >MAX_GAP stall should move ~2 pt, got {d_a:.2}");
+
+    // Case 2: two events before one late rAF: `a` starts early (capped at RESUME_STEP after a
+    // post-event hitch), and `b` is started then retargeted (delayed once using the later commit).
+    let mut rt = multi_bar_runtime(t0);
+    let mut clock = FrameClock::new(t0);
+    clock.advance(&mut rt, t0, false);
+    clock.presented(&mut rt, t0);
+    rt.update(|s, _| s.bg = true);
+    commit_event(&mut rt, &mut clock, t0, false, false);
+    clock.advance(&mut rt, t1, false);
+    clock.presented(&mut rt, t1);
+    let (bg1, a1, b1) = (bar_x(&rt, "bg"), bar_x(&rt, "a"), bar_x(&rt, "b"));
+
+    let ev1 = t1 + Duration::from_millis(2);
+    rt.update(|s, _| {
+        s.a = 300.0;
+        s.b = 150.0;
+    });
+    commit_event(&mut rt, &mut clock, ev1, false, false);
+
+    let ev2 = t1 + Duration::from_millis(100);
+    rt.update(|s, _| s.b = 300.0);
+    commit_event(&mut rt, &mut clock, ev2, false, false);
+
+    // An unrelated event that starts no tracks must not query `now`.
+    let mut now_calls = 0u32;
+    commit_web_event_frame(
+        &mut clock,
+        &mut rt,
+        true,
+        |rt| {
+            rt.frame(0.0);
+            let anim = rt.animating;
+            (anim, rt.core())
+        },
+        || {
+            now_calls += 1;
+            ev2 + Duration::from_millis(1)
+        },
+    );
+    assert_eq!(now_calls, 0, "unrelated event while animating must not query now");
+
+    let t2 = ev2 + Duration::from_millis(2);
+    clock.advance(&mut rt, t2, false);
+    clock.presented(&mut rt, t2);
+    let resume_ms = (crate::frame::clock::RESUME_STEP * 1000.0) as f32;
+    assert!((bar_x(&rt, "bg") - bg1 - 102.0).abs() < 0.5);
+    let d_a = bar_x(&rt, "a") - a1;
+    assert!((d_a - resume_ms).abs() < 0.5, "early event should cap at RESUME_STEP, got {d_a:.2}");
+    let d_b = bar_x(&rt, "b") - b1;
+    assert!((d_b - 2.0).abs() < 0.5, "retargeted bar must not be double-delayed, got {d_b:.2}");
+
+    // Case 3: compositor-only animation keeps its clock while new runtime motion skips the gap,
+    // and a late presentation overrun delays the newly started track on the following frame.
+    let mut rt = multi_bar_runtime(t0);
+    let mut clock = FrameClock::new(t0);
+    clock.advance(&mut rt, t0, false);
+    clock.presented(&mut rt, t0);
+    let a0 = bar_x(&rt, "a");
+    let t_ev = t0 + Duration::from_millis(80);
+    rt.update(|s, _| s.a = 300.0);
+    assert!(commit_event(&mut rt, &mut clock, t_ev, true, true));
+    assert_eq!(clock.last(), t0);
+    let t_raf = t_ev + Duration::from_millis(3);
+    let (_, dt) = clock.advance(&mut rt, t_raf, true);
+    assert!((dt - 0.083).abs() < 1e-6);
+    assert!((bar_x(&rt, "a") - a0 - 3.0).abs() < 0.5);
+    // Present finishes 40 ms late; next frame 56 ms after `t_raf` advances `a` only ~16 ms more.
+    clock.presented(&mut rt, t_raf + Duration::from_millis(40));
+    clock.advance(&mut rt, t_raf + Duration::from_millis(56), false);
+    let d_after = bar_x(&rt, "a") - a0;
+    assert!((d_after - 19.0).abs() < 0.5, "overrun should hold new track, got {d_after:.2}");
 }

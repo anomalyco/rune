@@ -198,7 +198,9 @@ impl FrameHost for WebFrameHost<'_> {
             });
         }
         let scroll_before = self.r.app.rt().a11y_scroll_active();
-        let stepped = if self.frame_decision == web_math::present::WebFrameDecision::LoopOnly {
+        let stepped = if self.frame_decision == web_math::present::WebFrameDecision::LoopOnly
+            && !self.r.clock.has_event_starts()
+        {
             loops::loop_step(&mut self.r.clock, self.r.app.rt_mut(), now)
         } else {
             Err("")
