@@ -11,11 +11,13 @@ const H: u32 = 140;
 fn render(gpu: &Gpu, view: fn(&(), &mut Cx<()>) -> El, srgb: bool, transparent: bool) -> Vec<u8> {
     let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(false, 1.0));
     rt.set_srgb_blend(srgb);
+    rt.set_dither(false);
     rt.set_transparent(transparent);
     rt.frame(0.0);
     let format = if srgb { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(srgb);
+    renderer.set_dither(false);
     let target = Offscreen::with_format(&gpu.device, W, H, format);
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (W, H));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());

@@ -153,6 +153,7 @@ fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blu
     for sigma in [0.25f32, 0.67, 1.33] {
         let scene = blurred_tile_opacity(bounds, sigma, opacity, color);
         let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        batched.set_dither(false);
         batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
         assert!(batched.layers_fx().blur_atlas.has_active());
         assert_eq!(batched.blur_passes(), 0, "sigma={sigma} must run 0 blur passes");
@@ -160,6 +161,7 @@ fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blu
         let batched_px = pixels(&gpu, &batched, &sdr_target);
 
         let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        reference.set_dither(false);
         reference.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(0);
         reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
         assert!(!reference.layers_fx().blur_atlas.has_active());
@@ -188,11 +190,13 @@ fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blu
     for sigma in [0.25f32, 0.67, 1.33] {
         let scene = blurred_tile_opacity(bounds, sigma, opacity, color);
         let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        batched.set_dither(false);
         batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
         assert_eq!(batched.blur_passes(), 0);
         let batched_px = pixels(&gpu, &batched, &lin_target);
 
         let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        reference.set_dither(false);
         reference.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(0);
         reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
         let ref_px = pixels(&gpu, &reference, &lin_target);
@@ -336,6 +340,7 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
         .flat_map(|&(b, s, o, c)| blurred_tile_opacity(b, s, o, c))
         .collect();
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    renderer.set_dither(false);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &batched_scene, viewport);
     assert_eq!(renderer.layer_stats().targets, 1);
     assert_eq!(renderer.blur_passes(), 4, "mixed Direct (1) + Reduced (3); Small adds 0");
@@ -344,6 +349,7 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
     for &idx in &[10usize, 50, 75] {
         let (bounds, sigma, opacity, color) = tiles[idx];
         let mut solo = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+        solo.set_dither(false);
         solo.prepare(&gpu.device, &gpu.queue, &mut atlas, &blurred_tile_opacity(bounds, sigma, opacity, color), viewport);
         let solo_px = pixels(&gpu, &solo, &target);
         let cell_x = (idx % 10) * CELL;
@@ -377,10 +383,12 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
         .flat_map(|&(b, s, o, c)| blurred_tile_opacity(b, s, o, c))
         .collect();
     let mut b_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    b_ren.set_dither(false);
     b_ren.prepare(&gpu.device, &gpu.queue, &mut atlas, &ov_scene, ov_vp);
     assert!(b_ren.layers_fx().blur_atlas.has_active());
     let b_px = pixels(&gpu, &b_ren, &ov_target);
     let mut r_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    r_ren.set_dither(false);
     r_ren.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(0);
     r_ren.prepare(&gpu.device, &gpu.queue, &mut atlas, &ov_scene, ov_vp);
     assert!(!r_ren.layers_fx().blur_atlas.has_active());

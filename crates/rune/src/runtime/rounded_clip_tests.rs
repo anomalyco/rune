@@ -156,6 +156,7 @@ fn rounded_clip_blurred_exiting_chip_stays_inside_capsule() {
     }
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_dither(false);
     let target = Offscreen::new(&gpu.device, 896, 176);
     let mut plain = Runtime::new((false, Live::new([0.0; 2])), view, (448.0, 88.0), Env { scale: 2.0, system_dark: true });
     let mut clipped = Runtime::new((true, Live::new([0.0; 2])), view, (448.0, 88.0), Env { scale: 2.0, system_dark: true });

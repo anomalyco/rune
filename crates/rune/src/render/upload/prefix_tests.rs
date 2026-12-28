@@ -264,6 +264,7 @@ fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above(
         rt_after.frame(0.0);
         let prev_after = rt_after.instances.clone();
         rt_after.state.tail.set("v1 streaming with unlifted above after tail");
+        rt_after.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_after.frame(dt);
         let pop_after_idx = rt_after
             .instances
@@ -290,6 +291,7 @@ fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above(
         rt_before.frame(0.0);
         let prev_before = rt_before.instances.clone();
         rt_before.state.tail.set("v1 streaming after unlifted above");
+        rt_before.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_before.frame(dt);
         let pop_inst0 = rt_before
             .instances
@@ -317,6 +319,7 @@ fn runtime_certifies_prefix_up_to_unlifted_above_node_and_bails_on_lifted_above(
         rt_lifted.set_paint_keep_copies(copies_mode);
         rt_lifted.frame(0.0);
         rt_lifted.state.tail.set("v1 streaming with lifted above");
+        rt_lifted.core_mut().paint.fast.or_insert().clear_idle_stamp();
         rt_lifted.frame(dt);
         let p_lifted = rt_lifted.upload_prefix_proof().expect("lifted frame proof");
         assert_eq!(p_lifted.prefix_len, 0, "lifted above node must fail closed to prefix_len == 0");
