@@ -364,7 +364,16 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
             if let Some(shape) = resolved.as_deref() {
-                let flags = crate::runtime::paint::hooks::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                let flags = crate::runtime::paint::hooks::emit_shape_instances(
+                    &mut self.instances, shape, &emit, s, srgb,
+                    Some(&mut self.text.atlas.outlines), Some(&mut self.images),
+                );
+                if self.instances[shape_start as usize..].iter().any(|q| q.kind() == Some(crate::render::Kind::Image)) {
+                    self.paint.node_image = paint_keep::NodeImage::Unkeepable;
+                    if self.paint.cache_pixels.active {
+                        self.paint.cache_pixels.unready = true;
+                    }
+                }
                 if flags.unquantized_tri {
                     self.paint.keep.or_insert().node_unquantized_tri = true;
                 }

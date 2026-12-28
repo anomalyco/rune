@@ -1,9 +1,11 @@
 //! Painter-stream instances for vector shapes (`El::shape`, `El::shape_with`).
 #[doc(hidden)] pub mod dashed;
 #[doc(hidden)] pub mod gradient;
+#[doc(hidden)] pub mod mask;
 #[doc(hidden)] pub mod rotate_box;
 #[doc(hidden)] pub mod stroke;
 mod tris;
+use mask::inverse_fill_local_bounds;
 
 #[doc(hidden)] pub use rotate_box::push_rotated_box;
 
@@ -108,20 +110,22 @@ impl ShapeCtx {
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn push_shape_culled(
-    out: &mut Vec<Instance>,
-    shape: &Shape,
-    origin: [f32; 2],
-    k: [f32; 2],
-    k_px: f32,
-    stroke_k_px: f32,
-    rect_snap: RectSnap,
-    direct_turn: Option<(f32, [f32; 2])>,
-    opacity: f32,
-    srgb: bool,
-    clip: [f32; 4],
-    cull_clip: [f32; 4],
-    fade: [f32; 4],
+    out: &mut Vec<Instance>, shape: &Shape, origin: [f32; 2], k: [f32; 2], k_px: f32, stroke_k_px: f32,
+    rect_snap: RectSnap, direct_turn: Option<(f32, [f32; 2])>, opacity: f32, srgb: bool,
+    clip: [f32; 4], cull_clip: [f32; 4], fade: [f32; 4], outlines: Option<&mut crate::text::outline::OutlineStore>,
+) -> ShapeEmitFlags {
+    push_shape_culled_with_images(
+        out, shape, origin, k, k_px, stroke_k_px, rect_snap, direct_turn, opacity, srgb, clip, cull_clip, fade, outlines, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn push_shape_culled_with_images(
+    out: &mut Vec<Instance>, shape: &Shape, origin: [f32; 2], k: [f32; 2], k_px: f32, stroke_k_px: f32,
+    rect_snap: RectSnap, direct_turn: Option<(f32, [f32; 2])>, opacity: f32, srgb: bool,
+    clip: [f32; 4], cull_clip: [f32; 4], fade: [f32; 4],
     mut outlines: Option<&mut crate::text::outline::OutlineStore>,
+    mut images: Option<&mut crate::pixels::ImageAtlas>,
 ) -> ShapeEmitFlags {
     let quantize = direct_turn.is_none() && !matches!(rect_snap, RectSnap::Exact { .. });
     let mut unshiftable = direct_turn.is_some();
@@ -181,6 +185,12 @@ impl ShapeCtx {
                     if fill[3] <= 0.0005 {
                         break 'op;
                     }
+                    if mask::try_push_fill_mask(out, std::slice::from_ref(points), [0.0; 2], crate::shape::FillRule::NonZero, *anti_alias, fill, &ctx, images.as_deref_mut()) {
+                        unshiftable = true;
+                        clip_culled = true;
+                        op_unquantized = true;
+                        break 'op;
+                    }
                     unshiftable |= !pts_local_on_grid(points, k, quantize);
                     let tris = crate::shape::triangulate(points);
                     push_flat_triangles(out, points, &tris, *anti_alias, fill, &ctx);
@@ -226,7 +236,7 @@ impl ShapeCtx {
                 | Op::FillCompoundGradient { .. }
                 | Op::FillAreaGradient { .. }
                 | Op::RectGradient { .. } => {
-                    op_unquantized = push_cold_op(out, shape, op, &ctx, outlines.as_deref_mut(), &mut unshiftable, &mut clip_culled);
+                    op_unquantized = push_cold_op(out, shape, op, &ctx, outlines.as_deref_mut(), images.as_deref_mut(), &mut unshiftable, &mut clip_culled);
                 }
             }
         }
@@ -287,9 +297,13 @@ fn push_gradient_mesh(out: &mut Vec<Instance>, verts: &[[f32; 2]], tris: &[([usi
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn push_fill_diagram_cold(
     out: &mut Vec<Instance>, spec: &crate::shape::DiagramPathSpec, offset: [f32; 2], color: Color,
-    budget: Option<&crate::shape::PathBudget>, ctx: &ShapeCtx, outlines: Option<&mut crate::text::outline::OutlineStore>,
+    budget: Option<&crate::shape::PathBudget>, ctx: &ShapeCtx,
+    outlines: Option<&mut crate::text::outline::OutlineStore>,
+    images: Option<&mut crate::pixels::ImageAtlas>,
+    clip_culled: &mut bool,
 ) -> bool {
     let fill = premul(color, ctx.opacity, ctx.srgb);
     if fill[3] <= 0.0005 || !offset[0].is_finite() || !offset[1].is_finite()
@@ -321,6 +335,10 @@ fn push_fill_diagram_cold(
     let contours = spec.flatten_contours();
     let rule = spec.fill_rule();
     if contours.is_empty() && !rule.is_inverse() { return false; }
+    if mask::try_push_fill_mask(out, &contours, offset, rule, spec.anti_alias(), fill, ctx, images) {
+        *clip_culled = true;
+        return true;
+    }
     let (verts, tris) = if rule.is_inverse() {
         let Some([x0, y0, x1, y1]) = inverse_fill_local_bounds(ctx) else { return false };
         let b = [x0 - offset[0], y0 - offset[1], x1 - offset[0], y1 - offset[1]];
@@ -337,49 +355,14 @@ fn push_fill_diagram_cold(
     off_grid
 }
 
-/// Maps the active device-pixel clip (intersected with `cull_clip` and clamped to keep `f32`
-/// triangle edge math accurate) back into local shape coordinates for inverse fill rules.
-#[cold]
-fn inverse_fill_local_bounds(ctx: &ShapeCtx) -> Option<[f32; 4]> {
-    const MAX_DEV_EXTENT: f32 = 65_536.0;
-    if !ctx.k[0].is_finite() || !ctx.k[1].is_finite() || ctx.k[0].abs() <= 1e-6 || ctx.k[1].abs() <= 1e-6
-        || !ctx.origin[0].is_finite() || !ctx.origin[1].is_finite()
-    {
-        return None;
-    }
-    let cx0 = ctx.clip[0].max(ctx.cull_clip[0]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
-    let cy0 = ctx.clip[1].max(ctx.cull_clip[1]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
-    let cx1 = ctx.clip[2].min(ctx.cull_clip[2]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
-    let cy1 = ctx.clip[3].min(ctx.cull_clip[3]).clamp(-MAX_DEV_EXTENT, MAX_DEV_EXTENT);
-    if !(cx1 > cx0 && cy1 > cy0) {
-        return None;
-    }
-    let (mut lx0, mut ly0, mut lx1, mut ly1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for [px, py] in [[cx0, cy0], [cx1, cy0], [cx1, cy1], [cx0, cy1]] {
-        let [ux, uy] = match ctx.turn_sc {
-            Some((sin, cos, pivot)) => {
-                let (dx, dy) = (px - pivot[0], py - pivot[1]);
-                [pivot[0] + cos * dx + sin * dy, pivot[1] - sin * dx + cos * dy]
-            }
-            None => [px, py],
-        };
-        let (lx, ly) = ((ux - ctx.origin[0]) / ctx.k[0], (uy - ctx.origin[1]) / ctx.k[1]);
-        if !lx.is_finite() || !ly.is_finite() {
-            return None;
-        }
-        lx0 = lx0.min(lx);
-        ly0 = ly0.min(ly);
-        lx1 = lx1.max(lx);
-        ly1 = ly1.max(ly);
-    }
-    (lx1 > lx0 && ly1 > ly0).then_some([lx0, ly0, lx1, ly1])
-}
-
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn push_cold_op(
     out: &mut Vec<Instance>, shape: &Shape, op: &Op, ctx: &ShapeCtx,
-    outlines: Option<&mut crate::text::outline::OutlineStore>, unshiftable: &mut bool, clip_culled: &mut bool,
+    outlines: Option<&mut crate::text::outline::OutlineStore>,
+    images: Option<&mut crate::pixels::ImageAtlas>,
+    unshiftable: &mut bool, clip_culled: &mut bool,
 ) -> bool {
     match op {
         Op::StrokeStyled(styled) => {
@@ -417,6 +400,11 @@ fn push_cold_op(
         Op::FillCompound { contours, rule, color, anti_alias } => {
             let fill = premul(*color, ctx.opacity, ctx.srgb);
             if fill[3] <= 0.0005 { return false; }
+            if mask::try_push_fill_mask(out, contours, [0.0; 2], *rule, *anti_alias, fill, ctx, images) {
+                *unshiftable = true;
+                *clip_culled = true;
+                return true;
+            }
             let (verts, tris) = if rule.is_inverse() {
                 *unshiftable = true;
                 *clip_culled = true;
@@ -432,6 +420,11 @@ fn push_cold_op(
         Op::FillArea { area, color, anti_alias } => {
             let fill = premul(*color, ctx.opacity, ctx.srgb);
             if fill[3] <= 0.0005 { return false; }
+            if mask::try_push_fill_mask(out, area.contours(), [0.0; 2], area.rule(), *anti_alias, fill, ctx, images) {
+                *unshiftable = true;
+                *clip_culled = true;
+                return true;
+            }
             if area.rule().is_inverse() {
                 *unshiftable = true;
                 *clip_culled = true;
@@ -449,8 +442,10 @@ fn push_cold_op(
             if spec.fill_rule().is_inverse() {
                 *clip_culled = true;
             }
-            *unshiftable |= push_fill_diagram_cold(out, spec, *offset, *color, budget.as_deref(), ctx, outlines);
-            spec.fill_rule().is_inverse()
+            let mut masked = false;
+            *unshiftable |= push_fill_diagram_cold(out, spec, *offset, *color, budget.as_deref(), ctx, outlines, images, &mut masked);
+            *clip_culled |= masked;
+            spec.fill_rule().is_inverse() || masked
         }
         Op::Tris(tris) => {
             let crate::shape::TrisOp { points, colors } = tris.as_ref();
@@ -565,10 +560,12 @@ fn resolve_rect_edges(rect: &[f32; 4], origin: [f32; 2], k: [f32; 2], rect_snap:
 #[doc(hidden)] pub const MAX_RETAINED_SOLID_VERTS: usize = 8192;
 const ACTIVE_TRIM_SOLID_VERTS: usize = 2048;
 
-#[doc(hidden)] pub use stroke::{begin_stroke_frame, end_stroke_frame};
+#[doc(hidden)] pub fn begin_stroke_frame() { stroke::begin_stroke_frame(); mask::begin_mask_frame(); }
+#[doc(hidden)] pub fn end_stroke_frame() { stroke::end_stroke_frame(); mask::end_mask_frame(); }
 
 #[doc(hidden)] pub fn clear_stroke_cache() {
     stroke::clear_stroke_cache();
+    mask::clear_mask_cache();
     crate::shape::clear_stroke_scratch();
     gradient::clear_gradient_scratch();
     SOLID_VERTS_SCRATCH.with(|c| { if let Ok(mut v) = c.try_borrow_mut() { *v = Vec::new(); } });
@@ -576,6 +573,7 @@ const ACTIVE_TRIM_SOLID_VERTS: usize = 2048;
 
 #[doc(hidden)] pub fn trim_stroke_cache() {
     stroke::trim_stroke_cache();
+    mask::trim_mask_cache();
     crate::shape::trim_stroke_scratch();
     gradient::clear_gradient_scratch();
     SOLID_VERTS_SCRATCH.with(|c| {

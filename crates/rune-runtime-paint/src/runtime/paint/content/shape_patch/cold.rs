@@ -216,7 +216,7 @@ pub(super) fn plan_dirty_shape_node(
     let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
     let scratch_start = bufs.scratch.len();
     let shape_flags = new_shape.as_deref().map_or_else(Default::default, |shape| {
-        emit_shape_instances(&mut bufs.scratch, shape, &slot.emit, ctx.s, ctx.srgb, None)
+        emit_shape_instances(&mut bufs.scratch, shape, &slot.emit, ctx.s, ctx.srgb, None, None)
     });
     let scratch_end = bufs.scratch.len();
     let has_outline_glyph = bufs.scratch[scratch_start..scratch_end].iter()

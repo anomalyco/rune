@@ -469,7 +469,7 @@ impl EdgeList<'_> {
         Self::Stack { buf: [Edge::new(); STACK_EDGES], len: 0 }
     }
 
-    fn clear_for(&mut self, verb_count: usize) {
+    pub(super) fn clear_for(&mut self, verb_count: usize) {
         let hint = verb_count.min(256).saturating_add(2);
         match self {
             Self::Stack { len, .. } => *len = 0,
@@ -494,7 +494,7 @@ impl EdgeList<'_> {
     }
 
     #[inline]
-    fn push(&mut self, edge: Edge) {
+    pub(super) fn push(&mut self, edge: Edge) {
         match self {
             Self::Stack { buf, len } if *len < STACK_EDGES => {
                 buf[*len] = edge;
@@ -551,30 +551,27 @@ impl EdgeList<'_> {
 
 /// `SkEdgeBuilder::build` for an unclipped path: lines (consecutive verticals combined),
 /// quadratics and cubics cut at their y extrema, each contour closed. Two sentinels lead.
+pub(super) fn push_line_edge(list: &mut EdgeList<'_>, a: Point, b: Point) {
+    let mut e = Edge::new();
+    if !e.set_line(a, b) {
+        return;
+    }
+    if e.dx == 0 && e.kind == Kind::Line && list.len() > 2 {
+        match list.last_mut().map_or(Combine::No, |last| combine_vertical(&e, last)) {
+            Combine::Total => list.pop(),
+            Combine::Partial => {}
+            Combine::No => list.push(e),
+        }
+    } else {
+        list.push(e);
+    }
+}
+
 pub(super) fn build_edges_into(path: &Path, list: &mut EdgeList<'_>) {
     list.clear_for(path.verbs().len());
     list.push(Edge::sentinel(MIN));
     list.push(Edge::sentinel(MAX));
-    let add_line = |list: &mut EdgeList<'_>, a: Point, b: Point| {
-        let mut e = Edge::new();
-        if !e.set_line(a, b) {
-            return;
-        }
-        let vertical = e.dx == 0 && e.kind == Kind::Line;
-        if vertical && list.len() > 2 {
-            let combined = match list.last_mut() {
-                Some(last) => combine_vertical(&e, last),
-                None => Combine::No,
-            };
-            match combined {
-                Combine::Total => list.pop(),
-                Combine::Partial => {}
-                Combine::No => list.push(e),
-            }
-        } else {
-            list.push(e);
-        }
-    };
+    let add_line = push_line_edge;
     let add_quad = |list: &mut EdgeList<'_>, p: [Point; 3]| {
         let mut mono = [Point::ZERO; 5];
         let n = chop_quad_at_y_extrema(&p, &mut mono);

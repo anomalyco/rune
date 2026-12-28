@@ -8,11 +8,16 @@
 //! pixels wide and 1024 in all take Skia's mask blitter; larger ones its run blitter, which pins
 //! alphas within 8 of 0 or 255.
 //!
-//! What's left out: the convex walk (Skia takes it for a path it knows is convex; an icon's
-//! stroked outline or multi-part fill never is), inverse fills and the edge clipper (the whole
-//! path is covered and the canvas cut from it).
+//! Paths within `|coord| <= 8191` and `4096 × 4096` bounds take the unclipped fast path directly;
+//! larger or off-screen paths are clipped in `f64` to padded viewport tiles ([`clip`]) with
+//! left-boundary winding preserved before fixed-point conversion. What's left out: the convex
+//! walk (Skia takes it for a path it knows is convex; an icon's stroked outline or multi-part fill
+//! never is).
 
 mod blit;
+mod clip;
+#[cfg(test)]
+mod clip_tests;
 mod edge;
 mod flatten;
 mod raster;
@@ -106,7 +111,7 @@ pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
     let _ = fill_bounded(path, rule, w, h, out);
 }
 
-/// Maximum absolute device-pixel coordinate accepted by [`fill_bounded`].
+/// Maximum absolute device-pixel coordinate accepted by [`fill_bounded`]'s unclipped fast path.
 ///
 /// `edge::fdot6_to_fixed(edge::to_fdot6(v, ACCURACY))` shifts coordinates left by
 /// `6 + ACCURACY + 10 = 18` bits into `i32`, so `|v| >= 8192` overflows 32-bit fixed point.
@@ -176,15 +181,25 @@ fn fill_bounded_impl(
         return None;
     }
     let b = path.bounds();
-    if ![b.left(), b.top(), b.right(), b.bottom()]
-        .iter()
-        .all(|v| v.abs() <= MAX_AAA_COORD)
-        || !path
-            .points()
-            .iter()
-            .all(|p| p.x.abs() <= MAX_AAA_COORD && p.y.abs() <= MAX_AAA_COORD)
-    {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (b.left(), b.top(), b.right(), b.bottom());
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
         return None;
+    }
+    let mut needs_clip = min_x.abs() > MAX_AAA_COORD
+        || min_y.abs() > MAX_AAA_COORD
+        || max_x.abs() > MAX_AAA_COORD
+        || max_y.abs() > MAX_AAA_COORD;
+    for p in path.points() {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        if p.x.abs() > MAX_AAA_COORD || p.y.abs() > MAX_AAA_COORD {
+            needs_clip = true;
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
     }
     if rule.is_inverse() {
         let w_u32 = u32::try_from(w).ok()?;
@@ -206,13 +221,27 @@ fn fill_bounded_impl(
         }
         return Some([0, 0, w_u32, h_u32]);
     }
-    let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
+    let (fx0, fy0, fx1, fy1) = (
+        f64::from(min_x).floor(),
+        f64::from(min_y).floor(),
+        f64::from(max_x).ceil(),
+        f64::from(max_y).ceil(),
+    );
     let w_i32 = w.min(i32::MAX as usize) as i32;
     let h_i32 = h.min(i32::MAX as usize) as i32;
-    let clip = [ir[0].max(0), ir[1].max(0), ir[2].min(w_i32), ir[3].min(h_i32)];
+    let clip = [
+        fx0.clamp(0.0, f64::from(w_i32)) as i32,
+        fy0.clamp(0.0, f64::from(h_i32)) as i32,
+        fx1.clamp(0.0, f64::from(w_i32)) as i32,
+        fy1.clamp(0.0, f64::from(h_i32)) as i32,
+    ];
     if clip[2] <= clip[0] || clip[3] <= clip[1] {
         return None;
     }
+    if needs_clip || fx1 - fx0 > 4096.0 || fy1 - fy0 > 4096.0 {
+        return fill_clipped_impl(path, rule, w, clip, scratch, reuse_edges, out);
+    }
+    let ir = [fx0 as i32, fy0 as i32, fx1 as i32, fy1 as i32];
     let mut edges = if reuse_edges {
         EdgeList::Borrowed(&mut scratch.edges)
     } else {
@@ -283,6 +312,115 @@ fn fill_bounded_impl(
                 *d = snap_alpha(a);
             }
         }
+    }
+    Some([clip[0] as u32, clip[1] as u32, clip[2] as u32, clip[3] as u32])
+}
+
+/// Rasterizes a non-inverse `path` into `clip = [cx0, cy0, cx1, cy1]` by clipping edges in `f64`
+/// to padded `MAX_CLIP_TILE × MAX_CLIP_TILE` tiles before fixed-point conversion.
+fn fill_clipped_impl(
+    path: &Path,
+    rule: Rule,
+    w: usize,
+    clip: [i32; 4],
+    scratch: &mut AaaFillScratch,
+    reuse_edges: bool,
+    out: FillOut<'_>,
+) -> Option<[u32; 4]> {
+    let (cw, ch) = (clip[2] - clip[0], clip[3] - clip[1]);
+    let masked = cw <= 32 && ((cw + 3) & !3) * ch <= 1024;
+    let single_tile = cw <= clip::MAX_CLIP_TILE && ch <= clip::MAX_CLIP_TILE;
+    let mut edges = if reuse_edges {
+        EdgeList::Borrowed(&mut scratch.edges)
+    } else {
+        EdgeList::new_stack()
+    };
+    if single_tile {
+        clip::build_clipped_edges_into(path, clip, &mut edges);
+        if edges.len() <= 2 {
+            return None;
+        }
+    }
+    let (cw_u, ch_u) = (cw as usize, ch as usize);
+    let (dst, dst_base, dst_stride) = match out {
+        FillOut::Strided(buf) => (buf, clip[1] as usize * w + clip[0] as usize, w),
+        #[cfg(any(feature = "svg", test))]
+        FillOut::Tight(buf) => {
+            let tight_len = cw_u.checked_mul(ch_u)?;
+            if buf.len() < tight_len {
+                buf.resize(tight_len, 0);
+            }
+            (&mut buf[..tight_len], 0, cw_u)
+        }
+    };
+    let pad = clip::CLIP_PAD;
+    let mut mask_stack = [0u8; STACK_MASK_BYTES];
+    let mut ty0 = clip[1];
+    while ty0 < clip[3] {
+        let ty1 = ty0.saturating_add(clip::MAX_CLIP_TILE).min(clip[3]);
+        let th = ty1 - ty0;
+        let th_u = th as usize;
+        let mut tx0 = clip[0];
+        while tx0 < clip[2] {
+            let tx1 = tx0.saturating_add(clip::MAX_CLIP_TILE).min(clip[2]);
+            let tw = tx1 - tx0;
+            let tw_u = tw as usize;
+            if !single_tile {
+                clip::build_clipped_edges_into(path, [tx0, ty0, tx1, ty1], &mut edges);
+            }
+            let tile_dst_base =
+                dst_base + (ty0 - clip[1]) as usize * dst_stride + (tx0 - clip[0]) as usize;
+            if edges.len() <= 2 {
+                for row in 0..th_u {
+                    let start = tile_dst_base + row * dst_stride;
+                    dst[start..start + tw_u].fill(0);
+                }
+            } else {
+                let iw = tw + pad * 2;
+                let iw_u = iw as usize;
+                let mask_len = iw_u.checked_mul(th_u)?.checked_add(2)?;
+                let mask_data: &mut [u8] = if mask_len <= STACK_MASK_BYTES {
+                    let slice = &mut mask_stack[..mask_len];
+                    slice.fill(0);
+                    slice
+                } else {
+                    scratch.mask.clear();
+                    scratch.mask.resize(mask_len, 0);
+                    &mut scratch.mask[..mask_len]
+                };
+                let mut mask = AaaMask { w: iw_u, left: -pad, top: 0, data: mask_data };
+                let edge_slice = edges.as_mut_slice();
+                sort_and_link(edge_slice, &mut scratch.order);
+                let skip_intersect = path.points().len() > (th_u.saturating_mul(2));
+                walk_edges(
+                    edge_slice,
+                    rule,
+                    &mut mask,
+                    &mut scratch.row,
+                    0,
+                    th,
+                    (-pad) << 16,
+                    (tw + pad) << 16,
+                    skip_intersect,
+                );
+                let src_x = pad as usize;
+                for row in 0..th_u {
+                    let src_start = 1 + row * iw_u + src_x;
+                    let dst_start = tile_dst_base + row * dst_stride;
+                    let src_row = &mask.data[src_start..src_start + tw_u];
+                    let dst_row = &mut dst[dst_start..dst_start + tw_u];
+                    if masked {
+                        dst_row.copy_from_slice(src_row);
+                    } else {
+                        for (d, &a) in dst_row.iter_mut().zip(src_row) {
+                            *d = snap_alpha(a);
+                        }
+                    }
+                }
+            }
+            tx0 = tx1;
+        }
+        ty0 = ty1;
     }
     Some([clip[0] as u32, clip[1] as u32, clip[2] as u32, clip[3] as u32])
 }

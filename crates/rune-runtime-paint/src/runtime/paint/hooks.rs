@@ -58,6 +58,7 @@ struct VectorPaintOnlyHooks {
         f32,
         bool,
         Option<&mut crate::text::outline::OutlineStore>,
+        Option<&mut crate::pixels::ImageAtlas>,
     ) -> ShapeEmitFlags,
     begin_stroke_frame: fn(),
     end_stroke_frame: fn(),
@@ -165,6 +166,7 @@ pub fn emit_shape_instances(
     s: f32,
     srgb: bool,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
+    images: Option<&mut crate::pixels::ImageAtlas>,
 ) -> ShapeEmitFlags {
     let Some(h) = vector() else {
         debug_assert!(
@@ -173,7 +175,7 @@ pub fn emit_shape_instances(
         );
         return ShapeEmitFlags::default();
     };
-    (h.emit_shape_instances)(out, shape, args, s, srgb, outlines)
+    (h.emit_shape_instances)(out, shape, args, s, srgb, outlines, images)
 }
 
 #[inline]

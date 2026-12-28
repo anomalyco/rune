@@ -115,6 +115,7 @@ mod selection_run;
 mod selection_toolbar;
 mod setup_measure;
 mod shape_compound;
+mod shape_skia_gm;
 mod shape_fade;
 mod speech;
 mod spellcheck;

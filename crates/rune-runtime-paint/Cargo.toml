@@ -79,6 +79,7 @@ rune-present = { workspace = true, default-features = false }
 rune-render-core = { workspace = true, default-features = false }
 rune-runtime = { workspace = true }
 rune-spell = { workspace = true, default-features = false, optional = true }
+rune-svg = { workspace = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 
 [dev-dependencies]

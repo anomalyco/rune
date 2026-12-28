@@ -456,7 +456,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             }
             let scratch_start = scratch.len();
             let shape_flags = new_shape.as_deref().map_or_else(Default::default, |shape| {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None, None)
             });
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
