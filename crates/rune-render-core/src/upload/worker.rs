@@ -256,6 +256,35 @@ pub(crate) fn for_device(device: &rune_gpu::Device, fallback_key: u64) -> Option
     found
 }
 
+/// Publishes a synchronously re-uploaded standalone RGBA8 texture back into its
+/// [`GpuResidentSlot`] and records it in the device worker's LRU so `Image::is_resident` stays
+/// accurate, sibling windows share the texture, and the next frame skips a duplicate upload.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn publish_sync_standalone(
+    device_key: u64,
+    images: &rune_image::pixels::ImageAtlas,
+    index: usize,
+    uploaded: UploadedImageTexture,
+    logical_bytes: u64,
+) {
+    let worker = {
+        let reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        reg.iter()
+            .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key && u.is_live()))
+    };
+    let Some(worker) = worker else { return };
+    let generation = uploaded.generation;
+    if let Some(slot) = images.publish_standalone_page_handle(
+        index,
+        device_key,
+        generation,
+        worker.alive_weak(),
+        Arc::new(uploaded),
+    ) {
+        worker.record_resident(slot, logical_bytes);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]

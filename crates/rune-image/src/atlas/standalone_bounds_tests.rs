@@ -838,4 +838,133 @@ mod gpu_pin_tests {
         assert_eq!(slot.pin_count_for_device(DEV_KEY), 0);
         assert_eq!(uploader.take_unpinned(), vec![Arc::as_ptr(&slot) as usize]);
     }
+
+    #[test]
+    fn evicted_standalone_picture_reuploads_synchronously_on_return() {
+        const DEV_A: u64 = 0x13087_01;
+        const DEV_B: u64 = 0x13087_02;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let up_a = RecordingUploader::new(DEV_A);
+        let up_b = RecordingUploader::new(DEV_B);
+        let _ga = UploaderGuard(Arc::clone(&up_a));
+        let _gb = UploaderGuard(Arc::clone(&up_b));
+        assert!(register_gpu_uploader_no_flush(Arc::downgrade(&up_a) as Weak<dyn GpuImageUploader>));
+        assert!(register_gpu_uploader_no_flush(Arc::downgrade(&up_b) as Weak<dyn GpuImageUploader>));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img, id, slot) = make_standalone_image(&cache, 41);
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_A));
+
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_none(), "first upload stays on worker");
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut generation = 0u64;
+        for payload in up_a.take_enqueued() {
+            if payload.id == id {
+                generation = payload.generation;
+                assert!(payload.publish(DEV_A, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+            }
+        }
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_some());
+        atlas.end_frame();
+
+        for round in 0..2 {
+            atlas.end_frame();
+            assert!(slot.evict_device_if_unpinned(DEV_A));
+            atlas.clear();
+            assert!(!img.is_resident_on(DEV_A));
+
+            let placed = atlas.place(img.pixels(), [520.0, 64.0])
+                .unwrap_or_else(|| panic!("blank on return {round}"));
+            assert!(atlas.take_standalone_upload(placed.page).is_some());
+            // A second placement in the same frame reuses the pending page without enqueueing.
+            assert_eq!(atlas.place(img.pixels(), [520.0, 64.0]).map(|p| p.page), Some(placed.page));
+            assert!(up_a.take_enqueued().is_empty(), "return {round} must not enqueue worker upload");
+
+            // Republishing rejects mismatched generation/device and restores residency on match.
+            assert!(atlas.publish_standalone_page_handle(
+                placed.page, DEV_A, generation.wrapping_add(1), Arc::downgrade(&alive), Arc::new(2u8),
+            ).is_none());
+            assert!(atlas.publish_standalone_page_handle(
+                placed.page, DEV_B, generation, Arc::downgrade(&alive), Arc::new(2u8),
+            ).is_none());
+            if round == 1 {
+                assert!(atlas.publish_standalone_page_handle(
+                    placed.page, DEV_A, generation, Arc::downgrade(&alive), Arc::new(3u8),
+                ).is_some());
+                assert!(img.is_resident_on(DEV_A));
+            }
+            atlas.end_frame();
+        }
+
+        // Another device that never published this image still defers to its worker.
+        let mut other = ImageAtlas::default();
+        other.set_backing(Backing::Gpu);
+        other.set_gpu_device_key(Some(DEV_B));
+        assert!(other.place(img.pixels(), [520.0, 64.0]).is_none());
+        assert!(!up_b.take_enqueued().is_empty());
+    }
+
+    #[test]
+    fn evicted_standalone_reupload_enforces_byte_cap_and_respects_budget() {
+        struct BudgetReset;
+        impl Drop for BudgetReset {
+            fn drop(&mut self) { crate::reset_residency_for_test(); }
+        }
+        const DEV_KEY: u64 = 0x13087_03;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let _reset = BudgetReset;
+        let uploader = RecordingUploader::new(DEV_KEY);
+        let _guard = UploaderGuard(Arc::clone(&uploader));
+        assert!(register_gpu_uploader_no_flush(Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let make = |side: u32, tag: u8| {
+            let img = cache.rgba(side, side, vec![tag; (side as usize) * (side as usize) * 4]);
+            assert_eq!(img.wait(), Ok([side, side]));
+            let slot = Arc::clone(img.pixels().gpu_slot().expect("gpu_slot"));
+            (img, slot)
+        };
+        // 2048x2048 RGBA8 mip chain is ~21.3 MiB (<= 32 MiB); two together exceed 32 MiB.
+        let (a, slot_a) = make(2048, 10);
+        let (b, slot_b) = make(2048, 20);
+        // 3072x3072 RGBA8 mip 0 alone is 36 MiB (> 32 MiB).
+        let (huge, slot_huge) = make(3072, 30);
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+        let alive = Arc::new(AtomicBool::new(true));
+        for img in [&a, &b, &huge] {
+            assert!(atlas.place(img.pixels(), [2048.0, 2048.0]).is_none());
+        }
+        for payload in uploader.take_enqueued() {
+            assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+        }
+        for slot in [&slot_a, &slot_b, &slot_huge] {
+            slot.evict_device(DEV_KEY);
+        }
+        atlas.clear();
+
+        // Huge image exceeds the per-image cap and stays on the worker without consuming budget.
+        assert!(atlas.place(huge.pixels(), [3072.0, 3072.0]).is_none());
+        // First 2048x2048 fits; second exceeds the per-frame cap and spills to the worker.
+        assert!(atlas.place(a.pixels(), [2048.0, 2048.0]).is_some());
+        assert!(atlas.place(a.pixels(), [2048.0, 2048.0]).is_some());
+        assert!(atlas.place(b.pixels(), [2048.0, 2048.0]).is_none());
+        let queued: Vec<_> = uploader.take_enqueued().into_iter().map(|p| p.id).collect();
+        assert!(queued.contains(&huge.id()) && queued.contains(&b.id()) && !queued.contains(&a.id()));
+
+        // Next frame resets the per-frame cap, so `b` can re-upload synchronously.
+        atlas.end_frame();
+        assert!(atlas.place(b.pixels(), [2048.0, 2048.0]).is_some());
+
+        // Active GpuBudget keeps evicted standalone images on the worker.
+        atlas.clear();
+        slot_a.evict_device(DEV_KEY);
+        ImageCache::set_gpu_budget(Some(crate::GpuBudget { resident: 64 * 1024 * 1024, volatile: 0 }));
+        assert!(atlas.place(a.pixels(), [2048.0, 2048.0]).is_none());
+        assert!(uploader.take_enqueued().iter().any(|p| p.id == a.id()));
+    }
 }
