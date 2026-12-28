@@ -334,7 +334,8 @@ fn static_compositor_layers_allow_idle_skip_while_dynamic_shaders_and_motion_blu
         reference.core().element_shaders()[0].spec.content_hash(),
     );
 
-    // 2. Clocked, live-uniform, and texture-backed shaders must fail closed.
+    // 2. Clocked and texture-backed shaders fail closed; live-uniform shaders skip while settled
+    //    and rebuild as soon as a `Live` uniform changes.
     let mut clocked = make(Mode::ClockShader);
     assert!(clocked.frame(0.0));
     assert!(clocked.core().paint.shader_clocks_active());
@@ -347,18 +348,34 @@ fn static_compositor_layers_allow_idle_skip_while_dynamic_shaders_and_motion_blu
     assert_eq!(clocked.core().paint.fast.or_init().idle_build_skips, 0);
     assert!(clocked.core().tree.build_gen > clock_build0);
 
-    for (label, mode) in [("live-uniform", Mode::LiveShader), ("texture-backed", Mode::TextureShader)] {
-        let mut dyn_sh = make(mode);
-        assert!(!dyn_sh.frame(0.0));
-        assert!(
-            dyn_sh.core().paint.fast.or_init().idle_stamp.is_none(),
-            "{label} shader must fail closed and never arm idle_stamp",
-        );
-        let dyn_build0 = dyn_sh.core().tree.build_gen;
-        assert!(!dyn_sh.frame(DT_60));
-        assert_eq!(dyn_sh.core().paint.fast.or_init().idle_build_skips, 0, "{label} shader");
-        assert!(dyn_sh.core().tree.build_gen > dyn_build0, "{label} shader");
-    }
+    let mut tex_sh = make(Mode::TextureShader);
+    assert!(!tex_sh.frame(0.0));
+    assert!(
+        tex_sh.core().paint.fast.or_init().idle_stamp.is_none(),
+        "texture-backed shader must fail closed and never arm idle_stamp",
+    );
+    let tex_build0 = tex_sh.core().tree.build_gen;
+    assert!(!tex_sh.frame(DT_60));
+    assert_eq!(tex_sh.core().paint.fast.or_init().idle_build_skips, 0, "texture-backed shader");
+    assert!(tex_sh.core().tree.build_gen > tex_build0, "texture-backed shader");
+
+    let mut live_sh = make(Mode::LiveShader);
+    assert!(!live_sh.frame(0.0));
+    assert!(live_sh.core().paint.fast.or_init().idle_stamp.is_some(), "settled live shader arms idle_stamp");
+    let live_build0 = live_sh.core().tree.build_gen;
+    let hash0 = live_sh.core().element_shaders()[0].state_hash;
+    assert!(!live_sh.frame(DT_60));
+    assert_eq!(live_sh.core().tree.build_gen, live_build0, "settled live shader skips build()");
+    assert_eq!(live_sh.core().paint.fast.or_init().idle_build_skips, 1);
+    assert!(live_sh.state.live_u.set(0.75));
+    assert!(!live_sh.core().idle_paint_eligible(), "changed live uniform must invalidate idle skip");
+    assert!(!live_sh.frame(DT_60));
+    assert!(live_sh.core().tree.build_gen > live_build0, "changed live uniform must rebuild");
+    assert_eq!(live_sh.core().element_shaders()[0].params[0][0], 0.75);
+    assert_ne!(live_sh.core().element_shaders()[0].state_hash, hash0);
+    let live_build1 = live_sh.core().tree.build_gen;
+    assert!(!live_sh.frame(DT_60));
+    assert_eq!(live_sh.core().tree.build_gen, live_build1, "re-settled live shader skips build()");
 
     // 3. Active `layer_motion_blurs` must fail closed (no idle_stamp, no idle skip).
     let mut mb = make(Mode::MotionBlur);
@@ -932,13 +949,21 @@ fn static_element_shaders_with_sparse_dead_and_recycled_slots_idle_skip() {
         );
         let draws = rt.core().element_shaders();
         assert_eq!(draws.len(), 2);
-        assert_eq!(
+        assert!(
             rt.core().idle_paint_eligible(),
-            !dynamic_child,
-            "dynamic_child={dynamic_child}: recycled child shader must control idle eligibility",
+            "dynamic_child={dynamic_child}: settled shader at recycled lower slot must be eligible",
         );
-        if !dynamic_child {
-            let build0 = rt.core().tree.build_gen;
+        let build0 = rt.core().tree.build_gen;
+        if dynamic_child {
+            assert!(rt.state.live_u.set(0.9));
+            assert!(
+                !rt.core().idle_paint_eligible(),
+                "changed live shader at recycled lower slot must control idle eligibility",
+            );
+            assert!(!rt.frame(DT_60));
+            assert!(rt.core().tree.build_gen > build0);
+            assert!(rt.core().element_shaders().iter().any(|d| d.param_count == 1 && d.params[0][0] == 0.9));
+        } else {
             assert!(!rt.frame(DT_60));
             assert_eq!(
                 rt.core().tree.build_gen, build0,

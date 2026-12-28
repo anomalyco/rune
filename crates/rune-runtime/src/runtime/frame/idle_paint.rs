@@ -106,10 +106,10 @@ impl RuntimeCore {
         true
     }
 
-    /// Whether any painted `ElementShaderDraw` is dynamic (clock, `Live` uniform, or auxiliary
-    /// `Pixels` texture) or lacks a verified owning mounted static `El::shader` node, so dynamic
-    /// or synthetic/orphan shaders fail closed on idle-build skipping while mounted static
-    /// non-clock shaders remain eligible.
+    /// Whether any painted `ElementShaderDraw` is dynamic (clock, changed/animating `Live`
+    /// uniform, or auxiliary `Pixels` texture) or lacks a verified owning mounted `El::shader`
+    /// node, so dynamic or synthetic/orphan shaders fail closed on idle-build skipping while
+    /// mounted static or settled non-clock shaders remain eligible.
     #[inline]
     fn has_dynamic_element_shader(&self) -> bool {
         hooks::paint::has_dynamic_or_unowned_element_shader(self)
