@@ -31,13 +31,16 @@ pub mod bridge {
         ) -> Result<Box<dyn AndroidMediaSessionHandle>, String>;
     }
 
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     static FACTORY: OnceLock<Arc<dyn AndroidMediaSessionFactory>> = OnceLock::new();
 
     /// Installs the process-wide Android `MediaSession` JNI factory.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn install_android_media_session_factory(factory: Arc<dyn AndroidMediaSessionFactory>) {
         let _set = FACTORY.set(factory);
     }
 
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(super) fn factory() -> Option<&'static Arc<dyn AndroidMediaSessionFactory>> {
         FACTORY.get()
     }
@@ -53,10 +56,12 @@ struct AndroidBackend {
     state: Mutex<AndroidState>,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(super) fn is_supported() -> bool {
     true
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(super) fn open(
     config: &MediaSessionConfig,
     sink: CommandSink,
@@ -64,8 +69,16 @@ pub(super) fn open(
     let factory = bridge::factory().ok_or_else(|| {
         MediaSessionError::Unavailable("Android MediaSession JNI bridge is not installed".into())
     })?;
+    open_with_factory(factory.as_ref(), config, sink)
+}
+
+pub(super) fn open_with_factory(
+    factory: &dyn bridge::AndroidMediaSessionFactory,
+    config: &MediaSessionConfig,
+    sink: CommandSink,
+) -> Result<Box<dyn SessionBackend>, MediaSessionError> {
     let tag = if config.app_id.is_empty() { "rune" } else { config.app_id.as_str() };
-    let on_command = Arc::new(move |cmd: MediaCommand| sink.push(cmd));
+    let on_command = Arc::new(move |cmd: MediaCommand| sink.push_with_toggle_fallback(cmd));
     let handle = factory.open(tag, on_command).map_err(MediaSessionError::Unavailable)?;
     Ok(Box::new(AndroidBackend {
         handle,

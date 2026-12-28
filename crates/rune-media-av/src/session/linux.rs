@@ -204,22 +204,8 @@ impl Interface for PlayerInterface {
             "Next" => self.sink.push(MediaCommand::NextTrack),
             "Previous" => self.sink.push(MediaCommand::PreviousTrack),
             "Stop" => self.sink.push(MediaCommand::Stop),
-            "Play" => {
-                let actions = self.sink.actions();
-                if actions.contains(MediaAction::Play) {
-                    self.sink.push(MediaCommand::Play);
-                } else {
-                    self.sink.push(MediaCommand::TogglePlayPause);
-                }
-            }
-            "Pause" => {
-                let actions = self.sink.actions();
-                if actions.contains(MediaAction::Pause) {
-                    self.sink.push(MediaCommand::Pause);
-                } else {
-                    self.sink.push(MediaCommand::TogglePlayPause);
-                }
-            }
+            "Play" => self.sink.push_with_toggle_fallback(MediaCommand::Play),
+            "Pause" => self.sink.push_with_toggle_fallback(MediaCommand::Pause),
             "PlayPause" => {
                 let actions = self.sink.actions();
                 if actions.contains(MediaAction::TogglePlayPause) {

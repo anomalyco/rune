@@ -188,6 +188,130 @@ fn config_builders_ignore_empty_and_zero() {
     assert_eq!(cfg.windows_hwnd, Some(42));
 }
 
+#[derive(Default)]
+struct RecordedAndroid {
+    on_command: Option<Arc<dyn Fn(MediaCommand) + Send + Sync>>,
+    playback: Vec<(MediaPlayback, u16)>,
+}
+
+struct MockAndroidHandle {
+    recorded: Arc<Mutex<RecordedAndroid>>,
+}
+
+impl android::bridge::AndroidMediaSessionHandle for MockAndroidHandle {
+    fn update_metadata(&self, _metadata: Option<&NowPlaying>) {}
+
+    fn update_playback(&self, playback: MediaPlayback, actions_mask: u16) {
+        lock(&self.recorded).playback.push((playback, actions_mask));
+    }
+}
+
+struct MockAndroidFactory {
+    recorded: Arc<Mutex<RecordedAndroid>>,
+}
+
+impl android::bridge::AndroidMediaSessionFactory for MockAndroidFactory {
+    fn open(
+        &self,
+        _tag: &str,
+        on_command: Arc<dyn Fn(MediaCommand) + Send + Sync>,
+    ) -> Result<Box<dyn android::bridge::AndroidMediaSessionHandle>, String> {
+        lock(&self.recorded).on_command = Some(on_command);
+        Ok(Box::new(MockAndroidHandle { recorded: Arc::clone(&self.recorded) }))
+    }
+}
+
+fn mock_android_session() -> (MediaSession, Arc<dyn Fn(MediaCommand) + Send + Sync>, Arc<Mutex<RecordedAndroid>>) {
+    let recorded = Arc::new(Mutex::new(RecordedAndroid::default()));
+    let factory = MockAndroidFactory { recorded: Arc::clone(&recorded) };
+    let sink = CommandSink::default();
+    let cfg = MediaSessionConfig::new("dev.rune.test", "Rune Test");
+    let backend = android::open_with_factory(&factory, &cfg, sink.clone())
+        .expect("open mock Android MediaSession");
+    let session = MediaSession::from_backend(backend, sink);
+    let on_command = lock(&recorded).on_command.clone().expect("callback registered");
+    (session, on_command, recorded)
+}
+
+#[test]
+fn android_play_and_pause_fall_back_to_toggle_when_only_toggle_enabled() {
+    let (session, on_command, recorded) = mock_android_session();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    session.set_waker(Arc::new(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    session.set_actions(&[
+        MediaAction::TogglePlayPause,
+        MediaAction::NextTrack,
+        MediaAction::SeekTo,
+    ]);
+    session.set_playback(MediaPlayback::playing(5.0, 1.0));
+
+    let expected_mask =
+        MediaAction::TogglePlayPause.bit() | MediaAction::NextTrack.bit() | MediaAction::SeekTo.bit();
+    assert_eq!(lock(&recorded).playback.last().map(|&(_, mask)| mask), Some(expected_mask));
+
+    // While playing, Android dispatches `onPause` for play/pause and headset buttons.
+    on_command(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::TogglePlayPause]);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+    // While paused, Android dispatches `onPlay` for play/pause and headset buttons.
+    session.set_playback(MediaPlayback::paused(5.0));
+    on_command(MediaCommand::Play);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::TogglePlayPause]);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+    // Enabled non-toggle commands still pass through, and disabled commands stay dropped.
+    on_command(MediaCommand::NextTrack);
+    on_command(MediaCommand::Stop);
+    on_command(MediaCommand::PreviousTrack);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::NextTrack]);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn android_explicit_play_pause_keep_precedence_and_filter_disabled() {
+    let (session, on_command, _) = mock_android_session();
+
+    // Explicit Play/Pause keep exact commands when enabled.
+    session.set_actions(&[MediaAction::Play, MediaAction::Pause]);
+    on_command(MediaCommand::Play);
+    on_command(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::Play, MediaCommand::Pause]);
+
+    // Explicit Play/Pause win over TogglePlayPause when both are enabled.
+    session.set_actions(&[MediaAction::Play, MediaAction::Pause, MediaAction::TogglePlayPause]);
+    on_command(MediaCommand::Play);
+    on_command(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::Play, MediaCommand::Pause]);
+
+    // Mixed: enabled Play stays Play, disabled Pause falls back to TogglePlayPause.
+    session.set_actions(&[MediaAction::Play, MediaAction::TogglePlayPause]);
+    on_command(MediaCommand::Play);
+    on_command(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::Play, MediaCommand::TogglePlayPause]);
+
+    // Single action without TogglePlayPause drops the opposite command.
+    session.set_actions(&[MediaAction::Play]);
+    on_command(MediaCommand::Play);
+    on_command(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::Play]);
+
+    session.set_actions(&[MediaAction::Pause]);
+    on_command(MediaCommand::Play);
+    on_command(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), vec![MediaCommand::Pause]);
+
+    // No actions enabled drops both.
+    session.set_actions(&[]);
+    on_command(MediaCommand::Play);
+    on_command(MediaCommand::Pause);
+    assert_eq!(session.drain_commands(), Vec::<MediaCommand>::new());
+}
+
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn macos_session_opens_updates_and_drops_cleanly() {

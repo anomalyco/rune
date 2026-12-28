@@ -31,7 +31,7 @@
 //! On macOS, avoid enabling `App::media_keys()` while a [`MediaSession`] is active, or a single
 //! hardware media-key press may be delivered twice.
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod android;
 #[cfg(any(
     all(target_os = "macos", feature = "macos-media"),
@@ -123,11 +123,36 @@ impl CommandSink {
     /// Enqueues `command` if its [`MediaAction`] is currently enabled and wakes the app.
     #[allow(dead_code)]
     fn push(&self, command: MediaCommand) {
+        self.push_inner(command, false);
+    }
+
+    /// Enqueues `command`, falling back from [`MediaCommand::Play`] / [`MediaCommand::Pause`] to
+    /// [`MediaCommand::TogglePlayPause`] when the specific action is disabled and toggle is
+    /// enabled.
+    #[allow(dead_code)]
+    fn push_with_toggle_fallback(&self, command: MediaCommand) {
+        self.push_inner(command, true);
+    }
+
+    fn push_inner(&self, command: MediaCommand, toggle_fallback: bool) {
         let Some(command) = command.sanitized() else {
             return;
         };
         let waker = {
             let mut g = lock(&self.inner);
+            let command = if toggle_fallback {
+                match command {
+                    MediaCommand::Play if !g.actions.contains(MediaAction::Play) => {
+                        MediaCommand::TogglePlayPause
+                    }
+                    MediaCommand::Pause if !g.actions.contains(MediaAction::Pause) => {
+                        MediaCommand::TogglePlayPause
+                    }
+                    other => other,
+                }
+            } else {
+                command
+            };
             if !g.actions.contains(command.action()) {
                 return;
             }
