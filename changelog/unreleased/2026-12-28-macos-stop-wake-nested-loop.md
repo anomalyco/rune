@@ -1,0 +1,1 @@
+- **Keep waking `NSApplication` after `stop:` in nested run-loop modes on macOS (`rune-window`).** Once `-[NSApplication stop:]` runs, `isRunning` flips to `false` immediately; track that `stop:` was already sent while `run()` is active so retries after a nested `NSEventTrackingRunLoopMode` exits still post a wake event instead of sleeping indefinitely.
