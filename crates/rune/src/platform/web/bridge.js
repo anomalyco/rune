@@ -9033,7 +9033,6 @@ function settlePickedFiles(offered) {
 
 export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, title = "") {
     const document = handleDoc(h);
-    const pickerWin = handleWin(h);
     h.cancelFilePicker?.();
     let filters = [];
     try { filters = JSON.parse(filtersJson || "[]"); } catch { filters = []; }
@@ -9094,10 +9093,9 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
     input.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;";
     document.body?.append?.(input);
     let settled = false;
-    let focusTimer = 0;
     const cleanup = () => {
-        if (focusTimer) { clearTimeout(focusTimer); focusTimer = 0; }
-        pickerWin?.removeEventListener?.("focus", onFocus);
+        input.removeEventListener?.("change", onChange);
+        input.removeEventListener?.("cancel", finishCancel);
         input.remove?.();
         if (h.cancelFilePicker === abort) h.cancelFilePicker = null;
     };
@@ -9111,15 +9109,7 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
         cleanup();
         if (!h.disposed) h.send({ kind: "file_dialog", id, cancel: true });
     };
-    const onFocus = () => {
-        if (settled) return;
-        if (focusTimer) clearTimeout(focusTimer);
-        focusTimer = setTimeout(() => {
-            focusTimer = 0;
-            if (!settled && !(input.files?.length)) finishCancel();
-        }, 300);
-    };
-    input.addEventListener("change", () => {
+    const onChange = () => {
         if (settled) return;
         settled = true;
         const list = [...(input.files ?? [])];
@@ -9131,9 +9121,9 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
         const offered = offerPickedFiles(list.map(file => ({ kind: "read", file, name: file.name ?? "" })));
         if (!h.disposed) h.send({ kind: "file_dialog", id, files: offered }, () => settlePickedFiles(offered));
         else settlePickedFiles(offered);
-    });
+    };
+    input.addEventListener("change", onChange);
     input.addEventListener("cancel", finishCancel);
-    pickerWin?.addEventListener?.("focus", onFocus);
     h.cancelFilePicker = abort;
     try {
         input.click();

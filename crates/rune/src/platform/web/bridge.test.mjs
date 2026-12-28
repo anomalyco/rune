@@ -5915,6 +5915,95 @@ test('openFilePicker forwards MIME patterns to accept and FSA types and gives <i
     }
 });
 
+test('openFilePicker waits for input change or cancel instead of cancelling on window focus', () => {
+    const { doc, win, body, events, h } = setup();
+    let clickedInput = null;
+    const origCreate = doc.createElement;
+    doc.createElement = tag => {
+        const node = origCreate.call(doc, tag);
+        node.click = () => { clickedInput = node; };
+        return node;
+    };
+    let claimedIds = [];
+    const origSend = h.send;
+    h.send = (ev, after) => {
+        events.push(ev);
+        if (ev.files) {
+            for (const f of ev.files) {
+                assert.equal(bridge.claimPickedFile(f.id), true);
+                claimedIds.push(f.id);
+            }
+        }
+        after?.();
+    };
+    const origSetTimeout = globalThis.setTimeout;
+    let timeoutsScheduled = 0;
+    try {
+        // 1. Late change arriving after window focus and elapsed timers still delivers picked files.
+        globalThis.setTimeout = fn => { timeoutsScheduled += 1; fn(); return timeoutsScheduled; };
+        try {
+            bridge.openFilePicker(h, 81, 'open', true, '[]', '');
+            assert.ok(clickedInput);
+            win.dispatchEvent({ type: 'focus' });
+            assert.equal(timeoutsScheduled, 0, 'window focus must not arm a cancel timer');
+            assert.deepEqual(events.filter(e => e.kind === 'file_dialog' && e.id === 81), []);
+            assert.equal(clickedInput.parentElement, body, 'input stays mounted until change or cancel');
+
+            clickedInput.files = [{ name: 'late.mp4' }];
+            clickedInput.dispatchEvent({ type: 'change' });
+        } finally {
+            globalThis.setTimeout = origSetTimeout;
+        }
+        const late = events.filter(e => e.kind === 'file_dialog' && e.id === 81);
+        assert.equal(late.length, 1);
+        assert.deepEqual(late[0].files?.map(f => f.name), ['late.mp4']);
+        assert.equal(clickedInput.parentElement, null, 'input removed after change');
+        for (const id of claimedIds) bridge.releasePickedFile(id);
+        claimedIds = [];
+
+        // 2. Explicit input cancel after window focus answers cancel: true and ignores trailing change.
+        clickedInput = null;
+        bridge.openFilePicker(h, 82, 'open', false, '[]', '');
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(events.filter(e => e.kind === 'file_dialog' && e.id === 82), []);
+        clickedInput.dispatchEvent({ type: 'cancel' });
+        clickedInput.files = [{ name: 'ignored.txt' }];
+        clickedInput.dispatchEvent({ type: 'change' });
+        assert.deepEqual(events.filter(e => e.kind === 'file_dialog' && e.id === 82), [
+            { kind: 'file_dialog', id: 82, cancel: true },
+        ]);
+        assert.equal(clickedInput.parentElement, null, 'input removed after cancel');
+
+        // 3. Empty files list on change still answers cancel: true.
+        clickedInput = null;
+        bridge.openFilePicker(h, 83, 'open', false, '[]', '');
+        clickedInput.files = [];
+        clickedInput.dispatchEvent({ type: 'change' });
+        assert.deepEqual(events.filter(e => e.kind === 'file_dialog' && e.id === 83), [
+            { kind: 'file_dialog', id: 83, cancel: true },
+        ]);
+        assert.equal(clickedInput.parentElement, null);
+
+        // 4. destroy() while open aborts without answering and removes the hidden input.
+        clickedInput = null;
+        bridge.openFilePicker(h, 84, 'open', false, '[]', '');
+        win.dispatchEvent({ type: 'focus' });
+        const pendingInput = clickedInput;
+        assert.equal(pendingInput.parentElement, body);
+        bridge.destroy(h);
+        assert.equal(pendingInput.parentElement, null, 'input removed on destroy');
+        pendingInput.files = [{ name: 'after-destroy.txt' }];
+        pendingInput.dispatchEvent({ type: 'change' });
+        pendingInput.dispatchEvent({ type: 'cancel' });
+        assert.deepEqual(events.filter(e => e.kind === 'file_dialog' && e.id === 84), []);
+    } finally {
+        globalThis.setTimeout = origSetTimeout;
+        h.send = origSend;
+        for (const id of claimedIds) bridge.releasePickedFile(id);
+        bridge.destroy(h);
+    }
+});
+
 test('syncWebImages renders display-only <img> elements without crossOrigin, reuses nodes, nests clips, and cleans up', () => {
     const { h, doc } = setup();
     try {
