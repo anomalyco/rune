@@ -619,6 +619,7 @@ impl Host {
             carets,
             momentum_pace: Default::default(),
             help: Default::default(), cursor_sync: Default::default(),
+            same_app_blur: crate::platform::macos::app_active::SameAppBlur::new(self.wake.clone()),
             full_screen,
             edr_observer: None,
             fn_key,

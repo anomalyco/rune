@@ -488,6 +488,7 @@ impl Host {
         if self.idle_placement(event_loop) { return false; }
         #[cfg(target_os = "macos")]
         {
+            self.reconcile_macos_same_app_blur();
             self.finish_deferred_fullscreen_release();
             self.poll_deferred_hidden_surface();
             self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop)); self.drain_macos_quick_look(); self.drain_macos_keyboard_lookup();

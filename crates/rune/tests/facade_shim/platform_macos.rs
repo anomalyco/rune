@@ -203,6 +203,14 @@ pub mod edr {
 }
 #[doc(hidden)]
 #[path = "../../src/platform"]
+pub mod app_active {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::platform::macos::app_active::*;
+    #[path = "macos/app_active_tests.rs"]
+    mod tests;
+}
+#[doc(hidden)]
+#[path = "../../src/platform"]
 pub mod geometry {
     #[allow(unused_imports, ambiguous_glob_reexports)]
     pub use rune_host::platform::macos::geometry::*;
