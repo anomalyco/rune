@@ -41,6 +41,21 @@ impl FrameHost for WindowFrame<'_> {
     type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
 
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> {
+        if self.state.hidden {
+            return None;
+        }
+        let now = crate::time::now();
+        let period = self
+            .host
+            .win
+            .as_ref()
+            .and_then(|l| l.native.pacing.as_ref())
+            .map(|p| p.effective_period_at(now));
+        Some(crate::frame::work_interval::frame_budget(period, self.state.target, now))
+    }
+
     fn gate(&mut self) -> Gate {
         if self.host.poll_gpu_loss() {
             return Gate::Skip;
