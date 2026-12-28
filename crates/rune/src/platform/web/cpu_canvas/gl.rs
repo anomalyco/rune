@@ -133,7 +133,7 @@ fn create_underlay_canvas(
         .owner_document()
         .or_else(|| over.owner_document())?;
     let canvas: web_sys::HtmlCanvasElement =
-        document.create_element("canvas").ok()?.dyn_into().ok()?;
+        document.create_element("canvas").ok()?.unchecked_into();
     let css = template.style().css_text();
     if css.is_empty() {
         canvas.style().set_css_text(&format!(

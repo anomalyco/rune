@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::app::{IslandControl, IslandHandle, OnWindow, SharedCore};
 use crate::{App, Env};
 
-use crate::platform::target_hooks::web::app::{ErasedWebApp, QueuedWebIsland};
+use crate::platform::target_hooks::web::app::{ErasedWebApp, QueuedWebIsland, QueuedWebPopup};
 
 use super::super::app::{StartFn, StartedWebApp, wrap_start_with_startup_drain};
 use super::super::web_math::islands::IslandRegistry;
@@ -55,6 +55,7 @@ pub(crate) struct PendingIsland {
     pub(super) compositor_features: rune_gpu::Features,
     pub(in crate::platform::web) shared_targets: Vec<String>,
     pub(in crate::platform::web) extra_windows: Vec<PendingIsland>,
+    pub(in crate::platform::web) popup: Option<QueuedWebPopup>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
     start: StartFn,
@@ -63,18 +64,33 @@ pub(crate) struct PendingIsland {
 
 impl PendingIsland {
     pub(in crate::platform::web) fn from_queued(q: QueuedWebIsland) -> Self {
-        let canvas = crate::app::web_island::take_direct_canvas(&q.canvas_id);
-        let canvas_id = crate::app::web_island::display_canvas_id(&q.canvas_id).to_owned();
-        let registry_key = super::super::canvas::next_registry_key(&canvas_id, canvas.is_some());
-        let window_key =
-            if canvas_id.trim().is_empty() { registry_key.clone() } else { canvas_id.clone() };
+        let (canvas, canvas_id, registry_key, window_key, title, ambient_period, unfocused_period, rest_after) =
+            if let Some(popup) = q.popup.as_ref() {
+                (
+                    None,
+                    popup.key.clone(),
+                    super::super::web_math::popup::popup_registry_key(&popup.key),
+                    popup.key.clone(),
+                    Cow::Owned(popup.title.clone()),
+                    popup.ambient_period,
+                    popup.unfocused_period,
+                    popup.rest_after.unwrap_or(crate::window::rest::REST_AFTER),
+                )
+            } else {
+                let canvas = crate::app::web_island::take_direct_canvas(&q.canvas_id);
+                let canvas_id = crate::app::web_island::display_canvas_id(&q.canvas_id).to_owned();
+                let registry_key = super::super::canvas::next_registry_key(&canvas_id, canvas.is_some());
+                let window_key =
+                    if canvas_id.trim().is_empty() { registry_key.clone() } else { canvas_id.clone() };
+                (canvas, canvas_id, registry_key, window_key, Cow::Borrowed(""), None, None, crate::window::rest::REST_AFTER)
+            };
         Self {
             id: q.id,
             window_key,
             canvas_id,
             registry_key,
             canvas,
-            title: Cow::Borrowed(""),
+            title,
             size: q.size,
             fit_height: q.fit_height,
             transparent: q.transparent,
@@ -85,9 +101,9 @@ impl PendingIsland {
             keep_awake: q.keep_awake,
             inhibit_shortcuts: q.inhibit_shortcuts,
             confirm_leave: false,
-            ambient_period: None,
-            unfocused_period: None,
-            rest_after: crate::window::rest::REST_AFTER,
+            ambient_period,
+            unfocused_period,
+            rest_after,
             web_idle_surface_reconfigure: q.web_idle_surface_reconfigure,
             whole_frames: q.whole_frames,
             cpu_first: q.cpu_first,
@@ -107,6 +123,7 @@ impl PendingIsland {
             compositor_features: rune_gpu::Features::empty(),
             shared_targets: Vec::new(),
             extra_windows: Vec::new(),
+            popup: q.popup,
             #[cfg(debug_assertions)]
             dev_state_key: None,
             start: q.start,
@@ -275,6 +292,7 @@ pub(crate) fn pending_from_erased(
         compositor_features,
         shared_targets,
         extra_windows,
+        popup: None,
         #[cfg(debug_assertions)]
         dev_state_key,
         start,

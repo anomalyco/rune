@@ -273,6 +273,7 @@ impl ActiveLoopBackend for WebActiveLoop {
             &attrs,
         )?;
         let raw_canvas = canvas_state.raw.clone();
+        let canvas_window = canvas_state.window.clone();
         let canvas = Rc::new(RefCell::new(canvas_state));
 
         self.core.attach_canvas(window_id, &canvas);
@@ -288,7 +289,7 @@ impl ActiveLoopBackend for WebActiveLoop {
         Ok(WebWindow::new(
             window_id,
             raw_handle_id,
-            self.core.window.clone(),
+            canvas_window,
             raw_canvas,
             canvas,
             destroy_fn,
@@ -456,13 +457,15 @@ impl RunnerCore {
                 }
             }
         });
+        let win = c.window.clone();
+        let doc = c.document.clone();
         let raw = c.raw.clone();
         let has_focus = Rc::clone(&c.has_focus);
         let owned_focus_target = Rc::clone(&c.owned_focus_target);
         let prevent_default = Rc::clone(&c.prevent_default);
         c.listeners.attach(
-            self.window.clone(),
-            self.document.clone(),
+            win.clone(),
+            doc.clone(),
             raw,
             has_focus,
             owned_focus_target,
@@ -473,7 +476,7 @@ impl RunnerCore {
 
         let weak_canvas = Rc::downgrade(canvas);
         c.resize_scale = ResizeScaleObserver::new(
-            self.window.clone(), self.document.clone(), c.raw.clone(), c.style.clone(),
+            win.clone(), doc.clone(), c.raw.clone(), c.style.clone(),
             {
                 let (core, weak_canvas) = (weak_core.clone(), weak_canvas.clone());
                 move |size, scale| {
@@ -501,19 +504,21 @@ impl RunnerCore {
             },
         );
 
-        c.intersection = IntersectionObserverHandle::new(c.raw.as_ref(), {
+        c.intersection = IntersectionObserverHandle::new(&win, c.raw.as_ref(), {
             let (core, weak_canvas) = (weak_core.clone(), weak_canvas.clone());
             move |intersecting| {
                 let Some(core) = core.upgrade() else { return };
                 if let Some(occluded) = weak_canvas.upgrade().and_then(|canvas| {
-                    canvas.borrow_mut().occlusion.on_intersection(intersecting, is_visible(&core.document))
+                    let mut c = canvas.borrow_mut();
+                    let visible = is_visible(&c.document);
+                    c.occlusion.on_intersection(intersecting, visible)
                 }) {
                     core.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });
                 }
             }
         });
 
-        c.dark_mode = theme_observer(&self.window, {
+        c.dark_mode = theme_observer(&win, {
             let core = weak_core.clone();
             move |theme| {
                 if let Some(core) = core.upgrade() {
@@ -524,7 +529,44 @@ impl RunnerCore {
             }
         });
 
-        c.animation_frame = Some(AnimationFrameRequest::new(self.window.clone(), {
+        if doc != self.document {
+            let push_vis = {
+                let (core, weak_canvas) = (weak_core.clone(), weak_canvas.clone());
+                Rc::new(move |visible: bool| {
+                    let Some(core) = core.upgrade() else { return };
+                    if let Some(occluded) = weak_canvas
+                        .upgrade()
+                        .and_then(|canvas| canvas.borrow_mut().occlusion.on_visibility(visible))
+                    {
+                        core.push_event(QueuedEvent::Window {
+                            window_id,
+                            event: WindowEvent::Occluded(occluded),
+                        });
+                    }
+                })
+            };
+            let vis_doc = doc.clone();
+            let on_vis = Rc::clone(&push_vis);
+            c.lifecycle_listeners.push(Box::new(EventListenerHandle::new(
+                doc.clone(),
+                "visibilitychange",
+                Closure::<dyn FnMut(web_sys::Event)>::new(move |_| on_vis(is_visible(&vis_doc))),
+            )));
+            let show_doc = doc;
+            let on_show = Rc::clone(&push_vis);
+            c.lifecycle_listeners.push(Box::new(EventListenerHandle::new(
+                win.clone(),
+                "pageshow",
+                Closure::<dyn FnMut(PageTransitionEvent)>::new(move |_| on_show(is_visible(&show_doc))),
+            )));
+            c.lifecycle_listeners.push(Box::new(EventListenerHandle::new(
+                win.clone(),
+                "pagehide",
+                Closure::<dyn FnMut(PageTransitionEvent)>::new(move |_| push_vis(false)),
+            )));
+        }
+
+        c.animation_frame = Some(AnimationFrameRequest::new(win, {
             let core = weak_core;
             move || {
                 let Some(core) = core.upgrade() else { return };
@@ -534,6 +576,23 @@ impl RunnerCore {
                 core.wake_or_defer();
             }
         }));
+    }
+
+    /// Picks a visible `Window` for `setTimeout` scheduling so a hidden opener tab does not
+    /// throttle timers for a visible same-origin popup window.
+    pub(super) fn timer_window(&self) -> Window {
+        if is_visible(&self.document) {
+            return self.window.clone();
+        }
+        for (_, weak) in self.all_canvases.borrow().iter() {
+            if let Some(canvas) = weak.upgrade()
+                && let Ok(c) = canvas.try_borrow()
+                && is_visible(&c.document)
+            {
+                return c.window.clone();
+            }
+        }
+        self.window.clone()
     }
 
     fn apply_lifecycle(self: &Rc<Self>, input: WebLifecycleInput) {
@@ -547,7 +606,15 @@ impl RunnerCore {
             let canvases: Vec<_> = self.all_canvases.borrow().clone();
             for (window_id, weak) in canvases {
                 let Some(canvas) = weak.upgrade() else { continue };
-                let occluded = canvas.borrow_mut().occlusion.on_visibility(visible);
+                let occluded = {
+                    let mut c = canvas.borrow_mut();
+                    // Foreign same-origin documents (popups) track their own visibility.
+                    if c.document != self.document {
+                        None
+                    } else {
+                        c.occlusion.on_visibility(visible)
+                    }
+                };
                 drop(canvas);
                 if let Some(occluded) = occluded {
                     self.push_event(QueuedEvent::Window { window_id, event: WindowEvent::Occluded(occluded) });

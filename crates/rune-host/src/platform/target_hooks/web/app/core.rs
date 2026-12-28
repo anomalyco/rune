@@ -180,6 +180,7 @@ impl PreparedQueuedIsland {
             on_frame_encoded: self.on_frame_encoded,
             shared: self.shared,
             control: self.control,
+            popup: None,
             start,
         }
     }

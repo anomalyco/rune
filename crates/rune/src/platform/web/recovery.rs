@@ -482,7 +482,7 @@ impl Browser {
                     gpu::GpuSideConfig {
                         size: r.size,
                         start_covered: web_math::web_surface_covered(
-                            !r.shared.is_visible(),
+                            r.is_doc_hidden(),
                             r.suspended,
                             r.raf_wake.is_occluded(),
                         ),

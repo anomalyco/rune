@@ -64,9 +64,25 @@ pub(crate) struct IntersectionObserverHandle {
     _closure: Closure<dyn FnMut(Array)>,
 }
 
+fn construct_in_window<T: JsCast>(window: &Window, name: &str, callback: &Function) -> Option<T> {
+    let ctor = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str(name)).ok()?;
+    if !ctor.is_function() {
+        return None;
+    }
+    let args = Array::of1(callback.as_ref());
+    js_sys::Reflect::construct(ctor.unchecked_ref::<Function>(), &args)
+        .ok()
+        .map(JsCast::unchecked_into)
+}
+
 impl IntersectionObserverHandle {
-    /// Observes `element` and delivers the latest `isIntersecting` boolean on each batch.
-    pub(crate) fn new(element: &Element, mut on_change: impl FnMut(bool) + 'static) -> Option<Self> {
+    /// Observes `element` using `window`'s own `IntersectionObserver` constructor when available
+    /// and delivers the latest `isIntersecting` boolean on each batch.
+    pub(crate) fn new(
+        window: &Window,
+        element: &Element,
+        mut on_change: impl FnMut(bool) + 'static,
+    ) -> Option<Self> {
         let closure = Closure::new(move |entries: Array| {
             let Some(last) = entries.length().checked_sub(1) else {
                 return;
@@ -74,7 +90,9 @@ impl IntersectionObserverHandle {
             let entry: IntersectionObserverEntry = entries.get(last).unchecked_into();
             on_change(entry.is_intersecting());
         });
-        let observer = IntersectionObserver::new(closure.as_ref().unchecked_ref()).ok()?;
+        let cb: &Function = closure.as_ref().unchecked_ref();
+        let observer = construct_in_window::<IntersectionObserver>(window, "IntersectionObserver", cb)
+            .or_else(|| IntersectionObserver::new(cb).ok())?;
         observer.observe(element);
         let detach_observer = observer.clone();
         let _detach = DetachGuard::new(move || detach_observer.disconnect());
@@ -148,16 +166,18 @@ impl ResizeScaleObserver {
                     }
                 }
             });
-            let (observer, _observer_detach) =
-                match ResizeObserver::new(observer_closure.as_ref().unchecked_ref()) {
-                    Ok(obs) => {
-                        observe_canvas(&obs, &canvas);
-                        let detach_obs = obs.clone();
-                        let guard = DetachGuard::new(move || detach_obs.disconnect());
-                        (Some(obs), Some(guard))
-                    }
-                    Err(_) => (None, None),
-                };
+            let cb: &Function = observer_closure.as_ref().unchecked_ref();
+            let created = construct_in_window::<ResizeObserver>(&window, "ResizeObserver", cb)
+                .or_else(|| ResizeObserver::new(cb).ok());
+            let (observer, _observer_detach) = match created {
+                Some(obs) => {
+                    observe_canvas(&obs, &canvas);
+                    let detach_obs = obs.clone();
+                    let guard = DetachGuard::new(move || detach_obs.disconnect());
+                    (Some(obs), Some(guard))
+                }
+                None => (None, None),
+            };
             ResizeScaleInner {
                 window,
                 canvas,

@@ -23,6 +23,7 @@ pub(crate) struct DrainResult {
     pub(crate) focus_changed: bool,
     pub(crate) primary_focused: bool,
     pub(crate) removed_slots: Vec<usize>,
+    pub(crate) unhandled_focus: Option<(std::num::NonZeroU64, String)>,
 }
 
 impl InCanvasManager {
@@ -450,11 +451,13 @@ impl InCanvasManager {
                 break;
             }
         }
-        if let Some((_, key)) = latest_focus
-            && self.focus_by_key(&key)
-        {
-            out.focus_changed = true;
-            out.changed = true;
+        if let Some((ord, key)) = latest_focus {
+            if self.focus_by_key(&key) {
+                out.focus_changed = true;
+                out.changed = true;
+            } else {
+                out.unhandled_focus = Some((ord, key));
+            }
         }
         out.primary_focused = self.primary_should_have_focus();
         out

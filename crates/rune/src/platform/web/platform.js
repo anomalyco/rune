@@ -606,6 +606,186 @@ export function openLink(url) {
     return active;
 }
 
+const activePopups = new Set();
+
+// Returns `[availLeft, availTop, availWidth, availHeight]` for the opener's screen in CSS pixels,
+// or `null` when unavailable.
+export function screenWorkArea() {
+    const s = globalThis.window?.screen ?? globalThis.screen;
+    if (!s) return null;
+    const w = Number(s.availWidth ?? s.width);
+    const h = Number(s.availHeight ?? s.height);
+    if (!(Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0)) return null;
+    const left = Number.isFinite(Number(s.availLeft)) ? Number(s.availLeft) : 0;
+    const top = Number.isFinite(Number(s.availTop)) ? Number(s.availTop) : 0;
+    return [left, top, w, h];
+}
+
+// Opens a same-origin browser popup window via `window.open('', '_blank', features)` and mounts a
+// full-viewport `<canvas>` in its document. Returns a handle whose `error` is non-empty when the
+// browser blocked the popup or denied access to its document.
+export function openPopupWindow(title, features, openInactive, onClose) {
+    const openerWin = globalThis.window;
+    if (!openerWin || typeof openerWin.open !== 'function') {
+        return { error: 'window.open is unavailable' };
+    }
+    let popup = null;
+    try {
+        popup = openerWin.open('', '_blank', features || 'popup=yes');
+    } catch (err) {
+        return { error: `window.open failed: ${err?.message ?? err}` };
+    }
+    if (!popup || popup.closed) {
+        return { error: 'the browser blocked the popup window' };
+    }
+    let doc = null;
+    let canvas = null;
+    try {
+        doc = popup.document;
+        if (!doc || typeof doc.createElement !== 'function') {
+            throw new Error('popup document is unavailable');
+        }
+        doc.title = typeof title === 'string' ? title : '';
+        const openerLang = globalThis.document?.documentElement?.getAttribute?.('lang');
+        if (openerLang && doc.documentElement && !doc.documentElement.getAttribute?.('lang')) {
+            doc.documentElement.setAttribute('lang', openerLang);
+        }
+        if (doc.head && typeof doc.head.append === 'function') {
+            const meta = doc.createElement('meta');
+            meta.setAttribute?.('name', 'viewport');
+            meta.setAttribute?.('content', 'width=device-width, initial-scale=1');
+            doc.head.append(meta);
+        }
+        if (doc.documentElement?.style) {
+            doc.documentElement.style.cssText = 'margin:0;padding:0;width:100%;height:100%;overflow:hidden;';
+        }
+        if (!doc.body) {
+            throw new Error('popup document.body is unavailable');
+        }
+        if (doc.body.style) {
+            doc.body.style.cssText = 'margin:0;padding:0;width:100%;height:100%;overflow:hidden;';
+        }
+        canvas = doc.createElement('canvas');
+        if (canvas.style) {
+            canvas.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;display:block;outline:none;';
+        }
+        doc.body.append(canvas);
+    } catch (err) {
+        try { popup.close?.(); } catch {}
+        return { error: `failed to initialize popup document: ${err?.message ?? err}` };
+    }
+    const handle = { popup, doc, canvas, error: null, closed: false, disposed: false, detach: null };
+    const notifyClose = () => {
+        if (handle.closed || handle.disposed) return;
+        handle.closed = true;
+        handle.detach?.();
+        activePopups.delete(handle);
+        try { onClose?.(); } catch {}
+    };
+    const onPageHide = (event) => {
+        if (event?.persisted) return;
+        notifyClose();
+    };
+    const onUnload = () => notifyClose();
+    try {
+        popup.addEventListener?.('pagehide', onPageHide);
+        popup.addEventListener?.('unload', onUnload);
+    } catch {}
+    handle.detach = () => {
+        try {
+            popup.removeEventListener?.('pagehide', onPageHide);
+            popup.removeEventListener?.('unload', onUnload);
+        } catch {}
+        handle.detach = null;
+    };
+    activePopups.add(handle);
+    try {
+        if (openInactive) openerWin.focus?.();
+        else popup.focus?.();
+    } catch {}
+    return handle;
+}
+
+export function popupError(handle) {
+    return typeof handle?.error === 'string' && handle.error.length > 0 ? handle.error : null;
+}
+
+export function popupCanvas(handle) {
+    return handle?.canvas ?? null;
+}
+
+export function isPopupClosed(handle) {
+    if (!handle || handle.closed || handle.disposed || !handle.popup) return true;
+    try {
+        return Boolean(handle.popup.closed);
+    } catch {
+        return true;
+    }
+}
+
+export function focusPopup(handle) {
+    if (!handle || handle.closed || handle.disposed || !handle.popup) return;
+    try {
+        if (!handle.popup.closed) handle.popup.focus?.();
+    } catch {}
+}
+
+export function movePopup(handle, x, y) {
+    if (!handle || handle.closed || handle.disposed || !handle.popup) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    try {
+        if (!handle.popup.closed) handle.popup.moveTo?.(Math.round(x), Math.round(y));
+    } catch {}
+}
+
+export function resizePopup(handle, width, height) {
+    if (!handle || handle.closed || handle.disposed || !handle.popup) return;
+    if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0)) return;
+    try {
+        if (handle.popup.closed) return;
+        const p = handle.popup;
+        const dw = Number.isFinite(p.outerWidth) && Number.isFinite(p.innerWidth) ? Math.max(0, p.outerWidth - p.innerWidth) : 0;
+        const dh = Number.isFinite(p.outerHeight) && Number.isFinite(p.innerHeight) ? Math.max(0, p.outerHeight - p.innerHeight) : 0;
+        p.resizeTo?.(Math.round(width + dw), Math.round(height + dh));
+    } catch {}
+}
+
+// Returns `[screenX, screenY, innerWidth, innerHeight, outerWidth, outerHeight]` in CSS pixels.
+export function popupBounds(handle) {
+    if (!handle || handle.closed || handle.disposed || !handle.popup) return null;
+    try {
+        const p = handle.popup;
+        if (p.closed) return null;
+        const x = Number(p.screenX ?? p.screenLeft ?? 0);
+        const y = Number(p.screenY ?? p.screenTop ?? 0);
+        const iw = Number(p.innerWidth ?? 0);
+        const ih = Number(p.innerHeight ?? 0);
+        const ow = Number(p.outerWidth ?? iw);
+        const oh = Number(p.outerHeight ?? ih);
+        if (![x, y, iw, ih, ow, oh].every(Number.isFinite)) return null;
+        return [x, y, Math.max(0, iw), Math.max(0, ih), Math.max(0, ow), Math.max(0, oh)];
+    } catch {
+        return null;
+    }
+}
+
+export function closePopup(handle) {
+    if (!handle || handle.disposed) return;
+    handle.disposed = true;
+    handle.closed = true;
+    handle.detach?.();
+    activePopups.delete(handle);
+    try {
+        if (handle.popup && !handle.popup.closed) handle.popup.close?.();
+    } catch {}
+}
+
+export function disposeAllPopups() {
+    for (const handle of Array.from(activePopups)) {
+        closePopup(handle);
+    }
+}
+
 // `url` resolved against the page, and whether it stays on the page's origin.
 export function resolveLink(url) {
     const parsed = new URL(url, document.baseURI);
@@ -1126,6 +1306,21 @@ export function disposeAllViewports() {
 }
 
 export function viewport(canvas, callback, embedded) {
+    const document = canvas?.ownerDocument ?? globalThis.document;
+    const window = document?.defaultView ?? globalThis.window;
+    const getComputedStyle = (el) => {
+        const target = typeof window?.getComputedStyle === 'function' ? window : globalThis;
+        return target.getComputedStyle(el);
+    };
+    const matchMedia = (query) => {
+        const target = typeof window?.matchMedia === 'function' ? window : globalThis;
+        return target.matchMedia(query);
+    };
+    const ResizeObserver = window?.ResizeObserver ?? globalThis.ResizeObserver;
+    const viewInnerWidth = () => (Number.isFinite(window?.innerWidth) ? window.innerWidth : globalThis.innerWidth);
+    const viewInnerHeight = () => (Number.isFinite(window?.innerHeight) ? window.innerHeight : globalThis.innerHeight);
+    const viewScreen = () => window?.screen ?? globalThis.screen;
+    const rafHost = () => (typeof window?.requestAnimationFrame === 'function' ? window : globalThis);
     const probe = document.createElement('div');
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
     document.body.append(probe);
@@ -1145,11 +1340,11 @@ export function viewport(canvas, callback, embedded) {
     // (plus `scale` when pinch-zoomed past 1.01) so Rune preserves `keyboard_inset` detection
     // under accessibility pinch-zoom without mistaking pure pinch-zoom for a keyboard.
     const readOrientation = () => {
-        const type = globalThis.screen?.orientation?.type;
+        const type = viewScreen()?.orientation?.type;
         if (typeof type === 'string' && type.length > 0) return type;
-        const angle = globalThis.screen?.orientation?.angle;
+        const angle = viewScreen()?.orientation?.angle;
         if (typeof angle === 'number' && Number.isFinite(angle)) return angle;
-        return typeof window.orientation === 'number' && Number.isFinite(window.orientation)
+        return typeof window?.orientation === 'number' && Number.isFinite(window.orientation)
             ? window.orientation
             : null;
     };
@@ -1162,13 +1357,15 @@ export function viewport(canvas, callback, embedded) {
     let cachedInsetWidth = null;
     let cachedOrientation = readOrientation();
     const readViewport = (freshInsets = false) => {
-        const layoutW = Number.isFinite(innerWidth) && innerWidth > 0 ? innerWidth : 0;
+        const iw = viewInnerWidth();
+        const ih = viewInnerHeight();
+        const layoutW = Number.isFinite(iw) && iw > 0 ? iw : 0;
         const orientation = readOrientation();
         const rotated = cachedInsetWidth !== layoutW || cachedOrientation !== orientation;
         const insets = freshInsets || cachedInsets === null || rotated
             ? (cachedInsetWidth = layoutW, cachedOrientation = orientation, cachedInsets = readInsets())
             : cachedInsets;
-        const layoutH = Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
+        const layoutH = Number.isFinite(ih) && ih > 0 ? ih : 0;
         const v = window.visualViewport;
         const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
         let visual = null;
@@ -1187,7 +1384,7 @@ export function viewport(canvas, callback, embedded) {
             }
         }
         return {
-            h: largestHeight || innerHeight,
+            h: largestHeight || ih,
             insets,
             visual,
         };
@@ -1196,7 +1393,8 @@ export function viewport(canvas, callback, embedded) {
     let visualRaf = null;
     const cancelVisualRaf = () => {
         if (visualRaf !== null) {
-            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(visualRaf);
+            const host = typeof window?.cancelAnimationFrame === 'function' ? window : globalThis;
+            if (typeof host.cancelAnimationFrame === 'function') host.cancelAnimationFrame(visualRaf);
             visualRaf = null;
         }
     };
@@ -1214,12 +1412,13 @@ export function viewport(canvas, callback, embedded) {
     // twice per frame.
     const onVisualViewport = () => {
         if (disposed) return;
-        if (typeof requestAnimationFrame !== 'function') {
+        const host = rafHost();
+        if (typeof host.requestAnimationFrame !== 'function') {
             emitViewport(false);
             return;
         }
         if (visualRaf !== null) return;
-        visualRaf = requestAnimationFrame(() => {
+        visualRaf = host.requestAnimationFrame(() => {
             visualRaf = null;
             emitViewport(false);
         });
@@ -1392,7 +1591,7 @@ export function viewport(canvas, callback, embedded) {
         emitDpr(dpr);
     }
     watchDpr(lastDpr);
-    const screenOrientation = globalThis.screen?.orientation;
+    const screenOrientation = viewScreen()?.orientation;
     window.visualViewport?.addEventListener('resize', onVisualViewport);
     window.visualViewport?.addEventListener('scroll', onVisualViewport);
     window.addEventListener('resize', onWindowResize);
@@ -1521,9 +1720,12 @@ const inlineFallbackState = typeof WeakMap === 'function' ? new WeakMap() : null
 const activeInlineCleanups = new Set();
 
 function safeComputedStyle(el) {
-    if (!el || typeof getComputedStyle !== 'function') return null;
+    if (!el) return null;
+    const win = el.ownerDocument?.defaultView;
+    const host = typeof win?.getComputedStyle === 'function' ? win : globalThis;
+    if (typeof host.getComputedStyle !== 'function') return null;
     try {
-        return getComputedStyle(el) ?? null;
+        return host.getComputedStyle(el) ?? null;
     } catch {
         return null;
     }

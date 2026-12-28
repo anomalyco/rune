@@ -260,7 +260,6 @@ impl<S: 'static> Shared<S> {
         let dropped_islands = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_islands));
         #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
         self.purge_all_island_updates();
-        #[cfg(not(target_arch = "wasm32"))]
         self.close_shared_windows();
         #[cfg(not(target_arch = "wasm32"))]
         self.purge_pending_window_updates();
@@ -462,7 +461,6 @@ impl<S: 'static> Shared<S> {
         !self.updates.lock().unwrap().is_empty() || core_has_pending_payloads(&self.core)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn push_shared_window(
         &self,
         spec: crate::SharedWindowSpec<S>,
@@ -531,7 +529,6 @@ impl<S: 'static> Shared<S> {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline(never)]
     #[doc(hidden)] pub fn close_shared_windows(&self) {
         let dropped = std::mem::replace(
@@ -651,7 +648,6 @@ fn core_has_pending_payloads(core: &SharedCore) -> bool {
         || core.has_shares()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
 fn mark_shared_window_parent_closed(handle: &crate::WindowHandle) {

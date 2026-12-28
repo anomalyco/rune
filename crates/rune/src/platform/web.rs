@@ -501,6 +501,7 @@ struct Running {
     in_canvas: windows::WebWindows,
     prewarm_shaders: Vec<crate::ShaderSpec>,
     quit_consent: lifecycle::WebQuitConsent,
+    doc_scope: islands::DocScope,
     _memory: memory::Registration,
 }
 
@@ -638,9 +639,8 @@ impl Browser {
 
     fn retire_primary_or_end_inner(&mut self, event_loop: &ActiveEventLoop, preserve_non_embedded: bool) {
         let primary_group = self.running.borrow().as_ref().and_then(|r| r.app.state_group());
-        if let Some(group) = primary_group {
-            self.islands.unmount_group(group);
-        }
+        if let Some(group) = primary_group { self.islands.unmount_group(group); }
+        self.islands.unmount_pending_for_shared(&self.shared);
         if self.islands.is_empty() || (!preserve_non_embedded && !self.embedded) {
             self.end(event_loop);
             return;
