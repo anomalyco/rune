@@ -23,8 +23,9 @@ use rune_core::time::Instant;
 
 pub use super::scope::{
     FrameStageScope, HostObservability, ObservationSlot, StageGuard, StageScopeGuard, active,
-    current_observer_id, current_observer_session, emit, emit_layer_target_allocated,
-    emit_pipeline_built, mask_outer_scope, obs_active,
+    current_observer_id, current_observer_session, current_stage_breadcrumb, emit,
+    emit_layer_target_allocated, emit_pipeline_built, enable_stage_breadcrumb, mask_outer_scope,
+    obs_active,
 };
 
 static ACTIVE_GATES: AtomicUsize = AtomicUsize::new(0);
@@ -311,6 +312,94 @@ pub enum FrameStage {
     Occlude,
     /// Layer tree partitioning, pooling, and retained-layer composition.
     Layers,
+}
+
+impl FrameStage {
+    const ALL_BREADCRUMBS: [(&'static str, Self); 24] = [
+        ("redraw", Self::Redraw),
+        ("display_link", Self::DisplayLink),
+        ("acquire", Self::Acquire),
+        ("runtime", Self::Runtime),
+        ("view", Self::View),
+        ("commit", Self::Commit),
+        ("layout", Self::Layout),
+        ("text", Self::Text),
+        ("glyph_atlas", Self::GlyphAtlas),
+        ("paint", Self::Paint),
+        ("apply", Self::Apply),
+        ("upload", Self::Upload),
+        ("encode", Self::Encode),
+        ("submit", Self::Submit),
+        ("present", Self::Present),
+        ("text_warm", Self::TextWarm),
+        ("system_font_fallback", Self::SystemFontFallback),
+        ("input", Self::Input),
+        ("motion", Self::Motion),
+        ("a11y", Self::A11y),
+        ("poll", Self::Poll),
+        ("damage", Self::Damage),
+        ("occlude", Self::Occlude),
+        ("layers", Self::Layers),
+    ];
+
+    /// Compact index used by the opt-in async-signal-safe crash-capture breadcrumb.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn to_breadcrumb(self) -> u8 {
+        match self {
+            Self::Redraw => 0,
+            Self::DisplayLink => 1,
+            Self::Acquire => 2,
+            Self::Runtime => 3,
+            Self::View => 4,
+            Self::Commit => 5,
+            Self::Layout => 6,
+            Self::Text => 7,
+            Self::GlyphAtlas => 8,
+            Self::Paint => 9,
+            Self::Apply => 10,
+            Self::Upload => 11,
+            Self::Encode => 12,
+            Self::Submit => 13,
+            Self::Present => 14,
+            Self::TextWarm => 15,
+            Self::SystemFontFallback => 16,
+            Self::Input => 17,
+            Self::Motion => 18,
+            Self::A11y => 19,
+            Self::Poll => 20,
+            Self::Damage => 21,
+            Self::Occlude => 22,
+            Self::Layers => 23,
+        }
+    }
+
+    /// Decodes a breadcrumb index produced by [`Self::to_breadcrumb`].
+    #[doc(hidden)]
+    #[inline]
+    pub const fn from_breadcrumb(raw: u8) -> Option<Self> {
+        let idx = raw as usize;
+        if idx < Self::ALL_BREADCRUMBS.len() {
+            Some(Self::ALL_BREADCRUMBS[idx].1)
+        } else {
+            None
+        }
+    }
+
+    /// Short lowercase identifier for crash reports and diagnostics.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn breadcrumb_name(self) -> &'static str {
+        Self::ALL_BREADCRUMBS[self.to_breadcrumb() as usize].0
+    }
+
+    /// Parses a stage name produced by [`Self::breadcrumb_name`].
+    #[doc(hidden)]
+    pub fn from_breadcrumb_name(name: &str) -> Option<Self> {
+        Self::ALL_BREADCRUMBS
+            .iter()
+            .find_map(|&(label, stage)| (label == name).then_some(stage))
+    }
 }
 
 /// One stage boundary event delivered to `App::on_frame_stage`

@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 mod slot;
 
@@ -617,22 +617,68 @@ fn emit_slow(stage: FrameStage, boundary: StageBoundary) {
     }
 }
 
+const BREADCRUMB_INACTIVE: u8 = u8::MAX;
+const BREADCRUMB_NONE: u8 = u8::MAX - 1;
+
+static BREADCRUMB_ENABLED: AtomicBool = AtomicBool::new(false);
+static CURRENT_STAGE_BREADCRUMB: AtomicU8 = AtomicU8::new(BREADCRUMB_NONE);
+
+/// Enables the process-wide relaxed atomic [`FrameStage`] breadcrumb read by opt-in native crash
+/// capture. Costs a single relaxed load on [`StageGuard::enter`] when disabled.
+#[doc(hidden)]
+pub fn enable_stage_breadcrumb() {
+    BREADCRUMB_ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Returns the most recently entered [`FrameStage`] when [`enable_stage_breadcrumb`] is active.
+/// Async-signal-safe: performs only a single relaxed atomic load.
+#[doc(hidden)]
+#[inline]
+pub fn current_stage_breadcrumb() -> Option<FrameStage> {
+    FrameStage::from_breadcrumb(CURRENT_STAGE_BREADCRUMB.load(Ordering::Relaxed))
+}
+
 /// RAII stage boundary guard emitting `Begin` on creation and `End` on `end()` or drop.
-#[derive(Default)]
-pub struct StageGuard(Option<FrameStage>);
+pub struct StageGuard {
+    stage: Option<FrameStage>,
+    prev_breadcrumb: u8,
+}
+
+impl Default for StageGuard {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            stage: None,
+            prev_breadcrumb: BREADCRUMB_INACTIVE,
+        }
+    }
+}
 
 impl StageGuard {
     #[inline(always)]
     pub fn enter(stage: FrameStage) -> Self {
-        Self(ACTIVE.get().then(|| {
+        let prev_breadcrumb = if BREADCRUMB_ENABLED.load(Ordering::Relaxed) {
+            CURRENT_STAGE_BREADCRUMB.swap(stage.to_breadcrumb(), Ordering::Relaxed)
+        } else {
+            BREADCRUMB_INACTIVE
+        };
+        let stage = ACTIVE.get().then(|| {
             emit_slow(stage, StageBoundary::Begin);
             stage
-        }))
+        });
+        Self {
+            stage,
+            prev_breadcrumb,
+        }
     }
 
     #[inline(always)]
     pub fn end(&mut self) {
-        if let Some(stage) = self.0.take() {
+        if self.prev_breadcrumb != BREADCRUMB_INACTIVE {
+            CURRENT_STAGE_BREADCRUMB.store(self.prev_breadcrumb, Ordering::Relaxed);
+            self.prev_breadcrumb = BREADCRUMB_INACTIVE;
+        }
+        if let Some(stage) = self.stage.take() {
             emit_slow(stage, StageBoundary::End);
         }
     }

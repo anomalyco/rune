@@ -35,6 +35,7 @@ mod active_trim;
 #[doc(hidden)] pub mod app_args;
 mod chrome_spec;
 #[doc(hidden)] pub mod config;
+#[doc(hidden)] pub mod crash;
 #[doc(hidden)] pub mod dev_state;
 #[doc(hidden)] pub mod frame_sink;
 #[doc(hidden)] pub mod handle;
@@ -62,6 +63,10 @@ pub use app_args::{
     RELAUNCH_DROPS, extra_args, is_headless, set_app_id, set_extra_args, without_relaunch_drops,
 };
 pub use chrome_spec::Chrome;
+pub use crash::{
+    CrashFrame, CrashKind, CrashReport, MAX_CRASH_REPORTS, take_crash_reports,
+    take_crash_reports_in,
+};
 pub use frame_sink::{
     CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest,
     GpuFrameSink, capture_color_info, frame_sink_fn,
@@ -334,6 +339,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_os = "android", allow(dead_code))]
     #[doc(hidden)] pub dev_state: Option<DevState<S>>,
     #[doc(hidden)] pub saved_state: SavedStateHooks<S>,
+    #[doc(hidden)] pub crash: crash::CrashConfig<S>,
 }
 
 impl<S: 'static> App<S> {
@@ -480,6 +486,7 @@ impl<S: 'static> App<S> {
             #[cfg(debug_assertions)]
             dev_state: None,
             saved_state: SavedStateHooks::with_staged_root(),
+            crash: crash::CrashConfig::default(),
         }
     }
 

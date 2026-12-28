@@ -421,6 +421,7 @@ impl<S: 'static> App<S> {
             #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")))]
             Err(StartError::Window(WITHOUT_TOOLING.into()))
         } else {
+            self.prepare_crash_capture();
             if self.open && let Some(name) = args.scene.as_deref() {
                 resolve_scene(&self.spec, name).map_err(StartError::Headless)?;
             }
