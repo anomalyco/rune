@@ -730,7 +730,7 @@ fn lazy_custom_data_materialize_enforces_bounds_and_reports_errors() {
         .lazy_data(
             "application/x-overflow",
             LazyDragData::new(|w| {
-                let _ = w.write_all(b"123456");
+                w.write_all(b"123456").ok();
                 Ok(())
             })
             .max_bytes(5)

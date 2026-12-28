@@ -538,7 +538,7 @@ mod unix_pipe_tests {
         let (read_fd, write_fd) = make_unix_pipe();
         let (outcome, err) =
             stream_fd_bounded(write_fd, &cancel, 16, Duration::from_secs(2), |out| {
-                let _ = out.write_all(b"0123456789abcdef!");
+                out.write_all(b"0123456789abcdef!").ok();
                 Ok(())
             });
         assert_eq!(outcome, WriteOutcome::TooLarge);

@@ -479,15 +479,15 @@ fn x11_stream_manager_direct_incr_failure_and_disconnect() {
     use std::time::Duration;
 
     fn wait_pump(mgr: &mut StreamManager, wake_rx: &mpsc::Receiver<()>) -> Vec<Effect> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = rune_core::time::now() + Duration::from_secs(2);
         loop {
             let fx = mgr.pump();
             if !fx.is_empty() || mgr.active_len() == 0 {
                 return fx;
             }
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let rem = deadline.saturating_duration_since(rune_core::time::now());
             assert!(!rem.is_zero(), "timed out waiting for X11 stream wake");
-            let _ = wake_rx.recv_timeout(rem.min(Duration::from_millis(50)));
+            wake_rx.recv_timeout(rem.min(Duration::from_millis(50))).ok();
         }
     }
 
