@@ -826,7 +826,8 @@ fn gpu_rect_fast_and_image_fast_core_rim_matches_full_and_uses_core() {
         let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
         slots[variant::PINNED_SLOT_RECT_FAST] = Some(pipe.clone());
         renderer.pinned = Some(slots);
-        renderer.set_spatial_nodes(&nodes);
+        // Only pass unit-opacity spatial nodes so `PINNED_SLOT_RECT_FAST` stays enabled.
+        renderer.set_spatial_nodes(&nodes[..2]);
         renderer.prepare(device, queue, &mut text.atlas, &rect_scene, (w, h));
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, clear);
