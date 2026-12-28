@@ -224,3 +224,32 @@ fn scrub_xattrs(fd: libc::c_int) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Checks whether the current process's effective credentials can write to `path` via
+/// `faccessat(AT_FDCWD, path, W_OK, AT_EACCESS)` without modifying `path` or spawning a child.
+pub(super) fn check_writable_access(path: &Path) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated POSIX path for the duration of `faccessat(2)`.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::W_OK, libc::AT_EACCESS) }
+        == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Returns `true` when `path` resides on a filesystem mounted read-only (`MNT_RDONLY`).
+pub(super) fn is_read_only_mount(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `libc::statfs` is a plain C struct; zero-initialization produces a valid out-buffer.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and `st` is writable for `size_of::<libc::statfs>()`.
+    if unsafe { libc::statfs(c_path.as_ptr(), &raw mut st) } != 0 {
+        return false;
+    }
+    (st.f_flags & (libc::MNT_RDONLY as u32)) != 0
+}
