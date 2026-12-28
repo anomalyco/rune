@@ -236,6 +236,7 @@ impl RuntimeCore {
         exact_virtual: Option<(&str, &str)>,
         focus_ring: bool,
     ) {
+        let mut was: Option<(NodeId, f64, Option<f32>, f64, scroll_offset::GlideCurve)> = None;
         for pass in 0..4 {
             let mut estimated = false;
             let mut target_idx = None;
@@ -312,44 +313,66 @@ impl RuntimeCore {
                 self.tree.node(v).id,
             );
             let max = super::super::snap::clamp_max(self.scroll_overflow_x(v));
-            let cur = {
+            let focus_curve = (pass == 0)
+                .then(|| self.focus_reveal_curve(v, focus_ring, instant))
+                .flatten();
+            let (cur, base, prev_glide) = {
                 let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                     return;
                 };
                 st.x.max = max;
-                st.x.offset
+                let base = if focus_curve.is_some() {
+                    super::super::reveal::focus::glide_base_x(st, max)
+                } else {
+                    st.x.offset
+                };
+                (st.x.offset, base, super::super::reveal::focus::glide_vel_x(st))
             };
             let raw_offset = if focus_ring {
-                scroll_edge::reveal_focus_sides(cur, left, width, viewport, margin)
+                scroll_edge::reveal_focus_sides(base, left, width, viewport, margin)
             } else {
-                scroll_edge::reveal_sides(cur, left, width, viewport, margin)
+                scroll_edge::reveal_sides(base, left, width, viewport, margin)
             }.clamp(0.0, max);
+            if focus_curve.is_some() && !estimated && prev_glide.is_some() && (raw_offset - base).abs() <= 0.5 {
+                return;
+            }
             let offset = if estimated {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.snap.clear_axis(true);
                 }
                 raw_offset
-            } else if pass > 0 || (raw_offset - cur).abs() > 1e-6 {
+            } else if pass > 0 || (raw_offset - base).abs() > 1e-6 {
                 let (ms, me) = scroll_edge::clamp_reveal_margins(margin, width, viewport);
                 let vis_lo = left + width + me - viewport;
                 let vis_hi = left - ms;
                 self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
             } else {
-                cur
+                base
             };
-            if (offset - cur).abs() < 1e-6 && pass > 0 {
+            if focus_curve.is_some() && !estimated && prev_glide.is_some() && (offset - base).abs() <= 0.5 {
                 return;
             }
-            if offset.is_finite() && (!cur.is_finite() || (offset - cur).abs() > 1e-6) {
+            if let Some(curve) = focus_curve {
+                was = Some((id, cur, prev_glide, viewport, curve));
+            }
+            if (offset - cur).abs() < 1e-6 && pass > 0 {
+                break;
+            }
+            let stop_glide = focus_curve.is_some() && prev_glide.is_some();
+            if offset.is_finite() && (!cur.is_finite() || (offset - cur).abs() > 1e-6 || stop_glide) {
                 self.interrupt_scroll_coast(Some((id, true)));
             }
             if let Some(st) = self.scroll.scrolls.get_mut(&id)
-                && offset != st.x.offset
+                && (offset != st.x.offset || stop_glide)
             {
+                let before = st.x.offset;
                 st.x.offset = offset;
                 st.x.motion = XMotion::Rest;
+                st.tween[0] = None;
                 st.moved();
-                st.note_source(crate::ScrollSource::Programmatic);
+                if offset != before {
+                    st.note_source(crate::ScrollSource::Programmatic);
+                }
             }
             let window = if pass == 0 {
                 self.virtual_window_changed()
@@ -357,12 +380,12 @@ impl RuntimeCore {
                 self.virtual_viewport_uncovered()
             };
             if !window {
-                return;
+                break;
             }
             self.commit_virtual_scroll(
                 app,
                 &Tx {
-                    commit: if instant {
+                    commit: if instant || was.is_some() {
                         Commit::Instant
                     } else {
                         Commit::Animate
@@ -370,6 +393,16 @@ impl RuntimeCore {
                     ..Tx::default()
                 },
             );
+        }
+        if let Some((id, start, prev_glide, viewport, curve)) = was
+            && let Some(st) = self.scroll.scrolls.get_mut(&id)
+            && (st.x.offset - start).abs() > 0.5
+        {
+            let end = st.x.offset;
+            super::super::reveal::focus::launch_focus_glide_x(st, curve, start, end, viewport, prev_glide);
+            if self.virtual_window_changed() {
+                self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            }
         }
     }
 }

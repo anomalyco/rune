@@ -135,4 +135,12 @@ impl Tx {
     pub fn set_key_scroll(&mut self, spec: crate::KeyScroll) {
         self.cold_mut().key_scroll = Some(spec);
     }
+
+    /// Sets the default focus-reveal scrolling behavior for this window from now on, as
+    /// [`App::focus_reveal`](crate::App::focus_reveal) configures at launch.
+    ///
+    /// Individual scroll viewports can still override this with [`El::focus_reveal`].
+    pub fn set_focus_reveal(&mut self, spec: crate::FocusReveal) {
+        self.cold_mut().focus_reveal = Some(spec);
+    }
 }

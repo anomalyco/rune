@@ -320,6 +320,8 @@ tx_cold_fields! {
             trackpad_momentum: Option<bool>,
             /// `Tx::set_key_scroll`.
             key_scroll: Option<crate::KeyScroll>,
+            /// `Tx::set_focus_reveal`.
+            focus_reveal: Option<crate::FocusReveal>,
         }
 
         replace {

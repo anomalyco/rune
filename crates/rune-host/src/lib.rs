@@ -201,7 +201,7 @@ pub(crate) use edit::{
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use el::{
-    Align, Cursor, CursorImage, Cycle, DotCycle, DotCycleDot, DropFeedback, El, ImePurpose,
+    Align, Cursor, CursorImage, Cycle, DotCycle, DotCycleDot, DropFeedback, El, FocusReveal, ImePurpose,
     InputMode, KeyScroll, OptionAsAlt, OverlayTarget, Phase, PointerEvent, PointerKind, PointerMetrics,
     PressActivation, ScrollPhysics, ShaderSpec, SharedScrollPhysics, Tx, TxHandler,
 };

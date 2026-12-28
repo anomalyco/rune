@@ -54,7 +54,7 @@ use crate::machine::{Attempt, Effects};
     /// Synthesize trackpad rubber-band and release coasting for hosts without OS momentum.
     trackpad_momentum: bool,
     pub(crate) physics: super::physics::PhysicsState,
-    pub(crate) key_scroll: crate::KeyScroll,
+    pub(crate) key_scroll: crate::KeyScroll, pub(crate) focus_reveal: crate::FocusReveal,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
     wheel_glide: bool,
     /// Easing curve used for whole mouse-wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`).
@@ -99,7 +99,7 @@ impl ScrollTables {
             trackpad: super::trackpad::State::Idle,
             drag_edge: Default::default(),
             trackpad_momentum: false,
-            physics: Default::default(), key_scroll: crate::KeyScroll::new(),
+            physics: Default::default(), key_scroll: crate::KeyScroll::new(), focus_reveal: crate::FocusReveal::new(),
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,

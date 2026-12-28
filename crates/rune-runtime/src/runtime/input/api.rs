@@ -184,6 +184,10 @@ impl<S: 'static> Runtime<S> {
         core pub fn key_scroll(&self) -> crate::KeyScroll;
         /// Sets the default [`KeyScroll`](crate::KeyScroll) for this runtime.
         core_mut pub fn set_key_scroll(&mut self, spec: crate::KeyScroll);
+        /// Default [`FocusReveal`](crate::FocusReveal) configured for this runtime.
+        core pub fn focus_reveal(&self) -> crate::FocusReveal;
+        /// Sets the default [`FocusReveal`](crate::FocusReveal) for this runtime.
+        core_mut pub fn set_focus_reveal(&mut self, spec: crate::FocusReveal);
         /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
         /// (default [`WheelCurve::Chromium`], configured by
         /// [`App::wheel_curve`](crate::App::wheel_curve) or

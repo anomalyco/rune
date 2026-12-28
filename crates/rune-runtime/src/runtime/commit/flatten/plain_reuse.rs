@@ -273,6 +273,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.scroll_snap.is_none()
         && r.scroll_physics.is_none()
         && r.key_scroll.is_none()
+        && r.focus_reveal.is_none()
         && r.on_path.is_none()
         && r.sticky.is_none()
         && r.scroll_edges == crate::el::ScrollEdges::default()
