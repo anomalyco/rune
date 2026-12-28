@@ -13,6 +13,19 @@ use std::sync::Arc;
 /// Maximum width or height (in pixels) accepted for an imported `AHardwareBuffer`.
 pub(crate) const MAX_AHB_DIM: u32 = 16384;
 
+/// Environment variable overriding [`ImportCapabilities::prefer_copy`] (`1`/`true`/`on`/`yes` to
+/// force the copy path, `0`/`false`/`off`/`no` to disable it even on PowerVR).
+pub(crate) const AHB_FORCE_COPY_ENV: &str = "RUNE_AHB_FORCE_COPY";
+
+/// Raw `VkFormat` discriminants for directly importable RGB formats, kept as `i32` so
+/// cross-platform unit tests can exercise the mapping without `rune_gpu::vk` (Linux/Android only).
+pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: i32 = 37;
+pub(crate) const VK_FORMAT_R8G8B8A8_SRGB: i32 = 43;
+pub(crate) const VK_FORMAT_B8G8R8A8_UNORM: i32 = 44;
+pub(crate) const VK_FORMAT_B8G8R8A8_SRGB: i32 = 50;
+pub(crate) const VK_FORMAT_A2B10G10R10_UNORM_PACK32: i32 = 64;
+pub(crate) const VK_FORMAT_R16G16B16A16_SFLOAT: i32 = 97;
+
 /// `AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM` (`1`): 8-bit RGBA.
 pub const AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM: u32 = 1;
 /// `AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM` (`2`): 8-bit RGB with undefined alpha (forced to `1.0`).
@@ -109,6 +122,12 @@ pub struct ImportCapabilities {
     pub sampler_ycbcr_conversion: bool,
     /// `VK_EXT_queue_family_foreign` is enabled for foreign queue-family ownership transfers.
     pub queue_family_foreign: bool,
+    /// Prefer copying standard RGB `AHardwareBuffer`s into an owned pooled texture over zero-copy
+    /// direct sampling whenever `TRANSFER_SRC` is supported. Enabled automatically on Imagination
+    /// PowerVR GPUs (where directly sampling GLES-written buffers corrupts the picture) and
+    /// overridable via `RUNE_AHB_FORCE_COPY`. Formats without `TRANSFER_SRC` still fall back to
+    /// direct sampling when linear-filterable `SAMPLED_IMAGE` is available.
+    pub prefer_copy: bool,
 }
 
 impl ImportCapabilities {
@@ -184,6 +203,68 @@ impl AhbFormatClass {
 
     pub(crate) const fn opaque_alpha(self) -> bool {
         matches!(self, Self::Rgbx8 | Self::Yuv8 | Self::YuvP010 | Self::ExternalOpaque)
+    }
+}
+
+/// Returns `true` when `vendor_id` or `adapter_name` identifies an Imagination PowerVR GPU.
+pub(crate) fn is_powervr_adapter(adapter_name: &str, vendor_id: u32) -> bool {
+    vendor_id == rune_gpu::present_policy::IMAGINATION_VENDOR_ID
+        || adapter_name
+            .as_bytes()
+            .windows(b"powervr".len())
+            .any(|w| w.eq_ignore_ascii_case(b"powervr"))
+}
+
+/// Resolves [`ImportCapabilities::prefer_copy`] from an optional `RUNE_AHB_FORCE_COPY` value and
+/// PowerVR auto-detection.
+pub(crate) fn resolve_prefer_copy(env_override: Option<&str>, is_powervr: bool) -> bool {
+    let Some(raw) = env_override else {
+        return is_powervr;
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        true
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        false
+    } else {
+        is_powervr
+    }
+}
+
+/// Maps a raw `VkFormat` reported for an `AHardwareBuffer` to the `rune_gpu::TextureFormat` Rune
+/// samples. 8-bit `*_SRGB` twins map to their UNORM counterparts because Rune's video shader
+/// decodes sRGB itself; sampling through an sRGB view would decode twice.
+pub(crate) const fn direct_wgpu_format_for_vk_raw(
+    raw_format: i32,
+) -> Option<rune_gpu::TextureFormat> {
+    match raw_format {
+        VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_R8G8B8A8_SRGB => {
+            Some(rune_gpu::TextureFormat::Rgba8Unorm)
+        }
+        VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB => {
+            Some(rune_gpu::TextureFormat::Bgra8Unorm)
+        }
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32 => Some(rune_gpu::TextureFormat::Rgb10a2Unorm),
+        VK_FORMAT_R16G16B16A16_SFLOAT => Some(rune_gpu::TextureFormat::Rgba16Float),
+        _ => None,
+    }
+}
+
+/// Returns the UNORM twin of a raw 8-bit `*_SRGB` `VkFormat` (same texel layout), or `raw_format`
+/// unchanged otherwise.
+pub(crate) const fn unorm_twin_vk_format_raw(raw_format: i32) -> i32 {
+    match raw_format {
+        VK_FORMAT_R8G8B8A8_SRGB => VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_SRGB => VK_FORMAT_B8G8R8A8_UNORM,
+        other => other,
     }
 }
 
@@ -307,12 +388,14 @@ pub(crate) struct VulkanAhbFormatInfo {
 }
 
 /// Chooses the lowest-cost legal Vulkan import path for an `AHardwareBuffer`:
-/// 1. [`ImportMode::DirectSample`] when a standard `rune_gpu::TextureFormat` supports both
+/// 1. [`ImportMode::DirectCopy`] when `caps.prefer_copy` is set (such as on PowerVR) and a
+///    standard `rune_gpu::TextureFormat` supports `TRANSFER_SRC`.
+/// 2. [`ImportMode::DirectSample`] when a standard `rune_gpu::TextureFormat` supports both
 ///    `SAMPLED_IMAGE` and `SAMPLED_IMAGE_FILTER_LINEAR` (zero copy, zero blit; `R8G8B8X8_UNORM`
 ///    forces alpha to `1.0` via `VkImageView` component swizzle).
-/// 2. [`ImportMode::DirectCopy`] when a standard format supports `TRANSFER_SRC` without
+/// 3. [`ImportMode::DirectCopy`] when a standard format supports `TRANSFER_SRC` without
 ///    linear-filterable `SAMPLED_IMAGE`.
-/// 3. [`ImportMode::YcbcrBlit`] for external/vendor YUV, YCbCr, or non-wgpu RGB formats.
+/// 4. [`ImportMode::YcbcrBlit`] for external/vendor YUV, YCbCr, or non-wgpu RGB formats.
 pub(crate) fn plan_import_mode(
     validated: ValidatedAhbDesc,
     vk: VulkanAhbFormatInfo,
@@ -321,6 +404,12 @@ pub(crate) fn plan_import_mode(
     if !vk.is_external
         && let Some(wgpu_format) = vk.direct_wgpu_format
     {
+        if caps.prefer_copy && vk.has_transfer_src {
+            return Ok(ImportMode::DirectCopy {
+                wgpu_format,
+                opaque_alpha: validated.opaque_alpha,
+            });
+        }
         if vk.has_sampled_image && vk.has_sampled_filter_linear {
             return Ok(ImportMode::DirectSample {
                 wgpu_format,
@@ -364,6 +453,10 @@ pub(crate) struct AhbCacheKey {
     pub(crate) raw_ptr: usize,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// Row stride in pixels from `AHardwareBuffer_describe`; prevents a reallocated buffer with
+    /// different row padding from aliasing at the same address/size/format below API 31 (where
+    /// `buffer_id` is unavailable).
+    pub(crate) stride: u32,
     pub(crate) ahb_format: u32,
     pub(crate) usage: u64,
 }

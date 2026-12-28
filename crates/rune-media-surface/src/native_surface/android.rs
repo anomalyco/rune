@@ -12,7 +12,11 @@
 //!   (`R8G8B8X8_UNORM` forces alpha to `1.0` via `VkImageView` component swizzle) and cached by
 //!   AHB allocation identity across `ImageReader` cycles.
 //! - Known RGB formats advertising `TRANSFER_SRC` without linear-filterable `SAMPLED_IMAGE` fall
-//!   back to copying into a 3-slot pooled `rune_gpu::Texture`.
+//!   back to copying into a 3-slot pooled `rune_gpu::Texture`. The copy path is also preferred when
+//!   `ImportCapabilities::prefer_copy` is set (Imagination PowerVR adapters, or overridden via
+//!   `RUNE_AHB_FORCE_COPY`) and `TRANSFER_SRC` is advertised, avoiding corrupted direct sampling of
+//!   GLES-written buffers. Reported 8-bit `*_SRGB` Vulkan formats are imported through their UNORM
+//!   twin so the video shader does not decode sRGB twice.
 //! - Opaque/vendor-tiled MediaCodec YUV buffers (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`)
 //!   and YCbCr formats (`Y8Cb8Cr8_420`, `YCbCr_P010`, `IMPLEMENTATION_DEFINED`) reuse cached
 //!   imported `VkImage`/`VkDeviceMemory`/`VkImageView` handles and blit via a raw Vulkan
