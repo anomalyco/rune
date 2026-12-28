@@ -32,6 +32,17 @@ fn triangle_count<S: 'static>(rt: &Runtime<S>) -> usize {
     rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count()
 }
 
+fn mask_count<S: 'static>(rt: &Runtime<S>) -> usize {
+    use crate::render::shader_consts::IMAGE_FLAG_TINT;
+    rt.instances
+        .iter()
+        .filter(|i| {
+            i.kind() == Some(crate::render::Kind::Image)
+                && (i.params[2] as u32 & IMAGE_FLAG_TINT) != 0
+        })
+        .count()
+}
+
 #[test]
 fn analytic_diagram_fill_emits_single_outline_instance_and_paints_across_pan_and_zoom() {
     let circle = DiagramPathSpec::ellipse([20.0, 20.0], 18.0, 18.0);
@@ -214,8 +225,15 @@ fn unsupported_constructs_and_adversarial_bands_fall_back_to_triangles() {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        assert!(outline_instances(&rt).is_empty(), "{name}: expected triangulated fallback, got analytic outline");
-        assert!(triangle_count(&rt) > 0, "{name}: fallback must still draw triangulated fill");
+        assert!(outline_instances(&rt).is_empty(), "{name}: expected fallback, got analytic outline");
+        if name == "concentrated_band" {
+            // 80 contours exceed `MASK_FALLBACK_MIN_CONTOURS`, so the fallback uses a cached AAA mask.
+            assert_eq!(mask_count(&rt), 1, "{name}: expected cached AAA coverage-mask fallback");
+            let px = cpu_render(&rt, 240.0, 120.0, 1.0);
+            assert_eq!(rgba_at(&px, 240, 0, 15), [255, 0, 0, 255], "{name}: mask fallback must paint bar 0");
+        } else {
+            assert!(triangle_count(&rt) > 0, "{name}: fallback must still draw triangulated fill");
+        }
         assert!(!rt.text.atlas.outlines.has_records(), "{name}: rejected fill must not populate OutlineStore");
     }
 }

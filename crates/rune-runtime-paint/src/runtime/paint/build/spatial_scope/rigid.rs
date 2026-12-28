@@ -346,8 +346,24 @@ pub(super) fn try_open_spatial_rigid_translate(
     // gliding so glyphs do not step whole pixels inside a fractional `SpatialNode`. Text-free
     // subtrees (such as a plain gliding card) have no atlas glyphs and are checked below.
     let outline_glides = rt.text.draws_outline_glides();
+    // `RigidTranslate` (and off-thread stall replay) applies raw `offset * scale` while gliding
+    // and rounds to whole pixels once settled, without `apply_offset_snap_cold`'s eased
+    // `offset_delta_px` correction. Keep glides with fractional-pixel resting endpoints on the
+    // normal path so they do not pop by up to 0.5 px on launch or landing.
+    let frac_glide_endpoint = gliding && {
+        let store = rt.scene.store();
+        let o = own_off_opt.unwrap_or(Vec2::ZERO);
+        let t = store.target(id, prop::OFFSET).unwrap_or(o);
+        snap::offset_delta_px(t.x, s) != 0.0
+            || snap::offset_delta_px(t.y, s) != 0.0
+            || (!promoted && {
+                let orig = store.origin(id, prop::OFFSET).unwrap_or(o);
+                snap::offset_delta_px(orig.x, s) != 0.0 || snap::offset_delta_px(orig.y, s) != 0.0
+            })
+    };
     if gliding
         && (rt.host.renderer_kind.is_cpu()
+            || frac_glide_endpoint
             || pcold.font_smoothing.is_some()
             || n.vis.grid.is_some()
             || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some())
@@ -391,8 +407,9 @@ pub(super) fn try_open_spatial_rigid_translate(
             crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, i)
         }
     };
-    let allow_small_anim_offset = is_offset_scope
-        && off_anim
+    // Keep small step-snapped (`motion_snaps`) offset tracks off `RigidTranslate` so
+    // `OffsetTrackSlot` can continue patching them in place during `loop_step` and quiet polls.
+    let allow_small_anim_offset = gliding
         && !rt.host.renderer_kind.is_cpu()
         && rt.paint.spatial.rigid.promoted.len() < MAX_PROMOTED_RIGID / 2;
     if sub_len == 0
