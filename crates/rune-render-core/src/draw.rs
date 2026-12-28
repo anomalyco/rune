@@ -11,6 +11,7 @@ mod frame;
 pub mod glyph_pack;
 pub mod ground;
 mod plain;
+pub mod replay;
 pub mod runs;
 mod tracked;
 

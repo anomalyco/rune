@@ -92,6 +92,7 @@ impl Host {
     }
 
     fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
+        self.revoke_stall_present();
         self.reset_frame_hold();
         if self.poll_gpu_loss() {
             return;

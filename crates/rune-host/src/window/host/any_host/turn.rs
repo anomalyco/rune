@@ -201,6 +201,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn terminate_in_turn(&mut self) {
+        self.shutdown_stall_present();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.native_handle.mark_closed(None);

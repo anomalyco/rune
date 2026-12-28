@@ -24,9 +24,13 @@ mod clock;
 mod compact;
 mod lanes;
 mod raw;
+mod snapshot;
 mod started;
 mod tracks;
 mod typed;
+
+#[doc(hidden)]
+pub use self::snapshot::TrackSnapshot;
 
 use self::tracks::Mode;
 

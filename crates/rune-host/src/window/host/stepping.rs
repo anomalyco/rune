@@ -512,6 +512,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn apply_placement(&mut self, event_loop: &ActiveEventLoop) {
+        self.revoke_stall_present();
         let (Some(request), Some(w)) = (&self.placement, &self.win) else { return };
         if is_wayland(event_loop) { return; }
         #[cfg(target_os = "macos")]
@@ -637,6 +638,7 @@ impl Host {
     /// surface size changed.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn sync_surface_size(&mut self) -> bool {
+        self.revoke_stall_present();
         let Some(w) = self.win.as_mut() else { return false };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();

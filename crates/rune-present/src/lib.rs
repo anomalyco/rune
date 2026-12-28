@@ -15,6 +15,8 @@ mod types;
 
 pub mod pacing;
 #[doc(hidden)]
+pub mod spatial_motion;
+#[doc(hidden)]
 pub mod timing;
 
 pub use pose::PoseDirtySubreason;

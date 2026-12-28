@@ -498,6 +498,16 @@ impl MetalSurfaceLease {
     pub fn present(&self, texture: SurfaceTexture) {
         texture.present();
     }
+
+    /// Presents `texture` and waits until its Metal command buffer is scheduled before returning.
+    /// Returns `true` when the drawable was queued for presentation (not suppressed by hide).
+    pub fn present_scheduled(&self, mut texture: SurfaceTexture) -> bool {
+        if let (Some(queue), Some(output)) = (texture.queue.take(), texture.output.take()) {
+            queue.present_direct_inner(&output, true)
+        } else {
+            false
+        }
+    }
 }
 
 fn acquire_current_texture(

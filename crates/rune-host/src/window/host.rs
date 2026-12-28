@@ -40,6 +40,7 @@ use crate::windows::WindowOptions;
 #[doc(hidden)] pub mod render;
 #[doc(hidden)] pub mod shared;
 #[doc(hidden)] pub mod shell_requests;
+pub(crate) mod stall_present;
 #[doc(hidden)] pub mod stepping;
 #[doc(hidden)] pub mod tooling_hooks;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
@@ -232,6 +233,10 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit,
     /// Last `keyboard_layout_generation()` observed by this window once keycaps are read.
     #[doc(hidden)] pub keyboard_layout_gen: Option<u64>,
+    /// Before `win` and `gpu`: joins the off-thread spatial-node redraw worker and drops its
+    /// `MetalSurfaceLease` before the surface or GPU device drops.
+    #[cfg_attr(not(all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(dead_code))]
+    pub(crate) stall_present: stall_present::StallPresent,
     #[doc(hidden)] pub win: Option<Win>,
     #[doc(hidden)] pub gpu: Option<(Arc<Gpu>, Renderer)>,
     /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling

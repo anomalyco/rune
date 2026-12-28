@@ -66,6 +66,37 @@ fn resting_visual_eq(rp: &RigidChildPose, b: &PresentedVisualBits, transform: [u
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 const MIN_OFFSET_RIGID_SUBTREE: usize = 4;
 
+/// Returns `true` when any descendant of `root` carries text or a terminal grid that depends on
+/// atlas-mask sub-pixel glide phases under non-outline font smoothing.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+fn subtree_has_atlas_text(
+    tree: &crate::runtime::types::TreeState,
+    root: usize,
+    sub_len: usize,
+    dense: bool,
+) -> bool {
+    let want = sub_len.saturating_sub(1);
+    if dense {
+        let start = root.saturating_add(1);
+        for c in start..start.saturating_add(want) {
+            if let Some(cn) = tree.get_node(c)
+                && (cn.text().is_some() || cn.vis.grid.is_some())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut walk = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, root);
+    while let Some(c) = walk.next(tree) {
+        let cn = tree.node(c);
+        if cn.text().is_some() || cn.vis.grid.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Updates `SpatialRigidState::motion` and `offset_motion`, ticks quiet-frame TTLs down, and evicts
 /// unmounted nodes.
 #[inline]
@@ -159,6 +190,12 @@ pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
         if rt.paint.spatial.cur_outline_glide()
             && (n.vis.grid.is_some()
                 || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some()))
+        {
+            return true;
+        }
+        if !rt.text.draws_outline_glides()
+            && rt.paint.spatial.entries.get(usize::from(rsid)).is_some_and(|e| !e.snap_int[0])
+            && (n.text().is_some() || n.vis.grid.is_some())
         {
             return true;
         }
@@ -305,14 +342,16 @@ pub(super) fn try_open_spatial_rigid_translate(
     let pmod = *rt.paint.inh_mod_of(pinh);
     let pcold = *pcold_buf.as_ref().unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
     // Atlas-mask text (e.g. macOS `FontSmoothing::On`, `DirectWrite`, `ClearType`) selects
-    // sub-pixel glide phases during paint; keep it on the normal path while gliding so glyphs do
-    // not step whole pixels inside a fractional `SpatialNode`.
+    // sub-pixel glide phases during paint; keep text-bearing subtrees on the normal path while
+    // gliding so glyphs do not step whole pixels inside a fractional `SpatialNode`. Text-free
+    // subtrees (such as a plain gliding card) have no atlas glyphs and are checked below.
+    let outline_glides = rt.text.draws_outline_glides();
     if gliding
-        && (!rt.text.draws_outline_glides()
-            || rt.host.renderer_kind.is_cpu()
+        && (rt.host.renderer_kind.is_cpu()
             || pcold.font_smoothing.is_some()
             || n.vis.grid.is_some()
-            || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some()))
+            || n.vis.cold.rare_extra_get().is_some_and(|e| e.font_smoothing.is_some())
+            || (!outline_glides && n.text().is_some()))
     {
         if promoted { rt.paint.spatial.rigid.evict(id); }
         return false;
@@ -352,9 +391,22 @@ pub(super) fn try_open_spatial_rigid_translate(
             crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, i)
         }
     };
+    let allow_small_anim_offset = is_offset_scope
+        && off_anim
+        && !rt.host.renderer_kind.is_cpu()
+        && rt.paint.spatial.rigid.promoted.len() < MAX_PROMOTED_RIGID / 2;
     if sub_len == 0
-        || (!promoted && if is_offset_scope { sub_len < MIN_OFFSET_RIGID_SUBTREE } else { sub_len <= 1 && !worthy_leaf })
+        || (!promoted
+            && if is_offset_scope {
+                sub_len < MIN_OFFSET_RIGID_SUBTREE && !allow_small_anim_offset
+            } else {
+                sub_len <= 1 && !worthy_leaf
+            })
     {
+        return false;
+    }
+    if gliding && !outline_glides && sub_len > 1 && subtree_has_atlas_text(&rt.tree, i, sub_len, dense) {
+        if promoted { rt.paint.spatial.rigid.evict(id); }
         return false;
     }
     let (nw, nh) = rt.tree.geom(&rt.commit.layout).size(rt.tree.node(i));
@@ -482,7 +534,7 @@ pub(super) fn try_open_spatial_rigid_translate(
     let pe = rt.paint.spatial.entries.get(usize::from(parent_sid)).copied().unwrap_or(SpatialEntry::IDENTITY);
     let entry = SpatialEntry {
         parent: parent_sid, node_id: id, node_idx: i, kind: SpatialKind::RigidTranslate,
-        snap_int: [!gliding, !gliding], outline_glide: gliding || pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
+        snap_int: [!gliding, !gliding], outline_glide: (gliding && outline_glides) || pe.outline_glide, pixel_locked_y: pe.pixel_locked_y,
         offset_pt: scope.delta_pt, local_clip_px: clip_px, own_bounds_px: scope.base_bounds_px,
         opacity: 1.0, ..SpatialEntry::IDENTITY
     };

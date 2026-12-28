@@ -796,3 +796,31 @@ fn live_offset_spring_glides_with_outline_and_stays_closed_for_atlas_text() {
         assert!(entry_sid_of(&atlas, "list").is_none(), "atlas-mask gliding live_offset must stay closed");
     });
 }
+
+#[test]
+fn live_offset_spring_text_free_card_opens_rigid_scope_under_atlas_smoothing() {
+    struct State {
+        off: Live<[f32; 2]>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(400.0, 200.0).fill(rgb(0.0, 0.0, 0.0)).child(
+            el().absolute(0.0, 60.0)
+                .key("card")
+                .size(72.0, 48.0)
+                .fill(rgb(0.3, 0.7, 0.6))
+                .live_offset(s.off.smooth(Spring::new(0.65, 0.0))),
+        )
+    }
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(State { off: Live::new([0.0, 0.0]) }, view, (400.0, 200.0), Env::new(true, 2.0));
+        rt.set_font_smoothing(crate::FontSmoothing::On);
+        rt.frame(0.0);
+        rt.state.off.set([300.0, 0.0]);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let (sid, kind, _) = entry_sid_of(&rt, "card").expect("text-free gliding card opens scope");
+        assert_eq!(kind, SpatialKind::RigidTranslate);
+        let e = rt.core().paint.spatial.entries[usize::from(sid)];
+        assert!(!e.outline_glide && e.snap_int == [false, false]);
+    });
+}

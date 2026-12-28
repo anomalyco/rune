@@ -317,6 +317,7 @@ impl Host {
     #[doc(hidden)] pub fn drain_frame_presented_with(&mut self, allow_wayland_retry: bool) {
         #[cfg(target_os = "macos")]
         {
+            self.drain_stall_present_records();
             if let Some(max_seq) = self.max_registered_macos_drawable_seq() {
                 let mut comps = self.after_presented.take_outcomes_scratch();
                 self.frame_presented.drain_up_to_with(max_seq, |seq, at| {
