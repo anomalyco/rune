@@ -246,8 +246,10 @@ pub fn gpu_adapters() -> Vec<rune_gpu::AdapterInfo> {
 /// automatic selection. Evaluated right after `WGPU_ADAPTER_NAME` (so user environment overrides
 /// always win) and ahead of `WGPU_POWER_PREF` and [`set_gpu_power_preference`]. If the returned
 /// index is `None`, out of bounds (for example an unplugged eGPU), or incompatible with the target
-/// surface or Wayland compositor, Rune falls back cleanly to normal automatic selection without
-/// failing.
+/// surface or Wayland compositor (`zwp_linux_dmabuf_v1` v6+ accepts any advertised `sampling`
+/// tranche device; v5 and older require the compositor's main device), Rune falls back to
+/// automatic selection without failing, logging and emitting `DiagnosticCode::GpuAdapterFallback`
+/// with the rejection reason and effective adapter for any rejected non-`None` index.
 ///
 /// Call before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
 /// [`crate::App::run`] (or use [`crate::App::gpu_adapter`]); any prewarmed or parked GPU is

@@ -94,8 +94,10 @@ impl Reason {
 pub struct Pick {
     pub adapter: crate::Adapter,
     pub reason: Reason,
-    /// The compositor's main device as a PCI address, when it told us one.
+    /// The compositor's preferred/main device as a PCI address, when it told us one.
     compositor: Option<String>,
+    /// Why an app-configured adapter selector's choice was rejected, when one was.
+    selector_rejection: Option<SelectorRejection>,
 }
 
 impl Pick {
@@ -125,6 +127,19 @@ impl Pick {
     /// otherwise only its own device's.
     pub fn shows(&self, info: &crate::AdapterInfo) -> bool {
         shows(self.compositor.as_deref(), &info.device_pci_bus_id)
+    }
+
+    /// Why an app-configured adapter selector's choice was rejected in favor of [`Self::adapter`],
+    /// if a selector returned a non-`None` index that could not be used.
+    pub fn selector_rejection(&self) -> Option<&SelectorRejection> {
+        self.selector_rejection.as_ref()
+    }
+
+    /// Human-readable message combining [`Self::selector_rejection`] with the effective adapter
+    /// and [`Self::reason`], suitable for logging and `DiagnosticCode::GpuAdapterFallback`.
+    pub fn selector_rejection_message(&self) -> Option<String> {
+        let rejection = self.selector_rejection.as_ref()?;
+        Some(rejection.format_fallback(&self.adapter.get_info(), self.reason))
     }
 }
 
@@ -212,14 +227,14 @@ pub(crate) enum AppSelector<'a> {
     Preselected(Option<usize>),
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pick_with_selector_and_requirement<A, E, D, R, S>(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn pick_with_compositor_policy<A, E, D, R, S>(
     env_name: Option<&str>,
     env_dri_prime: Option<&str>,
     app_selector: AppSelector<'_>,
     env_power: Option<crate::PowerPreference>,
     app_power: Option<crate::PowerPreference>,
-    compositor: Option<&str>,
+    compositor: CompositorPolicy<'_>,
     displays: D,
     has_surface: bool,
     presented: bool,
@@ -227,7 +242,7 @@ pub(crate) fn pick_with_selector_and_requirement<A, E, D, R, S>(
     mut enumerate: E,
     mut request: R,
     mut software_label: S,
-) -> Result<(A, Reason, Option<usize>), PickError>
+) -> Result<(A, Reason, Option<usize>, Option<SelectorRejection>), PickError>
 where
     E: FnMut() -> (Vec<A>, Vec<(crate::AdapterInfo, bool)>),
     D: FnOnce() -> Vec<(u32, u32)>,
@@ -243,15 +258,15 @@ where
         let Some(index) = found else {
             return Err(PickError::Unavailable(format!("no GPU adapter matches WGPU_ADAPTER_NAME={name:?}")));
         };
-        return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
+        return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated, None));
     }
     if let Some(spec) = env_dri_prime.and_then(dri_prime::parse) {
         let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
         enumerated = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
-        if let Some(index) = dri_prime::select(&spec, compositor, infos)
+        if let Some(index) = dri_prime::select(&spec, compositor.main, infos)
             && (!hardware_only || !is_auto_deferred_info(&infos[index].0))
         {
-            return Ok((adapters.swap_remove(index), Reason::DriPrime, enumerated));
+            return Ok((adapters.swap_remove(index), Reason::DriPrime, enumerated, None));
         }
     }
     let no_hw_msg = |infos: &[(crate::AdapterInfo, bool)], label: &str| if infos.iter().any(|(i, u)| *u && crate::present_policy::is_nvidia_kepler_nvk(i)) { format!("only deferred NVIDIA Kepler NVK GPU adapter available ({label})") } else { format!("only software GPU adapter available ({label})") };
@@ -273,30 +288,40 @@ where
         }
         check_hw(request(power).map_err(PickError::Unavailable)?, reason, power, count, cached, enumerate)
     };
+    let mut selector_rejection = None;
     if !matches!(app_selector, AppSelector::None | AppSelector::Preselected(None)) {
         let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
         enumerated = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
         let chosen = match app_selector {
             AppSelector::Callback(selector) => by_selector(selector.as_ref(), compositor, infos),
             AppSelector::Preselected(index) => by_selected_index(index, compositor, infos),
-            AppSelector::None => None,
+            AppSelector::None => Ok(None),
         };
-        if let Some(index) = chosen
-            && (!hardware_only || !is_auto_deferred_info(&infos[index].0))
-        {
-            return Ok((adapters.swap_remove(index), Reason::AppAdapter, enumerated));
+        match chosen {
+            Ok(Some(index)) if !hardware_only || !is_auto_deferred_info(&infos[index].0) => {
+                return Ok((adapters.swap_remove(index), Reason::AppAdapter, enumerated, None));
+            }
+            Ok(Some(index)) => {
+                selector_rejection = Some(SelectorRejection::HardwareOnly {
+                    index,
+                    name: infos[index].0.name.clone(),
+                });
+            }
+            Ok(None) => {}
+            Err(rejection) => selector_rejection = Some(rejection),
         }
     }
     if let Some((power, reason)) = explicit_power(env_power, app_power) {
-        return try_request(power, reason, enumerated, &mut cached, &mut enumerate);
+        let (adapter, reason, count) = try_request(power, reason, enumerated, &mut cached, &mut enumerate)?;
+        return Ok((adapter, reason, count, selector_rejection));
     }
-    if let Some(pci) = compositor {
+    if let Some(pci) = compositor.main {
         let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
         enumerated = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
         if let Some(index) = by_pci(pci, infos)
             && (!hardware_only || !is_auto_deferred_info(&infos[index].0))
         {
-            return Ok((adapters.swap_remove(index), Reason::Compositor, enumerated));
+            return Ok((adapters.swap_remove(index), Reason::Compositor, enumerated, selector_rejection));
         }
     }
     // Every device takes the GPU a window would get; `presented` only names the reason.
@@ -311,10 +336,42 @@ where
         };
         if let Some(index) = found {
             let reason = if has_surface || presented { Reason::Display } else { Reason::WindowGpu };
-            return Ok((adapters.swap_remove(index), reason, enumerated));
+            return Ok((adapters.swap_remove(index), reason, enumerated, selector_rejection));
         }
     }
-    try_request(crate::PowerPreference::LowPower, Reason::LowPower, enumerated, &mut cached, &mut enumerate)
+    let (adapter, reason, count) = try_request(crate::PowerPreference::LowPower, Reason::LowPower, enumerated, &mut cached, &mut enumerate)?;
+    Ok((adapter, reason, count, selector_rejection))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_with_selector_and_requirement<A, E, D, R, S>(
+    env_name: Option<&str>,
+    env_dri_prime: Option<&str>,
+    app_selector: AppSelector<'_>,
+    env_power: Option<crate::PowerPreference>,
+    app_power: Option<crate::PowerPreference>,
+    compositor: Option<&str>,
+    displays: D,
+    has_surface: bool,
+    presented: bool,
+    hardware_only: bool,
+    enumerate: E,
+    request: R,
+    software_label: S,
+) -> Result<(A, Reason, Option<usize>), PickError>
+where
+    E: FnMut() -> (Vec<A>, Vec<(crate::AdapterInfo, bool)>),
+    D: FnOnce() -> Vec<(u32, u32)>,
+    R: FnMut(crate::PowerPreference) -> Result<A, String>,
+    S: FnMut(&A) -> Option<String>,
+{
+    pick_with_compositor_policy(
+        env_name, env_dri_prime, app_selector, env_power, app_power,
+        CompositorPolicy::from_main(compositor), displays, has_surface, presented, hardware_only,
+        enumerate, request, software_label,
+    )
+    .map(|(adapter, reason, count, _)| (adapter, reason, count))
 }
 
 #[cfg(test)]
@@ -430,7 +487,8 @@ pub fn pick_quiet_with_requirement_and_choice(
         return Ok(log(pick, Some(adapters)));
     }
     let usable = |adapter: &crate::Adapter| surface.is_none_or(|s| adapter.is_surface_supported(s));
-    let compositor = compositor_pci();
+    let feedback = compositor::compositor_feedback();
+    let compositor = feedback.main_pci().map(str::to_owned);
     let env_name = rune_core::env::var("WGPU_ADAPTER_NAME");
     let env_dri_prime = dri_prime::from_env();
     let live_selector = if app_choice.is_none() { crate::selector::current() } else { None };
@@ -442,13 +500,13 @@ pub fn pick_quiet_with_requirement_and_choice(
     #[cfg(all(target_os = "windows", feature = "dx12-backend"))]
     if env_name.is_none() && let Some((p, n)) = dxgi::pick_with_selector(instance, surface, presented, hardware_only, &app_selector, compositor.as_deref())? { return Ok(log(p, n)); }
     let mut request_probe_failed = false;
-    let (adapter, reason, enumerated) = pick_with_selector_and_requirement(
+    let (adapter, reason, enumerated, selector_rejection) = pick_with_compositor_policy(
         env_name.as_deref(),
         env_dri_prime.as_deref(),
         app_selector,
         crate::PowerPreference::from_env(),
         crate::power::preferred(),
-        compositor.as_deref(),
+        feedback.policy(),
         display_devices,
         surface.is_some(),
         presented,
@@ -466,7 +524,7 @@ pub fn pick_quiet_with_requirement_and_choice(
             })
         },
     ).map_err(|e| match e { PickError::Unavailable(m) if request_probe_failed => PickError::ProbeFailed(m), o => o })?;
-    Ok(log(Pick { adapter, reason, compositor }, enumerated))
+    Ok(log(Pick { adapter, reason, compositor, selector_rejection }, enumerated))
 }
 
 /// Like [`pick`], without printing or emitting a `GpuNoAdapter` diagnostic on failure.
@@ -480,7 +538,13 @@ pub fn pick_quiet(instance: &crate::Instance, surface: Option<&crate::Surface<'_
 /// The adapter for `surface` (or for offscreen work without one, unless it's for a surface not
 /// made yet: `presented`), by the order in the module docs.
 pub fn pick(instance: &crate::Instance, surface: Option<&crate::Surface<'_>>, presented: bool) -> Result<Pick, String> {
-    pick_quiet(instance, surface, presented).inspect_err(|error| report_failure(error))
+    pick_quiet(instance, surface, presented)
+        .inspect(|pick| {
+            if let Some(msg) = pick.selector_rejection_message() {
+                report_selector_rejection(&msg);
+            }
+        })
+        .inspect_err(|error| report_failure(error))
 }
 
 /// Like [`pick_software`], without printing or emitting a `GpuNoAdapter` diagnostic on failure.
@@ -501,7 +565,7 @@ pub fn pick_software_quiet(instance: &crate::Instance, surface: Option<&crate::S
     }))
     .map_err(|error| format!("no software GPU adapter: {error}"))?;
     check_software_device_type(adapter.get_info().device_type)?;
-    Ok(log(Pick { adapter, reason: Reason::SoftwareFallback, compositor: None }, None))
+    Ok(log(Pick { adapter, reason: Reason::SoftwareFallback, compositor: None, selector_rejection: None }, None))
 }
 
 /// Picks a software GPU adapter (`DeviceType::Cpu`: DX12 WARP on Windows, `force_fallback_adapter`
@@ -552,23 +616,38 @@ pub fn enumerate_adapter_infos(instance: &crate::Instance) -> Vec<crate::Adapter
 }
 
 /// Evaluates an app-level adapter selector against enumerated adapters, returning the chosen
-/// index only when it is in bounds, usable for the target surface, and compatible with the
-/// compositor's device (`shows`).
+/// index when it is in bounds, usable for the target surface, and compatible with the compositor's
+/// `linux-dmabuf` policy, or a [`SelectorRejection`] explaining why it was skipped.
 fn by_selected_index(
     index: Option<usize>,
-    compositor: Option<&str>,
+    compositor: CompositorPolicy<'_>,
     adapters: &[(crate::AdapterInfo, bool)],
-) -> Option<usize> {
-    let index = index?;
-    let (info, usable) = adapters.get(index)?;
-    (*usable && shows(compositor, &info.device_pci_bus_id)).then_some(index)
+) -> Result<Option<usize>, SelectorRejection> {
+    let Some(index) = index else { return Ok(None) };
+    let Some((info, usable)) = adapters.get(index) else {
+        return Err(SelectorRejection::OutOfBounds { index, count: adapters.len() });
+    };
+    if !*usable {
+        return Err(SelectorRejection::SurfaceUnsupported { index, name: info.name.clone() });
+    }
+    if !compositor.allows_app_selection(&info.device_pci_bus_id) {
+        return Err(SelectorRejection::CompositorMismatch {
+            index,
+            name: info.name.clone(),
+            pci: info.device_pci_bus_id.clone(),
+            compositor_pci: compositor.main.map(str::to_owned),
+            sampling_pci: compositor.sampling.to_vec(),
+            dmabuf_version: compositor.dmabuf_version,
+        });
+    }
+    Ok(Some(index))
 }
 
 fn by_selector(
     selector: &(dyn Fn(&[crate::AdapterInfo]) -> Option<usize> + Send + Sync),
-    compositor: Option<&str>,
+    compositor: CompositorPolicy<'_>,
     adapters: &[(crate::AdapterInfo, bool)],
-) -> Option<usize> {
+) -> Result<Option<usize>, SelectorRejection> {
     let infos: Vec<crate::AdapterInfo> = adapters.iter().map(|(info, _)| info.clone()).collect();
     by_selected_index(selector(&infos), compositor, adapters)
 }
@@ -738,110 +817,21 @@ fn gpu_log() -> bool {
     rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0")
 }
 
-/// A Linux display server's DRM device (PCI address and kernel driver), resolved via sysfs
-/// from Wayland `zwp_linux_dmabuf_v1` feedback or an X11 DRI3 `Open` render-node fd.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompositorDevice {
-    /// PCI address (`/sys/dev/char/<maj>:<min>/device`), lowercased; `None` on non-PCI SoCs.
-    pub pci: Option<String>,
-    /// Kernel driver name (file name of `/sys/dev/char/<maj>:<min>/device/driver`), e.g.
-    /// `"i915"`, `"xe"`, `"amdgpu"`, `"nvidia"`, `"msm"`, `"panthor"`, `"v3d"`.
-    pub driver: Option<String>,
-}
-
-/// Parses sysfs symlink targets for `/sys/dev/char/<maj>:<min>/device` and `.../device/driver`
-/// into a [`CompositorDevice`], returning `None` when neither link yields a value.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn compositor_device_from_links(
-    device_link: Option<&std::path::Path>,
-    driver_link: Option<&std::path::Path>,
-) -> Option<CompositorDevice> {
-    let pci = device_link.and_then(pci_address);
-    let driver = driver_link.and_then(driver_name);
-    (pci.is_some() || driver.is_some()).then_some(CompositorDevice { pci, driver })
-}
-
-#[cfg(target_os = "linux")]
-fn compositor_device_from_numbers(major: u32, minor: u32) -> Option<CompositorDevice> {
-    let device_link = std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device")).ok();
-    let driver_link =
-        std::fs::read_link(format!("/sys/dev/char/{major}:{minor}/device/driver")).ok();
-    compositor_device_from_links(device_link.as_deref(), driver_link.as_deref())
-}
-
-/// Resolves a Linux character-device `dev_t` (such as `fstat(fd).st_rdev` from X11 DRI3 `Open`)
-/// through the same `/sys/dev/char/<maj>:<min>` lookup used for Wayland dmabuf feedback.
-#[cfg(target_os = "linux")]
-pub fn compositor_device_from_dev_t(dev: u64) -> Option<CompositorDevice> {
-    let (major, minor) = dev_numbers(&dev.to_ne_bytes())?;
-    compositor_device_from_numbers(major, minor)
-}
-
-/// The Wayland compositor's main DRM device (PCI address and kernel driver), asked once per
-/// process.
-#[cfg(target_os = "linux")]
-pub fn compositor_device() -> Option<CompositorDevice> {
-    static DEVICE: std::sync::OnceLock<Option<CompositorDevice>> = std::sync::OnceLock::new();
-    DEVICE.get_or_init(|| {
-        let (major, minor) = dev_numbers(&dmabuf::main_device()?)?;
-        compositor_device_from_numbers(major, minor)
-    }).clone()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn compositor_device() -> Option<CompositorDevice> {
-    None
-}
-
-/// The compositor's main device as a PCI address, asked once per process.
-pub fn compositor_pci() -> Option<String> {
-    compositor_device().and_then(|device| device.pci)
-}
-
-/// The kernel driver name of the compositor's main device, asked once per process.
-pub fn compositor_driver() -> Option<String> {
-    compositor_device().and_then(|device| device.driver)
-}
-
-/// A `dev_t` sent as native-endian bytes, split into major and minor numbers (glibc's and the
-/// kernel's encoding).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn dev_numbers(bytes: &[u8]) -> Option<(u32, u32)> {
-    let dev = match bytes.len() {
-        8 => u64::from_ne_bytes(bytes.try_into().ok()?),
-        4 => u64::from(u32::from_ne_bytes(bytes.try_into().ok()?)),
-        _ => return None,
-    };
-    let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0x0fff);
-    let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
-    Some((major as u32, minor as u32))
-}
-
-/// The PCI address a DRM node's `device` link points at (`../../../0000:01:00.0`), lowercased;
-/// None for a device that isn't on PCI.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn pci_address(link: &std::path::Path) -> Option<String> {
-    let name = link.file_name()?.to_str()?;
-    let (domain, rest) = name.split_once(':')?;
-    let (bus, rest) = rest.split_once(':')?;
-    let (device, function) = rest.split_once('.')?;
-    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
-    (hex(domain, 4) && hex(bus, 2) && hex(device, 2) && hex(function, 1)).then(|| name.to_ascii_lowercase())
-}
-
-/// The kernel driver name a DRM node's `device/driver` link points at
-/// (`../../../../bus/pci/drivers/i915` -> `"i915"`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn driver_name(link: &std::path::Path) -> Option<String> {
-    let name = link.file_name()?.to_str()?;
-    (!name.is_empty()).then(|| name.to_owned())
-}
-
+mod compositor;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 mod dri_prime;
 #[doc(hidden)]
 pub mod vulkan_icd;
+pub(crate) use compositor::CompositorPolicy;
+#[cfg(test)]
+use compositor::{compositor_device_from_links, dev_numbers, driver_name, pci_address};
+#[cfg(target_os = "linux")]
+pub use compositor::compositor_device_from_dev_t;
+pub use compositor::{
+    CompositorDevice, SelectorRejection, compositor_device, compositor_driver, compositor_pci,
+    report_selector_rejection,
+};
 pub use vulkan_icd::{compositor_instance, compositor_instance_for_device};
 
 #[cfg(test)]

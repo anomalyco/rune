@@ -354,6 +354,7 @@ fn compositor_instance_inner(
             adapter,
             reason: super::Reason::Compositor,
             compositor,
+            selector_rejection: None,
         },
         Some(count),
     );

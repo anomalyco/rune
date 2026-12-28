@@ -123,8 +123,8 @@ pub enum DiagnosticCode {
     GpuBackendFeatureFallback,
     /// GPU adapter selection found no matching or usable adapter.
     GpuNoAdapter,
-    /// The primary GPU adapter failed device creation or surface setup; fell back to another
-    /// adapter.
+    /// The primary GPU adapter failed device creation or surface setup, or an app-selected adapter
+    /// was rejected as incompatible; fell back to another adapter.
     GpuAdapterFallback,
     /// Exclusive Linux direct Vulkan driver loading failed; retrying with all installed Vulkan
     /// drivers.
