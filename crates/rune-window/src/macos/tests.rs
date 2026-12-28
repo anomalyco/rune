@@ -19,7 +19,7 @@ use super::gestures::{
 };
 use super::view_ime::{
     ImeState, InputContextAction, InsertTextAction, LazyInputContext, MacosIme, MouseDownAction,
-    byte_of, utf16_of,
+    UnmarkTextAction, byte_of, utf16_of,
 };
 use crate::dpi::PhysicalPosition;
 use crate::event::{DeviceEvents, MouseButton, TouchPhase};
@@ -761,10 +761,17 @@ fn macos_ime_mouse_down_recovers_multiline_marked_text_without_double_commit() {
     assert_eq!(ime.finish_mouse_down(true, "first\nsecond"), MouseDownAction::ClearAndCommit);
     assert_eq!(ime.state(), ImeState::Ground);
 
-    // Marked multiline text unmarked by AppKit without insertText: still commits once.
+    // Marked multiline text unmarked by AppKit commits once inside unmark_text without double-committing on finish_mouse_down.
     assert!(!ime.set_marked_text(true));
     assert!(ime.begin_mouse_down(true));
-    assert!(ime.unmark_text());
+    assert_eq!(ime.unmark_text(true, "第一段\r\n第二段"), UnmarkTextAction::ClearAndCommit);
+    assert_eq!(ime.finish_mouse_down(false, "第一段\r\n第二段"), MouseDownAction::None);
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Marked multiline text cleared via empty setMarkedText: without insertText:/unmarkText still commits once.
+    assert!(!ime.set_marked_text(true));
+    assert!(ime.begin_mouse_down(true));
+    assert!(!ime.set_marked_text(false));
     assert_eq!(
         ime.finish_mouse_down(false, "第一段\r\n第二段"),
         MouseDownAction::CommitUnmarked,
@@ -816,7 +823,7 @@ fn macos_ime_rejects_bare_line_breaks_and_control_sequences_and_keeps_committed_
 
         assert!(!ime.set_marked_text(true));
         assert!(ime.begin_mouse_down(true));
-        assert!(ime.unmark_text());
+        assert_eq!(ime.unmark_text(true, sample), UnmarkTextAction::ClearOnly);
         assert_eq!(ime.finish_mouse_down(false, sample), MouseDownAction::None);
         assert_eq!(ime.state(), ImeState::Ground);
     }

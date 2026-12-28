@@ -194,12 +194,16 @@ impl RuneView {
     pub(crate) fn discard_marked_text(&self) -> bool {
         *self.ivars().ime_clauses.borrow_mut() = None;
         self.ivars().ime_replacement.set(None);
-        *self.ivars().ime_document.borrow_mut() = None;
-        self.ivars().marked_origin.set(None);
-        self.ivars().marked_selection.set(NSRange::new(0, 0));
         if !self.ime_has_marked_text() {
+            self.ivars().marked_origin.set(None);
+            self.ivars().marked_selection.set(NSRange::new(0, 0));
             return false;
         }
+        struct DiscardGuard<'a>(&'a RuneView, DiscardPhase);
+        impl Drop for DiscardGuard<'_> {
+            fn drop(&mut self) { self.0.with_ime(|ime| ime.finish_discard_marked_text(self.1)); }
+        }
+        let guard = DiscardGuard(self, self.with_ime(MacosIme::begin_discard_marked_text));
         let discarded = if let Some(ctx) = self.existing_input_context() {
             ctx.discard_marked_text();
             true
@@ -207,7 +211,7 @@ impl RuneView {
             false
         };
         self.clear_marked_text_state();
-        let _ = self.with_ime(MacosIme::unmark_text);
+        drop(guard);
         discarded
     }
 
@@ -314,15 +318,31 @@ impl RuneView {
     }
 
     pub(crate) fn ime_unmark_text(&self) {
-        self.clear_marked_text_state();
-        *self.ivars().ime_clauses.borrow_mut() = None;
-        self.ivars().ime_replacement.set(None);
-        *self.ivars().ime_document.borrow_mut() = None;
-        if let Some(ctx) = self.existing_input_context() {
-            ctx.discard_marked_text();
+        let has_marked = self.ime_has_marked_text();
+        let marked_text = has_marked
+            .then(|| self.ivars().marked_text.borrow().string().to_string_utf8())
+            .unwrap_or_default();
+        let clear = || {
+            self.clear_marked_text_state();
+            *self.ivars().ime_clauses.borrow_mut() = None;
+        };
+        match self.with_ime(|ime| ime.unmark_text(has_marked, &marked_text)) {
+            UnmarkTextAction::None => {}
+            UnmarkTextAction::DiscardSilent => {
+                clear();
+                self.ivars().ime_replacement.set(None);
+            }
+            UnmarkTextAction::ClearOnly => {
+                clear();
+                self.ivars().ime_replacement.set(None);
+                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+            }
+            UnmarkTextAction::ClearAndCommit => {
+                clear();
+                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+                self.queue_event(WindowEvent::Ime(Ime::Commit(marked_text)));
+            }
         }
-        self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
-        let _ = self.with_ime(MacosIme::unmark_text);
     }
 
     pub(crate) fn ime_valid_attributes(&self) -> Retained<NSArray> {

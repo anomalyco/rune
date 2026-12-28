@@ -28,6 +28,13 @@ enum MouseDownPhase {
     Committed,
 }
 
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+pub(crate) enum DiscardPhase {
+    #[default]
+    Idle,
+    Active,
+}
+
 /// Decision returned by [`MacosIme::finish_mouse_down`].
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub(crate) enum MouseDownAction {
@@ -43,6 +50,15 @@ pub(crate) enum InsertTextAction {
     CommitMarked,
     CommitDirect,
     None,
+}
+
+/// Decision returned by [`MacosIme::unmark_text`].
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum UnmarkTextAction {
+    None,
+    DiscardSilent,
+    ClearOnly,
+    ClearAndCommit,
 }
 
 /// Lifecycle state of `RuneView`'s lazy `NSTextInputContext`.
@@ -162,6 +178,7 @@ pub(crate) struct MacosIme {
     state: ImeState,
     key_down_phase: KeyDownPhase,
     mouse_down_phase: MouseDownPhase,
+    discard_phase: DiscardPhase,
     forward_key_to_app: bool,
     saw_insert_or_command: bool,
     purpose: ImePurpose,
@@ -220,11 +237,25 @@ impl MacosIme {
         self.state = ImeState::Disabled;
         self.key_down_phase = KeyDownPhase::Idle;
         self.mouse_down_phase = MouseDownPhase::Idle;
+        self.discard_phase = DiscardPhase::Idle;
         self.forward_key_to_app = false;
         self.saw_insert_or_command = false;
         // Preserve `self.purpose`: `ImeSync::step_input` retains the last-sent purpose across
         // blur/refocus and re-emits `SetAllowed(true)` without resending `SetPurpose`.
         was_enabled
+    }
+
+    pub(crate) fn begin_discard_marked_text(&mut self) -> DiscardPhase {
+        let prev = self.discard_phase;
+        self.discard_phase = DiscardPhase::Active;
+        prev
+    }
+
+    pub(crate) fn finish_discard_marked_text(&mut self, prev: DiscardPhase) {
+        self.discard_phase = prev;
+        if prev == DiscardPhase::Idle && self.is_enabled() {
+            self.state = ImeState::Ground;
+        }
     }
 
     pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool {
@@ -260,12 +291,43 @@ impl MacosIme {
         emit_enabled
     }
 
-    pub(crate) fn unmark_text(&mut self) -> bool {
+    /// Handles `-[NSTextInputClient unmarkText]`: accepts active marked text as committed input
+    /// (matching `NSTextView` and Apple's `NSTextInputClient` contract) and ignores calls with no
+    /// marked text (while returning `ImeState::Committed` to `Ground`). Re-entrant callbacks
+    /// triggered by `RuneView::discard_marked_text` clear marked text silently without committing.
+    pub(crate) fn unmark_text(&mut self, has_marked_text: bool, text: &str) -> UnmarkTextAction {
+        if self.discard_phase == DiscardPhase::Active {
+            if self.is_enabled() {
+                self.state = ImeState::Ground;
+            }
+            return if has_marked_text {
+                UnmarkTextAction::DiscardSilent
+            } else {
+                UnmarkTextAction::None
+            };
+        }
+        if !has_marked_text {
+            if self.is_enabled() {
+                self.state = ImeState::Ground;
+            }
+            return UnmarkTextAction::None;
+        }
+        let committable = self.is_enabled() && !text.is_empty() && is_text_insertion(text);
         if self.is_enabled() {
-            self.state = ImeState::Ground;
-            true
+            if committable && self.key_down_phase != KeyDownPhase::Idle {
+                self.state = ImeState::Committed;
+                self.key_down_phase = KeyDownPhase::Committed;
+            } else {
+                self.state = ImeState::Ground;
+            }
+        }
+        if committable {
+            if self.mouse_down_phase == MouseDownPhase::Active {
+                self.mouse_down_phase = MouseDownPhase::Committed;
+            }
+            UnmarkTextAction::ClearAndCommit
         } else {
-            false
+            UnmarkTextAction::ClearOnly
         }
     }
 

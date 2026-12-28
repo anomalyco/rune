@@ -45,6 +45,6 @@ use crate::edit::{Clause, ImeText};
 }
 
 #[doc(hidden)] pub fn cancel(window: &winit::window::Window) {
-    window.set_ime_document(None);
     let _ = window.discard_marked_text();
+    window.set_ime_document(None);
 }

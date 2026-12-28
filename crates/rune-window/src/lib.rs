@@ -41,6 +41,13 @@ pub mod icon;
 pub mod keyboard;
 #[cfg(all(target_os = "macos", feature = "macos"))]
 pub(crate) mod macos;
+#[cfg(all(test, not(all(target_os = "macos", feature = "macos"))))]
+#[allow(dead_code)]
+#[path = "macos/ime.rs"]
+mod macos_ime;
+#[cfg(all(test, not(all(target_os = "macos", feature = "macos"))))]
+#[path = "macos/ime_unmark_tests.rs"]
+mod macos_ime_unmark_tests;
 pub mod monitor;
 pub mod platform;
 #[cfg(all(

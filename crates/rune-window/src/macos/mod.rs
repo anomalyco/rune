@@ -33,6 +33,8 @@ mod fullscreen_tests;
 #[cfg(test)]
 mod ime_tests;
 #[cfg(test)]
+mod ime_unmark_tests;
+#[cfg(test)]
 mod tests;
 
 use std::any::Any;

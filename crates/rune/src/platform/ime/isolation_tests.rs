@@ -516,3 +516,51 @@ fn rune_window_macos_ime_uses_per_view_ivars_and_forbids_unsafe_in_bridge() {
         "RuneView::discard_marked_text must guard lazy inputContext with ime_has_marked_text()",
     );
 }
+
+#[test]
+fn rune_window_macos_unmark_and_discard_preserve_ime_document_while_cancel_clears_it() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let view_ime = std::fs::read_to_string(root.join("crates/rune-window/src/macos/view_ime.rs"))
+        .expect("read rune-window macOS view_ime.rs")
+        .replace("\r\n", "\n");
+    let ime_macos = std::fs::read_to_string(root.join("crates/rune-host/src/platform/ime/macos.rs"))
+        .expect("read crates/rune-host/src/platform/ime/macos.rs")
+        .replace("\r\n", "\n");
+
+    fn slice_fn<'a>(src: &'a str, sig: &str, next: &str) -> &'a str {
+        let start = src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
+        let rest = &src[start..];
+        let end = rest.find(next).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    let unmark_fn = slice_fn(&view_ime, "pub(crate) fn ime_unmark_text(&self)", "pub(crate) fn ime_valid_attributes");
+    assert!(
+        unmark_fn.contains("WindowEvent::Ime(Ime::Commit(marked_text))"),
+        "ime_unmark_text must queue Ime::Commit for accepted marked text",
+    );
+    assert!(
+        !unmark_fn.contains("ime_document"),
+        "ime_unmark_text must leave ime_document intact",
+    );
+
+    let discard_fn = slice_fn(&view_ime, "pub(crate) fn discard_marked_text(&self) -> bool", "fn resolve_ime_replacement");
+    assert!(
+        !discard_fn.contains("ime_document"),
+        "discard_marked_text must leave ime_document intact for continued editing",
+    );
+
+    let set_allowed_fn = slice_fn(&view_ime, "pub(crate) fn ime_set_allowed(&self, ime_allowed: bool)", "pub(crate) fn ime_set_cursor_area");
+    assert!(
+        set_allowed_fn.contains("*self.ivars().ime_document.borrow_mut() = None;"),
+        "ime_set_allowed(false) must still clear ime_document",
+    );
+
+    let cancel_fn = slice_fn(&ime_macos, "pub fn cancel(", "\n#[");
+    let discard_pos = cancel_fn.find("discard_marked_text()").expect("cancel calls discard_marked_text");
+    let clear_pos = cancel_fn.find("set_ime_document(None)").expect("cancel calls set_ime_document(None)");
+    assert!(
+        discard_pos < clear_pos,
+        "cancel() must discard marked text before set_ime_document(None) so the marked-text guard does not skip clearing",
+    );
+}

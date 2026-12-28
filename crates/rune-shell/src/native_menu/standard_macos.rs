@@ -233,9 +233,9 @@ unsafe fn perform(view: &NSView, item: &Standard) {
 }
 
 /// An IME composition (or a dead key's accent) in the view ends before the command, as in an
-/// NSTextView: the input method commits it, so the text lands in the field first; one that
-/// doesn't is dropped. Then the key reaches Rune instead of the input method, which would
-/// otherwise swallow it as part of the composition.
+/// NSTextView: the input method commits it (or `unmarkText` commits any remaining marked text),
+/// so the text lands in the field first. Then the key reaches Rune instead of the input method,
+/// which would otherwise swallow it as part of the composition.
 unsafe fn commit_composition(view: &NSView) {
     // SAFETY: main thread; the view is a live WinitView, which implements NSTextInputClient.
     unsafe {
@@ -248,8 +248,8 @@ unsafe fn commit_composition(view: &NSView) {
         if !context.is_null() {
             let (): () = msg_send![context, discardMarkedText];
         }
-        // Back to winit's ground state whether or not it committed: right after a commit winit
-        // treats the next key as part of it and drops it.
+        // Commit any marked text that `discardMarkedText` left active and return the view's IME
+        // state to ground so the follow-up menu key is not dropped as part of the composition.
         let (): () = msg_send![view, unmarkText];
     }
 }
