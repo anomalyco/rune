@@ -12,9 +12,10 @@
 //!   treeless repeat-table literals; sequences with predefined RFC 8878 Appendix A, RLE, custom
 //!   FSE, and repeat FSE tables; exact RFC 8878 section 3.1.1.5 repeat-offset updates
 //!   (`[1, 4, 8]`).
-//! - **Encoding:** Valid RFC 8878 frames emitting raw, RLE, and compressed blocks via bounded
-//!   hash-chain LZ77 with predefined/RLE FSE sequence tables and optional 32-bit `xxHash64`
-//!   content checksums.
+//! - **Encoding:** Valid RFC 8878 frames emitting raw, RLE, and compressed blocks via
+//!   level-scaled hash-chain LZ77 (with lazy matching and up to an 8 MiB search window at high
+//!   levels), Huffman-compressed literals, predefined/RLE/custom FSE sequence tables, and optional
+//!   32-bit `xxHash64` content checksums.
 //! - **Checksums:** One-shot [`xxhash64`] and streaming [`XxHash64`] hashers.
 //! - **Memory safety:** Every decode entrypoint enforces [`DecodeLimits`] (`max_output_bytes`,
 //!   `max_window_bytes`, frame counts) using fallible `try_reserve_exact` allocations.
@@ -32,6 +33,7 @@ extern crate std;
 mod block;
 mod decode;
 mod encode;
+mod entropy_enc;
 mod error;
 mod fse;
 mod huffman;

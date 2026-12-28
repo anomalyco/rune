@@ -23,8 +23,9 @@ net = ["runtime", "dep:rune-http", "dep:libc"]
 tar-zst = ["runtime", "dep:rune-unicode", "dep:rune-zstd"]
 delta = ["runtime", "sha", "dep:rune-patch", "dep:rune-unicode", "dep:rune-zstd"]
 diff = ["delta"]
-# Opt-in parallel diff generator (`bidiff` + multithreaded `zstd`) for release CI tools;
-# `default`, `delta`, `tar-zst`, `diff`, and `delta::apply` stay pure-Rust zero-dep.
+# Opt-in parallel diff generator and `.tar.zst` packer (`bidiff` + multithreaded `zstd`) for
+# release CI tools; `default`, `delta`, `tar-zst`, `packaging`, `diff`, and `delta::apply` stay
+# pure-Rust zero-dep.
 fast-diff = ["diff", "dep:bidiff", "dep:zstd", "zstd?/zstdmt"]
 ed25519 = ["runtime", "sha", "dep:rune-base64"]
 ed25519-sign = ["ed25519"]

@@ -6,7 +6,7 @@ use core::{fmt, mem};
 use std::io::{self, Write};
 
 use crate::encode::{
-    DEFAULT_WINDOW_LOG, ENC_WINDOW, ENC_WINDOW_MASK, EncodeOptions, EncodeScratch, encode_block,
+    DEFAULT_WINDOW_LOG, EncodeOptions, EncodeScratch, enc_window_for, encode_block,
     write_frame_header,
 };
 use crate::error::{MAX_BLOCK_SIZE, MAX_WINDOW_LOG, MIN_WINDOW_LOG, ZstdError};
@@ -129,8 +129,9 @@ fn emit_next_block(
         &mut st.pending,
     );
     st.committed = end;
-    if !last && st.committed >= ENC_WINDOW * 2 {
-        let drop_n = (st.committed - ENC_WINDOW) & !ENC_WINDOW_MASK;
+    let enc_win = enc_window_for(options.level, effective_window);
+    if !last && st.committed >= enc_win * 2 {
+        let drop_n = (st.committed - enc_win) & !(enc_win - 1);
         if drop_n > 0 {
             st.history.copy_within(drop_n.., 0);
             st.history.truncate(st.history.len() - drop_n);
