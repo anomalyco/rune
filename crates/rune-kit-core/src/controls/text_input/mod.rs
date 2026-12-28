@@ -143,6 +143,10 @@ pub(super) fn push_line_fills(edits: &mut EditActs, fills: Vec<rune::LineFill>) 
 pub(super) fn push_no_wrap_ranges(edits: &mut EditActs, ranges: Vec<std::ops::Range<usize>>) {
     edits.visual(move |e| e.no_wrap_ranges(ranges));
 }
+#[inline(never)]
+pub(super) fn push_span_boxes(edits: &mut EditActs, boxes: Vec<(std::ops::Range<usize>, rune::SpanBox)>) {
+    edits.visual(move |e| e.span_boxes(boxes));
+}
 
 /// Shared declarative setters and `self.edits.*` forwarders for `TextInput`, `TextArea`, and `TextField`.
 macro_rules! field_setters {
@@ -373,6 +377,12 @@ macro_rules! rich_forwarders {
             [vis] code_spacing(margin_y: f32);
             [vis] code_line_number_color(color: Color);
             [vis] code_gutter_divider(color: Color);
+            /// See [`El::inline_code_box`](rune::El::inline_code_box).
+            [vis] inline_code_box(style: rune::SpanBox);
+            /// See [`El::span_box`](rune::El::span_box).
+            [vis] span_box(range: std::ops::Range<usize>, style: rune::SpanBox);
+            /// See [`El::span_boxes`](rune::El::span_boxes).
+            [vis_iter] span_boxes(boxes: impl IntoIterator<Item = (std::ops::Range<usize>, rune::SpanBox)>) => push_span_boxes;
             /// See [`El::line_fill`](rune::El::line_fill).
             [vis] line_fill(fill: rune::LineFill);
             /// See [`El::line_fills`](rune::El::line_fills).

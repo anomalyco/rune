@@ -103,20 +103,23 @@ impl TextEdit {
         base_style: rune_core::tok::TextStyle,
         style: RichStyle,
     ) -> (Vec<Span>, Vec<(u32, u32, Option<Color>)>, Vec<Link>, Vec<Block>) {
-        self.rich_display_specs_inner(base_style, style, true)
+        self.rich_display_specs_inner(base_style, style, true, None)
     }
 
     /// Like [`Self::rich_display_specs`], but returns an empty `Vec<Block>` when every display
     /// line is [`Block::Paragraph`], skipping dense `vec![Block::Paragraph; line_count]`
-    /// allocation when callers treat an empty slice as all-paragraph.
+    /// allocation when callers treat an empty slice as all-paragraph. When `code_ranges` is
+    /// `Some`, `Mark::Code` omits its paint-only `Span::bg` overhang and appends merged display
+    /// byte ranges so callers can render them as `SpanBox`es instead.
     #[doc(hidden)]
     #[allow(clippy::type_complexity)]
     pub fn rich_display_specs_for_el(
         &self,
         base_style: rune_core::tok::TextStyle,
         style: RichStyle,
+        code_ranges: Option<&mut Vec<(u32, u32)>>,
     ) -> (Vec<Span>, Vec<(u32, u32, Option<Color>)>, Vec<Link>, Vec<Block>) {
-        self.rich_display_specs_inner(base_style, style, false)
+        self.rich_display_specs_inner(base_style, style, false, code_ranges)
     }
 
     #[allow(clippy::type_complexity)]
@@ -125,6 +128,7 @@ impl TextEdit {
         base_style: rune_core::tok::TextStyle,
         style: RichStyle,
         dense_blocks: bool,
+        mut code_ranges: Option<&mut Vec<(u32, u32)>>,
     ) -> (Vec<Span>, Vec<(u32, u32, Option<Color>)>, Vec<Link>, Vec<Block>) {
         if self.secure {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -221,7 +225,8 @@ impl TextEdit {
                               mark: &Mark,
                               spans: &mut Vec<Span>,
                               strikes: &mut Vec<(u32, u32, Option<Color>)>,
-                              links: &mut Vec<Link>| {
+                              links: &mut Vec<Link>,
+                              code_ranges: Option<&mut Vec<(u32, u32)>>| {
             if r_start >= r_end {
                 return;
             }
@@ -254,13 +259,19 @@ impl TextEdit {
                     strikes.push((r_start, r_end, None));
                 }
                 Mark::Code => {
+                    let (bg, bg_pad) = if let Some(out) = code_ranges {
+                        out.push((r_start, r_end));
+                        (None, 0.0)
+                    } else {
+                        (Some(style.code_bg), 2.0)
+                    };
                     spans.push(Span {
                         start: r_start,
                         end: r_end,
                         mono: true,
                         color: style.code_fg,
-                        bg: Some(style.code_bg),
-                        bg_pad: 2.0,
+                        bg,
+                        bg_pad,
                         ..Span::default()
                     });
                 }
@@ -296,12 +307,12 @@ impl TextEdit {
         {
             for m in self.marks.iter().filter(|m| !matches!(m.mark, Mark::Link(_))) {
                 Self::for_each_display_range(&self.text, map, m.start, m.end, |ds, de| {
-                    push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
+                    push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links, code_ranges.as_deref_mut());
                 });
             }
             for m in self.marks.iter().filter(|m| matches!(m.mark, Mark::Link(_))) {
                 Self::for_each_display_range(&self.text, map, m.start, m.end, |ds, de| {
-                    push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links);
+                    push_mark_span(ds, de, &m.mark, &mut spans, &mut strikes, &mut links, None);
                 });
             }
         }
@@ -322,11 +333,20 @@ impl TextEdit {
                 self.active_marks()
             };
             for m in active.iter().filter(|m| !m.is_pill() && !matches!(m, Mark::Link(_))) {
-                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
+                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links, code_ranges.as_deref_mut());
             }
             for m in active.iter().filter(|m| matches!(m, Mark::Link(_))) {
-                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
+                push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links, None);
             }
+        }
+
+        if let Some(ranges) = code_ranges
+            && ranges.len() > 1
+        {
+            ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+            ranges.dedup_by(|next, prev| {
+                if next.0 <= prev.1 { prev.1 = prev.1.max(next.1); true } else { false }
+            });
         }
 
         (spans, strikes, links, display_blocks)
