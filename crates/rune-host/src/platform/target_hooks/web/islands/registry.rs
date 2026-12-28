@@ -31,6 +31,9 @@ use super::SHARED_ISLANDS_UNSUPPORTED_ERR;
     for (_, handle) in app.shared.take_web_islands() {
         handle.inner.fail(err);
     }
+    for (_, handle) in app.shared.take_shared_windows() {
+        handle.mark_closed(Some(err.to_owned()));
+    }
 }
 
 /// Validates that `app` can start on web, failing any pre-queued `IslandHandle`s when startup

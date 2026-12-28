@@ -23,7 +23,9 @@ use super::{Running, Wake, error, error_with_options, frame, gpu, health, page, 
 mod control;
 mod js_bridge;
 mod pending;
+pub(super) mod popup;
 mod start;
+pub(super) use popup::DocScope;
 
 pub use js_bridge::{
     IslandHost, JsIslandHandle, JsMountedIsland, mount_rune_island, register_island,
@@ -89,11 +91,13 @@ struct IslandSlot {
     occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
     panic_target: super::panic_hook::TargetGuard,
+    popup: Option<popup::PopupHost>,
 }
 
 impl IslandSlot {
     fn fail_gpu_init(&mut self, message: &str, mut on_gpu_fallback: Option<crate::app::OnGpuFallback>) {
         self.control.fail(message);
+        if let Some(popup) = &mut self.popup { popup.note_open_failed(message); }
         let canvas = self.window.html_canvas();
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
@@ -125,9 +129,11 @@ impl IslandSlot {
     fn close(self, mark_invisible: bool) {
         self.control.mark_mounted(false);
         let running = self.running.borrow_mut().take();
+        let was_running = running.is_some();
         if let Some(mut r) = running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
+            if self.popup.is_some() { let _ = r.app.run_on_close(); }
             r.close(mark_invisible);
         }
         let pending = self.pending_gpu.borrow_mut().take();
@@ -141,6 +147,7 @@ impl IslandSlot {
         }
         drop(self.window);
         self.borrowed.give_back();
+        if let Some(popup) = self.popup { popup.close(was_running); }
     }
 }
 
@@ -218,6 +225,7 @@ pub(super) struct IslandManager {
     pub(super) queued: Rc<RefCell<Vec<PendingIsland>>>,
     pub(super) primary_canvas: Rc<RefCell<Option<web_sys::HtmlCanvasElement>>>,
     pub(super) active_canvases: Rc<RefCell<Vec<(u64, web_sys::HtmlCanvasElement)>>>,
+    pub(super) primary_window_key: Option<String>,
     slots: Vec<IslandSlot>,
 }
 
@@ -233,6 +241,7 @@ impl IslandManager {
             queued: Rc::new(RefCell::new(Vec::new())),
             primary_canvas: Rc::new(RefCell::new(primary_canvas)),
             active_canvases: Rc::new(RefCell::new(Vec::new())),
+            primary_window_key: None,
             slots: Vec::new(),
         }
     }
@@ -409,7 +418,7 @@ impl IslandManager {
             let should_unmount = if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
                 let (reveal_redraw, should_end) = r.handle_occluded(
                     occluded,
-                    !self.slots[idx].shared.is_visible(),
+                    r.is_doc_hidden(),
                     &self.slots[idx].window,
                 );
                 if reveal_redraw && !should_end {
@@ -427,7 +436,7 @@ impl IslandManager {
         }
         if matches!(event, WindowEvent::RedrawRequested) {
             if let Some(r) = &mut *self.slots[idx].running.borrow_mut() {
-                if !self.slots[idx].occluded && self.slots[idx].shared.is_visible() {
+                if !self.slots[idx].occluded && r.is_doc_visible() {
                     let _ = r.note_occluded(false);
                 }
                 r.note_redraw_delivered();
@@ -457,6 +466,7 @@ impl IslandManager {
                 r.frame_touch.mark_full();
                 r.frame_cap.arm_urgent();
                 r.resize_surface(&slot.window, size, slot.window.scale_factor() as f32);
+                if let Some(popup) = &slot.popup { popup.sync_placement(slot.window.scale_factor()); }
                 slot.resize_redraw.resized();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -583,7 +593,7 @@ impl IslandManager {
                 let Some(r) = &mut *running else { continue };
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
-                let hidden = !slot.shared.is_visible();
+                let hidden = r.is_doc_hidden();
                 if r.poll_first_ready_fallback(&slot.window, now)
                     || r.check_and_catch_up_raf_stall(hidden, &slot.window, now)
                 {
@@ -662,7 +672,7 @@ impl IslandManager {
                 to_unmount.push(slot.id);
                 continue;
             }
-            let hidden = !slot.shared.is_visible();
+            let hidden = r.is_doc_hidden();
             let entered_stall = r.promote_raf_stall_if_due(hidden, now);
             if web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
                 let end = if entered_stall {
@@ -682,11 +692,10 @@ impl IslandManager {
 
     /// Tears down every remaining island when the shared browser event loop exits.
     pub(super) fn close_all(&mut self) {
-        fn close_pending(pending: PendingIsland) {
+        fn close_pending(mut pending: PendingIsland) {
             pending.control.mark_mounted(false);
-            for extra in pending.extra_windows {
-                close_pending(extra);
-            }
+            if let Some(popup) = pending.popup.take() { popup.handle.mark_closed(Some("parent window is closed".into())); }
+            for extra in pending.extra_windows { close_pending(extra); }
         }
         let queued = std::mem::take(&mut *self.queued.borrow_mut());
         for pending in queued {
@@ -750,11 +759,10 @@ fn check_enqueue_tree(
     Ok(())
 }
 
-fn fail_pending_tree(node: &PendingIsland, err: &str) {
+fn fail_pending_tree(mut node: PendingIsland, err: &str) {
     node.control.fail(err);
-    for extra in &node.extra_windows {
-        fail_pending_tree(extra, err);
-    }
+    if let Some(popup) = node.popup.take() { popup.fail(err); }
+    for extra in node.extra_windows { fail_pending_tree(extra, err); }
 }
 
 fn enqueue_into(
@@ -771,7 +779,7 @@ fn enqueue_into(
         &active.borrow(),
         &island,
     ) {
-        fail_pending_tree(&island, &err);
+        fail_pending_tree(island, &err);
         return Err(err);
     }
     queued.borrow_mut().push(island);

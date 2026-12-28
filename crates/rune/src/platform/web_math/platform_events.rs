@@ -180,17 +180,38 @@ pub(crate) fn apply_visibility(
     shared: &SharedCore,
     event: &rune_json::Value,
 ) -> VisibilityAction {
+    apply_visibility_scoped(rt, app, shared, None, event)
+}
+
+/// Like [`apply_visibility`], but when `own_visible` is `Some` (a canvas hosted in a separate
+/// same-origin document such as a `window.open` popup), reads and updates `*own_visible` instead
+/// of mutating the opener's `SharedCore::is_visible()`.
+pub(crate) fn apply_visibility_scoped(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    shared: &SharedCore,
+    own_visible: Option<&mut bool>,
+    event: &rune_json::Value,
+) -> VisibilityAction {
     let visible = event["visible"].as_bool().unwrap_or(false);
     let focused = event["focused"].as_bool().unwrap_or(false);
-    let was_visible = if rt.stats.commits > 0 { rt.live_visible() } else { shared.is_visible() };
+    let host_visible = own_visible.as_deref().copied().unwrap_or_else(|| shared.is_visible());
+    let was_visible = if rt.stats.commits > 0 { rt.live_visible() } else { host_visible };
     if visible == was_visible {
+        if let Some(slot) = own_visible {
+            *slot = visible;
+        }
         return if visible && focused && rt.window_focus(app, true) {
             VisibilityAction::Redraw
         } else {
             VisibilityAction::NoOp
         };
     }
-    shared.set_visible(visible);
+    if let Some(slot) = own_visible {
+        *slot = visible;
+    } else {
+        shared.set_visible(visible);
+    }
     rt.set_live_visible(app, visible);
     if !visible {
         return VisibilityAction::Hide;
@@ -231,6 +252,19 @@ pub(crate) fn apply_init(
     viewport_changed: bool,
     pointer_changed: bool,
 ) -> InitOutcome {
+    apply_init_scoped(rt, app, shared, None, event, viewport_changed, pointer_changed)
+}
+
+/// Like [`apply_init`], isolating document visibility into `own_visible` when provided.
+pub(crate) fn apply_init_scoped(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    shared: &SharedCore,
+    mut own_visible: Option<&mut bool>,
+    event: &rune_json::Value,
+    viewport_changed: bool,
+    pointer_changed: bool,
+) -> InitOutcome {
     let mut needs_frame = viewport_changed || pointer_changed;
     needs_frame |= apply_motion(rt, event);
     needs_frame |= rt.set_system_reduced_transparency(
@@ -240,11 +274,13 @@ pub(crate) fn apply_init(
     needs_frame |= rt.set_system_text_scale(parse_text_scale(&event["textScale"]));
     let focus = apply_focus(rt, app, event);
     needs_frame |= focus.changed;
-    let (action, clear_presented) = match apply_visibility(rt, app, shared, event) {
+    let vis = apply_visibility_scoped(rt, app, shared, own_visible.as_deref_mut(), event);
+    let is_visible = own_visible.as_deref().copied().unwrap_or_else(|| shared.is_visible());
+    let (action, clear_presented) = match vis {
         VisibilityAction::Hide => (InitAction::CommitHidden, true),
         VisibilityAction::Show => (InitAction::CommitFrame, true),
         VisibilityAction::Redraw => (InitAction::CommitFrame, false),
-        VisibilityAction::NoOp if !shared.is_visible() => {
+        VisibilityAction::NoOp if !is_visible => {
             rt.set_live_visible(app, false);
             (InitAction::CommitHidden, true)
         }

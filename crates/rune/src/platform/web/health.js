@@ -56,8 +56,9 @@ export function isSoftwareDevice(device) {
 // `bridge.js` and browser error events (`uncapturederror`, `webglcontextlost`). Returns `true`
 // when a listener called `event.preventDefault()` to suppress Rune's default error overlay.
 export function dispatchGpuFallback(canvas, stage, reason) {
-    if (!canvas || typeof canvas.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return false;
-    const event = new CustomEvent('runegpufallback', {
+    const EventCtor = canvas?.ownerDocument?.defaultView?.CustomEvent ?? globalThis.CustomEvent;
+    if (!canvas || typeof canvas.dispatchEvent !== 'function' || typeof EventCtor !== 'function') return false;
+    const event = new EventCtor('runegpufallback', {
         bubbles: true,
         cancelable: true,
         detail: { stage, reason },
@@ -77,8 +78,9 @@ export function dispatchPanic(canvas, message, location, phase, island = null, m
         globalThis.document.documentElement.setAttribute('data-rune-panicked', 'true');
     }
     const target = canvas ?? (typeof globalThis.window !== 'undefined' ? globalThis.window : null);
-    if (!target || typeof target.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return false;
-    const event = new CustomEvent('runepanic', {
+    const EventCtor = canvas?.ownerDocument?.defaultView?.CustomEvent ?? globalThis.CustomEvent;
+    if (!target || typeof target.dispatchEvent !== 'function' || typeof EventCtor !== 'function') return false;
+    const event = new EventCtor('runepanic', {
         bubbles: true,
         cancelable: true,
         detail: {

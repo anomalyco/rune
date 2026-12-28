@@ -227,6 +227,7 @@ impl WindowBackend for WebWindow {
 
     fn focus_window(&self) {
         if let Some(i) = self.inner() {
+            i.window.focus().ok();
             i.raw.focus().ok();
         }
     }

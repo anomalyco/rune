@@ -19,7 +19,6 @@ mod custom;
 pub struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
 
 impl SharedWindowRequest {
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn from_any(payload: Box<dyn std::any::Any>) -> Self {
         Self(Rc::new(Cell::new(Some(payload))))
     }

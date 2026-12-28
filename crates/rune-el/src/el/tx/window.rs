@@ -66,7 +66,7 @@ impl Tx {
     /// empty, hidden, or already-closed keys are ignored as a no-op. When called more than once in
     /// the same turn, the last call wins.
     ///
-    /// Has no effect on single-canvas `wasm32` hosts.
+    /// On `wasm32`, focuses the matching primary, in-canvas, or open shared popup window.
     pub fn focus_window(&mut self, key: impl Into<String>) {
         self.cold_mut().focus_window = Some((crate::app::window_request_order(), key.into()));
     }
@@ -790,7 +790,7 @@ impl Tx {
     /// only that window without dropping `S` or closing the primary window, so the same key can
     /// be opened again later. Its key must differ from every currently open window's key.
     ///
-    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
+    /// On `wasm32`, opens a same-origin popup via `window.open` (`on_open_failed` if blocked).
     pub fn open_shared_window<W: SharedWindowOpen>(&mut self, spec: W) -> W::Handle {
         let (handle, request) = spec.into_shared_window_open();
         if let Some(request) = request {

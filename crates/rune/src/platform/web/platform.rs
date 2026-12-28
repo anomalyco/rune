@@ -10,6 +10,31 @@ extern "C" {
     pub(crate) fn read_clipboard(rich: bool, image: bool, max_image: u32) -> js_sys::Promise;
     #[wasm_bindgen(catch, js_name = openLink)]
     pub(crate) fn open_link(url: &str) -> Result<bool, JsValue>;
+    #[wasm_bindgen(js_name = screenWorkArea)]
+    pub(super) fn screen_work_area() -> Option<js_sys::Array>;
+    #[wasm_bindgen(js_name = openPopupWindow)]
+    pub(super) fn open_popup_window(
+        title: &str,
+        features: &str,
+        open_inactive: bool,
+        on_close: &js_sys::Function,
+    ) -> JsValue;
+    #[wasm_bindgen(js_name = popupError)]
+    pub(super) fn popup_error(handle: &JsValue) -> Option<String>;
+    #[wasm_bindgen(js_name = popupCanvas)]
+    pub(super) fn popup_canvas(handle: &JsValue) -> JsValue;
+    #[wasm_bindgen(js_name = isPopupClosed)]
+    pub(super) fn is_popup_closed(handle: &JsValue) -> bool;
+    #[wasm_bindgen(js_name = focusPopup)]
+    pub(super) fn focus_popup(handle: &JsValue);
+    #[wasm_bindgen(js_name = movePopup)]
+    pub(super) fn move_popup(handle: &JsValue, x: f64, y: f64);
+    #[wasm_bindgen(js_name = resizePopup)]
+    pub(super) fn resize_popup(handle: &JsValue, width: f64, height: f64);
+    #[wasm_bindgen(js_name = popupBounds)]
+    pub(super) fn popup_bounds(handle: &JsValue) -> Option<js_sys::Array>;
+    #[wasm_bindgen(js_name = closePopup)]
+    pub(super) fn close_popup(handle: &JsValue);
     /// `[absolute href, on this page's origin]`.
     #[wasm_bindgen(catch, js_name = resolveLink)]
     pub(crate) fn resolve_link(url: &str) -> Result<js_sys::Array, JsValue>;

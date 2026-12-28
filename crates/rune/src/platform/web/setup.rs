@@ -519,6 +519,7 @@ impl Browser {
         in_canvas.manager.set_wall_start(now);
         in_canvas.set_cpu_render_tier(draw.cpu_render_tier());
         app.rt_mut().set_gpu_resources_hosted(true);
+        self.islands.primary_window_key = Some(window_key.clone());
         let window_handle = crate::WindowHandle::new(&window_key);
         let _memory = super::memory::Registration::register(
             Some(self.shared.id()),
@@ -574,6 +575,7 @@ impl Browser {
             cursor,
             lifecycle,
             quit_consent: Default::default(),
+            doc_scope: Default::default(),
             _network,
             #[cfg(debug_assertions)]
             _dev_state,

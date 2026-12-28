@@ -128,7 +128,7 @@ impl Running {
         if !was_armed && self.raf_wake.is_armed() {
             arm_watchdog_if_active(
                 &self.proxy,
-                !self.shared.is_visible(),
+                self.is_doc_hidden(),
                 self.suspended,
                 self.shared.quitting.load(Ordering::Acquire),
             );
@@ -147,7 +147,7 @@ impl Running {
         if !was_armed && self.raf_wake.is_armed() {
             arm_watchdog_if_active(
                 &self.proxy,
-                !self.shared.is_visible(),
+                self.is_doc_hidden(),
                 self.suspended,
                 self.shared.quitting.load(Ordering::Acquire),
             );
@@ -167,7 +167,7 @@ impl Running {
         }
         self.frame_touch.mark_full();
         self.last_presented = None;
-        if self.shared.is_visible() && !self.suspended {
+        if self.is_doc_visible() && !self.suspended {
             self.frame_cap.reset_timing();
             self.reset_covered_trim();
             self.app.rt_mut().settle_reveal();

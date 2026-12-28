@@ -22,6 +22,7 @@ pub(crate) mod page_fonts;
 pub(crate) mod panic;
 pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
+pub(crate) mod popup;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
 pub(crate) mod ready;

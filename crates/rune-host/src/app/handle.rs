@@ -397,18 +397,16 @@ impl<S: 'static> AppHandle<S> {
     /// before [`App::run`](crate::App::run)). Requests queued on the returned handle before it
     /// starts apply once the window opens. Mutating `S` in either window or via
     /// [`AppHandle::update`] automatically marks all windows sharing `S` dirty and wakes them
-    /// for the next frame. On `wasm32` (single-canvas web), returns a handle without opening a
-    /// window.
+    /// for the next frame. On `wasm32`, opens a same-origin browser popup window via `window.open`
+    /// (subject to browser popup-blocker rules; blocked opens close the handle and invoke
+    /// [`SharedWindowSpec::on_open_failed`](crate::SharedWindowSpec::on_open_failed)).
     pub fn open_shared_window(&self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
         let handle = crate::WindowHandle::new(&spec.key);
         #[cfg(not(target_arch = "wasm32"))]
         handle.set_update_owner(self.shared.core.id());
-        #[cfg(not(target_arch = "wasm32"))]
         if !self.shared.push_shared_window(spec, handle.clone()) {
             mark_parent_closed_core(&handle);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = spec;
         handle
     }
 
@@ -757,7 +755,6 @@ fn unlock_session_core(core: &super::SharedCore) {
     let _ = core;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
 fn mark_parent_closed_core(handle: &crate::WindowHandle) {

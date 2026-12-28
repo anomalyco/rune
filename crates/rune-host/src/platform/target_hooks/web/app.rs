@@ -11,7 +11,9 @@ use crate::runtime::{AppDriver, RuntimeCore, shared_state::SplitRuntime};
 use crate::{App, Env, Waker};
 
 mod core;
+mod shared_window;
 
+#[doc(hidden)] pub use self::shared_window::QueuedWebPopup;
 use self::core::ErasedWebAppLauncherTrait;
 use super::islands::{
     SharedIslandRuntime, app_uses_shared_islands, check_pending_web_app,
@@ -63,6 +65,7 @@ use super::runtime_start::start_web_runtime_with_dev_state;
     #[doc(hidden)] pub on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     #[doc(hidden)] pub shared: Arc<SharedCore>,
     #[doc(hidden)] pub control: Arc<IslandControl>,
+    #[doc(hidden)] pub popup: Option<QueuedWebPopup>,
     #[doc(hidden)] pub start: RawStartFn,
 }
 
@@ -124,6 +127,9 @@ use super::runtime_start::start_web_runtime_with_dev_state;
         None
     }
     fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason);
+    fn run_on_close(&mut self) -> bool {
+        false
+    }
     fn run_on_rest(&mut self) -> bool {
         false
     }
@@ -283,7 +289,17 @@ impl ErasedWebApp {
         let same_tab_router = app.same_tab_router.take();
         let on_gpu_fallback = app.on_gpu_fallback.take();
         let gpu = app.gpu.take();
-        let windows = std::mem::take(&mut app.windows);
+        let mut windows = Vec::new();
+        for win in std::mem::take(&mut app.windows) {
+            match win.into_shared_spec::<S>() {
+                Ok((spec, handle)) => {
+                    if !app.shared.push_shared_window(spec, handle.clone()) {
+                        handle.mark_closed(Some("parent window is closed".into()));
+                    }
+                }
+                Err(other) => windows.push(other),
+            }
+        }
         let web_overlays = std::mem::take(&mut app.web_overlays);
         Self {
             title,
@@ -548,6 +564,11 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
             self.unsupported_islands_reason,
             super::super::web_report_island_error,
         );
+        self::shared_window::reject_queued_shared_windows(
+            &mut self.rt,
+            &self.shared,
+            self.unsupported_islands_reason,
+        );
         Vec::new()
     }
 
@@ -645,6 +666,9 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) {
         self.rt.run_on_quit_with_reason(reason);
     }
+    fn run_on_close(&mut self) -> bool {
+        self.rt.run_on_close()
+    }
     fn run_on_rest(&mut self) -> bool {
         self.rt.run_on_rest()
     }
@@ -663,12 +687,20 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn take_queued_erased_web_islands(&mut self) -> Vec<QueuedWebIsland> {
         let mut queued = std::mem::take(&mut self.initial_shared);
         queued.extend(self.rt.take_queued_islands());
-        queued
-            .into_iter()
-            .map(|(island, handle)| {
-                queued_from_shared(&self.rt, island, handle, self.shared_core.clone())
-            })
-            .collect()
+        let shared_windows = self.rt.take_queued_shared_windows();
+        let mut out = Vec::with_capacity(queued.len() + shared_windows.len());
+        for (island, handle) in queued {
+            out.push(queued_from_shared(&self.rt, island, handle, self.shared_core.clone()));
+        }
+        for (spec, handle) in shared_windows {
+            out.push(self::shared_window::queued_from_shared_window(
+                &self.rt,
+                spec,
+                handle,
+                self.shared_core.clone(),
+            ));
+        }
+        out
     }
     #[cfg(debug_assertions)]
     fn save_dev_state(&mut self) -> Option<Vec<u8>> {

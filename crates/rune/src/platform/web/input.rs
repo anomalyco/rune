@@ -309,9 +309,15 @@ impl Bridge {
                 let redraw = {
                     let Ok(mut running) = running.try_borrow_mut() else { return false };
                     running.as_mut().is_some_and(|r| {
-                        super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
+                        let redraw = super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                             r.input_event(&mut event, &window)
-                        }) == Some(true)
+                        }) == Some(true);
+                        if !r.app.rt().host.pending_shared_windows.is_empty()
+                            || r.app.rt().host.pending_focus_window.is_some()
+                        {
+                            r.proxy.send_event(super::Wake::Islands).ok();
+                        }
+                        redraw
                     })
                 };
                 if redraw {

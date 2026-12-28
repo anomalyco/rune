@@ -59,10 +59,10 @@ impl IslandManager {
         let now = crate::time::turn_now();
         let mut to_unmount = Vec::new();
         for slot in &self.slots {
-            let hidden = !slot.shared.is_visible();
             if let Some(r) = &mut *slot.running.borrow_mut()
                 && r.draw.gpu().is_some_and(super::super::gpu::has_configure_retry_due)
             {
+                let hidden = r.is_doc_hidden();
                 if r.check_and_catch_up_raf_stall(hidden, &slot.window, now) {
                     to_unmount.push(slot.id);
                     continue;
@@ -84,9 +84,21 @@ impl IslandManager {
         let mut to_unmount = Vec::new();
         let mut newly_queued = Vec::new();
         for slot in &mut self.slots {
-            if slot.control.unmount_requested() {
+            if slot.control.unmount_requested()
+                || slot.popup.as_ref().is_some_and(super::popup::PopupHost::is_closed)
+            {
                 to_unmount.push(slot.id);
                 continue;
+            }
+            if let Some(popup) = &slot.popup {
+                let close = {
+                    let mut running = slot.running.borrow_mut();
+                    popup.drain_handle_events(&slot.window, running.as_mut())
+                };
+                if close {
+                    to_unmount.push(slot.id);
+                    continue;
+                }
             }
             if slot.independent_quit_unmounts && slot.shared.quitting.load(Ordering::Acquire) {
                 to_unmount.push(slot.id);
@@ -107,7 +119,7 @@ impl IslandManager {
             }
             if let Some(r) = &mut *slot.running.borrow_mut() {
                 let now = crate::time::turn_now();
-                let hidden = !slot.shared.is_visible();
+                let hidden = r.is_doc_hidden();
                 let mut pending_stall_catch_up = r.promote_raf_stall_if_due(hidden, now);
                 if r.app.rt().text.families_behind() {
                     r.frame_touch.mark_full();
@@ -187,7 +199,7 @@ impl IslandManager {
                             || r.native_views.has_pending_focus_events();
                         let covered = web_math::raf_wake::web_canvas_wake_covered(
                             r.raf_wake,
-                            !slot.shared.is_visible(),
+                            r.is_doc_hidden(),
                             r.suspended,
                         );
                         let compositor_animating = r.app.compositor_animating();
@@ -271,7 +283,7 @@ impl IslandManager {
                             || r.native_views.has_pending_focus_events();
                         let covered = web_math::raf_wake::web_canvas_wake_covered(
                             r.raf_wake,
-                            !slot.shared.is_visible(),
+                            r.is_doc_hidden(),
                             r.suspended,
                         );
                         let compositor_animating = r.app.compositor_animating();
@@ -328,7 +340,8 @@ impl IslandManager {
         }
         if !newly_queued.is_empty() {
             for sub in newly_queued {
-                if let Err(err) = self.enqueue(sub) {
+                let is_popup = sub.popup.is_some();
+                if let Err(err) = self.enqueue(sub) && !is_popup {
                     error(&err, None, true, false);
                 }
             }
@@ -345,7 +358,7 @@ impl IslandManager {
             {
                 let _island = r.panic_target.enter();
                 if r.app.sync_shared_state() {
-                    let (hidden, now) = (!slot.shared.is_visible(), crate::time::turn_now());
+                    let (hidden, now) = (r.is_doc_hidden(), crate::time::turn_now());
                     r.frame_touch.mark_full();
                     let _ = r.promote_raf_stall_if_due(hidden, now);
                     if web_math::raf_wake::web_canvas_wake_covered(r.raf_wake, hidden, r.suspended) {
@@ -380,7 +393,7 @@ impl IslandManager {
             }
             if let Ok(mut running) = slot.running.try_borrow_mut()
                 && let Some(r) = &mut *running
-                && r.check_and_catch_up_raf_stall(!slot.shared.is_visible(), &slot.window, now)
+                && r.check_and_catch_up_raf_stall(r.is_doc_hidden(), &slot.window, now)
             {
                 to_unmount.push(slot.id);
             }
@@ -402,7 +415,7 @@ impl IslandManager {
                 let r = running.as_ref()?;
                 web_math::raf_wake::web_raf_stall_remaining(
                     r.raf_wake,
-                    !slot.shared.is_visible(),
+                    r.is_doc_hidden(),
                     r.suspended,
                     now,
                 )

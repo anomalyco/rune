@@ -101,7 +101,7 @@ impl Running {
             layout_w: phys.width as f32 / scale, layout_h: phys.height as f32 / scale, large_h: h,
             visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
-        let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
+        let (moved, insets_moved) = if self.doc_scope.is_foreign() { (false, false) } else { (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets) };
         if moved {
             self.resize_surface(window, phys, scale);
             self.app.rt_mut().invalidate();
@@ -113,7 +113,7 @@ impl Running {
             if pinch_resized {
                 self.frame_touch.mark_full();
                 self.app.rt_mut().invalidate();
-                if self.shared.is_visible() && !self.raf_wake.is_occluded() {
+                if self.is_doc_visible() && !self.raf_wake.is_occluded() {
                     self.frame_cap.arm_urgent();
                     self.resize_redraw.resized();
                 } else {
@@ -548,7 +548,7 @@ impl Running {
             Some("init") => {
                 let pointer_changed = self.apply_primary_pointer(event);
                 let viewport_changed = self.apply_viewport(event, window);
-                let init = self.app.apply_init(&self.shared, event, viewport_changed, pointer_changed);
+                let init = self.app.apply_init(&self.shared, self.doc_scope.visible.as_mut(), event, viewport_changed, pointer_changed);
                 let _ = self.frame_cap.set_focused(init.focus.focused);
                 self.on_window_focus_changed(init.focus.focused, crate::time::Instant::now());
                 self.finish_focus(init.focus, window);
@@ -597,7 +597,7 @@ impl Running {
                 }
                 self.finish_focus(focus, window);
                 let covered = web_math::web_surface_covered(
-                    !self.shared.is_visible(),
+                    self.is_doc_hidden(),
                     self.suspended,
                     self.raf_wake.is_occluded(),
                 );
@@ -610,10 +610,10 @@ impl Running {
                     return false;
                 }
             }
-            Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
+            Some("visibility") => match self.app.apply_visibility(&self.shared, self.doc_scope.visible.as_mut(), event) {
                 VisibilityAction::NoOp => return false,
                 VisibilityAction::Redraw => {
-                    let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
+                    let focused = event["focused"].as_bool().unwrap_or_else(|| self.document_has_focus());
                     self.on_window_focus_changed(focused, crate::time::Instant::now());
                     return true;
                 }
@@ -626,7 +626,7 @@ impl Running {
                         self.frame_touch.mark_full();
                     }
                     self.ensure_webgpu_surface_configured();
-                    let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
+                    let focused = event["focused"].as_bool().unwrap_or_else(|| self.document_has_focus());
                     self.on_window_focus_changed(focused, crate::time::Instant::now());
                     return true;
                 }

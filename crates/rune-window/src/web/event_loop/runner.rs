@@ -155,7 +155,7 @@ impl RunnerCore {
         if self.microtask_budget.next_schedule() == DrainSchedule::Microtask {
             schedule_microtask(&self.window, move || run(false));
         } else {
-            let timeout = TimeoutRequest::new(self.window.clone(), 0, move || run(true));
+            let timeout = TimeoutRequest::new(self.timer_window(), 0, move || run(true));
             let prev = self.drain_timeout.borrow_mut().replace(timeout);
             drop(prev);
         }
@@ -226,7 +226,7 @@ impl RunnerCore {
             match self.control_flow.get() {
                 ControlFlow::Poll => {
                     let weak = Rc::downgrade(self);
-                    let timeout = TimeoutRequest::new(self.window.clone(), 0, move || {
+                    let timeout = TimeoutRequest::new(self.timer_window(), 0, move || {
                         if let Some(core) = weak.upgrade() {
                             core.on_timer_fired(StartCause::Poll);
                         }
@@ -240,7 +240,7 @@ impl RunnerCore {
                         .checked_duration_since(start)
                         .map_or(0, |d| d.as_millis().min(i32::MAX as u128) as i32);
                     let weak = Rc::downgrade(self);
-                    let timeout = TimeoutRequest::new(self.window.clone(), delay_ms, move || {
+                    let timeout = TimeoutRequest::new(self.timer_window(), delay_ms, move || {
                         if let Some(core) = weak.upgrade() {
                             core.on_timer_fired(StartCause::ResumeTimeReached { start, requested_resume: end });
                         }

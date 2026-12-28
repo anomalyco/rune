@@ -15,9 +15,13 @@ use crate::{Env, Waker};
 
 mod erased;
 mod registry;
+mod shared_window;
 mod state;
 
 #[doc(hidden)] pub use registry::*;
+#[allow(unused_imports)]
+pub(crate) use shared_window::downcast_shared_window_requests;
+#[doc(hidden)] pub use shared_window::{shared_window_initial_position, shared_window_initial_size};
 #[doc(hidden)] pub use state::*;
 
 /// Error reported when a web app configures shared-state islands alongside an incompatible mode.
@@ -77,6 +81,7 @@ impl<S: 'static> erased::IslandUpdateHost for IslandUpdate<'_, '_, '_, S> {
     on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
+    on_close: Option<fn(&mut S, &mut Tx)>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     hooks: Option<RuntimeHooks<S>>,
@@ -118,6 +123,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             on_key,
             on_quit_request: None,
             on_quit: None,
+            on_close: None,
             on_rest: None,
             on_active_trim: None,
             hooks: Some(hooks),
@@ -188,6 +194,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
             on_key: island.on_key,
             on_quit_request: None,
             on_quit: None,
+            on_close: None,
             on_rest: None,
             on_active_trim: None,
             hooks: Some(hooks),

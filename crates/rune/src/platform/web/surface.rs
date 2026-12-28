@@ -65,8 +65,9 @@ impl ProbeTarget {
     /// current target size.
     pub(super) fn resolve_size(self, canvas: &web_sys::HtmlCanvasElement, max_dim: u32) -> (u32, u32) {
         let fallback_scale = web_math::viewport_keyboard::sanitize_device_scale(self.fallback_scale);
-        let base_scale = live_device_pixel_ratio().unwrap_or(fallback_scale);
-        let live_inner_css = live_window_inner_css();
+        let (owner_win, _) = super::islands::popup::canvas_realm(Some(canvas));
+        let base_scale = live_device_pixel_ratio(owner_win.as_ref()).unwrap_or(fallback_scale);
+        let live_inner_css = live_window_inner_css(owner_win.as_ref());
         let css = (canvas.client_width().max(0) as f32, canvas.client_height().max(0) as f32);
         let scale = if web_math::viewport_keyboard::pinch_scale_eligible(
             self.embedded,
@@ -210,7 +211,7 @@ impl Running {
 
     pub(super) fn current_device_scale(&self, window: &Window) -> f32 {
         let win_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
-        live_device_pixel_ratio().unwrap_or_else(|| {
+        live_device_pixel_ratio(self.owner_window().as_ref()).unwrap_or_else(|| {
             if self.input.device_scale.is_finite() && self.input.device_scale > 0.0 {
                 web_math::viewport_keyboard::sanitize_device_scale(self.input.device_scale)
             } else {
@@ -269,7 +270,7 @@ impl Running {
             None => {
                 let css = raw_css_rect.or_else(|| {
                     (!self.embedded && !self.input.fit_height)
-                        .then(live_window_inner_css)
+                        .then(|| live_window_inner_css(self.owner_window().as_ref()))
                         .flatten()
                 });
                 ((size.width, size.height), css)
@@ -311,7 +312,7 @@ impl Running {
         let prev_vp = self.app.rt().window_viewport();
         let next = geom.physical;
         let document = self.document;
-        let hidden = !self.shared.is_visible();
+        let hidden = self.is_doc_hidden();
         let occluded = self.raf_wake.is_occluded();
         let hover_none = super::hover_none();
         let scale_changed = (geom.scale - prev_scale).abs() > 1e-6;
@@ -495,10 +496,8 @@ impl Running {
 
     /// Whether the host browser document currently reports focus (`true` if unavailable).
     #[inline]
-    pub(in crate::platform::web) fn document_has_focus() -> bool {
-        web_sys::window()
-            .and_then(|w| w.document())
-            .is_none_or(|d| d.has_focus().unwrap_or(true))
+    pub(in crate::platform::web) fn document_has_focus(&self) -> bool {
+        self.owner_document().is_none_or(|d| d.has_focus().unwrap_or(true))
     }
 
     /// Records a clean WebGPU frame presentation at `now` on `configure_gen`.
@@ -508,10 +507,11 @@ impl Running {
         now: crate::time::Instant,
         configure_gen: u64,
     ) {
+        let window_focused = self.document_has_focus();
         let _ = self.step_idle_surface(web_math::idle_surface::IdleSurfaceEvent::Presented {
             now,
             configure_gen,
-            window_focused: Self::document_has_focus(),
+            window_focused,
         });
     }
 
@@ -555,7 +555,7 @@ impl Running {
             return;
         }
         let covered = web_math::web_surface_covered(
-            !self.shared.is_visible(),
+            self.is_doc_hidden(),
             self.suspended,
             self.raf_wake.is_occluded(),
         );
@@ -584,7 +584,7 @@ impl Running {
             return;
         }
         let covered = web_math::web_surface_covered(
-            !self.shared.is_visible(),
+            self.is_doc_hidden(),
             self.suspended,
             self.raf_wake.is_occluded(),
         );
@@ -611,7 +611,7 @@ impl Running {
             return (false, false);
         }
         let covered = web_math::web_surface_covered(
-            !self.shared.is_visible(),
+            self.is_doc_hidden(),
             self.suspended,
             self.raf_wake.is_occluded(),
         );
@@ -638,11 +638,12 @@ impl Running {
                 return (false, false);
             }
         };
+        let window_focused = self.document_has_focus();
         let reconfigure = web_math::idle_surface::step_idle_surface(
             &mut self.idle_surface,
             web_math::idle_surface::IdleSurfaceEvent::BeginRafReclaim {
                 current_gen,
-                window_focused: Self::document_has_focus(),
+                window_focused,
             },
             self.idle_surface_config,
         )
@@ -700,7 +701,7 @@ impl Running {
     /// Reconfigures an unconfigured WebGPU surface once the canvas is visible and non-zero.
     pub(in crate::platform::web) fn ensure_webgpu_surface_configured(&mut self) {
         let covered = web_math::web_surface_covered(
-            !self.shared.is_visible(),
+            self.is_doc_hidden(),
             self.suspended,
             self.raf_wake.is_occluded(),
         );
@@ -723,15 +724,14 @@ impl Running {
     }
 }
 
-fn live_device_pixel_ratio() -> Option<f32> {
-    web_sys::window()
-        .map(|w| w.device_pixel_ratio() as f32)
+fn live_device_pixel_ratio(win: Option<&web_sys::Window>) -> Option<f32> {
+    win.map(|w| w.device_pixel_ratio() as f32)
         .filter(|s| s.is_finite() && *s > 0.0)
         .map(web_math::viewport_keyboard::sanitize_device_scale)
 }
 
-fn live_window_inner_css() -> Option<(f32, f32)> {
-    web_sys::window().and_then(|w| {
+fn live_window_inner_css(win: Option<&web_sys::Window>) -> Option<(f32, f32)> {
+    win.and_then(|w| {
         let iw = w.inner_width().ok()?.as_f64()? as f32;
         let ih = w.inner_height().ok()?.as_f64()? as f32;
         (iw.is_finite() && ih.is_finite() && iw > 0.0 && ih > 0.0).then_some((iw, ih))
@@ -756,7 +756,7 @@ fn band_css_for_scale(
 ) -> (f32, f32) {
     web_math::viewport_keyboard::resolve_document_band_css(
         large_viewport(),
-        live_window_inner_css().map(|(_, ih)| ih),
+        live_window_inner_css(web_sys::window().as_ref()).map(|(_, ih)| ih),
         last_view_css,
         window.inner_size().height,
         fallback_scale,
