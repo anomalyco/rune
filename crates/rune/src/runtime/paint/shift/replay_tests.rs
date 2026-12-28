@@ -109,6 +109,7 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
 
 #[test]
 fn copy_shifted_reuses_inh_base_for_clipped_truncated_hover_and_layered_subtrees() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROW_H: f32 = 112.0;
     const ROWS: usize = 60;
 
@@ -443,6 +444,7 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
 
 #[test]
 fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identically() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // Part A: `has_sticky == true` reuses recorded `inh_base` identically to `inh_keys_for`,
     // including across sticky clamp (`y = 40`) and section push-off (`y = 640`) boundaries.
     fn sticky_view(_: &(), _: &mut Cx<()>) -> El {
@@ -638,6 +640,7 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
 
 #[test]
 fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_exact() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let inner = col()
             .key("vp")

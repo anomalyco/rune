@@ -404,6 +404,7 @@ fn clipped_single_draw_fades_do_not_allocate_targets() {
             let mut rt = Runtime::new((video.then(|| surface.clone()), mode), view, (64.0, 48.0), Env::new(true, 1.0));
             rt.frame(0.0);
             assert!(rt.instances.iter().all(|i| i.kind() != Some(crate::render::Kind::Layer)));
+            renderer.set_spatial_nodes(rt.spatial_nodes());
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (64, 48));
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (64, 48));
             assert_eq!(renderer.layer_stats().targets, 0, "mode={mode} video={video}");
