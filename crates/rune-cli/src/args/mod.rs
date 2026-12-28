@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use crate::CliError;
 
 use capture::parse_capture;
-use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay, parse_split};
+use commands::{parse_check, parse_dev, parse_doctor, parse_new, parse_pins, parse_replay, parse_split, parse_strip_panics};
 pub(crate) use flags::{parse_bool_flag, split_flag, value_or_next};
 pub use crate::external::ExternalArgs;
 pub use help::{
@@ -125,6 +125,7 @@ pub use crate::android::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
 pub use crate::bundle::BundleArgs;
 pub use crate::preview::PreviewArgs;
 pub use crate::split::{SplitArgs, SplitMode};
+pub use crate::strip_panics::{StripPanicsArgs, StripPanicsOptions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureInspectArgs {
@@ -195,6 +196,7 @@ pub enum Command {
     Android(AndroidCommand),
     Bundle(BundleArgs),
     Split(SplitArgs),
+    StripPanics(StripPanicsArgs),
     Help(Option<String>),
     Version,
     List,
@@ -337,6 +339,7 @@ fn parse_os_impl_with_extras(
             )?);
         }
         "split" => parse_split(&os_args_to_utf8("split", &slice[1..])?),
+        "strip-panics" => parse_strip_panics(&os_args_to_utf8("strip-panics", &slice[1..])?),
         other => {
             if crate::external::is_valid_external_name(other) {
                 let program = match explicit_dirs {

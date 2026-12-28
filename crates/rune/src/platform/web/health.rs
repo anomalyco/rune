@@ -463,3 +463,16 @@ unsafe impl<T> Send for PageOnly<T> {}
 // SAFETY: wasm32 without threads: there is one thread, and every callback runs on it.
 #[allow(unsafe_code)]
 unsafe impl<T> Sync for PageOnly<T> {}
+
+/// Generic panic notifier invoked by `rune strip-panics`-rewritten panic entry points before
+/// executing `unreachable`, preserving observer/GPU teardown, `runepanic`, and `App::on_panic`
+/// without retaining panic strings or `core::fmt` formatting code.
+#[cfg(rune_strip_panics)]
+#[doc(hidden)]
+#[allow(unsafe_code, dead_code)]
+#[cold]
+#[inline(never)]
+#[unsafe(export_name = "__rune_panic_notify")]
+pub extern "C" fn __rune_panic_notify() {
+    super::panic_hook::notify_stripped_panic();
+}

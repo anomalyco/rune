@@ -53,7 +53,7 @@ the script prints raw and gzip wasm sizes. Configure gzip or Brotli on the stati
 the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--strip-panics] [--strip-debug-fmt] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
 ```
 
 `--dual-gpu` (`--split-webgl`), `--webgl-feature`, and `--webgl-lto` are deprecated; see
@@ -105,24 +105,57 @@ cost in your build before changing toolchains:
   (including packed, non-NUL-terminated Rust `&'static str` literals) and reports total and
   Rune-attributed counts and bytes.
 
-On **stable Rust** (this repo pins `1.99.1`), panic strings and `.rs` paths cannot be completely
-removed from a `wasm32` release build:
+On **stable Rust** (this repo pins `1.99.1`), `-C panic=immediate-abort`
+([`rust-lang/rust#147286`](https://github.com/rust-lang/rust/issues/147286), which also requires
+`-Z build-std`), `-Z location-detail=none`
+([`rust-lang/cargo#14511`](https://github.com/rust-lang/cargo/issues/14511)), and
+`-Z fmt-debug=none|shallow` ([`rust-lang/rust#129709`](https://github.com/rust-lang/rust/issues/129709))
+remain nightly-only, so `rustc` still emits `core::panic::Location` (file, line, column) at every
+`#[track_caller]` call into `core`/`std` (slice/`Vec` indexing, `RefCell::borrow`, division,
+`Option::unwrap`).
 
-- `-C panic=immediate-abort` ([`rust-lang/rust#147286`](https://github.com/rust-lang/rust/issues/147286),
-  which also requires `-Z build-std`), `-Z location-detail=none`
-  ([`rust-lang/cargo#14511`](https://github.com/rust-lang/cargo/issues/14511)), and
-  `-Z fmt-debug=none|shallow` ([`rust-lang/rust#129709`](https://github.com/rust-lang/rust/issues/129709))
-  are all still nightly-only.
-- Even without explicit `panic!` or `expect` calls, stable `rustc` emits `core::panic::Location`
-  (file, line, column) at every `#[track_caller]` call into `core`/`std` (slice/`Vec` indexing,
-  `RefCell::borrow`, division, `Option::unwrap`). `scripts/web-build.sh` passes
-  `--remap-path-prefix` for `$HOME` and `$CARGO_HOME` to keep local builder directories out of
-  those paths (Cargo's `profile.trim-paths`, stabilized in Rust `1.101.0`, likewise sanitizes path
-  prefixes rather than removing `Location` entries).
-- Trapping directly via `core::arch::wasm32::unreachable()` would bypass `std::panic::set_hook`
-  and disable `crates/rune/src/platform/web/panic_hook.rs` (`runepanic` DOM events,
-  `data-rune-panicked`, observer/listener/timer teardown, `App::on_panic`, and
-  `App::recover_panics`).
+To strip panic-formatting code and embedded `.rs` source paths on **stable Rust** without nightly or
+`rust-src`, pass the opt-in `--strip-panics` flag to `scripts/web-build.sh` (release-only,
+`panic = "abort"`, composable with `--size` and `--split`):
+
+```sh
+scripts/web-build.sh my-app --size --strip-panics --size-report --out target/web
+# Optional: also stub <T as core::fmt::Debug>::fmt to return Ok(()) (empty, like -Z fmt-debug=none):
+scripts/web-build.sh my-app --size --strip-panics --strip-debug-fmt --out target/web
+# Or run the rewriter directly on a named .wasm before stripping its name section:
+rune strip-panics app.wasm -o app.stripped.wasm
+```
+
+What `--strip-panics` does:
+
+- **Preserves `runepanic` and teardown:** Compiles the `wasm32` target with
+  `--cfg rune_strip_panics` (and `--remap-path-prefix` for the workspace root alongside `$HOME` and
+  `$CARGO_HOME`), skipping `std::panic::set_hook` and `PanicHookInfo` formatting while exporting a
+  tiny `__rune_panic_notify` entry point. `rune strip-panics` rewrites guaranteed-diverging
+  (`-> !`) `core`/`alloc`/`std` panic-entry functions to call `__rune_panic_notify` and then
+  execute `unreachable` (OOM, `nounwind`, and cleanup-panic entry points trap directly without
+  calling the hook; non-diverging helpers such as `set_hook`, `take_hook`, `catch_unwind`, and
+  `panic_count` are untouched). On a panic, Rune still disconnects observers/listeners/GPU
+  surfaces, marks `data-rune-panicked="true"`, dispatches `runepanic` with
+  `detail: { message: "panic (details stripped)", location: null, phase, island }`, and runs
+  `App::on_panic` (previously chained `std::panic::set_hook` handlers and `panic = "unwind"`
+  `App::recover_panics` do not run). Pass `--no-hook` to `rune strip-panics` to emit bare
+  `unreachable` instead.
+- **Drops dead panic/formatting code:** Runs a conservative pure-Rust reachability pass that
+  collapses newly unreachable defined function bodies to `unreachable` without remapping function
+  indices, then lets `wasm-bindgen` and (when `wasm-opt` is on `PATH`)
+  `wasm-opt --dce --vacuum --remove-unused-module-elements --remove-unused-names` drop the dead
+  stubs and unused module elements before the normal `-Oz` pass.
+- **Scrubs embedded `.rs` source paths:** Zeroes `core::panic::Location` file-path bytes (plus
+  `len`, `line`, and `col`, leaving a non-null pointer so `Location::file()` reads as `""`) and
+  remaining root-anchored `.rs` path strings in the `data` section without shifting linear-memory
+  offsets or touching adjacent packed literals or `scheme://` URLs. When active `i32.const` segments
+  are disjoint on a defined 32-bit memory with no `memory.init`/`data.drop`, leading/trailing and
+  `>= 16`-byte interior zero runs are trimmed/split (updating `DataCount` when present) so raw
+  bytes shrink as well as gzip/Brotli.
+- **Optional `--strip-debug-fmt`:** Replaces `<T as core::fmt::Debug>::fmt` bodies matching
+  `(i32, i32) -> i32` with `Ok(())` (`i32.const 0`), matching `-Z fmt-debug=none`. Keep this off if
+  your app renders `{:?}` output on non-panic paths.
 
 To minimize `core::fmt` and diagnostic strings on **stable**:
 

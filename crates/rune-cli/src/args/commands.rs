@@ -617,3 +617,55 @@ pub(super) fn parse_split(args: &[String]) -> Result<Command, CliError> {
     };
     Ok(Command::Split(SplitArgs { mode, manifest, stable_names }))
 }
+
+pub(super) fn parse_strip_panics(args: &[String]) -> Result<Command, CliError> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut options = crate::strip_panics::StripPanicsOptions::default();
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(Some("strip-panics".to_string()))),
+            "-o" | "--out" => {
+                output = Some(PathBuf::from(value_or_next(args, &mut i, flag, inline)?));
+            }
+            "--no-hook" => options.use_hook = false,
+            "--keep-paths" => options.scrub_paths = false,
+            "--strip-debug-fmt" => options.strip_debug_fmt = true,
+            "--no-dce" => options.dce = false,
+            "--allow-unnamed" => options.allow_unnamed = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(usage_fmt(format_args!(
+                    "unknown flag for `rune strip-panics`: {other}"
+                )));
+            }
+            positional => {
+                if input.is_some() {
+                    return Err(usage_fmt(format_args!(
+                        "unexpected extra argument for `rune strip-panics`: {positional}"
+                    )));
+                }
+                input = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or_else(|| {
+        CliError::usage("`rune strip-panics` requires <input.wasm> -o <out.wasm>")
+    })?;
+    let output = output.ok_or_else(|| {
+        CliError::usage("`rune strip-panics` requires -o <out.wasm> (or --out <out.wasm>)")
+    })?;
+    Ok(Command::StripPanics(crate::strip_panics::StripPanicsArgs {
+        input,
+        output,
+        options,
+        json,
+    }))
+}
