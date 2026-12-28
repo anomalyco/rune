@@ -94,6 +94,7 @@ pub struct Dialog {
     open: bool,
     modal: bool,
     click_outside: bool,
+    escape_dismiss: bool,
     close_disabled: bool,
     role: &'static str,
     label: Option<String>,
@@ -124,6 +125,7 @@ impl Dialog {
             open: false,
             modal: true,
             click_outside: true,
+            escape_dismiss: true,
             close_disabled: false,
             role: "dialog",
             label: None,
@@ -169,6 +171,11 @@ impl Dialog {
         /// Whether primary/secondary clicks outside a modal dialog invoke [`Self::on_close`] (`true`
         /// for [`Dialog::new`], `false` for [`Dialog::alert`]). Ignored for non-modal dialogs.
         [set] click_outside(close: bool);
+        /// Whether pressing `Escape` dismisses the dialog (`true` by default). When `false`, modal
+        /// dialogs keep their focus trap and optional outside-click dismissal while leaving `Escape`
+        /// to the host app's key handling (unless [`Self::close_disabled`] is set), and non-modal
+        /// dialogs omit their `Escape` listener.
+        [set] escape_dismiss(close: bool);
         /// Locks dismissal while an action is in flight: ignores `Escape` and outside clicks while
         /// keeping the modal focus trap active when `modal` is `true`.
         [set] close_disabled(disabled: bool);
@@ -256,39 +263,61 @@ impl Dialog {
         self.on_key_handler(KeyHandler::new(f))
     }
 
-    /// When `open` is true, pushes the modal scrim (if modal) and the keyed layer containing the
-    /// configured dialog panel into `layer`. Does nothing when closed.
-    pub fn build(self, layer: &mut Vec<El>) {
-        if !self.open {
-            return;
-        }
-        let panel_key = self.content_key.unwrap_or_else(|| dialog_key(&self.key));
+    fn build_base_panel(&mut self) -> El {
+        let panel_key = self.content_key.take().unwrap_or_else(|| dialog_key(&self.key));
         let mut panel = self
             .content
+            .take()
             .map_or_else(col, DialogContent::into_el)
             .key(panel_key)
             .role(self.role);
-        if let Some(label) = self.label {
+        if let Some(label) = self.label.take() {
             panel = panel.label(label);
         }
-        if let Some(description) = self.description {
+        if let Some(description) = self.description.take() {
             panel = panel.description(description);
         }
-        if let Some(labelled_by) = self.labelled_by {
+        if let Some(labelled_by) = self.labelled_by.take() {
             panel = panel.labelled_by(labelled_by);
         }
-        if let Some(described_by) = self.described_by {
+        if let Some(described_by) = self.described_by.take() {
             panel = panel.described_by(described_by);
         }
-        if let Some(trigger) = self.focus_return {
+        if let Some(trigger) = self.focus_return.take() {
             panel = panel.focus_return(trigger);
         }
-        if let Some(on_key) = self.on_key {
+        if let Some(on_key) = self.on_key.take() {
             panel = panel.chain_on_key_handler(on_key);
         }
+        panel
+    }
+
+    /// Decorates and returns the standalone dialog panel element without mounting a backdrop
+    /// scrim, outer layer container, or modal focus trap.
+    ///
+    /// Applies `key` (`{key}-dialog` or [`Self::content_key`]), `role`, `label`, `description`,
+    /// `labelled_by`, `described_by`, `focus_return`, and any chained [`Self::on_key`] handler.
+    /// Evaluates [`Self::content_with`] unconditionally (ignoring [`Self::open`]) for inline
+    /// cards, component previews, or custom-layered surfaces.
+    pub fn build_panel(mut self) -> El {
+        self.build_base_panel()
+    }
+
+    /// When `open` is true, pushes the modal scrim (if modal) and the keyed layer containing the
+    /// configured dialog panel into `layer`. Does nothing when closed.
+    pub fn build(mut self, layer: &mut Vec<El>) {
+        if !self.open {
+            return;
+        }
+        let mut panel = self.build_base_panel();
         if self.modal {
             panel = match (self.close, self.close_disabled) {
-                (Some(close), false) => panel.modal_handler(self.click_outside, close),
+                (Some(close), false) => panel
+                    .modal_handler(self.click_outside, close)
+                    .modal_escape_dismiss(self.escape_dismiss),
+                (None, false) if !self.escape_dismiss => {
+                    panel.modal_trap().modal_escape_dismiss(false)
+                }
                 _ => panel.modal_trap(),
             };
             if let Some(scope) = self.modal_scope {
@@ -305,7 +334,9 @@ impl Dialog {
             layer.push(backdrop);
         } else {
             panel = panel.hit();
-            if let (Some(close), false) = (self.close, self.close_disabled) {
+            if let (Some(close), false, true) =
+                (self.close, self.close_disabled, self.escape_dismiss)
+            {
                 panel = panel.chain_on_escape_handler(close);
             }
         }
@@ -336,6 +367,8 @@ impl AlertDialog {
         [fwd] open(open: bool);
         /// Whether clicks outside the alert dialog dismiss it (`false` by default).
         [fwd] click_outside(close: bool);
+        /// Whether pressing `Escape` dismisses the alert dialog (`true` by default).
+        [fwd] escape_dismiss(close: bool);
         /// Locks dismissal while an action is in flight.
         [fwd] close_disabled(disabled: bool);
         /// Accessible name (`aria-label`) on the alert dialog surface.
@@ -377,6 +410,12 @@ impl AlertDialog {
     /// Unwraps the underlying [`Dialog`] builder.
     pub fn into_dialog(self) -> Dialog {
         self.0
+    }
+
+    /// Decorates and returns the standalone alert dialog panel element without mounting a scrim,
+    /// outer layer container, or modal focus trap.
+    pub fn build_panel(self) -> El {
+        self.0.build_panel()
     }
 
     /// Mounts the alert dialog into `layer` while `open` is true.

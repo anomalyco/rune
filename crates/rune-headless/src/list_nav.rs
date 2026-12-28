@@ -1,6 +1,10 @@
 //! Shared vertical keyboard navigation and type-ahead helpers for list-like widgets
 //! (`Combobox`, `Table`, `Tree`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
 use rune::{Key, KeyEvent, Mods};
 
 /// Seconds of pause after which typing starts a new type-ahead prefix (AppKit's type select).
@@ -196,6 +200,55 @@ impl TypeAhead {
     pub fn reset(&mut self) {
         *self = TypeAhead::Idle;
     }
+}
+
+const MAX_TRACKED_TYPE_AHEAD_SLOTS: usize = 64;
+
+struct TypeAheadStore {
+    slots: HashMap<String, Weak<RefCell<TypeAhead>>>,
+    prune_at: usize,
+}
+
+impl Default for TypeAheadStore {
+    fn default() -> Self {
+        Self { slots: HashMap::new(), prune_at: MAX_TRACKED_TYPE_AHEAD_SLOTS }
+    }
+}
+
+impl TypeAheadStore {
+    fn sweep_dead(&mut self) {
+        self.slots.retain(|_, slot| slot.strong_count() > 0);
+        self.prune_at = self.slots.len().saturating_mul(2).max(MAX_TRACKED_TYPE_AHEAD_SLOTS);
+    }
+}
+
+fn rest_type_ahead_store(store: &mut TypeAheadStore, _commit_gen: u64) {
+    store.sweep_dead();
+    if store.slots.is_empty() {
+        store.slots.shrink_to_fit();
+    } else {
+        let cap = store.slots.len().saturating_mul(2).max(8);
+        if store.slots.capacity() > cap {
+            store.slots.shrink_to(cap);
+        }
+    }
+}
+
+pub(crate) fn type_ahead_slot(key: &str) -> Rc<RefCell<TypeAhead>> {
+    if key.is_empty() {
+        return Rc::new(RefCell::new(TypeAhead::default()));
+    }
+    let store = rune::runtime_slot(TypeAheadStore::default, Some(rest_type_ahead_store));
+    let mut store = store.borrow_mut();
+    if let Some(existing) = store.slots.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if store.slots.len() >= store.prune_at {
+        store.sweep_dead();
+    }
+    let created = Rc::new(RefCell::new(TypeAhead::default()));
+    store.slots.insert(key.to_owned(), Rc::downgrade(&created));
+    created
 }
 
 /// Appends `text` lowercased to `prefix`, folding ASCII in place without a temporary.

@@ -3,14 +3,14 @@
 
 use std::rc::Rc;
 
-use rune::{Direction, El, HasPopup, Key, KeyEvent, Mods, PointerPress, Tx, TxHandler, row};
+use rune::{Direction, El, HasPopup, Key, KeyEvent, Mods, PointerPress, Tx, TxHandler};
 
 use super::dismiss::Dismiss;
 use super::floating::FloatingPlacement;
 use super::listbox::{Listbox, ListboxItemState, MenuItem};
 use super::popover::{
     Popover, apply_opt, builder_setters, delegate_builder_methods, floating_builder_setters,
-    handler_pair_setters, tx_handler_setters,
+    handler_pair_setters, resolve_trigger_anchor, tx_handler_setters,
 };
 use crate::{
     ItemHandler, Lens, Notify, Placement, StrHandler, content_key, pin_lens, scrim_key, trigger_key,
@@ -279,6 +279,7 @@ pub struct Menu {
     floating: FloatingPlacement,
     anchor_rect: Option<[f32; 4]>,
     context: bool,
+    wrap_trigger: bool,
     close: Option<TxHandler>,
 }
 
@@ -302,13 +303,14 @@ impl Menu {
             floating: FloatingPlacement::new(Placement::BottomStart),
             anchor_rect: None,
             context: false,
+            wrap_trigger: true,
             close: None,
         }
     }
 
     delegate_builder_methods!(
         listbox => "Listbox";
-        ((bool): wrap, emit_orientation, emit_position_in_set)
+        ((bool): wrap, emit_orientation, emit_position_in_set, require_active)
         (label(label: impl Into<String>))
         (active(index: Option<usize>))
         (active_id(id: Option<&str>))
@@ -328,6 +330,24 @@ impl Menu {
         (on_escape_handler(handler: TxHandler))
         (build() -> El)
     );
+
+    /// Enables passive / hover-opened ("glanced") mode (`false` by default).
+    ///
+    /// Delegates to [`Listbox::passive`] and mounts anchored/overlay menus non-modally without
+    /// stealing focus, using a hover-passing outside-press scrim ([`El::hover_passes_below`]) when
+    /// a close handler is set. While no item is active, only unmodified axis arrow keys engage
+    /// selection; once engaged, normal navigation and `Escape` dismissal apply.
+    pub fn passive(mut self, passive: bool) -> Self {
+        self.listbox = self.listbox.passive(passive);
+        self
+    }
+
+    /// Whether [`Self::build_anchored`] wraps the trigger in a keyed `row()` anchor (`true` by
+    /// default). Delegates to [`Popover::wrap_trigger`].
+    pub fn wrap_trigger(mut self, wrap: bool) -> Self {
+        self.wrap_trigger = wrap;
+        self
+    }
 
     /// Appends one [`MenuEntry`] (item, separator, group label, or custom row).
     ///
@@ -508,13 +528,21 @@ impl Menu {
         layer: &mut Vec<El>,
     ) {
         let panel_key = content_key(key);
+        let passive = listbox.passive;
+        if passive && listbox.on_escape.is_none() {
+            listbox.on_escape = close.clone();
+        }
         listbox.key = panel_key.clone();
         let mut surface = listbox.build().key(panel_key).role("menu");
         if return_focus {
             surface = surface.focus_return(anchor_key);
         }
         if let Some(handler) = close {
-            let dismiss = Dismiss::modal_handler(scrim_key(key), handler);
+            let dismiss = if passive {
+                Dismiss::outside_only_handler(scrim_key(key), handler).hover_passes_below(true)
+            } else {
+                Dismiss::modal_handler(scrim_key(key), handler)
+            };
             surface = dismiss.mount_anchored(surface, anchor_key, layer);
         }
         let anchored = match anchor_rect {
@@ -564,7 +592,6 @@ impl Menu {
         };
 
         if self.context || self.anchor_rect.is_some() {
-            let anchor_key = trigger_key(&self.key);
             let panel_key = content_key(&self.key);
             let has_trigger = trigger.is_some();
             let trigger = trigger.map(|mut t| {
@@ -576,7 +603,8 @@ impl Menu {
                 }
                 t
             });
-            let anchor = row().key(anchor_key.clone()).children(trigger);
+            let (anchor_key, anchor) =
+                resolve_trigger_anchor(&self.key, self.wrap_trigger, trigger);
             if self.open {
                 Self::mount_overlay(
                     &self.key,
@@ -592,14 +620,29 @@ impl Menu {
             return anchor;
         }
 
+        let passive = self.listbox.passive;
+        if passive && self.listbox.on_escape.is_none() {
+            self.listbox.on_escape = close.clone();
+        }
         self.listbox.key = content_key(&self.key);
-        let mut pop = Popover::new(self.key)
+        let mut pop = Popover::new(self.key.clone())
             .open(self.open)
             .floating(self.floating)
             .role("menu")
             .has_popup(Some(HasPopup::Menu))
-            .modal(true);
-        apply_opt!(pop; trigger => trigger, close => on_close_handler);
+            .wrap_trigger(self.wrap_trigger)
+            .modal(!passive);
+        apply_opt!(pop; trigger => trigger);
+        if let Some(handler) = close {
+            pop = if passive {
+                pop.dismiss(
+                    Dismiss::outside_only_handler(scrim_key(&self.key), handler)
+                        .hover_passes_below(true),
+                )
+            } else {
+                pop.on_close_handler(handler)
+            };
+        }
         if self.open {
             pop = pop.content(self.listbox.build());
         }
