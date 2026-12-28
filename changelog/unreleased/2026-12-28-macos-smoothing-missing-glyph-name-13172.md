@@ -1,0 +1,1 @@
+- macOS: fall back to glyph 0 (`.notdef`) when a TrueType font's `post` table omits `'o'` or `'X'` during font-smoothing autohinting, matching CoreText at 7–18 px for icon fonts such as Material Symbols while leaving nameless `post` format 3 fonts unhinted (#13172).
