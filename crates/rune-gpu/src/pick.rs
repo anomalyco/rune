@@ -820,6 +820,9 @@ fn driver_name(link: &std::path::Path) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 mod dmabuf;
+#[doc(hidden)]
+pub mod vulkan_icd;
+pub use vulkan_icd::{compositor_instance, compositor_instance_for_device};
 
 #[cfg(test)]
 #[path = "pick_tests.rs"]
