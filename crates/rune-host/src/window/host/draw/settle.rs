@@ -531,6 +531,14 @@ impl WindowFrame<'_> {
             self.host.latch_post_frame_requests(frame_time);
         }
         self.host.apply_post_frame_cold_trim();
+        #[cfg(target_os = "macos")]
+        self.host.maybe_arm_stall_present(
+            submitted,
+            self.state.corners,
+            self.state.transactional,
+            self.state.live_resize,
+            self.state.hidden,
+        );
     }
 
     fn is_ambient_only_draw(

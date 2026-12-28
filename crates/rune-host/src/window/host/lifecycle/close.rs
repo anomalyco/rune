@@ -60,6 +60,7 @@ impl Host {
             }
             return;
         }
+        self.revoke_stall_present();
         self.reset_frame_hold();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         if let Some(w) = &mut self.win {
@@ -170,6 +171,7 @@ impl Host {
     /// Tears down a native window that the OS or window manager already destroyed
     /// (`WindowEvent::Destroyed`) without invoking live native handle calls against a dead XID/HWND.
     #[doc(hidden)] pub fn destroyed(&mut self, event_loop: &ActiveEventLoop) {
+        self.shutdown_stall_present();
         if self.life.finished() {
             return;
         }
@@ -426,6 +428,7 @@ impl Host {
     }
 
     fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
+        self.revoke_stall_present();
         if !already_hidden {
             self.record_live_window_state();
         }

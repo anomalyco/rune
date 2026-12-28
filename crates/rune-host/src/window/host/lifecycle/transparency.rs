@@ -572,6 +572,7 @@ impl Host {
             w.reset_cursor_core(self.app.rt());
         }
         self.mods = ModifiersState::empty();
+        self.revoke_stall_present();
         if let Some(w) = &self.win {
             w.hide();
         }

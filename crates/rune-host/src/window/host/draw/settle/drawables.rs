@@ -127,6 +127,7 @@ impl Host {
     /// Applies `latency` (`1` = 2 drawables, `2` = 3 drawables): fast-path native Metal update
     /// (~2 µs, zero `Surface::configure` or swap-gen bump), falling back to `configure` on wgpu.
     fn try_apply_frame_latency(&mut self, latency: u32) -> bool {
+        self.revoke_stall_present();
         let latency = latency.clamp(1, 2);
         let Some(l) = self.win.as_mut() else { return true };
         if !l.surface_ok || l.config.width == 0 || l.config.height == 0 {
@@ -250,6 +251,7 @@ impl Host {
 
     /// Releases `CAMetalLayer` drawables when a shown macOS window is minimized or fully occluded.
     #[doc(hidden)] pub fn shrink_macos_unseen_drawable(&mut self) {
+        self.revoke_stall_present();
         if !self.life.shown() { return; }
         let (launcher, covered) = (self.launcher(), self.life.covered());
         let Some(l) = self.win.as_mut() else { return };

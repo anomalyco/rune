@@ -115,6 +115,7 @@ impl Host {
             quiet = !frame;
             self.clipboard.flush_core(self.app.rt_mut());
         }
+        if !quiet || !requests.only_updates() { self.revoke_stall_present(); } else { self.drain_stall_present_records(); }
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
             return;

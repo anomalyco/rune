@@ -350,6 +350,7 @@ impl Host {
         }
         if let WindowEvent::Occluded(occluded) = &event {
             let occluded = *occluded;
+            if occluded { self.revoke_stall_present(); }
             if self.dispatch_window_event_hook(event_loop, &event) {
                 return;
             }

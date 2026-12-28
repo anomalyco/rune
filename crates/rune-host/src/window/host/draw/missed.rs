@@ -228,6 +228,7 @@ impl Host {
     /// would have run runs without drawing (`covered_step`). It isn't live: a minimize X11
     /// reports with no event lands here first, and the frame that next draws settles.
     #[doc(hidden)] pub fn covered_frame(&mut self) {
+        self.revoke_stall_present();
         self.reset_frame_hold();
         #[cfg(target_os = "macos")]
         self.drain_momentum_pace();

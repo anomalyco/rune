@@ -440,6 +440,7 @@ impl Host {
     /// Drops `Win::surface` (and `LayerHook` first so its strong `Retained` handle cannot keep the
     /// `CAMetalLayer` alive) while keeping `NSWindow`, `Gpu`, and `Renderer` intact.
     fn detach_hidden_surface(&mut self) {
+        self.revoke_stall_present();
         self.assert_no_live_frame_texture();
         let shown = self.life.shown();
         let still_busy = {

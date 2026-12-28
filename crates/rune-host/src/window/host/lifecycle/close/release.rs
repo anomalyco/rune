@@ -61,6 +61,7 @@ impl Host {
     }
 
     fn release_inner(&mut self, allow_park: bool) {
+        self.revoke_stall_present();
         #[cfg(target_os = "macos")]
         {
             self.pending_fullscreen_release = false;
@@ -193,6 +194,7 @@ impl Host {
         &mut self,
         on_shared: impl FnMut(std::sync::Arc<crate::render::Gpu>),
     ) {
+        self.shutdown_stall_present();
         if self.gpu_dropped {
             return;
         }

@@ -36,6 +36,7 @@ impl Host {
         self.reopen.clear_size();
         self.supersede_frame_move();
         self.frame_move = None;
+        self.revoke_stall_present();
 
         let (min, max) = self.options.size_limits(self.geometry.min_size);
         let Some(w) = &self.win else {
@@ -109,6 +110,7 @@ impl Host {
 
     /// Applies `WindowHandle::zoom` to a shown native window.
     #[doc(hidden)] pub fn zoom(&mut self) {
+        self.revoke_stall_present();
         let Some(w) = self.shown_win() else { return };
         if !w.zoom() {
             return;

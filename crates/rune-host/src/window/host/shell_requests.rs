@@ -123,6 +123,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         { w.native.prime.stop(); }
         w.window.set_minimized(true);
+        self.revoke_stall_present();
         self.on_shortcuts_inhibit_minimized(true);
         self.placement_watch.mark_dirty();
         if self.release_gpu_minimized.is_some() && self.is_minimized_now() {

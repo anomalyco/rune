@@ -432,6 +432,7 @@ impl Host {
     fn apply_pending_app_hide(&mut self, exiting: bool) {
         let Some((order, req)) = self.app.rt_mut().host.take_app_hide_ordered() else { return };
         if crate::platform::reopen::should_apply_app_hide_on_finish(exiting, crate::quit::cleanup::has_pending_quit()) {
+            self.revoke_stall_present();
             crate::platform::reopen::dispatch_app_hide_ordered(order, req);
             #[cfg(target_os = "macos")]
             self.on_macos_app_hide_applied(req);
@@ -597,7 +598,7 @@ impl Host {
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
             #[cfg(target_os = "macos")]
-            let prev_rest = self.rest;
+            let prev_rest = { self.revoke_stall_present(); self.rest };
             self.rest_step(RestEvent::Unseen);
             #[cfg(target_os = "macos")]
             let away_now = self.is_minimized_now() || crate::platform::reopen::is_hidden();
@@ -684,6 +685,7 @@ impl Host {
     }
 
     fn trim_unused(&mut self) {
+        self.revoke_stall_present();
         let (stale, comp_dropped) = super::app::trim_unused_app_with_drop(&mut *self.app);
         if stale {
             self.request_active_redraw();
@@ -718,6 +720,7 @@ impl Host {
         memory_warning: bool,
         rest_before: crate::window::Rest,
     ) {
+        self.revoke_stall_present();
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }
