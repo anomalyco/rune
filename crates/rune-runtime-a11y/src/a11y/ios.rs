@@ -422,6 +422,16 @@ impl IosAdapter {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn hit_test(&self, x: f64, y: f64) -> Option<NodeId> {
+        self.tree.hit_test(x, y)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn hit_test_in_runtime(&self, x: f64, y: f64, rt: Option<&RuntimeCore>) -> Option<NodeId> {
+        self.tree.hit_test_in_runtime(x, y, rt)
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn activate_action(&self, id: NodeId) -> Option<ActionRequest> {
         self.tree.activate_request(id)
     }

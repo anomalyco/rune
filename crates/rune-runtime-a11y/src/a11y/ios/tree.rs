@@ -3,6 +3,7 @@
 
 mod delta;
 mod groups;
+mod hit_test;
 #[doc(hidden)] pub mod walk;
 
 #[doc(hidden)] pub use groups::IosGroup;
@@ -703,3 +704,5 @@ impl IosTreeState {
 
 #[cfg(test)]
 mod delta_tests;
+#[cfg(test)]
+mod hit_test_tests;

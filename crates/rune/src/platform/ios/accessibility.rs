@@ -30,6 +30,7 @@ use super::view::{retain_live_view, step_view_retained, with_inner_mut};
 
 mod element;
 mod groups;
+mod hit_test;
 mod text_input;
 
 #[link(name = "UIKit", kind = "framework")]
@@ -57,6 +58,7 @@ pub(super) unsafe fn register_view_methods(builder: &mut ClassBuilder) {
     unsafe {
         add_method!(builder, sel!(isAccessibilityElement), c"B@:", is_accessibility_element => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
         add_method!(builder, sel!(accessibilityElements), c"@@:", accessibility_elements => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        hit_test::register_view_methods(builder);
         add_method!(builder, sel!(accessibilityScroll:), c"B@:q", view_accessibility_scroll => extern "C-unwind" fn(*mut AnyObject, Sel, isize) -> BOOL);
         add_method!(builder, sel!(accessibilityPerformEscape), c"B@:", view_accessibility_escape => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
         add_method!(builder, sel!(accessibilityPerformMagicTap), c"B@:", view_accessibility_magic_tap => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
@@ -415,6 +417,9 @@ extern "C-unwind" fn is_accessibility_element(_this: *mut AnyObject, _cmd: Sel) 
 }
 
 extern "C-unwind" fn accessibility_elements(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+    if hit_test::in_native_hit_test() {
+        return ptr::null_mut();
+    }
     // SAFETY: UIKit calls `accessibilityElements` on a live `RuneView` on the main thread.
     let Some((array, pending)) = (unsafe {
         with_inner_mut(this, |view_ref, slot, inner| {
