@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod redirect;
 #[doc(hidden)] pub mod space;
 #[doc(hidden)] pub mod step_in;
 #[doc(hidden)] pub mod tab;
@@ -300,41 +301,8 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) -> (bool, bool) {
-        let path = self.tree.node(target).path.clone();
-        let key = self.tree.node(target).key.clone();
-        let reveal_caret = self.tree.node(target).input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), ring, true, link_entry);
-        if let Some(mut cb_tx) = cb_tx {
-            let cb_asked_focus = cb_tx.blur
-                || cb_tx.cold().is_some_and(|c| {
-                    c.focus_to.is_some()
-                        || matches!(c.menu_return_focus, Some(crate::el::MenuReturnFocusOp::Restore))
-                });
-            let prev_req = self.kbd.focus_request.clone();
-            self.latch_requests(app, &mut cb_tx);
-            self.schedule_tx_wakes(&mut cb_tx);
-            let redirected = (cb_asked_focus || self.kbd.focus_request != prev_req)
-                && match &self.kbd.focus_request {
-                    Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => true,
-                    Some(focus_machine::FocusRequest::Focus(scope, to, _, ask)) => {
-                        let out_of_scope = scope.as_deref().is_some_and(|s| {
-                            s.is_empty() || !self.tree.get_node(target).and_then(|n| n.parent()).is_some_and(|p| super::focus_scope_matches(&self.tree.node(p).path, s, *ask))
-                        });
-                        out_of_scope || (to != &path && key.as_deref() != Some(to.as_str()))
-                    }
-                    None => false,
-                };
-            if !reveal_caret && !redirected {
-                let (skip_x, skip_y) = self.scroll_overrides_target_axes(&cb_tx, target);
-                if let Some(r) = crate::runtime::ScrollReveal::for_focus(None, path.to_string()).without_axes(skip_x, skip_y) {
-                    tx.cold_mut().scroll_to.push(r);
-                }
-            }
-            merge(tx, cb_tx);
-        } else if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
-        }
-        (changed, cb_changed)
+        let hop = redirect::FocusHop { reveal: true, may_redirect: true };
+        self.focus_and_reveal_hop(app, target, ring, link_entry, hop, tx)
     }
 
     /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live

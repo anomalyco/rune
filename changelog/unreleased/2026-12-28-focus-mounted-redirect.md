@@ -1,0 +1,1 @@
+- Focus: move focus immediately in the same frame without triggering a view rebuild when a `Tx::live_only` focus callback (one hop per move) or `Tx::live_only` input handler redirects focus (`Tx::focus*`, `Tx::focus_when_shown*`) to an already-mounted, reachable, non-input element and no commit is pending (#13194).
