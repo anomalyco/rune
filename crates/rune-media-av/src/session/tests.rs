@@ -525,6 +525,72 @@ fn linux_mpris_rate_range_and_setter() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linux_mpris_rate_retained_while_paused_and_stopped() {
+    use rune_dbus::{Interface, Value};
+
+    let model = Arc::new(Mutex::new(linux::Model::for_test()));
+    let sink = CommandSink::default();
+    let player = linux::PlayerInterface { model: Arc::clone(&model), sink };
+
+    // Before playback starts, `Rate` is 1.0 (never 0.0 while stopped).
+    assert!(matches!(player.get_property("PlaybackStatus"), Some(Ok(Value::Str(ref s))) if s == "Stopped"));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.0));
+
+    let wide = RateRange::from_bounds(0.5, 2.0).expect("valid range");
+    let changed = lock(&model).apply_rate_range(wide);
+    assert!(matches!(changed.get("MinimumRate"), Some(Value::F64(v)) if *v == 0.5));
+    assert!(matches!(changed.get("MaximumRate"), Some(Value::F64(v)) if *v == 2.0));
+    assert!(!changed.contains_key("Rate"));
+
+    // Playing at 1.5 reports 1.5 and records it as the last playing rate.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::playing(20.0, 1.5));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Playing"));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 1.5));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+
+    // Pausing and resuming at 1.5 keep `Rate` at 1.5 without emitting `Rate` changes, while
+    // keeping the local position clock frozen when paused.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::paused(20.0));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Paused"));
+    assert!(!changed.contains_key("Rate"));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+    assert_eq!(lock(&model).current_position_secs(), 20.0);
+
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::playing(20.0, 1.5));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Playing"));
+    assert!(!changed.contains_key("Rate"));
+
+    // Stopping (such as `MediaSession::clear()`) also retains the last playing rate.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::stopped());
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Stopped"));
+    assert!(!changed.contains_key("Rate"));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+    assert_eq!(lock(&model).current_position_secs(), 0.0);
+
+    // Buffering intentionally stays `Playing` at `Rate` 0.0 to freeze desktop progress clocks,
+    // and pausing afterward restores the retained non-zero rate.
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::buffering(20.0));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Playing"));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 0.0));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 0.0));
+    assert_eq!(lock(&model).current_position_secs(), 20.0);
+
+    let (changed, _) = lock(&model).apply_playback(MediaPlayback::paused(20.0));
+    assert!(matches!(changed.get("PlaybackStatus"), Some(Value::Str(s)) if s == "Paused"));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 1.5));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.5));
+
+    // Narrowing the configured range while paused clamps the retained `Rate` and notifies listeners.
+    let narrow = RateRange::from_bounds(0.5, 1.25).expect("valid range");
+    let changed = lock(&model).apply_rate_range(narrow);
+    assert!(matches!(changed.get("MaximumRate"), Some(Value::F64(v)) if *v == 1.25));
+    assert!(matches!(changed.get("Rate"), Some(Value::F64(v)) if *v == 1.25));
+    assert!(matches!(player.get_property("Rate"), Some(Ok(Value::F64(v))) if v == 1.25));
+    assert!(lock(&model).apply_rate_range(narrow).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_mpris_loop_status_and_root_flags() {
     use rune_dbus::{Interface, Value, VarDict};
 
