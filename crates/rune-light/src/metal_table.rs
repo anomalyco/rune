@@ -2,15 +2,15 @@
 // shaders' WGSL hashes and pipeline entries, sorted by key.
 pub(crate) const SOURCES: &[&str] = &[
     "024ac8dadbab3aceaa9fc3c19f1405d5",
-    "033c147546d751f6db9efa814f4c755c",
+    "0ee2024a7fd0f861cb13776b5f31ea2b",
     "0f428f512e416e4a4635c3405c300523",
-    "3ab974194b17bd526668d8bb09063bd8",
-    "3c11764904f94c8daa1487e8eb15b17e",
-    "417ffae6de63d5f48c2f5bb8dbf315dd",
-    "84a5bd15876f3622e1ab8c771a14cc54",
-    "a1bbe4fc6cd4bb5b1a55321dd8c03708",
-    "a4814ea844719999d35071c24deaee05",
-    "a79f2aa3613217c54a561ec695126f24",
+    "2639c8288c095e787cb4daf6f6710620",
+    "2a76833849fe75a4a421bab3306675c4",
+    "b9bfd3125bbaaa43563a9cc3bb826ca5",
+    "c7d961b2525c28f5d96aa4ea7cfc8a61",
+    "d9ea7ebc137ac304da62c03e42fed7b0",
+    "e1b60eb42396098b48e4d0a7d4ae285c",
+    "fa75415db7779444541435e01bd72298",
 ];
 
 pub(crate) type Function = (
@@ -23,18 +23,18 @@ pub(crate) type Function = (
 
 #[rustfmt::skip]
 pub(crate) const FUNCTIONS: &[Function] = &[
-    ("k07f131688c612589d194ba06c8beeacd", "m036d7013a98eaa8521b4c84acdb0e727::fluence", &[], [8, 8, 1], &[]),
-    ("k285ee4f6c1e1da3d7d742bd0418d4481", "me76691a55bd20f941895e6b9514ffed2::main_", &[(0, 1)], [16, 16, 1], &[1024, 4]),
-    ("k2d0838950f875beb83debd5057e2f305", "m3c5f5b5b0cf93f0554609a14e1fd156c::noop", &[], [1, 1, 1], &[]),
+    ("k24e2462d05a9f955d89d53e8707cd853", "md918d43d5e86aa4f3b69c05d274df971::noop", &[], [1, 1, 1], &[]),
     ("k38780d23d48222b47b2224c60f0270cd", "mea2c2e07dc4082296889463bdcebe3c1::fs_down", &[], [1, 1, 1], &[]),
-    ("k572771178d48a94e2f48b1919dcb20f2", "m79a2ccb05152797ce669004dba10fe0f::fs", &[(0, 1), (0, 2)], [1, 1, 1], &[]),
+    ("k6cbf0180a0698a00003796168a0fee0c", "m6be32e6b0ebdcebdab69a22c0902154a::vs", &[], [1, 1, 1], &[]),
+    ("k86ea580c5ac56f1a1cda13d8a0aafc5b", "me08fee07269e4c0392a554da60e05989::fs", &[(0, 1), (0, 2)], [1, 1, 1], &[]),
+    ("k8b41b7205a8f368e26c7299144a116e7", "m9a7a62b584c54f77287be8c37c055431::fluence", &[], [8, 8, 1], &[]),
     ("k9244b746a4231335eabba219847d8838", "m41605e2784d3c2b0bcab0a7898e66b4c::fs", &[(0, 1), (0, 2)], [1, 1, 1], &[]),
-    ("ka1b5e21d09b737cae603a2bea5319b55", "mb875978e3550f5ef45a75fd2bb3763cc::cascade", &[], [8, 8, 1], &[]),
-    ("kae79d5e9a7b6769d2aa93200a466bf56", "m2c181da07bfb9abb0e7e03afff9f17e1::vs", &[], [1, 1, 1], &[]),
-    ("kb3a5a49d4fcffb7bcfa0fd3df8c9481d", "m988fa209687fd0e7ad730a61e79e9bce::fs", &[(0, 1)], [1, 1, 1], &[]),
+    ("k959ee05f42e4b00b050c0470558cf3fd", "mf7dfdb528437dc36a653b7fe19db5994::fs", &[(0, 1), (0, 2)], [1, 1, 1], &[]),
+    ("kba1655bbd092fa417c638acaeae95ae2", "me5f54b22fee7c80a9e0b7342611a4f54::cascade", &[], [8, 8, 1], &[]),
     ("kbae9cdc3d238044bd6f2d3204fccae17", "mc78af1c2b5bcf65d6a6aa2f560e34353::vs", &[], [1, 1, 1], &[]),
-    ("kbb29cfb28f190156a7100c2cec9c7916", "m2cbe21d7bf2e3af3f09f8156dc18ff4c::main_", &[(0, 1)], [8, 8, 1], &[]),
+    ("kc3e9ce258646d95842af31dd70ee281c", "m39c8821ef9c9e7a219c35285e71e0ab4::main_", &[(0, 1)], [8, 8, 1], &[]),
     ("kcd5dfddf4026d0f6c0fb270b9f4580b0", "m6c027942fe5d276c48c380f68549d098::vs_down", &[], [1, 1, 1], &[]),
-    ("kfeabf0dad7df4987c0491941acc81a36", "maa4814da741127a9bca928c99b89b009::vs", &[(0, 1)], [1, 1, 1], &[]),
-    ("kffd2a92e405238ebce526333972de0ad", "m8d543fb3bc252336999cb7bc05e40f4c::scene", &[(1, 0), (1, 1)], [8, 8, 1], &[]),
+    ("kdd6342077ef12a352ff5aa7ac54971d4", "m96eca4552e38c3944949f4ab0032642f::main_", &[(0, 1), (0, 3)], [16, 16, 1], &[1024, 4]),
+    ("ke14520582f1d8012d564102a67bcfc01", "m11fb923d4c14e91e0752a02716a7f242::vs", &[(0, 1)], [1, 1, 1], &[]),
+    ("kf3f01b21ce21defdc1a001e1d5b69caf", "me9c6558d67d64d4738e07234140a9920::scene", &[(1, 0), (1, 1), (1, 7)], [8, 8, 1], &[]),
 ];
