@@ -90,11 +90,10 @@ impl PanicInfo {
 }
 
 pub(crate) fn stop_app_immediately(app: &NSApplication) {
-    // Defer `stop:` while AppKit is still inside `finishLaunching` (`!isRunning`), where
-    // `-[NSApplication stop:]` raises an Objective-C exception that Rust cannot catch.
-    if !APP_IN_RUN.load(Ordering::Relaxed) || !app.is_running() {
-        return;
-    }
+    // Defer `stop:` until `applicationDidFinishLaunching:` and `isRunning`: on macOS 27,
+    // `isRunning` is already true in `willFinishLaunching`, where stopping throws in AppKit.
+    if !APP_IN_RUN.load(Ordering::Relaxed) || !app.is_running() { return; }
+    if MainThreadMarker::new().and_then(RuneApplicationDelegate::get).is_some_and(|d| !d.is_launched()) { return; }
     autoreleasepool(|| {
         app.stop(None);
         if let Some(ev) = dummy_event() {
