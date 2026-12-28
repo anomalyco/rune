@@ -312,6 +312,9 @@ vk_out_struct!(ExternalImageFormatProperties, EXTERNAL_IMAGE_FORMAT_PROPERTIES, 
 });
 vk_plain_struct!(MemoryRequirements, { size: DeviceSize, alignment: DeviceSize, memory_type_bits: u32, });
 vk_out_struct!(MemoryRequirements2, MEMORY_REQUIREMENTS_2, { memory_requirements: MemoryRequirements, });
+vk_out_struct!(MemoryDedicatedRequirements, MEMORY_DEDICATED_REQUIREMENTS, {
+    prefers_dedicated_allocation: Bool32, requires_dedicated_allocation: Bool32,
+});
 vk_in_struct!(MemoryAllocateInfo, MEMORY_ALLOCATE_INFO, {
     allocation_size: DeviceSize, memory_type_index: u32,
 });

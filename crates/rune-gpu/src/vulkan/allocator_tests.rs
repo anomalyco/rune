@@ -1,6 +1,9 @@
 use super::{
-    MemoryClass, TLSF_FL_COUNT, TLSF_SL_COUNT, TlsfAlloc, TlsfPool, VulkanAllocator, align_up,
-    compute_non_coherent_range, vk,
+    AllocStrategy, AllocationKind, DEDICATED_THRESHOLD, DedicatedRequirement, GPU_ONLY_SLAB_SIZE,
+    HOST_SLAB_SIZE, MemoryClass, SAMPLED_IMAGE_POOL_MAX, SAMPLED_IMAGE_SLAB_SIZE,
+    SAMPLED_IMAGE_SLABS_KEPT, Slab, SlabPoolKey, TLSF_FL_COUNT, TLSF_SL_COUNT, TextureUsages,
+    TlsfAlloc, TlsfPool, VulkanAllocator, align_up, choose_strategy, compute_non_coherent_range,
+    count_empty_sampled_slabs, is_sampled_only_usage, lock_unpoison, tlsf, vk,
 };
 
 const GIB: u64 = 1 << 30;
@@ -291,4 +294,184 @@ fn find_memory_type_prefers_lazily_allocated_for_transient_and_falls_back() {
     let minimal_alloc = VulkanAllocator::new(minimal, 64, 4096, false);
     assert_eq!(minimal_alloc.find_memory_type(0b1, MemoryClass::Transient), Some((0, true)));
     assert_eq!(minimal_alloc.find_memory_type(0, MemoryClass::Transient), None);
+}
+
+fn make_test_slab(id: u64, capacity: u64) -> Slab {
+    Slab { id, memory: vk::DeviceMemory::null(), mapped_ptr: None, is_coherent: false, pool: TlsfPool::new(capacity) }
+}
+
+#[test]
+fn sampled_only_usage_excludes_attachments_and_storage() {
+    assert!(is_sampled_only_usage(TextureUsages::TEXTURE_BINDING));
+    assert!(is_sampled_only_usage(TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST));
+    assert!(is_sampled_only_usage(
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC
+    ));
+    assert!(!is_sampled_only_usage(TextureUsages::empty()));
+    assert!(!is_sampled_only_usage(TextureUsages::COPY_DST | TextureUsages::COPY_SRC));
+    for disallowed in [
+        TextureUsages::RENDER_ATTACHMENT,
+        TextureUsages::TRANSIENT_ATTACHMENT,
+        TextureUsages::STORAGE_BINDING,
+        TextureUsages::STORAGE_ATOMIC,
+    ] {
+        assert!(!is_sampled_only_usage(TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | disallowed));
+    }
+}
+
+#[test]
+fn choose_strategy_pools_sampled_images_and_honors_bounds_and_dedicated_reqs() {
+    let img = AllocationKind::Image(vk::Image::null());
+    let buf = AllocationKind::Buffer(vk::Buffer::null());
+
+    assert_eq!(
+        DedicatedRequirement::from_vk(vk::MemoryDedicatedRequirements::default()),
+        DedicatedRequirement::None,
+    );
+    assert_eq!(
+        DedicatedRequirement::from_vk(vk::MemoryDedicatedRequirements {
+            prefers_dedicated_allocation: vk::TRUE,
+            ..Default::default()
+        }),
+        DedicatedRequirement::Preferred,
+    );
+    assert_eq!(
+        DedicatedRequirement::from_vk(vk::MemoryDedicatedRequirements {
+            prefers_dedicated_allocation: vk::TRUE,
+            requires_dedicated_allocation: vk::TRUE,
+            ..Default::default()
+        }),
+        DedicatedRequirement::Required,
+    );
+
+    // Sampled-only images in `256 KiB..=2 MiB` with normal alignment enter the 8 MiB pool.
+    for size in [DEDICATED_THRESHOLD, 900 * 1024, SAMPLED_IMAGE_POOL_MAX] {
+        assert_eq!(
+            choose_strategy(size, 64 * 1024, false, img, true, DedicatedRequirement::None, true),
+            AllocStrategy::Slab { slab_cap: SAMPLED_IMAGE_SLAB_SIZE, sampled_pool: true },
+        );
+    }
+    // Smaller images stay on the 4 MiB Tier-1 slab so tiny icons do not allocate an 8 MiB slab.
+    assert_eq!(
+        choose_strategy(DEDICATED_THRESHOLD - 1, 4096, false, img, true, DedicatedRequirement::None, true),
+        AllocStrategy::Slab { slab_cap: GPU_ONLY_SLAB_SIZE, sampled_pool: false },
+    );
+    // Larger images and oversized alignments stay dedicated.
+    assert_eq!(
+        choose_strategy(SAMPLED_IMAGE_POOL_MAX + 1, 4096, false, img, true, DedicatedRequirement::None, true),
+        AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
+    );
+    assert_eq!(
+        choose_strategy(512 * 1024, 4 * 1024 * 1024, false, img, true, DedicatedRequirement::None, true),
+        AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
+    );
+    // Driver-reported `VkMemoryDedicatedRequirements` overrides pooling.
+    assert_eq!(
+        choose_strategy(512 * 1024, 4096, false, img, true, DedicatedRequirement::Preferred, true),
+        AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
+    );
+    assert_eq!(
+        choose_strategy(512 * 1024, 4096, false, img, true, DedicatedRequirement::Required, true),
+        AllocStrategy::RequiredDedicated,
+    );
+    assert_eq!(
+        choose_strategy(4096, 4096, false, img, true, DedicatedRequirement::Required, true),
+        AllocStrategy::RequiredDedicated,
+    );
+    // Non-pooled targets (Linux, render targets, storage images) and host buffers stay unchanged.
+    assert_eq!(
+        choose_strategy(512 * 1024, 4096, false, img, false, DedicatedRequirement::None, true),
+        AllocStrategy::PreferDedicated { host_buf: false, dev_img: true, slab_cap: GPU_ONLY_SLAB_SIZE },
+    );
+    assert_eq!(
+        choose_strategy(DEDICATED_THRESHOLD, 256, true, buf, true, DedicatedRequirement::None, true),
+        AllocStrategy::PreferDedicated { host_buf: true, dev_img: false, slab_cap: HOST_SLAB_SIZE },
+    );
+    // Vulkan 1.0 without `VK_KHR_dedicated_allocation` still pools eligible sampled images.
+    assert_eq!(
+        choose_strategy(512 * 1024, 64 * 1024, false, img, true, DedicatedRequirement::None, false),
+        AllocStrategy::Slab { slab_cap: SAMPLED_IMAGE_SLAB_SIZE, sampled_pool: true },
+    );
+}
+
+#[test]
+fn sampled_image_slab_packs_aligned_posters_and_checks_fresh_fit() {
+    assert!(tlsf::fits_in_fresh_slab(SAMPLED_IMAGE_POOL_MAX, 64 * 1024, SAMPLED_IMAGE_SLAB_SIZE));
+    assert!(!tlsf::fits_in_fresh_slab(SAMPLED_IMAGE_POOL_MAX, 8 * 1024 * 1024, SAMPLED_IMAGE_SLAB_SIZE));
+    assert!(!tlsf::fits_in_fresh_slab(4096, 4 * 1024 * 1024, GPU_ONLY_SLAB_SIZE));
+    assert!(!tlsf::fits_in_fresh_slab(4096, u64::MAX, GPU_ONLY_SLAB_SIZE));
+
+    // 342x513 RGBA8 poster with full mip chain (~914 KiB) at 64 KiB optimal-image alignment.
+    let mut pool = TlsfPool::new(SAMPLED_IMAGE_SLAB_SIZE);
+    let poster = 342 * 513 * 4 * 4 / 3;
+    let align = 64 * 1024;
+    let mut live = Vec::new();
+    while let Some(a) = pool.allocate(poster, align) {
+        assert_eq!(a.offset % align, 0);
+        for prev in &live {
+            let prev: &TlsfAlloc = prev;
+            assert!(a.offset + a.size <= prev.offset || prev.offset + prev.size <= a.offset);
+        }
+        live.push(a);
+    }
+    assert!(live.len() >= 7, "expected at least 7 posters per 8 MiB slab, got {}", live.len());
+    // Evicting one poster frees room for a new poster of the same size and alignment.
+    pool.free(live.swap_remove(2));
+    let reused = pool.allocate(poster, align).expect("reuses freed poster slot");
+    assert_eq!(reused.offset % align, 0);
+}
+
+#[test]
+fn slab_pool_keys_isolate_linear_buffers_memory_types_and_sampled_pool() {
+    let sampled_t0 = SlabPoolKey { memory_type_index: 0, linear: false, host_mapped: false, sampled_pool: true };
+    let sampled_t1 = SlabPoolKey { memory_type_index: 1, linear: false, host_mapped: false, sampled_pool: true };
+    let tier1_img = SlabPoolKey { memory_type_index: 0, linear: false, host_mapped: false, sampled_pool: false };
+    let linear_buf = SlabPoolKey { memory_type_index: 0, linear: true, host_mapped: false, sampled_pool: false };
+    assert_ne!(sampled_t0, sampled_t1);
+    assert_ne!(sampled_t0, tier1_img);
+    assert_ne!(sampled_t0, linear_buf);
+    assert_ne!(tier1_img, linear_buf);
+}
+
+#[test]
+fn empty_sampled_slabs_cap_globally_and_trim_on_soft_and_rest() {
+    let allocator = VulkanAllocator::new(vk::PhysicalDeviceMemoryProperties::default(), 64, 4096, true);
+    let key0 = SlabPoolKey { memory_type_index: 0, linear: false, host_mapped: false, sampled_pool: true };
+    let key1 = SlabPoolKey { memory_type_index: 1, linear: false, host_mapped: false, sampled_pool: true };
+    let tier1 = SlabPoolKey { memory_type_index: 0, linear: false, host_mapped: false, sampled_pool: false };
+
+    let mut s1 = make_test_slab(1, SAMPLED_IMAGE_SLAB_SIZE);
+    let a1 = s1.pool.allocate(512 * 1024, 4096).expect("a1");
+    let mut s2 = make_test_slab(2, SAMPLED_IMAGE_SLAB_SIZE);
+    let a2 = s2.pool.allocate(512 * 1024, 4096).expect("a2");
+    let mut s3 = make_test_slab(3, SAMPLED_IMAGE_SLAB_SIZE);
+    let a3 = s3.pool.allocate(512 * 1024, 4096).expect("a3");
+    let mut s_live = make_test_slab(4, SAMPLED_IMAGE_SLAB_SIZE);
+    let _a_live = s_live.pool.allocate(512 * 1024, 4096).expect("a_live");
+    let mut s_tier1 = make_test_slab(5, GPU_ONLY_SLAB_SIZE);
+    let a_tier1 = s_tier1.pool.allocate(4096, 256).expect("a_tier1");
+
+    {
+        let mut state = lock_unpoison(&allocator.state);
+        state.pools.insert(key0, vec![s1, s2, s_live]);
+        state.pools.insert(key1, vec![s3]);
+        state.pools.insert(tier1, vec![s_tier1]);
+    }
+
+    // Non-sampled Tier-1 slabs still free immediately when emptied.
+    assert!(allocator.free_slab_slot(tier1, 5, a_tier1).is_some());
+    // First two emptied sampled-image slabs stay warm (even across distinct memory types).
+    assert!(allocator.free_slab_slot(key0, 1, a1).is_none());
+    assert!(allocator.free_slab_slot(key1, 3, a3).is_none());
+    assert_eq!(count_empty_sampled_slabs(&lock_unpoison(&allocator.state).pools), SAMPLED_IMAGE_SLABS_KEPT);
+    // A third emptied sampled-image slab exceeds the global cap and is returned immediately.
+    assert!(allocator.free_slab_slot(key0, 2, a2).is_some());
+    assert_eq!(count_empty_sampled_slabs(&lock_unpoison(&allocator.state).pools), SAMPLED_IMAGE_SLABS_KEPT);
+
+    // Soft trim keeps 1 warm empty slab plus the in-use slab; full rest drops the last empty slab.
+    assert_eq!(allocator.take_empty_slabs(1).len(), 1);
+    assert_eq!(allocator.stats().live_slabs, 2);
+    assert_eq!(allocator.take_empty_slabs(0).len(), 1);
+    assert_eq!(allocator.stats().live_slabs, 1);
+    assert_eq!(allocator.stats().slab_bytes_used, 512 * 1024);
 }
