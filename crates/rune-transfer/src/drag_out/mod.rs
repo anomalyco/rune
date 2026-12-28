@@ -105,6 +105,48 @@ pub const MAX_CUSTOM_DATA_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of distinct custom MIME entries on one [`DragItem`].
 pub const MAX_CUSTOM_DATA_ENTRIES: usize = 64;
 
+/// Why [`DragItem::try_insert_data`] rejected a custom MIME entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DragDataError {
+    /// The MIME string was empty, longer than 255 bytes, contained non-ASCII, NUL, or control
+    /// bytes, or had leading or trailing ASCII spaces.
+    InvalidMime,
+    /// Adding a new distinct MIME type would exceed [`MAX_CUSTOM_DATA_ENTRIES`].
+    TooManyEntries {
+        /// Maximum distinct custom MIME entries allowed on one [`DragItem`].
+        limit: usize,
+    },
+    /// Storing the payload would push the combined custom-data size past
+    /// [`MAX_CUSTOM_DATA_BYTES`].
+    TooLarge {
+        /// Byte length of the rejected payload.
+        len: usize,
+        /// Combined bytes already held by other custom entries, excluding any entry being
+        /// replaced.
+        used: usize,
+        /// Maximum combined custom-data bytes allowed on one [`DragItem`].
+        limit: usize,
+    },
+}
+
+impl std::fmt::Display for DragDataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::InvalidMime => f.write_str("invalid custom drag MIME type"),
+            Self::TooManyEntries { limit } => {
+                write!(f, "custom drag MIME entry limit ({limit}) reached")
+            }
+            Self::TooLarge { len, used, limit } => write!(
+                f,
+                "custom drag MIME payload of {len} bytes exceeds remaining budget ({used}/{limit} bytes used)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DragDataError {}
+
 /// Whether a pointer that went down at `from` and is now at `to` has travelled past
 /// `threshold` points. `El::drag_threshold` sets it per element.
 pub fn past_threshold(from: (f32, f32), to: (f32, f32), threshold: f32) -> bool {
@@ -288,7 +330,8 @@ impl DragItem {
     ///
     /// Invalid MIME strings (empty, over 255 bytes, non-ASCII, NUL/control characters, or
     /// leading/trailing whitespace) and entries that would exceed [`MAX_CUSTOM_DATA_ENTRIES`]
-    /// or [`MAX_CUSTOM_DATA_BYTES`] are ignored.
+    /// or [`MAX_CUSTOM_DATA_BYTES`] are ignored. Use [`Self::try_insert_data`] to detect and
+    /// inspect rejected insertions or replacements without rebuilding the item.
     ///
     /// On macOS each MIME type is written to the first `NSPasteboardItem` under its UTI (or a
     /// deterministic `dyn.*` UTI for unregistered types). On Windows standard MIME types map to
@@ -309,27 +352,72 @@ impl DragItem {
     /// assert_eq!(item.data_for("application/x-kde-cutselection"), Some(b"0".as_slice()));
     /// assert_eq!(item.custom_data().len(), 3);
     /// ```
-    pub fn data(self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-        let mime = mime.into();
-        if !valid_mime(&mime) { return self; }
-        self.data_owned(mime, bytes.into())
+    pub fn data(mut self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.try_insert_data(mime, bytes).ok();
+        self
     }
 
-    /// Non-generic body of [`Self::data`] for a valid `mime`.
-    fn data_owned(mut self, mime: String, bytes: Vec<u8>) -> Self {
+    /// Checked alternative to [`Self::data`] that inserts or replaces a custom MIME entry in place
+    /// and reports why a rejected entry was omitted.
+    ///
+    /// On error, `self` is left completely unchanged (including any prior payload and insertion
+    /// order for `mime`), so callers can fall back to a smaller set of formats without rebuilding
+    /// previously added payloads. Replacing an existing MIME type subtracts its old byte length
+    /// from the [`MAX_CUSTOM_DATA_BYTES`] check and succeeds even when
+    /// [`MAX_CUSTOM_DATA_ENTRIES`] is already full.
+    ///
+    /// ```
+    /// # use rune_transfer::{DragDataError, DragItem};
+    /// # use rune_transfer::drag_out::MAX_CUSTOM_DATA_BYTES;
+    /// let mut item = DragItem::new();
+    /// item.try_insert_data("text/uri-list", vec![0u8; MAX_CUSTOM_DATA_BYTES]).unwrap();
+    /// let err = item.try_insert_data("x-special/gnome-copied-files", b"copy".as_slice()).unwrap_err();
+    /// assert_eq!(
+    ///     err,
+    ///     DragDataError::TooLarge {
+    ///         len: 4,
+    ///         used: MAX_CUSTOM_DATA_BYTES,
+    ///         limit: MAX_CUSTOM_DATA_BYTES,
+    ///     }
+    /// );
+    /// assert_eq!(item.data_for("text/uri-list").map(<[u8]>::len), Some(MAX_CUSTOM_DATA_BYTES));
+    /// ```
+    pub fn try_insert_data(
+        &mut self,
+        mime: impl Into<String>,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Result<(), DragDataError> {
+        let mime = mime.into();
+        if !valid_mime(&mime) {
+            return Err(DragDataError::InvalidMime);
+        }
+        self.try_insert_data_owned(mime, bytes.into())
+    }
+
+    /// Non-generic body of [`Self::try_insert_data`] for a valid `mime`.
+    fn try_insert_data_owned(&mut self, mime: String, bytes: Vec<u8>) -> Result<(), DragDataError> {
         let current_total: usize = self.custom.iter().map(|(_, b)| b.len()).sum();
+        let len = bytes.len();
         if let Some((_, existing)) = self.custom.iter_mut().find(|(m, _)| m == &mime) {
-            let base = current_total - existing.len();
-            if base.checked_add(bytes.len()).is_some_and(|total| total <= MAX_CUSTOM_DATA_BYTES) {
-                *existing = Arc::from(bytes);
+            let used = current_total - existing.len();
+            if !used.checked_add(len).is_some_and(|total| total <= MAX_CUSTOM_DATA_BYTES) {
+                return Err(DragDataError::TooLarge { len, used, limit: MAX_CUSTOM_DATA_BYTES });
             }
-            return self;
+            *existing = Arc::from(bytes);
+            return Ok(());
         }
-        if self.custom.len() >= MAX_CUSTOM_DATA_ENTRIES { return self; }
-        if current_total.checked_add(bytes.len()).is_some_and(|total| total <= MAX_CUSTOM_DATA_BYTES) {
-            self.custom.push((mime, Arc::from(bytes)));
+        if self.custom.len() >= MAX_CUSTOM_DATA_ENTRIES {
+            return Err(DragDataError::TooManyEntries { limit: MAX_CUSTOM_DATA_ENTRIES });
         }
-        self
+        if !current_total.checked_add(len).is_some_and(|total| total <= MAX_CUSTOM_DATA_BYTES) {
+            return Err(DragDataError::TooLarge {
+                len,
+                used: current_total,
+                limit: MAX_CUSTOM_DATA_BYTES,
+            });
+        }
+        self.custom.push((mime, Arc::from(bytes)));
+        Ok(())
     }
 
     /// The picture under the pointer. Defaults to a snapshot of the element.
