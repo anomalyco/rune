@@ -1,0 +1,1 @@
+- macOS: resolve opposite-winding overlapping contours and drop collapsed zero-area contours before font-smoothing dilation and signed coverage accumulation, eliminating light interior seams on variable fonts such as filled icon axes while keeping ordinary glyph masks unchanged (#12999).
