@@ -118,11 +118,6 @@ pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
     if m.x_height / m.cap_height > 0.85 && t.values[9] < 0.33 { None } else { Some(t) }
 }
 
-/// Metrics for a TrueType (`glyf`) face from its 'o' and 'X' outlines (at `coords`), `head`
-/// and the known descriptor stemH. Other formats return None, so they aren't hinted, and so do
-/// faces whose `post` table doesn't name the glyphs 'o' and 'X': CoreGraphics finds them by name,
-/// not through `cmap`, and draws a face without them (a subset with `post` format 3, PingFang)
-/// unhinted.
 struct MaxYPen {
     max_y: f64,
     non_finite: bool,
@@ -155,6 +150,15 @@ impl OutlineSink for MaxYPen {
     fn close(&mut self) {}
 }
 
+/// Metrics for a TrueType (`glyf`) face from its `'o'` and `'X'` outlines (at `coords`), `head`,
+/// and the known descriptor stemH. Other formats return `None`, so they aren't hinted.
+///
+/// CoreGraphics looks `'o'` and `'X'` up by `post` glyph name (not `cmap`) and falls back to
+/// glyph 0 (`.notdef`) when a name is absent, so a face that names only one of them (such as an
+/// icon font with `'o'` and no `'X'`) is still hinted against glyph 0's top. When neither is
+/// named (for example a `post` format 3 subset or PingFang), both resolve to glyph 0 and
+/// [`autohint`] returns `None` because `x_height == cap_height`. Returns `None` if a measured
+/// glyph has no outline or non-finite coordinates.
 pub fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetrics> {
     font.table_data(tags::GLYF)?;
     let head = font.head().ok()?;
@@ -175,14 +179,16 @@ pub fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetric
         &heap_loc
     };
     let mut scratch = GlyphScratch::new();
-    let mut top = |name: (u16, &[u8])| {
-        let id = post_glyph(font, name)?;
+    let mut top = |id: u16| {
         let mut pen = MaxYPen { max_y: f64::NEG_INFINITY, non_finite: false };
         font.outline_glyph(GlyphId::new(id), location, &mut scratch, &mut pen).ok()?;
         (!pen.non_finite && pen.max_y.is_finite()).then_some(pen.max_y)
     };
-    let x_height = top(O)?;
-    let cap_height = top(X)?;
+    // CoreGraphics resolves missing `post` glyph names to glyph 0 (`.notdef`).
+    let o_id = post_glyph(font, O).unwrap_or(0);
+    let x_id = post_glyph(font, X).unwrap_or(0);
+    let x_height = top(o_id)?;
+    let cap_height = if x_id == o_id { x_height } else { top(x_id)? };
     Some(HintMetrics { upem, x_height, cap_height, max_y, stem_height: descriptor_stem_height(font) })
 }
 

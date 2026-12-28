@@ -42,6 +42,22 @@ fn simple_triangle_glyph(top: i16) -> Vec<u8> {
 /// Builds a minimal valid TrueType SFNT (`head`, `maxp`, `loca`, `glyf`, `post` format 1)
 /// where `'o'` and `'X'` can each be populated (`Some(top)`) or valid 0-contour empty glyphs (`None`).
 fn build_test_ttf(upem: u16, o_top: Option<i16>, x_top: Option<i16>) -> Vec<u8> {
+    // `post` format 1 uses standard Macintosh glyph names ('X' = 59, 'o' = 82).
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&[0, 1, 0, 0]);
+    let mut glyphs = Vec::new();
+    if let Some(top) = o_top {
+        glyphs.push((GID_O, top));
+    }
+    if let Some(top) = x_top {
+        glyphs.push((GID_X, top));
+    }
+    build_test_ttf_with_post(upem, &glyphs, post)
+}
+
+/// Builds a minimal valid TrueType SFNT with triangle glyphs at `(gid, top)` (all other glyphs
+/// are valid 0-contour empty glyphs) and the caller-supplied `post` table.
+fn build_test_ttf_with_post(upem: u16, glyphs: &[(u16, i16)], post: Vec<u8>) -> Vec<u8> {
     let mut head = vec![0u8; 54];
     head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
     head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
@@ -58,9 +74,7 @@ fn build_test_ttf(upem: u16, o_top: Option<i16>, x_top: Option<i16>) -> Vec<u8> 
     let mut loca = Vec::with_capacity((NUM_GLYPHS as usize + 1) * 4);
     for gid in 0..NUM_GLYPHS {
         loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
-        if gid == GID_X && let Some(top) = x_top {
-            glyf.extend_from_slice(&simple_triangle_glyph(top));
-        } else if gid == GID_O && let Some(top) = o_top {
+        if let Some(&(_, top)) = glyphs.iter().find(|&&(id, _)| id == gid) {
             glyf.extend_from_slice(&simple_triangle_glyph(top));
         }
     }
@@ -72,10 +86,6 @@ fn build_test_ttf(upem: u16, o_top: Option<i16>, x_top: Option<i16>) -> Vec<u8> 
 
     let mut hmtx = vec![0u8; 4 + (NUM_GLYPHS as usize - 1) * 2];
     hmtx[0..2].copy_from_slice(&500u16.to_be_bytes()); // advanceWidth = 500
-
-    // `post` format 1 uses standard Macintosh glyph names ('X' = 59, 'o' = 82).
-    let mut post = vec![0u8; 32];
-    post[0..4].copy_from_slice(&[0, 1, 0, 0]);
 
     let mut tables: [(&[u8; 4], Vec<u8>); 7] = [
         (b"glyf", glyf),
@@ -113,6 +123,63 @@ fn build_test_ttf(upem: u16, o_top: Option<i16>, x_top: Option<i16>) -> Vec<u8> 
         sfnt.resize(sfnt.len() + (padded_len - data.len()), 0);
     }
     sfnt
+}
+
+fn post_format_2(rename_to_notdef: &[u16]) -> Vec<u8> {
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&[0, 2, 0, 0]);
+    post.extend_from_slice(&NUM_GLYPHS.to_be_bytes());
+    for gid in 0..NUM_GLYPHS {
+        let name_idx = if rename_to_notdef.contains(&gid) { 0 } else { gid };
+        post.extend_from_slice(&name_idx.to_be_bytes());
+    }
+    post
+}
+
+#[test]
+fn truetype_metrics_falls_back_to_glyph_zero_for_missing_post_names() {
+    // Icon fonts such as Material Symbols name 'o' in `post` format 2 without naming 'X'.
+    // CoreGraphics resolves the missing name to glyph 0 (`.notdef`) and still hints at 7–18 px.
+    let no_x_bytes = build_test_ttf_with_post(
+        1000,
+        &[(0, 960), (GID_X, 700), (GID_O, 500)],
+        post_format_2(&[GID_X]),
+    );
+    let no_x_font = FontRef::from_index(&no_x_bytes, 0).expect("TTF without 'X' name");
+    let no_x = truetype_metrics(&no_x_font, &[]).expect("metrics from 'o' and glyph 0");
+    assert_eq!((no_x.x_height, no_x.cap_height), (500.0, 960.0));
+    assert!(autohint(no_x, 16.0, 0.25).is_some());
+    assert!(autohint(no_x, 19.0, 0.25).is_none());
+
+    // Missing 'X' with an empty glyph 0 must return None instead of poisoning cap_height.
+    let empty_notdef_bytes =
+        build_test_ttf_with_post(1000, &[(GID_O, 500)], post_format_2(&[GID_X]));
+    let empty_notdef_font =
+        FontRef::from_index(&empty_notdef_bytes, 0).expect("TTF with empty glyph 0");
+    assert_eq!(truetype_metrics(&empty_notdef_font, &[]), None);
+
+    // Missing 'o' when glyph 0 matches 'X' produces equal heights, leaving the face unhinted.
+    let no_o_bytes = build_test_ttf_with_post(
+        1000,
+        &[(0, 700), (GID_X, 700), (GID_O, 500)],
+        post_format_2(&[GID_O]),
+    );
+    let no_o_font = FontRef::from_index(&no_o_bytes, 0).expect("TTF without 'o' name");
+    let no_o = truetype_metrics(&no_o_font, &[]).expect("metrics from glyph 0 and 'X'");
+    assert_eq!((no_o.x_height, no_o.cap_height), (700.0, 700.0));
+    assert!(autohint(no_o, 12.0, 0.25).is_none());
+
+    // `post` format 3 omits all glyph names, so both resolve to glyph 0 and nothing is hinted.
+    let mut post_v3 = vec![0u8; 32];
+    post_v3[0..4].copy_from_slice(&[0, 3, 0, 0]);
+    let v3_bytes =
+        build_test_ttf_with_post(1000, &[(0, 960), (GID_X, 700), (GID_O, 500)], post_v3);
+    let v3_font = FontRef::from_index(&v3_bytes, 0).expect("TTF with post format 3");
+    let v3 = truetype_metrics(&v3_font, &[]).expect("metrics from glyph 0");
+    assert_eq!((v3.x_height, v3.cap_height), (960.0, 960.0));
+    for ppem in 7..=18 {
+        assert!(autohint(v3, ppem as f64, 0.25).is_none());
+    }
 }
 
 #[test]
