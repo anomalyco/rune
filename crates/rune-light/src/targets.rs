@@ -234,15 +234,9 @@ impl LightRenderer {
         }
     }
 
-    /// Active polygon edge buffer, or `lights` as an unused read-only storage stand-in while empty.
-    #[inline]
-    pub(crate) fn poly_buffer(&self) -> &rune_gpu::Buffer {
-        self.poly_edges.as_ref().map_or(&self.lights, rune_staging::GrowBuffer::buffer)
-    }
-
     /// After `prims` or `poly_edges` was reallocated: rebuild the bind groups that bind them.
     pub(crate) fn rebind_prims(&mut self, device: &rune_gpu::Device) {
-        let poly = self.poly_buffer().as_entire_binding();
+        let poly = self.poly_edges.as_ref().map_or(&self.lights, rune_staging::GrowBuffer::buffer).as_entire_binding();
         self.gbuf_bg = bind(device, &self.gbuf_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding(), poly.clone()]);
         self.t.field_bg = bind(device, &self.field_bgl, [frame_binding(&self.uniforms), self.prims.as_entire_binding(), tv(&self.t.field), poly]);
     }

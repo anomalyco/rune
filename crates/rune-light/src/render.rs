@@ -76,7 +76,7 @@ impl LightRenderer {
             replaced |= buf.ensure(device, edges.len());
             replaced
         } else {
-            let mut buf = rune_staging::GrowBuffer::new(
+            let buf = rune_staging::GrowBuffer::new(
                 device,
                 "light poly edges",
                 rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
