@@ -25,6 +25,7 @@ use crate::store::{FailedApply, MemoryUpdateStore, UpdateStore};
 
 mod channel;
 mod quit;
+mod recheck;
 mod worker;
 
 pub use self::worker::{
@@ -119,6 +120,7 @@ impl UpdaterService {
             hooks: hooks.clone(),
             initial_delay: config.initial_delay,
             check_interval: config.check_interval,
+            download_recheck_interval: config.download_recheck_interval,
         };
         let mut platform_slot: Option<Arc<dyn Platform>> = None;
         let mut active_channel = config.feed_channel.clone();
@@ -656,7 +658,8 @@ impl UpdaterService {
                 if let Ok(mut p) = self.progress.lock() {
                     *p = Published::default();
                 }
-                self.send(Job::Stage(a));
+                let version = self.staging_version(a).map(str::to_owned);
+                self.send(Job::Stage(a, version));
             }
             Effect::AskQuit(a) => {
                 if self.pending_quit_attempt != Some(a) {
@@ -755,7 +758,7 @@ impl UpdaterService {
                     }
                     Event::CheckFailed(attempt, reason)
                 }
-                Job::Stage(a) => Event::StageFailed(a, reason),
+                Job::Stage(a, _) => Event::StageFailed(a, reason),
                 Job::Install(a, _, _) => Event::RestartFailed(a, reason),
                 Job::External(a, _) => Event::ExternalFailed(a, reason),
                 Job::PersistReady(_) | Job::PersistClear => return,

@@ -82,6 +82,11 @@ pub struct UpdaterConfig {
     /// if no bytes arrive for this duration (reset whenever bytes are received), and leaving
     /// [`Self::download_timeout`] as `None` disables the total-transfer deadline.
     pub download_idle_timeout: Option<Duration>,
+    /// Optional interval for re-checking the feed while a download is in progress. When set and a
+    /// verified, non-quarantined newer release appears, the current download is cancelled and the
+    /// newer release begins staging while keeping any already-staged update and all waiters
+    /// (defaults to `None`).
+    pub download_recheck_interval: Option<Duration>,
     /// Whether interrupted full-payload downloads are persisted as `.part` files and resumed on
     /// subsequent attempts via HTTP `Range` and `If-Range` (defaults to `false`, keeping the
     /// zero-temp-file streaming path).
@@ -123,6 +128,7 @@ impl UpdaterConfig {
             manifest_timeout: None,
             download_timeout: None,
             download_idle_timeout: None,
+            download_recheck_interval: None,
             resume_downloads: false,
             trust: TrustPolicy::default(),
         }
@@ -188,6 +194,13 @@ impl UpdaterConfig {
     /// transports implementing [`crate::transport::Transport::get_with_idle_timeout`].
     pub fn with_download_idle_timeout(mut self, timeout: Duration) -> Self {
         self.download_idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets how often to re-check the feed during an active download so a verified newer release
+    /// cancels and supersedes the in-flight download.
+    pub fn with_download_recheck_interval(mut self, interval: Duration) -> Self {
+        self.download_recheck_interval = Some(interval);
         self
     }
 
@@ -265,6 +278,11 @@ impl UpdaterConfig {
         if self.download_idle_timeout == Some(Duration::ZERO) {
             return Err(UpdateError::format(
                 "UpdaterConfig.download_idle_timeout must be non-zero",
+            ));
+        }
+        if self.download_recheck_interval == Some(Duration::ZERO) {
+            return Err(UpdateError::format(
+                "UpdaterConfig.download_recheck_interval must be non-zero",
             ));
         }
         Ok(())
