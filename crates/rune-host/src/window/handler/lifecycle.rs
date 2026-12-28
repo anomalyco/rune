@@ -180,6 +180,7 @@ impl Windows {
                     finished: host.finished(),
                     pending_overlays: host.has_pending_overlays(),
                     pending_shared_windows: host.has_pending_shared_windows(),
+                    pending_window_txs: host.has_pending_window_txs(),
                     pending_focus_window: host.has_pending_focus_window(),
                 }),
                 crate::windows::has_opened(),
@@ -227,7 +228,7 @@ impl Windows {
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);
             }
-            if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window()) {
+            if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window() || host.has_pending_window_txs()) {
                 this.cleanup(event_loop);
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -448,6 +449,7 @@ impl Windows {
     #[doc(hidden)] pub finished: bool,
     #[doc(hidden)] pub pending_overlays: bool,
     #[doc(hidden)] pub pending_shared_windows: bool,
+    #[doc(hidden)] pub pending_window_txs: bool,
     #[doc(hidden)] pub pending_focus_window: bool,
 }
 
@@ -464,7 +466,7 @@ impl Windows {
         || has_pending_quit
         || needs_wayland_flash_cleanup
         || hosts.into_iter().any(|h| {
-            h.finished || h.pending_overlays || h.pending_shared_windows || h.pending_focus_window
+            h.finished || h.pending_overlays || h.pending_shared_windows || h.pending_window_txs || h.pending_focus_window
         })
 }
 

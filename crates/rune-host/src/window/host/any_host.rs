@@ -149,6 +149,13 @@ impl AnyHost for Host {
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
+    fn has_pending_window_txs(&self) -> bool { !self.app.rt().host.pending_window_txs.is_empty() }
+    fn take_pending_window_txs(&mut self) -> Vec<crate::el::WindowTxRequest> {
+        std::mem::take(&mut self.app.rt_mut().host.pending_window_txs)
+    }
+    fn apply_window_tx(&mut self, event_loop: &ActiveEventLoop, f: Box<dyn FnOnce(&mut crate::Tx)>) {
+        self.in_turn(|h| h.apply_window_tx_in_turn(event_loop, f));
+    }
     fn has_pending_focus_window(&self) -> bool { self.app.rt().host.pending_focus_window.is_some() }
     fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> {
         self.app.rt_mut().host.pending_focus_window.take()

@@ -401,6 +401,7 @@ impl Host {
         let prep = prepare_shared_host(&spec.key, handle, cx, extract_startup_token, spec.size, &args);
         let shared: Arc<Shared<S>> = Arc::default();
         let shared_core = connect_shared_core(&shared.core, &prep.prepared.waker);
+        prep.native_handle.bind_update_sink(defaults.owner_app_id, &shared);
         let shortcuts =
             ShortcutsGuard::attach(&shared, prep.prepared.waker.clone(), false, prep.wayland);
         let menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);

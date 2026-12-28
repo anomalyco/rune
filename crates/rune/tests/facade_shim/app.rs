@@ -130,6 +130,8 @@ pub mod shared_runtime {
         mod focus_tests;
         #[path = "shared_runtime/headless_handle_tests.rs"]
         mod handle_tests;
+        #[path = "shared_runtime/headless_targeted_tests.rs"]
+        mod targeted_tests;
         #[path = "shared_runtime/headless_tests.rs"]
         mod tests;
     }

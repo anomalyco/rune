@@ -273,6 +273,53 @@ impl<S: 'static> AppHandle<S> {
         self.shared.push_update(Box::new(f));
     }
 
+    /// Runs `f` on the UI thread against shared state `S` and a [`Tx`] scoped strictly to
+    /// `window`, in call order.
+    ///
+    /// Unlike [`Self::update`], [`Tx`] operations such as [`Tx::focus`], [`Tx::focus_in`],
+    /// [`Tx::focus_when_shown`], [`Tx::focus_next_in`], [`Tx::focus_previous_in`],
+    /// [`Tx::blur`], [`Tx::scroll_into_view`], [`Tx::scroll_key_to`], [`Tx::announce`], and motion
+    /// requests target `window`'s own retained tree, focus state, and accessibility tree without
+    /// disturbing sibling windows. Mutating shared state `S` still marks and wakes every other
+    /// window sharing `S`. Works for both the primary window and shared secondary windows opened
+    /// via [`App::shared_window`](crate::App::shared_window), [`Self::open_shared_window`], or
+    /// [`Tx::open_shared_window`].
+    ///
+    /// Updates queued before `window` starts drain in FIFO order once `window` attaches, so focus
+    /// and scroll requests apply on its first frame. Ignored (dropping `f`) on `wasm32`, after
+    /// `window` closes or fails to open, after the owning app closes, or when `window` belongs to
+    /// a different [`App`](crate::App) (including independent [`App::window`](crate::App::window)
+    /// and [`open_window`](crate::open_window) windows).
+    pub fn update_window(
+        &self,
+        window: &crate::WindowHandle,
+        f: impl FnOnce(&mut S, &mut Tx) + Send + 'static,
+    ) {
+        self.update_window_if(window, move |s, tx| {
+            f(s, tx);
+            true
+        });
+    }
+
+    /// Conditional variant of [`Self::update_window`] matching [`Self::update_if`]: `f` returns
+    /// whether it changed shared state `S` that views read.
+    ///
+    /// Returning `false` skips dirtying sibling windows while still applying any [`Tx`] requests
+    /// made on `window` (such as [`Tx::focus`], [`Tx::blur`], [`Tx::scroll_into_view`], or
+    /// [`Tx::announce`]). Ignored (dropping `f`) on `wasm32`, after `window` closes or fails to
+    /// open, after the owning app closes, or when `window` belongs to a different
+    /// [`App`](crate::App).
+    pub fn update_window_if(
+        &self,
+        window: &crate::WindowHandle,
+        f: impl FnOnce(&mut S, &mut Tx) -> bool + Send + 'static,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        window.push_window_update(&self.shared, Box::new(f));
+        #[cfg(target_arch = "wasm32")]
+        let _ = (window, f);
+    }
+
     /// Runs `f` on the UI thread with the window's [`Runtime`](crate::Runtime), in call order
     /// after any [`Self::update`] or [`Self::update_if`] calls queued before it.
     ///
@@ -354,6 +401,8 @@ impl<S: 'static> AppHandle<S> {
     /// window.
     pub fn open_shared_window(&self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
         let handle = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        handle.set_update_owner(self.shared.core.id());
         #[cfg(not(target_arch = "wasm32"))]
         if !self.shared.push_shared_window(spec, handle.clone()) {
             mark_parent_closed_core(&handle);

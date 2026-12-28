@@ -53,6 +53,46 @@ use exit::{prepare_fast_exit_wayland_with, run_display_close};
     focus_host(host).then_some(slot)
 }
 
+/// Drains one pass of queued [`Tx::in_window`](crate::Tx::in_window) requests from all hosts and
+/// routes each callback in FIFO order to the matching live (non-finished) host by key. Requests
+/// targeting empty, unknown, or already-finished keys are dropped. Returns `true` when at least
+/// one callback was delivered to a live host.
+#[doc(hidden)] pub fn dispatch_window_txs_hosts<H: ?Sized>(
+    hosts: &mut [Option<Box<H>>],
+    mut take_requests: impl FnMut(&mut H) -> Vec<crate::el::WindowTxRequest>,
+    mut is_finished: impl FnMut(&H) -> bool,
+    key_of: impl Fn(&H) -> Option<&str>,
+    mut apply_tx: impl FnMut(&mut H, Box<dyn FnOnce(&mut crate::Tx)>),
+) -> bool {
+    let mut batch = Vec::new();
+    for host in hosts.iter_mut().flatten() {
+        let reqs = take_requests(&mut **host);
+        if !reqs.is_empty() {
+            batch.extend(reqs);
+        }
+    }
+    if batch.is_empty() {
+        return false;
+    }
+    let mut delivered = false;
+    for req in batch {
+        let key = req.key();
+        if key.is_empty() {
+            continue;
+        }
+        let Some(f) = req.take() else { continue };
+        let target = hosts
+            .iter_mut()
+            .filter_map(Option::as_deref_mut)
+            .find(|h| !is_finished(h) && key_of(h) == Some(key));
+        if let Some(host) = target {
+            apply_tx(host, f);
+            delivered = true;
+        }
+    }
+    delivered
+}
+
 /// Syncs live `App::on_quit_request` / `App::on_quit_cleanup` hook presence and the live
 /// loop-keeping host count into `crate::quit`.
 #[doc(hidden)] pub fn sync_quit_request_hooks(hosts: &[Option<Box<dyn AnyHost>>]) {

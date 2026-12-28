@@ -253,4 +253,80 @@ impl Host {
         if !framed && !self.app.rt().needs_commit() { self.apply_post_frame_cold_trim(); }
         if offscreen.is_some() { self.app.compositor_offscreen_wake_finished(); }
     }
+
+    /// Runs a single [`Tx::in_window`](crate::Tx::in_window) callback scoped to this window's
+    /// runtime without marking shared state dirty in sibling windows, then flushes clipboard,
+    /// shell, accessibility, and redraw scheduling just like a quiet `AppHandle::update_if`.
+    #[doc(hidden)] pub fn apply_window_tx_in_turn(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        f: Box<dyn FnOnce(&mut crate::Tx)>,
+    ) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        let (shown, stale_before) = (self.shown_win().is_some(), self.app.rt().needs_commit());
+        let updated = self.app.run_window_tx(f);
+        self.clipboard.flush_core(self.app.rt_mut());
+        let changed = updated
+            || self.app.rt().patch_pending()
+            || (!stale_before && self.app.rt().needs_commit())
+            || self.app.rt().has_pending_frame_captures()
+            || self.app.rt().has_pending_after_presented();
+        if changed {
+            self.revoke_stall_present();
+        }
+        self.shell(event_loop);
+        let answered = !changed
+            && ((!stale_before && self.app.rt().needs_commit()) || self.app.rt().has_pending_input());
+        if answered {
+            self.clipboard.flush_core(self.app.rt_mut());
+        }
+        let changed = changed || answered;
+        let urgent = self.app.rt_mut().take_urgent_frame() || self.app.rt().patch_pending();
+        let asked_hold = self.app.rt_mut().take_hold_frame();
+        let work = WakeWork::of(
+            WakeFacts {
+                window: self.win.is_some(),
+                launcher: self.launcher(),
+                visible: self.life.shown(),
+                was_shown: shown,
+                changed,
+                quiet: !changed,
+                covered: self.life.covered(),
+            },
+            || self.win.as_ref().is_some_and(Win::minimized),
+        );
+        let framed = match work {
+            WakeWork::Nothing => false,
+            WakeWork::HiddenFrame => {
+                self.reset_frame_hold();
+                self.refresh_hidden()
+            }
+            WakeWork::CoveredFrame => {
+                self.reset_frame_hold();
+                self.covered_frame();
+                self.shell(event_loop);
+                true
+            }
+            WakeWork::Paint => {
+                let now = crate::time::now();
+                if let Some(w) = &mut self.win {
+                    w.loop_frame.touched();
+                    if urgent && !w.backing_off(now) {
+                        w.admit_urgent_frame();
+                    }
+                }
+                let can_hold = shown && self.can_hold_frame(self.app.compositor_animating(), now);
+                self.arm_or_redraw_frame_hold(asked_hold, can_hold, now)
+            }
+        };
+        if !framed {
+            self.app.rt_mut().schedule_pending_wakes();
+        }
+        if !self.life.finished() {
+            self.a11y_turn();
+        }
+        self.publish();
+    }
 }

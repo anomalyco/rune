@@ -600,6 +600,8 @@ impl<S: 'static> App<S> {
     /// to the primary window.
     pub fn window<T: 'static>(&mut self, spec: crate::WindowSpec<T>) -> (AppHandle<T>, crate::WindowHandle) {
         let (app, window) = (spec.app.handle(), crate::WindowHandle::new(&spec.key));
+        #[cfg(not(target_arch = "wasm32"))]
+        window.set_update_owner(spec.app.shared.core.id());
         self.windows.push(crate::AnyWindowSpec::secondary(spec, window.clone()));
         (app, window)
     }
@@ -620,6 +622,8 @@ impl<S: 'static> App<S> {
             .get_or_insert_with(crate::runtime::SharedState::empty)
             .clone();
         let window = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        window.set_update_owner(self.shared.core.id());
         self.windows.push(crate::AnyWindowSpec::shared_secondary(
             spec,
             shared_state,

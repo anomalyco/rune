@@ -26,6 +26,8 @@ impl<S: 'static> Default for SharedWindowQueue<S> {
     web_islands: Mutex<Vec<(WebIsland<S>, IslandHandle)>>,
     #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
     island_updates: Mutex<std::collections::HashMap<u64, std::collections::VecDeque<Update<S>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_window_updates: Mutex<Vec<std::sync::Weak<crate::window::handle::NativeWindow>>>,
 }
 
 impl<S: 'static> Default for Shared<S> {
@@ -39,6 +41,8 @@ impl<S: 'static> Default for Shared<S> {
             web_islands: Mutex::default(),
             #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
             island_updates: Mutex::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_window_updates: Mutex::default(),
         }
     }
 }
@@ -258,6 +262,8 @@ impl<S: 'static> Shared<S> {
         self.purge_all_island_updates();
         #[cfg(not(target_arch = "wasm32"))]
         self.close_shared_windows();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.purge_pending_window_updates();
         drop((dropped_updates, dropped_islands));
     }
 
@@ -493,6 +499,35 @@ impl<S: 'static> Shared<S> {
         match &mut *shared_windows {
             SharedWindowQueue::Open(pending) => std::mem::take(pending),
             SharedWindowQueue::Closed => Vec::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    pub(crate) fn track_pending_window_update(&self, native: &Arc<crate::window::handle::NativeWindow>) {
+        if self.core.is_closed() {
+            crate::window::handle::updates::purge_pending_for(native, self.core.id());
+            return;
+        }
+        let mut tracked = crate::sync::lock_unpoisoned(&self.pending_window_updates);
+        if self.core.is_closed() {
+            drop(tracked);
+            crate::window::handle::updates::purge_pending_for(native, self.core.id());
+            return;
+        }
+        tracked.retain(|w| w.strong_count() > 0);
+        tracked.push(Arc::downgrade(native));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn purge_pending_window_updates(&self) {
+        let tracked = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.pending_window_updates));
+        let caller_id = self.core.id();
+        for weak in tracked {
+            if let Some(native) = weak.upgrade() {
+                crate::window::handle::updates::purge_pending_for(&native, caller_id);
+            }
         }
     }
 

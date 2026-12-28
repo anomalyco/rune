@@ -596,6 +596,7 @@ impl ErasedAndroidPage {
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let shared_state = app.shared_state.take();
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
+        #[cfg(not(target_arch = "wasm32"))] handle.bind_update_sink(shared.core.id(), &shared);
         let pending = match shared_state {
             Some(ss) => {
                 ss.install(*state);
@@ -741,6 +742,7 @@ impl ErasedAndroidPage {
             observability.observation_slot(),
             Some(&key),
         );
+        let shared: Arc<Shared<S>> = Arc::default(); #[cfg(not(target_arch = "wasm32"))] handle.bind_update_sink(defaults.owner_app_id, &shared);
         Self {
             key,
             keep_running,
@@ -772,7 +774,7 @@ impl ErasedAndroidPage {
             frame_reports,
             observability,
             state: Box::new(TypedAndroidPageState {
-                shared: Arc::default(),
+                shared,
                 compositor,
                 on_close_request,
                 on_close,

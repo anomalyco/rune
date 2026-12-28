@@ -374,6 +374,7 @@ use presentation::FitHold;
     /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
     /// promote state and launch them.
     #[doc(hidden)] pub pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
+    #[doc(hidden)] pub pending_window_txs: Vec<crate::el::WindowTxRequest>,
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     #[doc(hidden)] pub pending_focus_window: Option<(std::num::NonZeroU64, String)>,
@@ -561,6 +562,7 @@ impl HostState {
             visual_viewport_y: None,
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
+            pending_window_txs: Vec::new(),
             pending_focus_window: None,
             app_hide: Default::default(),
             foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
