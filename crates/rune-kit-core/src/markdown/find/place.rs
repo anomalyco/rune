@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::super::{Block, BlockMap, Source, SpanMap};
+use super::super::{Block, BlockMap, Inline, Source, SpanMap, bidi};
 use super::{RenderedBlock, visible};
 
 /// One step from a Markdown document's root down to a [`Rendered::texts`](super::Rendered::texts)
@@ -28,8 +28,13 @@ pub enum TextStep {
 /// expansion, matching `render/code.rs::prepare_code_spans`.
 type TabPad = (u32, u32, u32);
 
-/// `(raw_start, raw_end, vis_start)` mapping bytes of a parsed `Inline::text` / code string (which
-/// may contain unmapped inline-code padding or BiDi isolate marks) into `RenderedBlock::text`.
+/// UTF-8 byte length of each UAX #9 isolate mark (`\u{2066}` LRI / `\u{2069}` PDI) inserted by
+/// [`El::isolate`](rune::El::isolate).
+const ISOLATE_MARK_LEN: u32 = 3;
+
+/// `(drawn_start, drawn_end, vis_start)` mapping bytes of a drawn `Inline` / code string (which
+/// may contain unmapped inline-code padding, inner isolate marks, or outer `El::isolate` marks)
+/// into `RenderedBlock::text`.
 type RawSpan = (u32, u32, u32);
 
 #[derive(Clone, Debug)]
@@ -131,21 +136,71 @@ fn unexpand_tab_offset(drawn: usize, tabs: &[TabPad]) -> usize {
     }
 }
 
-fn build_raw_spans(text: &str, map: &SpanMap) -> Box<[RawSpan]> {
-    let contiguous = !map.0.is_empty()
+/// Sorted byte offsets in `inl.text` where `bidi::apply_inline_bidi` inserts a 3-byte
+/// `El::isolate` mark (matching `El::isolate`'s bounds, char-boundary, and first-writer-wins
+/// disjointness checks on `inline_dir_and_units`'s start-sorted runs). Touching runs `a..b` and
+/// `b..c` emit `b` twice so both the closing PDI and opening LRI are counted.
+fn inline_isolate_marks(inl: &Inline) -> Vec<u32> {
+    let (_, runs) = bidi::inline_dir_and_units(inl);
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let text = inl.text.as_str();
+    let mut marks = Vec::with_capacity(runs.len() * 2);
+    let mut prev_end = 0usize;
+    for r in runs {
+        if r.start >= prev_end
+            && r.start < r.end
+            && r.end <= text.len()
+            && text.is_char_boundary(r.start)
+            && text.is_char_boundary(r.end)
+        {
+            prev_end = r.end;
+            marks.push(r.start as u32);
+            marks.push(r.end as u32);
+        }
+    }
+    marks
+}
+
+fn build_raw_spans(text: &str, map: &SpanMap, marks: &[u32]) -> Box<[RawSpan]> {
+    let contiguous = marks.is_empty()
+        && !map.0.is_empty()
         && map.0[0].out_start == 0
         && map.0[map.0.len() - 1].out_end as usize == text.len()
         && map.0.windows(2).all(|w| w[0].out_end == w[1].out_start);
     if contiguous {
         return Box::new([]);
     }
-    let mut spans = Vec::with_capacity(map.0.len());
+    let mut spans = Vec::with_capacity(map.0.len() + marks.len());
     let mut vis_pos = 0u32;
+    let mut mi = 0usize;
+    let mut shift = 0u32;
     for e in &map.0 {
         let out_r = e.out();
-        if let Some(slice) = text.get(out_r.clone()) && !slice.is_empty() {
-            spans.push((out_r.start as u32, out_r.end as u32, vis_pos));
-            vis_pos += slice.len() as u32;
+        let Some(slice) = text.get(out_r.clone()) else { continue };
+        if slice.is_empty() {
+            continue;
+        }
+        let mut cur = out_r.start as u32;
+        let end = out_r.end as u32;
+        while mi < marks.len() && marks[mi] <= cur {
+            shift += ISOLATE_MARK_LEN;
+            mi += 1;
+        }
+        while mi < marks.len() && marks[mi] < end {
+            let m = marks[mi];
+            if m > cur {
+                spans.push((cur + shift, m + shift, vis_pos));
+                vis_pos += m - cur;
+                cur = m;
+            }
+            shift += ISOLATE_MARK_LEN;
+            mi += 1;
+        }
+        if cur < end {
+            spans.push((cur + shift, end + shift, vis_pos));
+            vis_pos += end - cur;
         }
     }
     spans.into_boxed_slice()
@@ -182,8 +237,9 @@ fn map_raw_to_vis(vis: &str, spans: &[RawSpan], raw: Range<usize>) -> Range<usiz
 }
 
 #[derive(Clone, Copy)]
-enum LeafKind {
-    Inline,
+enum LeafKind<'a> {
+    Inline(&'a Inline),
+    Plain,
     Code,
     Diff,
 }
@@ -192,7 +248,7 @@ fn push_leaf(
     src: &str,
     text: &str,
     map: &SpanMap,
-    kind: LeafKind,
+    kind: LeafKind<'_>,
     is_mermaid: bool,
     place: &[TextStep],
     out: &mut Vec<RenderedBlock>,
@@ -200,9 +256,13 @@ fn push_leaf(
     #[cfg(not(feature = "mermaid"))]
     let _ = is_mermaid;
     let (vis, segments) = visible(src, text, map)?;
-    let spans = build_raw_spans(text, map);
+    let marks = match kind {
+        LeafKind::Inline(inl) => inline_isolate_marks(inl),
+        LeafKind::Plain | LeafKind::Code | LeafKind::Diff => Vec::new(),
+    };
+    let spans = build_raw_spans(text, map, &marks);
     let drawn = match kind {
-        LeafKind::Inline => {
+        LeafKind::Inline(_) | LeafKind::Plain => {
             if spans.is_empty() { DrawnMap::Identity } else { DrawnMap::Spans(spans) }
         }
         LeafKind::Code => {
@@ -258,7 +318,7 @@ pub(super) fn collect_blocks(
         place.push(TextStep::Block(bi));
         let node = match (b, map) {
             (Block::Para(inl) | Block::Heading(_, inl), BlockMap::Inline(m)) => {
-                push_leaf(src, &inl.text, m, LeafKind::Inline, false, place, out)
+                push_leaf(src, &inl.text, m, LeafKind::Inline(inl), false, place, out)
                     .map_or(PlaceNode::None, PlaceNode::Leaf)
             }
             (Block::Para(inl), BlockMap::DeepTail { map, .. }) => {
@@ -266,7 +326,7 @@ pub(super) fn collect_blocks(
                     .map_or(PlaceNode::None, PlaceNode::Leaf)
             }
             (Block::Image { alt, .. }, BlockMap::Inline(m)) => {
-                push_leaf(src, alt, m, LeafKind::Inline, false, place, out)
+                push_leaf(src, alt, m, LeafKind::Plain, false, place, out)
                     .map_or(PlaceNode::None, PlaceNode::Leaf)
             }
             (Block::Code(code), BlockMap::Code(m)) => {
@@ -297,7 +357,7 @@ pub(super) fn collect_blocks(
                 place.push(TextStep::Head);
                 for (ci, (cell, cm)) in t.head.iter().zip(&tm.head).enumerate() {
                     place.push(TextStep::Cell(ci));
-                    head.push(push_leaf(src, &cell.text, cm, LeafKind::Inline, false, place, out));
+                    head.push(push_leaf(src, &cell.text, cm, LeafKind::Inline(cell), false, place, out));
                     place.pop();
                 }
                 place.pop();
@@ -307,7 +367,7 @@ pub(super) fn collect_blocks(
                     let mut r_out = Vec::with_capacity(row.len());
                     for (ci, (cell, cm)) in row.iter().zip(rmaps).enumerate() {
                         place.push(TextStep::Cell(ci));
-                        r_out.push(push_leaf(src, &cell.text, cm, LeafKind::Inline, false, place, out));
+                        r_out.push(push_leaf(src, &cell.text, cm, LeafKind::Inline(cell), false, place, out));
                         place.pop();
                     }
                     place.pop();
