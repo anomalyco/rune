@@ -320,6 +320,10 @@ impl Host {
     }
 
     fn dispatch_mouse_button(&mut self, state: ElementState, button: MouseButton, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        if state == ElementState::Pressed {
+            self.stop_draining_momentum_pace();
+        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         drain_wayland_serial(self.wayland, &l.window);

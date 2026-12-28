@@ -229,6 +229,7 @@ mod live {
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
+                momentum_pace: Default::default(),
                 present: None,
                 present_log: None,
                 shadow: None,

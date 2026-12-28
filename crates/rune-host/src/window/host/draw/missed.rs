@@ -229,6 +229,8 @@ impl Host {
     /// reports with no event lands here first, and the frame that next draws settles.
     #[doc(hidden)] pub fn covered_frame(&mut self) {
         self.reset_frame_hold();
+        #[cfg(target_os = "macos")]
+        self.drain_momentum_pace();
         let Some(l) = self.win.as_mut() else { return };
         l.timer_frame.no_longer_quiet();
         l.timer_frame.drawn();
