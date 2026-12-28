@@ -21,8 +21,10 @@ impl Painter<'_, '_> {
         let Some(prep) = PreparedImage::new(i, page) else {
             return;
         };
+        let prep = prep.with_linear(scene.linear_target());
         let segs = self.segments(r, prep.interior(), clip);
         if self.depth == 0
+            && !scene.sw_fx.root_additive
             && let Some(d1) = prep.direct_1to1()
         {
             for (y, seg) in row_segments(&segs, r[1]..r[3]) {

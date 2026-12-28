@@ -21,6 +21,7 @@ mod caret_blink;
 mod caret_follow;
 mod child_entrance;
 mod clip;
+mod cpu_boot_parity;
 mod cutout_circles;
 mod deco_api;
 mod dim_browser;

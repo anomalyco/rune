@@ -85,8 +85,12 @@ pub(super) fn run_with_cache(
     ctx: RunScratch<'_, '_>,
 ) -> Report {
     let RunScratch { cached, blur, effect_scratch, mut effect_hook } = ctx;
-    let clear = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
-    let clear = [q(clear[2]), q(clear[1]), q(clear[0]), q(clear[3])];
+    let clear = if scene.linear_target() {
+        crate::software_fx::blend::encode_bgra_linear(scene.clear)
+    } else {
+        let c = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
+        [q(c[2]), q(c[1]), q(c[0]), q(c[3])]
+    };
     let mut report = Report { threads: exec.threads(), ..Report::default() };
     if tiles.is_empty() { return report; }
     let mut local_effect = CpuEffectScratch::default();
@@ -231,7 +235,18 @@ pub(super) fn run_with_cache(
                     let b = bins.bounds[*at as usize];
                     let shown = effect::tiles_overlap_bounds(&barrier_tiles, bins.cols, b);
                     let began = rune_core::time::now();
-                    if shown {
+                    if shown && scene.linear_target() {
+                        let dec = crate::software_fx::blend::srgb_decode_table();
+                        blur.compute(*at, rec, scene.size, wide, |x, y| {
+                            let off = y as usize * stride + x as usize * 4;
+                            [
+                                dec[px[off + 2] as usize],
+                                dec[px[off + 1] as usize],
+                                dec[px[off] as usize],
+                                backdrop::BYTE_TO_UNORM[px[off + 3] as usize],
+                            ]
+                        });
+                    } else if shown {
                         blur.compute(*at, rec, scene.size, wide, |x, y| {
                             let off = y as usize * stride + x as usize * 4;
                             [
@@ -362,6 +377,9 @@ impl Painter<'_, '_> {
     #[inline]
     fn put(&mut self, x: u32, y: u32, c: [f32; 4]) {
         if self.depth == 0 {
+            if self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive) {
+                return self.put_sw_root(x, y, c);
+            }
             // Under half a step in every channel it rounds to nothing and leaves the pixel as is:
             // a shadow's tail, a glyph's faintest edge.
             if c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 { return; }
@@ -379,6 +397,9 @@ impl Painter<'_, '_> {
     #[inline]
     pub(super) fn put_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: rune_core::BlendMode) {
         if self.depth == 0 {
+            if self.scene.sw_fx.enabled {
+                return self.put_mode_sw_root(x, y, c, mode);
+            }
             if mode.preserves_transparent_source() && c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 {
                 return;
             }
@@ -388,13 +409,23 @@ impl Painter<'_, '_> {
         let top = &mut self.layers[self.depth - 1];
         let d = &mut top.px[s];
         let c = f16x4(sanitize_layer_rgba(c));
-        *d = f16x4(sanitize_layer_rgba(mode.blend_premul_f32(c, *d)));
+        let out = if self.scene.sw_fx.enabled {
+            crate::software_fx::skia_blend_premul_f32(mode, c, *d)
+        } else {
+            mode.blend_premul_f32(c, *d)
+        };
+        *d = f16x4(sanitize_layer_rgba(out));
     }
 
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
         if x1 <= x0 { return; }
         self.stats.span_px += u64::from(x1 - x0);
-        if self.depth == 0 { return self.surface.span(x0, x1, y, c); }
+        if self.depth == 0 {
+            if self.scene.sw_fx.enabled && (!self.scene.srgb_blend || self.scene.sw_fx.root_additive) {
+                return self.put_span_sw_root(x0, x1, y, c);
+            }
+            return self.surface.span(x0, x1, y, c);
+        }
         let c16 = f16x4(sanitize_layer_rgba(c));
         let top = &mut self.layers[self.depth - 1];
         let (row, x0t) = (((y - self.tile[1]) * TILE_W) as usize, self.tile[0]);
@@ -428,6 +459,10 @@ impl Painter<'_, '_> {
                 return;
             }
             _ => {}
+        }
+        if let Some(mode) = self.scene.instance_blend_at(n) {
+            self.draw_with_blend(raw, kind, r, mode);
+            return;
         }
         let sid = raw.spatial_id();
         if sid != 0 {

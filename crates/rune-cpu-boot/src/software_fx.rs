@@ -6,11 +6,27 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod blend;
+pub(crate) mod filters;
+pub(crate) mod path;
+mod transform;
+
+use rune_core::BlendMode;
 use rune_paint::{
-    ColorFilter, Instance, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LayerDropShadowDraw,
-    LayerMaskDraw, LayerTransform, MAX_SPATIAL_NODES, PERSPECTIVE_W_EPS, PaintShader,
-    RenderEffectChain, ShaderImage, SpatialNode, TileMode, blur_premul_f32, invert_affine_2x3,
-    invert_homography_3x3, layer_blur_sigma,
+    ColorFilter, ColorFilterStep, ElementShaderDraw, Instance, LAYER_DROP_SHADOW_PARAM,
+    LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM,
+    LayerDropShadowDraw, LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw,
+    LayerTransform, PaintShader, RenderEffectChain, ShaderImage, TileMode,
+    blur_premul_f32, layer_blur_sigma,
+};
+
+pub use blend::{skia_blend_bgra_u8, skia_blend_premul_f32, skia_preserves_transparent_source};
+pub use filters::{
+    CpuShaderEval, CpuShaderSite, InstanceBlendDraw, LayerClipMaskDraw, LayerPaintShaderDraw,
+};
+pub use path::{PathFillRule, PathVerb, rasterize_hairline_mask, rasterize_path_mask};
+pub(crate) use transform::{
+    InverseTransform, hash_spatial_nodes, shift_spatial_nodes_clips, spatial_node_at,
 };
 
 use crate::Scene;
@@ -33,13 +49,57 @@ pub use rune_paint::LayerRenderEffectDraw;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SoftwareFx<'a> {
     pub(crate) enabled: bool,
+    /// True only while prerendering the root of an offscreen `Blend::PlusLighter` layer.
+    pub(crate) root_additive: bool,
     pub(crate) masks: &'a [LayerMaskDraw],
     pub(crate) drop_shadows: &'a [LayerDropShadowDraw],
+    pub(crate) motion_blurs: &'a [LayerMotionBlurDraw],
+    pub(crate) scroll_fade_blurs: &'a [LayerScrollFadeBlurDraw],
+    pub(crate) shaders: &'a [ElementShaderDraw],
+    pub(crate) shader_eval: Option<&'a CpuShaderEval<'a>>,
+    pub(crate) paint_shaders: &'a [LayerPaintShaderDraw<'a>],
+    pub(crate) clip_masks: &'a [LayerClipMaskDraw<'a>],
     pub(crate) color_filters: &'a [LayerColorFilterDraw],
     pub(crate) render_effects: &'a [LayerRenderEffectDraw],
+    pub(crate) instance_blends: &'a [InstanceBlendDraw],
+}
+
+#[inline]
+fn mix_hash(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0100_0000_01b3);
+}
+
+fn hash_color_filter(h: &mut u64, filter: &ColorFilter, steps: &mut Vec<ColorFilterStep>) {
+    steps.clear();
+    filter.flatten_into(steps);
+    mix_hash(h, steps.len() as u64);
+    for st in steps.iter() {
+        match st {
+            ColorFilterStep::Matrix(m) => {
+                mix_hash(h, 1);
+                for v in m.as_slice() {
+                    mix_hash(h, u64::from(v.to_bits()));
+                }
+            }
+            ColorFilterStep::Blend { color, mode } => {
+                mix_hash(h, 2 | (u64::from(mode.as_u8()) << 8));
+                for v in color {
+                    mix_hash(h, u64::from(v.to_bits()));
+                }
+            }
+        }
+    }
 }
 
 impl<'a> SoftwareFx<'a> {
+    /// Returns a copy suitable for a nested `Scene::part_at` (never inherits `root_additive`).
+    #[inline]
+    pub(crate) fn for_child_part(mut self) -> Self {
+        self.root_additive = false;
+        self
+    }
+
     #[inline]
     pub(crate) fn mask_at(self, root_idx: u32) -> Option<&'a LayerMaskDraw> {
         self.masks.iter().find(|m| m.layer_instance == root_idx)
@@ -48,6 +108,31 @@ impl<'a> SoftwareFx<'a> {
     #[inline]
     pub(crate) fn drop_shadow_at(self, root_idx: u32) -> Option<&'a LayerDropShadowDraw> {
         self.drop_shadows.iter().find(|d| d.layer_instance == root_idx)
+    }
+
+    #[inline]
+    pub(crate) fn motion_blur_at(self, root_idx: u32) -> Option<&'a LayerMotionBlurDraw> {
+        self.motion_blurs.iter().find(|m| m.layer_instance == root_idx)
+    }
+
+    #[inline]
+    pub(crate) fn scroll_fade_blur_at(self, root_idx: u32) -> Option<&'a LayerScrollFadeBlurDraw> {
+        self.scroll_fade_blurs.iter().find(|s| s.layer_instance == root_idx)
+    }
+
+    #[inline]
+    pub(crate) fn shader_at(self, root_idx: u32) -> Option<&'a ElementShaderDraw> {
+        self.shaders.iter().find(|s| s.layer_instance == root_idx)
+    }
+
+    #[inline]
+    pub(crate) fn paint_shader_at(self, root_idx: u32) -> Option<&'a LayerPaintShaderDraw<'a>> {
+        self.paint_shaders.iter().find(|s| s.layer_instance == root_idx)
+    }
+
+    #[inline]
+    pub(crate) fn clip_mask_at(self, root_idx: u32) -> Option<&'a LayerClipMaskDraw<'a>> {
+        self.clip_masks.iter().find(|c| c.layer_instance == root_idx)
     }
 
     #[inline]
@@ -65,55 +150,80 @@ impl<'a> SoftwareFx<'a> {
             .find(|e| e.layer_instance == root_idx)
     }
 
+    #[inline]
+    pub(crate) fn instance_blend_at(self, root_idx: u32) -> Option<BlendMode> {
+        if !self.enabled || self.instance_blends.is_empty() {
+            return None;
+        }
+        let mode = self
+            .instance_blends
+            .binary_search_by_key(&root_idx, |b| b.instance)
+            .ok()
+            .map(|i| self.instance_blends[i].mode)
+            .or_else(|| self.instance_blends.iter().find(|b| b.instance == root_idx).map(|b| b.mode))?;
+        (!mode.is_normal()).then_some(mode)
+    }
+
     pub(crate) fn state_hash(self) -> u64 {
         if !self.enabled {
             return 0;
         }
         let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ 1;
-        let mix = |h: &mut u64, v: u64| {
-            *h ^= v;
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        };
-        mix(&mut h, self.masks.len() as u64);
+        mix_hash(&mut h, u64::from(self.root_additive));
+        mix_hash(&mut h, self.masks.len() as u64);
         for m in self.masks {
-            mix(&mut h, u64::from(m.layer_instance));
-            mix(&mut h, m.state_hash);
+            mix_hash(&mut h, u64::from(m.layer_instance));
+            mix_hash(&mut h, m.state_hash);
         }
-        mix(&mut h, self.drop_shadows.len() as u64);
+        mix_hash(&mut h, self.drop_shadows.len() as u64);
         for d in self.drop_shadows {
-            mix(&mut h, u64::from(d.layer_instance));
-            mix(&mut h, d.state_hash);
+            mix_hash(&mut h, u64::from(d.layer_instance));
+            mix_hash(&mut h, d.state_hash);
         }
-        mix(&mut h, self.color_filters.len() as u64);
+        mix_hash(&mut h, self.motion_blurs.len() as u64);
+        for m in self.motion_blurs {
+            mix_hash(&mut h, u64::from(m.layer_instance));
+            mix_hash(&mut h, m.state_hash);
+        }
+        mix_hash(&mut h, self.scroll_fade_blurs.len() as u64);
+        for s in self.scroll_fade_blurs {
+            mix_hash(&mut h, u64::from(s.layer_instance));
+            mix_hash(&mut h, s.state_hash);
+        }
+        mix_hash(&mut h, self.shaders.len() as u64);
+        for s in self.shaders {
+            mix_hash(&mut h, u64::from(s.layer_instance));
+            mix_hash(&mut h, s.state_hash);
+        }
+        mix_hash(&mut h, self.shader_eval.map_or(0, |f| std::ptr::from_ref(f).addr() as u64));
+        mix_hash(&mut h, self.paint_shaders.len() as u64);
+        for p in self.paint_shaders {
+            mix_hash(&mut h, u64::from(p.layer_instance) | (u64::from(p.blend.as_u8()) << 32));
+            mix_hash(&mut h, p.state_hash);
+        }
+        mix_hash(&mut h, self.clip_masks.len() as u64);
+        for c in self.clip_masks {
+            mix_hash(&mut h, u64::from(c.layer_instance) | (u64::from(c.inverse) << 32));
+            mix_hash(&mut h, (c.origin[0] as u32 as u64) | ((c.origin[1] as u32 as u64) << 32));
+            mix_hash(&mut h, u64::from(c.width) | (u64::from(c.height) << 32));
+            mix_hash(&mut h, c.state_hash);
+        }
+        mix_hash(&mut h, self.instance_blends.len() as u64);
+        for b in self.instance_blends {
+            mix_hash(&mut h, u64::from(b.instance) | (u64::from(b.mode.as_u8()) << 32));
+        }
         let mut steps = Vec::new();
+        mix_hash(&mut h, self.color_filters.len() as u64);
         for f in self.color_filters {
-            mix(&mut h, u64::from(f.layer_instance));
-            steps.clear();
-            f.filter.flatten_into(&mut steps);
-            mix(&mut h, steps.len() as u64);
-            for st in &steps {
-                match st {
-                    rune_paint::ColorFilterStep::Matrix(m) => {
-                        mix(&mut h, 1);
-                        for v in m.as_slice() {
-                            mix(&mut h, u64::from(v.to_bits()));
-                        }
-                    }
-                    rune_paint::ColorFilterStep::Blend { color, mode } => {
-                        mix(&mut h, 2 | (u64::from(mode.as_u8()) << 8));
-                        for v in color {
-                            mix(&mut h, u64::from(v.to_bits()));
-                        }
-                    }
-                }
-            }
+            mix_hash(&mut h, u64::from(f.layer_instance));
+            hash_color_filter(&mut h, &f.filter, &mut steps);
         }
-        mix(&mut h, self.render_effects.len() as u64);
+        mix_hash(&mut h, self.render_effects.len() as u64);
         for e in self.render_effects {
-            mix(&mut h, u64::from(e.layer_instance));
-            mix(&mut h, e.state_hash);
+            mix_hash(&mut h, u64::from(e.layer_instance));
+            mix_hash(&mut h, e.state_hash);
             for v in e.box_rect {
-                mix(&mut h, u64::from(v.to_bits()));
+                mix_hash(&mut h, u64::from(v.to_bits()));
             }
         }
         if h == 0 { 1 } else { h }
@@ -121,12 +231,24 @@ impl<'a> SoftwareFx<'a> {
 }
 
 impl<'a> Scene<'a> {
-    /// Enables full-fidelity CPU rendering for non-90° rotated, 2×3 affine, and 3×3 perspective
-    /// layers, `LayerBlur`, `LayerMask` (with [`Self::layer_masks`]), `LayerDropShadow` (with
-    /// [`Self::layer_drop_shadows`]), [`Self::layer_color_filters`], and
-    /// [`Self::layer_render_effects`].
+    /// Enables full-fidelity CPU rendering for GPU-less environments:
+    /// - linear-light `Bgra8UnormSrgb` blending (`srgb_blend(false)`),
+    /// - Skia-exact translucent `Multiply`/`Darken`/`Lighten` and single-draw
+    ///   [`Self::instance_blend_modes`],
+    /// - non-90° rotated, 2×3 affine, and 3×3 perspective layers (including cached, `PlusLighter`,
+    ///   `LayerFilter::{Nearest, Sharp}`, and `layer_mips` trilinear sampling),
+    /// - nested `BackdropBlur` inside isolated or flat layers,
+    /// - `LayerBlur`, `LayerMask` ([`Self::layer_masks`]), `LayerDropShadow`
+    ///   ([`Self::layer_drop_shadows`]), `LayerMotionBlur` ([`Self::layer_motion_blurs`]),
+    ///   `ScrollFadeBlur` ([`Self::layer_scroll_fade_blurs`]),
+    /// - [`Self::layer_color_filters`], [`Self::layer_render_effects`],
+    ///   [`Self::layer_paint_shaders`], [`Self::layer_clip_masks`], and custom `ElementShader`
+    ///   layers via [`Self::cpu_shader_eval`],
+    /// - `FontSmoothing::Slug` / `OUTLINE_MODE_SLUG` outline glyphs via analytic outline coverage
+    ///   when an outline store is present.
     ///
-    /// Defaults to `false` so CPU-first desktop startup keeps escalating those layers to the GPU.
+    /// Defaults to `false` so CPU-first desktop startup keeps escalating those frames to the GPU
+    /// via [`crate::NeedsGpu`].
     pub fn software_effects(mut self, on: bool) -> Self {
         self.sw_fx.enabled = on;
         self
@@ -144,6 +266,48 @@ impl<'a> Scene<'a> {
         self
     }
 
+    /// Supplies shutter motion-blur side-table records for [`Self::software_effects`].
+    pub fn layer_motion_blurs(mut self, blurs: &'a [LayerMotionBlurDraw]) -> Self {
+        self.sw_fx.motion_blurs = blurs;
+        self
+    }
+
+    /// Supplies progressive scroll-fade edge-blur side-table records for [`Self::software_effects`].
+    pub fn layer_scroll_fade_blurs(mut self, blurs: &'a [LayerScrollFadeBlurDraw]) -> Self {
+        self.sw_fx.scroll_fade_blurs = blurs;
+        self
+    }
+
+    /// Supplies resolved `El::shader` descriptors passed to [`Self::cpu_shader_eval`].
+    pub fn layer_shaders(mut self, shaders: &'a [ElementShaderDraw]) -> Self {
+        self.sw_fx.shaders = shaders;
+        self
+    }
+
+    /// Supplies a thread-safe CPU evaluator for `El::shader` / runtime-shader layers
+    /// (`LAYER_SHADER_PARAM`) under [`Self::software_effects`].
+    ///
+    /// Without an evaluator (or a matching [`Self::layer_paint_shaders`] entry), `ElementShader`
+    /// layers continue returning [`crate::NeedsGpu::ElementShader`] so `rune-cpu-boot` stays free
+    /// of a WGSL/SkSL/AGSL compiler dependency.
+    pub fn cpu_shader_eval(mut self, eval: &'a CpuShaderEval<'a>) -> Self {
+        self.sw_fx.shader_eval = Some(eval);
+        self
+    }
+
+    /// Supplies per-layer [`PaintShader`] passes for [`Self::software_effects`].
+    pub fn layer_paint_shaders(mut self, shaders: &'a [LayerPaintShaderDraw<'a>]) -> Self {
+        self.sw_fx.paint_shaders = shaders;
+        self
+    }
+
+    /// Supplies per-layer alpha coverage clip masks (including inverse clip paths) for
+    /// [`Self::software_effects`].
+    pub fn layer_clip_masks(mut self, masks: &'a [LayerClipMaskDraw<'a>]) -> Self {
+        self.sw_fx.clip_masks = masks;
+        self
+    }
+
     /// Supplies per-layer [`ColorFilter`] records for [`Self::software_effects`].
     pub fn layer_color_filters(mut self, filters: &'a [LayerColorFilterDraw]) -> Self {
         self.sw_fx.color_filters = filters;
@@ -156,56 +320,93 @@ impl<'a> Scene<'a> {
         self
     }
 
+    /// Supplies per-instance [`BlendMode`] overrides for single draws under
+    /// [`Self::software_effects`].
+    pub fn instance_blend_modes(mut self, blends: &'a [InstanceBlendDraw]) -> Self {
+        self.sw_fx.instance_blends = blends;
+        self
+    }
+
+    /// Whether the target encodes `Bgra8UnormSrgb` with linear-light blending.
+    #[inline]
+    pub(crate) fn linear_target(&self) -> bool {
+        !self.srgb_blend && self.sw_fx.enabled
+    }
+
+    /// Whether `mode` leaves destination pixels untouched for `[0, 0, 0, 0]` in this scene.
+    #[inline]
+    pub(crate) fn preserves_zero_src(&self, mode: BlendMode) -> bool {
+        if self.sw_fx.enabled {
+            skia_preserves_transparent_source(mode)
+        } else {
+            mode.preserves_transparent_source()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn instance_blend_at(&self, local_idx: u32) -> Option<BlendMode> {
+        if !self.sw_fx.enabled || self.sw_fx.instance_blends.is_empty() {
+            return None;
+        }
+        let root_idx = self.root_index_offset.checked_add(local_idx)?;
+        self.sw_fx.instance_blend_at(root_idx)
+    }
+
+    #[inline]
+    fn root_idx_of(&self, local_idx: usize) -> Option<u32> {
+        self.root_index_offset.checked_add(u32::try_from(local_idx).ok()?)
+    }
+
     #[inline]
     pub(crate) fn can_sw_layer_transform(&self, i: &Instance) -> bool {
-        if !self.sw_fx.enabled
-            || i.params[3] == 1.0
-            || i.layer_blend() == rune_core::Blend::PlusLighter
-            || i.layer_mips()
-        {
+        self.sw_fx.enabled && i.layer_transform().is_some_and(LayerTransform::is_finite)
+    }
+
+    #[inline]
+    pub(crate) fn can_sw_layer_blur(&self, _i: &Instance) -> bool {
+        self.sw_fx.enabled
+    }
+
+    #[inline]
+    pub(crate) fn can_sw_layer_mask(&self, local_idx: usize) -> bool {
+        self.sw_fx.enabled
+            && self.root_idx_of(local_idx).and_then(|r| self.sw_fx.mask_at(r)).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn can_sw_layer_drop_shadow(&self, local_idx: usize) -> bool {
+        self.sw_fx.enabled
+            && self.root_idx_of(local_idx).and_then(|r| self.sw_fx.drop_shadow_at(r)).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn can_sw_layer_motion_blur(&self, local_idx: usize) -> bool {
+        self.sw_fx.enabled
+            && self.root_idx_of(local_idx).and_then(|r| self.sw_fx.motion_blur_at(r)).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn can_sw_layer_scroll_fade_blur(&self, local_idx: usize) -> bool {
+        self.sw_fx.enabled
+            && self
+                .root_idx_of(local_idx)
+                .and_then(|r| self.sw_fx.scroll_fade_blur_at(r))
+                .is_some()
+    }
+
+    #[inline]
+    pub(crate) fn can_sw_layer_shader(&self, local_idx: usize) -> bool {
+        if !self.sw_fx.enabled {
             return false;
         }
-        i.layer_transform().is_some_and(LayerTransform::is_finite)
+        self.sw_fx.shader_eval.is_some()
+            || self.root_idx_of(local_idx).and_then(|r| self.sw_fx.paint_shader_at(r)).is_some()
     }
 
     #[inline]
-    pub(crate) fn can_sw_layer_blur(&self, i: &Instance) -> bool {
+    pub(crate) fn can_sw_layer_render_effect(&self, local_idx: usize) -> bool {
         self.sw_fx.enabled
-            && i.params[3] != 1.0
-            && i.layer_blend() != rune_core::Blend::PlusLighter
-    }
-
-    #[inline]
-    pub(crate) fn can_sw_layer_mask(&self, local_idx: usize, i: &Instance) -> bool {
-        self.sw_fx.enabled
-            && i.layer_blend() != rune_core::Blend::PlusLighter
-            && self
-                .root_index_offset
-                .checked_add(local_idx as u32)
-                .and_then(|r| self.sw_fx.mask_at(r))
-                .is_some()
-    }
-
-    #[inline]
-    pub(crate) fn can_sw_layer_drop_shadow(&self, local_idx: usize, i: &Instance) -> bool {
-        self.sw_fx.enabled
-            && i.layer_blend() != rune_core::Blend::PlusLighter
-            && self
-                .root_index_offset
-                .checked_add(local_idx as u32)
-                .and_then(|r| self.sw_fx.drop_shadow_at(r))
-                .is_some()
-    }
-
-    #[inline]
-    pub(crate) fn can_sw_layer_render_effect(&self, local_idx: usize, i: &Instance) -> bool {
-        self.sw_fx.enabled
-            && i.layer_blend() != rune_core::Blend::PlusLighter
-            && self
-                .root_index_offset
-                .checked_add(local_idx as u32)
-                .and_then(|r| self.sw_fx.render_effect_at(r))
-                .is_some()
+            && self.root_idx_of(local_idx).and_then(|r| self.sw_fx.render_effect_at(r)).is_some()
     }
 }
 
@@ -229,6 +430,19 @@ pub(crate) fn layer_fx_pad(
         pad = [p, p, p, p];
         active = true;
     }
+    if i.params[3] == LAYER_MOTION_BLUR_PARAM
+        && let Some(mb) = fx.motion_blur_at(root_idx)
+    {
+        let (rx, ry) = (mb.reach_px[0].max(0.0).ceil(), mb.reach_px[1].max(0.0).ceil());
+        pad[0] += rx;
+        pad[1] += ry;
+        pad[2] += rx;
+        pad[3] += ry;
+        active = true;
+    }
+    if i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM && fx.scroll_fade_blur_at(root_idx).is_some() {
+        active = true;
+    }
     if i.params[3] == LAYER_DROP_SHADOW_PARAM
         && let Some(ds) = fx.drop_shadow_at(root_idx)
     {
@@ -249,62 +463,24 @@ pub(crate) fn layer_fx_pad(
     if i.params[3] == LAYER_MASK_PARAM && fx.mask_at(root_idx).is_some() {
         active = true;
     }
+    if i.params[3] == LAYER_SHADER_PARAM && fx.shader_eval.is_some() {
+        active = true;
+    }
+    if fx.paint_shader_at(root_idx).is_some() || fx.clip_mask_at(root_idx).is_some() {
+        active = true;
+    }
     active.then_some(pad)
 }
 
-/// Pre-inverted [`LayerTransform`] for fast per-pixel inverse mapping in `raster::turn`.
-#[derive(Clone, Copy)]
-pub(crate) enum InverseTransform {
-    Rotate { cos: f32, sin: f32, pivot: [f32; 2] },
-    Affine([f32; 6]),
-    Perspective([f64; 9]),
-}
-
-impl InverseTransform {
-    pub(crate) fn from_layer(xf: LayerTransform) -> Option<Self> {
-        match xf {
-            LayerTransform::Rotate { angle, pivot } => {
-                if !angle.is_finite() || !pivot[0].is_finite() || !pivot[1].is_finite() {
-                    return None;
-                }
-                let (sin, cos) = angle.sin_cos();
-                Some(Self::Rotate { cos, sin, pivot })
-            }
-            LayerTransform::Affine(m) => invert_affine_2x3(m).map(Self::Affine),
-            LayerTransform::Perspective(h) => invert_homography_3x3(h).map(Self::Perspective),
-        }
+fn bgra_to_rgba_f32(px: &[u8], count: usize, linear: bool) -> Vec<[f32; 4]> {
+    if linear {
+        return px[..count * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&p| blend::decode_bgra_linear(p))
+            .collect();
     }
-
-    #[inline]
-    pub(crate) fn map(self, [qx, qy]: [f32; 2]) -> Option<[f32; 2]> {
-        match self {
-            Self::Rotate { cos, sin, pivot } => {
-                let dx = qx - pivot[0];
-                let dy = qy - pivot[1];
-                let x = pivot[0] + cos * dx + sin * dy;
-                let y = pivot[1] + cos * dy - sin * dx;
-                (x.is_finite() && y.is_finite()).then_some([x, y])
-            }
-            Self::Affine([a, b, c, d, tx, ty]) => {
-                let x = a * qx + b * qy + tx;
-                let y = c * qx + d * qy + ty;
-                (x.is_finite() && y.is_finite()).then_some([x, y])
-            }
-            Self::Perspective(inv) => {
-                let (x, y) = (f64::from(qx), f64::from(qy));
-                let inv_w = inv[6] * x + inv[7] * y + inv[8];
-                if !inv_w.is_finite() || inv_w <= PERSPECTIVE_W_EPS {
-                    return None;
-                }
-                let ux = ((inv[0] * x + inv[1] * y + inv[2]) / inv_w) as f32;
-                let uy = ((inv[3] * x + inv[4] * y + inv[5]) / inv_w) as f32;
-                (ux.is_finite() && uy.is_finite()).then_some([ux, uy])
-            }
-        }
-    }
-}
-
-fn bgra_to_rgba_f32(px: &[u8], count: usize) -> Vec<[f32; 4]> {
     let inv = 1.0 / 255.0;
     px[..count * 4]
         .as_chunks::<4>()
@@ -314,7 +490,13 @@ fn bgra_to_rgba_f32(px: &[u8], count: usize) -> Vec<[f32; 4]> {
         .collect()
 }
 
-fn write_rgba_f32_to_bgra(src: &[[f32; 4]], dst: &mut [u8]) {
+fn write_rgba_f32_to_bgra(src: &[[f32; 4]], dst: &mut [u8], linear: bool) {
+    if linear {
+        for (d, &c) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+            *d = blend::encode_bgra_linear(c);
+        }
+        return;
+    }
     let q = |v: f32| {
         let c = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         (c * 255.0).round() as u8
@@ -337,9 +519,9 @@ pub fn blur_bgra_premul(
     if width == 0 || height == 0 || px.len() < count.saturating_mul(4) {
         return;
     }
-    let src = bgra_to_rgba_f32(px, count);
+    let src = bgra_to_rgba_f32(px, count, false);
     let out = blur_premul_f32(&src, [width, height], sigma_x, sigma_y, tile);
-    write_rgba_f32_to_bgra(&out, &mut px[..count * 4]);
+    write_rgba_f32_to_bgra(&out, &mut px[..count * 4], false);
 }
 
 /// Applies a [`ColorFilter`] in place on a premultiplied sRGB `BGRA8` buffer.
@@ -359,9 +541,9 @@ pub fn apply_render_effect_bgra(
     if width == 0 || height == 0 || px.len() < count.saturating_mul(4) {
         return;
     }
-    let mut buf = bgra_to_rgba_f32(px, count);
+    let mut buf = bgra_to_rgba_f32(px, count, false);
     chain.apply_premul_f32(&mut buf, width, height, true);
-    write_rgba_f32_to_bgra(&buf, &mut px[..count * 4]);
+    write_rgba_f32_to_bgra(&buf, &mut px[..count * 4], false);
 }
 
 /// Rasterizes a [`PaintShader`] into a tightly packed premultiplied sRGB `BGRA8` buffer.
@@ -386,37 +568,14 @@ pub fn rasterize_paint_shader_bgra(
     }
 }
 
-fn sample_alpha_decal(buf: &[[f32; 4]], w: u32, h: u32, x: f32, y: f32) -> f32 {
-    let lx = x - 0.5;
-    let ly = y - 0.5;
-    let bx = lx.floor();
-    let by = ly.floor();
-    let (fx, fy) = (lx - bx, ly - by);
-    let (x0, y0) = (bx as i32, by as i32);
-    let at = |ix: i32, iy: i32| -> f32 {
-        if ix < 0 || iy < 0 || ix >= w as i32 || iy >= h as i32 {
-            0.0
-        } else {
-            buf[iy as usize * w as usize + ix as usize][3]
-        }
-    };
-    let top = at(x0, y0) * (1.0 - fx) + at(x0.saturating_add(1), y0) * fx;
-    let bot = at(x0, y0.saturating_add(1)) * (1.0 - fx) + at(x0.saturating_add(1), y0.saturating_add(1)) * fx;
-    (top * (1.0 - fy) + bot * fy).clamp(0.0, 1.0)
-}
-
-fn apply_drop_shadows_bgra(px: &mut [u8], w: u32, h: u32, ds: &LayerDropShadowDraw) {
-    let Some(count) = (w as usize).checked_mul(h as usize) else { return };
-    if w == 0 || h == 0 || px.len() < count.saturating_mul(4) {
-        return;
-    }
-    let src = bgra_to_rgba_f32(px, count);
+fn apply_drop_shadows_f32(buf: &mut Vec<[f32; 4]>, w: u32, h: u32, ds: &LayerDropShadowDraw) {
+    let count = w as usize * h as usize;
     let mut acc = vec![[0.0f32; 4]; count];
     for entry in ds.entries() {
         let blurred = if entry.sigma_px > 1e-4 {
-            blur_premul_f32(&src, [w, h], entry.sigma_px, entry.sigma_px, TileMode::Decal)
+            blur_premul_f32(buf, [w, h], entry.sigma_px, entry.sigma_px, TileMode::Decal)
         } else {
-            src.clone()
+            buf.clone()
         };
         let col = entry.color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         for y in 0..h {
@@ -424,7 +583,7 @@ fn apply_drop_shadows_bgra(px: &mut [u8], w: u32, h: u32, ds: &LayerDropShadowDr
             let row = y as usize * w as usize;
             for x in 0..w {
                 let sx = x as f32 + 0.5 - entry.offset_px[0];
-                let a = sample_alpha_decal(&blurred, w, h, sx, sy);
+                let a = filters::sample_rgba_decal(&blurred, w, h, [sx, sy])[3].clamp(0.0, 1.0);
                 if a <= 0.0 {
                     continue;
                 }
@@ -435,112 +594,112 @@ fn apply_drop_shadows_bgra(px: &mut [u8], w: u32, h: u32, ds: &LayerDropShadowDr
             }
         }
     }
-    for (d, s) in acc.iter_mut().zip(src.iter()) {
+    for (d, s) in acc.iter_mut().zip(buf.iter()) {
         let inv = 1.0 - s[3].clamp(0.0, 1.0);
         *d = std::array::from_fn(|k| (s[k] + d[k] * inv).clamp(0.0, 1.0));
     }
-    write_rgba_f32_to_bgra(&acc, &mut px[..count * 4]);
+    *buf = acc;
 }
 
 /// Applies all active software layer effects to a prerendered upright `BGRA8` layer buffer.
 pub(crate) fn apply_layer_fx(scene: &Scene<'_>, begin_idx: u32, target: [i32; 4], px: &mut [u8]) {
     let w = (target[2] - target[0]).max(0) as u32;
     let h = (target[3] - target[1]).max(0) as u32;
-    if w == 0 || h == 0 {
+    let Some(count) = (w as usize).checked_mul(h as usize) else { return };
+    if count == 0 || px.len() < count.saturating_mul(4) {
         return;
     }
     let begin = &scene.instances[begin_idx as usize];
     let root_idx = scene.root_index_offset.saturating_add(begin_idx);
+    let origin = [scene.origin[0] + target[0] as f32, scene.origin[1] + target[1] as f32];
+    let linear = scene.linear_target();
+
+    if begin.params[3] == LAYER_SHADER_PARAM
+        && let Some(eval) = scene.sw_fx.shader_eval
+    {
+        let src = px[..count * 4].to_vec();
+        let site = CpuShaderSite {
+            layer_instance: root_idx,
+            draw: scene.sw_fx.shader_at(root_idx),
+            origin,
+            width: w,
+            height: h,
+            srgb_blend: !linear,
+            src_bgra: &src,
+        };
+        eval(&site, &mut px[..count * 4]);
+    }
+
     let sigma = layer_blur_sigma(begin.params[2]);
+    let ps = scene.sw_fx.paint_shader_at(root_idx);
+    let mb = (begin.params[3] == LAYER_MOTION_BLUR_PARAM)
+        .then(|| scene.sw_fx.motion_blur_at(root_idx))
+        .flatten();
+    let sfb = (begin.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
+        .then(|| scene.sw_fx.scroll_fade_blur_at(root_idx))
+        .flatten();
+    let ds = (begin.params[3] == LAYER_DROP_SHADOW_PARAM)
+        .then(|| scene.sw_fx.drop_shadow_at(root_idx))
+        .flatten();
+    let chain = scene.sw_fx.render_effect_at(root_idx);
+    let cf = scene.sw_fx.color_filter_at(root_idx).filter(|f| !f.is_identity());
+    let mask = (begin.params[3] == LAYER_MASK_PARAM)
+        .then(|| scene.sw_fx.mask_at(root_idx))
+        .flatten();
+    let clip_mask = scene.sw_fx.clip_mask_at(root_idx);
+
+    if sigma <= 0.0
+        && ps.is_none()
+        && mb.is_none()
+        && sfb.is_none()
+        && ds.is_none()
+        && chain.is_none()
+        && cf.is_none()
+        && mask.is_none()
+        && clip_mask.is_none()
+    {
+        return;
+    }
+
+    let mut buf = bgra_to_rgba_f32(px, count, linear);
+    if let Some(ps) = ps {
+        filters::apply_paint_shader_f32(&mut buf, w, h, origin, !linear, ps);
+    }
     if sigma > 0.0 {
-        blur_bgra_premul(px, w, h, sigma, sigma, TileMode::Decal);
+        buf = blur_premul_f32(&buf, [w, h], sigma, sigma, TileMode::Decal);
     }
-    if begin.params[3] == LAYER_DROP_SHADOW_PARAM
-        && let Some(ds) = scene.sw_fx.drop_shadow_at(root_idx)
-    {
-        apply_drop_shadows_bgra(px, w, h, ds);
+    if let Some(mb) = mb {
+        filters::apply_motion_blur_f32(&mut buf, w, h, origin, mb);
     }
-    if let Some(draw) = scene.sw_fx.render_effect_at(root_idx) {
-        let ox = scene.origin[0] + target[0] as f32;
-        let oy = scene.origin[1] + target[1] as f32;
-        let chain = draw.effect_for_target([ox, oy]);
-        apply_render_effect_bgra(px, w, h, &chain);
+    if let Some(sfb) = sfb {
+        filters::apply_scroll_fade_blur_f32(&mut buf, w, h, origin, sfb);
     }
-    if let Some(cf) = scene.sw_fx.color_filter_at(root_idx) {
-        cf.apply_bgra_premul_u8(px);
+    if let Some(ds) = ds {
+        apply_drop_shadows_f32(&mut buf, w, h, ds);
     }
-    if begin.params[3] == LAYER_MASK_PARAM
-        && let Some(mask) = scene.sw_fx.mask_at(root_idx)
-    {
-        let ox = scene.origin[0] + target[0] as f32;
-        let oy = scene.origin[1] + target[1] as f32;
+    if let Some(draw) = chain {
+        let shifted = draw.effect_for_target(origin);
+        shifted.apply_premul_f32(&mut buf, w, h, !linear);
+    }
+    if let Some(cf) = cf {
+        for p in &mut buf {
+            *p = cf.apply_premul(*p, !linear);
+        }
+    }
+    if let Some(mask) = mask {
         for y in 0..h {
-            let py = oy + y as f32 + 0.5;
-            let row = y as usize * w as usize * 4;
+            let py = origin[1] + y as f32 + 0.5;
+            let row = y as usize * w as usize;
             for x in 0..w {
-                let at = row + x as usize * 4;
-                let a = mask.eval_alpha([ox + x as f32 + 0.5, py]);
-                if a >= 1.0 {
-                    continue;
-                }
-                for ch in &mut px[at..at + 4] {
-                    *ch = (*ch as f32 * a).round() as u8;
+                let a = mask.eval_alpha([origin[0] + x as f32 + 0.5, py]);
+                if a < 1.0 {
+                    buf[row + x as usize] = buf[row + x as usize].map(|v| v * a.max(0.0));
                 }
             }
         }
     }
-}
-
-#[inline]
-pub(crate) fn spatial_node_at(nodes: &[SpatialNode], sid: u16) -> SpatialNode {
-    let idx = usize::from(sid);
-    if idx == 0 || idx >= MAX_SPATIAL_NODES {
-        SpatialNode::IDENTITY
-    } else {
-        nodes.get(idx).copied().unwrap_or(SpatialNode::IDENTITY)
+    if let Some(cm) = clip_mask {
+        filters::apply_clip_mask_f32(&mut buf, w, h, origin, cm);
     }
-}
-
-/// Clones `nodes` (up to [`MAX_SPATIAL_NODES`]) with each finite closed `clip` edge
-/// (`|edge| < 1e6`, matching `Instance::translate`) shifted by `d` for target-local prerenders
-/// (`Scene::part_at`). Slot `0` stays unchanged (`NO_CLIP`).
-pub(crate) fn shift_spatial_nodes_clips(nodes: &[SpatialNode], d: [f32; 2]) -> Vec<SpatialNode> {
-    const OPEN_EDGE: f32 = 1e6;
-    let len = nodes.len().min(MAX_SPATIAL_NODES);
-    let mut out = nodes[..len].to_vec();
-    for node in out.iter_mut().skip(1) {
-        for (k, edge) in node.clip.iter_mut().enumerate() {
-            let delta = d[k & 1];
-            if delta != 0.0 && edge.is_finite() && edge.abs() < OPEN_EDGE {
-                *edge += delta;
-            }
-        }
-    }
-    out
-}
-
-#[inline]
-pub(crate) fn hash_spatial_nodes(nodes: &[SpatialNode]) -> u64 {
-    let len = nodes.len().min(MAX_SPATIAL_NODES);
-    if len <= 1 {
-        return 0;
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (len as u64);
-    let mix = |h: &mut u64, w: u32| {
-        *h ^= u64::from(w);
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    };
-    for node in &nodes[1..len] {
-        mix(&mut h, node.offset[0].to_bits());
-        mix(&mut h, node.offset[1].to_bits());
-        mix(&mut h, node.opacity.to_bits());
-        mix(&mut h, node.meta);
-        for c in node.clip {
-            mix(&mut h, c.to_bits());
-        }
-        for f in node.fade {
-            mix(&mut h, f);
-        }
-    }
-    if h == 0 { 1 } else { h }
+    write_rgba_f32_to_bgra(&buf, &mut px[..count * 4], linear);
 }

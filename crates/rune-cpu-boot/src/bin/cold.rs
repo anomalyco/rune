@@ -124,7 +124,13 @@ pub(super) fn open_layer(state: &mut PlanState<'_>, index: usize, i: &Instance) 
         || !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1])
         || i.layer_transform().is_some_and(rune_paint::LayerTransform::is_singular)
         || parent.is_some_and(|p| state.plans[p].show == Show::Hidden);
-    let cache = is_cache_marker && sid == 0;
+    let sw_fx_pad = if state.sw_fx.enabled && !hidden {
+        crate::software_fx::layer_fx_pad(state.sw_fx, state.root_offset, index as u32, i)
+    } else {
+        None
+    };
+    let sw_bypass_cache = state.sw_fx.enabled && (i.layer_transform().is_some() || !i.layer_filter().is_linear() || i.layer_mips() || sw_fx_pad.is_some());
+    let cache = is_cache_marker && sid == 0 && !sw_bypass_cache;
     let additive = i.layer_blend() == rune_core::Blend::PlusLighter;
     let blend_mode = i.layer_blend_mode();
     let isolated = i.layer_isolated();
@@ -133,20 +139,16 @@ pub(super) fn open_layer(state: &mut PlanState<'_>, index: usize, i: &Instance) 
     let flat = sid == 0 && !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && !isolated && i.fade[3] == 0
         && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
     let raw_turn = if hidden || i.border[1] == 0.0 { None } else { quarter(i) };
-    let sw_ok = state.sw_fx.enabled && !hidden && !cache && !additive;
+    let sw_ok = state.sw_fx.enabled && !hidden && !cache;
     let xform = if sw_ok && raw_turn.is_none() {
         i.layer_transform().filter(|t| !t.is_singular())
     } else {
         None
     };
-    let fx_pad_opt = if sw_ok {
-        crate::software_fx::layer_fx_pad(state.sw_fx, state.root_offset, index as u32, i)
-    } else {
-        None
-    };
+    let fx_pad_opt = if sw_ok { sw_fx_pad } else { None };
     let fx_pad = fx_pad_opt.unwrap_or([0.0; 4]);
     let sp_moved = sp.sp_off[0] != 0.0 || sp.sp_off[1] != 0.0;
-    let sp_unrotated = !hidden && !cache && !additive && raw_turn.is_none() && xform.is_none()
+    let sp_unrotated = !hidden && !cache && (!additive || state.sw_fx.enabled) && raw_turn.is_none() && xform.is_none()
         && (sp_moved || fx_pad_opt.is_some());
     let turn = if sp_unrotated || xform.is_some() {
         Some(([1.0, 0.0], [0.0, 0.0]))

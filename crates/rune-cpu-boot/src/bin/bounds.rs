@@ -81,29 +81,35 @@ impl Barrier {
 /// Marks every `Show::Render` layer whose scope contains a `Kind::Effect` when `scene.cpu_effects`
 /// is enabled. Returns `true` if any layer was marked.
 pub(super) fn mark_cpu_effect_layers(scene: &Scene<'_>, layers: &mut [Layer]) -> bool {
-    if !scene.cpu_effects || layers.is_empty() {
+    let (want_fx, want_blur) = (scene.cpu_effects, scene.sw_fx.enabled);
+    if (!want_fx && !want_blur) || layers.is_empty() {
         return false;
     }
-    if !scene.instances.iter().any(|i| i.kind() == Some(Kind::Effect)) {
+    let has_any = scene.instances.iter().any(|i| match i.kind() {
+        Some(Kind::Effect) => want_fx,
+        Some(Kind::BackdropBlur) => want_blur,
+        _ => false,
+    });
+    if !has_any {
         return false;
     }
-    let mut any = false;
+    let mut any_fx = false;
     for l in layers.iter_mut() {
         if l.show != Show::Render || l.end <= l.begin + 1 {
             continue;
         }
         let start = (l.begin as usize) + 1;
         let end = (l.end as usize).min(scene.instances.len());
-        if start < end
-            && scene.instances[start..end]
-                .iter()
-                .any(|i| i.kind() == Some(Kind::Effect))
-        {
+        if start >= end { continue; }
+        let slice = &scene.instances[start..end];
+        let has_fx = want_fx && slice.iter().any(|i| i.kind() == Some(Kind::Effect));
+        let has_blur = want_blur && slice.iter().any(|i| i.kind() == Some(Kind::BackdropBlur));
+        if has_fx || has_blur {
             l.cpu_effect = true;
-            any = true;
+            any_fx |= has_fx;
         }
     }
-    any
+    any_fx
 }
 
 #[inline]
@@ -340,7 +346,7 @@ pub(super) fn compute_bounds(
                     let idx = lo + off;
                     let kind = i.kind();
                     if kind == Some(Kind::BackdropBlur) {
-                        if r.stack_empty {
+                        if r.stack_empty || (scene.sw_fx.enabled && track_full) {
                             local_blur = true;
                         }
                         *slot = [0; 4];
@@ -372,7 +378,7 @@ pub(super) fn compute_bounds(
         });
         if saw_blur.load(Ordering::Relaxed) {
             for r in runs {
-                if !r.stack_empty {
+                if !r.stack_empty && !(scene.sw_fx.enabled && r.within_val == TOP) {
                     continue;
                 }
                 let (start, end) = (r.start as usize, r.end as usize);
@@ -381,7 +387,8 @@ pub(super) fn compute_bounds(
                         continue;
                     }
                     let at = start + off;
-                    bounds[at] = backdrop::bounds(i, (w, h));
+                    let bb = backdrop::bounds(i, (w, h));
+                    bounds[at] = r.inside.map_or(bb, |o| super::cut(bb, o));
                     if let Some(rec) = backdrop::plan(i, (w, h)) {
                         for t in region_tiles(rec.region, cols, rows) {
                             quiet[t] = true;
@@ -427,8 +434,9 @@ pub(super) fn compute_bounds(
                 let idx = start + off;
                 let kind = i.kind();
                 if kind == Some(Kind::BackdropBlur) {
-                    if r.stack_empty {
-                        *slot = backdrop::bounds(i, (w, h));
+                    if r.stack_empty || (scene.sw_fx.enabled && track_full) {
+                        let bb = backdrop::bounds(i, (w, h));
+                        *slot = r.inside.map_or(bb, |o| super::cut(bb, o));
                         if let Some(rec) = backdrop::plan(i, (w, h)) {
                             for t in region_tiles(rec.region, cols, rows) {
                                 quiet[t] = true;
@@ -497,7 +505,7 @@ fn plan_barriers(
     for (blur_idx, &(at, _)) in blurs.iter().enumerate() {
         barriers.push(Barrier::Blur { at, blur_idx });
     }
-    if !scene.cpu_effects {
+    if !scene.cpu_effects && !scene.sw_fx.enabled {
         return;
     }
     // `layers` is sorted by strictly ascending `begin`, so tracking the furthest `end` of prior
@@ -526,7 +534,7 @@ fn plan_barriers(
         barriers.push(Barrier::EffectLayer { at: l.end, plan: p as u32 });
         added_effect_layers = true;
     }
-    if !saw_effect_slot {
+    if !scene.cpu_effects || !saw_effect_slot {
         if added_effect_layers {
             rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
         }

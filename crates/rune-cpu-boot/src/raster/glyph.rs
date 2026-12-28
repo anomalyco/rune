@@ -121,7 +121,7 @@ impl Painter<'_, '_> {
         let filtered = i.uv[2] > 0.0 || rotated;
         let lcd = i.radii[0] > shader_consts::FLAG_ON_THRESHOLD && !filtered;
         // Subpixel text blends by channel over the window; inside layers it draws grayscale.
-        let by_channel = lcd && self.scene.lcd && self.depth == 0;
+        let by_channel = lcd && self.scene.lcd && self.depth == 0 && !self.scene.sw_fx.root_additive;
         let (sin, cos) = turn.sin_cos();
         let centre = [i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5];
         let span = if i.uv[2] > 0.0 { [i.uv[2], i.uv[3]] } else { [i.rect[2], i.rect[3]] };
@@ -162,8 +162,15 @@ impl Painter<'_, '_> {
                     if sb > sa {
                         let src_off = (i64::from(t0) + i64::from(sa)) as usize;
                         let n = (sb - sa) as usize;
-                        let channel = &self.pow.tables[table].channel;
-                        if self.depth == 0 {
+                        if self.depth == 0 && (self.scene.linear_target() || self.scene.sw_fx.root_additive) {
+                            for (off, &v) in row[src_off..src_off + n].iter().enumerate() {
+                                if v == 0 { continue; }
+                                count += 1;
+                                let cov = self.pow.tables[table].channel[v as usize];
+                                self.put(sa + off as u32, y, fill_row.map(|f| f * cov));
+                            }
+                        } else if self.depth == 0 {
+                            let channel = &self.pow.tables[table].channel;
                             count += blend::over_mask_row(
                                 self.surface.row(sa, y, sb - sa),
                                 &row[src_off..src_off + n],
@@ -171,6 +178,7 @@ impl Painter<'_, '_> {
                                 channel,
                             );
                         } else {
+                            let channel = &self.pow.tables[table].channel;
                             let slot_a = self.slot(sa, y);
                             let top = &mut self.layers[self.depth - 1];
                             count += blend::over_mask_layer_row(
@@ -199,6 +207,7 @@ impl Painter<'_, '_> {
                 if ty < 0 || ty >= rows { continue; }
                 let row = &mask[(ty * side) as usize..((ty + 1) * side) as usize];
                 let step_exact = by_channel
+                    && !self.scene.linear_target()
                     && i.rect[0].fract() == 0.0
                     && i.rect[0].abs() < 4_194_304.0
                     && r[2] < 4_194_304;
@@ -308,12 +317,13 @@ impl Painter<'_, '_> {
                 return 1;
             }
             let f = i.fill.map(|v| v * a);
-            self.surface.blend_lcd(
-                x,
-                y,
-                [f[0] * kc[0], f[1] * kc[1], f[2] * kc[2], f[3] * mean],
-                kc.map(|v| f[3] * v),
-            );
+            let c = [f[0] * kc[0], f[1] * kc[1], f[2] * kc[2], f[3] * mean];
+            let k = kc.map(|v| f[3] * v);
+            if self.scene.linear_target() {
+                crate::software_fx::blend::over_lcd_linear(self.surface.row(x, y, 1), c, k);
+            } else {
+                self.surface.blend_lcd(x, y, c, k);
+            }
         } else {
             self.put(x, y, i.fill.map(|v| v * mean * a));
         }
@@ -331,7 +341,7 @@ impl Painter<'_, '_> {
         let across = if mode == shader_consts::OUTLINE_MODE_SUBPIXEL_MASK { shader_consts::OUTLINE_SUBPIXEL_STRIDE } else { 1.0 };
         let e = i.params[3];
         let bgr = mode == shader_consts::OUTLINE_MODE_BGR;
-        let subpixel = (mode == shader_consts::OUTLINE_MODE_RGB || bgr) && self.scene.lcd && self.depth == 0;
+        let subpixel = (mode == shader_consts::OUTLINE_MODE_RGB || bgr) && self.scene.lcd && self.depth == 0 && !self.scene.sw_fx.root_additive;
         let cover = |local: [f32; 2]| rune_text::outline::coverage(store, rec, hint, local, i.radii[2], radius, hw);
         let segs = self.segments(r, None, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
@@ -352,7 +362,13 @@ impl Painter<'_, '_> {
                     if !(mean >= LCD_MEAN_EPSILON) { continue; }
                     let kc = c3.map(|v| v.powf(e));
                     let f = i.fill.map(|v| v * a);
-                    self.surface.blend_lcd(x, y, [f[0] * kc[0], f[1] * kc[1], f[2] * kc[2], f[3] * mean], kc.map(|v| f[3] * v));
+                    let c = [f[0] * kc[0], f[1] * kc[1], f[2] * kc[2], f[3] * mean];
+                    let k = kc.map(|v| f[3] * v);
+                    if self.scene.linear_target() {
+                        crate::software_fx::blend::over_lcd_linear(self.surface.row(x, y, 1), c, k);
+                    } else {
+                        self.surface.blend_lcd(x, y, c, k);
+                    }
                     continue;
                 }
                 let cov = cover(local);

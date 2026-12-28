@@ -52,6 +52,7 @@ pub(crate) struct PreparedImage<'p> {
     gamut: u8,
     wrap: u32,
     fill_finite: bool,
+    linear: bool,
     tables: &'static ([f32; 256], [f32; 256]),
     direct_1to1: Option<Direct1to1>,
     interior: Option<Solid>,
@@ -202,10 +203,21 @@ impl<'p> PreparedImage<'p> {
             gamut,
             wrap,
             fill_finite: i.fill.iter().all(|v| v.is_finite()),
+            linear: false,
             tables: srgb_tables(),
             direct_1to1,
             interior,
         })
+    }
+
+    /// Switches texel decoding to premultiplied linear light for `Bgra8UnormSrgb` targets.
+    #[inline]
+    pub(crate) fn with_linear(mut self, linear: bool) -> Self {
+        self.linear = linear;
+        if linear {
+            self.direct_1to1 = None;
+        }
+        self
     }
 
     #[inline]
@@ -277,6 +289,14 @@ impl<'p> PreparedImage<'p> {
         let Some(c) = row.get(at..at + 4) else {
             return [0.0; 4];
         };
+        if self.linear {
+            return crate::software_fx::blend::decode_image_texel_linear(
+                [c[0], c[1], c[2], c[3]],
+                self.premultiplied,
+                self.gamut,
+                &self.tables.0,
+            );
+        }
         decode_texel_bytes(
             [c[0], c[1], c[2], c[3]],
             self.premultiplied,

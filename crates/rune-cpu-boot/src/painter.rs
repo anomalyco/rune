@@ -101,7 +101,7 @@ const fn next_generation(current: u64) -> u64 {
 /// Whether two scenes share every switch that alters rasterized pixels (`fade_stops` by bits).
 #[inline]
 pub(super) fn same_render_flags(a: super::Flags, b: super::Flags) -> bool {
-    a.dither == b.dither && a.lcd == b.lcd && a.srgb_blend == b.srgb_blend && a.fade_stops == b.fade_stops && a.spatial_hash == b.spatial_hash
+    a.dither == b.dither && a.lcd == b.lcd && a.srgb_blend == b.srgb_blend && a.fade_stops == b.fade_stops && a.spatial_hash == b.spatial_hash && a.sw_fx_hash == b.sw_fx_hash
 }
 
 /// What a frame painted.

@@ -77,7 +77,11 @@ impl Painter<'_, '_> {
         let begin = &self.scene.instances[l.begin as usize];
         let clip = Clip::of_spatial_layer(self.scene.spatial_nodes, begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = unit_opacity(begin.fill[3]);
-        if opacity <= 0.0 && mode.preserves_transparent_source() { return; }
+        let sw_fx = self.scene.sw_fx.enabled;
+        let linear = self.scene.linear_target();
+        let root_add = self.scene.sw_fx.root_additive;
+        let skip_zero_mode = self.scene.preserves_zero_src(mode);
+        if opacity <= 0.0 && skip_zero_mode { return; }
         let dither_mode = if self.depth == 0 && self.scene.dither { l.dither } else { rune_paint::dither::LayerDither::None };
         let dither_on = dither_mode != rune_paint::dither::LayerDither::None;
         let (origin_x, origin_y) = (l.bounds[0] as f32, l.bounds[1] as f32);
@@ -85,7 +89,7 @@ impl Painter<'_, '_> {
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
             let row_alpha = seg.row_alpha(&clip, py);
-            if row_alpha <= 0.0 && mode.preserves_transparent_source() { continue; }
+            if row_alpha <= 0.0 && skip_zero_mode { continue; }
             let row_opacity = if row_alpha == 1.0 { opacity } else { opacity * row_alpha };
             let (whole, vis) = (seg.whole, &seg.vis);
             // Where the clip is constant across x and there's no hole, the composite is each texel
@@ -98,7 +102,10 @@ impl Painter<'_, '_> {
                 let n = (b - a) as usize;
                 if self.depth == 0 {
                     let src = &self.layers[0].px[at..at + n];
-                    if mode.is_normal() {
+                    if sw_fx && (!mode.is_normal() || linear || root_add) {
+                        let eff = if mode.is_normal() && root_add { rune_core::BlendMode::PlusLighter } else { mode };
+                        crate::software_fx::blend::composite_row_skia(self.surface.row(a, y, b - a), src, row_opacity, eff, linear);
+                    } else if mode.is_normal() {
                         if row_opacity == 1.0 {
                             blend::composite_row(self.surface.row(a, y, b - a), src);
                         } else if row_opacity > 0.0 {
@@ -118,7 +125,7 @@ impl Painter<'_, '_> {
                 } else {
                     rune_core::BlendMode::Normal
                 };
-                let skip_zero = eff_mode.preserves_transparent_source();
+                let skip_zero = if sw_fx { crate::software_fx::skia_preserves_transparent_source(eff_mode) } else { eff_mode.preserves_transparent_source() };
                 for (d, s) in parent.px[at..at + n].iter_mut().zip(&inner[0].px[at..at + n]) {
                     if skip_zero && *s == [0.0; 4] { continue; }
                     let c = sanitize_layer_rgba(if row_opacity == 1.0 { *s } else { s.map(|v| v * row_opacity) });
@@ -126,10 +133,11 @@ impl Painter<'_, '_> {
                     if eff_mode.is_normal() && c[3] == 1.0 && row_opacity == 1.0 { *d = c; continue; }
                     if skip_zero && c == [0.0; 4] { continue; }
                     let c = f16x4(c);
-                    *d = f16x4(sanitize_layer_rgba(eff_mode.blend_premul_f32(c, *d)));
+                    let out = if sw_fx { crate::software_fx::skia_blend_premul_f32(eff_mode, c, *d) } else { eff_mode.blend_premul_f32(c, *d) };
+                    *d = f16x4(sanitize_layer_rgba(out));
                 }
             }
-            let skip_zero_px = mode.preserves_transparent_source();
+            let skip_zero_px = skip_zero_mode;
             for x in vis.iter().flat_map(|(a, b)| a..b).filter(|&x| x < fa || x >= fb) {
                 let s = self.layers[self.depth].px[self.slot(x, y)];
                 if skip_zero_px && s == [0.0; 4] { continue; }
@@ -138,7 +146,7 @@ impl Painter<'_, '_> {
                 let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                 let h = hole_alpha([px, py], l.hole);
                 // Whole and opaque over the window: the texel itself, in 8-bit steps.
-                if !dither_on && mode.is_normal() && self.depth == 0 && s[3] == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
+                if !dither_on && !linear && !root_add && mode.is_normal() && self.depth == 0 && s[3] == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
                     self.surface.row(x, y, 1).copy_from_slice(&blend::opaque(s));
                     continue;
                 }
@@ -198,7 +206,7 @@ impl Painter<'_, '_> {
                     let count = (b - a) as usize;
                     let src_row = &entry.px[row_off + sx0 * 4..row_off + (sx0 + count) * 4];
                     self.stats.span_px += count as u64;
-                    if self.depth == 0 {
+                    if self.depth == 0 && !self.scene.linear_target() && !self.scene.sw_fx.root_additive {
                         let dst_row = self.surface.row(a, y, b - a);
                         if row_opacity == 1.0 && entry.opaque {
                             dst_row.copy_from_slice(src_row);
@@ -253,7 +261,7 @@ impl Painter<'_, '_> {
                     let Some((bgra, all_opaque)) = cache::sample_bilinear(row0, row1, local_x, fy, max_x) else { continue };
                     let ca = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                     if ca <= 0.0 { continue; }
-                    if self.depth == 0 && opacity == 1.0 && ca == 1.0 {
+                    if self.depth == 0 && !self.scene.linear_target() && !self.scene.sw_fx.root_additive && opacity == 1.0 && ca == 1.0 {
                         cache::put_bilinear_opaque_or_over(self.surface.row(x, y, 1), bgra, all_opaque);
                     } else {
                         let k = opacity * ca / 255.0;
@@ -275,9 +283,10 @@ impl Painter<'_, '_> {
         let begin = &self.scene.instances[l.begin as usize];
         let clip = Clip::of_spatial_layer(self.scene.spatial_nodes, begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = unit_opacity(begin.fill[3]);
-        if opacity <= 0.0 { return; }
         let mode = l.blend_mode;
-        let skip_zero = mode.preserves_transparent_source();
+        let skip_zero = self.scene.preserves_zero_src(mode);
+        if opacity <= 0.0 && skip_zero { return; }
+        let linear = self.scene.linear_target();
         let (w, h) = (layer.bounds[2] - layer.bounds[0], layer.bounds[3] - layer.bounds[1]);
         if w <= 0 || h <= 0 { return; }
         for y in r[1]..r[3] {
@@ -291,7 +300,11 @@ impl Painter<'_, '_> {
                 let at = row_off + lx as usize * 4;
                 let p = [layer.px[at], layer.px[at + 1], layer.px[at + 2], layer.px[at + 3]];
                 if skip_zero && u32::from_ne_bytes(p) == 0 { continue; }
-                let color = [p[2] as f32 / 255.0, p[1] as f32 / 255.0, p[0] as f32 / 255.0, p[3] as f32 / 255.0];
+                let color = if linear {
+                    crate::software_fx::blend::decode_bgra_linear(p)
+                } else {
+                    [p[2] as f32 / 255.0, p[1] as f32 / 255.0, p[0] as f32 / 255.0, p[3] as f32 / 255.0]
+                };
                 let pt = [x as f32 + 0.5, py];
                 let a = opacity * clip.alpha(pt) * hole_alpha(pt, l.hole);
                 if a <= 0.0 && skip_zero { continue; }
