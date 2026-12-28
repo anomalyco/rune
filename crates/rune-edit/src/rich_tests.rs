@@ -101,7 +101,10 @@ fn paste_html_without_formatting_keeps_the_plain_whitespace() {
     assert!(e.marks().is_empty(), "default rich field strips pasted colours");
     let mut e = TextEdit::new("").rich();
     e.paste_html("<p>a  <b>b</b></p>", "a  b");
-    assert_eq!((e.text.as_str(), marked(&e, &Mark::Bold)), ("a b", vec!["b"]), "formatted HTML still wins");
+    assert_eq!((e.text.as_str(), marked(&e, &Mark::Bold)), ("a  b", vec!["b"]), "formatted HTML keeps marks and plain spacing");
+    let mut collapsed = TextEdit::new("").rich();
+    collapsed.paste_html("<p>a  <b>b</b></p>", "a b");
+    assert_eq!((collapsed.text.as_str(), marked(&collapsed, &Mark::Bold)), ("a b", vec!["b"]), "collapsed browser plain text stays collapsed");
 }
 
 #[test]

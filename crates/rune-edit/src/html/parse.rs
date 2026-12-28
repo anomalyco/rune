@@ -2,13 +2,15 @@
 
 mod marks;
 mod scratch;
+mod whitespace;
 
 use std::collections::HashMap;
 
-use super::{HtmlPill, ListKind, decode_entities_cow, extract_attr};
+use super::{HtmlPill, ListKind, WhiteSpace, decode_entities_cow, extract_attr};
 use crate::{Block, MAX_LIST_LEVEL, MarkRange, TextEdit};
 use marks::{InlineMarks, TagMarks};
 use scratch::{HtmlParseScratch, TagFrame, TagKey, TagName, with_html_parse_scratch};
+use whitespace::{append_preserved_text, next_is_block_child};
 
 const MAX_DEPTH: usize = 512;
 const MAX_KNOWN_TAG_LEN: usize = 10;
@@ -184,6 +186,7 @@ fn parse_into(
     let mut custom_open_tags: Option<HashMap<TagName, usize>> = None;
     let list_stack = &mut scratch.list_stack;
     let mut in_pre: usize = 0;
+    let mut ws_mode = WhiteSpace::Normal;
     let mut in_quote: usize = 0;
     let mut in_li: usize = 0;
     let mut in_cell: usize = 0;
@@ -463,11 +466,15 @@ fn parse_into(
                 if let Some(block) = block {
                     start_new_paragraph(&mut text, &mut blocks, &mut marks, &mut line_has_block, &mut line_open, &mut line_has_content, block, in_pre);
                 }
-                let tag_marks = if in_pre > 0 {
-                    TagMarks::EMPTY
+                let prev_ws = ws_mode;
+                let (tag_marks, tag_ws) = if in_pre > 0 {
+                    (TagMarks::EMPTY, None)
                 } else {
                     marks.open(known, attrs, text.len(), keep_data_pills)
                 };
+                if let Some(next_ws) = tag_ws {
+                    ws_mode = next_ws;
+                }
                 let tag = match known {
                     Some(k) => { known_open[k as usize] = known_open[k as usize].saturating_add(1); TagKey::Known(k) }
                     None => {
@@ -477,7 +484,7 @@ fn parse_into(
                         TagKey::Custom(tag_name)
                     }
                 };
-                stack.push(TagFrame { tag, marks: tag_marks });
+                stack.push(TagFrame { tag, marks: tag_marks, prev_ws });
             } else {
                 // Closing tag
                 let pos = text.len();
@@ -496,6 +503,7 @@ fn parse_into(
                 if let Some(frame_idx) = frame_idx {
                     while stack.len() > frame_idx {
                         let Some(frame) = stack.pop() else { break };
+                        ws_mode = frame.prev_ws;
                         match &frame.tag {
                             TagKey::Known(k) => known_open[*k as usize] = known_open[*k as usize].saturating_sub(1),
                             TagKey::Custom(name) => if let Some(n) = custom_open_tags.as_mut().and_then(|m| m.get_mut(name)) {
@@ -541,19 +549,20 @@ fn parse_into(
                 // Skip a full UTF-8 scan whenever the first non-whitespace byte is ASCII.
                 let all_ws = dec_bytes.get(ws_end)
                     .is_none_or(|&b| b >= 0x80 && decoded[ws_end..].chars().all(char::is_whitespace));
-                // Outside `<pre>`: ignore pure inter-block whitespace if we're between closed blocks and a `<` follows
-                if !line_open && all_ws && (!line_has_block || line_has_content) { continue; }
+                let preserve_ws = ws_mode != WhiteSpace::Normal;
+                // Outside `<pre>`: ignore pure inter-block whitespace between closed blocks.
+                if !line_open
+                    && all_ws
+                    && (!line_has_block || line_has_content)
+                    && (!preserve_ws
+                        || next_is_block_child(html, i)
+                        || (line_has_block && dec_bytes.iter().any(|&b| matches!(b, b'\r' | b'\n'))))
+                {
+                    continue;
+                }
                 if all_ws && !row_stack.is_empty() && in_cell == 0 { continue; }
-                if line_open && !line_has_content && all_ws && i < bytes.len() && html[i..].starts_with('<') {
-                    let rest_tag = html[i + 1..].trim_start();
-                    let name_end = rest_tag.as_bytes().iter().take(MAX_KNOWN_TAG_LEN)
-                        .position(|&b| b >= 0x80 || is_ascii_flow_ws(b) || b == b'>' || b == b'/')
-                        .unwrap_or(rest_tag.len().min(MAX_KNOWN_TAG_LEN));
-                    if rest_tag[name_end..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                        && KnownTag::from_ascii_ci(&rest_tag[..name_end]).is_some_and(KnownTag::is_block_child)
-                    {
-                        continue;
-                    }
+                if line_open && !line_has_content && all_ws && next_is_block_child(html, i) {
+                    continue;
                 }
                 if !line_open && !decoded.is_empty() && (!line_has_block || line_has_content) {
                     let blk = current_default_block(list_stack, in_pre, in_quote, in_li);
@@ -563,7 +572,7 @@ fn parse_into(
                         }
                         line_has_block = true;
                         line_open = true;
-                    } else if !all_ws {
+                    } else if !all_ws || preserve_ws {
                         // Loose text after a closed block (`<p>A</p>B`) starts its own line.
                         start_new_paragraph(
                             &mut text,
@@ -577,8 +586,8 @@ fn parse_into(
                         );
                     }
                 }
-                // Collapse ASCII whitespace runs (newlines/tabs/spaces) to single spaces in HTML flow
-                if all_ws {
+                // Collapse ASCII whitespace runs to single spaces unless CSS preserves them.
+                if all_ws && !preserve_ws {
                     if deferred_br == Some((text.len(), blocks.len())) {
                         continue;
                     }
@@ -588,7 +597,12 @@ fn parse_into(
                     }
                     deferred_br = None;
                 }
-                if append_flow_text(&decoded, ws_end, &mut text) {
+                let wrote = if preserve_ws {
+                    append_preserved_text(&decoded, ws_mode, &mut text, &mut blocks, &mut soft_breaks, &mut marks)
+                } else {
+                    append_flow_text(&decoded, ws_end, &mut text)
+                };
+                if wrote {
                     (line_has_block, line_open, line_has_content) = (true, true, true);
                 }
             }

@@ -3,7 +3,8 @@
 //! Supported elements:
 //! - Inline: `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<ins>`, `<s>`, `<del>`, `<strike>`,
 //!   `<a href="...">`, `<code>`, `<font color="...">`, CSS `style` attributes (`font-weight`,
-//!   `font-style`, `text-decoration`, `text-decoration-line`, `color`), `<span data-pill="id">`
+//!   `font-style`, `text-decoration`, `text-decoration-line`, `color`, `white-space`,
+//!   `white-space-collapse`), `<span data-pill="id">`
 //!   for [`Mark::Pill`], and opt-in `<img src="..." alt="...">` mapping via [`HtmlOptions`].
 //! - Block: `<p>`, `<div>`, `<br>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<pre>`.
 //! - Stripped with content: `<script>`, `<style>`, `<head>`.
@@ -29,6 +30,19 @@ pub(crate) use serialize::serialize_html_with;
 enum ListKind {
     Bullet,
     Numbered,
+}
+
+/// Inline CSS whitespace-preservation mode inherited across HTML elements outside `<pre>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WhiteSpace {
+    #[default]
+    Normal,
+    /// Preserves spaces, tabs, and line breaks (`white-space: pre | pre-wrap | break-spaces`,
+    /// `white-space-collapse: preserve | break-spaces`, or `<span class="Apple-tab-span">`).
+    Pre,
+    /// Preserves spaces and tabs while turning line breaks into spaces
+    /// (`white-space-collapse: preserve-spaces`).
+    PreserveSpaces,
 }
 
 /// Safe URL check for `<a href="...">`: allows `http:`, `https:`, `mailto:` and `tel:`, and
@@ -302,8 +316,14 @@ fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<Cow<'a, str>> {
 
 const MARK_KIND_COUNT: usize = 8;
 
-/// Parses inline CSS `style="..."` for `font-weight`, `font-style`, `text-decoration`, and `color`.
-fn parse_style_marks(style: &str, add: &mut [Option<Mark>; MARK_KIND_COUNT], remove: &mut u8) {
+/// Parses inline CSS `style="..."` for `font-weight`, `font-style`, `text-decoration`, `color`,
+/// and `white-space` / `white-space-collapse`.
+fn parse_style_marks(
+    style: &str,
+    add: &mut [Option<Mark>; MARK_KIND_COUNT],
+    remove: &mut u8,
+    white_space: &mut Option<WhiteSpace>,
+) {
     for decl in style.split(';') {
         let Some((prop, val)) = decl.split_once(':') else { continue };
         let prop = prop.trim();
@@ -348,6 +368,33 @@ fn parse_style_marks(style: &str, add: &mut [Option<Mark>; MARK_KIND_COUNT], rem
             let mark = Mark::Color(hex);
             let slot = mark.kind_order() as usize;
             add[slot] = Some(mark);
+        } else if prop.eq_ignore_ascii_case("white-space")
+            || prop.eq_ignore_ascii_case("white-space-collapse")
+        {
+            let raw = val.split('!').next().unwrap_or("");
+            let mut parsed = None;
+            for v in raw.split_whitespace() {
+                if v.eq_ignore_ascii_case("pre")
+                    || v.eq_ignore_ascii_case("pre-wrap")
+                    || v.eq_ignore_ascii_case("break-spaces")
+                    || v.eq_ignore_ascii_case("preserve")
+                {
+                    parsed = Some(WhiteSpace::Pre);
+                } else if v.eq_ignore_ascii_case("preserve-spaces") {
+                    parsed = Some(WhiteSpace::PreserveSpaces);
+                } else if v.eq_ignore_ascii_case("normal")
+                    || v.eq_ignore_ascii_case("pre-line")
+                    || v.eq_ignore_ascii_case("collapse")
+                    || v.eq_ignore_ascii_case("preserve-breaks")
+                {
+                    parsed = Some(WhiteSpace::Normal);
+                } else if v.eq_ignore_ascii_case("nowrap") && parsed.is_none() {
+                    parsed = Some(WhiteSpace::Normal);
+                }
+            }
+            if parsed.is_some() {
+                *white_space = parsed;
+            }
         }
     }
 }

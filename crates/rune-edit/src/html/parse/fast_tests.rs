@@ -385,3 +385,114 @@ fn parse_pre_newlines_interblock_ws_nbsp_and_deferred_br() {
     );
     assert_eq!(pretty.text, "Before\nItem\tPrice\nChair\t40\nAfter");
 }
+
+#[test]
+fn formatted_paste_and_html_preserve_double_spaces_and_tabs() {
+    // CSS `white-space` / `white-space-collapse` modes preserve spaces, tabs, and inline marks
+    // without turning the paragraph into `Block::Code`.
+    for style in [
+        "white-space: pre",
+        "white-space: pre-wrap",
+        "white-space: break-spaces",
+        "white-space: pre-wrap!important",
+        "white-space: preserve nowrap",
+        "white-space: nowrap preserve",
+        "white-space-collapse: preserve",
+        "white-space-collapse: break-spaces",
+    ] {
+        let html = format!("<p style=\"{style}\">  a  <b>b</b>\tc  </p>");
+        let e = TextEdit::from_html(&html);
+        assert_eq!(e.text, "  a  b\tc  ", "style={style}");
+        assert_eq!(e.blocks(), &[Block::Paragraph], "style={style}");
+        assert_eq!(marked(&e, &Mark::Bold), ["b"], "style={style}");
+    }
+
+    // `preserve-spaces` keeps spaces/tabs and converts line breaks to spaces; `pre-wrap` keeps
+    // line breaks as soft breaks while keeping active marks across lines.
+    let ps = TextEdit::from_html(r#"<p style="white-space-collapse: preserve-spaces">a  <b>b</b>&#10;&#9;c</p>"#);
+    assert_eq!(ps.text, "a  b \tc");
+    let pw_nl = TextEdit::from_html("<p style=\"white-space:pre-wrap\"><b>a  b\r\n\tc</b></p>");
+    assert_eq!((pw_nl.text.as_str(), pw_nl.soft_breaks()), ("a  b\n\tc", &[1][..]));
+    assert_eq!(marked(&pw_nl, &Mark::Bold), ["a  b", "\tc"]);
+
+    // Nested `white-space: normal` resets collapsing and restores the outer mode on close.
+    let nested = TextEdit::from_html(
+        r#"<p style="white-space:pre-wrap">a  <span style="white-space:normal">b   c</span>  d</p>"#,
+    );
+    assert_eq!(nested.text, "a  b c  d");
+
+    // Leading preserved whitespace at fragment start, after `<br>`, and after a closed block;
+    // pretty-printed inter-block whitespace stays skipped.
+    let lead = TextEdit::from_html(r#"<span style="white-space:pre">  </span><b>b</b>"#);
+    assert_eq!((lead.text.as_str(), marked(&lead, &Mark::Bold)), ("  b", vec!["b"]));
+    let after_br = TextEdit::from_html(r#"<p style="white-space:pre-wrap">a<br>  <b>b</b></p>"#);
+    assert_eq!((after_br.text.as_str(), after_br.soft_breaks()), ("a\n  b", &[1][..]));
+    assert_eq!(marked(&after_br, &Mark::Bold), ["b"]);
+    let after_p = TextEdit::from_html(r#"<p>A</p><span style="white-space:pre">  </span><b>B</b>"#);
+    assert_eq!((after_p.text.as_str(), marked(&after_p, &Mark::Bold)), ("A\n  B", vec!["B"]));
+    let pretty_pw = TextEdit::from_html("<div style=\"white-space:pre-wrap\">\n  <p>a  b</p>\n  <p>c\td</p>\n  </div>");
+    assert_eq!(pretty_pw.text, "a  b\nc\td");
+
+    // AppKit/WebKit `Apple-tab-span` keeps tabs even when its CSS rule lived in stripped `<style>`.
+    let apple = TextEdit::from_html(
+        "<style>span.Apple-tab-span {white-space:pre}</style><p><b>a</b><span class=\"Apple-tab-span\">\t</span>b</p>",
+    );
+    assert_eq!((apple.text.as_str(), marked(&apple, &Mark::Bold)), ("a\tb", vec!["a"]));
+
+    // Export adds `style="white-space:pre-wrap"` only when a block has collapsible whitespace,
+    // so `to_html()` / `selected_html()` round-trip even without a plain-text fallback.
+    let mut src = TextEdit::from_parts(
+        "  a  b\tc  \n  d\nplain single",
+        vec![MarkRange::new(5..6, Mark::Bold), MarkRange::new(13..14, Mark::Italic)],
+        vec![Block::Paragraph, Block::Paragraph, Block::Paragraph],
+    )
+    .with_soft_breaks(vec![1]);
+    let exported = src.to_html();
+    assert!(exported.starts_with(r#"<p style="white-space:pre-wrap">"#), "{exported}");
+    assert!(exported.ends_with("<p>plain single</p>"), "{exported}");
+    let round = TextEdit::from_html(&exported);
+    assert_eq!((&round.text, round.marks(), round.soft_breaks()), (&src.text, src.marks(), src.soft_breaks()));
+    src.set_selection(0, src.text.len());
+    let mut pasted_html_only = TextEdit::new("").rich();
+    pasted_html_only.paste_html(&src.selected_html(), "");
+    assert_eq!((&pasted_html_only.text, pasted_html_only.marks()), (&src.text, src.marks()));
+
+    // `paste_html` restores double spaces, tabs, leading/trailing spaces, and NBSP runs from the
+    // paired plain-text clipboard string when the HTML omits `white-space: pre*`.
+    let mut e = TextEdit::new("").rich();
+    e.paste_html(
+        "<p>  <b>a</b>  <i>b  c</i>\td  </p><p>\t<b>e</b></p>",
+        "  a  b  c\td  \r\n\te\r\n",
+    );
+    assert_eq!(e.text, "  a  b  c\td  \n\te");
+    assert_eq!(marked(&e, &Mark::Bold), ["a", "e"]);
+    assert_eq!(marked(&e, &Mark::Italic), ["b  c"]);
+
+    // Browser/editor `&nbsp;` runs normalize to the plain-text ASCII spaces with marks intact.
+    let mut nbsp = TextEdit::new("").rich();
+    nbsp.paste_html("<p>a&nbsp; <b>b</b></p>", "a  b");
+    assert_eq!((nbsp.text.as_str(), marked(&nbsp, &Mark::Bold)), ("a  b", vec!["b"]));
+
+    // HTML-only without `white-space: pre*` still collapses normal flow whitespace, and mismatched
+    // plain text leaves the parsed HTML untouched.
+    let mut html_only = TextEdit::new("").rich();
+    html_only.paste_html("<p>a  <b>b</b>\tc</p>", "");
+    assert_eq!((html_only.text.as_str(), marked(&html_only, &Mark::Bold)), ("a b c", vec!["b"]));
+    let mut mismatch = TextEdit::new("").rich();
+    mismatch.paste_html("<p>a  <b>b</b></p>", "other   text");
+    assert_eq!((mismatch.text.as_str(), marked(&mismatch, &Mark::Bold)), ("a b", vec!["b"]));
+
+    // Table cell tabs and `white-space: pre-wrap` runs are not downgraded by a collapsed `plain`.
+    let mut tbl_paste = TextEdit::new("").rich();
+    tbl_paste.paste_html("<table><tr><td><b>Item</b></td><td>Price</td></tr></table>", "Item Price");
+    assert_eq!(tbl_paste.text, "Item\tPrice");
+    let mut pw_paste = TextEdit::new("").rich();
+    pw_paste.paste_html(r#"<p style="white-space:pre-wrap">a  <b>b</b></p>"#, "a b");
+    assert_eq!(pw_paste.text, "a  b");
+
+    // Single-line rich paste keeps double spaces and tabs while flattening line breaks.
+    let mut single = TextEdit::new("").rich();
+    single.set_single_line(true);
+    single.paste_html("<p>a  <b>b</b>\tc</p><p>d</p>", "a  b\tc\nd");
+    assert_eq!((single.text.as_str(), marked(&single, &Mark::Bold)), ("a  b\tc d", vec!["b"]));
+}

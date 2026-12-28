@@ -17,7 +17,7 @@ use rune_core::tls::thread_local;
 use super::KnownTag;
 use super::marks::TagMarks;
 use crate::Mark;
-use crate::html::ListKind;
+use crate::html::{ListKind, WhiteSpace};
 
 /// Lowercased HTML tag name with inline storage for ASCII names up to 16 bytes.
 ///
@@ -65,6 +65,7 @@ pub(super) enum TagKey { Known(KnownTag), Custom(TagName) }
 pub(super) struct TagFrame {
     pub(super) tag: TagKey,
     pub(super) marks: TagMarks,
+    pub(super) prev_ws: WhiteSpace,
 }
 
 /// Maximum element capacity kept warm per pooled buffer after an active trim hook fires.
