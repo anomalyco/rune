@@ -3,6 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rune_core::time::Instant;
 
@@ -13,6 +15,7 @@ use super::{
 use crate::encode::wipe_bytes;
 use crate::error::{Error, Result};
 use crate::message::{FixedHeader, Message, MessageType};
+use crate::poll::Wakeup;
 use crate::sys::{self, POLLOUT, PollEntry};
 
 /// Cap initial allocation for an incoming frame body until the peer transmits payload bytes.
@@ -30,7 +33,97 @@ enum ReadStep {
     Frame(Vec<u8>, FixedHeader),
 }
 
+pub(super) fn closed_error() -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::BrokenPipe, "D-Bus connection closed"))
+}
+
+pub(super) fn wake_all(waiters: &[Arc<Wakeup>]) {
+    for waiter in waiters {
+        waiter.wake();
+    }
+}
+
+pub(super) fn ensure_wakeup(slot: &mut Option<Arc<Wakeup>>) -> Result<Arc<Wakeup>> {
+    if let Some(w) = slot.as_ref() {
+        return Ok(Arc::clone(w));
+    }
+    let w = Arc::new(Wakeup::new()?);
+    *slot = Some(Arc::clone(&w));
+    Ok(w)
+}
+
+/// Unregisters a sleeping [`Connection::wait_signal`] caller's wakeup on exit or unwind.
+pub(super) struct SignalWaitGuard<'a> {
+    conn: &'a Connection,
+    sub_id: u64,
+    wakeup: Option<Arc<Wakeup>>,
+}
+
+impl<'a> SignalWaitGuard<'a> {
+    pub(super) fn new(conn: &'a Connection, sub_id: u64) -> Self {
+        Self { conn, sub_id, wakeup: None }
+    }
+
+    pub(super) fn ensure_wakeup(&mut self) -> Result<Arc<Wakeup>> {
+        ensure_wakeup(&mut self.wakeup)
+    }
+}
+
+impl Drop for SignalWaitGuard<'_> {
+    fn drop(&mut self) {
+        let Some(wake) = self.wakeup.as_ref() else {
+            return;
+        };
+        let mut reader = self.conn.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = reader.subscriptions.get_mut(&self.sub_id) {
+            entry.waiters.retain(|w| !Arc::ptr_eq(w, wake));
+        }
+    }
+}
+
+impl ReaderState {
+    pub(super) fn collect_waiters(&self) -> Vec<Arc<Wakeup>> {
+        let mut out = Vec::new();
+        for waiter in self.in_flight.values().flatten() {
+            out.push(Arc::clone(waiter));
+        }
+        for entry in self.subscriptions.values() {
+            for waiter in &entry.waiters {
+                out.push(Arc::clone(waiter));
+            }
+        }
+        out
+    }
+}
 impl Connection {
+    pub(super) fn mark_closed_and_shutdown(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        drop(self.inner.stream.shutdown(std::net::Shutdown::Both));
+    }
+
+    pub(super) fn take_reply_or_arm(&self, serial: u32, wake: &Arc<Wakeup>) -> Option<Message> {
+        let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reply) = reader.pending_replies.remove(&serial) {
+            return Some(reply);
+        }
+        if let Some(slot) = reader.in_flight.get_mut(&serial) {
+            *slot = Some(Arc::clone(wake));
+        }
+        None
+    }
+
+    pub(super) fn take_signal_or_arm(&self, sub_id: u64, wake: &Arc<Wakeup>) -> Option<Message> {
+        let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = reader.subscriptions.get_mut(&sub_id)?;
+        if let Some(sig) = entry.queue.pop_front() {
+            return Some(sig);
+        }
+        if !entry.waiters.iter().any(|w| Arc::ptr_eq(w, wake)) {
+            entry.waiters.push(Arc::clone(wake));
+        }
+        None
+    }
+
     pub(crate) fn send_message_deadline(
         &self,
         msg: &Message,
@@ -102,18 +195,20 @@ impl Connection {
         &self,
         wait_serial: Option<u32>,
     ) -> Result<(Option<Message>, Vec<Message>)> {
-        if self.is_closed() {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "D-Bus connection closed",
-            )));
+        let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rs) = wait_serial
+            && let Some(reply) = reader.pending_replies.remove(&rs)
+        {
+            return Ok((Some(reply), Vec::new()));
         }
-        let mut reader = self.inner.reader.lock().unwrap();
+        if self.is_closed() {
+            return Err(closed_error());
+        }
         let mut matched_reply = None;
         let mut method_calls = Vec::new();
         let mut recv_fds = Vec::new();
         let mut scratch = [0u8; FRAME_READ_CHUNK];
-        let mut wake_other_waiters = false;
+        let mut to_wake: Vec<Arc<Wakeup>> = Vec::new();
 
         loop {
             if method_calls.len() >= MAX_METHOD_CALL_BATCH {
@@ -128,7 +223,9 @@ impl Connection {
                 Ok(ReadStep::WouldBlock) => break,
                 Ok(ReadStep::Frame(raw, fixed)) => (raw, fixed),
                 Err(err) => {
-                    self.poison_reader(&mut reader);
+                    self.poison_reader(&mut reader, &mut to_wake);
+                    drop(reader);
+                    wake_all(&to_wake);
                     return Err(err);
                 }
             };
@@ -136,14 +233,18 @@ impl Connection {
             let parsed = match Message::parse_header_with_fixed(&raw, fixed) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    self.poison_reader(&mut reader);
+                    self.poison_reader(&mut reader, &mut to_wake);
+                    drop(reader);
+                    wake_all(&to_wake);
                     return Err(err);
                 }
             };
             let need_fds = parsed.header.unix_fds as usize;
             let have_fds = reader.pending_fds.len();
             if have_fds != need_fds {
-                self.poison_reader(&mut reader);
+                self.poison_reader(&mut reader, &mut to_wake);
+                drop(reader);
+                wake_all(&to_wake);
                 return Err(Error::Protocol(format!(
                     "D-Bus header declared {need_fds} Unix FDs, {have_fds} queued"
                 )));
@@ -152,7 +253,9 @@ impl Connection {
             let msg = match Message::from_parsed_header(parsed, &raw, msg_fds, false) {
                 Ok(msg) => msg,
                 Err(err) => {
-                    self.poison_reader(&mut reader);
+                    self.poison_reader(&mut reader, &mut to_wake);
+                    drop(reader);
+                    wake_all(&to_wake);
                     return Err(err);
                 }
             };
@@ -163,23 +266,24 @@ impl Connection {
                         if wait_serial == Some(rs) && matched_reply.is_none() {
                             matched_reply = Some(msg);
                             break;
-                        } else if reader.in_flight.contains(&rs) {
+                        } else if let Some(waiter_slot) = reader.in_flight.get_mut(&rs) {
+                            let waiter = waiter_slot.take();
                             reader.pending_replies.insert(rs, msg);
-                            wake_other_waiters = true;
+                            if let Some(w) = waiter {
+                                to_wake.push(w);
+                            }
                         }
                     }
                 }
                 MessageType::Signal => {
                     let reader = &mut *reader;
                     update_name_owner(&mut reader.name_owners, &msg);
-                    route_signal(&mut reader.subscriptions, &reader.name_owners, msg);
+                    route_signal(&mut reader.subscriptions, &reader.name_owners, msg, &mut to_wake);
                 }
             }
         }
         drop(reader);
-        if wake_other_waiters {
-            self.inner.reply_wakeup.wake();
-        }
+        wake_all(&to_wake);
         Ok((matched_reply, method_calls))
     }
 
@@ -247,10 +351,11 @@ impl Connection {
         }
     }
 
-    fn poison_reader(&self, reader: &mut ReaderState) {
+    fn poison_reader(&self, reader: &mut ReaderState, to_wake: &mut Vec<Arc<Wakeup>>) {
         reader.frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
         reader.pending_fds.clear();
-        self.close();
+        self.mark_closed_and_shutdown();
+        to_wake.extend(reader.collect_waiters());
     }
 }
 
@@ -298,6 +403,7 @@ fn route_signal(
     subs: &mut HashMap<u64, SubscriptionEntry>,
     name_owners: &HashMap<String, Option<String>>,
     msg: Message,
+    to_wake: &mut Vec<Arc<Wakeup>>,
 ) {
     let mut matching_ids = Vec::new();
     for (&id, entry) in subs.iter() {
@@ -327,6 +433,7 @@ fn route_signal(
                 entry.queue.pop_front();
             }
             entry.queue.push_back(msg.clone_with_fds(fds));
+            to_wake.append(&mut entry.waiters);
         }
     }
     if let Some(entry) = subs.get_mut(&last) {
@@ -334,5 +441,6 @@ fn route_signal(
             entry.queue.pop_front();
         }
         entry.queue.push_back(msg);
+        to_wake.append(&mut entry.waiters);
     }
 }

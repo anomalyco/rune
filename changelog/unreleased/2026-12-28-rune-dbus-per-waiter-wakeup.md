@@ -1,0 +1,1 @@
+- `rune-dbus`: give each sleeping `Connection::call` and `Connection::wait_signal` its own wakeup descriptor instead of sharing one `reply_wakeup` (or polling the socket alone), preventing concurrent callers from clearing or missing another thread's buffered reply or signal (#13028).
