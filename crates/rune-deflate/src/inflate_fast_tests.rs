@@ -906,3 +906,41 @@ fn inflate_fast_multilit_and_wildcard_match_distances() {
     );
     assert_eq!(eout, b"hello");
 }
+
+#[test]
+fn inflate_promoted_preserves_exact_preallocated_capacity() {
+    // Dense literal-heavy payload (> 256 short tokens, spans multiple 4 -> 16 KiB fast chunks,
+    // and keeps > FAST_IN_MARGIN compressed bytes remaining inside the final FAST_OUT_MARGIN
+    // output bytes) so `inflate_huffman_promoted` runs right up to `out.capacity()`.
+    for len in [1024usize, 4096, 20_000, 32_768] {
+        let mut payload = prng_bytes(len, 0x1313_1000 ^ len as u64);
+        // Bias into a small alphabet so DEFLATE emits a dense dynamic Huffman block rather than
+        // a stored block, while remaining literal-heavy.
+        for b in &mut payload {
+            *b &= 0x3f;
+        }
+        let raw = compress_raw(&payload, 6);
+        let with_tail = padded(&raw, 64);
+
+        // Caller pre-allocates exact uncompressed length with a much larger `max_output_bytes`
+        // (matching callers like `rune-text-fonts` unpacking bundled fonts).
+        for src in [raw.as_slice(), with_tail.as_slice()] {
+            let mut out = Vec::with_capacity(len);
+            let initial_cap = out.capacity();
+            let initial_ptr = out.as_ptr();
+            let consumed = inflate_raw_stream(src, 0, &mut out, len * 4).unwrap();
+            assert_eq!(consumed, raw.len(), "len={len}");
+            assert_eq!(out.len(), len, "len={len}");
+            assert_eq!(out.capacity(), initial_cap, "must not speculatively grow (len={len})");
+            assert_eq!(out.as_ptr(), initial_ptr, "must not reallocate (len={len})");
+            assert_eq!(out, payload, "len={len}");
+        }
+
+        // Under-allocated buffer still grows on demand and stays within `max_output_bytes`.
+        let mut grown = Vec::with_capacity(512);
+        let consumed = inflate_raw_stream(&raw, 0, &mut grown, len).unwrap();
+        assert_eq!(consumed, raw.len(), "grown len={len}");
+        assert_eq!(grown, payload, "grown len={len}");
+        assert_eq!(grown.capacity(), len, "grown cap must stay clamped to max_output_bytes");
+    }
+}

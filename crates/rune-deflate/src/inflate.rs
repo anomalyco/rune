@@ -652,7 +652,7 @@ fn inflate_huffman_inner(
                         out,
                         out_base,
                         limits,
-                        &mut fast_limit,
+                        fast_limit,
                         in_end,
                         progress.as_deref_mut(),
                     )? {
@@ -674,6 +674,7 @@ fn inflate_huffman_inner(
         if sym < END_OF_BLOCK {
             if out.len() == fast_limit {
                 fast_limit = grow_capped(out, 1, max_output_bytes)?;
+                allow_fast = true;
             }
             out.push(sym as u8);
             continue;
@@ -701,7 +702,11 @@ fn inflate_huffman_inner(
             return Err(DeflateError::InvalidDistance);
         }
 
+        let prev_limit = fast_limit;
         ensure_space(out, len, max_output_bytes, &mut fast_limit)?;
+        if fast_limit > prev_limit {
+            allow_fast = true;
+        }
         copy_match(out, dist, len);
     }
 }

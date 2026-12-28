@@ -538,7 +538,8 @@ pub(super) fn inflate_huffman_fast_direct(
 /// Outlined with `#[inline(never)]` so the 4 KiB `fast_lit` stack frame and slice-loop registers
 /// never bloat `inflate_huffman_inner` for tiny or sparse match-heavy blocks. Returns `Ok(true)`
 /// once `END_OF_BLOCK` is consumed, or `Ok(false)` when fewer than [`FAST_IN_MARGIN`] input bytes
-/// or [`FAST_OUT_MARGIN`] output bytes remain (handing the tail back to the general loop).
+/// or [`FAST_OUT_MARGIN`] bytes of existing output capacity remain (handing off to the general loop
+/// so `out` is never speculatively grown past a caller's exact pre-allocated capacity near EOF).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inflate_huffman_promoted(
@@ -548,7 +549,7 @@ pub(super) fn inflate_huffman_promoted(
     out: &mut alloc::vec::Vec<u8>,
     out_base: usize,
     limits: super::InflateLimits,
-    fast_limit: &mut usize,
+    fast_limit: usize,
     fast_in_end: usize,
     mut progress: Option<&mut super::InflateProgressHook<'_>>,
 ) -> Result<bool, DeflateError> {
@@ -556,25 +557,18 @@ pub(super) fn inflate_huffman_promoted(
     if !build_fast_lit(lit, &mut tbl) {
         return Ok(false);
     }
-    let max_output_bytes = limits.max_output_bytes;
     let mut fast_chunk = FAST_CHUNK_INIT;
     loop {
         let step_limit = if let Some(hook) = progress.as_deref_mut() {
             hook.maybe_flush(out, out_base);
-            (*fast_limit).min(hook.next_flush.saturating_add(FAST_OUT_MARGIN))
+            fast_limit.min(hook.next_flush.saturating_add(FAST_OUT_MARGIN))
         } else {
-            *fast_limit
+            fast_limit
         };
-        if bits.pos > fast_in_end || bits.len >= 64 {
-            return Ok(false);
-        }
-        if step_limit.saturating_sub(out.len()) < FAST_OUT_MARGIN {
-            if *fast_limit < max_output_bytes
-                && max_output_bytes.saturating_sub(out.len()) >= FAST_OUT_MARGIN
-            {
-                *fast_limit = super::grow_capped(out, FAST_OUT_MARGIN, max_output_bytes)?;
-                continue;
-            }
+        if bits.pos > fast_in_end
+            || bits.len >= 64
+            || step_limit.saturating_sub(out.len()) < FAST_OUT_MARGIN
+        {
             return Ok(false);
         }
         let chunk_end = step_limit.min(out.len().saturating_add(fast_chunk));
