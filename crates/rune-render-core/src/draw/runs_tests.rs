@@ -370,6 +370,7 @@ fn force_split_lcd_pass_isolates_lcd_glyphs_without_pinned_and_from_outline_or_u
 
     let mut layer_only = [false; variant::PINNED_SLOTS];
     layer_only[variant::PINNED_SLOT_LAYER] = true;
+    layer_only[variant::PINNED_SLOT_LAYER_OPAQUE] = true;
 
     for pinned in [None, Some([false; variant::PINNED_SLOTS]), Some(layer_only)] {
         assert_eq!(

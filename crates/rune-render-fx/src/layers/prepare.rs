@@ -285,6 +285,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging, atlas_primary, atlas_work);
+            encode::opaque::refresh_monolithic_opaque_rects(self, instances);
             self.prepare_blur_atlas(device, &staging, instances, blur_atlas_plan, has_own_target_blur);
             self.upload_layer_masks(device, &staging);
             self.upload_inline_cutouts(device, &staging);
@@ -493,6 +494,7 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                         if preserve_cached_sync {
                             t.clear_uncached_render_reuse();
                         } else {
+                            t.opaque_rect = None;
                             t.invalidate_render_reuse();
                         }
                         t

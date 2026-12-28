@@ -100,6 +100,9 @@ pub struct Layers {
     /// Test-only: how many times `prepare_layers` scanned only cached top-level layer scopes.
     #[cfg(any(test, feature = "test-hooks"))]
     pub scoped_scans: u64,
+    /// Test-only: how many plain layer composites used `PINNED_SLOT_LAYER_OPAQUE` (`blend: None`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub opaque_composites: std::sync::atomic::AtomicU64,
 }
 
 /// Typed downcast helpers on the raw [`crate::layers_core::LayersCore::fx`] slot so FX code can
@@ -535,6 +538,8 @@ impl Default for Layers {
             prepares: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             scoped_scans: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            opaque_composites: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }

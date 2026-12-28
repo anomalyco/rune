@@ -494,7 +494,7 @@ pub fn pinned_mask(pinned: &[Option<rune_gpu::RenderPipeline>]) -> [bool; varian
 
 #[inline]
 pub fn has_draw_pinned(ready: [bool; variant::PINNED_SLOTS]) -> bool {
-    ready.iter().enumerate().any(|(slot, &on)| on && slot != variant::PINNED_SLOT_LAYER)
+    ready.iter().enumerate().any(|(slot, &on)| on && slot != variant::PINNED_SLOT_LAYER && slot != variant::PINNED_SLOT_LAYER_OPAQUE)
 }
 
 /// Splits `span` into contiguous runs that resolve to the same [`RunPipeline`], preserving exact

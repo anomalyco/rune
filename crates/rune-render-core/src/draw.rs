@@ -37,13 +37,12 @@ pub use glyph_pack::{
 };
 pub use runs::{
     RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
-    pinned_mask,
+    is_fast_rect, is_opaque_flat_rect, pinned_mask,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use runs::{
     LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_OPAQUE_RECT_RUN, MIN_RUN,
-    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, is_fast_rect,
-    is_opaque_flat_rect, pipeline_runs,
+    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, pipeline_runs,
 };
 
 /// Selects the bounding-box source for draw-time disjoint run hoisting, preferring compact

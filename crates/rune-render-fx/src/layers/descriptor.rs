@@ -33,6 +33,7 @@ impl Target {
         self.cached_images.clear();
         self.cached_image_rects.clear();
         self.image_invalidated = false;
+        self.opaque_rect = None;
         self.invalidate_render_reuse();
         self.clear_page_bindings();
         self.blur = None;
