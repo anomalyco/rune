@@ -251,9 +251,10 @@ pub enum MediaPlaybackState {
     /// Paused at a known position.
     Paused,
     /// Waiting for media data to buffer. Reported with an effective speed of `0.0` so system
-    /// lock-screen clocks do not drift ahead during a stall. On Android and Linux, this is reported
-    /// as playing at speed `0.0` so the pause button and play/pause media key pause the stalled
-    /// track.
+    /// lock-screen clocks do not drift ahead during a stall. On Android, Linux, macOS, and Windows,
+    /// this is reported as playing at speed `0.0` so the pause button and play/pause media key
+    /// pause the stalled track. On Web, it stays reported as `"paused"` because W3C
+    /// `setPositionState` rejects a zero `playbackRate`.
     Buffering,
 }
 

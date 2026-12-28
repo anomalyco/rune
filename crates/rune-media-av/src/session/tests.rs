@@ -316,6 +316,39 @@ fn linux_model_buffering_and_stable_track_id() {
     assert_eq!(model.playback_status(), "Stopped");
 }
 
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[test]
+fn windows_playback_status_reports_buffering_as_playing() {
+    // `Windows.Media.MediaPlaybackStatus`: Stopped = 2, Playing = 3, Paused = 4.
+    assert_eq!(windows::playback_status(MediaPlaybackState::Playing), 3);
+    assert_eq!(windows::playback_status(MediaPlaybackState::Buffering), 3);
+    assert_eq!(windows::playback_status(MediaPlaybackState::Paused), 4);
+    assert_eq!(windows::playback_status(MediaPlaybackState::Stopped), 2);
+    assert_eq!(MediaPlayback::buffering(20.0).effective_rate(), 0.0);
+}
+
+#[cfg(all(target_os = "macos", feature = "macos-media"))]
+#[test]
+fn macos_playback_state_reports_buffering_as_playing() {
+    assert_eq!(
+        apple::macos_playback_state(MediaPlaybackState::Playing),
+        apple::PLAYBACK_STATE_PLAYING
+    );
+    assert_eq!(
+        apple::macos_playback_state(MediaPlaybackState::Buffering),
+        apple::PLAYBACK_STATE_PLAYING
+    );
+    assert_eq!(
+        apple::macos_playback_state(MediaPlaybackState::Paused),
+        apple::PLAYBACK_STATE_PAUSED
+    );
+    assert_eq!(
+        apple::macos_playback_state(MediaPlaybackState::Stopped),
+        apple::PLAYBACK_STATE_STOPPED
+    );
+    assert_eq!(MediaPlayback::buffering(20.0).effective_rate(), 0.0);
+}
+
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 #[test]
 fn macos_session_opens_updates_and_drops_cleanly() {
@@ -339,8 +372,12 @@ fn macos_session_opens_updates_and_drops_cleanly() {
             .queue(0, 2),
     ));
     session.set_playback(MediaPlayback::playing(15.0, 1.0));
+    assert_eq!(apple::current_macos_playback_state(), Some(apple::PLAYBACK_STATE_PLAYING));
     session.set_playback(MediaPlayback::buffering(16.0));
+    assert_eq!(apple::current_macos_playback_state(), Some(apple::PLAYBACK_STATE_PLAYING));
     session.set_playback(MediaPlayback::paused(16.0));
+    assert_eq!(apple::current_macos_playback_state(), Some(apple::PLAYBACK_STATE_PAUSED));
     session.clear();
+    assert_eq!(apple::current_macos_playback_state(), Some(apple::PLAYBACK_STATE_STOPPED));
     drop(session);
 }

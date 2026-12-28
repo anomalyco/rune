@@ -404,11 +404,7 @@ impl SmtcState {
 
     fn apply_playback(&mut self, playback: MediaPlayback) {
         self.playback = playback;
-        let status = match playback.state {
-            MediaPlaybackState::Playing => PLAYBACK_STATUS_PLAYING,
-            MediaPlaybackState::Paused | MediaPlaybackState::Buffering => PLAYBACK_STATUS_PAUSED,
-            MediaPlaybackState::Stopped => PLAYBACK_STATUS_STOPPED,
-        };
+        let status = playback_status(playback.state);
         let enabled = playback.state != MediaPlaybackState::Stopped;
         // SAFETY: `self.controls` is a live `ISystemMediaTransportControls*`.
         unsafe {
@@ -485,6 +481,16 @@ unsafe fn put_hstring(
         // SAFETY: caller guarantees `this` matches `setter` and `hstr` is valid for the call.
         unsafe { setter(this, hstr) }.ok()
     });
+}
+
+pub(super) const fn playback_status(state: MediaPlaybackState) -> i32 {
+    match state {
+        // Report buffering as `Playing` (with `PlaybackRate` = 0.0) so SMTC keeps the pause button,
+        // routes play/pause to `Pause`, and freezes the position clock during a stall.
+        MediaPlaybackState::Playing | MediaPlaybackState::Buffering => PLAYBACK_STATUS_PLAYING,
+        MediaPlaybackState::Paused => PLAYBACK_STATUS_PAUSED,
+        MediaPlaybackState::Stopped => PLAYBACK_STATUS_STOPPED,
+    }
 }
 
 fn secs_to_timespan(secs: f64) -> TimeSpan {
