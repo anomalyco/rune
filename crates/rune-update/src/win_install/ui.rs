@@ -5,8 +5,9 @@
 //! so automated installer tests never block on a modal dialog.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Default `RT_GROUP_ICON` resource identifier emitted by `win_install::resources`.
 pub const DEFAULT_ICON_RESOURCE_ID: u16 = 1;
@@ -27,6 +28,12 @@ pub struct InstallUiText {
     pub installing: Option<String>,
     /// Status line shown during interactive `--uninstall`.
     pub uninstalling: Option<String>,
+    /// Status line shown while `--apply-update --relaunch` waits for the old process and swaps files.
+    pub updating: Option<String>,
+    /// Status line shown while `--apply-update --relaunch` starts the replacement version.
+    pub starting: Option<String>,
+    /// Status line shown when `--apply-update --relaunch` rolls back to the previous version.
+    pub rolled_back: Option<String>,
     /// Caption for the error message box (defaults to `"{app_name} Setup"`).
     pub error_title: Option<String>,
     /// Embedded `RT_GROUP_ICON` resource ID loaded from the running executable (defaults to `1`).
@@ -61,6 +68,21 @@ impl InstallUiText {
 
     pub fn uninstalling(mut self, value: impl Into<String>) -> Self {
         self.uninstalling = Some(value.into());
+        self
+    }
+
+    pub fn updating(mut self, value: impl Into<String>) -> Self {
+        self.updating = Some(value.into());
+        self
+    }
+
+    pub fn starting(mut self, value: impl Into<String>) -> Self {
+        self.starting = Some(value.into());
+        self
+    }
+
+    pub fn rolled_back(mut self, value: impl Into<String>) -> Self {
+        self.rolled_back = Some(value.into());
         self
     }
 
@@ -117,6 +139,34 @@ impl InstallUiText {
             .unwrap_or_else(|| format!("Uninstalling {app_name}..."))
     }
 
+    #[cfg(any(test, feature = "in-app"))]
+    pub(crate) fn resolved_update_title(&self, app_name: &str) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| format!("Updating {app_name}"))
+    }
+
+    #[cfg(any(test, feature = "in-app"))]
+    pub(crate) fn resolved_updating(&self, app_name: &str) -> String {
+        self.updating
+            .clone()
+            .unwrap_or_else(|| format!("Updating {app_name}..."))
+    }
+
+    #[cfg(any(test, feature = "in-app"))]
+    pub(crate) fn resolved_starting(&self, app_name: &str) -> String {
+        self.starting
+            .clone()
+            .unwrap_or_else(|| format!("Starting {app_name}..."))
+    }
+
+    #[cfg(any(test, feature = "in-app"))]
+    pub(crate) fn resolved_rolled_back(&self, app_name: &str) -> String {
+        self.rolled_back.clone().unwrap_or_else(|| {
+            format!("Update failed; restored the previous version of {app_name}.")
+        })
+    }
+
     pub(crate) fn resolved_icon_id(&self) -> u16 {
         self.icon_resource_id.unwrap_or(DEFAULT_ICON_RESOURCE_ID)
     }
@@ -129,9 +179,35 @@ struct UiState {
     closed: bool,
 }
 
+/// Waits up to `delay` before showing a progress window, returning `false` immediately if `state`
+/// is marked closed before the delay expires so fast operations never flash a window or stall on
+/// teardown.
+fn wait_until_show_or_closed(state: &Mutex<UiState>, wake: &Condvar, delay: Duration) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        return false;
+    }
+    if delay.is_zero() {
+        return true;
+    }
+    let began = rune_core::time::now();
+    while !guard.closed {
+        let elapsed = began.elapsed();
+        if elapsed >= delay {
+            return true;
+        }
+        let (next, _) = wake
+            .wait_timeout(guard, delay.saturating_sub(elapsed))
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    false
+}
+
 /// Handle to a background-thread Win32 progress window; closes and joins cleanly on drop.
 pub(crate) struct ProgressWindow {
     state: Arc<Mutex<UiState>>,
+    wake: Arc<Condvar>,
     hwnd_bits: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
@@ -145,6 +221,18 @@ impl ProgressWindow {
         initial_status: String,
         icon_id: u16,
     ) -> Option<Self> {
+        Self::open_delayed(quiet, Duration::ZERO, title, initial_status, icon_id)
+    }
+
+    /// Like [`Self::open`], waiting `delay` before creating the Win32 window so operations that
+    /// finish quickly never flash a window. Dropping the handle cancels the wait immediately.
+    pub(crate) fn open_delayed(
+        quiet: bool,
+        delay: Duration,
+        title: String,
+        initial_status: String,
+        icon_id: u16,
+    ) -> Option<Self> {
         if quiet || cfg!(any(test, feature = "test-hooks")) {
             return None;
         }
@@ -154,18 +242,31 @@ impl ProgressWindow {
             tick: 0,
             closed: false,
         }));
+        let wake = Arc::new(Condvar::new());
         let hwnd_bits = Arc::new(AtomicUsize::new(0));
         let st = Arc::clone(&state);
+        let wk = Arc::clone(&wake);
         let hb = Arc::clone(&hwnd_bits);
         let thread = std::thread::Builder::new()
             .name("rune-win-setup-ui".to_owned())
-            .spawn(move || win32::run_window_loop(title, icon_id, st, hb))
+            .spawn(move || {
+                if wait_until_show_or_closed(&st, &wk, delay) {
+                    win32::run_window_loop(title, icon_id, st, hb);
+                }
+            })
             .ok()?;
         Some(Self {
             state,
+            wake,
             hwnd_bits,
             thread: Some(thread),
         })
+    }
+
+    /// Returns `true` once the underlying Win32 window has been created and is still live.
+    #[cfg(any(test, feature = "in-app"))]
+    pub(crate) fn was_shown(&self) -> bool {
+        self.hwnd_bits.load(Ordering::Acquire) != 0
     }
 
     /// Updates the displayed phase text and optional determinate progress (`0.0..=1.0`, or `None`
@@ -186,6 +287,7 @@ impl Drop for ProgressWindow {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.closed = true;
         }
+        self.wake.notify_all();
         win32::post_close(self.hwnd_bits.load(Ordering::Acquire));
         if let Some(handle) = self.thread.take() {
             handle.join().ok();
@@ -570,8 +672,77 @@ mod tests {
     }
 
     #[test]
+    fn install_ui_text_update_defaults_and_overrides() {
+        let def = InstallUiText::default();
+        assert_eq!(def.resolved_update_title("Demo"), "Updating Demo");
+        assert_eq!(def.resolved_updating("Demo"), "Updating Demo...");
+        assert_eq!(def.resolved_starting("Demo"), "Starting Demo...");
+        assert!(def.resolved_rolled_back("Demo").contains("previous version"));
+
+        let custom = InstallUiText::default()
+            .title("Demo")
+            .updating("Applying...")
+            .starting("Launching...")
+            .rolled_back("Restored old build.");
+        assert_eq!(custom.resolved_update_title("Demo"), "Demo");
+        assert_eq!(custom.resolved_updating("Demo"), "Applying...");
+        assert_eq!(custom.resolved_starting("Demo"), "Launching...");
+        assert_eq!(custom.resolved_rolled_back("Demo"), "Restored old build.");
+    }
+
+    #[test]
+    fn delayed_wait_cancels_immediately_on_close_and_shows_after_delay() {
+        let mk = || {
+            (
+                Arc::new(Mutex::new(UiState {
+                    status: "Updating...".into(),
+                    fraction: None,
+                    tick: 0,
+                    closed: false,
+                })),
+                Arc::new(Condvar::new()),
+            )
+        };
+
+        let (st, wk) = mk();
+        assert!(wait_until_show_or_closed(&st, &wk, Duration::ZERO));
+        st.lock().unwrap().closed = true;
+        assert!(!wait_until_show_or_closed(&st, &wk, Duration::ZERO));
+
+        let (st, wk) = mk();
+        let st2 = Arc::clone(&st);
+        let wk2 = Arc::clone(&wk);
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            st2.lock().unwrap().closed = true;
+            wk2.notify_all();
+        });
+        let began = rune_core::time::now();
+        assert!(!wait_until_show_or_closed(&st, &wk, Duration::from_secs(5)));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        closer.join().unwrap();
+
+        let (st, wk) = mk();
+        st.lock().unwrap().status = "Starting...".into();
+        let began = rune_core::time::now();
+        assert!(wait_until_show_or_closed(&st, &wk, Duration::from_millis(30)));
+        assert!(began.elapsed() >= Duration::from_millis(20));
+        assert_eq!(st.lock().unwrap().status, "Starting...");
+    }
+
+    #[test]
     fn progress_window_is_suppressed_when_quiet_or_in_tests() {
         assert!(ProgressWindow::open(true, "T".into(), "S".into(), 1).is_none());
         assert!(ProgressWindow::open(false, "T".into(), "S".into(), 1).is_none());
+        assert!(
+            ProgressWindow::open_delayed(
+                false,
+                Duration::from_millis(500),
+                "T".into(),
+                "S".into(),
+                1,
+            )
+            .is_none()
+        );
     }
 }
