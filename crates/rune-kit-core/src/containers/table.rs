@@ -54,6 +54,8 @@ mod custom_tests;
 #[cfg(test)]
 mod fit_tests;
 #[cfg(test)]
+mod memo_tests;
+#[cfg(test)]
 mod opt_tests;
 #[cfg(test)]
 mod resize_key_tests;

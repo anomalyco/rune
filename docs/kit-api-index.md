@@ -9262,6 +9262,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn Table::on_toggle(self, f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) -> Self` `[cfg(feature = "table")]` [crates/rune-kit-core/src/containers/table/tree.rs]
 - `pub fn Table::role(self, role: TableRole) -> Self` `[cfg(feature = "table")]` [crates/rune-kit-core/src/containers/table/view/builder.rs]
 - `pub fn Table::row_nesting(self, f: impl Fn(&S, usize) -> TableRowNesting + 'static) -> Self` `[cfg(feature = "table")]` [crates/rune-kit-core/src/containers/table/tree.rs]
+- `pub fn Table::row_version<V: Hash>(self, f: impl Fn(&S, usize) -> V + 'static) -> Self` `[cfg(feature = "table")]` [crates/rune-kit-core/src/containers/table/render.rs]
 - `pub fn Table::tree_column(self, column: impl Into<String>) -> Self` `[cfg(feature = "table")]` [crates/rune-kit-core/src/containers/table/tree.rs]
 - `pub fn Table::tree_indent(self, indent: f32) -> Self` `[cfg(feature = "table")]` [crates/rune-kit-core/src/containers/table/tree.rs]
 - `pub fn Table::version(self, version: u64) -> Self` `[cfg(feature = "table")]` [crates/rune-kit-core/src/containers/table/render.rs]

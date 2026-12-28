@@ -1,0 +1,1 @@
+- `rune-kit`: added `Table::row_version` to keep unchanged mounted body rows across commits, invalidating on row version, index, selection, cursor outline, sort, column layout/window, row height, nesting, and theme changes (#13292).
