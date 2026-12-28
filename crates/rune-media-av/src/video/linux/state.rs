@@ -362,6 +362,7 @@ pub(super) trait LinuxMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    fn buffering(&self) -> bool { false }
     fn note_pulled(&mut self, now: Instant);
     fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(DecodedFrame, f64, u64)>;
     fn push_frame(&mut self, frame: DecodedFrame, frame_id: u64) -> Result<(), String>;
@@ -725,6 +726,7 @@ pub(super) fn run_linux_turn(
     carry_effects(c, host, eff);
 
     if !c.stage.ready() {
+        c.sync_buffering(host.buffering());
         return true;
     }
 
@@ -764,7 +766,7 @@ pub(super) fn run_linux_turn(
 
     let eff = step(c, Event::Finish { now });
     carry_effects(c, host, eff);
-
+    c.sync_buffering(host.has_worker() && host.buffering());
     c.active() && !c.failed()
 }
 

@@ -5,8 +5,9 @@ use super::super::super::{Kind, Shared};
 use super::super::abi::GstApi;
 use super::super::ffi::BusEvent;
 use super::super::lifecycle::{
-    BUS_DRAIN_BATCH_LIMIT, PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollAction, PrerollWatch,
-    can_retry_stalled_preroll, drain_bus_bounded,
+    BUS_DRAIN_BATCH_LIMIT, MIN_STALL_WAIT, PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollAction,
+    PrerollWatch, can_retry_stalled_preroll, drain_bus_bounded, is_buffering_percent,
+    stall_threshold,
 };
 use super::super::state::{ResolvedSource, is_start_seek};
 use super::worker::{WorkerRun, fail_worker};
@@ -15,7 +16,118 @@ use crate::lock::lock;
 use rune_core::time::Instant;
 use std::sync::Weak;
 
+/// Propagates the worker's current buffering state into `Shared::ctl`, waking `set_waker` and
+/// drawing windows when it changes. Call with no locks held.
+pub(super) fn notify_buffering(weak: &Weak<Shared>, ch: &WorkerChannel) {
+    let buffering = lock(&ch.state).is_buffering();
+    let Some(shared) = weak.upgrade() else { return };
+    let changed = lock(&shared.ctl).sync_buffering(buffering);
+    if changed {
+        shared.settle(true);
+    }
+}
+
 impl WorkerRun {
+    pub(super) fn sync_audio_props(
+        &mut self,
+        pipe: &GstPipeline,
+        want_muted: bool,
+        want_volume: f32,
+    ) {
+        if self.video_only {
+            return;
+        }
+        if want_muted != self.applied_muted {
+            pipe.playbin().set_bool_prop(c"mute", want_muted);
+            self.applied_muted = want_muted;
+        }
+        if (want_volume - self.applied_volume).abs() > 1e-4 {
+            pipe.playbin().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
+            self.applied_volume = want_volume;
+        }
+    }
+
+    pub(super) fn on_buffering_message(
+        &mut self,
+        percent: i32,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if let Some(watch) = &mut self.preroll {
+            watch.note_bus_activity(rune_core::time::now());
+        }
+        let next = is_buffering_percent(percent);
+        let changed = {
+            let mut s = lock(&ch.state);
+            if s.gst_buffering != next {
+                s.gst_buffering = next;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            notify_buffering(weak, ch);
+        }
+    }
+
+    pub(super) fn reset_stall(&mut self, ch: &WorkerChannel, clear_gst: bool) {
+        self.stall.reset();
+        let mut s = lock(&ch.state);
+        s.stalled = false;
+        if clear_gst {
+            s.gst_buffering = false;
+        }
+    }
+
+    pub(super) fn note_sample_progress(
+        &mut self,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+        now: Instant,
+    ) {
+        if self.stall.note_sample(now) {
+            lock(&ch.state).stalled = false;
+            notify_buffering(weak, ch);
+        }
+    }
+
+    pub(super) fn poll_video_stall(
+        &mut self,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+        frame_duration: Option<f64>,
+        now: Instant,
+    ) {
+        if self.local_file || !self.applied_playing || self.seeking || self.eos {
+            return;
+        }
+        if lock(&ch.state).latest_frame.is_some() {
+            return;
+        }
+        let threshold = stall_threshold(frame_duration, self.applied_rate);
+        if self.stall.poll_idle(now, threshold) {
+            lock(&ch.state).stalled = true;
+            notify_buffering(weak, ch);
+        }
+    }
+
+    pub(super) fn note_audio_position(
+        &mut self,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+        pos: f64,
+        now: Instant,
+    ) {
+        if self.local_file || !self.applied_playing || self.seeking || self.eos {
+            return;
+        }
+        if self.stall.note_position(pos, now, MIN_STALL_WAIT) {
+            lock(&ch.state).stalled = self.stall.is_stalled();
+            notify_buffering(weak, ch);
+        }
+    }
+
     pub(super) fn is_prerolling(&self) -> bool {
         !self.ready || self.prerolling_unpark || self.awaiting_cpu_replacement
     }
@@ -105,6 +217,7 @@ impl WorkerRun {
         self.stream_has_audio = None;
         self.has_audio = !self.video_only;
         self.prerolling_unpark = self.ready;
+        self.stall.reset();
         if let Some(started) = fresh_preroll_at {
             let retry = can_retry_stalled_preroll(self.local_seekable, fresh.used_playbin3);
             self.preroll = Some(PrerollWatch::start(started, LOAD_PATIENCE, retry));
@@ -121,6 +234,9 @@ impl WorkerRun {
             })
         }).flatten();
         let mut s = lock(&ch.state);
+        s.reopening = self.ready;
+        s.gst_buffering = false;
+        s.stalled = false;
         s.undrawn_paused = false;
         s.undrawn_suppressed = false;
         if self.ready && self.kind == Kind::Video

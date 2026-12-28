@@ -388,14 +388,16 @@ pub(crate) struct Control {
     /// frame pull. Cleared on `pause`, `step`, failure, release, parking, or end.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) play_pending_focus_sync: bool,
-    /// Set on Android, macOS, and iOS while active playback is stalled waiting for source bytes
-    /// (or for the player item to finish loading). Cleared on pause, step, end, failure, release,
-    /// or parking.
+    /// Set while active playback is stalled waiting for source bytes (or for the player item to
+    /// finish loading). Cleared on pause, step, end, failure, release, or parking.
     #[cfg_attr(
         not(any(
             target_os = "android",
+            target_os = "linux",
             all(target_os = "macos", feature = "macos-media"),
             all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"),
             test,
         )),
         allow(dead_code)
@@ -428,6 +430,31 @@ pub(crate) struct Control {
     pub(super) frame_id: u64,
     /// Headless: `(frame_index, max_side_px)` of the picture currently on the surface.
     pub(super) shown: Option<(i64, u32)>,
+}
+
+impl Control {
+    /// Mirrors a backend's buffering signal into [`Self::buffering`] for active playback, bumping
+    /// `generation` on a change so `set_waker` and views drawing the clip wake while `state()`
+    /// stays `Playing`.
+    #[cfg_attr(
+        not(any(
+            target_os = "linux",
+            all(target_os = "windows", feature = "windows-media"),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"),
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn sync_buffering(&mut self, waiting: bool) -> bool {
+        let next = self.playing() && !self.failed() && !self.ended() && waiting;
+        if self.buffering != next {
+            self.buffering = next;
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for Control {

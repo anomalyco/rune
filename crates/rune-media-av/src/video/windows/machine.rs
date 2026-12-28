@@ -67,6 +67,14 @@ impl Phase {
         )
     }
 
+    /// Whether active playback is waiting for the source to open or for buffered media to arrive.
+    pub(super) const fn is_buffering(self) -> bool {
+        matches!(
+            self,
+            Phase::Opening { play: true, .. } | Phase::Buffering { play: true, .. }
+        )
+    }
+
     /// The phase's stored unwrapped time, for video before any picture showed or non-playing audio.
     pub(super) fn at(self) -> f64 {
         match self {

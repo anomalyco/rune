@@ -12,7 +12,10 @@ use super::abi::{GstApi, GstState, GstStateChange};
 use super::audio_sink::{normalize_gst_audio_device, select_gst_audio_sink_with};
 use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
-use super::lifecycle::{DmabufLifecycle, MediaStreamSlot, PlaybinChoice, should_use_playbin};
+use super::lifecycle::{
+    BufferingInput, DmabufLifecycle, MediaStreamSlot, PlaybinChoice, classify_buffering,
+    is_local_file_media_source, should_use_playbin,
+};
 use crate::frame::plane_pool::PlaneBufferPool;
 use super::state::{
     DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time,
@@ -421,7 +424,11 @@ struct WorkerState {
     meta: Option<Meta>,
     error: Option<String>,
     eos: bool,
+    local_file: bool,
     seeking: bool,
+    reopening: bool,
+    gst_buffering: bool,
+    stalled: bool,
     parked: bool,
     undrawn_paused: bool,
     undrawn_suppressed: bool,
@@ -431,13 +438,35 @@ struct WorkerState {
     latest_frame: Option<(DecodedFrame, f64)>,
 }
 
+impl WorkerState {
+    pub(super) fn is_buffering(&self) -> bool {
+        classify_buffering(BufferingInput {
+            has_error: self.error.is_some(),
+            eos: self.eos,
+            ready: self.ready,
+            reopening: self.reopening,
+            undrawn_paused: self.undrawn_paused,
+            local_file: self.local_file,
+            seeking: self.seeking,
+            gst_buffering: self.gst_buffering,
+            stalled: self.stalled,
+        })
+    }
+}
+
 struct WorkerChannel {
     state: Mutex<WorkerState>,
     cv: Condvar,
 }
 
 impl WorkerChannel {
-    fn new(kind: Kind, muted: bool, volume: f32, output_device: Option<String>) -> Self {
+    fn new(
+        kind: Kind,
+        local_file: bool,
+        muted: bool,
+        volume: f32,
+        output_device: Option<String>,
+    ) -> Self {
         Self {
             state: Mutex::new(WorkerState {
                 stop: false,
@@ -453,7 +482,11 @@ impl WorkerChannel {
                 meta: None,
                 error: None,
                 eos: false,
+                local_file,
                 seeking: false,
+                reopening: false,
+                gst_buffering: false,
+                stalled: false,
                 parked: false,
                 undrawn_paused: false,
                 undrawn_suppressed: false,
@@ -501,7 +534,14 @@ impl WorkerHandle {
     ) -> Result<Self, String> {
         let init_muted = muted || video_only;
         let init_device = normalize_gst_audio_device(output_device);
-        let channel = Arc::new(WorkerChannel::new(kind, init_muted, volume, init_device.clone()));
+        let local_file = is_local_file_media_source(&source);
+        let channel = Arc::new(WorkerChannel::new(
+            kind,
+            local_file,
+            init_muted,
+            volume,
+            init_device.clone(),
+        ));
         let worker_ch = Arc::clone(&channel);
         let weak_shared = Arc::downgrade(shared);
         std::thread::Builder::new()
@@ -626,6 +666,8 @@ impl WorkerHandle {
         let s = lock(&self.channel.state);
         if s.want_playing
             && !s.seeking
+            && !s.gst_buffering
+            && !s.stalled
             && !s.eos
             && !s.undrawn_paused
             && !s.parked
@@ -647,6 +689,10 @@ impl WorkerHandle {
 
     pub(super) fn ended(&self) -> bool {
         lock(&self.channel.state).eos
+    }
+
+    pub(super) fn buffering(&self) -> bool {
+        lock(&self.channel.state).is_buffering()
     }
 
     pub(super) fn note_pulled(&self, now: Instant) {

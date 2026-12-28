@@ -408,6 +408,7 @@ fn run_worker(
                         break;
                     }
                     BusEvent::AsyncDone
+                    | BusEvent::Buffering { .. }
                     | BusEvent::DurationChanged
                     | BusEvent::StreamCollection { .. }
                     | BusEvent::Other => {}

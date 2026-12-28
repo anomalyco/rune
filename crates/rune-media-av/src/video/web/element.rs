@@ -11,6 +11,7 @@ use super::media_stream;
 use super::state::FrameUploadTracker;
 use super::state::{
     apply_play_error, check_kind_supported, classify_play_error, element_cross_origin_for_source,
+    next_waiting_flag,
 };
 #[cfg(feature = "web-video")]
 use super::tracks;
@@ -35,7 +36,11 @@ const AUDIO_EVENTS: &[&str] = &[
     "loadedmetadata",
     "durationchange",
     "canplay",
+    "canplaythrough",
+    "seeking",
     "seeked",
+    "waiting",
+    "stalled",
     "ended",
     "error",
     "playing",
@@ -47,7 +52,11 @@ const VIDEO_EVENTS: &[&str] = &[
     "durationchange",
     "loadeddata",
     "canplay",
+    "canplaythrough",
+    "seeking",
     "seeked",
+    "waiting",
+    "stalled",
     "resize",
     "ended",
     "error",
@@ -87,6 +96,7 @@ pub(super) struct WebElement {
     pub(super) rvfc_state: Rc<RefCell<RvfcState>>,
     #[cfg(feature = "web-video")]
     pub(super) event_token: Rc<Cell<u64>>,
+    pub(super) waiting: Rc<Cell<bool>>,
     pub(super) play_gen: Rc<Cell<u64>>,
     pub(super) primed_play: bool,
     #[cfg(feature = "web-video")]
@@ -207,12 +217,14 @@ impl WebElement {
             #[cfg(not(feature = "web-video"))]
             Kind::Video => unreachable!("video rejected by check_kind_supported"),
         };
+        let waiting = Rc::new(Cell::new(false));
+        let waiting_flag = Rc::clone(&waiting);
         let weak = Arc::downgrade(shared);
         #[cfg(feature = "web-video")]
         let (kind_is_video, token) = (kind == Kind::Video, Rc::clone(&event_token));
-        let on_event = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
-            #[cfg(feature = "web-video")]
-            let ev_type = _ev.type_();
+        let on_event = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+            let ev_type = ev.type_();
+            waiting_flag.set(next_waiting_flag(waiting_flag.get(), ev_type.as_str()));
             #[cfg(feature = "web-video")]
             if kind_is_video && matches!(ev_type.as_str(), "loadeddata" | "seeked" | "resize") {
                 token.set(token.get().wrapping_add(1));
@@ -343,6 +355,7 @@ impl WebElement {
             rvfc_state,
             #[cfg(feature = "web-video")]
             event_token,
+            waiting,
             play_gen: Rc::new(Cell::new(0)),
             primed_play: false,
             #[cfg(feature = "web-video")]
@@ -396,6 +409,7 @@ impl WebElement {
             return;
         }
         self.live_ended = true;
+        self.waiting.set(false);
         self.play_gen.set(self.play_gen.get().wrapping_add(1));
         self.primed_play = false;
         self.cancel_rvfc();

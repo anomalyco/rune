@@ -39,6 +39,10 @@ pub(super) fn is_seeking(_: &Shared) -> bool {
     false
 }
 
+pub(super) fn is_buffering(_: &Shared) -> bool {
+    false
+}
+
 pub(super) fn presented_time(_: &Shared) -> Option<f64> {
     None
 }

@@ -8,8 +8,8 @@ use super::super::caps::NegotiatedCaps;
 use super::super::ffi::{BusEvent, SampleUnpack};
 use super::super::lifecycle::{
     PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollPullOutcome, PrerollWatch, ReplacementPullQueue,
-    can_retry_stalled_preroll, device_switch_preroll, is_local_seekable_source,
-    pull_preroll_with_downgrade, replacement_pull_queue,
+    StallWatch, can_retry_stalled_preroll, device_switch_preroll, is_local_file_media_source,
+    is_local_seekable_source, pull_preroll_with_downgrade, replacement_pull_queue,
     should_await_replacement_on_live_downgrade,
 };
 use super::super::state::{
@@ -70,6 +70,8 @@ pub(super) struct WorkerRun {
     pub(super) dmabuf_disabled: bool,
     pub(super) awaiting_cpu_replacement: bool,
     pub(super) local_seekable: bool,
+    pub(super) local_file: bool,
+    pub(super) stall: StallWatch,
     pub(super) preroll: Option<PrerollWatch>,
     pub(super) fatal: bool,
 }
@@ -89,20 +91,6 @@ impl WorkerRun {
         }
     }
 
-    fn sync_audio_props(&mut self, pipe: &GstPipeline, want_muted: bool, want_volume: f32) {
-        if self.video_only {
-            return;
-        }
-        if want_muted != self.applied_muted {
-            pipe.playbin().set_bool_prop(c"mute", want_muted);
-            self.applied_muted = want_muted;
-        }
-        if (want_volume - self.applied_volume).abs() > 1e-4 {
-            pipe.playbin().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
-            self.applied_volume = want_volume;
-        }
-    }
-
     fn execute_seek(
         &mut self,
         pipe: &GstPipeline,
@@ -111,6 +99,7 @@ impl WorkerRun {
         want_playing: bool,
     ) {
         self.eos = false;
+        self.reset_stall(ch, false);
         let hold_zero = self.kind == Kind::Video && is_start_seek(seek.at, seek.restart);
         // Pause before a start-of-clip flushing seek while Playing so GStreamer prerolls the
         // exact post-flush `pts == 0` sample instead of advancing to frame 1/2 before redraw.
@@ -153,7 +142,7 @@ impl WorkerRun {
                 {
                     let mut s = lock(&ch.state);
                     s.error = Some(msg.clone());
-                    s.seeking = false;
+                    (s.seeking, s.reopening, s.gst_buffering, s.stalled) = (false, false, false, false);
                 }
                 self.awaiting_cpu_replacement = false;
                 self.fatal = true;
@@ -163,7 +152,7 @@ impl WorkerRun {
                 {
                     let mut s = lock(&ch.state);
                     s.eos = true;
-                    s.seeking = false;
+                    (s.seeking, s.reopening, s.gst_buffering, s.stalled) = (false, false, false, false);
                     if let Some(pos_ns) = pipe.playbin().query_position_ns() {
                         let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
                         s.position = pos;
@@ -174,8 +163,10 @@ impl WorkerRun {
                 self.awaiting_cpu_replacement = false;
                 self.seeking = false;
                 self.eos = true;
+                self.stall.reset();
                 wake_owner(weak, self.kind);
             }
+            BusEvent::Buffering { percent } => self.on_buffering_message(percent, ch, weak),
             BusEvent::StreamCollection { has_audio } => {
                 if let Some(watch) = &mut self.preroll {
                     watch.note_bus_activity(rune_core::time::now());
@@ -208,7 +199,7 @@ impl WorkerRun {
                     self.prerolling_unpark = false;
                     let want_playing = {
                         let mut s = lock(&ch.state);
-                        s.parked = false;
+                        (s.parked, s.reopening) = (false, false);
                         s.want_playing
                     };
                     if let Some(seek) = self.unpark_seek.take()
@@ -303,6 +294,7 @@ impl WorkerRun {
         self.ready = true;
         self.seeking = false;
         self.preroll = None;
+        self.stall.reset();
         if !self.applied_playing {
             self.paused_since = Some(now);
         }
@@ -311,10 +303,8 @@ impl WorkerRun {
         {
             let mut s = lock(&ch.state);
             let was_ready = s.ready;
-            s.ready = true;
-            s.parked = false;
+            (s.ready, s.parked, s.reopening, s.seeking, s.stalled) = (true, false, false, false, false);
             s.meta = Some(meta);
-            s.seeking = false;
             if !was_ready {
                 s.last_pulled_at = now;
             }
@@ -336,6 +326,7 @@ impl WorkerRun {
                 }
             }
         }
+        super::preroll::notify_buffering(weak, ch);
         wake_owner(weak, self.kind);
     }
 }
@@ -398,6 +389,8 @@ pub(super) fn run_worker(
         dmabuf_disabled: pipe.as_ref().is_some_and(|p| p.dmabuf_disabled),
         awaiting_cpu_replacement: false,
         local_seekable,
+        local_file: is_local_file_media_source(&source),
+        stall: StallWatch::default(),
         preroll: Some(PrerollWatch::start(
             rune_core::time::now(),
             LOAD_PATIENCE,
@@ -579,9 +572,10 @@ pub(super) fn run_worker(
                 run.seeking = false;
                 run.awaiting_cpu_replacement = false;
                 run.preroll = None;
+                run.stall.reset();
                 {
                     let mut s = lock(&ch.state);
-                    s.parked = true;
+                    (s.parked, s.reopening, s.gst_buffering, s.stalled) = (true, false, false, false);
                     s.position = run.parked_position;
                     s.position_at = None;
                     if s.want_playing && !s.eos {
@@ -601,6 +595,7 @@ pub(super) fn run_worker(
                 }
                 run.applied_playing = false;
                 run.paused_since = Some(now);
+                run.reset_stall(&ch, false);
                 let stale = {
                     let mut s = lock(&ch.state);
                     s.position = run.parked_position;
@@ -659,6 +654,7 @@ pub(super) fn run_worker(
                     run.applied_playing = want_playing;
                     if want_playing {
                         run.paused_since = None;
+                        run.stall.reset();
                         let mut s = lock(&ch.state);
                         s.undrawn_paused = false;
                         if drive != WorkerDrive::PlayDropVideo {
@@ -686,7 +682,9 @@ pub(super) fn run_worker(
             if let Some(sink) = &p.appsink {
                 // Pull and drop raw `GstSampleRef` without calling `sample.unpack()` so audio
                 // keeps playing with zero buffer map / NVDEC download / memcpy / window wakes.
-                drop(sink.appsink_try_pull_sample(POLL_NS));
+                let got = sink.appsink_try_pull_sample(POLL_NS).is_some();
+                let t = rune_core::time::now();
+                if got { run.note_sample_progress(&ch, &weak, t); } else { run.poll_video_stall(&ch, &weak, run.video_caps.and_then(|c| c.frame_duration), t); }
             }
             if let Some(pos_ns) = p.playbin().query_position_ns() {
                 let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
@@ -739,6 +737,7 @@ pub(super) fn run_worker(
                         };
                         drop(to_drop);
                         if kept { run.parked_position = pos; } else { run.video_caps = prev_caps; }
+                        run.note_sample_progress(&ch, &weak, sample_now);
                         if should_wake {
                             wake_owner(&weak, kind);
                         }
@@ -759,6 +758,8 @@ pub(super) fn run_worker(
                         break 'worker;
                     }
                 }
+            } else {
+                run.poll_video_stall(&ch, &weak, run.video_caps.and_then(|c| c.frame_duration), rune_core::time::now());
             }
             continue;
         }
@@ -767,10 +768,10 @@ pub(super) fn run_worker(
             && let Some(pos_ns) = p.playbin().query_position_ns()
         {
             let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
+            let pos_now = rune_core::time::now();
             run.parked_position = pos;
-            let mut s = lock(&ch.state);
-            s.position = pos;
-            s.position_at = Some(rune_core::time::now());
+            { let mut s = lock(&ch.state); s.position = pos; s.position_at = Some(pos_now); }
+            run.note_audio_position(&ch, &weak, pos, pos_now);
         }
 
         let guard = lock(&ch.state);
