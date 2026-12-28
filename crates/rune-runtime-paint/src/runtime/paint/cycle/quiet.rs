@@ -424,8 +424,8 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     }
 
     /// Whether any painted [`crate::render::ElementShaderDraw`] lacks a unique owning mounted
-    /// static (non-clock, non-`Live`, non-texture) `El::shader` node or fails marker/spec
-    /// verification.
+    /// settled (non-clock, non-texture, unchanged/settled `Live` uniforms) `El::shader` node or
+    /// fails marker/spec verification.
     fn has_dynamic_or_unowned_element_shader(&self) -> bool {
         let draws = self.paint.element_shaders();
         if draws.is_empty() { return false; }
@@ -470,8 +470,10 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             let Some(node) = self.tree.get_node(owner) else { return true; };
             if recs[owner].id != node.id || node.hidden() { return true; }
             let Some(shader) = node.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else { return true; };
-            if shader.has_live() || shader.has_textures() || shader.uses_clock()
+            if shader.has_textures() || shader.uses_clock()
                 || draw.time != 0.0 || shader.spec().content_hash() != draw.spec.content_hash()
+                || (shader.has_live()
+                    && crate::runtime::paint::content::shader::live_uniforms_dynamic(self, node.id, &node.live, shader, draw))
             { return true; }
         }
         false

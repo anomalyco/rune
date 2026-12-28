@@ -184,6 +184,156 @@ fn smoothed_live_uniform_eases_reverses_and_settles() {
     assert!((rt.core().element_shaders()[0].params[0][0] - 0.0).abs() < 1e-4);
 }
 
+#[test]
+fn settled_live_uniform_with_raw_nan_bytes_skips_and_invalidates_on_change() {
+    struct State {
+        mix: Live<f32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        // Non-canonical NaN payload via `bytes()` must compare by bits so it still settles.
+        let uniforms = ShaderUniforms::new().bytes(&[0x01, 0x00, 0xc0, 0x7f]).live_f32(&s.mix);
+        let shader = ElementShader::new(LIVE_TINT_WGSL).uniforms(uniforms);
+        el().key("card").size(40.0, 30.0).fill(Color::WHITE).shader(shader)
+    }
+    let mut rt = Runtime::new(State { mix: Live::new(0.2) }, view, (64.0, 64.0), Env::new(true, 1.0));
+    assert!(!rt.frame(0.0));
+    assert!(rt.core().idle_paint_eligible(), "unchanged raw NaN bytes + Live uniform must settle");
+    let build0 = rt.core().tree.build_gen;
+    let hash0 = rt.core().element_shaders()[0].state_hash;
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().tree.build_gen, build0);
+
+    assert!(rt.state.mix.set(0.6));
+    assert!(!rt.core().idle_paint_eligible());
+    assert!(!rt.frame(1.0 / 60.0));
+    assert!(rt.core().tree.build_gen > build0);
+    assert_eq!(rt.core().element_shaders()[0].params[0][1], 0.6);
+    assert_ne!(rt.core().element_shaders()[0].state_hash, hash0);
+    let build1 = rt.core().tree.build_gen;
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().tree.build_gen, build1);
+}
+
+#[test]
+fn smoothed_live_uniforms_block_while_easing_and_skip_once_settled() {
+    struct State {
+        mix: Live<f32>,
+        tint: Live<Color>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let curve = rune_motion::Curve::tween(0.2, rune_motion::Easing::LINEAR);
+        let shader = ElementShader::new(LIVE_TINT_WGSL)
+            .live_f32(s.mix.smooth_with(curve))
+            .live_color(s.tint.smooth_with(curve));
+        el().key("card").size(40.0, 30.0).fill(Color::WHITE).shader(shader)
+    }
+    let state = State { mix: Live::new(0.0), tint: Live::new(srgb_color(0.2, 0.55, 0.85)) };
+    let mut rt = Runtime::new(state, view, (64.0, 64.0), Env::new(true, 1.0));
+    assert!(!rt.frame(0.0));
+    assert!(rt.core().idle_paint_eligible(), "initially settled smoothed uniforms must be eligible");
+    let build0 = rt.core().tree.build_gen;
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().tree.build_gen, build0);
+
+    // Unlatched writes immediately block cheap paint paths before `frame()` runs.
+    assert!(rt.state.mix.set(1.0));
+    assert!(rt.state.tint.set(srgb_color(0.85, 0.3, 0.15)));
+    assert!(!rt.core().idle_paint_eligible());
+    assert!(!rt.core().idle_paint_eligible_for_spatial_scroll(true, true));
+
+    let _ = rt.frame(0.04);
+    assert!(rt.frame(0.04), "expected smoothed uniforms mid-flight");
+    assert!(!rt.core().idle_paint_eligible());
+    assert!(!rt.core().idle_paint_eligible_for_spatial_scroll(true, true));
+
+    let mut settled = false;
+    for _ in 0..40 {
+        if !rt.frame(0.02) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "smoothed uniforms must settle");
+    assert_eq!(rt.core().element_shaders()[0].params[0][0], 1.0);
+    // `Color` tracks round-trip through Oklab; once settled, both paths must still re-enable.
+    assert!(rt.core().idle_paint_eligible());
+    assert!(rt.core().idle_paint_eligible_for_spatial_scroll(true, false));
+    let build1 = rt.core().tree.build_gen;
+    assert!(!rt.frame(1.0 / 60.0));
+    assert_eq!(rt.core().tree.build_gen, build1);
+
+    // Resuming animation invalidates again and repaints to the new target without stale frames.
+    assert!(rt.state.mix.set(0.25));
+    assert!(!rt.core().idle_paint_eligible());
+    let mut resettled = false;
+    for _ in 0..40 {
+        if !rt.frame(0.02) {
+            resettled = true;
+            break;
+        }
+    }
+    assert!(resettled);
+    assert_eq!(rt.core().element_shaders()[0].params[0][0], 0.25);
+    assert!(rt.core().idle_paint_eligible());
+}
+
+#[test]
+fn spatial_pure_scroll_runs_over_settled_live_shader_and_rebuilds_on_change() {
+    use crate::{ScrollSpec, col, row};
+    use rune_runtime::runtime::paint::spatial::with_spatial_nodes_enabled;
+
+    struct State {
+        mix: Live<f32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let shader = ElementShader::new(LIVE_TINT_WGSL).live_f32(&s.mix);
+        row()
+            .size(200.0, 100.0)
+            .child(el().key("bg").size(40.0, 100.0).shrink_by(0.0).fill(Color::WHITE).shader(shader))
+            .child(
+                col()
+                    .key("vp")
+                    .size(160.0, 100.0)
+                    .shrink_by(0.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..24).map(|i| {
+                        let c = if i % 2 == 0 { Color::WHITE } else { Color::BLACK };
+                        el().size(160.0, 24.0).shrink_by(0.0).fill(c)
+                    })),
+            )
+    }
+    let set_scroll = |rt: &mut Runtime<State>, y: f64| {
+        let id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+        rt.core_mut().scroll.scrolls.get_mut(&id).unwrap().offset = y;
+    };
+    with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(State { mix: Live::new(0.25) }, view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.core().paint.spatial.pure_scroll_stamp.is_some());
+
+        set_scroll(&mut rt, 12.0);
+        let hits0 = rt.core().paint.spatial.fast_scroll_hits;
+        let gen0 = rt.core().tree.build_gen;
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().paint.spatial.fast_scroll_hits, hits0 + 1, "settled live shader must allow spatial pure scroll");
+        assert_eq!(rt.core().tree.build_gen, gen0);
+
+        assert!(rt.state.mix.set(0.8));
+        set_scroll(&mut rt, 24.0);
+        let hits1 = rt.core().paint.spatial.fast_scroll_hits;
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().paint.spatial.fast_scroll_hits, hits1, "changed live shader must bail out of spatial pure scroll");
+        assert!(rt.core().tree.build_gen > gen0);
+        assert_eq!(rt.core().element_shaders()[0].params[0][0], 0.8);
+
+        set_scroll(&mut rt, 36.0);
+        let gen2 = rt.core().tree.build_gen;
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core().paint.spatial.fast_scroll_hits, hits1 + 1, "re-settled live shader must resume spatial pure scroll");
+        assert_eq!(rt.core().tree.build_gen, gen2);
+    });
+}
 
 #[test]
 fn clock_is_opt_in_and_sleeps_when_static_or_hidden() {

@@ -1,0 +1,1 @@
+- Treat mounted `El::shader` layers with `Live` or smoothed `Binding` uniforms as static for idle-build skipping and spatial pure scrolling while their uniforms are settled and match the last drawn bits, rebuilding immediately when a uniform changes or resumes easing (#13154).
