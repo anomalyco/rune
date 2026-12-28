@@ -337,6 +337,8 @@ fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
             crate::text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
                 .key("editor")
                 .w_full()
+                // Keep off-screen rows waiting deterministically without headless wall-clock slicing.
+                .viewport_text_fill(true)
                 .on_edit(|s: &mut App| &mut s.edit),
         )
     }

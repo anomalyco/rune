@@ -929,7 +929,7 @@ fn build_panel_decorates_standalone_dialog_without_layer_or_scrim() {
     assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("preview-scrim")));
     assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("preview-layer")));
     let alert = find_a11y(&tree, "custom-warn").expect("standalone alertdialog node");
-    assert_eq!(alert["role"], "alertdialog");
+    assert_eq!(alert["role"], "alert-dialog");
     assert_eq!(alert["name"], "Heads up");
     assert!(!has_state(alert, "modal"));
 }
