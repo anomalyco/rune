@@ -1,0 +1,1 @@
+- Runtime: keep `versioned_shape_nodes` sorted and deduplicated (dropping any non-live slot) in `TreeState::apply_slot_remap_table` so surviving `LiveShape` and `shape_with_live` elements keep redrawing after slot compaction instead of being copied stale by paint keep (#13189).
