@@ -181,6 +181,19 @@ fn populate_preview_scene(
         if n.vis.icon_turn != 0.0 { scene.set(n.id, P_ICON_TURN, n.vis.icon_turn); }
         if let Some(ca) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_CONIC_ANGLE)) { scene.set(n.id, P_CONIC_ANGLE, ca); }
         if let Some(dp) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_DASH_PHASE)) { scene.set(n.id, P_DASH_PHASE, dp); }
+        if n.vis.effect.is_some() {
+            if let Some((s, id)) = src_scene.zip(live_id) {
+                for p in P_EFFECT_DATA {
+                    if let Some(v) = scene_access::get_custom(s, id, p) { scene.set(n.id, p, v); }
+                }
+            } else {
+                for b in n.live.iter() {
+                    if let crate::live::Property::EffectData(lane) = b.property && let Some(v) = b.peek_f32() {
+                        scene.set(n.id, P_EFFECT_DATA[usize::from(lane & 3)], if v.is_finite() { v } else { 0.0 });
+                    }
+                }
+            }
+        }
     }
     let _ = scene.frame();
     scene

@@ -332,6 +332,7 @@ fn clear_node_seen(n: &mut Node) {
                     crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
                     crate::live::Property::ConicAngle => { scene.store_mut().remove(old.id, P_CONIC_ANGLE); }
                     crate::live::Property::DashPhase => { scene.store_mut().remove(old.id, P_DASH_PHASE); }
+                    crate::live::Property::EffectData(lane) => { scene.store_mut().remove(old.id, P_EFFECT_DATA[usize::from(lane & 3)]); }
                     crate::live::Property::ShaderF32(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_f32(off)); }
                     crate::live::Property::ShaderVec2(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec2(off)); }
                     crate::live::Property::ShaderVec4(off) => { scene.store_mut().remove(old.id, crate::runtime::motion::props::p_shader_vec4(off)); }
