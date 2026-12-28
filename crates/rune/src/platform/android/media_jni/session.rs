@@ -55,6 +55,7 @@ struct SessionClassCache {
     update_metadata: jmethodID,
     update_playback: jmethodID,
     update_custom_actions: jmethodID,
+    update_reserved_slots: jmethodID,
     close: jmethodID,
 }
 
@@ -123,11 +124,13 @@ pub(super) unsafe fn register_media_session_natives(env: *mut JNIEnv) {
             c"updateCustomActions",
             c"([I[Ljava/lang/String;[Ljava/lang/String;[I)V",
         );
+        let update_reserved_slots = method_id(env, cls, c"updateReservedSlots", c"(ZZ)V");
         let close = method_id(env, cls, c"close", c"()V");
         if open.is_null()
             || update_metadata.is_null()
             || update_playback.is_null()
             || update_custom_actions.is_null()
+            || update_reserved_slots.is_null()
             || close.is_null()
         {
             return;
@@ -142,6 +145,7 @@ pub(super) unsafe fn register_media_session_natives(env: *mut JNIEnv) {
             update_metadata,
             update_playback,
             update_custom_actions,
+            update_reserved_slots,
             close,
         };
         if let Err(unused) = SESSION_CLASS.set(cache) {
@@ -359,6 +363,22 @@ impl AndroidMediaSessionHandle for JniSessionHandle {
                     jvalue { l: res_arr.obj() },
                 ];
                 call(env, self.obj, cache.update_custom_actions, args.as_ptr());
+                jni_clear_exception(env);
+            }
+        });
+    }
+
+    fn update_reserved_slots(&self, reserve_previous: bool, reserve_next: bool) {
+        let Some(cache) = SESSION_CLASS.get() else { return };
+        let _ok = with_jni_env(|env| {
+            // SAFETY: `env` is attached and `self.obj` is a live `RuneMediaSession` global ref.
+            unsafe {
+                let Some(call) = (**env).CallVoidMethodA else { return };
+                let args = [
+                    jvalue { z: if reserve_previous { JNI_TRUE } else { JNI_FALSE } },
+                    jvalue { z: if reserve_next { JNI_TRUE } else { JNI_FALSE } },
+                ];
+                call(env, self.obj, cache.update_reserved_slots, args.as_ptr());
                 jni_clear_exception(env);
             }
         });
