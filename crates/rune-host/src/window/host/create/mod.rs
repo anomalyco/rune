@@ -46,8 +46,6 @@ mod first_frame;
 #[doc(hidden)] pub mod recovery;
 #[doc(hidden)] pub mod surface;
 
-
-
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use gpu::{DcompHandoverPlan, dcomp_handover_plan};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -278,7 +276,7 @@ impl Host {
                 window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None)))));
             }
             if visible {
-                crate::platform::macos::order_front(&window, focus);
+                crate::platform::macos::transient::order_front_initial(&window, &self.native_handle, self.transient.parent.as_ref(), focus);
             }
             if open_as.maximizes() && !maximize_first {
                 window.set_maximized(true);
@@ -349,7 +347,7 @@ impl Host {
             (None, None)
         };
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        let transient_outcome = self.transient.parent.as_ref().map(|_| crate::TransientOutcome::Unsupported);
+        let transient_outcome = plan::resolve_non_unix_transient(&window, &self.native_handle, self.transient.parent.as_ref());
         self.native_handle.set_transient_outcome(transient_outcome);
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if !self.wayland
@@ -613,6 +611,7 @@ impl Host {
             attention: Default::default(),
             background_color: Default::default(),
             panel,
+            transient_parent: self.native_handle.transient_parent_weak(),
             materials,
             native_views,
             dot_cycles,

@@ -1,4 +1,4 @@
-//! Linux transient-parent and modal dialog window configuration.
+//! Transient-parent and modal dialog window configuration.
 
 use std::fmt;
 
@@ -12,8 +12,12 @@ use std::fmt;
 /// X11).
 ///
 /// Applied on Linux/BSD desktop backends (Wayland and X11) before the window maps on every native
-/// creation, including recreations after hide, close, or GPU release. Ignored on other platforms
-/// (reporting [`TransientOutcome::Unsupported`]).
+/// creation, including recreations after hide, close, or GPU release. On macOS,
+/// [`Self::Window`] is validated at creation and attached via
+/// `addChildWindow:ordered:NSWindowAbove` when shown (detached on hide, close, or release); see
+/// [`WindowHandle::place_in_parent`](crate::WindowHandle::place_in_parent) to place and show a
+/// child synchronously. Foreign handles on macOS and all variants on other platforms report
+/// [`TransientOutcome::Unsupported`].
 ///
 /// ```no_run
 /// use rune::{App, AppSpec, TransientParent, WindowOptions, el};
@@ -117,7 +121,8 @@ impl TransientParent {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TransientOutcome {
-    /// The compositor or X server accepted the transient parent before the window mapped.
+    /// The windowing system accepted the transient parent (on macOS, a live
+    /// [`TransientParent::Window`] was validated and attaches when shown).
     Applied,
     /// The requested parent no longer exists, was rejected by the compositor/server, or was
     /// invalid (for example a revoked `xdg_foreign_v2` handle, a closed
@@ -125,7 +130,7 @@ pub enum TransientOutcome {
     ParentGone,
     /// Transient parenting is unsupported on this platform, backend, or compositor, or the parent
     /// targets a different windowing backend (for example an X11 XID on Wayland, a compositor
-    /// without `zxdg_importer_v2`, or a non-Linux platform).
+    /// without `zxdg_importer_v2`, a foreign handle on macOS, or an unsupported platform).
     Unsupported,
 }
 
@@ -181,7 +186,7 @@ impl TransientSpec {
         self.modal.unwrap_or(false)
     }
 
-    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     #[doc(hidden)] pub fn has_parent(&self) -> bool {
         self.parent.is_some()
     }
@@ -206,9 +211,11 @@ impl super::WindowOptions {
     /// `.windows(...)`, or `.resize_edges(...)` settings already configured.
     ///
     /// Applied on Linux/BSD (Wayland `zxdg_importer_v2` / `xdg_toplevel.set_parent`, X11
-    /// `WM_TRANSIENT_FOR`) before the window maps on every native creation, including recreations.
-    /// Pair with [`.modal(true)`](Self::modal) for modal dialog hints. Ignored on other
-    /// platforms (reporting [`TransientOutcome::Unsupported`]).
+    /// `WM_TRANSIENT_FOR`) before the window maps on every native creation, including recreations,
+    /// and on macOS for [`TransientParent::Window`] via `addChildWindow:ordered:NSWindowAbove`
+    /// when shown (detached on hide, close, or release). Pair with [`.modal(true)`](Self::modal)
+    /// for modal dialog hints on Linux/BSD. Ignored on other platforms (reporting
+    /// [`TransientOutcome::Unsupported`]).
     pub fn transient_for(mut self, parent: impl Into<TransientParent>) -> Self {
         self.extra_mut().transient.parent = Some(parent.into());
         self
@@ -246,7 +253,9 @@ impl<S: 'static> crate::App<S> {
     /// `set_parent_of`, while in-process windows use `xdg_toplevel.set_parent`, before the first
     /// buffer commit. On X11, the window is created hidden so `WM_TRANSIENT_FOR` (and
     /// `_NET_WM_STATE_MODAL` when [`.modal(true)`](Self::modal) is set) is committed and synced on
-    /// the X server before `MapWindow`. Read the result from
+    /// the X server before `MapWindow`. On macOS, [`TransientParent::Window`] is validated at
+    /// creation and attached via `addChildWindow:ordered:NSWindowAbove` when shown (detached on
+    /// hide, close, or release). Read the result from
     /// [`WindowHandle::transient_outcome`](crate::WindowHandle::transient_outcome) inside
     /// `on_window`, `on_created`, or `on_ready`. Ignored on other platforms.
     pub fn transient_for(mut self, parent: impl Into<TransientParent>) -> Self {

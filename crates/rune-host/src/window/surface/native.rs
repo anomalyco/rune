@@ -37,6 +37,8 @@ use std::sync::Arc;
     /// Last opaque `NSWindow.backgroundColor` synced from `RuntimeCore::clear_color()`.
     #[doc(hidden)] pub background_color: crate::platform::macos::background::WindowBackgroundSync,
     #[doc(hidden)] pub panel: Option<crate::platform::macos::Panel>,
+    /// Configured in-process `transient_for` parent, attached on show and detached on hide/drop.
+    #[doc(hidden)] pub transient_parent: std::sync::Weak<crate::window::handle::NativeWindow>,
     /// `El::system_material` views behind the Metal layer.
     #[doc(hidden)] pub materials: crate::window::shell_hooks::MacosMaterials,
     /// Hosted `El::native_view` containers above the Metal layer.

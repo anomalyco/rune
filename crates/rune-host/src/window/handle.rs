@@ -87,6 +87,8 @@ pub enum Attention {
     #[cfg(not(any(target_os = "ios", target_os = "android")))] #[doc(hidden)] pub window: Mutex<Weak<Window>>,
     #[doc(hidden)] pub number: AtomicU32,
     #[doc(hidden)] pub transient_outcome: std::sync::atomic::AtomicU8,
+    #[doc(hidden)] pub visibility_fence: Mutex<transient::VisibilityFence>,
+    #[cfg(target_os = "macos")] #[doc(hidden)] pub transient_parent: Mutex<Weak<NativeWindow>>,
     #[doc(hidden)] pub ready: AtomicBool,
     /// Whether the host currently considers this window shown (`Life::shown() && win.is_some()`).
     #[doc(hidden)] pub shown: AtomicBool,
@@ -677,7 +679,8 @@ impl WindowHandle {
     /// Brings an open, visible window in front of this app's other windows without activating it
     /// or stealing keyboard focus, so a held press or drag on another window is not cancelled.
     ///
-    /// Supported on macOS (`orderFront:`) and Windows (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
+    /// Supported on macOS (`orderFront:`, or above sibling child windows when attached via
+    /// `transient_for`) and Windows (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
     /// Returns `false` elsewhere, or when closed or hidden. Call on the UI thread.
     pub fn raise(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -777,6 +780,7 @@ mod appearance;
 #[doc(hidden)] pub mod frame;
 #[doc(hidden)] pub mod requests;
 #[doc(hidden)] pub mod tabbing;
+#[doc(hidden)] pub mod transient;
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use frame::{MacZoomAction, macos_zoom_action};
 #[cfg(any(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32", target_os = "ios", target_os = "android")), test, feature = "test-hooks"))]

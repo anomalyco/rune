@@ -130,4 +130,98 @@ impl Host {
         self.sync_origin();
         self.placement_watch.mark_dirty();
     }
+
+    /// Dispatches a queued `WakeEvent::Window` through [`WindowHandle`]'s visibility fence so
+    /// stale queued `Show`/`Hide` events cannot overwrite a newer synchronous `place_in_parent`
+    /// or `hide_now`.
+    #[doc(hidden)] pub fn handle_window_wake(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: crate::app::WindowRequest,
+    ) {
+        use crate::window::handle::transient::VisibilityAction;
+        match self.native_handle.decide_visibility(&request) {
+            VisibilityAction::Skip => {}
+            VisibilityAction::PlacedShow => {
+                let _ = self.native_handle.take_placed_frame_dirty();
+                self.sync_placed_in_parent(event_loop);
+            }
+            VisibilityAction::Show => {
+                if self.native_handle.take_placed_frame_dirty() {
+                    self.sync_placed_in_parent_frame();
+                }
+                self.show(event_loop);
+            }
+            VisibilityAction::Open => {
+                if self.native_handle.take_placed_frame_dirty() {
+                    self.sync_placed_in_parent_frame();
+                }
+                self.window_request(event_loop, request);
+            }
+            VisibilityAction::Hide => self.hide(event_loop),
+            VisibilityAction::Close => self.close_programmatic(event_loop),
+        }
+    }
+
+    /// Syncs stored host geometry, surface size, and origin after a synchronous
+    /// `WindowHandle::place_in_parent(Some(_))` moved or resized the native window.
+    fn sync_placed_in_parent_frame(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.placement = None;
+            self.options.position = None;
+            self.options.physical_size = None;
+            self.args.size = None;
+            self.centered = false;
+            self.app.rt_mut().host.fit.set_center_on_first_fit(false);
+            self.app.rt_mut().host.window_frame = None;
+            self.reopen.clear_position();
+            self.reopen.clear_size();
+            self.supersede_frame_move();
+            self.frame_move = None;
+            self.revoke_stall_present();
+            if let Some(w) = &self.win {
+                if let Some((outer, _, _)) = crate::platform::macos::window_geometry(&w.window) {
+                    self.logical_position = Some((f64::from(outer[0]), f64::from(outer[1])));
+                }
+                if let Some(content) =
+                    crate::platform::macos::transient::current_content_size(&w.window)
+                {
+                    self.geometry.size = content;
+                }
+            }
+            let resized = self.win.is_some() && !self.gpu_loss_failed() && self.sync_surface_size();
+            self.sync_origin();
+            self.placement_watch.mark_dirty();
+            resized
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Completes host-side show bookkeeping after a synchronous `place_in_parent(Some(_))`
+    /// without taking keyboard focus (even for launcher panels).
+    fn sync_placed_in_parent(&mut self, event_loop: &ActiveEventLoop) {
+        let resized = self.sync_placed_in_parent_frame();
+        let already_shown =
+            self.life.shown() && self.win.as_ref().is_some_and(|w| w.is_visible_native());
+        if already_shown {
+            if resized && let Some(w) = &self.win {
+                w.request_redraw();
+            }
+            return;
+        }
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+            t.invalidate_gpu_meta();
+        }
+        self.reveal(event_loop, crate::window::state::Reveal::Show, None);
+        #[cfg(target_os = "macos")]
+        if self.native_handle.is_concealed()
+            && let Some(w) = &self.win
+        {
+            let _ = crate::platform::macos::set_alpha(&w.window, 0.0);
+        }
+    }
 }

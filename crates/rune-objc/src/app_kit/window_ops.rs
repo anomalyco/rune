@@ -1,9 +1,10 @@
 //! Ordering, chrome, sharing, appearance, and [`NSPanel`] helpers for [`NSWindow`].
 
 use crate::cf::NSString;
+use crate::foundation::NSArray;
 use crate::macros::opt_ptr;
 use crate::retained::Retained;
-use crate::runtime::{AnyObject, BOOL, NSInteger, NSRect, NSSize, from_objc_bool, objc_bool};
+use crate::runtime::{AnyObject, BOOL, NSInteger, NSRect, NSSize, NSUInteger, from_objc_bool, objc_bool};
 use crate::{class, msg_send};
 
 use super::enums::{
@@ -61,6 +62,72 @@ impl NSWindow {
                 relativeTo: other_window_number
             ];
         }
+    }
+
+    /// Attaches `child` as a child window of `self` (`addChildWindow:ordered:`).
+    #[inline]
+    pub fn add_child_window(&self, child: &NSWindow, ordered: NSWindowOrderingMode) {
+        // SAFETY: `self` and `child` are valid `NSWindow` instances on the main thread.
+        unsafe {
+            let (): () = msg_send![
+                self.as_objc_ptr(),
+                addChildWindow: child.as_objc_ptr(),
+                ordered: ordered
+            ];
+        }
+    }
+
+    /// Detaches `child` from `self`'s child windows (`removeChildWindow:`).
+    #[inline]
+    pub fn remove_child_window(&self, child: &NSWindow) {
+        // SAFETY: `self` and `child` are valid `NSWindow` instances on the main thread.
+        unsafe {
+            let (): () = msg_send![self.as_objc_ptr(), removeChildWindow: child.as_objc_ptr()];
+        }
+    }
+
+    /// Returns this window's parent window, if attached as a child window (`parentWindow`).
+    #[inline]
+    pub fn parent_window(&self) -> Option<Retained<NSWindow>> {
+        // SAFETY: `self` is a valid `NSWindow`; `parentWindow` returns null or a borrowed `NSWindow *`.
+        let raw: *mut NSWindow = unsafe { msg_send![self.as_objc_ptr(), parentWindow] };
+        // SAFETY: Retains `raw` if non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
+    /// Returns this window's attached child windows (`childWindows`), or an empty `Vec` when none.
+    #[inline]
+    pub fn child_windows(&self) -> Vec<Retained<NSWindow>> {
+        // SAFETY: `self` is a valid `NSWindow`; `childWindows` returns null or an `NSArray<NSWindow *> *`.
+        let raw: *mut NSArray = unsafe { msg_send![self.as_objc_ptr(), childWindows] };
+        // SAFETY: Retains `raw` if non-null.
+        let Some(array) = (unsafe { Retained::retain_raw(raw) }) else {
+            return Vec::new();
+        };
+        array
+            .to_vec()
+            .into_iter()
+            // SAFETY: Every element of `NSWindow.childWindows` is an `NSWindow`.
+            .map(|obj| unsafe { obj.cast::<NSWindow>() })
+            .collect()
+    }
+
+    /// Returns window numbers in front-to-back order (`+[NSWindow windowNumbersWithOptions:]`).
+    #[inline]
+    pub fn window_numbers_with_options(options: NSUInteger) -> Vec<NSInteger> {
+        let cls = class!(NSWindow);
+        // SAFETY: `+[NSWindow windowNumbersWithOptions:]` returns null or an `NSArray<NSNumber *> *`.
+        let raw: *mut NSArray = unsafe { msg_send![cls, windowNumbersWithOptions: options] };
+        // SAFETY: Retains `raw` if non-null.
+        let Some(array) = (unsafe { Retained::retain_raw(raw) }) else {
+            return Vec::new();
+        };
+        array
+            .to_vec()
+            .into_iter()
+            // SAFETY: Every element returned by `windowNumbersWithOptions:` is an `NSNumber`.
+            .map(|num| unsafe { msg_send![&*num, integerValue] })
+            .collect()
     }
 
     /// Makes the window key (`makeKeyWindow`).
