@@ -289,25 +289,30 @@ fn link_mark_draws_on_inline_code_links_while_link_icons_skip_them() {
     );
     trt.frame(0.0);
     let plain_w = col0_width(&trt);
+    let settle = |rt: &mut Runtime<TableApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    };
     trt.update(|s, _| s.mark = Some((12.0, 6.0)));
-    trt.frame(1.0 / 60.0);
+    settle(&mut trt);
     let small_w = col0_width(&trt);
     assert!(small_w > plain_w + 12.0, "expected marked code-link col ({small_w}) > plain ({plain_w})");
     trt.update(|s, _| s.mark = Some((28.0, 8.0)));
-    trt.frame(2.0 / 60.0);
+    settle(&mut trt);
     let wide_w = col0_width(&trt);
     assert!(wide_w > small_w + 12.0, "expected wider unkeyed code-link col ({wide_w}) > small ({small_w})");
     trt.update(|s, _| {
         s.mark = Some((10.0, 4.0));
         s.key = Some(1);
     });
-    trt.frame(3.0 / 60.0);
+    settle(&mut trt);
     let keyed_small = col0_width(&trt);
     trt.update(|s, _| {
         s.mark = Some((30.0, 8.0));
         s.key = Some(2);
     });
-    trt.frame(4.0 / 60.0);
+    settle(&mut trt);
     let keyed_wide = col0_width(&trt);
     assert!(keyed_wide > keyed_small + 16.0, "expected wider keyed code-link col ({keyed_wide}) > ({keyed_small})");
 
