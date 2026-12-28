@@ -9,9 +9,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::instance::{
     Instance, KIND_RECT, Kind, NO_CLIP, STOP_FADE_BIAS, pack_clip_radii, pack_fade, shader_consts,
     unpack_clip_radii, unpack_fade,
+};
+use crate::{
+    Blend, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM,
+    LAYER_RENDER_EFFECT_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM,
 };
 
 mod sync;
@@ -526,6 +532,83 @@ pub(crate) fn compose_clip_fade(
     (next_clip, out_fade)
 }
 
+static WARNED_DROPPED_LAYER_EFFECT: AtomicBool = AtomicBool::new(false);
+
+/// Returns a short label for an offscreen-only effect on a `Kind::Layer` marker that
+/// [`flatten_layers_into`] cannot preserve inline, or `None` when only clip, fade, opacity, or a
+/// cache hint is present.
+#[inline]
+fn dropped_layer_effect(inst: &Instance) -> Option<&'static str> {
+    if let Some(transform) = inst.layer_transform() {
+        return Some(match transform {
+            rune_paint::LayerTransform::Rotate { .. } => "rotation",
+            rune_paint::LayerTransform::Affine(_) => "affine transform",
+            rune_paint::LayerTransform::Perspective(_) => "perspective/3D transform",
+        });
+    }
+    if rune_paint::layer_blur_sigma(inst.params[2]) > 0.0 {
+        return Some("layer blur");
+    }
+    let p3 = inst.params[3];
+    if p3 == LAYER_MASK_PARAM {
+        return Some("layer mask");
+    }
+    if p3 == LAYER_SHADER_PARAM {
+        return Some("element shader");
+    }
+    if p3 == LAYER_MOTION_BLUR_PARAM {
+        return Some("motion blur");
+    }
+    if p3 == LAYER_SCROLL_FADE_BLUR_PARAM {
+        return Some("scroll-fade blur");
+    }
+    if p3 == LAYER_DROP_SHADOW_PARAM {
+        return Some("drop shadow");
+    }
+    if p3 == LAYER_RENDER_EFFECT_PARAM {
+        return Some("render effect");
+    }
+    if p3 != 1.0 && inst.radii[3] != 0.0 {
+        return Some("cutout");
+    }
+    if inst.layer_blend() != Blend::SourceOver || !inst.layer_blend_mode().is_normal() {
+        return Some("blend mode");
+    }
+    if inst.layer_isolated() {
+        return Some("layer isolation");
+    }
+    None
+}
+
+#[inline]
+fn claim_dropped_layer_effect_warning(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::Relaxed)
+}
+
+#[cold]
+#[inline(never)]
+fn warn_dropped_layer_effect_once(effect: &str) {
+    if !claim_dropped_layer_effect_warning(&WARNED_DROPPED_LAYER_EFFECT) {
+        return;
+    }
+    let msg = format!(
+        "offscreen layer {effect} ignored (drawn flat/untransformed) because the `layer-effects` \
+         feature is disabled; enable `layer-effects` on `rune` (turned off by \
+         `default-features = false`)"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    rune_core::eprintln_lossy!("rune: {msg} (further warnings suppressed)");
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::warn_1(&format!("rune: {msg} (further warnings suppressed)").into());
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback,
+        None,
+        &msg,
+    );
+}
+
 /// Flattens `Kind::Layer` / `Kind::LayerEnd` scopes from `instances` into `out` with identical
 /// length (`out.len() == instances.len()`), and populates `scopes` with sorted `(begin, end)`
 /// inclusive index pairs for every opened `Kind::Layer` (unclosed scopes terminate at
@@ -558,6 +641,11 @@ pub(crate) fn flatten_layers_into(
             Some(Kind::Layer) => {
                 if let Some(start) = top_run_start.take() {
                     out.extend_from_slice(&instances[start..idx]);
+                }
+                if !WARNED_DROPPED_LAYER_EFFECT.load(Ordering::Relaxed)
+                    && let Some(effect) = dropped_layer_effect(inst)
+                {
+                    warn_dropped_layer_effect_once(effect);
                 }
                 let raw_opacity = sanitize_opacity(inst.fill[3]);
                 let raw_sid = inst.spatial_id();
