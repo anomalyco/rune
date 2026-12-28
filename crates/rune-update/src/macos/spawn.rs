@@ -206,6 +206,7 @@ fn is_handoff_env_key(key: &str, legacy_prefix: Option<&str>) -> bool {
         key,
         "RUNE_RELAUNCH_AFTER"
             | "RUNE_INSTANCE_HANDED"
+            | "RUNE_OPEN_INACTIVE"
             | "__CFBundleIdentifier"
             | ENV_LEGACY_PREFIX
             | ENV_EXCLUDED_SIBLINGS
@@ -239,15 +240,20 @@ fn is_handoff_env_key(key: &str, legacy_prefix: Option<&str>) -> bool {
 /// Builds the scrubbed `envp` vector for `posix_spawn`, dual-emitting `RUNE_UPDATE_*` and
 /// optional `<legacy_env_prefix>_*` per `R-01`.
 pub fn build_envp(plan: &SpawnPlan<'_>) -> Vec<CString> {
+    build_envp_from(plan, std::env::vars_os())
+}
+
+fn build_envp_from(
+    plan: &SpawnPlan<'_>,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<CString> {
     let legacy = plan
         .legacy_env_prefix
         .map(|p| p.trim_end_matches('_'))
         .filter(|p| !p.is_empty() && *p != CANONICAL_ENV_PREFIX);
     let mut env: Vec<CString> = Vec::new();
-    for (k, v) in std::env::vars_os() {
-        let drop_key = k.to_str().is_some_and(|ks| is_handoff_env_key(ks, legacy))
-            || (plan.no_activate && k == "RUNE_OPEN_INACTIVE");
-        if drop_key {
+    for (k, v) in vars {
+        if k.to_str().is_some_and(|ks| is_handoff_env_key(ks, legacy)) {
             continue;
         }
         let mut entry = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
@@ -693,12 +699,58 @@ fn kevent_entry(ident: libc::uintptr_t, filter: i16, flags: u16, fflags: u32) ->
 
 #[cfg(test)]
 mod tests {
-    use super::is_handoff_env_key;
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::{SpawnPlan, build_envp_from, is_handoff_env_key};
+
+    fn sample_plan(no_activate: bool) -> SpawnPlan<'static> {
+        SpawnPlan {
+            dest: Path::new("/Applications/Demo.app"),
+            exe_rel: Path::new("Contents/MacOS/demo"),
+            args: &[],
+            wait_pid: 100,
+            no_activate,
+            warmed: false,
+            legacy_env_prefix: None,
+            main_timeout: Duration::from_secs(5),
+            first_frame_timeout: Duration::from_secs(5),
+        }
+    }
 
     #[test]
     fn handoff_env_scrubs_update_telemetry_keys() {
         assert!(is_handoff_env_key(crate::apply::CLICK_EPOCH_US_ENV, None));
         assert!(is_handoff_env_key(crate::apply::VERIFY_QUICK_US_ENV, None));
+        assert!(is_handoff_env_key("RUNE_OPEN_INACTIVE", None));
         assert!(!is_handoff_env_key("PATH", None));
+    }
+
+    #[test]
+    fn build_envp_scrubs_inherited_open_inactive_on_active_relaunch() {
+        let inherited = [
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("RUNE_OPEN_INACTIVE"), OsString::from("1")),
+        ];
+        let active: Vec<String> = build_envp_from(&sample_plan(false), inherited.clone())
+            .into_iter()
+            .map(|c| c.to_string_lossy().into_owned())
+            .collect();
+        assert!(active.contains(&"PATH=/usr/bin".to_owned()));
+        assert!(!active.iter().any(|kv| kv.starts_with("RUNE_OPEN_INACTIVE=")));
+
+        let inactive: Vec<String> = build_envp_from(&sample_plan(true), inherited)
+            .into_iter()
+            .map(|c| c.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            inactive
+                .iter()
+                .filter(|kv| kv.starts_with("RUNE_OPEN_INACTIVE="))
+                .count(),
+            1,
+        );
+        assert!(inactive.contains(&"RUNE_OPEN_INACTIVE=1".to_owned()));
     }
 }

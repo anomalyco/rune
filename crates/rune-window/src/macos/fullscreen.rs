@@ -407,7 +407,7 @@ impl RuneWindowDelegate {
         if visible {
             self.state().initial_active.set(true);
             self.cancel_pending_hide();
-            self.window().make_key_and_order_front(None);
+            super::activation::order_front_for_launch(self.window(), self.mtm());
         } else {
             self.state().initial_fullscreen.set(false);
             self.invalidate_fullscreen_retry();
