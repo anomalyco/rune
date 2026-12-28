@@ -167,6 +167,7 @@ impl OwnedAhb {
             raw_ptr: self.ptr.as_ptr().addr(),
             width: desc.width,
             height: desc.height,
+            stride: desc.stride,
             ahb_format: desc.format,
             usage: desc.usage,
         }

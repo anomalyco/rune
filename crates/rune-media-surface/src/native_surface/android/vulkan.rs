@@ -4,9 +4,12 @@
 #![allow(unsafe_code)]
 
 use super::abi::{
-    ALPHA_FILL_WGSL, AhbBarrierSpec, ExternalQueueFamily, ImportCapabilities, ImportMode,
-    ReadTarget, TransferPhase, ValidatedAhbDesc, VulkanAhbFormatInfo, plan_import_mode,
-    select_memory_type, select_ycbcr_linear_filter,
+    AHB_FORCE_COPY_ENV, ALPHA_FILL_WGSL, AhbBarrierSpec, ExternalQueueFamily, ImportCapabilities,
+    ImportMode, ReadTarget, TransferPhase, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+    VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, ValidatedAhbDesc,
+    VulkanAhbFormatInfo, direct_wgpu_format_for_vk_raw, is_powervr_adapter, plan_import_mode,
+    resolve_prefer_copy, select_memory_type, select_ycbcr_linear_filter, unorm_twin_vk_format_raw,
 };
 use super::ycbcr_blit::BlitKey;
 use crate::native_surface::vk_sync_fd;
@@ -23,15 +26,14 @@ pub(super) fn vk_target_format(format: rune_gpu::TextureFormat) -> Result<vk::Fo
     }
 }
 
-fn direct_wgpu_format(format: vk::Format) -> Option<rune_gpu::TextureFormat> {
-    match format {
-        vk::Format::R8G8B8A8_UNORM => Some(rune_gpu::TextureFormat::Rgba8Unorm),
-        vk::Format::B8G8R8A8_UNORM => Some(rune_gpu::TextureFormat::Bgra8Unorm),
-        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(rune_gpu::TextureFormat::Rgb10a2Unorm),
-        vk::Format::R16G16B16A16_SFLOAT => Some(rune_gpu::TextureFormat::Rgba16Float),
-        _ => None,
-    }
-}
+const _: () = {
+    assert!(VK_FORMAT_R8G8B8A8_UNORM == vk::Format::R8G8B8A8_UNORM.as_raw());
+    assert!(VK_FORMAT_R8G8B8A8_SRGB == vk::Format::R8G8B8A8_SRGB.as_raw());
+    assert!(VK_FORMAT_B8G8R8A8_UNORM == vk::Format::B8G8R8A8_UNORM.as_raw());
+    assert!(VK_FORMAT_B8G8R8A8_SRGB == vk::Format::B8G8R8A8_SRGB.as_raw());
+    assert!(VK_FORMAT_A2B10G10R10_UNORM_PACK32 == vk::Format::A2B10G10R10_UNORM_PACK32.as_raw());
+    assert!(VK_FORMAT_R16G16B16A16_SFLOAT == vk::Format::R16G16B16A16_SFLOAT.as_raw());
+};
 
 fn is_ycbcr_vk_format(format: vk::Format) -> bool {
     matches!(
@@ -92,11 +94,17 @@ pub(super) fn query_device_capabilities(device: &rune_gpu::Device) -> ImportCapa
     if device.try_raw_vk_device().is_none() {
         return ImportCapabilities::default();
     }
+    let info = device.adapter_info();
+    let prefer_copy = resolve_prefer_copy(
+        rune_core::env::var(AHB_FORCE_COPY_ENV).as_deref(),
+        is_powervr_adapter(&info.name, info.vendor),
+    );
     ImportCapabilities {
         external_memory_ahb: device.has_android_hardware_buffer(),
         external_semaphore_fd: device.has_external_semaphore_fd(),
         sampler_ycbcr_conversion: device.has_sampler_ycbcr_conversion(),
         queue_family_foreign: device.has_queue_family_foreign(),
+        prefer_copy,
     }
 }
 
@@ -181,7 +189,7 @@ pub(super) fn import_ahb_image(
     let vk_info = VulkanAhbFormatInfo {
         is_external: fmt_props.format == vk::Format::UNDEFINED,
         external_format: fmt_props.external_format,
-        direct_wgpu_format: direct_wgpu_format(fmt_props.format),
+        direct_wgpu_format: direct_wgpu_format_for_vk_raw(fmt_props.format.as_raw()),
         is_ycbcr_format: is_ycbcr_vk_format(fmt_props.format),
         has_sampled_image: fmt_props
             .format_features
@@ -198,13 +206,13 @@ pub(super) fn import_ahb_image(
 
     match mode {
         ImportMode::DirectSample { wgpu_format, opaque_alpha } => {
-            let (image, memory) = create_and_bind_ahb_image(
+            let (image, memory) = create_direct_ahb_image(
                 raw_device,
                 ahb_ptr,
                 [width, height],
                 fmt_props.format,
-                0,
                 vk::ImageUsageFlags::SAMPLED,
+                true,
                 allocation_size,
                 memory_type_index,
             )?;
@@ -242,13 +250,13 @@ pub(super) fn import_ahb_image(
             Ok(ImportedAhbImage::DirectSample { texture, raw_image: image })
         }
         ImportMode::DirectCopy { wgpu_format, opaque_alpha } => {
-            let (image, memory) = create_and_bind_ahb_image(
+            let (image, memory) = create_direct_ahb_image(
                 raw_device,
                 ahb_ptr,
                 [width, height],
                 fmt_props.format,
-                0,
                 vk::ImageUsageFlags::TRANSFER_SRC,
+                false,
                 allocation_size,
                 memory_type_index,
             )?;
@@ -289,6 +297,7 @@ pub(super) fn import_ahb_image(
                 [width, height],
                 fmt_props.format,
                 external_format,
+                vk::ImageCreateFlags::default(),
                 vk::ImageUsageFlags::SAMPLED,
                 allocation_size,
                 memory_type_index,
@@ -339,6 +348,58 @@ pub(super) fn import_ahb_image(
     }
 }
 
+/// Creates and binds a direct-sample or direct-copy AHB `VkImage`, preferring the UNORM twin when
+/// the driver reports an 8-bit `*_SRGB` format so the video shader does not decode sRGB twice.
+///
+/// If the driver rejects the UNORM twin, retries with `reported_format`: direct sampling requests
+/// `MUTABLE_FORMAT` so the subsequent UNORM `VkImageView` stays valid, while direct copy relies on
+/// `vkCmdCopyImage`'s bitwise copy between size-compatible formats.
+#[allow(clippy::too_many_arguments)]
+fn create_direct_ahb_image(
+    raw_device: &vk::Device,
+    ahb_ptr: *mut std::ffi::c_void,
+    size: [u32; 2],
+    reported_format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    needs_unorm_view: bool,
+    allocation_size: vk::DeviceSize,
+    memory_type_index: u32,
+) -> Result<(vk::Image, vk::DeviceMemory), String> {
+    let twin = vk::Format::from_raw(unorm_twin_vk_format_raw(reported_format.as_raw()));
+    match create_and_bind_ahb_image(
+        raw_device,
+        ahb_ptr,
+        size,
+        twin,
+        0,
+        vk::ImageCreateFlags::default(),
+        usage,
+        allocation_size,
+        memory_type_index,
+    ) {
+        Ok(pair) => Ok(pair),
+        Err(_) if twin != reported_format => {
+            let flags = if needs_unorm_view {
+                vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::default()
+            };
+            create_and_bind_ahb_image(
+                raw_device,
+                ahb_ptr,
+                size,
+                reported_format,
+                0,
+                flags,
+                usage,
+                allocation_size,
+                memory_type_index,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_and_bind_ahb_image(
     raw_device: &vk::Device,
@@ -346,6 +407,7 @@ fn create_and_bind_ahb_image(
     size: [u32; 2],
     vk_format: vk::Format,
     external_format: u64,
+    flags: vk::ImageCreateFlags,
     usage: vk::ImageUsageFlags,
     allocation_size: vk::DeviceSize,
     memory_type_index: u32,
@@ -356,6 +418,7 @@ fn create_and_bind_ahb_image(
     };
     let mut ext_fmt = vk::ExternalFormatANDROID { external_format, ..Default::default() };
     let mut img_info = vk::ImageCreateInfo {
+        flags,
         image_type: vk::ImageType::TYPE_2D,
         format: vk_format,
         extent: vk::Extent3D { width: size[0], height: size[1], depth: 1 },
