@@ -5,7 +5,8 @@ use rune_core::FxHashMap;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferTransition, BufferUsages, BufferUses, Color, DeviceDescriptor, ErrorFilter, Extent3d,
+    BufferDescriptor, BufferTransition, BufferUsages, BufferUses, Color, DeviceDescriptor, Error,
+    ErrorFilter, Extent3d,
     IndexFormat, InstanceDescriptor, LoadOp, Operations, RequestAdapterOptions, StoreOp,
     TextureDimension, TextureFormat, TextureTransition, TextureUsages, TextureUses,
     TextureViewDescriptor,
@@ -204,4 +205,98 @@ fn vulkan_with_raw_pass_borrows_hub_and_peek_surfaces_sorts_inline_and_spilled()
     for i in 0..4 {
         assert!(Arc::ptr_eq(&four[i], &slots[3 - i]));
     }
+}
+
+#[test]
+fn vulkan_transition_resources_reports_destroyed_buffer() {
+    let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) =
+        rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let evicted = device.create_buffer(&BufferDescriptor {
+        label: Some("vk_transition_evicted"),
+        size: 64,
+        usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let src = device.create_buffer(&BufferDescriptor {
+        label: Some("vk_transition_src"),
+        size: 64,
+        usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let live = device.create_buffer(&BufferDescriptor {
+        label: Some("vk_transition_live"),
+        size: 64,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC | BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let inv = Buffer::invalid(
+        Arc::clone(&device.0.shared.error_hub),
+        64,
+        BufferUsages::VERTEX | BufferUsages::COPY_DST,
+    );
+
+    // Live and inert (failed-creation) buffers do not emit a validation error.
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.transition_resources(
+        [
+            BufferTransition { buffer: &evicted, state: BufferUses::empty() },
+            BufferTransition { buffer: &inv, state: BufferUses::empty() },
+        ]
+        .into_iter(),
+        core::iter::empty(),
+    );
+    let _ = queue.submit([enc.finish()]);
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
+
+    // Destroyed buffer reports a Validation error into the active scope across submit.
+    evicted.destroy();
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.transition_resources(
+        core::iter::once(BufferTransition { buffer: &evicted, state: BufferUses::empty() }),
+        core::iter::empty(),
+    );
+    let _ = queue.submit([enc.finish()]);
+    match rune_core::task::block_on(scope.pop()) {
+        Some(Error::Validation { description, .. }) => {
+            assert!(description.contains("destroyed"), "unexpected message: {description}");
+        }
+        other => panic!("expected Validation error for destroyed buffer, got {other:?}"),
+    }
+
+    // Mixed destroyed + live transitions consume every item, report Validation, and still flush
+    // pending transfer barriers only when a live buffer is present.
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&src, 0, &live, 0, Some(64));
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    enc.transition_resources(
+        core::iter::once(BufferTransition { buffer: &evicted, state: BufferUses::empty() }),
+        core::iter::empty(),
+    );
+    assert!(matches!(rune_core::task::block_on(scope.pop()), Some(Error::Validation { .. })));
+    assert_eq!(enc.slot().enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 0);
+
+    let mut seen = 0usize;
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    enc.transition_resources(
+        [&evicted, &live].into_iter().map(|buffer| {
+            seen += 1;
+            BufferTransition { buffer, state: BufferUses::UNIFORM }
+        }),
+        core::iter::empty(),
+    );
+    assert_eq!(seen, 2);
+    assert!(matches!(rune_core::task::block_on(scope.pop()), Some(Error::Validation { .. })));
+    assert_eq!(enc.slot().enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 1);
 }
