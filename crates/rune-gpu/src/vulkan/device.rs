@@ -435,6 +435,7 @@ impl VulkanDevice {
     #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.shared.has_external_fence_fd }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.shared.has_external_memory_dma_buf }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.shared.has_image_drm_format_modifier }
+    #[must_use] pub fn has_image_format_list(&self) -> bool { self.shared.has_image_format_list }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.shared.has_android_hardware_buffer }
     #[must_use] pub fn has_dual_src_blend(&self) -> bool { self.shared.has_dual_src_blend }
     #[must_use] pub fn has_independent_blend(&self) -> bool { self.shared.has_independent_blend }

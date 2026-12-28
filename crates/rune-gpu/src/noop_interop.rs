@@ -52,6 +52,7 @@ mod vulkan_stubs {
         #[must_use] pub const fn has_external_fence_fd(&self) -> bool { false }
         #[must_use] pub const fn has_external_memory_dma_buf(&self) -> bool { false }
         #[must_use] pub const fn has_image_drm_format_modifier(&self) -> bool { false }
+        #[must_use] pub const fn has_image_format_list(&self) -> bool { false }
         #[must_use] pub const fn has_android_hardware_buffer(&self) -> bool { false }
         #[must_use] pub const fn has_sampler_ycbcr_conversion(&self) -> bool { false }
 

@@ -12,7 +12,13 @@
 //!   (`R8G8B8X8_UNORM` forces alpha to `1.0` via `VkImageView` component swizzle) and cached by
 //!   AHB allocation identity across `ImageReader` cycles.
 //! - Known RGB formats advertising `TRANSFER_SRC` without linear-filterable `SAMPLED_IMAGE` fall
-//!   back to copying into a 3-slot pooled `rune_gpu::Texture`.
+//!   back to copying into a 3-slot pooled `rune_gpu::Texture`. The copy path is also preferred
+//!   when `ImportCapabilities::prefer_copy` is set (PowerVR auto-detection or
+//!   `RUNE_AHB_FORCE_COPY`), avoiding PowerVR direct-sampling corruption on GLES-written buffers.
+//!   Driver-reported 8-bit `*_SRGB` buffers are imported in the driver-reported Vulkan format and
+//!   viewed through their UNORM twin (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` on sampled paths, or
+//!   raw-copied into a UNORM pooled texture on `DirectCopy`) so `video.wgsl` does not decode sRGB
+//!   a second time.
 //! - Opaque/vendor-tiled MediaCodec YUV buffers (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`)
 //!   and YCbCr formats (`Y8Cb8Cr8_420`, `YCbCr_P010`, `IMPLEMENTATION_DEFINED`) reuse cached
 //!   imported `VkImage`/`VkDeviceMemory`/`VkImageView` handles and blit via a raw Vulkan
@@ -48,6 +54,17 @@ pub use abi::{
 const _: () = {
     assert!(abi::VK_QUEUE_FAMILY_EXTERNAL == rune_gpu::vk::QUEUE_FAMILY_EXTERNAL);
     assert!(abi::VK_QUEUE_FAMILY_FOREIGN_EXT == rune_gpu::vk::QUEUE_FAMILY_FOREIGN_EXT);
+    assert!(abi::VK_FORMAT_R8G8B8A8_UNORM == rune_gpu::vk::Format::R8G8B8A8_UNORM.as_raw());
+    assert!(abi::VK_FORMAT_R8G8B8A8_SRGB == rune_gpu::vk::Format::R8G8B8A8_SRGB.as_raw());
+    assert!(abi::VK_FORMAT_B8G8R8A8_UNORM == rune_gpu::vk::Format::B8G8R8A8_UNORM.as_raw());
+    assert!(abi::VK_FORMAT_B8G8R8A8_SRGB == rune_gpu::vk::Format::B8G8R8A8_SRGB.as_raw());
+    assert!(
+        abi::VK_FORMAT_A2B10G10R10_UNORM_PACK32
+            == rune_gpu::vk::Format::A2B10G10R10_UNORM_PACK32.as_raw()
+    );
+    assert!(
+        abi::VK_FORMAT_R16G16B16A16_SFLOAT == rune_gpu::vk::Format::R16G16B16A16_SFLOAT.as_raw()
+    );
 };
 
 type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);

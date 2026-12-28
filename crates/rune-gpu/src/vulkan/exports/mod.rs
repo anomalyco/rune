@@ -361,6 +361,7 @@ impl Device {
     #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.0.has_external_fence_fd() }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.0.has_external_memory_dma_buf() }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.0.has_image_drm_format_modifier() }
+    #[must_use] pub fn has_image_format_list(&self) -> bool { self.0.has_image_format_list() }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.0.has_android_hardware_buffer() }
     #[must_use] pub fn has_sampler_ycbcr_conversion(&self) -> bool { self.0.has_sampler_ycbcr_conversion() }
     #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard { self.0.push_error_scope(filter) }
