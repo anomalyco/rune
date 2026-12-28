@@ -209,3 +209,69 @@ fn aligned_spv_odd_lengths_bare_cr_hashes_and_duplicate_override_keys_are_safe()
     let neg_zero_last = variant_key(&lf, &[("K", 5.0), ("K", -0.0)]);
     assert!(neg_zero_last.ends_with("|K=0"), "unexpected -0.0 last variant: {neg_zero_last}");
 }
+
+#[test]
+fn builtin_archives_omit_injected_image_load_queries_and_point_size() {
+    const OP_CAPABILITY: u16 = 17;
+    const OP_DECORATE: u16 = 71;
+    const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+    const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+    const CAP_IMAGE_QUERY: u32 = 50;
+    const DEC_BUILTIN: u32 = 11;
+    const BUILTIN_POINT_SIZE: u32 = 1;
+
+    register_uber_spv_library();
+    register_effects_spv_library();
+
+    let buckets: &[(&str, &[BuiltinSpvEntry], bool)] = &[
+        ("flat", spv_table::FLAT_ENTRIES, true),
+        ("uber", spv_table::UBER_ENTRIES, false),
+        ("effects", spv_table::EFFECTS_ENTRIES, false),
+    ];
+    for &(bucket, entries, forbid_image_query) in buckets {
+        for entry in entries {
+            let words = lookup_builtin_spv_key(entry.key)
+                .unwrap_or_else(|| panic!("{bucket} entry {:?} must resolve", entry.key));
+            let mut pos = 5;
+            while pos < words.len() {
+                let head = words[pos];
+                let wc = (head >> 16) as usize;
+                let op = (head & 0xFFFF) as u16;
+                assert!(
+                    wc > 0 && pos + wc <= words.len(),
+                    "{bucket} entry {:?}: malformed SPIR-V instruction at word {pos}",
+                    entry.key
+                );
+                assert_ne!(
+                    op, OP_IMAGE_QUERY_LEVELS,
+                    "{bucket} entry {:?} must not contain injected OpImageQueryLevels",
+                    entry.key
+                );
+                if op == OP_DECORATE && wc >= 4 && words[pos + 2] == DEC_BUILTIN {
+                    assert_ne!(
+                        words[pos + 3],
+                        BUILTIN_POINT_SIZE,
+                        "{bucket} entry {:?} must not emit unused BuiltIn PointSize",
+                        entry.key
+                    );
+                }
+                if forbid_image_query {
+                    assert_ne!(
+                        op, OP_IMAGE_QUERY_SIZE_LOD,
+                        "{bucket} entry {:?} must not contain OpImageQuerySizeLod",
+                        entry.key
+                    );
+                    if op == OP_CAPABILITY && wc >= 2 {
+                        assert_ne!(
+                            words[pos + 1],
+                            CAP_IMAGE_QUERY,
+                            "{bucket} entry {:?} must not require ImageQuery capability",
+                            entry.key
+                        );
+                    }
+                }
+                pos += wc;
+            }
+        }
+    }
+}
