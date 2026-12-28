@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use rune_motion::{Anim, AnimationStore, NodeId, Spring, Vec2, prop};
+use rune_motion::{Anim, AnimExt, AnimationStore, NodeId, Spring, Vec2, prop};
 use rune_paint::{NO_CLIP, SPATIAL_FLAG_FRAC_OFFSET, SPATIAL_FLAG_HAS_OPACITY, SpatialNode};
 use rune_present::spatial_motion::SpatialMotionPath;
 

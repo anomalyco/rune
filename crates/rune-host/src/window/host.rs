@@ -235,6 +235,7 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub keyboard_layout_gen: Option<u64>,
     /// Before `win` and `gpu`: joins the off-thread spatial-node redraw worker and drops its
     /// `MetalSurfaceLease` before the surface or GPU device drops.
+    #[cfg_attr(not(all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(dead_code))]
     pub(crate) stall_present: stall_present::StallPresent,
     #[doc(hidden)] pub win: Option<Win>,
     #[doc(hidden)] pub gpu: Option<(Arc<Gpu>, Renderer)>,

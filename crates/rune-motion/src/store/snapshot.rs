@@ -186,7 +186,7 @@ impl AnimationStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::curve::Anim;
+    use crate::curve::{Anim, AnimExt};
     use crate::props::prop;
     use crate::spring::Spring;
 
