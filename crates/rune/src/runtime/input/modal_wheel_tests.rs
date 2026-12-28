@@ -631,3 +631,269 @@ fn scrim_wheel_dismiss_below_dismisses_and_forwards_without_stealing_focus() {
     assert!(!rt.state.open && rt.state.dismisses == 4);
     assert_eq!(rt.state.canvas_wheels, 1);
 }
+
+#[test]
+fn modal_wheel_through_scrolls_beneath_keeps_focus_and_isolates_inside() {
+    struct S {
+        open: bool,
+        through: bool,
+        repost: bool,
+        inert_bg: bool,
+        trap: bool,
+        dismisses: usize,
+        canvas_wheels: usize,
+        bg_presses: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut page = col().key("page").absolute(0.0, 0.0).size(260.0, 220.0)
+            .scroll_xy()
+            .child(
+                el().key("bg-btn").size(80.0, 32.0).role("button").label("Behind")
+                    .focusable(true)
+                    .on_press(|s: &mut S| s.bg_presses += 1),
+            )
+            .child(el().size(1000.0, 1000.0));
+        if s.inert_bg {
+            page = page.inert();
+        }
+        let mut canvas = el().key("canvas").absolute(270.0, 140.0).size(110.0, 70.0)
+            .on_wheel(|s: &mut S, _, _| { s.canvas_wheels += 1; true });
+        if s.inert_bg {
+            canvas = canvas.inert();
+        }
+        let mut root = el().key("root").w_full().h_full().child(page).child(canvas);
+        if s.open {
+            // Overlaps the top-right corner of `page` so inside-wheel isolation is exercised.
+            let note = col().key("note").absolute(160.0, 10.0).size(120.0, 100.0)
+                .role("dialog").label("Comment")
+                .child(
+                    el().key("note-a").size(80.0, 24.0).role("button").label("Save")
+                        .focusable(true),
+                )
+                .child(
+                    el().key("note-b").size(80.0, 24.0).role("button").label("Cancel")
+                        .focusable(true),
+                )
+                .child(
+                    col().key("note-scroll").size(100.0, 40.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(el().size(100.0, 300.0)),
+                );
+            let note = if s.trap {
+                note.modal_trap()
+            } else {
+                note.modal(true, |s: &mut S| { s.open = false; s.dismisses += 1; })
+                    .modal_primary_repost(s.repost)
+            };
+            root = root.child(note.modal_wheel_through(s.through));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        S { open: true, through: false, repost: false, inert_bg: false, trap: false, dismisses: 0, canvas_wheels: 0, bg_presses: 0 },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    rt.frame(0.0);
+
+    // 1. Default (false): outside wheel is swallowed.
+    rt.wheel(50.0, 120.0, -40.0);
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.dismisses == 0);
+    assert_eq!(scroll_offset(&rt, "page"), (0.0, 0.0));
+
+    // 2. Toggle on dynamically (exercises PaintKeep wheel_hits invalidation):
+    //    vertical, horizontal, phased trackpad + momentum, and on_wheel all pass through.
+    rt.update(|s, _| s.through = true);
+    rt.frame(0.016);
+    rt.wheel(50.0, 120.0, -40.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "page"), (40.0, 0.0));
+    assert!(rt.state.open && rt.state.dismisses == 0);
+
+    rt.wheel_xy(50.0, 120.0, -30.0, 0.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "page"), (40.0, 30.0));
+
+    rt.frame(0.2);
+    rt.wheel_event(WheelEvent::new(0.0, -25.0).at(50.0, 120.0).phase(GesturePhase::Began).precise(true));
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(50.0, 120.0).phase(GesturePhase::Ended).precise(true));
+    rt.frame(0.016);
+    rt.wheel_event(WheelEvent::new(0.0, -15.0).at(50.0, 120.0).momentum(true).precise(true));
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "page"), (80.0, 30.0));
+    assert!(rt.state.open && rt.state.dismisses == 0);
+
+    rt.frame(0.2);
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(300.0, 170.0));
+    rt.frame(0.016);
+    assert_eq!(rt.state.canvas_wheels, 1);
+    assert!(rt.state.open && rt.state.dismisses == 0);
+
+    // 3. Focus and Tab focus trap stay inside the modal.
+    let focused = |rt: &Runtime<S>| rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused(&rt).as_deref(), Some("note-a"));
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(focused(&rt).as_deref(), Some("note-b"));
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(focused(&rt).as_deref(), Some("note-a"));
+
+    // 4. Wheel over the modal's own surface (overlapping `page`) scrolls only the modal, never `page`.
+    rt.frame(0.2);
+    rt.wheel(200.0, 75.0, -35.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "note-scroll").0, 35.0);
+    assert_eq!(scroll_offset(&rt, "page"), (80.0, 30.0));
+    // Over non-scrollable part of the modal (still overlapping `page`): must not leak to `page`.
+    rt.frame(0.2);
+    rt.wheel(200.0, 20.0, -50.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "page"), (80.0, 30.0));
+
+    // 5. Explicitly inert background stays blocked.
+    rt.update(|s, _| s.inert_bg = true);
+    rt.frame(0.2);
+    rt.wheel(50.0, 120.0, -20.0);
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(300.0, 170.0));
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "page"), (80.0, 30.0));
+    assert_eq!(rt.state.canvas_wheels, 1);
+
+    // 6. Works on `modal_trap()` as well.
+    rt.update(|s, _| { s.inert_bg = false; s.trap = true; });
+    rt.frame(0.2);
+    rt.wheel(50.0, 120.0, -20.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "page"), (100.0, 30.0));
+    assert!(rt.state.open && rt.state.dismisses == 0);
+
+    // 7. Outside primary press still dismisses, and reposts with `modal_primary_repost(true)`.
+    rt.update(|s, _| { s.trap = false; s.repost = true; });
+    rt.frame(0.2);
+    // Scroll back to (0, 0) so bg-btn is at (20, 16).
+    rt.wheel(50.0, 120.0, 100.0);
+    rt.wheel_xy(50.0, 120.0, 30.0, 0.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "page"), (0.0, 0.0));
+    rt.pointer_down(20.0, 16.0);
+    rt.pointer_up(20.0, 16.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.dismisses == 1 && rt.state.bg_presses == 1);
+}
+
+#[test]
+fn modal_wheel_through_respects_outer_modals_and_tree_parent_boundary() {
+    struct S { outer_through: bool, inner_through: bool, dismisses: usize }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        el().key("root").w_full().h_full()
+            .child(
+                col().key("bg").absolute(0.0, 0.0).size(400.0, 240.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(400.0, 1000.0)),
+            )
+            .child(
+                col().key("outer").absolute(120.0, 20.0).size(260.0, 200.0)
+                    .role("dialog").label("Outer")
+                    .modal(true, |s: &mut S| s.dismisses += 1)
+                    .modal_wheel_through(s.outer_through)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(260.0, 800.0))
+                    // Inner modal is a tree descendant of scrollable `outer`.
+                    .child(
+                        col().key("inner").absolute(140.0, 20.0).size(100.0, 80.0)
+                            .role("dialog").label("Inner")
+                            .modal(true, |s: &mut S| s.dismisses += 1)
+                            .modal_wheel_through(s.inner_through),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { outer_through: false, inner_through: true, dismisses: 0 },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Inner wheel_through(true), outer wheel_through(false):
+    //    - over inner (child of outer): must not scroll outer or bg.
+    rt.wheel(300.0, 80.0, -40.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "outer").0, 0.0);
+    assert_eq!(scroll_offset(&rt, "bg").0, 0.0);
+    //    - outside outer: blocked by outer.
+    rt.frame(0.2);
+    rt.wheel(40.0, 100.0, -40.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "bg").0, 0.0);
+    //    - inside outer, outside inner: scrolls outer without dismissing either modal.
+    rt.frame(0.2);
+    rt.wheel(160.0, 100.0, -45.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "outer").0, 45.0);
+    assert_eq!(scroll_offset(&rt, "bg").0, 0.0);
+    assert_eq!(rt.state.dismisses, 0);
+
+    // 2. Both outer and inner wheel_through(true): outside both scrolls bg.
+    rt.update(|s, _| s.outer_through = true);
+    rt.frame(0.2);
+    rt.wheel(40.0, 100.0, -55.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "bg").0, 55.0);
+    assert_eq!(rt.state.dismisses, 0);
+
+    // 3. Outer wheel_through(true), inner wheel_through(false): inner blocks both outer and bg.
+    rt.update(|s, _| s.inner_through = false);
+    rt.frame(0.2);
+    rt.wheel(160.0, 100.0, -30.0);
+    rt.wheel(40.0, 100.0, -30.0);
+    rt.frame(0.016);
+    assert_eq!(scroll_offset(&rt, "outer").0, 45.0);
+    assert_eq!(scroll_offset(&rt, "bg").0, 55.0);
+}
+
+#[test]
+fn modal_wheel_through_and_outside_last_enabled_wins() {
+    struct S { open: bool, through_last: bool, dismisses: usize }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el().w_full().h_full().child(
+            col().key("bg").size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(el().size(200.0, 800.0)),
+        );
+        if s.open {
+            let m = col().key("m").absolute(220.0, 10.0).size(80.0, 80.0)
+                .modal(true, |s: &mut S| { s.open = false; s.dismisses += 1; });
+            let m = if s.through_last {
+                m.modal_wheel_outside(true).modal_wheel_through(true)
+            } else {
+                m.modal_wheel_through(true).modal_wheel_outside(true)
+            };
+            root = root.child(m);
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(S { open: true, through_last: true, dismisses: 0 }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.wheel(50.0, 50.0, -30.0);
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.dismisses == 0);
+    assert_eq!(scroll_offset(&rt, "bg").0, 30.0);
+
+    rt.update(|s, _| s.through_last = false);
+    rt.frame(0.2);
+    rt.wheel(50.0, 50.0, -25.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.dismisses == 1);
+    assert_eq!(scroll_offset(&rt, "bg").0, 55.0);
+}

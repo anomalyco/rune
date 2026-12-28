@@ -383,7 +383,7 @@ fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
         .press_scale(0.98)
         .press_offset(0.0, 1.0);
     let shared_btn = btn.clone();
-    let non_modal = btn.modal_click_outside(true).modal_wheel_outside(true);
+    let non_modal = btn.modal_click_outside(true).modal_wheel_outside(true).modal_wheel_through(true);
     assert!(
         crate::cold::Cold::ptr_eq(&shared_btn.handlers, &non_modal.handlers),
         "non-modal modifiers must not CoW-clone shared Handlers"

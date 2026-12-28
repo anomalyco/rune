@@ -238,6 +238,26 @@ impl RuntimeCore {
         None
     }
 
+    /// Like [`Self::chain_start`], also letting outside wheels pass past active modals opted into
+    /// [`crate::El::modal_wheel_through`] while keeping wheels over a modal's own surface inside it
+    /// and respecting any outer modal that does not opt in.
+    #[doc(hidden)] pub fn wheel_chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        if self.kbd.modal_scope.is_none() {
+            return self.chain_start(x, y);
+        }
+        let Some(blocker) = self.modal_blocking_point(x, y) else {
+            return self.chain_start(x, y);
+        };
+        if !self.is_wheel_through_modal(blocker) {
+            return None;
+        }
+        self.find_wheel_hit_at(x, y, |id, r| {
+            if !self.hit_contains(id, r, x, y) { return None; }
+            let i = self.tree.slot_of_id(id)?;
+            (!self.subtree_exiting(i) && self.wheel_allowed(i) && !self.tree.node(i).handlers.wheel_passes_below).then_some(i)
+        })
+    }
+
     /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
     #[doc(hidden)] pub fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;

@@ -76,6 +76,7 @@ pub struct Popover {
     focus_return_key: Option<String>,
     on_key: Option<KeyHandler>,
     modal_wheel_outside: bool,
+    modal_wheel_through: bool,
     non_blocking_dismiss: bool,
     exclude_anchor_press: bool,
     exclude_dismiss_keys: Vec<String>,
@@ -119,6 +120,7 @@ impl Popover {
             focus_return_key: None,
             on_key: None,
             modal_wheel_outside: false,
+            modal_wheel_through: false,
             non_blocking_dismiss: false,
             exclude_anchor_press: true,
             exclude_dismiss_keys: Vec::new(),
@@ -432,6 +434,19 @@ impl Popover {
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         self.modal_wheel_outside = enabled;
+        if enabled { self.modal_wheel_through = false; }
+        self
+    }
+
+    /// Lets a wheel or trackpad scroll (including momentum) outside the popover scroll what lies
+    /// beneath while the popover stays open (matching
+    /// [`El::modal_wheel_through`](rune::El::modal_wheel_through)).
+    ///
+    /// Off by default (`false`). Wheels inside the popover stay inside it, and outside presses
+    /// still dismiss it. Enabling this clears [`Self::modal_wheel_outside`] (and vice versa).
+    pub fn modal_wheel_through(mut self, enabled: bool) -> Self {
+        self.modal_wheel_through = enabled;
+        if enabled { self.modal_wheel_outside = false; }
         self
     }
 
@@ -654,7 +669,9 @@ impl Popover {
         }
 
         if let Some(mut d) = dismiss {
-            if self.modal_wheel_outside {
+            if self.modal_wheel_through {
+                d = d.modal_wheel_through(true);
+            } else if self.modal_wheel_outside {
                 d = d.modal_wheel_outside(true);
             }
             surface = match &resolved_anchor {

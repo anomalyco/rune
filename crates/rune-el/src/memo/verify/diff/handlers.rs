@@ -415,6 +415,7 @@ fn diff_handlers_rare(
                 }
                 cmp_eq!(ma.outside, &mb.outside, "modal.outside");
                 cmp_eq!(ma.wheel_outside, &mb.wheel_outside, "modal.wheel_outside");
+                cmp_eq!(ma.wheel_through, &mb.wheel_through, "modal.wheel_through");
                 cmp_eq!(ma.primary_repost, &mb.primary_repost, "modal.primary_repost");
                 cmp_opt_eq!(ma.secondary_repost, &mb.secondary_repost, "modal.secondary_repost");
                 cmp_opt_str!(ma.scope, &mb.scope, "modal.scope", secure);

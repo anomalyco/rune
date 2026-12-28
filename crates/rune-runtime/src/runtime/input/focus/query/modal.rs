@@ -607,21 +607,22 @@ pub(crate) fn build_host_mask(
     (mask, members)
 }
 
-/// Indexed counterpart of [`super::outer_non_menu_blocked`] sharing `ctx` and `exempt_members`.
-pub(crate) fn outer_non_menu_blocked_with_ctx(
+/// Nodes blocked by the topmost active modal scope after excluding modals matching `skip`.
+pub(crate) fn outer_blocked_excluding_with_ctx(
     ctx: &ModalBuildCtx<'_>,
     all: &[(usize, Option<usize>)],
     layers: &[ActiveModal],
     exempt: Option<(&[bool], &[usize])>,
     paint_pos: &dyn Fn(usize) -> usize,
+    skip: &dyn Fn(&types::TreeState, usize) -> bool,
 ) -> Option<Box<[bool]>> {
-    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_in(ctx.tree, l.index)) {
+    if all.len() < 2 || !layers.iter().any(|l| skip(ctx.tree, l.index)) {
         return None;
     }
     let non_menu: Vec<(usize, Option<usize>)> = all
         .iter()
         .copied()
-        .filter(|&(m, _)| !is_menu_modal_in(ctx.tree, m))
+        .filter(|&(m, _)| !skip(ctx.tree, m))
         .collect();
     if non_menu.is_empty() {
         return None;

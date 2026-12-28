@@ -235,7 +235,7 @@ impl RuntimeCore {
             None => {}
         }
 
-        let start_node = self.chain_start(ev.x, ev.y);
+        let start_node = self.wheel_chain_start(ev.x, ev.y);
         let start = WheelStart::At(start_node);
         if self.should_claim_web_wheel(gesture, ev, dx, dy, now, phased, start_node, source_known) {
             self.scroll.set_web_wheel_claim(gesture, WebWheelClaim::Claimed);
@@ -302,7 +302,7 @@ impl RuntimeCore {
             .is_some_and(|id| {
                 self.tree
                     .slot_of_id(id)
-                    .is_some_and(|i| self.is_scroll_viewport(i, false))
+                    .is_some_and(|i| self.is_wheel_scroll_viewport(i, false))
             });
         has_vertical_run
             || self.wheel_target(ev.x, ev.y, dy, start).is_some()
@@ -365,8 +365,27 @@ impl RuntimeCore {
         let node = self
             .tree
             .slot_of_id(id)
-            .filter(|&i| !self.subtree_exiting(i) && self.allowed(i));
+            .filter(|&i| !self.subtree_exiting(i) && self.wheel_allowed(i));
         Some(WheelStart::At(node))
+    }
+
+    /// `on_wheel` handlers walking up from `start`, honoring [`crate::El::modal_wheel_through`] for
+    /// outside starts without ever bubbling out of a modal's own surface.
+    fn wheel_gesture_chain_from(&self, start: Option<usize>) -> Vec<types::NodePath> {
+        let stay_in_modal = start.is_some_and(|s| self.modal_member(s));
+        let mut chain = Vec::new();
+        let mut at = start;
+        while let Some(i) = at {
+            let ok = if stay_in_modal { self.allowed(i) } else { self.wheel_allowed(i) };
+            if self.subtree_exiting(i) || !ok { break; }
+            let n = self.tree.node(i);
+            if !self.node_disabled(i) && n.handlers.gestures.as_deref().is_some_and(|g| g.wheel.is_some()) {
+                chain.push(n.path.clone());
+            }
+            if n.handlers.get().is_some_and(|h| h.modal.is_some()) { break; }
+            at = n.parent();
+        }
+        chain
     }
 
     /// Queues `ev` for the `on_wheel` handlers it may go to (`None`), or leaves it to scrolling
@@ -388,10 +407,10 @@ impl RuntimeCore {
         let start = if handled {
             WheelStart::Unknown
         } else {
-            WheelStart::At(self.chain_start(ev.x, ev.y))
+            WheelStart::At(self.wheel_chain_start(ev.x, ev.y))
         };
         let chain = match start {
-            WheelStart::At(s) => Some(self.gesture_chain_from(s, |g| g.wheel.is_some())),
+            WheelStart::At(s) => Some(self.wheel_gesture_chain_from(s)),
             WheelStart::Unknown => None,
         };
         if chain.as_ref().is_some_and(Vec::is_empty) && !handled && !pending {
@@ -476,7 +495,7 @@ impl RuntimeCore {
                     WheelCall::Release => {
                         visited.push(path.into());
                         self.reset_released_wheel(gesture);
-                        let live = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
+                        let live = self.wheel_gesture_chain_from(self.wheel_chain_start(ev.x, ev.y));
                         self.dispatch_wheel_chain(
                             app,
                             gesture,
@@ -492,10 +511,13 @@ impl RuntimeCore {
                         visited.push(path.as_str().into());
                         self.scroll.set_wheel_owner(gesture, WheelOwner::default());
                         self.scroll.wheel_lock.set_forward_curve(gesture, None);
-                        let parent = self
-                            .live_index(&path)
-                            .and_then(|i| self.tree.node(i).parent());
-                        let rest = self.gesture_chain_from(parent, |g| g.wheel.is_some());
+                        let parent = self.live_index(&path).and_then(|i| {
+                            let n = self.tree.node(i);
+                            if n.handlers.get().is_some_and(|h| h.modal.is_some()) { return None; }
+                            let p = n.parent()?;
+                            (!self.modal_member(i) || self.modal_member(p)).then_some(p)
+                        });
+                        let rest = self.wheel_gesture_chain_from(parent);
                         self.dispatch_wheel_chain(
                             app,
                             gesture,
@@ -512,7 +534,7 @@ impl RuntimeCore {
                         if phased && gesture == self.scroll.wheel_gesture() {
                             self.trackpad_lost();
                         }
-                        let live = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
+                        let live = self.wheel_gesture_chain_from(self.wheel_chain_start(ev.x, ev.y));
                         self.dispatch_wheel_chain(
                             app,
                             gesture,
@@ -528,7 +550,7 @@ impl RuntimeCore {
             }
             Some(WheelOwner::Unpicked { .. }) => {
                 let chain =
-                    chain.unwrap_or_else(|| self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some()));
+                    chain.unwrap_or_else(|| self.wheel_gesture_chain_from(self.wheel_chain_start(ev.x, ev.y)));
                 self.dispatch_wheel_chain(
                     app,
                     gesture,
@@ -626,7 +648,7 @@ impl RuntimeCore {
             if !restarted {
                 return WheelOutcome::Scroll { start: WheelStart::Unknown, event: None, policy: None };
             }
-            chain = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
+            chain = self.wheel_gesture_chain_from(self.wheel_chain_start(ev.x, ev.y));
         }
     }
 
@@ -711,7 +733,9 @@ impl RuntimeCore {
         tx: &mut Tx,
         commit: &mut WheelCommit,
     ) -> WheelCall {
-        let Some((i, f)) = self.gesture_handler(path, |g| g.wheel.clone()) else {
+        let Some((i, f)) = self.tree.find_path(path, |i| {
+            !self.subtree_exiting(i) && !self.subtree_unmounted(i) && self.wheel_allowed(i) && !self.node_disabled(i)
+        }).and_then(|i| Some((i, self.tree.node(i).handlers.gestures.as_deref()?.wheel.clone()?))) else {
             return WheelCall::Gone;
         };
         tx.live_only = false;

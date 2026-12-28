@@ -61,6 +61,7 @@ impl RuntimeCore {
         let drop_before = self.hit.drop_hits.len();
         let takes_overlay = n.vis_flags.hit();
         let takes_input_hit = !n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox");
+        let mut wheel_hit_behind_modal = false;
         if (takes_overlay || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || takes_input_hit || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
@@ -74,6 +75,7 @@ impl RuntimeCore {
             // pointer events to the overlay for modal controls and click-outside dismissal, while
             // in-window `hits` stay gated on `modal_member(i)`.
             let modal_ok = self.modal_member(i);
+            wheel_hit_behind_modal = !modal_ok;
             if modal_ok || takes_overlay {
                 let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
                 let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
@@ -153,13 +155,14 @@ impl RuntimeCore {
         // element with `pointer-events: none` does.
         let n = self.tree.node(i);
         if (self.hit.hits_len() > hits_before
+            || wheel_hit_behind_modal
             || n.scroll.is_some()
             || n.above.is_some()
             || n.is_portal_surface()
             || n.vis_flags.raise()
             || n.sticky.is_some()
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
-            && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
+            && !self.subtree_exiting(i) && self.wheel_allowed(i) && effective_opacity > 0.001 && visible
         {
             let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
             let r = if n.parent().is_some() {

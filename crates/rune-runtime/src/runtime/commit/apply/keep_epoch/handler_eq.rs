@@ -120,6 +120,7 @@ fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>
                 outside,
                 escape,
                 wheel_outside,
+                wheel_through,
                 primary_repost,
                 secondary_repost,
                 scope,
@@ -129,6 +130,7 @@ fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>
                 && x.outside == *outside
                 && x.escape == *escape
                 && x.wheel_outside == *wheel_outside
+                && x.wheel_through == *wheel_through
                 && x.primary_repost == *primary_repost
                 && x.secondary_repost == *secondary_repost
                 && x.scope == *scope

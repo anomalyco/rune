@@ -467,6 +467,7 @@ fn tab_order_cache_groups_clamp_scope_ring_and_unsynced_fallback_parity() {
         layers: Vec::new(),
         members: vec![false; rt.core().tree.slot_cap()].into_boxed_slice(),
         outer_non_menu_blocked: None,
+        outer_wheel_blocked: None,
         has_window_modal: false,
         exempt: None,
         exempt_surface_nodes: Vec::new(),

@@ -51,6 +51,7 @@ enum DismissMode {
 pub struct Dismiss {
     mode: DismissMode,
     wheel_outside: bool,
+    wheel_through: bool,
     hover_passes_below: bool,
     transition: Option<Transition>,
 }
@@ -74,6 +75,7 @@ impl fmt::Debug for Dismiss {
             }
         }
         ds.field("wheel_outside", &self.wheel_outside)
+            .field("wheel_through", &self.wheel_through)
             .field("transition", &self.transition)
             .finish()
     }
@@ -81,7 +83,7 @@ impl fmt::Debug for Dismiss {
 
 impl Dismiss {
     fn from_mode(mode: DismissMode) -> Self {
-        Self { mode, wheel_outside: false, hover_passes_below: false, transition: None }
+        Self { mode, wheel_outside: false, wheel_through: false, hover_passes_below: false, transition: None }
     }
 
     /// Creates a modal dismissal: mounts an outside-press scrim and traps focus inside the
@@ -165,6 +167,18 @@ impl Dismiss {
     /// on the scrim for non-modal surfaces).
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         self.wheel_outside = enabled;
+        if enabled { self.wheel_through = false; }
+        self
+    }
+
+    /// Lets a wheel or trackpad scroll (including momentum) outside the surface scroll what lies
+    /// beneath while keeping the surface open ([`El::modal_wheel_through`] plus
+    /// [`El::wheel_passes_below`] on the scrim for modal surfaces, [`El::wheel_passes_below`] on
+    /// the scrim for non-modal surfaces). Enabling this clears [`Self::modal_wheel_outside`] (and
+    /// vice versa).
+    pub fn modal_wheel_through(mut self, enabled: bool) -> Self {
+        self.wheel_through = enabled;
+        if enabled { self.wheel_outside = false; }
         self
     }
 
@@ -222,20 +236,27 @@ impl Dismiss {
                 if let Some(key) = anchor_key {
                     s = s.anchored_backdrop(key);
                 }
-                if self.wheel_outside {
+                if self.wheel_outside && !self.wheel_through {
                     s = s.wheel_dismiss_below(true);
                 }
                 if self.hover_passes_below {
                     s = s.hover_passes_below();
                 }
             }
+            if self.wheel_through {
+                s = s.wheel_passes_below();
+            }
             if let Some(t) = self.transition {
                 s = s.transition(t);
             }
             layer.push(s);
         }
-        if self.wheel_outside && is_modal {
-            surface = surface.modal_wheel_outside(true);
+        if is_modal {
+            if self.wheel_through {
+                surface = surface.modal_wheel_through(true);
+            } else if self.wheel_outside {
+                surface = surface.modal_wheel_outside(true);
+            }
         }
         surface
     }

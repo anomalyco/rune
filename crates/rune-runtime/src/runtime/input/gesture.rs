@@ -172,7 +172,7 @@ impl RuntimeCore {
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return None; }
         if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
-            && self.tree.node(i).handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
+            && self.tree.node(i).handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && !m.wheel_through && m.dismiss.is_some())
         {
             Some(action::WheelRepostTarget::Modal { modal: self.tree.node(i).path.clone(), outer: self.outer_modal_path(i).map(Into::into) })
         } else if let Some(i) = self.chain_start(ev.x, ev.y)
@@ -794,6 +794,6 @@ impl RuntimeCore {
 
     /// Some reachable element has an `on_wheel` handler.
     #[doc(hidden)] pub fn hears_wheel(&self) -> bool {
-        self.tree.walk_nodes().any(|(i, n)| n.handlers.get().is_some_and(|h| h.gestures.as_ref().is_some_and(|g| g.wheel.is_some())) && self.allowed(i) && !self.node_disabled(i))
+        self.tree.walk_nodes().any(|(i, n)| n.handlers.get().is_some_and(|h| h.gestures.as_ref().is_some_and(|g| g.wheel.is_some())) && self.wheel_allowed(i) && !self.node_disabled(i))
     }
 }
