@@ -569,6 +569,18 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
         m.code_wrap = Some(Rc::new(|_, _| false));
         m.code_wrap_key = Some(1);
     });
+    flip("alert_title.1", |m| {
+        m.alert_title = Some(AlertTitleWire { run: Rc::new(|e, _| e), type_id: TypeId::of::<u8>() });
+        m.alert_title_key = Some(1);
+    });
+    flip("alert_title.2", |m| {
+        m.alert_title = Some(AlertTitleWire { run: Rc::new(|e, _| e), type_id: TypeId::of::<u8>() });
+        m.alert_title_key = Some(2);
+    });
+    flip("alert_title.type", |m| {
+        m.alert_title = Some(AlertTitleWire { run: Rc::new(|e, _| e), type_id: TypeId::of::<u16>() });
+        m.alert_title_key = Some(1);
+    });
     flip("on_link", |m| {
         m.on_link = Some(LinkWire { wire: Rc::new(|e| e), type_id: TypeId::of::<u8>(), captures: false });
         m.link_keys.on_link = Some(1);

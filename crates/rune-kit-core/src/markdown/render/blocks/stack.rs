@@ -480,7 +480,7 @@ impl Renderer<'_> {
                                 let saved = self.flow.get();
                                 let first_task = self.next_task.get();
                                 if !matches!(meta, QuoteMeta::Details(_)) {
-                                    self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
+                                    self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, alert: meta.alert(), ..saved });
                                 }
                                 stack.push(RenderFrame::quote(b, own, inner, inner_maps, meta, saved, first_task));
                                 stack.push(super::details::quote_body_frame(inner, pb.map(memo::PreBlock::inner), inner_maps, meta, child_open_tail, am));
@@ -542,8 +542,13 @@ impl Renderer<'_> {
                     let body_el = match alert {
                         Some(kind) => {
                             let title_style = rune::TextStyle { weight: self.s.strong_weight, ..self.s.body };
+                            let default_title = rune::text(kind.title()).key("alert-title").font(title_style).color(rule_color);
+                            let title_el = match &self.alert_title {
+                                Some(w) => (w.run)(default_title, kind),
+                                None => default_title,
+                            };
                             col().w_full().shrink().pl(q.pad).gap(4.0)
-                                .child(rune::text(kind.title()).key("alert-title").font(title_style).color(rule_color))
+                                .child(title_el)
                                 .child(drawn)
                         }
                         None => drawn.shrink().pl(q.pad),

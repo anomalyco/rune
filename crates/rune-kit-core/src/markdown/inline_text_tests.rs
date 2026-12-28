@@ -586,3 +586,271 @@ fn sanitization_drops_invalid_non_boundary_and_overlapping_entries_without_panic
         ]
     );
 }
+#[test]
+fn inline_text_ctx_alert_tracks_innermost_quote_across_block_kinds() {
+    const SRC: &str = concat!(
+        "Top para\n\n",
+        "> Plain quote\n\n",
+        "> [!NOTE]\n",
+        "> Alert para\n",
+        ">\n",
+        "> ## Alert heading\n",
+        ">\n",
+        "> - Alert item\n",
+        ">\n",
+        "> | AH |\n",
+        "> | --- |\n",
+        "> | AC |\n",
+        ">\n",
+        "> > Nested plain\n",
+        ">\n",
+        "> After nested plain\n\n",
+        "> Outer plain\n",
+        ">\n",
+        "> > [!WARNING]\n",
+        "> > Nested warning\n",
+        ">\n",
+        "> After nested warning\n\n",
+        "> [!TIP]\n",
+        "> > [!CAUTION]\n",
+        "> > Inner caution\n",
+    );
+
+    let seen: Rc<RefCell<Vec<(String, InlineBlockKind, bool, Option<AlertKind>)>>> = Rc::default();
+    let mut rt = Runtime::new(
+        Rc::clone(&seen),
+        |s: &Rc<RefCell<Vec<(String, InlineBlockKind, bool, Option<AlertKind>)>>>, _: &mut Cx<_>| {
+            let log = Rc::clone(s);
+            col().w(500.0).child(
+                Markdown::new(SRC)
+                    .alerts(true)
+                    .on_inline_text(move |ctx, content| {
+                        log.borrow_mut().push((content.to_owned(), ctx.kind(), ctx.in_quote(), ctx.alert()));
+                        InlineDecorations::new()
+                    })
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (520.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let list = seen.borrow();
+    let expect = |text: &str, kind: InlineBlockKind, in_quote: bool, alert: Option<AlertKind>| {
+        assert!(
+            list.iter().any(|(t, k, q, a)| t == text && *k == kind && *q == in_quote && *a == alert),
+            "expected ({text:?}, {kind:?}, in_quote={in_quote}, alert={alert:?}) in {list:?}",
+        );
+    };
+    expect("Top para", InlineBlockKind::Paragraph, false, None);
+    expect("Plain quote", InlineBlockKind::Paragraph, true, None);
+    expect("Alert para", InlineBlockKind::Paragraph, true, Some(AlertKind::Note));
+    expect("Alert heading", InlineBlockKind::Heading(2), true, Some(AlertKind::Note));
+    expect("Alert item", InlineBlockKind::Paragraph, true, Some(AlertKind::Note));
+    expect("AH", InlineBlockKind::TableHeader, true, Some(AlertKind::Note));
+    expect("AC", InlineBlockKind::TableCell, true, Some(AlertKind::Note));
+    expect("Nested plain", InlineBlockKind::Paragraph, true, None);
+    expect("After nested plain", InlineBlockKind::Paragraph, true, Some(AlertKind::Note));
+    expect("Outer plain", InlineBlockKind::Paragraph, true, None);
+    expect("Nested warning", InlineBlockKind::Paragraph, true, Some(AlertKind::Warning));
+    expect("After nested warning", InlineBlockKind::Paragraph, true, None);
+    expect("Inner caution", InlineBlockKind::Paragraph, true, Some(AlertKind::Caution));
+}
+
+#[test]
+fn alert_title_replaces_title_keeps_role_label_and_preserves_text() {
+    const SRC: &str = "Before.\n\n> [!WARNING]\n> Watch the step.\n\nAfter.";
+    let dialect = Dialect::new().alerts(true);
+
+    let md_plain = Markdown::new(SRC).alerts(true);
+    let md_custom = Markdown::new(SRC)
+        .alerts(true)
+        .alert_title(|title, _kind| row().key("custom-title").gap(8.0).child(el().key("alert-icon")).child(title));
+    let plain_texts: Vec<String> = md_plain.rendered().texts().map(str::to_owned).collect();
+    let custom_texts: Vec<String> = md_custom.rendered().texts().map(str::to_owned).collect();
+    assert_eq!(plain_texts, custom_texts);
+    assert_eq!(
+        md_plain.rendered().find(SRC, "Watch", Case::Sensitive),
+        md_custom.rendered().find(SRC, "Watch", Case::Sensitive),
+    );
+    assert_eq!(
+        Markdown::find_with(SRC, "Warning", Case::Sensitive, dialect),
+        Vec::<Vec<std::ops::Range<usize>>>::new(),
+    );
+
+    fn copy_all(mode: u8) -> (Option<String>, Vec<rune::ElementInfo>) {
+        let mut rt = Runtime::new(
+            mode,
+            |m: &u8, _: &mut Cx<u8>| {
+                let mut md = Markdown::new(SRC).alerts(true).selectable(true);
+                md = match *m {
+                    0 => md,
+                    1 => md.alert_title(|title, kind| {
+                        assert_eq!(kind, AlertKind::Warning);
+                        row()
+                            .key("custom-title")
+                            .gap(8.0)
+                            .items_center()
+                            .child(el().key("alert-icon").w(12.0).h(12.0))
+                            .child(title)
+                    }),
+                    _ => md.alert_title(|_title, kind| {
+                        assert_eq!(kind, AlertKind::Warning);
+                        text("Heads up").key("replaced-title")
+                    }),
+                };
+                col().w(480.0).child(md.render(&MarkdownStyle::neutral(true)).key("md"))
+            },
+            (500.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.select_all_text("md"));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+        (clip.text().as_deref().map(String::clone), rt.elements())
+    }
+
+    let (plain_copy, plain_els) = copy_all(0);
+    let (wrapped_copy, wrapped_els) = copy_all(1);
+    let (replaced_copy, replaced_els) = copy_all(2);
+
+    assert_eq!(plain_copy, wrapped_copy);
+    assert_eq!(plain_copy, replaced_copy);
+    assert!(plain_els.iter().all(|e| e.key.as_deref() != Some("custom-title")));
+
+    for (els, title_key) in [(&wrapped_els, "custom-title"), (&replaced_els, "replaced-title")] {
+        let note = els.iter().find(|e| e.role == "note").expect("alert keeps role=note");
+        assert_eq!(note.label.as_deref(), Some("Warning"));
+        let title = els.iter().find(|e| e.key.as_deref() == Some(title_key)).expect("custom title mounted");
+        let body = els
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Watch the step."))
+            .expect("alert body mounted");
+        assert!(title.rect[1] < body.rect[1], "title must sit above body: {:?} vs {:?}", title.rect, body.rect);
+    }
+    assert!(replaced_els.iter().all(|e| e.key.as_deref() != Some("alert-title")));
+}
+
+#[test]
+fn alert_title_streaming_parity_and_cache_invalidation() {
+    // 1. Unkeyed capturing closure updates immediately without being hidden by memoisation.
+    struct Unkeyed {
+        src: String,
+        tag: u32,
+        streaming: bool,
+    }
+    let mut rt = Runtime::new(
+        Unkeyed { src: "> [!NOTE]\n> Body\n\nTail".to_owned(), tag: 1, streaming: false },
+        |s: &Unkeyed, _: &mut Cx<Unkeyed>| {
+            let tag = s.tag;
+            col().w(480.0).child(
+                Markdown::new(s.src.as_str())
+                    .alerts(true)
+                    .streaming(s.streaming)
+                    .streaming_motion(false)
+                    .alert_title(move |title, _| row().key(format!("t-{tag}")).child(title))
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (500.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let _ = find_el(&rt, "t-1");
+    rt.update(|s, tx| { s.tag = 2; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    let _ = find_el(&rt, "t-2");
+    rt.update(|s, tx| { s.streaming = true; s.tag = 3; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    let _ = find_el(&rt, "t-3");
+    rt.update(|s, tx| { s.tag = 4; tx.instant(); });
+    rt.frame(1.0 / 60.0);
+    let _ = find_el(&rt, "t-4");
+
+    // 2. Keyed closure stays memoised across streaming tail appends, invalidates on key change,
+    // and never confuses distinct alert kinds sharing an identical body.
+    struct Keyed {
+        src: String,
+        key: u32,
+        calls: Rc<Cell<usize>>,
+    }
+    let calls = Rc::new(Cell::new(0));
+    let mut krt = Runtime::new(
+        Keyed { src: "> [!NOTE]\n> Same\n\nTail".to_owned(), key: 1, calls: Rc::clone(&calls) },
+        |s: &Keyed, _: &mut Cx<Keyed>| {
+            let key = s.key;
+            let c = Rc::clone(&s.calls);
+            col().w(480.0).child(
+                Markdown::new(s.src.as_str())
+                    .alerts(true)
+                    .streaming(true)
+                    .streaming_motion(false)
+                    .alert_title_key(key)
+                    .alert_title(move |title, kind| {
+                        c.set(c.get() + 1);
+                        row().key(format!("k-{key}-{}", kind.title())).child(title)
+                    })
+                    .render(&MarkdownStyle::neutral(true))
+                    .key("md"),
+            )
+        },
+        (500.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    krt.frame(0.0);
+    let _ = find_el(&krt, "k-1-Note");
+    calls.set(0);
+    krt.update(|s, tx| { s.src.push_str(" more"); tx.instant(); });
+    krt.frame(1.0 / 60.0);
+    assert_eq!(calls.get(), 0, "settled alert block should stay memoised when alert_title_key is unchanged");
+
+    krt.update(|s, tx| { s.key = 2; tx.instant(); });
+    krt.frame(1.0 / 60.0);
+    let _ = find_el(&krt, "k-2-Note");
+    assert_eq!(calls.get(), 1, "changing alert_title_key must rebuild the settled alert block");
+
+    krt.update(|s, tx| { s.src = "> [!WARNING]\n> Same\n\nTail more".to_owned(); tx.instant(); });
+    krt.frame(1.0 / 60.0);
+    let _ = find_el(&krt, "k-2-Warning");
+
+    // 3. Streamed document matches whole-document render once settled.
+    let full = "> [!NOTE]\n> First line.\n>\n> - Item\n\n> Plain.\n\n> [!CAUTION]\n> Last line.\n";
+    let snapshot = |rt: &Runtime<(String, bool)>| -> Vec<(Option<String>, &'static str, Option<String>, Option<String>)> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .map(|e| (e.key, e.role, e.label, e.text))
+            .collect()
+    };
+    fn doc_view(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+        col().w(480.0).child(
+            Markdown::new(s.0.as_str())
+                .alerts(true)
+                .streaming(s.1)
+                .streaming_motion(false)
+                .alert_title_key(0u8)
+                .alert_title(|title, kind| row().key(format!("hdr-{}", kind.title())).child(title))
+                .render(&MarkdownStyle::neutral(true))
+                .key("md"),
+        )
+    }
+    let mut streamed = Runtime::new((String::new(), true), doc_view, (500.0, 400.0), Env::new(true, 1.0));
+    for end in (1..=full.len()).step_by(5).chain(std::iter::once(full.len())) {
+        if !full.is_char_boundary(end) { continue; }
+        streamed.update(|s, tx| { s.0 = full[..end].to_owned(); tx.instant(); });
+        streamed.frame(1.0 / 60.0);
+    }
+    streamed.update(|s, tx| { s.1 = false; tx.instant(); });
+    streamed.frame(1.0 / 60.0);
+
+    let mut whole = Runtime::new((full.to_owned(), false), doc_view, (500.0, 400.0), Env::new(true, 1.0));
+    whole.frame(0.0);
+    assert_eq!(snapshot(&streamed), snapshot(&whole));
+}

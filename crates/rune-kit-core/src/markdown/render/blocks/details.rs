@@ -141,7 +141,7 @@ impl Renderer<'_> {
         let saved = self.flow.get();
         let first_task = self.next_task.get();
         if !matches!(meta, QuoteMeta::Details(_)) {
-            self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
+            self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, alert: meta.alert(), ..saved });
         }
         self.run_frames(
             vec![

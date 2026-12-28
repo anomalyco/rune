@@ -9,7 +9,7 @@ use std::rc::Rc;
 use rune::{Color, El, InlineBox, Span, TextHighlight, TextStyle};
 
 use super::shortcuts::ShortcutHit;
-use super::{Inline, Markdown, MarkdownStyle, Renderer, Style};
+use super::{AlertKind, Inline, Markdown, MarkdownStyle, Renderer, Style};
 
 /// Zero-advance non-breaking placeholder replacing visually substituted token bytes so
 /// `CaseSource` keeps a non-empty atomic span for Find highlight reads and partial drag
@@ -45,6 +45,7 @@ pub struct InlineTextCtx<'a> {
     images_disjoint: bool,
     list_depth: u32,
     quoted: bool,
+    alert: Option<AlertKind>,
     streaming: bool,
     selectable: bool,
 }
@@ -99,6 +100,14 @@ impl<'a> InlineTextCtx<'a> {
     /// Whether this block sits inside a block quote.
     pub fn in_quote(&self) -> bool {
         self.quoted
+    }
+
+    /// The [`AlertKind`] of the innermost enclosing block quote, or `None` outside an alert.
+    ///
+    /// Returns `None` in a plain block quote, including a plain block quote nested inside an
+    /// alert; returns the inner alert's kind for an alert nested inside a plain block quote.
+    pub fn alert(&self) -> Option<AlertKind> {
+        self.alert
     }
 
     /// Whether [`Markdown::streaming`] is enabled on this render.
@@ -628,6 +637,7 @@ impl Renderer<'_> {
             images_disjoint,
             list_depth: flow.lists,
             quoted: flow.quoted,
+            alert: flow.alert,
             streaming: self.streaming,
             selectable: self.selectable,
         };

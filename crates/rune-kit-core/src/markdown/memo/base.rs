@@ -58,7 +58,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         scroll_wide, wrap_code: _, wrap_anywhere, word_break, tentative: _, highlighter: _,
         renderers: _, diagram_frame: _, diagram_frame_key: _,
         code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
-        quote_frame: _, details: _, table_frame: _, table_header_cell: _, table_frame_key: _, table_collapsed: _, table_column_hidden: _, table_state_key: _, link_favicon: _, link_mark: _, link_pill: _, emoji: _, images: _, on_image: _, missing_image,
+        quote_frame: _, alert_title: _, alert_title_key: _, details: _, table_frame: _, table_header_cell: _, table_frame_key: _, table_collapsed: _, table_column_hidden: _, table_state_key: _, link_favicon: _, link_mark: _, link_pill: _, emoji: _, images: _, on_image: _, missing_image,
         trailing_last_line: _, justify, reveal_lines, heading_level_offset, preserve_list_numbers,
     } = *cfg;
     let mut h = PairHasher::new();

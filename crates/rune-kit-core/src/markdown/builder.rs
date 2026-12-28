@@ -91,6 +91,8 @@ impl Markdown {
             code_wrap: None,
             code_wrap_key: None,
             quote_frame: None,
+            alert_title: None,
+            alert_title_key: None,
             details: None,
             table_frame: None,
             table_header_cell: None,
@@ -489,6 +491,40 @@ impl Markdown {
         [set] highlighter(h: Highlighter) => highlighter;
     }
 
+    /// Draws the title line of each GitHub alert (see [`Self::alerts`]): `f` receives the kit's
+    /// default title element and the [`AlertKind`], and its returned element replaces the title
+    /// above the alert body while preserving the alert's `note` role and accessible name.
+    ///
+    /// Without [`Self::alert_title_key`], blocks containing quotes or alerts are rebuilt on each
+    /// render so changes to the closure's output are never hidden by memoisation.
+    ///
+    /// ```
+    /// # use rune::{El, el, row};
+    /// # use rune_kit_core::{AlertKind, Markdown};
+    /// # fn icon_of(_: AlertKind) -> El { el().a11y_hidden() }
+    /// # let src = "> [!NOTE]\n> Heads up.";
+    /// # let _ =
+    /// Markdown::new(src)
+    ///     .alerts(true)
+    ///     .alert_title(|title, kind| row().gap(8.0).items_center().child(icon_of(kind)).child(title))
+    /// # ;
+    /// ```
+    pub fn alert_title(mut self, f: impl Fn(El, AlertKind) -> El + 'static) -> Self {
+        fn wrap<F: Fn(El, AlertKind) -> El + 'static>(f: F) -> AlertTitleWire {
+            AlertTitleWire { run: Rc::new(f), type_id: std::any::TypeId::of::<F>() }
+        }
+        self.alert_title = Some(wrap(f));
+        self
+    }
+
+    /// Cache key for [`Self::alert_title`]: pass everything the closure depends on so settled
+    /// alert blocks, streaming chunks, and whole-document renders stay memoised and rebuild only
+    /// when the key or closure type changes.
+    pub fn alert_title_key(mut self, key: impl Hash) -> Self {
+        self.alert_title_key = Some(crate::syntax::hash_of(key));
+        self
+    }
+
     /// Colours code blocks with `f` instead of the built-in highlighter: it gets a fence's language
     /// as written (its info string's first word; `None` for an indented block or a bare fence)
     /// and the code, and returns byte ranges of the code with a token kind, which the style's
@@ -593,6 +629,8 @@ impl Markdown {
             code_wrap,
             code_wrap_key,
             quote_frame,
+            alert_title,
+            alert_title_key,
             details,
             table_frame,
             table_header_cell,
@@ -669,6 +707,8 @@ impl Markdown {
             code_wrap: code_wrap.clone(),
             code_wrap_key: *code_wrap_key,
             quote_frame: quote_frame.clone(),
+            alert_title: alert_title.clone(),
+            alert_title_key: *alert_title_key,
             details: details.clone(),
             table_frame: table_frame.clone(),
             table_header_cell: table_header_cell.clone(),

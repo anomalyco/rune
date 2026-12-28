@@ -10,7 +10,7 @@ use super::super::style::hash::f32_bits;
 use super::super::{Align, Block, Color, Family, Inline, Span, Style, TextStyle};
 use super::{
     HAS_CODE, HAS_DIFF, HAS_IMAGE, HAS_INLINE_CODE, HAS_MATH, HAS_MERMAID, HAS_OPEN_TABLE, HAS_QUOTE, HashFmt,
-    PairHasher, PreBlock, PreItem, PreRow, hash_align, list_item_maps, quote_child_maps,
+    PairHasher, PreBlock, PreItem, PreRow, hash_align, list_item_maps, quote_child_maps, quote_meta,
 };
 
 /// Compiler-checked destructuring of every [`Span`] field.
@@ -20,8 +20,8 @@ fn hash_span(sp: &Span, h: &mut impl Hasher) {
 }
 
 fn hash_flow(f: Flow, h: &mut impl Hasher) {
-    let Flow { lists, ink, inset, cols, lead, quoted } = f;
-    (lists, ink, inset.to_bits(), cols, quoted).hash(h);
+    let Flow { lists, ink, inset, cols, lead, quoted, alert } = f;
+    (lists, ink, inset.to_bits(), cols, quoted, alert).hash(h);
     match lead {
         None => 0u8.hash(h),
         Some((cols, lead, before)) => {
@@ -104,7 +104,7 @@ impl Renderer<'_> {
             if !self.highlighter.is_builtin() { return false; }
         }
         if flags & HAS_IMAGE != 0 && (self.images.is_some() || self.on_image.is_some()) { return false; }
-        if flags & HAS_QUOTE != 0 && (self.quote_frame.is_some() || self.details.is_some()) { return false; }
+        if flags & HAS_QUOTE != 0 && (self.quote_frame.is_some() || self.details.is_some() || (self.alert_title.is_some() && self.alert_title_key.is_none())) { return false; }
         if flags & HAS_DIFF != 0 && self.diff_frame.is_some() { return false; }
         if flags & HAS_OPEN_TABLE != 0 && self.streaming { return false; }
         true
@@ -215,6 +215,9 @@ impl Renderer<'_> {
                 }
             }
         }
+        if flags & HAS_QUOTE != 0 {
+            self.alert_title.as_ref().map(|w| (w.type_id, self.alert_title_key)).hash(h);
+        }
         if has_table && let Some(w) = &self.table_wire {
             if w.any_unkeyed() { return false; }
             w.keys().hash(h);
@@ -287,7 +290,8 @@ impl Renderer<'_> {
                     (Block::Quote(inner), map_opt) => {
                         if !self.can_memo_flags(HAS_QUOTE) { return false; }
                         let inner_maps = quote_child_maps(map_opt);
-                        (8u8, inner.len()).hash(h);
+                        (8u8, quote_meta(map_opt), inner.len()).hash(h);
+                        self.alert_title.as_ref().map(|w| (w.type_id, self.alert_title_key)).hash(h);
                         for (i, c) in inner.iter().enumerate().rev() { stack.push(Step::Block(c, inner_maps.get(i))); }
                     }
                     (Block::List { start, items }, map_opt) => {
@@ -468,7 +472,8 @@ impl Renderer<'_> {
         let mut h = PairHasher::new();
         (4u8, self.base_hash(), cell_role, key, extra, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
         if self.inline_text.is_some() {
-            self.s.text_width.map(f32_bits).hash(&mut h);
+            let flow = self.flow.get();
+            (self.s.text_width.map(f32_bits), flow.lists, flow.quoted, flow.alert).hash(&mut h);
         }
         match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
@@ -562,7 +567,7 @@ impl Renderer<'_> {
         if self.inline_text.is_some() {
             let flow = self.flow.get();
             let tw = self.s.text_width.map(f32_bits);
-            (self.base_hash(), tw, self.s.table_head_text, self.s.text, flow.lists, flow.quoted).hash(&mut h);
+            (self.base_hash(), tw, self.s.table_head_text, self.s.text, flow.lists, flow.quoted, flow.alert).hash(&mut h);
         }
         Some(h.finish128())
     }
@@ -588,7 +593,7 @@ impl Renderer<'_> {
         if self.inline_text.is_some() {
             let flow = self.flow.get();
             let tw = self.s.text_width.map(f32_bits);
-            (self.base_hash(), tw, is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);
+            (self.base_hash(), tw, is_head, cell_color, flow.lists, flow.quoted, flow.alert).hash(&mut h);
         }
         match pre.filter(|p| cells.len() <= n && self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
