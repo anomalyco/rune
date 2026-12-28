@@ -631,9 +631,10 @@ impl LayoutStore {
             }
         }
         self.mutated_slots.truncate(saved_mut_len);
-        for u in self.full_undo.slot_undo.drain(..).rev() {
+        for mut u in self.full_undo.slot_undo.drain(..).rev() {
             let idx = u.slot as usize;
             if idx < saved_meta_len {
+                u.meta.clear_hidden_cleared();
                 self.meta[idx] = u.meta;
                 self.leaf_hashes[idx] = u.leaf_hash;
                 self.born_commit[idx] = u.born_commit;
@@ -645,6 +646,7 @@ impl LayoutStore {
             for m in &mut self.meta { m.clear_hidden_cleared(); }
             self.hidden_cleared_count = 0;
         }
+        debug_assert!(self.meta.len() > 4096 || self.meta.iter().all(|m| !m.is_hidden_cleared()));
         for (child, prev_parent) in self.full_undo.parent_undo.drain(..).rev() {
             if (child as usize) < saved_meta_len {
                 self.parents[child as usize] = prev_parent;

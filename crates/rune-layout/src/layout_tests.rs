@@ -869,6 +869,55 @@ fn hidden_cleared_bit_skips_walk_without_allocating_hidden_stack() {
     assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
     assert_eq!(st.hidden_cleared_count(), 0);
 }
+
+#[test]
+fn abort_full_commit_does_not_restore_stale_hidden_cleared_bit() {
+    let mut st = LayoutStore::new();
+    let leaf = |inp, _ctx: Option<usize>, s: &LayoutStyle| crate::compute_leaf_layout(inp, s, |_, _| Size::ZERO);
+    let mut child_s = LayoutStyle::rune_base(FlexDirection::Row);
+    child_s.set_size(Size::new(length(40.0), length(20.0)));
+    let mut panel_s = LayoutStyle::rune_base(FlexDirection::Column);
+    panel_s.set_size(Size::new(length(120.0), length(60.0)));
+    let mut hidden_s = panel_s.clone();
+    hidden_s.set_hidden(true);
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s.set_size(Size::new(length(300.0), length(200.0)));
+
+    st.begin_commit();
+    let m = st.begin_children();
+    let (panel, _) = st.sync_node(2, 1, hidden_s, None, false, m, false);
+    let m = st.begin_children();
+    st.push_child(panel);
+    let (root, _) = st.sync_node(1, 0, root_s.clone(), None, false, m, true);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 1);
+
+    // Showing `panel` drops `hidden_cleared_count` to `0`; aborting must not restore a stale bit.
+    let sync_shown = |st: &mut LayoutStore| {
+        st.begin_commit();
+        let m = st.begin_children();
+        let (child, _) = st.sync_node(3, 2, child_s.clone(), None, false, m, false);
+        let m = st.begin_children();
+        st.push_child(child);
+        let _ = st.sync_node(2, 1, panel_s.clone(), None, false, m, true);
+        let m = st.begin_children();
+        st.push_child(panel);
+        let _ = st.sync_node(1, 0, root_s.clone(), None, false, m, true);
+        child
+    };
+    sync_shown(&mut st);
+    assert_eq!(st.hidden_cleared_count(), 0);
+    st.abort_full_commit();
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+
+    let child = sync_shown(&mut st);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert_eq!((st.box_layout(panel).w, st.box_layout(child).h, st.hidden_cleared_count()), (120.0, 20.0, 0));
+}
 #[test]
 fn frame_stacks_unwind_restores_buffers_and_cold_only_partial_abort() {
     use std::panic::{AssertUnwindSafe, catch_unwind};

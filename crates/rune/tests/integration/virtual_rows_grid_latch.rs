@@ -306,3 +306,44 @@ fn virtual_rows_builds_and_sizes_in_fixed_and_growing_scroll_viewports() {
         }
     }
 }
+
+#[test]
+fn showing_hidden_panel_with_new_virtual_rows_does_not_panic() {
+    struct State {
+        shown: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let list = || {
+            let rows = col().key("rows").virtual_rows(
+                200,
+                120.0,
+                |_: &State, i| format!("row-{i}").into(),
+                |_: &State, _| el().h(20.0),
+            );
+            col().key("list").h(300.0).scroll(ScrollSpec::default()).child(rows)
+        };
+        col().key("panel").hidden(!s.shown).children(s.shown.then(list))
+    }
+
+    let mut rt = Runtime::new(
+        State { shown: false },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.presented("list").is_none());
+
+    rt.update(|s, _| s.shown = true);
+    rt.frame(1.0 / 60.0);
+    for _ in 0..8 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    let list_rect = rt.presented("list").expect("list presented after showing panel").0;
+    assert!((list_rect[3] - 300.0).abs() < 0.5, "expected 300 px list, got {list_rect:?}");
+    assert!(rt.presented("row-0").is_some(), "expected first virtual row to mount");
+}

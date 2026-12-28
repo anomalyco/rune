@@ -1,0 +1,1 @@
+- **Clear `HIDDEN_CLEARED_BIT` when replaying `slot_undo` in `abort_full_commit`:** `LayoutStore::abort_full_commit` now clears `HIDDEN_CLEARED_BIT` on restored `slot_undo` metadata so showing a hidden container alongside a newly mounted virtual list no longer leaves a stale bit when `hidden_cleared_count` is zero or panics on retry in debug builds (#12974).
