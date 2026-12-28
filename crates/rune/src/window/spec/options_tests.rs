@@ -400,15 +400,16 @@ fn macos_defers_initial_show_for_ordinary_windows_with_restorable_state_or_tabbi
     use winit::dpi::{LogicalPosition, Position};
 
     // Ordinary windows with default options order front immediately; any pre-show property defers.
-    assert!(!macos_defers_initial_show(false, false, false, false, false, false, false));
-    assert!(macos_defers_initial_show(false, true, false, false, false, false, false));
-    assert!(macos_defers_initial_show(false, false, true, false, false, false, false));
-    assert!(macos_defers_initial_show(false, false, false, true, false, false, false));
-    assert!(macos_defers_initial_show(false, false, false, false, true, false, false));
-    assert!(macos_defers_initial_show(false, false, false, false, false, true, false));
-    assert!(macos_defers_initial_show(false, false, false, false, false, false, true));
-    // Exhaustive check across all 128 flag combinations; panels always keep their own hidden path.
-    for bits in 0u8..(1 << 7) {
+    assert!(!macos_defers_initial_show(false, false, false, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, true, false, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, true, false, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, true, false, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, true, false, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, true, false, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, false, true, false));
+    assert!(macos_defers_initial_show(false, false, false, false, false, false, false, true));
+    // Exhaustive check across all 256 flag combinations; panels always keep their own hidden path.
+    for bits in 0u16..(1 << 8) {
         let panel = (bits & (1 << 0)) != 0;
         let restorable = (bits & (1 << 1)) != 0;
         let tabbing = (bits & (1 << 2)) != 0;
@@ -416,11 +417,28 @@ fn macos_defers_initial_show_for_ordinary_windows_with_restorable_state_or_tabbi
         let level = (bits & (1 << 4)) != 0;
         let always_on_top = (bits & (1 << 5)) != 0;
         let click_through = (bits & (1 << 6)) != 0;
-        let expected = !panel && (restorable || tabbing || collection || level || always_on_top || click_through);
+        let transient = (bits & (1 << 7)) != 0;
+        let expected = !panel
+            && (restorable
+                || tabbing
+                || collection
+                || level
+                || always_on_top
+                || click_through
+                || transient);
         assert_eq!(
-            macos_defers_initial_show(panel, restorable, tabbing, collection, level, always_on_top, click_through),
+            macos_defers_initial_show(
+                panel,
+                restorable,
+                tabbing,
+                collection,
+                level,
+                always_on_top,
+                click_through,
+                transient,
+            ),
             expected,
-            "bits={bits:#09b}",
+            "bits={bits:#010b}",
         );
     }
 

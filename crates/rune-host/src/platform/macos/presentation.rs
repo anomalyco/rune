@@ -67,6 +67,11 @@ fn rejoin_spaces(panel: &NSPanel) -> bool {
         RejoinStep, rejoin_spaces_action, rejoin_spaces_steps, sanitize_collection_behavior,
     };
     use rune_objc::app_kit::NSWindowCollectionBehavior as Behavior;
+    // An attached child panel inherits its parent window's Space; ordering it out here would
+    // break the parent-child link and flicker.
+    if panel.parent_window().is_some() {
+        return false;
+    }
     let behavior = panel.collection_behavior();
     let action = rejoin_spaces_action(behavior.0, panel.is_visible(), panel.is_on_active_space());
     let steps = rejoin_spaces_steps(action);

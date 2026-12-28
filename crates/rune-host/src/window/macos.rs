@@ -237,6 +237,7 @@ mod live {
                 attention: Default::default(),
                 background_color: Default::default(),
                 panel,
+                transient_parent: self.native_handle.transient_parent_weak(),
                 materials,
                 native_views,
                 dot_cycles,

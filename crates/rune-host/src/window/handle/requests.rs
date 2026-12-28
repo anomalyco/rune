@@ -492,6 +492,7 @@ impl WindowHandle {
     /// Show/recreate, or hide while keeping state. A launcher takes keys and reveals cached
     /// pixels; an ordinary window shows without requesting focus.
     pub fn set_visible(&self, visible: bool) {
+        self.record_queued_visibility(visible);
         let request = if visible { WindowRequest::Show } else { WindowRequest::Hide };
         self.send(move |slot| WakeEvent::Window(slot, request));
     }
@@ -502,13 +503,26 @@ impl WindowHandle {
     ///
     /// On Windows the window hides with DWM's fade turned off (`DWMWA_TRANSITIONS_FORCEDISABLED`
     /// around `ShowWindow(SW_HIDE)`) and this returns after `DwmFlush`, once DWM has composed a
-    /// frame without it; it blocks for up to one refresh. Elsewhere it is [`hide`](Self::hide).
-    /// Either way the window's host still takes the hide on its next turn (keys released, frames
-    /// stopped), as with [`hide`](Self::hide).
+    /// frame without it; it blocks for up to one refresh. On macOS (when called on the UI thread)
+    /// the window (or its adopting `NSPanel`) detaches from any AppKit parent window and calls
+    /// `orderOut:` before returning. Elsewhere (or off the UI thread on macOS) it is
+    /// [`hide`](Self::hide). Either way the window's host still takes the hide on its next turn
+    /// (keys released, frames stopped), as with [`hide`](Self::hide), and earlier queued
+    /// [`show`](Self::show) calls are fenced so they cannot re-show it.
     pub fn hide_now(&self) {
         #[cfg(target_os = "windows")]
-        if let Ok(window) = self.window() { crate::platform::win32::hide_now(&window); }
-        self.hide();
+        let synced = self.window().ok().is_some_and(|window| crate::platform::win32::hide_now(&window));
+        #[cfg(target_os = "macos")]
+        let synced = crate::platform::macos::is_main_thread()
+            && self.window().ok().is_some_and(|window| crate::platform::macos::transient::hide_now(&window));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let synced = false;
+        if synced {
+            self.record_sync_hide();
+            self.send(|slot| WakeEvent::Window(slot, WindowRequest::Hide));
+        } else {
+            self.hide();
+        }
     }
     /// Focus/activate an already-visible window, restoring it if minimized.
     /// On Wayland this requests attention; use [`activate`](Self::activate) for compositor-authorized focus.
@@ -517,12 +531,16 @@ impl WindowHandle {
     /// A default close destroys its host; use App::keep_running to reopen.
     /// Windows added with `App::window` always reopen. Requests made before the loop runs
     /// apply once the window's host starts.
-    pub fn open(&self) { self.send(|slot| WakeEvent::Window(slot, WindowRequest::Open(None))); }
+    pub fn open(&self) {
+        self.record_queued_open();
+        self.send(|slot| WakeEvent::Window(slot, WindowRequest::Open(None)));
+    }
     /// Show, restore and focus the window with an activation token another process forwarded
     /// (`XDG_ACTIVATION_TOKEN` on Wayland, `DESKTOP_STARTUP_ID` on X11), so the compositor
     /// lets it take focus (see [`AppHandle::activate`](crate::AppHandle::activate)).
     /// An empty token or a platform without activation tokens behaves like [`open`](Self::open).
     pub fn activate(&self, token: impl Into<String>) {
+        self.record_queued_open();
         let token = Some(token.into()).filter(|t| !t.is_empty());
         self.send(move |slot| WakeEvent::Window(slot, WindowRequest::Open(token)));
     }

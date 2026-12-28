@@ -109,3 +109,115 @@ fn window_options_transient_builders_chain_in_any_order() {
     assert!(matches!(configured.transient_spec().parent, Some(TransientParent::X11Window(0x42))));
     assert!(configured.transient_spec().is_modal());
 }
+
+#[test]
+fn child_content_rect_in_appkit_flips_from_parent_content_top_left() {
+    use crate::window::handle::transient::child_content_rect_in_appkit;
+
+    // Parent content at top-down (100, 50, 800, 600) on a 1000 pt primary screen -> bottom-up y = 350.
+    let parent = [100.0, 350.0, 800.0, 600.0];
+    assert_eq!(
+        child_content_rect_in_appkit(parent, [20.0, 10.0, 200.0, 100.0]),
+        Some([120.0, 840.0, 200.0, 100.0]),
+    );
+    // Negative offsets (overhanging left/top edge) and secondary displays below/left of primary.
+    assert_eq!(
+        child_content_rect_in_appkit([-1440.0, -200.0, 800.0, 600.0], [-16.0, -8.0, 120.0, 40.0]),
+        Some([-1456.0, 368.0, 120.0, 40.0]),
+    );
+    // Reject non-finite values and zero/negative sizes.
+    for bad in [
+        [f32::NAN, 0.0, 10.0, 10.0],
+        [0.0, f32::INFINITY, 10.0, 10.0],
+        [0.0, 0.0, 0.0, 10.0],
+        [0.0, 0.0, 10.0, -5.0],
+        [0.0, 0.0, f32::NEG_INFINITY, 10.0],
+    ] {
+        assert_eq!(child_content_rect_in_appkit(parent, bad), None, "bad={bad:?}");
+    }
+    assert_eq!(
+        child_content_rect_in_appkit([0.0, f64::NAN, 100.0, 100.0], [0.0, 0.0, 10.0, 10.0]),
+        None,
+    );
+}
+
+#[test]
+fn pick_top_sibling_window_number_prefers_frontmost_visible_sibling() {
+    use crate::window::handle::transient::pick_top_sibling_window_number;
+
+    // Unrelated window 99 is frontmost, followed by sibling 42, then sibling 17, then parent 10.
+    assert_eq!(
+        pick_top_sibling_window_number(&[99, 42, 17, 10], &[17, 42], 10),
+        Some(42),
+    );
+    // Falls back to the last positive sibling when windowNumbersWithOptions has not listed it yet.
+    assert_eq!(
+        pick_top_sibling_window_number(&[99, 10], &[17, 42, 0], 10),
+        Some(42),
+    );
+    // Falls back to parent when there are no visible siblings, or None when parent has no number.
+    assert_eq!(pick_top_sibling_window_number(&[99, 10], &[], 10), Some(10));
+    assert_eq!(pick_top_sibling_window_number(&[], &[-1, 0], 0), None);
+}
+
+#[test]
+fn visibility_fence_suppresses_stale_queued_events_after_sync_transitions() {
+    use crate::app::WindowRequest;
+    use crate::window::handle::transient::{VisibilityAction, VisibilityFence};
+
+    // Unfenced windows pass every queued event through unchanged.
+    let mut fence = VisibilityFence::default();
+    fence.record_queued_hide();
+    fence.record_queued_show();
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Hide);
+    assert_eq!(fence.decide(&WindowRequest::Show), VisibilityAction::Show);
+
+    // Late queued hide must not clobber a newer synchronous place_in_parent(Some(_)).
+    fence.record_queued_hide();
+    fence.record_sync_placed_show();
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Skip);
+    assert_eq!(fence.decide(&WindowRequest::Show), VisibilityAction::PlacedShow);
+    assert!(fence.take_placed_frame_dirty());
+    assert!(!fence.take_placed_frame_dirty());
+
+    // Late queued show/open must not clobber a newer synchronous hide_now / place_in_parent(None).
+    fence.record_queued_show();
+    fence.record_queued_open();
+    fence.record_sync_hide();
+    assert!(!fence.take_placed_frame_dirty());
+    assert_eq!(fence.decide(&WindowRequest::Show), VisibilityAction::Skip);
+    assert_eq!(fence.decide(&WindowRequest::Open(None)), VisibilityAction::Skip);
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Hide);
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Skip);
+
+    // Rapid hide -> place(Some) -> place(None) -> place(Some) coalesces to a single PlacedShow.
+    fence.record_queued_hide();
+    fence.record_sync_placed_show();
+    fence.record_sync_hide();
+    fence.record_sync_placed_show();
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Skip);
+    assert_eq!(fence.decide(&WindowRequest::Show), VisibilityAction::PlacedShow);
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Skip);
+    assert_eq!(fence.decide(&WindowRequest::Show), VisibilityAction::Skip);
+
+    // A subsequent async show/open/hide still executes, and Close is never suppressed.
+    fence.record_queued_hide();
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Hide);
+    fence.record_queued_hide();
+    fence.record_host_applied(&WindowRequest::Show);
+    assert_eq!(fence.decide(&WindowRequest::Hide), VisibilityAction::Skip);
+    fence.record_sync_placed_show();
+    fence.record_queued_open();
+    assert_eq!(fence.decide(&WindowRequest::Open(None)), VisibilityAction::Open);
+    assert!(fence.take_placed_frame_dirty());
+    fence.record_sync_hide();
+    assert_eq!(fence.decide(&WindowRequest::Close), VisibilityAction::Close);
+}
+
+#[test]
+fn place_in_parent_returns_false_without_live_window_or_parent() {
+    let handle = WindowHandle::new("palette");
+    assert!(!handle.place_in_parent(Some([10.0, 20.0, 300.0, 200.0])));
+    assert!(!handle.place_in_parent(None));
+    assert!(!handle.headless_pending());
+}

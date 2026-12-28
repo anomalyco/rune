@@ -238,7 +238,7 @@ impl Host {
                 }
             }
             WakeEvent::Window(_, request) => {
-                self.window_request(event_loop, request);
+                self.handle_window_wake(event_loop, request);
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),

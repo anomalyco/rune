@@ -138,7 +138,10 @@ impl Host {
         if let Some(position) = requests.position { self.set_position(event_loop, position); }
         if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
         if let Some(place) = requests.place { self.place(event_loop, place); }
-        if let Some(request) = requests.window { self.window_request(event_loop, request); }
+        if let Some(request) = requests.window {
+            self.native_handle.record_host_visibility_applied(&request);
+            self.window_request(event_loop, request);
+        }
         if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
         // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
         if requests.activation == Some(Activation::Minimize) {
