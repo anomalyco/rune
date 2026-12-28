@@ -171,10 +171,17 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         // Inside a scaled layer: in-place copy requires a settled, steady, still layer; shifted
         // horizontal integer-pixel reuse is validated strictly inside `shift::plan`.
         let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-        if !self.paint.spatial.can_reuse_keep_node(i, o) && let Some(reason) = cold::check_cull_shift_empty(self, (i, o, end), r, inh, pcold.rounded.is_none()) {
-            if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(reason); }
-            return None;
-        }
+        let renumbered = if self.paint.spatial.can_reuse_keep_node(i, o) {
+            None
+        } else {
+            match cold::check_spatial_reuse(self, (i, o, end), r, inh, pcold.rounded.is_none()) {
+                Ok(from) => from,
+                Err(reason) => {
+                    if k.track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(reason); }
+                    return None;
+                }
+            }
+        };
         let layer = pcold.snap_layer;
         let vp_changed = r.capture_slot() == 0 && (self.paint.spatial.cur_sid() == 0 || self.paint.spatial.current_is_leaf()) && k.vp_changed();
         let plan = if r.inh == inh {
@@ -206,9 +213,10 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let r_imgs = r.images(&k.prev_rec_extras);
         if (r.capture_slot() != 0 || (r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible))) && !cold::check_slot_and_images(self, (i, o, end), r, r_imgs, plan) { return None; }
         #[cfg(debug_assertions)] if !self.paint.keep.or_init().force_copy { if dense { cold::arm_debug_verify(self.paint.keep.or_insert(), i, o, end, plan); } return None; }
+        let first_instance = self.instances.len();
         let copied_end = match plan {
             None => {
-                if dense && self.can_coalesce_keep_siblings(i, o, r, inh, layer, vp_changed, tree_order) {
+                if dense && renumbered.is_none() && self.can_coalesce_keep_siblings(i, o, r, inh, layer, vp_changed, tree_order) {
                     self.keep_copy_siblings(i, end, inh, glyph_count)
                 } else {
                     self.keep_copy(i, o, end, glyph_count);
@@ -219,6 +227,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 shift::copy_shifted_or_siblings(self, i, o, end, plan, pinh, pcold_buf, glyph_count, tree_order)
             }
         };
+        if let Some(from) = renumbered { cold::renumber_kept(self, i, copied_end, first_instance, from); }
         if dense && plan.is_none() { let k = self.paint.keep.or_insert(); k.hi = k.hi.max(copied_end); }
         Some(copied_end - i)
     }
@@ -516,7 +525,7 @@ fn try_extend_keep_sibling(
         || next_len == 0 || next_end > tree.slot_cap() || r_next.subtree_len as usize != next_len
         || (has_prev_dot_cycles && k.has_prev_dot_cycle_in_subtree(next))
         || r_next_inst[0] != inst_hi || !scene_access::is_presented_at(tree, scene, next, node_next.id)
-        || cull_shift.is_some_and(|&(_, pc, cc)| !spatial_empty::offscreen_empty_across_cull_shift(tree, next, next_end, r_next, sr_next, pc, cc))
+        || cull_shift.is_some_and(|&(_, pc, cc)| !spatial_empty::reusable_across_cull_shift(tree, next, next_end, r_next, sr_next, pc, cc))
     {
         return None;
     }

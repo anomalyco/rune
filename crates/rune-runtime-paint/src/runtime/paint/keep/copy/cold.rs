@@ -126,18 +126,54 @@ pub(super) fn classify_shift_plan_miss(rt: &RuntimeCore, o: usize, pinh: &Inh, p
     if track_reasons { k.global_miss_reason = Some(PaintKeepMissReason::CacheEvicted); }
 }
 
+/// Validates unshifted reuse when `SpatialTree::can_reuse_keep_node` returned `false`: either the
+/// same `Scroll` scope shifted its bounded `cull_local_rect` (`Ok(None)`), or an earlier scope
+/// opening/closing renumbered the same `Scroll` scope from `from` (`Ok(Some(from))`).
 #[cold] #[inline(never)]
-pub(super) fn check_cull_shift_empty(rt: &RuntimeCore, (i, o, end): (usize, usize, usize), r: PaintRec, inh: u64, rounded_none: bool) -> Option<PaintKeepMissReason> {
+pub(super) fn check_spatial_reuse(rt: &RuntimeCore, (i, o, end): (usize, usize, usize), r: PaintRec, inh: u64, rounded_none: bool) -> Result<Option<u16>, PaintKeepMissReason> {
+    if !rt.paint.spatial.has_open() { return Err(PaintKeepMissReason::KeepDisabled); }
     let k = rt.paint.keep.or_init();
-    let mut cull_miss = false;
-    let ok = rt.paint.spatial.has_open() && rt.paint.spatial.keep_cull_shifted_rects(i, o).is_some_and(|(pc, cc)| {
-        cull_miss = true;
-        r.inh == inh && rounded_none && rt.paint.spatial.active_rigid_sid().is_none()
-            && k.subtrees_dense_preorder(i, o, end.saturating_sub(i))
+    let len = end.saturating_sub(i);
+    let base_ok = || {
+        r.inh == inh && r.capture_slot() == 0 && rounded_none && rt.paint.spatial.active_rigid_sid().is_none()
+            && k.subtrees_dense_preorder(i, o, len)
             && !k.has_prev_dot_cycle_in_subtree(o)
-            && spatial_empty::offscreen_empty_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc)
-    });
-    if ok { None } else if cull_miss { Some(PaintKeepMissReason::ClipChanged) } else { Some(PaintKeepMissReason::KeepDisabled) }
+    };
+    if let Some((pc, cc)) = rt.paint.spatial.keep_cull_shifted_rects(i, o) {
+        return if base_ok() && spatial_empty::reusable_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc) {
+            Ok(None)
+        } else {
+            Err(PaintKeepMissReason::ClipChanged)
+        };
+    }
+    if let Some((from, pc, cc)) = rt.paint.spatial.renumbered_scope(i, o) {
+        let same_cull = pc.map(f32::to_bits) == cc.map(f32::to_bits);
+        let ok = base_ok()
+            && rt.paint.spatial.prev_subtree_in_scope(o, len, from)
+            && (same_cull || spatial_empty::reusable_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc));
+        return if ok {
+            Ok(Some(from))
+        } else if !same_cull {
+            Err(PaintKeepMissReason::ClipChanged)
+        } else {
+            Err(PaintKeepMissReason::KeepDisabled)
+        };
+    }
+    Err(PaintKeepMissReason::KeepDisabled)
+}
+
+/// Rewrites `spatial_id` from `from` to the active scope for a kept subtree `i..end` and its
+/// newly copied instances starting at `first_instance`.
+#[cold] #[inline(never)]
+pub(super) fn renumber_kept(rt: &mut RuntimeCore, i: usize, end: usize, first_instance: usize, from: u16) {
+    let to = rt.paint.spatial.cur_sid();
+    rt.paint.spatial.renumber_kept_sids(i, end - i, from);
+    if first_instance < rt.instances.len() {
+        for inst in &mut rt.instances[first_instance..] {
+            if inst.spatial_id() == from { *inst = inst.with_spatial_id(to); }
+        }
+        rt.paint.keep.or_insert().invalidate_clean_inst_spans_from(first_instance);
+    }
 }
 
 #[cold] #[inline(never)] pub(super) fn outline_glyph_unshifted_ok(rt: &RuntimeCore, pinh: &Inh, pcold: &InhCold) -> bool {

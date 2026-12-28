@@ -107,6 +107,9 @@ pub mod render {
     #[path = "spatial_live_rect_tests.rs"]
     mod spatial_live_rect_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
+    #[path = "spatial_keep_reuse_tests.rs"]
+    mod spatial_keep_reuse_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_offscreen_rounded_tests.rs"]
     mod spatial_offscreen_rounded_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
