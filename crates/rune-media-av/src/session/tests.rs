@@ -8,6 +8,7 @@ struct Recorded {
     playback: Vec<MediaPlayback>,
     repeat_modes: Vec<MediaRepeatMode>,
     custom_actions: Vec<Vec<MediaCustomAction>>,
+    reserved_actions: Vec<ActionSet>,
 }
 
 struct MockBackend {
@@ -33,6 +34,10 @@ impl SessionBackend for MockBackend {
 
     fn set_custom_actions(&self, actions: &[MediaCustomAction]) {
         lock(&self.recorded).custom_actions.push(actions.to_vec());
+    }
+
+    fn set_reserved_actions(&self, actions: ActionSet) {
+        lock(&self.recorded).reserved_actions.push(actions);
     }
 }
 
@@ -379,6 +384,41 @@ fn custom_actions_sanitize_deduplicate_cap_and_gate_commands() {
         .collect();
     session.set_custom_actions(&many);
     assert_eq!(session.custom_actions().len(), MAX_CUSTOM_ACTIONS);
+}
+
+#[test]
+fn reserved_actions_filter_deduplicate_and_survive_clear() {
+    let (session, _, recorded) = mock_session();
+    assert!(session.reserved_actions().is_empty());
+
+    // Unsupported variants are ignored, and an empty result matches the default (no-op).
+    session.set_reserved_actions(&[MediaAction::Play, MediaAction::SeekTo]);
+    assert!(session.reserved_actions().is_empty());
+    assert!(lock(&recorded).reserved_actions.is_empty());
+
+    session.set_reserved_actions(&[MediaAction::NextTrack, MediaAction::Play, MediaAction::NextTrack]);
+    // Duplicate call is deduplicated.
+    session.set_reserved_actions(&[MediaAction::NextTrack]);
+    assert_eq!(session.reserved_actions(), vec![MediaAction::NextTrack]);
+    assert_eq!(lock(&recorded).reserved_actions.len(), 1);
+
+    session.set_reserved_actions(&[MediaAction::PreviousTrack, MediaAction::NextTrack]);
+    assert_eq!(
+        session.reserved_actions(),
+        vec![MediaAction::NextTrack, MediaAction::PreviousTrack]
+    );
+    assert_eq!(lock(&recorded).reserved_actions.len(), 2);
+
+    // `clear()` preserves reserved slots across track stops.
+    session.clear();
+    assert_eq!(
+        session.reserved_actions(),
+        vec![MediaAction::NextTrack, MediaAction::PreviousTrack]
+    );
+
+    session.set_reserved_actions(&[]);
+    assert!(session.reserved_actions().is_empty());
+    assert_eq!(lock(&recorded).reserved_actions.len(), 3);
 }
 
 #[cfg(target_os = "linux")]

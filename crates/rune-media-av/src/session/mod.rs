@@ -212,6 +212,7 @@ trait SessionBackend: Send + Sync {
     fn set_playback(&self, playback: MediaPlayback);
     fn set_repeat_mode(&self, _mode: MediaRepeatMode) {}
     fn set_custom_actions(&self, _actions: &[MediaCustomAction]) {}
+    fn set_reserved_actions(&self, _actions: ActionSet) {}
 }
 
 #[derive(Default)]
@@ -222,6 +223,7 @@ struct SessionState {
     playback: MediaPlayback,
     repeat_mode: MediaRepeatMode,
     custom_actions: Vec<MediaCustomAction>,
+    reserved_actions: ActionSet,
 }
 
 struct Shared {
@@ -248,6 +250,7 @@ impl fmt::Debug for MediaSession {
             .field("playback", &s.playback)
             .field("repeat_mode", &s.repeat_mode)
             .field("custom_actions", &s.custom_actions.len())
+            .field("reserved_actions", &s.reserved_actions.to_vec())
             .field("has_now_playing", &s.now_playing.is_some())
             .finish_non_exhaustive()
     }
@@ -390,6 +393,35 @@ impl MediaSession {
         self.shared.backend.set_custom_actions(&sanitized);
     }
 
+    /// Reserves empty system media-panel slots for disabled transport actions so custom action
+    /// buttons do not shift into their place.
+    ///
+    /// Only [`MediaAction::PreviousTrack`] and [`MediaAction::NextTrack`] are supported; other
+    /// variants are ignored. Both slots are unreserved by default so apps without previous/next
+    /// controls can let custom actions occupy those slots.
+    ///
+    /// On Android 13+, this sets
+    /// `android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_PREVIOUS` and
+    /// `android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_NEXT` via
+    /// `MediaSession.setExtras` (ignored on older Android versions and other platforms).
+    pub fn set_reserved_actions(&self, actions: &[MediaAction]) {
+        let mut filtered = Vec::with_capacity(2);
+        for &action in actions {
+            if matches!(action, MediaAction::PreviousTrack | MediaAction::NextTrack) {
+                filtered.push(action);
+            }
+        }
+        let set = ActionSet::from_slice(&filtered);
+        {
+            let mut s = lock(&self.shared.state);
+            if s.reserved_actions == set {
+                return;
+            }
+            s.reserved_actions = set;
+        }
+        self.shared.backend.set_reserved_actions(set);
+    }
+
     /// Syncs playback state, position, buffering stall, and rate from `player`.
     ///
     /// If Now Playing metadata is already set without a duration and `player.duration()` is now
@@ -453,5 +485,10 @@ impl MediaSession {
     /// Returns the currently registered custom actions.
     pub fn custom_actions(&self) -> Vec<MediaCustomAction> {
         lock(&self.shared.state).custom_actions.clone()
+    }
+
+    /// Returns the actions whose media-panel slots stay reserved while disabled.
+    pub fn reserved_actions(&self) -> Vec<MediaAction> {
+        lock(&self.shared.state).reserved_actions.to_vec()
     }
 }

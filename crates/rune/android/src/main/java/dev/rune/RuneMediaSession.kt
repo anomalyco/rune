@@ -170,6 +170,19 @@ class RuneMediaSession private constructor(
         }
     }
 
+    fun updateReservedSlots(reservePrevious: Boolean, reserveNext: Boolean) {
+        synchronized(lock) {
+            if (closed.get()) return
+            val extras = Bundle()
+            extras.putBoolean(EXTRA_RESERVE_PREVIOUS, reservePrevious)
+            extras.putBoolean(EXTRA_RESERVE_NEXT, reserveNext)
+            mediaSession.setExtras(extras)
+            if (hasPlayback) {
+                publishPlaybackStateLocked()
+            }
+        }
+    }
+
     private fun publishPlaybackStateLocked() {
         val builder = PlaybackState.Builder()
             .setActions(mapActions(lastActionsMask))
@@ -209,6 +222,10 @@ class RuneMediaSession private constructor(
         private const val CMD_SKIP_BACKWARD = 8
         private const val CMD_CUSTOM = 9
         private const val CUSTOM_ACTION_PREFIX = "dev.rune.action."
+        private const val EXTRA_RESERVE_PREVIOUS =
+            "android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_PREVIOUS"
+        private const val EXTRA_RESERVE_NEXT =
+            "android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_NEXT"
 
         private const val BIT_PLAY = 1 shl 0
         private const val BIT_PAUSE = 1 shl 1
