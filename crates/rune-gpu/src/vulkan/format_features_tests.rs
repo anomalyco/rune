@@ -1,7 +1,8 @@
 use super::VulkanError;
 use super::format_features::{
     DRM_FORMAT_MOD_INVALID, NORM16_FORMATS, can_query_dmabuf_modifiers,
-    has_importable_dmabuf_modifier, supports_16bit_norm_with, validate_required_features,
+    has_importable_dmabuf_modifier, resolve_device_features, supports_16bit_norm_with,
+    validate_required_features,
 };
 use super::vk_ffi as vk;
 use crate::types::{Backends, DeviceDescriptor, Features, InstanceDescriptor};
@@ -184,4 +185,95 @@ fn request_device_rejects_unsupported_required_feature_when_adapter_present() {
         err.to_string().contains("EXPERIMENTAL_MESH_SHADER"),
         "error should name the missing feature, got: {err}",
     );
+}
+
+#[test]
+fn resolve_device_features_keeps_only_requested_and_masks_disabled_guards() {
+    let dma_exts = [vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME, vk::KHR_EXTERNAL_MEMORY_FD_NAME];
+    let full_v10 = vk::PhysicalDeviceFeatures {
+        depth_clamp: vk::TRUE,
+        fill_mode_non_solid: vk::TRUE,
+        ..Default::default()
+    };
+    let empty_v10 = vk::PhysicalDeviceFeatures::default();
+
+    assert_eq!(
+        resolve_device_features(Features::empty(), &dma_exts, true, &full_v10),
+        Features::empty(),
+    );
+
+    let subset = Features::PIPELINE_CACHE | Features::TIMESTAMP_QUERY;
+    assert_eq!(resolve_device_features(subset, &dma_exts, true, &full_v10), subset);
+
+    let guarded = Features::PIPELINE_CACHE
+        | Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
+        | Features::SHADER_F16
+        | Features::DEPTH_CLIP_CONTROL
+        | Features::POLYGON_MODE_LINE
+        | Features::POLYGON_MODE_POINT;
+    assert_eq!(resolve_device_features(guarded, &dma_exts, true, &full_v10), guarded);
+
+    for partial in [
+        &[vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME][..],
+        &[vk::KHR_EXTERNAL_MEMORY_FD_NAME][..],
+        &[][..],
+    ] {
+        assert_eq!(
+            resolve_device_features(guarded, partial, true, &full_v10),
+            guarded - Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
+        );
+    }
+
+    assert_eq!(
+        resolve_device_features(guarded, &dma_exts, false, &full_v10),
+        guarded - Features::SHADER_F16,
+    );
+    assert_eq!(
+        resolve_device_features(guarded, &dma_exts, true, &empty_v10),
+        guarded
+            - (Features::DEPTH_CLIP_CONTROL
+                | Features::POLYGON_MODE_LINE
+                | Features::POLYGON_MODE_POINT),
+    );
+}
+
+#[test]
+fn request_device_reports_only_requested_features_when_adapter_present() {
+    let instance = super::exports::Instance::new(InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..InstanceDescriptor::new_without_display_handle()
+    });
+    let Some(adapter) =
+        rune_core::task::block_on(instance.enumerate_adapters(Backends::VULKAN)).into_iter().next()
+    else {
+        return;
+    };
+    let supported = adapter.features();
+    assert!(
+        supported.contains(Features::PIPELINE_CACHE),
+        "Vulkan adapters always advertise PIPELINE_CACHE",
+    );
+
+    let (empty_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features: Features::empty(),
+        ..Default::default()
+    }))
+    .expect("open Vulkan device with no required features");
+    assert_eq!(empty_dev.features(), Features::empty());
+
+    let (cache_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features: Features::PIPELINE_CACHE,
+        ..Default::default()
+    }))
+    .expect("open Vulkan device with PIPELINE_CACHE");
+    assert_eq!(cache_dev.features(), Features::PIPELINE_CACHE);
+
+    if supported.contains(Features::TIMESTAMP_QUERY) {
+        let (ts_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+            required_features: Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        }))
+        .expect("open Vulkan device with TIMESTAMP_QUERY");
+        assert_eq!(ts_dev.features(), Features::TIMESTAMP_QUERY);
+    }
 }

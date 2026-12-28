@@ -1,0 +1,1 @@
+- `rune-gpu`: on the direct Vulkan backend, `Device::features()` now reports only the validated `DeviceDescriptor::required_features` (still masking out features whose Vulkan extension or logical-device flag was not enabled) instead of all `Adapter::features()`, matching Metal, WebGPU, and the no-op backend (#13284).

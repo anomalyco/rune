@@ -1,7 +1,6 @@
 //! Vulkan physical-device probing for `TEXTURE_FORMAT_16BIT_NORM`, `TEXTURE_FORMAT_NV12`, and
 //! `TEXTURE_FORMAT_P010`, plus `required_features` validation for `VulkanDevice::open`.
 
-#[cfg(any(target_os = "linux", test))]
 use core::ffi::CStr;
 use std::ffi::CString;
 
@@ -243,4 +242,31 @@ pub(crate) fn validate_required_features(
         ));
     }
     Ok(enable_shader_f16)
+}
+
+/// Resolves the enabled [`Features`] reported by a logical Vulkan device from the caller's
+/// validated `required_features`, masking out bits whose underlying Vulkan extension or
+/// logical-device feature was not enabled.
+#[must_use]
+pub(crate) fn resolve_device_features(
+    required_features: Features,
+    enabled_extensions: &[&CStr],
+    enable_shader_f16: bool,
+    enabled_v10: &vk::PhysicalDeviceFeatures,
+) -> Features {
+    let mut features = required_features;
+    if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+        && enabled_extensions.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME))
+    {
+        features.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+    }
+    if !enable_shader_f16 {
+        features.remove(Features::SHADER_F16);
+    }
+    super::pipeline_check::mask_unsupported_raster_features(
+        &mut features,
+        enabled_v10.depth_clamp == vk::TRUE,
+        enabled_v10.fill_mode_non_solid == vk::TRUE,
+    );
+    features
 }

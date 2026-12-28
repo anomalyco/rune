@@ -330,14 +330,12 @@ impl VulkanDevice {
             has_dedicated,
         );
 
-        let mut features = adapter.features();
-        if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
-            && enabled_extensions.contains(&vk::KHR_EXTERNAL_MEMORY_FD_NAME))
-        {
-            features.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-        }
-        if !enable_shader_f16 { features.remove(Features::SHADER_F16); }
-        super::pipeline_check::mask_unsupported_raster_features(&mut features, enabled_v10.depth_clamp == vk::TRUE, enabled_v10.fill_mode_non_solid == vk::TRUE);
+        let features = super::format_features::resolve_device_features(
+            desc.required_features,
+            &enabled_extensions,
+            enable_shader_f16,
+            &enabled_v10,
+        );
         let shared = Arc::new(VulkanDeviceShared {
             key: DeviceKey::next(),
             instance: Arc::clone(&adapter.instance),

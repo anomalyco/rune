@@ -27,7 +27,13 @@ fn open_test_device() -> Option<(exports::Device, exports::Queue)> {
     let adapter =
         rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
             .ok()?;
-    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default())).ok()
+    let required_features =
+        adapter.features() & (Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features,
+        ..Default::default()
+    }))
+    .ok()
 }
 
 fn assert_validation(device: &exports::Device, label: &str, f: impl FnOnce()) {
