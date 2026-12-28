@@ -73,7 +73,17 @@ pub struct AHardwareBufferDesc {
 
 const _: () = {
     assert!(std::mem::size_of::<AHardwareBufferDesc>() == 40);
-    assert!(std::mem::align_of::<AHardwareBufferDesc>() == 8);
+    // `AHardwareBuffer_Desc` has no explicit alignment attribute in `<android/hardware_buffer.h>`,
+    // so its C alignment follows `uint64_t` ABI alignment: 4 bytes under SysV i386 (such as
+    // `i686-linux-android`) and 8 bytes on all other Android ABIs (`armv7`, `aarch64`, `x86_64`,
+    // `riscv64`) as well as 32-bit Windows test hosts.
+    let expected_align = if cfg!(all(target_arch = "x86", not(target_os = "windows"))) {
+        4
+    } else {
+        8
+    };
+    assert!(std::mem::align_of::<u64>() == expected_align);
+    assert!(std::mem::align_of::<AHardwareBufferDesc>() == expected_align);
     assert!(std::mem::offset_of!(AHardwareBufferDesc, width) == 0);
     assert!(std::mem::offset_of!(AHardwareBufferDesc, height) == 4);
     assert!(std::mem::offset_of!(AHardwareBufferDesc, layers) == 8);

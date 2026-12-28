@@ -44,8 +44,17 @@ fn android_contract_and_desc_abi_layout() {
     assert!(GpuFrameContract::ANDROID.oriented);
     assert!(GpuFrameContract::ANDROID.producer_acquire_fence);
 
+    let expected_align = if cfg!(all(target_arch = "x86", not(target_os = "windows"))) {
+        4
+    } else {
+        8
+    };
     assert_eq!(std::mem::size_of::<AHardwareBufferDesc>(), 40);
-    assert_eq!(std::mem::align_of::<AHardwareBufferDesc>(), 8);
+    assert_eq!(
+        std::mem::align_of::<AHardwareBufferDesc>(),
+        std::mem::align_of::<u64>()
+    );
+    assert_eq!(std::mem::align_of::<AHardwareBufferDesc>(), expected_align);
     assert_eq!(std::mem::offset_of!(AHardwareBufferDesc, width), 0);
     assert_eq!(std::mem::offset_of!(AHardwareBufferDesc, height), 4);
     assert_eq!(std::mem::offset_of!(AHardwareBufferDesc, layers), 8);
