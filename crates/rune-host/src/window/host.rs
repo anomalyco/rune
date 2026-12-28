@@ -96,6 +96,10 @@ use init::{HostInit, HostWaker};
     /// until its first frame lands.
     #[cfg_attr(not(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     #[doc(hidden)] pub recreating_for_transparency: bool,
+    /// Windows transparent-window fallback onto `CpuPainter` after GPU startup or surface recovery
+    /// fails (recreates the `HWND` without `WS_EX_NOREDIRECTIONBITMAP`).
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub transparent_cpu_fallback: crate::window::host::create::recovery::TransparentCpuFallback,
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
     #[doc(hidden)] pub resize_anchor: crate::ResizeAnchor,

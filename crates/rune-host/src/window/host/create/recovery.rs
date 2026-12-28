@@ -474,7 +474,60 @@ impl Host {
     );
 }
 
-/// Inputs for [`can_demote_surface_to_cpu`].
+/// Windows fallback state for a transparent window whose GPU startup or surface recovery failed.
+///
+/// DirectComposition transparent windows are created with `WS_EX_NOREDIRECTIONBITMAP`, which is
+/// fixed at `CreateWindowExW` time and cannot be cleared for GDI `BitBlt`. Falling back to
+/// `CpuPainter` therefore recreates the `HWND` once without `WS_EX_NOREDIRECTIONBITMAP` (so
+/// `rune-window` enables DWM per-pixel alpha via `DwmEnableBlurBehindWindow`) and opens it on
+/// `CpuPainter` with `GpuJob::Failed` so DX12/WARP is never retried in a loop.
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum TransparentCpuFallback {
+    /// Normal operation: transparent windows open on the GPU / DirectComposition.
+    #[default]
+    None,
+    /// `Host::give_up_surface` exhausted GPU recovery without an `ActiveEventLoop`; recreate the
+    /// native window on `CpuPainter` on the next turn with an `ActiveEventLoop`.
+    PendingRecreate { reason: String },
+    /// Pinned to `CpuPainter` (`GpuJob::Failed`) on a DWM alpha-composited redirection bitmap.
+    Active,
+}
+
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+impl TransparentCpuFallback {
+    /// Whether no transparent CPU fallback has been scheduled or activated yet.
+    #[inline]
+    #[doc(hidden)] pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Whether a deferred native-window recreation onto `CpuPainter` is waiting to run.
+    #[inline]
+    #[doc(hidden)] pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::PendingRecreate { .. })
+    }
+
+    /// Whether this window is pinned to `CpuPainter` for transparent presentation.
+    #[inline]
+    #[doc(hidden)] pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// Transitions `PendingRecreate { reason }` to `Active` and returns `reason`, leaving `None`
+    /// and `Active` unchanged.
+    #[doc(hidden)] pub fn take_pending(&mut self) -> Option<String> {
+        if !self.is_pending() {
+            return None;
+        }
+        match std::mem::replace(self, Self::Active) {
+            Self::PendingRecreate { reason } => Some(reason),
+            Self::None | Self::Active => None,
+        }
+    }
+}
+
+/// Inputs for [`can_demote_surface_to_cpu`] and [`can_fallback_transparent_to_cpu`].
 #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct DemoteCpuInput {
@@ -512,6 +565,33 @@ impl Host {
         && input.cpu_first.opens_on_cpu(input.transparent, false, false)
 }
 
+/// Pure eligibility predicate for recreating a Windows transparent window onto `CpuPainter`
+/// (without `WS_EX_NOREDIRECTIONBITMAP`) after GPU startup or surface recovery fails.
+///
+/// Unlike [`can_demote_surface_to_cpu`], `hwnd_flip_presented` is ignored because recreation
+/// creates a fresh `HWND`, and `has_window` is checked by the caller so both initial `create_gpu`
+/// failures (`has_window == false`) and live `give_up_surface` losses (`has_window == true`) share
+/// one policy. Excludes `composition_topmost` (which reserves the caller's DirectComposition
+/// `topmost = false` slot), `CpuFirst::Off`, `Policy::Pinned`, `GpuLossPolicy::Terminal`,
+/// launchers, and hosts that already scheduled or activated this fallback.
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[doc(hidden)] pub const fn can_fallback_transparent_to_cpu(
+    input: DemoteCpuInput,
+    fallback: &TransparentCpuFallback,
+    composition_topmost: bool,
+) -> bool {
+    input.cpu_boot_enabled
+        && !input.finished
+        && !input.cpu_draws
+        && fallback.is_none()
+        && !input.launcher
+        && !input.terminal_policy
+        && input.transparent
+        && !composition_topmost
+        && matches!(input.policy, crate::gpu::fallback::Policy::Automatic)
+        && !matches!(input.cpu_first, crate::CpuFirst::Off)
+}
+
 /// Lifecycle outcome when `Host::give_up_surface` tears down a window after GPU recovery (and any
 /// eligible in-place CPU fallback) cannot keep it alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,10 +622,31 @@ impl Host {
 }
 
 impl Host {
-    pub(super) fn give_up_surface_impl(&mut self, reason: String) -> bool {
-        self.assert_no_live_frame_texture();
+    /// Runs `try_create`, retrying an eligible Windows transparent window once on `CpuPainter`
+    /// (without `WS_EX_NOREDIRECTIONBITMAP`) if GPU startup fails.
+    #[doc(hidden)] pub fn try_create_with_fallback(
+        &mut self,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        token: Option<String>,
+        focus: bool,
+    ) -> Result<(), String> {
+        let result = self.try_create(event_loop, token, focus);
         #[cfg(target_os = "windows")]
-        if can_demote_surface_to_cpu(DemoteCpuInput {
+        match result {
+            Err(err) => return self.retry_create_transparent_on_cpu(event_loop, focus, err),
+            Ok(()) if self.life.finished() => {
+                if let Some(err) = self.shared.window_error() {
+                    return Err(err);
+                }
+            }
+            Ok(()) => {}
+        }
+        result
+    }
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn demote_cpu_input(&self) -> DemoteCpuInput {
+        DemoteCpuInput {
             cpu_boot_enabled: cfg!(feature = "cpu-boot"),
             finished: self.life.finished(),
             has_window: self.win.is_some(),
@@ -556,23 +657,41 @@ impl Host {
             hwnd_flip_presented: self.win.as_ref().is_some_and(|w| w.native.hwnd_flip_presented),
             policy: crate::render::Gpu::env_fallback_policy(),
             cpu_first: self.effective_cpu_first(),
-        }) {
-            match self.demote_to_cpu() {
-                Ok(()) => {
-                    let msg = format!("{reason}; falling back to the CPU renderer");
-                    eprintln!("rune: {msg}");
-                    rune_core::diagnostic::emit(
-                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                        rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
-                        self.app.rt().window_key(),
-                        &msg,
-                    );
-                    return false;
+        }
+    }
+
+    pub(super) fn give_up_surface_impl(&mut self, reason: String) -> bool {
+        self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        {
+            let demote_input = self.demote_cpu_input();
+            if can_demote_surface_to_cpu(demote_input) {
+                match self.demote_to_cpu() {
+                    Ok(()) => {
+                        let msg = format!("{reason}; falling back to the CPU renderer");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                            self.app.rt().window_key(),
+                            &msg,
+                        );
+                        return false;
+                    }
+                    Err(err) => {
+                        eprintln!("rune: could not fall back to the CPU renderer: {err}");
+                    }
                 }
-                Err(err) => {
-                    eprintln!("rune: could not fall back to the CPU renderer: {err}");
-                }
+            } else if demote_input.has_window
+                && can_fallback_transparent_to_cpu(
+                    demote_input,
+                    &self.transparent_cpu_fallback,
+                    self.windows_window.composition_topmost,
+                )
+            {
+                self.schedule_transparent_cpu_fallback(reason);
+                return false;
             }
         }
         report_surface_give_up(self.app.rt().window_key(), &reason);
@@ -608,7 +727,8 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::{
-        DemoteCpuInput, GiveUpOutcome, can_demote_surface_to_cpu, decide_give_up_outcome,
+        DemoteCpuInput, GiveUpOutcome, TransparentCpuFallback, can_demote_surface_to_cpu,
+        can_fallback_transparent_to_cpu, decide_give_up_outcome,
     };
     use crate::CpuFirst;
     use crate::gpu::fallback::Policy;
@@ -665,5 +785,53 @@ mod tests {
         assert!(!can_demote_surface_to_cpu(DemoteCpuInput { has_window: false, ..base }));
         assert!(!can_demote_surface_to_cpu(DemoteCpuInput { finished: true, ..base }));
         assert!(!can_demote_surface_to_cpu(DemoteCpuInput { cpu_boot_enabled: false, ..base }));
+    }
+
+    #[test]
+    fn transparent_cpu_fallback_eligibility_and_state_transitions() {
+        let base = DemoteCpuInput {
+            cpu_boot_enabled: true,
+            finished: false,
+            has_window: true,
+            cpu_draws: false,
+            launcher: false,
+            terminal_policy: false,
+            transparent: true,
+            hwnd_flip_presented: false,
+            policy: Policy::Automatic,
+            cpu_first: CpuFirst::Auto,
+        };
+        let none = TransparentCpuFallback::None;
+        assert!(can_fallback_transparent_to_cpu(base, &none, false));
+        // Initial create_gpu failure has no installed Win yet; callers gate has_window for live loss.
+        assert!(can_fallback_transparent_to_cpu(DemoteCpuInput { has_window: false, ..base }, &none, false));
+        // Recreating produces a fresh HWND, so a prior flip-model present does not block fallback.
+        assert!(can_fallback_transparent_to_cpu(DemoteCpuInput { hwnd_flip_presented: true, ..base }, &none, false));
+        assert!(can_fallback_transparent_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Gpu, ..base }, &none, false));
+        assert!(can_fallback_transparent_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Only, ..base }, &none, false));
+
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { cpu_first: CpuFirst::Off, ..base }, &none, false));
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { policy: Policy::Pinned, ..base }, &none, false));
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { transparent: false, ..base }, &none, false));
+        assert!(!can_fallback_transparent_to_cpu(base, &none, true));
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { terminal_policy: true, ..base }, &none, false));
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { launcher: true, ..base }, &none, false));
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { cpu_draws: true, ..base }, &none, false));
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { finished: true, ..base }, &none, false));
+        assert!(!can_fallback_transparent_to_cpu(DemoteCpuInput { cpu_boot_enabled: false, ..base }, &none, false));
+
+        let mut state = TransparentCpuFallback::default();
+        assert!(state.is_none() && !state.is_pending() && !state.is_active());
+        assert_eq!(state.take_pending(), None);
+        assert!(state.is_none());
+
+        state = TransparentCpuFallback::PendingRecreate { reason: "warp lost".into() };
+        assert!(!state.is_none() && state.is_pending() && !state.is_active());
+        assert!(!can_fallback_transparent_to_cpu(base, &state, false));
+        assert_eq!(state.take_pending().as_deref(), Some("warp lost"));
+        assert!(!state.is_none() && !state.is_pending() && state.is_active());
+        assert!(!can_fallback_transparent_to_cpu(base, &state, false));
+        assert_eq!(state.take_pending(), None);
+        assert!(state.is_active());
     }
 }

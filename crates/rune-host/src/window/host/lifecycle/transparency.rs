@@ -493,7 +493,7 @@ impl Host {
         }
 
         self.recreating_for_transparency = true;
-        let result = self.try_create(event_loop, None, had_focus);
+        let result = self.try_create_with_fallback(event_loop, None, had_focus);
         self.recreating_for_transparency = false;
         self.finish_create(result);
 
