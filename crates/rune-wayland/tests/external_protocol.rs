@@ -48,6 +48,10 @@ fn external_enums_bitfields_and_traits() {
     assert_eq!(WEnum::<Error>::from(1), WEnum::Value(Error::AlreadyBound));
     assert_eq!(WEnum::<Error>::from(99), WEnum::Unknown(99));
     assert_eq!(u32::from(Error::AlreadyBound), 1);
+    let known: u32 = WEnum::Value(Error::AlreadyBound).into();
+    let unknown: u32 = WEnum::<Error>::from(99).into();
+    assert_eq!(known, 1);
+    assert_eq!(unknown, 99);
 
     let mut caps = Capability::empty();
     caps.insert(Capability::Track | Capability::Notify);
@@ -56,8 +60,12 @@ fn external_enums_bitfields_and_traits() {
     assert_eq!(caps.bits(), 0x3);
     assert_eq!(WEnum::<Capability>::from(0x3), WEnum::Value(caps));
     assert_eq!(WEnum::<Capability>::from(0x8), WEnum::Unknown(0x8));
+    assert_eq!(u32::from(WEnum::Value(caps)), 0x3);
+    assert_eq!(u32::from(WEnum::<Capability>::from(0x8)), 0x8);
     caps.remove(Capability::Track);
     assert_eq!(caps, Capability::Notify);
+
+    assert_eq!(rune_wayland::preload(), rune_wayland::preload());
 }
 
 #[test]

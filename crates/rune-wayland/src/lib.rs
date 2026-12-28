@@ -71,6 +71,17 @@ pub use types::{
     WEnum, WaylandError,
 };
 
+/// Loads `libwayland-client.so.0` and resolves its required symbols ahead of the first
+/// [`Connection`], returning `true` if the library is available.
+///
+/// Safe to call from any thread, including concurrently with other `preload` calls or
+/// [`Connection`] creation. The result is cached for the lifetime of the process, so later calls
+/// and connections reuse the loaded handle without repeating `dlopen` or `dlsym`.
+#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
+pub fn preload() -> bool {
+    ffi::WaylandLib::preload()
+}
+
 /// Support items consumed by protocol bindings generated with `tools/gen-wayland-protocols.mjs`.
 ///
 /// Not a stable public API: items here are only guaranteed to match the generator from the same
