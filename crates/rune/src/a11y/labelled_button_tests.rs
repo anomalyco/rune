@@ -155,8 +155,11 @@ fn labelled_buttons_keep_only_unrepeated_visible_text_when_opted_in() {
     assert_eq!(def_kids.len(), 1, "{def_btn}");
     assert_eq!(def_kids[0]["name"].as_str(), Some("now"));
 
+    // AccessKit names unlabelled buttons from their child text nodes (NAMED_BY_BRIDGE), so
+    // an unlabelled button keeps its text children with no explicit label of its own.
     let (_, plain) = ak_node(&tree, "plain");
-    assert!(plain.children().is_empty(), "unlabelled button still collapses its content");
+    assert_eq!(plain.label(), None, "unlabelled button is named by the bridge from its children");
+    assert_eq!(plain.children().len(), 2, "unlabelled button keeps its text children for naming");
 }
 
 #[test]
@@ -170,9 +173,8 @@ fn toggling_labelled_buttons_keep_text_invalidates_incremental_walk_cache() {
             cx.labelled_buttons_keep_text();
         }
         let age = s.age;
-        col().size(300.0, 80.0).child(memo("agent-memo", age, move || {
+        col().size(300.0, 80.0).child(memo("agent", age, move || {
             row()
-                .key("agent")
                 .role("button")
                 .label("Fix the uploader")
                 .size(300.0, 40.0)

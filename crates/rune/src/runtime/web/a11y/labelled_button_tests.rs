@@ -33,9 +33,8 @@ fn labelled_buttons_keep_text_appends_extra_text_to_web_description_and_invalida
         }
         col()
             .size(320.0, 160.0)
-            .child(memo("agent-memo", 1u64, || {
+            .child(memo("agent", 1u64, || {
                 row()
-                    .key("agent")
                     .role("button")
                     .label("Fix the uploader")
                     .size(300.0, 40.0)

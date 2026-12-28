@@ -466,23 +466,41 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
     }
 }
 
-/// Underline rects drawn at 2× for `words`, each its own underlined text element side by side
-/// in a row; device px `(left, right)`, left to right.
+/// Outer underline spans drawn at 2× for `words`, each its own underlined text element side by
+/// side in a row; device px `(left, right)`, left to right. Skip-ink may split a word's underline
+/// around descenders, so segments are grouped back onto their owning word element.
 fn underlines(words: &[&str]) -> Vec<(f32, f32)> {
     use crate::{Cx, El, Env, Runtime};
     #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<String>, _: &mut Cx<Vec<String>>) -> El {
         let line = crate::oklcha(0.6, 0.15, 260.0, 0.4);
-        crate::row().children(s.iter().map(|w| crate::el::rich(w.clone(), vec![Span::new(0, w.len()).underline(line)])))
+        crate::row().children(s.iter().enumerate().map(|(i, w)| {
+            crate::el::rich(w.clone(), vec![Span::new(0, w.len()).underline(line)]).key(format!("w{i}"))
+        }))
     }
-    let mut rt = Runtime::new(words.iter().map(|w| w.to_string()).collect(), view, (600.0, 100.0), Env::new(true, 2.0));
+    let scale = 2.0;
+    let mut rt = Runtime::new(words.iter().map(|w| w.to_string()).collect(), view, (600.0, 100.0), Env::new(true, scale));
     rt.frame(0.0);
-    let mut out: Vec<(f32, f32)> = rt.instances.iter()
+    let segs: Vec<(f32, f32)> = rt.instances.iter()
         .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.rect[3] == 2.0)
         .map(|i| (i.rect[0], i.rect[0] + i.rect[2]))
         .collect();
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
-    out
+    let els = rt.elements();
+    (0..words.len())
+        .filter_map(|i| {
+            let key = format!("w{i}");
+            let r = els.iter().find(|e| e.key.as_deref() == Some(key.as_str()))?.rect;
+            let (x0, x1) = (r[0] * scale, (r[0] + r[2]) * scale);
+            let mut span: Option<(f32, f32)> = None;
+            for &(l, rr) in &segs {
+                let mid = 0.5 * (l + rr);
+                if mid >= x0 && mid <= x1 {
+                    span = Some(span.map_or((l, rr), |(lo, hi)| (lo.min(l), hi.max(rr))));
+                }
+            }
+            span
+        })
+        .collect()
 }
 
 /// A link flowed a word an element underlines as one line: each word's line

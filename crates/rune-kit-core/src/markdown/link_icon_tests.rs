@@ -464,14 +464,20 @@ fn link_mark_widens_table_column_and_invalidates_width_cache() {
     rt.frame(0.0);
     let plain_w = col0_width(&rt);
 
+    let settle = |rt: &mut Runtime<TableApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    };
+
     // Unkeyed mark widens the column and invalidates when size/gap grows.
     rt.update(|s, _| s.mark = Some((12.0, 6.0)));
-    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
     let small_w = col0_width(&rt);
     assert!(small_w > plain_w + 12.0, "expected marked col ({small_w}) > plain ({plain_w})");
 
     rt.update(|s, _| s.mark = Some((28.0, 8.0)));
-    rt.frame(2.0 / 60.0);
+    settle(&mut rt);
     let wide_w = col0_width(&rt);
     assert!(wide_w > small_w + 12.0, "expected wider unkeyed col ({wide_w}) > small ({small_w})");
 
@@ -480,13 +486,13 @@ fn link_mark_widens_table_column_and_invalidates_width_cache() {
         s.mark = Some((10.0, 4.0));
         s.key = Some(1);
     });
-    rt.frame(3.0 / 60.0);
+    settle(&mut rt);
     let keyed_small = col0_width(&rt);
     rt.update(|s, _| {
         s.mark = Some((30.0, 8.0));
         s.key = Some(2);
     });
-    rt.frame(4.0 / 60.0);
+    settle(&mut rt);
     let keyed_wide = col0_width(&rt);
     assert!(keyed_wide > keyed_small + 16.0, "expected wider keyed col ({keyed_wide}) > ({keyed_small})");
 }

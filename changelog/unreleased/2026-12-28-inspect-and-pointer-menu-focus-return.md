@@ -1,0 +1,1 @@
+- Read-only `AppHandle::inspect` calls no longer request a frame from the initial post-frame-0 hover-dirty flag on inactive trees, and closing a pointer-opened modal menu or listbox that uses `El::focus_return` now restores focus to its trigger without a focus ring even after keyboard navigation inside it.

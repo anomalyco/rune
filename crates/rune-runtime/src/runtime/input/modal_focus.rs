@@ -248,6 +248,19 @@ impl focus_machine::KeyboardState {
         self.modal_focus.holds(path)
     }
 
+    /// Whether the innermost open modal enclosing `path` was opened as a pointer menu or listbox
+    /// and is itself closing (per `gone`), so `El::focus_return` hands focus back without a ring.
+    #[inline]
+    pub(crate) fn modal_closing_pointer_menu(&self, path: &str, mut gone: impl FnMut(&str) -> bool) -> bool {
+        let ModalFocus::Open(layers) = &self.modal_focus else { return false };
+        let within = |p: &str, root: &str| p.strip_prefix(root).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+        layers
+            .iter()
+            .rev()
+            .find(|l| within(path, l.path.as_str()))
+            .is_some_and(|l| l.opened == Opened::PointerMenu && (l.path.as_str() == path || gone(l.path.as_str())))
+    }
+
     #[inline]
     #[doc(hidden)] pub fn modal_self_fallback(&self, path: &str) -> bool {
         self.modal_focus.self_fallback(path)

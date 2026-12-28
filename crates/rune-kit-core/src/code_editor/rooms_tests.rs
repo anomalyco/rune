@@ -100,9 +100,11 @@ fn line_rooms_stack_shift_gutter_folds_active_line_and_presses_and_skip_hidden()
     let room_mid_y = r1a[1] + 15.0;
     rt.pointer_down(gx, room_mid_y);
     rt.pointer_up(gx, room_mid_y);
+    settle(&mut rt);
     let l2_mid_y = find(&rt, "gutter-active-line").unwrap().rect[1] + 4.0;
     rt.pointer_down(gx, l2_mid_y);
     rt.pointer_up(gx, l2_mid_y);
+    settle(&mut rt);
     assert_eq!(rt.state.pressed, vec![1, 2]);
 }
 

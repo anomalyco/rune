@@ -155,9 +155,8 @@ impl RuntimeCore {
     /// uniform velocity impulses, or decay curves), any pointer/keyboard/capture interaction or
     /// active track exists, or `hover_hold` still carries pending flips, an `active_alone` owner,
     /// an active hold, or carried pre-commit state.
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    fn has_pending_hover_interaction(&self) -> bool {
+    #[doc(hidden)] pub fn has_pending_hover_interaction(&self) -> bool {
         self.pointer.hover_dirty
             && (self.tree.has_hover_or_press_visuals
                 || self.pointer.pos.is_some()
