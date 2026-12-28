@@ -320,7 +320,9 @@ struct Rest {
     moving: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Rest>() == 48);
+const _: () = assert!(core::mem::size_of::<Rest>() <= 48);
 
 impl Rest {
     #[inline]
