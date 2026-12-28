@@ -1,15 +1,15 @@
 //! Non-zero-winding overlap resolution for macOS font smoothing.
 //!
-//! Variable fonts (such as filled or outlined icon axes) and some multi-part glyphs leave contours
-//! wound in opposite directions so that part of the interior has positive winding and another part
-//! has negative winding, or leave counters collapsed to zero area. CoreText still dilates each
+//! Variable fonts and multi-part glyphs can overlap in the same winding direction (`|w| > 1`,
+//! including self-overlapping single contours such as `e`), overlap in opposite directions (`+`
+//! and `-` filled regions), or leave counters collapsed to zero area. CoreText still dilates each
 //! contour by its own direction (so reversed parts grow thinner), so callers drop collapsed
 //! contours before dilation to avoid phantom slivers and build the non-zero-winding union after
-//! dilation to prevent signed per-pixel coverage from cancelling into light seams along `+`/`-`
-//! boundaries.
+//! dilation, hinting, and flattening so signed per-pixel coverage neither cancels along `+`/`-`
+//! seams nor double-counts shared stroke regions.
 //!
-//! Ordinary glyphs (all filled regions sharing one winding sign and no collapsed contours) are
-//! left completely untouched so their curves and masks stay bit-exact.
+//! Ordinary non-overlapping glyphs (all filled regions at winding `+1` or all at `-1`, with no
+//! collapsed contours) are left completely untouched so their curves and masks stay bit-exact.
 
 use std::ops::Range;
 
@@ -69,7 +69,9 @@ struct ContourStats {
     max_x: f64,
     min_y: f64,
     max_y: f64,
+    seg_count: usize,
     has_seg: bool,
+    has_curve: bool,
     finite: bool,
 }
 
@@ -81,7 +83,9 @@ impl ContourStats {
             max_x: p[0],
             min_y: p[1],
             max_y: p[1],
+            seg_count: 0,
             has_seg: false,
+            has_curve: false,
             finite: p[0].is_finite() && p[1].is_finite(),
         }
     }
@@ -124,6 +128,7 @@ fn for_each_contour(path: &[Cmd], mut f: impl FnMut(Range<usize>, ContourStats))
                 }
                 stats.include(p);
                 stats.area2 += prev[0] * p[1] - p[0] * prev[1];
+                stats.seg_count += 1;
                 stats.has_seg = true;
                 prev = p;
             }
@@ -136,7 +141,9 @@ fn for_each_contour(path: &[Cmd], mut f: impl FnMut(Range<usize>, ContourStats))
                 stats.include(q);
                 stats.include(p);
                 stats.area2 += curve_area([prev, lerp(prev, q, 2.0 / 3.0), lerp(p, q, 2.0 / 3.0), p]);
+                stats.seg_count += 1;
                 stats.has_seg = true;
+                stats.has_curve = true;
                 prev = p;
             }
             Cmd::Cubic(a, b, p) => {
@@ -149,7 +156,9 @@ fn for_each_contour(path: &[Cmd], mut f: impl FnMut(Range<usize>, ContourStats))
                 stats.include(b);
                 stats.include(p);
                 stats.area2 += curve_area([prev, a, b, p]);
+                stats.seg_count += 1;
                 stats.has_seg = true;
+                stats.has_curve = true;
                 prev = p;
             }
             Cmd::Close => {
@@ -168,41 +177,73 @@ fn for_each_contour(path: &[Cmd], mut f: impl FnMut(Range<usize>, ContourStats))
     }
 }
 
-/// Drops collapsed zero-area contours and, when `unite` is `true`, replaces mixed-winding contours
-/// in `scratch.path_a` with their non-zero-winding union.
+#[derive(Clone, Copy, Default)]
+struct WindingScan {
+    pos: bool,
+    neg: bool,
+    multi: bool,
+}
+
+impl WindingScan {
+    #[inline]
+    fn needs_union(self) -> bool {
+        (self.pos && self.neg) || self.multi
+    }
+
+    #[inline]
+    fn any(self) -> bool {
+        self.pos || self.neg
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.pos |= other.pos;
+        self.neg |= other.neg;
+        self.multi |= other.multi;
+    }
+}
+
+/// Drops collapsed zero-area contours and, when `unite` is `true`, replaces overlapping
+/// (`|w| > 1`) or mixed-winding contours in `scratch.path_a` with their non-zero-winding union.
 ///
 /// When `unite` is `false`, this only drops collapsed contours and returns `false` if the outline
-/// has mixed winding (or exceeds a complexity cap), leaving contour directions intact for dilation.
-/// When `unite` is `true`, returns `true` when the resulting outline is safe for signed
-/// `cell_accumulation(true)` rasterization, or `false` if mixed winding could not be resolved
-/// within the complexity caps (callers should then rasterize with `cell_accumulation(false)`).
+/// overlaps or has mixed winding (or exceeds a complexity cap), leaving contour directions intact
+/// for dilation. When `unite` is `true`, returns `true` when the resulting outline is safe for
+/// signed `cell_accumulation(true)` rasterization, or `false` if it could not be resolved within
+/// the complexity caps (callers should then rasterize with `cell_accumulation(false)`).
 pub(super) fn resolve_into(scratch: &mut SmoothingScratch, unite: bool) -> bool {
     if scratch.path_a.is_empty() {
         return true;
     }
-    let (mut has_pos, mut has_neg, mut has_zero, mut all_finite) = (false, false, false, true);
+    let (mut has_zero, mut has_curve, mut all_finite) = (false, false, true);
+    let (mut contours, mut total_segs) = (0usize, 0usize);
     for_each_contour(&scratch.path_a, |_, s| {
         all_finite &= s.finite && s.area2.is_finite();
         if !s.has_seg {
             return;
         }
-        if s.area2 > AREA_EPS {
-            has_pos = true;
-        } else if s.area2 < -AREA_EPS {
-            has_neg = true;
-        } else {
-            has_zero = true;
-        }
+        contours += 1;
+        total_segs += s.seg_count;
+        has_curve |= s.has_curve;
+        has_zero |= s.area2.abs() <= AREA_EPS;
     });
-    if !all_finite || (!has_zero && !(has_pos && has_neg)) {
+    if !all_finite || contours == 0 {
+        return true;
+    }
+    // A single non-degenerate straight-line triangle (<= 2 explicit edges + close) cannot overlap.
+    if !has_zero && !has_curve && contours == 1 && total_segs <= 2 {
         return true;
     }
 
-    flatten::flatten_into(&scratch.path_a, &mut scratch.path_b);
-    if scratch.path_b.is_empty() {
-        return true;
-    }
-    let mut segs = extract_segs(&scratch.path_b);
+    let mut segs = if has_curve {
+        flatten::flatten_into(&scratch.path_a, &mut scratch.path_b);
+        if scratch.path_b.is_empty() {
+            return true;
+        }
+        extract_segs(&scratch.path_b)
+    } else {
+        extract_segs(&scratch.path_a)
+    };
     if segs.is_empty() {
         if has_zero {
             drop_collapsed_contours(scratch);
@@ -226,25 +267,24 @@ pub(super) fn resolve_into(scratch: &mut SmoothingScratch, unite: bool) -> bool 
     }
 
     let mut extra_ys = Vec::new();
-    let Some((mut seen_pos, mut seen_neg)) = scan_slabs(&segs, &ys, Some(&mut extra_ys)) else {
+    let Some(mut scan) = scan_slabs(&segs, &ys, Some(&mut extra_ys), !unite) else {
         return false;
     };
-    if !extra_ys.is_empty() && (unite || !(seen_pos && seen_neg)) {
+    if !extra_ys.is_empty() && (unite || !scan.needs_union()) {
         ys.extend_from_slice(&extra_ys);
         sort_dedup_ys(&mut ys);
         if ys.len() > MAX_SLABS {
             return false;
         }
-        if !(seen_pos && seen_neg) {
-            let Some((p, n)) = scan_slabs(&segs, &ys, None) else {
+        if !scan.needs_union() {
+            let Some(more) = scan_slabs(&segs, &ys, None, true) else {
                 return false;
             };
-            seen_pos |= p;
-            seen_neg |= n;
+            scan.merge(more);
         }
     }
 
-    if !(seen_pos && seen_neg) {
+    if !scan.needs_union() {
         if has_zero {
             drop_collapsed_contours(scratch);
         }
@@ -334,18 +374,19 @@ fn collect_endpoint_ys(segs: &[Seg]) -> Vec<f64> {
     ys
 }
 
-/// Sweeps horizontal slabs, returning `(seen_pos, seen_neg)` and optionally collecting interior
-/// edge-crossing y coordinates into `extra_ys`. Returns `None` if a complexity cap is exceeded.
+/// Sweeps horizontal slabs, reporting positive, negative, and `|w| > 1` filled spans and
+/// optionally collecting interior edge-crossing y coordinates into `extra_ys`. Returns `None` if a
+/// complexity cap is exceeded.
 fn scan_slabs(
     segs: &[Seg],
     ys: &[f64],
     mut extra_ys: Option<&mut Vec<f64>>,
-) -> Option<(bool, bool)> {
+    stop_early: bool,
+) -> Option<WindingScan> {
     let mut active: Vec<usize> = Vec::new();
     let mut row: Vec<(f64, f64, f64, i8)> = Vec::new();
     let mut next_seg = 0usize;
-    let mut seen_pos = false;
-    let mut seen_neg = false;
+    let mut scan = WindingScan::default();
     let mut pair_checks = 0usize;
 
     for win in ys.windows(2) {
@@ -381,11 +422,15 @@ fn scan_slabs(
             }
             w += sum;
             if idx < row.len() && row[idx].0 - gx_end > SPAN_EPS {
-                seen_pos |= w > 0;
-                seen_neg |= w < 0;
+                scan.pos |= w > 0;
+                scan.neg |= w < 0;
+                scan.multi |= w.unsigned_abs() > 1;
             }
         }
 
+        if stop_early && scan.needs_union() {
+            return Some(scan);
+        }
         if let Some(extra) = extra_ys.as_deref_mut() {
             let n = row.len();
             pair_checks = pair_checks.saturating_add(n.saturating_mul(n.saturating_sub(1)) / 2);
@@ -408,11 +453,9 @@ fn scan_slabs(
                     }
                 }
             }
-        } else if seen_pos && seen_neg {
-            return Some((true, true));
         }
     }
-    Some((seen_pos, seen_neg))
+    Some(scan)
 }
 
 fn contour_has_filled_span(contour: &[Cmd], flat: &mut Path) -> bool {
@@ -430,10 +473,10 @@ fn contour_has_filled_span(contour: &[Cmd], flat: &mut Path) -> bool {
         return false;
     }
     let mut extra = Vec::new();
-    let Some((p, n)) = scan_slabs(&segs, &ys, Some(&mut extra)) else {
+    let Some(scan) = scan_slabs(&segs, &ys, Some(&mut extra), true) else {
         return true;
     };
-    if p || n {
+    if scan.any() {
         return true;
     }
     if extra.is_empty() {
@@ -441,7 +484,7 @@ fn contour_has_filled_span(contour: &[Cmd], flat: &mut Path) -> bool {
     }
     ys.extend_from_slice(&extra);
     sort_dedup_ys(&mut ys);
-    scan_slabs(&segs, &ys, None).is_none_or(|(p, n)| p || n)
+    scan_slabs(&segs, &ys, None, true).is_none_or(WindingScan::any)
 }
 
 fn drop_collapsed_contours(scratch: &mut SmoothingScratch) {

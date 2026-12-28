@@ -475,8 +475,6 @@ fn prepare_outline_inner(
     map_path_in_place(&mut scratch.path_a, |v| [v[0] + phase[0], v[1] + phase[1]]);
     let plain = pipeline.dilate && overlap::resolve_into(scratch, false);
     let radius = if pipeline.dilate { dilate_into(scratch, radius, radius); radius } else { 0.0 };
-    // CoreText dilates each contour by its own direction, so unite mixed winding after dilation.
-    let cell_acc = plain || overlap::resolve_into(scratch, true);
     if pipeline.hint && phase[1] == 0.0 && let Some(t) = metrics.and_then(|m| autohint(m, ppem, radius)) {
         map_path_in_place(&mut scratch.path_a, |v| [v[0], t.apply(v[1])]);
     }
@@ -484,7 +482,8 @@ fn prepare_outline_inner(
         flatten::flatten_into(&scratch.path_a, &mut scratch.path_b);
         std::mem::swap(&mut scratch.path_a, &mut scratch.path_b);
     }
-    cell_acc
+    // CoreText dilates each contour by its own direction, then hints and flattens; unite after.
+    plain || overlap::resolve_into(scratch, true)
 }
 
 /// Steps 2–5 of the recipe, each stage as `pipeline` selects: fractional origin first, then

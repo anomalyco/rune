@@ -1,0 +1,1 @@
+- macOS: unite same-winding overlapping and self-overlapping glyph contours (after dilation, autohinting, and flattening) during font smoothing so shared stroke joints such as `K`, `A`, and `e` in variable fonts are counted once instead of doubled (#13047).
