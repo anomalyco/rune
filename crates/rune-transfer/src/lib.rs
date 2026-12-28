@@ -26,5 +26,7 @@ pub use clipboard::{
     ClipboardOfferToken, ClipboardOwner, ClipboardSubscription, ClipboardWrite, CopyError,
     CopyImageError, SecretCopy, SecretState, WebFile,
 };
-pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
+pub use drag_out::{
+    DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
+};
 pub use file_handle::{FileHandle, FileHandleProvider};

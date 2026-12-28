@@ -320,7 +320,9 @@ pub use desktop_pointer::{
     desktop_pointer_supported, observe_desktop_pointer,
 };
 #[cfg(feature = "full-runtime")]
-pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
+pub use drag_out::{
+    DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
+};
 #[cfg(feature = "full-runtime")]
 pub use edit::{
     Block, BudgetScope, Caret, Clause, CodeBlockStyle, DisplayMap, DisplaySpan, HtmlImage,

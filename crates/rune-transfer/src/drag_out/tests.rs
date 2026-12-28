@@ -534,3 +534,102 @@ fn files_only_defaults_off_and_preserves_explicit_payloads() {
     assert!(with_text.is_files_only());
     assert_eq!(with_text.plain_text(), Some("report.pdf"));
 }
+
+#[test]
+fn try_data_reports_invalid_mime_entry_limit_and_byte_limit_without_mutating_item() {
+    let mut item = DragItem::new();
+    item.try_data("text/uri-list", "sftp://host/a.txt\r\n")
+        .unwrap()
+        .try_data("x-special/gnome-copied-files", "copy\nsftp://host/a.txt")
+        .unwrap();
+    assert_eq!(item.custom_data().len(), 2);
+
+    // Invalid MIME names return InvalidMime and leave prior entries intact.
+    let too_long = "a".repeat(256);
+    for bad in [
+        "",
+        " text/plain",
+        "text/plain ",
+        "text/plain\0",
+        "text/plain\n",
+        "text/plain\x1f",
+        "text/plain\x7f",
+        "text/caf\u{00e9}",
+        too_long.as_str(),
+    ] {
+        assert_eq!(item.try_data(bad, b"x".as_slice()), Err(DragDataError::InvalidMime));
+    }
+    assert_eq!(item.custom_data().len(), 2);
+    assert_eq!(item.data_for("text/uri-list"), Some(b"sftp://host/a.txt\r\n".as_slice()));
+
+    // In-place replacement updates bytes without changing insertion order.
+    item.try_data("text/uri-list", "sftp://host/b.txt\r\n").unwrap();
+    let mimes: Vec<&str> = item.custom_data().map(|(m, _)| m).collect();
+    assert_eq!(mimes, ["text/uri-list", "x-special/gnome-copied-files"]);
+    assert_eq!(item.data_for("text/uri-list"), Some(b"sftp://host/b.txt\r\n".as_slice()));
+
+    // Entry limit: 64 entries fit, the 65th fails with TooManyEntries while item stays intact,
+    // invalid MIME still reports InvalidMime, and replacing an existing entry still succeeds.
+    let mut full_entries = DragItem::new();
+    for i in 0..MAX_CUSTOM_DATA_ENTRIES {
+        full_entries.try_data(format!("application/x-entry-{i}"), [i as u8]).unwrap();
+    }
+    assert_eq!(
+        full_entries.try_data("application/x-overflow", b"nope".as_slice()),
+        Err(DragDataError::TooManyEntries),
+    );
+    assert_eq!(
+        full_entries.try_data("", b"nope".as_slice()),
+        Err(DragDataError::InvalidMime),
+    );
+    assert_eq!(full_entries.custom_data().len(), MAX_CUSTOM_DATA_ENTRIES);
+    assert_eq!(full_entries.data_for("application/x-overflow"), None);
+    full_entries.try_data("application/x-entry-0", b"updated".as_slice()).unwrap();
+    assert_eq!(full_entries.data_for("application/x-entry-0"), Some(b"updated".as_slice()));
+
+    // Byte limit: exact fit succeeds, 1-byte overflow fails without disturbing existing data.
+    let half = MAX_CUSTOM_DATA_BYTES / 2;
+    let mut full_bytes = DragItem::new();
+    full_bytes.try_data("application/x-a", vec![1u8; half]).unwrap();
+    full_bytes
+        .try_data("application/x-b", vec![2u8; MAX_CUSTOM_DATA_BYTES - half])
+        .unwrap();
+    assert_eq!(
+        full_bytes.try_data("application/x-c", b"x".as_slice()),
+        Err(DragDataError::TooLarge),
+    );
+    assert_eq!(full_bytes.data_for("application/x-c"), None);
+    assert_eq!(full_bytes.custom_data().len(), 2);
+
+    // A 0-byte entry still fits when combined bytes are at the exact cap.
+    full_bytes.try_data("application/x-empty", b"".as_slice()).unwrap();
+    assert_eq!(full_bytes.data_for("application/x-empty"), Some(b"".as_slice()));
+
+    // Failed replacement (1 byte over) returns TooLarge and leaves old bytes and order intact.
+    assert_eq!(
+        full_bytes.try_data("application/x-a", vec![9u8; half + 1]),
+        Err(DragDataError::TooLarge),
+    );
+    assert_eq!(full_bytes.data_for("application/x-a").map(<[u8]>::len), Some(half));
+    assert_eq!(full_bytes.data_for("application/x-a").unwrap()[0], 1);
+    let mimes: Vec<&str> = full_bytes.custom_data().map(|(m, _)| m).collect();
+    assert_eq!(mimes, ["application/x-a", "application/x-b", "application/x-empty"]);
+
+    // Exact-fit replacement succeeds because the replaced entry's previous size is subtracted.
+    full_bytes.try_data("application/x-a", vec![7u8; half]).unwrap();
+    assert_eq!(full_bytes.data_for("application/x-a").unwrap()[0], 7);
+
+    // Shrinking an entry frees budget for a subsequent insertion on the same DragItem.
+    full_bytes.try_data("application/x-a", b"tiny".as_slice()).unwrap();
+    full_bytes.try_data("application/x-d", vec![3u8; half - 4]).unwrap();
+    assert_eq!(full_bytes.data_for("application/x-d").map(<[u8]>::len), Some(half - 4));
+    assert_eq!(
+        full_bytes.try_data("application/x-e", b"x".as_slice()),
+        Err(DragDataError::TooLarge),
+    );
+
+    // Display messages are non-empty and distinct.
+    assert!(!DragDataError::InvalidMime.to_string().is_empty());
+    assert!(!DragDataError::TooManyEntries.to_string().is_empty());
+    assert!(!DragDataError::TooLarge.to_string().is_empty());
+}

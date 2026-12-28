@@ -194,7 +194,7 @@ pub use rune_transfer::clipboard::{
     CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
 };
 pub use rune_transfer::drag_out::{
-    DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
+    DragDataError, DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile,
 };
 pub use rune_transfer::file_handle::{FileHandle, FileHandleProvider};
 pub use edit::{

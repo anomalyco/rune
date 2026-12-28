@@ -105,6 +105,38 @@ pub const MAX_CUSTOM_DATA_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of distinct custom MIME entries on one [`DragItem`].
 pub const MAX_CUSTOM_DATA_ENTRIES: usize = 64;
 
+/// Why [`DragItem::try_data`] rejected a custom MIME entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DragDataError {
+    /// The MIME name was empty, over 255 bytes, non-ASCII, contained NUL or control characters,
+    /// or had leading or trailing whitespace.
+    InvalidMime,
+    /// Adding a new MIME entry would exceed [`MAX_CUSTOM_DATA_ENTRIES`].
+    TooManyEntries,
+    /// Adding or replacing the MIME entry would exceed [`MAX_CUSTOM_DATA_BYTES`] across all
+    /// custom entries on the [`DragItem`].
+    TooLarge,
+}
+
+impl std::fmt::Display for DragDataError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidMime => f.write_str("invalid custom MIME type"),
+            Self::TooManyEntries => write!(
+                f,
+                "custom MIME entry count exceeds limit of {MAX_CUSTOM_DATA_ENTRIES}"
+            ),
+            Self::TooLarge => write!(
+                f,
+                "custom MIME data exceeds total byte limit of {MAX_CUSTOM_DATA_BYTES}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DragDataError {}
+
 /// Whether a pointer that went down at `from` and is now at `to` has travelled past
 /// `threshold` points. `El::drag_threshold` sets it per element.
 pub fn past_threshold(from: (f32, f32), to: (f32, f32), threshold: f32) -> bool {
@@ -288,7 +320,8 @@ impl DragItem {
     ///
     /// Invalid MIME strings (empty, over 255 bytes, non-ASCII, NUL/control characters, or
     /// leading/trailing whitespace) and entries that would exceed [`MAX_CUSTOM_DATA_ENTRIES`]
-    /// or [`MAX_CUSTOM_DATA_BYTES`] are ignored.
+    /// or [`MAX_CUSTOM_DATA_BYTES`] are ignored. Use [`Self::try_data`] to detect and handle
+    /// rejections.
     ///
     /// On macOS each MIME type is written to the first `NSPasteboardItem` under its UTI (or a
     /// deterministic `dyn.*` UTI for unregistered types). On Windows standard MIME types map to
@@ -309,27 +342,69 @@ impl DragItem {
     /// assert_eq!(item.data_for("application/x-kde-cutselection"), Some(b"0".as_slice()));
     /// assert_eq!(item.custom_data().len(), 3);
     /// ```
-    pub fn data(self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-        let mime = mime.into();
-        if !valid_mime(&mime) { return self; }
-        self.data_owned(mime, bytes.into())
+    pub fn data(mut self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.try_data(mime, bytes).ok();
+        self
     }
 
-    /// Non-generic body of [`Self::data`] for a valid `mime`.
-    fn data_owned(mut self, mime: String, bytes: Vec<u8>) -> Self {
+    /// Like [`Self::data`], returning a [`DragDataError`] instead of silently ignoring rejected
+    /// entries.
+    ///
+    /// On error, the [`DragItem`] is left intact so callers can handle the failure (for example
+    /// choosing a smaller set of formats or reporting why a drag cannot start) without rebuilding
+    /// earlier payloads.
+    ///
+    /// Returns:
+    /// - [`DragDataError::InvalidMime`] if `mime` is empty, over 255 bytes, non-ASCII, contains
+    ///   NUL/control characters, or has leading/trailing whitespace.
+    /// - [`DragDataError::TooManyEntries`] if `mime` is not already present and the item already
+    ///   holds [`MAX_CUSTOM_DATA_ENTRIES`] custom entries.
+    /// - [`DragDataError::TooLarge`] if inserting `mime` or replacing its existing payload would
+    ///   push the combined custom-data size over [`MAX_CUSTOM_DATA_BYTES`].
+    ///
+    /// ```
+    /// # use rune_transfer::{DragDataError, DragItem, drag_out::MAX_CUSTOM_DATA_BYTES};
+    /// let mut item = DragItem::new();
+    /// item.try_data("text/uri-list", vec![0u8; MAX_CUSTOM_DATA_BYTES]).unwrap();
+    /// assert_eq!(
+    ///     item.try_data("x-special/gnome-copied-files", b"copy".as_slice()),
+    ///     Err(DragDataError::TooLarge),
+    /// );
+    /// assert!(item.data_for("text/uri-list").is_some());
+    /// assert!(item.data_for("x-special/gnome-copied-files").is_none());
+    /// ```
+    pub fn try_data(
+        &mut self,
+        mime: impl Into<String>,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Result<&mut Self, DragDataError> {
+        let mime = mime.into();
+        if !valid_mime(&mime) {
+            return Err(DragDataError::InvalidMime);
+        }
+        self.try_data_owned(mime, bytes.into())?;
+        Ok(self)
+    }
+
+    /// Non-generic body of [`Self::try_data`] and [`Self::data`] for a valid `mime`.
+    fn try_data_owned(&mut self, mime: String, bytes: Vec<u8>) -> Result<(), DragDataError> {
         let current_total: usize = self.custom.iter().map(|(_, b)| b.len()).sum();
         if let Some((_, existing)) = self.custom.iter_mut().find(|(m, _)| m == &mime) {
             let base = current_total - existing.len();
             if base.checked_add(bytes.len()).is_some_and(|total| total <= MAX_CUSTOM_DATA_BYTES) {
                 *existing = Arc::from(bytes);
+                return Ok(());
             }
-            return self;
+            return Err(DragDataError::TooLarge);
         }
-        if self.custom.len() >= MAX_CUSTOM_DATA_ENTRIES { return self; }
+        if self.custom.len() >= MAX_CUSTOM_DATA_ENTRIES {
+            return Err(DragDataError::TooManyEntries);
+        }
         if current_total.checked_add(bytes.len()).is_some_and(|total| total <= MAX_CUSTOM_DATA_BYTES) {
             self.custom.push((mime, Arc::from(bytes)));
+            return Ok(());
         }
-        self
+        Err(DragDataError::TooLarge)
     }
 
     /// The picture under the pointer. Defaults to a snapshot of the element.
@@ -444,7 +519,7 @@ impl DragItem {
     /// The optional display title attached via [`DragItem::url_with_title`], if any.
     pub fn url_title(&self) -> Option<&str> { self.url_title.as_deref() }
 
-    /// The custom bytes attached for `mime` via [`DragItem::data`], if any.
+    /// The custom bytes attached for `mime` via [`DragItem::data`] or [`DragItem::try_data`], if any.
     ///
     /// ```
     /// # use rune_transfer::DragItem;
@@ -456,7 +531,8 @@ impl DragItem {
         self.custom.iter().find(|(m, _)| m == mime).map(|(_, b)| b.as_ref())
     }
 
-    /// Custom `(mime, bytes)` entries attached via [`DragItem::data`], in insertion order.
+    /// Custom `(mime, bytes)` entries attached via [`DragItem::data`] or [`DragItem::try_data`],
+    /// in insertion order.
     ///
     /// ```
     /// # use rune_transfer::DragItem;

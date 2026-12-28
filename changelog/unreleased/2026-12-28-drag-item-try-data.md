@@ -1,0 +1,1 @@
+- `rune-transfer` / `rune`: added `DragItem::try_data(&mut self, mime, bytes) -> Result<&mut Self, DragDataError>` and `DragDataError` (`InvalidMime`, `TooManyEntries`, `TooLarge`) so callers can detect rejected custom MIME insertions or replacements while keeping the `DragItem` intact and preserving `DragItem::data` compatibility (#13108).
