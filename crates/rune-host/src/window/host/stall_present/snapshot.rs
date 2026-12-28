@@ -5,6 +5,13 @@
 //! `SpatialTree::flatten_one` and `pixel_snap::round` (`(v + 0.5).floor()`).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(any(
+        test,
+        all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop"))
+    )),
+    allow(dead_code)
+)]
 
 use rune_core::runtime_pods::frame_clock::MAX_GAP;
 use rune_motion::prop;
@@ -60,6 +67,7 @@ pub(crate) struct FlattenOutcome {
     /// from the committed `base_node` on the first sample).
     pub changed: bool,
     /// Store-clock timestamp sampled for this frame.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub store_now: f64,
 }
 

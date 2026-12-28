@@ -11,6 +11,13 @@
 //! Opt out at launch with `RUNE_OFF_THREAD_REDRAW=0` (or `off` / `false`).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(any(
+        test,
+        all(target_os = "macos", feature = "metal-backend", not(feature = "test-gpu-noop"))
+    )),
+    allow(dead_code)
+)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -57,7 +64,7 @@ pub(crate) fn parse_enabled_env(val: Option<&str>) -> bool {
 pub(crate) fn off_thread_redraw_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let val = std::env::var("RUNE_OFF_THREAD_REDRAW").ok();
+        let val = rune_core::env::var("RUNE_OFF_THREAD_REDRAW");
         parse_enabled_env(val.as_deref())
     })
 }
@@ -151,6 +158,7 @@ pub(crate) struct StallFrameRecord {
 /// Outcome returned by [`StallLeaseCore::revoke`].
 #[derive(Debug, Default)]
 pub(crate) struct RevokeOutcome {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub was_armed: bool,
     pub drew_any: bool,
     pub records: Vec<StallFrameRecord>,

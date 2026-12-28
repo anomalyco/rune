@@ -81,7 +81,7 @@ impl StallPresent {
             .take()
             .map_or_else(super::RevokeOutcome::default, |c| c.begin_shutdown());
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            handle.join().ok();
         }
         outcome
     }
@@ -219,7 +219,7 @@ fn run_one_frame(
     }
     let presented = armed.lease.present_scheduled(frame);
     let present_returned = crate::time::now();
-    let record = (presented)
+    let record = presented
         .then_some(drawable_seq)
         .flatten()
         .map(|drawable_seq| StallFrameRecord {

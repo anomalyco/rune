@@ -247,8 +247,8 @@ fn lease_core_revoke_waits_for_in_flight_and_cancels_before_due() {
                 WorkerWake::Run { epoch, payload, .. } => {
                     wr.fetch_add(1, Ordering::AcqRel);
                     if *payload == 2 {
-                        let _ = entered_tx.send(epoch);
-                        let _ = release_rx.recv();
+                        entered_tx.send(epoch).ok();
+                        release_rx.recv().ok();
                         wf.store(true, Ordering::Release);
                     }
                     let now = crate::time::now();

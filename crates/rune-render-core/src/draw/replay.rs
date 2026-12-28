@@ -215,7 +215,7 @@ impl Renderer {
         {
             return None;
         }
-        let spatial_buf = (&*self.spatial_buf).clone();
+        let spatial_buf = self.spatial_buf.clone_handle();
 
         #[cfg(any(feature = "uber-shaders", test))]
         if self.uploads.is_chunk_mode_active() {
