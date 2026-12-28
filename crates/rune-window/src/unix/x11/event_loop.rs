@@ -587,13 +587,14 @@ impl X11EventLoopCore {
                 }
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
-                let sync_fallback = match (
+                let sync_fallback = [
                     self.any_pending_sync_configure().then_some(Duration::from_millis(16)),
                     self.next_dnd_offer_timeout(start),
-                ) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                    self.processor.next_ime_spot_timeout(start),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
                 let (timeout, requested_resume) = if self.has_pending_work(app) {
                     (Some(Duration::ZERO), None)
                 } else {
