@@ -5,7 +5,8 @@
 //! `(Dr, Dg, Db, Da)`. Fixed-function variants map directly to a portable
 //! WebGPU/Vulkan/Metal/DX12 `BlendState`; programmable variants ([`BlendMode::reads_backdrop`])
 //! composite via a bounded backdrop copy and lazily compiled runtime WGSL shader on splittable
-//! plain GPU layers (with documented fixed-function fallbacks otherwise).
+//! GPU layers, including specialized composite layers (with documented fixed-function fast paths
+//! and fallbacks otherwise).
 
 use std::mem::{align_of, size_of};
 
@@ -49,19 +50,22 @@ pub enum BlendMode {
     /// Premultiplied additive / linear dodge (`S + D`, clamped to `[0, 1]` on UNORM targets).
     /// Matches [`Blend::PlusLighter`] (`One` / `One` / `Add` on colour and alpha).
     PlusLighter = 1,
-    /// Premultiplied multiply (`S * D + D * (1 - Sa)` on colour, source-over on alpha).
-    /// Matches CSS `mix-blend-mode: multiply` over opaque backdrops while leaving transparent
-    /// source pixels unchanged (`S = 0 => D`).
+    /// W3C/Skia premultiplied multiply (`S * D + S * (1 - Da) + D * (1 - Sa)` on colour,
+    /// source-over on alpha). Uses the zero-copy fixed-function fast path when the root backdrop
+    /// is provably opaque (`Da = 1`), and the backdrop-copy WGSL shader when `Da` may be `< 1`.
     Multiply = 2,
     /// Premultiplied screen (`S + D * (1 - S)` on colour, source-over on alpha).
     /// Algebraically exact for all source and destination opacities.
     Screen = 3,
-    /// Channel-wise minimum (`min(S, D)` on colour via `BlendOperation::Min`, source-over on
-    /// alpha). Because fixed-function `Min` compares raw channel values across the layer's bounds,
-    /// transparent source pixels (`S = 0`) evaluate `min(0, D) = 0`.
+    /// W3C/Skia premultiplied darken (`min(S * Da, D * Sa) + S * (1 - Da) + D * (1 - Sa)` on
+    /// colour, source-over on alpha). Leaves destination pixels unchanged for transparent source
+    /// (`S = 0 => D`). Falls back to fixed-function `min(S, D)` only when a GPU pass cannot split
+    /// or runtime WGSL is unavailable.
     Darken = 4,
-    /// Channel-wise maximum (`max(S, D)` on colour via `BlendOperation::Max`, source-over on
-    /// alpha).
+    /// W3C/Skia premultiplied lighten (`max(S * Da, D * Sa) + S * (1 - Da) + D * (1 - Sa)` on
+    /// colour, source-over on alpha). Leaves destination pixels unchanged for transparent source
+    /// (`S = 0 => D`). Falls back to fixed-function `max(S, D)` only when a GPU pass cannot split
+    /// or runtime WGSL is unavailable.
     Lighten = 5,
     /// Porter-Duff destination-over (`S * (1 - Da) + D` on colour and alpha): paints behind
     /// opaque backdrop pixels.
@@ -243,13 +247,17 @@ impl BlendMode {
         matches!(self, Self::Normal)
     }
 
-    /// Returns `true` when exact GPU compositing needs a copy of the backdrop behind the layer
-    /// (the programmable separable and non-separable W3C/Skia blend modes).
+    /// Returns `true` when exact GPU compositing over arbitrary translucent `src`/`dst` needs a
+    /// copy of the backdrop behind the layer (the programmable separable and non-separable
+    /// W3C/Skia blend modes, including `Multiply`, `Darken`, and `Lighten`).
     #[inline]
     pub const fn reads_backdrop(self) -> bool {
         matches!(
             self,
-            Self::Difference
+            Self::Multiply
+                | Self::Darken
+                | Self::Lighten
+                | Self::Difference
                 | Self::Overlay
                 | Self::ColorDodge
                 | Self::ColorBurn
@@ -265,16 +273,14 @@ impl BlendMode {
     /// Returns `true` when compositing a fully transparent source pixel (`[0, 0, 0, 0]`) always
     /// leaves any non-negative destination pixel unchanged.
     ///
-    /// Returns `false` for [`Self::Darken`] (hardware `BlendOperation::Min` evaluates
-    /// `min(0, dst) = 0` on RGB channels) and for the destination-clearing modes
-    /// ([`Self::SrcIn`], [`Self::DstIn`], [`Self::Clear`], [`Self::Src`], [`Self::SrcOut`],
-    /// [`Self::DstAtop`], and [`Self::Modulate`]).
+    /// Returns `false` only for the destination-clearing modes ([`Self::SrcIn`], [`Self::DstIn`],
+    /// [`Self::Clear`], [`Self::Src`], [`Self::SrcOut`], [`Self::DstAtop`], and
+    /// [`Self::Modulate`]).
     #[inline]
     pub const fn preserves_transparent_source(self) -> bool {
         !matches!(
             self,
-            Self::Darken
-                | Self::SrcIn
+            Self::SrcIn
                 | Self::DstIn
                 | Self::Clear
                 | Self::Src
@@ -337,9 +343,9 @@ impl BlendMode {
             ],
             Self::PlusLighter => [sr + dr, sg + dg, sb + db, sa + da],
             Self::Multiply => [
-                sr * dr + dr * inv_sa,
-                sg * dg + dg * inv_sa,
-                sb * db + db * inv_sa,
+                sr * dr + sr * inv_da + dr * inv_sa,
+                sg * dg + sg * inv_da + dg * inv_sa,
+                sb * db + sb * inv_da + db * inv_sa,
                 sa + da * inv_sa,
             ],
             Self::Screen => [
@@ -348,8 +354,18 @@ impl BlendMode {
                 sb + db * (1.0 - sb),
                 sa + da * inv_sa,
             ],
-            Self::Darken => [sr.min(dr), sg.min(dg), sb.min(db), sa + da * inv_sa],
-            Self::Lighten => [sr.max(dr), sg.max(dg), sb.max(db), sa + da * inv_sa],
+            Self::Darken => [
+                (sr * da).min(dr * sa) + sr * inv_da + dr * inv_sa,
+                (sg * da).min(dg * sa) + sg * inv_da + dg * inv_sa,
+                (sb * da).min(db * sa) + sb * inv_da + db * inv_sa,
+                sa + da * inv_sa,
+            ],
+            Self::Lighten => [
+                (sr * da).max(dr * sa) + sr * inv_da + dr * inv_sa,
+                (sg * da).max(dg * sa) + sg * inv_da + dg * inv_sa,
+                (sb * da).max(db * sa) + sb * inv_da + db * inv_sa,
+                sa + da * inv_sa,
+            ],
             Self::DstOver => [
                 sr * inv_da + dr,
                 sg * inv_da + dg,
@@ -468,7 +484,7 @@ impl BlendMode {
             }
             Self::Multiply => {
                 for ch in 0..3 {
-                    dst[ch] = quantize_u8(s[ch] * (d[ch] / 255.0) + d[ch] * inv_sa);
+                    dst[ch] = quantize_u8(s[ch] * (d[ch] / 255.0) + s[ch] * inv_da + d[ch] * inv_sa);
                 }
                 dst[3] = quantize_u8(s[3] + d[3] * inv_sa);
             }
@@ -479,14 +495,16 @@ impl BlendMode {
                 dst[3] = quantize_u8(s[3] + d[3] * inv_sa);
             }
             Self::Darken => {
+                let sa_n = s[3] / 255.0;
                 for ch in 0..3 {
-                    dst[ch] = quantize_u8(s[ch].min(d[ch]));
+                    dst[ch] = quantize_u8((s[ch] * da_n).min(d[ch] * sa_n) + s[ch] * inv_da + d[ch] * inv_sa);
                 }
                 dst[3] = quantize_u8(s[3] + d[3] * inv_sa);
             }
             Self::Lighten => {
+                let sa_n = s[3] / 255.0;
                 for ch in 0..3 {
-                    dst[ch] = quantize_u8(s[ch].max(d[ch]));
+                    dst[ch] = quantize_u8((s[ch] * da_n).max(d[ch] * sa_n) + s[ch] * inv_da + d[ch] * inv_sa);
                 }
                 dst[3] = quantize_u8(s[3] + d[3] * inv_sa);
             }

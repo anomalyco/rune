@@ -366,6 +366,7 @@ pub use instance::{
     LAYER_FADE_STOPS_PARAM, STOP_FADE_BIAS, affine_bounds, effect_mark, end_layer, f16_bits_to_f32, homography_bounds_f64,
     homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3, layer_mip_level_count, mul_homography_3x3,
     pack_clip_radii, pack_fade, pack_u64_f32, perspective_approx_affine, perspective_bounds,
+    push_blended_draw, push_blended_draw_in_clip,
     shader_consts, unpack_clip_radii, unpack_fade, unpack_u64_f32, unturn_point_2x3,
     unturn_point_3x3, word,
 };

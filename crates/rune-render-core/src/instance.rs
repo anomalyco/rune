@@ -48,6 +48,8 @@ pub use rune_paint::pack_fade;
 pub use rune_paint::pack_u64_f32;
 pub use rune_paint::perspective_approx_affine;
 pub use rune_paint::perspective_bounds;
+pub use rune_paint::push_blended_draw;
+pub use rune_paint::push_blended_draw_in_clip;
 pub use rune_paint::shader_consts;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use rune_paint::translate_homography_3x3;

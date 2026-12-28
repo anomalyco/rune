@@ -23,6 +23,9 @@ pub fn blend_mode_state(mode: BlendMode) -> rune_gpu::BlendState {
                 alpha: add,
             }
         }
+        // Exact for all `Sa` when `Da == 1` (`S * D + D * (1 - Sa)`). Used as the zero-copy fast
+        // path over provably opaque root backdrops and as the fallback when a pass cannot split or
+        // runtime WGSL is unavailable; translucent backdrops run exact WGSL in `layers::difference`.
         BlendMode::Multiply => rune_gpu::BlendState {
             color: rune_gpu::BlendComponent {
                 src_factor: rune_gpu::BlendFactor::Dst,
@@ -39,6 +42,8 @@ pub fn blend_mode_state(mode: BlendMode) -> rune_gpu::BlendState {
             },
             alpha: PREMUL_ALPHA_OVER,
         },
+        // Exact when `Sa == 1 && Da == 1`; fallback when a pass cannot split or runtime WGSL is
+        // unavailable. Splittable GPU passes run exact Skia/W3C premul math in `layers::difference`.
         BlendMode::Darken => rune_gpu::BlendState {
             color: rune_gpu::BlendComponent {
                 src_factor: rune_gpu::BlendFactor::One,

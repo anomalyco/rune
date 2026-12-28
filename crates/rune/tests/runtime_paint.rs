@@ -64,6 +64,8 @@ pub mod runtime {
             pub use rune_runtime::runtime::paint::blend::premul;
             #[allow(unused_imports)]
             pub use rune_runtime::runtime::paint::blend::*;
+            #[path = "paint/blend_mode_conformance_tests.rs"]
+            mod blend_mode_conformance_tests;
             #[path = "paint/blend_mode_tests.rs"]
             mod blend_mode_tests;
             #[path = "paint/color_matrix_tests.rs"]

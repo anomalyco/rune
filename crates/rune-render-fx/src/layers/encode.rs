@@ -461,7 +461,41 @@ impl LayersEncodeFxExt for crate::Renderer {
                 } else {
                     BlendMode::from(self.layer_blend(target))
                 };
-                if l.drop_shadow.is_some() {
+                let need_bd = !l.blend_mode.is_normal()
+                    && super::difference::needs_backdrop_blend(self, fx, index, &l, target.is_some());
+                if need_bd
+                    && super::difference::is_specialized_layer(&l)
+                    && super::difference::try_draw_specialized(
+                        self, fx, pass, format, blend_mode, target, &l, disposition.rect(), t,
+                        |sp| {
+                            if l.drop_shadow.is_some() {
+                                self.draw_drop_shadow_pass(sp, format, BlendMode::Normal, t, index);
+                            } else if let Some(mb_idx) = l.motion_blur {
+                                self.draw_motion_blur_pass(sp, format, BlendMode::Normal, t, mb_idx);
+                            } else if let Some(mask_idx) = l.mask {
+                                self.draw_masked_pass(sp, format, BlendMode::Normal, t, mask_idx);
+                            } else if l.uses_filtered_composite() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
+                                if let Some(pipeline) = super::filter::lookup_pipeline(fx, format, BlendMode::Normal, l.uses_filtered_composite())
+                                    && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
+                                {
+                                    sp.set_pipeline(pipeline);
+                                    sp.set_bind_group(0, super::filter::composite_bg(t), &[]);
+                                    sp.set_vertex_buffer(0, quad);
+                                    self.frame_draw_counters.add_draws(1);
+                                    sp.draw(0..4, 0..1);
+                                }
+                            } else if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
+                                sp.set_pipeline(self.layer_composite_pipeline(format));
+                                sp.set_bind_group(0, &t.composite, &[]);
+                                sp.set_vertex_buffer(0, quad);
+                                self.frame_draw_counters.add_draws(1);
+                                sp.draw(0..4, 0..1);
+                            }
+                        },
+                    )
+                {
+                    // Composited via scratch pass + exact W3C/Skia programmable backdrop blend.
+                } else if l.drop_shadow.is_some() {
                     self.draw_drop_shadow_layer(pass, format, blend_mode, t, index);
                 } else if let Some(mb_idx) = l.motion_blur {
                     self.draw_motion_blur_layer(pass, format, blend_mode, t, mb_idx);
@@ -480,7 +514,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared affine layer composite pipeline");
                     }
                 } else if !l.blend_mode.is_normal() {
-                    if blend_mode.reads_backdrop()
+                    if need_bd
                         && l.turn.is_none()
                         && super::difference::try_draw(self, fx, pass, format, blend_mode, target, disposition.rect(), t)
                     {

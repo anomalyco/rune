@@ -21,6 +21,8 @@ pub const MAX_PAINT_SHADER_STOPS: usize = 16;
 /// Maximum `BlendMode` discriminant handled by the inline WGSL blend helper in `rune-render-fx`.
 pub const MAX_INLINE_WGSL_BLEND_MODE: u8 = 28;
 
+const _: () = assert!(MAX_INLINE_WGSL_BLEND_MODE as usize + 1 == BlendMode::COUNT);
+
 #[inline]
 fn clean_unit(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
