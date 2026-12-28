@@ -187,8 +187,7 @@ impl UpdateEngine {
         let cancel_gen = self.cancellation_generation();
         self.check_cancelled(cancel_gen)?;
         let resp = self
-            .transport
-            .get(&self.download_request(&patch.url))
+            .send_download(&self.download_request(&patch.url))
             .map_err(UpdateError::from)?;
         self.check_cancelled(cancel_gen)?;
         if resp.status != 200 {
@@ -342,8 +341,7 @@ impl UpdateEngine {
                 let cancel_gen = self.cancellation_generation();
                 self.check_cancelled(cancel_gen)?;
                 let resp = self
-                    .transport
-                    .get(&self.download_request(&payload.url))
+                    .send_download(&self.download_request(&payload.url))
                     .map_err(UpdateError::from)?;
                 self.check_cancelled(cancel_gen)?;
                 if resp.status != 200 {

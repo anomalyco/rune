@@ -19,6 +19,7 @@ const MAX_HTTPS_REDIRECTS: usize = 5;
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+const MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(1);
 pub(super) const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
 
 #[allow(clippy::disallowed_methods)] // `net` does not depend on `rune-core`
@@ -27,11 +28,13 @@ pub(super) fn monotonic_now() -> Instant {
 }
 
 fn build_https_client() -> Client {
+    // Per-request total timeouts are passed explicitly in `execute_https` so idle-timeout-only
+    // downloads can omit the global transfer deadline while keeping connect and header limits.
     let config = ClientConfig::new()
         .max_header_bytes(MAX_RESPONSE_HEADER_SIZE)
         .connect_timeout(Some(DEFAULT_CONNECT_TIMEOUT))
         .header_timeout(Some(DEFAULT_HEADER_TIMEOUT))
-        .timeout(Some(DEFAULT_TIMEOUT))
+        .timeout(None)
         .proxy(ProxyConfig::FromEnv);
     Client::with_config(config).with_tls(Arc::new(NativeTlsConnector))
 }
@@ -105,30 +108,41 @@ impl UreqTransport {
         &self,
         url: &str,
         headers: &[(String, String)],
-        total_timeout: Duration,
+        total_timeout: Option<Duration>,
     ) -> Result<Response, TransportError> {
         let client = self.https_client.get_or_init(build_https_client);
-        let connect_timeout = total_timeout.min(DEFAULT_CONNECT_TIMEOUT);
-        let header_timeout = total_timeout.min(DEFAULT_HEADER_TIMEOUT);
+        let connect_timeout =
+            total_timeout.map_or(DEFAULT_CONNECT_TIMEOUT, |t| t.min(DEFAULT_CONNECT_TIMEOUT));
+        let header_timeout =
+            total_timeout.map_or(DEFAULT_HEADER_TIMEOUT, |t| t.min(DEFAULT_HEADER_TIMEOUT));
         let mut request = Request::get(url)
             .connect_timeout(connect_timeout)
-            .header_timeout(header_timeout)
-            .timeout(total_timeout);
+            .header_timeout(header_timeout);
+        if let Some(total) = total_timeout {
+            request = request.timeout(total);
+        }
         request.headers = headers.to_vec();
         client.send(&request).map_err(map_http_err)
     }
 
-    fn into_http_response(resp: Response) -> HttpResponse {
-        let (status, headers, body) = resp.into_parts();
+    fn into_http_response(
+        resp: Response,
+        idle_timeout: Option<Duration>,
+    ) -> Result<HttpResponse, TransportError> {
+        let (status, headers, mut body) = resp.into_parts();
+        if let Some(idle) = idle_timeout {
+            body.set_read_timeout(Some(idle.max(MIN_IDLE_TIMEOUT)))
+                .map_err(|e| TransportError::Io(e.to_string()))?;
+        }
         let mut headers = headers.into_vec();
         for (k, _) in &mut headers {
             k.make_ascii_lowercase();
         }
-        HttpResponse {
+        Ok(HttpResponse {
             status,
             headers,
             body: Box::new(body),
-        }
+        })
     }
 }
 
@@ -208,6 +222,14 @@ impl UreqTransport {
 
 impl Transport for UreqTransport {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.get_with_idle_timeout(req, None)
+    }
+
+    fn get_with_idle_timeout(
+        &self,
+        req: &HttpRequest,
+        idle_timeout: Option<Duration>,
+    ) -> Result<HttpResponse, TransportError> {
         if !allowed_update_url(&req.url) {
             return Err(TransportError::Policy(format!(
                 "refusing disallowed update URL: {}",
@@ -215,15 +237,20 @@ impl Transport for UreqTransport {
             )));
         }
 
-        let total_timeout = req.timeout.unwrap_or(self.timeout);
+        let idle_timeout = idle_timeout.map(|d| d.max(MIN_IDLE_TIMEOUT));
+        let total_timeout = if idle_timeout.is_some() {
+            req.timeout
+        } else {
+            Some(req.timeout.unwrap_or(self.timeout))
+        };
 
         #[cfg(debug_assertions)]
         if is_loopback_http(&req.url) {
             let pool = self.loopback_pool.get_or_init(loopback::LoopbackPool::new);
-            return loopback::send(pool, &req.url, &req.headers, total_timeout);
+            return loopback::send(pool, &req.url, &req.headers, total_timeout, idle_timeout);
         }
 
-        let deadline = monotonic_now().checked_add(total_timeout);
+        let deadline = total_timeout.and_then(|t| monotonic_now().checked_add(t));
         let mut current_url = req.url.clone();
         let mut active_headers = req.headers.clone();
         let mut crossed_origin = false;
@@ -241,14 +268,14 @@ impl Transport for UreqTransport {
                             "HTTP timeout: request timeout".to_owned(),
                         ));
                     }
-                    rem
+                    Some(rem)
                 }
                 None => total_timeout,
             };
             let resp = self.execute_https(&current_url, &active_headers, remaining)?;
             let status = resp.status();
             if !is_redirect_status(status) {
-                return Ok(Self::into_http_response(resp));
+                return Self::into_http_response(resp, idle_timeout);
             }
             let Some(loc) = resp.header("location") else {
                 return Err(TransportError::RedirectRefused(format!(
