@@ -277,6 +277,8 @@ impl LoopGate {
     want_present_feedback: bool,
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,
+    #[cfg(target_os = "windows")]
+    present_rect: Option<crate::window::damage::RectList<[i32; 4]>>,
     on_materials: &mut Option<crate::window::shell_hooks::OnMaterials>,
 ) -> PresentSubmitted {
     crate::window::shell_hooks::system_material_announce(on_materials, rt);
@@ -389,6 +391,18 @@ impl LoopGate {
             let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
             live.native_views.sync(hwnd, nv_draws);
         }
+        #[cfg(target_os = "windows")]
+        if super::draw::should_set_windows_overlay_present_rects(
+            prewarm,
+            gpu.is_lost(),
+            gpu.forces_whole_frames(),
+            live.compositor_pace.forces_whole_present(),
+            live.config.alpha_mode,
+            present_rect.as_ref().is_some_and(|r| !r.is_empty()),
+        ) && let Some(rects) = present_rect.as_ref()
+        {
+            super::draw::set_dx12_overlay_present_rects(&live.surface, rects.as_slice());
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let materials_ok = {
             let draws = crate::window::shell_hooks::system_material_windows_present_draws(rt);
@@ -398,6 +412,12 @@ impl LoopGate {
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
+        #[cfg(target_os = "windows")]
+        if gpu.is_lost() || live.surface.take_present_count_untracked() {
+            // A non-S_OK Present1 (for example DXGI_STATUS_OCCLUDED) did not advance the flip ring;
+            // force the next frame whole so CopyRing reseeds every back buffer in lockstep.
+            live.reset_damage();
+        }
         let uncommitted = live.surface.take_present_uncommitted();
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if !uncommitted && !gpu.is_lost() {

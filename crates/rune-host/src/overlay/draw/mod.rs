@@ -5,10 +5,17 @@ use super::*;
 use crate::window::DriverBridge;
 use crate::frame::host_step;
 
+#[cfg(any(target_os = "windows", test))]
+mod damage;
 mod present;
 #[doc(hidden)] pub mod warm;
 mod work;
 
+#[cfg(target_os = "windows")]
+pub(crate) use damage::{
+    set_dx12_overlay_present_rects, should_set_windows_overlay_present_rects,
+    windows_overlay_retained_damage_policy,
+};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use present::{CoveredCommitGate, covered_commit_gate};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -29,6 +36,10 @@ use warm::layer_resize_scale;
     #[doc(hidden)] pub size: (u32, u32),
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,
+    #[cfg(target_os = "windows")]
+    part: Option<crate::window::damage::RectList<[i32; 4]>>,
+    #[cfg(target_os = "windows")]
+    present_rect: Option<crate::window::damage::RectList<[i32; 4]>>,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
