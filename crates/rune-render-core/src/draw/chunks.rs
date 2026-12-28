@@ -673,7 +673,7 @@ impl Renderer {
                             }
                             local_draws = local_draws.saturating_add(1);
                             raw_pass.draw(
-                                0..4,
+                                0..super::culled::wide_vertex_count(&self.uber, pinned_slice, pipeline),
                                 (ac.offset + wide_range.start)..(ac.offset + wide_range.end),
                             );
                         }

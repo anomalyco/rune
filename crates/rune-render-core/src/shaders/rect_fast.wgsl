@@ -8,6 +8,10 @@
 // `sd_continuous` (`atan2`), per-side inner SDF, `clip_alpha_stops` loops, `unpack_f16x2`, and all
 // other primitive kinds while matching `shader.wgsl` (including `border_over` and direct-byte
 // `flat_fill` rounding) bit-for-bit.
+//
+// Drawn as a 14-vertex triangle strip (`FAST_SHAPE_VERTICES`): an 8-triangle rim runs the full
+// SDF/border/clip program, while a watertight 2-triangle interior core (where coverage is proven
+// full) returns `i.fill` directly — or collapses to zero area for hollow border-only boxes.
 
 struct Globals {
     viewport: vec2<f32>,
@@ -54,11 +58,47 @@ struct Out {
     // `.z` = `max(params.z, 0.5) * 2.0` (`soft * 2.0`), `.w` = `clamp(params.w, 1e-6, 1.0)`.
     @location(4) @interpolate(flat) params: vec4<f32>,
     @location(5) @interpolate(flat) clip: vec4<f32>,
+    // `1.0` on interior core triangles (full coverage, `fill` already rounded when `flat_fill`).
+    @location(6) @interpolate(flat) core: f32,
 };
+
+// Inset from a box's sides (`size`, non-negative corner radii `r`) so every pixel inside has
+// signed distance `<= -m`. `1 - 1/sqrt(2)` is rounded up to `0.293` to stay conservative in f32.
+fn core_inset(size: vec2<f32>, r: vec4<f32>, m: f32) -> f32 {
+    let rc = min(max(max(r.x, r.y), max(r.z, r.w)), min(size.x, size.y) * 0.5);
+    return m + max(rc - m, 0.0) * 0.293;
+}
+
+// Intersects `core` (`x0, y0, x1, y1`) with `clip` inset by `m` on every side.
+fn core_within(core: vec4<f32>, clip: vec4<f32>, m: f32) -> vec4<f32> {
+    let c = clamp(clip, vec4<f32>(-1.0e6), vec4<f32>(1.0e6));
+    return vec4<f32>(max(core.xy, c.xy + vec2<f32>(m)), min(core.zw, c.zw - vec2<f32>(m)));
+}
+
+// 14-vertex triangle strip covering `lo..hi` as an 8-triangle rim (`vi` 0..9), 2 degenerate bridge
+// triangles (`(8,9,10)` and `(9,10,11)`), and a 2-triangle core (`vi` 10..13) sharing exact inner
+// corner vertices so rim and core are watertight regardless of provoking-vertex convention.
+// When `has_core` is false, `vi` 0..3 emit the plain quad and `vi` 4..13 collapse to `hi`.
+fn core_vertex(vi: u32, lo: vec2<f32>, hi: vec2<f32>, core: vec4<f32>, has_core: bool) -> vec2<f32> {
+    if (!has_core) {
+        let k = min(vi, 3u);
+        return vec2<f32>(select(lo.x, hi.x, (k & 1u) != 0u), select(lo.y, hi.y, k > 1u));
+    }
+    if (vi >= 10u) {
+        let k = vi - 10u;
+        return vec2<f32>(select(core.x, core.z, (k & 1u) != 0u), select(core.y, core.w, k > 1u));
+    }
+    let k = (vi >> 1u) & 3u;
+    let right = k == 1u || k == 2u;
+    let low = k >= 2u;
+    if ((vi & 1u) != 0u) {
+        return vec2<f32>(select(core.x, core.z, right), select(core.y, core.w, low));
+    }
+    return vec2<f32>(select(lo.x, hi.x, right), select(lo.y, hi.y, low));
+}
 
 @vertex
 fn vs(i: In) -> Out {
-    let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     let pb = bitcast<u32>(i.params.y);
     let has_sp = (pb & 0xFFF00000u) == 0x4B200000u && (pb & 0x000FFFF0u) != 0u;
     let raw_sid = (pb >> 4u) & 0xFFFFu;
@@ -99,7 +139,29 @@ fn vs(i: In) -> Out {
             }
         }
     }
-    let screen = select(lo, hi, corner > vec2<f32>(0.5));
+    let params_finite = all((bitcast<vec2<u32>>(vec2<f32>(i.params.x, i.params.z)) & vec2<u32>(0x7F800000u)) < vec2<u32>(0x71000000u));
+    let radii_ok = all(i.radii >= vec4<f32>(0.0))
+        && all((bitcast<vec4<u32>>(i.radii) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+    var core = vec4<f32>(0.0);
+    var has_core = false;
+    if (quad_finite && clip_finite && params_finite && radii_ok
+        && hi.x > lo.x && hi.y > lo.y && i.uv.z >= 0.0
+        && all(abs(vec4<f32>(lo, hi)) < vec4<f32>(1.0e5))
+        && all(abs(rect_xy) < vec2<f32>(1.0e5))
+        && all(i.rect.zw < vec2<f32>(1.0e5))
+        && all(abs(projection.xy) < vec2<f32>(1.0e5)))
+    {
+        let m = max(i.params.x, 0.0) + max(i.params.z, 0.5) + 0.5;
+        let e = core_inset(i.rect.zw, i.radii, m);
+        core = core_within(vec4<f32>(rect_xy + vec2<f32>(e), rect_xy + i.rect.zw - vec2<f32>(e)), eff_clip, 1.0);
+        core = vec4<f32>(max(core.xy, lo), min(core.zw, hi));
+        has_core = (core.z - core.x) >= 4.0 && (core.w - core.y) >= 4.0;
+    }
+    var screen = core_vertex(i.vi, lo, hi, core, has_core);
+    let in_core = has_core && i.vi >= 10u;
+    if (in_core && all(i.fill == vec4<f32>(0.0))) {
+        screen = core.xy;
+    }
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
     let local = screen - projection.xy;
 
@@ -110,9 +172,13 @@ fn vs(i: In) -> Out {
     o.center_half = vec4<f32>(rect_xy + half, half);
     o.radii = min(i.radii, vec4<f32>(min(half.x, half.y)));
     o.fill = i.fill;
+    if (in_core && g.flags.y > 0.5 && projection.z == 0.0 && i.params.x == 0.0 && i.fill.a > 0.0 && i.fill.a < 1.0) {
+        o.fill = round(clamp(i.fill, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
+    }
     o.border = i.border;
     o.params = vec4<f32>(i.params.x, shrink, max(i.params.z, 0.5) * 2.0, clamp(i.params.w, 1e-6, 1.0));
     o.clip = eff_clip;
+    o.core = select(0.0, 1.0, in_core);
     return o;
 }
 
@@ -129,6 +195,9 @@ fn sd_rounded_fast(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>) -> f32 {
 
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
+    if (i.core > 0.5) {
+        return i.fill;
+    }
     let screen = i.pos.xy + projection.xy;
     var clip_a = 0.0;
     if (i.clip.z > i.clip.x && i.clip.w > i.clip.y) {

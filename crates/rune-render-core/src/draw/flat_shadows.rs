@@ -284,7 +284,7 @@ pub(super) fn draw_wide_flat_run(
                 }
             }
             *local_draws = local_draws.saturating_add(1);
-            raw_pass.draw(0..4, seg_start..i);
+            raw_pass.draw(0..crate::draw::FAST_SHAPE_VERTICES, seg_start..i);
         } else if kind == RunKind::Shadow
             && let Some(fs) = flat_shadows
             && let Some(buf) = fs.buffer.as_ref()
@@ -312,7 +312,7 @@ pub(super) fn draw_wide_flat_run(
             }
             *local_draws = local_draws.saturating_add(1);
             let s = first_idx as u32;
-            raw_pass.draw(0..4, s..s + count);
+            raw_pass.draw(0..crate::draw::FAST_SHAPE_VERTICES, s..s + count);
             i += count;
         } else {
             if !WARNED_UNSUPPORTED.load(Ordering::Relaxed) {

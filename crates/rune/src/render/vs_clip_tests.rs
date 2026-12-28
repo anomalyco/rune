@@ -577,3 +577,359 @@ fn gpu_vs_clip_image_fast_and_backdrop_composite_preserve_interior_bits_and_drop
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_multi_stop_linear_gradient_strips_match_unshrunk_and_reduce_fragments() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (w, h) = (320u32, 240u32);
+    let clear = [0.08, 0.10, 0.14, 1.0];
+    let format = OFFSCREEN_FORMAT;
+
+    let src = variant::windfoil_wgsl().replace("\r\n", "\n");
+    let strip_needle = "if (kind > 10.5 && kind < 11.5 && i.uv.z == 0.0";
+    assert_eq!(src.matches(strip_needle).count(), 1, "expected unique gradient-strip guard in base_vs");
+    let unshrunk_src = src.replacen(strip_needle, "if (false && kind > 10.5 && kind < 11.5 && i.uv.z == 0.0", 1);
+
+    let mark_needle = "if ((lower_open && t < t0) || (upper_open && t >= t1)) {\n                col = vec4<f32>(0.0);";
+    assert_eq!(src.matches(mark_needle).count(), 1, "expected unique outside-stop branch in fs");
+    let mark_repl = "if ((lower_open && t < t0) || (upper_open && t >= t1)) {\n                return vec4<f32>(1.0, 0.0, 1.0, 1.0);";
+    let shrunk_marked_src = src.replacen(mark_needle, mark_repl, 1);
+    let unshrunk_marked_src = unshrunk_src.replacen(mark_needle, mark_repl, 1);
+
+    let mut renderer = Renderer::try_create(device, format, false).expect("windfoil renderer");
+    renderer.pinned_building.cancel_and_join();
+    renderer.pinned = Some(Vec::new());
+    let make_pipe = |wgsl: &str, label: &str| {
+        let sh = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
+        }));
+        Renderer::pipeline_with(
+            device,
+            &renderer.layout,
+            &sh,
+            format,
+            renderer.vertex_entry,
+            label,
+            blend_state(Blend::SourceOver),
+        )
+    };
+    let pipe_shrunk = make_pipe(&src, "grad strip shrunk");
+    let pipe_unshrunk = make_pipe(&unshrunk_src, "grad strip unshrunk");
+    let pipe_shrunk_marked = make_pipe(&shrunk_marked_src, "grad strip shrunk marked");
+    let pipe_unshrunk_marked = make_pipe(&unshrunk_marked_src, "grad strip unshrunk marked");
+
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let target = Offscreen::with_format(device, w, h, format);
+    let mut render_with = |pipe: &rune_gpu::RenderPipeline, insts: &[Instance]| {
+        renderer.pipeline = pipe.clone();
+        renderer.prepare(device, queue, &mut text.atlas, insts, (w, h));
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        target.read(device)
+    };
+
+    let push_linear = |out: &mut Vec<Instance>, rect: [f32; 4], angle: f32, radii: [f32; 4], blur: f32, slant: f32, clip: [f32; 4], stops: &[(f32, [f32; 4])]| {
+        let (sin, cos) = angle.sin_cos();
+        let (dx, dy) = (sin, -cos);
+        let span = (dx.abs() * rect[2] + dy.abs() * rect[3]).max(1e-3);
+        let segs = stops.len() - 1;
+        for seg in 0..segs {
+            let t0 = stops[seg].0 + if seg > 0 { 2.0 } else { 0.0 };
+            let t1 = stops[seg + 1].0 + if seg + 1 < segs { 2.0 } else { 0.0 };
+            out.push(Instance {
+                rect,
+                radii,
+                fill: stops[seg].1,
+                border: stops[seg + 1].1,
+                params: [t0, super::KIND_RADIAL, blur, t1],
+                uv: [dx / span, dy / span, 0.0, slant],
+                clip,
+                ..Instance::zeroed()
+            });
+        }
+    };
+
+    let stops = [
+        (0.0, [0.85, 0.15, 0.10, 0.9]),
+        (0.25, [0.10, 0.65, 0.25, 0.6]),
+        (0.25, [0.20, 0.30, 0.90, 0.8]),
+        (0.72, [0.90, 0.75, 0.10, 0.5]),
+        (1.0, [0.05, 0.10, 0.20, 0.95]),
+    ];
+    let mut scene = Vec::new();
+    push_linear(&mut scene, [8.0, 8.0, 96.0, 68.0], 0.0, [0.0; 4], 0.0, 0.0, NO_CLIP, &stops);
+    push_linear(&mut scene, [112.0, 8.0, 96.0, 68.0], std::f32::consts::FRAC_PI_2, [14.0; 4], 0.0, 0.0, NO_CLIP, &stops);
+    push_linear(&mut scene, [216.0, 8.0, 96.0, 68.0], std::f32::consts::PI, [-12.0; 4], 0.0, 0.0, NO_CLIP, &stops);
+    push_linear(&mut scene, [8.0, 84.0, 96.0, 68.0], -std::f32::consts::FRAC_PI_2, [6.0, 18.0, 0.0, 10.0], 2.0, 0.0, NO_CLIP, &stops);
+    push_linear(&mut scene, [112.0, 84.0, 96.0, 68.0], std::f32::consts::FRAC_PI_4, [10.0; 4], 0.0, 0.25, NO_CLIP, &stops);
+    push_linear(&mut scene, [216.0, 84.0, 96.0, 68.0], 0.7, [0.0; 4], 0.0, 0.0, [230.25, 92.5, 290.75, 140.5], &stops);
+    // Partially clipped so early/late segments fall completely outside the clip rect.
+    push_linear(&mut scene, [8.0, 160.0, 300.0, 70.0], std::f32::consts::FRAC_PI_2, [8.0; 4], 0.0, 0.0, [100.0, 165.0, 200.0, 225.0], &stops);
+
+    let got = render_with(&pipe_shrunk, &scene);
+    let want = render_with(&pipe_unshrunk, &scene);
+    assert_eq!(got, want, "multi-stop linear gradient strip must match unshrunk quad bit-for-bit");
+
+    let count_magenta = |px: &[u8]| {
+        px.chunks_exact(4).filter(|c| c[0] == 255 && c[1] == 0 && c[2] == 255).count()
+    };
+    let rect = [20.0, 20.0, 240.0, 160.0];
+    for (label, angle, t0, t1, divisor) in [
+        ("horizontal", std::f32::consts::FRAC_PI_2, 2.25, 2.5, 4usize),
+        ("vertical", std::f32::consts::PI, 2.25, 2.5, 4usize),
+        ("diagonal", std::f32::consts::FRAC_PI_4, 2.25, 2.5, 2usize),
+        ("hard-stop", std::f32::consts::FRAC_PI_2, 2.5, 2.5, 0usize),
+    ] {
+        let (sin, cos) = angle.sin_cos();
+        let (dx, dy) = (sin, -cos);
+        let span = dx.abs() * rect[2] + dy.abs() * rect[3];
+        let seg = [Instance {
+            rect,
+            fill: [0.2, 0.6, 0.3, 1.0],
+            border: [0.2, 0.3, 0.6, 1.0],
+            params: [t0, super::KIND_RADIAL, 0.0, t1],
+            uv: [dx / span, dy / span, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        }];
+        let m_shrunk = count_magenta(&render_with(&pipe_shrunk_marked, &seg));
+        let m_full = count_magenta(&render_with(&pipe_unshrunk_marked, &seg));
+        assert!(m_full > 10_000, "{label}: expected substantial outside-stop area, got {m_full}");
+        if divisor == 0 {
+            assert_eq!(m_shrunk, 0, "{label}: empty interior hard-stop segment must emit 0 fragments");
+        } else {
+            assert!(
+                m_shrunk < m_full / divisor,
+                "{label}: expected shrunk outside-stop fragments ({m_shrunk}) < {m_full}/{divisor}",
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_rect_fast_and_image_fast_core_rim_matches_full_and_uses_core() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let (w, h) = (320u32, 220u32);
+    let clear = [0.09, 0.12, 0.17, 1.0];
+    let count_magenta_in = |px: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut n = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let at = ((y * w + x) * 4) as usize;
+                if px[at] == 255 && px[at + 1] == 0 && px[at + 2] == 255 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    // 1. `rect_fast.wgsl`: core+rim vs disabled-core parity (0 LSB), core hit proof, and hollow
+    //    border-only core collapse.
+    let rect_src = variant::rect_fast_wgsl().replace("\r\n", "\n");
+    let has_core_line = "has_core = (core.z - core.x) >= 4.0 && (core.w - core.y) >= 4.0;";
+    assert_eq!(rect_src.matches(has_core_line).count(), 1);
+    let rect_no_core = rect_src.replacen(has_core_line, "has_core = false;", 1);
+    let rect_mark_line = "if (i.core > 0.5) {\n        return i.fill;\n    }";
+    assert_eq!(rect_src.matches(rect_mark_line).count(), 1);
+    let rect_marked = rect_src.replacen(rect_mark_line, "if (i.core > 0.5) { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }", 1);
+
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let target = Offscreen::with_format(device, w, h, OFFSCREEN_FORMAT);
+    let mut renderer = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("renderer");
+    renderer.pinned_building.cancel_and_join();
+    let make_rect_pipe = |wgsl: &str, label: &str| {
+        let sh = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
+        }));
+        Renderer::pipeline_with(device, &renderer.layout, &sh, OFFSCREEN_FORMAT, "vs", label, blend_state(Blend::SourceOver))
+    };
+    let rp_core = make_rect_pipe(&rect_src, "rect_fast core");
+    let rp_full = make_rect_pipe(&rect_no_core, "rect_fast no core");
+    let rp_mark = make_rect_pipe(&rect_marked, "rect_fast marked");
+
+    let nodes = [
+        rune_paint::SpatialNode::IDENTITY,
+        rune_paint::SpatialNode {
+            offset: [3.0, -4.0],
+            opacity: 1.0,
+            clip: [4.0, 4.0, 312.0, 212.0],
+            ..rune_paint::SpatialNode::IDENTITY
+        },
+        rune_paint::SpatialNode {
+            offset: [1.25, 2.5],
+            opacity: 0.65,
+            clip: [6.5, 6.5, 308.5, 208.5],
+            ..rune_paint::SpatialNode::IDENTITY
+        },
+    ];
+    let rect_scene = vec![
+        // Large translucent rounded bordered card (exercises `flat_fill` / border / seam).
+        Instance {
+            rect: [10.0, 10.0, 120.0, 80.0],
+            radii: [16.0, 8.0, 20.0, 4.0],
+            fill: [0.12, 0.35, 0.28, 0.55],
+            border: [0.3, 0.25, 0.1, 0.45],
+            params: [3.0, KIND_RECT, 0.0, 0.8],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        },
+        // Large hollow border-only card (core must collapse to 0 fragments).
+        Instance {
+            rect: [150.0, 10.0, 120.0, 80.0],
+            radii: [14.0; 4],
+            fill: [0.0; 4],
+            border: [0.2, 0.6, 0.4, 0.9],
+            params: [3.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        },
+        // Large feathered translucent rect (no border -> `flat_fill` rounding path).
+        Instance {
+            rect: [10.3, 110.4, 120.0, 80.0],
+            radii: [12.0; 4],
+            fill: [0.2, 0.15, 0.4, 0.47],
+            params: [0.0, KIND_RECT, 3.0, 1.0],
+            clip: [18.5, 116.25, 118.75, 182.5],
+            ..Instance::zeroed()
+        },
+        // Spatial-node-scrolled rounded rect + tiny no-core rect.
+        Instance {
+            rect: [150.0, 110.0, 120.0, 80.0],
+            radii: [24.0; 4],
+            fill: [0.15, 0.4, 0.2, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: [155.0, 115.0, 260.0, 185.0],
+            ..Instance::zeroed()
+        }
+        .with_spatial_id(1),
+        Instance {
+            rect: [285.0, 12.0, 6.0, 6.0],
+            radii: [2.0; 4],
+            fill: [0.3, 0.5, 0.2, 0.7],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        },
+    ];
+    let mut draw_rect = |pipe: &rune_gpu::RenderPipeline| {
+        let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
+        slots[variant::PINNED_SLOT_RECT_FAST] = Some(pipe.clone());
+        renderer.pinned = Some(slots);
+        renderer.set_spatial_nodes(&nodes);
+        renderer.prepare(device, queue, &mut text.atlas, &rect_scene, (w, h));
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        target.copy(&mut enc);
+        renderer.submit(queue, enc);
+        target.read(device)
+    };
+    let r_core = draw_rect(&rp_core);
+    let r_full = draw_rect(&rp_full);
+    let r_mark = draw_rect(&rp_mark);
+    assert_eq!(r_core, r_full, "rect_fast core+rim must match full-shader quad bit-for-bit");
+    let filled_core_px = count_magenta_in(&r_mark, 10, 10, 130, 90);
+    assert!(filled_core_px > 5_000, "expected filled card interior to take rect_fast core path, got {filled_core_px}");
+    let hollow_core_px = count_magenta_in(&r_mark, 150, 10, 270, 90);
+    assert_eq!(hollow_core_px, 0, "hollow border-only rect must collapse its core to 0 fragments");
+
+    // 2. `image_fast.wgsl`: core+rim vs disabled-core parity (0 LSB) and core hit proof for both
+    //    opaque sRGB-blend (`images_plain`) and linear-blend (`images`).
+    let img_src = variant::image_fast_wgsl().replace("\r\n", "\n");
+    assert_eq!(img_src.matches(has_core_line).count(), 1);
+    let img_no_core = img_src.replacen(has_core_line, "has_core = false;", 1);
+    let img_mark_line = "if (i.core.x > 0.5) {";
+    assert_eq!(img_src.matches(img_mark_line).count(), 1);
+    let img_marked = img_src.replacen(
+        img_mark_line,
+        "if (i.core.x > 0.5) { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }\n    if (false) {",
+        1,
+    );
+
+    let mut rgba = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u8 {
+        for x in 0..16u8 {
+            rgba.extend_from_slice(&[x * 12, 40 + y * 10, 180 - x * 8, 255]);
+        }
+    }
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let decoded = cache.rgba(16, 16, rgba);
+    decoded.wait().expect("decode image");
+    let flags = (shader_consts::IMAGE_FLAG_PREMULTIPLIED | shader_consts::IMAGE_FLAG_OPAQUE) as f32;
+
+    for (format, srgb_blend) in [(OFFSCREEN_FORMAT, true), (OFFSCREEN_FORMAT_LINEAR, false)] {
+        let mut images = crate::pixels::ImageAtlas::default();
+        let placed = images.place(decoded.pixels(), [96.0, 80.0]).expect("place image");
+        let uv = placed.rect.map(|v| v as f32);
+        let mut ren = Renderer::try_create(device, format, false).expect("image renderer");
+        ren.set_srgb_blend(srgb_blend);
+        ren.pinned_building.cancel_and_join();
+        ren.upload_images(device, queue, &mut images);
+        let make_img_pipe = |wgsl: &str, label: &str| {
+            let sh = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
+            }));
+            Renderer::pipeline_with(device, &ren.layout, &sh, format, "vs", label, blend_state(Blend::SourceOver))
+        };
+        let ip_core = make_img_pipe(&img_src, "image_fast core");
+        let ip_full = make_img_pipe(&img_no_core, "image_fast no core");
+        let ip_mark = make_img_pipe(&img_marked, "image_fast marked");
+        let rclip = [20.25, 18.5, 132.75, 106.25];
+        let mut rfade = [0u32; 4];
+        rfade[3] = pack_clip_radii(rclip, [12.0; 4]);
+        let img_scene = vec![
+            Instance {
+                rect: [12.0, 12.0, 128.0, 104.0],
+                radii: [14.0; 4],
+                fill: [0.0, 0.0, 0.0, 0.9],
+                params: [placed.page as f32, KIND_IMAGE, flags, 1.0],
+                uv,
+                clip: rclip,
+                fade: rfade,
+                ..Instance::zeroed()
+            },
+            Instance {
+                rect: [160.0, 12.0, 128.0, 104.0],
+                radii: [10.0; 4],
+                fill: [0.0, 0.0, 0.0, 0.85],
+                params: [placed.page as f32, KIND_IMAGE, flags, 1.0],
+                uv,
+                clip: NO_CLIP,
+                ..Instance::zeroed()
+            }
+            .with_spatial_id(2),
+        ];
+        let tgt = Offscreen::with_format(device, w, h, format);
+        let mut draw_img = |pipe: &rune_gpu::RenderPipeline| {
+            let mut slots: Vec<Option<rune_gpu::RenderPipeline>> = (0..variant::PINNED_SLOTS).map(|_| None).collect();
+            slots[variant::PINNED_SLOT_IMAGE_FAST] = Some(pipe.clone());
+            ren.pinned = Some(slots);
+            ren.set_spatial_nodes(&nodes);
+            ren.prepare(device, queue, &mut text.atlas, &img_scene, (w, h));
+            let mut enc = device.create_command_encoder(&Default::default());
+            ren.draw(&mut enc, &tgt.view, clear);
+            tgt.copy(&mut enc);
+            ren.submit(queue, enc);
+            tgt.read(device)
+        };
+        let i_core = draw_img(&ip_core);
+        let i_full = draw_img(&ip_full);
+        let i_mark = draw_img(&ip_mark);
+        assert_eq!(i_core, i_full, "{format:?}: image_fast core+rim must match full-shader quad bit-for-bit");
+        let core_px = count_magenta_in(&i_mark, 12, 12, 140, 116);
+        assert!(core_px > 4_000, "{format:?}: expected rounded-clipped image to take core path, got {core_px}");
+        let sp_core_px = count_magenta_in(&i_mark, 160, 12, 292, 120);
+        assert!(sp_core_px > 4_000, "{format:?}: expected spatial-node image to take core path, got {sp_core_px}");
+    }
+}

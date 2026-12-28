@@ -22,6 +22,7 @@ mod imp {
         ATLAS_W, DrawCmd, RawCompactGlyph, RawCompactStyle, STYLE_BLOCK_LEN,
     };
 
+    const RECT_FAST_VERTICES: u32 = 14;
     const RECT_FAST_SENTINEL: &str =
         "b3:918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff";
     const GLYPH_COMPACT_UNFADED_SENTINEL: &str =
@@ -403,7 +404,7 @@ mod imp {
                             pass.set_vertex_buffer(0, self.rect_buf.0.slice(..));
                             active = ActivePipe::Rect;
                         }
-                        pass.draw(0..4, r.clone());
+                        pass.draw(0..RECT_FAST_VERTICES, r.clone());
                     }
                     DrawCmd::GlyphRange {
                         glyphs: r,

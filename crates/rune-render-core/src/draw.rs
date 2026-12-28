@@ -18,8 +18,10 @@ mod tracked;
 pub use tracked::{ExternalSubmitGuard, TrackedEncoder};
 
 pub(crate) use culled::{emit_culled_wide_runs, for_each_range_overlap, range_overlaps_runs};
+#[cfg(any(not(feature = "uber-shaders"), test))]
+pub(crate) use culled::FAST_SHAPE_VERTICES;
 #[cfg(any(feature = "partial-damage", test))]
-pub(crate) use culled::with_culled_runs;
+pub(crate) use culled::{frame_vertex_count, with_culled_runs};
 
 pub use compact_glyph::{
     COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphRun,
@@ -312,7 +314,7 @@ impl Renderer {
                                 }
                             }
                             local_draws = local_draws.saturating_add(1);
-                            raw_pass.draw(0..4, run);
+                            raw_pass.draw(0..culled::wide_vertex_count(&self.uber, pinned_slice, pipeline), run);
                         }
                     }
                     runs::ScheduledDrawPayload::Compact {

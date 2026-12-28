@@ -181,6 +181,58 @@ fn base_vs(i: In) -> Out {
                 + vec2<f32>(-t.dir.y, t.dir.x) * mix(t.lo - 1.0, t.hi + 1.0, corner.y);
         }
     }
+    // Multi-stop linear gradient segments (`KIND_RADIAL` with `uv.z == 0` and at least one `+ 2.0`
+    // open stop boundary) output zero outside `[t0, t1)`. Shrink the quad to the oriented strip
+    // spanning that stop range (with a conservative rounding margin) whenever it covers less area
+    // than the clipped bounding box, and collapse empty or clipped-out segments.
+    if (kind > 10.5 && kind < 11.5 && i.uv.z == 0.0 && quad_finite && hi.x > lo.x && hi.y > lo.y
+        && (i.params.x >= 1.5 || i.params.w >= 1.5)
+        && all(abs(vec4<f32>(lo, hi)) < vec4<f32>(1.0e6))
+        && all(abs(i.rect) < vec4<f32>(1.0e6)))
+    {
+        let grad_finite = all((bitcast<vec4<u32>>(vec4<f32>(i.uv.xy, i.params.x, i.params.w)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+        if (grad_finite) {
+            let lower_open = i.params.x >= 1.5;
+            let upper_open = i.params.w >= 1.5;
+            let t0 = i.params.x - 2.0;
+            let t1 = i.params.w - 2.0;
+            if (lower_open && upper_open && t1 <= t0) {
+                p = lo;
+            } else {
+                let len_d = length(i.uv.xy);
+                if (len_d > 1.0e-6 && len_d < 1.0e6) {
+                    let u = i.uv.xy / len_d;
+                    let v = vec2<f32>(-u.y, u.x);
+                    let center = i.rect.xy + i.rect.zw * 0.5;
+                    let bc = (lo + hi) * 0.5 - center;
+                    let bh = (hi - lo) * 0.5;
+                    let s_mid = dot(bc, u);
+                    let s_rad = dot(bh, abs(u));
+                    let n_mid = dot(bc, v);
+                    let n_rad = dot(bh, abs(v));
+                    let eps_pad = 1.0e-4 * (abs(s_mid) + s_rad + abs(n_mid) + n_rad);
+                    let pad = 2.0 + eps_pad;
+                    var s_min = s_mid - s_rad - (1.0 + eps_pad);
+                    var s_max = s_mid + s_rad + (1.0 + eps_pad);
+                    if (lower_open) {
+                        s_min = max(s_min, (t0 - 0.5) / len_d - pad);
+                    }
+                    if (upper_open) {
+                        s_max = min(s_max, (t1 - 0.5) / len_d + pad);
+                    }
+                    if (s_max <= s_min) {
+                        p = lo;
+                    } else {
+                        let n_min = n_mid - n_rad - (1.0 + eps_pad);
+                        let n_max = n_mid + n_rad + (1.0 + eps_pad);
+                        if ((s_max - s_min) * (n_max - n_min) < (hi.x - lo.x) * (hi.y - lo.y)) {
+                            p = center + u * mix(s_min, s_max, corner.x) + v * mix(n_min, n_max, corner.y);
+                        }
+                    }
+                }
+            }
+        }
+    }
     var screen = p;
     // Icon loops rotate the quad, not its atlas allocation. Local p still samples the glyph.
     if (kind > 1.5 && kind < 2.5 && i.params.x != 0.0) {

@@ -375,7 +375,7 @@ impl Renderer {
                     pass.set_pipeline(self.draw_pipeline(self.format, None));
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.set_vertex_buffer(0, quads.expect("checked").slice(..));
-                    pass.draw(0..4, n as u32..n as u32 + 1);
+                    pass.draw(0..crate::draw::frame_vertex_count(&self.uber), n as u32..n as u32 + 1);
                 }
                 let unscaled = size == self.target_frame(None).1 && size[0] > 0 && size[1] > 0;
                 let mut active = ActivePass::borrowed_within(&mut pass, rect)

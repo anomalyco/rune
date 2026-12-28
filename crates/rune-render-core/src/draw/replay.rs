@@ -51,6 +51,7 @@ pub struct SpatialFrameReplay {
     pub clear: [f32; 4],
     spatial_buf: rune_gpu::Buffer,
     wide_buf: Option<rune_gpu::Buffer>,
+    wide_vertices: u32,
     #[cfg(any(feature = "uber-shaders", test))]
     compact_buf: Option<rune_gpu::Buffer>,
     #[cfg(any(feature = "uber-shaders", test))]
@@ -139,7 +140,7 @@ impl SpatialFrameReplay {
                             pass.set_vertex_buffer(0, wb.slice(..));
                             bound_vb = BoundVb::Wide;
                         }
-                        pass.draw(0..4, instances.clone());
+                        pass.draw(0..self.wide_vertices, instances.clone());
                     }
                     #[cfg(any(feature = "uber-shaders", test))]
                     ReplayOp::Compact {
@@ -255,6 +256,7 @@ impl Renderer {
             clear,
             spatial_buf,
             wide_buf: Some(self.instances.buffer().clone()),
+            wide_vertices: super::culled::frame_vertex_count(&self.uber),
             #[cfg(any(feature = "uber-shaders", test))]
             compact_buf: None,
             #[cfg(any(feature = "uber-shaders", test))]
@@ -423,6 +425,7 @@ impl Renderer {
             clear,
             spatial_buf,
             wide_buf,
+            wide_vertices: super::culled::frame_vertex_count(&self.uber),
             compact_buf,
             compact_style_bg,
             ops,
