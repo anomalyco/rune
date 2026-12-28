@@ -1,0 +1,1 @@
+- Linux and Android: resolve standalone fullwidth and CJK punctuation (including vertical and small form variants) against the `Hani` system font fallback when no CJK letter appears in the same text (#13000).
