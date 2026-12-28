@@ -32,13 +32,6 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     px
 }
 
-fn spill_all_spatial<S: 'static>(rt: &mut Runtime<S>) {
-    let ids: Vec<_> = rt.core().tree.iter_nodes().map(|n| n.id).collect();
-    for id in ids {
-        rt.core_mut().paint.spatial.record_spilled(id);
-    }
-    rt.core_mut().paint.spatial.pure_scroll_stamp = None;
-}
 
 fn assert_pixels_eq(a: &[u8], b: &[u8], w: u32, label: &str) {
     assert_eq!(a.len(), b.len());
@@ -90,11 +83,10 @@ fn native_bar_pure_scroll_parity_1x_and_150x_and_resize_and_drag() {
         rt.pointer_move(60.0, 60.0);
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
+        ref_rt.set_spatial_nodes_enabled(false);
         ref_rt.frame(0.0);
         ref_rt.pointer_move(60.0, 60.0);
-        spill_all_spatial(&mut ref_rt);
         ref_rt.frame(1.0 / 60.0);
-        spill_all_spatial(&mut ref_rt);
         ref_rt.frame(1.0 / 60.0);
 
         assert_eq!(live_rect_count(&rt), 0, "idle native_bar must use 0 LiveRect slots");
@@ -106,7 +98,6 @@ fn native_bar_pure_scroll_parity_1x_and_150x_and_resize_and_drag() {
             let revs0: Vec<u64> = rt.draw_chunks().iter().map(|c| c.revision).collect();
             rt.wheel(60.0, 60.0, -16.0);
             rt.frame(1.0 / 60.0);
-            spill_all_spatial(&mut ref_rt);
             ref_rt.wheel(60.0, 60.0, -16.0);
             ref_rt.frame(1.0 / 60.0);
             assert!(ref_rt.spatial_nodes().is_empty(), "reference must paint at sid=0");

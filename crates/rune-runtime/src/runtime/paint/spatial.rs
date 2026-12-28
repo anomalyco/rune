@@ -28,7 +28,8 @@ use crate::runtime::scroll::sticky;
 
 pub(super) const OPEN_EDGE: f32 = 1e6 - 1.0;
 pub(super) const MAX_FADE_CHAIN_DEPTH: u8 = 4;
-const SPILL_INITIAL_TTL: u16 = 60;
+/// Full paint passes a spilled scope waits before re-probing, doubling up to `SPILL_MAX_TTL`.
+const SPILL_INITIAL_TTL: u16 = 8;
 const SPILL_MAX_TTL: u16 = 240;
 const PROMOTE_INITIAL_TTL: u16 = 60;
 /// Maximum number of concurrently promoted lazy `SpatialKind::LiveRect` scopes (leaving headroom
@@ -236,7 +237,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub clip: [f32; 4],
 }
 
-/// Spill cooldown entry suppressing repeated open-and-retry passes across consecutive commits.
+/// Spill cooldown entry suppressing repeated open-and-retry passes across consecutive full paint passes.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct SpilledScope {
     #[doc(hidden)] pub id: NodeId,
@@ -452,13 +453,11 @@ impl SpatialTree {
                 swap(&mut self.prev_node_sid, &mut self.cur_node_sid); swap(&mut self.prev_fade_iso_rects, &mut self.fade_iso_rects);
             } else { self.prev_node_sid.clear(); self.prev_fade_iso_rects.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_vp_size = None; self.last_damage_gen = 0; }
             self.rigid.begin_frame_swap(self.prev_had_spatial, self.has_layer_effects_in_chunks);
+            if allow {
+                self.spilled_nodes.retain_mut(|s| { if s.ttl == 0 { return false; } s.ttl -= 1; true });
+            }
             if self.spilled_gen != nodes_gen {
                 self.spilled_gen = nodes_gen;
-                self.spilled_nodes.retain_mut(|s| {
-                    if s.ttl == 0 { return false; }
-                    s.ttl -= 1;
-                    true
-                });
                 self.promoted_live_rects.retain_mut(|p| {
                     if p.ttl == 0 { return false; }
                     p.ttl -= 1;
