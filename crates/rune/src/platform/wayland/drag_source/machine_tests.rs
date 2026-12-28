@@ -647,8 +647,9 @@ fn lazy_custom_mime_advertises_both_runs_only_requested_repeats_and_flags_failur
 #[test]
 fn offered_stream_spawn_writer_reports_failure_and_ignores_peer_disconnect() {
     use rune_transfer::drag_out::LazyDragData;
-    use rune_transfer::pipe::unix::make_pipe;
-    use std::io::{self, Read};
+    use rune_transfer::pipe::ReadOutcome;
+    use rune_transfer::pipe::unix::{CancelToken, make_pipe, read_fd_bounded};
+    use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -694,9 +695,11 @@ fn offered_stream_spawn_writer_reports_failure_and_ignores_peer_disconnect() {
     let writer = payload
         .spawn_writer("test-wl-fail", write_fd, move |failed| { tx.send(failed).ok(); }, || {})
         .expect("spawn");
-    let mut buf = Vec::new();
-    std::fs::File::from(read_fd).read_to_end(&mut buf).unwrap();
-    assert!(buf.is_empty());
+    let cancel = CancelToken::new().expect("cancel");
+    assert_eq!(
+        read_fd_bounded(read_fd, &cancel, 1024, Duration::from_secs(2)),
+        Some(ReadOutcome::Bytes(Vec::new()))
+    );
     assert_eq!(rx.try_recv(), Ok(true), "failure must be sent before pipe EOF");
     writer.join();
     assert_eq!(errs.load(Ordering::SeqCst), 1);
