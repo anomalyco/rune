@@ -286,11 +286,13 @@ mod live {
 
         /// Draws a macOS frame on `CpuPainter` and presents it via `CALayer.contents`.
         #[doc(hidden)] pub fn draw_cpu(&mut self, resizing: bool) {
-            run_cpu_frame(self, resizing, MacCpuFrame);
+            run_cpu_frame(self, resizing, MacCpuFrame { interval: None });
         }
     }
 
-    struct MacCpuFrame;
+    struct MacCpuFrame {
+        interval: Option<crate::frame::work_interval::WorkIntervalGuard>,
+    }
 
     impl CpuFrameBackend for MacCpuFrame {
         const STEP_WHEN_HIDDEN: bool = true;
@@ -340,7 +342,16 @@ mod live {
                 SurfaceMode::Gpu => true,
             };
             let meter_paced = l.paced_for_stats() || state.resizing;
-            state.finish_gate(host, hidden, false, meter_paced, presumed_shown || backing_mismatch)
+            let gate = state.finish_gate(host, hidden, false, meter_paced, presumed_shown || backing_mismatch);
+            if !hidden && !matches!(gate, Gate::Skip) {
+                let period = crate::frame::work_interval::period_from_hz(
+                    host.win.as_ref().and_then(|l| l.cached_display_hz()),
+                );
+                self.interval = crate::frame::work_interval::begin(
+                    crate::frame::work_interval::frame_budget(period, None, now),
+                );
+            }
+            gate
         }
 
         fn advance_runtime(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) -> (bool, f64) {
