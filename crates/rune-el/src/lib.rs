@@ -239,7 +239,7 @@ pub use el::{
     DropFeedback, DropFileHandlesHandler, DropFilesHandler, DropInfo, DropOffer, DropReadError,
     DropReadRequest, DropTextHandler, EditLens,
     El, ElementShader, EnterKeyHint, EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler,
-    FileDragId, FocusGroupAxis, FocusGroupMove, GestureArenaHandler, GlyphRun, GridAutoFlow, GridRow,
+    FileDragId, FocusGroupAxis, FocusGroupMove, FocusReveal, GestureArenaHandler, GlyphRun, GridAutoFlow, GridRow,
     GridSection, GridSectionItem, GridTrack, GrowthSpec, HasPopup, HelpKey, HostMomentum,
     HostTrackpadScrollPhysics, HoverOffsetHandler,
     ImePurpose, InlineIcon, InlineImage, InlineTextStr, InputCause, InputCopyHandler, InputMode,

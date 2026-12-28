@@ -69,6 +69,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     }
     core.set_scroll_physics(p.defaults.scroll_physics.clone());
     core.set_key_scroll(p.defaults.key_scroll);
+    core.set_focus_reveal(p.defaults.focus_reveal);
     core.set_in_window_popup_menus(p.defaults.in_window_popup_menus);
     core.set_tab_visits_controls(p.defaults.tab_visits_controls);
     core.set_max_native_materials(p.defaults.max_native_materials);

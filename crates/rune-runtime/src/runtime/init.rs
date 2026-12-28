@@ -134,6 +134,7 @@ impl RuntimeCore {
             scroll_physics,
             web_trackpad_bounce,
             key_scroll,
+            focus_reveal,
             test_id_attribute,
             dev_stats,
             scene_setup,
@@ -184,6 +185,7 @@ impl RuntimeCore {
         self.set_scroll_physics(scroll_physics);
         self.scroll.web_wheel_phase.set_requested(web_trackpad_bounce);
         self.set_key_scroll(key_scroll);
+        self.set_focus_reveal(focus_reveal);
         self.host.test_id_attribute = test_id_attribute;
         self.host.set_app_stats(dev_stats);
         if let Some(setup) = scene_setup {

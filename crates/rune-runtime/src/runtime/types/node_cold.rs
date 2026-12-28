@@ -132,6 +132,8 @@ impl NodeCold {
     #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
     /// `El::key_scroll`: per-viewport keyboard scrolling and `Tx::scroll_page` override.
     #[doc(hidden)] pub key_scroll: Option<crate::el::KeyScroll>,
+    /// `El::focus_reveal`: per-viewport focus-reveal scrolling override.
+    #[doc(hidden)] pub focus_reveal: Option<crate::el::FocusReveal>,
     /// `El::sticky_top`, `El::sticky_bottom` and `El::stuck_shadow`.
     #[doc(hidden)] pub sticky: Option<Box<crate::el::Sticky>>,
     #[doc(hidden)] pub growth: Option<Box<GrowthSpec>>,
@@ -412,6 +414,7 @@ impl crate::cold::Empty for NodeRare {
         scroll_snap: None,
         scroll_physics: None,
         key_scroll: None,
+        focus_reveal: None,
         sticky: None,
         growth: None,
         glide: None,

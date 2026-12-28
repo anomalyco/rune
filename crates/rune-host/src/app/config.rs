@@ -240,6 +240,18 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Sets the default focus-reveal scrolling settings (such as gliding focus reveals) for this
+    /// app's windows (including shared secondary windows).
+    ///
+    /// Individual scroll viewports can override this with
+    /// [`El::focus_reveal`](crate::El::focus_reveal), and
+    /// [`Tx::set_focus_reveal`](crate::Tx::set_focus_reveal) updates it while running.
+    #[inline]
+    pub fn focus_reveal(mut self, spec: crate::FocusReveal) -> Self {
+        self.runtime.focus_reveal = spec;
+        self
+    }
+
     /// Sets the easing curve whole mouse-wheel notches use when [`Self::wheel_glide`] is enabled
     /// for this app's window and overlays (default [`crate::WheelCurve::Chromium`]).
     ///

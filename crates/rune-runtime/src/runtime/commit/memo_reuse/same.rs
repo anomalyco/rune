@@ -443,6 +443,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         scroll_snap,
         scroll_physics,
         key_scroll,
+        focus_reveal,
         on_path,
         data,
         expanded_memo: _,
@@ -551,6 +552,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.scroll_snap == *scroll_snap
         && a.scroll_physics == *scroll_physics
         && a.key_scroll == *key_scroll
+        && a.focus_reveal == *focus_reveal
         && opt_rc_eq(&a.on_path, on_path)
         && crate::el::data::same_el_data(&a.data, data)
 }
