@@ -1,0 +1,1 @@
+- Wrapped Markdown code lines now align their continuations with the line's own leading whitespace (`extra_cols = 0`) instead of adding two extra columns, so column-0 lines and plain-text fences wrap flush left while indented code stays inside its block.

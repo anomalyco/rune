@@ -14,9 +14,6 @@ const SHELLS: [&str; 7] = ["bash", "sh", "shell", "zsh", "fish", "console", "ter
 /// Plain-text fence names, which [`MarkdownStyle::plain_code_text`] colours as a fence with none.
 const PLAIN_TEXT: [&str; 4] = ["text", "txt", "plain", "plaintext"];
 
-/// Columns a wrapped code line's continuations hang past that line's own leading whitespace.
-const CODE_WRAP_INDENT_COLS: u8 = 2;
-
 const DIFF_LINE_MEMO_TAG: u8 = 10;
 const DIFF_LINE_MEMO_MIN: usize = 32;
 
@@ -192,12 +189,13 @@ impl Renderer<'_> {
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
         // and keeps `shape_key`/`style_key` identical across wrap toggles so already-shaped lines
         // rebreak in place without reshaping.
-        // A wrapped line's continuations hang two columns past its own indentation, so they read
-        // as part of that line rather than as new statements at column 0. Layout only: the text,
-        // selection, copy and span offsets are unchanged, and the indent is outside `shape_key`,
-        // so toggling wrap still rebreaks shaped lines in place.
+        // A wrapped line's continuations align with the line's own leading whitespace (no extra
+        // columns), matching code editors' default: indented code stays inside its block while
+        // column-0 lines and plain-text fences wrap flush left. Layout only: the text, selection,
+        // copy and span offsets are unchanged, and the indent is outside `shape_key`, so toggling
+        // wrap still rebreaks shaped lines in place.
         let body = if wrapped {
-            body.wrap_anywhere().wrap_greedy().hanging_indent_leading_whitespace(CODE_WRAP_INDENT_COLS)
+            body.wrap_anywhere().wrap_greedy().hanging_indent_leading_whitespace(0)
         } else if self.scroll_wide {
             body.wrap_anywhere().wrap_greedy()
         } else if self.wrap_anywhere {

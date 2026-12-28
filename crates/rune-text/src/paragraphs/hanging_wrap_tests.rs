@@ -69,10 +69,16 @@ fn code_doc(count: usize) -> (String, Vec<(usize, usize)>) {
 
 #[test]
 fn leading_whitespace_hang_defers_wrapped_rows_and_matches_drained_layout() {
+    check_deferred_parity(2);
+    check_deferred_parity(0);
+}
+
+fn check_deferred_parity(extra_cols: u8) {
     let (doc, ranges) = code_doc(210);
+    let hang = HangingIndent::LeadingWhitespace { extra_cols };
     for scale in [1.0f32, 1.25, 1.5, 2.0] {
-        let label = format!("scale={scale}");
-        let spec = code_input(&doc, HANG);
+        let label = format!("extra={extra_cols} scale={scale}");
+        let spec = code_input(&doc, hang);
         let max_w = Some(260.0 * scale);
         let mut ts = local_text_system();
         let pl = unwrap_pl(ts.layout_text(&spec, false, scale, max_w, Alignment::Start, None));
@@ -109,9 +115,9 @@ fn leading_whitespace_hang_defers_wrapped_rows_and_matches_drained_layout() {
                 let up = df.visual_line(at, Affinity::Upstream);
                 let dn = df.visual_line(at, Affinity::Downstream);
                 if up != dn {
-                    // A continuation starts past the row's own indentation plus two columns.
+                    // A continuation starts past the row's own indentation plus `extra_cols`.
                     let bytes = &doc.as_bytes()[ls..le];
-                    let cols = bytes.iter().take_while(|&&b| b == b' ' || b == b'\t').fold(0u32, |c, &b| if b == b'\t' { c + 4 - c % 4 } else { c + 1 }) + 2;
+                    let cols = bytes.iter().take_while(|&&b| b == b' ' || b == b'\t').fold(0u32, |c, &b| if b == b'\t' { c + 4 - c % 4 } else { c + 1 }) + u32::from(extra_cols);
                     let j = ls + bytes.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
                     let cell = df.caret(j + 1, Affinity::Downstream, 0.0).x0 - df.caret(j, Affinity::Downstream, 0.0).x0;
                     let x = df.caret(at, Affinity::Downstream, 0.0).x0 - line0;
@@ -192,4 +198,26 @@ fn toggling_wrap_with_leading_whitespace_hang_rebreaks_without_reshaping() {
     let l4 = ts.layout_text(&wrapped, false, 2.0, Some(520.0), Alignment::Start, Some(&l3));
     assert_eq!(ts.shaped, shaped);
     assert!(Rc::ptr_eq(&unwrap_pl(l3), &unwrap_pl(l4)), "steady frames reuse the layout");
+}
+
+#[test]
+fn leading_whitespace_zero_extra_keeps_column_zero_flush_and_preserves_indent() {
+    let mut ts = local_text_system();
+    let hang = HangingIndent::LeadingWhitespace { extra_cols: 0 };
+    let start = |l: &crate::LineView<'_>| l.metrics().inline_min_coord + l.metrics().offset;
+
+    let prose = "Execute a shell command and return its output. Quote file paths containing spaces or special characters.";
+    let laid = ts.layout_for_spec(&code_input(prose, hang), 2.0, Some(480.0), Alignment::Start);
+    let lines: Vec<_> = laid.lines().collect();
+    assert!(lines.len() >= 2, "prose must wrap");
+    for l in &lines {
+        assert_eq!(start(l), 0.0, "column-0 line must wrap flush left");
+    }
+
+    let indented = "    let value = compute(alpha, beta, gamma, delta, epsilon, zeta, eta);";
+    let laid = ts.layout_for_spec(&code_input(indented, hang), 2.0, Some(480.0), Alignment::Start);
+    let lines: Vec<_> = laid.lines().collect();
+    assert!(lines.len() >= 2, "indented line must wrap");
+    assert_eq!(start(&lines[0]), 0.0);
+    assert!(start(&lines[1]) > 0.0, "indented continuation must keep its leading whitespace");
 }
