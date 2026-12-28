@@ -195,6 +195,9 @@ pub mod tooling {
         #[path = "perf_warn/feature_fallback_tests.rs"]
         mod feature_fallback_tests;
         #[cfg(all(test, debug_assertions))]
+        #[path = "perf_warn/scroll_spill_tests.rs"]
+        mod scroll_spill_tests;
+        #[cfg(all(test, debug_assertions))]
         #[path = "perf_warn/launch_tests.rs"]
         mod launch_tests;
         #[cfg(all(test, debug_assertions))]

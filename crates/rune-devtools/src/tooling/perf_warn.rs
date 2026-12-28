@@ -280,6 +280,53 @@ impl Drop for FakeStallClock {
     ));
 }
 
+/// A scrollport at `viewport` (set up at `site`) repainted in full on `count` of `frames` frames
+/// of a scroll because `culprit` inside it spilled its spatial scroll scope for `reason`.
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub fn scroll_spill(
+    viewport: &str,
+    site: Option<&std::panic::Location>,
+    culprit: &str,
+    reason: &str,
+    count: u32,
+    frames: u32,
+) {
+    let culprit_site = handler_site(reason, culprit);
+    warn_once(format!("scroll spill {viewport} {culprit_site}"), || {
+        let at = site.map_or_else(String::new, |s| format!(" (.scroll at {s})"));
+        format!(
+            "scrollport {viewport:?}{at} repainted in full on {count} of {frames} frames of its \
+             scroll because {reason} on {culprit:?} prevented scroll-only frames: {}",
+            scroll_spill_fix(reason),
+        )
+    });
+}
+
+#[cfg(debug_assertions)]
+fn scroll_spill_fix(reason: &str) -> &'static str {
+    match reason {
+        "`backdrop_blur`" => "move it out of the scroller, or give it a plain fill there",
+        "a mask" | "a soft-edge fade layer" | "a nested soft-edge fade" => {
+            "move the mask or fade outside the scroller, or bake it into the asset"
+        }
+        "a custom shader" | "an effect" | "a render effect" | "`blur`" => {
+            "move it outside the scroller, or replace it with a plain fill or pre-rendered image"
+        }
+        "a rotation or transform" => {
+            "move the transformed element outside the scroller, or use a pre-rotated asset"
+        }
+        "an unfolded opacity layer" => {
+            "apply alpha directly to leaf fills and text instead of wrapping overlapping children in `.opacity(..)`"
+        }
+        "`El::cache`" => "remove `.cache()` inside the scroller so Rune can shift its instances on the GPU",
+        "`above`" | "a raised element" => "move the overlay outside the scroller, or anchor it from outside",
+        "a native surface" | "a native view" | "a web image" => {
+            "move it outside the scroller if it does not need to scroll with the content"
+        }
+        _ => "move it outside the scroller, or simplify its styling so it needs no offscreen layer",
+    }
+}
+
 /// A `virtual_rows` list at `path`, set up at `site`, set `.reveal_selected(true)` without
 /// `.virtual_selected_row(..)`, so there is no selected row to reveal.
 #[cfg(debug_assertions)]

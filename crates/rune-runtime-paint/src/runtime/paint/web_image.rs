@@ -34,6 +34,11 @@ impl PaintWebImageCoreExt for RuntimeCore {
         // frame, so spill enclosing spatial scopes instead of deferring translation to the GPU.
         if self.paint.spatial.has_open() {
             if !self.paint.suppress_under_punch() {
+                #[cfg(debug_assertions)]
+                {
+                    let id = self.tree.node(i).id;
+                    self.paint.spatial.mark_active_spilled_for(id, "a web image");
+                }
                 self.spill_active_spatial();
             }
             return;

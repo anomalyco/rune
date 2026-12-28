@@ -228,7 +228,10 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let cur_rigid = self.paint.spatial.current_is_rigid_translate();
         let (bad_contain, clip_in_scroll) = n.vis.cold.get().map_or((false, false), |c| (match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false }, c.clip_in_scroll));
         let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain;
-        if unsupported || (clip_in_scroll && !super::cold::allow_clip_in_scroll_cold(self, i, cur_sid)) { self.spill_active_spatial(); return; }
+        if unsupported || (clip_in_scroll && !super::cold::allow_clip_in_scroll_cold(self, i, cur_sid)) {
+            #[cfg(debug_assertions)] { let n = self.tree.node(i); let (id, r) = (n.id, spatial::spill_warn::describe_node_spill(n, blocked, bad_contain, clip_in_scroll)); self.paint.spatial.mark_active_spilled_for(id, r); }
+            self.spill_active_spatial(); return;
+        }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
         self.paint.spatial.record_node_sid(i, self.tree.slot_cap(), cur_sid);
         let len = self.instances.len();
@@ -237,7 +240,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             #[cfg(debug_assertions)] { let want = pack_kind_spatial(Kind::Glyph, cur_sid).to_bits(); for inst in &self.instances[range.clone()] { debug_assert!(inst.params[1].to_bits() == want && inst.spatial_id() == cur_sid && inst.kind() == Some(Kind::Glyph), "pretagged glyph mismatch: params[1]={:#x} want={want:#x}", inst.params[1].to_bits()); } }
             tag_instance_slice(&mut self.instances[first_instance..range.start], cur_sid) && tag_instance_slice(&mut self.instances[range.end..len], cur_sid)
         } else { tag_instance_slice(&mut self.instances[first_instance..len], cur_sid) };
-        if !ok { self.spill_active_spatial(); } else if self.paint.spatial.has_chained_fade(cur_sid) { super::cold::note_chained_fade_desc_cold(self, i, cur_sid); }
+        if !ok { #[cfg(debug_assertions)] { let id = self.tree.node(i).id; self.paint.spatial.mark_active_spilled_for(id, "an unsupported paint primitive"); } self.spill_active_spatial(); } else if self.paint.spatial.has_chained_fade(cur_sid) { super::cold::note_chained_fade_desc_cold(self, i, cur_sid); }
     }
 
     #[cold]

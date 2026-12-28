@@ -123,8 +123,8 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
 
     #[inline]
     fn close_all_layers(&mut self, sink: &mut LayerSink<'_>) {
-        while let Some((_, start, surface_start)) = sink.layers.pop() {
-            self.close_one_layer(sink, start, surface_start);
+        while let Some((owner, start, surface_start)) = sink.layers.pop() {
+            self.close_one_layer(sink, owner, start, surface_start);
         }
     }
 
@@ -132,7 +132,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
         while let Some(&(ancestor, start, surface_start)) = sink.layers.last() {
             if node_parent.is_some_and(|p| sink.tree.contains_descendant(ancestor, p)) { break; }
-            self.close_one_layer(sink, start, surface_start);
+            self.close_one_layer(sink, ancestor, start, surface_start);
             sink.layers.pop();
         }
     }
@@ -140,7 +140,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     /// Ends the layer opened at instance `start`: rasterized into its `El::cache` when it is the
     /// open cache's, else closed in the stream.
     #[inline(always)]
-    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, owner: usize, start: usize, surface_start: usize) {
         if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
             let before = sink.instances.len();
             let ac = sink.active_cache.take().unwrap();
@@ -154,7 +154,17 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
         } else if self.end_paint_layer(sink.tree, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
             if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
         } else if self.spatial.has_open() {
-            self.spatial.mark_active_spilled();
+            #[cfg(debug_assertions)]
+            {
+                let n = sink.tree.node(owner);
+                let reason = spatial::spill_warn::describe_layer_spill(n);
+                self.spatial.mark_active_spilled_for(n.id, reason);
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = owner;
+                self.spatial.mark_active_spilled();
+            }
             #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
             if self.spatial.needs_retry { self.keep.or_insert().recording = false; }
         }
@@ -219,7 +229,7 @@ pub(super) fn open_layers_spatial_foldable(
     fn needs_tree_order(&self) -> bool;
     fn close_all_layers(&mut self, sink: &mut LayerSink<'_>);
     fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>);
-    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize);
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, owner: usize, start: usize, surface_start: usize);
 }
 
 impl PaintBuildLayersCoreExt for RuntimeCore {
@@ -328,6 +338,11 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         }
         let has_own_shader = n.vis.cold.rare_extra_get().is_some_and(|e| e.shader.is_some());
         if wants_cache && self.paint.spatial.has_open() {
+            #[cfg(debug_assertions)]
+            {
+                let id = self.tree.node(i).id;
+                self.paint.spatial.mark_active_spilled_for(id, "`El::cache`");
+            }
             self.spill_active_spatial();
         }
         let mut open_cache = if wants_cache && !self.paint.spatial.needs_retry {
@@ -496,7 +511,14 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                     let (sf, tf) = self.check_soft_fade_isolate_cold(
                         i, wr, wr_exact, w, h, sc, pmod.group, next, wclip, sp_fade, sp_origin,
                     );
-                    if sf || tf { self.spill_active_spatial(); }
+                    if sf || tf {
+                        #[cfg(debug_assertions)]
+                        {
+                            let id = self.tree.node(i).id;
+                            self.paint.spatial.mark_active_spilled_for(id, "a soft-edge fade layer");
+                        }
+                        self.spill_active_spatial();
+                    }
                 }
                 (false, false)
             } else {

@@ -316,6 +316,7 @@ impl RuntimeCore {
             opaque,
             title,
         );
+        self.check_scroll_spill_warnings_cold();
     }
 
     #[cold]

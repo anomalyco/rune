@@ -322,6 +322,8 @@ fn hot_original_only(f: &mut dyn FnMut()) {
         dev_tooling_enabled: || false,
         #[cfg(debug_assertions)]
         perf_warn_warm: super::perf_warn::warm,
+        #[cfg(debug_assertions)]
+        perf_warn_enabled: super::perf_warn::enabled,
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         record_first_view: super::perf_warn::launch::record_first_view,
         #[cfg(debug_assertions)]
@@ -330,6 +332,8 @@ fn hot_original_only(f: &mut dyn FnMut()) {
         overbuilt: super::perf_warn::overbuilt,
         #[cfg(debug_assertions)]
         virtual_remount_fallback: super::perf_warn::virtual_remount_fallback,
+        #[cfg(debug_assertions)]
+        scroll_spill: super::perf_warn::scroll_spill,
         #[cfg(debug_assertions)]
         virtual_list_feature_disabled: super::perf_warn::virtual_list_feature_disabled,
         #[cfg(debug_assertions)]
