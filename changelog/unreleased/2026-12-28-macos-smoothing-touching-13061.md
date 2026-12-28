@@ -1,0 +1,1 @@
+- macOS: detect distinct glyph contours that share an edge before font-smoothing dilation and unite them afterwards so touching icon and multi-part contours are counted once instead of doubled (#13061).

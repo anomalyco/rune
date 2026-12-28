@@ -15,6 +15,9 @@ use std::ops::Range;
 
 use super::{Cmd, Path, Point, SmoothingScratch, curve_area, flatten, lerp};
 
+#[path = "overlap_touch.rs"]
+mod touch;
+
 /// Threshold on `2 * signed_area` (device px^2) below which a contour is treated as zero-area.
 const AREA_EPS: f64 = 1e-9;
 /// Vertical tolerance (device px) for deduplicating slab boundaries.
@@ -40,6 +43,7 @@ struct Seg {
     y1: f64,
     /// `+1` when the original directed edge ran upward (`y` increasing), `-1` when downward.
     dir: i8,
+    contour: u32,
 }
 
 impl Seg {
@@ -182,6 +186,7 @@ struct WindingScan {
     pos: bool,
     neg: bool,
     multi: bool,
+    shared: f64,
 }
 
 impl WindingScan {
@@ -200,6 +205,7 @@ impl WindingScan {
         self.pos |= other.pos;
         self.neg |= other.neg;
         self.multi |= other.multi;
+        self.shared = self.shared.max(other.shared);
     }
 }
 
@@ -207,7 +213,8 @@ impl WindingScan {
 /// (`|w| > 1`) or mixed-winding contours in `scratch.path_a` with their non-zero-winding union.
 ///
 /// When `unite` is `false`, this only drops collapsed contours and returns `false` if the outline
-/// overlaps or has mixed winding (or exceeds a complexity cap), leaving contour directions intact
+/// overlaps, shares an edge across distinct contours, or has mixed winding (or exceeds a
+/// complexity cap), leaving contour directions intact
 /// for dilation. When `unite` is `true`, returns `true` when the resulting outline is safe for
 /// signed `cell_accumulation(true)` rasterization, or `false` if it could not be resolved within
 /// the complexity caps (callers should then rasterize with `cell_accumulation(false)`).
@@ -285,8 +292,15 @@ pub(super) fn resolve_into(scratch: &mut SmoothingScratch, unite: bool) -> bool 
     }
 
     if !scan.needs_union() {
+        let flat = if has_curve { &scratch.path_b } else { &scratch.path_a };
+        let touching = !unite && contours > 1 && (scan.shared >= touch::SHARED_MIN || touch::shares_level_edge(flat));
+        let before = scratch.path_a.len();
         if has_zero {
             drop_collapsed_contours(scratch);
+        }
+        if touching {
+            // A dropped zero-area contour may have been the one touching a neighbour.
+            return scratch.path_a.len() < before && resolve_into(scratch, false);
         }
         return true;
     }
@@ -309,35 +323,32 @@ pub(super) fn resolve_into(scratch: &mut SmoothingScratch, unite: bool) -> bool 
 
 fn extract_segs(flat: &[Cmd]) -> Vec<Seg> {
     let mut segs = Vec::with_capacity(flat.len());
-    let mut first = [0.0; 2];
-    let mut cur = [0.0; 2];
-    let mut open = false;
-    let push = |segs: &mut Vec<Seg>, a: Point, b: Point| {
+    let (mut first, mut cur, mut open, mut contour) = ([0.0; 2], [0.0; 2], false, 0u32);
+    let push = |segs: &mut Vec<Seg>, a: Point, b: Point, contour: u32| {
         if a[1] < b[1] {
-            segs.push(Seg { x0: a[0], y0: a[1], x1: b[0], y1: b[1], dir: 1 });
+            segs.push(Seg { x0: a[0], y0: a[1], x1: b[0], y1: b[1], dir: 1, contour });
         } else if b[1] < a[1] {
-            segs.push(Seg { x0: b[0], y0: b[1], x1: a[0], y1: a[1], dir: -1 });
+            segs.push(Seg { x0: b[0], y0: b[1], x1: a[0], y1: a[1], dir: -1, contour });
         }
     };
     for &c in flat {
         match c {
             Cmd::Move(p) => {
                 if open {
-                    push(&mut segs, cur, first);
+                    push(&mut segs, cur, first, contour);
                 }
-                first = p;
-                cur = p;
-                open = true;
+                contour = contour.saturating_add(1);
+                (first, cur, open) = (p, p, true);
             }
             Cmd::Line(p) => {
                 if open {
-                    push(&mut segs, cur, p);
+                    push(&mut segs, cur, p, contour);
                 }
                 cur = p;
             }
             Cmd::Close => {
                 if open {
-                    push(&mut segs, cur, first);
+                    push(&mut segs, cur, first, contour);
                     open = false;
                 }
                 cur = first;
@@ -346,7 +357,7 @@ fn extract_segs(flat: &[Cmd]) -> Vec<Seg> {
         }
     }
     if open {
-        push(&mut segs, cur, first);
+        push(&mut segs, cur, first, contour);
     }
     segs
 }
@@ -384,7 +395,7 @@ fn scan_slabs(
     stop_early: bool,
 ) -> Option<WindingScan> {
     let mut active: Vec<usize> = Vec::new();
-    let mut row: Vec<(f64, f64, f64, i8)> = Vec::new();
+    let mut row: Vec<(f64, f64, f64, i8, u32)> = Vec::new();
     let mut next_seg = 0usize;
     let mut scan = WindingScan::default();
     let mut pair_checks = 0usize;
@@ -405,9 +416,10 @@ fn scan_slabs(
         row.clear();
         for &i in &active {
             let s = segs[i];
-            row.push((s.x_at(ym), s.x_at(y0), s.x_at(y1), s.dir));
+            row.push((s.x_at(ym), s.x_at(y0), s.x_at(y1), s.dir, s.contour));
         }
         row.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        scan.shared += touch::row_shared_len(&row, y1 - y0);
 
         let mut w = 0i32;
         let mut idx = 0usize;

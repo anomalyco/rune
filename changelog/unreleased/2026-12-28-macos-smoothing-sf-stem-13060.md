@@ -1,0 +1,1 @@
+- macOS: stop snapping San Francisco (`.SFNS*`) capitals with the legacy macOS 15 `stemH` of 79 on macOS 26+/27+ during font smoothing, matching CoreText's `stemH` of 0 at small hinted sizes such as 15 px while keeping 79 on macOS 15 and earlier and 85 for Helvetica (#13060).
