@@ -389,26 +389,30 @@ pub(crate) const fn web_gpu_whole_damage_reason(gate: WebGpuDamageGate) -> Optio
     }
 }
 
-/// Commits a synchronous zero-dt web event frame and holds `clock` at `now()` when the commit
-/// starts motion from rest (`!was_animating && now_animating`).
+/// Commits a synchronous zero-dt web event frame without charging the prior frame gap to motion
+/// started by the event.
 ///
-/// Mirrors native `window::step_immediate_input_core`:
 /// - When neither the runtime nor a custom compositor was animating before the event commit and
-///   either becomes active after it, holds `clock` at `now()` so the next `rAF`'s
-///   `FrameClock::advance_core` does not charge the prior idle or press-hold gap (up to `MAX_GAP`)
-///   to newly started tracks.
+///   either becomes active after it, holds `clock` at `now()` (mirroring native
+///   `window::step_immediate_input_core`) so the next `rAF`'s `FrameClock::advance_core` does not
+///   charge the prior idle or press-hold gap (up to `MAX_GAP`) to newly started tracks.
 /// - When motion was already running (`was_animating`), leaves `clock` untouched so running
-///   animations keep real elapsed time on the next `rAF`.
+///   animations keep real elapsed time on the next `rAF`, and records any tracks the commit
+///   started or retargeted via `FrameClock::record_event_starts` so `advance_core` delays them
+///   past the gap before `now()` (capping their first presented step at `RESUME_STEP`).
 #[inline]
-pub(crate) fn commit_web_event_frame(
+pub(crate) fn commit_web_event_frame<T: ?Sized>(
     clock: &mut crate::frame::clock::FrameClock,
+    target: &mut T,
     was_animating: bool,
-    commit: impl FnOnce() -> bool,
+    commit: impl FnOnce(&mut T) -> (bool, &crate::runtime::RuntimeCore),
     now: impl FnOnce() -> crate::time::Instant,
 ) -> bool {
-    let now_animating = commit();
+    let (now_animating, rt) = commit(target);
     if !was_animating && now_animating {
         clock.hold(now());
+    } else if was_animating {
+        clock.record_event_starts(rt, now);
     }
     now_animating
 }

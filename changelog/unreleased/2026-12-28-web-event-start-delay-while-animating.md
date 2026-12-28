@@ -1,0 +1,1 @@
+- Web: delay tracks started or retargeted by a synchronous DOM, window, or drag-and-drop event commit while other motion is already running so the next `rAF` does not charge them the prior frame gap (capping their first presented step at `RESUME_STEP`) while already-running motion keeps real elapsed time (#13083).

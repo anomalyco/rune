@@ -43,6 +43,9 @@ use rune_motion::TrackId;
     #[doc(hidden)] pub phase: Phase,
     /// Recycle the allocation between frames. Only Stepped owns pending starts.
     #[doc(hidden)] pub spare: Vec<TrackId>,
+    /// Tracks started or retargeted by synchronous zero-dt event commits while other motion was
+    /// already running, paired with their commit time, waiting for the next `advance_core`.
+    event_starts: Vec<(TrackId, Instant)>,
 }
 
 #[derive(Debug)]
@@ -68,6 +71,7 @@ impl FrameClock {
         Self {
             phase: Phase::Idle { last: now },
             spare: Vec::new(),
+            event_starts: Vec::new(),
         }
     }
 
@@ -87,7 +91,9 @@ impl FrameClock {
                 if let Phase::Stepped { starts, .. } = &mut self.phase {
                     self.spare = std::mem::take(starts);
                 }
-                self.phase = Phase::Idle { last: last.max(at) };
+                let next = last.max(at);
+                self.event_starts.retain(|&(_, started_at)| started_at > next);
+                self.phase = Phase::Idle { last: next };
                 Effects::none()
             }
             Event::Advance { at, running } => {
@@ -145,7 +151,32 @@ impl FrameClock {
         (step, starts)
     }
 
+    /// Records tracks started or retargeted by a synchronous zero-dt event commit while other
+    /// motion was already running, so the next [`Self::advance_core`] delays them past the gap
+    /// before `at()` (and caps their first presented step at [`RESUME_STEP`]) while leaving
+    /// already-running motion on real elapsed time. Does not call `at` when no track started.
+    #[doc(hidden)] pub fn record_event_starts(
+        &mut self,
+        rt: &RuntimeCore,
+        at: impl FnOnce() -> Instant,
+    ) {
+        let started = rt.scene.store().started();
+        if started.is_empty() {
+            return;
+        }
+        let at = at();
+        self.event_starts.extend(started.iter().map(|&id| (id, at)));
+    }
+
+    /// Whether synchronous zero-dt event commits recorded tracks waiting for the next
+    /// [`Self::advance_core`] to delay them past the prior frame gap.
+    #[inline]
+    #[doc(hidden)] pub fn has_event_starts(&self) -> bool {
+        !self.event_starts.is_empty()
+    }
+
     #[doc(hidden)] pub fn frame_step(&mut self, at: Instant, running: bool) -> Step {
+        self.event_starts.clear();
         self.begin(at, running).0
     }
 
@@ -171,10 +202,15 @@ impl FrameClock {
         at: Instant,
         compositing: bool,
     ) -> (bool, f64) {
+        let mut pending = std::mem::take(&mut self.event_starts);
         let (step, starts) = self.begin(at, rt.animating || compositing);
+        if !pending.is_empty() {
+            apply_event_starts(&mut pending, starts, rt, step, at);
+        }
         rt.frame.set_frame_target(at);
         let animating = rt.frame_split(app, step.catch_up, step.dt);
         starts.extend_from_slice(rt.scene.store().started());
+        self.event_starts = pending;
         (animating, step.total())
     }
 
@@ -193,5 +229,62 @@ impl FrameClock {
                 .store_mut()
                 .delay(starts, late * f64::from(rt.time_scale));
         }
+    }
+}
+
+#[inline]
+fn event_start_delay(step: Step, at: Instant, started_at: Instant) -> f64 {
+    let since = at.saturating_duration_since(started_at).as_secs_f64();
+    (step.total() - since.min(step.dt)).max(0.0)
+}
+
+/// Delays tracks started by synchronous zero-dt event commits since the last frame so they
+/// advance by at most `min(at - started_at, step.dt)` during the upcoming `frame_split`, while
+/// keeping already-running tracks on `step.total()`. Appends the tracks to `starts` so a late
+/// presentation of their first frame also holds them in [`FrameClock::presented_core`].
+#[cold]
+#[inline(never)]
+fn apply_event_starts(
+    pending: &mut Vec<(TrackId, Instant)>,
+    starts: &mut Vec<TrackId>,
+    rt: &mut RuntimeCore,
+    step: Step,
+    at: Instant,
+) {
+    let scale = f64::from(rt.time_scale);
+    let first_at = pending[0].1;
+    if pending.iter().all(|&(_, t)| t == first_at) {
+        starts.extend(pending.drain(..).map(|(id, _)| id));
+        let delay = event_start_delay(step, at, first_at);
+        if delay > 0.0 {
+            rt.scene.store_mut().delay(starts, delay * scale);
+        }
+    } else {
+        // Multiple event timestamps before one frame: walk newest-first so a track retargeted by
+        // a later event is delayed once using its latest commit time.
+        let store = rt.scene.store_mut();
+        let mut seen = (pending.len() > 32).then(|| {
+            let mut set = rune_core::fx::FxHashSet::default();
+            set.reserve(pending.len());
+            set
+        });
+        for (id, started_at) in pending.drain(..).rev() {
+            let is_new = match &mut seen {
+                Some(set) => set.insert(id),
+                None => !starts.contains(&id),
+            };
+            if !is_new {
+                continue;
+            }
+            let delay = event_start_delay(step, at, started_at);
+            if delay > 0.0 {
+                let mut one = [id];
+                store.delay(&mut one, delay * scale);
+            }
+            starts.push(id);
+        }
+    }
+    if pending.capacity() > 64 {
+        pending.shrink_to(64);
     }
 }
