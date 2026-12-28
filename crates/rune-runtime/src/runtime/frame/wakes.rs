@@ -11,6 +11,9 @@ enum BlurPointer {
     /// Wayland `wl_data_device.start_drag` keyboard blur: keep an active in-app payload drag owned
     /// by this window (and its hover/preview) alive while the compositor DnD grab owns its end.
     KeepAppDrag,
+    /// Same-app macOS key-window transfer: keep hover, hover-delay timers, and any started pointer
+    /// press or capture alive while the app stays active (releasing pointer lock only).
+    KeepPointer,
 }
 
 impl RuntimeCore {
@@ -152,11 +155,30 @@ impl RuntimeCore {
         self.window_focus_inner(app, focused, BlurPointer::KeepAppDrag)
     }
 
+    /// Like [`Self::window_focus`], preserving hover, hover-delay timers, and any started pointer
+    /// press or capture across blur while still releasing pointer lock (used on macOS when another
+    /// window of the same active app becomes key).
+    #[doc(hidden)] pub fn window_focus_keep_pointer(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
+        self.window_focus_inner(app, focused, BlurPointer::KeepPointer)
+    }
+
+    /// Completes pointer and hover cancellation for an already-blurred window whose blur initially
+    /// kept pointer state via [`Self::window_focus_keep_pointer`] (for example when macOS later
+    /// deactivates the application or the window hides/minimizes).
+    #[doc(hidden)] pub fn finish_blur_pointer(&mut self) {
+        self.cancel_pointer();
+        self.end_hover_delays();
+        self.pointer.hover_paused = true;
+    }
+
     fn blur_pointer(&mut self, policy: BlurPointer) {
         match policy {
             BlurPointer::Cancel => self.cancel_pointer(),
             BlurPointer::KeepHover => self.cancel_pointer_keep_hover(),
             BlurPointer::KeepAppDrag => self.cancel_pointer_keep_app_drag(),
+            BlurPointer::KeepPointer => {
+                let _ = self.release_pointer_lock();
+            }
         }
     }
 
@@ -227,7 +249,7 @@ impl RuntimeCore {
                 self.keys_lost(app);
                 let keep_hover = match blur_policy {
                     BlurPointer::Cancel => false,
-                    BlurPointer::KeepHover => true,
+                    BlurPointer::KeepHover | BlurPointer::KeepPointer => true,
                     BlurPointer::KeepAppDrag => self.owns_active_app_drag(),
                 };
                 if !keep_hover {

@@ -22,6 +22,7 @@ use rune_objc::{
 
 use crate::{KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport};
 
+#[doc(hidden)] pub mod app_active;
 #[doc(hidden)] pub mod appearance;
 #[doc(hidden)] pub mod aspect_ratio;
 #[doc(hidden)] pub mod attention;

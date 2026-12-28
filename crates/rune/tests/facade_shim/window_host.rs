@@ -346,6 +346,8 @@ pub mod events {
         mod ime_tests;
         #[path = "host/events/window/pointer_tests.rs"]
         mod pointer_tests;
+        #[path = "host/events/window/same_app_blur_tests.rs"]
+        mod same_app_blur_tests;
     }
 }
 #[doc(hidden)]

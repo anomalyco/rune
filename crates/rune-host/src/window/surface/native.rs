@@ -48,6 +48,8 @@ use std::sync::Arc;
     #[doc(hidden)] pub help: crate::platform::macos::help::NativeHelp,
     /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
     #[doc(hidden)] pub cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,
+    /// Preserves hover and any started press across same-app key-window blur until deactivation.
+    #[doc(hidden)] pub same_app_blur: crate::platform::macos::app_active::SameAppBlur,
     /// Redraws on full screen changes.
     #[doc(hidden)] pub full_screen: crate::window::chrome::mac::FullScreenWatch,
     /// Coalesced observer for screen-parameter and window-screen EDR headroom shifts.
