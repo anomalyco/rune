@@ -527,3 +527,150 @@ fn pure_static_relayout_falls_back_cleanly_on_non_static_features() {
         assert_relayout_parity(&fast, &general, label);
     }
 }
+
+/// Regression test for #12995: when an ancestor moves in one commit (recording it in
+/// `PaintState::origin_moved`) and an implicit-static descendant is mounted into `Scene` before
+/// the next paint (at its already-moved position, so `Scene` does not report it as moved),
+/// unchanged children below it — and the newly mounted node itself — must still repaint at their
+/// new position rather than copying stale `PaintKeep` records.
+#[test]
+fn unchanged_children_repaint_when_ancestor_mounts_between_move_and_paint() {
+    use crate::Tx;
+    use crate::runtime::paint::PaintSlotExt as _;
+
+    #[derive(Clone, Copy)]
+    enum MountKind {
+        /// Animated commit changes `dock`'s fill (without changing children's `Inh`), mounting
+        /// `dock` via `ensure_scene_mounted_in_apply` while leaving `btn_a`/`btn_b` implicit.
+        AnimatedFillCommit,
+        /// Direct materialization of `dock` with no visual change of its own.
+        DirectDockMount,
+        /// Materializes the entire tree so `implicit_static_count()` drops to zero before paint.
+        MountAllImplicit,
+    }
+
+    #[derive(Default)]
+    struct State {
+        shifted: bool,
+        tinted: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spacer_h = if s.shifted { 40.0 } else { 60.0 };
+        let dock_fill = if s.tinted { Color::BLACK } else { Color::WHITE };
+        col().key("root").w_full().h_full().children([
+            el().key("spacer").w_full().h(spacer_h),
+            col().key("wrapper").w_full().h(100.0).child(
+                col().key("dock").w_full().h(60.0).fill(dock_fill).children([
+                    el().key("btn_a").size(40.0, 20.0).fill(Color::WHITE),
+                    el().key("btn_b").size(40.0, 20.0).fill(Color::BLACK),
+                ]),
+            ),
+        ])
+    }
+
+    fn id_of(rt: &Runtime<State>, key: &str) -> (usize, rune_motion::NodeId) {
+        let n = rt
+            .core()
+            .tree
+            .iter_nodes()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"));
+        let id = n.id;
+        let slot = rt.core().tree.slot_of_id(id).expect("slot");
+        (slot, id)
+    }
+
+    for (kind, label) in [
+        (MountKind::AnimatedFillCommit, "animated_fill_commit"),
+        (MountKind::DirectDockMount, "direct_dock_mount"),
+        (MountKind::MountAllImplicit, "mount_all_implicit"),
+    ] {
+        let mk = || {
+            let mut rt = Runtime::new(State::default(), view, (400.0, 300.0), Env::new(true, 2.0));
+            rt.set_paint_keep_strict(true);
+            rt.frame(0.0);
+            rt
+        };
+        let (mut kept, mut fresh) = (mk(), mk());
+
+        let (wrapper_slot, wrapper_id) = id_of(&kept, "wrapper");
+        let (dock_slot, dock_id) = id_of(&kept, "dock");
+        let (btn_a_slot, _) = id_of(&kept, "btn_a");
+        let (btn_b_slot, _) = id_of(&kept, "btn_b");
+        for (slot, name) in [
+            (wrapper_slot, "wrapper"),
+            (dock_slot, "dock"),
+            (btn_a_slot, "btn_a"),
+            (btn_b_slot, "btn_b"),
+        ] {
+            assert!(kept.core().tree.is_implicit_static(slot), "{label}: {name} starts implicit");
+        }
+        let paints_before = kept.paint_count();
+
+        // Commit 1 (instant, no paint): move `wrapper` up by 20 pt (y: 60 -> 40).
+        // `dock`, `btn_a`, and `btn_b` keep their local origins.
+        let mut instant_tx = Tx::default();
+        instant_tx.instant();
+        for rt in [&mut kept, &mut fresh] {
+            rt.state.shifted = true;
+            rt.commit(&instant_tx);
+        }
+        assert_eq!(kept.paint_count(), paints_before, "{label}: commit 1 must not paint");
+        assert!(
+            kept.core().paint.origin_moved.contains(&wrapper_id),
+            "{label}: wrapper must be recorded in origin_moved",
+        );
+        assert!(
+            !kept.core().paint.origin_moved.contains(&dock_id),
+            "{label}: dock's local origin did not change",
+        );
+
+        // Step 2 (still before paint): mount `dock` into `Scene` at its already-moved position.
+        match kind {
+            MountKind::AnimatedFillCommit => {
+                for rt in [&mut kept, &mut fresh] {
+                    rt.state.tinted = true;
+                    rt.commit(&Tx::default());
+                }
+            }
+            MountKind::DirectDockMount => {
+                for rt in [&mut kept, &mut fresh] {
+                    let (_, did) = id_of(rt, "dock");
+                    rt.core_mut().ensure_scene_mounted_id(did);
+                }
+            }
+            MountKind::MountAllImplicit => {
+                for rt in [&mut kept, &mut fresh] {
+                    rt.core_mut().ensure_all_implicit_mounted();
+                }
+                assert_eq!(kept.core().tree.implicit_static_count(), 0, "{label}: all mounted");
+            }
+        }
+        assert!(!kept.core().tree.is_implicit_static(dock_slot), "{label}: dock must be mounted");
+        assert_eq!(kept.paint_count(), paints_before, "{label}: step 2 must not paint");
+
+        // Next paint: `kept` uses `PaintKeep` (strict debug verification enabled); `fresh` forces
+        // a full repaint with `off_once = true`.
+        kept.core_mut().paint.repaint_pending = true;
+        fresh.core_mut().paint.repaint_pending = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
+        kept.frame(1.0 / 60.0);
+        fresh.frame(1.0 / 60.0);
+
+        assert!(kept.paint_count() > paints_before, "{label}: frame must paint");
+        assert_eq!(kept.core().paint.keep_check_mismatches(), 0, "{label}: keep mismatch");
+        assert_instances_bit_eq(kept.instances(), fresh.instances(), label);
+
+        // Sanity-check that the two 40x20 pt buttons (80x40 px at scale 2) are at y = 80 and 120 px,
+        // not their old y = 120 and 160 px.
+        let mut btn_ys: Vec<f32> = kept
+            .instances()
+            .iter()
+            .filter(|inst| inst.rect[2] == 80.0 && inst.rect[3] == 40.0)
+            .map(|inst| inst.rect[1])
+            .collect();
+        btn_ys.sort_by(f32::total_cmp);
+        assert_eq!(btn_ys, vec![80.0, 120.0], "{label}: buttons must paint at new y");
+    }
+}
