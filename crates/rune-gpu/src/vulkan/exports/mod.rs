@@ -300,6 +300,12 @@ impl Adapter {
         &self,
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
+        let unsupported = desc.required_features - self.0.features();
+        if !unsupported.is_empty() {
+            return ready(Err(RequestDeviceError::from_message(format!(
+                "Vulkan device does not support required features: {unsupported:?}",
+            ))));
+        }
         match self.0.open(desc) {
             Ok((dev, queue)) => ready(Ok((Device(dev, Arc::default()), Queue(queue)))),
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),

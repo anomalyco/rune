@@ -277,7 +277,7 @@ pub fn free_features(adapter: &crate::Adapter) -> crate::Features {
     // Dmabuf frames from other processes (`native_surface::linux`): extensions the device enables
     // whenever the driver has them; the feature only lets wgpu import with them.
     #[cfg(target_os = "linux")]
-    return crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    return adapter.features() & crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
     #[cfg(not(target_os = "linux"))]
     crate::Features::empty()
 }
