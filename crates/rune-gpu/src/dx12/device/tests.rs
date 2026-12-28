@@ -935,3 +935,58 @@ fn parallel_dxil_pso_gate_blocks_software_and_pre_31_intel() {
         assert!(supports_parallel_dxil_pso(false, vendor, None));
     }
 }
+
+#[test]
+fn norm16_format_support_predicate_requires_all_six_formats_and_sampling_flags() {
+    use super::adapter::{NORM16_FORMATS, supports_16bit_norm_with};
+    use crate::win_com::d3d12::{
+        D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT1_SHADER_LOAD,
+        D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE, D3D12_FORMAT_SUPPORT1_TEXTURE2D,
+    };
+
+    let full = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    assert!(supports_16bit_norm_with(|_| full));
+
+    for missing in NORM16_FORMATS {
+        assert!(
+            !supports_16bit_norm_with(|f| if f == missing { D3D12_FORMAT_SUPPORT1_NONE } else { full }),
+            "missing support on {missing:?} must disable TEXTURE_FORMAT_16BIT_NORM"
+        );
+        for partial in [
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD,
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE,
+            D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE,
+        ] {
+            assert!(
+                !supports_16bit_norm_with(|f| if f == missing { partial } else { full }),
+                "incomplete flags {partial:?} on {missing:?} must disable TEXTURE_FORMAT_16BIT_NORM"
+            );
+        }
+    }
+}
+
+#[test]
+fn warp_adapter_and_device_report_16bit_norm_feature() {
+    use super::Dx12Instance;
+    use crate::types::{
+        DeviceDescriptor, Features, InstanceFlags, TextureFormat, TextureFormatFeatureFlags,
+        TextureUsages,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let warp = instance.request_warp_adapter().expect("select WARP adapter");
+    assert_eq!(warp.supports_16bit_norm.get().copied(), Some(true));
+    assert!(warp.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+    for fmt in [TextureFormat::R16Unorm, TextureFormat::Rg16Unorm] {
+        let caps = warp.get_texture_format_features(fmt);
+        assert!(caps.allowed_usages.contains(TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST));
+        assert!(caps.flags.contains(TextureFormatFeatureFlags::FILTERABLE));
+    }
+
+    let (device, _queue) = warp
+        .request_device(&DeviceDescriptor::default())
+        .expect("create WARP D3D12 device");
+    assert!(device.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+}

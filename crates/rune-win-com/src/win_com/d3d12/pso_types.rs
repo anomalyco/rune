@@ -231,6 +231,16 @@ pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+    pub Format: DXGI_FORMAT,
+    pub Support1: D3D12_FORMAT_SUPPORT1,
+    pub Support2: D3D12_FORMAT_SUPPORT2,
+}
+
+const _: () = assert!(core::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() == 12);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct D3D12_FEATURE_DATA_SHADER_CACHE {
     pub SupportFlags: D3D12_SHADER_CACHE_SUPPORT_FLAGS,
 }

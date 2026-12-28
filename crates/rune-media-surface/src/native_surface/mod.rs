@@ -395,6 +395,27 @@ impl NativeSurface {
         )
     }
 
+    /// Like [`Self::push_bytes_with_recycler`], also attaching an explicit HDR content peak
+    /// luminance in `cd/m²` (nits) for BT.2390 tone mapping of `Transfer::Pq` and `Transfer::Hlg`
+    /// frames.
+    pub fn push_bytes_with_recycler_and_peak_nits(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        recycler: Arc<dyn PlaneRecycler>,
+        peak_nits: f32,
+    ) -> Result<(), String> {
+        self.push_bytes_inner(
+            frame,
+            None,
+            None,
+            frame_id,
+            Orient::UP,
+            Some(hdr::sanitize_peak_nits(peak_nits)),
+            Some(recycler),
+        )
+    }
+
     /// Like [`Self::push_bytes`], turning or flipping the frame with `orient` while sampling.
     /// Placement uses `orient.upright([frame.width, frame.height])`; see [`Orient`].
     pub fn push_bytes_oriented(

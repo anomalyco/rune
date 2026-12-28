@@ -76,6 +76,55 @@ pub(super) fn supports_parallel_dxil_pso(
     !is_software && supports_d3d12_pipeline_library_driver(vendor_id, driver_version)
 }
 
+/// All six 16-bit normalized formats gated by [`types::Features::TEXTURE_FORMAT_16BIT_NORM`].
+pub(super) const NORM16_FORMATS: [DXGI_FORMAT; 6] = [
+    DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16_SNORM,
+    DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16G16_SNORM,
+    DXGI_FORMAT_R16G16B16A16_UNORM,
+    DXGI_FORMAT_R16G16B16A16_SNORM,
+];
+
+/// Returns `true` when every 16-bit normalized format supports 2D texture creation, shader load,
+/// and linear-filtered sampling (`D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE`).
+#[must_use]
+pub(super) fn supports_16bit_norm_with(
+    mut support1: impl FnMut(DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1,
+) -> bool {
+    let required = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    NORM16_FORMATS
+        .iter()
+        .all(|&format| support1(format).contains(required))
+}
+
+/// Queries `ID3D12Device::CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT)` for all six 16-bit
+/// normalized formats required by [`types::Features::TEXTURE_FORMAT_16BIT_NORM`].
+fn query_supports_16bit_norm(device: &ID3D12Device) -> bool {
+    supports_16bit_norm_with(|format| {
+        let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: format,
+            ..Default::default()
+        };
+        // SAFETY: `data` matches `D3D12_FEATURE_FORMAT_SUPPORT` in type and size.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                ptr::from_mut(&mut data).cast(),
+                size_of_val(&data) as u32,
+            )
+        }
+        .is_ok();
+        if ok {
+            data.Support1
+        } else {
+            D3D12_FORMAT_SUPPORT1_NONE
+        }
+    })
+}
+
 /// Takes a cached precreated value out of `slot` at most once (recovering from mutex poison).
 #[inline]
 pub(super) fn take_precreated<T>(slot: &Mutex<Option<T>>) -> Option<T> {
@@ -344,6 +393,10 @@ impl Dx12Instance {
         if let Some([a, b, c, d]) = query_driver_version(&raw) {
             info.driver_info = format!("{a}.{b}.{c}.{d}");
         }
+        let supports_16bit_norm = Arc::new(precreated.as_ref().map_or_else(
+            OnceLock::new,
+            |(dev, _)| OnceLock::from(query_supports_16bit_norm(dev)),
+        ));
         Dx12Adapter {
             raw,
             desc,
@@ -352,6 +405,7 @@ impl Dx12Instance {
             lib: Arc::clone(&self.lib),
             shader_compiler: self.shader_compiler.clone(),
             precreated: Arc::new(Mutex::new(precreated)),
+            supports_16bit_norm,
         }
     }
 }
@@ -367,6 +421,7 @@ pub struct Dx12Adapter {
     pub(crate) lib: Arc<D3d12Lib>,
     pub(crate) shader_compiler: types::Dx12Compiler,
     pub(crate) precreated: Arc<Mutex<Option<PrecreatedDevice>>>,
+    pub(crate) supports_16bit_norm: Arc<OnceLock<bool>>,
 }
 
 impl Dx12Adapter {
@@ -394,6 +449,7 @@ impl Dx12Adapter {
             return Ok(());
         }
         let dev = create_tier2_device(&self.lib, &self.raw, &self.info.name)?;
+        self.supports_16bit_norm.set(query_supports_16bit_norm(&dev.0)).ok();
         let mut slot = self.precreated.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(dev);
@@ -413,6 +469,12 @@ impl Dx12Adapter {
             | types::Features::TIMESTAMP_QUERY
             | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | types::Features::IMMEDIATES;
+        // D3D12 Feature Level 11_0+ guarantees all six 16-bit normalized formats; zero-device
+        // enumerated adapters assume support without waking sleeping dGPUs, while qualified
+        // adapters reflect the cached `D3D12_FEATURE_FORMAT_SUPPORT` probe.
+        if self.supports_16bit_norm.get().copied().unwrap_or(true) {
+            features |= types::Features::TEXTURE_FORMAT_16BIT_NORM;
+        }
         if !self.is_software
             && supports_d3d12_pipeline_library_driver(
                 self.desc.VendorId,
@@ -533,12 +595,20 @@ impl Dx12Adapter {
             && shader_cache.SupportFlags.contains(D3D12_SHADER_CACHE_SUPPORT_LIBRARY)
             && raw.cast::<ID3D12Device1>().is_ok();
 
+        let supports_16bit_norm = *self
+            .supports_16bit_norm
+            .get_or_init(|| query_supports_16bit_norm(&raw));
         let mut features = types::Features::DUAL_SOURCE_BLENDING
             | types::Features::TEXTURE_COMPRESSION_BC
             | types::Features::TIMESTAMP_QUERY
             | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | types::Features::IMMEDIATES
             | desc.required_features;
+        if supports_16bit_norm {
+            features |= types::Features::TEXTURE_FORMAT_16BIT_NORM;
+        } else {
+            features -= types::Features::TEXTURE_FORMAT_16BIT_NORM;
+        }
         if supports_pipeline_library {
             features |= types::Features::PIPELINE_CACHE;
         } else {
