@@ -368,7 +368,11 @@ fn publish_now_playing(state: &AppleState) {
         put_obj(&dict, elapsed.as_objc_ptr(), MPNowPlayingInfoPropertyElapsedPlaybackTime);
         let rate = NSNumber::new_f64(state.playback.effective_rate());
         put_obj(&dict, rate.as_objc_ptr(), MPNowPlayingInfoPropertyPlaybackRate);
-        let default_rate = NSNumber::new_f64(f64::from(state.playback.rate));
+        let default_rate = NSNumber::new_f64(if state.playback.rate > 0.0 {
+            f64::from(state.playback.rate)
+        } else {
+            1.0
+        });
         put_obj(&dict, default_rate.as_objc_ptr(), MPNowPlayingInfoPropertyDefaultPlaybackRate);
 
         let (): () = msg_send![center.as_ptr(), setNowPlayingInfo: dict.as_objc_ptr()];
@@ -392,9 +396,11 @@ fn publish_macos_playback_state(state: MediaPlaybackState) {
     let Some(center) = default_info_center() else {
         return;
     };
+    // Report `Buffering` as `Playing` (paired with `MPNowPlayingInfoPropertyPlaybackRate = 0.0`)
+    // so macOS Now Playing keeps the pause button active and routes media keys to pause.
     let raw = match state {
-        MediaPlaybackState::Playing => PLAYBACK_STATE_PLAYING,
-        MediaPlaybackState::Paused | MediaPlaybackState::Buffering => PLAYBACK_STATE_PAUSED,
+        MediaPlaybackState::Playing | MediaPlaybackState::Buffering => PLAYBACK_STATE_PLAYING,
+        MediaPlaybackState::Paused => PLAYBACK_STATE_PAUSED,
         MediaPlaybackState::Stopped => PLAYBACK_STATE_STOPPED,
     };
     // SAFETY: `MPNowPlayingInfoCenter.playbackState` is a public macOS 10.12.2+ `NSUInteger` property.

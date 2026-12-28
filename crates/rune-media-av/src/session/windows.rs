@@ -376,9 +376,11 @@ impl SmtcState {
 
     fn apply_playback(&mut self, playback: MediaPlayback) {
         self.playback = playback;
+        // Report `Buffering` as `Playing` (paired with `PlaybackRate = 0.0`) so SMTC keeps the
+        // pause button active and routes play/pause keys to pause while holding the timeline still.
         let status = match playback.state {
-            MediaPlaybackState::Playing => PLAYBACK_STATUS_PLAYING,
-            MediaPlaybackState::Paused | MediaPlaybackState::Buffering => PLAYBACK_STATUS_PAUSED,
+            MediaPlaybackState::Playing | MediaPlaybackState::Buffering => PLAYBACK_STATUS_PLAYING,
+            MediaPlaybackState::Paused => PLAYBACK_STATUS_PAUSED,
             MediaPlaybackState::Stopped => PLAYBACK_STATUS_STOPPED,
         };
         let enabled = playback.state != MediaPlaybackState::Stopped;

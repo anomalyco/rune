@@ -232,8 +232,9 @@ pub enum MediaPlaybackState {
     Playing,
     /// Paused at a known position.
     Paused,
-    /// Waiting for media data to buffer. Reported with an effective speed of `0.0` so system
-    /// lock-screen clocks do not drift ahead during a stall.
+    /// Waiting for media data to buffer while playback is active. Reported to the OS as playing
+    /// with an effective speed of `0.0` so pause controls and media keys pause playback while
+    /// system lock-screen clocks stay still during a stall.
     Buffering,
 }
 
@@ -266,6 +267,9 @@ impl MediaPlayback {
     }
 
     /// Active playback starting from `position` seconds at `rate`.
+    ///
+    /// A rate of `0.0` keeps playback active while holding the OS progress clock still; negative
+    /// and non-finite rates default to `1.0`.
     pub fn playing(position: f64, rate: f32) -> Self {
         Self {
             state: MediaPlaybackState::Playing,
@@ -531,7 +535,9 @@ pub(super) fn sanitize_positive(value: f64) -> Option<f64> {
 }
 
 fn sanitize_rate(rate: f32) -> f32 {
-    if rate.is_finite() && rate > 0.0 {
+    if rate == 0.0 {
+        0.0
+    } else if rate.is_finite() && rate > 0.0 {
         rate.clamp(0.01, 64.0)
     } else {
         1.0

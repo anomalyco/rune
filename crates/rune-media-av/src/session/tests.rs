@@ -69,6 +69,67 @@ fn buffering_and_paused_report_zero_effective_rate() {
 }
 
 #[test]
+fn playing_with_zero_rate_holds_clock_and_preserves_sanitization_defaults() {
+    let stalled = MediaPlayback::playing(5.0, 0.0);
+    assert_eq!(stalled.state, MediaPlaybackState::Playing);
+    assert_eq!(stalled.position, 5.0);
+    assert_eq!(stalled.rate, 0.0);
+    assert_eq!(stalled.effective_rate(), 0.0);
+
+    let neg_zero = MediaPlayback::playing(5.0, -0.0);
+    assert_eq!(neg_zero.rate, 0.0);
+    assert!(!neg_zero.rate.is_sign_negative());
+    assert_eq!(neg_zero.effective_rate(), 0.0);
+
+    let (session, _, recorded) = mock_session();
+    session.set_playback(stalled);
+    assert_eq!(session.playback(), stalled);
+    let rec = lock(&recorded);
+    assert_eq!(rec.playback.last(), Some(&stalled));
+    assert_eq!(rec.playback.last().map(MediaPlayback::effective_rate), Some(0.0));
+
+    // Existing sanitization defaults for invalid and extreme positive rates must not move.
+    assert_eq!(MediaPlayback::playing(0.0, -1.0).rate, 1.0);
+    assert_eq!(MediaPlayback::playing(0.0, f32::NAN).rate, 1.0);
+    assert_eq!(MediaPlayback::playing(0.0, f32::INFINITY).rate, 1.0);
+    assert_eq!(MediaPlayback::playing(0.0, 0.001).rate, 0.01);
+    assert_eq!(MediaPlayback::playing(0.0, 100.0).rate, 64.0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_buffering_reports_playing_and_pauses_on_play_pause() {
+    assert_eq!(linux::playback_status_for(MediaPlaybackState::Playing), "Playing");
+    assert_eq!(linux::playback_status_for(MediaPlaybackState::Buffering), "Playing");
+    assert_eq!(linux::playback_status_for(MediaPlaybackState::Paused), "Paused");
+    assert_eq!(linux::playback_status_for(MediaPlaybackState::Stopped), "Stopped");
+
+    let play_pause = ActionSet::from_slice(&[MediaAction::Play, MediaAction::Pause]);
+    assert_eq!(linux::resolve_play_pause(play_pause, MediaPlaybackState::Playing), MediaCommand::Pause);
+    assert_eq!(
+        linux::resolve_play_pause(play_pause, MediaPlaybackState::Buffering),
+        MediaCommand::Pause
+    );
+    assert_eq!(linux::resolve_play_pause(play_pause, MediaPlaybackState::Paused), MediaCommand::Play);
+    assert_eq!(linux::resolve_play_pause(play_pause, MediaPlaybackState::Stopped), MediaCommand::Play);
+
+    let with_toggle =
+        ActionSet::from_slice(&[MediaAction::Play, MediaAction::Pause, MediaAction::TogglePlayPause]);
+    assert_eq!(
+        linux::resolve_play_pause(with_toggle, MediaPlaybackState::Buffering),
+        MediaCommand::TogglePlayPause
+    );
+    assert_eq!(
+        linux::resolve_play_pause(with_toggle, MediaPlaybackState::Playing),
+        MediaCommand::TogglePlayPause
+    );
+    assert_eq!(
+        linux::resolve_play_pause(with_toggle, MediaPlaybackState::Paused),
+        MediaCommand::TogglePlayPause
+    );
+}
+
+#[test]
 fn explicit_actions_exclude_skip_intervals_and_filter_commands() {
     let (session, sink, recorded) = mock_session();
     session.set_actions(&[

@@ -98,13 +98,14 @@ class RuneMediaSession private constructor(
     fun updatePlayback(stateCode: Int, positionMs: Long, speed: Float, actionsMask: Int) {
         synchronized(lock) {
             if (closed.get()) return
+            // Report buffering as STATE_PLAYING at speed 0 so Android keeps the pause button and
+            // routes play/pause media keys to onPause() while holding the progress bar still.
             val pbState = when (stateCode) {
-                STATE_PLAYING -> PlaybackState.STATE_PLAYING
+                STATE_PLAYING, STATE_BUFFERING -> PlaybackState.STATE_PLAYING
                 STATE_PAUSED -> PlaybackState.STATE_PAUSED
-                STATE_BUFFERING -> PlaybackState.STATE_BUFFERING
                 else -> PlaybackState.STATE_STOPPED
             }
-            val effectiveSpeed = if (pbState == PlaybackState.STATE_PLAYING && speed.isFinite() && speed > 0f) {
+            val effectiveSpeed = if (stateCode == STATE_PLAYING && speed.isFinite() && speed > 0f) {
                 speed
             } else {
                 0f

@@ -54,11 +54,7 @@ impl Model {
     }
 
     fn playback_status(&self) -> &'static str {
-        match self.playback.state {
-            MediaPlaybackState::Playing => "Playing",
-            MediaPlaybackState::Paused | MediaPlaybackState::Buffering => "Paused",
-            MediaPlaybackState::Stopped => "Stopped",
-        }
+        playback_status_for(self.playback.state)
     }
 
     fn track_path(&self) -> ObjectPath {
@@ -117,6 +113,26 @@ impl Model {
         self.actions.contains(MediaAction::SeekTo)
             || self.actions.contains(MediaAction::SkipForward)
             || self.actions.contains(MediaAction::SkipBackward)
+    }
+}
+
+pub(super) fn playback_status_for(state: MediaPlaybackState) -> &'static str {
+    // Report `Buffering` as `"Playing"` (paired with `Rate = 0.0`) so MPRIS2 panels keep the
+    // pause button active and route play/pause controls to pause while holding the clock still.
+    match state {
+        MediaPlaybackState::Playing | MediaPlaybackState::Buffering => "Playing",
+        MediaPlaybackState::Paused => "Paused",
+        MediaPlaybackState::Stopped => "Stopped",
+    }
+}
+
+pub(super) fn resolve_play_pause(actions: ActionSet, state: MediaPlaybackState) -> MediaCommand {
+    if actions.contains(MediaAction::TogglePlayPause) {
+        MediaCommand::TogglePlayPause
+    } else if matches!(state, MediaPlaybackState::Playing | MediaPlaybackState::Buffering) {
+        MediaCommand::Pause
+    } else {
+        MediaCommand::Play
     }
 }
 
@@ -222,13 +238,8 @@ impl Interface for PlayerInterface {
             }
             "PlayPause" => {
                 let actions = self.sink.actions();
-                if actions.contains(MediaAction::TogglePlayPause) {
-                    self.sink.push(MediaCommand::TogglePlayPause);
-                } else if lock(&self.model).playback.state == MediaPlaybackState::Playing {
-                    self.sink.push(MediaCommand::Pause);
-                } else {
-                    self.sink.push(MediaCommand::Play);
-                }
+                let state = lock(&self.model).playback.state;
+                self.sink.push(resolve_play_pause(actions, state));
             }
             "Seek" => {
                 let offset_us = args

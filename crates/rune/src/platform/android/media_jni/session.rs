@@ -28,7 +28,6 @@ const MAX_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
 const STATE_STOPPED: jint = 0;
 const STATE_PLAYING: jint = 1;
 const STATE_PAUSED: jint = 2;
-const STATE_BUFFERING: jint = 3;
 
 const CMD_PLAY: jint = 0;
 const CMD_PAUSE: jint = 1;
@@ -295,10 +294,12 @@ impl AndroidMediaSessionHandle for JniSessionHandle {
 
     fn update_playback(&self, playback: MediaPlayback, actions_mask: u16) {
         let Some(cache) = SESSION_CLASS.get() else { return };
+        // Report `Buffering` as `STATE_PLAYING` with speed `0.0` (from `effective_rate()`) so
+        // Android keeps the pause button and routes play/pause media keys to `onPause()` instead
+        // of showing a spinner and treating the key as play.
         let state_code = match playback.state {
-            MediaPlaybackState::Playing => STATE_PLAYING,
+            MediaPlaybackState::Playing | MediaPlaybackState::Buffering => STATE_PLAYING,
             MediaPlaybackState::Paused => STATE_PAUSED,
-            MediaPlaybackState::Buffering => STATE_BUFFERING,
             MediaPlaybackState::Stopped | _ => STATE_STOPPED,
         };
         let pos_ms = secs_to_ms(playback.position);

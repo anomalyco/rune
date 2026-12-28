@@ -18,6 +18,8 @@ use wasm_bindgen::{JsCast, JsValue};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+const STALLED_POSITION_RATE: f64 = 1e-6;
+
 const WEB_ACTIONS: [&str; 8] = [
     "play",
     "pause",
@@ -160,12 +162,12 @@ impl SessionBackend for WebBackend {
                 return;
             };
             state.playback = playback;
-            // W3C Media Session rejects `playbackRate == 0` in `setPositionState`, so report
-            // `Buffering` as `"paused"` to freeze the browser's extrapolated position clock.
+            // Report `Buffering` as `"playing"` so browser and OS media panels keep the pause
+            // button active and route play/pause media keys to `"pause"`.
             let label = match playback.state {
                 MediaPlaybackState::Stopped => "none",
-                MediaPlaybackState::Playing => "playing",
-                MediaPlaybackState::Paused | MediaPlaybackState::Buffering => "paused",
+                MediaPlaybackState::Playing | MediaPlaybackState::Buffering => "playing",
+                MediaPlaybackState::Paused => "paused",
             };
             let _ok = js_sys::Reflect::set(
                 &ms,
@@ -329,10 +331,17 @@ fn apply_position_state(ms: &JsValue, duration: Option<f64>, playback: MediaPlay
         return;
     };
     let pos = playback.position.clamp(0.0, duration);
-    let rate = if playback.state == MediaPlaybackState::Playing {
-        f64::from(playback.rate)
-    } else {
+    // W3C Media Session rejects `playbackRate == 0` in `setPositionState` with `TypeError`.
+    // While paused the browser holds the clock regardless of rate; while playing with a zero
+    // effective rate (buffering or explicit `0.0`), pass a tiny positive rate so the anchor
+    // updates without throwing and the progress clock stays effectively still.
+    let eff = playback.effective_rate();
+    let rate = if playback.state == MediaPlaybackState::Paused {
         1.0
+    } else if eff > 0.0 {
+        eff
+    } else {
+        STALLED_POSITION_RATE
     };
     let dict = js_sys::Object::new();
     let _ok = js_sys::Reflect::set(&dict, &JsValue::from_str("duration"), &JsValue::from_f64(duration));
