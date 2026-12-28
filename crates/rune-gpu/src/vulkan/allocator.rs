@@ -5,6 +5,13 @@
 //!   outside the allocator mutex.
 //! - **Tier 2 (`>= 256 KiB`):** Dedicated `VkMemoryDedicatedAllocateInfo` allocations capped at
 //!   `min(maxMemAlloc / 8, 512)` host buffers and `min(maxMemAlloc / 4, 1024)` device images.
+//! - **Android sampled-image pool (`256 KiB..=2 MiB`):** `VK_IMAGE_TILING_OPTIMAL` sampled-only
+//!   images (no render, transient, or storage usage) without a driver `VkMemoryDedicatedRequirements`
+//!   preference/requirement share isolated `8 MiB` TLSF slabs (separate from linear buffers,
+//!   satisfying `bufferImageGranularity`, and from general Tier-1 slabs). Up to
+//!   `SAMPLED_IMAGE_SLABS_KEPT` empty slabs stay warm globally across memory types while active to
+//!   avoid per-image `vkAllocateMemory`/`vkFreeMemory` churn while scrolling, trimming to 1 on soft
+//!   trim and 0 on full rest or `OutOfMemory`.
 //! - **Global `maxMemoryAllocationCount` budget & RAII rollback (P1-7):** Every raw
 //!   `vkAllocateMemory` call (all sizes) reserves a global slot and uses an RAII guard so any
 //!   post-allocation error frees the `VkDeviceMemory` cleanly.
@@ -20,6 +27,12 @@ use rune_core::FxHashMap;
 use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
+use crate::types::TextureUsages;
+
+mod tlsf;
+#[cfg(test)]
+use tlsf::{TLSF_FL_COUNT, TLSF_SL_COUNT};
+pub use tlsf::{TlsfAlloc, TlsfPool};
 
 pub const DEDICATED_THRESHOLD: u64 = 256 * 1024;
 pub const MAX_DEDICATED_HOST_BUFFERS: u32 = 512;
@@ -27,11 +40,24 @@ pub const MAX_DEDICATED_DEVICE_IMAGES: u32 = 1024;
 
 const GPU_ONLY_SLAB_SIZE: u64 = 4 * 1024 * 1024;
 const HOST_SLAB_SIZE: u64 = 4 * 1024 * 1024;
-const TLSF_MIN_BLOCK: u64 = 256;
-const TLSF_SL_BITS: u32 = 4;
-const TLSF_SL_COUNT: usize = 1 << TLSF_SL_BITS;
-const TLSF_FL_SHIFT: u32 = 8;
-const TLSF_FL_COUNT: usize = 24;
+/// Slab size for pooled Android sampled-only images (`256 KiB..=2 MiB`).
+pub(crate) const SAMPLED_IMAGE_SLAB_SIZE: u64 = 8 * 1024 * 1024;
+/// Largest sampled-only image (and alignment) routed into the shared `8 MiB` image pool.
+pub(crate) const SAMPLED_IMAGE_POOL_MAX: u64 = 2 * 1024 * 1024;
+/// Maximum empty sampled-image slabs kept warm globally across all memory types while active.
+pub(crate) const SAMPLED_IMAGE_SLABS_KEPT: usize = 2;
+
+const SAMPLED_ONLY_USAGES: TextureUsages = TextureUsages::TEXTURE_BINDING
+    .union(TextureUsages::COPY_DST)
+    .union(TextureUsages::COPY_SRC);
+
+/// Returns `true` for images that are sampled and only populated or read via copies (no render,
+/// transient, or storage usage).
+#[inline]
+#[must_use]
+pub(crate) const fn is_sampled_only_usage(usage: TextureUsages) -> bool {
+    usage.contains(TextureUsages::TEXTURE_BINDING) && SAMPLED_ONLY_USAGES.contains(usage)
+}
 
 #[must_use]
 pub const fn dedicated_host_buffer_cap(max_memory_allocation_count: u32) -> u32 {
@@ -93,277 +119,88 @@ pub struct AllocatorStats {
     pub live_vk_allocations: u32,
 }
 
-/// Pure-Rust O(1) Two-Level Segregated Fit (TLSF) suballocator over a contiguous byte range.
-#[derive(Debug)]
-pub struct TlsfPool {
-    capacity: u64,
-    used_bytes: u64,
-    live_count: u32,
-    next_generation: u64,
-    fl_bitmap: u32,
-    sl_bitmaps: [u16; TLSF_FL_COUNT],
-    heads: [[Option<u32>; TLSF_SL_COUNT]; TLSF_FL_COUNT],
-    blocks: Vec<TlsfBlock>,
-    free_slots: Vec<u32>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DedicatedRequirement {
+    #[default]
+    None,
+    Preferred,
+    Required,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TlsfBlock {
-    offset: u64,
-    size: u64,
-    generation: u64,
-    free: bool,
-    prev_phys: Option<u32>,
-    next_phys: Option<u32>,
-    prev_free: Option<u32>,
-    next_free: Option<u32>,
+impl DedicatedRequirement {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_vk(req: vk::MemoryDedicatedRequirements) -> Self {
+        if req.requires_dedicated_allocation != vk::FALSE {
+            Self::Required
+        } else if req.prefers_dedicated_allocation != vk::FALSE {
+            Self::Preferred
+        } else {
+            Self::None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TlsfAlloc {
-    pub block_index: u32,
-    pub(crate) generation: u64,
-    pub offset: u64,
-    pub size: u64,
+enum AllocStrategy {
+    /// Driver requires a dedicated `VkDeviceMemory`; never fall back to a slab.
+    RequiredDedicated,
+    /// Prefer a dedicated `VkDeviceMemory` within the per-kind cap; fall back to `slab_cap` when
+    /// the cap is full (or dedicated if `(size, align)` cannot fit in a fresh slab).
+    PreferDedicated { host_buf: bool, dev_img: bool, slab_cap: u64 },
+    /// Suballocate from a TLSF slab of `slab_cap` (or dedicated if it cannot fit in a fresh slab).
+    Slab { slab_cap: u64, sampled_pool: bool },
 }
 
-impl TlsfPool {
-    #[must_use]
-    pub fn new(capacity: u64) -> Self {
-        let mut pool = Self {
-            capacity,
-            used_bytes: 0,
-            live_count: 0,
-            next_generation: 1,
-            fl_bitmap: 0,
-            sl_bitmaps: [0; TLSF_FL_COUNT],
-            heads: [[None; TLSF_SL_COUNT]; TLSF_FL_COUNT],
-            blocks: Vec::with_capacity(16),
-            free_slots: Vec::new(),
-        };
-        if capacity >= TLSF_MIN_BLOCK {
-            let idx = pool.alloc_slot(TlsfBlock {
-                offset: 0,
-                size: capacity,
-                generation: 0,
-                free: true,
-                prev_phys: None,
-                next_phys: None,
-                prev_free: None,
-                next_free: None,
-            });
-            pool.insert_free(idx);
-        }
-        pool
+fn choose_strategy(
+    size: u64,
+    align: u64,
+    wants_map: bool,
+    kind: AllocationKind,
+    allow_sampled_pool: bool,
+    dedicated_req: DedicatedRequirement,
+    supports_dedicated: bool,
+) -> AllocStrategy {
+    if supports_dedicated && dedicated_req == DedicatedRequirement::Required {
+        return AllocStrategy::RequiredDedicated;
     }
-
-    #[must_use] pub const fn capacity(&self) -> u64 { self.capacity }
-    #[must_use] pub const fn used_bytes(&self) -> u64 { self.used_bytes }
-    #[must_use] pub const fn is_empty(&self) -> bool { self.live_count == 0 }
-
-    pub fn allocate(&mut self, size: u64, align: u64) -> Option<TlsfAlloc> {
-        let align = align.max(TLSF_MIN_BLOCK).checked_next_power_of_two()?;
-        let req_size = align_up(size.max(TLSF_MIN_BLOCK), TLSF_MIN_BLOCK)?;
-        let search_size = if align > TLSF_MIN_BLOCK {
-            req_size.checked_add(align - TLSF_MIN_BLOCK)?
-        } else {
-            req_size
-        };
-
-        let block_idx = self.find_suitable_block(search_size)?;
-        let orig_offset = self.blocks[block_idx as usize].offset;
-        let orig_size = self.blocks[block_idx as usize].size;
-        let aligned_offset = align_up(orig_offset, align)?;
-        let prefix = aligned_offset.checked_sub(orig_offset)?;
-        orig_size.checked_sub(prefix)?.checked_sub(req_size)?;
-        self.remove_free(block_idx);
-
-        let target_idx = if prefix >= TLSF_MIN_BLOCK {
-            let next_phys = self.blocks[block_idx as usize].next_phys;
-            let body_idx = self.alloc_slot(TlsfBlock {
-                offset: aligned_offset,
-                size: orig_size - prefix,
-                generation: 0,
-                free: false,
-                prev_phys: Some(block_idx),
-                next_phys,
-                prev_free: None,
-                next_free: None,
-            });
-            if let Some(np) = next_phys {
-                self.blocks[np as usize].prev_phys = Some(body_idx);
-            }
-            self.blocks[block_idx as usize].size = prefix;
-            self.blocks[block_idx as usize].next_phys = Some(body_idx);
-            self.blocks[block_idx as usize].free = true;
-            self.insert_free(block_idx);
-            body_idx
-        } else {
-            self.blocks[block_idx as usize].free = false;
-            block_idx
-        };
-
-        let body_size = self.blocks[target_idx as usize].size;
-        let body_offset = self.blocks[target_idx as usize].offset;
-        let remainder = body_size.checked_sub(req_size)?;
-        if remainder >= TLSF_MIN_BLOCK {
-            let next_phys = self.blocks[target_idx as usize].next_phys;
-            let rem_idx = self.alloc_slot(TlsfBlock {
-                offset: body_offset + req_size,
-                size: remainder,
-                generation: 0,
-                free: true,
-                prev_phys: Some(target_idx),
-                next_phys,
-                prev_free: None,
-                next_free: None,
-            });
-            if let Some(np) = next_phys {
-                self.blocks[np as usize].prev_phys = Some(rem_idx);
-            }
-            self.blocks[target_idx as usize].size = req_size;
-            self.blocks[target_idx as usize].next_phys = Some(rem_idx);
-            self.insert_free(rem_idx);
-        }
-
-        let final_size = self.blocks[target_idx as usize].size;
-        let generation = self.next_generation;
-        self.next_generation = generation.wrapping_add(1).max(1);
-        self.blocks[target_idx as usize].generation = generation;
-        self.used_bytes += final_size;
-        self.live_count += 1;
-        Some(TlsfAlloc { block_index: target_idx, generation, offset: body_offset, size: final_size })
-    }
-
-    /// Frees a previously allocated block, ignoring out-of-bounds, stale, or mismatched handles.
-    pub fn free(&mut self, alloc: TlsfAlloc) {
-        let mut idx = alloc.block_index;
-        let Some(b) = self.blocks.get_mut(idx as usize) else { return; };
-        if b.free || b.generation != alloc.generation || b.offset != alloc.offset || b.size != alloc.size {
-            return;
-        }
-        let size = b.size;
-        b.free = true;
-        b.generation = 0;
-        self.used_bytes = self.used_bytes.saturating_sub(size);
-        self.live_count = self.live_count.saturating_sub(1);
-
-        if let Some(ni) = self.blocks[idx as usize].next_phys.filter(|&n| self.blocks[n as usize].free) {
-            self.remove_free(ni);
-            let nn = self.blocks[ni as usize].next_phys;
-            self.blocks[idx as usize].size += self.blocks[ni as usize].size;
-            self.blocks[idx as usize].next_phys = nn;
-            if let Some(n) = nn { self.blocks[n as usize].prev_phys = Some(idx); }
-            self.free_slots.push(ni);
-        }
-        if let Some(pi) = self.blocks[idx as usize].prev_phys.filter(|&p| self.blocks[p as usize].free) {
-            self.remove_free(pi);
-            let cn = self.blocks[idx as usize].next_phys;
-            self.blocks[pi as usize].size += self.blocks[idx as usize].size;
-            self.blocks[pi as usize].next_phys = cn;
-            if let Some(n) = cn { self.blocks[n as usize].prev_phys = Some(pi); }
-            self.free_slots.push(idx);
-            idx = pi;
-        }
-        self.blocks[idx as usize].free = true;
-        self.insert_free(idx);
-    }
-
-    fn alloc_slot(&mut self, block: TlsfBlock) -> u32 {
-        if let Some(slot) = self.free_slots.pop() {
-            self.blocks[slot as usize] = block;
-            slot
-        } else {
-            let slot = self.blocks.len() as u32;
-            self.blocks.push(block);
-            slot
+    let is_image = matches!(kind, AllocationKind::Image(_));
+    let sampled_pool = allow_sampled_pool
+        && !wants_map
+        && is_image
+        && dedicated_req == DedicatedRequirement::None
+        && size >= DEDICATED_THRESHOLD
+        && size <= SAMPLED_IMAGE_POOL_MAX
+        && align <= SAMPLED_IMAGE_POOL_MAX
+        && tlsf::fits_in_fresh_slab(size, align, SAMPLED_IMAGE_SLAB_SIZE);
+    let slab_cap = if sampled_pool {
+        SAMPLED_IMAGE_SLAB_SIZE
+    } else if wants_map {
+        HOST_SLAB_SIZE
+    } else {
+        GPU_ONLY_SLAB_SIZE
+    };
+    if supports_dedicated && !sampled_pool {
+        let host_buf = wants_map && !is_image && size >= DEDICATED_THRESHOLD;
+        let dev_img = !wants_map
+            && is_image
+            && (size >= DEDICATED_THRESHOLD || dedicated_req == DedicatedRequirement::Preferred);
+        if host_buf || dev_img {
+            return AllocStrategy::PreferDedicated { host_buf, dev_img, slab_cap };
         }
     }
-
-    #[inline]
-    fn mapping_insert(size: u64) -> (usize, usize) {
-        let clamped = size.max(TLSF_MIN_BLOCK);
-        let fl_raw = (63 - clamped.leading_zeros()).saturating_sub(TLSF_FL_SHIFT) as usize;
-        if fl_raw >= TLSF_FL_COUNT {
-            return (TLSF_FL_COUNT - 1, TLSF_SL_COUNT - 1);
-        }
-        let shift = (fl_raw as u32 + TLSF_FL_SHIFT).saturating_sub(TLSF_SL_BITS);
-        let sl = ((clamped >> shift) as usize) & (TLSF_SL_COUNT - 1);
-        (fl_raw, sl)
-    }
-
-    #[inline]
-    fn mapping_search(size: u64) -> (usize, usize) {
-        let clamped = size.max(TLSF_MIN_BLOCK);
-        let fl_raw = (63 - clamped.leading_zeros()).saturating_sub(TLSF_FL_SHIFT);
-        let round = (1u64 << (fl_raw + TLSF_FL_SHIFT).saturating_sub(TLSF_SL_BITS)).saturating_sub(1);
-        Self::mapping_insert(clamped.saturating_add(round))
-    }
-
-    fn find_suitable_block(&self, size: u64) -> Option<u32> {
-        const TOP_FL: usize = TLSF_FL_COUNT - 1;
-        const TOP_SL: usize = TLSF_SL_COUNT - 1;
-        let (mut fl, sl) = Self::mapping_search(size);
-        let sl_map = self.sl_bitmaps[fl] & (!0u16 << sl);
-        if sl_map != 0 {
-            let chosen_sl = sl_map.trailing_zeros() as usize;
-            return if fl == TOP_FL && chosen_sl == TOP_SL {
-                self.find_in_bucket(TOP_FL, TOP_SL, size)
-            } else {
-                self.heads[fl][chosen_sl]
-            };
-        }
-        let fl_map = self.fl_bitmap & (!0u32).checked_shl((fl + 1) as u32).unwrap_or(0);
-        if fl_map == 0 {
-            let (efl, esl) = Self::mapping_insert(size);
-            return self.find_in_bucket(efl, esl, size);
-        }
-        fl = fl_map.trailing_zeros() as usize;
-        self.heads[fl][self.sl_bitmaps[fl].trailing_zeros() as usize]
-    }
-
-    fn find_in_bucket(&self, fl: usize, sl: usize, min_size: u64) -> Option<u32> {
-        let mut cur = self.heads[fl][sl];
-        while let Some(idx) = cur {
-            let block = &self.blocks[idx as usize];
-            if block.size >= min_size {
-                return Some(idx);
-            }
-            cur = block.next_free;
-        }
-        None
-    }
-
-    fn insert_free(&mut self, idx: u32) {
-        let (fl, sl) = Self::mapping_insert(self.blocks[idx as usize].size);
-        let head = self.heads[fl][sl];
-        self.blocks[idx as usize].prev_free = None;
-        self.blocks[idx as usize].next_free = head;
-        if let Some(h) = head { self.blocks[h as usize].prev_free = Some(idx); }
-        self.heads[fl][sl] = Some(idx);
-        self.fl_bitmap |= 1u32 << fl;
-        self.sl_bitmaps[fl] |= 1u16 << sl;
-    }
-
-    fn remove_free(&mut self, idx: u32) {
-        let (fl, sl) = Self::mapping_insert(self.blocks[idx as usize].size);
-        let (prev, next) = (self.blocks[idx as usize].prev_free, self.blocks[idx as usize].next_free);
-        if let Some(p) = prev { self.blocks[p as usize].next_free = next; } else { self.heads[fl][sl] = next; }
-        if let Some(n) = next { self.blocks[n as usize].prev_free = prev; }
-        self.blocks[idx as usize].prev_free = None;
-        self.blocks[idx as usize].next_free = None;
-        if self.heads[fl][sl].is_none() {
-            self.sl_bitmaps[fl] &= !(1u16 << sl);
-            if self.sl_bitmaps[fl] == 0 { self.fl_bitmap &= !(1u32 << fl); }
-        }
-    }
+    AllocStrategy::Slab { slab_cap, sampled_pool }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SlabPoolKey {
     memory_type_index: u32,
+    /// Keeps linear buffers and `VK_IMAGE_TILING_OPTIMAL` images in distinct `VkDeviceMemory`
+    /// objects so `bufferImageGranularity` is satisfied for every device.
     linear: bool,
     host_mapped: bool,
+    /// Isolates pooled `256 KiB..=2 MiB` sampled-only images from general Tier-1 slabs.
+    sampled_pool: bool,
 }
 
 struct Slab {
@@ -527,10 +364,63 @@ impl VulkanAllocator {
         }
     }
 
+    /// Queries memory (and, when available, `VkMemoryDedicatedRequirements`) for an owned
+    /// `VK_IMAGE_TILING_OPTIMAL` image and allocates backing memory for it.
+    ///
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` that owns this allocator and `image`, and must outlive
+    /// the returned allocation. `image` must be a freshly created, unbound `OPTIMAL`-tiling image.
+    pub(crate) unsafe fn allocate_image(
+        &self, raw: &vk::Device, image: vk::Image, usage: TextureUsages,
+    ) -> Result<VulkanAllocation, VulkanError> {
+        let (reqs, dedicated_req) = if self.supports_dedicated && raw.has_get_image_memory_requirements2() {
+            let info = vk::ImageMemoryRequirementsInfo2 { image, ..Default::default() };
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut req2 = vk::MemoryRequirements2::default();
+            // SAFETY: `req2` and `dedicated` carry valid Vulkan headers and stay live across the call.
+            unsafe {
+                vk::push_next(&mut req2, &mut dedicated);
+                raw.get_image_memory_requirements2(&info, &mut req2);
+            }
+            (req2.memory_requirements, DedicatedRequirement::from_vk(dedicated))
+        } else {
+            // SAFETY: `image` is a live, unbound `VkImage` on `raw`.
+            let reqs = unsafe { raw.get_image_memory_requirements(image) };
+            (reqs, DedicatedRequirement::None)
+        };
+        let class = if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+            MemoryClass::Transient
+        } else {
+            MemoryClass::GpuOnly
+        };
+        let allow_sampled_pool = cfg!(target_os = "android") && is_sampled_only_usage(usage);
+        // SAFETY: caller guarantees `raw` owns `self` and `image` and outlives the allocation.
+        unsafe {
+            self.allocate_with_policy(
+                raw, reqs, class, AllocationKind::Image(image), allow_sampled_pool, dedicated_req,
+            )
+        }
+    }
+
     /// # Safety
     /// `raw` must wrap the live `VkDevice` that owns this allocator and outlives the allocation.
     pub(crate) unsafe fn allocate(
         &self, raw: &vk::Device, reqs: vk::MemoryRequirements, class: MemoryClass, kind: AllocationKind,
+    ) -> Result<VulkanAllocation, VulkanError> {
+        // SAFETY: caller guarantees `raw` owns `self` and outlives the allocation.
+        unsafe { self.allocate_with_policy(raw, reqs, class, kind, false, DedicatedRequirement::None) }
+    }
+
+    /// # Safety
+    /// `raw` must wrap the live `VkDevice` that owns this allocator and outlives the allocation.
+    unsafe fn allocate_with_policy(
+        &self,
+        raw: &vk::Device,
+        reqs: vk::MemoryRequirements,
+        class: MemoryClass,
+        kind: AllocationKind,
+        allow_sampled_pool: bool,
+        dedicated_req: DedicatedRequirement,
     ) -> Result<VulkanAllocation, VulkanError> {
         let (memory_type_index, is_coherent) = self
             .find_memory_type(reqs.memory_type_bits, class)
@@ -538,37 +428,50 @@ impl VulkanAllocator {
         let wants_map = matches!(class, MemoryClass::HostUpload | MemoryClass::HostReadback);
         let size = reqs.size.max(1);
         let align = reqs.alignment.max(1);
-        let slab_cap = if wants_map { HOST_SLAB_SIZE } else { GPU_ONLY_SLAB_SIZE };
 
-        let large_host_buf = wants_map && matches!(kind, AllocationKind::Buffer(_)) && size >= DEDICATED_THRESHOLD;
-        let large_dev_img = !wants_map && matches!(kind, AllocationKind::Image(_)) && size >= DEDICATED_THRESHOLD;
-
-        if self.supports_dedicated && (large_host_buf || large_dev_img) {
-            let (counter, cap) = if large_host_buf {
-                (&self.dedicated_host_buffers, self.dedicated_host_buffer_cap)
-            } else {
-                (&self.dedicated_device_images, self.dedicated_device_image_cap)
-            };
-            if try_reserve_slot(counter, cap) {
-                match self.alloc_dedicated(
-                    raw, size, memory_type_index, is_coherent, wants_map, Some(kind),
-                    large_host_buf, large_dev_img,
-                ) {
-                    Ok(alloc) => return Ok(alloc),
-                    Err(_) => release_slot(counter),
+        let (slab_cap, sampled_pool) = match choose_strategy(
+            size, align, wants_map, kind, allow_sampled_pool, dedicated_req, self.supports_dedicated,
+        ) {
+            AllocStrategy::RequiredDedicated => {
+                let is_dev_img = !wants_map && matches!(kind, AllocationKind::Image(_));
+                let reserved = is_dev_img
+                    && try_reserve_slot(&self.dedicated_device_images, self.dedicated_device_image_cap);
+                let res = self.alloc_dedicated(
+                    raw, size, memory_type_index, is_coherent, wants_map, Some(kind), false, reserved,
+                );
+                if res.is_err() && reserved {
+                    release_slot(&self.dedicated_device_images);
                 }
+                return res;
             }
-        }
+            AllocStrategy::PreferDedicated { host_buf, dev_img, slab_cap } => {
+                let (counter, cap) = if host_buf {
+                    (&self.dedicated_host_buffers, self.dedicated_host_buffer_cap)
+                } else {
+                    (&self.dedicated_device_images, self.dedicated_device_image_cap)
+                };
+                if try_reserve_slot(counter, cap) {
+                    match self.alloc_dedicated(
+                        raw, size, memory_type_index, is_coherent, wants_map, Some(kind), host_buf, dev_img,
+                    ) {
+                        Ok(alloc) => return Ok(alloc),
+                        Err(_) => release_slot(counter),
+                    }
+                }
+                (slab_cap, false)
+            }
+            AllocStrategy::Slab { slab_cap, sampled_pool } => (slab_cap, sampled_pool),
+        };
 
-        if size > slab_cap / 2 {
+        if !tlsf::fits_in_fresh_slab(size, align, slab_cap) {
             return self.alloc_dedicated(
                 raw, size, memory_type_index, is_coherent, wants_map,
                 self.supports_dedicated.then_some(kind), false, false,
             );
         }
 
-        // Tier 1: scan existing slabs lowest-address-first (ascending creation order).
-        let key = SlabPoolKey { memory_type_index, linear: kind.is_linear(), host_mapped: wants_map };
+        // Tier 1 / sampled-image pool: scan existing slabs lowest-address-first (ascending creation order).
+        let key = SlabPoolKey { memory_type_index, linear: kind.is_linear(), host_mapped: wants_map, sampled_pool };
         {
             let mut state = lock_unpoison(&self.state);
             if let Some(slabs) = state.pools.get_mut(&key) {
@@ -640,6 +543,17 @@ impl VulkanAllocator {
     fn alloc_raw_guarded<'a>(
         &'a self, raw: &'a vk::Device, size: u64, memory_type_index: u32, wants_map: bool, dedicated_kind: Option<AllocationKind>,
     ) -> Result<(RawMemoryGuard<'a>, Option<NonNull<u8>>), VulkanError> {
+        match self.alloc_raw_guarded_once(raw, size, memory_type_index, wants_map, dedicated_kind) {
+            Err(VulkanError::OutOfMemory) if self.trim_empty_slabs(raw, 0) > 0 => {
+                self.alloc_raw_guarded_once(raw, size, memory_type_index, wants_map, dedicated_kind)
+            }
+            res => res,
+        }
+    }
+
+    fn alloc_raw_guarded_once<'a>(
+        &'a self, raw: &'a vk::Device, size: u64, memory_type_index: u32, wants_map: bool, dedicated_kind: Option<AllocationKind>,
+    ) -> Result<(RawMemoryGuard<'a>, Option<NonNull<u8>>), VulkanError> {
         if !try_reserve_slot(&self.live_vk_allocations, self.max_memory_allocations) {
             return Err(VulkanError::OutOfMemory);
         }
@@ -688,21 +602,57 @@ impl VulkanAllocator {
                 state.dedicated_bytes = state.dedicated_bytes.saturating_sub(allocation.size);
                 Some(FreedMemory { memory: allocation.memory, was_mapped: allocation.mapped_ptr.is_some() })
             }
-            BackingKind::Slab { key, slab_id, tlsf } => {
-                let mut state = lock_unpoison(&self.state);
-                state.pools.get_mut(&key).and_then(|slabs| {
-                    let pos = slabs.iter().position(|s| s.id == slab_id)?;
-                    slabs[pos].pool.free(tlsf);
-                    slabs[pos].pool.is_empty().then(|| {
-                        let removed = slabs.remove(pos);
-                        FreedMemory { memory: removed.memory, was_mapped: removed.mapped_ptr.is_some() }
-                    })
-                })
-            }
+            BackingKind::Slab { key, slab_id, tlsf } => self.free_slab_slot(key, slab_id, tlsf),
         };
         if let Some(mem) = freed {
             mem.destroy(raw, &self.live_vk_allocations);
         }
+    }
+
+    fn free_slab_slot(&self, key: SlabPoolKey, slab_id: u64, tlsf: TlsfAlloc) -> Option<FreedMemory> {
+        let mut state = lock_unpoison(&self.state);
+        let emptied_pos = {
+            let slabs = state.pools.get_mut(&key)?;
+            let pos = slabs.iter().position(|s| s.id == slab_id)?;
+            slabs[pos].pool.free(tlsf);
+            slabs[pos].pool.is_empty().then_some(pos)
+        }?;
+        if key.sampled_pool && count_empty_sampled_slabs(&state.pools) <= SAMPLED_IMAGE_SLABS_KEPT {
+            return None;
+        }
+        let removed = state.pools.get_mut(&key)?.remove(emptied_pos);
+        Some(FreedMemory { memory: removed.memory, was_mapped: removed.mapped_ptr.is_some() })
+    }
+
+    /// Releases empty slabs beyond `retain_sampled` (for pooled sampled-image slabs; all other
+    /// pools always drop empty slabs) back to the driver outside the allocator mutex.
+    pub(crate) fn trim_empty_slabs(&self, raw: &vk::Device, retain_sampled: usize) -> usize {
+        let to_free = self.take_empty_slabs(retain_sampled);
+        let count = to_free.len();
+        for mem in to_free {
+            mem.destroy(raw, &self.live_vk_allocations);
+        }
+        count
+    }
+
+    fn take_empty_slabs(&self, retain_sampled: usize) -> Vec<FreedMemory> {
+        let mut state = lock_unpoison(&self.state);
+        let mut kept = 0usize;
+        let mut out = Vec::new();
+        for (key, slabs) in &mut state.pools {
+            slabs.retain(|s| {
+                if !s.pool.is_empty() {
+                    return true;
+                }
+                if key.sampled_pool && kept < retain_sampled {
+                    kept += 1;
+                    return true;
+                }
+                out.push(FreedMemory { memory: s.memory, was_mapped: s.mapped_ptr.is_some() });
+                false
+            });
+        }
+        out
     }
 
     /// # Safety
@@ -761,6 +711,15 @@ impl VulkanAllocator {
             mem.destroy(raw, &self.live_vk_allocations);
         }
     }
+}
+
+fn count_empty_sampled_slabs(pools: &FxHashMap<SlabPoolKey, Vec<Slab>>) -> usize {
+    pools
+        .iter()
+        .filter(|(k, _)| k.sampled_pool)
+        .flat_map(|(_, slabs)| slabs.iter())
+        .filter(|s| s.pool.is_empty())
+        .count()
 }
 
 #[inline]

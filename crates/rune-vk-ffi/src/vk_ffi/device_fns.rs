@@ -292,6 +292,7 @@ impl Device {
     #[inline] #[must_use] pub const fn has_display_timing(&self) -> bool {
         self.get_refresh_cycle_duration_google.is_some() && self.get_past_presentation_timing_google.is_some()
     }
+    #[inline] #[must_use] pub const fn has_get_image_memory_requirements2(&self) -> bool { self.get_image_memory_requirements2.is_some() }
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn has_trim_command_pool(&self) -> bool { self.trim_command_pool.is_some() }

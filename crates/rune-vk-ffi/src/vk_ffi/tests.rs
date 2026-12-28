@@ -193,6 +193,21 @@ fn default_s_types_and_push_next_chain_order() {
     assert_eq!(drm.s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
     assert_eq!(PhysicalDevice16BitStorageFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
     assert_eq!(PhysicalDeviceShaderFloat16Int8Features::default().s_type, StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
+    let ded_req = MemoryDedicatedRequirements::default();
+    assert_eq!(ded_req.s_type, StructureType::MEMORY_DEDICATED_REQUIREMENTS);
+    assert_eq!((ded_req.prefers_dedicated_allocation, ded_req.requires_dedicated_allocation), (FALSE, FALSE));
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<MemoryDedicatedRequirements>(), 24);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, prefers_dedicated_allocation), 16);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, requires_dedicated_allocation), 20);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<MemoryDedicatedRequirements>(), 16);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, prefers_dedicated_allocation), 8);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, requires_dedicated_allocation), 12);
+    }
     assert!(props2.p_next.is_null());
 
     // SAFETY: all three structs start with `(StructureType, *mut c_void)` and live on stack.
@@ -271,6 +286,7 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     let d10 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_0, DeviceExtensions::default()) }.unwrap();
     assert!(!d10.has_trim_command_pool());
     assert!(!d10.has_bind_image_memory2());
+    assert!(!d10.has_get_image_memory_requirements2());
     assert!(!d10.has_timeline_semaphore());
     assert!(!d10.has_swapchain());
     assert!(!d10.has_display_timing());
@@ -284,6 +300,7 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     let d11 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_1, dexts) }.unwrap();
     assert!(d11.has_trim_command_pool());
     assert!(d11.has_bind_image_memory2());
+    assert!(d11.has_get_image_memory_requirements2());
     assert!(d11.has_timeline_semaphore());
     assert!(d11.has_swapchain());
     assert!(d11.has_display_timing());

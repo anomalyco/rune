@@ -29,7 +29,10 @@ pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(8 * 1024 * 1
 /// - **Vulkan (Linux / Android):** Always uses fixed `4 MiB` TLSF slabs for both device-local and
 ///   host-visible suballocations under `256 KiB` (freeing empty slabs immediately), and dedicated
 ///   allocations for host buffers and device images of `256 KiB` or more (subject to the device's
-///   allocation-count caps).
+///   allocation-count caps). On Android, sampled-only `OPTIMAL` images of `256 KiB..=2 MiB` without
+///   a driver `VkMemoryDedicatedRequirements` preference or requirement instead share isolated
+///   `8 MiB` TLSF slabs (retaining up to 2 empty slabs while active, trimmed to 1 on soft trim and
+///   0 on full rest or `OutOfMemory`).
 /// - **Metal (macOS / iOS):** Ignored; managed directly by Metal.
 /// - **WebGPU / WebGL2 (web):** Ignored; managed by the browser.
 /// - **Noop:** Ignored; performs no GPU memory allocation.

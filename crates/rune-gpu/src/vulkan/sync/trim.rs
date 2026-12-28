@@ -162,6 +162,7 @@ fn trim_idle_pools(shared: &VulkanDeviceShared, rest: bool) -> bool {
     let scratch_ok = shared.encoder_scratch.try_clear();
     shared.command_pools.trim_to(&shared.raw, retain);
     shared.descriptor_arena.trim_idle(&shared.raw, rest);
+    shared.allocator.trim_empty_slabs(&shared.raw, retain);
     ring.contended || ring.has_pinned || !scratch_ok
 }
 

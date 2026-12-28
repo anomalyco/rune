@@ -11,7 +11,7 @@ use rune_core::FxHashMap;
 use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
-use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocator};
+use super::allocator::{AllocatorStats, VulkanAllocator};
 use super::buffer::{UploadRing, VulkanBuffer};
 use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool, scratch::EncoderScratchPool};
 use super::descriptors::{
@@ -501,12 +501,9 @@ impl VulkanDevice {
         // SAFETY: `info` and any chained `format_list` have valid dimensions, format, and usage flags.
         let raw = unsafe { self.shared.raw.create_image(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateImage", e))?;
-        // SAFETY: `raw` is a live `VkImage` on `self.shared.raw`.
-        let reqs = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
         let is_transient = desc.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT);
-        let mem_class = if is_transient { MemoryClass::Transient } else { MemoryClass::GpuOnly };
-        // SAFETY: `self.shared.raw` owns `self.shared.allocator` and `raw`.
-        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, mem_class, AllocationKind::Image(raw)) } {
+        // SAFETY: `self.shared.raw` owns `self.shared.allocator` and unbound `OPTIMAL` image `raw`.
+        let alloc = match unsafe { self.shared.allocator.allocate_image(&self.shared.raw, raw, desc.usage) } {
             Ok(a) => a,
             Err(err) => {
                 // SAFETY: destroy unbound image on allocation failure.
