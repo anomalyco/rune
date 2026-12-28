@@ -357,6 +357,11 @@ impl MetalSurface {
             };
             (cfg.max_in_flight, cfg.config.desired_maximum_frame_latency) = (clamped, clamped as u32);
         }
+        #[cfg(target_os = "macos")]
+        if clamped < prev {
+            self.demote_layer_drawables(&shared, clamped + 1);
+            return true;
+        }
         self.layer.set_maximum_drawable_count(clamped + 1);
         true
     }

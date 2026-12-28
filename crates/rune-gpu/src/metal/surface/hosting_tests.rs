@@ -165,3 +165,143 @@ fn get_current_texture_honors_override_and_ignoring_occlusion_bypasses_it() {
         assert!(crate::metal::restore_surface_drawables(&surface, 64, 64));
     });
 }
+
+#[cfg(not(feature = "test-gpu-noop"))]
+fn layer_residency(layer: &CAMetalLayer) -> Option<(usize, u64)> {
+    // `CAMetalLayer.residencySet` is public API starting on macOS 15.
+    // SAFETY: `CAMetalLayer` is an `NSObject` subclass and `layer` is a live reference.
+    let obj = unsafe { &*layer.as_ptr().cast::<rune_objc::foundation::NSObject>() };
+    if !obj.responds_to_selector(sel!(residencySet)) {
+        return None;
+    }
+    // SAFETY: `layer` is a live `CAMetalLayer` verified to respond to `residencySet`.
+    let rs: *mut AnyObject = unsafe { msg_send![layer.as_any_object(), residencySet] };
+    if rs.is_null() {
+        return None;
+    }
+    // SAFETY: `rs` is a live `id<MTLResidencySet>` returning `NSUInteger` and `uint64_t`.
+    let (count, bytes): (usize, u64) = unsafe {
+        (msg_send![rs, allocationCount], msg_send![rs, allocatedSize])
+    };
+    Some((count, bytes))
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[test]
+fn demoting_frame_latency_evicts_idle_drawables_and_preserves_layer_state() {
+    use crate::metal::exports;
+    use crate::types::{
+        CompositeAlphaMode, DeviceDescriptor, InstanceDescriptor, PollType, PresentMode,
+        RequestAdapterOptions, SurfaceColorSpace, SurfaceConfiguration, TextureFormat,
+        TextureUsages,
+    };
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) =
+        rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, _queue)) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    autoreleasepool(|| {
+        let layer = new_metal_layer();
+        // SAFETY: `layer` is a live `CAMetalLayer` retained by `Surface::from_ca_layer`.
+        let surface = unsafe { exports::Surface::from_ca_layer(layer.as_ptr().cast()) }
+            .expect("wrap CAMetalLayer as Surface");
+        let (width, height) = (1024u32, 1024u32);
+        let mut config = SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format: TextureFormat::Bgra8Unorm,
+            color_space: SurfaceColorSpace::DisplayP3,
+            width,
+            height,
+            present_mode: PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: CompositeAlphaMode::Opaque,
+            view_formats: Vec::new(),
+        };
+        surface.configure(&device, &config);
+        assert_eq!(layer.maximum_drawable_count(), 3);
+
+        let expected_size = rune_objc::CGSize::new(f64::from(width), f64::from(height));
+        let expected_format = layer.pixel_format();
+        let expected_fb_only = layer.framebuffer_only();
+        let expected_colorspace = layer.colorspace().map(|cs| cs.as_ptr());
+
+        // Acquire three drawables simultaneously so Core Animation populates all three slots.
+        let mut held = Vec::with_capacity(3);
+        for _ in 0..3 {
+            match surface.get_current_texture() {
+                crate::CurrentSurfaceTexture::Success(st) => held.push(st),
+                other => panic!("expected drawable while populating pool, got {other:?}"),
+            }
+        }
+
+        // Demotion must be refused while any drawable is still checked out.
+        assert!(!crate::metal::set_surface_frame_latency(&surface, 1));
+        assert_eq!(layer.maximum_drawable_count(), 3);
+        assert_eq!(layer.drawable_size(), expected_size);
+
+        for st in held {
+            st.present();
+        }
+        let _ = device.poll(PollType::wait_indefinitely());
+
+        let before = layer_residency(&layer);
+        assert!(crate::metal::set_surface_frame_latency(&surface, 1));
+        assert_eq!(layer.maximum_drawable_count(), 2);
+        assert_eq!(layer.drawable_size(), expected_size);
+        assert_eq!(layer.pixel_format(), expected_format);
+        assert_eq!(layer.framebuffer_only(), expected_fb_only);
+        assert_eq!(layer.colorspace().map(|cs| cs.as_ptr()), expected_colorspace);
+
+        if let (Some((before_count, before_bytes)), Some((after_count, after_bytes))) =
+            (before, layer_residency(&layer))
+        {
+            let one_drawable = u64::from(width) * u64::from(height) * 4;
+            assert!(
+                before_count >= 3,
+                "expected 3 pooled drawables before demotion, got {before_count}",
+            );
+            assert!(
+                after_count <= 2,
+                "expected idle drawables evicted on demotion, got {after_count} (was {before_count})",
+            );
+            assert!(
+                after_bytes + one_drawable <= before_bytes,
+                "expected at least one full drawable ({one_drawable} B) released: {before_bytes} -> {after_bytes}",
+            );
+        }
+
+        // Next frame after demotion receives a full-size drawable and can re-promote to 3.
+        match surface.get_current_texture() {
+            crate::CurrentSurfaceTexture::Success(st) => {
+                assert_eq!((st.texture.width(), st.texture.height()), (width, height));
+                drop(st);
+            }
+            other => panic!("expected full-size drawable after demotion, got {other:?}"),
+        }
+        assert!(crate::metal::set_surface_frame_latency(&surface, 2));
+        assert_eq!(layer.maximum_drawable_count(), 3);
+
+        // Suppressed (hidden) and 1×1 surfaces also demote cleanly without altering `drawableSize`.
+        assert_eq!(crate::metal::release_surface_drawables(&surface), Some(false));
+        assert!(crate::metal::set_surface_frame_latency(&surface, 1));
+        assert_eq!(layer.drawable_size(), rune_objc::CGSize::new(1.0, 1.0));
+        assert!(crate::metal::restore_surface_drawables(&surface, width, height));
+        assert_eq!(layer.maximum_drawable_count(), 2);
+
+        config.width = 1;
+        config.height = 1;
+        config.desired_maximum_frame_latency = 2;
+        surface.configure(&device, &config);
+        assert!(crate::metal::set_surface_frame_latency(&surface, 1));
+        assert_eq!(layer.maximum_drawable_count(), 2);
+        assert_eq!(layer.drawable_size(), rune_objc::CGSize::new(1.0, 1.0));
+    });
+}
