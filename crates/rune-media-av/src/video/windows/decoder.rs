@@ -420,10 +420,11 @@ impl Decoder {
                     if !ended && audio_drained && clip_done(self.video, self.audio, self.output.is_some()) {
                         let active_audio_end = self.output.is_some().then_some(audio_end).flatten();
                         if s.looping && self.facts.meta.duration > 0.0 {
-                            epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
+                            let audio_rate = self.facts.sound.map(|sound| sound.rate);
+                            epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end, audio_rate);
                             landing = Landing::at(0.0);
                             (audio_pts, audio_end, last_video_pts, audio_start) = (None, None, None, 0.0);
-                            audio_skip = AudioSkip::Before(epoch);
+                            audio_skip = AudioSkip::for_loop(epoch, active_audio_end);
                             step_eos(&mut s.eos, EosEvent::Reset);
                             drop(s);
                             mf::seek(&mut self.reader, 0.0)?;

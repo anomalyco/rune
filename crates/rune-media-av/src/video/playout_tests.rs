@@ -718,3 +718,49 @@ fn fill_at_rate_stays_silent_before_gap_and_fades_out_at_eof_or_inaudible_rate()
     assert_eq!(feed.fill_at_rate(&mut playout, &mut muted, 1, sr, 0.1, 0.1, f64::NAN), None);
     assert!(muted.iter().all(|&s| s == 0.0));
 }
+
+#[test]
+fn loop_seam_with_padded_aac_overlap_plays_continuously_at_unity_and_stretched_rates() {
+    let sr = 48_000.0;
+    let pkt = 1024usize;
+    let pkt_secs = pkt as f64 / sr;
+    let pass1_end = 142.0 * pkt_secs; // 3.029333... s on a 3.0 s clip
+
+    for speed in [1.0, 1.5] {
+        let mut feed = Feed::new();
+        let mut playout = Playout::new(1, sr);
+        // Last two packets of pass 1 (2.9867..3.0080 and 3.0080..3.0293).
+        let end_a = feed
+            .push_pcm(140.0 * pkt_secs, dc_pcm(pkt, 1, 0.5), 1, sr, 0.0)
+            .expect("pass 1 pkt 140");
+        let end_b = feed
+            .push_pcm(141.0 * pkt_secs, dc_pcm(pkt, 1, 0.5), 1, sr, 0.0)
+            .expect("pass 1 pkt 141");
+        assert!((end_a - 141.0 * pkt_secs).abs() < 1e-12);
+        assert!((end_b - pass1_end).abs() < 1e-12);
+
+        // Pass 2 starts at epoch = 3.0 s with skip_before = pass1_end:
+        // packet 0 (3.0000..3.0213) is fully covered and dropped; packet 1 (3.0213..3.0427)
+        // straddles pass1_end and is kept, followed by packet 2..4.
+        assert_eq!(feed.push_pcm(3.0, dc_pcm(pkt, 1, 0.25), 1, sr, pass1_end), None);
+        for i in 1..6 {
+            let pts = 3.0 + i as f64 * pkt_secs;
+            assert!(feed.push_pcm(pts, dc_pcm(pkt, 1, 0.5), 1, sr, pass1_end).is_some());
+        }
+        // Queued chunk ends remain strictly monotonic across the loop seam.
+        let ends: Vec<f64> = feed.chunks.iter().map(|c| c.pts + c.samples.len() as f64 / sr).collect();
+        assert!(ends.windows(2).all(|w| w[1] > w[0]), "non-monotonic chunk ends: {ends:?}");
+
+        // Render across [2.990 .. 3.070+] covering the seam at 3.0293 s: continuous non-zero PCM.
+        let mut out = vec![0.0_f32; 4_096];
+        assert_eq!(feed.fill_at_rate(&mut playout, &mut out, 1, sr, 2.990, 2.990, speed), None);
+        let ramp = ramp_frames(sr);
+        let steady = &out[ramp..];
+        assert!(
+            steady.iter().all(|&s| (s - 0.5).abs() < 1e-3),
+            "speed {speed}x had dip/gap across loop seam: min={} max={}",
+            steady.iter().copied().fold(f32::INFINITY, f32::min),
+            steady.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        );
+    }
+}

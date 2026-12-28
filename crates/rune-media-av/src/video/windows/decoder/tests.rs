@@ -406,13 +406,15 @@ fn clip_done_ends_muted_video_with_pictures_and_waits_for_sound_when_unmuted_or_
 fn trailing_audio_extends_drain_end_and_next_loop_epoch() {
     // Audio ends at 12.5 s on a 10 s video clip: drain_end and next_loop_epoch reach 12.5 s.
     assert_eq!(drain_end(0.0, 10.0, Some(10.0), Some(12.5)), Some(12.5));
-    assert_eq!(next_loop_epoch(0.0, 10.0, Some(12.5)), 12.5);
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(12.5), Some(48_000)), 12.5);
+    // Untrimmed AAC priming/padding overrun (+29.3 ms on a 3 s clip) stays on epoch + duration.
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(142.0 * 1024.0 / 48_000.0), Some(48_000)), 3.0);
     // Audio shorter than video keeps duration end and regular loop epoch.
     assert_eq!(drain_end(0.0, 10.0, Some(10.0), Some(8.0)), Some(10.0));
-    assert_eq!(next_loop_epoch(0.0, 10.0, Some(8.0)), 10.0);
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(8.0), Some(48_000)), 10.0);
     // Muted (no active audio end) uses duration/video end.
     assert_eq!(drain_end(0.0, 10.0, Some(10.0), None), Some(10.0));
-    assert_eq!(next_loop_epoch(0.0, 10.0, None), 10.0);
+    assert_eq!(next_loop_epoch(0.0, 10.0, None, Some(48_000)), 10.0);
     // Unknown duration (0.0) falls back to max(video_end, audio_end).
     assert_eq!(drain_end(0.0, 0.0, Some(9.967), Some(12.5)), Some(12.5));
 }

@@ -684,8 +684,8 @@ fn decode_policy_helpers_preserve_scheduling_and_drain_math() {
     assert_eq!(next_read(true, true, true, SOUND_BURST), Some(Stream::Picture));
 
     assert_eq!(drain_end(0.0, 10.0, Some(10.0), Some(12.5)), Some(12.5));
-    assert_eq!(next_loop_epoch(0.0, 10.0, Some(12.5)), 12.5);
-    assert_eq!(next_loop_epoch(0.0, 10.0, None), 10.0);
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(12.5), Some(48_000)), 12.5);
+    assert_eq!(next_loop_epoch(0.0, 10.0, None, Some(48_000)), 10.0);
 
     let t = muted_audio_target(Some(60.2), Some(61.0), 1.0, false, true).unwrap();
     assert!((t - (60.0 - MUTE_MARGIN)).abs() < 1e-6);
@@ -715,4 +715,65 @@ fn empty_audio_eos_fails_only_for_unstarted_audio_only_clips_before_end() {
     assert!(!empty_audio_eos(true, false, 2.0, 0.0));
     // Video clips keep playing their pictures even if an audio track ends immediately.
     assert!(!empty_audio_eos(false, false, 0.0, 9.0));
+}
+
+#[test]
+fn next_loop_epoch_absorbs_codec_padding_overrun_without_drifting_picture_cadence() {
+    // 3 s 30 fps H.264 + 48 kHz AAC (142 * 1024 / 48_000 = 3.029333... s, +29.33 ms overrun).
+    let duration = 3.0;
+    let frame = 1.0 / 30.0;
+    let aac_len = (142.0 * 1024.0) / 48_000.0;
+
+    // Both B-frame-shifted (0.0667..3.0333) and zero-based (0.0..2.9667) video streams keep exact
+    // 1-frame cadence across 6 loops with zero cumulative epoch drift.
+    for first_pts in [2.0 * frame, 0.0] {
+        let mut epoch = 0.0;
+        let mut prev_last_pts: Option<f64> = None;
+        for pass in 0..6 {
+            let expected_epoch = f64::from(pass) * duration;
+            assert!((epoch - expected_epoch).abs() < 1e-12, "pass {pass}: epoch={epoch}");
+            let first = epoch + first_pts;
+            if let Some(last) = prev_last_pts {
+                let gap = first - last;
+                assert!(
+                    (gap - frame).abs() < 1e-9,
+                    "pass {pass} seam gap {gap:.6}s != frame {frame:.6}s (first_pts={first_pts})"
+                );
+            }
+            prev_last_pts = Some(epoch + first_pts + 89.0 * frame);
+            let audio_end = epoch + aac_len;
+            let next = next_loop_epoch(epoch, duration, Some(audio_end), Some(48_000));
+            let skip = AudioSkip::for_loop(next, Some(audio_end));
+            // Next pass starts cleanly at `epoch + duration`; audio skip covers pass's padded tail
+            // so pass N+1 drops its covered priming packet (3.0000..3.0213) and keeps 3.0213..3.0427.
+            assert!((next - (epoch + duration)).abs() < 1e-12);
+            assert!((skip.push_threshold() - audio_end).abs() < 1e-12);
+            epoch = next;
+        }
+    }
+
+    // 54 s 60 fps + 48 kHz AAC (2533 * 1024 / 48_000 = 54.037333... s).
+    assert_eq!(next_loop_epoch(0.0, 54.0, Some(2533.0 * 1024.0 / 48_000.0), Some(48_000)), 54.0);
+    // 44.1 kHz AAC / MP3, 48 kHz HE-AAC SBR (128 ms), and low-rate 16 kHz AAC (128 ms).
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(3.0464), Some(44_100)), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(3.128), Some(48_000)), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 5.0, Some(5.128), Some(16_000)), 5.0);
+    // Unknown or zero sample rate falls back to EMPTY_AUDIO_EOS_MARGIN (100 ms).
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(3.05), None), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(3.05), Some(0)), 3.0);
+    // Non-finite audio_end, shorter audio, and muted playback stay on epoch + duration.
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(f64::NAN), Some(48_000)), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(f64::INFINITY), Some(48_000)), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 3.0, Some(2.9), Some(48_000)), 3.0);
+    assert_eq!(next_loop_epoch(0.0, 3.0, None, Some(48_000)), 3.0);
+    assert_eq!(AudioSkip::for_loop(3.0, None), AudioSkip::Before(3.0));
+    assert_eq!(AudioSkip::for_loop(3.0, Some(2.9)), AudioSkip::Before(3.0));
+    assert_eq!(AudioSkip::for_loop(3.0, Some(f64::NAN)), AudioSkip::Before(3.0));
+
+    // Genuine trailing audio past codec padding still extends the loop epoch (and skip cutoff).
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(12.5), Some(48_000)), 12.5);
+    assert_eq!(AudioSkip::for_loop(12.5, Some(12.5)), AudioSkip::Before(12.5));
+    // Overrun reaching or exceeding the clip's own duration still extends so the next pass isn't
+    // completely eclipsed by the previous pass's audio.
+    assert_eq!(next_loop_epoch(0.0, 0.02, Some(0.0427), Some(48_000)), 0.0427);
 }

@@ -508,6 +508,16 @@ impl AudioSkip {
         };
     }
 
+    /// Cutoff for the next loop pass starting at `epoch`: skips any priming/padding overlap
+    /// already covered by the previous pass's active audio (`prev_audio_end`).
+    pub(super) fn for_loop(epoch: f64, prev_audio_end: Option<f64>) -> Self {
+        let cutoff = match prev_audio_end {
+            Some(end) if end.is_finite() => epoch.max(end),
+            _ => epoch,
+        };
+        Self::Before(cutoff)
+    }
+
     /// Cutoff passed to `audio::Queue::push` (chunks ending at or before this value are dropped).
     pub(super) fn push_threshold(self) -> f64 {
         match self {
@@ -568,9 +578,36 @@ pub(super) fn clip_done(video: StreamTrack, audio: StreamTrack, output_open: boo
     !video.is_open() && (!audio.is_open() || (video.is_present() && !output_open))
 }
 
-/// Next loop's unwrapped start: at least `epoch + duration`, and past any trailing audio.
-pub(super) fn next_loop_epoch(epoch: f64, duration: f64, audio_end: Option<f64>) -> f64 {
-    audio_end.map_or(epoch + duration, |end| (epoch + duration).max(end))
+/// Maximum untrimmed compressed-audio priming delay plus trailing frame padding (in output
+/// samples) absorbed at a loop seam instead of pushing the next loop's epoch past
+/// `epoch + duration`. Covers AAC-LC (`<= 2112 + 1023`), MP3 (`<= 1152 + 1151`), Opus, and
+/// HE-AAC SBR (`<= 4096 + 2047`).
+const LOOP_AUDIO_PAD_SAMPLES: f64 = 6_144.0;
+
+/// Next loop's unwrapped start: `epoch + duration` unless active audio genuinely outlasts the
+/// container duration by more than untrimmed codec priming/padding (or by a full clip duration).
+pub(super) fn next_loop_epoch(
+    epoch: f64,
+    duration: f64,
+    audio_end: Option<f64>,
+    audio_rate: Option<u32>,
+) -> f64 {
+    let base = epoch + duration;
+    let Some(end) = audio_end.filter(|e| e.is_finite()) else {
+        return base;
+    };
+    if end <= base {
+        return base;
+    }
+    let codec_pad = match audio_rate {
+        Some(rate) if rate > 0 => (LOOP_AUDIO_PAD_SAMPLES / f64::from(rate)).max(EMPTY_AUDIO_EOS_MARGIN),
+        _ => EMPTY_AUDIO_EOS_MARGIN,
+    };
+    if end <= base + codec_pad && end < base + duration {
+        base
+    } else {
+        end
+    }
 }
 
 /// Unwrapped time when trailing audio or an audio-only clip finishes draining.
