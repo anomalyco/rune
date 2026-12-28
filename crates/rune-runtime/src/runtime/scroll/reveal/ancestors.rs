@@ -111,9 +111,11 @@ impl RuntimeCore {
     /// Expands logical `(start, end)` `margin` around `target` to clear any active explicit focus
     /// ring on `target` or an ancestor strictly inside `viewport` (including `Cx::focus_ring`,
     /// `El::focus_ring`, `El::focus_within_ring`, `El::focus_visible_within_ring`, and
-    /// `El::focus_ring_for`), measured from the box of the element that draws the ring. When an
-    /// ancestor's ring and `target` cannot both fit in `spare` (`viewport - target_len`), `target`
-    /// comes first and only a single fitting ring edge (if uniquely within `spare`) is kept.
+    /// `El::focus_ring_for`), measured from the box of the element that draws the ring so that box
+    /// stops at least `max(margin, reach)` from `viewport`'s edge. When an ancestor's box and that
+    /// room cannot both fit in `spare` (`viewport - target_len`), `target` comes first: the ring's
+    /// own reach is kept when it fits, and otherwise only a single fitting edge (if uniquely within
+    /// `spare`) is kept.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_focus_ring_margin(
         &self,
@@ -137,7 +139,28 @@ impl RuntimeCore {
         };
         let (t_lo, t_hi) = self.clip_span_to_inner_viewports(target, viewport, horizontal, raw_lo, raw_hi);
         let rtl = horizontal && matches!(self.tree.node(viewport).flow(), crate::el::Flow::Rtl);
+        let (m_lo, m_hi) = if rtl {
+            (margin.1.max(0.0), margin.0.max(0.0))
+        } else {
+            (margin.0.max(0.0), margin.1.max(0.0))
+        };
         let spare = spare.max(0.0);
+        let to_logical = |lo: f64, hi: f64| {
+            let (ext_lo, ext_hi) = ((t_lo - lo).max(0.0), (hi - t_hi).max(0.0));
+            if rtl { (ext_hi, ext_lo) } else { (ext_lo, ext_hi) }
+        };
+        let fit = |(s, e): (f64, f64), (cs, ce): (f64, f64)| {
+            let (ns, ne) = (s.max(cs), e.max(ce));
+            if ns + ne <= spare {
+                (ns, ne)
+            } else if ns + e <= spare && s + ne > spare {
+                (ns, e)
+            } else if s + ne <= spare && ns + e > spare {
+                (s, ne)
+            } else {
+                (s, e)
+            }
+        };
         let (mut start, mut end) = margin;
         for j in std::iter::successors(Some(target), |&p| self.scroll_parent(p))
             .take_while(|&p| p != viewport)
@@ -149,32 +172,25 @@ impl RuntimeCore {
                 && ol.color.a > 0.0
             {
                 let reach = f64::from(ol.width + ol.offset);
-                let (j_lo, j_hi) = if j == target {
-                    (raw_lo - reach, raw_hi + reach)
-                } else {
-                    let jt = self.node_target(j);
-                    let jd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, j);
-                    if horizontal {
-                        (f64::from(jt[0]) + jd[0] - reach, f64::from(jt[2].max(jt[0])) + jd[0] + reach)
-                    } else {
-                        (f64::from(jt[1]) + jd[1] - reach, f64::from(jt[3].max(jt[1])) + jd[1] + reach)
-                    }
-                };
-                let (r_lo, r_hi) = self.clip_span_to_inner_viewports(j, viewport, horizontal, j_lo, j_hi);
-                let (ext_lo, ext_hi) = ((t_lo - r_lo).max(0.0), (r_hi - t_hi).max(0.0));
-                let (es, ee) = if rtl { (ext_hi, ext_lo) } else { (ext_lo, ext_hi) };
                 if j == target {
+                    let (r_lo, r_hi) = self.clip_span_to_inner_viewports(j, viewport, horizontal, raw_lo - reach, raw_hi + reach);
+                    let (es, ee) = to_logical(r_lo, r_hi);
                     start = start.max(es);
                     end = end.max(ee);
                 } else {
-                    let (ns, ne) = (start.max(es), end.max(ee));
-                    if ns + ne <= spare {
-                        (start, end) = (ns, ne);
-                    } else if ns + end <= spare && start + ne > spare {
-                        start = ns;
-                    } else if start + ne <= spare && ns + end > spare {
-                        end = ne;
-                    }
+                    let jt = self.node_target(j);
+                    let jd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, j);
+                    let (b_lo, b_hi) = if horizontal {
+                        (f64::from(jt[0]) + jd[0], f64::from(jt[2].max(jt[0])) + jd[0])
+                    } else {
+                        (f64::from(jt[1]) + jd[1], f64::from(jt[3].max(jt[1])) + jd[1])
+                    };
+                    let (r_lo, r_hi) = self.clip_span_to_inner_viewports(j, viewport, horizontal, b_lo - reach, b_hi + reach);
+                    let (cb_lo, cb_hi) = self.clip_span_to_inner_viewports(j, viewport, horizontal, b_lo, b_hi);
+                    // Keep the ring unclipped first, then widen so the box clears `viewport`'s own
+                    // scroll margin (such as an edge fade) when that extra room also fits.
+                    (start, end) = fit((start, end), to_logical(r_lo, r_hi));
+                    (start, end) = fit((start, end), to_logical(r_lo.min(cb_lo - m_lo), r_hi.max(cb_hi + m_hi)));
                 }
             }
         }
