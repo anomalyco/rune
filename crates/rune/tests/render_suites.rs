@@ -184,6 +184,8 @@ pub mod a11y {
             use rune_a11y::{NoopChangeHandler, TreeUpdate};
             #[allow(unused_imports)]
             pub use rune_runtime_a11y::a11y::ios::tree::*;
+            #[path = "ios/hit_test_tests.rs"]
+            mod hit_test_tests;
             #[path = "ios/tree_tests.rs"]
             mod tree_tests;
             #[doc(hidden)]

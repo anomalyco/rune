@@ -1,0 +1,1 @@
+- Fix iOS accessibility hit testing returning a covered element beneath an overlay (such as a scrolled list card behind a tab bar) by implementing UIKit's public `accessibilityHitTest:withEvent:` (iOS 18+) on `RuneView` in reverse paint/tree order while keeping `accessibilityElements` in reading order and letting embedded native subviews answer first (#13251).
