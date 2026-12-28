@@ -881,6 +881,7 @@ fn file_hashing_and_supervisor_configs_use_custom_digest_provider() {
             store: None,
             exit_wait_ms: None,
             ready_timeout: None,
+            ui: None,
         };
         let run_with: fn(fn() -> crate::windows::supervisor::SupervisorConfig, &dyn DigestProvider) =
             crate::windows::run_if_asked_with_digest;

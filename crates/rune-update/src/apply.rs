@@ -203,11 +203,21 @@ pub fn build_windows_apply_argv(a: &WindowsApplyArgs) -> Vec<OsString> {
 /// Parses Windows `--apply-update` argv (starting with `--apply-update`), accepting 100% of `v1`
 /// flags and skipping unknown `--flag` / `--key val` tokens before `--`.
 pub fn parse_windows_apply_argv(argv: &[OsString]) -> Option<WindowsApplyArgs> {
+    parse_windows_apply_argv_with_quiet(argv).map(|(args, _)| args)
+}
+
+/// Like [`parse_windows_apply_argv`], also reporting whether `--quiet` appeared among the
+/// supervisor flags before `--`. Arguments after `--` and values of value-taking flags are never
+/// interpreted as `--quiet`.
+pub(crate) fn parse_windows_apply_argv_with_quiet(
+    argv: &[OsString],
+) -> Option<(WindowsApplyArgs, bool)> {
     let mut it = argv.iter().peekable();
     if it.next()?.to_str()? != "--apply-update" {
         return None;
     }
     let mut a = WindowsApplyArgs::default();
+    let mut quiet = false;
     while let Some(flag_os) = it.next() {
         let flag = flag_os.to_str()?;
         match flag {
@@ -220,6 +230,7 @@ pub fn parse_windows_apply_argv(argv: &[OsString]) -> Option<WindowsApplyArgs> {
             "--updates" => a.updates = PathBuf::from(it.next()?),
             "--cwd" => a.cwd = PathBuf::from(it.next()?),
             "--relaunch" => a.relaunch = true,
+            "--quiet" => quiet = true,
             "--" => {
                 a.rest = it.cloned().collect();
                 break;
@@ -229,7 +240,7 @@ pub fn parse_windows_apply_argv(argv: &[OsString]) -> Option<WindowsApplyArgs> {
         }
     }
     (!a.root.as_os_str().is_empty() && !a.staged.as_os_str().is_empty() && !a.exe.is_empty())
-        .then_some(a)
+        .then_some((a, quiet))
 }
 
 /// Emits the exact frozen `v1` macOS `--apply-update` argv sequence.
@@ -538,34 +549,17 @@ fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
     }
     #[cfg(windows)]
     {
-        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        if args.first().and_then(|s| s.to_str()) == Some("--apply-update") {
+        if std::env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(|s| s.to_str())
+            == Some("--apply-update")
+        {
             if let Some(make_win) = cfg.windows {
-                let Some(parsed) = parse_windows_apply_argv(&args) else {
-                    std::process::exit(2);
-                };
-                let mut win_cfg = make_win();
-                if let Some(dll) = std::env::var_os(crate::windows::supervisor::COMPANION_DLL_ENV)
-                    .and_then(|v| v.into_string().ok())
-                    .filter(|s| !s.is_empty())
-                {
-                    win_cfg.companion_dll = Some(dll);
+                match digest {
+                    Some(digest) => crate::windows::run_if_asked_with_digest(make_win, digest),
+                    None => crate::windows::run_if_asked_with(make_win),
                 }
-                #[cfg(all(feature = "win-install", any(test, feature = "test-hooks")))]
-                if let Some(base) =
-                    std::env::var_os(crate::windows::supervisor::TEST_UNINSTALL_KEY_ENV)
-                        .and_then(|v| v.into_string().ok())
-                        .filter(|s| !s.is_empty())
-                {
-                    win_cfg.registry_base = Some(base);
-                }
-                let code = match digest {
-                    Some(digest) => crate::windows::supervisor::run_apply_args_with_digest(
-                        &parsed, &win_cfg, digest,
-                    ),
-                    None => crate::windows::supervisor::run_apply_args(&parsed, &win_cfg),
-                };
-                std::process::exit(code);
             } else if let Some(digest) = digest {
                 crate::windows::run_if_asked_with_digest(
                     crate::windows::supervisor::SupervisorConfig::default,
@@ -574,15 +568,17 @@ fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
             } else {
                 crate::windows::run_if_asked(cfg.data_dir);
             }
-            return;
-        }
-        #[cfg(feature = "win-install")]
-        {
-            let make_win = cfg.windows;
-            crate::win_install::run_if_asked_with_product(
-                move || make_win.and_then(|make| make().product),
-                cfg.data_dir,
-            );
+        } else {
+            #[cfg(feature = "win-install")]
+            {
+                let make_win = cfg.windows;
+                crate::win_install::run_if_asked_with_product(
+                    move || make_win.and_then(|make| make().product),
+                    cfg.data_dir,
+                );
+            }
+            #[cfg(not(feature = "win-install"))]
+            let _ = cfg.data_dir;
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -595,4 +591,61 @@ fn run_if_asked_inner<D: FnOnce() -> Option<PathBuf>>(
 /// before GUI/storage initialization.
 pub fn run_if_asked(data_dir: impl FnOnce() -> Option<PathBuf>) {
     run_if_asked_with(ApplyHostConfig::new(data_dir));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_apply_quiet_flag_only_matches_before_separator() {
+        let base = WindowsApplyArgs {
+            wait: 42,
+            root: PathBuf::from(r"C:\Apps\Demo"),
+            staged: PathBuf::from(r"C:\Apps\.Demo.ready"),
+            exe: "Demo.exe".to_owned(),
+            version: "2.0.0".to_owned(),
+            sha256: "a".repeat(64),
+            updates: PathBuf::from(r"C:\Apps\.Demo-updates"),
+            cwd: PathBuf::from(r"C:\Apps"),
+            relaunch: true,
+            rest: vec![OsString::from("--flag")],
+        };
+        let normal = build_windows_apply_argv(&base);
+        assert_eq!(
+            parse_windows_apply_argv_with_quiet(&normal),
+            Some((base.clone(), false))
+        );
+        assert_eq!(parse_windows_apply_argv(&normal), Some(base.clone()));
+
+        // `--quiet` before `--` suppresses update UI and must not consume the following flag.
+        let mut quiet_before = normal.clone();
+        let sep = quiet_before
+            .iter()
+            .position(|a| a == "--")
+            .expect("separator");
+        quiet_before.insert(sep, OsString::from("--quiet"));
+        assert_eq!(
+            parse_windows_apply_argv_with_quiet(&quiet_before),
+            Some((base.clone(), true))
+        );
+
+        // `--quiet` used as the value of a value-taking flag must NOT be parsed as `--quiet`.
+        let mut quiet_as_val_args = base.clone();
+        quiet_as_val_args.version = "--quiet".to_owned();
+        let quiet_as_val = build_windows_apply_argv(&quiet_as_val_args);
+        assert_eq!(
+            parse_windows_apply_argv_with_quiet(&quiet_as_val),
+            Some((quiet_as_val_args, false))
+        );
+
+        // `--quiet` after `--` belongs to the relaunched app and must NOT suppress the update UI.
+        let mut quiet_after_args = base;
+        quiet_after_args.rest.push(OsString::from("--quiet"));
+        let quiet_after = build_windows_apply_argv(&quiet_after_args);
+        assert_eq!(
+            parse_windows_apply_argv_with_quiet(&quiet_after),
+            Some((quiet_after_args, false))
+        );
+    }
 }

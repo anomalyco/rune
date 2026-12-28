@@ -22,11 +22,14 @@ use std::time::Duration;
 use rune_core::handoff::{READY_DIR_ENV, without_relaunch_drops};
 use rune_core::time::{Instant, now};
 use rune_win32::Win32::Foundation::{
-    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_FAILED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_FAILED,
+    WAIT_OBJECT_0,
 };
 use rune_win32::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute};
 use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use rune_win32::Win32::System::Threading::WaitForMultipleObjects;
+use rune_win32::Win32::System::Threading::{
+    OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects, WaitForSingleObject,
+};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowThreadProcessId, IsWindowVisible,
 };
@@ -339,6 +342,48 @@ pub(super) fn spawn_app(
     Ok((child, u64::try_from(elapsed_us).unwrap_or(u64::MAX)))
 }
 
+pub(super) enum ReopenOutcome {
+    NotRequested,
+    Spawned(Child),
+    Failed,
+}
+
+pub(super) fn reopen_and_record_failure_outcome(
+    args: &WindowsApplyArgs,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    reason: &str,
+    reopen: bool,
+    log: &ApplyLog,
+) -> ReopenOutcome {
+    super::receipt::record_apply_failure_classified(
+        &args.updates,
+        &args.version,
+        digest,
+        kind,
+        reason,
+    );
+    if !reopen {
+        return ReopenOutcome::NotRequested;
+    }
+    match spawn_app(args, None, log) {
+        Ok((child, _)) => ReopenOutcome::Spawned(child),
+        Err(err) => {
+            log.line(&format!("reopening previous install failed: {err}"));
+            let full = format!("{reason}; relaunch failed: {err}");
+            super::receipt::record_apply_failure_classified(
+                &args.updates,
+                &args.version,
+                digest,
+                kind,
+                &full,
+            );
+            ReopenOutcome::Failed
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn reopen_and_record_failure(
     args: &WindowsApplyArgs,
     digest: Option<&str>,
@@ -347,23 +392,23 @@ pub(crate) fn reopen_and_record_failure(
     reopen: bool,
     log: &ApplyLog,
 ) {
-    super::receipt::record_apply_failure_classified(
-        &args.updates,
-        &args.version,
-        digest,
-        kind,
-        reason,
-    );
-    if reopen && let Err(err) = spawn_app(args, None, log) {
-        log.line(&format!("reopening previous install failed: {err}"));
-        let full = format!("{reason}; relaunch failed: {err}");
-        super::receipt::record_apply_failure_classified(
-            &args.updates,
-            &args.version,
-            digest,
-            kind,
-            &full,
-        );
+    let _ = reopen_and_record_failure_outcome(args, digest, kind, reason, reopen, log);
+}
+
+#[allow(unsafe_code)]
+pub(super) fn wait_for_exit(pid: u32, timeout_ms: u32) -> bool {
+    // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE` returns a handle we close once below, or
+    // null when the PID is already gone (`ERROR_INVALID_PARAMETER`).
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return std::io::Error::last_os_error().raw_os_error()
+            == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: `handle` is an owned live `PROCESS_SYNCHRONIZE` handle closed before returning.
+    unsafe {
+        let done = WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        done
     }
 }
 

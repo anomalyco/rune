@@ -1,21 +1,32 @@
 //! Minimal native Win32 progress window and error message box for interactive `win-setup`
-//! installs and uninstalls (zero GPU, zero ComCtl32 v6 manifest requirement).
+//! installs, uninstalls, and `--apply-update --relaunch` updates (zero GPU, zero ComCtl32 v6
+//! manifest requirement).
 //!
 //! Suppressed automatically when `--quiet` is passed, and disabled in `test` / `test-hooks` builds
-//! so automated installer tests never block on a modal dialog.
+//! so automated installer and update tests never block on a modal dialog.
 
+#[cfg(any(all(windows, feature = "in-app"), test))]
+use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Default `RT_GROUP_ICON` resource identifier emitted by `win_install::resources`.
 pub const DEFAULT_ICON_RESOURCE_ID: u16 = 1;
 
-/// Optional host-supplied strings and icon resource ID for the interactive `win-setup` progress
-/// window and error dialog. Unset fields fall back to concise defaults using the app's name.
+/// Default grace delay before `--apply-update --relaunch` opens its progress window so fast
+/// updates never flash a window.
+pub const DEFAULT_UPDATE_UI_DELAY: Duration = Duration::from_millis(500);
+
+/// Optional host-supplied strings and icon resource ID for the interactive `win-setup` and
+/// `--apply-update` progress window and error dialog. Unset fields fall back to concise defaults
+/// using the app's name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallUiText {
-    /// Window title (defaults to `"{app_name} Setup"`).
+    /// Window title (defaults to `"{app_name} Setup"` for setup, `"{app_name} Update"` for updates).
     pub title: Option<String>,
     /// Status line shown while verifying the attached installer payload SHA-256.
     pub verifying: Option<String>,
@@ -27,7 +38,14 @@ pub struct InstallUiText {
     pub installing: Option<String>,
     /// Status line shown during interactive `--uninstall`.
     pub uninstalling: Option<String>,
-    /// Caption for the error message box (defaults to `"{app_name} Setup"`).
+    /// Status line shown while `--apply-update` swaps the installed app bundle.
+    pub updating: Option<String>,
+    /// Status line shown while `--apply-update` waits for the updated app to draw its first frame.
+    pub starting: Option<String>,
+    /// Status line shown when `--apply-update` rolls back and restores the previous version.
+    pub restored: Option<String>,
+    /// Caption for the error message box (defaults to `title`, or `"{app_name} Setup"` /
+    /// `"{app_name} Update"`).
     pub error_title: Option<String>,
     /// Embedded `RT_GROUP_ICON` resource ID loaded from the running executable (defaults to `1`).
     pub icon_resource_id: Option<u16>,
@@ -64,6 +82,21 @@ impl InstallUiText {
         self
     }
 
+    pub fn updating(mut self, value: impl Into<String>) -> Self {
+        self.updating = Some(value.into());
+        self
+    }
+
+    pub fn starting(mut self, value: impl Into<String>) -> Self {
+        self.starting = Some(value.into());
+        self
+    }
+
+    pub fn restored(mut self, value: impl Into<String>) -> Self {
+        self.restored = Some(value.into());
+        self
+    }
+
     pub fn error_title(mut self, value: impl Into<String>) -> Self {
         self.error_title = Some(value.into());
         self
@@ -74,12 +107,14 @@ impl InstallUiText {
         self
     }
 
+    #[cfg(any(all(windows, feature = "win-install"), test))]
     pub(crate) fn resolved_title(&self, app_name: &str) -> String {
         self.title
             .clone()
             .unwrap_or_else(|| format!("{app_name} Setup"))
     }
 
+    #[cfg(any(all(windows, feature = "win-install"), test))]
     pub(crate) fn resolved_error_title(&self, app_name: &str) -> String {
         self.error_title
             .clone()
@@ -87,6 +122,14 @@ impl InstallUiText {
             .unwrap_or_else(|| format!("{app_name} Setup"))
     }
 
+    #[cfg(any(all(windows, feature = "in-app"), test))]
+    pub(crate) fn resolved_update_title(&self, app_name: &str) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| format!("{app_name} Update"))
+    }
+
+    #[cfg(any(all(windows, feature = "win-install"), test))]
     pub(crate) fn resolved_verifying(&self, app_name: &str) -> String {
         self.verifying
             .clone()
@@ -99,22 +142,46 @@ impl InstallUiText {
             .unwrap_or_else(|| format!("Closing running {app_name}..."))
     }
 
+    #[cfg(any(all(windows, feature = "win-install"), test))]
     pub(crate) fn resolved_extracting(&self, app_name: &str) -> String {
         self.extracting
             .clone()
             .unwrap_or_else(|| format!("Extracting {app_name}..."))
     }
 
+    #[cfg(any(all(windows, feature = "win-install"), test))]
     pub(crate) fn resolved_installing(&self, app_name: &str) -> String {
         self.installing
             .clone()
             .unwrap_or_else(|| format!("Installing {app_name}..."))
     }
 
+    #[cfg(any(all(windows, feature = "win-install"), test))]
     pub(crate) fn resolved_uninstalling(&self, app_name: &str) -> String {
         self.uninstalling
             .clone()
             .unwrap_or_else(|| format!("Uninstalling {app_name}..."))
+    }
+
+    #[cfg(any(all(windows, feature = "in-app"), test))]
+    pub(crate) fn resolved_updating(&self, app_name: &str) -> String {
+        self.updating
+            .clone()
+            .unwrap_or_else(|| format!("Updating {app_name}..."))
+    }
+
+    #[cfg(any(all(windows, feature = "in-app"), test))]
+    pub(crate) fn resolved_starting(&self, app_name: &str) -> String {
+        self.starting
+            .clone()
+            .unwrap_or_else(|| format!("Starting {app_name}..."))
+    }
+
+    #[cfg(any(all(windows, feature = "in-app"), test))]
+    pub(crate) fn resolved_restored(&self, app_name: &str) -> String {
+        self.restored
+            .clone()
+            .unwrap_or_else(|| format!("Previous {app_name} was restored."))
     }
 
     pub(crate) fn resolved_icon_id(&self) -> u16 {
@@ -122,48 +189,182 @@ impl InstallUiText {
     }
 }
 
-struct UiState {
-    status: String,
-    fraction: Option<f32>,
-    tick: u32,
-    closed: bool,
+/// Resolves the user-visible app name for `--apply-update` progress UI, preferring `ProductSpec::name`,
+/// then the executable's file stem, then `"Application"`.
+#[cfg(any(all(windows, feature = "in-app"), test))]
+pub(crate) fn resolve_update_app_name(product_name: Option<&str>, exe_name: &str) -> String {
+    if let Some(name) = product_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_owned();
+    }
+    if let Some(stem) = Path::new(exe_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return stem.to_owned();
+    }
+    "Application".to_owned()
+}
+
+/// Returns `true` when `--apply-update` should enable its opt-in progress UI: only for `--relaunch`
+/// when the host opted in via `SupervisorConfig::ui` (and `--quiet` did not clear `cfg.ui`).
+#[cfg(any(all(windows, feature = "in-app"), test))]
+pub(crate) const fn should_open_update_ui(relaunch: bool, has_ui: bool) -> bool {
+    relaunch && has_ui
+}
+
+pub(crate) struct UiState {
+    pub(crate) status: String,
+    pub(crate) fraction: Option<f32>,
+    #[cfg(windows)]
+    pub(crate) tick: u32,
+    pub(crate) closed: bool,
+}
+
+/// Waits up to `delay` unless `state.closed` becomes `true`. Returns `true` when the grace period
+/// elapsed and the window should open, or `false` if closed early.
+pub(crate) fn wait_grace_delay(state: &Mutex<UiState>, condvar: &Condvar, delay: Duration) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.closed {
+        return false;
+    }
+    if delay.is_zero() {
+        return true;
+    }
+    let deadline = rune_core::time::now() + delay;
+    while !guard.closed {
+        let now = rune_core::time::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break;
+        }
+        let (next, _) = condvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    !guard.closed
 }
 
 /// Handle to a background-thread Win32 progress window; closes and joins cleanly on drop.
 pub(crate) struct ProgressWindow {
     state: Arc<Mutex<UiState>>,
+    condvar: Arc<Condvar>,
     hwnd_bits: Arc<AtomicUsize>,
+    #[cfg(test)]
+    shown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ProgressWindow {
-    /// Opens a centered native Win32 progress window when `quiet` is `false`. Returns `None` in
-    /// quiet mode, in `test` / `test-hooks` builds, or if spawning the UI thread fails.
+    /// Opens a centered native Win32 progress window immediately when `quiet` is `false`. Returns
+    /// `None` in quiet mode, in `test` / `test-hooks` builds, or if spawning the UI thread fails.
+    #[cfg(any(all(windows, feature = "win-install"), test))]
     pub(crate) fn open(
         quiet: bool,
         title: String,
         initial_status: String,
         icon_id: u16,
     ) -> Option<Self> {
+        Self::open_delayed(quiet, title, initial_status, icon_id, Duration::ZERO)
+    }
+
+    /// Like [`Self::open`], waiting up to `delay` before creating and showing the Win32 window so
+    /// fast operations never flash a window or pay USER32/GDI initialization cost.
+    pub(crate) fn open_delayed(
+        quiet: bool,
+        title: String,
+        initial_status: String,
+        icon_id: u16,
+        delay: Duration,
+    ) -> Option<Self> {
         if quiet || cfg!(any(test, feature = "test-hooks")) {
+            return None;
+        }
+        Self::spawn_with_runner(initial_status, delay, move |st, _cv, hb| {
+            win32::run_window_loop(title, icon_id, st, hb);
+        })
+    }
+
+    fn spawn_with_runner(
+        initial_status: String,
+        delay: Duration,
+        runner: impl FnOnce(Arc<Mutex<UiState>>, Arc<Condvar>, Arc<AtomicUsize>) + Send + 'static,
+    ) -> Option<Self> {
+        let state = Arc::new(Mutex::new(UiState {
+            status: initial_status,
+            fraction: None,
+            #[cfg(windows)]
+            tick: 0,
+            closed: false,
+        }));
+        let condvar = Arc::new(Condvar::new());
+        let hwnd_bits = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let shown = Arc::new(AtomicBool::new(false));
+        let st = Arc::clone(&state);
+        let cv = Arc::clone(&condvar);
+        let hb = Arc::clone(&hwnd_bits);
+        let thread = std::thread::Builder::new()
+            .name("rune-win-setup-ui".to_owned())
+            .spawn(move || {
+                if !wait_grace_delay(&st, &cv, delay) {
+                    return;
+                }
+                runner(st, cv, hb);
+            })
+            .ok()?;
+        Some(Self {
+            state,
+            condvar,
+            hwnd_bits,
+            #[cfg(test)]
+            shown,
+            thread: Some(thread),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_delayed_for_test(
+        quiet: bool,
+        initial_status: String,
+        delay: Duration,
+        runner: impl FnOnce(Arc<Mutex<UiState>>, Arc<Condvar>, Arc<AtomicUsize>, Arc<AtomicBool>)
+            + Send
+            + 'static,
+    ) -> Option<Self> {
+        if quiet {
             return None;
         }
         let state = Arc::new(Mutex::new(UiState {
             status: initial_status,
             fraction: None,
+            #[cfg(windows)]
             tick: 0,
             closed: false,
         }));
+        let condvar = Arc::new(Condvar::new());
         let hwnd_bits = Arc::new(AtomicUsize::new(0));
+        let shown = Arc::new(AtomicBool::new(false));
         let st = Arc::clone(&state);
+        let cv = Arc::clone(&condvar);
         let hb = Arc::clone(&hwnd_bits);
+        let sh = Arc::clone(&shown);
         let thread = std::thread::Builder::new()
             .name("rune-win-setup-ui".to_owned())
-            .spawn(move || win32::run_window_loop(title, icon_id, st, hb))
+            .spawn(move || {
+                if !wait_grace_delay(&st, &cv, delay) {
+                    return;
+                }
+                runner(st, cv, hb, sh);
+            })
             .ok()?;
         Some(Self {
             state,
+            condvar,
             hwnd_bits,
+            shown,
             thread: Some(thread),
         })
     }
@@ -176,7 +377,14 @@ impl ProgressWindow {
             guard.status = status.into();
             guard.fraction = fraction.filter(|f| f.is_finite()).map(|f| f.clamp(0.0, 1.0));
         }
-        win32::post_refresh(self.hwnd_bits.load(Ordering::Acquire));
+        self.condvar.notify_all();
+        win32::post_refresh(self.hwnd_bits.load(Ordering::SeqCst));
+    }
+
+    /// Returns `true` once the window has actually opened and been shown on screen.
+    #[cfg(test)]
+    pub(crate) fn was_shown(&self) -> bool {
+        self.shown.load(Ordering::Acquire)
     }
 }
 
@@ -186,7 +394,8 @@ impl Drop for ProgressWindow {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.closed = true;
         }
-        win32::post_close(self.hwnd_bits.load(Ordering::Acquire));
+        self.condvar.notify_all();
+        win32::post_close(self.hwnd_bits.load(Ordering::SeqCst));
         if let Some(handle) = self.thread.take() {
             handle.join().ok();
         }
@@ -196,6 +405,7 @@ impl Drop for ProgressWindow {
 /// Shows a modal Win32 error `MessageBoxW` for a failed interactive install or uninstall.
 ///
 /// No-op in `test` / `test-hooks` builds so automated tests never hang waiting for a click.
+#[cfg(any(all(windows, feature = "win-install"), test))]
 pub(crate) fn show_error_dialog(title: &str, message: &str) {
     if cfg!(any(test, feature = "test-hooks")) {
         return;
@@ -203,7 +413,27 @@ pub(crate) fn show_error_dialog(title: &str, message: &str) {
     win32::message_box_error(title, message);
 }
 
-#[allow(unsafe_code, dead_code)]
+#[cfg(not(windows))]
+mod win32 {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    use super::UiState;
+
+    pub(super) fn post_refresh(_hwnd_bits: usize) {}
+    pub(super) fn post_close(_hwnd_bits: usize) {}
+    pub(super) fn message_box_error(_title: &str, _message: &str) {}
+    pub(super) fn run_window_loop(
+        _title: String,
+        _icon_id: u16,
+        _state: Arc<Mutex<UiState>>,
+        _hwnd_bits: Arc<AtomicUsize>,
+    ) {
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod win32 {
     use std::cell::RefCell;
     use std::ptr;
@@ -216,18 +446,25 @@ mod win32 {
         PAINTSTRUCT, SetBkMode, SetTextColor, UpdateWindow,
     };
     use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+    #[cfg(any(feature = "win-install", test))]
+    use rune_win32::Win32::UI::WindowsAndMessaging::MessageBoxW;
     use rune_win32::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, IMAGE_ICON, KillTimer, LR_DEFAULTSIZE, LoadImageW, MSG,
-        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOW, SetTimer,
-        ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER,
-        WNDCLASSEXW, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+        GetMessageW, GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic,
+        IsWindowVisible, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOW,
+        SendMessageW, SetTimer, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
+        WM_PAINT, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_DLGMODALFRAME,
+        WS_OVERLAPPED, WS_SYSMENU,
     };
 
     use super::UiState;
 
+    #[cfg(any(feature = "win-install", test))]
     const MB_OK: u32 = 0x0000_0000;
+    #[cfg(any(feature = "win-install", test))]
     const MB_ICONERROR: u32 = 0x0000_0010;
+    #[cfg(any(feature = "win-install", test))]
     const MB_SETFOREGROUND: u32 = 0x0001_0000;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
@@ -280,6 +517,7 @@ mod win32 {
         }
     }
 
+    #[cfg(any(feature = "win-install", test))]
     pub(super) fn message_box_error(title: &str, message: &str) {
         let caption = to_wide(title);
         let body = to_wide(message);
@@ -306,23 +544,43 @@ mod win32 {
         // SAFETY: `GetModuleHandleW(null)` returns the current executable's module handle.
         let hinst = unsafe { GetModuleHandleW(ptr::null()) };
         // SAFETY: `MAKEINTRESOURCEW(icon_id)` passes an integer resource ID with no provenance;
-        // `LoadImageW` returns null cleanly when the executable has no embedded icon.
-        let icon = unsafe {
+        // `LoadImageW` with `LR_SHARED` returns a shared handle (or null when absent) that Windows
+        // owns without needing `DestroyIcon`.
+        let icon_big = unsafe {
             LoadImageW(
                 hinst,
                 ptr::without_provenance(usize::from(icon_id)),
                 IMAGE_ICON,
                 0,
                 0,
-                LR_DEFAULTSIZE,
+                LR_DEFAULTSIZE | LR_SHARED,
             )
+        };
+        // SAFETY: `GetSystemMetrics` takes plain metric indices and has no pointer arguments.
+        let (sm_w, sm_h) =
+            unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        // SAFETY: same `MAKEINTRESOURCEW(icon_id)` + `LR_SHARED` contract for the caption-size icon.
+        let icon_small_raw = unsafe {
+            LoadImageW(
+                hinst,
+                ptr::without_provenance(usize::from(icon_id)),
+                IMAGE_ICON,
+                sm_w,
+                sm_h,
+                LR_SHARED,
+            )
+        };
+        let icon_small = if icon_small_raw.is_null() {
+            icon_big
+        } else {
+            icon_small_raw
         };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
-            hIcon: icon,
-            hIconSm: icon,
+            hIcon: icon_big,
+            hIconSm: icon_small,
             lpszClassName: class_name.as_ptr(),
             ..WNDCLASSEXW::default()
         };
@@ -339,12 +597,13 @@ mod win32 {
 
         ACTIVE_UI.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&state)));
         // SAFETY: `class_name` and `title_w` are valid NUL-terminated UTF-16 strings for this call.
+        // Omit `WS_VISIBLE` so a window closed before `ShowWindow` never flashes on screen.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_DLGMODALFRAME,
                 class_name.as_ptr(),
                 title_w.as_ptr(),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                 x,
                 y,
                 WIN_W,
@@ -360,23 +619,50 @@ mod win32 {
             return;
         }
 
-        hwnd_bits.store(hwnd.expose_provenance(), Ordering::Release);
+        hwnd_bits.store(hwnd.expose_provenance(), Ordering::SeqCst);
         let already_closed = state.lock().unwrap_or_else(|e| e.into_inner()).closed;
         if already_closed {
             // SAFETY: `hwnd` was just created on this thread and has not been destroyed yet.
             unsafe {
                 DestroyWindow(hwnd);
             }
-            hwnd_bits.store(0, Ordering::Release);
+            hwnd_bits.store(0, Ordering::SeqCst);
             ACTIVE_UI.with(|slot| *slot.borrow_mut() = None);
             return;
         }
 
-        // SAFETY: `hwnd` is owned by this thread; `SetTimer`, `ShowWindow`, `UpdateWindow`, and
-        // the message loop operate strictly on this thread's window.
+        // SAFETY: `hwnd` is owned by this thread; `WM_SETICON`, `SetTimer`, `ShowWindow`,
+        // `IsIconic`/`IsWindowVisible`, `UpdateWindow`, and the message loop operate strictly on
+        // this thread's window.
         unsafe {
+            // `WS_EX_DLGMODALFRAME` suppresses class icons in the caption unless per-window
+            // `WM_SETICON` is sent explicitly.
+            if !icon_big.is_null() {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    ICON_BIG as WPARAM,
+                    icon_big.expose_provenance() as LPARAM,
+                );
+            }
+            if !icon_small.is_null() {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    ICON_SMALL as WPARAM,
+                    icon_small.expose_provenance() as LPARAM,
+                );
+            }
             SetTimer(hwnd, TIMER_ID, TIMER_MS, None);
             ShowWindow(hwnd, SW_SHOW);
+            // A GUI process's first `ShowWindow` ignores `SW_SHOW` when the parent passed
+            // `STARTF_USESHOWWINDOW` (such as `SW_HIDE` from `windowsHide: true` or
+            // `SW_SHOWMINNOACTIVE` from a minimized shortcut). Recover once if hidden or iconic.
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
+            }
             UpdateWindow(hwnd);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -384,7 +670,7 @@ mod win32 {
                 DispatchMessageW(&msg);
             }
         }
-        hwnd_bits.store(0, Ordering::Release);
+        hwnd_bits.store(0, Ordering::SeqCst);
         ACTIVE_UI.with(|slot| *slot.borrow_mut() = None);
     }
 
@@ -547,31 +833,5 @@ mod win32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn install_ui_text_defaults_and_overrides() {
-        let def = InstallUiText::default();
-        assert_eq!(def.resolved_title("Demo"), "Demo Setup");
-        assert_eq!(def.resolved_error_title("Demo"), "Demo Setup");
-        assert_eq!(def.resolved_icon_id(), DEFAULT_ICON_RESOURCE_ID);
-        assert!(def.resolved_extracting("Demo").contains("Demo"));
-
-        let custom = InstallUiText::default()
-            .title("Installing Demo")
-            .error_title("Demo Install Failed")
-            .extracting("Unpacking...")
-            .icon_resource_id(7);
-        assert_eq!(custom.resolved_title("Demo"), "Installing Demo");
-        assert_eq!(custom.resolved_error_title("Demo"), "Demo Install Failed");
-        assert_eq!(custom.resolved_extracting("Demo"), "Unpacking...");
-        assert_eq!(custom.resolved_icon_id(), 7);
-    }
-
-    #[test]
-    fn progress_window_is_suppressed_when_quiet_or_in_tests() {
-        assert!(ProgressWindow::open(true, "T".into(), "S".into(), 1).is_none());
-        assert!(ProgressWindow::open(false, "T".into(), "S".into(), 1).is_none());
-    }
-}
+#[path = "ui_tests.rs"]
+mod tests;

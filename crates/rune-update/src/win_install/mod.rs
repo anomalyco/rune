@@ -80,8 +80,15 @@ pub mod registry;
 pub mod scheme;
 #[cfg(all(windows, feature = "win-install"))]
 pub mod shortcut;
-#[cfg(all(windows, feature = "win-install"))]
+#[cfg(all(windows, any(feature = "win-install", feature = "in-app")))]
 pub mod ui;
+#[cfg(all(test, not(windows), any(feature = "win-install", feature = "in-app")))]
+pub(crate) mod ui;
+#[cfg(any(
+    all(windows, feature = "in-app"),
+    all(test, any(feature = "win-install", feature = "in-app"))
+))]
+pub(crate) mod update_ui;
 #[cfg(all(windows, feature = "win-install"))]
 mod uninstall;
 
@@ -105,8 +112,8 @@ pub use cli::{
     InstallCliOptions, UninstallCleanupOptions, UninstallCliOptions, WIN_INSTALL_MARKER,
     run_if_asked_with_product, run_if_asked_with_ui,
 };
-#[cfg(all(windows, feature = "win-install"))]
-pub use ui::{DEFAULT_ICON_RESOURCE_ID, InstallUiText};
+#[cfg(all(windows, any(feature = "win-install", feature = "in-app")))]
+pub use ui::{DEFAULT_ICON_RESOURCE_ID, DEFAULT_UPDATE_UI_DELAY, InstallUiText};
 #[cfg(all(windows, feature = "win-install"))]
 pub use self::ops::{
     Identity, default_root, installed_root, other_installs, refresh, refresh_under, register,

@@ -22,15 +22,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune_core::time::{UNIX_EPOCH, system_now};
-use rune_win32::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0,
-};
+use rune_win32::Win32::Foundation::FILETIME;
 use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use rune_win32::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-};
+use rune_win32::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
-use crate::apply::{WindowsApplyArgs, parse_windows_apply_argv};
+use crate::apply::{WindowsApplyArgs, parse_windows_apply_argv_with_quiet};
 use crate::crypto::{DigestProvider, ShaDigestProvider};
 use crate::handoff::windows::{
     HandoffEffect, HandoffEvent, HandoffState, PublishFailure, step,
@@ -40,13 +36,17 @@ use crate::tx::windows::{PublishError, format_publish_error, is_dir_hold_error};
 
 pub use super::handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
 use super::handoff_spawn::{
-    ReadyDirGuard, prepare_ready_dir, reopen_and_record_failure, spawn_app, wait_new_ready,
+    ReadyDirGuard, prepare_ready_dir, reopen_and_record_failure_outcome, spawn_app, wait_for_exit,
+    wait_new_ready,
 };
+use super::progress_ui::UpdateProgressUi;
 use super::receipt::ApplyLog;
 #[cfg(test)]
 pub(crate) use super::recovery::recover_post_publish_mismatch;
 use super::recovery;
-use super::timing::{CountingDigest, WindowsTiming, tx_mode_label};
+use super::timing::{
+    CountingDigest, WindowsTiming, resolve_exit_wait_ms, resolve_ready_timeout, tx_mode_label,
+};
 use super::txf::Mode;
 use super::{beside, bundle, plain, receipt};
 
@@ -92,6 +92,9 @@ pub struct SupervisorConfig {
     /// Override replacement readiness timeout (`None` uses `WINDOWS_READY_TIMEOUT` = 30 s, or
     /// `FaultPlan` in tests).
     pub ready_timeout: Option<Duration>,
+    /// Opt-in native Win32 progress window shown while `--apply-update --relaunch` takes longer
+    /// than ~500 ms. `None` (default) keeps the supervisor headless.
+    pub ui: Option<crate::win_install::InstallUiText>,
 }
 
 struct SwapToken {
@@ -121,10 +124,13 @@ pub fn run_if_asked_with_digest(
     if args_os.first().and_then(|a| a.to_str()) != Some("--apply-update") {
         return;
     }
-    let Some(args) = parse_windows_apply_argv(&args_os) else {
+    let Some((args, quiet)) = parse_windows_apply_argv_with_quiet(&args_os) else {
         std::process::exit(2);
     };
     let mut cfg = make_cfg();
+    if quiet {
+        cfg.ui = None;
+    }
     if let Some(dll) = std::env::var_os(COMPANION_DLL_ENV)
         .and_then(|v| v.into_string().ok())
         .filter(|s| !s.is_empty())
@@ -212,6 +218,7 @@ pub(crate) fn run_apply_args_inner(
     let mut failure_kind = ApplyFailureKind::MechanismBlocked;
     let mut allow_reopen = true;
     let mut install_lock: Option<crate::tx::InstallLock> = None;
+    let mut progress_ui = UpdateProgressUi::start(args, &effective_cfg);
     let record_fail = |kind: ApplyFailureKind, msg: &str| {
         receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, msg);
     };
@@ -224,6 +231,7 @@ pub(crate) fn run_apply_args_inner(
     let code = loop {
         match step(&mut state, event) {
             HandoffEffect::WaitOldExit { .. } => {
+                progress_ui.set_closing();
                 let wait_ms = resolve_exit_wait_ms(&effective_cfg);
                 // Pre-acquire before waiting (parent never holds it); retry in `PublishSwap` if busy.
                 if args.wait != 0 && install_lock.is_none() {
@@ -272,6 +280,7 @@ pub(crate) fn run_apply_args_inner(
                 }
             }
             HandoffEffect::PublishSwap => {
+                progress_ui.set_updating();
                 // Hold `.install.lock` until exit (child readiness never acquires it).
                 if install_lock.is_none() {
                     let lock_began = rune_core::time::now();
@@ -389,6 +398,7 @@ pub(crate) fn run_apply_args_inner(
                             timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
                             failure_kind = rec.kind;
                             allow_reopen = rec.relaunch_verified;
+                            progress_ui.record_publish_failure(rec.status);
                             event = HandoffEvent::PublishFailed {
                                 reason: rec.reason,
                                 status: rec.status,
@@ -426,6 +436,7 @@ pub(crate) fn run_apply_args_inner(
                         };
                         log.line(&format!("couldn't publish {}: {diag}", args.version));
                         failure_kind = kind;
+                        progress_ui.record_publish_failure(status);
                         event = HandoffEvent::PublishFailed {
                             reason: diag,
                             status,
@@ -433,29 +444,32 @@ pub(crate) fn run_apply_args_inner(
                     }
                 }
             }
-            HandoffEffect::SpawnNew => match prepare_ready_dir(&args.updates) {
-                Ok(ready_guard) => match spawn_app(args, Some(&ready_guard.ready_dir), &log) {
-                    Ok((child, spawn_us)) => {
-                        timing.spawn_us = Some(spawn_us);
-                        timing.mark("helper.spawned");
-                        event = HandoffEvent::Spawned {
-                            child,
-                            ready_pipe: ready_guard,
-                        };
-                    }
+            HandoffEffect::SpawnNew => {
+                progress_ui.set_starting();
+                match prepare_ready_dir(&args.updates) {
+                    Ok(ready_guard) => match spawn_app(args, Some(&ready_guard.ready_dir), &log) {
+                        Ok((child, spawn_us)) => {
+                            timing.spawn_us = Some(spawn_us);
+                            timing.mark("helper.spawned");
+                            event = HandoffEvent::Spawned {
+                                child,
+                                ready_pipe: ready_guard,
+                            };
+                        }
+                        Err(reason) => {
+                            drop(ready_guard);
+                            log.line(&reason);
+                            failure_kind = ApplyFailureKind::MechanismBlocked;
+                            event = HandoffEvent::SpawnFailed(reason);
+                        }
+                    },
                     Err(reason) => {
-                        drop(ready_guard);
                         log.line(&reason);
                         failure_kind = ApplyFailureKind::MechanismBlocked;
                         event = HandoffEvent::SpawnFailed(reason);
                     }
-                },
-                Err(reason) => {
-                    log.line(&reason);
-                    failure_kind = ApplyFailureKind::MechanismBlocked;
-                    event = HandoffEvent::SpawnFailed(reason);
                 }
-            },
+            }
             HandoffEffect::WaitNewReady { timeout } => {
                 let ready_budget = resolve_ready_timeout(&effective_cfg, timeout);
                 let expected_exe = args.root.join(&args.exe);
@@ -469,6 +483,7 @@ pub(crate) fn run_apply_args_inner(
                 timing.ready_wait_us = Some(crate::apply::elapsed_us_since(ready_began));
                 match result {
                     Ok(outcome) => {
+                        progress_ui.close();
                         timing.launched_via = Some(outcome.launched_via);
                         timing.ready_source = outcome.source;
                         timing.mark("helper.ready_frame");
@@ -524,7 +539,15 @@ pub(crate) fn run_apply_args_inner(
             }
             HandoffEffect::ReopenRestoredAndFail { swap, reason } => {
                 let _ = swap.mode;
-                reopen_and_record_failure(args, digest, failure_kind, &reason, args.relaunch, &log);
+                let outcome = reopen_and_record_failure_outcome(
+                    args,
+                    digest,
+                    failure_kind,
+                    &reason,
+                    args.relaunch,
+                    &log,
+                );
+                progress_ui.on_reopen(outcome, true);
                 timing.flush_json(false, Some(&reason), counting.sha256_calls());
                 break 1;
             }
@@ -535,7 +558,9 @@ pub(crate) fn run_apply_args_inner(
             } => {
                 let _ = swap.mode;
                 let msg = format!("{reason}; rollback failed: {rollback_error}");
+                log.flush_and_disable_buffering();
                 record_fail(ApplyFailureKind::RollbackFailed, &msg);
+                progress_ui.close();
                 timing.flush_json(false, Some(&msg), counting.sha256_calls());
                 break 1;
             }
@@ -548,7 +573,7 @@ pub(crate) fn run_apply_args_inner(
                 if retire_stage {
                     recovery::retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
                 }
-                reopen_and_record_failure(
+                let outcome = reopen_and_record_failure_outcome(
                     args,
                     digest,
                     failure_kind,
@@ -556,6 +581,7 @@ pub(crate) fn run_apply_args_inner(
                     reopen_old && allow_reopen,
                     &log,
                 );
+                progress_ui.on_reopen(outcome, false);
                 timing.flush_json(false, Some(&reason), counting.sha256_calls());
                 break 1;
             }
@@ -571,6 +597,7 @@ pub(crate) fn run_apply_args_inner(
                 child,
                 ready_pipe,
             } => {
+                progress_ui.close();
                 drop(ready_pipe);
                 drop(child);
                 timing.flush_json(true, None, counting.sha256_calls());
@@ -580,6 +607,7 @@ pub(crate) fn run_apply_args_inner(
                 break 0;
             }
             HandoffEffect::Unexpected { reason, .. } => {
+                progress_ui.close();
                 record_fail(ApplyFailureKind::MechanismBlocked, reason);
                 timing.flush_json(false, Some(reason), counting.sha256_calls());
                 break 1;
@@ -587,24 +615,8 @@ pub(crate) fn run_apply_args_inner(
         }
     };
     drop(install_lock);
+    progress_ui.finish_after_unlock();
     code
-}
-
-#[allow(unsafe_code)]
-fn wait_for_exit(pid: u32, timeout_ms: u32) -> bool {
-    // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE` returns a handle we close once below, or
-    // null when the PID is already gone (`ERROR_INVALID_PARAMETER`).
-    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        return std::io::Error::last_os_error().raw_os_error()
-            == Some(ERROR_INVALID_PARAMETER as i32);
-    }
-    // SAFETY: `handle` is an owned live `PROCESS_SYNCHRONIZE` handle closed before returning.
-    unsafe {
-        let done = WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0;
-        CloseHandle(handle);
-        done
-    }
 }
 
 /// Retries `publish` up to [`RENAME_TRIES`] (128) times across transient `ERROR_SHARING_VIOLATION`
@@ -748,28 +760,6 @@ fn fault_sharing_violation(attempt: u32) -> Option<(std::io::Error, bool)> {
         )),
         _ => None,
     }
-}
-
-fn resolve_exit_wait_ms(cfg: &SupervisorConfig) -> u32 {
-    if let Some(ms) = cfg.exit_wait_ms {
-        return ms;
-    }
-    #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(plan) = crate::fault::current_plan() {
-        return u32::try_from(plan.timeouts.exit_wait_ms).unwrap_or(EXIT_WAIT_MS);
-    }
-    EXIT_WAIT_MS
-}
-
-fn resolve_ready_timeout(cfg: &SupervisorConfig, default: Duration) -> Duration {
-    if let Some(explicit) = cfg.ready_timeout {
-        return explicit;
-    }
-    #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(plan) = crate::fault::current_plan() {
-        return Duration::from_millis(plan.timeouts.first_frame_ms);
-    }
-    default
 }
 
 #[allow(unsafe_code)]

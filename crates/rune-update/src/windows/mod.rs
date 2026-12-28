@@ -12,6 +12,7 @@ pub mod detect;
 pub mod handoff_spawn;
 pub mod plain;
 mod platform;
+mod progress_ui;
 pub mod receipt;
 pub(crate) mod recovery;
 mod stage;

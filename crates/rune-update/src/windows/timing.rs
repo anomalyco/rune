@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use rune_core::time::{Instant, now};
 
@@ -13,6 +14,7 @@ use crate::crypto::{DigestHasher, DigestProvider};
 use crate::json::{TimingExtra, encode_timing_json_pretty_with};
 use crate::model::UpdateError;
 
+use super::supervisor::{EXIT_WAIT_MS, SupervisorConfig};
 use super::txf::Mode;
 
 /// Transparent [`DigestProvider`] wrapper counting SHA-256 invocations during a Windows swap.
@@ -180,6 +182,28 @@ impl WindowsTiming {
         };
         rune_core::fs::write_atomic_nosync(&self.updates.join("apply-timing.json"), &bytes).ok();
     }
+}
+
+pub(super) fn resolve_exit_wait_ms(cfg: &SupervisorConfig) -> u32 {
+    if let Some(ms) = cfg.exit_wait_ms {
+        return ms;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(plan) = crate::fault::current_plan() {
+        return u32::try_from(plan.timeouts.exit_wait_ms).unwrap_or(EXIT_WAIT_MS);
+    }
+    EXIT_WAIT_MS
+}
+
+pub(super) fn resolve_ready_timeout(cfg: &SupervisorConfig, default: Duration) -> Duration {
+    if let Some(explicit) = cfg.ready_timeout {
+        return explicit;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(plan) = crate::fault::current_plan() {
+        return Duration::from_millis(plan.timeouts.first_frame_ms);
+    }
+    default
 }
 
 #[cfg(test)]
