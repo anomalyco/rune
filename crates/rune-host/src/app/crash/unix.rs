@@ -240,10 +240,10 @@ fn write_report_file(kind: CrashKind, fault_address: Option<u64>, pcs: &[usize])
     }
 
     let modules_ptr = MODULES.load(Ordering::Acquire);
-    // SAFETY: `MODULES` only ever stores leaked, immutable `ModuleSnapshot` pointers.
     let modules = if modules_ptr.is_null() {
         None
     } else {
+        // SAFETY: `MODULES` only ever stores leaked, immutable `ModuleSnapshot` pointers.
         Some(unsafe { &*modules_ptr })
     };
 

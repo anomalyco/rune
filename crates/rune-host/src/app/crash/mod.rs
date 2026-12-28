@@ -425,7 +425,7 @@ fn current_frame_stage() -> Option<FrameStage> {
 }
 
 fn resolve_dir(explicit: Option<&Path>, app_id: Option<&str>) -> Option<PathBuf> {
-    resolve_dir_with(explicit, app_id, |id| rune_core::dirs::AppDirs::new(id))
+    resolve_dir_with(explicit, app_id, rune_core::dirs::AppDirs::new)
 }
 
 fn resolve_dir_with(

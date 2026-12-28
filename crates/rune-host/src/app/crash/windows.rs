@@ -204,10 +204,10 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
         }
 
         let modules_ptr = MODULES.load(Ordering::Acquire);
-        // SAFETY: `MODULES` only stores leaked, immutable `ModuleSnapshot` pointers.
         let modules = if modules_ptr.is_null() {
             None
         } else {
+            // SAFETY: `MODULES` only stores leaked, immutable `ModuleSnapshot` pointers.
             Some(unsafe { &*modules_ptr })
         };
 
