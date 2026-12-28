@@ -953,3 +953,30 @@ fn shortcut_hint_trims_skips_blank_and_wires_macos_ax_attributes() {
     assert!(MACOS_NODE_CLASS_RS.contains("sel!(accessibilityAttributeNames)"));
     assert!(MACOS_NODE_ACTIONS_RS.contains("node.keyboard_shortcut().is_some()"));
 }
+
+const RUNE_HOST_MACOS_A11Y_RS: &str = include_str!("../../../rune-host/src/a11y_host/macos.rs");
+
+#[test]
+fn macos_exposes_selected_text_setter_visible_range_hit_test_and_menu_notifications() {
+    assert!(MACOS_NODE_CLASS_RS.contains("sel!(setAccessibilitySelectedText:)"));
+    assert!(MACOS_NODE_CLASS_RS.contains("sel!(accessibilityVisibleCharacterRange)"));
+    assert!(MACOS_NODE_ACTIONS_RS.contains("sel!(setAccessibilitySelectedText:)"));
+    assert!(MACOS_NODE_ACTIONS_RS.contains("sel!(accessibilityVisibleCharacterRange)"));
+    assert!(MACOS_NODE_TEXT_RS.contains("Action::ReplaceSelectedText"));
+    assert!(MACOS_NODE_TEXT_RS.contains("node.visible_utf16_range()"));
+    assert!(
+        !MACOS_ADAPTER_RS.contains(".unwrap_or(root)"),
+        "QueryContext::hit_test must not fall back to root when node_at_point returns None"
+    );
+    assert!(
+        MACOS_ADAPTER_RS.contains("node.is_root() && node.role() == Role::Window"),
+        "QueryContext::hit_test must return None for the synthetic Role::Window root"
+    );
+    assert!(
+        RUNE_HOST_MACOS_A11Y_RS.contains("point_in_view(view, point)"),
+        "RuneViewA11yHandler::accessibility_hit_test must fall back to super only inside view bounds"
+    );
+    for snippet in ["MenuOpened", "MenuClosed", "\"AXMenuOpened\"", "\"AXMenuClosed\""] {
+        assert!(MACOS_EVENT_RS.contains(snippet), "macos/event.rs missing {snippet}");
+    }
+}

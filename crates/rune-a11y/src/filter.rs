@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::geometry::Rect;
+use crate::model::NodeId;
 #[cfg(feature = "windows")]
 use crate::model::NodeFlags;
 use crate::roles::Role;
@@ -73,8 +74,16 @@ pub(crate) fn is_clipped_by_scroll_parent(
 const MAX_ANCESTOR_DEPTH: usize = 4096;
 
 /// Clipped screen-space visibility shared by Windows UIA (`IsOffscreen`, `GetVisibleRanges`),
-/// Linux AT-SPI2 (`State::Showing`), and Android (`setBoundsInScreen`, `setVisibleToUser`).
-#[cfg_attr(not(all(target_os = "windows", feature = "windows")), allow(dead_code))]
+/// macOS `AXVisibleCharacterRange`, Linux AT-SPI2 (`State::Showing`), and Android
+/// (`setBoundsInScreen`, `setVisibleToUser`).
+#[cfg_attr(
+    not(any(
+        all(target_os = "windows", feature = "windows"),
+        all(target_os = "macos", feature = "macos"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) enum VisibleClip {
     Hidden,
     Unbounded,
@@ -84,7 +93,14 @@ pub(crate) enum VisibleClip {
 /// Computes `node`'s visible bounding rectangle clipped against every `clips_children()` ancestor
 /// and the root node's bounds, returning `VisibleClip::Unbounded` when neither `node` nor any
 /// clipping ancestor carries bounds.
-#[cfg_attr(not(all(target_os = "windows", feature = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "windows", feature = "windows"),
+        all(target_os = "macos", feature = "macos"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
     if node.is_hidden() {
         return VisibleClip::Hidden;
@@ -116,6 +132,56 @@ pub(crate) fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
         Some(rect) => VisibleClip::Rect(rect),
         None => VisibleClip::Unbounded,
     }
+}
+
+/// Returns whether a `Role::TextRun` or drawn `long_text` line node `run` is visible within its
+/// enclosing text container `root_id` (whose own clipped viewport is `doc_clip`).
+#[cfg_attr(
+    not(any(
+        all(target_os = "windows", feature = "windows"),
+        all(target_os = "macos", feature = "macos"),
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn is_run_visible(run: &NodeRef<'_>, root_id: NodeId, doc_clip: Option<Rect>) -> bool {
+    if run.is_hidden() {
+        return false;
+    }
+    // Rune omits bounds for fully clipped runs; treat missing bounds as not visible rather than
+    // inheriting a visible ancestor's rect.
+    let Some(bounds) = run.bounding_box() else {
+        return false;
+    };
+    if bounds.is_empty() {
+        return false;
+    }
+    let mut visible = match doc_clip {
+        Some(clip) => bounds.intersect(clip),
+        None => bounds,
+    };
+    if visible.is_empty() {
+        return false;
+    }
+    let mut cur = run.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.id() == root_id {
+            break;
+        }
+        if ancestor.is_hidden() {
+            return false;
+        }
+        if ancestor.clips_children()
+            && let Some(clip) = ancestor.bounding_box()
+        {
+            visible = visible.intersect(clip);
+            if visible.is_empty() {
+                return false;
+            }
+        }
+        cur = ancestor.parent();
+    }
+    true
 }
 
 /// Returns `true` when `node` lies strictly inside a `Role::Document` or `Role::Feed` subtree,

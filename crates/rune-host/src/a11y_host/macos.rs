@@ -111,8 +111,33 @@ mod native {
             };
             // Both `self.state` RefCell borrow and `SharedA11yTree` lock are released before
             // `query.hit_test` runs AppKit coordinate conversion on `view`.
-            MacosA11yQuery::Handled(query.hit_test(view, point))
+            if let Some(hit) = query.hit_test(view, point) {
+                return MacosA11yQuery::Handled(Some(hit));
+            }
+            if point_in_view(view, point) {
+                MacosA11yQuery::FallbackToSuper
+            } else {
+                MacosA11yQuery::Handled(None)
+            }
         }
+    }
+
+    fn point_in_view(view: &NSView, screen_point: NSPoint) -> bool {
+        if !screen_point.x.is_finite() || !screen_point.y.is_finite() {
+            return false;
+        }
+        let Some(window) = view.window() else {
+            return false;
+        };
+        let win_pt = window.convert_point_from_screen(screen_point);
+        let pt = view.convert_point_from_view(win_pt, None);
+        let bounds = view.bounds();
+        pt.x.is_finite()
+            && pt.y.is_finite()
+            && pt.x >= bounds.origin.x
+            && pt.x < bounds.origin.x + bounds.size.width
+            && pt.y >= bounds.origin.y
+            && pt.y < bounds.origin.y + bounds.size.height
     }
 
     #[doc(hidden)] pub struct Adapter {

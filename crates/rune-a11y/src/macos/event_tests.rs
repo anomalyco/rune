@@ -771,3 +771,152 @@ fn user_info_dictionary_populates_expected_ax_keys() {
         Some(true)
     );
 }
+
+#[test]
+fn menu_open_close_hide_and_unhide_post_ax_menu_notifications() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2)]);
+    let bar = Node::new(Role::MenuBar);
+    let mut group = Node::new(Role::Group);
+    group.set_children(vec![]);
+
+    let ctx = make_context(TreeUpdate {
+        nodes: vec![(NodeId(0), root), (NodeId(1), bar), (NodeId(2), group)],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+
+    // Adding a visible Role::Menu emits AXMenuOpened; Role::MenuBar does not.
+    let mut root_open = Node::new(Role::Window);
+    root_open.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+    let mut menu = Node::new(Role::Menu);
+    menu.set_label("File");
+    let opened = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root_open), (NodeId(3), menu)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(3),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(
+        opened.iter().any(|(id, name)| *id == NodeId(3) && name == "AXMenuOpened"),
+        "expected AXMenuOpened on NodeId(3), got {opened:?}"
+    );
+    assert!(!opened.iter().any(|(_, name)| name == "AXMenuClosed"));
+
+    // Updating a visible Role::Menu in place does not re-emit AXMenuOpened or AXMenuClosed.
+    let mut menu_renamed = Node::new(Role::Menu);
+    menu_renamed.set_label("Edit");
+    let renamed = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(3), menu_renamed)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(3),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(!renamed.iter().any(|(_, name)| name == "AXMenuOpened" || name == "AXMenuClosed"));
+
+    // Removing the Role::Menu emits AXMenuClosed BEFORE NodeDestroyed.
+    let mut root_closed = Node::new(Role::Window);
+    root_closed.set_children(vec![NodeId(1), NodeId(2)]);
+    let close_events = collect_events(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root_closed)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let closed_pos = close_events.iter().position(|ev| {
+        matches!(
+            ev,
+            QueuedEvent::Generic {
+                node_id,
+                notification: super::MacNotificationKind::MenuClosed,
+            } if *node_id == NodeId(3)
+        )
+    });
+    let destroyed_pos = close_events
+        .iter()
+        .position(|ev| matches!(ev, QueuedEvent::NodeDestroyed(id) if *id == NodeId(3)));
+    assert!(
+        matches!((closed_pos, destroyed_pos), (Some(c), Some(d)) if c < d),
+        "AXMenuClosed must precede NodeDestroyed for removed menu"
+    );
+
+    // Adding a hidden menu inside Group(2) does not emit AXMenuOpened; unhiding Group(2) does;
+    // hiding Group(2) again emits AXMenuClosed before NodeDestroyed.
+    let mut group_hidden = Node::new(Role::Group);
+    group_hidden.set_hidden();
+    group_hidden.set_children(vec![NodeId(4)]);
+    let mut nested_menu = Node::new(Role::Menu);
+    nested_menu.set_label("Submenu");
+    let hidden_add = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(2), group_hidden), (NodeId(4), nested_menu)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(!hidden_add.iter().any(|(_, name)| name == "AXMenuOpened" || name == "AXMenuClosed"));
+
+    let mut group_shown = Node::new(Role::Group);
+    group_shown.set_children(vec![NodeId(4)]);
+    let unhidden = notifications(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(2), group_shown)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    assert!(
+        unhidden.iter().any(|(id, name)| *id == NodeId(4) && name == "AXMenuOpened"),
+        "expected AXMenuOpened on nested menu when ancestor un-hides, got {unhidden:?}"
+    );
+
+    let mut group_rehidden = Node::new(Role::Group);
+    group_rehidden.set_hidden();
+    group_rehidden.set_children(vec![NodeId(4)]);
+    let rehide_events = collect_events(
+        &ctx,
+        TreeUpdate {
+            nodes: vec![(NodeId(2), group_rehidden)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+    );
+    let rehide_closed = rehide_events.iter().position(|ev| {
+        matches!(
+            ev,
+            QueuedEvent::Generic {
+                node_id,
+                notification: super::MacNotificationKind::MenuClosed,
+            } if *node_id == NodeId(4)
+        )
+    });
+    let rehide_destroyed = rehide_events
+        .iter()
+        .position(|ev| matches!(ev, QueuedEvent::NodeDestroyed(id) if *id == NodeId(4)));
+    assert!(
+        matches!((rehide_closed, rehide_destroyed), (Some(c), Some(d)) if c < d),
+        "AXMenuClosed must precede NodeDestroyed when hiding ancestor of Role::Menu"
+    );
+}

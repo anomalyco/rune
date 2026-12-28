@@ -26,6 +26,7 @@ use crate::{
 };
 
 use super::context::Context;
+use super::ns_string;
 use super::roles::{NodeWrapper, Value};
 use super::text_change::{
     TextSelectionChange, build_text_selection_user_info, derive_text_selection_change,
@@ -41,12 +42,15 @@ pub enum MacNotificationKind {
     SelectedRowsChanged = 3,
     RowExpanded = 4,
     RowCollapsed = 5,
+    MenuOpened = 6,
+    MenuClosed = 7,
 }
 
 impl MacNotificationKind {
     #[inline]
     pub(crate) fn as_ns_notification(self) -> *const AnyObject {
-        // SAFETY: every variant resolves to an immutable AppKit `NSString *` static.
+        // SAFETY: every variant resolves to an immutable AppKit `NSString *` static or a
+        // process-lifetime `OnceLock`-cached `NSString *`.
         unsafe {
             match self {
                 Self::FocusedUIElementChanged => {
@@ -57,6 +61,8 @@ impl MacNotificationKind {
                 Self::SelectedRowsChanged => NSAccessibilitySelectedRowsChangedNotification,
                 Self::RowExpanded => NSAccessibilityRowExpandedNotification,
                 Self::RowCollapsed => NSAccessibilityRowCollapsedNotification,
+                Self::MenuOpened => ns_string!("AXMenuOpened"),
+                Self::MenuClosed => ns_string!("AXMenuClosed"),
             }
         }
     }
@@ -218,6 +224,8 @@ pub struct MacEventDiff {
     events: SmallBuf<QueuedEvent, 4>,
     text_changed: FxHashSet<NodeId>,
     selected_rows_changed: FxHashSet<NodeId>,
+    menu_opened: FxHashSet<NodeId>,
+    menu_closed: FxHashSet<NodeId>,
 }
 
 const _: () = {
@@ -258,12 +266,46 @@ impl MacEventDiff {
         out
     }
 
+    fn enqueue_menu_opened(&mut self, node_id: NodeId) {
+        if self.menu_opened.insert(node_id) {
+            self.events.push(QueuedEvent::Generic {
+                node_id,
+                notification: MacNotificationKind::MenuOpened,
+            });
+        }
+    }
+
+    fn enqueue_menu_closed(&mut self, node_id: NodeId) {
+        if self.menu_closed.insert(node_id) {
+            self.events.push(QueuedEvent::Generic {
+                node_id,
+                notification: MacNotificationKind::MenuClosed,
+            });
+        }
+    }
+
+    fn open_menus_in_subtree(&mut self, node: &NodeRef<'_>) {
+        let mut to_visit = VecDeque::new();
+        to_visit.push_back(*node);
+        while let Some(cur) = to_visit.pop_front() {
+            if cur.role() == Role::Menu && filter(&cur) == FilterResult::Include {
+                self.enqueue_menu_opened(cur.id());
+            }
+            for child in cur.filtered_children(&filter) {
+                to_visit.push_back(child);
+            }
+        }
+    }
+
     fn remove_subtree(&mut self, node: &NodeRef<'_>) {
         let mut to_remove = VecDeque::new();
         to_remove.push_back(*node);
         while let Some(cur) = to_remove.pop_front() {
             for child in cur.filtered_children(&filter) {
                 to_remove.push_back(child);
+            }
+            if cur.role() == Role::Menu && filter(&cur) == FilterResult::Include {
+                self.enqueue_menu_closed(cur.id());
             }
             self.events.push(QueuedEvent::NodeDestroyed(cur.id()));
         }
@@ -319,6 +361,9 @@ impl BridgeChangeHandler for MacEventDiff {
         if filter(node) != FilterResult::Include {
             return;
         }
+        if node.role() == Role::Menu {
+            self.enqueue_menu_opened(node.id());
+        }
         if node.is_selected() == Some(true) {
             self.enqueue_selected_rows_change_if_needed(node);
         }
@@ -348,11 +393,28 @@ impl BridgeChangeHandler for MacEventDiff {
             if new_filter_result == FilterResult::ExcludeSubtree {
                 self.remove_subtree(old_node);
             } else {
+                if old_filter_result == FilterResult::Include && old_node.role() == Role::Menu {
+                    self.enqueue_menu_closed(new_node.id());
+                } else if old_filter_result == FilterResult::ExcludeSubtree {
+                    self.open_menus_in_subtree(new_node);
+                }
                 self.events.push(QueuedEvent::NodeDestroyed(new_node.id()));
             }
             return;
         }
         let node_id = new_node.id();
+        if old_filter_result == FilterResult::ExcludeSubtree {
+            self.open_menus_in_subtree(new_node);
+        } else if new_node.role() == Role::Menu
+            && (old_filter_result != FilterResult::Include || old_node.role() != Role::Menu)
+        {
+            self.enqueue_menu_opened(node_id);
+        } else if old_filter_result == FilterResult::Include
+            && old_node.role() == Role::Menu
+            && new_node.role() != Role::Menu
+        {
+            self.enqueue_menu_closed(node_id);
+        }
         let old_wrapper = NodeWrapper(old_node);
         let new_wrapper = NodeWrapper(new_node);
         if old_wrapper.title() != new_wrapper.title() {
@@ -433,6 +495,9 @@ impl BridgeChangeHandler for MacEventDiff {
         self.insert_text_change_if_needed(node);
         if node.is_selected() == Some(true) {
             self.enqueue_selected_rows_change_if_needed(node);
+        }
+        if filter(node) == FilterResult::Include && node.role() == Role::Menu {
+            self.enqueue_menu_closed(node.id());
         }
         self.events.push(QueuedEvent::NodeDestroyed(node.id()));
     }

@@ -247,6 +247,7 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
             || node.text_selection().is_some();
     }
     if selector == sel!(accessibilityNumberOfCharacters)
+        || selector == sel!(accessibilityVisibleCharacterRange)
         || selector == sel!(accessibilityInsertionPointLineNumber)
         || selector == sel!(accessibilityRangeForLine:)
         || selector == sel!(accessibilityRangeForPosition:)
@@ -259,6 +260,11 @@ pub(super) fn selector_allowed(node: &NodeRef<'_>, selector: Sel) -> bool {
         || selector == sel!(setAccessibilitySelectedTextRange:)
     {
         return node.supports_text_ranges() || long_text(node).is_some();
+    }
+    if selector == sel!(setAccessibilitySelectedText:) {
+        return !node.is_read_only()
+            && !node.is_disabled()
+            && node.supports_action(Action::ReplaceSelectedText, &filter);
     }
     if selector == sel!(setAccessibilityValue:) {
         return (node.supports_text_ranges() && !node.is_read_only())

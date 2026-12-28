@@ -19,8 +19,8 @@ use rune_objc::{Retained, Weak};
 
 use crate::{
     A11yTree, ActionHandler, ActionRequest, ActivationHandler, BridgeChangeHandler, FilterResult,
-    NoopChangeHandler, Node, NodeId, Role, SharedA11yTree, TreeId, TreeInfo, TreeUpdate,
-    UpdateKind, common_filter as filter,
+    NoopChangeHandler, Node, NodeId, NodeRef, Point, Role, SharedA11yTree, TreeId, TreeInfo,
+    TreeUpdate, UpdateKind, common_filter as filter,
 };
 
 use super::context::{ActionHandlerNoMut, ActionHandlerWrapper, Context};
@@ -140,16 +140,26 @@ impl QueryContext {
     /// Resolves `-[NSView accessibilityHitTest:]` as a retained `NSObject`.
     ///
     /// Converts `point` through AppKit on `view` BEFORE acquiring the `SharedA11yTree` read lock.
+    /// Returns `None` when `view` is unattached, `point` is outside all included nodes, or only
+    /// the synthetic `Role::Window` root matches so the host `NSView` can answer with its window
+    /// or `nil`.
     pub fn hit_test(&self, view: &NSView, point: NSPoint) -> Option<Retained<NSObject>> {
-        let view_point = view_point_from_ns_point(view, point);
+        let view_point = view_point_from_ns_point(view, point)?;
         let tree = self.0.read_tree();
-        let root = tree.root();
-        let root_point = root.transform().inverse() * view_point;
-        let node = root.node_at_point(root_point, &filter).unwrap_or(root);
-        let platform_node = self.0.get_or_create_platform_node(node.id());
+        let node_id = hit_test_node(tree.root(), view_point)?;
+        let platform_node = self.0.get_or_create_platform_node(node_id);
         // SAFETY: `PlatformNode` (`RuneA11yNode`) subclasses `NSAccessibilityElement` / `NSObject`.
         Some(unsafe { platform_node.cast::<NSObject>() })
     }
+}
+
+pub(super) fn hit_test_node(root: NodeRef<'_>, view_point: Point) -> Option<NodeId> {
+    let root_point = root.transform().inverse() * view_point;
+    let node = root.node_at_point(root_point, &filter)?;
+    if node.is_root() && node.role() == Role::Window {
+        return None;
+    }
+    Some(node.id())
 }
 
 enum State {

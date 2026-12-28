@@ -2,21 +2,26 @@
 
 #![allow(unsafe_code)]
 
+use std::ptr;
+
 use rune_objc::app_kit::{
     NSAccessibilityMarkedMisspelledTextAttribute, NSAccessibilityMisspelledTextAttribute, NSView,
 };
 use rune_objc::foundation::{
     NSAttributedString, NSMutableAttributedString, NSMutableDictionary, NSNumber,
 };
-use rune_objc::{NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send};
+use rune_objc::{AnyObject, NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString, Retained, msg_send};
 
 use crate::long_text::{
     DrawnLine, Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text,
 };
 use crate::text::{TextPosition as ResolvedPosition, TextRange};
-use crate::{Action, ActionData, ActionRequest, NodeRef, Point, Rect, TextPosition, TextSelection};
+use crate::{
+    Action, ActionData, ActionRequest, NodeRef, Point, Rect, TextPosition, TextSelection,
+    common_filter as filter,
+};
 
-use super::super::ns_string;
+use super::super::{is_kind_of, ns_string};
 use super::PlatformNode;
 
 pub(crate) fn from_ns_range<'a>(node: &'a NodeRef<'a>, ns_range: NSRange) -> Option<TextRange<'a>> {
@@ -46,16 +51,21 @@ pub(crate) fn to_ns_range_for_character(pos: &ResolvedPosition<'_>) -> NSRange {
 
 /// Converts a screen-space `NSPoint` into `view`'s physical pixel coordinates via AppKit.
 ///
+/// Returns `None` when `view` is not attached to a window or coordinates/scale are non-finite.
 /// Callers must invoke this BEFORE acquiring any `RefCell` borrow or `SharedA11yTree` read lock
 /// so AppKit queries never execute while Rust locks are held.
-pub(crate) fn view_point_from_ns_point(view: &NSView, point: NSPoint) -> Point {
-    let Some(window) = view.window() else {
-        return Point::ZERO;
-    };
+pub(crate) fn view_point_from_ns_point(view: &NSView, point: NSPoint) -> Option<Point> {
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return None;
+    }
+    let window = view.window()?;
     let point = window.convert_point_from_screen(point);
     let point = view.convert_point_from_view(point, None);
     let factor = window.backing_scale_factor();
-    Point::new(
+    if !factor.is_finite() || factor <= 0.0 {
+        return None;
+    }
+    let pt = Point::new(
         point.x * factor,
         if view.is_flipped() {
             point.y * factor
@@ -63,7 +73,8 @@ pub(crate) fn view_point_from_ns_point(view: &NSView, point: NSPoint) -> Point {
             let view_bounds = view.bounds();
             (view_bounds.size.height - point.y) * factor
         },
-    )
+    );
+    pt.is_finite().then_some(pt)
 }
 
 pub(crate) fn to_ns_rect(view: &NSView, rect: Rect) -> NSRect {
@@ -272,6 +283,14 @@ impl PlatformNode {
         .unwrap_or_else(|| NSRange::new(0, 0))
     }
 
+    pub(super) fn text_visible_character_range(&self) -> NSRange {
+        self.resolve(|node| {
+            let (location, length) = node.visible_utf16_range();
+            NSRange::new(location, length)
+        })
+        .unwrap_or_else(|| NSRange::new(0, 0))
+    }
+
     pub(super) fn text_insertion_point_line_number(&self) -> NSInteger {
         self.resolve(|node| {
             if let Some((text, s)) = long_text(node) {
@@ -319,7 +338,7 @@ impl PlatformNode {
         let Ok(Some(view_point)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.try_ivars()?.context.upgrade()?;
             let view = context.view.load()?;
-            Some(view_point_from_ns_point(&view, point))
+            view_point_from_ns_point(&view, point)
         })) else {
             return NSRange::new(0, 0);
         };
@@ -572,6 +591,32 @@ impl PlatformNode {
         .unwrap_or_else(|| NSRange::new(0, 0))
     }
 
+    pub(super) fn text_set_selected_text(&self, text: Option<&AnyObject>) {
+        let Some(text) = text else {
+            return;
+        };
+        if !is_kind_of(text, rune_objc::class!(NSString)) {
+            return;
+        }
+        // SAFETY: Verified above via `isKindOfClass:` that `text` is an `NSString`.
+        let value = unsafe { NSString::read_ptr(ptr::from_ref(text)) };
+        let _ = self.resolve_action(|node, tree| {
+            if node.is_read_only()
+                || node.is_disabled()
+                || !node.supports_action(Action::ReplaceSelectedText, &filter)
+            {
+                return None;
+            }
+            let (target_node, target_tree) = tree.locate_node(node.id())?;
+            Some(ActionRequest {
+                action: Action::ReplaceSelectedText,
+                target_tree,
+                target_node,
+                data: Some(ActionData::Value(value.into())),
+            })
+        });
+    }
+
     pub(super) fn text_set_selected_text_range(&self, range: NSRange) {
         let _ = self.resolve_action(|node, tree| {
             if let Some((text, _)) = long_text(node) {
@@ -607,3 +652,7 @@ impl PlatformNode {
 #[cfg(test)]
 #[path = "../text_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../text_edit_tests.rs"]
+mod edit_tests;

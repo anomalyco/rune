@@ -374,6 +374,79 @@ impl<'a> NodeRef<'a> {
         }
         (index == total).then(|| self.document_end())
     }
+
+    /// Returns the `(location, length)` UTF-16 span covering currently visible `Role::TextRun`s
+    /// (or drawn visual lines for `long_text` fields), clipped against `self`, its clipping
+    /// ancestors, and the tree root. Returns `(0, 0)` when hidden, empty, or nothing is visible.
+    #[cfg_attr(not(any(all(target_os = "macos", feature = "macos"), test)), allow(dead_code))]
+    pub(crate) fn visible_utf16_range(&self) -> (usize, usize) {
+        if let Some((text, _)) = crate::long_text::long_text(self) {
+            if text.is_empty() {
+                return (0, 0);
+            }
+            let doc_clip = match crate::filter::visible_clip_rect(self) {
+                crate::filter::VisibleClip::Hidden => return (0, 0),
+                crate::filter::VisibleClip::Unbounded => None,
+                crate::filter::VisibleClip::Rect(rect) => Some(rect),
+            };
+            let state = crate::long_text::drawn_state(self, text);
+            let root_id = self.id();
+            let mut first_start: Option<usize> = None;
+            let mut last_end = 0usize;
+            for line in &state.lines {
+                if line.start < line.end
+                    && crate::filter::is_run_visible(&line.node, root_id, doc_clip)
+                {
+                    if first_start.is_none() {
+                        first_start = Some(line.start);
+                    }
+                    last_end = line.end;
+                }
+            }
+            return match first_start {
+                Some(start) => text.utf16_span_with(start, last_end, state.content_key),
+                None => (0, 0),
+            };
+        }
+        if !self.supports_text_ranges() {
+            return (0, 0);
+        }
+        let doc_clip = match crate::filter::visible_clip_rect(self) {
+            crate::filter::VisibleClip::Hidden => return (0, 0),
+            crate::filter::VisibleClip::Unbounded => None,
+            crate::filter::VisibleClip::Rect(rect) => Some(rect),
+        };
+        let root_id = self.id();
+        let is_masked = self.text_runs_need_masking();
+        let mask_u16 = PASSWORD_MASKING_CHARACTER.len_utf16();
+        let mut u16_offset = 0usize;
+        let mut first_start: Option<usize> = None;
+        let mut last_end = 0usize;
+        for run in self.text_runs() {
+            let run_u16 = if is_masked {
+                run.data().character_lengths().len() * mask_u16
+            } else {
+                let text = run.data().value().unwrap_or_default();
+                if text.is_ascii() {
+                    text.len()
+                } else {
+                    text.chars().map(char::len_utf16).sum()
+                }
+            };
+            let run_end = u16_offset + run_u16;
+            if run_u16 > 0 && crate::filter::is_run_visible(&run, root_id, doc_clip) {
+                if first_start.is_none() {
+                    first_start = Some(u16_offset);
+                }
+                last_end = run_end;
+            }
+            u16_offset = run_end;
+        }
+        match first_start {
+            Some(start) => (start, last_end.saturating_sub(start)),
+            None => (0, 0),
+        }
+    }
 }
 
 /// Fallback lines per logical page when container or line bounds are unavailable or non-positive.

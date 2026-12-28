@@ -1,0 +1,1 @@
+- Expose `setAccessibilitySelectedText:` (`Action::ReplaceSelectedText`), `accessibilityVisibleCharacterRange` (`AXVisibleCharacterRange`), and `AXMenuOpened`/`AXMenuClosed` notifications on macOS accessibility, and stop `QueryContext::hit_test` from falling back to the synthetic `Role::Window` root when nothing is hit or the view has no window (#13005).

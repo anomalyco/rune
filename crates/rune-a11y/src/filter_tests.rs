@@ -379,3 +379,101 @@ fn common_filter_clips_inner_scroll_views_inside_root_web_area_unless_in_documen
     }
     assert_eq!(common_filter(&tree.node_by_id(NodeId(202)).unwrap()), FilterResult::Include);
 }
+
+#[test]
+fn visible_utf16_range_clips_runs_surrogates_and_long_text_drawn_lines() {
+    use crate::{TextPosition, TextSelection};
+
+    let make_run = |text: &str, bounds: Option<Rect>| {
+        let mut r = Node::new(Role::TextRun);
+        r.set_value(text);
+        r.set_character_lengths(text.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+        if let Some(b) = bounds {
+            r.set_bounds(b);
+        }
+        r
+    };
+
+    // Single-line field matching the macOS reproducer: visible range spans all 10 UTF-16 units.
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 400.0, 300.0));
+    root.set_children(vec![NodeId(1), NodeId(10), NodeId(20), NodeId(30)]);
+
+    let mut field = Node::new(Role::TextInput);
+    field.set_bounds(Rect::new(10.0, 10.0, 200.0, 40.0));
+    field.set_value("some words");
+    field.set_children(vec![NodeId(2)]);
+
+    // Clipped multiline field with offscreen first/last lines, emoji surrogate pair, and omitted-bounds run.
+    let mut sv = Node::new(Role::ScrollView);
+    sv.set_bounds(Rect::new(0.0, 50.0, 200.0, 90.0));
+    sv.set_clips_children();
+    sv.set_children(vec![NodeId(11)]);
+    let mut multi = Node::new(Role::MultilineTextInput);
+    multi.set_bounds(Rect::new(0.0, 30.0, 200.0, 130.0));
+    multi.set_children(vec![NodeId(12), NodeId(13), NodeId(14), NodeId(15), NodeId(16)]);
+
+    // Long-text field (>64 KiB model using `\x1frune-lines`) with partial visibility and emoji.
+    let long_val = "aa\n😀bb\ncc\ndd";
+    let mut long_field = Node::new(Role::MultilineTextInput);
+    long_field.set_bounds(Rect::new(0.0, 100.0, 200.0, 140.0));
+    long_field.set_value(long_val);
+    long_field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(20), character_index: 0 },
+        focus: TextPosition { node: NodeId(20), character_index: 0 },
+    });
+    long_field.set_children(vec![NodeId(21)]);
+    let mut lbox = Node::new(Role::GenericContainer);
+    lbox.set_class_name("\x1frune-lines");
+    lbox.set_author_id("0:0");
+    lbox.set_bounds(Rect::new(0.0, 100.0, 200.0, 140.0));
+    lbox.set_children(vec![NodeId(22), NodeId(23), NodeId(24), NodeId(25)]);
+    let make_line = |span: &str, bounds: Option<Rect>| {
+        let mut n = Node::new(Role::GenericContainer);
+        n.set_class_name("\x1frune-line");
+        n.set_author_id(span);
+        if let Some(b) = bounds {
+            n.set_bounds(b);
+        }
+        n
+    };
+
+    // Hidden text field must report (0, 0).
+    let mut hidden_field = Node::new(Role::TextInput);
+    hidden_field.set_bounds(Rect::new(10.0, 200.0, 100.0, 220.0));
+    hidden_field.set_hidden();
+    hidden_field.set_children(vec![NodeId(31)]);
+
+    let tree = make_tree(
+        NodeId(0),
+        vec![
+            (NodeId(0), root),
+            (NodeId(1), field),
+            (NodeId(2), make_run("some words", Some(Rect::new(10.0, 10.0, 200.0, 40.0)))),
+            (NodeId(10), sv),
+            (NodeId(11), multi),
+            (NodeId(12), make_run("top\n", Some(Rect::new(0.0, 30.0, 100.0, 50.0)))),
+            (NodeId(13), make_run("a😀\n", Some(Rect::new(0.0, 50.0, 100.0, 70.0)))),
+            (NodeId(14), make_run("mid\n", Some(Rect::new(0.0, 70.0, 100.0, 90.0)))),
+            (NodeId(15), make_run("omit\n", None)),
+            (NodeId(16), make_run("bot", Some(Rect::new(0.0, 90.0, 100.0, 110.0)))),
+            (NodeId(20), long_field),
+            (NodeId(21), lbox),
+            (NodeId(22), make_line("0:3", Some(Rect::new(0.0, 80.0, 100.0, 95.0)))),
+            (NodeId(23), make_line("3:10", Some(Rect::new(0.0, 100.0, 100.0, 120.0)))),
+            (NodeId(24), make_line("10:13", Some(Rect::new(0.0, 120.0, 100.0, 140.0)))),
+            (NodeId(25), make_line("13:15", Some(Rect::new(0.0, 150.0, 100.0, 170.0)))),
+            (NodeId(30), hidden_field),
+            (NodeId(31), make_run("hidden", Some(Rect::new(10.0, 200.0, 100.0, 220.0)))),
+        ],
+    );
+
+    assert_eq!(tree.node_by_id(NodeId(1)).unwrap().visible_utf16_range(), (0, 10));
+    // "top\n" (4 UTF-16) is clipped above; "a😀\n" (4 UTF-16) + "mid\n" (4 UTF-16) are visible.
+    assert_eq!(tree.node_by_id(NodeId(11)).unwrap().visible_utf16_range(), (4, 8));
+    // "aa\n" (3 UTF-16) offscreen; "😀bb\n" (5 UTF-16) + "cc\n" (3 UTF-16) visible -> (3, 8).
+    assert_eq!(tree.node_by_id(NodeId(20)).unwrap().visible_utf16_range(), (3, 8));
+    assert_eq!(tree.node_by_id(NodeId(30)).unwrap().visible_utf16_range(), (0, 0));
+    // Non-text node returns (0, 0).
+    assert_eq!(tree.node_by_id(NodeId(0)).unwrap().visible_utf16_range(), (0, 0));
+}

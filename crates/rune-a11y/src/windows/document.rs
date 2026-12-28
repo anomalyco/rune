@@ -12,7 +12,7 @@ use rune_win32::Win32::System::Com::SAFEARRAY;
 
 use crate::long_text::{drawn_lines, long_text};
 use crate::text::{InnerPosition, TextRange};
-use crate::{Action, ActionRequest, FilterResult, NodeId, NodeRef, Rect, Role, common_filter as filter};
+use crate::{Action, ActionRequest, FilterResult, NodeId, NodeRef, Role, common_filter as filter};
 
 use super::com::{
     IRawElementProviderSimple, IRawElementProviderSimpleVtbl, ITextChildProviderVtbl,
@@ -249,47 +249,7 @@ fn enclosing_element_id(range: &TextRange<'_>) -> NodeId {
         .unwrap_or(root_id)
 }
 
-pub(super) use crate::filter::{VisibleClip, visible_clip_rect};
-
-fn is_run_visible(run: &NodeRef<'_>, root_id: NodeId, doc_clip: Option<Rect>) -> bool {
-    if run.is_hidden() {
-        return false;
-    }
-    // Rune omits bounds for fully clipped runs; treat missing bounds as not visible rather than
-    // inheriting a visible ancestor's rect.
-    let Some(bounds) = run.bounding_box() else {
-        return false;
-    };
-    if bounds.is_empty() {
-        return false;
-    }
-    let mut visible = match doc_clip {
-        Some(clip) => bounds.intersect(clip),
-        None => bounds,
-    };
-    if visible.is_empty() {
-        return false;
-    }
-    let mut cur = run.parent();
-    while let Some(ancestor) = cur {
-        if ancestor.id() == root_id {
-            break;
-        }
-        if ancestor.is_hidden() {
-            return false;
-        }
-        if ancestor.clips_children()
-            && let Some(clip) = ancestor.bounding_box()
-        {
-            visible = visible.intersect(clip);
-            if visible.is_empty() {
-                return false;
-            }
-        }
-        cur = ancestor.parent();
-    }
-    true
-}
+pub(super) use crate::filter::{VisibleClip, is_run_visible, visible_clip_rect};
 
 fn push_range(out: &mut Vec<ComPtr<IUnknown>>, range: ComPtr<ITextRangeProvider>) {
     // SAFETY: `ITextRangeProviderVtbl` embeds `IUnknownVtbl` at offset 0.
