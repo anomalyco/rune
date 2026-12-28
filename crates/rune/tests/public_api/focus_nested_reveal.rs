@@ -297,6 +297,128 @@ fn tab_reveals_whole_ring_of_padded_focus_within_ring_box() {
 }
 
 #[test]
+fn padded_focus_within_ring_box_clears_scroll_margin() {
+    #[derive(Clone, Copy)]
+    struct Spec {
+        vp_h: f32,
+        margin: f32,
+        pad: f32,
+        ring_w: f32,
+        ring_off: f32,
+    }
+
+    fn view(s: &Spec, _: &mut Cx<Spec>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, s.vp_h)
+            .scroll(SCROLL)
+            .scroll_margin(s.margin)
+            .children((0..5).map(|i| button(format!("before{i}"), 30.0)))
+            .child(
+                col()
+                    .key("box")
+                    .padding(s.pad)
+                    .focus_within_ring(s.ring_w, s.ring_off, Color::WHITE)
+                    .child(button("field", 30.0).no_focus_ring()),
+            )
+            .children((0..5).map(|i| button(format!("after{i}"), 30.0)))
+    }
+
+    // scroll_margin (12) exceeds ring reach (4): the padded box clears 12 on both scroll directions.
+    let spec = Spec { vp_h: 100.0, margin: 12.0, pad: 8.0, ring_w: 2.0, ring_off: 2.0 };
+    let mut rt = Runtime::new(spec, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_and_reveal("field", false));
+    rt.frame(0.0);
+    assert_eq!(focused_of(&rt).0, "field");
+    assert_inside_y("box down", rect_of(&rt, "box"), rect_of(&rt, "vp"), 12.0);
+
+    rt.update(|_, tx| tx.focus_and_reveal("after4", false));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_and_reveal("field", false));
+    rt.frame(0.0);
+    assert_inside_y("box up", rect_of(&rt, "box"), rect_of(&rt, "vp"), 12.0);
+
+    // Ring reach (3 + 5 = 8) exceeds scroll_margin (4): the larger ring reach wins from the box.
+    let wide_ring = Spec { vp_h: 100.0, margin: 4.0, pad: 8.0, ring_w: 3.0, ring_off: 5.0 };
+    let mut wrt = Runtime::new(wide_ring, view, (200.0, 100.0), Env::new(true, 1.0));
+    wrt.frame(0.0);
+    wrt.update(|_, tx| tx.focus_and_reveal("field", false));
+    wrt.frame(0.0);
+    assert_inside_y("box wide ring", rect_of(&wrt, "box"), rect_of(&wrt, "vp"), 8.0);
+
+    // Tight viewport: box (50) + ring (2*4) fits in 60, while box + scroll_margin (2*12) does not.
+    // The control and the box's ring stay unclipped.
+    let tight = Spec { vp_h: 60.0, margin: 12.0, pad: 10.0, ring_w: 2.0, ring_off: 2.0 };
+    let mut trt = Runtime::new(tight, view, (200.0, 60.0), Env::new(true, 1.0));
+    trt.frame(0.0);
+    trt.update(|_, tx| tx.focus_and_reveal("field", false));
+    trt.frame(0.0);
+    assert_inside_y("tight field", rect_of(&trt, "field"), rect_of(&trt, "vp"), 0.0);
+    assert_inside_y("tight box ring", rect_of(&trt, "box"), rect_of(&trt, "vp"), 4.0);
+
+    // Horizontal axis: padded box clears scroll_margin on scroll_x.
+    fn hview(_: &(), _: &mut Cx<()>) -> El {
+        row()
+            .key("hvp")
+            .size(120.0, 60.0)
+            .scroll_x()
+            .scroll_margin(12.0)
+            .children((0..4).map(|i| hbutton(format!("h{i}"), 40.0)))
+            .child(
+                row()
+                    .key("hbox")
+                    .padding(8.0)
+                    .focus_within_ring(2.0, 2.0, Color::WHITE)
+                    .child(hbutton("hfield", 40.0).no_focus_ring()),
+            )
+            .children((0..2).map(|i| hbutton(format!("ha{i}"), 40.0)))
+    }
+    let mut hrt = Runtime::new((), hview, (120.0, 60.0), Env::new(true, 1.0));
+    hrt.frame(0.0);
+    hrt.update(|_, tx| tx.focus_and_reveal("hfield", false));
+    hrt.frame(0.0);
+    assert_inside_x("hbox", rect_of(&hrt, "hbox"), rect_of(&hrt, "hvp"), 12.0);
+
+    // Oversized box with scroll_margin: middle control stays clear of the margin; bottom control
+    // also keeps the box's bottom edge clear of scroll_margin.
+    fn tall_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .scroll_margin(12.0)
+            .child(el().size(200.0, 40.0))
+            .child(
+                col()
+                    .key("tall")
+                    .padding(8.0)
+                    .focus_within_ring(2.0, 2.0, Color::WHITE)
+                    .child(button("top_btn", 30.0).no_focus_ring())
+                    .child(el().size(200.0, 120.0))
+                    .child(button("mid_btn", 30.0).no_focus_ring())
+                    .child(el().size(200.0, 120.0))
+                    .child(button("bot_btn", 30.0).no_focus_ring()),
+            )
+            .child(el().size(200.0, 40.0))
+    }
+    let mut lrt = Runtime::new((), tall_view, (200.0, 100.0), Env::new(true, 1.0));
+    lrt.frame(0.0);
+    lrt.update(|_, tx| tx.focus_and_reveal("mid_btn", false));
+    lrt.frame(0.0);
+    assert_inside_y("mid_btn", rect_of(&lrt, "mid_btn"), rect_of(&lrt, "vp"), 12.0);
+    lrt.update(|_, tx| tx.focus_and_reveal("bot_btn", false));
+    lrt.frame(0.0);
+    let vp = rect_of(&lrt, "vp");
+    let tall = rect_of(&lrt, "tall");
+    assert_inside_y("bot_btn", rect_of(&lrt, "bot_btn"), vp, 12.0);
+    assert!(
+        tall[1] + tall[3] <= vp[1] + vp[3] - 12.0 + 0.5,
+        "bottom of tall box {tall:?} should clear scroll_margin inside {vp:?}",
+    );
+}
+
+#[test]
 fn focus_within_ring_larger_than_viewport_prioritizes_control_and_ignores_outer_ring() {
     fn tall_view(_: &(), _: &mut Cx<()>) -> El {
         col()
