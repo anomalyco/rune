@@ -440,7 +440,9 @@ impl MediaSession {
     /// On Android 13+, this sets
     /// `android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_PREVIOUS` and
     /// `android.media.playback.ALWAYS_RESERVE_SPACE_FOR.ACTION_SKIP_TO_NEXT` via
-    /// `MediaSession.setExtras` (ignored on older Android versions and other platforms).
+    /// `MediaSession.setExtras` and mirrors both flags into each published
+    /// `PlaybackState.CustomAction`'s extras so SystemUI refreshes the panel when called on its own
+    /// (ignored on older Android versions and other platforms).
     pub fn set_reserved_actions(&self, actions: &[MediaAction]) {
         let mut filtered = Vec::with_capacity(2);
         for &action in actions {
