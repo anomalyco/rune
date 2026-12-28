@@ -21,11 +21,11 @@ use std::sync::Mutex;
 const COMMAND_STATUS_SUCCESS: isize = 0;
 
 #[cfg(target_os = "macos")]
-const PLAYBACK_STATE_PLAYING: usize = 1;
+pub(super) const PLAYBACK_STATE_PLAYING: usize = 1;
 #[cfg(target_os = "macos")]
-const PLAYBACK_STATE_PAUSED: usize = 2;
+pub(super) const PLAYBACK_STATE_PAUSED: usize = 2;
 #[cfg(target_os = "macos")]
-const PLAYBACK_STATE_STOPPED: usize = 3;
+pub(super) const PLAYBACK_STATE_STOPPED: usize = 3;
 
 #[link(name = "MediaPlayer", kind = "framework")]
 unsafe extern "C" {
@@ -388,15 +388,29 @@ unsafe fn put_obj(dict: &NSMutableDictionary, value: *const AnyObject, key: *con
 }
 
 #[cfg(target_os = "macos")]
+pub(super) const fn macos_playback_state(state: MediaPlaybackState) -> usize {
+    match state {
+        // Report buffering as playing (with `MPNowPlayingInfoPropertyPlaybackRate` = 0.0) so Now
+        // Playing keeps the pause button, routes play/pause to pause, and freezes the clock.
+        MediaPlaybackState::Playing | MediaPlaybackState::Buffering => PLAYBACK_STATE_PLAYING,
+        MediaPlaybackState::Paused => PLAYBACK_STATE_PAUSED,
+        MediaPlaybackState::Stopped => PLAYBACK_STATE_STOPPED,
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+pub(super) fn current_macos_playback_state() -> Option<usize> {
+    let center = default_info_center()?;
+    // SAFETY: `MPNowPlayingInfoCenter.playbackState` is a public macOS 10.12.2+ `NSUInteger` property.
+    Some(unsafe { msg_send![center.as_ptr(), playbackState] })
+}
+
+#[cfg(target_os = "macos")]
 fn publish_macos_playback_state(state: MediaPlaybackState) {
     let Some(center) = default_info_center() else {
         return;
     };
-    let raw = match state {
-        MediaPlaybackState::Playing => PLAYBACK_STATE_PLAYING,
-        MediaPlaybackState::Paused | MediaPlaybackState::Buffering => PLAYBACK_STATE_PAUSED,
-        MediaPlaybackState::Stopped => PLAYBACK_STATE_STOPPED,
-    };
+    let raw = macos_playback_state(state);
     // SAFETY: `MPNowPlayingInfoCenter.playbackState` is a public macOS 10.12.2+ `NSUInteger` property.
     unsafe {
         let (): () = msg_send![center.as_ptr(), setPlaybackState: raw];

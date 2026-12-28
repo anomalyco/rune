@@ -1,0 +1,1 @@
+- **Pause a buffering `MediaSession` track on Windows and macOS (`rune-media-av`).** Windows SMTC and macOS `MPNowPlayingInfoCenter` now report `MediaPlaybackState::Buffering` as playing at speed `0.0` (matching Android and Linux), so system media panels keep the pause button and play/pause sends `Pause` instead of `Play` while the progress clock stays frozen (#12996).
