@@ -21,6 +21,8 @@ mod adapter_tests;
 #[cfg(test)]
 mod collection_tests;
 #[cfg(test)]
+mod editable_text_tests;
+#[cfg(test)]
 mod hypertext_tests;
 #[cfg(test)]
 mod long_text_tests;
@@ -32,3 +34,4 @@ mod shortcut_tests;
 mod table_tests;
 
 pub use adapter::{Adapter, PendingMessages};
+pub use context::set_application_name;

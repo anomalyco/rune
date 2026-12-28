@@ -172,6 +172,15 @@ impl QueuedActionFence {
     SetValue(rune_core::zeroize::Zeroizing<String>),
 }
 
+/// Boxed payload for [`A11yAct::Edit`] so common accessibility actions stay `<= 32 B`.
+#[doc(hidden)] pub enum TextEditAct {
+    Insert(usize, rune_core::zeroize::Zeroizing<String>),
+    Delete(usize, usize),
+    Copy(usize, usize),
+    Cut(usize, usize),
+    Paste(usize),
+}
+
 /// An action request resolved against the tree it named, run at the next frame.
 #[doc(hidden)] pub enum A11yAct {
     /// Focus the element, or one of its text's links.
@@ -180,6 +189,8 @@ impl QueuedActionFence {
     SetNumericValue(f64),
     SetValue(rune_core::zeroize::Zeroizing<String>),
     Replace(rune_core::zeroize::Zeroizing<String>),
+    /// Range-based text edit (insert, delete, copy, cut, paste) resolved on the UI thread.
+    Edit(Box<TextEditAct>),
     /// Anchor and focus, in the field's display bytes.
     Select(usize, usize),
     /// Caret-browsing selection across one or two mounted selectable texts.
@@ -209,6 +220,13 @@ impl fmt::Debug for A11yAct {
             Self::SetNumericValue(value) => f.debug_tuple("SetNumericValue").field(value).finish(),
             Self::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
             Self::Replace(_) => f.debug_tuple("Replace").field(&"[redacted]").finish(),
+            Self::Edit(op) => match op.as_ref() {
+                TextEditAct::Insert(at, _) => f.debug_tuple("Edit::Insert").field(at).field(&"[redacted]").finish(),
+                TextEditAct::Delete(a, b) => f.debug_tuple("Edit::Delete").field(a).field(b).finish(),
+                TextEditAct::Copy(a, b) => f.debug_tuple("Edit::Copy").field(a).field(b).finish(),
+                TextEditAct::Cut(a, b) => f.debug_tuple("Edit::Cut").field(a).field(b).finish(),
+                TextEditAct::Paste(at) => f.debug_tuple("Edit::Paste").field(at).finish(),
+            },
             Self::Select(a, b) => f.debug_tuple("Select").field(a).field(b).finish(),
             Self::SelectText(s) => f.debug_struct("SelectText").field("anchor_path", &s.anchor_path).field("anchor", &s.anchor).field("focus_path", &s.focus_path).field("focus", &s.focus).finish(),
             Self::ScrollIntoView => f.write_str("ScrollIntoView"),

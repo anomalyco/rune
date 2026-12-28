@@ -286,6 +286,26 @@ pub struct CustomAction {
     pub description: String,
 }
 
+/// A text-editing operation requested by an assistive technology, resolved against the field's
+/// live text and clipboard on the UI thread.
+///
+/// Offsets are Unicode scalar value (character) indices into the field's text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TextEdit {
+    /// Insert text at the given character offset.
+    Insert(usize, Box<str>),
+    /// Delete the character range `from..to`.
+    Delete(usize, usize),
+    /// Copy the character range `from..to` to the clipboard.
+    Copy(usize, usize),
+    /// Cut the character range `from..to` to the clipboard.
+    Cut(usize, usize),
+    /// Paste the clipboard at the given character offset.
+    Paste(usize),
+    /// Replace the current selection with the given text (or insert at the caret).
+    Replace(Box<str>),
+}
+
 /// Payload accompanying an [`ActionRequest`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActionData {
@@ -297,6 +317,7 @@ pub enum ActionData {
     ScrollToPoint(Point),
     SetScrollOffset(Point),
     SetTextSelection(TextSelection),
+    Edit(TextEdit),
 }
 
 /// A semantic action request dispatched from a platform accessibility bridge.

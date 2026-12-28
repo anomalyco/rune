@@ -32,7 +32,7 @@ use super::*;
 #[doc(hidden)] pub use edit::edit;
 #[cfg_attr(not(any(feature = "a11y-tree", any(test, feature = "test-helpers"))), allow(unused_imports))]
 #[doc(hidden)] pub use edit::{
-    a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
+    a11y_edit_op, a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
     a11y_field_display_misspelled_in_bands, a11y_field_display_selection, a11y_field_select_bytes,
     a11y_field_selection, a11y_focused_input_hash, a11y_hash_input_line_cache,
     a11y_hash_input_node_print, a11y_hash_input_text, a11y_input_drawn_len, a11y_input_drawn_text,

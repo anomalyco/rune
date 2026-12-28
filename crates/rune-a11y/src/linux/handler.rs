@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use rune_core::fx::FxHashSet;
 
-use crate::filter::{FilterResult, common_filter as filter};
+use crate::filter::{FilterResult, VisibleClip, common_filter as filter, visible_clip_rect};
 use crate::model::NodeId;
 use crate::roles::Role;
 use crate::tree::{BridgeChangeHandler, ChangeFlags, NodeRef, TreeView};
@@ -27,11 +27,33 @@ fn selection_container_id(node: &NodeRef<'_>) -> Option<NodeId> {
     c.is_container_with_selectable_children().then_some(c.id())
 }
 
+fn is_popup_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Menu | Role::Dialog | Role::AlertDialog | Role::Tooltip | Role::Alert
+    )
+}
+
+fn is_showing_popup_node(node: &NodeRef<'_>) -> bool {
+    if matches!(visible_clip_rect(node), VisibleClip::Hidden) {
+        return false;
+    }
+    let mut cur = Some(*node);
+    while let Some(n) = cur {
+        if !n.is_root() && is_popup_role(n.role()) {
+            return true;
+        }
+        cur = n.parent();
+    }
+    false
+}
+
 pub(super) struct AdapterChangeHandler<'a> {
     adapter: &'a TreeAdapter,
     added_nodes: HashSet<NodeId>,
     removed_nodes: HashSet<NodeId>,
-    deferred_removals: Vec<(NodeId, InterfaceSet, Option<NodeId>)>,
+    deferred_removals: Vec<(NodeId, InterfaceSet, Option<NodeId>, bool)>,
+    pending_showing: Vec<NodeId>,
     checked_text_change: FxHashSet<NodeId>,
     selection_changed: FxHashSet<NodeId>,
     hypertext: super::hypertext::HypertextTracker,
@@ -44,6 +66,7 @@ impl<'a> AdapterChangeHandler<'a> {
             added_nodes: HashSet::new(),
             removed_nodes: HashSet::new(),
             deferred_removals: Vec::new(),
+            pending_showing: Vec::new(),
             checked_text_change: FxHashSet::default(),
             selection_changed: FxHashSet::default(),
             hypertext: super::hypertext::HypertextTracker::default(),
@@ -74,6 +97,9 @@ impl<'a> AdapterChangeHandler<'a> {
             self.adapter
                 .emit_object_event(id, ObjectEvent::Announcement(name, live));
         }
+        if is_showing_popup_node(node) {
+            self.pending_showing.push(id);
+        }
         if node.is_selected() == Some(true) {
             self.enqueue_selection_changed_if_needed(node);
         }
@@ -86,12 +112,22 @@ impl<'a> AdapterChangeHandler<'a> {
         }
     }
 
-    fn emit_removed(&mut self, id: NodeId, interfaces: InterfaceSet, is_window_root: bool) -> bool {
+    fn emit_removed(
+        &mut self,
+        id: NodeId,
+        interfaces: InterfaceSet,
+        is_window_root: bool,
+        was_popup_showing: bool,
+    ) -> bool {
         if !self.removed_nodes.insert(id) {
             return false;
         }
         if is_window_root {
             self.adapter.window_destroyed(id);
+        }
+        if was_popup_showing {
+            self.adapter
+                .emit_object_event(id, ObjectEvent::StateChanged(State::Showing, false));
         }
         self.adapter
             .emit_object_event(id, ObjectEvent::StateChanged(State::Defunct, true));
@@ -102,8 +138,13 @@ impl<'a> AdapterChangeHandler<'a> {
 
     fn remove_node(&mut self, node: &NodeRef<'_>) {
         let is_win = node.is_root() && node.role() == Role::Window;
-        if self.emit_removed(node.id(), NodeWrapper(node).interfaces(), is_win)
-            && node.is_selected() == Some(true)
+        let was_popup_showing = is_showing_popup_node(node);
+        if self.emit_removed(
+            node.id(),
+            NodeWrapper(node).interfaces(),
+            is_win,
+            was_popup_showing,
+        ) && node.is_selected() == Some(true)
         {
             self.enqueue_selection_changed_if_needed(node);
         }
@@ -127,8 +168,12 @@ impl<'a> AdapterChangeHandler<'a> {
                 } else {
                     None
                 };
-                self.deferred_removals
-                    .push((id, NodeWrapper(&node).interfaces(), container));
+                self.deferred_removals.push((
+                    id,
+                    NodeWrapper(&node).interfaces(),
+                    container,
+                    is_showing_popup_node(&node),
+                ));
             } else {
                 self.remove_node(&node);
             }
@@ -261,8 +306,10 @@ impl<'a> AdapterChangeHandler<'a> {
     }
 
     pub(super) fn finish(&mut self) {
-        for (id, interfaces, container) in core::mem::take(&mut self.deferred_removals) {
-            if self.emit_removed(id, interfaces, false)
+        for (id, interfaces, container, was_popup_showing) in
+            core::mem::take(&mut self.deferred_removals)
+        {
+            if self.emit_removed(id, interfaces, false, was_popup_showing)
                 && let Some(c) = container
             {
                 self.selection_changed.insert(c);
@@ -274,6 +321,12 @@ impl<'a> AdapterChangeHandler<'a> {
             |id, iface| self.adapter.register_interfaces(id, iface),
             |id, iface| self.adapter.unregister_interfaces(id, iface),
         );
+        for id in core::mem::take(&mut self.pending_showing) {
+            if !self.removed_nodes.contains(&id) {
+                self.adapter
+                    .emit_object_event(id, ObjectEvent::StateChanged(State::Showing, true));
+            }
+        }
         for &id in &self.selection_changed {
             if !self.removed_nodes.contains(&id) {
                 self.adapter

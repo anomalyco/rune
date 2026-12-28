@@ -209,6 +209,15 @@ impl<'a> SemanticHost<'a> {
         self.core.with_focused(app, cause, f, tx)
     }
 
+    #[doc(hidden)] pub fn copy_or_cut_focused(
+        &mut self,
+        app: &mut dyn AppDriver,
+        cut: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        self.core.copy_or_cut_focused(app, cut, tx)
+    }
+
     #[inline(always)]
     #[doc(hidden)] pub fn log_event(&mut self, build: impl FnOnce() -> String) {
         if self.core.frame.record_events() || self.core.frame.tracing_channels() {
