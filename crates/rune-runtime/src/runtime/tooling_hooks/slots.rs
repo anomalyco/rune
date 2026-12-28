@@ -101,6 +101,8 @@ impl IdleMeterSlot {
         at: Option<&'static Location<'static>>,
     );
     fn read(&mut self, key: &str, at: Option<&'static Location<'static>>);
+    fn wants_noop_check(&self) -> bool;
+    fn rebuild_done(&mut self, unchanged: bool);
     fn frame_ends(&mut self, scrolling: bool, committed: bool, instant: Option<&str>);
 }
 
@@ -149,6 +151,20 @@ impl CommitMeterSlot {
     #[doc(hidden)] pub fn read(&mut self, key: &str, at: Option<&'static Location<'static>>) {
         if let Some(meter) = self.get_or_init() {
             meter.read(key, at);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    #[doc(hidden)] pub fn wants_noop_check(&self) -> bool {
+        self.inner.as_deref().is_some_and(CommitMeterBackend::wants_noop_check)
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    #[doc(hidden)] pub fn rebuild_done(&mut self, unchanged: bool) {
+        if let Some(meter) = self.inner.as_deref_mut() {
+            meter.rebuild_done(unchanged);
         }
     }
 

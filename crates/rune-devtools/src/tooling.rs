@@ -541,6 +541,8 @@ mod lean_runtime_hooks {
         fn poll(&mut self) {}
         fn handler(&mut self, _: &'static str, _: Option<&str>, _: Option<&'static std::panic::Location<'static>>) {}
         fn read(&mut self, _: &str, _: Option<&'static std::panic::Location<'static>>) {}
+        fn wants_noop_check(&self) -> bool { false }
+        fn rebuild_done(&mut self, _: bool) {}
         fn frame_ends(&mut self, _: bool, _: bool, _: Option<&str>) {}
     }
 

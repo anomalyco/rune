@@ -56,9 +56,14 @@ fn opt_f32_bits(a: Option<f32>, b: Option<f32>) -> bool {
 fn same_node_rare(
     a: &crate::cold::Cold<crate::runtime::types::NodeRare>,
     b: &crate::cold::Cold<crate::runtime::types::NodeRare>,
+    allow_live: bool,
 ) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.input.is_none() && a.live.is_empty() && a.retired_size_frac == 0 && a.live_placeholder.is_none();
+        return if allow_live {
+            a.input.as_deref().is_none_or(|i| !i.edit.focused)
+        } else {
+            a.input.is_none() && a.live.is_empty() && a.retired_size_frac == 0 && a.live_placeholder.is_none()
+        };
     }
     let crate::runtime::types::NodeRare {
         custom_role, input, trace_name, trace_namespace, text_wrap, ride_bottom, live, retired_size_frac, run_layout,
@@ -72,15 +77,35 @@ fn same_node_rare(
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
-    // Text inputs, live bindings, and latched LiveText placeholders never count as the same.
-    a.input.is_none()
-        && input.is_none()
-        && a.live.is_empty()
-        && live.is_empty()
-        && a.retired_size_frac == 0
-        && *retired_size_frac == 0
-        && a.live_placeholder.is_none()
-        && live_placeholder.is_none()
+    // For paint epochs, text inputs, live bindings, and latched LiveText placeholders never count
+    // as the same; the debug no-op rebuild check allows live bindings and unchanged unfocused inputs.
+    let same_dynamic = if allow_live {
+        let same_input = match (a.input.as_deref(), input.as_deref()) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                !x.edit.focused
+                    && !y.edit.focused
+                    && x.edit.text == y.edit.text
+                    && x.edit.anchor == y.edit.anchor
+                    && x.edit.focus == y.edit.focus
+            }
+            _ => false,
+        };
+        same_input
+            && a.live.len() == live.len()
+            && a.retired_size_frac == *retired_size_frac
+            && a.live_placeholder.is_some() == live_placeholder.is_some()
+    } else {
+        a.input.is_none()
+            && input.is_none()
+            && a.live.is_empty()
+            && live.is_empty()
+            && a.retired_size_frac == 0
+            && *retired_size_frac == 0
+            && a.live_placeholder.is_none()
+            && live_placeholder.is_none()
+    };
+    same_dynamic
         && a.custom_role == *custom_role
         && a.trace_name == *trace_name
         && a.trace_namespace == *trace_namespace
@@ -137,10 +162,15 @@ fn same_node_rare(
 fn same_node_cold(
     a: &crate::runtime::types::NodeColdSlot,
     b: &crate::runtime::types::NodeColdSlot,
+    allow_live: bool,
 ) -> bool {
     if crate::runtime::types::NodeColdSlot::cold_ptr_eq(a, b) {
         return a.rare.get().is_none_or(|r| {
-            r.input.is_none() && r.live.is_empty() && r.retired_size_frac == 0 && r.live_placeholder.is_none()
+            if allow_live {
+                r.input.as_deref().is_none_or(|i| !i.edit.focused)
+            } else {
+                r.input.is_none() && r.live.is_empty() && r.retired_size_frac == 0 && r.live_placeholder.is_none()
+            }
         });
     }
     let NodeCold {
@@ -161,7 +191,7 @@ fn same_node_cold(
         && a.help_side == *help_side
         && a.help_open == *help_open
         && a.trailing_space_on_double_click == *trailing_space_on_double_click
-        && same_node_rare(&a.rare, rare)
+        && same_node_rare(&a.rare, rare, allow_live)
 }
 
 fn same_node(
@@ -274,7 +304,98 @@ fn same_node(
 
     memo_reuse::same_visual(&old.vis, vis)
         && same_handlers(&old.handlers, handlers)
-        && same_node_cold(&old.cold, cold)
+        && same_node_cold(&old.cold, cold, false)
+}
+
+/// Debug-only check: whether a completed `CommitKind::Rebuild` produced the same present tree
+/// (topology, parent-space layout, visuals, text, focus/a11y metadata, and handler presence) as
+/// the previous commit, ignoring live-value updates and unchanged unfocused text inputs.
+#[cfg(debug_assertions)]
+#[cold]
+#[inline(never)]
+#[doc(hidden)] pub fn rebuild_unchanged(
+    tree: &types::TreeState,
+    old_scratch: &types::OldTreeScratch,
+    undo: &types::CommitUndo,
+    taffy: &LayoutEngine,
+    delta: &types::CommitDelta,
+) -> bool {
+    if !delta.inserted.is_empty()
+        || !delta.removed.is_empty()
+        || !delta.topo_changed.is_empty()
+        || !delta.parked.is_empty()
+        || !delta.unparked.is_empty()
+        || !undo.exiting_changed.is_empty()
+    {
+        return false;
+    }
+    let old_view = tree.old_tree_view(old_scratch, undo);
+    let old_geom = tree.prev_geom(taffy);
+    let new_geom = types::NodeGeom::curr(
+        taffy,
+        &tree.local_overrides,
+        &tree.exiting_boxes,
+        &[],
+        &tree.root_origins,
+    );
+    for (s, new_n) in tree.walk_nodes() {
+        if !tree.is_present(s) {
+            continue;
+        }
+        if !old_view.old_is_present(s) {
+            return false;
+        }
+        let Some(old_n) = old_view.old_node(s) else {
+            return false;
+        };
+        if old_n.id != new_n.id {
+            return false;
+        }
+        // Focused text inputs mutate `TextEdit` in place before the commit, so skip attributing
+        // keys/presses while a field holds focus.
+        if new_n.input.as_deref().is_some_and(|i| i.edit.focused)
+            || old_n.input.as_deref().is_some_and(|i| i.edit.focused)
+        {
+            return false;
+        }
+        let old_r = old_geom.local_of_old(&old_view, old_n);
+        let new_r = new_geom.local_with_parent(new_n, new_n.parent().and_then(|p| tree.get_node(p)));
+        if old_r.x.to_bits() != new_r.x.to_bits()
+            || old_r.y.to_bits() != new_r.y.to_bits()
+            || old_r.w.to_bits() != new_r.w.to_bits()
+            || old_r.h.to_bits() != new_r.h.to_bits()
+        {
+            return false;
+        }
+        if new_n.epoch == old_n.epoch {
+            continue;
+        }
+        if old_n.role_tag != new_n.role_tag
+            || !old_n.flags.same_for_epoch(new_n.flags)
+            || old_n.vis_flags != new_n.vis_flags
+            || !old_n.layout_flags.same_for_epoch(new_n.layout_flags)
+            || !types::inset_bits_eq(old_geom.inset(old_n), new_geom.inset(new_n))
+            || !old_n.same_motion(new_n)
+            || !old_n.same_hover_within(new_n)
+            || !old_n.same_lang(new_n)
+            || old_n.key != new_n.key
+        {
+            return false;
+        }
+        let same_text = match (old_n.text(), new_n.text()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same_text_spec(a, b),
+            _ => false,
+        };
+        if !same_text
+            || !memo_reuse::same_visual(&old_n.vis, &new_n.vis)
+            || !same_handlers(&old_n.handlers, &new_n.handlers)
+            || !same_node_cold(&old_n.cold, &new_n.cold, true)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]

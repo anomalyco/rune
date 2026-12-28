@@ -20,6 +20,9 @@ const INSTANT_FRAMES: u32 = 8;
 /// Elements one hover handler (by where it was set) commits for before it warns.
 #[cfg(debug_assertions)]
 const HOVER_ROWS: usize = 8;
+/// Consecutive view rebuilds a key, press or focus handler may trigger with no change before it warns.
+#[cfg(debug_assertions)]
+const NOOP_COMMITS: u32 = 8;
 
 /// What made a commit, as far as the app goes.
 #[cfg(debug_assertions)]
@@ -62,6 +65,10 @@ const HOVER_ROWS: usize = 8;
     instant: u32,
     /// The elements each hover handler committed for, by where it was set, until it warns.
     hover_rows: FxHashMap<&'static std::panic::Location<'static>, Vec<String>>,
+    /// Index into `sources` of the first entry not yet paired with a view rebuild.
+    noop_cursor: usize,
+    /// Consecutive unchanged rebuilds per tracked handler site, capped at `NOOP_COMMITS`.
+    noop_streaks: FxHashMap<String, u32>,
 }
 
 impl CommitMeter {
@@ -103,6 +110,80 @@ impl CommitMeter {
         self.meter.sources.push(Source { site: ["read ", key].concat(), cause: Cause::Read, subject: Some(key.to_owned()), at });
     }
 
+    /// Whether the rebuild finishing now should compare the built tree against the previous one
+    /// for the no-op handler warning. False when `RUNE_PERF_WARN=0`, when no key/press/focus
+    /// handler asked for this rebuild, or once every pending site has already warned.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub fn wants_noop_check(&self) -> bool {
+        if !super::enabled() {
+            return false;
+        }
+        let pending = &self.meter.sources[self.meter.noop_cursor..];
+        if pending.is_empty() {
+            return false;
+        }
+        let has_focus = has_focus_handler(pending);
+        pending.iter().any(|s| {
+            let Cause::Handler(name) = s.cause else { return false };
+            is_noop_tracked(name)
+                && !(has_focus && name == "on_key" && s.subject.is_none())
+                && self.meter.noop_streaks.get(s.site.as_str()).copied().unwrap_or(0) < NOOP_COMMITS
+        })
+    }
+
+    /// Records whether a completed view rebuild left the built tree unchanged, updating streaks
+    /// for the key, press and focus handlers that ran since the previous rebuild.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)] pub fn rebuild_done(&mut self, unchanged: bool) {
+        let m = &mut self.meter;
+        let start = std::mem::replace(&mut m.noop_cursor, m.sources.len());
+        if !super::enabled() {
+            return;
+        }
+        let pending = &m.sources[start..];
+        if pending.is_empty() {
+            return;
+        }
+        // Built-in Tab/arrow focus traversal reports `on_key` only because a focus callback
+        // dirtied the commit; attribute the rebuild to the focus handler instead.
+        let has_focus = has_focus_handler(pending);
+        let mut seen: Vec<&str> = Vec::with_capacity(pending.len());
+        for s in pending {
+            let Cause::Handler(name) = s.cause else { continue };
+            if !is_noop_tracked(name) || (has_focus && name == "on_key" && s.subject.is_none()) {
+                continue;
+            }
+            if seen.contains(&s.site.as_str()) {
+                continue;
+            }
+            seen.push(&s.site);
+            if !unchanged {
+                if let Some(count) = m.noop_streaks.get_mut(s.site.as_str())
+                    && *count < NOOP_COMMITS
+                {
+                    *count = 0;
+                }
+                continue;
+            }
+            let count = match m.noop_streaks.get_mut(s.site.as_str()) {
+                Some(count) => {
+                    if *count >= NOOP_COMMITS {
+                        continue;
+                    }
+                    *count += 1;
+                    *count
+                }
+                None => {
+                    m.noop_streaks.insert(s.site.clone(), 1);
+                    1
+                }
+            };
+            if count == NOOP_COMMITS {
+                super::warn_once(["noop commit ", s.site.as_str()].concat(), || noop_message(s, name));
+            }
+        }
+    }
+
     /// The frame's commits are done. `scrolling`: a hand, momentum or a glide moves a viewport;
     /// `committed`: the frame ran the view; `instant`: the viewport an instant scroll this frame
     /// asked to move, if any.
@@ -110,6 +191,7 @@ impl CommitMeter {
     #[doc(hidden)] pub fn frame_ends(&mut self, scrolling: bool, committed: bool, instant: Option<&str>) {
         let m = &mut self.meter;
         let sources = std::mem::take(&mut m.sources);
+        m.noop_cursor = 0;
         match instant.filter(|_| committed) {
             Some(key) => {
                 m.instant += 1;
@@ -193,6 +275,45 @@ fn handler_fix(name: &str) -> &'static str {
         "on_visible_rows" | "on_fully_visible_rows" | "on_visible_rows_detail" => "return true only when the visible range changed what the view shows",
         _ => "say `Tx::live_only` when the handler changes nothing the view reads",
     }
+}
+
+#[cfg(debug_assertions)]
+fn has_focus_handler(sources: &[Source]) -> bool {
+    sources.iter().any(|s| {
+        matches!(s.cause, Cause::Handler("on_focus_change" | "on_focus_within_change"))
+    })
+}
+
+#[cfg(debug_assertions)]
+fn is_noop_tracked(name: &str) -> bool {
+    matches!(
+        name,
+        "on_key"
+            | "on_key_up"
+            | "on_action"
+            | "on_press"
+            | "on_double_press"
+            | "on_middle_press"
+            | "on_press_with"
+            | "on_any_press"
+            | "on_press_within"
+            | "on_secondary_press"
+            | "on_long_press"
+            | "on_pressing_change"
+            | "on_window_focus"
+            | "on_focus_change"
+            | "on_focus_within_change"
+    )
+}
+
+#[cfg(debug_assertions)]
+fn noop_message(s: &Source, name: &str) -> String {
+    let on = s.subject.as_deref().map_or_else(String::new, |p| format!(" on {p:?}"));
+    let at = s.at.map_or_else(String::new, |at| format!(" (set at {at})"));
+    format!(
+        "`{name}`{on}{at} re-ran the view {NOOP_COMMITS} times in a row and nothing changed: \
+         call `tx.live_only()` when the handler changes nothing the view reads"
+    )
 }
 
 #[cfg(debug_assertions)]
