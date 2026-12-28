@@ -20,15 +20,16 @@ use crate::types::{
 };
 
 use super::bindings::{
-    GpuBuffer, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
-    build_extent_3d, build_origin_2d, build_origin_3d, console_warn, hot, js_error_message, js_obj,
-    set_atom,
+    GpuBuffer, GpuDevice, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture,
+    GpuTextureView, build_extent_3d, build_origin_2d, build_origin_3d, console_warn, hot,
+    js_error_message, js_obj, set_atom,
     set_bool, set_cached_str, set_f64, set_label, set_prop, set_u32, wasm_memory_buffer,
 };
 use super::cache::{Atom, texture_aspect_atom, with_atom, with_cached_str};
 use super::command::WebGpuCommandBuffer;
 use super::device::WebGpuDevice;
 use super::pipeline::{BindingResource, BufferBinding};
+use super::write_texture::{StagedTextureWriteDecision, plan_staged_texture_write};
 use super::{
     RetainableBuffer, address_mode_to_webgpu, clear_retained_scratch, compare_function_to_webgpu,
     filter_mode_to_webgpu, merge_retained_scratch, mipmap_filter_mode_to_webgpu,
@@ -298,7 +299,10 @@ impl WebGpuExternalTexture {
 }
 
 pub(crate) struct QueueInner {
+    device: GpuDevice,
     pub(crate) raw: GpuQueue,
+    max_buffer_size: u64,
+    staged_texture_writes: bool,
     next_submission: Cell<u64>,
     in_flight: Cell<u32>,
     pub(super) retained_scratch_pool: RefCell<Vec<Vec<WebGpuBuffer>>>,
@@ -307,8 +311,18 @@ pub(crate) struct QueueInner {
 }
 
 impl QueueInner {
-    pub(crate) fn new(raw: GpuQueue) -> Self {
-        Self { raw, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
+    pub(crate) fn new(device: GpuDevice, raw: GpuQueue, max_buffer_size: u64) -> Self {
+        Self {
+            device,
+            raw,
+            max_buffer_size,
+            staged_texture_writes: hot::is_webkit_browser(),
+            next_submission: Cell::new(1),
+            in_flight: Cell::new(0),
+            retained_scratch_pool: RefCell::new(Vec::new()),
+            retained_pool_closed: Cell::new(false),
+            write_scratch: RefCell::new(Vec::new()),
+        }
     }
     #[inline] pub(super) fn pop_retained_scratch(&self) -> Vec<WebGpuBuffer> { pop_retained_scratch(&self.retained_scratch_pool) }
     #[inline] pub(super) fn recycle_retained_scratch(&self, buffers: Vec<WebGpuBuffer>) { recycle_retained_scratch(&self.retained_scratch_pool, &self.retained_pool_closed, buffers); }
@@ -358,22 +372,57 @@ impl WebGpuQueue {
 
     /// Writes texels into `texture` using a strictly bounded `Uint8Array::view(data)` preserving
     /// `data_layout.offset`, so a short slice can never read unrelated adjacent WASM memory.
+    ///
+    /// On WebKit (Safari and iOS WebKit browsers), stages the upload through a 256-byte-row-aligned
+    /// `mappedAtCreation` `COPY_SRC` buffer and `copyBufferToTexture` to work around WebKit's
+    /// `queue.writeTexture` intermittently dropping uploads silently.
     #[allow(unsafe_code)]
     pub fn write_texture(&self, texture: TexelCopyTextureInfo<&WebGpuTexture>, data: &[u8], data_layout: TexelCopyBufferLayout, size: Extent3d) {
+        let staged_plan = if self.inner.staged_texture_writes {
+            match plan_staged_texture_write(
+                texture.texture.format(),
+                texture.aspect,
+                size,
+                data_layout,
+                data.len(),
+                self.inner.max_buffer_size,
+            ) {
+                StagedTextureWriteDecision::Empty => return,
+                StagedTextureWriteDecision::Stage(plan) => Some(plan),
+                StagedTextureWriteDecision::FallbackDirect => None,
+            }
+        } else {
+            None
+        };
         with_atom(texture_aspect_atom(texture.aspect), |aspect| {
             // SAFETY: `Uint8Array::view(data)` borrows `data` in WASM linear memory strictly
             // bounded to `data.len()` bytes; `aspect` is already initialized and no Rust
-            // allocations happen before `queue_write_texture` finishes copying synchronously inside
-            // the browser WebGPU implementation, and `view` is dropped right after.
+            // allocations happen before `queue_write_texture` / `queue_write_texture_staged`
+            // finishes copying synchronously inside the browser WebGPU implementation, and
+            // `view` is dropped right after.
             let view = unsafe { Uint8Array::view(data) };
-            hot::queue_write_texture(
-                &self.inner.raw, texture.texture.raw(), texture.mip_level,
-                texture.origin.x, texture.origin.y, texture.origin.z, aspect, view.as_ref(),
-                data_layout.offset as f64,
-                data_layout.bytes_per_row.is_some(), data_layout.bytes_per_row.unwrap_or(0),
-                data_layout.rows_per_image.is_some(), data_layout.rows_per_image.unwrap_or(0),
-                size.width, size.height, size.depth_or_array_layers,
-            );
+            if let Some(plan) = staged_plan {
+                hot::queue_write_texture_staged(
+                    &self.inner.device, &self.inner.raw, texture.texture.raw(), texture.mip_level,
+                    texture.origin.x, texture.origin.y, texture.origin.z, aspect, view.as_ref(),
+                    plan.src_offset as f64,
+                    data_layout.bytes_per_row.is_some(), data_layout.bytes_per_row.unwrap_or(0),
+                    data_layout.rows_per_image.is_some(), data_layout.rows_per_image.unwrap_or(0),
+                    plan.row_bytes, plan.src_bytes_per_row, plan.src_rows_per_image,
+                    plan.dst_bytes_per_row, plan.height_in_blocks,
+                    plan.required_src_bytes as f64, plan.staging_size as f64,
+                    size.width, size.height, size.depth_or_array_layers,
+                );
+            } else {
+                hot::queue_write_texture(
+                    &self.inner.raw, texture.texture.raw(), texture.mip_level,
+                    texture.origin.x, texture.origin.y, texture.origin.z, aspect, view.as_ref(),
+                    data_layout.offset as f64,
+                    data_layout.bytes_per_row.is_some(), data_layout.bytes_per_row.unwrap_or(0),
+                    data_layout.rows_per_image.is_some(), data_layout.rows_per_image.unwrap_or(0),
+                    size.width, size.height, size.depth_or_array_layers,
+                );
+            }
         });
     }
 

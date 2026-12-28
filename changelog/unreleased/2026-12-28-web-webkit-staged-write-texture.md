@@ -1,0 +1,1 @@
+- Web (Safari/WebKit): `WebGpuQueue::write_texture` now stages uploads on WebKit through a 256-byte-row-aligned `mappedAtCreation` `COPY_SRC` buffer and `copyBufferToTexture` (with deferred `.destroy()` on `onSubmittedWorkDone`), working around intermittent silent `queue.writeTexture` drops while keeping Chromium and Firefox on direct `queue.writeTexture` (#13084).

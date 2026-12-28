@@ -367,6 +367,9 @@ pub(crate) mod hot {
             label: &JsValue,
         ) -> GpuCommandEncoder;
 
+        #[wasm_bindgen(js_name = isWebKitBrowser)]
+        pub fn is_webkit_browser() -> bool;
+
         #[wasm_bindgen(js_name = queueWriteTexture)]
         pub fn queue_write_texture(
             queue: &GpuQueue,
@@ -382,6 +385,34 @@ pub(crate) mod hot {
             bpr: u32,
             has_rpi: bool,
             rpi: u32,
+            width: u32,
+            height: u32,
+            depth: u32,
+        );
+
+        #[wasm_bindgen(js_name = queueWriteTextureStaged)]
+        pub fn queue_write_texture_staged(
+            device: &GpuDevice,
+            queue: &GpuQueue,
+            texture: &GpuTexture,
+            mip_level: u32,
+            ox: u32,
+            oy: u32,
+            oz: u32,
+            aspect: &JsValue,
+            data: &JsValue,
+            src_offset: f64,
+            orig_has_bpr: bool,
+            orig_bpr: u32,
+            orig_has_rpi: bool,
+            orig_rpi: u32,
+            row_bytes: u32,
+            src_bpr: u32,
+            src_rpi: u32,
+            dst_bpr: u32,
+            height_in_blocks: u32,
+            required_src_bytes: f64,
+            staging_size: f64,
             width: u32,
             height: u32,
             depth: u32,

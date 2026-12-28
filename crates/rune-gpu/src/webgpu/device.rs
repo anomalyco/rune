@@ -309,7 +309,11 @@ impl WebGpuAdapter {
             let raw_device: GpuDevice = dev_val.unchecked_into();
             let granted_features = read_feature_set(&raw_device.features());
             let granted_limits = read_supported_limits(&raw_device.limits());
-            let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+            let queue = WebGpuQueue::new(QueueInner::new(
+                raw_device.clone(),
+                raw_device.queue(),
+                granted_limits.max_buffer_size,
+            ));
             let device = WebGpuDevice::new(
                 raw_device,
                 queue.clone(),
@@ -510,7 +514,11 @@ impl WebGpuDevice {
         let raw_device: GpuDevice = value.unchecked_into();
         let granted_features = read_feature_set(&raw_device.features());
         let granted_limits = read_supported_limits(&raw_device.limits());
-        let queue = WebGpuQueue::new(QueueInner::new(raw_device.queue()));
+        let queue = WebGpuQueue::new(QueueInner::new(
+            raw_device.clone(),
+            raw_device.queue(),
+            granted_limits.max_buffer_size,
+        ));
         let device = Self::new(
             raw_device,
             queue.clone(),

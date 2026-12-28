@@ -18,10 +18,14 @@ pub mod pipeline;
 pub mod resources;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod surface;
+pub(crate) mod write_texture;
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "write_texture_tests.rs"]
+mod write_texture_tests;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[path = "resources/mapped.rs"]
 mod mapped_native_tests;
