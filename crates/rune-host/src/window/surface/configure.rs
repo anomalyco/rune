@@ -85,6 +85,26 @@ fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &rune_gpu::Su
     }
 }
 
+/// Whether a Windows DX12 surface should request `DXGI_SWAP_EFFECT_FLIP_DISCARD` instead of
+/// `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`.
+///
+/// Opaque surfaces on discrete GPUs (`RetainedDamagePolicy::Disabled`) keep `FLIP_DISCARD`
+/// because they redraw whole frames and never submit `Present1` dirty rectangles. Premultiplied
+/// DirectComposition surfaces (such as transparent overlays) keep `FLIP_SEQUENTIAL` whenever
+/// whole frames are not forced, because DWM always alpha-blends them and `FLIP_SEQUENTIAL` is
+/// required for preserving `CopyRing` sub-rectangle restores and `Present1` dirty rectangles.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+#[doc(hidden)] pub const fn should_prefer_dx12_flip_discard(
+    policy: rune_render_core::damaged::RetainedDamagePolicy,
+    alpha_mode: rune_gpu::CompositeAlphaMode,
+    forces_whole_frames: bool,
+) -> bool {
+    policy.is_disabled()
+        && (forces_whole_frames
+            || !matches!(alpha_mode, rune_gpu::CompositeAlphaMode::PreMultiplied))
+}
+
 /// Configures `surface`, returning a classified [`ConfigureError`] instead of panicking in wgpu's
 /// default handler, so a surface the driver refuses (a broken DirectComposition path in a VM, or
 /// an overlay's XWayland window on NVIDIA) can trigger adapter fallback or cost only its owner.
@@ -101,10 +121,11 @@ fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &rune_gpu::Su
     }
     validate_config_size(config)?;
     #[cfg(target_os = "windows")]
-    surface.set_prefer_flip_discard(
-        rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter))
-            .is_disabled(),
-    );
+    surface.set_prefer_flip_discard(should_prefer_dx12_flip_discard(
+        rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+        config.alpha_mode,
+        gpu.forces_whole_frames() || super::damage::whole_frames(),
+    ));
     let ((), errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
         // No other thread of Rune's submits while wgpu waits for the queue to empty: a submission
         // that lands inside the wait makes it refuse the configuration (`rune_gpu::configure`).

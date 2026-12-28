@@ -373,6 +373,15 @@ impl OverlayCore {
         crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, crate::window::wide_color_space_of(&config));
         let target_format = crate::window::blend_target(config.format, rt.srgb_blend());
         crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
+        #[cfg(target_os = "windows")]
+        renderer.core.set_retained_damage_policy(
+            crate::overlay::draw::windows_overlay_retained_damage_policy(
+                renderer.core.retained_damage_policy(),
+                gpu.backend(),
+                config.alpha_mode,
+                gpu.forces_whole_frames() || crate::window::damage::whole_frames(),
+            ),
+        );
         self.renderer = Some(renderer);
         if !reused_renderer {
             rt.invalidate_text_atlas();
