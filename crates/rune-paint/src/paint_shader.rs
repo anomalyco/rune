@@ -3,9 +3,9 @@
 //! Shared by `rune-render-fx`'s lazy runtime-WGSL shader/filter passes and `rune-cpu-boot`'s
 //! software fallback without modifying the 128-byte `Instance` ABI or precompiled shader archives.
 //!
-//! Programmable runtime shaders (SkSL / Android AGSL) are intentionally out of scope for
-//! `rune-paint`; an SkSL/AGSL-to-WGSL frontend belongs in a separate opt-in crate feeding
-//! `rune-wgsl` so apps that do not use runtime shaders pay zero compile or binary cost.
+//! Programmable runtime shaders (SkSL / Android AGSL) live in `rune_wgsl::sksl` (behind the
+//! `sksl` feature) and render through `rune_render_fx::runtime_shader`, keeping `rune-paint`
+//! free of shader-compiler dependencies.
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +19,7 @@ use crate::homography::{invert_homography_3x3, mul_homography_3x3, unturn_point_
 pub const MAX_PAINT_SHADER_STOPS: usize = 16;
 
 /// Maximum `BlendMode` discriminant handled by the inline WGSL blend helper in `rune-render-fx`.
-pub const MAX_INLINE_WGSL_BLEND_MODE: u8 = 18;
+pub const MAX_INLINE_WGSL_BLEND_MODE: u8 = 28;
 
 #[inline]
 fn clean_unit(v: f32) -> f32 {

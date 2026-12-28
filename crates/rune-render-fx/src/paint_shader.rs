@@ -659,7 +659,12 @@ fn plan_shader(
             plan_filter_steps(&steps, TexRef::Scratch(slot), dst, depth, srgb, max_scratch, out)
         }
         PaintShader::WithLocalMatrix { shader: inner, matrix } => {
-            plan_shader(inner, matrix.then(outer), images, origin, srgb, dst, depth, max_scratch, out)
+            let combined = matrix.then(outer);
+            if !combined.is_identity() && combined.invert_rows_f32().is_none() {
+                out.push(color_draw(dst, [0.0; 4]));
+                return true;
+            }
+            plan_shader(inner, combined, images, origin, srgb, dst, depth, max_scratch, out)
         }
     }
 }

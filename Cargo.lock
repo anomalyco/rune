@@ -2093,6 +2093,7 @@ dependencies = [
  "rune-render-core",
  "rune-staging",
  "rune-text",
+ "rune-wgsl",
  "rune-win32",
 ]
 

@@ -17,6 +17,8 @@ pub mod lexer;
 #[cfg(feature = "msl")]
 pub mod msl;
 pub mod parser;
+#[cfg(feature = "sksl")]
+pub mod sksl;
 #[cfg(feature = "spv")]
 pub mod spv;
 

@@ -49,6 +49,8 @@ pub mod layer_blur;
 pub mod layers;
 pub mod paint_shader;
 pub mod render_effect;
+#[cfg(feature = "sksl")]
+pub mod runtime_shader;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod draw_frame_fx_tests;

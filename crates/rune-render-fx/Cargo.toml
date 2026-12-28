@@ -9,7 +9,7 @@ description = "Offscreen layer compositor, backdrop blur, Gaussian layer blur, e
 doctest = false
 
 [features]
-default = ["dx12-backend", "media", "metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler", "rune-render-core/default", "rune-gpu/effects-shaders"]
+default = ["dx12-backend", "media", "metal-backend", "metal-wgsl-compiler", "sksl", "uber-shaders", "wgsl-compiler", "rune-render-core/default", "rune-gpu/effects-shaders"]
 alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core/alloc-sites"]
 frame-profile = ["rune-render-core/frame-profile"]
 gles = ["rune-render-core/gles"]
@@ -20,11 +20,12 @@ dx12-backend = ["rune-gpu/dx12-backend", "rune-render-core/dx12-backend"]
 direct-dx12 = ["dx12-backend", "rune-gpu/direct-dx12", "rune-render-core/direct-dx12"]
 direct-vulkan = ["rune-render-core/direct-vulkan"]
 uber-shaders = ["rune-gpu/effects-shaders", "rune-gpu/uber-shaders", "rune-render-core/uber-shaders"]
+sksl = ["dep:rune-wgsl", "wgsl-compiler"]
 wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-render-core/wgsl-compiler"]
 metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render-core/metal-wgsl-compiler"]
 test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render-core/test-gpu-counters"]
 test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core/test-gpu-noop"]
-test-hooks = ["rune-paint/test-hooks", "rune-render-core/test-hooks", "uber-shaders", "wgsl-compiler"]
+test-hooks = ["rune-paint/test-hooks", "rune-render-core/test-hooks", "sksl", "uber-shaders", "wgsl-compiler"]
 webgl = ["rune-render-core/webgl"]
 wgpu-metal-fallback = ["rune-render-core/wgpu-metal-fallback"]
 
@@ -40,6 +41,7 @@ rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
 rune-render-core = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
+rune-wgsl = { workspace = true, default-features = false, features = ["sksl"], optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rune-objc = { workspace = true }

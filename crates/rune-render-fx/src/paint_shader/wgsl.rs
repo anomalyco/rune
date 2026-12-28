@@ -3,7 +3,7 @@
 //! Kept strictly separate from `shader.wgsl` and `fx_wgsl_gen.rs.inc` so precompiled `.dxbc`,
 //! `.spv`, and `.metallib` archives remain untouched.
 
-/// Shared WGSL helpers for `TileMode`, sRGB transfer, and premultiplied `BlendMode` (`0..=18`).
+/// Shared WGSL helpers for `TileMode`, sRGB transfer, and all 29 premultiplied `BlendMode`s (`0..=28`).
 pub(crate) const COMMON_WGSL: &str = r#"
 fn rem_euclid_i32(a: i32, b: i32) -> i32 {
     let r = a % b;
@@ -114,6 +114,97 @@ fn apply_color_matrix(
     );
 }
 
+fn overlay_ch(s: f32, sa: f32, d: f32, da: f32) -> f32 {
+    var b: f32;
+    if (2.0 * d <= da) {
+        b = 2.0 * s * d;
+    } else {
+        b = sa * da - 2.0 * (da - d) * (sa - s);
+    }
+    return b + s * (1.0 - da) + d * (1.0 - sa);
+}
+
+fn color_dodge_ch(s: f32, sa: f32, d: f32, da: f32) -> f32 {
+    if (d <= 0.0) {
+        return s * (1.0 - da);
+    }
+    if (s >= sa) {
+        return sa * da + s * (1.0 - da) + d * (1.0 - sa);
+    }
+    let delta = min(d * sa / (sa - s), da);
+    return delta * sa + s * (1.0 - da) + d * (1.0 - sa);
+}
+
+fn color_burn_ch(s: f32, sa: f32, d: f32, da: f32) -> f32 {
+    if (d >= da) {
+        return sa * da + s * (1.0 - da) + d * (1.0 - sa);
+    }
+    if (s <= 0.0) {
+        return d * (1.0 - sa);
+    }
+    let delta = da - min((da - d) * sa / s, da);
+    return delta * sa + s * (1.0 - da) + d * (1.0 - sa);
+}
+
+fn soft_light_ch(s: f32, sa: f32, d: f32, da: f32) -> f32 {
+    if (da <= 0.0) {
+        return s;
+    }
+    let cd = max(d / da, 0.0);
+    var b: f32;
+    if (2.0 * s <= sa) {
+        b = d * (2.0 * s + (sa - 2.0 * s) * cd);
+    } else {
+        var gv: f32;
+        if (cd <= 0.25) {
+            gv = ((16.0 * cd - 12.0) * cd + 4.0) * cd;
+        } else {
+            gv = sqrt(cd);
+        }
+        b = sa * d + (2.0 * s - sa) * da * (gv - cd);
+    }
+    return b + s * (1.0 - da) + d * (1.0 - sa);
+}
+
+fn hsl_lum(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.3, 0.59, 0.11));
+}
+
+fn hsl_sat(c: vec3<f32>) -> f32 {
+    return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+}
+
+fn hsl_set_sat(c: vec3<f32>, sat: f32) -> vec3<f32> {
+    let mn = min(min(c.r, c.g), c.b);
+    let mx = max(max(c.r, c.g), c.b);
+    let delta = mx - mn;
+    if (delta > 0.0) {
+        return (c - vec3<f32>(mn)) * (sat / delta);
+    }
+    return vec3<f32>(0.0);
+}
+
+fn hsl_clip_color(c_in: vec3<f32>, alpha: f32) -> vec3<f32> {
+    var c = c_in;
+    let l = hsl_lum(c);
+    let mn = min(min(c.r, c.g), c.b);
+    let mx = max(max(c.r, c.g), c.b);
+    if (mn < 0.0 && l > mn) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * (l / (l - mn));
+    }
+    if (mx > alpha && mx > l) {
+        c = vec3<f32>(l) + (c - vec3<f32>(l)) * ((alpha - l) / (mx - l));
+    }
+    return c;
+}
+
+fn finish_hsl(base: vec3<f32>, lum_src: vec3<f32>, src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
+    let shift = hsl_lum(lum_src) - hsl_lum(base);
+    let r = hsl_clip_color(base + vec3<f32>(shift), src.a * dst.a);
+    let rgb = r + dst.rgb * (1.0 - src.a) + src.rgb * (1.0 - dst.a);
+    return vec4<f32>(rgb, src.a + dst.a * (1.0 - src.a));
+}
+
 fn blend_premul_unorm(src_in: vec4<f32>, dst_in: vec4<f32>, mode: u32) -> vec4<f32> {
     let s = clamp(src_in, vec4<f32>(0.0), vec4<f32>(1.0));
     let d = clamp(dst_in, vec4<f32>(0.0), vec4<f32>(1.0));
@@ -157,8 +248,32 @@ fn blend_premul_unorm(src_in: vec4<f32>, dst_in: vec4<f32>, mode: u32) -> vec4<f
         r = vec4<f32>(s.rgb * inv_da + d.rgb * s.a, s.a);
     } else if (mode == 17u) {
         r = s * d;
-    } else {
+    } else if (mode == 18u) {
         r = vec4<f32>(s.rgb + d.rgb - 2.0 * min(s.rgb * d.a, d.rgb * s.a), out_a);
+    } else if (mode == 19u) {
+        r = vec4<f32>(overlay_ch(s.r, s.a, d.r, d.a), overlay_ch(s.g, s.a, d.g, d.a), overlay_ch(s.b, s.a, d.b, d.a), out_a);
+    } else if (mode == 20u) {
+        r = vec4<f32>(color_dodge_ch(s.r, s.a, d.r, d.a), color_dodge_ch(s.g, s.a, d.g, d.a), color_dodge_ch(s.b, s.a, d.b, d.a), out_a);
+    } else if (mode == 21u) {
+        r = vec4<f32>(color_burn_ch(s.r, s.a, d.r, d.a), color_burn_ch(s.g, s.a, d.g, d.a), color_burn_ch(s.b, s.a, d.b, d.a), out_a);
+    } else if (mode == 22u) {
+        r = vec4<f32>(overlay_ch(d.r, d.a, s.r, s.a), overlay_ch(d.g, d.a, s.g, s.a), overlay_ch(d.b, d.a, s.b, s.a), out_a);
+    } else if (mode == 23u) {
+        r = vec4<f32>(soft_light_ch(s.r, s.a, d.r, d.a), soft_light_ch(s.g, s.a, d.g, d.a), soft_light_ch(s.b, s.a, d.b, d.a), out_a);
+    } else if (mode == 24u) {
+        r = vec4<f32>(s.rgb + d.rgb - 2.0 * s.rgb * d.rgb, out_a);
+    } else if (mode == 25u) {
+        let sda = s.rgb * d.a;
+        let dsa = d.rgb * s.a;
+        r = finish_hsl(hsl_set_sat(sda, hsl_sat(dsa)), dsa, s, d);
+    } else if (mode == 26u) {
+        let sda = s.rgb * d.a;
+        let dsa = d.rgb * s.a;
+        r = finish_hsl(hsl_set_sat(dsa, hsl_sat(sda)), dsa, s, d);
+    } else if (mode == 27u) {
+        r = finish_hsl(s.rgb * d.a, d.rgb * s.a, s, d);
+    } else {
+        r = finish_hsl(d.rgb * s.a, s.rgb * d.a, s, d);
     }
     return clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));
 }
