@@ -570,7 +570,8 @@ impl RuntimeCore {
             || ((n.focus.press_on_return == Some(true)
                 || self.commit.defaults.press_on_return
                 || self.commit.defaults.web_focus)
-                && n.handlers.on_press.is_some()
+                && (n.handlers.on_press.is_some()
+                    || n.handlers.long_press.as_deref().is_some_and(|s| s.on_press.is_some()))
                 && self.takes_focus(n))
             || self.focus_group(i).is_some_and(|g| {
                 LIST_ROLES.contains(&self.tree.node(g).role())

@@ -468,53 +468,7 @@ impl FocusPass {
     }
 }
 
-/// Focused non-input control whose unmodified `Space` key-down is armed to activate on key-up
-/// ([`crate::El::press_on_space_release`] / [`crate::Cx::press_on_space_release`]).
-#[derive(Clone, Default)]
-#[doc(hidden)] pub enum ArmedSpace {
-    #[default]
-    Idle,
-    Held {
-        node: rune_motion::NodeId,
-        path: Option<String>,
-        /// Focused inline link index at arm time (`None` for non-link controls).
-        link_index: Option<usize>,
-        /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
-        on_pressing_change: Option<(crate::el::WindowFocusFn, bool)>,
-        /// Whether `on_pressing_change(true)` was actually delivered when this Space hold armed.
-        delivered: bool,
-    },
-}
-
-impl ArmedSpace {
-    #[inline]
-    #[doc(hidden)] pub fn is_held(&self) -> bool {
-        matches!(self, Self::Held { .. })
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn node(&self) -> Option<rune_motion::NodeId> {
-        match self {
-            Self::Idle => None,
-            Self::Held { node, .. } => Some(*node),
-        }
-    }
-    #[inline]
-    #[doc(hidden)] pub fn path(&self) -> Option<&str> {
-        match self {
-            Self::Idle => None,
-            Self::Held { path, .. } => path.as_deref(),
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn target(&self) -> Option<(rune_motion::NodeId, Option<usize>)> {
-        match self {
-            Self::Idle => None,
-            Self::Held { node, link_index, .. } => Some((*node, *link_index)),
-        }
-    }
-}
+#[doc(hidden)] pub use crate::runtime::input::focus::keys::space::{ArmedKey, ArmedSpace};
 
 /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking owned by
 /// [`crate::runtime::RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so `modal_scope`
