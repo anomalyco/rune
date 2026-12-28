@@ -1,0 +1,1 @@
+- Deferred `Tx` read callbacks (`read_elements`, `find_links`, `element_at`, other pick/layout reads, and headless `read_gpu_resources`) now expose the live `Tx::mods()`, `Tx::key_modifier_state()`, and `Tx::key_platform()` held when the answer runs (#12958).
