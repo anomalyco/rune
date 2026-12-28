@@ -452,6 +452,12 @@ fn popup_discrete_wheel_glides_smoothly_and_uses_native_momentum_defaults() {
     let settled = host.content_scroll_offset_f64(id, "menu-scroll").expect("offset").1;
     assert!(ticks > 2 && ticks < 40, "wheel glide must span multiple frames and settle (ticks={ticks})");
     assert!((settled - 120.0).abs() < 1.0, "wheel glide must land near 120 pt, got {settled}");
+    // Drain any post-scroll settle timer (e.g. 100 ms hover-hold/scroll-idle wake) to Idle.
+    for _ in 0..10 {
+        let Some(delay) = host.next_motion_delay() else { break };
+        advance(&clock, Duration::from_secs_f64(delay) + Duration::from_millis(1));
+        let _ = host.poll_events();
+    }
     assert_eq!(host.content_motion_state(id), Some(PopupMotionState::Idle));
     assert_eq!(host.next_motion_delay(), None);
 }
@@ -525,5 +531,11 @@ fn popup_trackpad_fling_coasts_after_finger_lift() {
         after_coast > at_lift + 20.0,
         "fling must coast past lift offset {at_lift}, got {after_coast}"
     );
+    for _ in 0..10 {
+        let Some(delay) = host.next_motion_delay() else { break };
+        advance(&clock, Duration::from_secs_f64(delay) + Duration::from_millis(1));
+        let _ = host.poll_events();
+    }
     assert_eq!(host.content_motion_state(id), Some(PopupMotionState::Idle));
+    assert_eq!(host.next_motion_delay(), None);
 }
