@@ -16,7 +16,9 @@
 use std::cell::{Cell, RefCell};
 use std::panic::PanicHookInfo;
 use std::rc::Weak;
-use std::sync::{Arc, Once, atomic::Ordering};
+#[cfg(not(rune_strip_panics))]
+use std::sync::Once;
+use std::sync::{Arc, atomic::Ordering};
 
 use wasm_bindgen::JsValue;
 
@@ -25,8 +27,10 @@ use crate::app::SharedCore;
 use super::web_math::panic::{
     ActiveIsland, ActiveIslandStack, CleanupRegistry, PanicTargetMeta, PanicTeardownEffect,
     PanicTeardownEvent, PanicTeardownState, normalize_island_id, resolve_panic_dispatch,
-    should_defer_fatal_teardown, step_panic_teardown,
+    step_panic_teardown,
 };
+#[cfg(not(rune_strip_panics))]
+use super::web_math::panic::should_defer_fatal_teardown;
 use super::{Running, health, web_math};
 
 struct PanicTarget {
@@ -154,14 +158,25 @@ impl Drop for ActiveHookGuard {
 
 /// Installs Rune's web panic hook once per module, chaining any hook previously installed via
 /// `std::panic::set_hook`.
+///
+/// Under `--cfg rune_strip_panics`, `rune strip-panics` rewrites diverging panic-entry functions
+/// to call `__rune_panic_notify` directly before trapping, so `install` retains that entry point
+/// without pulling `std::panic::set_hook` or `PanicHookInfo` formatting into the binary.
 pub(super) fn install() {
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            handle_panic(info, prev.as_ref());
-        }));
-    });
+    #[cfg(not(rune_strip_panics))]
+    {
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                handle_panic(info, prev.as_ref());
+            }));
+        });
+    }
+    #[cfg(rune_strip_panics)]
+    {
+        std::hint::black_box(health::__rune_panic_notify as extern "C" fn());
+    }
 }
 
 /// Whether the web host has already latched a fatal panic or explicit shutdown and should stop
@@ -389,10 +404,8 @@ pub(super) fn run_shutdown() {
     }
 }
 
-/// Formats `info` with a captured JavaScript `Error().stack` trace and writes it to
-/// `console.error`.
-fn log_panic_to_console(info: &PanicHookInfo<'_>) {
-    let mut msg = info.to_string();
+/// Writes `header` with a captured JavaScript `Error().stack` trace to `console.error`.
+fn log_panic_message_to_console(mut msg: String) {
     // Embed the JS stack directly inside the message body so hosts whose `console.error` omits
     // traces (or Firefox's console, which rewrites attached Rust stack frames) still show it.
     msg.push_str("\n\nStack:\n\n");
@@ -408,6 +421,7 @@ fn log_panic_to_console(info: &PanicHookInfo<'_>) {
     web_sys::console::error_1(&JsValue::from_str(&msg));
 }
 
+#[cfg(not(rune_strip_panics))]
 fn handle_panic(
     info: &PanicHookInfo<'_>,
     prev: &(dyn Fn(&PanicHookInfo<'_>) + Sync + Send),
@@ -419,11 +433,25 @@ fn handle_panic(
         cfg!(panic = "unwind"),
         crate::runtime::panic_recovery::in_recovery_scope(),
     ) {
-        log_panic_to_console(info);
+        log_panic_message_to_console(info.to_string());
         prev(info);
         return;
     }
+    handle_fatal_panic(Some((info, prev)));
+}
 
+/// Runs fatal teardown and dispatches a generic `runepanic` event (without panic payload text or
+/// source location) for builds rewritten by `rune strip-panics`.
+#[cfg(rune_strip_panics)]
+#[cold]
+#[inline(never)]
+pub(super) fn notify_stripped_panic() {
+    handle_fatal_panic(None);
+}
+
+type ChainedHook<'a> = (&'a PanicHookInfo<'a>, &'a (dyn Fn(&PanicHookInfo<'_>) + Sync + Send));
+
+fn handle_fatal_panic(chained: Option<ChainedHook<'_>>) {
     let status = GATE.with(web_math::panic::PanicGate::enter_status);
     if status == web_math::panic::PanicEnterStatus::Reentrant {
         return;
@@ -470,10 +498,25 @@ fn handle_panic(
         })
         .collect();
     let plan = resolve_panic_dispatch(&metas, active_island.as_ref());
-    let panic_info = web_math::panic::WebPanicInfo::from_hook_info(info, phase, plan.island.clone());
+    let (panic_info, log_header) = match chained {
+        #[cfg(not(rune_strip_panics))]
+        Some((info, _)) => (
+            web_math::panic::WebPanicInfo::from_hook_info(info, phase, plan.island.clone()),
+            info.to_string(),
+        ),
+        _ => (
+            web_math::panic::WebPanicInfo {
+                message: String::from("panic (details stripped)"),
+                location: None,
+                phase,
+                island: plan.island.clone(),
+            },
+            String::from("rune panicked (details stripped)"),
+        ),
+    };
 
     // Always report the panic and JS stack trace to `console.error`.
-    log_panic_to_console(info);
+    log_panic_message_to_console(log_header);
 
     for (_, _, _, shared, _) in &targets {
         shared.quitting.store(true, Ordering::Release);
@@ -523,7 +566,9 @@ fn handle_panic(
                 );
             }
             PanicTeardownEffect::InvokeChainedHook => {
-                prev(info);
+                if let Some((info, prev)) = chained {
+                    prev(info);
+                }
             }
             PanicTeardownEffect::InvokeAppOnPanicAndDrop => {
                 for weak_running in &runnings {

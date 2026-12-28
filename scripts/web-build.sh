@@ -2,7 +2,7 @@
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--build-std] [--split] [--fast] [--instrument] [--profile FILE] [--keep GLOB] [--no-default-keep] [--max-chunk-bytes N] [--keep-chunks N] [--immutable] [--keep-releases N] [--precompress[=br,gz]] [--sw] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--strip-panics] [--strip-debug-fmt] [--build-std] [--split] [--fast] [--instrument] [--profile FILE] [--keep GLOB] [--no-default-keep] [--max-chunk-bytes N] [--keep-chunks N] [--immutable] [--keep-releases N] [--precompress[=br,gz]] [--sw] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
 print_help() {
     cat <<EOF
 $usage
@@ -23,6 +23,14 @@ Options:
                          codegen-units=1, panic=abort, plus transfer-size-guarded 1x
                          wasm-opt -Oz and per-file esbuild JS minification when
                          available on PATH
+  --strip-panics         Opt-in stable-toolchain pass: compile with --cfg rune_strip_panics
+                         and --remap-path-prefix for the workspace root, then run
+                         rune strip-panics before name stripping / wasm-opt to replace
+                         diverging panic-entry bodies with a generic runepanic notifier +
+                         unreachable, collapse dead formatting functions, and scrub
+                         embedded .rs source paths (release-only, panic=abort)
+  --strip-debug-fmt      With --strip-panics, also replace <T as core::fmt::Debug>::fmt
+                         bodies with Ok(()) (empty output, like -Z fmt-debug=none)
   --build-std            Opt-in nightly build: rebuild std from source with
                          -Z build-std=std,panic_abort,
                          -Z build-std-features=optimize_for_size,
@@ -94,6 +102,8 @@ opt_level=
 opt_level_explicit=false
 opt_by=
 size=false
+strip_panics=false
+strip_debug_fmt=false
 build_std=false
 split=false
 split_fast=false
@@ -136,6 +146,8 @@ while (($#)); do
         --opt-by) opt_by=${2:?--opt-by needs a metric (brotli|raw)}; shift 2 ;;
         --opt-by=*) opt_by=${1#--opt-by=}; shift ;;
         --size) size=true; shift ;;
+        --strip-panics) strip_panics=true; shift ;;
+        --strip-debug-fmt) strip_debug_fmt=true; shift ;;
         --build-std) build_std=true; shift ;;
         --split) split=true; shift ;;
         --fast) split_fast=true; shift ;;
@@ -286,6 +298,22 @@ if $sw && $split_instrument; then
     echo "--sw cannot be combined with --instrument" >&2
     exit 2
 fi
+if $strip_debug_fmt && ! $strip_panics; then
+    echo "--strip-debug-fmt requires --strip-panics" >&2
+    exit 2
+fi
+if $strip_panics && $split_instrument; then
+    echo "--strip-panics cannot be combined with --instrument" >&2
+    exit 2
+fi
+if $strip_panics && $dev; then
+    echo "--strip-panics is release-only and cannot be combined with --dev" >&2
+    exit 2
+fi
+if $strip_panics && [[ ${CARGO_PROFILE_RELEASE_PANIC:-} == unwind ]]; then
+    echo "--strip-panics requires panic=abort and cannot be combined with CARGO_PROFILE_RELEASE_PANIC=unwind" >&2
+    exit 2
+fi
 if $build_std && $dev; then
     echo "--build-std is release-only and cannot be combined with --dev" >&2
     exit 2
@@ -425,8 +453,13 @@ else
     # rustc applies the last matching prefix, so the narrower cargo home comes after the home folder.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 fi
+strip_panics_rustflags=""
+if $strip_panics; then
+    export CARGO_PROFILE_RELEASE_PANIC=${CARGO_PROFILE_RELEASE_PANIC:-abort}
+    strip_panics_rustflags="--cfg rune_strip_panics --remap-path-prefix=$root=/rune"
+fi
 has_rune_cli_member=false
-if $split; then
+if $split || $strip_panics; then
     has_rune_cli_member=$(py_lf -c 'import json,sys; m=json.load(sys.stdin); print("true" if any(p["name"]=="rune-cli" for p in m["packages"]) else "false")' <<< "$meta")
     has_rune_cli_member=${has_rune_cli_member%$'\r'}
 fi
@@ -1223,6 +1256,37 @@ run_rune_split() {
         rune split "$@" >&2
     else
         "$cargo" run -p rune-cli -- split "$@" >&2
+    fi
+}
+
+run_rune_strip_panics() {
+    local -a extra=()
+    $strip_debug_fmt && extra+=(--strip-debug-fmt)
+    if [[ -n ${RUNE_CLI:-} ]]; then
+        "$RUNE_CLI" strip-panics ${extra[@]+"${extra[@]}"} "$@" >&2
+    elif [[ ${has_rune_cli_member:-false} == true ]]; then
+        "$cargo" run -p rune-cli -- strip-panics ${extra[@]+"${extra[@]}"} "$@" >&2
+    elif command -v rune >/dev/null 2>&1; then
+        rune strip-panics ${extra[@]+"${extra[@]}"} "$@" >&2
+    else
+        "$cargo" run -p rune-cli -- strip-panics ${extra[@]+"${extra[@]}"} "$@" >&2
+    fi
+}
+
+# Drops dead function stubs, imports, and unused module elements left behind by `rune strip-panics`
+# whenever binaryen's `wasm-opt` is available on PATH (even if `-Oz` is skipped or rejected).
+run_wasm_opt_dce() {
+    local wasm_path=$1 keep_names=$2
+    command -v wasm-opt >/dev/null 2>&1 || return 0
+    local -a keep=()
+    $keep_names && keep=(-g)
+    local wasm_opt_features=(--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types)
+    local tmp="${wasm_path}.dce.wasm"
+    if wasm-opt --dce --vacuum --remove-unused-module-elements --remove-unused-names \
+        ${keep[@]+"${keep[@]}"} "${wasm_opt_features[@]}" "$wasm_path" -o "$tmp" >/dev/null 2>&1; then
+        mv -f "$tmp" "$wasm_path" || { rm -f "$tmp"; return 1; }
+    else
+        rm -f "$tmp"
     fi
 }
 
@@ -2200,8 +2264,15 @@ build_wasm_variant() {
     if [[ $out_name == app-webgl && -n $webgl_lto ]]; then
         cargo_env+=(CARGO_PROFILE_RELEASE_LTO="$webgl_lto")
     fi
+    local extra_rustflags=""
+    if [[ -n $strip_panics_rustflags ]]; then
+        extra_rustflags="$strip_panics_rustflags"
+    fi
     if [[ -n $build_std_rustflags ]]; then
-        cargo_env+=(RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$build_std_rustflags")
+        extra_rustflags="${extra_rustflags:+${extra_rustflags} }$build_std_rustflags"
+    fi
+    if [[ -n $extra_rustflags ]]; then
+        cargo_env+=(RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$extra_rustflags")
     fi
     if ((${#cargo_env[@]})); then
         env "${cargo_env[@]}" \
@@ -2223,9 +2294,17 @@ build_wasm_variant() {
     local bindgen_dir="$next_dir/.bindgen-$out_name"
     rm -rf "$bindgen_dir" || return 1
     mkdir -p "$bindgen_dir" || return 1
+    local bindgen_input="$artifact"
+    local stripped_artifact=""
+    if $strip_panics; then
+        stripped_artifact="$next_dir/.strip-panics-$out_name.wasm"
+        run_rune_strip_panics "$artifact" -o "$stripped_artifact" || { rm -rf "$bindgen_dir" "$stripped_artifact"; return 1; }
+        bindgen_input="$stripped_artifact"
+    fi
     local bindgen=(--target web --out-dir "$bindgen_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
-    wasm-bindgen "${bindgen[@]}" "$artifact" || { rm -rf "$bindgen_dir"; return 1; }
+    wasm-bindgen "${bindgen[@]}" "$bindgen_input" || { rm -rf "$bindgen_dir" "$stripped_artifact"; return 1; }
+    [[ -n $stripped_artifact ]] && rm -f "$stripped_artifact"
     patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir"; return 1; }
     if $run_esbuild; then
         minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir"; return 1; }
@@ -2249,6 +2328,11 @@ build_wasm_variant() {
         mv -f "$item" "$next_dir/" || { rm -rf "$bindgen_dir"; return 1; }
     done
     rm -rf "$bindgen_dir" || return 1
+    if $strip_panics; then
+        local dce_keep_names=false
+        ($keep_names || $need_named_copy) && dce_keep_names=true
+        run_wasm_opt_dce "$next_dir/${out_name}_bg.wasm" "$dce_keep_names" || return 1
+    fi
     if $run_wasm_opt; then
         local opt_keep_names=false strip_for_measure=false
         ($keep_names || $need_named_copy) && opt_keep_names=true
@@ -2363,9 +2447,16 @@ PY
 
 optimize_split_chunk() {
     local chunk_path=$1 keep_names=$2 run_wasm_opt=$3
+    if $strip_panics; then
+        run_rune_strip_panics --allow-unnamed "$chunk_path" -o "${chunk_path}.nopanic" || { rm -f "${chunk_path}.nopanic"; return 1; }
+        mv -f "${chunk_path}.nopanic" "$chunk_path" || { rm -f "${chunk_path}.nopanic"; return 1; }
+    fi
     if ! $keep_names; then
         strip_wasm_name_section "$chunk_path" "${chunk_path}.stripped" || { rm -f "${chunk_path}.stripped"; return 1; }
         mv "${chunk_path}.stripped" "$chunk_path" || { rm -f "${chunk_path}.stripped"; return 1; }
+    fi
+    if $strip_panics; then
+        run_wasm_opt_dce "$chunk_path" "$keep_names" || return 1
     fi
     if $run_wasm_opt; then
         optimize_wasm_file "$chunk_path" "$keep_names" false true || return 1
@@ -2422,7 +2513,7 @@ optimize_split_chunks() {
             return 1
         fi
     done
-    if $keep_names && ! $run_wasm_opt; then
+    if $keep_names && ! $run_wasm_opt && ! $strip_panics; then
         return 0
     fi
     if (( max_jobs < 1 )); then
@@ -2504,6 +2595,9 @@ build_split_wasm() {
     # Scope wasm-split (and optional --build-std) RUSTFLAGS strictly to the wasm32 target build
     # so host invocations like `cargo run -p rune-cli -- split` never inherit wasm-ld or nightly flags.
     local split_rustflags="${RUSTFLAGS:-} --cfg rune_wasm_split -C link-arg=--emit-relocs -C link-arg=--no-merge-data-segments"
+    if [[ -n $strip_panics_rustflags ]]; then
+        split_rustflags="$split_rustflags $strip_panics_rustflags"
+    fi
     if [[ -n $build_std_rustflags ]]; then
         split_rustflags="$split_rustflags $build_std_rustflags"
     fi
@@ -2647,6 +2741,10 @@ PY
     mkdir -p "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
     local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
+    if $strip_panics; then
+        run_rune_strip_panics "$split_stage/$main_file" -o "$split_stage/${main_file}.nopanic" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+        mv -f "$split_stage/${main_file}.nopanic" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+    fi
     wasm-bindgen "${bindgen[@]}" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" "$bindgen_dir/${out_name}_bg.wasm.d.ts" "$artifact" "$split_stage/$main_file" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
     if $run_esbuild; then
@@ -2675,6 +2773,11 @@ PY
     # Optimize main (${out_name}_bg.wasm) via --opt-level / --opt-by brotli|raw / default -Oz.
     # Runs before --finalize-manifest because build_id hashes main's post-opt bytes and wasm-opt
     # can strip the appended rune_build_id custom section.
+    if $strip_panics; then
+        local dce_keep_names=false
+        ($keep_names || $need_named_copy) && dce_keep_names=true
+        run_wasm_opt_dce "$next_dir/${out_name}_bg.wasm" "$dce_keep_names" || { rm -rf "$split_stage"; return 1; }
+    fi
     if $run_wasm_opt; then
         local opt_keep_names=false strip_for_measure=false
         ($keep_names || $need_named_copy) && opt_keep_names=true
