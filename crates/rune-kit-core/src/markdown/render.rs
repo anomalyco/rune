@@ -11,7 +11,7 @@ mod inline;
 mod source_copy;
 
 pub(crate) use blocks::WINDOW_BLOCKS_MIN;
-pub(in crate::markdown) use blocks::math as window_math;
+pub(in crate::markdown) use blocks::{ProseCap, math as window_math};
 #[cfg(test)]
 pub(in crate::markdown) use blocks::{estimate_top_block_height, style_estimates_digest};
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};

@@ -162,7 +162,7 @@ fn link_mark_replaces_web_link_icon_and_falls_back_on_none() {
 }
 
 #[test]
-fn link_mark_skips_pills_empty_labels_inline_code_and_refused_targets() {
+fn link_mark_skips_pills_empty_labels_and_refused_targets() {
     struct App {
         px: Pixels,
         asked: Rc<RefCell<Vec<String>>>,
@@ -176,9 +176,8 @@ fn link_mark_skips_pills_empty_labels_inline_code_and_refused_targets() {
             let asked = s.asked.clone();
             col().w(600.0).child(
                 Markdown::new(
-                    "[Ok](agent:ok) [Pill](agent:pill) [](agent:empty) [   ](agent:blank) `https://code.example/x` [No](agent:blocked)",
+                    "[Ok](agent:ok) [Pill](agent:pill) [](agent:empty) [   ](agent:blank) [No](agent:blocked)",
                 )
-                .autolink_code(true)
                 .link_targets(|url| url != "agent:blocked")
                 .link_pill(|url| (url == "agent:pill").then(|| (PillStyle::new(), None)))
                 .link_mark(move |url| {
@@ -196,11 +195,156 @@ fn link_mark_skips_pills_empty_labels_inline_code_and_refused_targets() {
 
     let urls = asked.borrow().clone();
     assert!(urls.iter().any(|u| u == "agent:ok"), "expected agent:ok to be queried: {urls:?}");
-    for forbidden in ["agent:pill", "https://code.example/x", "agent:blocked"] {
+    for forbidden in ["agent:pill", "agent:blocked"] {
         assert!(!urls.iter().any(|u| u == forbidden), "{forbidden} must not query link_mark: {urls:?}");
     }
     let imgs = image_rects(&rt);
     assert_eq!(imgs.len(), 1, "only [Ok](agent:ok) should render a mark, got {imgs:?}");
+}
+
+#[test]
+fn link_mark_draws_on_inline_code_links_while_link_icons_skip_them() {
+    struct App {
+        mark_px: Pixels,
+        fav_px: Pixels,
+        fav_asked: Rc<RefCell<Vec<String>>>,
+    }
+
+    let fav_asked: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        App {
+            mark_px: make_icon_px(40, 200, 120),
+            fav_px: make_icon_px(220, 100, 40),
+            fav_asked: fav_asked.clone(),
+        },
+        |s: &App, _: &mut Cx<App>| {
+            let mark_px = s.mark_px.clone();
+            let fav_px = s.fav_px.clone();
+            let asked = s.fav_asked.clone();
+            let style = MarkdownStyle::neutral(true).link_icons(14.0, 4.0);
+            col().w(720.0).child(
+                Markdown::new(
+                    "Ask `agent:heron`, [`wren`](agent:wren), `https://marked.example/a`, and `https://plain.example/x`.",
+                )
+                .autolink_code(true)
+                .on_link(|_: &mut App, _| {})
+                .code_link(Color::WHITE, |code| code.starts_with("agent:").then(|| code.to_owned()))
+                .link_mark(move |url| {
+                    (url.starts_with("agent:") || url.contains("marked.example"))
+                        .then(|| InlineIcon::image(mark_px.clone()).size(8.0).gap(5.0))
+                })
+                .link_favicon(move |url| {
+                    asked.borrow_mut().push(url.to_owned());
+                    Some(fav_px.clone())
+                })
+                .render(&style),
+            )
+        },
+        (740.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    assert!(
+        fav_asked.borrow().is_empty(),
+        "link_favicon must still skip links inside inline code: {:?}",
+        fav_asked.borrow(),
+    );
+    let imgs = image_rects(&rt);
+    assert_eq!(imgs.len(), 3, "expected marks on the 3 matched inline-code links, got {imgs:?}");
+    assert!(imgs.iter().all(|r| (r[2] - 8.0).abs() <= 1.0), "expected only 8pt marks, got {imgs:?}");
+
+    // Table columns reserve room for a mark on a `code_link` and invalidate on unkeyed/keyed changes.
+    struct TableApp {
+        px: Pixels,
+        mark: Option<(f32, f32)>,
+        key: Option<u32>,
+    }
+    const TABLE_SRC: &str = "| Who | Role |\n| --- | --- |\n| `agent:heron` | Scout |";
+    let col0_width = |rt: &Runtime<TableApp>| -> f32 {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.role == "cell" && e.key.as_deref() == Some("c0"))
+            .expect("first body cell")
+            .rect[2]
+    };
+    let mut trt = Runtime::new(
+        TableApp { px: make_icon_px(80, 180, 220), mark: None, key: None },
+        |s: &TableApp, _: &mut Cx<TableApp>| {
+            let px = s.px.clone();
+            let mut md = Markdown::new(TABLE_SRC)
+                .code_link(Color::WHITE, |code| code.starts_with("agent:").then(|| code.to_owned()));
+            if let Some((size, gap)) = s.mark {
+                md = md.link_mark(move |url| {
+                    (url == "agent:heron").then(|| InlineIcon::image(px.clone()).size(size).gap(gap))
+                });
+                if let Some(k) = s.key {
+                    md = md.link_mark_key(k);
+                }
+            }
+            col().w(480.0).child(md.render(&MarkdownStyle::neutral(true)))
+        },
+        (500.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    trt.frame(0.0);
+    let plain_w = col0_width(&trt);
+    trt.update(|s, _| s.mark = Some((12.0, 6.0)));
+    trt.frame(1.0 / 60.0);
+    let small_w = col0_width(&trt);
+    assert!(small_w > plain_w + 12.0, "expected marked code-link col ({small_w}) > plain ({plain_w})");
+    trt.update(|s, _| s.mark = Some((28.0, 8.0)));
+    trt.frame(2.0 / 60.0);
+    let wide_w = col0_width(&trt);
+    assert!(wide_w > small_w + 12.0, "expected wider unkeyed code-link col ({wide_w}) > small ({small_w})");
+    trt.update(|s, _| {
+        s.mark = Some((10.0, 4.0));
+        s.key = Some(1);
+    });
+    trt.frame(3.0 / 60.0);
+    let keyed_small = col0_width(&trt);
+    trt.update(|s, _| {
+        s.mark = Some((30.0, 8.0));
+        s.key = Some(2);
+    });
+    trt.frame(4.0 / 60.0);
+    let keyed_wide = col0_width(&trt);
+    assert!(keyed_wide > keyed_small + 16.0, "expected wider keyed code-link col ({keyed_wide}) > ({keyed_small})");
+
+    // Unkeyed `link_mark` on a settled inline-code link rebuilds when its returned icon changes.
+    struct StreamApp {
+        px: Pixels,
+        size: Option<f32>,
+    }
+    let mut srt = Runtime::new(
+        StreamApp { px: make_icon_px(60, 210, 140), size: None },
+        |s: &StreamApp, _: &mut Cx<StreamApp>| {
+            let px = s.px.clone();
+            let size = s.size;
+            col().w(480.0).child(
+                Markdown::new("Ask `agent:heron`.\n\nTail.")
+                    .streaming(true)
+                    .code_link(Color::WHITE, |code| code.starts_with("agent:").then(|| code.to_owned()))
+                    .link_mark(move |url| {
+                        size.filter(|_| url == "agent:heron")
+                            .map(|sz| InlineIcon::image(px.clone()).size(sz).gap(4.0))
+                    })
+                    .render(&MarkdownStyle::neutral(true)),
+            )
+        },
+        (500.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    srt.frame(0.0);
+    assert!(image_rects(&srt).is_empty());
+    srt.update(|s, _| s.size = Some(10.0));
+    srt.frame(1.0 / 60.0);
+    assert_eq!(image_rects(&srt).len(), 1);
+    srt.update(|s, _| s.size = Some(16.0));
+    srt.frame(2.0 / 60.0);
+    let imgs = image_rects(&srt);
+    assert_eq!(imgs.len(), 1);
+    assert!((imgs[0][2] - 16.0).abs() <= 1.0, "expected updated 16pt mark, got {:?}", imgs[0]);
 }
 
 #[test]

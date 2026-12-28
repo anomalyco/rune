@@ -252,9 +252,11 @@ impl MarkdownStyle {
         /// Under [`Self::prose_center`], whether top-level code blocks, diffs, diagrams, images and
         /// rules keep the full column instead of being capped at [`Self::prose_width`] (off by
         /// default). Top-level paragraphs, headings, lists and quotes remain centred at
-        /// `prose_width`, and a top-level image narrower than the column is centred in it. Blocks
-        /// inside a list or quote stay inside the prose width, and [`Self::prose_text_width`] and
-        /// tables behave as before. Does nothing without `prose_center` and `prose_width`.
+        /// `prose_width`, and a top-level image narrower than the column is centred in it. Inside a
+        /// top-level list or quote, images, tables and diagrams start at their indent and can run
+        /// to the end of the column, while text and code stay within `prose_width` (and under
+        /// [`Self::prose_text_width`], only the text is held to the narrower width while code can
+        /// use the whole `prose_width`). Does nothing without `prose_center` and `prose_width`.
         ///
         /// ```no_run
         /// # use rune_kit_core::MarkdownStyle;

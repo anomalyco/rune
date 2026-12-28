@@ -205,8 +205,11 @@ fn parse_diff_line(child_path: &str) -> Option<usize> {
 }
 
 #[inline]
-fn strip_pad_wrapper(path: &str) -> &str {
-    path.strip_prefix("#0/").unwrap_or(path)
+fn strip_pad_wrapper(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("#0/") {
+        path = rest;
+    }
+    path
 }
 
 #[inline]

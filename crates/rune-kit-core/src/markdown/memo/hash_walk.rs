@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::super::link_icon;
 use super::super::parser::{BlockMap, Source, SpanMap};
-use super::super::render::{Flow, Lead, Renderer};
+use super::super::render::{Flow, Lead, ProseCap, Renderer};
 use super::super::style::hash::f32_bits;
 use super::super::{Align, Block, Color, Family, Inline, Span, Style, TextStyle};
 use super::{
@@ -119,10 +119,6 @@ impl Renderer<'_> {
                 || self.link_keys.link_favicon.is_some()
                 || flags & HAS_INLINE_CODE == 0
                 || links.is_empty())
-            && (self.link_mark.is_none()
-                || self.link_keys.link_mark.is_some()
-                || flags & HAS_INLINE_CODE == 0
-                || links.is_empty())
     }
 
     fn hash_link_url(&self, url: &str, allow_icon: bool, h: &mut PairHasher) {
@@ -160,8 +156,7 @@ impl Renderer<'_> {
             if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
         }
         if self.link_keys.link_help.is_none() && let Some((help, _)) = &self.link_help { help(url).hash(h); }
-        let mark_matched = if allow_icon
-            && !pill_matched
+        let mark_matched = if !pill_matched
             && self.link_keys.link_mark.is_none()
             && let Some((mark, _)) = &self.link_mark
         {
@@ -331,10 +326,10 @@ impl Renderer<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::markdown) fn settled_block_digest(
         &self, b: &Block, pre: Option<&PreBlock>, map: &BlockMap, key: &str, top: f32,
-        dir: Option<rune::Direction>, cap_prose: bool, (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
+        dir: Option<rune::Direction>, cap: ProseCap, (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
         self.settled_common_digest(
-            |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap_prose).hash(h),
+            |h| (1u8, self.base_hash(), key, top.to_bits(), dir, cap).hash(h),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
                 Some(p) => self.hash_pre_content(p.digest, p.flags, p.has_table(), p.links(), h),
                 None => self.hash_block_direct(b, Some(map), h),
@@ -498,7 +493,7 @@ impl Renderer<'_> {
         Some(h.finish128())
     }
 
-    fn hash_link_look_width(&self, url: &str, allow_icon: bool, h: &mut PairHasher) {
+    fn hash_link_look_width(&self, url: &str, h: &mut PairHasher) {
         if self.link_keys.link_pill.is_none()
             && let Some((pill, _)) = &self.link_pill
         {
@@ -511,8 +506,7 @@ impl Renderer<'_> {
                 }
             }
         }
-        if allow_icon
-            && self.link_keys.link_mark.is_none()
+        if self.link_keys.link_mark.is_none()
             && let Some((mark, _)) = &self.link_mark
         {
             mark(url).map(|icon| f32_bits(icon.extra_width())).hash(h);
@@ -599,21 +593,15 @@ impl Renderer<'_> {
         match pre.filter(|p| cells.len() <= n && self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
                 p.digest.hash(&mut h);
-                for url in &p.links { self.hash_link_look_width(url, true, &mut h); }
+                for url in &p.links { self.hash_link_look_width(url, &mut h); }
             }
             None => {
-                let check_code = self.link_mark.is_some() && self.link_keys.link_mark.is_none();
                 for inl in cells.iter().take(n) {
                     let (resolved, _) = self.resolve_links_with_code(inl);
                     resolved.hash(&mut h);
                     self.hash_emoji(inl, &mut h);
-                    let code_spans = if check_code {
-                        link_icon::CodeSpans::from_inline(&resolved)
-                    } else {
-                        link_icon::CodeSpans::empty()
-                    };
-                    for (a, b, url) in &resolved.links {
-                        self.hash_link_look_width(url, !code_spans.contains(*a, *b), &mut h);
+                    for (_, _, url) in &resolved.links {
+                        self.hash_link_look_width(url, &mut h);
                     }
                 }
             }
