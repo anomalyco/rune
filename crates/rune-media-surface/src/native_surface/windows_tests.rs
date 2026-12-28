@@ -583,7 +583,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
 #[test]
 fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     use rune_gpu::win_com::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
+        D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
         D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
 
@@ -598,32 +598,36 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         return;
     };
 
-    // 1. Non-shared D3D11 NV12 4-slice array is rejected by from_d3d11_texture and imported via
+    // 1. Non-shared D3D11 NV12 texture is rejected by from_d3d11_texture and imported via
     //    D3d11FrameBridge with crop + automatic ProducerFence + independent on_release.
-    let non_shared_desc = D3D11_TEXTURE2D_DESC {
-        Width: 16,
-        Height: 16,
-        MipLevels: 1,
-        ArraySize: 4,
-        Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut non_shared: Option<ID3D11Texture2D> = None;
-    // SAFETY: valid descriptor and out-pointer on live D3D11 device.
-    unsafe {
-        d3d11
-            .device
-            .CreateTexture2D(&non_shared_desc, None, Some(&mut non_shared))
+    //    D3D11 requires `D3D11_BIND_DECODER` for `NV12` arrays (`ArraySize > 1`); adapters without
+    //    decoder binding support (such as WARP) fall back to a single-slice SRV texture.
+    let mut created_nv12 = None;
+    for (array_size, bind_flags) in [
+        (4u32, D3D11_BIND_DECODER.0 as u32),
+        (1u32, D3D11_BIND_SHADER_RESOURCE.0 as u32),
+    ] {
+        let non_shared_desc = D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            MipLevels: 1,
+            ArraySize: array_size,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind_flags,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        // SAFETY: valid descriptor and out-pointer on live D3D11 device.
+        let res = unsafe { d3d11.device.CreateTexture2D(&non_shared_desc, None, Some(&mut tex)) };
+        if let (Ok(()), Some(tex)) = (res, tex) {
+            created_nv12 = Some((tex, array_size));
+            break;
+        }
     }
-    .expect("CreateTexture2D non-shared NV12 array");
-    let non_shared = non_shared.expect("non-shared texture");
+    let (non_shared, array_size) = created_nv12.expect("CreateTexture2D non-shared NV12");
     assert!(
         SharedTexture::from_d3d11_texture(&non_shared, 0)
             .unwrap_err()
@@ -642,7 +646,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
             .import_slice_rect(
                 &d3d11_ctx,
                 &non_shared,
-                (seq % 4) as u32,
+                (seq % u64::from(array_size)) as u32,
                 [0, 0, 12, 12],
             )
             .unwrap()

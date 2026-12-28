@@ -935,3 +935,54 @@ fn parallel_dxil_pso_gate_blocks_software_and_pre_31_intel() {
         assert!(supports_parallel_dxil_pso(false, vendor, None));
     }
 }
+
+#[test]
+fn adapter_and_device_report_16bit_norm_and_create_views() {
+    use super::Dx12Instance;
+    use crate::dx12::{map_texture_format, map_texture_format_srv};
+    use crate::types::{
+        DeviceDescriptor, Extent3d, Features, InstanceFlags, TextureAspect, TextureDescriptor,
+        TextureDimension, TextureFormat as Tf, TextureFormatFeatureFlags, TextureUsages,
+        TextureViewDescriptor,
+    };
+    use crate::win_com::dxgi::{
+        DXGI_FORMAT_R16_SNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_SNORM,
+        DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM, DXGI_FORMAT_R16G16B16A16_UNORM,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    for adapter in instance.enumerate_adapters() {
+        assert!(adapter.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+        assert!(adapter.precreated.lock().unwrap().is_none(), "features() must stay zero-device");
+    }
+
+    let warp = instance.request_warp_adapter().expect("select WARP adapter");
+    assert!(warp.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+    let (default_dev, _q1) = warp.request_device(&DeviceDescriptor::default()).expect("default dev");
+    assert!(default_dev.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+    let explicit_desc = DeviceDescriptor { required_features: Features::TEXTURE_FORMAT_16BIT_NORM, ..Default::default() };
+    let (explicit_dev, _q2) = warp.request_device(&explicit_desc).expect("explicit 16-bit norm dev");
+    assert!(explicit_dev.features().contains(Features::TEXTURE_FORMAT_16BIT_NORM));
+
+    let formats = [
+        (Tf::R16Unorm, DXGI_FORMAT_R16_UNORM), (Tf::R16Snorm, DXGI_FORMAT_R16_SNORM),
+        (Tf::Rg16Unorm, DXGI_FORMAT_R16G16_UNORM), (Tf::Rg16Snorm, DXGI_FORMAT_R16G16_SNORM),
+        (Tf::Rgba16Unorm, DXGI_FORMAT_R16G16B16A16_UNORM), (Tf::Rgba16Snorm, DXGI_FORMAT_R16G16B16A16_SNORM),
+    ];
+    let basic = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC | TextureUsages::COPY_DST;
+    for (format, expected_dxgi) in formats {
+        assert_eq!(map_texture_format(format), expected_dxgi);
+        let caps = warp.get_texture_format_features(format);
+        assert!(caps.allowed_usages.contains(basic), "{format:?} missing basic usages: {caps:?}");
+        assert!(caps.flags.contains(TextureFormatFeatureFlags::FILTERABLE), "{format:?} unfilterable");
+        let desc = TextureDescriptor {
+            label: Some("dx12_16bit_norm"), size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+            format, usage: basic, view_formats: &[][..],
+        };
+        let tex = default_dev.create_texture(&desc).expect("create 16-bit norm texture");
+        tex.create_view(&TextureViewDescriptor::default()).expect("create 16-bit norm view");
+    }
+    assert_eq!(map_texture_format_srv(Tf::P010, TextureAspect::Plane0), DXGI_FORMAT_R16_UNORM);
+    assert_eq!(map_texture_format_srv(Tf::P010, TextureAspect::Plane1), DXGI_FORMAT_R16G16_UNORM);
+}
