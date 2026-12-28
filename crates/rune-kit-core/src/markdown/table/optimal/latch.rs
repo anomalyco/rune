@@ -328,10 +328,10 @@ impl LatchCache {
     }
 
     fn prune_docs(&mut self) {
-        if self.by_doc.bytes() == 0 {
+        if self.by_doc.keys().next().is_none() {
             return;
         }
-        if self.entries.bytes() == 0 {
+        if self.entries.keys().next().is_none() {
             self.by_doc.rest_clear();
             return;
         }
