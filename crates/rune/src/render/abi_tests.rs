@@ -545,11 +545,11 @@ fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans(
     ];
     for lcd in [false, true] {
         for pinned in [
-            [true, true, true, true, true, true, false, true, true, true],
-            [true, true, true, true, true, false, false, false, false, true],
-            [true, true, false, true, false, true, false, true, true, false],
-            [true, false, false, false, false, false, false, false, false, false],
-            [false, false, false, false, false, false, false, false, false, false],
+            [true, true, true, true, true, true, false, true, true, true, false],
+            [true, true, true, true, true, false, false, false, false, true, false],
+            [true, true, false, true, false, true, false, true, true, false, false],
+            [true, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
         ] {
             for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
                 let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
