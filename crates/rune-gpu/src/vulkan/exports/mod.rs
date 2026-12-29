@@ -673,7 +673,7 @@ impl Device {
             multisample: desc.multisample,
             cache: desc.cache.and_then(|c| c.raw.as_deref()),
         };
-        match self.0.create_render_pipeline(&raw_desc, vs, fs) {
+        match super::multiview::create_render_pipeline(&self.0, &raw_desc, desc.multiview_mask, vs, fs) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);

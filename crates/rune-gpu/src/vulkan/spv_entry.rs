@@ -222,6 +222,12 @@ pub(crate) fn create_shader_module_for_device(
         super::shader_f16::ShaderF16Mode::from_features(shared.features),
         shared.has_storage_push_constant_16,
     )
+    .and_then(|()| {
+        super::multiview::check_spv_multiview(
+            spirv,
+            shared.features.contains(crate::types::Features::MULTIVIEW),
+        )
+    })
     .map_err(|msg| ShaderError::WgslCompile(msg.to_owned()))?;
     if needs_short_entry_point_workaround(shared.physical_properties.vendor_id)
         && let Some((rewritten, renames)) = rewrite_short_entry_points(spirv)

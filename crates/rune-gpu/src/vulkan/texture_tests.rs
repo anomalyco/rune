@@ -351,7 +351,7 @@ fn live_transient_msaa_color_and_depth_resolve_pass() {
             initial_layout: vk::ImageLayout::UNDEFINED,
         }),
     };
-    assert!(lock_unpoison(&device.0.shared.render_pass_cache).contains_key(&expected_key));
+    assert!(lock_unpoison(&device.0.shared.render_pass_cache).contains_key(&(expected_key, 0)));
     // StoreOp::Discard resets tracked transient layouts back to UNDEFINED; the stored resolve
     // target remains in COLOR_ATTACHMENT_OPTIMAL.
     assert_eq!(
@@ -636,7 +636,7 @@ fn live_transient_load_validation_and_cross_cb_store_load_preservation() {
         })],
         depth_stencil: None,
     };
-    assert!(lock_unpoison(&device.0.shared.render_pass_cache).contains_key(&load_rp_key));
+    assert!(lock_unpoison(&device.0.shared.render_pass_cache).contains_key(&(load_rp_key, 0)));
 
     // 4. Cross-CB post-discard Load: cb3 discards (Load + Discard), cb4 loads -> rejected at
     //    submit even though committed layout was COLOR_ATTACHMENT_OPTIMAL at record time.

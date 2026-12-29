@@ -193,6 +193,27 @@ fn default_s_types_and_push_next_chain_order() {
     assert_eq!(drm.s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
     assert_eq!(PhysicalDevice16BitStorageFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
     assert_eq!(PhysicalDeviceShaderFloat16Int8Features::default().s_type, StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
+    assert_eq!(PhysicalDeviceMultiviewFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_MULTIVIEW_FEATURES);
+    assert_eq!(PhysicalDeviceMultiviewProperties::default().s_type, StructureType::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES);
+    assert_eq!(RenderPassMultiviewCreateInfo::default().s_type, StructureType::RENDER_PASS_MULTIVIEW_CREATE_INFO);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceMultiviewFeatures>(), 32);
+        assert_eq!(offset_of!(PhysicalDeviceMultiviewFeatures, multiview), 16);
+        assert_eq!(size_of::<PhysicalDeviceMultiviewProperties>(), 24);
+        assert_eq!(offset_of!(PhysicalDeviceMultiviewProperties, max_multiview_view_count), 16);
+        assert_eq!(offset_of!(PhysicalDeviceMultiviewProperties, max_multiview_instance_index), 20);
+        assert_eq!(size_of::<RenderPassMultiviewCreateInfo>(), 64);
+        assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_view_masks), 24);
+        assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_view_offsets), 40);
+        assert_eq!(offset_of!(RenderPassMultiviewCreateInfo, p_correlation_masks), 56);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<PhysicalDeviceMultiviewFeatures>(), 20);
+        assert_eq!(size_of::<PhysicalDeviceMultiviewProperties>(), 16);
+        assert_eq!(size_of::<RenderPassMultiviewCreateInfo>(), 32);
+    }
     let ded_req = MemoryDedicatedRequirements::default();
     assert_eq!(ded_req.s_type, StructureType::MEMORY_DEDICATED_REQUIREMENTS);
     assert_eq!((ded_req.prefers_dedicated_allocation, ded_req.requires_dedicated_allocation), (FALSE, FALSE));
