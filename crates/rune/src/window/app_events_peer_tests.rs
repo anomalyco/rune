@@ -206,13 +206,18 @@ fn retired_app_owner_stays_for_a_live_peer_then_runs_quit_hooks_on_the_last_main
         assert!(!log.iter().any(|entry| entry == "owner:reaped"), "{log:?}");
         assert!(!log.iter().any(|entry| entry == "owner:drop"), "{log:?}");
     }
-    assert_eq!(
-        crate::quit::cleanup::live_main_hosts(),
-        1,
-        "only the live peer counts as a main host",
+    // Inspect the live host slice directly rather than process-global quit atomics so parallel
+    // cleanup_hosts tests in this binary cannot race on the shared globals.
+    let live_main = hosts.iter().flatten().filter(|h| !h.finished() && h.keeps_loop()).count();
+    assert_eq!(live_main, 1, "only the live peer counts as a main host");
+    let has_quit_request = hosts.iter().flatten().any(|h| !h.finished() && h.has_quit_request());
+    assert!(has_quit_request, "retired owner keeps its quit-request hook visible");
+    let allowed = super::quit_request_hosts(
+        &mut hosts,
+        |h| h.has_quit_request().then_some(crate::QuitResponse::Defer),
+        |h| h.finished(),
     );
-    assert!(crate::quit::has_quit_request_hooks(), "retired owner keeps its quit-request hook visible");
-    assert!(crate::quit::cleanup::has_hooks(), "retired owner keeps its cleanup hook visible");
+    assert!(!allowed, "retired owner's quit-request hook can still defer quit");
     let (slots, timeout) = collect_quit_cleanup_hooks(&hosts);
     assert_eq!(slots, vec![0], "retired owner's cleanup hook is still collected");
     assert_eq!(timeout, Duration::from_millis(750));
