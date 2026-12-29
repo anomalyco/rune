@@ -592,10 +592,13 @@ pub use input::chord::{Chord, ChordError, ChordKey, ChordMod, KeyPlatform, Keybi
 pub use input::key_table::{dom_code, dom_key, key_from_dom, physical_key_from_dom};
 #[cfg(feature = "full-runtime")]
 pub use input::keymap::{
-    Action, ActionScope, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine,
-    ChordState, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind,
-    KeyContext, KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope,
-    StrokeMatch, StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
+    Action, ActionScope, BufferedKey, CaptureClass, CaptureSpec, ChordContinuation, ChordEffect,
+    ChordEvent, ChordMachine, ChordState, ChordTimeoutPolicy, CountConfig,
+    DEFAULT_AMBIGUOUS_TIMEOUT_SECS, DEFAULT_CHORD_TIMEOUT_SECS, DEFAULT_MAX_COUNT, KeyBinding,
+    KeyBindings, KeyConflict, KeyConflictKind, KeyContext, KeyPredicate, KeySequence, Keymap,
+    KeymapError, KeymapOutcome, KeymapStep, MAX_PENDING_STROKES, MatchOptions, MatchedAction,
+    MatchedCandidate, PendingCapture, PendingScope, PendingState, ResolvedMatch, StrokeMatch,
+    StrokeRef, fold_ctrl_char, fold_ctrl_char_on, ime_cancels_pending, types_character,
 };
 #[cfg(feature = "full-runtime")]
 pub use input::physical_input::{KeyFallback, PhysicalInput};

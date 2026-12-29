@@ -573,7 +573,7 @@ impl RuntimeCore {
                 has_exact_match,
                 scope: pending_scope,
                 now: self.clock,
-                timeout_secs: keymap.timeout_secs(),
+                timeout_secs: keymap.timeout_secs_for(has_exact_match),
             });
             self.apply_chord_side_effects(effects);
             one.local_only = true;
@@ -715,7 +715,7 @@ impl RuntimeCore {
                         has_exact_match,
                         scope,
                         now: self.clock,
-                        timeout_secs: keymap.timeout_secs(),
+                        timeout_secs: keymap.timeout_secs_for(has_exact_match),
                     });
                     self.apply_chord_side_effects(effects);
                 }
