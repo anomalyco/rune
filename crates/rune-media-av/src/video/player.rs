@@ -193,7 +193,11 @@ impl Player {
     ///   HTTP headers and remote HLS `.m3u8` legs fail immediately, matching [`Player::request`]).
     /// - **Linux:** single-clock GStreamer `GstPipeline` with two `uridecodebin` legs (preserving
     ///   the local-only `autoplug-select` guard for `MediaStream` legs).
-    /// - **Android / web:** fail immediately in [`PlayerState::Failed`].
+    /// - **Android:** dual `MediaExtractor` / `MediaCodec` legs sharing one `AudioTrack` clock and
+    ///   transport, with per-leg HTTP headers and finite `MediaStream` legs (API 23+ for
+    ///   `MediaStream`; HLS `.m3u8` legs fail immediately, and containers/codecs are those
+    ///   supported by the device's `MediaExtractor` and `MediaCodec`).
+    /// - **Web:** fails immediately in [`PlayerState::Failed`].
     pub fn tracks(
         video: impl Into<super::TrackSource>,
         audio: impl Into<super::TrackSource>,

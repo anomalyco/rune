@@ -121,6 +121,8 @@ pub enum AndroidSourceSpec {
 pub struct AndroidOpenSpec {
     pub source: AndroidSourceSpec,
     pub headers: Vec<(String, String)>,
+    pub audio_source: Option<AndroidSourceSpec>,
+    pub audio_headers: Vec<(String, String)>,
     pub video_enabled: bool,
     pub muted: bool,
     pub volume: f32,

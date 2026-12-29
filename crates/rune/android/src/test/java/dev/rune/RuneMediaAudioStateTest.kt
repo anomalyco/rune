@@ -436,6 +436,65 @@ private fun testTrackSlotSerializesGainAgainstReplaceAndRelease() {
     }
 }
 
+private fun testPairedPlaybackHelpers() {
+    assertEq(resolvePairedDurationUs(6_000_000L, 10_000_000L), 10_000_000L, "longer audio wins")
+    assertEq(resolvePairedDurationUs(10_000_000L, 6_000_000L), 6_000_000L, "shorter audio wins")
+    assertEq(resolvePairedDurationUs(6_000_000L, 0L), 6_000_000L, "unknown audio falls back to video")
+    assertEq(resolvePairedDurationUs(-1L, -1L), 0L, "negative durations clamp to 0")
+
+    assertEq(clampPairedVideoSeekUs(8_000_000L, 6_000_000L), 6_000_000L, "clamp past shorter video")
+    assertEq(clampPairedVideoSeekUs(3_000_000L, 6_000_000L), 3_000_000L, "within video duration")
+    assertEq(clampPairedVideoSeekUs(8_000_000L, 0L), 8_000_000L, "unknown video duration unclamped")
+    assertEq(clampPairedVideoSeekUs(-500L, 6_000_000L), 0L, "negative seek clamps to 0")
+
+    assertTrue(!isPlaybackEnded(hasPairedAudio = true, videoEos = true, audioEos = false)) {
+        "paired holds last video frame until audio ends"
+    }
+    assertTrue(isPlaybackEnded(hasPairedAudio = true, videoEos = false, audioEos = true)) {
+        "paired ends when shorter audio ends"
+    }
+    assertTrue(!isPlaybackEnded(hasPairedAudio = false, videoEos = false, audioEos = true)) {
+        "single-source waits for video EOS"
+    }
+    assertTrue(isPlaybackEnded(hasPairedAudio = false, videoEos = true, audioEos = true)) {
+        "single-source ends when both finish"
+    }
+
+    assertTrue(
+        shouldSampleAudioPosition(
+            videoEnabled = true,
+            videoLegEnded = true,
+            ready = true,
+            ended = false,
+            seeking = false,
+            hasPendingSeek = false,
+            playing = true,
+        ),
+    ) { "paired trailing audio drives position after video EOS" }
+    assertTrue(
+        !shouldSampleAudioPosition(
+            videoEnabled = true,
+            videoLegEnded = false,
+            ready = true,
+            ended = false,
+            seeking = false,
+            hasPendingSeek = false,
+            playing = true,
+        ),
+    ) { "active video leg keeps video PTS" }
+    assertTrue(
+        !shouldSampleAudioPosition(
+            videoEnabled = false,
+            videoLegEnded = false,
+            ready = true,
+            ended = false,
+            seeking = true,
+            hasPendingSeek = false,
+            playing = true,
+        ),
+    ) { "do not sample audio position while seeking" }
+}
+
 fun main() {
     testFocusClassification()
     testClockTracksHeardPositionSmoothlyAcrossBurstWrites()
@@ -445,5 +504,6 @@ fun main() {
     testTrackSlotAppliesGainImmediatelyAndAcrossReplacement()
     testTrackSlotAppliesGainWhileWorkerWriteBlocks()
     testTrackSlotSerializesGainAgainstReplaceAndRelease()
-    println("RuneMediaAudioStateTest: all 8 tests passed")
+    testPairedPlaybackHelpers()
+    println("RuneMediaAudioStateTest: all 9 tests passed")
 }
