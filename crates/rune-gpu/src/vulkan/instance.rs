@@ -270,8 +270,7 @@ impl VulkanInstance {
 
         #[cfg(target_os = "linux")]
         let direct_driver_libs = direct_drivers
-            .map(|loaded| loaded.libraries)
-            .unwrap_or_default();
+            .map_or_else(|| { super::icd_pin::pin_loaded_icds(); Vec::new() }, |l| l.libraries);
 
         Ok(Self {
             shared: Arc::new(VulkanInstanceShared {

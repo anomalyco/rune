@@ -18,6 +18,10 @@ pub mod descriptors;
 pub(crate) mod display_timing;
 pub(crate) mod drm;
 pub mod device;
+#[cfg(target_os = "linux")]
+pub(crate) mod icd_pin;
+#[cfg(all(test, target_os = "linux"))]
+mod icd_pin_tests;
 pub mod instance;
 pub mod exports;
 pub(crate) mod external_barrier;
