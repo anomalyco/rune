@@ -7,10 +7,13 @@ use super::{ColorInfo, Format, Transfer};
 use win_format::{
     DXGI_FMT_AYUV, DXGI_FMT_B8G8R8A8_UNORM, DXGI_FMT_NV12, DXGI_FMT_P010,
     DXGI_FMT_R16G16B16A16_FLOAT, DXGI_FMT_Y410,
-    MAX_SHARED_DIM, copy_plane_formats, d3d11_mip0_subresource, default_color, dxgi_format_label,
-    expected_dxgi_format, format_from_dxgi, is_valid_win_handle_raw, validate_crop_rect,
-    validate_dimensions, validate_nt_handle_texture, validate_shared_resource_desc,
-    validate_source_desc, with_full_range,
+    D3D12_RES_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RES_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RES_FLAG_DENY_SHADER_RESOURCE, D3D12_TEX_LAYOUT_UNKNOWN, MAX_SHARED_DIM,
+    copy_plane_formats, d3d11_mip0_subresource, default_color, dxgi_format_label,
+    expected_dxgi_format, format_from_dxgi, is_direct_sample_eligible, is_valid_win_handle_raw,
+    supports_direct_sample_format, validate_crop_rect, validate_dimensions,
+    validate_nt_handle_texture, validate_shared_resource_desc, validate_source_desc,
+    with_full_range,
 };
 
 #[test]
@@ -306,4 +309,68 @@ fn nt_handle_texture_validation_rejects_cpu_only_formats_before_wrap() {
             "{supported:?} should be accepted"
         );
     }
+}
+
+#[test]
+fn direct_sample_eligibility_fails_closed() {
+    for eligible in [
+        Format::Bgra,
+        Format::Rgba16Float,
+        Format::Nv12Video,
+        Format::Nv12Full,
+        Format::P010Video,
+        Format::P010Full,
+    ] {
+        assert!(supports_direct_sample_format(eligible), "{eligible:?}");
+        assert!(
+            is_direct_sample_eligible(
+                eligible,
+                true,
+                1,
+                0,
+                1,
+                1,
+                1 | 32, // ALLOW_RENDER_TARGET | ALLOW_SIMULTANEOUS_ACCESS
+                D3D12_TEX_LAYOUT_UNKNOWN,
+            ),
+            "{eligible:?} single-slice 2D should be eligible"
+        );
+    }
+
+    // Packed 4:4:4 YCbCr and CPU-only formats stay on the copy path.
+    for fallback in [
+        Format::AyuvVideo,
+        Format::AyuvFull,
+        Format::Y410Video,
+        Format::Y410Full,
+        Format::Rgbx,
+        Format::Bgrx,
+    ] {
+        assert!(!supports_direct_sample_format(fallback), "{fallback:?}");
+        assert!(!is_direct_sample_eligible(
+            fallback,
+            true,
+            1,
+            0,
+            1,
+            1,
+            0,
+            D3D12_TEX_LAYOUT_UNKNOWN,
+        ));
+    }
+
+    // Non-2D, multi-slice, non-zero slice, mipmapped, MSAA, disallowed flags, and row-major layout.
+    let ok = |tex2d, arr, slice, mips, samples, flags, layout| {
+        is_direct_sample_eligible(Format::Bgra, tex2d, arr, slice, mips, samples, flags, layout)
+    };
+    assert!(!ok(false, 1, 0, 1, 1, 0, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 2, 0, 1, 1, 0, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 0, 0, 1, 1, 0, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 1, 1, 1, 1, 0, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 1, 0, 2, 1, 0, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 1, 0, 1, 4, 0, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 1, 0, 1, 1, D3D12_RES_FLAG_DENY_SHADER_RESOURCE, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 1, 0, 1, 1, D3D12_RES_FLAG_ALLOW_DEPTH_STENCIL, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 1, 0, 1, 1, D3D12_RES_FLAG_ALLOW_CROSS_ADAPTER, D3D12_TEX_LAYOUT_UNKNOWN));
+    assert!(!ok(true, 1, 0, 1, 1, 0, 1)); // D3D12_TEXTURE_LAYOUT_ROW_MAJOR
 }

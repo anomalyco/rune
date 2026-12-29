@@ -719,10 +719,7 @@ impl SurfaceImporter {
                     importer.import(queue, surface, t)?
                 };
                 match step {
-                    fence::ImportStep::Ready((textures, lease)) => {
-                        let r = lease.is_some();
-                        (textures, r, lease)
-                    }
+                    fence::ImportStep::Ready(imp) => (imp.textures, imp.reusable, imp.lease),
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
                 }
             }

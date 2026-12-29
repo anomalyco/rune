@@ -8,7 +8,8 @@ use super::{SharedTexture, format};
 use crate::native_surface::fence::WinFence;
 use rune_gpu::win_com::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT, DXGI_SAMPLE_DESC, DxWrapper, HResult,
     ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
     ID3D11Texture2D, ID3D12Device, ID3D12Resource, IDXGIResource1,
@@ -76,13 +77,18 @@ impl SharedTexture {
         }
         // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
         let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
-        Ok(Self::from_shared_nt_handle(
+        let mut shared = Self::from_shared_nt_handle(
             Arc::new(owned),
             [desc.Width, desc.Height],
             fmt,
             array_slice,
             None,
-        ))
+        );
+        let has_srv = (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0;
+        let has_keyed_mutex =
+            (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32)) != 0;
+        shared.set_direct_eligible_hint(has_srv && !has_keyed_mutex);
+        Ok(shared)
     }
 
     /// Safe zero-copy constructor from a shared D3D12 texture (`ID3D12Resource`) created in a
