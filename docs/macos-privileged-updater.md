@@ -6,7 +6,8 @@
   - Phase 1: typed, additive replaceability checks (`ReplaceableError`, `check_replaceable_reason`, `MacPlatform::replaceability`).
   - Phase 3: file-only swap/commit/rollback primitives (`crates/rune-update/src/tx/macos_files.rs`), shared UI-free protocol/validation/plist/XPC module (`rune-update` feature `macos-privileged-core`), standalone `crates/rune-update-helper` crate (zero `AppKit`, `CoreServices`, `rune-objc`, `rune-http`, or `rune-core`), and `xpc_connection_get_audit_token` in `scripts/check-apple-private-apis.sh`.
   - Phase 4: opt-in `rune-update` feature `privileged-helper` with `SMAppService` daemon client, additive `MacPlatform::with_privileged_helper` and `HelperApprovalStatus` side-channel methods (no changes to `MacUpdateConfig`, `Target`, or `View`), `open_login_items_settings`, `commit_pending_privileged_update`, and `--apply-update` supervisor wiring.
-  - **Not yet verified / remaining:** live Developer ID-signed & notarized `SMAppService` root-daemon E2E (the three Phase 2 go/no-go checks below) and Phase 5 `rune bundle` `[bundle.privileged_updater]` + signed CI. Apps opting in today should render their plist with `rune_update::privileged::render_launch_daemon_plist` and run the three signed/notarized checks before shipping to end users.
+  - Phase 5 (packaging): opt-in `[bundle.privileged_updater]` support in `rune bundle` (`crates/rune-cli/src/bundle/privileged_updater.rs`), plus `--privileged-updater-bin-path` and `--allow-unsigned-privileged-updater` (#13405).
+  - **Not yet verified / remaining:** live Developer ID-signed & notarized `SMAppService` root-daemon E2E (the three Phase 2 go/no-go checks below) and signed macOS CI. Apps opting in must still run the three signed/notarized checks before shipping to end users.
 
 ## Problem
 
@@ -224,7 +225,7 @@ If (1) forces re-approval even for unchanged helpers, or (2) blocks same-team ro
 2. **Signed, notarized live validation** — *pending signing/notarization credentials*; resolve the three go/no-go questions above against a live root `SMAppService` daemon before shipping to production users.
 3. **File-only `tx::macos` split + `rune-update-helper` core** — *implemented (opt-in)*: pure state machine, atomic `0600` journal, bounded single-pass `pread` `prepare`, `SecStaticCode` + `spctl` verification, public `libxpc` transport, `scripts/check-apple-private-apis.sh` deny entry for `xpc_connection_get_audit_token`, and non-root hostile-client/recovery unit tests.
 4. **Supervisor & opt-in client wiring** — *implemented (opt-in, `privileged-helper` feature)*: remote XPC swap in `macos::supervisor` (without acquiring `DestDirLock`), `commit_pending_privileged_update`, `SMAppService` registration/status/focus-refresh/Login Items helper, and additive `HelperApprovalStatus` side-channel API (no breakage to `MacUpdateConfig`, `Target`, or `View`).
-5. **`rune bundle` support & signed CI** — *not yet implemented* (`render_launch_daemon_plist` is provided in `rune_update::privileged`; `[bundle.privileged_updater]` in `rune-cli` and signed macOS CI remain follow-up work).
+5. **`rune bundle` support & signed CI** — *`[bundle.privileged_updater]` implemented (opt-in, #13405)* in `crates/rune-cli/src/bundle/privileged_updater.rs` (copies the helper to `bundle_program`, emits `Contents/Library/LaunchDaemons/<identifier>.plist` via `render_launch_daemon_plist`, signs inside-out with hardened runtime and `--identifier` while respecting `preserve_nested_signatures`, and fails closed without a `Developer ID Application:` identity and `--notarize` unless `--allow-unsigned-privileged-updater` is passed). Signed macOS CI remains pending signing/notarization credentials.
 
 ### Test matrix
 

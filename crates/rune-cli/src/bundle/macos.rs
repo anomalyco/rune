@@ -438,6 +438,17 @@ pub fn assemble_app_bundle_for_host(
     binary: &Path,
     host_os: BundleTargetOs,
 ) -> Result<PathBuf, CliError> {
+    assemble_app_bundle_with_helper(cfg, binary, None, host_os)
+}
+
+/// Like [`assemble_app_bundle_for_host`], accepting a pre-resolved privileged updater helper
+/// binary path when `[bundle.privileged_updater]` is configured.
+pub fn assemble_app_bundle_with_helper(
+    cfg: &ResolvedBundleConfig,
+    binary: &Path,
+    helper_binary: Option<&Path>,
+    host_os: BundleTargetOs,
+) -> Result<PathBuf, CliError> {
     let app_dir = planned_output_path(cfg, BundleFormat::App);
     if app_dir.exists() {
         fs::remove_dir_all(&app_dir).map_err(|err| {
@@ -477,6 +488,15 @@ pub fn assemble_app_bundle_for_host(
     for res in &cfg.resources {
         copy_path_recursive(&res.src, &res_dir.join(&res.dst))?;
     }
+    if let Some(helper) = &cfg.privileged_updater {
+        let resolved = match helper_binary {
+            Some(path) => path.to_path_buf(),
+            None => crate::bundle::privileged_updater::resolve_existing_helper_binary(
+                helper, binary,
+            )?,
+        };
+        crate::bundle::privileged_updater::stage_into_app_bundle(&app_dir, helper, &resolved)?;
+    }
     Ok(app_dir)
 }
 
@@ -486,6 +506,9 @@ pub fn build_app_zip(cfg: &ResolvedBundleConfig, app_dir: &Path) -> Result<PathB
     let prefix = format!("{}.app", cfg.name);
     let mut exec_paths = BTreeSet::new();
     exec_paths.insert(format!("Contents/MacOS/{}", cfg.bin));
+    if let Some(helper) = &cfg.privileged_updater {
+        exec_paths.insert(helper.bundle_program.clone());
+    }
     let entries = collect_dir_entries(app_dir, &prefix, &exec_paths)?;
     let bytes = write_bundle_zip(&entries)?;
     fs::write(&zip_path, bytes)
@@ -499,14 +522,25 @@ pub fn package_macos(
     binary: &Path,
     host_os: BundleTargetOs,
 ) -> Result<MacOsOutcome, CliError> {
+    package_macos_with_helper(cfg, binary, None, host_os)
+}
+
+/// Like [`package_macos`], accepting a pre-resolved privileged updater helper binary path.
+pub fn package_macos_with_helper(
+    cfg: &ResolvedBundleConfig,
+    binary: &Path,
+    helper_binary: Option<&Path>,
+    host_os: BundleTargetOs,
+) -> Result<MacOsOutcome, CliError> {
     let sign_mode = resolve_sign_mode(cfg, host_os)?;
+    crate::bundle::privileged_updater::validate_signing_gate(cfg, sign_mode.as_ref())?;
     let notary_auth = if cfg.notarize {
         Some(resolve_notary_auth(&cfg.env)?)
     } else {
         None
     };
 
-    let app_dir = assemble_app_bundle_for_host(cfg, binary, host_os)?;
+    let app_dir = assemble_app_bundle_with_helper(cfg, binary, helper_binary, host_os)?;
     let mut signed = false;
     if let Some(mode) = &sign_mode {
         if host_os != BundleTargetOs::MacOs {
@@ -516,12 +550,15 @@ pub fn package_macos(
         }
         // Hard rule: explicit identity MUST fail hard if codesign fails; never fall back to `-`.
         // Sign nested code inside-out without `--deep` so helpers keep their own entitlements.
-        let sign_cmds = crate::bundle::nested_sign::plan_macos_codesign_commands(
-            &app_dir,
-            &cfg.bin,
-            mode,
-            &cfg.signing,
-        )?;
+        let identifiers = crate::bundle::privileged_updater::codesign_identifiers(cfg);
+        let sign_cmds =
+            crate::bundle::nested_sign::plan_macos_codesign_commands_with_identifiers(
+                &app_dir,
+                &cfg.bin,
+                mode,
+                &cfg.signing,
+                &identifiers,
+            )?;
         for cmd in &sign_cmds {
             run_command_spec(cmd, "codesign")?;
         }

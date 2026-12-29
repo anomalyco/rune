@@ -158,9 +158,24 @@ pub fn build_codesign_target_command(
     mode: &MacSignMode,
     entitlements: Option<&Path>,
 ) -> CommandSpec {
+    build_codesign_target_command_with_id(target, mode, entitlements, None)
+}
+
+/// Like [`build_codesign_target_command`], optionally passing `--identifier <id>` (used for
+/// standalone nested helpers such as `[bundle.privileged_updater]`).
+pub fn build_codesign_target_command_with_id(
+    target: &Path,
+    mode: &MacSignMode,
+    entitlements: Option<&Path>,
+    identifier: Option<&str>,
+) -> CommandSpec {
     let mut args = vec!["--force".to_string()];
     match mode {
         MacSignMode::AdHoc => {
+            if let Some(id) = identifier {
+                args.push("--identifier".to_string());
+                args.push(id.to_string());
+            }
             args.push("--sign".to_string());
             args.push("-".to_string());
         }
@@ -168,6 +183,10 @@ pub fn build_codesign_target_command(
             args.push("--options".to_string());
             args.push("runtime".to_string());
             args.push("--timestamp".to_string());
+            if let Some(id) = identifier {
+                args.push("--identifier".to_string());
+                args.push(id.to_string());
+            }
             args.push("--sign".to_string());
             args.push(identity.clone());
             if let Some(ent) = entitlements {
@@ -243,6 +262,18 @@ pub fn plan_macos_codesign_commands(
     mode: &MacSignMode,
     cfg: &NestedSignConfig,
 ) -> Result<Vec<CommandSpec>, CliError> {
+    plan_macos_codesign_commands_with_identifiers(app_dir, main_bin, mode, cfg, &BTreeMap::new())
+}
+
+/// Like [`plan_macos_codesign_commands`], also attaching explicit `--identifier` values keyed by
+/// normalized bundle-relative path (while still honoring `cfg.preserve_nested_signatures`).
+pub fn plan_macos_codesign_commands_with_identifiers(
+    app_dir: &Path,
+    main_bin: &str,
+    mode: &MacSignMode,
+    cfg: &NestedSignConfig,
+    identifiers: &BTreeMap<String, String>,
+) -> Result<Vec<CommandSpec>, CliError> {
     let contents = app_dir.join("Contents");
     let main_rel = format!("Contents/MacOS/{main_bin}");
     let mut targets: Vec<(usize, String, PathBuf)> = Vec::new();
@@ -278,7 +309,10 @@ pub fn plan_macos_codesign_commands(
                 if next_depth <= MAX_NESTED_WALK_DEPTH {
                     stack.push((path, next_depth));
                 }
-            } else if file_type.is_file() && rel != main_rel && is_signable_nested_file(&path) {
+            } else if file_type.is_file()
+                && rel != main_rel
+                && (is_signable_nested_file(&path) || identifiers.contains_key(&rel))
+            {
                 targets.push((next_depth, rel, path));
             }
         }
@@ -292,7 +326,8 @@ pub fn plan_macos_codesign_commands(
         if cfg.preserve_nested_signatures && ent.is_none() {
             continue;
         }
-        commands.push(build_codesign_target_command(&path, mode, ent));
+        let id = identifiers.get(&rel).map(String::as_str);
+        commands.push(build_codesign_target_command_with_id(&path, mode, ent, id));
     }
 
     let outer_ent = match mode {
