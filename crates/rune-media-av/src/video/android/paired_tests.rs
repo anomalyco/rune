@@ -76,8 +76,8 @@ fn resolve_paired_audio_checks_hls_and_missing_files() {
 
     let a_hls = MediaSource::Url("https://cdn.example.com/a.m3u8".into());
     assert_eq!(
-        resolve_paired_audio(&v_ok, &a_hls, &[]),
-        Err(PAIRED_HLS_UNSUPPORTED_ERROR.to_owned())
+        resolve_paired_audio(&v_ok, &a_hls, &[]).unwrap_err(),
+        PAIRED_HLS_UNSUPPORTED_ERROR
     );
 
     let missing = MediaSource::File(PathBuf::from("definitely-missing-paired-audio-13415.m4a"));
