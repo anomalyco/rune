@@ -1,0 +1,1 @@
+- **Account for inline pill padding rounding in Markdown table widths (`rune-kit-core`, #13363).** Add `1.0` pt of per-pill rounding headroom in `link_pill_content_widths` for pills with positive horizontal padding so tight auto-sized table columns cover independent per-side device-pixel rounding during text shaping instead of wrapping or clipping.

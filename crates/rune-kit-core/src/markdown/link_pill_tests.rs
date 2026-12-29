@@ -537,3 +537,105 @@ fn link_pill_key_keeps_streaming_chunks_memoised_and_invalidates_only_link_chunk
     rt.frame(4.0 / 60.0);
     assert!(block_builds() >= 1, "unkeyed link_pill rebuilds settled block when output changes");
 }
+
+#[test]
+fn link_pill_content_widths_include_per_side_rounding_headroom() {
+    let style = MarkdownStyle::neutral(true);
+    let font = style.body;
+
+    // 3.5 pt per side is 7.0 pt unrounded, but rounds to 4.0 + 4.0 = 8.0 pt at 1x scale.
+    let half_px = PillStyle::new().pad_x(3.5).margin_x(0.0);
+    assert!((half_px.extra_width(font.size, false) - 7.0).abs() < 1e-4);
+
+    let blocks = parse("[Gmail](plugin:gmail)");
+    let Block::Para(inl) = &blocks[0] else { panic!("expected paragraph") };
+    let md = Markdown::new("").link_pill(move |_| Some((half_px, None)));
+    let r = test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+    let (resolved, code_ranges) = r.resolve_links_with_code(inl);
+    let pills = r.resolve_link_pills(&resolved);
+    let (spans, _) = r.spans_resolved_with_shortcuts(&resolved, &code_ranges, &[], &pills, font);
+    let (base_min, base_max) = rune::text::content_widths(&resolved.text, &spans, font);
+    let label_w = rune::text::measure(&resolved.text, &spans, font, None).0;
+    let (min, max) = r.link_pill_content_widths(&resolved, &spans, &pills, font, (base_min, base_max));
+    assert!(
+        min >= label_w + 8.0 - 1e-4,
+        "min width ({min}) must cover label ({label_w}) plus rounded 8.0 pt padding",
+    );
+    assert!(
+        (max - (base_max.max(label_w) + 8.0)).abs() < 1e-4,
+        "max width ({max}) must include 1.0 pt rounding headroom over 7.0 pt padding",
+    );
+
+    // Multiple pills on one line each round both sides independently.
+    let two_blocks = parse("[One](plugin:a) [Two](plugin:b)");
+    let Block::Para(two_inl) = &two_blocks[0] else { panic!("expected paragraph") };
+    let (two_res, two_code) = r.resolve_links_with_code(two_inl);
+    let two_pills = r.resolve_link_pills(&two_res);
+    let (two_spans, _) = r.spans_resolved_with_shortcuts(&two_res, &two_code, &[], &two_pills, font);
+    let (two_base_min, two_base_max) = rune::text::content_widths(&two_res.text, &two_spans, font);
+    let (_, two_max) = r.link_pill_content_widths(&two_res, &two_spans, &two_pills, font, (two_base_min, two_base_max));
+    assert!(
+        (two_max - (two_base_max + 16.0)).abs() < 1e-4,
+        "two pills must reserve 16.0 pt total (got {})",
+        two_max - two_base_max,
+    );
+
+    // Zero-padding pills without a leading visual add no rounding slack.
+    let flush = PillStyle::new().pad_x(0.0).margin_x(0.0);
+    let md_flush = Markdown::new("").link_pill(move |_| Some((flush, None)));
+    let r_flush = test_renderer(&md_flush, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+    let flush_pills = r_flush.resolve_link_pills(&resolved);
+    let (_, flush_max) =
+        r_flush.link_pill_content_widths(&resolved, &spans, &flush_pills, font, (base_min, base_max));
+    assert!(
+        (flush_max - base_max.max(label_w)).abs() < 1e-4,
+        "zero-padding pill must not add rounding headroom: {flush_max} vs {}",
+        base_max.max(label_w),
+    );
+}
+
+#[test]
+fn link_pill_table_cell_keeps_half_pixel_padded_pills_on_one_line() {
+    const CHIP: Color = Color { r: 0.2, g: 0.5, b: 0.9, a: 0.22 };
+    const BORDER: Color = Color { r: 0.3, g: 0.6, b: 1.0, a: 0.85 };
+    const TABLE_SRC: &str = "| A | B |\n| --- | --- |\n| [One](plugin:a) [Two](plugin:b) | ok |";
+
+    // At 1.0x, 3.5 pt rounds to 4 px (+0.5 pt/side). At 1.25x, 2.0 pt = 2.5 px rounds to 3 px (+0.4 pt/side).
+    for (scale, pad_x) in [(1.0, 3.5), (1.25, 2.0)] {
+        let mut rt = Runtime::new(
+            pad_x,
+            |&pad: &f32, _: &mut Cx<f32>| {
+                col().w(600.0).child(
+                    Markdown::new(TABLE_SRC)
+                        .link_pill(move |_| {
+                            Some((PillStyle::new().bg(CHIP).ring(BORDER, 1.0).pad_x(pad).margin_x(0.0), None))
+                        })
+                        .render(&MarkdownStyle::neutral(true)),
+                )
+            },
+            (640.0, 200.0),
+            Env::new(true, scale),
+        );
+        rt.set_srgb_blend(false);
+        rt.frame(0.0);
+
+        let want_border = BORDER.premul(1.0);
+        let chips: Vec<_> = rt
+            .instances
+            .iter()
+            .filter(|q| {
+                q.params[1] == rune::render::KIND_RECT
+                    && q.params[0] > 0.5
+                    && (0..4).all(|k| (q.border[k] - want_border[k]).abs() < 0.02)
+            })
+            .copied()
+            .collect();
+        assert_eq!(chips.len(), 2, "expected two pill chips at scale {scale}: {chips:?}");
+        assert!(
+            (chips[0].rect[1] - chips[1].rect[1]).abs() < 0.5,
+            "pills wrapped onto separate lines at scale {scale} (pad_x={pad_x}): {:?} vs {:?}",
+            chips[0].rect,
+            chips[1].rect,
+        );
+    }
+}
