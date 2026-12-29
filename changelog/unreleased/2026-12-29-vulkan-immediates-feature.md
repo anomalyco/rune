@@ -1,0 +1,1 @@
+- `rune-gpu`: on the direct Vulkan backend, adapters now advertise `Features::IMMEDIATES` when `maxPushConstantsSize` holds at least one 4-byte immediate (conformant Vulkan 1.0+ devices guarantee 128 bytes or more), so devices and compositors requesting `Features::IMMEDIATES` keep the feature and the adapter's `max_immediate_size` instead of clamping it to `0` (#13456).

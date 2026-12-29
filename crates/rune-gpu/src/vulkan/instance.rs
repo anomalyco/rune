@@ -606,7 +606,8 @@ impl VulkanAdapter {
 
         // SAFETY: `physical_device` is valid on `instance.raw`.
         let vk_features = unsafe { instance.raw.get_physical_device_features(physical_device) };
-        let mut features = super::pipeline_check::probe_raster_features(&vk_features);
+        let mut features = super::pipeline_check::probe_raster_features(&vk_features)
+            | super::pipeline_check::probe_immediate_features(props.limits.max_push_constants_size);
         if vk_features.dual_src_blend == vk::TRUE { features |= Features::DUAL_SOURCE_BLENDING; }
         if vk_features.texture_compression_bc == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_BC; }
         if vk_features.texture_compression_etc2 == vk::TRUE { features |= Features::TEXTURE_COMPRESSION_ETC2; }

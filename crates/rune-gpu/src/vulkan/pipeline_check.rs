@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use crate::types::{
-    Features, Limits, PolygonMode, PrimitiveState, TextureFormat, VERTEX_ALIGNMENT, VertexStepMode,
+    Features, IMMEDIATE_DATA_ALIGNMENT, Limits, PolygonMode, PrimitiveState, TextureFormat,
+    VERTEX_ALIGNMENT, VertexStepMode,
 };
 
 use super::VulkanError;
@@ -92,6 +93,21 @@ pub(crate) fn probe_raster_features(vk_features: &vk::PhysicalDeviceFeatures) ->
         features |= Features::POLYGON_MODE_LINE | Features::POLYGON_MODE_POINT;
     }
     features
+}
+
+/// Maps Vulkan push-constant capacity (`VkPhysicalDeviceLimits::maxPushConstantsSize`) to
+/// [`Features::IMMEDIATES`].
+///
+/// Conformant Vulkan 1.0+ devices guarantee `maxPushConstantsSize >= 128` without any extension or
+/// logical-device feature flag; gating on [`IMMEDIATE_DATA_ALIGNMENT`] avoids advertising
+/// `IMMEDIATES` on a degenerate driver that cannot hold a single 4-byte immediate.
+#[must_use]
+pub(crate) const fn probe_immediate_features(max_push_constants_size: u32) -> Features {
+    if max_push_constants_size >= IMMEDIATE_DATA_ALIGNMENT {
+        Features::IMMEDIATES
+    } else {
+        Features::empty()
+    }
 }
 
 /// Rejects explicit `required_features` requests for rasterizer features unsupported by the GPU.
