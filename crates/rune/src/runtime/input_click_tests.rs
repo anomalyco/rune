@@ -678,3 +678,155 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.multi.focus, 2, "multi-line input click must ignore single-line input_scroll");
 }
+
+#[test]
+fn clicking_and_dragging_below_last_line_of_multiline_input_snaps_to_end() {
+    struct BelowForm {
+        single: TextEdit,
+        multi: TextEdit,
+        trailing_nl: TextEdit,
+        wrapped: TextEdit,
+        rtl: TextEdit,
+    }
+    fn below_view(s: &BelowForm, _: &mut Cx<BelowForm>) -> El {
+        let st = style();
+        col().w_full().h_full().padding(8.0).gap(8.0)
+            .child(
+                text_input(&s.single, st)
+                    .single_line()
+                    .padding(12.0)
+                    .key("single")
+                    .size(280.0, 48.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.single),
+            )
+            .child(
+                text_input(&s.multi, st)
+                    .padding(10.0)
+                    .key("multi")
+                    .size(280.0, 120.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.multi),
+            )
+            .child(
+                text_input(&s.trailing_nl, st)
+                    .key("trailing-nl")
+                    .size(280.0, 80.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.trailing_nl),
+            )
+            .child(
+                text_input(&s.wrapped, st)
+                    .key("wrapped")
+                    .size(120.0, 120.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.wrapped),
+            )
+            .child(
+                text_input(&s.rtl, st)
+                    .dir(crate::Direction::Rtl)
+                    .key("rtl")
+                    .size(280.0, 80.0)
+                    .on_edit(|s: &mut BelowForm| &mut s.rtl),
+            )
+    }
+    let mut rt = Runtime::new(
+        BelowForm {
+            single: TextEdit::new("make the title smaller"),
+            multi: TextEdit::new("first line here\nsecond line there\nthird line end"),
+            trailing_nl: TextEdit::new("first line\n"),
+            wrapped: TextEdit::new("alpha beta gamma delta epsilon zeta"),
+            rtl: TextEdit::new("مرحبا بالعالم\nسطر ثاني"),
+        },
+        below_view,
+        (320.0, 520.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let field_geom = |rt: &Runtime<BelowForm>, key: &str, byte: usize| -> ([f32; 4], f32, f32, f32, f32) {
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.node(i);
+        let spec = n.text().unwrap();
+        let flow = n.text_layout().unwrap().view();
+        let s = rt.env.scale;
+        let rect = rt.drawn_box(i);
+        let [ox, oy] = links::origin(rt.node_inset(n), spec, flow, rect, s, 1.0);
+        let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);
+        let bx = ox + bb.x0 / s + 0.25;
+        let by = oy + ((bb.y0 + bb.y1) * 0.5) / s;
+        (rect, oy, oy + flow.height() / s, bx, by)
+    };
+    let press = |rt: &mut Runtime<BelowForm>, x: f32, y: f32| {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    };
+
+    // 1. Multi-line: clicking below the last line at a mid-line X lands at the end of the text.
+    let third = rt.state.multi.text.find("third").unwrap();
+    let multi_len = rt.state.multi.text.len();
+    let (m_rect, m_top, m_bottom, mid_x, _) = field_geom(&rt, "multi", third + 2);
+    let below_y = m_bottom + 12.0;
+    assert!(below_y < m_rect[3], "below_y={below_y} must stay inside multi {m_rect:?}");
+    press(&mut rt, mid_x, below_y);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (multi_len, multi_len));
+
+    // Double-clicking below the last line over "third" selects the last word ("end"), not "third".
+    press(&mut rt, mid_x, below_y);
+    let end_word = rt.state.multi.text.find("end").unwrap();
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (end_word, multi_len));
+
+    // Clicking in the left padding below the last line also lands at the end of the text.
+    rt.frame(1.0);
+    press(&mut rt, m_rect[0] + 2.0, below_y);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (multi_len, multi_len));
+
+    // 2. Dragging from line 1 down into the empty space below the last line selects to the end.
+    rt.frame(1.0);
+    let (_, _, _, l1_x, l1_y) = field_geom(&rt, "multi", 3);
+    rt.pointer_move(l1_x, l1_y);
+    rt.pointer_down(l1_x, l1_y);
+    rt.frame(1.0 / 60.0);
+    let anchor = rt.state.multi.anchor;
+    assert_eq!(anchor, 3);
+    rt.pointer_move(mid_x, below_y);
+    rt.pointer_up(mid_x, below_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (anchor, multi_len));
+
+    // 3. Clicking in the top padding above the first line keeps the clicked column on line 0.
+    rt.frame(1.0);
+    let above_y = m_top - 4.0;
+    assert!(above_y > m_rect[1], "above_y={above_y} must stay inside multi top padding {m_rect:?}");
+    press(&mut rt, l1_x, above_y);
+    assert_eq!((rt.state.multi.anchor, rt.state.multi.focus), (3, 3));
+
+    // 4. Trailing newline and soft-wrapped last line both snap to EOF below the last line.
+    let (nl_rect, _, nl_bottom, nl_x, _) = field_geom(&rt, "trailing-nl", 3);
+    let nl_below = nl_bottom + 10.0;
+    assert!(nl_below < nl_rect[3]);
+    press(&mut rt, nl_x, nl_below);
+    let nl_len = rt.state.trailing_nl.text.len();
+    assert_eq!((rt.state.trailing_nl.anchor, rt.state.trailing_nl.focus), (nl_len, nl_len));
+
+    let (w_rect, _, w_bottom, w_x, _) = field_geom(&rt, "wrapped", 2);
+    let w_below = w_bottom + 10.0;
+    assert!(w_below < w_rect[3]);
+    press(&mut rt, w_x, w_below);
+    let w_len = rt.state.wrapped.text.len();
+    assert_eq!((rt.state.wrapped.anchor, rt.state.wrapped.focus), (w_len, w_len));
+
+    // 5. RTL multi-line input: clicking below the last line lands at the logical end of the text.
+    let rtl_second = rt.state.rtl.text.find("ثاني").unwrap();
+    let (r_rect, _, r_bottom, r_x, _) = field_geom(&rt, "rtl", rtl_second);
+    let r_below = r_bottom + 10.0;
+    assert!(r_below < r_rect[3]);
+    press(&mut rt, r_x, r_below);
+    let rtl_len = rt.state.rtl.text.len();
+    assert_eq!((rt.state.rtl.anchor, rt.state.rtl.focus), (rtl_len, rtl_len));
+
+    // 6. Single-line input: clicking in bottom vertical padding keeps the clicked X column.
+    let (s_rect, _, s_bottom, s_x, _) = field_geom(&rt, "single", 6);
+    let s_below = s_bottom + 6.0;
+    assert!(s_below < s_rect[3], "s_below={s_below} must stay inside single {s_rect:?}");
+    press(&mut rt, s_x, s_below);
+    assert_eq!((rt.state.single.anchor, rt.state.single.focus), (6, 6));
+}

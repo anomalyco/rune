@@ -1,0 +1,1 @@
+- Runtime (`rune-runtime`): clicking or dragging in the empty space below the last line of a multi-line `text_input` now places the caret at the end of the last line instead of mid-line at the pointer's X coordinate, while keeping single-line vertical padding and top-padding column placement unchanged (#13360).
