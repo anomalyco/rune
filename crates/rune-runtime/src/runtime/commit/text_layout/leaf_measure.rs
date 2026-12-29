@@ -930,10 +930,10 @@ mod tests {
 
         // 1. Plain Start-aligned wrapped text skips `lay_out_text` and keeps 1 cached layout across probes.
         fn start_view(_: &(), _: &mut Cx<()>) -> El {
-            el().w(240.0)
+            col().child(el().w(240.0)
                 .grid_columns(&[GridTrack::minmax(GridTrack::min_content(), GridTrack::fr(1.0)), GridTrack::fixed(40.0)])
                 .child(text(PARA).key("wrap").font(TextStyle::new(14.0, 400.0)).wrap())
-                .child(el().h(20.0))
+                .child(el().h(20.0)))
         }
         let _ = take_lay_out_text_calls();
         let mut rt = Runtime::with_text((), start_view, (300.0, 200.0), Env::new(true, 1.0), make_ts());

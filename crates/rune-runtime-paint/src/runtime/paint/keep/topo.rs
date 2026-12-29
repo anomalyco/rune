@@ -288,7 +288,9 @@ impl PaintKeep {
             st.epoch_after_apply = super::super::state::current_epoch();
             st.text_fill_gen_after_apply = text_fill_gen;
         } else {
-            self.clear_same_id_topo();
+            // Keep `pending_topo` intact so `record` below can chain across a two-frame swap.
+            self.same_topo.valid = false;
+            self.same_topo.clean_spans.clear();
         }
         self.pending_topo.record(prev_gen, cur_gen, slot_cap, delta, topo_unchanged);
         let merge = self.dirty_slots_valid
