@@ -1,0 +1,1 @@
+- iOS: set `UIEditMenuConfiguration.preferredArrowDirection` to `UIEditMenuArrowDirectionDown` in `EditMenuHost::present` so the native text edit menu prefers appearing above the selection instead of below it (#13357).

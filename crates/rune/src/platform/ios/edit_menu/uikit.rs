@@ -32,6 +32,8 @@ use super::{
 };
 
 const DELEGATE_STATE_IVAR: &CStr = c"_runeEditMenuState";
+/// `UIEditMenuArrowDirectionDown` (`2`): points downward so the menu prefers appearing above the selection.
+const UI_EDIT_MENU_ARROW_DIRECTION_DOWN: isize = 2;
 
 struct DelegateState {
     slot: Arc<WakeSlot>,
@@ -709,10 +711,14 @@ impl EditMenuHost {
                     Retained::retain_raw(raw)
                 };
                 if let Some(cfg) = cfg {
-                    // SAFETY: `interaction` is live and `cfg` is a live `UIEditMenuConfiguration`.
-                    let _: () = unsafe {
-                        msg_send![&**interaction, presentEditMenuWithConfiguration: cfg.as_ptr()]
-                    };
+                    // SAFETY: `interaction` and `cfg` are live UIKit objects on the main thread;
+                    // `setPreferredArrowDirection:` is selector-guarded and takes `NSInteger`.
+                    unsafe {
+                        if responds_to(cfg.as_ptr(), sel!(setPreferredArrowDirection:)) {
+                            let _: () = msg_send![&*cfg, setPreferredArrowDirection: UI_EDIT_MENU_ARROW_DIRECTION_DOWN];
+                        }
+                        let _: () = msg_send![&**interaction, presentEditMenuWithConfiguration: cfg.as_ptr()];
+                    }
                 }
             }
             return;
