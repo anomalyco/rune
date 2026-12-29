@@ -7,15 +7,25 @@
 //! pushes it (or attaches a `sync_file` [`acquire_fence`](Dmabuf::acquire_fence)).
 //!
 //! Rune selects the lowest-cost legal Vulkan import path per `(fourcc, modifier)`:
-//! - **Direct-sampled zero-copy:** single-plane RGB/f16 formats (`ARGB8888`, `ABGR8888`,
-//!   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`) whose
-//!   explicit modifier supports linear-filterable `SAMPLED_IMAGE` are wrapped directly as
-//!   `rune_gpu::TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero per-frame GPU copy
-//!   (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` component swizzle) and
-//!   cached in a bounded LRU ring keyed by [`DmabufBuffer`] identity. Every sampling submission is
-//!   bracketed by `FOREIGN`/`EXTERNAL` <-> graphics-queue acquire and release barriers.
-//! - **Copy fallback:** biplanar YCbCr (`NV12`, `P010`), `ARGB2101010`/`XRGB2101010` (10-bit R<->B
-//!   swizzle), and `TRANSFER_SRC`-only modifiers copy into a 3-slot pooled texture.
+//! - **Direct-sampled zero-copy (single-plane):** RGB/f16 and packed 4:4:4 YCbCr formats
+//!   (`ARGB8888`, `ABGR8888`, `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`,
+//!   `ABGR16161616F`, `XBGR16161616F`, `XYUV8888`, `XVYU2101010`) whose explicit modifier supports
+//!   linear-filterable `SAMPLED_IMAGE` are wrapped directly in `SHADER_READ_ONLY_OPTIMAL` with
+//!   zero per-frame GPU copy (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView`
+//!   component swizzle) and cached in a bounded LRU ring keyed by [`DmabufBuffer`] identity.
+//! - **Direct-sampled zero-copy (biplanar YCbCr):** `NV12` and `P010` are imported as a single
+//!   `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT` `VkImage` with
+//!   `VkImageFormatListCreateInfo` and sampled directly through per-plane `PLANE_0`/`PLANE_1`
+//!   views (`R8Unorm`/`Rg8Unorm` for `NV12`, `R16Unorm`/`Rg16Unorm` for `P010`) when the device
+//!   enables `samplerYcbcrConversion` and `VkImageFormatListCreateInfo`, both plane view formats
+//!   support linear-filterable sampling, and the explicit modifier is importable with those flags
+//!   (plus `VK_IMAGE_CREATE_DISJOINT_BIT` when planes use distinct backing fds). Every sampling
+//!   submission is bracketed by `FOREIGN`/`EXTERNAL` <-> graphics-queue acquire and release
+//!   barriers.
+//! - **Copy fallback:** `ARGB2101010`/`XRGB2101010` (10-bit R<->B swizzle), `TRANSFER_SRC`-only
+//!   modifiers, `NV12`/`P010` modifiers or drivers that do not support `MUTABLE_FORMAT` per-plane
+//!   direct sampling, and frames opting in with [`Dmabuf::prefer_copy`] (when `TRANSFER_SRC` is
+//!   importable) copy into a 3-slot pooled texture.
 //!
 //! When [`on_read`](Dmabuf::on_read) runs depends on the chosen import path:
 //! - **Direct-sampled frames** stay retained so Rune can redraw the latest frame without copying
@@ -251,6 +261,7 @@ pub struct Dmabuf {
     color: ColorInfo,
     full_range: bool,
     hdr_peak_nits: Option<f32>,
+    prefer_copy: bool,
 }
 
 impl Dmabuf {
@@ -267,6 +278,7 @@ impl Dmabuf {
             color,
             full_range: false,
             hdr_peak_nits: None,
+            prefer_copy: false,
         }
     }
 
@@ -313,23 +325,43 @@ impl Dmabuf {
         self.hdr_peak_nits
     }
 
+    /// Hints whether Rune should prefer copying this frame into its 3-slot pooled texture instead
+    /// of direct-sampling it in place (`false` by default).
+    ///
+    /// Single-buffer or tight-pool producers can pass `true` so [`on_read`](Self::on_read) fires
+    /// once the GPU copy finishes rather than waiting for a replacement frame. This is a hint: if
+    /// the frame's explicit modifier is `SAMPLED`-only (no `TRANSFER_SRC` copy is legal for its
+    /// backing layout), Rune falls back to direct sampling instead of failing, so the frame stays
+    /// retained until retired and GPU sampling completes.
+    pub fn prefer_copy(mut self, prefer_copy: bool) -> Self {
+        self.prefer_copy = prefer_copy;
+        self
+    }
+
+    /// Whether [`Self::prefer_copy`] is enabled for this frame.
+    pub fn prefers_copy(&self) -> bool {
+        self.prefer_copy
+    }
+
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
     /// (`Err`).
     ///
     /// When `Ok(())` runs depends on the Vulkan import path selected for this frame's
-    /// `(fourcc, modifier)` (see the [module documentation](self)):
-    /// - **Direct-sampled zero-copy** (single-plane RGB/f16 formats — `ARGB8888`, `ABGR8888`,
-    ///   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F` —
-    ///   whose explicit modifier supports linear-filterable `SAMPLED_IMAGE`): Rune keeps the
-    ///   dmabuf retained so it can redraw the frame without copying it. `f(Ok(()))` fires only
-    ///   once the frame is retired (replaced by a newer push and released by the renderer or
+    /// `(fourcc, modifier)` and [`Self::prefer_copy`] (see the [module documentation](self)):
+    /// - **Direct-sampled zero-copy** (single-plane RGB/f16 and packed 4:4:4 formats — `ARGB8888`,
+    ///   `ABGR8888`, `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`,
+    ///   `XBGR16161616F`, `XYUV8888`, `XVYU2101010` — plus biplanar `NV12`/`P010` on devices and
+    ///   modifiers supporting `MUTABLE_FORMAT` per-plane linear-filterable `SAMPLED_IMAGE`): Rune
+    ///   keeps the dmabuf retained so it can redraw the frame without copying it. `f(Ok(()))` fires
+    ///   only once the frame is retired (replaced by a newer push and released by the renderer or
     ///   importer, cleared via [`NativeSurface::clear`], or dropped along with any
     ///   [`ImportedSurface`]) and every GPU submission sampling it has completed — **not**
     ///   immediately on the first upload or draw. Rune drops its cached [`DmabufBuffer`] slot
     ///   lease strictly before calling `f`, so immediate reuse hits an idle slot.
-    /// - **Copy fallback** (`NV12`, `P010`, `ARGB2101010`, `XRGB2101010`, and `TRANSFER_SRC`-only
-    ///   modifiers): `f(Ok(()))` fires once the GPU copy into the 3-slot pool completes, without
-    ///   waiting for a later frame.
+    /// - **Copy fallback** (`ARGB2101010`, `XRGB2101010`, `TRANSFER_SRC`-only modifiers,
+    ///   `NV12`/`P010` without `MUTABLE_FORMAT` per-plane direct-sample support, and
+    ///   [`Self::prefer_copy`]`(true)` when `TRANSFER_SRC` is importable): `f(Ok(()))` fires once
+    ///   the GPU copy into the 3-slot pool completes, without waiting for a later frame.
     ///
     /// Because direct-sampled frames hold their buffer until replaced, producers using `on_read`
     /// for buffer recycling must keep at least 2–3 buffers (double- or triple-buffered: one
@@ -759,5 +791,15 @@ mod tests {
         assert_eq!(released.load(Ordering::SeqCst), 1);
         surface.clear();
         assert_eq!(released.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dmabuf_prefer_copy_defaults_false_and_toggles() {
+        let (_, frame) = make_test_dmabuf(DRM_FORMAT_ARGB8888);
+        assert!(!frame.prefers_copy());
+        let frame = frame.prefer_copy(true);
+        assert!(frame.prefers_copy());
+        let frame = frame.prefer_copy(false);
+        assert!(!frame.prefers_copy());
     }
 }

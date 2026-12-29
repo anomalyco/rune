@@ -92,6 +92,39 @@ pub(crate) fn has_importable_dmabuf_modifier(
     })
 }
 
+/// Returns `true` when at least one explicit DRM format modifier in `modifiers` has `1..=4`
+/// memory planes, advertises linear-filterable `SAMPLED_IMAGE`, and is importable as a
+/// `DMA_BUF_EXT` image with `MUTABLE_FORMAT | EXTENDED_USAGE` for per-plane direct sampling
+/// (either non-disjoint, or disjoint when multi-plane with `DISJOINT`).
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+pub(crate) fn has_importable_sampled_planar_modifier(
+    modifiers: &[vk::DrmFormatModifierPropertiesEXT],
+    mut is_importable: impl FnMut(u64, vk::ImageCreateFlags) -> bool,
+) -> bool {
+    let sampled_linear =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let base_flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+    modifiers.iter().any(|entry| {
+        let modifier = entry.drm_format_modifier;
+        let planes = entry.drm_format_modifier_plane_count;
+        let tiling = entry.drm_format_modifier_tiling_features;
+        if modifier == DRM_FORMAT_MOD_INVALID
+            || planes == 0
+            || planes > MAX_DMABUF_PLANES
+            || !tiling.contains(sampled_linear)
+        {
+            return false;
+        }
+        if is_importable(modifier, base_flags) {
+            return true;
+        }
+        planes > 1
+            && tiling.contains(vk::FormatFeatureFlags::DISJOINT)
+            && is_importable(modifier, base_flags | vk::ImageCreateFlags::DISJOINT)
+    })
+}
+
 /// Probes optional format-backed [`Features`] (`TEXTURE_FORMAT_16BIT_NORM`, and on Linux
 /// `TEXTURE_FORMAT_NV12` / `TEXTURE_FORMAT_P010` for explicit-modifier DMA-BUF import).
 #[must_use]
@@ -105,8 +138,7 @@ pub(crate) fn probe(
         return Features::empty();
     }
 
-    let mut features = Features::empty();
-    if supports_16bit_norm_with(|format| {
+    let optimal_features = |format: vk::Format| {
         let mut props2 = vk::FormatProperties2::default();
         // SAFETY: `device_api_version >= 1.1` guarantees core 1.1
         // `vkGetPhysicalDeviceFormatProperties2` on both instance and `physical_device`, and
@@ -117,7 +149,10 @@ pub(crate) fn probe(
                 .get_physical_device_format_properties2(physical_device, format, &mut props2);
         }
         props2.format_properties.optimal_tiling_features
-    }) {
+    };
+
+    let mut features = Features::empty();
+    if supports_16bit_norm_with(optimal_features) {
         features |= Features::TEXTURE_FORMAT_16BIT_NORM;
     }
 
@@ -125,17 +160,28 @@ pub(crate) fn probe(
     if can_query_dmabuf_modifiers(device_api_version, true, |ext| {
         supported_extensions.iter().any(|e| e.as_c_str() == ext)
     }) {
+        let has_ycbcr = query_sampler_ycbcr_conversion(&instance.raw, physical_device);
+        let sampled_linear = vk::FormatFeatureFlags::SAMPLED_IMAGE
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+        let nv12_planes = [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
+        let can_sample_nv12 =
+            has_ycbcr && nv12_planes.iter().all(|&f| optimal_features(f).contains(sampled_linear));
         if query_dmabuf_format_importable(
             &instance.raw,
             physical_device,
             vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            if can_sample_nv12 { &nv12_planes } else { &[] },
         ) {
             features |= Features::TEXTURE_FORMAT_NV12;
         }
+        let p010_planes = [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM];
+        let can_sample_p010 =
+            has_ycbcr && p010_planes.iter().all(|&f| optimal_features(f).contains(sampled_linear));
         if query_dmabuf_format_importable(
             &instance.raw,
             physical_device,
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            if can_sample_p010 { &p010_planes } else { &[] },
         ) {
             features |= Features::TEXTURE_FORMAT_P010;
         }
@@ -147,10 +193,26 @@ pub(crate) fn probe(
 }
 
 #[cfg(target_os = "linux")]
+fn query_sampler_ycbcr_conversion(
+    instance: &vk::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default();
+    // SAFETY: caller verified Vulkan 1.1+ and `has_props2()`; both structs stay live on the stack.
+    unsafe {
+        vk::push_next(&mut features2, &mut ycbcr);
+        instance.get_physical_device_features2(physical_device, &mut features2);
+    }
+    ycbcr.sampler_ycbcr_conversion == vk::TRUE
+}
+
+#[cfg(target_os = "linux")]
 fn query_dmabuf_format_importable(
     instance: &vk::Instance,
     physical_device: vk::PhysicalDevice,
     format: vk::Format,
+    sampled_plane_formats: &[vk::Format],
 ) -> bool {
     let mut list_count = vk::DrmFormatModifierPropertiesListEXT::default();
     let mut props2 = vk::FormatProperties2::default();
@@ -178,9 +240,31 @@ fn query_dmabuf_format_importable(
     }
     raw.truncate((list.drm_format_modifier_count as usize).min(count));
 
-    has_importable_dmabuf_modifier(&raw, |modifier, flags| {
-        query_dmabuf_modifier_importable(instance, physical_device, format, modifier, flags)
-    })
+    if has_importable_dmabuf_modifier(&raw, |modifier, flags| {
+        query_dmabuf_modifier_importable(
+            instance,
+            physical_device,
+            format,
+            modifier,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+            flags,
+            &[],
+        )
+    }) {
+        return true;
+    }
+    !sampled_plane_formats.is_empty()
+        && has_importable_sampled_planar_modifier(&raw, |modifier, flags| {
+            query_dmabuf_modifier_importable(
+                instance,
+                physical_device,
+                format,
+                modifier,
+                vk::ImageUsageFlags::SAMPLED,
+                flags,
+                sampled_plane_formats,
+            )
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -189,7 +273,9 @@ fn query_dmabuf_modifier_importable(
     physical_device: vk::PhysicalDevice,
     format: vk::Format,
     modifier: u64,
+    usage: vk::ImageUsageFlags,
     flags: vk::ImageCreateFlags,
+    view_formats: &[vk::Format],
 ) -> bool {
     let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo {
         handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
@@ -200,11 +286,16 @@ fn query_dmabuf_modifier_importable(
         sharing_mode: vk::SharingMode::EXCLUSIVE,
         ..Default::default()
     };
+    let mut format_list = vk::ImageFormatListCreateInfo {
+        view_format_count: view_formats.len() as u32,
+        p_view_formats: view_formats.as_ptr(),
+        ..Default::default()
+    };
     let mut fmt_info = vk::PhysicalDeviceImageFormatInfo2 {
         format,
         ty: vk::ImageType::TYPE_2D,
         tiling: vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
-        usage: vk::ImageUsageFlags::TRANSFER_SRC,
+        usage,
         flags,
         ..Default::default()
     };
@@ -214,6 +305,9 @@ fn query_dmabuf_modifier_importable(
     let res = unsafe {
         vk::push_next(&mut fmt_info, &mut ext_info);
         vk::push_next(&mut fmt_info, &mut mod_info);
+        if !view_formats.is_empty() {
+            vk::push_next(&mut fmt_info, &mut format_list);
+        }
         vk::push_next(&mut img_props, &mut ext_props);
         instance.get_physical_device_image_format_properties2(
             physical_device,

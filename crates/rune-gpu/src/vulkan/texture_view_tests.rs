@@ -11,7 +11,36 @@ use super::super::command::{ColorAttachment, RenderPassDesc};
 use super::super::{
     VulkanBindGroupEntry, VulkanBindResource, VulkanError, exports, vk_ffi as vk,
 };
-use super::{VulkanViewUsagePlan, resolve_texture_view_usage};
+use super::{VulkanViewUsagePlan, resolve_texture_view_usage, resolve_view_aspect};
+
+#[test]
+fn resolve_view_aspect_applies_plane_override_only_for_all() {
+    use crate::types::TextureAspect as A;
+    assert_eq!(
+        resolve_view_aspect(TextureFormat::R8Unorm, A::All, None),
+        vk::ImageAspectFlags::COLOR,
+    );
+    assert_eq!(
+        resolve_view_aspect(TextureFormat::R8Unorm, A::All, Some(vk::ImageAspectFlags::PLANE_0)),
+        vk::ImageAspectFlags::PLANE_0,
+    );
+    assert_eq!(
+        resolve_view_aspect(TextureFormat::Rg8Unorm, A::All, Some(vk::ImageAspectFlags::PLANE_1)),
+        vk::ImageAspectFlags::PLANE_1,
+    );
+    assert_eq!(
+        resolve_view_aspect(TextureFormat::R16Unorm, A::All, Some(vk::ImageAspectFlags::PLANE_0)),
+        vk::ImageAspectFlags::PLANE_0,
+    );
+    assert_eq!(
+        resolve_view_aspect(TextureFormat::Rg16Unorm, A::All, Some(vk::ImageAspectFlags::PLANE_1)),
+        vk::ImageAspectFlags::PLANE_1,
+    );
+    assert_eq!(
+        resolve_view_aspect(TextureFormat::NV12, A::Plane1, Some(vk::ImageAspectFlags::PLANE_0)),
+        vk::ImageAspectFlags::PLANE_1,
+    );
+}
 
 fn open_test_device() -> Option<(exports::Device, exports::Queue)> {
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());

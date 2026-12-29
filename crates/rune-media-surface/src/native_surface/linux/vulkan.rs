@@ -12,6 +12,7 @@ use crate::native_surface::dmabuf_format::{
 use crate::native_surface::vk_sync_fd;
 use rune_gpu::vk;
 use std::os::fd::{IntoRawFd, OwnedFd};
+use std::sync::Arc;
 
 const MEMORY_PLANE_ASPECTS: [vk::ImageAspectFlags; MAX_DMABUF_PLANES] = [
     vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
@@ -32,6 +33,33 @@ fn vk_format(tag: VkFormatTag) -> vk::Format {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
         }
     }
+}
+
+/// Plane-compatible `VkImageView` formats (`[PLANE_0, PLANE_1]`) for biplanar YCbCr direct
+/// sampling. `P010` maps `R10X6`/`R10X6G10X6` to same-class `R16_UNORM`/`R16G16_UNORM` so
+/// left-aligned 10-bit samples match `video.wgsl`'s `/65535` unorm math.
+const fn plane_vk_formats(tag: VkFormatTag) -> Option<[vk::Format; 2]> {
+    match tag {
+        VkFormatTag::G8B8R82Plane420Unorm => Some([vk::Format::R8_UNORM, vk::Format::R8G8_UNORM]),
+        VkFormatTag::G10X6B10X6R10X62Plane420Unorm3Pack16 => {
+            Some([vk::Format::R16_UNORM, vk::Format::R16G16_UNORM])
+        }
+        _ => None,
+    }
+}
+
+#[allow(unsafe_code)]
+fn supports_optimal_sampled_linear(
+    instance: &vk::Instance,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+) -> bool {
+    let mut props2 = vk::FormatProperties2::default();
+    // SAFETY: caller verified Vulkan 1.1+ on `instance` and `physical`; `props2` stays on stack.
+    unsafe { instance.get_physical_device_format_properties2(physical, format, &mut props2) };
+    props2.format_properties.optimal_tiling_features.contains(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    )
 }
 
 /// Encodes one `vkCmdPipelineBarrier` command buffer acquiring or releasing `images` between the
@@ -111,10 +139,25 @@ pub(super) fn query_device_modifiers(device: &rune_gpu::Device) -> DeviceModifie
     if dev_api < vk::API_VERSION_1_1 {
         return DeviceModifiers::empty();
     }
+    let has_ycbcr = device.has_sampler_ycbcr_conversion();
+    let has_format_list = device.has_image_format_list();
     let mut out = DeviceModifiers::empty();
     for tag in VkFormatTag::ALL {
+        let sample_probe = if tag.can_direct_sample() {
+            Some((vk::ImageCreateFlags::empty(), None))
+        } else if let Some(planes) = plane_vk_formats(tag) {
+            let p0_ok = supports_optimal_sampled_linear(instance, physical, planes[0]);
+            let p1_ok = supports_optimal_sampled_linear(instance, physical, planes[1]);
+            dmabuf_format::can_probe_biplanar_direct_sample(has_ycbcr, has_format_list, p0_ok, p1_ok)
+                .then_some((
+                    vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+                    Some(planes),
+                ))
+        } else {
+            None
+        };
         out.by_format[tag.index()] =
-            query_format_modifiers(instance, physical, vk_format(tag), tag.can_direct_sample());
+            query_format_modifiers(instance, physical, vk_format(tag), sample_probe);
     }
     out
 }
@@ -124,7 +167,7 @@ fn query_format_modifiers(
     instance: &vk::Instance,
     physical: vk::PhysicalDevice,
     format: vk::Format,
-    can_direct_sample: bool,
+    sample_probe: Option<(vk::ImageCreateFlags, Option<[vk::Format; 2]>)>,
 ) -> Vec<ModifierProps> {
     let mut list_count = vk::DrmFormatModifierPropertiesListEXT::default();
     let mut props2 = vk::FormatProperties2::default();
@@ -177,6 +220,7 @@ fn query_format_modifiers(
                     modifier,
                     vk::ImageUsageFlags::TRANSFER_SRC,
                     vk::ImageCreateFlags::empty(),
+                    &[],
                 );
             let importable_disjoint = valid_header
                 && has_transfer_src
@@ -188,30 +232,34 @@ fn query_format_modifiers(
                     modifier,
                     vk::ImageUsageFlags::TRANSFER_SRC,
                     vk::ImageCreateFlags::DISJOINT,
+                    &[],
                 );
-            let sampled_non_disjoint = valid_header
-                && can_direct_sample
-                && has_sampled_linear
-                && query_importable(
-                    instance,
-                    physical,
-                    format,
-                    modifier,
-                    vk::ImageUsageFlags::SAMPLED,
-                    vk::ImageCreateFlags::empty(),
-                );
-            let sampled_disjoint = valid_header
-                && can_direct_sample
-                && has_sampled_linear
-                && has_disjoint
-                && query_importable(
-                    instance,
-                    physical,
-                    format,
-                    modifier,
-                    vk::ImageUsageFlags::SAMPLED,
-                    vk::ImageCreateFlags::DISJOINT,
-                );
+            let (sampled_non_disjoint, sampled_disjoint) = match sample_probe {
+                Some((sample_flags, planes)) if valid_header && has_sampled_linear => {
+                    let view_formats = planes.as_ref().map_or(&[][..], |p| p.as_slice());
+                    let non_disjoint = query_importable(
+                        instance,
+                        physical,
+                        format,
+                        modifier,
+                        vk::ImageUsageFlags::SAMPLED,
+                        sample_flags,
+                        view_formats,
+                    );
+                    let disjoint = has_disjoint
+                        && query_importable(
+                            instance,
+                            physical,
+                            format,
+                            modifier,
+                            vk::ImageUsageFlags::SAMPLED,
+                            sample_flags | vk::ImageCreateFlags::DISJOINT,
+                            view_formats,
+                        );
+                    (non_disjoint, disjoint)
+                }
+                _ => (false, false),
+            };
             RawModifierCandidate {
                 modifier,
                 plane_count,
@@ -235,6 +283,7 @@ fn query_importable(
     modifier: u64,
     usage: vk::ImageUsageFlags,
     flags: vk::ImageCreateFlags,
+    view_formats: &[vk::Format],
 ) -> bool {
     let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo {
         handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
@@ -243,6 +292,11 @@ fn query_importable(
     let mut mod_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT {
         drm_format_modifier: modifier,
         sharing_mode: vk::SharingMode::EXCLUSIVE,
+        ..Default::default()
+    };
+    let mut format_list = vk::ImageFormatListCreateInfo {
+        view_format_count: view_formats.len() as u32,
+        p_view_formats: view_formats.as_ptr(),
         ..Default::default()
     };
     let mut fmt_info = vk::PhysicalDeviceImageFormatInfo2 {
@@ -259,6 +313,9 @@ fn query_importable(
     let ok = unsafe {
         vk::push_next(&mut fmt_info, &mut ext_info);
         vk::push_next(&mut fmt_info, &mut mod_info);
+        if !view_formats.is_empty() {
+            vk::push_next(&mut fmt_info, &mut format_list);
+        }
         vk::push_next(&mut img_props, &mut ext_props);
         instance.get_physical_device_image_format_properties2(physical, &fmt_info, &mut img_props)
     };
@@ -327,9 +384,31 @@ fn query_render_node(instance: &vk::Instance, physical: vk::PhysicalDevice) -> O
     }
 }
 
-/// Imports `buffer`'s explicit-modifier dmabuf plane(s) into a `wgpu_hal` Vulkan texture according
-/// to `plan` (`SAMPLED` direct-sample with optional alpha-to-one swizzle, or `TRANSFER_SRC` copy
-/// fallback), returning the wrapped HAL texture and its raw `VkImage` handle.
+/// Owns an imported external dmabuf `VkImage` and its bound `VkDeviceMemory` allocation(s) until
+/// every `rune_gpu::Texture` wrapper referencing it has retired after GPU completion.
+struct ImportedVkImage {
+    device: vk::Device,
+    image: vk::Image,
+    memories: Vec<vk::DeviceMemory>,
+}
+
+impl Drop for ImportedVkImage {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: invoked after all GPU work referencing `self.image` completes while
+        // `self.device` (`VkDevice`) is still alive.
+        unsafe {
+            self.device.destroy_image(self.image);
+            for &mem in &self.memories {
+                self.device.free_memory(mem);
+            }
+        }
+    }
+}
+
+/// Imports `buffer`'s explicit-modifier dmabuf plane(s) into a single `rune_gpu::Texture`
+/// according to `plan` (`SAMPLED` direct-sample with optional alpha-to-one swizzle, or
+/// `TRANSFER_SRC` copy fallback), returning the wrapped texture and its raw `VkImage` handle.
 #[allow(unsafe_code)]
 pub(super) fn import_vk_image(
     device: &rune_gpu::Device,
@@ -338,6 +417,78 @@ pub(super) fn import_vk_image(
     desc: &rune_gpu::TextureDescriptor<'_>,
     initial_layout: vk::ImageLayout,
 ) -> Result<(rune_gpu::Texture, vk::Image), String> {
+    let owned = create_and_bind_vk_image(device, buffer, plan)?;
+    let image = owned.image;
+    let view_components = match plan.mode {
+        ImportMode::DirectSample { opaque_alpha: true } => vk::ComponentMapping {
+            r: vk::ComponentSwizzle::IDENTITY,
+            g: vk::ComponentSwizzle::IDENTITY,
+            b: vk::ComponentSwizzle::IDENTITY,
+            a: vk::ComponentSwizzle::ONE,
+        },
+        _ => vk::ComponentMapping::default(),
+    };
+    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || drop(owned));
+    // SAFETY: `image` and its bound memory belong to `device`, match `desc`, and stay alive until
+    // `drop_cb` runs after GPU retirement.
+    let tex = unsafe {
+        device.texture_from_vk_image_with_components(
+            image,
+            desc,
+            Some(drop_cb),
+            view_components,
+            initial_layout,
+        )
+    };
+    Ok((tex, image))
+}
+
+/// Imports a biplanar YCbCr (`NV12`/`P010`) dmabuf as one `MUTABLE_FORMAT | EXTENDED_USAGE`
+/// `VkImage` with `VkImageFormatListCreateInfo` and returns two single-plane `rune_gpu::Texture`
+/// wrappers (`PLANE_0` and `PLANE_1`) sharing ownership of the underlying `VkImage`.
+#[allow(unsafe_code)]
+pub(super) fn import_vk_image_planes(
+    device: &rune_gpu::Device,
+    buffer: &DmabufBuffer,
+    plan: ImportPlan,
+    descs: [&rune_gpu::TextureDescriptor<'_>; 2],
+    initial_layout: vk::ImageLayout,
+) -> Result<([rune_gpu::Texture; 2], vk::Image), String> {
+    let owned = Arc::new(create_and_bind_vk_image(device, buffer, plan)?);
+    let image = owned.image;
+    let owned0 = Arc::clone(&owned);
+    let cb0: Box<dyn FnOnce() + Send + Sync> = Box::new(move || drop(owned0));
+    let cb1: Box<dyn FnOnce() + Send + Sync> = Box::new(move || drop(owned));
+    // SAFETY: `image` was created on `device` with `MUTABLE_FORMAT | EXTENDED_USAGE` and a
+    // `VkImageFormatListCreateInfo` listing both plane-compatible formats in `descs`; `Arc` keeps
+    // `image` and its bound memory alive until both plane wrappers retire after GPU completion.
+    let (t0, t1) = unsafe {
+        (
+            device.texture_from_vk_image_plane(
+                image,
+                descs[0],
+                Some(cb0),
+                vk::ImageAspectFlags::PLANE_0,
+                initial_layout,
+            ),
+            device.texture_from_vk_image_plane(
+                image,
+                descs[1],
+                Some(cb1),
+                vk::ImageAspectFlags::PLANE_1,
+                initial_layout,
+            ),
+        )
+    };
+    Ok(([t0, t1], image))
+}
+
+#[allow(unsafe_code)]
+fn create_and_bind_vk_image(
+    device: &rune_gpu::Device,
+    buffer: &DmabufBuffer,
+    plan: ImportPlan,
+) -> Result<ImportedVkImage, String> {
     let (Some(instance), Some(physical), Some(raw_device)) = (
         device.try_raw_vk_instance(),
         device.try_raw_physical_device(),
@@ -368,23 +519,31 @@ pub(super) fn import_vk_image(
         p_plane_layouts: layouts.as_ptr(),
         ..Default::default()
     };
-    let flags = if matches!(plan.binding, BindingPlan::DisjointMultiPlane) {
+    let mut flags = if matches!(plan.binding, BindingPlan::DisjointMultiPlane) {
         vk::ImageCreateFlags::DISJOINT
     } else {
         vk::ImageCreateFlags::empty()
     };
-    let usage = match plan.mode {
-        ImportMode::DirectSample { .. } => vk::ImageUsageFlags::SAMPLED,
-        ImportMode::Copy => vk::ImageUsageFlags::TRANSFER_SRC,
+    let plane_formats = if matches!(plan.mode, ImportMode::DirectSamplePlanes) {
+        flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+        let Some(planes) = plane_vk_formats(buffer.spec.vk_format) else {
+            return Err(format!("dmabuf format {} has no per-plane view formats", buffer.spec.name));
+        };
+        Some(planes)
+    } else {
+        None
     };
-    let view_components = match plan.mode {
-        ImportMode::DirectSample { opaque_alpha: true } => vk::ComponentMapping {
-            r: vk::ComponentSwizzle::IDENTITY,
-            g: vk::ComponentSwizzle::IDENTITY,
-            b: vk::ComponentSwizzle::IDENTITY,
-            a: vk::ComponentSwizzle::ONE,
-        },
-        _ => vk::ComponentMapping::default(),
+    let view_formats = plane_formats.as_ref().map_or(&[][..], |p| p.as_slice());
+    let mut format_list = vk::ImageFormatListCreateInfo {
+        view_format_count: view_formats.len() as u32,
+        p_view_formats: view_formats.as_ptr(),
+        ..Default::default()
+    };
+    let usage = match plan.mode {
+        ImportMode::DirectSample { .. } | ImportMode::DirectSamplePlanes => {
+            vk::ImageUsageFlags::SAMPLED
+        }
+        ImportMode::Copy => vk::ImageUsageFlags::TRANSFER_SRC,
     };
     let mut create_info = vk::ImageCreateInfo {
         flags,
@@ -401,52 +560,38 @@ pub(super) fn import_vk_image(
         ..Default::default()
     };
     // SAFETY: `buffer.modifier` is an explicit modifier verified against this device with matching
-    // `drmFormatModifierPlaneCount`; `ext_info`, `drm_info`, and `layouts` outlive the call.
+    // `drmFormatModifierPlaneCount`; `ext_info`, `drm_info`, `format_list`, `plane_formats`, and
+    // `layouts` outlive the call. `VUID-VkImageCreateInfo-tiling-02353` requires a non-empty
+    // `VkImageFormatListCreateInfo` whenever `MUTABLE_FORMAT` is set with `DRM_FORMAT_MODIFIER_EXT`.
     let image = unsafe {
         vk::push_next(&mut create_info, &mut ext_info);
         vk::push_next(&mut create_info, &mut drm_info);
+        if !view_formats.is_empty() {
+            vk::push_next(&mut create_info, &mut format_list);
+        }
         raw_device.create_image(&create_info)
     }
     .map_err(|e| format!("create dmabuf VkImage: {e}"))?;
 
-    match plan.binding {
-        BindingPlan::SinglePlane | BindingPlan::NonDisjointMultiPlane => bind_single_allocation(
-            device,
-            instance,
-            physical,
-            raw_device,
-            image,
-            buffer,
-            desc,
-            view_components,
-            initial_layout,
-        ),
-        BindingPlan::DisjointMultiPlane => bind_disjoint_allocations(
-            device,
-            instance,
-            physical,
-            raw_device,
-            image,
-            buffer,
-            desc,
-            view_components,
-            initial_layout,
-        ),
-    }
+    let memories = match plan.binding {
+        BindingPlan::SinglePlane | BindingPlan::NonDisjointMultiPlane => {
+            bind_single_allocation(instance, physical, raw_device, image, buffer)?
+        }
+        BindingPlan::DisjointMultiPlane => {
+            bind_disjoint_allocations(instance, physical, raw_device, image, buffer)?
+        }
+    };
+    Ok(ImportedVkImage { device: raw_device.clone(), image, memories })
 }
 
-#[allow(unsafe_code, clippy::too_many_arguments)]
+#[allow(unsafe_code)]
 fn bind_single_allocation(
-    device: &rune_gpu::Device,
     instance: &vk::Instance,
     physical: vk::PhysicalDevice,
     raw_device: &vk::Device,
     image: vk::Image,
     buffer: &DmabufBuffer,
-    desc: &rune_gpu::TextureDescriptor<'_>,
-    view_components: vk::ComponentMapping,
-    initial_layout: vk::ImageLayout,
-) -> Result<(rune_gpu::Texture, vk::Image), String> {
+) -> Result<Vec<vk::DeviceMemory>, String> {
     // SAFETY: `image` is a live non-disjoint `VkImage` created on `raw_device`.
     let req = unsafe { raw_device.get_image_memory_requirements(image) };
     let fd = match buffer.planes[0].fd.try_clone() {
@@ -482,41 +627,17 @@ fn bind_single_allocation(
         }
         return Err(format!("bind dmabuf memory: {e}"));
     }
-    let drop_device = raw_device.clone();
-    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-        // SAFETY: invoked after all GPU work referencing `image` completes while
-        // `drop_device` (`VkDevice`) is still alive.
-        unsafe {
-            drop_device.destroy_image(image);
-            drop_device.free_memory(memory);
-        }
-    });
-    // SAFETY: `image` and dedicated `memory` belong to `device`, match `desc`, and stay alive
-    // until `drop_cb` runs.
-    let tex = unsafe {
-        device.texture_from_vk_image_with_components(
-            image,
-            desc,
-            Some(drop_cb),
-            view_components,
-            initial_layout,
-        )
-    };
-    Ok((tex, image))
+    Ok(vec![memory])
 }
 
-#[allow(unsafe_code, clippy::too_many_arguments)]
+#[allow(unsafe_code)]
 fn bind_disjoint_allocations(
-    device: &rune_gpu::Device,
     instance: &vk::Instance,
     physical: vk::PhysicalDevice,
     raw_device: &vk::Device,
     image: vk::Image,
     buffer: &DmabufBuffer,
-    desc: &rune_gpu::TextureDescriptor<'_>,
-    view_components: vk::ComponentMapping,
-    initial_layout: vk::ImageLayout,
-) -> Result<(rune_gpu::Texture, vk::Image), String> {
+) -> Result<Vec<vk::DeviceMemory>, String> {
     let mut memories = Vec::with_capacity(buffer.planes.len());
     let cleanup = |mems: &[vk::DeviceMemory]| {
         // SAFETY: frees only memories and the unbound `image` allocated in this call.
@@ -593,29 +714,7 @@ fn bind_disjoint_allocations(
         cleanup(&memories);
         return Err(format!("bind disjoint dmabuf memory: {e}"));
     }
-    let drop_device = raw_device.clone();
-    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-        // SAFETY: invoked after all GPU work referencing `image` completes while
-        // `drop_device` (`VkDevice`) is still alive.
-        unsafe {
-            drop_device.destroy_image(image);
-            for mem in memories {
-                drop_device.free_memory(mem);
-            }
-        }
-    });
-    // SAFETY: `image` and all plane memories belong to `device`, match `desc`, and stay alive
-    // until `drop_cb` runs.
-    let tex = unsafe {
-        device.texture_from_vk_image_with_components(
-            image,
-            desc,
-            Some(drop_cb),
-            view_components,
-            initial_layout,
-        )
-    };
-    Ok((tex, image))
+    Ok(memories)
 }
 
 #[allow(unsafe_code, clippy::too_many_arguments)]

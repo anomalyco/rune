@@ -187,3 +187,104 @@ impl CommandEncoder {
         }
     }
 }
+
+impl crate::vulkan::texture::VulkanTexture {
+    /// Wraps an external `VkImage` (or one plane of a `MUTABLE_FORMAT` multi-planar `VkImage`).
+    ///
+    /// # Safety
+    /// `raw_image` must be a live `VkImage` on `shared` matching `desc`, `view_components`,
+    /// optional `view_aspect`, and `initial_layout`, kept alive until `drop_callback` runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn from_raw_external(
+        shared: &std::sync::Arc<crate::vulkan::device::VulkanDeviceShared>,
+        raw_image: crate::vulkan::vk_ffi::Image,
+        desc: &crate::types::TextureDescriptor<crate::types::Label<'_>, &[crate::types::TextureFormat]>,
+        drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        view_components: crate::vulkan::vk_ffi::ComponentMapping,
+        view_aspect: Option<crate::vulkan::vk_ffi::ImageAspectFlags>,
+        initial_layout: crate::vulkan::vk_ffi::ImageLayout,
+    ) -> Self {
+        use crate::types::TextureDimension;
+        use crate::vulkan::texture::{
+            TextureMemoryKind, VulkanTextureInner, initial_transient_valid_aspects,
+        };
+        let array_layers = if desc.dimension == TextureDimension::D3 {
+            1
+        } else {
+            desc.size.depth_or_array_layers.max(1)
+        };
+        let mip_levels = desc.mip_level_count.max(1);
+        let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
+        let init_state = crate::vulkan::state_for_layout(initial_layout);
+        Self {
+            inner: std::sync::Arc::new(VulkanTextureInner {
+                shared: std::sync::Arc::clone(shared),
+                raw: raw_image,
+                memory: TextureMemoryKind::External { drop_callback },
+                format: desc.format,
+                extent: desc.size,
+                mip_level_count: mip_levels,
+                array_layer_count: array_layers,
+                sample_count: desc.sample_count.max(1),
+                dimension: desc.dimension,
+                usage: desc.usage,
+                view_formats: std::sync::Arc::from(desc.view_formats),
+                view_components,
+                view_aspect,
+                subresource_states: std::sync::Mutex::new(vec![init_state; subresources]),
+                transient_valid_aspects: initial_transient_valid_aspects(
+                    desc.usage,
+                    desc.format,
+                    initial_layout,
+                    subresources,
+                ),
+                last_used_serial: std::sync::atomic::AtomicU64::new(0),
+                swapchain_frame: None,
+                _live: Some(crate::vulkan::query::VkLive::new(&shared.counters.textures)),
+            }),
+        }
+    }
+}
+
+impl super::Device {
+    /// Whether `VkImageFormatListCreateInfo` is supported (Vulkan 1.2+ or
+    /// `VK_KHR_image_format_list`).
+    #[must_use]
+    pub fn has_image_format_list(&self) -> bool {
+        self.0.has_image_format_list()
+    }
+
+    /// Wraps a single logical plane (`PLANE_0`, `PLANE_1`, or `PLANE_2`) of an external
+    /// `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` multi-planar `VkImage` as a standalone single-plane
+    /// [`Texture`] whose default [`Texture::create_view`] selects `plane_aspect` and `desc.format`.
+    ///
+    /// # Safety
+    /// `raw_image` must be a live multi-planar `VkImage` belonging to this device, created with
+    /// `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` (and `VkImageFormatListCreateInfo` listing
+    /// `desc.format` when `tiling` is `DRM_FORMAT_MODIFIER_EXT`), `desc.format` and `desc.size`
+    /// must be compatible with `plane_aspect`, `initial_layout` must match the layout `raw_image`
+    /// enters the first submission in, and `raw_image` must remain alive until `drop_callback`
+    /// runs.
+    pub unsafe fn texture_from_vk_image_plane(
+        &self,
+        raw_image: crate::vulkan::vk_ffi::Image,
+        desc: &super::TextureDescriptor<'_>,
+        drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        plane_aspect: crate::vulkan::vk_ffi::ImageAspectFlags,
+        initial_layout: crate::vulkan::vk_ffi::ImageLayout,
+    ) -> Texture {
+        // SAFETY: caller upholds `raw_image`, `desc`, `plane_aspect`, and `initial_layout`.
+        let raw = unsafe {
+            crate::vulkan::texture::VulkanTexture::from_raw_external(
+                &self.0.shared,
+                raw_image,
+                desc,
+                drop_callback,
+                crate::vulkan::vk_ffi::ComponentMapping::default(),
+                Some(plane_aspect),
+                initial_layout,
+            )
+        };
+        Texture::valid(raw)
+    }
+}

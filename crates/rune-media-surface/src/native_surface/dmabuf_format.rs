@@ -122,6 +122,17 @@ impl VkFormatTag {
                 | Self::R16G16B16A16Sfloat
         )
     }
+
+    /// Whether DRM formats backed by this Vulkan format can be direct-sampled via per-plane
+    /// `PLANE_0`/`PLANE_1` `VkImageView`s (`MUTABLE_FORMAT | EXTENDED_USAGE` +
+    /// `VkImageFormatListCreateInfo`) without a pooled GPU copy.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn can_direct_sample_planes(self) -> bool {
+        matches!(
+            self,
+            Self::G8B8R82Plane420Unorm | Self::G10X6B10X6R10X62Plane420Unorm3Pack16
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,11 +178,24 @@ impl DmabufFormatSpec {
         self.opaque_alpha || self.swap_rb
     }
 
-    /// Whether this DRM format can be direct-sampled in place as `rune_gpu::TextureUses::RESOURCE`
-    /// when the device supports linear-filterable `SAMPLED_IMAGE` for its explicit modifier
-    /// (opaque `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` swizzle).
+    /// Whether this DRM format can be direct-sampled in place as a single-plane texture when the
+    /// device supports linear-filterable `SAMPLED_IMAGE` for its explicit modifier (opaque
+    /// `XRGB`/`XBGR` formats force alpha to `1.0` via `VkImageView` swizzle).
     pub(crate) const fn can_direct_sample(&self) -> bool {
         self.logical_planes == 1 && !self.swap_rb
+    }
+
+    /// Whether this biplanar YCbCr DRM format (`NV12`, `P010`) can be direct-sampled in place via
+    /// per-plane `PLANE_0`/`PLANE_1` `VkImageView`s when the device enables
+    /// `samplerYcbcrConversion` and `VkImageFormatListCreateInfo` and the explicit modifier
+    /// supports linear-filterable `SAMPLED_IMAGE` with `MUTABLE_FORMAT | EXTENDED_USAGE`.
+    pub(crate) const fn can_direct_sample_planes(&self) -> bool {
+        self.logical_planes == 2 && !self.swap_rb
+    }
+
+    /// Whether this DRM format supports either single-plane or per-plane direct sampling.
+    pub(crate) const fn can_any_direct_sample(&self) -> bool {
+        self.can_direct_sample() || self.can_direct_sample_planes()
     }
 
     /// Extra `rune_gpu::Features` (beyond `VULKAN_EXTERNAL_MEMORY_DMA_BUF`) required to wrap and copy

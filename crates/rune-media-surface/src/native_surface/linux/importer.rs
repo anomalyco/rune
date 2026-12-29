@@ -30,7 +30,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct DirectOpened {
-    texture: rune_gpu::Texture,
+    textures: [rune_gpu::Texture; 2],
     raw_image: rune_gpu::vk::Image,
     aspects: BarrierAspects,
 }
@@ -250,6 +250,7 @@ impl Importer {
             frame.buffer.same_backing,
             self.modifiers.for_tag(spec.vk_format),
             self.device.features(),
+            frame.prefer_copy,
         )?;
 
         let mut wait_sem = None;
@@ -273,7 +274,7 @@ impl Importer {
         }
 
         match plan.mode {
-            ImportMode::DirectSample { .. } => {
+            ImportMode::DirectSample { .. } | ImportMode::DirectSamplePlanes => {
                 let aspects = dmabuf_format::barrier_aspects(spec, plan.binding);
                 let (entry, lease) = match self.direct_opened.lookup(&frame.buffer) {
                     CacheLookup::Hit { value, lease } => (value, Some(lease)),
@@ -301,7 +302,7 @@ impl Importer {
                     }
                 };
                 let reusable = lease.is_some();
-                let textures = [entry.texture.clone(), entry.texture];
+                let textures = entry.textures;
                 *crate::native_surface::lock::lock(&frame.state.direct) = Some(DirectSampleState {
                     device: self.device.clone(),
                     textures: textures.clone(),
@@ -556,6 +557,19 @@ impl Importer {
         aspects: BarrierAspects,
     ) -> Result<DirectOpened, String> {
         let [width, height] = buffer.size;
+        if matches!(plan.mode, ImportMode::DirectSamplePlanes) {
+            let [cw, ch] = buffer.spec.plane_copy_extent(buffer.size, 1);
+            let d0 = pipeline::descriptor(width, height, buffer.spec.copy_formats[0]);
+            let d1 = pipeline::descriptor(cw, ch, buffer.spec.copy_formats[1]);
+            let (textures, raw_image) = vulkan::import_vk_image_planes(
+                &self.device,
+                buffer,
+                plan,
+                [&d0, &d1],
+                rune_gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )?;
+            return Ok(DirectOpened { textures, raw_image, aspects });
+        }
         let desc = pipeline::descriptor(width, height, buffer.spec.hal_format);
         let (texture, raw_image) = vulkan::import_vk_image(
             &self.device,
@@ -564,7 +578,7 @@ impl Importer {
             &desc,
             rune_gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         )?;
-        Ok(DirectOpened { texture, raw_image, aspects })
+        Ok(DirectOpened { textures: [texture.clone(), texture], raw_image, aspects })
     }
 
     #[allow(unsafe_code)]

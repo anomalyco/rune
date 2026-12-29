@@ -81,6 +81,7 @@ pub(super) fn new_swapchain_texture(
             usage,
             view_formats,
             view_components: vk::ComponentMapping::default(),
+            view_aspect: None,
             subresource_states: Mutex::new(vec![state_for_layout(init_layout)]),
             transient_valid_aspects: None,
             last_used_serial: AtomicU64::new(0),
