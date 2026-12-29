@@ -330,7 +330,14 @@ impl PixelBuffer {
             None => match format {
                 Format::Bgra | Format::Rgbx | Format::Bgrx => Transfer::Srgb,
                 Format::Rgba16Float => Transfer::Linear,
-                Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => Transfer::Bt709,
+                Format::Nv12Video
+                | Format::Nv12Full
+                | Format::P010Video
+                | Format::P010Full
+                | Format::AyuvVideo
+                | Format::AyuvFull
+                | Format::Y410Video
+                | Format::Y410Full => Transfer::Bt709,
             },
             // SAFETY: `kCVImageBufferTransferFunction_sRGB` is an immutable static `CFStringRef` constant.
             Some(v) if unsafe { cf_equal_ref(&v, kCVImageBufferTransferFunction_sRGB) } => Transfer::Srgb,
@@ -467,6 +474,9 @@ impl PixelBuffer {
             Format::Nv12Full => kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             Format::P010Video => kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
             Format::P010Full => kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+            Format::AyuvVideo | Format::AyuvFull | Format::Y410Video | Format::Y410Full => {
+                return Err("AYUV/Y410 formats are not supported for CoreVideo PixelBuffer import; use ByteFrame".into());
+            }
         };
         // SAFETY: `w`, `h`, and `attrs` are valid CoreVideo pixel-buffer attributes.
         let cv = unsafe { CVPixelBuffer::create(w, h, format, Some(&attrs)) }
@@ -690,6 +700,9 @@ impl Importer {
                     plane(0, size[0], size[1], MTLPixelFormat::R16Unorm, rune_gpu::TextureFormat::R16Unorm)?,
                     plane(1, size[0] / 2, size[1] / 2, MTLPixelFormat::RG16Unorm, rune_gpu::TextureFormat::Rg16Unorm)?,
                 ]
+            }
+            Format::AyuvVideo | Format::AyuvFull | Format::Y410Video | Format::Y410Full => {
+                return Err("AYUV/Y410 formats are not supported for CoreVideo PixelBuffer import; use ByteFrame".into());
             }
         };
         Ok(fence::ImportStep::Ready(textures))

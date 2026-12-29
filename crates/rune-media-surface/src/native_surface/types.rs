@@ -14,6 +14,7 @@ use super::windows;
 pub use rune_image::{ColorInfo, Matrix, Transfer};
 use std::sync::Arc;
 
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Bgra,
@@ -30,12 +31,30 @@ pub enum Format {
     P010Video,
     /// 10-bit 4:2:0 biplanar full range (CoreVideo `'xf20'`, P010 left-aligned in `u16` high 10 bits).
     P010Full,
+    /// 8-bit 4:4:4 packed YCbCr video range (`[V, U, Y, A]` bytes in memory / `0xAAYYUUVV` LE,
+    /// `DXGI_FORMAT_AYUV`, `DRM_FORMAT_XYUV8888`). Alpha is ignored and rendered opaque.
+    AyuvVideo,
+    /// 8-bit 4:4:4 packed YCbCr full range (`[V, U, Y, A]` bytes in memory / `0xAAYYUUVV` LE,
+    /// `DXGI_FORMAT_AYUV`, `DRM_FORMAT_XYUV8888`). Alpha is ignored and rendered opaque.
+    AyuvFull,
+    /// 10-bit 4:4:4 packed YCbCr video range (little-endian `u32`: bits `0..10` U/Cb, `10..20` Y,
+    /// `20..30` V/Cr, `30..32` A; `DXGI_FORMAT_Y410`, `DRM_FORMAT_XVYU2101010`). Alpha is ignored.
+    Y410Video,
+    /// 10-bit 4:4:4 packed YCbCr full range (little-endian `u32`: bits `0..10` U/Cb, `10..20` Y,
+    /// `20..30` V/Cr, `30..32` A; `DXGI_FORMAT_Y410`, `DRM_FORMAT_XVYU2101010`). Alpha is ignored.
+    Y410Full,
 }
 
 impl Format {
     pub(crate) const fn packed_bpp(self) -> Option<usize> {
         match self {
-            Self::Bgra | Self::Rgbx | Self::Bgrx => Some(4),
+            Self::Bgra
+            | Self::Rgbx
+            | Self::Bgrx
+            | Self::AyuvVideo
+            | Self::AyuvFull
+            | Self::Y410Video
+            | Self::Y410Full => Some(4),
             Self::Rgba16Float => Some(8),
             Self::Nv12Video | Self::Nv12Full | Self::P010Video | Self::P010Full => None,
         }
@@ -45,9 +64,31 @@ impl Format {
     /// `None` for single-plane packed formats.
     pub(crate) const fn biplanar_bpc(self) -> Option<usize> {
         match self {
-            Self::Bgra | Self::Rgbx | Self::Bgrx | Self::Rgba16Float => None,
+            Self::Bgra
+            | Self::Rgbx
+            | Self::Bgrx
+            | Self::Rgba16Float
+            | Self::AyuvVideo
+            | Self::AyuvFull
+            | Self::Y410Video
+            | Self::Y410Full => None,
             Self::Nv12Video | Self::Nv12Full => Some(1),
             Self::P010Video | Self::P010Full => Some(2),
+        }
+    }
+
+    /// Format selector encoded into `video.wgsl`'s `u.color.x` uniform.
+    pub(crate) const fn shader_code(self) -> u32 {
+        match self {
+            Self::Bgra | Self::Rgbx | Self::Bgrx | Self::Rgba16Float => 0,
+            Self::Nv12Video => 1,
+            Self::Nv12Full => 2,
+            Self::P010Video => 3,
+            Self::P010Full => 4,
+            Self::AyuvVideo => 5,
+            Self::AyuvFull => 6,
+            Self::Y410Video => 7,
+            Self::Y410Full => 8,
         }
     }
 
@@ -55,7 +96,13 @@ impl Format {
     /// single-plane packed formats, `width * bpc` for 4:2:0 biplanar luma), or `None` on overflow.
     pub(crate) const fn plane0_row_bytes(self, width: u32) -> Option<usize> {
         let elem = match self {
-            Self::Bgra | Self::Rgbx | Self::Bgrx => 4,
+            Self::Bgra
+            | Self::Rgbx
+            | Self::Bgrx
+            | Self::AyuvVideo
+            | Self::AyuvFull
+            | Self::Y410Video
+            | Self::Y410Full => 4,
             Self::Rgba16Float => 8,
             Self::Nv12Video | Self::Nv12Full => 1,
             Self::P010Video | Self::P010Full => 2,

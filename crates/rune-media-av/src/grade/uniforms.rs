@@ -149,6 +149,11 @@ pub(crate) fn ingest_uniforms(imported: &ImportedSurface, space: GradingSpace) -
         Format::Nv12Full => 2,
         Format::P010Video => 3,
         Format::P010Full => 4,
+        Format::AyuvVideo => 5,
+        Format::AyuvFull => 6,
+        Format::Y410Video => 7,
+        Format::Y410Full => 8,
+        _ => 0,
     };
     let color = imported.color();
     let matrix_flags: u32 = match color.matrix {

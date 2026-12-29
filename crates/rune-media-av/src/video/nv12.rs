@@ -573,6 +573,68 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
+        Format::AyuvVideo | Format::AyuvFull => {
+            let Some(src) = frame.planes[0].get(..bw.saturating_mul(bh).saturating_mul(4)) else {
+                return Err("decoded AYUV buffer is truncated".into());
+            };
+            let limited = frame.format == Format::AyuvVideo;
+            let (kr, kb) = matrix_kr_kb(frame.color.matrix);
+            let luts = Nv12Luts::new(kr, kb, limited);
+            let src_px = src.as_chunks::<4>().0;
+            let mut out = alloc_rgba_out(uw, uh)?;
+            if orient == Orient::UP {
+                let mut batch = PixelBatch::new();
+                for &[cr_u8, cb_u8, y_u8, _] in src_px {
+                    batch.push(&mut out, luts.encode_ycbcr(plan, y_u8, luts.decode_chroma(cb_u8, cr_u8)));
+                }
+                batch.flush(&mut out);
+            } else {
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [cr_u8, cb_u8, y_u8, _] = src_px[sy * bw + sx];
+                    luts.encode_ycbcr(plan, y_u8, luts.decode_chroma(cb_u8, cr_u8))
+                })?;
+            }
+            debug_assert_eq!(out.len(), uw * uh * 4);
+            Ok((uw_u32, uh_u32, out))
+        }
+        Format::Y410Video | Format::Y410Full => {
+            let Some(src) = frame.planes[0].get(..bw.saturating_mul(bh).saturating_mul(4)) else {
+                return Err("decoded Y410 buffer is truncated".into());
+            };
+            let limited = frame.format == Format::Y410Video;
+            let (kr, kb) = matrix_kr_kb(frame.color.matrix);
+            let kg = 1.0 - kr - kb;
+            let r_cr = 2.0 * (1.0 - kr);
+            let b_cb = 2.0 * (1.0 - kb);
+            let g_cr = -kr * r_cr / kg;
+            let g_cb = -kb * b_cb / kg;
+            let decode_px = |bytes: [u8; 4]| -> [u8; 4] {
+                let word = u32::from_le_bytes(bytes);
+                let cb_raw = (word & 0x3ff) as f32;
+                let y_raw = ((word >> 10) & 0x3ff) as f32;
+                let cr_raw = ((word >> 20) & 0x3ff) as f32;
+                let (yv, cb, cr) = if limited {
+                    ((y_raw - 64.0) / 876.0, (cb_raw - 512.0) / 896.0, (cr_raw - 512.0) / 896.0)
+                } else {
+                    (y_raw / 1023.0, (cb_raw - 512.0) / 1023.0, (cr_raw - 512.0) / 1023.0)
+                };
+                let [er, eg, eb] = plan.encode_rgb([yv + r_cr * cr, yv + g_cb * cb + g_cr * cr, yv + b_cb * cb]);
+                [er, eg, eb, 255]
+            };
+            let src_px = src.as_chunks::<4>().0;
+            let mut out = alloc_rgba_out(uw, uh)?;
+            if orient == Orient::UP {
+                let mut batch = PixelBatch::new();
+                for &px in src_px {
+                    batch.push(&mut out, decode_px(px));
+                }
+                batch.flush(&mut out);
+            } else {
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| decode_px(src_px[sy * bw + sx]))?;
+            }
+            debug_assert_eq!(out.len(), uw * uh * 4);
+            Ok((uw_u32, uh_u32, out))
+        }
         Format::Rgba16Float => {
             let Some(src) = frame.planes[0].get(..bw.saturating_mul(bh).saturating_mul(8)) else {
                 return Err("decoded Rgba16Float buffer is truncated".into());
@@ -602,6 +664,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
+        other => Err(format!("unsupported decoded frame format {other:?}")),
     }
 }
 
@@ -997,6 +1060,56 @@ mod tests {
                 let (g, w) = (got[c], want[c]);
                 assert!(g.abs_diff(w) <= 1, "ext {gamut:?} ch {c}: got {g} != {w}");
             }
+        }
+    }
+
+    #[test]
+    fn ayuv_and_y410_cpu_decode_preserves_444_chroma_and_ignores_alpha() {
+        let ref_srgb_u8 = |x: f32| {
+            let v = x.clamp(0.0, 1.0);
+            let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            (e.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb };
+        let ayuv_cols = [(128u8, 80u8, 200u8), (128u8, 200u8, 80u8), (180u8, 128u8, 128u8)];
+        let ayuv_plane: Vec<u8> = ayuv_cols.iter().flat_map(|&(y, u, v)| [v, u, y, 0]).collect();
+        for format in [Format::AyuvVideo, Format::AyuvFull] {
+            let frame = ByteFrame { width: 3, height: 1, format, color, planes: [ayuv_plane.clone(), Vec::new()] };
+            let (w, h, rgba) = byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+            assert_eq!((w, h), (3, 1));
+            for (i, &(y, u, v)) in ayuv_cols.iter().enumerate() {
+                let want = crate::native_surface::nv12_reference(y, u, v, format, color).map(ref_srgb_u8);
+                let got = &rgba[i * 4..i * 4 + 4];
+                assert_eq!(got[3], 255);
+                for c in 0..3 {
+                    assert!(got[c].abs_diff(want[c]) <= 1, "{format:?} px {i} ch {c}: {got:?} vs {want:?}");
+                }
+            }
+            let (rw, rh, rot) = byte_frame_to_rgba(&frame, Orient([-1, 0, 0, 1])).unwrap();
+            assert_eq!((rw, rh), (3, 1));
+            assert_eq!(&rot[0..4], &rgba[8..12]);
+        }
+
+        let y410_cols = [(512u16, 320u16, 800u16), (512u16, 800u16, 320u16), (720u16, 512u16, 512u16)];
+        let y410_plane: Vec<u8> = y410_cols
+            .iter()
+            .flat_map(|&(y, u, v)| (u32::from(u) | (u32::from(y) << 10) | (u32::from(v) << 20)).to_le_bytes())
+            .collect();
+        for (format, ref_fmt) in [(Format::Y410Video, Format::P010Video), (Format::Y410Full, Format::P010Full)] {
+            let frame = ByteFrame { width: 3, height: 1, format, color, planes: [y410_plane.clone(), Vec::new()] };
+            let (w, h, rgba) = byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+            assert_eq!((w, h), (3, 1));
+            for (i, &(y, u, v)) in y410_cols.iter().enumerate() {
+                let want = crate::native_surface::p010_reference(y << 6, u << 6, v << 6, ref_fmt, color).map(ref_srgb_u8);
+                let got = &rgba[i * 4..i * 4 + 4];
+                assert_eq!(got[3], 255);
+                for c in 0..3 {
+                    assert!(got[c].abs_diff(want[c]) <= 1, "{format:?} px {i} ch {c}: {got:?} vs {want:?}");
+                }
+            }
+            let (rw, rh, rot) = byte_frame_to_rgba(&frame, Orient([-1, 0, 0, 1])).unwrap();
+            assert_eq!((rw, rh), (3, 1));
+            assert_eq!(&rot[0..4], &rgba[8..12]);
         }
     }
 }

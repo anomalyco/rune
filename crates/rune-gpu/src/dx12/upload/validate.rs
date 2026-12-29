@@ -13,6 +13,11 @@ use crate::win_com::d3d12::{
 };
 
 #[inline]
+const fn is_packed_yuv(format: TextureFormat) -> bool {
+    matches!(format, TextureFormat::AYUV | TextureFormat::Y410)
+}
+
+#[inline]
 fn supports_storage_view(format: TextureFormat, sample_count: u32) -> bool {
     sample_count == 1
         && !format.is_srgb()
@@ -20,6 +25,7 @@ fn supports_storage_view(format: TextureFormat, sample_count: u32) -> bool {
         && !format.has_stencil_aspect()
         && !format.is_compressed()
         && !format.is_multi_planar_format()
+        && !is_packed_yuv(format)
 }
 
 #[inline]
@@ -142,6 +148,26 @@ pub(super) fn validate_texture_desc(
         if desc.format.is_compressed() || desc.format.is_multi_planar_format() {
             return Err(Dx12Error::InvalidArgument(format!(
                 "multisampled texture does not support format {:?}",
+                desc.format
+            )));
+        }
+    }
+    if is_packed_yuv(desc.format) {
+        if desc.dimension != TextureDimension::D2 {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "packed YCbCr texture format {:?} requires D2 dimension",
+                desc.format
+            )));
+        }
+        if desc.mip_level_count != 1 || desc.sample_count != 1 {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "packed YCbCr texture format {:?} requires mip_level_count == 1 and sample_count == 1",
+                desc.format
+            )));
+        }
+        if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "packed YCbCr texture format {:?} does not support RENDER_ATTACHMENT",
                 desc.format
             )));
         }

@@ -1,4 +1,4 @@
-//! `TextureFormat` (all 73 variants), `AstcBlock`, `AstcChannel`, and core format queries
+//! `TextureFormat` (all 75 variants), `AstcBlock`, `AstcChannel`, and core format queries
 //! matching `wgpu-types` 30.0.1.
 
 use super::{Extent3d, Features, TextureAspect, TextureChannel};
@@ -92,6 +92,10 @@ pub enum TextureFormat {
     Depth32FloatStencil8,
     NV12,
     P010,
+    /// 8-bit packed 4:4:4 YCbCr (`DXGI_FORMAT_AYUV`, sampled as `R8G8B8A8_UNORM`: R=V, G=U, B=Y, A=A).
+    AYUV,
+    /// 10-bit packed 4:4:4 YCbCr (`DXGI_FORMAT_Y410`, sampled as `R10G10B10A2_UNORM`: R=U, G=Y, B=V, A=A).
+    Y410,
     // BCn
     Bc1RgbaUnorm,
     Bc1RgbaUnormSrgb,
@@ -276,7 +280,9 @@ impl TextureFormat {
             Self::Stencil8 => TextureChannel::STENCIL,
             Self::Depth16Unorm | Self::Depth24Plus | Self::Depth32Float => TextureChannel::DEPTH,
             Self::Depth24PlusStencil8 | Self::Depth32FloatStencil8 => TextureChannel::DEPTH_STENCIL,
-            Self::NV12 | Self::P010 => TextureChannel::LUMINANCE_CHROMINANCE,
+            Self::NV12 | Self::P010 | Self::AYUV | Self::Y410 => {
+                TextureChannel::LUMINANCE_CHROMINANCE
+            }
         }
     }
 
@@ -405,7 +411,9 @@ impl TextureFormat {
             | Self::Rgb10a2Uint
             | Self::Rgb10a2Unorm
             | Self::Rg11b10Ufloat
-            | Self::Depth32Float => Some(4),
+            | Self::Depth32Float
+            | Self::AYUV
+            | Self::Y410 => Some(4),
             Self::Rgba16Unorm
             | Self::Rgba16Snorm
             | Self::Rgba16Uint

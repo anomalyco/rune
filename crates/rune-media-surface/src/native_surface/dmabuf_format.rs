@@ -38,6 +38,10 @@ pub const DRM_FORMAT_XBGR16161616F: u32 = u32::from_le_bytes(*b"XB4H");
 pub const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 /// `DRM_FORMAT_P010` (`P010`): 10-bit 4:2:0 biplanar left-aligned in `u16` (`VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`).
 pub const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+/// `DRM_FORMAT_XYUV8888` (`XYUV`): 8-bit 4:4:4 packed `[V, U, Y, x]` bytes in memory (`VK_FORMAT_R8G8B8A8_UNORM`, alpha ignored).
+pub const DRM_FORMAT_XYUV8888: u32 = u32::from_le_bytes(*b"XYUV");
+/// `DRM_FORMAT_XVYU2101010` (`XV30`): 10-bit 4:4:4 packed little-endian `x2:V10:Y10:U10` (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`, alpha ignored).
+pub const DRM_FORMAT_XVYU2101010: u32 = u32::from_le_bytes(*b"XV30");
 
 /// `DRM_FORMAT_MOD_LINEAR` (`0`): explicit linear pitch layout.
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -126,6 +130,8 @@ pub(crate) enum PixelKind {
     Rgba16Float,
     Nv12,
     P010,
+    Ayuv,
+    Y410,
 }
 
 /// Static specification describing one supported DRM fourcc.
@@ -172,7 +178,10 @@ impl DmabufFormatSpec {
     /// this format on a `rune_gpu::Device`.
     pub(crate) const fn required_features(&self) -> rune_gpu::Features {
         match self.kind {
-            PixelKind::Rgb8Or10 { .. } | PixelKind::Rgba16Float => rune_gpu::Features::empty(),
+            PixelKind::Rgb8Or10 { .. }
+            | PixelKind::Rgba16Float
+            | PixelKind::Ayuv
+            | PixelKind::Y410 => rune_gpu::Features::empty(),
             PixelKind::Nv12 => rune_gpu::Features::TEXTURE_FORMAT_NV12,
             PixelKind::P010 => rune_gpu::Features::TEXTURE_FORMAT_P010.union(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
         }
@@ -185,6 +194,8 @@ impl DmabufFormatSpec {
             PixelKind::Rgba16Float => Format::Rgba16Float,
             PixelKind::Nv12 => if full_range { Format::Nv12Full } else { Format::Nv12Video },
             PixelKind::P010 => if full_range { Format::P010Full } else { Format::P010Video },
+            PixelKind::Ayuv => if full_range { Format::AyuvFull } else { Format::AyuvVideo },
+            PixelKind::Y410 => if full_range { Format::Y410Full } else { Format::Y410Video },
         }
     }
 
@@ -195,6 +206,7 @@ impl DmabufFormatSpec {
         let h = u64::from(size[1]);
         match (self.kind, plane_index) {
             (PixelKind::Rgb8Or10 { bpp }, 0) => Some((w.checked_mul(bpp)?, h)),
+            (PixelKind::Ayuv | PixelKind::Y410, 0) => Some((w.checked_mul(4)?, h)),
             (PixelKind::Rgba16Float, 0) => Some((w.checked_mul(8)?, h)),
             (PixelKind::Nv12, 0) => Some((w, h)),
             (PixelKind::Nv12, 1) => Some((w, h / 2)),
@@ -359,6 +371,30 @@ pub(crate) const SUPPORTED_FORMATS: &[DmabufFormatSpec] = &[
         swap_rb: false,
         default_transfer: Transfer::Bt709,
         kind: PixelKind::P010,
+    },
+    DmabufFormatSpec {
+        fourcc: DRM_FORMAT_XYUV8888,
+        name: "XYUV8888",
+        vk_format: VkFormatTag::R8G8B8A8Unorm,
+        hal_format: rune_gpu::TextureFormat::Rgba8Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgba8Unorm; 2],
+        logical_planes: 1,
+        opaque_alpha: false,
+        swap_rb: false,
+        default_transfer: Transfer::Bt709,
+        kind: PixelKind::Ayuv,
+    },
+    DmabufFormatSpec {
+        fourcc: DRM_FORMAT_XVYU2101010,
+        name: "XVYU2101010",
+        vk_format: VkFormatTag::A2B10G10R10UnormPack32,
+        hal_format: rune_gpu::TextureFormat::Rgb10a2Unorm,
+        copy_formats: [rune_gpu::TextureFormat::Rgb10a2Unorm; 2],
+        logical_planes: 1,
+        opaque_alpha: false,
+        swap_rb: false,
+        default_transfer: Transfer::Bt709,
+        kind: PixelKind::Y410,
     },
 ];
 

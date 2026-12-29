@@ -143,7 +143,7 @@ pub(crate) fn try_pixel_format(format: crate::types::TextureFormat) -> Option<MT
             },
         },
         // Unmapped optional/feature-gated formats.
-        F::R16Snorm | F::Rg16Snorm | F::Rgba16Snorm | F::R64Uint | F::NV12 | F::P010 => return None,
+        F::R16Snorm | F::Rg16Snorm | F::Rgba16Snorm | F::R64Uint | F::NV12 | F::P010 | F::AYUV | F::Y410 => return None,
     };
     Some(mapped)
 }

@@ -479,6 +479,22 @@ impl Importer {
                     .into(),
             );
         }
+        if matches!(fmt, Format::AyuvVideo | Format::AyuvFull)
+            && !self.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_AYUV)
+        {
+            return Err(
+                "8-bit AYUV import requires rune_gpu::Features::TEXTURE_FORMAT_AYUV on this DX12 device"
+                    .into(),
+            );
+        }
+        if matches!(fmt, Format::Y410Video | Format::Y410Full)
+            && !self.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_Y410)
+        {
+            return Err(
+                "10-bit Y410 import requires rune_gpu::Features::TEXTURE_FORMAT_Y410 on this DX12 device"
+                    .into(),
+            );
+        }
         let (source_textures, array_size) = self.texture(surface, import_gen, frame)?;
         let (owned, lease) = copy::acquire_copy_slot(
             &self.device,
@@ -597,3 +613,5 @@ impl Importer {
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod yuv_tests;

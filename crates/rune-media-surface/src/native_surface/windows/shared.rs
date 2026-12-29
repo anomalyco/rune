@@ -159,14 +159,15 @@ impl SharedTexture {
     }
 
     /// Sets the texture's [`Format`] (`Bgra`, `Rgba16Float`, `Nv12Video`, `Nv12Full`, `P010Video`,
-    /// or `P010Full`). Must match the resource's underlying `DXGI_FORMAT` when imported.
+    /// `P010Full`, `AyuvVideo`, `AyuvFull`, `Y410Video`, or `Y410Full`). Must match the resource's
+    /// underlying `DXGI_FORMAT` when imported.
     pub fn with_format(mut self, format: Format) -> Self {
         self.format = format;
         self
     }
 
     /// Selects full-range (`true`) vs limited/video-range (`false`, default) quantization for
-    /// biplanar YCbCr formats (`NV12`, `P010`). Ignored for RGB formats.
+    /// YCbCr formats (`NV12`, `P010`, `AYUV`, `Y410`). Ignored for RGB formats.
     pub fn with_full_range(mut self, full_range: bool) -> Self {
         self.format = format::with_full_range(self.format, full_range);
         self

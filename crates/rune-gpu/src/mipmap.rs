@@ -214,7 +214,7 @@ macro_rules! classify_texture_format_impl {
         | Tf::Astc { .. } => C::SampleCopyFilter,
         Tf::R16Unorm | Tf::Rg16Unorm | Tf::Rgba16Unorm => C::Norm16Unorm,
         Tf::R16Snorm | Tf::Rg16Snorm | Tf::Rgba16Snorm => C::Norm16Snorm,
-        Tf::R64Uint | Tf::NV12 | Tf::P010 => C::UnmappedOther,
+        Tf::R64Uint | Tf::NV12 | Tf::P010 | Tf::AYUV | Tf::Y410 => C::UnmappedOther,
     }
     }};
 }

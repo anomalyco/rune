@@ -681,3 +681,148 @@ fn premultiplied_alpha_pixel_buffer_blends_without_dark_fringe() {
     let z = pixel(&render_into(&gpu, &mut srgb_renderer, &solo, (8, 8), rune_gpu::TextureFormat::Rgba8Unorm), 8, 4, 4);
     assert_eq!(z, [0, 0, 0, 0]);
 }
+
+on_each_backend!(
+    packed_444_ayuv_and_y410_preserve_single_pixel_chroma_wgpu,
+    packed_444_ayuv_and_y410_preserve_single_pixel_chroma_metal,
+    packed_444_ayuv_and_y410_preserve_single_pixel_chroma
+);
+
+fn packed_444_ayuv_and_y410_preserve_single_pixel_chroma(gpu: Gpu) {
+    let (w, h) = (6u32, 5u32);
+    let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+    let surface = NativeSurface::new();
+    let mut id = 1u64;
+
+    // 8-bit AYUV ([V, U, Y, A] in memory): alternating 1-px equal-luma columns, alpha 0/127 ignored.
+    let ayuv_cols = [(128u8, 80u8, 200u8, 0u8), (128u8, 200u8, 80u8, 127u8)];
+    let mut ayuv_bytes = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let (y, u, v, a) = ayuv_cols[(x % 2) as usize];
+            ayuv_bytes.extend_from_slice(&[v, u, y, a]);
+        }
+    }
+    for format in [Format::AyuvVideo, Format::AyuvFull] {
+        surface
+            .push_bytes(
+                ByteFrame { width: w, height: h, format, color, planes: [ayuv_bytes.clone(), Vec::new()] },
+                id,
+            )
+            .unwrap();
+        id += 1;
+        let out = render_into(
+            &gpu,
+            &mut renderer,
+            &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
+            (w, h),
+            rune_gpu::TextureFormat::Rgba8Unorm,
+        );
+        for row in [0u32, 2, h - 1] {
+            for x in 0..w {
+                let (y, u, v, _) = ayuv_cols[(x % 2) as usize];
+                let want = nv12_reference(y, u, v, format, color).map(srgb_u8);
+                let got = pixel(&out, w, x, row);
+                assert_eq!(got[3], 255, "{format:?} ({x},{row}) must be opaque");
+                for c in 0..3 {
+                    assert!(
+                        got[c].abs_diff(want[c]) <= 2,
+                        "{format:?} ({x},{row}) ch {c}: got {got:?}, want {want:?}"
+                    );
+                }
+            }
+        }
+        assert!(pixel(&out, w, 0, 2)[0] > pixel(&out, w, 1, 2)[0] + 60);
+        assert!(pixel(&out, w, 1, 2)[2] > pixel(&out, w, 0, 2)[2] + 60);
+    }
+
+    // 10-bit Y410 (LE u32: U10 | Y10<<10 | V10<<20 | A2<<30): odd 6x5, alpha 0/1 ignored.
+    let y410_cols = [(512u16, 320u16, 800u16, 0u32), (512u16, 800u16, 320u16, 1u32)];
+    let mut y410_bytes = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let (y, u, v, a) = y410_cols[(x % 2) as usize];
+            let word = u32::from(u) | (u32::from(y) << 10) | (u32::from(v) << 20) | (a << 30);
+            y410_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    for (format, ref_fmt) in [(Format::Y410Video, Format::P010Video), (Format::Y410Full, Format::P010Full)] {
+        surface
+            .push_bytes(
+                ByteFrame { width: w, height: h, format, color, planes: [y410_bytes.clone(), Vec::new()] },
+                id,
+            )
+            .unwrap();
+        id += 1;
+        let out = render_into(
+            &gpu,
+            &mut renderer,
+            &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
+            (w, h),
+            rune_gpu::TextureFormat::Rgba8Unorm,
+        );
+        for row in [0u32, 2, h - 1] {
+            for x in 0..w {
+                let (y, u, v, _) = y410_cols[(x % 2) as usize];
+                let want = p010_reference(y << 6, u << 6, v << 6, ref_fmt, color).map(srgb_u8);
+                let got = pixel(&out, w, x, row);
+                assert_eq!(got[3], 255, "{format:?} ({x},{row}) must be opaque");
+                for c in 0..3 {
+                    assert!(
+                        got[c].abs_diff(want[c]) <= 2,
+                        "{format:?} ({x},{row}) ch {c}: got {got:?}, want {want:?}"
+                    );
+                }
+            }
+        }
+        assert!(pixel(&out, w, 0, 2)[0] > pixel(&out, w, 1, 2)[0] + 60);
+        assert!(pixel(&out, w, 1, 2)[2] > pixel(&out, w, 0, 2)[2] + 60);
+    }
+
+    // Check 10-bit Y410 precision (black/white nominal endpoints) in an f16 linear target.
+    let mut f16_renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let lin_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Linear, gamut: ColorGamut::Srgb };
+    let pack = |y: u32, u: u32, v: u32| (u | (y << 10) | (v << 20)).to_le_bytes();
+    let mut endpoints = Vec::new();
+    endpoints.extend_from_slice(&pack(64, 512, 512));
+    endpoints.extend_from_slice(&pack(940, 512, 512));
+    surface
+        .push_bytes(
+            ByteFrame { width: 2, height: 1, format: Format::Y410Video, color: lin_color, planes: [endpoints, Vec::new()] },
+            id,
+        )
+        .unwrap();
+    let f16_out = render_into(
+        &gpu,
+        &mut f16_renderer,
+        &[draw(&surface, [0.0, 0.0, 2.0, 1.0])],
+        (2, 1),
+        rune_gpu::TextureFormat::Rgba16Float,
+    );
+    let black = pixel_f16(&f16_out, 2, 0, 0);
+    let white = pixel_f16(&f16_out, 2, 1, 0);
+    for c in 0..3 {
+        assert!(black[c].abs() < 0.002, "Y410Video black ch {c}: {black:?}");
+        assert!((white[c] - 1.0).abs() < 0.002, "Y410Video white ch {c}: {white:?}");
+    }
+    assert_eq!(black[3], 1.0);
+    assert_eq!(white[3], 1.0);
+}
+
+#[test]
+fn packed_444_formats_reject_external_texture_descriptor_cleanly() {
+    for format in [Format::AyuvVideo, Format::AyuvFull, Format::Y410Video, Format::Y410Full] {
+        let err = external_texture_descriptor(
+            [6, 5],
+            format,
+            ColorInfo::default(),
+            Orient::UP,
+            false,
+            ExternalTextureOptions::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("ImportedSurface"), "{format:?}: {err}");
+    }
+}

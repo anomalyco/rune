@@ -257,6 +257,8 @@ pub fn map_texture_format(format: types::TextureFormat) -> DXGI_FORMAT {
         Tf::Depth32FloatStencil8 => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
         Tf::NV12 => DXGI_FORMAT_NV12,
         Tf::P010 => DXGI_FORMAT_P010,
+        Tf::AYUV => DXGI_FORMAT_AYUV,
+        Tf::Y410 => DXGI_FORMAT_Y410,
         Tf::Bc1RgbaUnorm => DXGI_FORMAT_BC1_UNORM,
         Tf::Bc1RgbaUnormSrgb => DXGI_FORMAT_BC1_UNORM_SRGB,
         Tf::Bc2RgbaUnorm => DXGI_FORMAT_BC2_UNORM,
@@ -326,6 +328,8 @@ pub fn map_texture_format_srv(
         (Tf::NV12, Ta::Plane1) => DXGI_FORMAT_R8G8_UNORM,
         (Tf::P010, Ta::Plane0) => DXGI_FORMAT_R16_UNORM,
         (Tf::P010, Ta::Plane1) => DXGI_FORMAT_R16G16_UNORM,
+        (Tf::AYUV, _) => DXGI_FORMAT_R8G8B8A8_UNORM,
+        (Tf::Y410, _) => DXGI_FORMAT_R10G10B10A2_UNORM,
         _ => map_texture_format(format),
     }
 }
