@@ -180,7 +180,7 @@ impl Renderer<'_> {
                 if let Some(ls) = tpl.pad_ls {
                     ss_buf.push(rune::SpanStyle::new(total - PAD_LEN, total).letter_spacing(ls));
                 }
-                batch.content_widths(&inl.text, &spans, &ss_buf, font, opts)
+                batch.content_widths(&inl.text, &spans, ss_buf, font, opts)
             });
         Some((max + 0.01, min + 0.01))
     }

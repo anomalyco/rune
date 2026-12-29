@@ -338,7 +338,7 @@ fn fold_scratch_reuses_buffers_and_isolates_calls() {
     let map_cap = scratch.map.capacity();
     let map_ptr = scratch.map.as_ptr();
     assert!(hay_cap >= long.len());
-    assert!(map_cap >= long.len() + 1);
+    assert!(map_cap > long.len());
 
     let short_miss = "only \u{202f}plain\u{202f} text";
     assert!(searcher.find(short_miss, &mut scratch).is_empty());

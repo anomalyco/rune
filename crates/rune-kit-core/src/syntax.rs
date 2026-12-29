@@ -380,6 +380,7 @@ const SHARED_SPAN_CACHE_BYTES: usize = 1 << 20;
 /// emitted token configures a font weight in `theme`, or full 92-byte [`rune::Span`]s otherwise.
 #[derive(Clone)]
 pub(crate) enum ThemedSpans {
+    #[cfg_attr(not(test), allow(dead_code))]
     Full(Rc<[rune::Span]>),
     Color(Rc<[rune::ColorSpan]>),
 }

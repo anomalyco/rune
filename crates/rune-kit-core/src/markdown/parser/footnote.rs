@@ -1,6 +1,6 @@
 //! Footnote numbering and end-of-document definition ordering for [`super::super::Dialect::footnotes`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
@@ -180,9 +180,9 @@ pub(super) fn plan_events<'a>(src: &str, raw: Vec<(Event<'a>, Range<usize>, bool
     let note_ref = |label: &str, numbers: &mut FxMap<String, usize>, order: &mut Vec<usize>| {
         let Some(key) = rune_markdown::normalize_label(label) else { return };
         let Some(&slot) = by_key.get(&key) else { return };
-        if !numbers.contains_key(&key) {
+        if let Entry::Vacant(e) = numbers.entry(key) {
             let num = order.len() + 1;
-            numbers.insert(key, num);
+            e.insert(num);
             order.push(slot);
         }
     };

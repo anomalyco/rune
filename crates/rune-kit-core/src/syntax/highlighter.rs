@@ -193,6 +193,7 @@ impl Highlighter {
     /// Cached certified [`rune::SharedSpans`] for `code`'s first 128 KiB in a single
     /// `SHARED_SPAN_CACHE` lookup, storing compact `ColorShared` when unweighted and
     /// `SharedCertified` otherwise so cache hits skip re-verification.
+    #[cfg(feature = "markdown")]
     pub(crate) fn shared_certified_spans(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize) -> rune::SharedSpans {
         self.shared_certified_spans_weighted(lang, code, theme, offset).0
     }

@@ -713,7 +713,7 @@ fn alert_title_replaces_title_keeps_role_label_and_preserves_text() {
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
         rt.frame(1.0 / 60.0);
-        (clip.text().as_deref().map(String::clone), rt.elements())
+        (clip.text().as_deref().cloned(), rt.elements())
     }
 
     let (plain_copy, plain_els) = copy_all(0);

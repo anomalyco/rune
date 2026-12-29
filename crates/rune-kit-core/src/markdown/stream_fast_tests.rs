@@ -105,7 +105,7 @@ fn may_need_stream_patch_scopes_to_trailing_block_and_preserves_non_para_tails()
 
 #[test]
 fn swar_helpers_match_scalar_across_offsets_and_adjacent_high_bytes() {
-    let markers = [b'`', b'!', b'[', b'*', b'_', b'~'];
+    let markers = *b"`![*_~";
     let neighbors = [0x00u8, 0x01, b'a', 0x7e, 0x7f, 0x80, 0xc2, 0xff];
 
     for len in 0..=24usize {
@@ -640,7 +640,7 @@ fn scan_primitives_match_scalar_across_alignments_and_adjacent_bytes() {
             }
         }
         // Adjacent 0x00/0x01, `\`-adjacent, and cross-word `ht`/`ww` pairs across every alignment.
-        for pair in [[0x00u8, 0x01], [0x01, 0x00], [b'\\', b'`'], [b'\\', b'|'], [b'\\', b'\n'], [b'\\', b'!'], [b'h', b't'], [b'w', b'w'], [b'!', b'[']] {
+        for pair in [[0x00u8, 0x01], [0x01, 0x00], *b"\\`", *b"\\|", *b"\\\n", *b"\\!", *b"ht", *b"ww", *b"!["] {
             if len < 2 {
                 continue;
             }
@@ -663,7 +663,7 @@ fn scan_primitives_match_scalar_across_alignments_and_adjacent_bytes() {
                 assert_eq!(scan::find_whitespace(&s, from), s[from..].find(char::is_whitespace).map(|o| from + o), "pad={pad} sep={sep:?} from={from}");
             }
         }
-        for b in [b' ', b'\t', b'\r', b'\n', b'>', b'|', b':', b'-', b'`'] {
+        for b in *b" \t\r\n>|:-`" {
             let mut buf = vec![b; pad];
             assert_eq!(scan::run_len(&buf, 0), pad);
             if pad > 0 {

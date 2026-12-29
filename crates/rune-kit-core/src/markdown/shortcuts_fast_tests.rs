@@ -78,7 +78,7 @@ fn swar_scan_and_find_sep_match_scalar_across_all_alignments() {
 
 #[test]
 fn leading_byte_filter_and_printable_ascii_table_are_exact() {
-    let allowed = [b'A', b'B', b'C', b'E', b'H', b'M', b'O', b'P', b'S', b'W'];
+    let allowed = *b"ABCEHMOPSW";
     for b in 0u8..=u8::MAX {
         let want = allowed.contains(&b) || b >= 0x80;
         assert_eq!(may_lead_shortcut(b), want, "byte {b:#04x}");

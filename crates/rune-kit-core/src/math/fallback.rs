@@ -192,6 +192,7 @@ mod native {
     }
 
     /// Bounded per-`FontStore` cache of resolved CJK fallback faces and negative lookups.
+    #[cfg_attr(not(test), derive(Default))]
     pub(in super::super) struct FallbackCache {
         faces: VecDeque<FallbackFace>,
         misses: VecDeque<char>,
@@ -199,12 +200,12 @@ mod native {
         allow_system: bool,
     }
 
+    #[cfg(test)]
     impl Default for FallbackCache {
         fn default() -> Self {
             Self {
                 faces: VecDeque::new(),
                 misses: VecDeque::new(),
-                #[cfg(test)]
                 allow_system: true,
             }
         }

@@ -269,10 +269,10 @@ impl Math {
                 } else if shown.as_bytes().contains(&0) {
                     // `rune-markdown` replaces `\0` with `U+FFFD` (CommonMark §2.3); match after
                     // the same replacement so masked delimiter bytes never leak via `t`.
-                    if shown.replace('\0', "\u{FFFD}") == &**t {
+                    if shown.replace('\0', "\u{FFFD}") == **t {
                         r.start
                     } else if let Some(rest) = shown.strip_prefix('\\')
-                        && rest.replace('\0', "\u{FFFD}") == &**t
+                        && rest.replace('\0', "\u{FFFD}") == **t
                     {
                         r.start + 1
                     } else {

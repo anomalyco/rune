@@ -519,7 +519,7 @@ impl SideLinesCsr {
                 continue;
             }
             for r in pair {
-                if r.is_empty() {
+                if Range::is_empty(r) {
                     *r = 0..0;
                     continue;
                 }
