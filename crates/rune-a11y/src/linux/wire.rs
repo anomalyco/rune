@@ -435,20 +435,21 @@ impl DbusEncode for AtspiRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum State {
-    Active = 1, Busy = 3, Checked = 4, Defunct = 6, Editable = 7, Enabled = 8, Focusable = 11,
-    Focused = 12, Horizontal = 14, Modal = 16, MultiLine = 17, Multiselectable = 18, Pressed = 20,
-    Selectable = 22, Selected = 23, Sensitive = 24, Showing = 25, SingleLine = 26, Vertical = 29,
-    Visible = 30, Indeterminate = 32, Required = 33, SelectableText = 38, Checkable = 41,
-    ReadOnly = 43,
+    Active = 1, Busy = 3, Checked = 4, Defunct = 6, Editable = 7, Enabled = 8, Expandable = 9,
+    Expanded = 10, Focusable = 11, Focused = 12, Horizontal = 14, Modal = 16, MultiLine = 17,
+    Multiselectable = 18, Pressed = 20, Selectable = 22, Selected = 23, Sensitive = 24,
+    Showing = 25, SingleLine = 26, Vertical = 29, Visible = 30, Indeterminate = 32, Required = 33,
+    SelectableText = 38, Checkable = 41, ReadOnly = 43,
 }
 
 impl State {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 27] = [
         Self::Active, Self::Busy, Self::Checked, Self::Defunct, Self::Editable, Self::Enabled,
-        Self::Focusable, Self::Focused, Self::Horizontal, Self::Modal, Self::MultiLine,
-        Self::Multiselectable, Self::Pressed, Self::Selectable, Self::Selected, Self::Sensitive,
-        Self::Showing, Self::SingleLine, Self::Vertical, Self::Visible, Self::Indeterminate,
-        Self::Required, Self::SelectableText, Self::Checkable, Self::ReadOnly,
+        Self::Expandable, Self::Expanded, Self::Focusable, Self::Focused, Self::Horizontal,
+        Self::Modal, Self::MultiLine, Self::Multiselectable, Self::Pressed, Self::Selectable,
+        Self::Selected, Self::Sensitive, Self::Showing, Self::SingleLine, Self::Vertical,
+        Self::Visible, Self::Indeterminate, Self::Required, Self::SelectableText, Self::Checkable,
+        Self::ReadOnly,
     ];
 
     #[inline] pub(crate) const fn bit(self) -> u64 { 1u64 << (self as u8) }
@@ -461,6 +462,8 @@ impl State {
             Self::Defunct => "defunct",
             Self::Editable => "editable",
             Self::Enabled => "enabled",
+            Self::Expandable => "expandable",
+            Self::Expanded => "expanded",
             Self::Focusable => "focusable",
             Self::Focused => "focused",
             Self::Horizontal => "horizontal",
