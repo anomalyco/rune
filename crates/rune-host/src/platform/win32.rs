@@ -16,6 +16,7 @@ use winit::platform::windows::WindowExtWindows;
 #[doc(hidden)] pub mod dpi_drag;
 #[doc(hidden)] pub mod drop_target;
 #[doc(hidden)] pub mod frame;
+#[doc(hidden)] pub mod handover;
 mod hide_now;
 #[doc(hidden)] pub mod input_pane;
 #[cfg(feature = "desktop-shell")]

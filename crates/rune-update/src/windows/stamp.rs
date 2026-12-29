@@ -308,3 +308,33 @@ pub(crate) fn identify_for_swap_with(
         None => bundle::identify_with(dir, exe_name, companion_dll, digest).map(SwapId::Full),
     }
 }
+
+/// Skips redundant full `WinVerifyTrust` hashing when `verified_stamp` matches `dir` (including
+/// `FileIdInfo`, byte length, `LastWriteTime`, `ChangeTime`, and companion-DLL presence) and
+/// `verify_embedded` (~300 µs PKCS#7 chain check) succeeds on each binary. Fails closed to
+/// `verify_full` on any mismatch, missing stamp/ID, or embedded-signer error.
+#[cfg(any(feature = "authenticode", test))]
+pub(crate) fn verify_staged_authenticode(
+    dir: &Path,
+    exe_name: &str,
+    dll_name: Option<&str>,
+    verified_stamp: Option<&BundleStamp>,
+    mut verify_embedded: impl FnMut(&Path) -> bool,
+    mut verify_full: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let exe = dir.join(exe_name);
+    let dll = dll_name.map(|name| dir.join(name));
+    if let Some(expected) = verified_stamp
+        && expected.dll.is_some() == dll_name.is_some()
+        && stamp_bundle(dir, exe_name, dll_name).as_ref() == Some(expected)
+        && verify_embedded(&exe)
+        && dll.as_deref().is_none_or(&mut verify_embedded)
+    {
+        return Ok(());
+    }
+    verify_full(&exe)?;
+    if let Some(ref dll_path) = dll {
+        verify_full(dll_path)?;
+    }
+    Ok(())
+}

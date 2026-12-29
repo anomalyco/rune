@@ -550,7 +550,7 @@ impl Host {
         built: bool,
     ) -> Result<(), String> {
         // Maximizing (or full screen) shows a window: cloaked, so it shows only with its frame.
-        if visible && open_as != crate::windows::OpenAs::Normal {
+        if visible && open_as != crate::windows::OpenAs::Normal && !crate::platform::win32::handover::is_incoming_window(&window) {
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() {
                 cloak.hold_fullscreen(&window, until, focus);

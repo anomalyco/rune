@@ -136,6 +136,10 @@ enum Written {
     if matches!(source, ReadySource::Presented) {
         crate::platform::macos::handover::on_first_frame_presented();
     }
+    #[cfg(target_os = "windows")]
+    if matches!(source, ReadySource::Presented) {
+        crate::platform::win32::handover::on_first_frame_presented();
+    }
     let Some(dir) = dir.filter(|dir| !dir.is_empty()) else {
         *written = Written::NoFile;
         return;

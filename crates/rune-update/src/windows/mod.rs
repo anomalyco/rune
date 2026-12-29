@@ -10,6 +10,7 @@
 pub mod bundle;
 pub mod detect;
 pub mod handoff_spawn;
+mod handover;
 pub mod plain;
 mod platform;
 pub(crate) mod progress;
@@ -22,6 +23,7 @@ pub mod supervisor;
 pub mod sweep;
 mod timing;
 pub mod txf;
+pub mod versioned;
 pub mod warm;
 
 use std::ffi::OsString;
@@ -47,6 +49,7 @@ pub use bundle::{
 };
 pub use detect::{is_externally_managed, verify_publisher_policy_supported};
 pub use handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
+pub use handover::PendingVersion;
 pub use supervisor::{run_if_asked, run_if_asked_with, run_if_asked_with_digest};
 #[cfg(feature = "win-install")]
 pub use supervisor::{run_if_asked_with_ui, run_if_asked_with_ui_and_digest};
@@ -95,6 +98,7 @@ pub struct WindowsPlatform {
     pub(super) store: Arc<dyn UpdateStore>,
     hooks: Arc<dyn UpdateHooks>,
     pub(super) root: PathBuf,
+    pub(super) versioned: Option<versioned::VersionedLayout>,
     pub(super) exe_name: String,
     pub(super) updates_dir: PathBuf,
     owned: bool,
@@ -158,6 +162,18 @@ impl WindowsPlatform {
         &self.root
     }
 
+    /// Returns the detected opt-in per-version layout, or `None` for a flat install.
+    pub fn versioned_layout(&self) -> Option<&versioned::VersionedLayout> {
+        self.versioned.as_ref()
+    }
+
+    fn delta_root(&self) -> &Path {
+        self.versioned.as_ref().map_or(&self.root, versioned::VersionedLayout::running_version_dir)
+    }
+    fn active_bundle_dir(&self) -> PathBuf {
+        self.versioned.as_ref().and_then(versioned::VersionedLayout::current_dir).unwrap_or_else(|| self.delta_root().to_path_buf())
+    }
+
     pub fn updates_dir(&self) -> &Path {
         &self.updates_dir
     }
@@ -181,6 +197,9 @@ impl WindowsPlatform {
         relaunch: bool,
         click_epoch_us: Option<u64>,
     ) -> Result<Option<Child>, String> {
+        if let Some(ref layout) = self.versioned {
+            return handover::install_versioned_standard(self, layout, relaunch);
+        }
         let staged = self
             .staged
             .lock()
@@ -335,6 +354,9 @@ impl WindowsPlatform {
             keep,
             self.engine.digest_provider().as_ref(),
         );
+        if let Some(ref layout) = self.versioned {
+            versioned::sweep_old_versions(layout, keep.map(|(_, v)| v));
+        }
     }
 }
 
@@ -355,7 +377,7 @@ impl Platform for WindowsPlatform {
                 .map(|(d, v)| (d.as_path(), v.as_str())),
         );
         if let Some(installed) = receipt::at_with_digest(
-            &self.root,
+            &self.active_bundle_dir(),
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             self.store.as_ref(),
@@ -564,7 +586,7 @@ impl Platform for WindowsPlatform {
         });
         let staged = self
             .engine
-            .stage_candidate(&cand, Some(&self.root), delta_base, |p, delta| {
+            .stage_candidate(&cand, Some(self.delta_root()), delta_base, |p, delta| {
                 self.stage_one(&cand, p, delta, report)
             })
             .map_err(|e| {
@@ -593,6 +615,10 @@ impl Platform for WindowsPlatform {
         self.hand_off_child_at(true, click_epoch_us).map(|_| ())
     }
 
+    fn install_handover(&self, state: &[u8], click_epoch_us: Option<u64>) -> Result<(), String> {
+        handover::run_handover(self, state, click_epoch_us)
+    }
+
     /// Always `false`: the out-of-process `--apply-update --relaunch` helper relaunches the
     /// swapped binary after the parent exits, so `Tx::relaunch()` must never spawn the old
     /// `root\<exe>` mid-swap.
@@ -619,6 +645,7 @@ impl Platform for WindowsPlatform {
     }
     fn is_install_intact(&self) -> bool {
         self.root.join(&self.exe_name).is_file()
+            && self.versioned.as_ref().is_none_or(|l| l.current_exe().is_some_and(|p| p.is_file()))
     }
     fn take_last_error(&self) -> Option<String> {
         self.take_last_apply_failure().map(|f| f.message)
@@ -633,7 +660,7 @@ impl Platform for WindowsPlatform {
             return Some(local);
         }
         let installed = receipt::at_with_digest(
-            &self.root,
+            &self.active_bundle_dir(),
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             self.store.as_ref(),
@@ -763,35 +790,8 @@ pub fn beside(root: &Path, what: &str) -> PathBuf {
 
 pub(crate) use plain::{dir_name, parse_pid_prefix, strip_prefix_ci, strip_suffix_ci};
 
-/// Skips redundant full `WinVerifyTrust` hashing when `verified_stamp` matches `dir` (including
-/// `FileIdInfo`, byte length, `LastWriteTime`, `ChangeTime`, and companion-DLL presence) and
-/// `verify_embedded` (~300 µs PKCS#7 chain check) succeeds on each binary. Fails closed to
-/// `verify_full` on any mismatch, missing stamp/ID, or embedded-signer error.
 #[cfg(any(feature = "authenticode", test))]
-pub(crate) fn verify_staged_authenticode(
-    dir: &Path,
-    exe_name: &str,
-    dll_name: Option<&str>,
-    verified_stamp: Option<&stamp::BundleStamp>,
-    mut verify_embedded: impl FnMut(&Path) -> bool,
-    mut verify_full: impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let exe = dir.join(exe_name);
-    let dll = dll_name.map(|name| dir.join(name));
-    if let Some(expected) = verified_stamp
-        && expected.dll.is_some() == dll_name.is_some()
-        && stamp::stamp_bundle(dir, exe_name, dll_name).as_ref() == Some(expected)
-        && verify_embedded(&exe)
-        && dll.as_deref().is_none_or(&mut verify_embedded)
-    {
-        return Ok(());
-    }
-    verify_full(&exe)?;
-    if let Some(ref dll_path) = dll {
-        verify_full(dll_path)?;
-    }
-    Ok(())
-}
+pub(crate) use stamp::verify_staged_authenticode;
 
 pub(crate) fn log(message: &str) {
     eprintln!("{message}");

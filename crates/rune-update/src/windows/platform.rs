@@ -71,7 +71,8 @@ pub(crate) fn platform_with(
     let store: Arc<dyn UpdateStore> = match store {
         Some(store) => store,
         None => {
-            let root = exe.parent()?;
+            let versioned = super::versioned::VersionedLayout::detect(exe);
+            let root = versioned.as_ref().map_or_else(|| exe.parent(), |l| Some(l.root()))?;
             let updates_dir = default_updates_dir(root, config.updates_dir.as_deref());
             Arc::new(FileUpdateStore::new(updates_dir.join("updater-store.json")))
         }

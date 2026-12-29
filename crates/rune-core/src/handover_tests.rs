@@ -144,3 +144,85 @@ fn socketpair_transfers_large_envelope_and_control_bytes() {
     assert_eq!(writer.join().unwrap(), SIGNAL_PROMOTED_ACK);
     drop(parent);
 }
+
+#[cfg(windows)]
+#[test]
+fn named_pipe_validates_names_and_round_trips_large_envelope() {
+    assert!(is_valid_pipe_name(r"\\.\pipe\rune-handover-123-1-deadbeef"));
+    assert!(!is_valid_pipe_name(r"\\.\pipe\rune-handover-"));
+    assert!(!is_valid_pipe_name(r"\\other\pipe\rune-handover-123"));
+    assert!(!is_valid_pipe_name(r"\\.\pipe\other-123"));
+    assert!(!is_valid_pipe_name(r"\\.\pipe\rune-handover-123\..\x"));
+    assert!(!is_valid_pipe_name(r"C:\temp\rune-handover-123"));
+
+    let server = HandoverPipeServer::create().expect("create pipe server");
+    let name = server.name().to_owned();
+    let env = HandoverEnvelope {
+        old_pid: std::process::id(),
+        window: sample_window(),
+        state: vec![0x5A; 256 * 1024],
+    };
+    let wire = encode_envelope(&env).unwrap();
+    let host = std::thread::spawn(move || {
+        let pipe = server.accept(None, Duration::from_secs(2)).expect("accept");
+        pipe.write_all_timeout(&wire, None, Duration::from_secs(2))
+            .expect("write envelope");
+        let mut sig = [0u8; 2];
+        pipe.read_exact_timeout(&mut sig, None, Duration::from_secs(2))
+            .expect("read M and R");
+        assert_eq!(sig, [SIGNAL_MAIN, SIGNAL_READY]);
+        pipe.write_all_timeout(&[SIGNAL_PROMOTE], None, Duration::from_secs(2))
+            .expect("write promote");
+        let mut ack = [0u8; 1];
+        pipe.read_exact_timeout(&mut ack, None, Duration::from_secs(2))
+            .expect("read ack");
+        ack[0]
+    });
+
+    let client = HandoverPipe::connect(&name).expect("connect pipe");
+    let got = client.read_envelope(Duration::from_secs(2)).expect("read env");
+    assert_eq!(got, env);
+    client
+        .write_all_timeout(&[SIGNAL_MAIN, SIGNAL_READY], None, Duration::from_secs(2))
+        .expect("write M and R");
+    let mut promote = [0u8; 1];
+    client
+        .read_exact_timeout(&mut promote, None, Duration::from_secs(2))
+        .expect("read promote");
+    assert_eq!(promote[0], SIGNAL_PROMOTE);
+    client
+        .write_all_timeout(&[SIGNAL_PROMOTED_ACK], None, Duration::from_secs(2))
+        .expect("write ack");
+    assert_eq!(host.join().unwrap(), SIGNAL_PROMOTED_ACK);
+}
+
+#[cfg(windows)]
+#[test]
+fn named_pipe_rejects_mismatched_server_pid_and_times_out_cleanly() {
+    let server = HandoverPipeServer::create().expect("create pipe server");
+    let name = server.name().to_owned();
+    let spoofed = HandoverEnvelope {
+        old_pid: std::process::id().wrapping_add(4),
+        window: sample_window(),
+        state: Vec::new(),
+    };
+    let wire = encode_envelope(&spoofed).unwrap();
+    let host = std::thread::spawn(move || {
+        let pipe = server.accept(None, Duration::from_secs(2)).expect("accept");
+        pipe.write_all_timeout(&wire, None, Duration::from_secs(2))
+            .expect("write spoofed");
+        pipe
+    });
+    let client = HandoverPipe::connect(&name).expect("connect");
+    let err = client
+        .read_envelope(Duration::from_secs(2))
+        .expect_err("mismatched server pid must fail");
+    assert!(err.contains("does not match"), "unexpected error: {err}");
+    let server_pipe = host.join().unwrap();
+
+    let mut byte = [0u8; 1];
+    let err = server_pipe
+        .read_exact_timeout(&mut byte, None, Duration::from_millis(30))
+        .expect_err("idle read must time out");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}

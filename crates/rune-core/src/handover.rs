@@ -27,11 +27,22 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicI32;
 
-/// Environment variable carrying the inherited handover `socketpair` descriptor.
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{HandoverPipe, HandoverPipeServer, is_valid_pipe_name};
+
+/// Environment variable carrying the inherited handover `socketpair` descriptor (macOS).
 pub const HANDOVER_FD_ENV: &str = "RUNE_UPDATE_HANDOVER_FD";
 
 /// Suffix under `RUNE_UPDATE_*` for [`HANDOVER_FD_ENV`].
 pub const HANDOVER_FD_SUFFIX: &str = "HANDOVER_FD";
+
+/// Environment variable carrying the local duplex named pipe name (Windows).
+pub const HANDOVER_PIPE_ENV: &str = "RUNE_UPDATE_HANDOVER_PIPE";
+
+/// Suffix under `RUNE_UPDATE_*` for [`HANDOVER_PIPE_ENV`].
+pub const HANDOVER_PIPE_SUFFIX: &str = "HANDOVER_PIPE";
 
 /// Maximum opaque application state payload passed across a live handover (1 MiB).
 pub const MAX_HANDOVER_STATE_BYTES: usize = 1024 * 1024;
@@ -41,6 +52,12 @@ pub const ENVELOPE_MAGIC: &[u8; 4] = b"RHO1";
 
 /// Fixed byte length of the `RHO1` envelope header.
 pub const ENVELOPE_HEADER_LEN: usize = 56;
+
+/// Control byte sent by the replacement once `main` reads the handover envelope (Windows).
+pub const SIGNAL_MAIN: u8 = b'M';
+
+/// Control byte sent by the replacement once Frame 1 is presented (Windows).
+pub const SIGNAL_READY: u8 = b'R';
 
 /// Control byte sent by the old process telling the replacement to promote and take focus.
 pub const SIGNAL_PROMOTE: u8 = b'P';
@@ -53,18 +70,19 @@ pub const SIGNAL_PROMOTED_ACK: u8 = b'K';
 
 const FLAG_WAS_ACTIVE: u8 = 1 << 0;
 
-/// Single-window placement snapshot captured from the outgoing process (AppKit screen points).
+/// Single-window placement snapshot captured from the outgoing process (AppKit screen points on
+/// macOS; physical screen pixels on Windows).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandoverWindow {
-    /// WindowServer window number (`NSWindow.windowNumber`) of the outgoing window.
+    /// Outgoing native window identifier (`NSWindow.windowNumber` on macOS, `HWND` on Windows).
     pub window_number: i64,
-    /// Outer frame origin X in AppKit global screen coordinates.
+    /// Outer frame origin X in global screen coordinates (points on macOS, pixels on Windows).
     pub x: f64,
-    /// Outer frame origin Y in AppKit global screen coordinates.
+    /// Outer frame origin Y in global screen coordinates (points on macOS, pixels on Windows).
     pub y: f64,
-    /// Outer frame width in points (must be finite and `> 0.0`).
+    /// Outer frame width (must be finite and `> 0.0`).
     pub width: f64,
-    /// Outer frame height in points (must be finite and `> 0.0`).
+    /// Outer frame height (must be finite and `> 0.0`).
     pub height: f64,
     /// Whether the outgoing application was active (focused) when handover began.
     pub was_active: bool,
@@ -336,7 +354,7 @@ pub fn take_incoming_state() -> Option<Vec<u8>> {
         .take()
 }
 
-/// Captures `RUNE_UPDATE_HANDOVER_FD` before `handoff::enter_main` scrubs the environment.
+/// Captures the handover channel environment variable before `handoff::enter_main` scrubs it.
 pub(crate) fn capture_startup_fd() {
     #[cfg(target_os = "macos")]
     if let Some(fd) = crate::env::var_os(HANDOVER_FD_ENV)
@@ -345,11 +363,13 @@ pub(crate) fn capture_startup_fd() {
     {
         CAPTURED_FD.store(fd, Ordering::Release);
     }
+    #[cfg(windows)]
+    windows::capture_startup_pipe();
 }
 
-/// Reads the incoming `RHO1` envelope from the captured handover socket descriptor (if any),
-/// keeping the descriptor open (`FD_CLOEXEC`) for the post-frame promotion signal.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Reads the incoming `RHO1` envelope from the captured handover channel (if any), keeping it
+/// open for the post-frame readiness/promotion handshake.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) fn read_captured_fd() {
     #[cfg(target_os = "macos")]
     {
@@ -372,10 +392,18 @@ pub(crate) fn read_captured_fd() {
             }
         }
     }
+    #[cfg(windows)]
+    windows::read_captured_pipe();
+}
+
+/// Signals Frame-1 readiness (`'R'`) over the Windows handover named pipe, if active.
+#[cfg(windows)]
+pub(crate) fn signal_frame_ready() {
+    windows::signal_frame_ready();
 }
 
 /// Waits up to `timeout` for the outgoing process's promotion or abort byte on the handover
-/// channel. Returns [`PromoteSignal::Closed`] on non-macOS targets or when no channel is active.
+/// channel. Returns [`PromoteSignal::Closed`] on unsupported targets or when no channel is active.
 pub fn wait_for_promote(timeout: Duration) -> PromoteSignal {
     #[cfg(target_os = "macos")]
     {
@@ -396,7 +424,11 @@ pub fn wait_for_promote(timeout: Duration) -> PromoteSignal {
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows::wait_for_promote(timeout)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = timeout;
         PromoteSignal::Closed
@@ -414,6 +446,8 @@ pub fn send_promoted_ack() {
         write_all_timeout(fd, &[SIGNAL_PROMOTED_ACK], Duration::from_millis(100)).ok();
         close_fd(fd);
     }
+    #[cfg(windows)]
+    windows::send_promoted_ack();
 }
 
 #[cfg(target_os = "macos")]
