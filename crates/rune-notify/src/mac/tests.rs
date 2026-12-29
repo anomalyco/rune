@@ -8,11 +8,53 @@ type AuthHandlerImp =
 type ObjArgImp = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
 type ObjGetterImp = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject;
 
+unsafe extern "C" {
+    fn dispatch_release(object: *mut std::ffi::c_void);
+}
+
+struct TestQueue(CenterQueue);
+
+impl TestQueue {
+    fn new(label: &std::ffi::CStr) -> Self {
+        // SAFETY: `label` is a valid NUL-terminated C string and null selects a serial queue.
+        let raw = unsafe { dispatch_queue_create(label.as_ptr(), std::ptr::null()) };
+        assert!(!raw.is_null(), "dispatch_queue_create returned null");
+        Self(CenterQueue(raw))
+    }
+
+    fn flush(&self) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        enqueue_on(self.0, move || {
+            tx.send(()).ok();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("serial notification queue must drain");
+    }
+}
+
+impl Drop for TestQueue {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            // SAFETY: `self.0.0` owns one retain count from `dispatch_queue_create`; tests flush
+            // all work before dropping so no new `enqueue_on` runs after release.
+            unsafe { dispatch_release(self.0.0) };
+        }
+    }
+}
+
 unsafe fn new_obj(cls: &'static Class) -> Retained<AnyObject> {
     // SAFETY: caller guarantees `cls` is a registered Objective-C class responding to `+new`.
     let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
     // SAFETY: `+new` returns an owned `+1` instance.
     unsafe { Retained::from_retained(raw) }.expect("Objective-C +new returned NULL")
+}
+
+unsafe fn first_id(array: *mut AnyObject) -> String {
+    // SAFETY: caller passes a non-empty `NSArray<NSString *>` inside an autorelease pool.
+    unsafe {
+        let obj: *mut AnyObject = msg_send![array, objectAtIndex: 0usize];
+        string(obj).unwrap_or_default()
+    }
 }
 
 static UNWOUND: AtomicBool = AtomicBool::new(false);
@@ -94,15 +136,28 @@ fn panicking_completion_callbacks_do_not_unwind_across_objc_blocks() {
         );
     }
 
+    static PANIC_ADD_RAN: AtomicBool = AtomicBool::new(false);
     unsafe fn panic_add(_: &Notification) {
+        PANIC_ADD_RAN.store(true, Ordering::SeqCst);
         panic!("post add callback panic");
     }
     UNWOUND.store(false, Ordering::SeqCst);
+    PANIC_ADD_RAN.store(false, Ordering::SeqCst);
+    let q = TestQueue::new(c"dev.rune.notify.test.panic");
     // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-    autoreleasepool(|| unsafe {
-        let center = new_obj(cls);
-        post_on(center.as_ptr(), Notification::new("n-panic", "Title"), panic_add);
-    });
+    unsafe {
+        enqueue_post_on(
+            q.0,
+            Notification::new("n-panic", "Title"),
+            move || Some(new_obj(cls)),
+            panic_add,
+        );
+    }
+    // First flush drains the auth request (which synchronously enqueues `add`); second drains `add`
+    // and proves the queue keeps serving work after `panic_add` is caught.
+    q.flush();
+    q.flush();
+    assert!(PANIC_ADD_RAN.load(Ordering::SeqCst), "panic_add must have executed on the queue");
     assert!(
         !UNWOUND.load(Ordering::SeqCst),
         "post completion block unwound across ObjC FFI boundary"
@@ -110,7 +165,7 @@ fn panicking_completion_callbacks_do_not_unwind_across_objc_blocks() {
 }
 
 #[test]
-fn post_on_skips_add_when_cancelled_or_superseded_before_auth_completes() {
+fn post_skips_add_when_cancelled_or_superseded_before_auth_completes() {
     use std::sync::atomic::AtomicU8;
 
     const MODE_DELIVER: u8 = 0;
@@ -163,47 +218,50 @@ fn post_on_skips_add_when_cancelled_or_superseded_before_auth_completes() {
         b.register()
     });
 
+    let q = TestQueue::new(c"dev.rune.notify.test.race");
+
     MODE.store(MODE_DELIVER, Ordering::SeqCst);
     ADD_CALLED.store(false, Ordering::SeqCst);
     // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-    autoreleasepool(|| unsafe {
-        let center = new_obj(cls);
-        post_on(center.as_ptr(), Notification::new("n-race", "Deliver"), record_add);
-    });
+    unsafe {
+        enqueue_post_on(q.0, Notification::new("n-race", "Deliver"), move || Some(new_obj(cls)), record_add);
+    }
+    q.flush();
+    q.flush();
     assert!(ADD_CALLED.load(Ordering::SeqCst), "uncancelled post must invoke add");
 
     MODE.store(MODE_CANCEL, Ordering::SeqCst);
     ADD_CALLED.store(false, Ordering::SeqCst);
     // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-    autoreleasepool(|| unsafe {
-        let center = new_obj(cls);
-        post_on(center.as_ptr(), Notification::new("n-race", "Cancelled"), record_add);
-    });
+    unsafe {
+        enqueue_post_on(q.0, Notification::new("n-race", "Cancelled"), move || Some(new_obj(cls)), record_add);
+    }
+    q.flush();
+    q.flush();
     assert!(!ADD_CALLED.load(Ordering::SeqCst), "cancelled post must not invoke add");
 
     MODE.store(MODE_SUPERSEDE, Ordering::SeqCst);
     ADD_CALLED.store(false, Ordering::SeqCst);
     // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-    autoreleasepool(|| unsafe {
-        let center = new_obj(cls);
-        post_on(center.as_ptr(), Notification::new("n-race", "Superseded"), record_add);
-    });
+    unsafe {
+        enqueue_post_on(q.0, Notification::new("n-race", "Superseded"), move || Some(new_obj(cls)), record_add);
+    }
+    q.flush();
+    q.flush();
     assert!(!ADD_CALLED.load(Ordering::SeqCst), "superseded post must not invoke add");
     pending_posts().lock().unwrap_or_else(|e| e.into_inner()).remove("n-race");
 }
 
 #[test]
-fn post_on_and_remove_on_serialize_under_pending_posts_lock() {
+fn enqueue_post_and_remove_serialize_on_queue() {
     use std::sync::mpsc::{self, Receiver, SyncSender};
     use std::time::Duration;
 
     static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     static ADD_ENTERED_TX: Mutex<Option<SyncSender<()>>> = Mutex::new(None);
-    static REMOVE_STARTING_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+    static REMOVE_QUEUED_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
     static AUTH_STARTED_TX: Mutex<Option<SyncSender<()>>> = Mutex::new(None);
     static AUTH_GATE_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
-    static REMOVE_ENTERED_TX: Mutex<Option<SyncSender<()>>> = Mutex::new(None);
-    static HOLD_REMOVE_PENDING: AtomicBool = AtomicBool::new(false);
 
     fn record(event: &'static str) {
         EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(event);
@@ -216,13 +274,11 @@ fn post_on_and_remove_on_serialize_under_pending_posts_lock() {
     }
     unsafe extern "C-unwind" fn request_auth_serialize(_: *mut AnyObject, _: Sel, _: usize, done: &Block<dyn Fn(BOOL, *mut AnyObject)>) {
         if let Some(tx) = take(&AUTH_STARTED_TX) { tx.send(()).expect("signal auth started"); }
-        if let Some(rx) = take(&AUTH_GATE_RX) { rx.recv_timeout(Duration::from_secs(5)).expect("remove_on must enter center removal"); }
+        if let Some(rx) = take(&AUTH_GATE_RX) { rx.recv_timeout(Duration::from_secs(5)).expect("remove must be enqueued before auth finishes"); }
         done.call((YES, std::ptr::null_mut()));
     }
     unsafe extern "C-unwind" fn remove_pending_serialize(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
         record("remove_pending");
-        if let Some(tx) = take(&REMOVE_ENTERED_TX) { tx.send(()).expect("signal remove_pending entered"); }
-        if HOLD_REMOVE_PENDING.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(25)); }
     }
     unsafe extern "C-unwind" fn remove_delivered_serialize(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
         record("remove_delivered");
@@ -230,23 +286,20 @@ fn post_on_and_remove_on_serialize_under_pending_posts_lock() {
     unsafe fn slow_add(_: &Notification) {
         record("add_enter");
         if let Some(tx) = take(&ADD_ENTERED_TX) { tx.send(()).expect("signal add_fn entered"); }
-        if let Some(rx) = take(&REMOVE_STARTING_RX) { rx.recv_timeout(Duration::from_secs(5)).expect("remover thread must start racing"); }
-        std::thread::sleep(Duration::from_millis(25));
+        if let Some(rx) = take(&REMOVE_QUEUED_RX) { rx.recv_timeout(Duration::from_secs(5)).expect("enqueue_remove_on must return without waiting on add_fn"); }
         record("add_exit");
     }
-    fn run_post(cls: &'static Class, id: &str, title: &str) {
+    fn run_post(q: CenterQueue, cls: &'static Class, id: &str, title: &str) {
         // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
-        autoreleasepool(|| unsafe {
-            let c = new_obj(cls);
-            post_on(c.as_ptr(), Notification::new(id, title), slow_add);
-        });
+        unsafe {
+            enqueue_post_on(q, Notification::new(id, title), move || Some(new_obj(cls)), slow_add);
+        }
     }
-    fn run_remove(cls: &'static Class, id: &str) {
-        // SAFETY: `cls` implements both remove selectors inside this autorelease pool.
-        autoreleasepool(|| unsafe {
-            let c = new_obj(cls);
-            remove_on(c.as_ptr(), &[id]);
-        });
+    fn run_remove(q: CenterQueue, cls: &'static Class, id: &str) {
+        // SAFETY: `cls` implements both remove selectors.
+        unsafe {
+            enqueue_remove_on(Some(q), &[id], move || Some(new_obj(cls)));
+        }
     }
 
     static CLASS: OnceLock<&'static Class> = OnceLock::new();
@@ -265,51 +318,156 @@ fn post_on_and_remove_on_serialize_under_pending_posts_lock() {
         b.register()
     });
 
-    // Case 1: `remove_on` races with an in-progress `add_fn`; it must linearize strictly AFTER `add_fn`.
+    let q = TestQueue::new(c"dev.rune.notify.test.serialize");
+
+    // Case 1: `enqueue_remove_on` called while `add_fn` is running returns immediately (no lock
+    // held across `add_fn`) and its center removal executes strictly AFTER `add_fn` finishes.
     EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    HOLD_REMOVE_PENDING.store(false, Ordering::SeqCst);
     let (add_entered_tx, add_entered_rx) = mpsc::sync_channel::<()>(1);
-    let (remove_starting_tx, remove_starting_rx) = mpsc::sync_channel::<()>(1);
+    let (remove_queued_tx, remove_queued_rx) = mpsc::sync_channel::<()>(1);
     set(&ADD_ENTERED_TX, Some(add_entered_tx));
-    set(&REMOVE_STARTING_RX, Some(remove_starting_rx));
+    set(&REMOVE_QUEUED_RX, Some(remove_queued_rx));
     set(&AUTH_STARTED_TX, None);
     set(&AUTH_GATE_RX, None);
-    set(&REMOVE_ENTERED_TX, None);
 
-    let remover = std::thread::spawn(move || {
-        add_entered_rx.recv_timeout(Duration::from_secs(5)).expect("post_on must enter add_fn");
-        remove_starting_tx.send(()).expect("signal remover is calling remove_on");
-        run_remove(cls, "n-serialize-race");
-    });
-    run_post(cls, "n-serialize-race", "In-progress");
-    remover.join().expect("remover thread must not panic");
+    run_post(q.0, cls, "n-serialize-race", "In-progress");
+    add_entered_rx.recv_timeout(Duration::from_secs(5)).expect("post must enter add_fn");
+    run_remove(q.0, cls, "n-serialize-race");
+    remove_queued_tx.send(()).expect("release add_fn after enqueue_remove_on returned");
+    q.flush();
     assert_eq!(
         std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner())),
         ["add_enter", "add_exit", "remove_pending", "remove_delivered"],
-        "remove_on must linearize strictly after an in-progress add_fn finishes"
+        "remove must linearize strictly after an in-progress add_fn finishes"
     );
 
-    // Case 2: `remove_on` wins `pending_posts` first; `post_on` must wait and cancel before `add_fn`.
-    HOLD_REMOVE_PENDING.store(true, Ordering::SeqCst);
+    // Case 2: `enqueue_remove_on` arrives while authorization is in flight; `add_fn` is skipped.
     let (auth_started_tx, auth_started_rx) = mpsc::sync_channel::<()>(1);
-    let (remove_entered_tx, remove_entered_rx) = mpsc::sync_channel::<()>(1);
+    let (auth_gate_tx, auth_gate_rx) = mpsc::sync_channel::<()>(1);
     set(&ADD_ENTERED_TX, None);
-    set(&REMOVE_STARTING_RX, None);
+    set(&REMOVE_QUEUED_RX, None);
     set(&AUTH_STARTED_TX, Some(auth_started_tx));
-    set(&AUTH_GATE_RX, Some(remove_entered_rx));
-    set(&REMOVE_ENTERED_TX, Some(remove_entered_tx));
+    set(&AUTH_GATE_RX, Some(auth_gate_rx));
 
-    let remover = std::thread::spawn(move || {
-        auth_started_rx.recv_timeout(Duration::from_secs(5)).expect("post_on must start auth");
-        run_remove(cls, "n-serialize-cancel");
-    });
-    run_post(cls, "n-serialize-cancel", "Cancelled");
-    remover.join().expect("remover thread must not panic");
+    run_post(q.0, cls, "n-serialize-cancel", "Cancelled");
+    auth_started_rx.recv_timeout(Duration::from_secs(5)).expect("post must start auth");
+    run_remove(q.0, cls, "n-serialize-cancel");
+    auth_gate_tx.send(()).expect("release auth after enqueue_remove_on returned");
+    q.flush();
+    q.flush();
     assert_eq!(
         std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner())),
         ["remove_pending", "remove_delivered"],
-        "remove_on winning pending_posts must cancel post_on before add_fn starts"
+        "remove during in-flight auth must cancel post before add_fn starts"
     );
+
+    // Case 3: `remove` followed by `post` for the same ID executes `remove` strictly before `add`.
+    set(&AUTH_STARTED_TX, None);
+    set(&AUTH_GATE_RX, None);
+    run_remove(q.0, cls, "n-serialize-repost");
+    run_post(q.0, cls, "n-serialize-repost", "Repost");
+    q.flush();
+    q.flush();
+    assert_eq!(
+        std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner())),
+        ["remove_pending", "remove_delivered", "add_enter", "add_exit"],
+        "remove before post must finish before the subsequent add runs"
+    );
+}
+
+#[test]
+fn enqueue_remove_runs_off_calling_thread_without_self_deadlock() {
+    use std::sync::mpsc::{self, SyncSender};
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    // Models `UNUserNotificationServiceConnection`'s serial queue being held by the calling thread
+    // (e.g. the main thread inside `applicationDidFinishLaunching:` on macOS 27.3) while
+    // `removePendingNotificationRequestsWithIdentifiers:` synchronously waits on that same queue.
+    static SERVICE_LOCK: Mutex<()> = Mutex::new(());
+    static ENTERED_TX: Mutex<Option<SyncSender<ThreadId>>> = Mutex::new(None);
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    unsafe extern "C-unwind" fn remove_pending_sync(_: *mut AnyObject, _: Sel, ids: *mut AnyObject) {
+        let tx = ENTERED_TX.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = tx {
+            tx.send(std::thread::current().id()).expect("signal worker entered remove_pending");
+        }
+        let _guard = SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `ids` is a non-empty `NSArray<NSString *>` inside `enqueue_on`'s autorelease pool.
+        let id = unsafe { first_id(ids) };
+        LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("pending:{id}"));
+    }
+    unsafe extern "C-unwind" fn remove_delivered_sync(_: *mut AnyObject, _: Sel, ids: *mut AnyObject) {
+        let _guard = SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `ids` is a non-empty `NSArray<NSString *>` inside `enqueue_on`'s autorelease pool.
+        let id = unsafe { first_id(ids) };
+        LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("delivered:{id}"));
+    }
+    unsafe extern "C-unwind" fn request_auth_ok(_: *mut AnyObject, _: Sel, _: usize, done: &Block<dyn Fn(BOOL, *mut AnyObject)>) {
+        done.call((YES, std::ptr::null_mut()));
+    }
+    unsafe fn record_add(n: &Notification) {
+        LOG.lock().unwrap_or_else(|e| e.into_inner()).push(format!("add:{}", n.id));
+    }
+
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    let cls = *CLASS.get_or_init(|| {
+        const NAME: &std::ffi::CStr = c"RuneMacDeadlockCenter";
+        if let Some(cls) = lookup_class(NAME) {
+            return cls;
+        }
+        let mut b = ClassBuilder::new(class!(NSObject), NAME).expect("deadlock test center class");
+        // SAFETY: all three methods match UNUserNotificationCenter's Objective-C selector ABIs.
+        unsafe {
+            b.add_method(sel!(removePendingNotificationRequestsWithIdentifiers:), transmute::<ObjArgImp, Imp>(remove_pending_sync), c"v@:@");
+            b.add_method(sel!(removeDeliveredNotificationsWithIdentifiers:), transmute::<ObjArgImp, Imp>(remove_delivered_sync), c"v@:@");
+            b.add_method(sel!(requestAuthorizationWithOptions:completionHandler:), transmute::<AuthHandlerImp, Imp>(request_auth_ok), c"v@:Q@?");
+        }
+        b.register()
+    });
+
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<ThreadId>(1);
+    *ENTERED_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(entered_tx);
+
+    let q = TestQueue::new(c"dev.rune.notify.test.deadlock");
+    let caller = std::thread::current().id();
+    {
+        let _held = SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `cls` implements both remove selectors and `requestAuthorizationWithOptions:`.
+        unsafe {
+            enqueue_remove_on(Some(q.0), &["run-1"], move || Some(new_obj(cls)));
+        }
+        let worker = entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove must run asynchronously on a background thread");
+        assert_ne!(worker, caller, "remove must not execute on the calling thread");
+
+        // While the worker is blocked inside `removePending…` waiting on `SERVICE_LOCK`, further
+        // `remove` and `post` calls from the caller must not block on `pending_posts` or `q`.
+        // SAFETY: `cls` implements both remove selectors and `requestAuthorizationWithOptions:`.
+        unsafe {
+            enqueue_remove_on(Some(q.0), &["run-2"], move || Some(new_obj(cls)));
+            enqueue_post_on(q.0, Notification::new("run-2", "After"), move || Some(new_obj(cls)), record_add);
+        }
+    }
+
+    q.flush();
+    q.flush();
+    assert_eq!(
+        std::mem::take(&mut *LOG.lock().unwrap_or_else(|e| e.into_inner())),
+        ["pending:run-1", "delivered:run-1", "pending:run-2", "delivered:run-2", "add:run-2"],
+    );
+
+    // Also verify the shared process-lifetime queue initializes and dispatches off-thread.
+    let shared = center_queue().expect("shared center_queue must initialize");
+    let (tx, rx) = mpsc::sync_channel::<ThreadId>(1);
+    enqueue_on(shared, move || {
+        tx.send(std::thread::current().id()).ok();
+    });
+    let shared_worker = rx.recv_timeout(Duration::from_secs(5)).expect("shared queue must run");
+    assert_ne!(shared_worker, caller);
 }
 
 #[test]

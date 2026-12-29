@@ -99,9 +99,20 @@ unsafe fn extract_pending_group_ids(requests: *mut AnyObject, group: &str) -> Ve
 }
 
 pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
-    // SAFETY: `delivered` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { delivered_on(center(), cb) };
+    if !super::bundled() {
+        cb(Vec::new());
+        return;
+    }
+    let Some(queue) = super::center_queue() else {
+        eprintln!("rune-notify: failed to create serial notification dispatch queue");
+        cb(Vec::new());
+        return;
+    };
+    super::enqueue_on(queue, move || {
+        // SAFETY: gated on `bundled()`, so `center()` returns the app's singleton
+        // `UNUserNotificationCenter` without throwing.
+        unsafe { delivered_on(center(), cb) };
+    });
 }
 
 pub(in crate::mac) unsafe fn delivered_on(
@@ -133,12 +144,19 @@ pub(in crate::mac) unsafe fn delivered_on(
 }
 
 pub(crate) fn remove_group(group: &str) {
-    if group.is_empty() {
+    if group.is_empty() || !super::bundled() {
         return;
     }
-    // SAFETY: `remove_group` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { remove_group_on(center(), group, super::remove) };
+    let Some(queue) = super::center_queue() else {
+        eprintln!("rune-notify: failed to create serial notification dispatch queue");
+        return;
+    };
+    let owned = group.to_owned();
+    super::enqueue_on(queue, move || {
+        // SAFETY: gated on `bundled()`, so `center()` returns the app's singleton
+        // `UNUserNotificationCenter` without throwing.
+        unsafe { remove_group_on(center(), &owned, super::remove) };
+    });
 }
 
 pub(in crate::mac) unsafe fn remove_group_on(

@@ -29,6 +29,66 @@ unsafe extern "C" {}
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
 
+unsafe extern "C" {
+    fn dispatch_queue_create(
+        label: *const std::ffi::c_char,
+        attr: *const std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn dispatch_async_f(
+        queue: *mut std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+}
+
+/// Process-lifetime serial libdispatch queue for `UNUserNotificationCenter` calls.
+///
+/// Running center calls asynchronously on a dedicated serial queue keeps the calling thread
+/// (including the main thread during `applicationDidFinishLaunching:` and
+/// `UNUserNotificationCenter` completion callbacks) out of
+/// `UNUserNotificationServiceConnection`'s internal synchronous dispatch, preventing self-deadlocks
+/// while preserving FIFO ordering across `remove`, `post`, `delivered`, and `remove_group`.
+#[derive(Clone, Copy)]
+pub(in crate::mac) struct CenterQueue(*mut std::ffi::c_void);
+
+// SAFETY: a libdispatch serial queue created by `dispatch_queue_create` is safe to pass across
+// threads and enqueue onto concurrently; the shared queue lives for the process lifetime (and any
+// test-owned queue is flushed before release).
+unsafe impl Send for CenterQueue {}
+
+// SAFETY: `dispatch_async_f` is thread-safe for concurrent callers sharing the same queue handle.
+unsafe impl Sync for CenterQueue {}
+
+pub(in crate::mac) fn center_queue() -> Option<CenterQueue> {
+    static QUEUE: OnceLock<Option<CenterQueue>> = OnceLock::new();
+    *QUEUE.get_or_init(|| {
+        // SAFETY: `label` is a static NUL-terminated ASCII C string and null selects
+        // `DISPATCH_QUEUE_SERIAL`. The returned queue is retained for the process lifetime.
+        let raw = unsafe { dispatch_queue_create(c"dev.rune.notify".as_ptr(), std::ptr::null()) };
+        (!raw.is_null()).then_some(CenterQueue(raw))
+    })
+}
+
+/// Enqueues `job` onto `queue` without blocking the caller. Panics inside `job` are caught so they
+/// never unwind across the `extern "C"` libdispatch trampoline, and each job runs inside its own
+/// autorelease pool.
+pub(in crate::mac) fn enqueue_on(queue: CenterQueue, job: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    extern "C" fn run(ctx: *mut std::ffi::c_void) {
+        // SAFETY: `ctx` is the uniquely owned `Box<Job>` handed to `dispatch_async_f` below,
+        // invoked exactly once by libdispatch.
+        let job = unsafe { Box::from_raw(ctx.cast::<Job>()) };
+        super::caught("a notification center task", (), || {
+            autoreleasepool(job);
+        });
+    }
+    let boxed: Box<Job> = Box::new(Box::new(job));
+    let ctx = Box::into_raw(boxed).cast::<std::ffi::c_void>();
+    // SAFETY: `queue.0` is a live, non-null serial dispatch queue and `ctx` transfers unique
+    // ownership of `boxed` to `run`.
+    unsafe { dispatch_async_f(queue.0, ctx, run) };
+}
+
 // UNAuthorizationOptionBadge | UNAuthorizationOptionAlert: banners and Dock icon badges.
 // Notifications themselves never set `content.badge`; including the badge option keeps macOS from
 // suppressing `NSDockTile.badgeLabel` (`WindowHandle::set_taskbar`) and exposes the "Badge
@@ -60,6 +120,12 @@ unsafe fn center() -> *mut AnyObject {
     // SAFETY: callers gate on `bundled()`, so `currentNotificationCenter` returns the app's
     // singleton `UNUserNotificationCenter` without throwing.
     unsafe { msg_send![class!(UNUserNotificationCenter), currentNotificationCenter] }
+}
+
+unsafe fn retained_center() -> Option<Retained<AnyObject>> {
+    // SAFETY: callers gate on `bundled()`, so `center()` returns the app's singleton
+    // `UNUserNotificationCenter` (or null); `retain_raw` retains a non-null pointer.
+    unsafe { Retained::retain_raw(center()) }
 }
 
 pub(super) unsafe fn ns(s: &str) -> *mut AnyObject {
@@ -116,15 +182,30 @@ pub(super) unsafe fn get_notification_settings(
 }
 
 pub(super) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
-    // SAFETY: `permission` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { permission_on(center(), cb) };
+    if !bundled() {
+        cb(Permission::Unavailable);
+        return;
+    }
+    let Some(queue) = center_queue() else {
+        eprintln!("rune-notify: failed to create serial notification dispatch queue");
+        cb(Permission::Unavailable);
+        return;
+    };
+    enqueue_on(queue, move || {
+        // SAFETY: gated on `bundled()`, so `center()` returns the app's singleton
+        // `UNUserNotificationCenter` without throwing.
+        unsafe { permission_on(center(), cb) };
+    });
 }
 
 pub(super) unsafe fn permission_on(
     center: *mut AnyObject,
     cb: impl FnOnce(Permission) + Send + 'static,
 ) {
+    if center.is_null() {
+        super::caught("a notification permission callback", (), || cb(Permission::Unavailable));
+        return;
+    }
     // Box so over-aligned captures stay within `rune-objc`'s 16-byte block alignment limit.
     let cb = std::sync::Mutex::new(Some(Box::new(cb)));
     let done = RcBlock::new(move |settings: *mut AnyObject| {
@@ -158,9 +239,16 @@ pub(super) fn request_permission(
         cb(Permission::Unavailable);
         return;
     }
-    // SAFETY: `request_permission` is gated on `crate::available()` (`bundled()`), so `center()`
-    // returns the app's singleton `UNUserNotificationCenter` without throwing.
-    unsafe { request_permission_on(center(), options, cb) };
+    let Some(queue) = center_queue() else {
+        eprintln!("rune-notify: failed to create serial notification dispatch queue");
+        cb(Permission::Unavailable);
+        return;
+    };
+    enqueue_on(queue, move || {
+        // SAFETY: gated on `crate::available()` (`bundled()`), so `center()` returns the app's
+        // singleton `UNUserNotificationCenter` without throwing.
+        unsafe { request_permission_on(center(), options, cb) };
+    });
 }
 
 pub(super) unsafe fn request_permission_on(
@@ -168,6 +256,10 @@ pub(super) unsafe fn request_permission_on(
     options: PermissionOptions,
     cb: impl FnOnce(Permission) + Send + 'static,
 ) {
+    if center.is_null() {
+        super::caught("a notification permission callback", (), || cb(Permission::Unavailable));
+        return;
+    }
     let auth = auth_options(options.has_sound());
     // Box so over-aligned captures stay within `rune-objc`'s 16-byte block alignment limit.
     let cb = std::sync::Mutex::new(Some(Box::new(cb)));
@@ -191,39 +283,93 @@ pub(super) unsafe fn request_permission_on(
     }
 }
 
-/// Tracks the latest in-flight post generation per notification identifier and serializes
-/// `post_on` submissions with `remove_on`, so a `remove(id)` or newer `post(id)` racing with
-/// `requestAuthorizationWithOptions:completionHandler:` never lets a stale
-/// `addNotificationRequest:` land after `remove` has already cleared the center.
+/// Tracks the latest in-flight post generation per notification identifier so a `remove(id)` or
+/// newer `post(id)` racing with `requestAuthorizationWithOptions:completionHandler:` never lets a
+/// stale `addNotificationRequest:` land after `remove` has already cleared the center.
 ///
-/// Lock order is strictly `pending_posts` -> `categories`; `UNUserNotificationCenter` calls are
-/// async XPC and never re-enter `pending_posts`.
+/// `pending_posts` is NEVER held across any `UNUserNotificationCenter` call or `categories()` lock:
+/// `enqueue_post_on` and `enqueue_remove_on` only hold it while updating generations and calling
+/// non-blocking `dispatch_async_f`, and the serial [`center_queue`] orders `addNotificationRequest:`
+/// against `removePending…` / `removeDelivered…`. This avoids lock-order inversions when
+/// `UNUserNotificationServiceConnection` synchronously waits on a queue owned by a caller.
 fn pending_posts() -> &'static Mutex<PendingGenerations> {
     static PENDING: OnceLock<Mutex<PendingGenerations>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(PendingGenerations::default()))
 }
 
 pub(super) fn post(n: Notification) {
-    // SAFETY: `post` is gated on `bundled()`, and `add` runs inside its own autorelease pool.
-    unsafe { post_on(center(), n, add) };
+    if !bundled() {
+        return;
+    }
+    let Some(queue) = center_queue() else {
+        eprintln!("rune-notify: failed to create serial notification dispatch queue");
+        return;
+    };
+    // SAFETY: gated on `bundled()`, so `retained_center()` returns the app's singleton
+    // `UNUserNotificationCenter` without throwing, and `add` runs on `queue` inside an
+    // autorelease pool.
+    unsafe { enqueue_post_on(queue, n, || retained_center(), add) };
 }
 
-unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&Notification)) {
+unsafe fn enqueue_post_on(
+    queue: CenterQueue,
+    n: Notification,
+    resolve_center: impl FnOnce() -> Option<Retained<AnyObject>> + Send + 'static,
+    add_fn: unsafe fn(&Notification),
+) {
     let options = auth_options(n.sound);
-    let seq = pending_posts().lock().unwrap_or_else(|e| e.into_inner()).post(&n.id);
+    // Mint the generation and enqueue under the same `pending_posts` lock so `post` and `remove`
+    // enter `queue` in exact generation order without blocking on `UNUserNotificationCenter`.
+    let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
+    let seq = pending.post(&n.id);
+    enqueue_on(queue, move || {
+        let still_current =
+            pending_posts().lock().unwrap_or_else(|e| e.into_inner()).is_current(&n.id, seq);
+        if !still_current {
+            return;
+        }
+        let Some(center) = resolve_center() else {
+            pending_posts().lock().unwrap_or_else(|e| e.into_inner()).complete(&n.id, seq);
+            return;
+        };
+        // SAFETY: caller guarantees `resolve_center` returns a live `UNUserNotificationCenter`
+        // (or test stand-in), retained for this call, and `add_fn` is valid when granted.
+        unsafe { request_auth_and_enqueue_add(queue, center.as_ptr(), options, n, seq, add_fn) };
+    });
+    drop(pending);
+}
+
+unsafe fn request_auth_and_enqueue_add(
+    queue: CenterQueue,
+    center: *mut AnyObject,
+    options: usize,
+    n: Notification,
+    seq: u64,
+    add_fn: unsafe fn(&Notification),
+) {
+    // Box and wrap in `Mutex<Option<_>>` because `RcBlock` requires `Fn` and <= 16-byte alignment.
+    let note = Mutex::new(Some(Box::new(n)));
     let done = RcBlock::new(move |granted: BOOL, _error: *mut AnyObject| {
         super::caught("a notification post callback", (), || {
-            // Hold `pending_posts` across both `complete` and `add_fn` so a concurrent `remove`
-            // cannot clear the center between checking `complete` and submitting
-            // `addNotificationRequest:`. Panics inside `add_fn` drop this guard inside `caught`,
-            // and callers recover cleanly via `into_inner()`.
-            let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
-            let current = pending.complete(&n.id, seq);
-            if from_objc_bool(granted) && current {
-                // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
-                unsafe { add_fn(&n) };
+            let taken = note.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some(n) = taken else {
+                return;
+            };
+            if !from_objc_bool(granted) {
+                pending_posts().lock().unwrap_or_else(|e| e.into_inner()).complete(&n.id, seq);
+                return;
             }
-            drop(pending);
+            // Hop back onto `queue` so `addNotificationRequest:` and `setNotificationCategories:`
+            // never run on `UNUserNotificationCenter`'s completion queue and serialize strictly
+            // with `enqueue_remove_on` without holding `pending_posts` across framework calls.
+            enqueue_on(queue, move || {
+                let current =
+                    pending_posts().lock().unwrap_or_else(|e| e.into_inner()).complete(&n.id, seq);
+                if current {
+                    // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
+                    unsafe { add_fn(&n) };
+                }
+            });
         });
     });
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
@@ -351,36 +497,65 @@ pub(super) unsafe fn dictionary(info: &[(String, String)]) -> *mut AnyObject {
 }
 
 pub(super) fn remove(ids: &[&str]) {
-    if ids.is_empty() {
+    if ids.is_empty() || !bundled() {
         return;
     }
-    // SAFETY: `remove` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { remove_on(center(), ids) };
+    // SAFETY: gated on `bundled()`, so `retained_center()` returns the app's singleton
+    // `UNUserNotificationCenter` without throwing when invoked on `center_queue`.
+    unsafe { enqueue_remove_on(center_queue(), ids, || retained_center()) };
 }
 
-unsafe fn remove_on(center: *mut AnyObject, ids: &[&str]) {
+unsafe fn enqueue_remove_on(
+    queue: Option<CenterQueue>,
+    ids: &[&str],
+    resolve_center: impl FnOnce() -> Option<Retained<AnyObject>> + Send + 'static,
+) {
     if ids.is_empty() {
         return;
     }
     crate::apple_media::cancel_expiry(ids);
-    // Hold `pending_posts` across both cancelling in-flight generations and issuing the center's
-    // removal calls so a concurrent `post_on` completion cannot submit `addNotificationRequest:`
-    // after `remove` has already cleared the center.
+    let owned: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    // Invalidate in-flight generations and enqueue onto the serial queue under the same
+    // `pending_posts` lock so `remove` and `post` enter `queue` in exact generation order.
+    // `dispatch_async_f` is non-blocking, so `pending_posts` is never held across the center's
+    // `removePending…` / `removeDelivered…` calls (which synchronously dispatch onto
+    // `UNUserNotificationServiceConnection` internally and can self-deadlock if run on the main
+    // thread during launch).
     let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
-    for id in ids {
+    for id in &owned {
         pending.remove(id);
     }
-    // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
-    // wrapped in an autorelease pool where `items` holds `ids.len()` live `NSString` pointers for
+    if let Some(queue) = queue {
+        enqueue_on(queue, move || {
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            // Cancel again on `queue` in case an in-flight `add` finished and scheduled an expiry
+            // timer right before this removal ran.
+            crate::apple_media::cancel_expiry(&refs);
+            let Some(center) = resolve_center() else {
+                return;
+            };
+            // SAFETY: caller guarantees `resolve_center` returns a live `UNUserNotificationCenter`
+            // (or test stand-in), retained for this call, and `enqueue_on` runs inside an
+            // autorelease pool.
+            unsafe { remove_identifiers_now(center.as_ptr(), &refs) };
+        });
+    } else {
+        eprintln!("rune-notify: failed to create serial notification dispatch queue");
+    }
+    drop(pending);
+}
+
+unsafe fn remove_identifiers_now(center: *mut AnyObject, ids: &[&str]) {
+    // SAFETY: caller guarantees `center` is a non-null live `UNUserNotificationCenter` (or test
+    // stand-in) inside an autorelease pool; `items` holds `ids.len()` live `NSString` pointers for
     // `arrayWithObjects:count:`.
-    autoreleasepool(|| unsafe {
+    unsafe {
         let items: Vec<*mut AnyObject> = ids.iter().map(|id| ns(id)).collect();
-        let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: items.as_ptr(), count: items.len()];
+        let array: *mut AnyObject =
+            msg_send![class!(NSArray), arrayWithObjects: items.as_ptr(), count: items.len()];
         let _: () = msg_send![center, removePendingNotificationRequestsWithIdentifiers: array];
         let _: () = msg_send![center, removeDeliveredNotificationsWithIdentifiers: array];
-    });
-    drop(pending);
+    }
 }
 
 /// The click's notification id and string user info, from a `UNNotificationResponse`.
@@ -471,9 +646,8 @@ pub(super) fn delegate_class() -> &'static Class {
     let mut b = ClassBuilder::new(class!(NSObject), NAME).expect("delegate class");
     // SAFETY: `objc_getProtocol` accepts a NUL-terminated ASCII name and returns either null
     // or a process-global `Protocol` descriptor valid for `'static`.
-    if let Some(p) =
-        unsafe { objc_getProtocol(c"UNUserNotificationCenterDelegate".as_ptr()).as_ref() }
-    {
+    let proto = unsafe { objc_getProtocol(c"UNUserNotificationCenterDelegate".as_ptr()).as_ref() };
+    if let Some(p) = proto {
         b.add_protocol(p);
     }
     type DidReceiveImp = unsafe extern "C-unwind" fn(
