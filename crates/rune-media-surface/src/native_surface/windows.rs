@@ -38,9 +38,14 @@ pub use d3d11::D3d11FrameBridge;
 pub use device::{adapter_luid, on_adapter_luid, wait_adapter_luid};
 #[doc(hidden)]
 pub use device::{
-    DecodedPlanes, VideoFences, device_generation, presenting_device, wait_presenting_device,
+    D3d12SampleSync, DecodedPlanes, VideoFences, device_generation, presenting_device,
+    wait_presenting_device,
 };
-pub(crate) use device::{PendingAdapterNotify, note_adapter, release_decoded, release_removed_device};
+#[doc(hidden)]
+pub use format::is_direct_sample_eligible;
+pub(crate) use device::{
+    PendingAdapterNotify, apply_decoded_crop, note_adapter, release_decoded, release_removed_device,
+};
 pub(crate) use direct::ImportedShared;
 pub use shared::SharedTexture;
 
@@ -234,9 +239,16 @@ impl Importer {
                 textures
             }
         };
-        queue
-            .wait_d3d12_fence(&planes.fences.ready, value)
-            .map_err(|e| format!("wait for the decoder: {e}"))?;
+        if let Some(sync) = &planes.d3d12_sync {
+            let raw_q = queue
+                .try_raw_d3d12_queue()
+                .ok_or("direct D3D12 video needs Rune's D3D12 command queue")?;
+            sync.enqueue_ready_wait(raw_q)?;
+        } else {
+            queue
+                .wait_d3d12_fence(&planes.fences.ready, value)
+                .map_err(|e| format!("wait for the decoder: {e}"))?;
+        }
         Ok(textures)
     }
 

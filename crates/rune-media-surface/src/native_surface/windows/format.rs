@@ -314,8 +314,9 @@ pub(crate) const fn supports_direct_sample_format(format: Format) -> bool {
 /// non-zero array slices, mipmapped or multisampled textures, unsupported formats (including
 /// `AYUV`/`Y410`), `DENY_SHADER_RESOURCE`, `ALLOW_DEPTH_STENCIL`, `ALLOW_CROSS_ADAPTER`, and
 /// non-`UNKNOWN` (such as row-major cross-adapter) layouts.
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) const fn is_direct_sample_eligible(
+pub const fn is_direct_sample_eligible(
     format: Format,
     is_texture_2d: bool,
     array_size: u32,

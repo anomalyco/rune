@@ -904,7 +904,7 @@ pub use rune_media_av::{
     AudioRenderInfo, AudioStreamInfo, AudioTrackInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
     CallbackPcmSource, Camera, CameraConfig, CameraDevice, CameraError, CameraPosition, Chapter, ClockError, ClockMode,
     ColorPrimaries, ColorRange, ColorTransfer, ContentLightLevel,
-    DEFAULT_FALLBACK_GOP_WINDOW, DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket,
+    DEFAULT_FALLBACK_GOP_WINDOW, DEFAULT_THUMBNAIL_MAX_SIDE, DecodePath, DecodePriority, DecodeTicket,
     DecodedThumbnail, DolbyVisionInfo, FakeAudioDevices, FakeAudioDevicesGuard, FakeCamera, FakeCameraGuard,
     FakeMicrophone, FakeScreenCapture, FakeScreenCaptureGuard, FakeVoice, FrameBarrier, FrameBudget, FrameClock, FrameKey, FrameRequest,
     FrameRingCache, GopBatch, GopBatchPlan, GopDecodeRequest, GopDecoderFactory, GopDecoderSession,

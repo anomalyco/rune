@@ -490,6 +490,13 @@ impl Player {
     pub fn presented_time(&self) -> Option<f64> {
         backend::presented_time(&self.shared)
     }
+    /// Delivery path of the most recently presented video frame (last-frame semantics).
+    ///
+    /// Returns `None` before the first frame is presented, for audio-only players, or on backends
+    /// that do not yet report a decode path.
+    pub fn decode_path(&self) -> Option<super::DecodePath> {
+        (self.shared.kind == Kind::Video).then(|| lock(&self.shared.ctl).decode_path).flatten()
+    }
     /// Length in seconds, once loaded.
     pub fn duration(&self) -> Option<f64> {
         self.read().duration

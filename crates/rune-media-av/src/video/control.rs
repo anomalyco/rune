@@ -22,6 +22,36 @@ pub fn fold_unpulled(signature: u64, surface: &NativeSurface) -> u64 {
     surface.fold_unpulled_video(signature)
 }
 
+/// How a [`Player`](super::Player)'s most recently presented video frame reached its surface.
+///
+/// Reflects last-frame semantics and may change if playback falls back (for example from native
+/// D3D12 decode to the D3D11 shared-ring copy path on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DecodePath {
+    /// Decoded directly into a GPU texture sampled in place with no CPU or GPU copy.
+    Direct,
+    /// Decoded on the GPU and copied on the GPU into a shared texture before sampling.
+    GpuCopy,
+    /// Decoded in system memory and uploaded to a GPU texture by the decoder thread.
+    CpuUpload,
+    /// Decoded in system memory and pushed as CPU byte planes.
+    Software,
+}
+
+impl DecodePath {
+    /// Short diagnostic label used by `rune_core::marks` and `RUNE_VIDEO_LOG`.
+    #[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), allow(dead_code))]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::GpuCopy => "gpu-copy",
+            Self::CpuUpload => "cpu-upload",
+            Self::Software => "software",
+        }
+    }
+}
+
 /// Clip facts read once when it opens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Meta {
@@ -460,6 +490,8 @@ pub(crate) struct Control {
     /// player frames, parked frames, headless frames). `None` before any picture lands, for audio,
     /// or after failure.
     pub(super) presented: Option<f64>,
+    /// Delivery path of the most recently presented video frame, when reported by the backend.
+    pub(super) decode_path: Option<DecodePath>,
     pub duration: Option<f64>,
     pub size: Option<(u32, u32)>,
     pub meta: Option<Meta>,
@@ -657,6 +689,7 @@ impl Default for Control {
             pending: None,
             time: 0.0,
             presented: None,
+            decode_path: None,
             duration: None,
             size: None,
             meta: None,

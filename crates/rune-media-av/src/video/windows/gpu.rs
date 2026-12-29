@@ -6,6 +6,10 @@
 
 #![allow(unsafe_code)]
 
+mod direct;
+
+pub(super) use direct::{DIRECT_AHEAD, DirectPool, mf_supports_d3d12};
+
 use super::mf::{self, Picture};
 use crate::lock::lock;
 use crate::native_surface::Format;
@@ -105,11 +109,22 @@ fn make(d3d12: ID3D12Device, luid: LUID, generation: u64) -> Result<Device, Stri
 }
 
 impl Device {
-    /// A DXGI device manager over this device, for one reader.
+    /// A DXGI device manager over the D3D11 device, for one reader.
     pub(super) fn manager(&self, lib: &mf::Library) -> Result<IMFDXGIDeviceManager, String> {
         let (manager, token) = lib.device_manager()?;
-        // SAFETY: hands the manager a reference to the live device.
+        // SAFETY: hands the manager a reference to the live D3D11 device.
         unsafe { manager.ResetDevice(&self.device, token) }.map_err(hr_message)?;
+        Ok(manager)
+    }
+
+    /// A DXGI device manager over Rune's D3D12 device (Windows 11+ native MF D3D12 decode).
+    pub(super) fn d3d12_manager(&self, lib: &mf::Library) -> Result<IMFDXGIDeviceManager, String> {
+        if !mf_supports_d3d12() {
+            return Err("Media Foundation D3D12 requires Windows 11 or newer".into());
+        }
+        let (manager, token) = lib.device_manager()?;
+        // SAFETY: hands the manager a reference to Rune's live `ID3D12Device`.
+        unsafe { manager.ResetDevice(&self.d3d12, token) }.map_err(hr_message)?;
         Ok(manager)
     }
 
@@ -204,6 +219,19 @@ impl Ring {
     /// The decoders' device this ring's textures are on.
     pub(super) fn device(&self) -> Arc<Device> {
         self.device.clone()
+    }
+
+    pub(super) fn fences(&self) -> &Arc<VideoFences> {
+        &self.fences
+    }
+
+    pub(super) fn dxgi_format(&self) -> DXGI_FORMAT {
+        self.dxgi_format
+    }
+
+    #[cfg(test)]
+    pub(super) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// Rune made a new device since this ring opened its textures and fences on the old one.
@@ -385,7 +413,9 @@ fn slot(
         resource,
         size: [w, h],
         format,
+        crop: None,
         fences: fences.clone(),
+        d3d12_sync: None,
         device: device.d3d12.as_raw() as usize,
     });
     Ok(Slot { texture, planes, value: UNREAD })

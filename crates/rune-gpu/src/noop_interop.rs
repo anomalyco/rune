@@ -215,7 +215,8 @@ mod unix_surface_stubs {
 mod dx12_stubs {
     use rune_win32::Win32::Foundation::{HANDLE, LUID, RECT};
     use crate::win_com::{
-        D3D12_RESOURCE_STATES, DXGI_FRAME_STATISTICS, ID3D12Device, ID3D12Fence, ID3D12Resource,
+        D3D12_RESOURCE_STATES, DXGI_FRAME_STATISTICS, ID3D12CommandQueue, ID3D12Device,
+        ID3D12Fence, ID3D12Resource,
         IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,
     };
 
@@ -291,6 +292,11 @@ mod dx12_stubs {
 
         pub fn signal_d3d12_fence(&self, _fence: &ID3D12Fence, _value: u64) -> Result<(), String> {
             Err("noop queue does not support D3D12 fences".into())
+        }
+
+        #[must_use]
+        pub const fn try_raw_d3d12_queue(&self) -> Option<&ID3D12CommandQueue> {
+            None
         }
     }
 

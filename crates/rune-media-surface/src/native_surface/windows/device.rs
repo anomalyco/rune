@@ -4,21 +4,52 @@
 
 #![allow(unsafe_code)]
 
-use rune_gpu::win_com::{ID3D12Device, ID3D12Fence, ID3D12Resource};
+use rune_gpu::win_com::{ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12Resource};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-/// One NV12 or P010 picture Rune's video decoder (`video::windows`) wrote into a shared texture it
-/// opened on Rune's D3D12 device. Rune samples its two planes in place (`with_plane_slice`): no copy.
+/// Synchronization and lifetime hook for a native D3D12 Media Foundation decoder sample
+/// (`IMFD3D12SynchronizationObjectCommands`) sampled directly without a ring copy.
+#[doc(hidden)]
+pub trait D3d12SampleSync: Send + Sync {
+    /// Enqueues the decoder-ready wait on `queue` before Rune samples the resource.
+    fn enqueue_ready_wait(&self, queue: &ID3D12CommandQueue) -> Result<(), String>;
+    /// Records `queue` after a submission sampling this resource is queued so the sample can
+    /// enqueue its release when the last `Arc<DecodedPlanes>` drops after GPU completion.
+    fn note_submitted(&self, queue: &ID3D12CommandQueue);
+}
+
+/// One NV12 or P010 picture Rune's video decoder (`video::windows`) decoded into either a shared
+/// ring texture or a direct D3D12 Media Foundation sample on Rune's D3D12 device. Rune samples its
+/// two planes in place (`with_plane_slice`): no copy.
 #[doc(hidden)]
 pub struct DecodedPlanes {
     pub resource: ID3D12Resource,
+    /// Coded resource dimensions `[width, height]` in pixels.
     pub size: [u32; 2],
     pub format: crate::native_surface::Format,
+    /// Optional clean-aperture crop inside `size` (used by direct D3D12 decoder surfaces whose
+    /// coded dimensions include alignment padding, such as `1920x1088` for `1080p`).
+    pub crop: Option<crate::frame::CropRect>,
     pub fences: Arc<VideoFences>,
+    /// Present for direct D3D12 Media Foundation samples; replaces `fences` wait/signal and keeps
+    /// the underlying `IMFSample` alive until every GPU submission sampling it completes.
+    pub d3d12_sync: Option<Arc<dyn D3d12SampleSync>>,
     /// The raw `ID3D12Device` the resource and fences were opened on.
     pub device: usize,
+}
+
+/// Applies an optional clean-aperture crop rectangle to a `Source::Decoded` frame.
+pub(crate) fn apply_decoded_crop(
+    frame: &mut crate::native_surface::Frame,
+    crop: Option<crate::frame::CropRect>,
+) {
+    if let Some(crop) = crop
+        && let Ok(display) = frame.meta.display.with_crop(crop)
+    {
+        frame.meta.display = display;
+    }
 }
 
 /// A decoder's two fences on Rune's D3D12 device: it signals `ready` once a picture is written;
@@ -322,8 +353,15 @@ pub(crate) fn note_adapter(device: &rune_gpu::Device) -> Option<PendingAdapterNo
     pending
 }
 
-/// After the submission that drew a decoded picture: the decoder may write its texture again.
+/// After the submission that drew a decoded picture: signals the shared-ring release fence, or
+/// records the consumer command queue for a direct D3D12 sample so it releases on final retire.
 pub(crate) fn release_decoded(queue: &rune_gpu::Queue, planes: &DecodedPlanes, value: u64) {
+    if let Some(sync) = &planes.d3d12_sync {
+        if let Some(raw_q) = queue.try_raw_d3d12_queue() {
+            sync.note_submitted(raw_q);
+        }
+        return;
+    }
     queue.signal_d3d12_fence(&planes.fences.release, value).ok();
 }
 

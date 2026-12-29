@@ -178,6 +178,7 @@ pub(crate) use control::Meta;
 pub(crate) use control::Pending;
 pub use control::Pulled;
 pub(crate) use control::Seek;
+pub use control::DecodePath;
 pub use control::Shared;
 pub use control::Snapshot;
 #[doc(hidden)]

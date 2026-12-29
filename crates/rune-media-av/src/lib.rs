@@ -277,6 +277,7 @@ pub use video::ColorPrimaries;
 pub use video::ColorRange;
 pub use video::ColorTransfer;
 pub use video::ContentLightLevel;
+pub use video::DecodePath;
 pub use video::DolbyVisionInfo;
 pub use video::GradeCadence;
 pub use video::HdrMetadata;

@@ -282,6 +282,7 @@ pub(super) struct Reader {
     video: Option<u32>,
     audio: Option<u32>,
     p010: bool,
+    d3d12: bool,
     state: ReaderState,
     /// Decoded temporary WAV backing `source` for foreign audio (`ogg-audio`). Declared after
     /// `reader` and `source` so `Reader::drop` shuts down and releases both COM objects before
@@ -324,7 +325,10 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.reader = None;
+        if let Some(reader) = self.reader.take() && self.d3d12 {
+            // SAFETY: `reader` is live and uniquely owned; flush drains queued D3D12 decoder work.
+            unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) }.ok();
+        }
         // SAFETY: `MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN` kept `source` alive
         // across reader releases; now that no reader holds it, shut it down cleanly.
         unsafe { self.source.Shutdown() }.ok();
@@ -401,76 +405,66 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
     open_with_p010(lib, source, kind, decode, audio, || true)
 }
 
-/// Like [`open`], consulting `allow_p010` lazily only when the native video stream requests
-/// 10-bit/HDR `MFVideoFormat_P010` output.
-pub(super) fn open_with_p010(
-    lib: &'static Library,
-    source: IMFMediaSource,
+struct Setup {
+    raw: IMFSourceReader,
+    video: Option<u32>,
+    picture: Option<Picture>,
+    p010: bool,
+    audio: Option<u32>,
+    sound: Option<Sound>,
+    has_sound: bool,
+    duration: f64,
+}
+
+fn setup_reader(
+    lib: &Library,
+    source: &IMFMediaSource,
     kind: Kind,
     decode: Decode<'_>,
     audio: bool,
     allow_p010: impl FnOnce() -> bool,
-) -> Result<Opened, String> {
-    let manager = match decode {
-        Decode::Gpu(m) => Some(m.clone()),
-        Decode::Cpu => None,
-    };
-    struct Setup {
-        raw: IMFSourceReader,
-        video: Option<u32>,
-        picture: Option<Picture>,
-        p010: bool,
-        audio: Option<u32>,
-        sound: Option<Sound>,
-        has_sound: bool,
-        duration: f64,
-    }
-    let setup = (|| -> Result<Setup, String> {
-        let reader = create_raw_reader(lib, &source, decode)?;
-        // SAFETY: stream selection and type negotiation on the reader this thread made.
-        unsafe {
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
-            let (video, audio_index) = streams(&reader);
-            let (video, picture, p010) = match video.filter(|_| kind == Kind::Video) {
-                Some(index) => {
-                    reader.SetStreamSelection(index, true).map_err(mf_message)?;
-                    let p010 = format::configure_video_type(lib, &reader, index, allow_p010)?;
-                    cap_decoder_threads(&reader, index);
-                    let native = reader.GetNativeMediaType(index, 0).ok();
-                    let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
-                    let pic = format::picture_with_native(&current, native.as_ref())?;
-                    (Some(index), Some(pic), p010)
+) -> Result<Setup, String> {
+    let reader = create_raw_reader(lib, source, decode)?;
+    // SAFETY: stream selection and type negotiation on the reader this thread made.
+    unsafe {
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
+        let (video, audio_index) = streams(&reader);
+        let (video, picture, p010) = match video.filter(|_| kind == Kind::Video) {
+            Some(index) => {
+                reader.SetStreamSelection(index, true).map_err(mf_message)?;
+                let p010 = format::configure_video_type(lib, &reader, index, allow_p010)?;
+                cap_decoder_threads(&reader, index);
+                let native = reader.GetNativeMediaType(index, 0).ok();
+                let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
+                let pic = format::picture_with_native(&current, native.as_ref())?;
+                (Some(index), Some(pic), p010)
+            }
+            None if kind == Kind::Video => return Err("no playable video track".into()),
+            None => (None, None, false),
+        };
+        let mut has_sound = audio_index.is_some();
+        let (audio, sound) = match audio_index.filter(|_| audio || kind == Kind::Audio) {
+            Some(index) => match sound(lib, &reader, index) {
+                Ok(sound) => (Some(index), Some(sound)),
+                Err(e) if kind == Kind::Audio => return Err(e),
+                Err(_) => {
+                    has_sound = false;
+                    (None, None)
                 }
-                None if kind == Kind::Video => return Err("no playable video track".into()),
-                None => (None, None, false),
-            };
-            let mut has_sound = audio_index.is_some();
-            let (audio, sound) = match audio_index.filter(|_| audio || kind == Kind::Audio) {
-                Some(index) => match sound(lib, &reader, index) {
-                    Ok(sound) => (Some(index), Some(sound)),
-                    Err(e) if kind == Kind::Audio => return Err(e),
-                    Err(_) => {
-                        has_sound = false;
-                        (None, None)
-                    }
-                },
-                None if kind == Kind::Audio => return Err("no playable audio track".into()),
-                None => (None, None),
-            };
-            let duration = duration(&reader);
-            Ok(Setup { raw: reader, video, picture, p010, audio, sound, has_sound, duration })
-        }
-    })();
+            },
+            None if kind == Kind::Audio => return Err("no playable audio track".into()),
+            None => (None, None),
+        };
+        let duration = duration(&reader);
+        Ok(Setup { raw: reader, video, picture, p010, audio, sound, has_sound, duration })
+    }
+}
+
+fn finish_open(lib: &'static Library, source: IMFMediaSource, manager: Option<IMFDXGIDeviceManager>, d3d12: bool, setup: Result<Setup, String>) -> Result<Opened, String> {
     match setup {
         Ok(Setup { raw, video, picture, p010, audio, sound, has_sound, duration }) => {
             let reader = Reader {
-                lib,
-                reader: Some(raw),
-                source,
-                manager,
-                video,
-                audio,
-                p010,
+                lib, reader: Some(raw), source, manager, video, audio, p010, d3d12,
                 state: ReaderState::Fresh,
                 #[cfg(feature = "ogg-audio")]
                 _decoded: None,
@@ -483,6 +477,52 @@ pub(super) fn open_with_p010(
             Err(e)
         }
     }
+}
+
+/// Like [`open`], consulting `allow_p010` lazily only when the native video stream requests
+/// 10-bit/HDR `MFVideoFormat_P010` output.
+pub(super) fn open_with_p010(
+    lib: &'static Library, source: IMFMediaSource, kind: Kind, decode: Decode<'_>, audio: bool,
+    allow_p010: impl FnOnce() -> bool,
+) -> Result<Opened, String> {
+    let manager = match decode { Decode::Gpu(m) => Some(m.clone()), Decode::Cpu => None };
+    let setup = setup_reader(lib, &source, kind, decode, audio, allow_p010);
+    finish_open(lib, source, manager, false, setup)
+}
+
+/// Tries opening `source` on a Windows 11+ D3D12 `IMFDXGIDeviceManager` first, keeping it only
+/// when `require_aware` is `false` or the selected video decoder MFT advertises
+/// `MF_SA_D3D12_AWARE`; otherwise disconnects and falls back to `d3d11_mgr` on the same open
+/// `IMFMediaSource`. Returns `(opened, is_d3d12)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_gpu_prefer_d3d12(
+    lib: &'static Library, source: IMFMediaSource, kind: Kind,
+    d3d12_mgr: Option<&IMFDXGIDeviceManager>, d3d11_mgr: &IMFDXGIDeviceManager,
+    require_aware: bool, audio: bool, mut allow_p010: impl FnMut() -> bool,
+) -> Result<(Opened, bool), String> {
+    if let Some(d12) = d3d12_mgr
+        && let Ok(s) = setup_reader(lib, &source, kind, Decode::Gpu(d12), audio, &mut allow_p010)
+        // SAFETY: `s.raw` is a live reader owned by this thread.
+        && (!require_aware || s.video.is_some_and(|idx| unsafe { format::raw_is_d3d12_aware(&s.raw, idx) }))
+    {
+        return finish_open(lib, source, Some(d12.clone()), true, Ok(s)).map(|o| (o, true));
+    }
+    let setup = setup_reader(lib, &source, kind, Decode::Gpu(d3d11_mgr), audio, allow_p010);
+    finish_open(lib, source, Some(d3d11_mgr.clone()), false, setup).map(|o| (o, false))
+}
+
+/// Rebuilds `reader` on a D3D11 `manager` using the same open `IMFMediaSource`, returning the
+/// refreshed video picture metadata if present.
+pub(super) fn switch_manager(reader: &mut Reader, manager: IMFDXGIDeviceManager) -> Result<Option<Picture>, String> {
+    if let Some(old) = reader.reader.take() && reader.d3d12 {
+        // SAFETY: `old` is live and uniquely owned; flush before releasing the D3D12 reader.
+        unsafe { old.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) }.ok();
+    }
+    reader.d3d12 = false;
+    reader.manager = Some(manager);
+    reader.state = ReaderState::Fresh;
+    reader.rebuild()?;
+    reader.video.map(|i| current_picture(reader, i)).transpose()
 }
 
 /// Caps the video decoder MFT's internal worker threads before streaming starts.

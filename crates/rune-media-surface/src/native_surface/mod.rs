@@ -595,19 +595,14 @@ impl NativeSurface {
         hdr_peak_nits: Option<f32>,
         orient: Orient,
     ) {
-        let size = planes.size;
-        let hdr_peak_nits =
-            gpu_frame::resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || None);
-        self.replace(Frame::from_source(
-            frame_id,
-            Source::Decoded(planes, value),
-            size,
-            format,
-            color,
-            hdr_peak_nits,
-            orient,
+        let (size, crop) = (planes.size, planes.crop);
+        let peak = gpu_frame::resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || None);
+        let mut frame = Frame::from_source(
+            frame_id, Source::Decoded(planes, value), size, format, color, peak, orient,
             crate::frame::FrameStorageKind::Gpu,
-        ));
+        );
+        windows::apply_decoded_crop(&mut frame, crop);
+        self.replace(frame);
     }
 
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
