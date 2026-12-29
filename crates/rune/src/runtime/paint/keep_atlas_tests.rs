@@ -13,35 +13,51 @@ const BG: Color = Color { r: 0.08, g: 0.09, b: 0.11, a: 1.0 };
 
 fn fill_atlas_to_pages(ts: &mut crate::text::TextSystem, target_pages: usize) {
     let mut quads = Vec::new();
-    let sample = "ABCDEFGH";
-    for step in 0..400u32 {
+    let (mut bulk_step, mut tail_step) = (0u32, 0u32);
+    for _ in 0..2000u32 {
         if ts.atlas.page_count() >= target_pages {
             break;
         }
-        let sz = 180.0 + step as f32 * 0.5;
-        ts.glyphs(sample, TextStyle::new(sz, 400.0), 1.0, [0.0, 0.0], &mut quads);
+        let cur = (0..ts.atlas.page_count())
+            .find(|&p| !ts.atlas.shelf(p).full)
+            .unwrap_or(ts.atlas.page_count() - 1);
+        // Pack the bottom of each page with smaller bold glyphs before overflowing so full steady
+        // pages leave too few rows to absorb 140px burst glyphs via shelf-tail fallback.
+        if ts.atlas.page_rows(cur) < 1800 {
+            let sz = 180.0 + bulk_step as f32 * 0.5;
+            bulk_step += 1;
+            ts.glyphs("ABCDEFGH", TextStyle::new(sz, 400.0), 1.0, [0.0, 0.0], &mut quads);
+        } else {
+            let sz = 32.0 + tail_step as f32 * 0.05;
+            tail_step += 1;
+            ts.glyphs("QRSTUVWXYZ012345", TextStyle::new(sz, 700.0), 1.0, [0.0, 0.0], &mut quads);
+        }
     }
     assert_eq!(ts.atlas.page_count(), target_pages, "setup must open {target_pages} atlas pages");
 }
 
 fn fill_atlas_page_near_full(ts: &mut crate::text::TextSystem, page: usize) {
     let mut quads = Vec::new();
-    let sample = "ABCDEFGH";
-    // Leave ~128-208 rows free on `page` so a first 140px line lands on it (marking it
-    // `Use::ThisFrame`) and subsequent 140px lines overflow it and evict an older page mid-frame.
-    for step in 0..800u32 {
-        if ts.atlas.page_rows(page) >= 1840 {
+    let sample = "ABCDEFGHIJKLMNOP";
+    // `Shelf::alloc` grows the active shelf from `shelf.y` (not `page_rows`), so stop with
+    // `shelf.y` in 1880..1940: enough room for one 140px shelf (~100-115px tall, marking `page`
+    // `Use::ThisFrame`) and too little for a second, so the 36-glyph burst overflows mid-frame.
+    for step in 0..1200u32 {
+        let s = ts.atlas.shelf(page);
+        if s.y >= 1880 && (s.x >= 1000 || s.y >= 1905) {
             break;
         }
-        let sz = 40.0 + step as f32 * 0.05;
+        let sz = 32.0 + step as f32 * 0.05;
         ts.glyphs(sample, TextStyle::new(sz, 400.0), 1.0, [0.0, 0.0], &mut quads);
     }
+    let s = ts.atlas.shelf(page);
     assert!(
-        ts.atlas.page_rows(page) >= 1840 && ts.atlas.page_rows(page) < 1920,
-        "unexpected page {page} row fill: {}",
-        ts.atlas.page_rows(page),
+        s.y >= 1880 && s.y < 1940,
+        "unexpected page {page} shelf fill: x={} y={} h={} rows={}",
+        s.x, s.y, s.h, ts.atlas.page_rows(page),
     );
 }
+
 
 fn fill_atlas_to_steady_pages(ts: &mut crate::text::TextSystem) {
     let steady = ts.atlas.steady_pages();
@@ -56,9 +72,9 @@ fn fill_atlas_to_steady_pages(ts: &mut crate::text::TextSystem) {
 fn keep_pages_warmer_than_page0(ts: &mut crate::text::TextSystem, pages: std::ops::Range<usize>) {
     for p in pages {
         // Touch filler pages so they stay `Use::LastFrame` with higher `prev_live_texels` than
-        // page 0 (while keeping `total_live` well below half a page), ensuring page 0 is truly
-        // the coldest eviction victim under 3-page desktop LCD.
-        ts.touch_quad(p as u16, 500_000);
+        // page 0 (while keeping `total_live` well below half a page across all steady pages),
+        // ensuring page 0 is truly the coldest eviction victim.
+        ts.touch_quad(p as u16, 400_000);
     }
 }
 
@@ -781,7 +797,11 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
             s.stream_size = 14.0;
         });
         rt.frame(dt);
-        let overflow_pages = rt.core().text.atlas.steady_pages() + 1;
+        let steady = rt.core().text.atlas.steady_pages();
+        // Mark intermediate filler pages active this frame so overflowing page 0 opens an overflow
+        // page instead of recycling pages 2..steady.
+        keep_pages_warmer_than_page0(&mut rt.core_mut().text, 2..steady);
+        let overflow_pages = steady + 1;
         fill_atlas_to_pages(&mut rt.core_mut().text, overflow_pages);
         let overflow_idx = overflow_pages - 1;
         let mut quads = Vec::new();
@@ -799,7 +819,9 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
         );
         rt.frame(dt);
         let steady = rt.core().text.atlas.steady_pages();
-        keep_pages_warmer_than_page0(&mut rt.core_mut().text, 2..steady);
+        // Keep page 1 and filler pages warmer than page 0 (which may still hold exiting 140px
+        // burst glyphs from part 1 when `steady > 2`) so page 0 is the frame-boundary victim.
+        keep_pages_warmer_than_page0(&mut rt.core_mut().text, 1..steady);
     }
     // Re-warm PaintKeep on a clean frame with all steady pages full (and overflow reclaimed above),
     // verifying the frame-boundary eviction evicts page 0 while keeping page 1 + chrome_box copied.

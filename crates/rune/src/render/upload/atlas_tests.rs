@@ -107,42 +107,48 @@ fn a_page_zero_growth_resends_that_page_only() {
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = TextSystem::default();
     outlined(&mut text.atlas);
-    // Page 0 takes a 1000px icon. The taller one can't fit beside it, so page 1 takes it.
+    // Page 0 takes a 1000px icon; taller icons fill the remaining steady pages (1..steady).
+    let steady = text.atlas.steady_pages();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
-    assert!(text.icon_quad(&ICON, 1042, [0.0, 0.0]).is_some());
-    assert_eq!(text.atlas.page_count(), 2, "the tall icon opened page 1");
+    for p in 1..steady {
+        assert!(text.icon_quad(&ICON, 1040 + p as u32 * 2, [0.0, 0.0]).is_some());
+    }
+    assert_eq!(text.atlas.page_count(), steady, "the tall icons filled all {steady} steady pages");
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     let page1_rows = text.atlas.page_rows(1);
     assert!(page1_rows > 1000, "page 1 holds its tall icon ({page1_rows} rows)");
     let before = renderer.uploads.stats();
 
-    // A third tall icon fits neither page, so the atlas recycles page 0 (idle since the last
-    // frame) and refills it past its 1024-row texture, while page 1 keeps everything it uploaded.
+    // One more tall icon fits no steady page, so the atlas recycles page 0 (coldest last-frame
+    // page) and refills it past its 1024-row texture, while pages 1..steady keep their uploads.
+    let overflow_px = 1040 + steady as u32 * 2;
     text.begin_frame();
-    assert!(text.icon_quad(&ICON, 1044, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, overflow_px, [0.0, 0.0]).is_some());
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     let now = renderer.uploads.stats();
-    assert_eq!(text.atlas.page_count(), 2, "still two pages");
+    assert_eq!(text.atlas.page_count(), steady, "still {steady} steady pages");
     let rows = text.atlas.page_rows(0);
     assert!(rows > 1024, "page 0 grew past its 1024-row texture ({rows} rows)");
     assert_eq!(renderer.atlas.height(), 2048, "and page 0's texture grew with it");
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
-    assert!(text.atlas.data.is_empty() && text.atlas.pages[0].data.is_empty(), "flat CPU shadows stay dropped");
+    assert!(text.atlas.data.is_empty() && text.atlas.pages.iter().all(|p| p.data.is_empty()), "flat CPU shadows stay dropped");
     let uploaded = now.bytes - before.bytes;
     let direct = now.direct > before.direct;
-    let expected_icon_bytes = staged_rect_bytes(1044 + 4, 1044 + 4, direct);
+    let expected_icon_bytes = staged_rect_bytes(u64::from(overflow_px) + 4, u64::from(overflow_px) + 4, direct);
     assert_eq!(
         uploaded,
         expected_icon_bytes,
-        "page 0's sparse icon only and nothing from page 1 ({page1_rows} rows would have gone up again)",
+        "page 0's sparse icon only and nothing from page 1..{steady} ({page1_rows} rows would have gone up again)",
     );
 
     renderer.submit_uploads();
     #[cfg(not(target_arch = "wasm32"))]
     if gpu.backend() != rune_gpu::Backend::Noop {
         assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "page 0 after growth");
-        assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 untouched by the growth");
+        for p in 1..steady {
+            assert_page_matches(device, queue, &renderer.atlas_pages[p - 1].0, &text.atlas, p, "secondary page untouched by the growth");
+        }
     }
 }
 
