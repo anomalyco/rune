@@ -141,11 +141,15 @@ impl ActionCommon {
         formatted_shortcut: Option<String>,
     ) -> El {
         let Self { state, aria_disabled, aria_disabled_pressable, press_on_return, expanded, pressed, help, shortcut, acts, .. } = self;
-        if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
+        let has_help = if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
             e = e.help(t);
-        }
+            true
+        } else {
+            false
+        };
         e = k.disabled_dim_alpha(e, state == State::Disabled || aria_disabled, disabled_alpha);
         // A help text that names an unlabelled icon button isn't read twice as its description.
+        // Leave `description` unset when no tooltip is attached so `El::described_by` still resolves.
         let (a11y_label, description) = match label {
             Some(lbl) => (Some(lbl), help),
             None => (help, None),
@@ -154,22 +158,30 @@ impl ActionCommon {
             && let (Some(on), None, None) = (pressed, expanded, shortcut.as_deref())
         {
             let mut toggle = headless::Toggle::new(on, e)
-                .description(description.unwrap_or_default())
                 .disabled(!enabled)
                 .press_on_return(press_on_return)
                 .with_acts(acts);
+            if let Some(desc) = description {
+                toggle = toggle.description(desc);
+            } else if has_help {
+                toggle = toggle.description("");
+            }
             if let Some(label) = a11y_label {
                 toggle = toggle.label(label);
             }
             return toggle.build();
         }
         let mut btn = headless::Button::new(e)
-            .description(description.unwrap_or_default())
             .disabled(!enabled)
             .aria_disabled(aria_disabled)
             .aria_disabled_pressable(aria_disabled_pressable)
             .press_on_return(press_on_return)
             .with_acts(acts);
+        if let Some(desc) = description {
+            btn = btn.description(desc);
+        } else if has_help {
+            btn = btn.description("");
+        }
         if let Some(label) = a11y_label { btn = btn.label(label); }
         if let Some(shortcut) = shortcut { btn = btn.shortcut(shortcut); }
         if let Some(open) = expanded { btn = btn.expanded(open); }

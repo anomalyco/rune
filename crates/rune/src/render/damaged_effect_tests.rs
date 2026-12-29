@@ -308,12 +308,12 @@ fn arm_damage_culled_includes_intersecting_effect_and_skips_disjoint_effect() {
     });
     let tex_view = texture.create_view(&Default::default());
 
-    let mut step = |rects: &[[u32; 4]]| -> (Drawn, Vec<u32>, Vec<std::ops::Range<u32>>) {
+    let mut step = |rects: &[[u32; 4]]| -> (Drawn, Vec<u32>, Option<Vec<std::ops::Range<u32>>>) {
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
         renderer.arm_for_compositor(true);
         renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, rects, [0.0; 4], size, OFFSCREEN_FORMAT, true);
         renderer.effects_unchanged();
-        let runs = renderer.lock_damage().runs.as_ref().expect("culled runs")[0].clone();
+        let runs = renderer.lock_damage().runs.as_ref().map(|r| r[0].clone());
         let mut marks = Vec::new();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw_with(&mut enc, &tex_view, [0.0; 4], &mut |_, site| marks.push(site.mark));
@@ -322,18 +322,21 @@ fn arm_damage_culled_includes_intersecting_effect_and_skips_disjoint_effect() {
         (drawn, marks, runs)
     };
 
-    // Frame 1 primes directly, frame 2 allocates and catches up whole.
-    let (d0, marks0, _) = step(&[[0, 0, size.0, size.1]]);
+    // Frame 1 primes directly, frame 2 allocates and catches up whole (culling is skipped until current).
+    let (d0, marks0, runs0) = step(&[[0, 0, size.0, size.1]]);
     assert_eq!(d0, Ok(KeptDraw::Whole));
     assert_eq!(marks0, vec![1, 2]);
-    let (d1, marks1, _) = step(&[[0, 0, size.0, size.1]]);
+    assert!(runs0.is_none());
+    let (d1, marks1, runs1) = step(&[[0, 0, size.0, size.1]]);
     assert_eq!(d1, Ok(KeptDraw::Whole));
     assert_eq!(marks1, vec![1, 2]);
+    assert!(runs1.is_none());
 
     // Frame 2: rect touching only slot 2 includes slot 2 and culls slot 1 completely.
     let slot1_idx = rt.instances.iter().position(|i| i.effect_mark() == Some(1)).unwrap() as u32;
     let slot2_idx = rt.instances.iter().position(|i| i.effect_mark() == Some(2)).unwrap() as u32;
     let (d2, marks2, runs2) = step(&[[148, 8, 46, 46]]);
+    let runs2 = runs2.expect("culled runs");
     assert_eq!(d2, Ok(KeptDraw::Partial));
     assert!(runs2.iter().any(|r| r.contains(&slot2_idx)), "intersecting effect slot 2 must be in runs: {runs2:?}");
     assert!(!runs2.iter().any(|r| r.contains(&slot1_idx)), "disjoint effect slot 1 must be culled from runs: {runs2:?}");
@@ -341,6 +344,7 @@ fn arm_damage_culled_includes_intersecting_effect_and_skips_disjoint_effect() {
 
     // Frame 3: rect touching only slot 1's bleed margin ([51..55], outside [10..50]) still includes slot 1.
     let (d3, marks3, runs3) = step(&[[51, 20, 4, 10]]);
+    let runs3 = runs3.expect("culled runs");
     assert_eq!(d3, Ok(KeptDraw::Partial));
     assert!(runs3.iter().any(|r| r.contains(&slot1_idx)), "bleed-intersecting effect slot 1 must be in runs: {runs3:?}");
     assert_eq!(marks3, vec![1]);

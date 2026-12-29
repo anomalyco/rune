@@ -443,8 +443,12 @@ fn fullscreen_event_updates_cx_and_short_circuits_unchanged_values() {
 fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
     let web_build = include_str!("../../../../../scripts/web-build.sh");
     let end = web_build
-        .find("} > \"$out/index.html\"")
+        .find("} > \"$out/.index.html.tmp.$$\"")
         .expect("scripts/web-build.sh must emit index.html");
+    assert!(
+        web_build[end..].contains("\"$out/.index.html.tmp.$$\" \"$out/index.html\""),
+        "scripts/web-build.sh must atomically replace index.html",
+    );
     let start = web_build[..end]
         .rfind("{\n        cat <<HTML")
         .or_else(|| web_build[..end].rfind("{\r\n        cat <<HTML"))
@@ -471,9 +475,9 @@ fn web_html_templates_and_handler_allow_pinch_zoom_and_expose_wcag_landmarks() {
     assert!(components.contains("<main id=\"status\" aria-live=\"polite\">"));
 
     let handler = include_str!("../web/handler.rs");
-    assert!(handler.contains("self.borrowed.style_document_canvas(&canvas, app.title);"));
+    assert!(handler.contains("self.borrowed.style_document_canvas(&canvas, &app.title);"));
     assert!(handler.contains("page::style_overlay_canvas(&canvas);"));
-    assert!(handler.contains("self.borrowed.style_fullscreen_canvas(&canvas, app.title);"));
+    assert!(handler.contains("self.borrowed.style_fullscreen_canvas(&canvas, &app.title);"));
 
     let page = include_str!("../web/page.rs");
     let extract_const = |name: &str| {

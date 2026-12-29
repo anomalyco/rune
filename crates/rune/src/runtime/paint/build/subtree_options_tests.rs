@@ -61,7 +61,7 @@ fn subtree_capture_options_defaults_and_size_invariants() {
     assert_eq!(opts.max_bytes, 4096);
 
     assert!(std::mem::size_of::<Tx>() <= 400);
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
 }
 
 #[test]

@@ -189,6 +189,14 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
     rt.core_mut().enable_async_system_fallbacks();
 
     rt.frame(0.0);
+    // Frame 0 bounds unpainted multiline inputs to the visible viewport band; step until
+    // off-screen waiting paragraphs finish shaping before triggering fallback arrival.
+    for _ in 0..8 {
+        if !paragraph_layout_of(&rt, "editor").waiting() {
+            break;
+        }
+        rt.frame(1.0 / 60.0);
+    }
     let pl0 = paragraph_layout_of(&rt, "editor");
     assert_eq!(pl0.paragraphs.len(), 600);
     assert!(!pl0.waiting(), "600-line wrapping editor must start settled with 0 waiting lines");

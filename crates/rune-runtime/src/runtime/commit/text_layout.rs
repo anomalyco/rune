@@ -22,13 +22,11 @@ use elision::{cut_bounds, has_pill_overlap};
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
     compute_layout_with_trailing_live, compute_layout_with_trailing_live_scratch,
     compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
-    layout_secure_placeholder,
+    layout_masked_secure_snapshot, layout_secure_placeholder,
 };
 #[doc(hidden)] pub use scratch::MeasureScratch;
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub use leaf_measure::{
-    compute_layout_with_trailing_masked, layout_masked_secure_snapshot,
-};
+#[doc(hidden)] pub use leaf_measure::compute_layout_with_trailing_masked;
 #[cfg(any(test, feature = "test-helpers"))]
 use leaf_measure::placeholder_height;
 

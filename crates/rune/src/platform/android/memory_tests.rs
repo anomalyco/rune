@@ -615,6 +615,7 @@ fn android_trim_memory_dispatches_compositor_trim_caches_after_init() {
     }
 
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let dormant_seen = Arc::new(Mutex::new(Vec::new()));
     let app = App::new(AppSpec::new(
         "AndroidTrim",
         (200.0, 200.0),
@@ -622,19 +623,30 @@ fn android_trim_memory_dispatches_compositor_trim_caches_after_init() {
         |_, _| el().size(200.0, 200.0),
     ))
     .compositor(TrimComp(Arc::clone(&seen)));
+    let dormant_app = App::new(AppSpec::new(
+        "AndroidTrimDormant",
+        (200.0, 200.0),
+        || (),
+        |_, _| el().size(200.0, 200.0),
+    ))
+    .compositor(TrimComp(Arc::clone(&dormant_seen)));
+    let dormant = WindowSpec::from_app("dormant", dormant_app)
+        .options({ let mut o: crate::WindowOptions = Default::default(); o.visible = false; o });
     let mut stack = make_stack();
     stack.set_viewport((200.0, 200.0), 1.0);
-    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    stack.set_initial(vec![
+        WindowSpec::from_app("main", app).into(),
+        dormant.into(),
+    ]);
 
-    // Uninitialized page does not invoke the compositor hook.
-    assert!(!stack.trim_memory(TrimMemoryAction::Pressure));
-    assert!(seen.lock().unwrap().is_empty());
-
+    // `set_initial` activates and initializes the root page, while the hidden secondary page stays
+    // uninitialized and must never invoke its compositor hook.
     stack.step_top_frame(0.0);
     assert!(!stack.trim_memory(TrimMemoryAction::Soft));
     assert!(!stack.trim_memory(TrimMemoryAction::Rest));
     assert!(!stack.trim_memory(TrimMemoryAction::UiHidden));
     assert!(!stack.trim_memory(TrimMemoryAction::Pressure));
+    assert!(dormant_seen.lock().unwrap().is_empty());
     assert_eq!(
         *seen.lock().unwrap(),
         vec![

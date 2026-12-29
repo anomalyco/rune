@@ -727,33 +727,38 @@ fn scroll_bar_drag_and_track_page_report_direct_while_tx_scroll_reports_programm
 
 #[test]
 fn kept_prepend_projects_thumb_in_the_same_frame_without_retelling_observers() {
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::rc::Rc;
-    type State = (f32, Rc<Cell<usize>>);
+    type State = (f32, Rc<RefCell<Vec<f32>>>);
     fn view((extra, seen): &State, _: &mut rune::Cx<State>) -> El {
         let seen = seen.clone();
         col().size(200.0, 240.0).child(col().key("vp").size(200.0, 240.0)
             .scroll(rune::ScrollSpec { stick_bottom: false })
-            .on_scroll_offset(move |_| seen.set(seen.get() + 1))
+            .on_scroll_offset(move |pos| seen.borrow_mut().push(pos.offset[1]))
             .child(col().w_full()
                 .child(el().key("prefix").h(400.0 + *extra))
                 .child(el().key("anchor").size(80.0, 24.0).fill(Color::WHITE))
                 .child(el().h(400.0)))
             .scroll_bar_styled(ScrollBarStyle::from_kit(&Kit::neutral(true)).always_visible()))
     }
-    let seen = Rc::new(Cell::new(0));
+    let seen = Rc::new(RefCell::new(Vec::new()));
     let mut rt = rune::Runtime::new((0.0, seen.clone()), view, (200.0, 240.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
     rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 350.0));
     rt.frame(0.01);
     let before = rect(&rt, "thumb")[1];
-    seen.set(0);
+    seen.borrow_mut().clear();
     rt.update(|s, tx| { s.0 = 608.0; tx.instant(); tx.keep_on_screen("anchor"); });
     rt.frame(0.01);
     let first = rect(&rt, "thumb")[1];
-    assert_eq!(seen.get(), 1);
+    // Pre-keep max growth notifies once, and post-`follow_keeps()` reconciliation delivers the
+    // final kept offset in the same frame without replaying on the following idle frame.
+    let offsets = seen.borrow().clone();
+    assert_eq!(offsets.len(), 2, "unexpected scroll offset deliveries: {offsets:?}");
+    assert!((offsets[0] - 350.0).abs() < 0.1 && (offsets[1] - 958.0).abs() < 0.1, "{offsets:?}");
     assert!((rect(&rt, "anchor")[1] - 50.0).abs() < 0.1);
     rt.frame(0.01);
+    assert_eq!(seen.borrow().len(), 2, "idle follow-up frame must not retell observers");
     let next = rect(&rt, "thumb")[1];
     assert!(first > before && (next - first).abs() < 0.1, "{before} -> {first} -> {next}");
 }
