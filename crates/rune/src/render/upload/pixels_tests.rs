@@ -602,6 +602,12 @@ fn upload_images_recovers_after_staging_loss_without_oob_panic() {
 
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
+    // Force Private staged-blit image uploads on physical Apple Silicon so dropping the
+    // unsubmitted encoder exercises `Staging::lost()` instead of direct `replaceRegion`.
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    if rune_gpu::uses_shared_textures(device) {
+        rune_gpu::metal::bench::set_shared_textures(device, false);
+    }
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
     let mut atlas = crate::text::Atlas::new();

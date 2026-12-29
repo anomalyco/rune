@@ -301,11 +301,19 @@ pub(super) fn create_compute_pipeline_direct(
         Ok(cs) => {
             let d = MTLComputePipelineDescriptor::new();
             d.set_compute_function(Some(&cs.function));
-            match shared.device.new_compute_pipeline_state(
-                &d,
-                MTLPipelineOption::empty(),
-                None,
-            ) {
+            let make = |options| shared.device.new_compute_pipeline_state(&d, options, None);
+            let compiled = match desc.cache {
+                Some(cache) => cache.raw.make(
+                    |archives| {
+                        // SAFETY: `archives` holds a live `MTLBinaryArchive` element.
+                        unsafe { d.set_binary_archives(Some(archives)) };
+                    },
+                    |a| a.add_compute_pipeline_functions(&d).is_ok(),
+                    make,
+                ),
+                None => make(MTLPipelineOption::empty()),
+            };
+            match compiled {
                 Ok(state) => {
                     let [x, y, z] = cs.workgroup.map(|n| n as usize);
                     let workgroup_memory = cs
@@ -582,11 +590,19 @@ pub(super) fn create_render_pipeline_direct(
     d.set_input_primitive_topology(class);
     d.set_raster_sample_count(desc.multisample.count.max(1) as usize);
     d.set_alpha_to_coverage_enabled(desc.multisample.alpha_to_coverage_enabled);
-    let state = match shared.device.new_render_pipeline_state(
-        &d,
-        MTLPipelineOption::empty(),
-        None,
-    ) {
+    let make = |options| shared.device.new_render_pipeline_state(&d, options, None);
+    let compiled = match desc.cache {
+        Some(cache) => cache.raw.make(
+            |archives| {
+                // SAFETY: `archives` holds a live `MTLBinaryArchive` element.
+                unsafe { d.set_binary_archives(Some(archives)) };
+            },
+            |a| a.add_render_pipeline_functions(&d).is_ok(),
+            make,
+        ),
+        None => make(MTLPipelineOption::empty()),
+    };
+    let state = match compiled {
         Ok(s) => s,
         Err(err) => {
             shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
