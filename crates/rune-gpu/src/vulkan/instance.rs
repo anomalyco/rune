@@ -632,7 +632,7 @@ impl VulkanAdapter {
                 unsafe { instance.raw.get_physical_device_features2(physical_device, f2) };
             },
         );
-        if shader_f16_support.supports_shader_f16() { features |= Features::SHADER_F16; }
+        features |= shader_f16_support.adapter_features();
         features |= super::format_features::probe(&instance, physical_device, device_api_version, &supported_extensions);
         features |= Features::PIPELINE_CACHE;
 

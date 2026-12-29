@@ -6,6 +6,7 @@ use std::ffi::CString;
 
 use super::VulkanError;
 use super::instance::VulkanInstanceShared;
+use super::shader_f16::ShaderF16Mode;
 use super::vk_ffi as vk;
 use crate::types::Features;
 
@@ -323,19 +324,19 @@ fn query_dmabuf_modifier_importable(
 }
 
 /// Validates that `adapter_features` satisfies every bit in `required_features` and returns
-/// whether `Features::SHADER_F16` should be enabled on the logical device.
+/// the [`ShaderF16Mode`] to enable on the logical device.
 pub(crate) fn validate_required_features(
     adapter_features: Features,
     required_features: Features,
-) -> Result<bool, VulkanError> {
-    let enable_shader_f16 = super::shader_f16::resolve_requested(adapter_features, required_features)
+) -> Result<ShaderF16Mode, VulkanError> {
+    let shader_f16_mode = super::shader_f16::resolve_requested(adapter_features, required_features)
         .map_err(VulkanError::Unsupported)?;
     if !(required_features - adapter_features).is_empty() {
         return Err(VulkanError::Unsupported(
             "required feature is not supported by this Vulkan adapter",
         ));
     }
-    Ok(enable_shader_f16)
+    Ok(shader_f16_mode)
 }
 
 /// Resolves the enabled [`Features`] reported by a logical Vulkan device from the caller's
@@ -345,7 +346,7 @@ pub(crate) fn validate_required_features(
 pub(crate) fn resolve_device_features(
     required_features: Features,
     enabled_extensions: &[&CStr],
-    enable_shader_f16: bool,
+    shader_f16_mode: ShaderF16Mode,
     enabled_v10: &vk::PhysicalDeviceFeatures,
 ) -> Features {
     let mut features = required_features;
@@ -354,8 +355,11 @@ pub(crate) fn resolve_device_features(
     {
         features.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
     }
-    if !enable_shader_f16 {
+    if !shader_f16_mode.allows_storage() {
         features.remove(Features::SHADER_F16);
+    }
+    if !shader_f16_mode.allows_arithmetic() {
+        features.remove(Features::SHADER_F16_ARITHMETIC);
     }
     super::pipeline_check::mask_unsupported_raster_features(
         &mut features,

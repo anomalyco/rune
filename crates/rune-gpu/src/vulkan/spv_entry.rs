@@ -219,7 +219,7 @@ pub(crate) fn create_shader_module_for_device(
 ) -> Result<(vk::ShaderModule, EntryPointRenames), ShaderError> {
     super::shader_f16::check_spv_capabilities(
         spirv,
-        shared.features.contains(crate::types::Features::SHADER_F16),
+        super::shader_f16::ShaderF16Mode::from_features(shared.features),
         shared.has_storage_push_constant_16,
     )
     .map_err(|msg| ShaderError::WgslCompile(msg.to_owned()))?;

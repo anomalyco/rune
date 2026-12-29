@@ -41,6 +41,7 @@ rune_alloc::bitflags! {
         const TEXTURE_INT64_ATOMIC = 1 << 34;
         const TEXTURE_FORMAT_AYUV = 1 << 35;
         const TEXTURE_FORMAT_Y410 = 1 << 36;
+        const SHADER_F16_ARITHMETIC = 1 << 37;
     }
 }
 
