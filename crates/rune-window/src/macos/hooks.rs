@@ -42,6 +42,7 @@ pub(crate) type DockMenuProvider = Box<dyn Fn() -> Option<Retained<NSMenu>>>;
 pub(crate) type ReopenHandler = Box<dyn Fn(bool) -> bool>;
 pub(crate) type ShouldTerminateHandler = fn() -> usize;
 pub(crate) type WillTerminateDeferHandler = fn() -> bool;
+pub(crate) type DidFinishLaunchingHandler = fn();
 pub(crate) type ContinueUserActivityHandler = fn(&AnyObject) -> bool;
 pub(crate) type RemoteNotificationHandler = fn(Option<&AnyObject>);
 pub(crate) type StandardMenuActionHandler = fn(&NSView, Sel);
@@ -54,6 +55,8 @@ thread_local! {
     static REOPEN_HANDLER: RefCell<Option<ReopenHandler>> = const { RefCell::new(None) };
     static SHOULD_TERMINATE_HANDLER: Cell<Option<ShouldTerminateHandler>> = const { Cell::new(None) };
     static WILL_TERMINATE_DEFER_HANDLER: Cell<Option<WillTerminateDeferHandler>> =
+        const { Cell::new(None) };
+    static DID_FINISH_LAUNCHING_HANDLER: Cell<Option<DidFinishLaunchingHandler>> =
         const { Cell::new(None) };
     static CONTINUE_USER_ACTIVITY_HANDLER: Cell<Option<ContinueUserActivityHandler>> =
         const { Cell::new(None) };
@@ -234,6 +237,21 @@ pub(crate) fn set_will_terminate_defer_handler(handler: Option<WillTerminateDefe
     if MainThreadMarker::new().is_some() {
         WILL_TERMINATE_DEFER_HANDLER.set(handler);
     }
+}
+
+pub(crate) fn set_did_finish_launching_handler(handler: Option<DidFinishLaunchingHandler>) {
+    if MainThreadMarker::new().is_some() {
+        DID_FINISH_LAUNCHING_HANDLER.set(handler);
+    }
+}
+
+pub(crate) fn invoke_did_finish_launching_handler() {
+    std::panic::catch_unwind(|| {
+        if let Some(handler) = DID_FINISH_LAUNCHING_HANDLER.get() {
+            handler();
+        }
+    })
+    .ok();
 }
 
 pub(crate) fn should_defer_will_terminate() -> bool {

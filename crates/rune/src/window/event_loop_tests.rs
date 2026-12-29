@@ -169,7 +169,12 @@ fn launch_config_skips_prewarm_and_warm_launch_for_windowless_and_accessory_apps
 
     // Accessory app that opens a window at launch keeps GPU prewarm but skips foreground parallel launch.
     let accessory_windowed = LaunchConfig::for_app(&App::new(spec()).accessory());
-    assert!(accessory_windowed.prewarm && accessory_windowed.opens_at_launch && !accessory_windowed.macos_warm_launch());
+    assert!(accessory_windowed.prewarm && accessory_windowed.opens_at_launch && !accessory_windowed.macos_warm_launch() && !accessory_windowed.needs_launch_reason);
+
+    // Deferred login-item windowless decision waits for applicationDidFinishLaunching: and skips
+    // speculative prewarm until the launch reason is known.
+    let deferred = LaunchConfig::for_app(&App::new(spec()).accessory().windowless_at_login());
+    assert!(deferred.needs_launch_reason && !deferred.prewarm && !deferred.opens_at_launch && !deferred.macos_warm_launch());
 
     // Windowless primary + windowless secondary stays windowless; adding a visible secondary opens at launch.
     let mut all_windowless = App::new(spec()).windowless();

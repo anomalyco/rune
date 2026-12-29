@@ -43,6 +43,7 @@ mod chrome_spec;
 #[doc(hidden)] pub mod hooks;
 #[doc(hidden)] pub mod io_source;
 mod keymap;
+#[doc(hidden)] pub mod launch_reason;
 mod observability;
 #[doc(hidden)] pub mod options;
 mod pacing;
@@ -75,6 +76,7 @@ pub use frame_sink::{
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use io_source::{IoAction, IoControl, IoInterest, IoReadiness, IoSourceError, IoSourceHandle, NativeIoSource, io_sources_supported};
+pub use launch_reason::{LaunchReason, launch_reason, launched_at_login};
 pub use quit_request::{QuitKeyEvent, QuitKeyResponse, QuitResponse};
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
@@ -154,6 +156,7 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub init: run::AppInit<S>,
     #[doc(hidden)] pub argv: Option<Vec<String>>,
     #[doc(hidden)] pub open: bool,
+    #[doc(hidden)] pub windowless_if: Option<Box<dyn FnOnce(LaunchReason) -> bool>>,
     #[doc(hidden)] pub release_gpu: bool,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
@@ -359,6 +362,7 @@ impl<S: 'static> App<S> {
             init: run::AppInit::Spec,
             argv: None,
             open: true,
+            windowless_if: None,
             release_gpu: false,
             release_gpu_minimized: None,
             release_surface_hidden: None,

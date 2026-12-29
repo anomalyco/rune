@@ -9,6 +9,8 @@ impl Windows {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             reset_device_events();
             crate::marks::mark("loop.resumed");
+            #[cfg(target_os = "macos")]
+            crate::app::launch_reason::capture_current_apple_event();
             #[cfg(all(feature = "accessibility", target_os = "macos"))]
             if !crate::a11y::env_a11y_disabled() {
                 crate::a11y_host::install_macos_app_accessibility();

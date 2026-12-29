@@ -328,6 +328,21 @@ pub fn set_login_item(enabled: bool) -> Result<LoginItemStatus, LoginItemError> 
     set_enabled(enabled)
 }
 
+/// Returns `true` when the operating system started this process as a login item.
+///
+/// On macOS, Rune captures this from the launch `kAEOpenApplication` Apple Event
+/// (`keyAEPropData == keyAELaunchedAsLogInItem`) during `applicationDidFinishLaunching:`,
+/// including for apps registered via `SMAppService.mainAppService`. To skip opening the first
+/// window on a login launch, use `App::windowless_at_login` or `App::windowless_if`.
+///
+/// On Windows, Linux, web, Android, and iOS, this currently returns `false`; pass an explicit
+/// argument via [`LoginItemOptions::arg`] on Windows and Linux. Non-blocking and safe to call from
+/// any thread.
+#[inline]
+pub fn launched_at_login() -> bool {
+    crate::app::launched_at_login()
+}
+
 #[doc(hidden)] pub fn validate_app_id(id: &str) -> Result<&str, LoginItemError> {
     let trimmed = id.trim();
     if trimmed.is_empty() || trimmed != id {

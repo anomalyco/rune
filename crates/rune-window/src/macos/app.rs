@@ -387,6 +387,7 @@ impl RuneApplicationDelegate {
         // SAFETY: AppKit invokes `applicationDidFinishLaunching:` on the main thread.
         let app = unsafe { NSApplication::shared_application() };
         if self.ivars().panic_info.is_panicking() { stop_app_immediately(&app); return; }
+        super::hooks::invoke_did_finish_launching_handler();
 
         if let Some(policy) = self.ivars().activation_policy {
             let _ = app.set_activation_policy(policy);
