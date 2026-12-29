@@ -1,0 +1,1 @@
+- Clipboard (macOS): decode non-PNG raster bytes placed under `public.png` (such as JPEG) to upright PNG through ImageIO instead of dropping the image, while keeping valid PNG bytes untouched and falling through on invalid payloads (#13353).

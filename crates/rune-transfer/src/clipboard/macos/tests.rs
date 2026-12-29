@@ -1,6 +1,7 @@
 use super::super::{ClipboardImage, MAX_IMAGE_BYTES};
 use super::imageio::{
-    encode_with_imageio, image_source_primary, image_to_png, png_to_tiff, read_image,
+    decode_png_slot, encode_with_imageio, image_source_primary, image_to_png, png_to_tiff,
+    read_image,
 };
 use super::{test_pasteboard, *};
 
@@ -431,6 +432,7 @@ fn oversized_headers_and_invalid_bytes_are_rejected_before_decode() {
 
     // Invalid bytes on any image UTI return None safely.
     for uti in [
+        "public.png",
         "public.jpeg",
         "public.heic",
         "com.compuserve.gif",
@@ -440,6 +442,65 @@ fn oversized_headers_and_invalid_bytes_are_rejected_before_decode() {
         set_pb_data(&pb, uti, b"not an image");
         assert!(read_image(&pb).is_none(), "corrupt {uti} returns None");
     }
+}
+
+#[test]
+fn non_png_bytes_under_public_png_decode_via_imageio() {
+    let png = png_2x3();
+    let passthrough = decode_png_slot(&png).expect("valid PNG passes through");
+    assert_eq!(passthrough.png(), png.as_slice());
+
+    let jpeg = encode_with_imageio(&png, "public.jpeg", None).expect("encode JPEG");
+    let from_jpeg = decode_png_slot(&jpeg).expect("JPEG under public.png decodes");
+    assert_eq!(from_jpeg.size(), (2, 3));
+    assert!(from_jpeg.png().starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let jpeg_rot6 = encode_with_imageio(&png_16x8_red_left_blue_right(), "public.jpeg", Some(6))
+        .expect("encode EXIF-6 JPEG");
+    let upright = decode_png_slot(&jpeg_rot6).expect("rotated JPEG under public.png decodes");
+    assert_eq!(upright.size(), (8, 16));
+
+    let gif = encode_with_imageio(&png, "com.compuserve.gif", None).expect("encode GIF");
+    assert_eq!(decode_png_slot(&gif).map(|i| i.size()), Some((2, 3)));
+
+    let mut jpeg_bomb = jpeg.clone();
+    assert!(patch_jpeg_sof_dimensions(&mut jpeg_bomb, 9000, 9000));
+    assert!(decode_png_slot(&jpeg_bomb).is_none());
+    assert!(decode_png_slot(b"").is_none());
+    assert!(decode_png_slot(b"not an image").is_none());
+    assert!(decode_png_slot(b"\x89PNG\r\n\x1a\ntruncated").is_none());
+
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit static.
+    let ty_png = unsafe { static_nsstring(NSPasteboardTypePNG) };
+    pb.clear_contents();
+    assert!(pb.set_data_for_type(Some(&NSData::with_bytes(&jpeg)), &ty_png));
+    let pasted = read_image(&pb).expect("read_image decodes JPEG placed under public.png");
+    assert_eq!(pasted.size(), (2, 3));
+    assert!(pasted.png().starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(
+        read(&pb, true).unwrap().image().map(ClipboardImage::size),
+        Some((2, 3))
+    );
+    assert!(read_format(&pb, MIME_PNG).is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")));
+
+    // Oversized non-PNG bytes under public.png are rejected before decoding.
+    pb.clear_contents();
+    assert!(pb.set_data_for_type(Some(&NSData::with_bytes(&jpeg_bomb)), &ty_png));
+    assert!(read_image(&pb).is_none());
+
+    // Corrupt bytes under public.png fall through to a valid sibling image type.
+    pb.clear_contents();
+    assert!(pb.set_data_for_type(Some(&NSData::with_bytes(b"not an image")), &ty_png));
+    assert!(pb.set_data_for_type(
+        Some(&NSData::with_bytes(&jpeg)),
+        &NSString::from_str("public.jpeg")
+    ));
+    let fallback = read_image(&pb).expect("falls through from corrupt public.png to public.jpeg");
+    assert_eq!(fallback.size(), (2, 3));
+    assert!(fallback.png().starts_with(b"\x89PNG\r\n\x1a\n"));
 }
 
 #[test]
