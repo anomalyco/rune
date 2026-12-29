@@ -37,8 +37,8 @@ impl FieldMenuContext {
     /// Current ordered selection byte range (`edit.range()`) when the menu opens.
     pub fn selection(&self) -> (usize, usize) { self.selection }
 
-    /// Byte range of the misspelled word at the click/selection, when Rune's spell checker
-    /// detected one.
+    /// Byte range of the misspelled word at the click, caret, or selection, when Rune's spell
+    /// checker detected one.
     pub fn misspelled_word(&self) -> Option<(usize, usize)> { self.misspelled_word }
 }
 
