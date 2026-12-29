@@ -1,0 +1,1 @@
+- Runtime (`rune-runtime`): mark non-link touch taps on the active `El::ime_cursor` surface (`KeyboardTarget::App`) as field taps so retapping an already-focused custom editor or terminal reopens a dismissed soft keyboard on iOS and Android (#13359).
