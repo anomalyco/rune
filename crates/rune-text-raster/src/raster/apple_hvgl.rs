@@ -298,11 +298,8 @@ mod platform {
         has_hvgl
     }
 
-    fn descriptor_matches_face(desc: &CTFontDescriptor, exp: &FaceExpect) -> bool {
-        let Some(probe) = CTFont::with_font_descriptor(desc, 0.0, None) else {
-            return false;
-        };
-        if !ct_font_is_hvgl_only(&probe)
+    fn font_matches_face(probe: &CTFont, exp: &FaceExpect) -> bool {
+        if !ct_font_is_hvgl_only(probe)
             || usize::try_from(probe.glyph_count()).ok() != Some(usize::from(exp.num_glyphs))
             || probe.units_per_em() != u32::from(exp.upem)
         {
@@ -312,6 +309,10 @@ mod platform {
             let mut g = [0u16];
             probe.glyphs_for_characters(&[unit], &mut g) && g[0] == expected_gid
         })
+    }
+
+    fn descriptor_matches_face(desc: &CTFontDescriptor, exp: &FaceExpect) -> bool {
+        CTFont::with_font_descriptor(desc, 0.0, None).is_some_and(|p| font_matches_face(&p, exp))
     }
 
     /// Selects a descriptor matching `exp` and reports whether it came from an `fvar` named
@@ -367,12 +368,31 @@ mod platform {
         })
     }
 
+    fn select_direct_from_url(url: &CfRef<CFURL>, want: &str, exp: &FaceExpect) -> Option<CfRef<CTFontDescriptor>> {
+        let cf_name = CFString::from_str(want);
+        let vals = [url.as_type_ref(), cf_name.as_type_ref()];
+        // SAFETY: `kCTFontURLAttribute` and `kCTFontNameAttribute` are static CoreText attribute
+        // keys expecting `CFURL` and `CFString`; both values stay live for `from_pairs`.
+        let desc = unsafe {
+            let keys = [kCTFontURLAttribute.cast(), kCTFontNameAttribute.cast()];
+            CTFontDescriptor::with_attributes(&CFDictionary::from_pairs(&keys, &vals))
+        }?;
+        let probe = CTFont::with_font_descriptor(&desc, 0.0, None)?;
+        if probe.copy_post_script_name()?.to_string_utf8() != want { return None; }
+        // SAFETY: `probe` is live and `kCTFontURLAttribute` is a read-only attribute key.
+        let probe_url = url_from_attr(unsafe { probe.copy_attribute(kCTFontURLAttribute) })?;
+        (probe_url.cf_equal(url) && font_matches_face(&probe, exp)).then_some(desc)
+    }
+
     fn select_from_url(
-        url: &CFURL,
+        url: &CfRef<CFURL>,
         index: u32,
         exp: &FaceExpect,
         allow_index_fallback: bool,
     ) -> Option<(CfRef<CTFontDescriptor>, bool)> {
+        if let Some(desc) = exp.want_ps.as_deref().and_then(|w| select_direct_from_url(url, w, exp)) {
+            return Some((desc, false));
+        }
         let descriptors = create_font_descriptors_from_url(url)?;
         // SAFETY: `create_font_descriptors_from_url` returns `CTFontDescriptor` elements.
         unsafe { select_from_array(&descriptors, index, exp, allow_index_fallback) }

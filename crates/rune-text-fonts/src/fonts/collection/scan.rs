@@ -306,16 +306,45 @@ fn public_pingfang_family(name: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
-    let resolved = match pick_english_or_first(name_table, name_id::TYPO_FAMILY) {
-        NameLookup::Found(s) => s,
-        NameLookup::EmptyOrInvalid => return None,
+fn raw_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
+    match pick_english_or_first(name_table, name_id::TYPO_FAMILY) {
+        NameLookup::Found(s) => Some(s),
+        NameLookup::EmptyOrInvalid => None,
         NameLookup::Absent => match pick_english_or_first(name_table, name_id::FAMILY) {
-            NameLookup::Found(s) => s,
-            NameLookup::Absent | NameLookup::EmptyOrInvalid => return None,
+            NameLookup::Found(s) => Some(s),
+            NameLookup::Absent | NameLookup::EmptyOrInvalid => None,
         },
-    };
+    }
+}
+
+fn resolve_family_name_from_table(name_table: &Name<'_>) -> Option<String> {
+    let resolved = raw_family_name_from_table(name_table)?;
     Some(public_pingfang_family(&resolved).map_or(resolved, str::to_owned))
+}
+
+/// Returns the first non-hidden (not `.`-prefixed) raw family name across the unique SFNT faces in
+/// `data` without expanding variable-font named instances.
+///
+/// Returns `None` when `data` cannot be parsed as a non-empty SFNT/TTC (so callers can fall back
+/// to the platform font manager), and `Some(None)` when every readable face is hidden or nameless.
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn first_public_family_name(data: &[u8]) -> Option<Option<String>> {
+    let count = face_count(data).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let mut saw_face = false;
+    for index in unique_face_indices(data, count) {
+        let font = FontRef::from_index(data, index).ok()?;
+        saw_face = true;
+        if let Ok(name_table) = font.name()
+            && let Some(name) = raw_family_name_from_table(&name_table)
+            && !name.starts_with('.')
+        {
+            return Some(Some(name));
+        }
+    }
+    saw_face.then_some(None)
 }
 
 fn resolve_family_name(font: &FontRef<'_>, override_name: Option<&str>) -> Option<String> {

@@ -12,6 +12,11 @@ fn apple_immutable_paths_accept_system_fonts_and_mobileasset_font_payloads() {
         "/System/Library/Fonts/",
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Fonts/Subsets/Osaka.ttf",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Fonts/ApplicationSupport/Algiers.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
         "/System/Library/AssetsV2/com_apple_MobileAsset_Font7/abc123.asset/AssetData/PingFang.ttc",
         "/System/Library/AssetsV2/com_apple_MobileAsset_Font8/0123456789abcdef.asset/AssetData/PingFang.ttc",
         "/System/Library/AssetsV2/com_apple_MobileAsset_Font9/deadbeef.asset/AssetData/Sub/Font.otf",
@@ -35,6 +40,19 @@ fn apple_immutable_paths_reject_other_assets_metadata_traversal_and_mutable_dirs
         "/System/Library/AssetsV2/com_apple_MobileAsset_Font8Extra/abc.asset/AssetData/Foo.ttc",
         "/System/Library/AssetsV2/com_apple_MobileAsset_Font8.xml",
         "/System/Library/AssetsV2/downloadDir/abc.asset/AssetData/Foo.ttc",
+        // Non-font FontServices.framework entries and unrelated PrivateFrameworks.
+        "/System/Library/PrivateFrameworks",
+        "/System/Library/PrivateFrameworks/Other.framework/Versions/A/Resources/Reserved/Foo.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework",
+        "/System/Library/PrivateFrameworks/FontServices.framework/libType1Scaler.dylib",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/FontServices",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Info.plist",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/TypographyPanel.bundle/Foo",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Fonts",
+        "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/../../Info.plist",
         // Legacy Assets v1 root and sibling prefix collision.
         "/System/Library/Assets/com_apple_MobileAsset_Font8/abc.asset/AssetData/PingFang.ttc",
         "/System/Library/FontsEvil/Foo.ttf",
@@ -85,9 +103,18 @@ fn apple_immutable_paths_reject_other_assets_metadata_traversal_and_mutable_dirs
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_canonical_system_and_mobileasset_fonts_match() {
-    let system_font = Path::new("/System/Library/Fonts/SFNS.ttf");
-    if system_font.is_file() {
-        assert!(is_immutable_system_font_path(system_font));
+    for candidate in [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc",
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+    ] {
+        let system_font = Path::new(candidate);
+        if system_font.is_file() {
+            assert!(
+                is_immutable_system_font_path(system_font),
+                "expected canonical Apple system font to be accepted: {candidate}",
+            );
+        }
     }
 
     // Verify a live MobileAsset font payload (if present) still matches after `fs::canonicalize`

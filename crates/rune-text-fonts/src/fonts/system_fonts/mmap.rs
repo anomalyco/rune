@@ -40,6 +40,10 @@ pub fn checked_font_file_len(byte_len: u64) -> Option<usize> {
 ///
 /// - `/System/Library/Fonts` (and descendants): resides on the read-only, SIP-protected sealed
 ///   system volume.
+/// - `/System/Library/PrivateFrameworks/FontServices.framework/{Versions/<ver>/Resources/{Reserved,Fonts},Resources/{Reserved,Fonts},CorePrivate}/...`:
+///   Apple-shipped reserved and bundled font payloads (such as `PingFangUI.ttc` returned by
+///   CoreText's public `kCTFontURLAttribute`) on the read-only, SIP-protected sealed system
+///   volume. Restricting to those subdirectories excludes framework binaries, plists, and bundles.
 /// - `/System/Library/AssetsV2/com_apple_MobileAsset_Font<digits>/<id>.asset/AssetData/...`:
 ///   firmlinked to the Data volume (not the sealed system volume), SIP-protected and root-owned,
 ///   and managed by `mobileassetd`. Updates stage a new `<id>.asset` directory and unlink the old
@@ -69,8 +73,38 @@ fn is_immutable_apple_font_path(path: &Path) -> bool {
     {
         return false;
     }
+    fn has_only_normal_children(components: std::path::Components<'_>) -> bool {
+        let mut has_child = false;
+        for component in components {
+            if !matches!(component, Component::Normal(_)) {
+                return false;
+            }
+            has_child = true;
+        }
+        has_child
+    }
+
     match next_normal(components.next()) {
         Some("Fonts") => components.all(|c| matches!(c, Component::Normal(_))),
+        Some("PrivateFrameworks") => {
+            if next_normal(components.next()) != Some("FontServices.framework") {
+                return false;
+            }
+            match next_normal(components.next()) {
+                Some("Versions") => {
+                    next_normal(components.next()).is_some_and(|ver| !ver.is_empty())
+                        && next_normal(components.next()) == Some("Resources")
+                        && matches!(next_normal(components.next()), Some("Reserved" | "Fonts"))
+                        && has_only_normal_children(components)
+                }
+                Some("Resources") => {
+                    matches!(next_normal(components.next()), Some("Reserved" | "Fonts"))
+                        && has_only_normal_children(components)
+                }
+                Some("CorePrivate") => has_only_normal_children(components),
+                _ => false,
+            }
+        }
         Some("AssetsV2") => {
             let Some(version) = next_normal(components.next())
                 .and_then(|s| s.strip_prefix("com_apple_MobileAsset_Font"))
@@ -86,17 +120,8 @@ fn is_immutable_apple_font_path(path: &Path) -> bool {
             if !bundle.strip_suffix(".asset").is_some_and(|stem| !stem.is_empty()) {
                 return false;
             }
-            if next_normal(components.next()) != Some("AssetData") {
-                return false;
-            }
-            let mut has_child = false;
-            for component in components {
-                if !matches!(component, Component::Normal(_)) {
-                    return false;
-                }
-                has_child = true;
-            }
-            has_child
+            next_normal(components.next()) == Some("AssetData")
+                && has_only_normal_children(components)
         }
         _ => false,
     }

@@ -93,3 +93,15 @@ fn oversized_family_name_and_fvar_axis_count_are_rejected() {
     fvar.resize(16 + 257 * 20, 0);
     assert!(rune_font::Fvar::parse(&fvar).is_err());
 }
+
+#[test]
+fn first_public_family_name_distinguishes_invalid_hidden_and_public() {
+    assert_eq!(super::first_public_family_name(b""), None);
+    assert_eq!(super::first_public_family_name(b"not a font"), None);
+
+    let public_sfnt = build_name_only_sfnt(4);
+    assert_eq!(super::first_public_family_name(&public_sfnt), Some(Some("AAAA".to_owned())));
+
+    let huge_sfnt = build_name_only_sfnt(300);
+    assert_eq!(super::first_public_family_name(&huge_sfnt), Some(None));
+}
