@@ -54,6 +54,28 @@ pub(super) fn report_vk_error_for(hub: &ErrorHub, label: Option<&str>, err: &Vul
     }
 }
 
+/// Reports a `create_texture` error, naming the requested format and `sample_count` when the
+/// adapter does not support that multisample count.
+pub(super) fn report_texture_error(
+    hub: &ErrorHub,
+    desc: &crate::types::TextureDescriptor<Label<'_>, &[TextureFormat]>,
+    err: &VulkanError,
+) {
+    if matches!(
+        err,
+        VulkanError::Unsupported(msg)
+            if *msg == super::super::format_features::UNSUPPORTED_SAMPLE_COUNT_ERR
+    ) {
+        hub.report_validation(super::super::format_features::format_unsupported_sample_count_error(
+            desc.label,
+            desc.format,
+            desc.sample_count,
+        ));
+        return;
+    }
+    report_vk_error_for(hub, desc.label, err);
+}
+
 pub(super) fn resolve_bounds<S: RangeBounds<BufferAddress>>(bounds: S, total: u64) -> Range<u64> {
     let start = match bounds.start_bound() {
         Bound::Included(&s) => s.min(total),

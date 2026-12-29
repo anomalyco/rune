@@ -478,7 +478,7 @@ impl VulkanDevice {
             mip_levels,
             array_layers,
             samples: super::try_sample_count_to_vk(desc.sample_count)
-                .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"))?,
+                .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1, 2, 4, 8, or 16"))?,
             tiling: vk::ImageTiling::OPTIMAL,
             usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
             sharing_mode: vk::SharingMode::EXCLUSIVE,

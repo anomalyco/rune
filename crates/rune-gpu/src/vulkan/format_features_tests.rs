@@ -1,13 +1,21 @@
 use super::VulkanError;
 use super::format_features::{
-    DRM_FORMAT_MOD_INVALID, NORM16_FORMATS, can_query_dmabuf_modifiers,
-    has_importable_dmabuf_modifier, has_importable_sampled_planar_modifier,
-    resolve_device_features, supports_16bit_norm_with, validate_required_features,
+    DRM_FORMAT_MOD_INVALID, NORM16_FORMATS, UNSUPPORTED_SAMPLE_COUNT_ERR,
+    can_query_dmabuf_modifiers, format_unsupported_sample_count_error,
+    framebuffer_sample_counts_for_format, has_importable_dmabuf_modifier,
+    has_importable_sampled_planar_modifier, resolve_device_features,
+    sample_counts_to_format_flags, supports_16bit_norm_with, texture_format_features_with,
+    validate_multisampled_view_dim, validate_required_features, validate_sample_count_with,
 };
+use super::pipeline_check::VulkanPipelineLimits;
 use super::shader_f16::ShaderF16Mode;
 use super::vk_ffi as vk;
 use crate::types::{
-    Backends, DeviceDescriptor, ErrorFilter, Features, InstanceDescriptor, Limits,
+    Backends, BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, DeviceDescriptor,
+    ErrorFilter, Extent3d, Features, InstanceDescriptor, Label, Limits, LoadOp, MapMode,
+    Operations, Origin3d, PollType, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureFormatFeatureFlags, TextureUsages, TextureViewDescriptor, TextureViewDimension,
 };
 
 #[test]
@@ -366,4 +374,505 @@ fn request_device_reports_only_requested_features_when_adapter_present() {
         rune_core::task::block_on(scope.pop()).is_none(),
         "16-byte immediate pipeline layout must succeed when IMMEDIATES is enabled",
     );
+}
+
+fn sample_limits(
+    color: vk::SampleCountFlags,
+    depth: vk::SampleCountFlags,
+    stencil: vk::SampleCountFlags,
+) -> VulkanPipelineLimits {
+    VulkanPipelineLimits {
+        max_vertex_input_attribute_offset: 2047,
+        framebuffer_color_sample_counts: color,
+        framebuffer_depth_sample_counts: depth,
+        framebuffer_stencil_sample_counts: stencil,
+        framebuffer_no_attachments_sample_counts: vk::SampleCountFlags::TYPE_1,
+    }
+}
+
+fn img_props(
+    sample_counts: vk::SampleCountFlags,
+    max_array_layers: u32,
+) -> vk::ImageFormatProperties {
+    vk::ImageFormatProperties { sample_counts, max_array_layers, ..Default::default() }
+}
+
+fn msaa_desc(
+    format: TextureFormat,
+    sample_count: u32,
+    layers: u32,
+    usage: TextureUsages,
+) -> TextureDescriptor<Label<'static>, &'static [TextureFormat]> {
+    TextureDescriptor {
+        label: None,
+        size: Extent3d { width: 16, height: 16, depth_or_array_layers: layers },
+        mip_level_count: 1,
+        sample_count,
+        dimension: TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    }
+}
+
+#[test]
+fn texture_format_features_intersects_image_props_and_framebuffer_limits() {
+    use TextureFormatFeatureFlags as FF;
+    use vk::SampleCountFlags as SC;
+
+    assert_eq!(
+        sample_counts_to_format_flags(SC::TYPE_1 | SC::TYPE_2 | SC::TYPE_8),
+        FF::MULTISAMPLE_X2 | FF::MULTISAMPLE_X8,
+    );
+    assert_eq!(
+        sample_counts_to_format_flags(SC::TYPE_4 | SC::TYPE_16),
+        FF::MULTISAMPLE_X4 | FF::MULTISAMPLE_X16,
+    );
+
+    let limits = sample_limits(
+        SC::TYPE_1 | SC::TYPE_2 | SC::TYPE_4,
+        SC::TYPE_1 | SC::TYPE_2 | SC::TYPE_4 | SC::TYPE_8,
+        SC::TYPE_1 | SC::TYPE_4,
+    );
+    assert_eq!(
+        framebuffer_sample_counts_for_format(TextureFormat::Rgba8Unorm, limits),
+        SC::TYPE_1 | SC::TYPE_2 | SC::TYPE_4,
+    );
+    assert_eq!(
+        framebuffer_sample_counts_for_format(TextureFormat::Depth32Float, limits),
+        SC::TYPE_1 | SC::TYPE_2 | SC::TYPE_4 | SC::TYPE_8,
+    );
+    assert_eq!(
+        framebuffer_sample_counts_for_format(TextureFormat::Stencil8, limits),
+        SC::TYPE_1 | SC::TYPE_4,
+    );
+    assert_eq!(
+        framebuffer_sample_counts_for_format(TextureFormat::Depth24PlusStencil8, limits),
+        SC::TYPE_1 | SC::TYPE_4,
+    );
+
+    let color = texture_format_features_with(
+        TextureFormat::Rgba8Unorm,
+        Features::empty(),
+        limits,
+        || Some(img_props(SC::TYPE_1 | SC::TYPE_2 | SC::TYPE_4 | SC::TYPE_8, 256)),
+    );
+    assert!(color.flags.contains(FF::MULTISAMPLE_X2 | FF::MULTISAMPLE_X4 | FF::MULTISAMPLE_RESOLVE));
+    assert!(!color.flags.intersects(FF::MULTISAMPLE_X8 | FF::MULTISAMPLE_X16));
+
+    // Single-sample-only format drops all MULTISAMPLE_X* flags and MULTISAMPLE_RESOLVE.
+    let no_msaa = texture_format_features_with(
+        TextureFormat::Rgba8Unorm,
+        Features::empty(),
+        limits,
+        || Some(img_props(SC::TYPE_1, 256)),
+    );
+    assert!(!no_msaa.flags.intersects(
+        FF::MULTISAMPLE_X2
+            | FF::MULTISAMPLE_X4
+            | FF::MULTISAMPLE_X8
+            | FF::MULTISAMPLE_X16
+            | FF::MULTISAMPLE_RESOLVE
+    ));
+
+    // Missing properties2 keeps guaranteed format features unchanged.
+    let fallback = texture_format_features_with(
+        TextureFormat::Rgba8Unorm,
+        Features::empty(),
+        limits,
+        || None,
+    );
+    assert_eq!(fallback, TextureFormat::Rgba8Unorm.guaranteed_format_features(Features::empty()));
+
+    // Non-renderable and compressed formats never query image format properties.
+    let bc = texture_format_features_with(
+        TextureFormat::Bc1RgbaUnorm,
+        Features::TEXTURE_COMPRESSION_BC,
+        limits,
+        || panic!("compressed format must not be queried for MSAA"),
+    );
+    assert!(!bc.flags.intersects(FF::MULTISAMPLE_X2 | FF::MULTISAMPLE_X4));
+    let snorm = texture_format_features_with(
+        TextureFormat::R8Snorm,
+        Features::empty(),
+        limits,
+        || panic!("non-renderable format must not be queried for MSAA"),
+    );
+    assert!(!snorm.flags.intersects(FF::MULTISAMPLE_X2 | FF::MULTISAMPLE_X4));
+}
+
+#[test]
+fn validate_sample_count_and_view_dim_are_strictly_opt_in() {
+    use vk::SampleCountFlags as SC;
+
+    let s124 = SC::TYPE_1 | SC::TYPE_2 | SC::TYPE_4;
+    let limits = sample_limits(s124, s124, s124);
+    let ra = TextureUsages::RENDER_ATTACHMENT;
+    let transient = ra | TextureUsages::TRANSIENT_ATTACHMENT;
+    let ok_props = || Some(img_props(s124, 256));
+
+    // Without either feature, existing errors stay unchanged.
+    assert!(matches!(
+        validate_sample_count_with(
+            Features::empty(),
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 2, 1, ra),
+            ok_props,
+        ),
+        Err(VulkanError::InvalidArgument("texture sample_count must be 1 or 4")),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            Features::empty(),
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 4, 2, ra),
+            ok_props,
+        ),
+        Err(VulkanError::InvalidArgument(
+            "multisampled texture must be 2D, 1 mip, 1 layer, uncompressed, with RENDER_ATTACHMENT and no STORAGE_BINDING"
+        )),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            Features::empty(),
+            limits,
+            &msaa_desc(TextureFormat::Rgba32Float, 4, 1, ra),
+            ok_props,
+        ),
+        Err(VulkanError::InvalidArgument("texture format does not support multisampling")),
+    ));
+    assert!(
+        validate_sample_count_with(
+            Features::empty(),
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 4, 1, ra),
+            ok_props,
+        )
+        .is_ok()
+    );
+
+    // TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES alone unlocks reported counts (e.g. 2x), not arrays.
+    let spec = Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+    assert!(
+        validate_sample_count_with(
+            spec,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 2, 1, ra),
+            ok_props,
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_sample_count_with(
+            spec,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 2, 2, ra),
+            ok_props,
+        ),
+        Err(VulkanError::InvalidArgument(msg)) if msg.contains("1 layer"),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            spec,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 3, 1, ra),
+            ok_props,
+        ),
+        Err(VulkanError::InvalidArgument("texture sample_count must be 1, 2, 4, 8, or 16")),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            spec,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 8, 1, ra),
+            ok_props,
+        ),
+        Err(VulkanError::Unsupported(UNSUPPORTED_SAMPLE_COUNT_ERR)),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            spec,
+            sample_limits(SC::TYPE_1 | SC::TYPE_4, s124, s124),
+            &msaa_desc(TextureFormat::Rgba8Unorm, 2, 1, ra),
+            ok_props,
+        ),
+        Err(VulkanError::Unsupported(UNSUPPORTED_SAMPLE_COUNT_ERR)),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            spec,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 2, 1, ra),
+            || Some(vk::ImageFormatProperties::default()),
+        ),
+        Err(VulkanError::Unsupported(UNSUPPORTED_SAMPLE_COUNT_ERR)),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            spec,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 2, 1, ra),
+            || None,
+        ),
+        Err(VulkanError::Unsupported(UNSUPPORTED_SAMPLE_COUNT_ERR)),
+    ));
+
+    // MULTISAMPLE_ARRAY alone unlocks multi-layer 4x (including transient color & depth), not 2x.
+    let arr = Features::MULTISAMPLE_ARRAY;
+    for (fmt, usage) in [
+        (TextureFormat::Rgba8Unorm, ra),
+        (TextureFormat::Rgba8Unorm, transient),
+        (TextureFormat::Depth32Float, transient),
+    ] {
+        assert!(
+            validate_sample_count_with(arr, limits, &msaa_desc(fmt, 4, 2, usage), ok_props).is_ok(),
+            "{fmt:?} {usage:?}",
+        );
+    }
+    assert!(matches!(
+        validate_sample_count_with(
+            arr,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 2, 2, ra),
+            ok_props,
+        ),
+        Err(VulkanError::InvalidArgument("texture sample_count must be 1 or 4")),
+    ));
+    assert!(matches!(
+        validate_sample_count_with(
+            arr,
+            limits,
+            &msaa_desc(TextureFormat::Rgba8Unorm, 4, 2, ra),
+            || Some(img_props(s124, 1)),
+        ),
+        Err(VulkanError::Unsupported(_)),
+    ));
+
+    // Both features together allow 2x and 4x multi-layer transient color and depth.
+    let both = spec | arr;
+    for (fmt, usage) in [
+        (TextureFormat::Rgba8Unorm, ra),
+        (TextureFormat::Rgba8Unorm, transient),
+        (TextureFormat::Depth32Float, transient),
+    ] {
+        assert!(
+            validate_sample_count_with(both, limits, &msaa_desc(fmt, 2, 2, usage), ok_props)
+                .is_ok(),
+            "{fmt:?} {usage:?}",
+        );
+    }
+
+    // View dimension gating.
+    assert!(validate_multisampled_view_dim(4, TextureViewDimension::D2, Features::empty()).is_ok());
+    assert!(matches!(
+        validate_multisampled_view_dim(4, TextureViewDimension::D2Array, Features::empty()),
+        Err(VulkanError::InvalidArgument("multisampled texture view must have dimension D2")),
+    ));
+    assert!(validate_multisampled_view_dim(2, TextureViewDimension::D2Array, arr).is_ok());
+    assert!(validate_multisampled_view_dim(2, TextureViewDimension::Cube, arr).is_err());
+    assert!(validate_multisampled_view_dim(2, TextureViewDimension::CubeArray, arr).is_err());
+    assert!(validate_multisampled_view_dim(1, TextureViewDimension::Cube, Features::empty()).is_ok());
+
+    // Unsupported sample-count message names both format and count (and preserves label).
+    let msg = format_unsupported_sample_count_error(Some("eye"), TextureFormat::Rgba8Unorm, 16);
+    assert!(msg.starts_with("eye: "), "{msg}");
+    assert!(msg.contains("Rgba8Unorm") && msg.contains("16"), "{msg}");
+    let unlabeled = format_unsupported_sample_count_error(None, TextureFormat::Depth32Float, 8);
+    assert!(unlabeled.contains("Depth32Float") && unlabeled.contains('8'), "{unlabeled}");
+}
+
+#[test]
+fn opt_in_msaa_2x_and_array_resolve_when_adapter_present() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let instance = super::exports::Instance::new(InstanceDescriptor {
+        backends: Backends::VULKAN,
+        ..InstanceDescriptor::new_without_display_handle()
+    });
+    let Some(adapter) =
+        rune_core::task::block_on(instance.enumerate_adapters(Backends::VULKAN)).into_iter().next()
+    else {
+        return;
+    };
+    let supported = adapter.features();
+    assert!(supported.contains(Features::MULTISAMPLE_ARRAY));
+    let req = supported
+        & (Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | Features::MULTISAMPLE_ARRAY);
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features: req,
+        ..Default::default()
+    }))
+    .expect("open Vulkan device with opt-in MSAA features");
+
+    let format = TextureFormat::Rgba8Unorm;
+    let color_ff = adapter.get_texture_format_features(format);
+    let has_spec = req.contains(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+
+    if has_spec
+        && let Some(&bad_count) =
+            [2u32, 4, 8, 16].iter().find(|&&c| !color_ff.flags.sample_count_supported(c))
+    {
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let tex = device.create_texture(&TextureDescriptor {
+            label: Some("bad-msaa"),
+            size: Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: bad_count,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        assert!(tex.raw_vulkan().is_none());
+        let err = rune_core::task::block_on(scope.pop())
+            .expect("unsupported sample count must report validation error")
+            .to_string();
+        assert!(
+            err.contains("Rgba8Unorm") && err.contains(&bad_count.to_string()),
+            "expected format and count in error, got: {err}",
+        );
+    }
+
+    let transient = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT;
+    let depth_ff = adapter.get_texture_format_features(TextureFormat::Depth32Float);
+    for (sample_count, layers) in [(2u32, 1u32), (4, 2), (2, 2)] {
+        if sample_count != 4 && !has_spec {
+            continue;
+        }
+        if !color_ff.flags.sample_count_supported(sample_count) {
+            continue;
+        }
+        let size = Extent3d { width: 64, height: 4, depth_or_array_layers: layers };
+        let msaa = device.create_texture(&TextureDescriptor {
+            label: Some("msaa-color"),
+            size,
+            mip_level_count: 1,
+            sample_count,
+            dimension: TextureDimension::D2,
+            format,
+            usage: transient,
+            view_formats: &[],
+        });
+        assert!(msaa.raw_vulkan().is_some(), "create {sample_count}x {layers}-layer transient color");
+        if layers > 1 {
+            let scope = device.push_error_scope(ErrorFilter::Validation);
+            let _arr_view = msaa.create_view(&TextureViewDescriptor::default());
+            assert!(
+                rune_core::task::block_on(scope.pop()).is_none(),
+                "default D2Array view for {sample_count}x {layers}-layer MSAA texture",
+            );
+        }
+        let depth = if depth_ff.flags.sample_count_supported(sample_count) {
+            let scope = device.push_error_scope(ErrorFilter::Validation);
+            let d = device.create_texture(&TextureDescriptor {
+                label: Some("msaa-depth"),
+                size,
+                mip_level_count: 1,
+                sample_count,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: transient,
+                view_formats: &[],
+            });
+            let _ = rune_core::task::block_on(scope.pop());
+            d.raw_vulkan().is_some().then_some(d)
+        } else {
+            None
+        };
+        let resolved = device.create_texture(&TextureDescriptor {
+            label: Some("msaa-resolved"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        for layer in 0..layers {
+            let clear = if layer == 0 {
+                Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }
+            } else {
+                Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }
+            };
+            let expected = if layer == 0 { [0u8, 255, 0, 255] } else { [0u8, 0, 255, 255] };
+            let layer_desc = TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            };
+            let msaa_view = msaa.create_view(&layer_desc);
+            let res_view = resolved.create_view(&layer_desc);
+            let depth_view = depth.as_ref().map(|d| d.create_view(&layer_desc));
+            let rb = device.create_buffer(&BufferDescriptor {
+                label: Some("msaa-rb"),
+                size: 256 * 4,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            {
+                let _rp = enc.begin_render_pass(&super::exports::RenderPassDescriptor {
+                    label: Some("msaa-resolve"),
+                    color_attachments: &[Some(super::exports::RenderPassColorAttachment {
+                        view: &msaa_view,
+                        depth_slice: None,
+                        resolve_target: Some(&res_view),
+                        ops: Operations { load: LoadOp::Clear(clear), store: StoreOp::Discard },
+                    })],
+                    depth_stencil_attachment: depth_view.as_ref().map(|view| {
+                        super::exports::RenderPassDepthStencilAttachment {
+                            view,
+                            depth_ops: Some(Operations {
+                                load: LoadOp::Clear(1.0),
+                                store: StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            enc.copy_texture_to_buffer(
+                TexelCopyTextureInfo {
+                    texture: &resolved,
+                    mip_level: 0,
+                    origin: Origin3d { x: 0, y: 0, z: layer },
+                    aspect: TextureAspect::All,
+                },
+                TexelCopyBufferInfo {
+                    buffer: &rb,
+                    layout: TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(4),
+                    },
+                },
+                Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
+            );
+            let _ = queue.submit([enc.finish()]);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_c = Arc::clone(&done);
+            rb.slice(..).map_async(MapMode::Read, move |res| {
+                assert!(res.is_ok(), "map_async failed");
+                done_c.store(true, Ordering::SeqCst);
+            });
+            device
+                .poll(PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(5)),
+                })
+                .expect("poll msaa readback");
+            device.poll(PollType::Poll).expect("poll callbacks");
+            assert!(done.load(Ordering::SeqCst));
+            let data = rb.slice(..).get_mapped_range().expect("mapped range").to_vec();
+            rb.unmap();
+            assert_eq!(&data[0..4], &expected, "{sample_count}x layer {layer}/{layers}");
+        }
+    }
 }
