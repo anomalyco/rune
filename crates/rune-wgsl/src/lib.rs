@@ -63,6 +63,7 @@ impl WgslCapabilities {
     pub const DUAL_SOURCE_BLENDING: Self = Self(1 << 0);
     pub const IMMEDIATES: Self = Self(1 << 1);
     pub const EXTERNAL_TEXTURE: Self = Self(1 << 2);
+    pub const MULTIVIEW: Self = Self(1 << 3);
 
     #[inline]
     pub const fn empty() -> Self {
@@ -71,7 +72,12 @@ impl WgslCapabilities {
 
     #[inline]
     pub const fn all() -> Self {
-        Self(Self::DUAL_SOURCE_BLENDING.0 | Self::IMMEDIATES.0 | Self::EXTERNAL_TEXTURE.0)
+        Self(
+            Self::DUAL_SOURCE_BLENDING.0
+                | Self::IMMEDIATES.0
+                | Self::EXTERNAL_TEXTURE.0
+                | Self::MULTIVIEW.0,
+        )
     }
 
     #[inline]
@@ -133,6 +139,32 @@ impl ValidatedModule {
     #[inline]
     pub fn enables_f16(&self) -> bool {
         self.ast.enables.iter().any(|ext| ext == "f16")
+    }
+
+    /// Returns `true` when any entry point in the module reads `@builtin(view_index)`.
+    pub fn uses_view_index(&self) -> bool {
+        self.uses_view_index_in(None)
+    }
+
+    pub(crate) fn uses_view_index_in(&self, entry_point: Option<&str>) -> bool {
+        let is_view_index = |b: &Option<FieldBinding>| {
+            matches!(b, Some(FieldBinding::Builtin(name)) if name == "view_index")
+        };
+        let io_uses = |io: &EntryPointIo| {
+            if is_view_index(&io.binding) {
+                return true;
+            }
+            if let Type::Struct(sn) = &io.ty
+                && let Some(sl) = self.struct_layout(sn)
+            {
+                return sl.fields.iter().any(|f| is_view_index(&f.binding));
+            }
+            false
+        };
+        self.entry_points()
+            .iter()
+            .filter(|ep| entry_point.is_none_or(|name| ep.name == name))
+            .any(|ep| ep.inputs.iter().any(io_uses) || ep.output.as_ref().is_some_and(io_uses))
     }
 }
 

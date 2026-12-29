@@ -259,3 +259,125 @@ fn backends_reject_unknown_builtin_before_codegen() {
         assert_builtin_span(SUBGROUP_TYPO_SHADER, &err, "spv");
     }
 }
+
+#[test]
+fn view_index_requires_multiview_cap_and_valid_stage_direction_type() {
+    let valid_cases = [
+        (
+            "vertex param",
+            "@vertex fn vs(@builtin(view_index) v: u32) -> @builtin(position) vec4<f32> { \
+             return vec4<f32>(f32(v), 0.0, 0.0, 1.0); }",
+        ),
+        (
+            "vertex struct",
+            "struct VsIn { @builtin(view_index) v: u32, } \
+             @vertex fn vs(i: VsIn) -> @builtin(position) vec4<f32> { \
+             return vec4<f32>(f32(i.v), 0.0, 0.0, 1.0); }",
+        ),
+        (
+            "fragment param",
+            "@fragment fn fs(@builtin(view_index) v: u32) -> @location(0) vec4<f32> { \
+             return vec4<f32>(f32(v), 0.0, 0.0, 1.0); }",
+        ),
+        (
+            "fragment struct",
+            "struct FsIn { @builtin(view_index) v: u32, } \
+             @fragment fn fs(i: FsIn) -> @location(0) vec4<f32> { \
+             return vec4<f32>(f32(i.v), 0.0, 0.0, 1.0); }",
+        ),
+    ];
+    for (label, src) in valid_cases {
+        let missing = parse_and_validate(src).expect_err(label);
+        assert!(
+            missing.message.contains("WgslCapabilities::MULTIVIEW"),
+            "{label}: expected capability error, got: {missing}",
+        );
+        assert_builtin_span(src, &missing, label);
+
+        let m = parse_and_validate_with_caps(src, WgslCapabilities::MULTIVIEW)
+            .unwrap_or_else(|e| panic!("{label}: should pass with MULTIVIEW: {e}"));
+        assert!(m.uses_view_index(), "{label}: uses_view_index should be true");
+    }
+
+    let plain = parse_and_validate_with_caps(
+        "@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> { \
+         return vec4<f32>(f32(v), 0.0, 0.0, 1.0); }",
+        WgslCapabilities::MULTIVIEW,
+    )
+    .expect("plain vertex shader");
+    assert!(!plain.uses_view_index());
+
+    let invalid_cases = [
+        (
+            "vertex output",
+            "@vertex fn vs() -> @builtin(view_index) u32 { return 0u; }",
+            "inputs",
+        ),
+        (
+            "vertex output struct",
+            "struct Out { @builtin(position) p: vec4<f32>, @builtin(view_index) v: u32, } \
+             @vertex fn vs() -> Out { return Out(vec4<f32>(0.0), 0u); }",
+            "inputs",
+        ),
+        (
+            "fragment output",
+            "@fragment fn fs() -> @builtin(view_index) u32 { return 0u; }",
+            "inputs",
+        ),
+        (
+            "compute param",
+            "@compute @workgroup_size(1) fn cs(@builtin(view_index) v: u32) { _ = v; }",
+            "vertex or fragment",
+        ),
+        (
+            "compute struct",
+            "struct CsIn { @builtin(view_index) v: u32, } \
+             @compute @workgroup_size(1) fn cs(i: CsIn) { _ = i; }",
+            "vertex or fragment",
+        ),
+        (
+            "i32 param",
+            "@vertex fn vs(@builtin(view_index) v: i32) -> @builtin(position) vec4<f32> { \
+             return vec4<f32>(f32(v), 0.0, 0.0, 1.0); }",
+            "u32",
+        ),
+        (
+            "f32 struct field",
+            "struct VsIn { @builtin(view_index) v: f32, }",
+            "u32",
+        ),
+    ];
+    for (label, src, needle) in invalid_cases {
+        let err = parse_and_validate_with_caps(src, WgslCapabilities::all()).expect_err(label);
+        assert!(err.message.contains(needle), "{label}: expected '{needle}' in: {err}");
+    }
+}
+
+#[cfg(any(feature = "msl", feature = "hlsl"))]
+#[test]
+fn msl_and_hlsl_report_view_index_unsupported() {
+    let src = "\
+struct VsIn { @builtin(view_index) v: u32, }
+@vertex fn vs_mv(i: VsIn) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i.v), 0.0, 0.0, 1.0);
+}
+@vertex fn vs_plain() -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}";
+    #[cfg(feature = "msl")]
+    {
+        let err = crate::compile_to_msl(src, &crate::MslOptions::default())
+            .expect_err("MSL must reject view_index");
+        assert!(err.message.contains("view_index") && err.message.contains("not supported"), "{err}");
+        let plain_opts = crate::MslOptions { entry_point: Some("vs_plain".to_owned()), ..Default::default() };
+        crate::compile_to_msl(src, &plain_opts).expect("MSL emits unrelated entry point");
+    }
+    #[cfg(feature = "hlsl")]
+    {
+        let err = crate::compile_to_hlsl(src, &crate::HlslOptions::default())
+            .expect_err("HLSL must reject view_index");
+        assert!(err.message.contains("view_index") && err.message.contains("not supported"), "{err}");
+        let plain_opts = crate::HlslOptions { entry_point: Some("vs_plain".to_owned()), ..Default::default() };
+        crate::compile_to_hlsl(src, &plain_opts).expect("HLSL emits unrelated entry point");
+    }
+}

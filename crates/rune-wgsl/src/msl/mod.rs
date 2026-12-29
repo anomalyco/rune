@@ -89,6 +89,9 @@ pub struct MslOutput {
 }
 
 pub fn emit_msl(module: &ValidatedModule, opts: &MslOptions) -> Result<MslOutput, WgslError> {
+    if module.uses_view_index_in(opts.entry_point.as_deref()) {
+        return Err(WgslError::msg("MSL: @builtin(view_index) is not supported on this backend yet"));
+    }
     let mut w = MslWriter::new(module, opts)?;
     w.write_module()?;
     let eps: Vec<_> = module

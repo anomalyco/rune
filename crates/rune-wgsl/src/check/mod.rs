@@ -307,6 +307,7 @@ pub fn validate_module(
         f16_consts: HashSet::new(),
         overrides: BTreeMap::new(),
         dual_enabled,
+        multiview_enabled: caps.contains(WgslCapabilities::MULTIVIEW),
     };
 
     // 1-2. Detect cycles/duplicates and resolve module-scope constants, aliases, and structs
@@ -455,7 +456,7 @@ pub fn validate_module(
             validate_frag_depth(&ctx, f, &ep)?;
             entry_points.push(ep);
         } else {
-            io::validate_helper_builtins(f)?;
+            io::validate_helper_builtins(f, ctx.multiview_enabled)?;
         }
     }
 
@@ -506,6 +507,7 @@ pub(super) struct CheckCtx {
     pub(super) f16_consts: HashSet<String>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(super) dual_enabled: bool,
+    pub(super) multiview_enabled: bool,
 }
 
 impl CheckCtx {
