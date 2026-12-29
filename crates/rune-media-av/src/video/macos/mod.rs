@@ -596,9 +596,13 @@ fn finish(
         Turn::Finished => {
             let seek_from_play = native.player.as_ref().is_some_and(|p| p.last_seek_from_play);
             let (active, should_park) = (c.active(), park::evictable_with(&c, seek_from_play, native.pip.phase(), now));
+            let need_chapters = c.opened() && !c.chapters_loaded && !c.failed();
             let poster_req = asked.map(|(at, attempt)| (at, attempt, native.posters.clone(), native.decoded.clone()));
             drop(c);
             drop(native);
+            if need_chapters {
+                super::chapters::spawn_if_needed(shared);
+            }
             if let Some((at, attempt, posters, decoded)) = poster_req {
                 request_poster(shared, &posters, &decoded, at, attempt);
             }

@@ -214,6 +214,13 @@ pub(super) fn run_poster_job(job: PosterJob) {
         let result = rune_objc::autoreleasepool(|| {
             if opened.is_none() {
                 let (mut asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
+                if let Some(shared) = clip.upgrade() {
+                    let need_chapters = !lock(&shared.ctl).chapters_loaded;
+                    if need_chapters {
+                        let chapters = super::probe::read_chapters(&source, &asset);
+                        crate::video::chapters::publish(&shared, chapters);
+                    }
+                }
                 let (generator, ranges) = if kind == Kind::Video && !asset::is_hls_source(&source) {
                     let ranges = asset::picture_ranges(&asset);
                     (Some(asset::generator(&asset, Some(POSTER_MAX))), ranges)

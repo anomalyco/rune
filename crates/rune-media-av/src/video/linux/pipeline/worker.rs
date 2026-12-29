@@ -347,6 +347,7 @@ pub(super) fn run_worker(
         }
     };
 
+    crate::video::chapters::publish_source(&weak, &source);
     let mut run = WorkerRun {
         kind,
         video_only,

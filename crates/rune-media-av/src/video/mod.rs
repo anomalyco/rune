@@ -47,6 +47,7 @@
 mod android;
 #[cfg(target_os = "android")]
 use self::android as backend;
+mod chapters;
 mod control;
 #[cfg(all(
     any(
@@ -163,6 +164,7 @@ mod windows {
     pub(crate) fn unlayer(_: &Arc<Shared>, _: &NativeSurface) {}
 }
 
+pub use chapters::Chapter;
 pub(crate) use control::Control;
 pub use control::fold;
 pub use control::fold_unpulled;

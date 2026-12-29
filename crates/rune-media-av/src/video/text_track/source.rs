@@ -120,7 +120,7 @@ fn parse_data_track_url(url: &str) -> Option<(String, SourceFormat)> {
 
 /// Converts a local `file:///...` or `file://localhost/...` URL into a local filesystem path,
 /// rejecting remote hosts, UNC escapes, queries, fragments, NUL bytes, and malformed escapes.
-pub(super) fn parse_file_url_to_path(url: &str) -> Option<PathBuf> {
+pub(in crate::video) fn parse_file_url_to_path(url: &str) -> Option<PathBuf> {
     if !starts_with_ignore_ascii_case(url, "file://") {
         return None;
     }

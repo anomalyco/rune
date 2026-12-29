@@ -52,11 +52,24 @@ pub(super) struct Inbox {
 
 pub(super) enum News {
     Opened(Facts),
+    /// Embedded container chapters parsed on the decoder thread.
+    Chapters(Vec<crate::video::Chapter>),
     /// Audio stream failed mid-playback on a video clip; video continues silently.
     AudioLost,
     Failed(String),
     /// Let go after `PARK` undrawn.
     Parked,
+}
+
+/// Pushes `News::Opened` and, when `source` carries embedded chapters, `News::Chapters` after
+/// parsing them on the decoder thread.
+pub(super) fn push_opened(pipe: &Pipe, facts: Facts, source: &crate::video::MediaSource) {
+    let chapters = crate::video::chapters::read_source_chapters(source);
+    let mut inbox = pipe.lock();
+    inbox.news.push(News::Opened(facts));
+    if !chapters.is_empty() {
+        inbox.news.push(News::Chapters(chapters));
+    }
 }
 
 pub(super) struct Decoded {
