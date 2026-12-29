@@ -159,7 +159,19 @@ impl Shared {
             } else {
                 (self.backend.probe)(&mut native, &self.source, &self.headers, self.kind)
             };
-            lock(&self.ctl).open(meta);
+            let chapters = if meta.is_ok() {
+                super::chapters::read_source_chapters(&self.source)
+            } else {
+                Vec::new()
+            };
+            {
+                let mut c = lock(&self.ctl);
+                c.open(meta);
+                c.chapters_loaded = true;
+                if !chapters.is_empty() {
+                    c.set_chapters(chapters);
+                }
+            }
             drop(native);
             self.settle(false);
         }
@@ -420,6 +432,10 @@ pub(crate) struct Control {
     pub duration: Option<f64>,
     pub size: Option<(u32, u32)>,
     pub meta: Option<Meta>,
+    /// Chapter markers parsed from the container once opened, sorted by `start`.
+    pub(super) chapters: Vec<super::Chapter>,
+    /// Whether a chapter scan has already run or been scheduled for this clip.
+    pub(super) chapters_loaded: bool,
     pub(super) run: Run,
     pub(super) stage: Stage,
     /// Fences poster requests: a request for a new time or a native player taking over moves
@@ -438,6 +454,17 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    /// Replaces cached chapter markers with the normalized list, bumping `generation` on change.
+    pub(super) fn set_chapters(&mut self, chapters: Vec<super::Chapter>) -> bool {
+        let chapters = super::chapters::normalize(chapters);
+        if self.chapters != chapters {
+            self.chapters = chapters;
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
     /// Mirrors a backend's buffering signal into [`Self::buffering`] for active playback, bumping
     /// `generation` on a change so `set_waker` and views drawing the clip wake while `state()`
     /// stays `Playing`.
@@ -486,6 +513,8 @@ impl Default for Control {
             duration: None,
             size: None,
             meta: None,
+            chapters: Vec::new(),
+            chapters_loaded: false,
             run: Run::default(),
             stage: Stage::default(),
             posters: Seq::default(),

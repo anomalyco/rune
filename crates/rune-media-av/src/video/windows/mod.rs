@@ -301,6 +301,10 @@ impl Native {
                     }
                     self.event(shared, c, Event::Opened);
                 }
+                News::Chapters(chapters) => {
+                    c.chapters_loaded = true;
+                    c.set_chapters(chapters);
+                }
                 News::AudioLost => {
                     if let Some(facts) = &mut self.facts {
                         facts.sound = None;

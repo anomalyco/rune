@@ -39,6 +39,8 @@ pub(in crate::video) use self::registry::TextTrackKind;
 pub(in crate::video) use self::registry::{
     TextTrackRegistry, TextTrackSpec, TrackReplaceOutcome, join_active_cues,
 };
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(in crate::video) use self::source::parse_file_url_to_path;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(in crate::video) use self::webvtt::count_webvtt_cues;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]

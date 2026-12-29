@@ -195,7 +195,7 @@ fn run(pipe: &Pipe, job: Job) {
         }
     };
     rune_core::marks::mark("video.opened");
-    pipe.lock().news.push(News::Opened(d.facts));
+    super::inbox::push_opened(pipe, d.facts, &job.source);
     (job.notify)();
     match d.decode(pipe, &job) {
         Err(e) if e == DEVICE_CHANGED || gpu::lost_since(generation) => {
