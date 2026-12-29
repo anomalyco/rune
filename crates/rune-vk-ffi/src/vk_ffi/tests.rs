@@ -454,3 +454,183 @@ fn entry_exposes_get_instance_proc_addr_and_external_fence_fd_name() {
     assert!(resolved.is_some());
     assert!(CALLED.load(Ordering::SeqCst));
 }
+
+#[test]
+fn create_with_and_load_handle_errors_null_and_cleanup() {
+    use core::ffi::{CStr, c_char};
+    use core::mem;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    static FAIL_INST_LOAD: AtomicBool = AtomicBool::new(false);
+    static FAIL_DEV_LOAD: AtomicBool = AtomicBool::new(false);
+    static DESTROYED_INST: AtomicU64 = AtomicU64::new(0);
+    static DESTROYED_DEV: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "system" fn dummy_fn() {}
+    unsafe extern "system" fn fake_destroy_inst(h: InstanceHandle, _alloc: *const c_void) {
+        DESTROYED_INST.store(h.as_raw(), Ordering::SeqCst);
+    }
+    unsafe extern "system" fn fake_destroy_dev(h: DeviceHandle, _alloc: *const c_void) {
+        DESTROYED_DEV.store(h.as_raw(), Ordering::SeqCst);
+    }
+    unsafe extern "system" fn fake_gdpa(_dev: DeviceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: loader passes static NUL-terminated C string literals.
+        let s = unsafe { CStr::from_ptr(name) };
+        if s == c"vkDestroyDevice" {
+            // SAFETY: type-erasing `fake_destroy_dev` for `PFN_vkVoidFunction`.
+            return Some(unsafe {
+                mem::transmute::<
+                    unsafe extern "system" fn(DeviceHandle, *const c_void),
+                    unsafe extern "system" fn(),
+                >(fake_destroy_dev)
+            });
+        }
+        if FAIL_DEV_LOAD.load(Ordering::SeqCst) && s == c"vkGetDeviceQueue" {
+            return None;
+        }
+        Some(dummy_fn)
+    }
+    unsafe extern "system" fn fake_gipa(_inst: InstanceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: loader passes static NUL-terminated C string literals.
+        let s = unsafe { CStr::from_ptr(name) };
+        if s == c"vkDestroyInstance" {
+            // SAFETY: type-erasing `fake_destroy_inst` for `PFN_vkVoidFunction`.
+            return Some(unsafe {
+                mem::transmute::<
+                    unsafe extern "system" fn(InstanceHandle, *const c_void),
+                    unsafe extern "system" fn(),
+                >(fake_destroy_inst)
+            });
+        }
+        if s == c"vkGetDeviceProcAddr" {
+            // SAFETY: type-erasing `fake_gdpa` for `PFN_vkVoidFunction`.
+            return Some(unsafe {
+                mem::transmute::<PFN_vkGetDeviceProcAddr, unsafe extern "system" fn()>(fake_gdpa)
+            });
+        }
+        if FAIL_INST_LOAD.load(Ordering::SeqCst) && s == c"vkCreateDevice" {
+            return None;
+        }
+        Some(dummy_fn)
+    }
+    unsafe extern "system" fn fake_enum_ext(
+        _layer: *const c_char,
+        _count: *mut u32,
+        _props: *mut ExtensionProperties,
+    ) -> Result {
+        Result::SUCCESS
+    }
+    unsafe extern "system" fn fake_create_inst(
+        _info: *const InstanceCreateInfo,
+        _alloc: *const c_void,
+        _out: *mut InstanceHandle,
+    ) -> Result {
+        Result::SUCCESS
+    }
+
+    let entry = Entry::from_raw_for_test(
+        Arc::new(DynLib::open_self()),
+        fake_gipa,
+        fake_enum_ext,
+        fake_create_inst,
+    );
+    let ici = InstanceCreateInfo::default();
+    let iexts = InstanceExtensions::default();
+
+    DESTROYED_INST.store(0, Ordering::SeqCst);
+    FAIL_INST_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader never dereferences `ici` or invokes returned dummy symbols.
+    let err = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| {
+            Err(Result::ERROR_EXTENSION_NOT_PRESENT)
+        })
+    }
+    .err();
+    assert_eq!(err, Some(Result::ERROR_EXTENSION_NOT_PRESENT));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0);
+
+    // SAFETY: fake loader rejects null handle without calling `vkDestroyInstance`.
+    let null_err = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| Ok(InstanceHandle::null()))
+    }
+    .err();
+    assert_eq!(null_err, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0);
+
+    FAIL_INST_LOAD.store(true, Ordering::SeqCst);
+    // SAFETY: `load_instance` does not destroy a caller-owned handle on load failure.
+    let load_err = unsafe { entry.load_instance(InstanceHandle::from_raw(0x11), API_VERSION_1_0, iexts) }.err();
+    assert_eq!(load_err, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0);
+
+    // SAFETY: `create_instance_with` destroys the newly created handle when table loading fails.
+    let fail_err = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| {
+            Ok(InstanceHandle::from_raw(0x42))
+        })
+    }
+    .err();
+    assert_eq!(fail_err, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_INST.load(Ordering::SeqCst), 0x42);
+
+    FAIL_INST_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader resolves all required instance symbols.
+    let inst = unsafe {
+        entry.create_instance_with(&ici, API_VERSION_1_0, iexts, |_, _| {
+            Ok(InstanceHandle::from_raw(0x99))
+        })
+    }
+    .expect("instance load succeeds");
+    assert_eq!(inst.handle().as_raw(), 0x99);
+
+    let phd = PhysicalDevice::from_raw(0x7);
+    let dci = DeviceCreateInfo::default();
+    let dexts = DeviceExtensions::default();
+
+    DESTROYED_DEV.store(0, Ordering::SeqCst);
+    FAIL_DEV_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader propagates callback error without calling `vkDestroyDevice`.
+    let derr = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| {
+            Err(Result::ERROR_FEATURE_NOT_PRESENT)
+        })
+    }
+    .err();
+    assert_eq!(derr, Some(Result::ERROR_FEATURE_NOT_PRESENT));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0);
+
+    // SAFETY: fake loader rejects null device handle without calling `vkDestroyDevice`.
+    let dnull = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| Ok(DeviceHandle::null()))
+    }
+    .err();
+    assert_eq!(dnull, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0);
+
+    FAIL_DEV_LOAD.store(true, Ordering::SeqCst);
+    // SAFETY: `load_device` does not destroy a caller-owned handle on load failure.
+    let dload = unsafe { inst.load_device(DeviceHandle::from_raw(0x22), API_VERSION_1_0, dexts) }.err();
+    assert_eq!(dload, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0);
+
+    // SAFETY: `create_device_with` destroys the newly created handle when table loading fails.
+    let dfail = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| {
+            Ok(DeviceHandle::from_raw(0x55))
+        })
+    }
+    .err();
+    assert_eq!(dfail, Some(Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(DESTROYED_DEV.load(Ordering::SeqCst), 0x55);
+
+    FAIL_DEV_LOAD.store(false, Ordering::SeqCst);
+    // SAFETY: fake loader resolves all required device symbols.
+    let dev = unsafe {
+        inst.create_device_with(phd, &dci, API_VERSION_1_0, dexts, |_, _| {
+            Ok(DeviceHandle::from_raw(0x88))
+        })
+    }
+    .expect("device load succeeds");
+    assert_eq!(dev.handle().as_raw(), 0x88);
+}
