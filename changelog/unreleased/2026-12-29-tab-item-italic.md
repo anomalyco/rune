@@ -1,0 +1,1 @@
+- Add `TabItem::italic(bool)` to `TabStrip` (`rune-kit-core`) so individual tabs (such as preview tabs) draw and measure their title in italics while keeping subtitles and default tabs upright (#13504).
