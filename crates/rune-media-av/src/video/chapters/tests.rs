@@ -290,7 +290,7 @@ fn read_source_chapters_reads_local_file_and_file_url() {
     let slash = path.to_string_lossy().replace('\\', "/");
     let url = if slash.starts_with('/') { format!("file://{slash}") } else { format!("file:///{slash}") };
     let from_url = read_source_chapters(&MediaSource::Url(url));
-    let _ = std::fs::remove_file(&path);
+    std::fs::remove_file(&path).ok();
     assert_eq!(from_file.len(), 3);
     assert_eq!(from_file, from_url);
     assert!(read_source_chapters(&MediaSource::Url("https://example.com/clip.mp4".into())).is_empty());

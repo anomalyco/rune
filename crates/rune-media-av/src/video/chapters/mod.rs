@@ -153,7 +153,7 @@ pub(super) fn publish(shared: &Shared, chapters: Vec<Chapter>) {
 
 /// Reads chapters from `source` on the calling background thread and publishes them to `weak` if
 /// the clip is still alive and has not already loaded chapters.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn publish_source(weak: &Weak<Shared>, source: &MediaSource) {
     let Some(shared) = weak.upgrade() else { return };
     if lock(&shared.ctl).chapters_loaded {
@@ -192,12 +192,12 @@ pub(super) fn spawn_if_needed(shared: &Arc<Shared>) {
         }
         let source = shared.source.clone();
         let weak = Arc::downgrade(shared);
-        let _ = std::thread::Builder::new().name("rune-chapters".into()).spawn(move || {
+        drop(std::thread::Builder::new().name("rune-chapters".into()).spawn(move || {
             let chapters = read_source_chapters(&source);
             if let Some(shared) = weak.upgrade() {
                 publish(&shared, chapters);
             }
-        });
+        }));
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     let _ = shared;
