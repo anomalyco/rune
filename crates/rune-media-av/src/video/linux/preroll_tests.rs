@@ -456,3 +456,90 @@ fn drain_bus_bounded_caps_batch_and_yields_on_deadline_or_stop() {
     );
     assert_eq!((term_count, term), (1, Some(Err("err"))));
 }
+
+#[test]
+fn seek_retry_arms_once_and_respects_playing_empty_preroll_and_clear() {
+    use super::lifecycle::SeekRetry;
+
+    let mut retry = SeekRetry::<u32>::default();
+    assert_eq!(retry.take_on_eos(), None);
+    assert_eq!(retry.take_on_empty_preroll(false), None);
+
+    // Non-video or already-retried seeks stay idle.
+    retry.arm(10, false);
+    assert_eq!(retry.take_on_eos(), None);
+
+    // Empty preroll while playing keeps the retry armed for a later EOS; paused consumes it once.
+    retry.arm(42, true);
+    assert_eq!(retry.take_on_empty_preroll(true), None);
+    assert_eq!(retry.take_on_empty_preroll(false), Some(42));
+    assert_eq!(retry.take_on_empty_preroll(false), None);
+    assert_eq!(retry.take_on_eos(), None);
+
+    // EOS before any frame consumes the armed seek once.
+    retry.arm(99, true);
+    assert_eq!(retry.take_on_eos(), Some(99));
+    assert_eq!(retry.take_on_eos(), None);
+
+    // Frame arrival or fatal error clears the armed seek.
+    retry.arm(7, true);
+    retry.clear();
+    assert_eq!(retry.take_on_eos(), None);
+}
+
+#[test]
+fn seek_preroll_with_retry_repeats_seek_once_only_when_first_preroll_is_empty() {
+    use super::lifecycle::seek_preroll_with_retry;
+
+    // Immediate hit performs a single seek.
+    let mut seeks = 0usize;
+    let res = seek_preroll_with_retry(
+        || {
+            seeks += 1;
+            Ok(())
+        },
+        || Some("frame-1"),
+    );
+    assert_eq!(res, Ok(Some("frame-1")));
+    assert_eq!(seeks, 1);
+
+    // Empty first preroll retries once and returns the second sample.
+    let mut seeks = 0usize;
+    let mut pulls = 0usize;
+    let res = seek_preroll_with_retry(
+        || {
+            seeks += 1;
+            Ok(())
+        },
+        || {
+            pulls += 1;
+            (pulls == 2).then_some("frame-2")
+        },
+    );
+    assert_eq!(res, Ok(Some("frame-2")));
+    assert_eq!((seeks, pulls), (2, 2));
+
+    // Two empty prerolls stop after the single retry.
+    let mut seeks = 0usize;
+    let res = seek_preroll_with_retry::<&str>(
+        || {
+            seeks += 1;
+            Ok(())
+        },
+        || None,
+    );
+    assert_eq!(res, Ok(None));
+    assert_eq!(seeks, 2);
+
+    // Seek error stops immediately without pulling or retrying.
+    let mut pulls = 0usize;
+    let res = seek_preroll_with_retry::<&str>(
+        || Err("seek failed".into()),
+        || {
+            pulls += 1;
+            None
+        },
+    );
+    assert_eq!(res, Err("seek failed".into()));
+    assert_eq!(pulls, 0);
+}

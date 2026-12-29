@@ -8,6 +8,7 @@ use super::abi::{GstState, GstStateChange, gst_api};
 use super::ffi::BusEvent;
 use super::lifecycle::{
     STILL_TIMEOUT, StillPrerollEvent, drive_still_preroll, is_local_seekable_source,
+    seek_preroll_with_retry,
 };
 use super::pipeline::{GstPipeline, POLL_NS};
 use super::state::{
@@ -132,12 +133,27 @@ impl StillDecoder {
         let shows = |t: f64| t <= at + 1e-6;
         let reads_on = self.current.as_ref().is_some_and(|(t, _)| shows(*t) && at - *t < 1.0);
         if !reads_on {
-            if !self.pipe.seek(1.0, secs_to_gst_ns(at), true) {
-                return Err("GStreamer seek failed".into());
-            }
-            self.wait_async_done()?;
             self.current = None;
             self.next = None;
+            let at_ns = secs_to_gst_ns(at);
+            let sample = seek_preroll_with_retry(
+                || {
+                    if !self.pipe.seek(1.0, at_ns, true) {
+                        return Err("GStreamer seek failed".into());
+                    }
+                    self.wait_async_done()
+                },
+                || {
+                    self.pipe
+                        .appsink
+                        .as_ref()
+                        .and_then(|sink| sink.appsink_try_pull_preroll(GST_SECOND))
+                },
+            )?;
+            if let Some(sample) = sample {
+                let (frame, _, pts) = sample.unpack(self.pipe.last_exact_seek())?;
+                self.current = Some((sanitize_time(pts.unwrap_or(at)), frame));
+            }
         }
         if let Some((t, _)) = &self.next {
             if !shows(*t) {
@@ -148,13 +164,6 @@ impl StillDecoder {
                     .ok_or_else(|| "no video frame at that time".to_owned());
             }
             self.current = self.next.take();
-        }
-        if self.current.is_none()
-            && let Some(sink) = &self.pipe.appsink
-            && let Some(sample) = sink.appsink_try_pull_preroll(GST_SECOND)
-        {
-            let (frame, _, pts) = sample.unpack(self.pipe.last_exact_seek())?;
-            self.current = Some((sanitize_time(pts.unwrap_or(at)), frame));
         }
         if self.current.as_ref().is_some_and(|(t, _)| shows(*t)) {
             let _state = self.pipe.playbin().set_state(GstState::Playing);

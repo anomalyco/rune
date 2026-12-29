@@ -702,6 +702,51 @@ pub(super) fn decide_pull_wake(
     }
 }
 
+/// Tracks a single in-flight video seek that has not yet yielded a frame so it can be retried once
+/// if a decoder (such as OpenH264 after EOS) finishes the first flushing seek with EOS or an empty
+/// paused preroll.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SeekRetry<T> {
+    #[default]
+    Idle,
+    Armed(T),
+}
+
+impl<T> SeekRetry<T> {
+    pub(super) fn arm(&mut self, seek: T, allow: bool) {
+        *self = if allow { Self::Armed(seek) } else { Self::Idle };
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::Idle;
+    }
+
+    pub(super) fn take_on_eos(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Armed(seek) => Some(seek),
+            Self::Idle => None,
+        }
+    }
+
+    pub(super) fn take_on_empty_preroll(&mut self, applied_playing: bool) -> Option<T> {
+        if applied_playing { None } else { self.take_on_eos() }
+    }
+}
+
+/// Runs a flushing seek and pulls its preroll sample, repeating the seek once if the first preroll
+/// is empty (for decoders such as OpenH264 that reset on the first seek after EOS).
+pub(super) fn seek_preroll_with_retry<T>(
+    mut seek: impl FnMut() -> Result<(), String>,
+    mut pull_preroll: impl FnMut() -> Option<T>,
+) -> Result<Option<T>, String> {
+    seek()?;
+    if let Some(sample) = pull_preroll() {
+        return Ok(Some(sample));
+    }
+    seek()?;
+    Ok(pull_preroll())
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{DmabufLifecycle, MediaStreamSlot};

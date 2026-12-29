@@ -2,14 +2,14 @@
 
 use super::super::super::phases::LOAD_PATIENCE;
 use super::super::super::{Kind, Shared};
-use super::super::abi::GstApi;
+use super::super::abi::{GstApi, GstState};
 use super::super::ffi::BusEvent;
 use super::super::lifecycle::{
     BUS_DRAIN_BATCH_LIMIT, MIN_STALL_WAIT, PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollAction,
     PrerollWatch, can_retry_stalled_preroll, drain_bus_bounded, is_buffering_percent,
     stall_threshold,
 };
-use super::super::state::{ResolvedSource, is_start_seek};
+use super::super::state::{ResolvedSource, is_start_seek, secs_to_gst_ns};
 use super::worker::{WorkerRun, fail_worker};
 use super::{GstPipeline, SeekCmd, WorkerChannel};
 use crate::lock::lock;
@@ -28,6 +28,68 @@ pub(super) fn notify_buffering(weak: &Weak<Shared>, ch: &WorkerChannel) {
 }
 
 impl WorkerRun {
+    /// Executes a flushing seek and returns whether GStreamer accepted it.
+    pub(super) fn execute_seek(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        seek: SeekCmd,
+        want_playing: bool,
+        allow_retry: bool,
+    ) -> bool {
+        self.eos = false;
+        self.reset_stall(ch, false);
+        let hold_zero = self.kind == Kind::Video && is_start_seek(seek.at, seek.restart);
+        // Pause before a start-of-clip flushing seek while Playing so GStreamer prerolls the
+        // exact post-flush `pts == 0` sample instead of advancing to frame 1/2 before redraw.
+        if hold_zero && self.applied_playing {
+            let _ret = pipe.playbin().set_state(GstState::Paused);
+            self.applied_playing = false;
+        }
+        let ok = pipe.seek(f64::from(seek.rate), secs_to_gst_ns(seek.at), seek.exact);
+        if ok {
+            self.applied_rate = seek.rate;
+            self.seeking = true;
+            self.paused_since = None;
+            self.unanswered_seek.arm(seek, allow_retry && self.kind == Kind::Video);
+            if hold_zero {
+                let mut s = lock(&ch.state);
+                s.seeking = true;
+                s.first_frame_hold.arm();
+            } else {
+                if !allow_retry {
+                    lock(&ch.state).seeking = true;
+                }
+                let play_after = seek.restart || want_playing;
+                if play_after != self.applied_playing {
+                    let target = if play_after { GstState::Playing } else { GstState::Paused };
+                    let _ret = pipe.playbin().set_state(target);
+                    self.applied_playing = play_after;
+                }
+            }
+        } else {
+            let mut s = lock(&ch.state);
+            s.seeking = false;
+            s.first_frame_hold.clear();
+            self.seeking = false;
+            self.unanswered_seek.clear();
+        }
+        ok
+    }
+
+    /// Retries an unanswered video seek once unless a newer seek is already pending.
+    pub(super) fn retry_seek(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        seek: SeekCmd,
+    ) -> bool {
+        let (want_playing, superseded) = {
+            let s = lock(&ch.state);
+            (s.want_playing, s.pending_seek.is_some())
+        };
+        !superseded && self.execute_seek(pipe, ch, seek, want_playing, false)
+    }
     pub(super) fn sync_audio_props(
         &mut self,
         pipe: &GstPipeline,
@@ -211,6 +273,7 @@ impl WorkerRun {
         self.applied_playing = false;
         self.applied_rate = 1.0;
         self.seeking = false;
+        self.unanswered_seek.clear();
         self.awaiting_cpu_replacement = false;
         self.eos = false;
         self.paused_since = None;
