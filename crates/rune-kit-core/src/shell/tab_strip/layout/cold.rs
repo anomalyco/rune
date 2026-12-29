@@ -38,7 +38,7 @@ pub(super) fn init_lazy_source<'a>(
         return (TabSource::Prebuilt { slots, items }, init.content_width, false, false);
     }
     if init.content_width {
-        let epoch = CacheEpoch::new(k.text_scale(), init.measure.hover_none, init.measure.has_close);
+        let epoch = CacheEpoch::new(k.text_scale(), init.measure.hover_none, init.measure.has_close, init.measure.font);
         let cache = StripNaturalCache::open(init.list_key, epoch, &slots);
         let bounds = (init.measure.bound_min_w, init.measure.bound_max_w, init.measure.bound_pinned_w);
         resolve::fill_lazy_content_widths(&slots, &cache, init.scroll_content, bounds, &mut s.key_buf, &mut s.natural_widths);

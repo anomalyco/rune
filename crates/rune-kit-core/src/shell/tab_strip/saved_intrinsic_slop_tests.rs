@@ -705,3 +705,82 @@ fn italic_tab_item_styles_and_measures_only_its_title() {
     assert_eq!(title_labels("t-v-plain"), vec![false]);
     assert!(!child_of(&rt, "t-v-plain", "subtitle").text_style.expect("subtitle text_style").italic);
 }
+
+#[test]
+fn title_font_styles_and_measures_titles_and_preserves_italic_and_subtitle() {
+    const TITLE: &str = "TitlebarDocumentName.rs";
+
+    fn custom_font(k: &Kit) -> rune::TextStyle {
+        rune::TextStyle { size: 12.0, weight: 400.0, tracking: 0.25, ..k.ty.ui_compact }
+    }
+
+    fn view(_: &(), _: &mut rune::Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let font = custom_font(&k);
+        let horiz = TabStrip::<()>::new("h-font", TabOrientation::Horizontal)
+            .title_font(font)
+            .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+            .tab_max_width(400.0)
+            .viewport_width(Some(900.0))
+            .overflow_chevrons(false)
+            .on_close(|_, _, _| {})
+            .tabs([
+                TabItem::new("plain", TITLE),
+                TabItem::new("preview", TITLE).italic(true),
+            ])
+            .build(&k);
+        let default_horiz = TabStrip::<()>::new("h-default", TabOrientation::Horizontal)
+            .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+            .tab_max_width(400.0)
+            .viewport_width(Some(900.0))
+            .overflow_chevrons(false)
+            .tabs([TabItem::new("def", TITLE)])
+            .build(&k);
+        let vert = TabStrip::<()>::new("v-font", TabOrientation::Vertical)
+            .title_font(font)
+            .tabs([TabItem::new("v-preview", TITLE).subtitle("workspace").italic(true)])
+            .build(&k);
+        col().size(900.0, 300.0).child(horiz).child(default_horiz).child(vert)
+    }
+
+    let k = Kit::neutral(true);
+    let font = custom_font(&k);
+    let default_font = tab::title_font(&k);
+    assert_ne!(font, default_font);
+
+    let mut rt = rune::Runtime::new((), view, (900.0, 300.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let style_key = |s: rune::TextStyle| (s.size, s.weight, s.tracking, s.italic);
+    let title_styles = |tab_key: &str| -> Vec<(f32, f32, f32, bool)> {
+        let needle = format!("/{tab_key}/");
+        rt.elements()
+            .into_iter()
+            .filter(|e| matches!(e.key.as_deref(), Some("label" | "label-rest")) && e.path.contains(&needle))
+            .map(|e| {
+                let s = e.text_style.expect("title label text_style");
+                (s.size, s.weight, s.tracking, s.italic)
+            })
+            .collect()
+    };
+
+    // Content-width closable tabs mount both `label-rest` and `label`; both use `title_font`.
+    assert_eq!(title_styles("t-plain"), vec![style_key(font), style_key(font)]);
+    assert_eq!(title_styles("t-preview"), vec![style_key(font.italic()), style_key(font.italic())]);
+    assert_eq!(title_styles("t-def"), vec![style_key(default_font)]);
+
+    // Intrinsic widths measure with the overridden font (plus `TabItem::italic` when set).
+    let want_plain = tab::intrinsic_width(TITLE, true, false, font, &k);
+    let want_italic = tab::intrinsic_width(TITLE, true, false, font.italic(), &k);
+    let want_default = tab::intrinsic_width(TITLE, false, false, default_font, &k);
+    assert!((rect_of(&rt, "t-plain")[2] - want_plain).abs() < 0.01);
+    assert!((rect_of(&rt, "t-preview")[2] - want_italic).abs() < 0.01);
+    assert!((rect_of(&rt, "t-def")[2] - want_default).abs() < 0.01);
+
+    // Vertical two-line tabs apply `title_font` + `italic` to the title and keep `ui_compact` for the subtitle.
+    assert_eq!(title_styles("t-v-preview"), vec![style_key(font.italic())]);
+    let sub = child_of(&rt, "t-v-preview", "subtitle").text_style.expect("subtitle text_style");
+    assert_eq!((sub.size, sub.weight, sub.tracking, sub.italic), style_key(k.ty.ui_compact));
+}

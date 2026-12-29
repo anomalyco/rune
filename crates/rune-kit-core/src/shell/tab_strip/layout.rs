@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Anim, Color, El, Icon, Spring};
+use rune::{Anim, Color, El, Icon, Spring, TextStyle};
 
 mod cold;
 mod resolve;
@@ -119,6 +119,7 @@ pub(super) struct Strip {
     pub gap: f32,
     pub row_height: f32,
     pub tab_radius: f32,
+    pub title_font: TextStyle,
     pub two_line_height: f32,
     pub link_inset: f32,
     pub count: usize,
@@ -202,6 +203,7 @@ pub(super) struct TabStripCore<'a> {
     pub gap: Option<f32>,
     pub row_height: Option<f32>,
     pub tab_radius: Option<f32>,
+    pub title_font: Option<TextStyle>,
     pub scroll_bar: ViewportScrollBar,
     pub keyboard_reorder: bool,
     pub select_on_drag_start: Option<bool>,
@@ -249,6 +251,7 @@ impl<'a> TabStripCore<'a> {
             gap: None,
             row_height: None,
             tab_radius: None,
+            title_font: None,
             scroll_bar: ViewportScrollBar::None,
             keyboard_reorder: true,
             select_on_drag_start: None,
@@ -292,7 +295,8 @@ impl<'a> TabStripCore<'a> {
             TabOverflow::ShrinkThenScroll { min_width, max_width, pinned_width, .. } => shrink_intrinsic_bounds(min_width, max_width, pinned_width),
             TabOverflow::Scroll { .. } => scroll_bounds(self.tab_min_width, self.tab_max_width, self.pinned_tab_width),
         };
-        let measure = MeasureSpec { bound_min_w, bound_max_w, bound_pinned_w, font: tab::title_font(k), has_close: bind.has_close(), hover_none: self.hover_none };
+        let title_font = self.title_font.unwrap_or_else(|| tab::title_font(k));
+        let measure = MeasureSpec { bound_min_w, bound_max_w, bound_pinned_w, font: title_font, has_close: bind.has_close(), hover_none: self.hover_none };
         let mut nat_cache: Option<StripNaturalCache> = None;
         let strip_drop_onto = self.allow_drop_onto;
         s.init_entry();
@@ -379,6 +383,7 @@ impl<'a> TabStripCore<'a> {
             separator: if k.dark { k.c.layer_02 } else { k.c.layer_03 },
             gap, row_height,
             tab_radius: self.tab_radius.unwrap_or_else(|| k.tab_strip_metrics().radius),
+            title_font,
             two_line_height, link_inset: 8.0, count, spring: self.spring,
             select_on_drag_start: self.select_on_drag_start.unwrap_or(true),
             allow_drop_onto: strip_drop_onto,
