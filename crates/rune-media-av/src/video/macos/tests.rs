@@ -720,14 +720,25 @@ fn poster_job_keeps_stream_delegate_alive_past_metadata_reads() {
     let first_result: Arc<Mutex<Option<(Attempt, PosterDone)>>> = Arc::new(Mutex::new(None));
     let first_result_ref = Arc::clone(&first_result);
     let posters_ref = Arc::clone(&posters);
+    let wake_slot: Arc<std::sync::OnceLock<Weak<rune_core::live::Wake>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let wake_slot_ref = Arc::clone(&wake_slot);
     let wake = rune_core::live::Wake::new(Arc::new(move || {
+        // Re-arm the edge-triggered wake like the window host does, because metadata publication
+        // (chapters and video streams) wakes windows before the first poster decode lands.
+        if let Some(w) = wake_slot_ref.get().and_then(Weak::upgrade) {
+            w.take_visible();
+        }
         let mut first = first_result_ref.lock().unwrap();
         if first.is_none() {
             let mut slot = posters_ref.lock().unwrap();
-            *first = slot.done.take();
-            slot.want = Some((0.5, Attempt(2)));
+            if let Some(done) = slot.done.take() {
+                *first = Some(done);
+                slot.want = Some((0.5, Attempt(2)));
+            }
         }
     }));
+    let _ = wake_slot.set(Arc::downgrade(&wake));
     v.shared.wakes.lock().unwrap().push(Arc::downgrade(&wake));
 
     run_poster_job(PosterJob {
