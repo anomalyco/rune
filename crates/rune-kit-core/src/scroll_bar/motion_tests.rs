@@ -361,7 +361,8 @@ fn bars_that_keep_their_springs_draw_the_same_frames() {
     };
     let got = [record(0), record(1)];
     eprintln!("GOLDEN = [{:#018x}, {:#018x}]", got[0], got[1]);
-    const GOLDEN: [u64; 2] = [0x4635_fc17_963a_df0d, 0xad34_6550_61e3_55a5];
+    // Kit bar hash updated after #10405 preserved in-flight enter tweens on LatchOp::Pulse.
+    const GOLDEN: [u64; 2] = [0x4817_1762_c4d2_9c99, 0xad34_6550_61e3_55a5];
     assert_eq!(got, GOLDEN, "kit bar, native bar");
 }
 

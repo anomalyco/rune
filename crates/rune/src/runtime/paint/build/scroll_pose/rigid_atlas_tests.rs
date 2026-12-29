@@ -386,8 +386,11 @@ fn fractional_zoom_stick_bottom_virtual_rows_hydration_and_wheel_notch_keep_pari
             [false, false],
             "zoom={zoom} count={count}: resting stick_bottom viewport must clear rigid_gliding",
         );
-        let glyphs: Vec<_> =
-            strict.instances.iter().filter(|q| q.params[1] == KIND_GLYPH).collect();
+        let glyphs: Vec<_> = strict
+            .instances
+            .iter()
+            .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
+            .collect();
         assert!(!glyphs.is_empty(), "zoom={zoom} count={count}: expected glyphs at rest");
         assert!(
             glyphs.iter().all(|g| g.radii[3] == 0.0),

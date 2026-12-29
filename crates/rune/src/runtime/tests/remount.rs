@@ -676,7 +676,9 @@ fn scroll_key_to_scoped_unmounted_virtual_row_mounts_target_list_without_running
     let (c1, v1) = (rt.stats.commits, rt.state.views.get());
     rt.update_if(|_, tx| { tx.scroll_key_to("list-b/row-750/mark", 40.0); false });
     rt.frame(0.016);
-    assert_eq!(rt.stats.commits - c1, 1, "scroll_key_to scope/row/mark must remount once");
+    // Pass 0 mounts `row-750` (shared overscan budget expands above first at zero velocity, #10321);
+    // re-anchoring onto descendant `mark` shifts down 20 pt and may run one follow-up cover pass.
+    assert!((1..=2).contains(&(rt.stats.commits - c1)), "scroll_key_to scope/row/mark remounts: {}", rt.stats.commits - c1);
     assert_eq!(rt.state.views.get() - v1, 0, "scroll_key_to scope/row/mark must not run view");
     let mark = element_with_suffix(&rt, "list-b/row-750/mark").expect("list-b/row-750/mark mounted");
     assert!((mark.rect[1] - 40.0).abs() < 0.01, "mark anchored at y=40: {:?}", mark.rect);
@@ -719,7 +721,9 @@ fn scroll_key_center_at_scoped_unmounted_virtual_row_mounts_target_list_without_
     let (c1, v1) = (rt.stats.commits, rt.state.views.get());
     rt.update_if(|_, tx| { tx.scroll_key_center_at("list-b/row-750/mark", 100.0); false });
     rt.frame(0.016);
-    assert_eq!(rt.stats.commits - c1, 1, "scroll_key_center_at scope/row/mark must remount once");
+    // Pass 0 mounts `row-750` (shared overscan budget expands above first at zero velocity, #10321);
+    // re-anchoring onto descendant `mark` shifts down 5 pt and may run one follow-up cover pass.
+    assert!((1..=2).contains(&(rt.stats.commits - c1)), "scroll_key_center_at scope/row/mark remounts: {}", rt.stats.commits - c1);
     assert_eq!(rt.state.views.get() - v1, 0, "scroll_key_center_at scope/row/mark must not run view");
     let mark = element_with_suffix(&rt, "list-b/row-750/mark").expect("list-b/row-750/mark mounted");
     let mark_mid = mark.rect[1] + mark.rect[3] * 0.5;

@@ -551,8 +551,17 @@ fn layout_one_text_slot(
         let w = (taffy.box_layout(node.taffy).w - ins[0] - ins[2]).max(0.0);
         let prev_text_epoch = node.text_epoch();
         let epoch_stale = prev_text_epoch != out.cur_text_epoch;
-        let reused_old = (ctx.has_old && i < ctx.saved_len && !old_idx.is_dirty(i))
-            .then(|| old_idx.undo_node_ref(i, undo).unwrap_or(node));
+        let reused_old = (ctx.has_old && i < ctx.saved_len).then(|| {
+            if !old_idx.is_dirty(i) {
+                Some(old_idx.undo_node_ref(i, undo).unwrap_or(node))
+            } else if node.input.is_some() && !node.rebuilt() && !undo.inserted.contains(&i) {
+                // `memo_reuse` puts reused inputs in `delta.updated` via `reset_reused_input_node`;
+                // recover the pre-commit node for `can_keep_reused_text_layout`'s ptr-eq check.
+                undo.updated_nodes.iter().find(|(k, _)| *k == i).map(|(_, n)| n).filter(|n| !n.geom_flags.is_exiting())
+            } else {
+                None
+            }
+        }).flatten();
         let has_inline = text_layout::needs_inline_placement(spec);
         let is_live = spec.cold.live.is_some();
         let reflow = reused_old.and_then(|old| {

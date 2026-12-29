@@ -137,6 +137,24 @@ impl PaintKeep {
         live_side: (usize, usize, usize, usize),
         idle_rest: bool,
     ) {
+        // When `PaintKeep::invalidate()` ran (e.g. after slot compaction at rest), the recorded
+        // current-frame tables are stale and cannot be reused; clear them so `shrink_live_vec`
+        // does not keep the pre-compaction `slot_cap` alive.
+        if self.off_once && self.key.is_none() {
+            self.recs.clear();
+            self.rec_extras.clear();
+            self.shift.clear();
+            self.shift_origins.clear();
+            self.pages.clear();
+            self.images.clear();
+            self.dot_cycles.clear();
+            self.cur_topo.clear();
+            self.cur_topo_gen = None;
+            self.cur_root_slot = None;
+            self.cur_dense_sub.shrink_tight_clear(0);
+            self.cur_dense_preorder = false;
+            self.cur_bank_stamps.clear();
+        }
         let recs_live = self.recs.len().max(live_nodes);
         let extras_live = self.rec_extras.len();
         let shift_live = self.shift.len().max(live_nodes);

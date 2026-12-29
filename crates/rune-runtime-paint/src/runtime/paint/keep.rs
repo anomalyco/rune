@@ -565,6 +565,7 @@ impl PaintKeepCoreExt for RuntimeCore {
                 layout_shift::offscreen::sync_deferred_width_rows_cold(self, n, same_topo);
             }
             self.reconcile_virtual_origin_steps(n, same_topo);
+            self.paint.origin_moved.clear();
         }
         let k = self.paint.keep.or_insert();
         let present_count = self.tree.present_count();

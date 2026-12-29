@@ -191,7 +191,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
     let props = include_str!("../../../../rune-runtime/src/runtime/motion/props.rs");
     let completion = include_str!("../../../../rune-runtime/src/runtime/motion/completion.rs");
     let flights = include_str!("../../../../rune-runtime/src/runtime/motion/flights.rs");
-    let tracks = include_str!("../../../../rune-runtime/src/runtime/motion/tracks.rs");
+    let tracks_cold = include_str!("../../../../rune-runtime/src/runtime/motion/tracks/cold.rs");
     let rewind = include_str!("../../../../rune-runtime/src/runtime/motion/rewind.rs");
     let latch = include_str!("../../../../rune-runtime/src/runtime/motion/live_latch/latch.rs");
     let exit_mask = include_str!("../../../../rune-runtime/src/runtime/paint/exit_mask.rs");
@@ -259,7 +259,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
             flights,
             &["fn release_settled_gates_cold(", "fn step_placeholder_clearance_cold("][..],
         ),
-        ("motion/tracks.rs", tracks, &["fn prune_landed_flights_cold("][..]),
+        ("motion/tracks/cold.rs", tracks_cold, &["fn prune_landed_flights("][..]),
         ("motion/rewind.rs", rewind, &["fn record_rewind_cold("][..]),
         ("motion/live_latch/latch.rs", latch, &["fn latch_live("][..]),
         ("paint/exit_mask.rs", exit_mask, &["fn begin_exit_mask_cold("][..]),

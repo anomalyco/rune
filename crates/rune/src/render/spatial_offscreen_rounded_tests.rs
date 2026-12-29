@@ -839,7 +839,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         let exit_slot = key_idx(&rt, "off-shadow");
         let core = rt.core_mut();
         let clip_id = core.tree.node(clip_i).id;
-        let p0 = core.scene.presented(clip_id).expect("presented");
+        let p0 = core.scene_presented(clip_id).expect("presented");
         {
             let k = core.paint.keep.or_insert();
             (k.recording, k.on, k.in_lifted) = (true, true, false);

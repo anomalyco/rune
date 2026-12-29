@@ -847,9 +847,25 @@ fn live_text_wraps_truncates_and_clamps_in_place_without_reflow_or_cache_growth(
         ak_name("trunc").as_deref(),
         Some("A very long single-line live ticker that overflows seventy points"),
     );
-    let web_a11y = rt.a11y_json();
-    assert!(web_a11y.contains("A long live caption that wraps across several lines inside its fixed box"));
-    assert!(web_a11y.contains("A very long single-line live ticker that overflows seventy points"));
+    // Multi-line wrapped text is emitted as per-line inline runs for Ctrl+F alignment (#11049).
+    use crate::runtime::web_ext::*;
+    let web_items = rt.web_a11y_items();
+    let web_text = |suffix: &str| -> String {
+        let item = web_items.iter().find(|it| it.path.ends_with(suffix)).unwrap();
+        if item.runs.is_empty() {
+            item.text.clone()
+        } else {
+            item.runs.iter().map(|r| r.text.as_str()).collect()
+        }
+    };
+    assert_eq!(
+        web_text("wrapped"),
+        "A long live caption that wraps across several lines inside its fixed box",
+    );
+    assert_eq!(
+        web_text("trunc"),
+        "A very long single-line live ticker that overflows seventy points",
+    );
 
     // Shrink back to short text, empty string, and right-to-left Arabic text.
     rt.state.wrapped.set("short");

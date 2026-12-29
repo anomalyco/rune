@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use rune::a11y::Action;
 use rune::{Align, Cx, El, Key, col, text};
-use rune_kit::diff::{DiffLabel, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, FoldRow, LineKind, Side};
+use rune_kit::diff::{DiffLabel, DiffLine, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, FoldRow, LineKind, LineRef, Side};
 use rune_kit::*;
 
 use crate::support::*;
@@ -248,7 +248,9 @@ fn diff_labels_and_comment_filter_reach_the_accessibility_tree() {
     let middle: String = (0..50).map(|i| format!("same {i}\n")).collect();
     let old = format!("old\n{middle}old_end\n");
     let new = format!("new\n{middle}new_end\n");
-    let state = DiffState::new(vec![FileDiff::from_texts("a.txt", &old, &new)]);
+    let mut state = DiffState::new(vec![FileDiff::from_texts("a.txt", &old, &new)]);
+    // Non-cursor gutter `+` buttons are a11y_hidden (#11432); place the cursor on the added line.
+    state.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
     let mut rt = mount(App { diff: state, on: true, ..App::default() }, localized_diff);
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
@@ -292,6 +294,7 @@ fn diff_labels_and_comment_filter_reach_the_accessibility_tree() {
     rt.update(|s, _| {
         s.open = true;
         s.diff.set_mode(DiffMode::Split);
+        s.diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
     });
     settle(&mut rt);
     let tree = rt.accessibility_json();
@@ -319,7 +322,8 @@ fn rtl_and_blank_diff(s: &App, _: &mut Cx<App>) -> El {
 
 #[test]
 fn diff_labels_support_rtl_and_fall_back_on_blank_strings() {
-    let state = DiffState::new(vec![FileDiff::from_texts("rtl.txt", "مرحبا\n", "أهلا\n")]);
+    let mut state = DiffState::new(vec![FileDiff::from_texts("rtl.txt", "مرحبا\n", "أهلا\n")]);
+    state.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
     let mut rt = mount(App { diff: state, ..App::default() }, rtl_and_blank_diff);
     for _ in 0..20 {
         rt.frame(1.0 / 60.0);

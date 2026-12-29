@@ -264,10 +264,16 @@ fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
         !rt.core().motion.stacks.get(&outer_stack_id).unwrap().nested_deficits.contains_key(&outer_row_id),
         "zero parallel deficit must not populate nested_deficits"
     );
+    // Exact-settled growth rows elide `row_h` writes (`-1.0`, #10544) and keep their layout height.
+    let row_h = rt.core().paint.row_h_at(outer_row_idx);
+    let eff_h = if row_h >= 0.0 {
+        row_h
+    } else {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap().rect[3]
+    };
     assert!(
-        (rt.core().paint.row_h_at(outer_row_idx) - 200.0).abs() <= 1e-3,
-        "outer row must stay 200.0 pt tall, got {}",
-        rt.core().paint.row_h_at(outer_row_idx)
+        (eff_h - 200.0).abs() <= 1e-3,
+        "outer row must stay 200.0 pt tall, got {eff_h} (row_h={row_h})",
     );
 }
 

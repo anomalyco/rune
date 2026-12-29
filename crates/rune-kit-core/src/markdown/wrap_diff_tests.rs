@@ -631,7 +631,8 @@ fn cjk_inline_code_chains_wrap_between_spans_and_keep_find_copy_and_streaming_cl
         rt.frame(0.0);
         let (count, min_x, max_x) = glyph_bounds_in_y(&rt, 1.0, 0.0, 600.0);
         assert!(count > 100, "expected painted glyphs, got {count}");
-        assert!(min_x >= -1.5, "glyphs must stay inside left edge: min_x={min_x}");
+        // Apple hvgl CoreText glyph bitmaps include a 2 px AA margin (apple_hvgl::MARGIN).
+        assert!(min_x >= -2.5, "glyphs must stay inside left edge: min_x={min_x}");
         assert!(
             max_x <= col_w + 2.0,
             "wrap_anywhere={wrap_anywhere}: CJK inline code chain must stay within {col_w} pt, got max_x={max_x}"

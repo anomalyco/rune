@@ -718,11 +718,9 @@ fn late_out_of_order_cached_submit_invalidates_reused_uncached_target() {
     let mut enc_a = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_a, &target.view, [0.0; 4]);
 
-    // 2. Invalidate A's image page so slot S loses its cache tag and is reused for uncached B.
-    px.set(4, 4, [20, 240, 40, 255].repeat(16));
-    let placed2 = images.place(&px, [4.0, 4.0]).expect("replace on page 0");
-    assert_eq!(placed2.page, 0);
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    // 2. Clear cached images so slot S loses its cache tag in place and is reused for uncached B
+    //    (per-rect `upload_images` invalidation drops unsubmitted targets instead, #11636).
+    assert!(renderer.clear_images());
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached_b(0.5), (w, h));
     assert!(matches!(
