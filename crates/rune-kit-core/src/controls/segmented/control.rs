@@ -399,6 +399,50 @@ fn build_segment(
 }
 
 impl SegmentedControl {
+    /// Extra vertical clip headroom (in points) a scrolling viewport needs above and below the
+    /// groove so the active indicator's outer ring, elevation shadow, and any outset focus ring
+    /// stay visible without changing the groove's own height.
+    pub(super) fn scroll_cross_bleed(&self, k: &Kit, look: &SegmentedLook, inset: f32) -> f32 {
+        let mut outset = 0.0_f32;
+        if !look.flat {
+            let (_, bw, bc) = resolve_active_surface(look, None, None);
+            if bc.a > 0.0 {
+                outset = outset.max(bw);
+            }
+            for seg in &self.segments {
+                if seg.active_border.is_some() {
+                    let (_, bw, bc) = resolve_active_surface(look, None, seg.active_border);
+                    if bc.a > 0.0 {
+                        outset = outset.max(bw);
+                    }
+                }
+            }
+        }
+        if look.indicator_elevated {
+            for s in k.shadow_layers(&k.elevation.elements) {
+                if !s.inset && s.color.a > 0.0 {
+                    let reach = s.y.abs() + s.spread.max(0.0) + s.blur.max(0.0) * 1.5;
+                    if reach.is_finite() {
+                        outset = outset.max(reach);
+                    }
+                }
+            }
+        }
+        let focus = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+        let focus_outset = (focus.width + focus.offset).max(0.0);
+        if focus_outset.is_finite() {
+            outset = outset.max(focus_outset);
+        }
+        let bleed = (outset - inset).max(0.0);
+        if bleed > 0.0 && bleed.is_finite() {
+            // Round up to a whole point so device-pixel snapping at 1x and fractional scales
+            // cannot pull the viewport clip back onto a sub-point (e.g. 0.5 pt) ring edge.
+            bleed.ceil()
+        } else {
+            0.0
+        }
+    }
+
     pub(super) fn control(self, k: &Kit, look: &SegmentedLook) -> El {
         let r = self.resolve(k);
         let rw = self.resolve_width(k, &r);

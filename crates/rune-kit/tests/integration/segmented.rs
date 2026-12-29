@@ -720,3 +720,156 @@ fn segmented_scrolls_defaults_and_overrides() {
     tabs_off.frame(0.0);
     assert!(tabs_off.elements().into_iter().all(|e| e.key.as_deref() != Some("segments")));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scrolling_segmented_control_preserves_selected_ring_top_and_bottom() {
+    use rune::render::cpu_boot::{self, Scene, Target};
+
+    #[derive(Clone, Copy)]
+    struct Case {
+        dark: bool,
+        scrolls: bool,
+    }
+
+    fn view(c: &Case, _: &mut Cx<Case>) -> El {
+        let k = Kit::neutral(c.dark);
+        let mut seg = SegmentedControl::new(&["General", "Network", "Security"], Some(1))
+            .as_tabs()
+            .fit()
+            .label("Sections");
+        if !c.scrolls {
+            seg = seg.scrolls(false);
+        }
+        rune::col().w_full().h_full().center().fill(k.c.page).child(seg.build(&k).key("seg"))
+    }
+
+    fn render_cpu(rt: &Runtime<Case>, w: u32, h: u32) -> Vec<u8> {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let core = rt.core();
+        let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, (w, h), [0.0; 4])
+            .srgb_blend(core.srgb_blend())
+            .fade_stops(core.fade_stops());
+        let sn = core.spatial_nodes();
+        if !sn.is_empty() {
+            scene = scene.spatial_nodes(sn);
+        }
+        cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
+        px
+    }
+
+    fn px_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    fn find_el(rt: &Runtime<Case>, key: &str) -> rune::ElementInfo {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}"))
+    }
+
+    for scale in [1.0_f32, 2.0] {
+        for dark in [false, true] {
+            let (lw, lh) = (360.0_f32, 120.0_f32);
+            let (pw, ph) = ((lw * scale) as u32, (lh * scale) as u32);
+
+            let mut scroll_rt = Runtime::new(Case { dark, scrolls: true }, view, (lw, lh), Env::new(dark, scale));
+            let mut plain_rt = Runtime::new(Case { dark, scrolls: false }, view, (lw, lh), Env::new(dark, scale));
+            scroll_rt.frame(0.0);
+            plain_rt.frame(0.0);
+
+            let scroll_seg = find_el(&scroll_rt, "seg");
+            let plain_seg = find_el(&plain_rt, "seg");
+            assert_eq!(scroll_seg.rect, plain_seg.rect, "outer groove rect (scale={scale}, dark={dark})");
+            assert!((scroll_seg.rect[3] - 28.0).abs() < 0.01);
+            assert!(!scroll_seg.clips, "outer groove must not clip viewport's vertical ring headroom");
+
+            let scroll_ind = find_el(&scroll_rt, "indicator");
+            let plain_ind = find_el(&plain_rt, "indicator");
+            assert_eq!(scroll_ind.rect, plain_ind.rect, "indicator rect (scale={scale}, dark={dark})");
+
+            let vp = find_el(&scroll_rt, "segments");
+            assert!(vp.rect[1] <= scroll_ind.rect[1] - 0.5, "top headroom: vp={:?} ind={:?}", vp.rect, scroll_ind.rect);
+            assert!(
+                vp.rect[1] + vp.rect[3] >= scroll_ind.rect[1] + scroll_ind.rect[3] + 0.5,
+                "bottom headroom: vp={:?} ind={:?}",
+                vp.rect,
+                scroll_ind.rect,
+            );
+            assert_eq!(vp.rect[2], scroll_seg.rect[2], "viewport width matches groove");
+
+            let scroll_px = render_cpu(&scroll_rt, pw, ph);
+            let plain_px = render_cpu(&plain_rt, pw, ph);
+
+            let mid_x = ((scroll_ind.rect[0] + scroll_ind.rect[2] * 0.5) * scale).round() as u32;
+            let top_ring_y = (scroll_ind.rect[1] * scale).round() as u32 - 1;
+            let bot_ring_y = ((scroll_ind.rect[1] + scroll_ind.rect[3]) * scale).round() as u32;
+            let bg = px_at(&plain_px, pw, 4, 4);
+
+            let plain_top = px_at(&plain_px, pw, mid_x, top_ring_y);
+            let plain_bot = px_at(&plain_px, pw, mid_x, bot_ring_y);
+            let scroll_top = px_at(&scroll_px, pw, mid_x, top_ring_y);
+            let scroll_bot = px_at(&scroll_px, pw, mid_x, bot_ring_y);
+
+            assert_ne!(plain_top, bg, "reference top ring is painted (scale={scale}, dark={dark})");
+            assert_ne!(plain_bot, bg, "reference bottom ring is painted (scale={scale}, dark={dark})");
+            assert_eq!(scroll_top, plain_top, "top ring matches non-scrolling (scale={scale}, dark={dark})");
+            assert_eq!(scroll_bot, plain_bot, "bottom ring matches non-scrolling (scale={scale}, dark={dark})");
+        }
+    }
+}
+
+#[test]
+fn scrolling_segmented_control_bleed_follows_look_inset_and_focus_ring() {
+    use rune_kit::{FocusRingMetrics, SegmentedLook, SegmentedMetrics};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let base = Kit::neutral(false);
+        let mut inset_k = Kit::neutral(false);
+        inset_k.metrics.segmented = Some(SegmentedMetrics { inset: 2.0, ..SegmentedMetrics::kit(&inset_k) });
+        let mut focus_k = Kit::neutral(false);
+        focus_k.metrics.focus_ring = Some(FocusRingMetrics { width: 2.0, offset: 2.0 });
+        let recessed = SegmentedLook::recessed(&base);
+
+        rune::col().size(400.0, 300.0).child(
+            rune::col()
+                .w(240.0)
+                .gap(12.0)
+                .child(SegmentedControl::new(&["A", "B"], Some(0)).key("flat").as_tabs().fit().flat().build(&base))
+                .child(SegmentedControl::new(&["A", "B"], Some(0)).key("inset").as_tabs().fit().build(&inset_k))
+                .child(SegmentedControl::new(&["A", "B"], Some(0)).key("recessed").as_tabs().fit().look(recessed).build(&base))
+                .child(SegmentedControl::new(&["A", "B"], Some(0)).key("focus").as_tabs().fit().build(&focus_k))
+                .child(SegmentedControl::new(&SECTIONS, Some(1)).key("wide").as_tabs().fit().build(&base)),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let by_key = |k: &str| els.iter().find(|e| e.key.as_deref() == Some(k)).unwrap_or_else(|| panic!("no {k}"));
+    let under = |root: &str, child: &str| {
+        let rp = &by_key(root).path;
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(child) && e.path.starts_with(rp) && e.path.as_bytes().get(rp.len()) == Some(&b'/'))
+            .unwrap_or_else(|| panic!("no {root}/{child}"))
+    };
+
+    for root in ["flat", "inset", "recessed", "focus", "wide"] {
+        assert!((by_key(root).rect[3] - 28.0).abs() < 0.01, "{root} groove stays 28 pt tall: {:?}", by_key(root).rect);
+    }
+    assert!((under("flat", "segments").rect[3] - 28.0).abs() < 0.01, "flat needs no extra bleed");
+    assert!((under("inset", "segments").rect[3] - 28.0).abs() < 0.01, "2 pt inset already encloses 0.5 pt ring");
+    assert!(under("recessed", "segments").rect[3] > 28.0, "recessed elevation gets vertical headroom");
+
+    let focus_vp = under("focus", "segments").rect;
+    let focus_ind = under("focus", "indicator").rect;
+    assert!(focus_vp[1] <= focus_ind[1] - 4.0 + 0.01, "focus top headroom: vp={focus_vp:?} ind={focus_ind:?}");
+    assert!(
+        focus_vp[1] + focus_vp[3] >= focus_ind[1] + focus_ind[3] + 4.0 - 0.01,
+        "focus bottom headroom: vp={focus_vp:?} ind={focus_ind:?}",
+    );
+
+    let wide = by_key("wide").rect;
+    let chevron = under("wide", "overflow-end").rect;
+    assert!((chevron[1] - wide[1]).abs() < 0.01 && (chevron[3] - wide[3]).abs() < 0.01, "chevron matches groove: {chevron:?} vs {wide:?}");
+    assert!(under("wide", "segments").rect[2] <= 240.5, "overflowing viewport stays within 240 pt pane");
+}

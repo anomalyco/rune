@@ -740,18 +740,24 @@ impl SegmentedControl {
         let mut out = if !scrolls {
             groove(self.control(k, &look), k, &look)
         } else {
-            let radius = k.segmented_metrics().radius;
-            let viewport = row().scroll_x().clip_rounded(radius).child(self.control(k, &look));
-            groove(
-                ScrollOverflow::new("segments", viewport)
-                    .fill(look.track_fill)
-                    .build(k)
-                    .shrink()
-                    .min_w(0.0)
-                    .clip_rounded(radius),
-                k,
-                &look,
-            )
+            let r = self.resolve(k);
+            let bleed = self.scroll_cross_bleed(k, &look, r.inset);
+            let mut viewport = row().scroll_x();
+            if bleed > 0.0 {
+                viewport = viewport.py(bleed).my(-bleed);
+            }
+            let clip_r = if r.radius > 0.0 { r.radius + bleed } else { 0.0 };
+            let viewport = viewport.clip_rounded(clip_r).child(self.control(k, &look));
+            let mut overflow = ScrollOverflow::new("segments", viewport)
+                .fill(look.track_fill)
+                .corner_radius(r.radius)
+                .build(k)
+                .shrink()
+                .min_w(0.0);
+            if bleed == 0.0 {
+                overflow = overflow.clip_rounded(r.radius);
+            }
+            groove(overflow, k, &look)
         };
         if let Some(key) = key {
             out = out.key(key);
