@@ -105,3 +105,60 @@ fn live_video_frame_kept_only_when_playing_or_seeking() {
         }
     }
 }
+
+#[test]
+fn pull_wake_restores_dropped_undrawn_frame_only_when_paused_and_idle() {
+    use super::lifecycle::{PullWake, decide_pull_wake};
+
+    // Paused video parked after dropping an undrawn frame requests a single restore seek.
+    let (mut parked_undrawn, mut suppressed) = (true, false);
+    assert_eq!(
+        decide_pull_wake(&mut parked_undrawn, &mut suppressed, false, true, false, false, false),
+        PullWake::RestoreParkedFrame,
+    );
+    assert!(!parked_undrawn, "parked_undrawn must be consumed on first pull");
+    assert_eq!(
+        decide_pull_wake(&mut parked_undrawn, &mut suppressed, false, true, false, false, false),
+        PullWake::None,
+    );
+
+    // Muted video parked while undrawn and later paused clears undrawn_suppressed and restores.
+    let (mut parked_undrawn, mut suppressed) = (true, true);
+    assert_eq!(
+        decide_pull_wake(&mut parked_undrawn, &mut suppressed, true, true, false, false, false),
+        PullWake::RestoreParkedFrame,
+    );
+    assert!(!parked_undrawn);
+    assert!(!suppressed);
+
+    // Playing parked video wakes normally without enqueueing a redundant restore seek.
+    let (mut parked_undrawn, mut suppressed) = (true, true);
+    assert_eq!(
+        decide_pull_wake(&mut parked_undrawn, &mut suppressed, true, true, true, false, false),
+        PullWake::Wake,
+    );
+    assert!(!parked_undrawn);
+    assert!(!suppressed);
+
+    // An existing pending seek or terminal error consumes parked_undrawn without overwriting it.
+    let (mut parked_undrawn, mut suppressed) = (true, false);
+    assert_eq!(
+        decide_pull_wake(&mut parked_undrawn, &mut suppressed, false, true, false, true, false),
+        PullWake::None,
+    );
+    assert!(!parked_undrawn);
+
+    let (mut parked_undrawn, mut suppressed) = (true, false);
+    assert_eq!(
+        decide_pull_wake(&mut parked_undrawn, &mut suppressed, false, true, false, false, true),
+        PullWake::None,
+    );
+    assert!(!parked_undrawn);
+
+    // Paused parked video whose frame was already drawn stays asleep.
+    let (mut parked_undrawn, mut suppressed) = (false, false);
+    assert_eq!(
+        decide_pull_wake(&mut parked_undrawn, &mut suppressed, false, true, false, false, false),
+        PullWake::None,
+    );
+}

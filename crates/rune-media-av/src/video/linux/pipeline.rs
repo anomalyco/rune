@@ -13,8 +13,8 @@ use super::audio_sink::{normalize_gst_audio_device, select_gst_audio_sink_with};
 use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::lifecycle::{
-    BufferingInput, DmabufLifecycle, MediaStreamSlot, PlaybinChoice, classify_buffering,
-    is_local_file_media_source, should_use_playbin,
+    BufferingInput, DmabufLifecycle, MediaStreamSlot, PlaybinChoice, PullWake, classify_buffering,
+    decide_pull_wake, is_local_file_media_source, should_use_playbin,
 };
 use crate::frame::plane_pool::PlaneBufferPool;
 use super::state::{
@@ -438,6 +438,7 @@ struct WorkerState {
     gst_buffering: bool,
     stalled: bool,
     parked: bool,
+    parked_undrawn: bool,
     undrawn_paused: bool,
     undrawn_suppressed: bool,
     first_frame_hold: FirstFrameLatch,
@@ -496,6 +497,7 @@ impl WorkerChannel {
                 gst_buffering: false,
                 stalled: false,
                 parked: false,
+                parked_undrawn: false,
                 undrawn_paused: false,
                 undrawn_suppressed: false,
                 first_frame_hold: FirstFrameLatch::new(kind),
@@ -618,6 +620,7 @@ impl WorkerHandle {
                 }
                 s.want_playing = true;
                 s.want_rate = rate;
+                s.parked_undrawn = false;
             } else {
                 let was_playing = s.want_playing;
                 s.want_playing = false;
@@ -644,6 +647,7 @@ impl WorkerHandle {
             s.pending_seek =
                 Some(SeekCmd { at: clean_at, exact, rate: rate.max(0.01), restart: false });
             s.seeking = true;
+            s.parked_undrawn = false;
             s.eos = false;
             s.position = clean_at;
             s.position_at = None;
@@ -661,6 +665,7 @@ impl WorkerHandle {
             s.want_rate = rate;
             s.pending_seek = Some(SeekCmd { at: 0.0, exact: true, rate, restart: true });
             s.seeking = true;
+            s.parked_undrawn = false;
             s.eos = false;
             s.position = 0.0;
             s.position_at = None;
@@ -705,10 +710,21 @@ impl WorkerHandle {
 
     pub(super) fn note_pulled(&self, now: Instant) {
         let wake = {
-            let mut s = lock(&self.channel.state);
+            let mut guard = lock(&self.channel.state);
+            let s = &mut *guard;
             s.last_pulled_at = now;
-            if s.undrawn_suppressed || s.undrawn_paused || (s.parked && s.want_playing) {
-                s.undrawn_suppressed = false;
+            let action = decide_pull_wake(
+                &mut s.parked_undrawn, &mut s.undrawn_suppressed, s.undrawn_paused,
+                s.parked, s.want_playing, s.pending_seek.is_some(), s.error.is_some(),
+            );
+            if action == PullWake::RestoreParkedFrame {
+                s.pending_seek = Some(SeekCmd {
+                    at: sanitize_time(s.position), exact: true,
+                    rate: s.want_rate.max(0.01), restart: false,
+                });
+                s.seeking = true;
+            }
+            if action != PullWake::None {
                 s.cmd_gen = s.cmd_gen.wrapping_add(1);
                 true
             } else {
