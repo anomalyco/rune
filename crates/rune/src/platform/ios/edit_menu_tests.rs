@@ -18,7 +18,8 @@ use super::context_menu::{
 use super::edit_actions::EditAction;
 use super::edit_menu::{
     EditMenuActions, EditMenuContent, EditMenuEffect, EditMenuEvent, EditMenuNode, EditMenuPhase,
-    EditMenuPlan, EditMenuState, anchor_for_selection, step_edit_menu,
+    EditMenuPlan, EditMenuState, UI_EDIT_MENU_ARROW_DIRECTION_DOWN, anchor_for_selection,
+    step_edit_menu,
 };
 
 #[test]
@@ -414,4 +415,10 @@ fn edit_menu_plan_formats_badge_into_title_and_skips_empty() {
         })
         .collect();
     assert_eq!(titles, ["Plain", "Empty", "prod-db (offline)"]);
+}
+
+#[test]
+fn edit_menu_prefers_downward_arrow_above_selection() {
+    // Matches UIKit's `UIEditMenuArrowDirectionDown` (NSInteger = 2; Automatic = 0, Up = 1).
+    assert_eq!(UI_EDIT_MENU_ARROW_DIRECTION_DOWN, 2isize);
 }

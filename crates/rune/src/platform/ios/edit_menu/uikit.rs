@@ -28,7 +28,8 @@ use super::suggested::{
     append_menu_elements, collect_writing_tools_actions, find_suggested_paste_command,
 };
 use super::{
-    EditMenuActions, EditMenuContent, EditMenuNode, standard_menu_allows_writing_tools,
+    EditMenuActions, EditMenuContent, EditMenuNode, UI_EDIT_MENU_ARROW_DIRECTION_DOWN,
+    standard_menu_allows_writing_tools,
 };
 
 const DELEGATE_STATE_IVAR: &CStr = c"_runeEditMenuState";
@@ -709,6 +710,11 @@ impl EditMenuHost {
                     Retained::retain_raw(raw)
                 };
                 if let Some(cfg) = cfg {
+                    // SAFETY: `cfg` is a live `UIEditMenuConfiguration` (iOS 16+);
+                    // `preferredArrowDirection` is a public `NSInteger` property on it.
+                    let _: () = unsafe {
+                        msg_send![&*cfg, setPreferredArrowDirection: UI_EDIT_MENU_ARROW_DIRECTION_DOWN]
+                    };
                     // SAFETY: `interaction` is live and `cfg` is a live `UIEditMenuConfiguration`.
                     let _: () = unsafe {
                         msg_send![&**interaction, presentEditMenuWithConfiguration: cfg.as_ptr()]

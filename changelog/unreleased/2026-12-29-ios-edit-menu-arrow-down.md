@@ -1,0 +1,1 @@
+- iOS: set `UIEditMenuConfiguration.preferredArrowDirection` to `UIEditMenuArrowDirectionDown` in `EditMenuHost` so the native edit menu prefers presenting above the selection when space permits (#13357).
