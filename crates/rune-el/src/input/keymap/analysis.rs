@@ -8,7 +8,7 @@ use rune_core::keys::fold;
 use crate::{Chord, ChordKey, ChordMod, KeyPlatform};
 
 use super::machine::ChordMachine;
-use super::{KeyBinding, KeyContext, KeySequence, Keymap, Precedence, precedence_of};
+use super::{KeyBinding, KeyContext, KeyPredicate, KeySequence, Keymap, Precedence, precedence_of};
 
 /// One reachable next keystroke after a pending chord prefix, returned by
 /// [`Keymap::continuations`] and [`Keymap::pending_continuations`] for chord HUD / hint overlays.
@@ -124,25 +124,43 @@ fn unconditionally_unbound(
     })
 }
 
+fn mode_disjoint(a: &KeyBinding, b: &KeyBinding) -> bool {
+    match (a.when.as_ref(), b.when.as_ref()) {
+        (Some(pa), Some(pb)) => pa.is_mode_disjoint_from(pb),
+        _ => false,
+    }
+}
+
 fn push_conflict(
     a: (usize, &KeyBinding),
     b: (usize, &KeyBinding),
     platform: KeyPlatform,
+    skip_disjoint_modes: bool,
     conflicts: &mut Vec<KeyConflict>,
 ) {
     let ((first, a), (second, b)) = if a.0 < b.0 { (a, b) } else { (b, a) };
+    if skip_disjoint_modes && mode_disjoint(a, b) {
+        return;
+    }
     if let Some(kind) = classify_conflict(&a.sequence, &b.sequence, platform)
-        && !(kind == KeyConflictKind::Exact && a.action == b.action)
+        && !(kind == KeyConflictKind::Exact
+            && a.action == b.action
+            && a.capture_spec() == b.capture_spec())
     {
         conflicts.push(KeyConflict { first, second, kind });
     }
 }
 
 /// Appends exact duplicates (different actions) and prefix clashes between each pair in `active`.
-fn pairwise_conflicts(active: &[(usize, &KeyBinding)], platform: KeyPlatform, conflicts: &mut Vec<KeyConflict>) {
+fn pairwise_conflicts(
+    active: &[(usize, &KeyBinding)],
+    platform: KeyPlatform,
+    skip_disjoint_modes: bool,
+    conflicts: &mut Vec<KeyConflict>,
+) {
     for (pos, &a) in active.iter().enumerate() {
         for &b in &active[pos + 1..] {
-            push_conflict(a, b, platform, conflicts);
+            push_conflict(a, b, platform, skip_disjoint_modes, conflicts);
         }
     }
 }
@@ -172,20 +190,27 @@ fn collect_bucketed_conflicts<'a>(
     buckets: &HashMap<CanonicalChord, ChordBucket<'a>>,
     empty: &ChordBucket<'a>,
     platform: KeyPlatform,
+    skip_disjoint_modes: bool,
     mut active_in: impl FnMut(&ChordBucket<'a>, &mut Vec<(usize, &'a KeyBinding)>),
 ) -> Vec<KeyConflict> {
     let mut empty_active: Vec<(usize, &'a KeyBinding)> = Vec::new();
     if empty.first.is_some() { active_in(empty, &mut empty_active); }
     let mut conflicts: Vec<KeyConflict> = Vec::new();
-    if empty_active.len() >= 2 { pairwise_conflicts(&empty_active, platform, &mut conflicts); }
+    if empty_active.len() >= 2 {
+        pairwise_conflicts(&empty_active, platform, skip_disjoint_modes, &mut conflicts);
+    }
     let mut active: Vec<(usize, &'a KeyBinding)> = Vec::new();
     for bucket in buckets.values() {
         if bucket.first.is_none() || (bucket.rest.is_empty() && empty_active.is_empty()) { continue; }
         active.clear();
         active_in(bucket, &mut active);
-        if active.len() >= 2 { pairwise_conflicts(&active, platform, &mut conflicts); }
+        if active.len() >= 2 {
+            pairwise_conflicts(&active, platform, skip_disjoint_modes, &mut conflicts);
+        }
         for &a in &empty_active {
-            for &b in &active { push_conflict(a, b, platform, &mut conflicts); }
+            for &b in &active {
+                push_conflict(a, b, platform, skip_disjoint_modes, &mut conflicts);
+            }
         }
     }
     if conflicts.len() >= 2 {
@@ -245,6 +270,9 @@ impl Keymap {
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
     ) -> Vec<ChordContinuation<'_>> {
+        if machine.pending_capture().is_some() {
+            return Vec::new();
+        }
         let keys = machine.pending_keys();
         let platform = self.effective_platform();
         let matches = |c: &[Chord]| {
@@ -266,7 +294,7 @@ impl Keymap {
         if prefix_len == 0 || self.bindings.is_empty() {
             return Vec::new();
         }
-        let mut winners: Vec<(&KeySequence, Option<&str>, Precedence)> = Vec::new();
+        let mut winners: Vec<(&KeySequence, Option<&str>, bool, Precedence)> = Vec::new();
         for (idx, binding) in self.bindings.iter().enumerate() {
             let chords = binding.sequence.chords();
             if !binding.active_on(platform)
@@ -277,18 +305,23 @@ impl Keymap {
                 continue;
             }
             let prec = precedence_of(binding, idx, root_to_leaf);
-            let winner = (&binding.sequence, binding.action.as_deref(), prec);
+            let winner = (
+                &binding.sequence,
+                binding.action.as_deref(),
+                binding.capture_spec().is_some(),
+                prec,
+            );
             match winners
                 .iter_mut()
                 .find(|w| w.0.same_keys(&binding.sequence, platform))
             {
-                Some(existing) if winner.2 > existing.2 => *existing = winner,
+                Some(existing) if winner.3 > existing.3 => *existing = winner,
                 Some(_) => {}
                 None => winners.push(winner),
             }
         }
         let mut out: Vec<ChordContinuation<'_>> = Vec::with_capacity(winners.len());
-        for (sequence, action, _) in winners {
+        for (sequence, action, has_capture, _) in winners {
             let Some(action) = action else { continue };
             let next_chord = sequence.chords()[prefix_len];
             let ends = sequence.len() == prefix_len + 1;
@@ -296,12 +329,17 @@ impl Keymap {
                 .iter_mut()
                 .find(|e| e.chord.same_keys(&next_chord, platform))
             {
-                Some(entry) if ends => entry.action = Some(action),
+                Some(entry) if ends => {
+                    entry.action = Some(action);
+                    if has_capture {
+                        entry.has_more = true;
+                    }
+                }
                 Some(entry) => entry.has_more = true,
                 None => out.push(ChordContinuation {
                     chord: next_chord,
                     action: ends.then_some(action),
-                    has_more: !ends,
+                    has_more: !ends || has_capture,
                 }),
             }
         }
@@ -327,7 +365,7 @@ impl Keymap {
         let Some((buckets, empty)) = bucket_active_bindings(&self.bindings, platform) else {
             return Vec::new();
         };
-        collect_bucketed_conflicts(&buckets, &empty, platform, |bucket, active| {
+        collect_bucketed_conflicts(&buckets, &empty, platform, false, |bucket, active| {
             if bucket.unbinds.is_empty() {
                 active.extend(bucket.bindings());
             } else {
@@ -335,6 +373,69 @@ impl Keymap {
                     !unconditionally_unbound(&bucket.unbinds, idx, b, platform)
                 }));
             }
+        })
+    }
+
+    /// Detects exact duplicates and prefix clashes across all entries active on
+    /// [`Self::effective_platform`], skipping pairs whose mode predicates are disjoint.
+    pub fn detect_conflicts_by_mode(&self) -> Vec<KeyConflict> {
+        self.detect_conflicts_by_mode_on(self.effective_platform())
+    }
+
+    /// Platform-parameterized variant of [`Self::detect_conflicts_by_mode`].
+    pub fn detect_conflicts_by_mode_on(&self, platform: KeyPlatform) -> Vec<KeyConflict> {
+        let Some((buckets, empty)) = bucket_active_bindings(&self.bindings, platform) else {
+            return Vec::new();
+        };
+        collect_bucketed_conflicts(&buckets, &empty, platform, true, |bucket, active| {
+            let keep = |b: &KeyBinding| {
+                !b.when.as_ref().is_some_and(|p| p.is_mode_disjoint_from(p))
+            };
+            if bucket.unbinds.is_empty() {
+                active.extend(bucket.bindings().filter(|(_, b)| keep(b)));
+            } else {
+                active.extend(bucket.bindings().filter(|&(idx, b)| {
+                    keep(b) && !unconditionally_unbound(&bucket.unbinds, idx, b, platform)
+                }));
+            }
+        })
+    }
+
+    /// Detects exact duplicates and prefix clashes that can occur in `mode` on
+    /// [`Self::effective_platform`].
+    pub fn detect_conflicts_for_mode(&self, mode: &str) -> Vec<KeyConflict> {
+        self.detect_conflicts_for_mode_on(mode, self.effective_platform())
+    }
+
+    /// Platform-parameterized variant of [`Self::detect_conflicts_for_mode`].
+    pub fn detect_conflicts_for_mode_on(
+        &self,
+        mode: &str,
+        platform: KeyPlatform,
+    ) -> Vec<KeyConflict> {
+        let Some((buckets, empty)) = bucket_active_bindings(&self.bindings, platform) else {
+            return Vec::new();
+        };
+        let target = KeyPredicate::mode(mode);
+        collect_bucketed_conflicts(&buckets, &empty, platform, true, |bucket, active| {
+            active.extend(bucket.bindings().filter(|(_, b)| {
+                b.when.as_ref().is_none_or(|p| {
+                    !p.is_mode_disjoint_from(&target) && !p.is_mode_disjoint_from(p)
+                })
+            }));
+            if active.is_empty() || bucket.unbinds.is_empty() {
+                return;
+            }
+            active.retain(|&(idx, b)| {
+                !bucket.unbinds.iter().any(|&(u_idx, u)| {
+                    u.sequence.same_keys(&b.sequence, platform)
+                        && ((u.when.is_none() && u.priority > b.priority)
+                            || (u.when == b.when && (u.priority, u_idx) > (b.priority, idx))
+                            || (u.when.as_ref() == Some(&target)
+                                && (u.priority > b.priority
+                                    || (b.when.is_none() && u.priority >= b.priority))))
+                })
+            });
         })
     }
 
@@ -358,7 +459,7 @@ impl Keymap {
             return Vec::new();
         };
         let mut active_unbinds: Vec<(Precedence, &KeyBinding)> = Vec::new();
-        collect_bucketed_conflicts(&buckets, &empty, platform, |bucket, active| {
+        collect_bucketed_conflicts(&buckets, &empty, platform, false, |bucket, active| {
             active.extend(bucket.bindings().filter(|(_, b)| b.when.as_ref().is_none_or(|p| p.matches(resolved))));
             if active.is_empty() || bucket.unbinds.is_empty() { return; }
             active_unbinds.clear();

@@ -209,6 +209,27 @@ impl KeyBindings {
     /// Returns an empty [`KeyBindings`] for empty/whitespace-only input or `"none"` (ASCII
     /// case-insensitive). Rejects leading, trailing, or consecutive empty alternatives.
     pub fn parse_alternatives(spec: &str) -> Result<Self, KeymapError> {
+        Self::parse_alternatives_opt_leader(spec, None)
+    }
+
+    /// Parses comma-separated alternative bindings, expanding standalone whitespace-separated
+    /// `<leader>` tokens (ASCII case-insensitive) into the strokes of `leader` at parse time.
+    ///
+    /// Empty/whitespace-only input and `"none"` (ASCII case-insensitive) still produce an empty
+    /// binding list. See [`KeySequence::parse_with_leader`] for leader token rules.
+    pub fn parse_alternatives_with_leader(
+        spec: &str,
+        leader: &KeySequence,
+    ) -> Result<Self, KeymapError> {
+        Self::parse_alternatives_opt_leader(spec, Some(leader))
+    }
+
+    /// Shared implementation for [`Self::parse_alternatives`] and
+    /// [`Self::parse_alternatives_with_leader`].
+    pub(super) fn parse_alternatives_opt_leader(
+        spec: &str,
+        leader: Option<&KeySequence>,
+    ) -> Result<Self, KeymapError> {
         let trimmed = spec.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
             return Ok(Self::empty());
@@ -219,7 +240,7 @@ impl KeyBindings {
             if part.is_empty() {
                 return Err(KeymapError::alternatives(spec, "empty alternative"));
             }
-            let seq = KeySequence::parse(part)
+            let seq = KeySequence::parse_opt_leader(part, leader)
                 .map_err(|e| KeymapError::alternatives(spec, &e.to_string()))?;
             sequences.push(seq);
         }

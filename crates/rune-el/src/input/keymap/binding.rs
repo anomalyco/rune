@@ -2,7 +2,7 @@
 
 use crate::KeyPlatform;
 
-use super::{KeyPredicate, KeySequence, KeymapError};
+use super::{CaptureSpec, KeyPredicate, KeySequence, KeymapError};
 
 /// Dispatch scope of a [`KeyBinding`] inside a [`Keymap`](super::Keymap).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -33,6 +33,7 @@ pub struct KeyBinding {
     /// [`KeyBindings`](super::KeyBindings), used by [`Keymap::shortcut_label`](super::Keymap::shortcut_label)
     /// so the first unshadowed alternative is preferred over later alternatives in the same group.
     #[doc(hidden)] pub alt_rank: u32,
+    capture: Option<Box<CaptureSpec>>,
 }
 
 impl KeyBinding {
@@ -46,6 +47,7 @@ impl KeyBinding {
             priority: 0,
             scope: ActionScope::FocusLocal,
             alt_rank: 0,
+            capture: None,
         }
     }
 
@@ -60,6 +62,7 @@ impl KeyBinding {
             priority: 0,
             scope: ActionScope::FocusLocal,
             alt_rank: 0,
+            capture: None,
         }
     }
 
@@ -79,6 +82,41 @@ impl KeyBinding {
     pub fn when_str(mut self, expr: &str) -> Result<Self, KeymapError> {
         self.when = Some(KeyPredicate::parse(expr)?);
         Ok(self)
+    }
+
+    /// Restricts this binding to contexts whose `"mode"` entry equals `mode`.
+    pub fn in_mode(self, mode: impl Into<String>) -> Self {
+        self.in_mode_owned(mode.into())
+    }
+
+    /// Non-generic body of [`in_mode`](Self::in_mode).
+    fn in_mode_owned(mut self, mode: String) -> Self {
+        let predicate = KeyPredicate::mode(mode);
+        self.when = Some(match self.when {
+            Some(existing) => existing.and(predicate),
+            None => predicate,
+        });
+        self
+    }
+
+    /// Attaches a capture spec to this binding's action. No-op for explicit unbind entries,
+    /// which ignore capture specs.
+    pub fn capture(self, spec: impl Into<CaptureSpec>) -> Self {
+        self.capture_owned(spec.into())
+    }
+
+    /// Non-generic body of [`capture`](Self::capture).
+    fn capture_owned(mut self, spec: CaptureSpec) -> Self {
+        if self.action.is_some() {
+            self.capture = Some(Box::new(spec));
+        }
+        self
+    }
+
+    /// Capture spec attached to this binding, if any.
+    #[inline]
+    pub fn capture_spec(&self) -> Option<&CaptureSpec> {
+        self.capture.as_deref()
     }
 
     /// Restricts this binding to `platform`.

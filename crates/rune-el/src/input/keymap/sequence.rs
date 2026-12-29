@@ -8,6 +8,9 @@ use crate::{Chord, KeyPlatform};
 use super::KeymapError;
 use super::bindings::{tokenize_space_strokes, types_character};
 
+/// Maximum number of strokes a sequence may expand to after any `<leader>` tokens are replaced.
+const MAX_LEADER_EXPANDED_STROKES: usize = 256;
+
 /// The panic for an invalid keymap literal, outlined so `KeySequence::new` and
 /// `KeyBindings::new` stay small; `#[track_caller]` reports the literal's call site.
 #[cold]
@@ -56,6 +59,79 @@ impl KeySequence {
     /// separate alternative bindings.
     pub fn parse(spec: &str) -> Result<Self, KeymapError> {
         spec.parse()
+    }
+
+    /// Parses a sequence literal, expanding standalone whitespace-separated `<leader>` tokens
+    /// (ASCII case-insensitive) into the strokes of `leader` at parse time.
+    ///
+    /// `leader` may be one stroke (for example `ctrl+k`) or several strokes (for example
+    /// `space g`); each standalone `<leader>` token expands to all of its strokes. Attached forms
+    /// such as `"ctrl+<leader>"` or `"<leader><leader>"` are not recognized as leader tokens and
+    /// fail to parse. The expanded sequence is capped at 256 strokes.
+    pub fn parse_with_leader(spec: &str, leader: &KeySequence) -> Result<Self, KeymapError> {
+        Self::parse_opt_leader(spec, Some(leader))
+    }
+
+    /// Shared implementation for [`Self::parse`] and [`Self::parse_with_leader`].
+    pub(super) fn parse_opt_leader(
+        input: &str,
+        leader: Option<&KeySequence>,
+    ) -> Result<Self, KeymapError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(KeymapError::sequence(input, "empty sequence"));
+        }
+        let tokens = tokenize_space_strokes(trimmed)?;
+        if tokens.is_empty() {
+            return Err(KeymapError::sequence(input, "empty sequence"));
+        }
+        let mut chords = Vec::with_capacity(tokens.len());
+        let mut expanded = false;
+        for tok in &tokens {
+            if tok.is_empty() {
+                return Err(KeymapError::sequence(input, "empty stroke"));
+            }
+            if tok.eq_ignore_ascii_case("<leader>") {
+                let leader = match leader {
+                    None => {
+                        return Err(KeymapError::sequence(
+                            input,
+                            "<leader> requires a configured leader sequence",
+                        ));
+                    }
+                    Some(leader) if leader.is_empty() => {
+                        return Err(KeymapError::sequence(
+                            input,
+                            "leader sequence must not be empty",
+                        ));
+                    }
+                    Some(leader) => leader,
+                };
+                let fits = chords
+                    .len()
+                    .checked_add(leader.len())
+                    .is_some_and(|n| n <= MAX_LEADER_EXPANDED_STROKES);
+                if !fits {
+                    return Err(KeymapError::sequence(
+                        input,
+                        "expanded <leader> sequence exceeds maximum length",
+                    ));
+                }
+                chords.extend_from_slice(leader.chords());
+                expanded = true;
+            } else {
+                let chord = Chord::parse(tok)
+                    .map_err(|e| KeymapError::sequence(input, &e.to_string()))?;
+                chords.push(chord);
+            }
+        }
+        if expanded && chords.len() > MAX_LEADER_EXPANDED_STROKES {
+            return Err(KeymapError::sequence(
+                input,
+                "expanded <leader> sequence exceeds maximum length",
+            ));
+        }
+        Ok(Self { chords })
     }
 
     /// Constructs a single-stroke sequence.
@@ -184,23 +260,6 @@ impl FromStr for KeySequence {
     type Err = KeymapError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return Err(KeymapError::sequence(input, "empty sequence"));
-        }
-        let tokens = tokenize_space_strokes(trimmed)?;
-        if tokens.is_empty() {
-            return Err(KeymapError::sequence(input, "empty sequence"));
-        }
-        let mut chords = Vec::with_capacity(tokens.len());
-        for tok in &tokens {
-            if tok.is_empty() {
-                return Err(KeymapError::sequence(input, "empty stroke"));
-            }
-            let chord =
-                Chord::parse(tok).map_err(|e| KeymapError::sequence(input, &e.to_string()))?;
-            chords.push(chord);
-        }
-        Ok(Self { chords })
+        Self::parse_opt_leader(input, None)
     }
 }
