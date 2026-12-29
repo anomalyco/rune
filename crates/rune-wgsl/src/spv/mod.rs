@@ -187,6 +187,7 @@ pub(crate) const CAP_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 49;
 pub(crate) const CAP_DERIVATIVE_CONTROL: u32 = 51;
 pub(crate) const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 pub(crate) const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+pub(crate) const CAP_MULTI_VIEW: u32 = 4439;
 
 const F16_BLOCK_ERR: &str =
     "SPIR-V: f16 in uniform/storage/immediate blocks requires 16-bit storage capability";
@@ -205,6 +206,7 @@ pub(crate) const BI_GLOBAL_INVOCATION_ID: u32 = 28;
 pub(crate) const BI_LOCAL_INVOCATION_INDEX: u32 = 29;
 pub(crate) const BI_VERTEX_INDEX: u32 = 42;
 pub(crate) const BI_INSTANCE_INDEX: u32 = 43;
+pub(crate) const BI_VIEW_INDEX: u32 = 4440;
 
 /// Options controlling WGSL -> SPIR-V 1.3 binary emission.
 #[derive(Clone, Debug, Default)]
@@ -318,6 +320,7 @@ pub(crate) struct SpvBuilder<'a> {
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_sample_rate_shading: bool,
+    pub(crate) need_multi_view: bool,
     pub(crate) need_image_query: bool,
     pub(crate) need_derivative_control: bool,
     pub(crate) need_storage_ext_formats: bool,
@@ -351,6 +354,7 @@ impl<'a> SpvBuilder<'a> {
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
             need_sample_rate_shading: false,
+            need_multi_view: false,
             need_image_query: false,
             need_derivative_control: false,
             need_storage_ext_formats: false,
@@ -784,6 +788,7 @@ impl<'a> SpvBuilder<'a> {
         if self.need_derivative_control { push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]); }
         if self.need_storage_read_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]); }
         if self.need_storage_write_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]); }
+        if self.need_multi_view { push_inst(&mut out, OP_CAPABILITY, &[CAP_MULTI_VIEW]); }
         self.emit_f16_capabilities(&mut out);
         // GLSL.std.450 import
         push_inst_str(&mut out, OP_EXT_INST_IMPORT, &[self.glsl_ext_id], "GLSL.std.450", &[]);

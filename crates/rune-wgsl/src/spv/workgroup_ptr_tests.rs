@@ -11,8 +11,8 @@ use super::calls::{
     MEM_SEM_NONE, MEM_SEM_WORKGROUP, OP_ATOMIC_STORE, OP_CONTROL_BARRIER, SCOPE_WORKGROUP,
 };
 use super::{
-    BI_LOCAL_INVOCATION_INDEX, BI_NUM_WORKGROUPS, BI_SAMPLE_ID, BI_SAMPLE_MASK,
-    CAP_SAMPLE_RATE_SHADING, DEC_ARRAY_STRIDE, DEC_BLOCK, DEC_BUILTIN, DEC_FLAT, DEC_OFFSET,
+    BI_LOCAL_INVOCATION_INDEX, BI_NUM_WORKGROUPS, BI_SAMPLE_ID, BI_SAMPLE_MASK, BI_VIEW_INDEX,
+    CAP_MULTI_VIEW, CAP_SAMPLE_RATE_SHADING, DEC_ARRAY_STRIDE, DEC_BLOCK, DEC_BUILTIN, DEC_FLAT, DEC_OFFSET,
     OP_ACCESS_CHAIN, OP_BRANCH_CONDITIONAL, OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT,
     OP_COMPOSITE_EXTRACT, OP_CONSTANT, OP_DECORATE, OP_ENTRY_POINT, OP_EXT_INST, OP_FUNCTION,
     OP_FUNCTION_CALL, OP_FUNCTION_END, OP_FUNCTION_PARAMETER, OP_I_EQUAL, OP_KILL, OP_LOAD,
@@ -628,6 +628,70 @@ struct CsIn { @builtin(num_workgroups) nwg: vec3<u32> }
     ] {
         compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
     }
+}
+
+#[test]
+fn view_index_builtin_emits_multiview_cap_and_flat_fragment_only() {
+    assert_eq!(CAP_MULTI_VIEW, 4439);
+    assert_eq!(BI_VIEW_INDEX, 4440);
+
+    let vs_src = r#"
+struct VsIn { @builtin(view_index) v: u32 }
+@vertex fn vs_param(@builtin(view_index) v: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(v), 0.0, 0.0, 1.0);
+}
+@vertex fn vs_struct(inp: VsIn) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(inp.v), 0.0, 0.0, 1.0);
+}
+"#;
+    for ep in ["vs_param", "vs_struct"] {
+        let opts = SpvOptions { entry_point: Some(ep.to_owned()), ..Default::default() };
+        let spv = compile_to_spv(vs_src, &opts).unwrap_or_else(|e| panic!("{ep}: {e}"));
+        let idx = SpvIndex::parse(&spv);
+        assert!(idx.caps.contains(&CAP_MULTI_VIEW), "{ep}: missing MultiView capability");
+        let vi_var = idx
+            .builtins
+            .iter()
+            .find_map(|(&id, &bi)| (bi == BI_VIEW_INDEX).then_some(id))
+            .unwrap_or_else(|| panic!("{ep}: missing ViewIndex builtin"));
+        let (sc, pty) = idx.var_by_id[&vi_var];
+        assert_eq!(sc, SC_INPUT);
+        assert!(idx.is_u32(idx.ptr_types[&pty].1));
+        assert!(!idx.flat_ids.contains(&vi_var), "{ep}: vertex ViewIndex must not be Flat");
+        verify_spirv_with_spirv_val(ep, &spv);
+    }
+
+    let fs_src = r#"
+struct FsIn { @builtin(view_index) v: u32 }
+@fragment fn fs_param(@builtin(view_index) v: u32) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(v), 0.0, 0.0, 1.0);
+}
+@fragment fn fs_struct(inp: FsIn) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(inp.v), 0.0, 0.0, 1.0);
+}
+"#;
+    for ep in ["fs_param", "fs_struct"] {
+        let opts = SpvOptions { entry_point: Some(ep.to_owned()), ..Default::default() };
+        let spv = compile_to_spv(fs_src, &opts).unwrap_or_else(|e| panic!("{ep}: {e}"));
+        let idx = SpvIndex::parse(&spv);
+        assert!(idx.caps.contains(&CAP_MULTI_VIEW), "{ep}: missing MultiView capability");
+        let vi_var = idx
+            .builtins
+            .iter()
+            .find_map(|(&id, &bi)| (bi == BI_VIEW_INDEX).then_some(id))
+            .unwrap_or_else(|| panic!("{ep}: missing ViewIndex builtin"));
+        let (sc, pty) = idx.var_by_id[&vi_var];
+        assert_eq!(sc, SC_INPUT);
+        assert!(idx.is_u32(idx.ptr_types[&pty].1));
+        assert!(idx.flat_ids.contains(&vi_var), "{ep}: fragment ViewIndex must be Flat");
+        verify_spirv_with_spirv_val(ep, &spv);
+    }
+
+    let unused_src = "@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(v), 0.0, 0.0, 1.0); }";
+    let unused_spv = compile_to_spv(unused_src, &SpvOptions::default()).expect("unused compile");
+    let unused_idx = SpvIndex::parse(&unused_spv);
+    assert!(!unused_idx.caps.contains(&CAP_MULTI_VIEW));
+    assert!(!unused_idx.builtins.values().any(|&bi| bi == BI_VIEW_INDEX));
 }
 
 #[test]

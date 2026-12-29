@@ -62,6 +62,9 @@ pub struct HlslOutput {
 }
 
 pub fn emit_hlsl(module: &ValidatedModule, opts: &HlslOptions) -> Result<HlslOutput, WgslError> {
+    if module.uses_view_index_in(opts.entry_point.as_deref()) {
+        return Err(WgslError::msg("HLSL: @builtin(view_index) is not supported on this backend yet"));
+    }
     let mut w = HlslWriter::new(module, opts);
     w.write_module()?;
     let eps = module

@@ -207,7 +207,11 @@ pub(super) fn parse_io_attrs(
     Ok(out)
 }
 
-fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
+fn validate_builtin_name(
+    name: &str,
+    span: Span,
+    multiview_enabled: bool,
+) -> Result<(), WgslError> {
     match name {
         "vertex_index"
         | "instance_index"
@@ -221,6 +225,10 @@ fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
         | "global_invocation_id"
         | "workgroup_id"
         | "num_workgroups" => Ok(()),
+        "view_index" if multiview_enabled => Ok(()),
+        "view_index" => {
+            Err(WgslError::at(span, "@builtin(view_index) requires WgslCapabilities::MULTIVIEW"))
+        }
         "subgroup_size" | "subgroup_invocation_id" | "subgroup_id" | "num_subgroups" => {
             Err(WgslError::at(
                 span,
@@ -234,7 +242,10 @@ fn validate_builtin_name(name: &str, span: Span) -> Result<(), WgslError> {
     }
 }
 
-fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<(String, Span)>, WgslError> {
+fn parse_builtin_attr(
+    attrs: &[Attribute],
+    multiview_enabled: bool,
+) -> Result<Option<(String, Span)>, WgslError> {
     let mut found: Option<(String, Span)> = None;
     for attr in attrs {
         if attr.name != "builtin" {
@@ -249,7 +260,7 @@ fn parse_builtin_attr(attrs: &[Attribute]) -> Result<Option<(String, Span)>, Wgs
         let AttrArg::Ident(name) = arg else {
             return Err(WgslError::at(attr.span, "@builtin argument must be an identifier"));
         };
-        validate_builtin_name(name, attr.span)?;
+        validate_builtin_name(name, attr.span, multiview_enabled)?;
         found = Some((name.clone(), attr.span));
     }
     Ok(found)
@@ -262,8 +273,12 @@ fn reject_location_builtin_conflict(attrs: &[Attribute], span: Span) -> Result<(
     Ok(())
 }
 
-fn validate_helper_builtin_attrs(attrs: &[Attribute], span: Span) -> Result<(), WgslError> {
-    let Some((_, builtin_span)) = parse_builtin_attr(attrs)? else {
+fn validate_helper_builtin_attrs(
+    attrs: &[Attribute],
+    span: Span,
+    multiview_enabled: bool,
+) -> Result<(), WgslError> {
+    let Some((_, builtin_span)) = parse_builtin_attr(attrs, multiview_enabled)? else {
         return Ok(());
     };
     reject_location_builtin_conflict(attrs, span)?;
@@ -274,11 +289,38 @@ fn validate_helper_builtin_attrs(attrs: &[Attribute], span: Span) -> Result<(), 
 }
 
 /// Validates and rejects direct `@builtin(...)` attributes on non-entry-point signatures.
-pub(super) fn validate_helper_builtins(f: &FnDecl) -> Result<(), WgslError> {
+pub(super) fn validate_helper_builtins(
+    f: &FnDecl,
+    multiview_enabled: bool,
+) -> Result<(), WgslError> {
     for p in &f.params {
-        validate_helper_builtin_attrs(&p.attrs, p.span)?;
+        validate_helper_builtin_attrs(&p.attrs, p.span, multiview_enabled)?;
     }
-    validate_helper_builtin_attrs(&f.return_attrs, f.span)
+    validate_helper_builtin_attrs(&f.return_attrs, f.span, multiview_enabled)
+}
+
+fn validate_view_index_io(
+    ctx: &CheckCtx,
+    binding: Option<&FieldBinding>,
+    ty: &Type,
+    stage: WgslStage,
+    is_input: bool,
+    span: Span,
+) -> Result<(), WgslError> {
+    let is_vi = |b: Option<&FieldBinding>| {
+        matches!(b, Some(FieldBinding::Builtin(name)) if name == "view_index")
+    };
+    let has_vi = is_vi(binding)
+        || matches!(ty, Type::Struct(sn) if ctx.structs.get(sn).is_some_and(|sl| {
+            sl.fields.iter().any(|f| is_vi(f.binding.as_ref()))
+        }));
+    if has_vi && (!is_input || !matches!(stage, WgslStage::Vertex | WgslStage::Fragment)) {
+        return Err(WgslError::at(
+            span,
+            "@builtin(view_index) is only valid on vertex or fragment inputs",
+        ));
+    }
+    Ok(())
 }
 
 /// Resolves `@location` / `@blend_src` / `@builtin` plus `@interpolate` / `@invariant` on an I/O item.
@@ -293,9 +335,12 @@ pub(super) fn resolve_io_item(
         return Err(WgslError::at(span, "@blend_src requires `enable dual_source_blending;`"));
     }
     let location = ctx.attr_u32(attrs, "location")?;
-    let builtin = parse_builtin_attr(attrs)?;
-    let binding = if let Some((name, _)) = builtin {
+    let builtin = parse_builtin_attr(attrs, ctx.multiview_enabled)?;
+    let binding = if let Some((name, builtin_span)) = builtin {
         reject_location_builtin_conflict(attrs, span)?;
+        if name == "view_index" && *ty != Type::Scalar(Scalar::U32) {
+            return Err(WgslError::at(builtin_span, "@builtin(view_index) requires type u32"));
+        }
         Some(FieldBinding::Builtin(name))
     } else {
         location.map(|location| FieldBinding::Location { location, blend_src })
@@ -331,6 +376,7 @@ pub(super) fn collect_entry_point(
     let mut inputs = Vec::with_capacity(f.params.len());
     for (p, ty) in f.params.iter().zip(param_tys) {
         let (binding, io) = resolve_io_item(ctx, &p.attrs, &ty, p.span)?;
+        validate_view_index_io(ctx, binding.as_ref(), &ty, stage, true, p.span)?;
         push_locations(ctx, binding.as_ref(), &ty, &mut input_locations);
         inputs.push(EntryPointIo {
             name: Some(p.name.clone()),
@@ -345,6 +391,7 @@ pub(super) fn collect_entry_point(
     let mut output_locations = Vec::new();
     let output = if let Some(ty) = return_ty {
         let (binding, io) = resolve_io_item(ctx, &f.return_attrs, &ty, f.span)?;
+        validate_view_index_io(ctx, binding.as_ref(), &ty, stage, false, f.span)?;
         push_locations(ctx, binding.as_ref(), &ty, &mut output_locations);
         Some(EntryPointIo {
             name: None,

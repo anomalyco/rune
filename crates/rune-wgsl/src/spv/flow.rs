@@ -13,7 +13,7 @@ use crate::spv::matrix::{self, body_branches_to};
 use crate::spv::{
     BI_FRAG_COORD, BI_FRAG_DEPTH, BI_FRONT_FACING, BI_GLOBAL_INVOCATION_ID, BI_INSTANCE_INDEX,
     BI_LOCAL_INVOCATION_ID, BI_LOCAL_INVOCATION_INDEX, BI_NUM_WORKGROUPS, BI_POSITION,
-    BI_SAMPLE_ID, BI_SAMPLE_MASK, BI_VERTEX_INDEX, BI_WORKGROUP_ID, DEC_BUILTIN, DEC_FLAT,
+    BI_SAMPLE_ID, BI_SAMPLE_MASK, BI_VERTEX_INDEX, BI_VIEW_INDEX, BI_WORKGROUP_ID, DEC_BUILTIN, DEC_FLAT,
     DEC_INDEX, DEC_LOCATION, IoField, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT,
     OP_COMPOSITE_EXTRACT, OP_DECORATE, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR,
     OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_VARIABLE, SC_FUNCTION, SC_INPUT,
@@ -593,6 +593,9 @@ fn spv_builtin_id(name: &str, stage: WgslStage) -> Option<u32> {
         "frag_depth" if stage == WgslStage::Fragment => Some(BI_FRAG_DEPTH),
         "sample_index" if stage == WgslStage::Fragment => Some(BI_SAMPLE_ID),
         "sample_mask" if stage == WgslStage::Fragment => Some(BI_SAMPLE_MASK),
+        "view_index" if matches!(stage, WgslStage::Vertex | WgslStage::Fragment) => {
+            Some(BI_VIEW_INDEX)
+        }
         "num_workgroups" if stage == WgslStage::Compute => Some(BI_NUM_WORKGROUPS),
         "global_invocation_id" => Some(BI_GLOBAL_INVOCATION_ID),
         "local_invocation_id" => Some(BI_LOCAL_INVOCATION_ID),
@@ -629,6 +632,12 @@ fn validate_builtin_io(name: &str, sc: u32, ty: &Type) -> Result<(), WgslError> 
         }
         "sample_mask" if *ty != Type::Scalar(Scalar::U32) => {
             Err(WgslError::msg("SPIR-V: @builtin(sample_mask) requires type u32"))
+        }
+        "view_index" if sc != SC_INPUT => Err(WgslError::msg(
+            "SPIR-V: @builtin(view_index) is only valid on vertex or fragment inputs",
+        )),
+        "view_index" if *ty != Type::Scalar(Scalar::U32) => {
+            Err(WgslError::msg("SPIR-V: @builtin(view_index) requires type u32"))
         }
         "num_workgroups" if sc != SC_INPUT => {
             Err(WgslError::msg("SPIR-V: @builtin(num_workgroups) is only valid on compute inputs"))
@@ -670,6 +679,11 @@ pub(crate) fn emit_io_var(
             }
         } else if name == "sample_mask" && sc == SC_INPUT && stage == WgslStage::Fragment {
             push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
+        } else if name == "view_index" {
+            b.need_multi_view = true;
+            if stage == WgslStage::Fragment {
+                push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_FLAT]);
+            }
         }
     } else if let FieldBinding::Location { location, blend_src } = binding {
         push_inst(&mut b.decorations, OP_DECORATE, &[var_id, DEC_LOCATION, *location]);
