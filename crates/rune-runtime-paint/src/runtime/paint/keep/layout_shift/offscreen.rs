@@ -746,30 +746,30 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
 
 #[cfg(any(test, feature = "test-helpers"))]
 rune_core::tls::thread_local! {
-    static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Vec<(usize, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static DEFERRED_CULL_SKIP_RANGES: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+    static OFFSCREEN_SUBTREE_SKIP_RANGES: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_deferred_cull_skip_range(start: usize, end: usize) {
-    DEFERRED_CULL_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+    DEFERRED_CULL_SKIP_RANGES.with(|r| { if let Some(v) = r.borrow_mut().as_mut() { v.push((start, end)); } });
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_offscreen_subtree_skip_range(start: usize, end: usize) {
-    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| r.borrow_mut().push((start, end)));
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| { if let Some(v) = r.borrow_mut().as_mut() { v.push((start, end)); } });
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_deferred_cull_skip_ranges() -> Vec<(usize, usize)> {
-    DEFERRED_CULL_SKIP_RANGES.with(std::cell::RefCell::take)
+    DEFERRED_CULL_SKIP_RANGES.with(|r| r.replace(Some(Vec::new())).unwrap_or_default())
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_offscreen_subtree_skip_ranges() -> Vec<(usize, usize)> {
-    OFFSCREEN_SUBTREE_SKIP_RANGES.with(std::cell::RefCell::take)
+    OFFSCREEN_SUBTREE_SKIP_RANGES.with(|r| r.replace(Some(Vec::new())).unwrap_or_default())
 }
 
 /// Patches cached `k.drawn[o][2]` (plus `k.prev_shift[o].cull[2]` / `bounds[2]`) in place for

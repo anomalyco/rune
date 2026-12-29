@@ -160,7 +160,12 @@ fn inherit_hover_within_slow(
 ) -> (u8, Option<Box<(Anim, Anim)>>) {
     let pair = vis.hover_within.as_deref().copied().or_else(|| {
         above
-            .and_then(|a| tree.find_present_slot(|n| n.key.as_deref() == Some(a.key.as_str())))
+            // During flatten, `root_slot` is not linked yet even when `topo_is_synced()` is true,
+            // so scan live present slots directly instead of walking from `root_slot`.
+            .and_then(|a| {
+                tree.iter_present_slot_nodes()
+                    .find_map(|(s, n)| (n.key.as_deref() == Some(a.key.as_str())).then_some(s))
+            })
             .and_then(|j| tree.tables.node_hover_within(tree.node(j)))
             .or_else(|| parent.and_then(|p| tree.tables.node_hover_within(tree.node(p))))
     });

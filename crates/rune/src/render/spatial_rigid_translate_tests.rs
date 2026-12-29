@@ -510,7 +510,7 @@ fn rigid_translate_damage_and_scroll_blit_exclusion() {
 
         let card_id = node_id_of(&rt, "card");
         set_scroll(&mut rt, "vp", 20.0);
-        rt.core_mut().scene.land_frame(card_id, rune_motion::Rect::new(220.0, 0.0, 48.0, 48.0));
+        rt.core_mut().scene_land_frame(card_id, rune_motion::Rect::new(220.0, 0.0, 48.0, 48.0));
         rt.core_mut().scene.present();
         assert!(!rt.core_mut().try_spatial_pure_scroll(1.0));
     });

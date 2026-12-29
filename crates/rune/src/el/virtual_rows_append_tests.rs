@@ -360,13 +360,18 @@ fn append_only_broken_unmounted_middle_row_is_safe_and_warns_when_scrolled_into_
         rt.frame(1.0 / 60.0);
     }
 
-    // Mutate an unmounted non-probe middle row (index 333) alongside an append.
-    rt.update(|s, _| {
-        s.keys[333] = "changed-333".into();
-        s.keys.push("r1000".into());
-    });
+    // Perform one valid append first so demand-driven prefix bootstrap (#10230) hydrates row 333.
+    rt.update(|s, _| s.keys.push("r1000".into()));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.virtuals()["scroll/rows-broken-offscreen"].keys.len(), 1_001);
+
+    // Mutate an unmounted non-probe middle row (index 333) alongside a subsequent append.
+    rt.update(|s, _| {
+        s.keys[333] = "changed-333".into();
+        s.keys.push("r1001".into());
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.virtuals()["scroll/rows-broken-offscreen"].keys.len(), 1_002);
 
     // Scrolling to row 333 remains safe and (in debug builds) warns once when row 333 mounts.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 333.0 * 20.0));

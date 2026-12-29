@@ -338,7 +338,9 @@ fn singular_fold_counts_and_trailing_gap_use_unchanged_and_unmodified_labels() {
     settle(&mut rt);
     let els = rt.elements();
     assert!(els.iter().any(|e| e.text.as_deref() == Some("1 unmodified line")));
-    assert!(els.iter().any(|e| e.role == "group" && e.label.as_deref() == Some("1 unmodified line")));
+    // Single-action LineInfo fold rows omit the outer group so screen readers announce one button (#11459).
+    assert!(!els.iter().any(|e| e.role == "group" && e.label.as_deref() == Some("1 unmodified line")));
+    assert!(els.iter().any(|e| e.role == "button" && e.label.as_deref() == Some("Show 1 more lines below")));
 }
 
 #[test]

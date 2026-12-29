@@ -576,6 +576,9 @@ pub fn handle_combobox_search_key_with(
                         ComboboxEffect::Reveal(id) => tx.scroll_into_view(combobox_option_key(key, &id)),
                     }
                 }
+                if tx.by_keys() && !tx.blur && tx.cold().is_none_or(|c| c.focus_to.is_none()) {
+                    tx.focus_in(crate::overlay::content_key(key), "search", true);
+                }
             }
             ComboboxSearchKeyOutcome::Handled
         }

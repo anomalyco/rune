@@ -136,7 +136,7 @@
                             "scroll-into-view"
                           ],
                           "key": "text",
-                          "name": "    println!(\"hi\");",
+                          "name": "removed line 2:     println!(\"hi\");",
                           "role": "label"
                         }
                       ],
@@ -171,7 +171,7 @@
                             "scroll-into-view"
                           ],
                           "key": "text",
-                          "name": "    println!(\"hello\");",
+                          "name": "added line 2:     println!(\"hello\");",
                           "role": "label"
                         }
                       ],

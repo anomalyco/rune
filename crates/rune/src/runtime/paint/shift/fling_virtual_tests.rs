@@ -80,6 +80,7 @@ fn assert_bit_exact_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, labe
 
 #[test]
 fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROWS: usize = 5_001;
     const ROW_H: f32 = 40.0; // 200,040 pt total (> 40 * 4,096 pt and > 131,072 pt rebase)
     const VIEW_H: f32 = 480.0;

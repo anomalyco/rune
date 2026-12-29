@@ -191,12 +191,17 @@ impl RuntimeCore {
     /// dependent slot-indexed caches when compaction changes slot assignments or capacity.
     #[doc(hidden)]
     pub fn compact_layout_and_tree(&mut self, mode: CompactMode) {
-        let should_run = match mode {
+        let layout_needs = match mode {
             CompactMode::IfSparseAtCommitEnd => true,
             CompactMode::TrimAfterCommit => self.commit.layout.needs_compact(),
             CompactMode::TrimAtRest => self.commit.layout.needs_compact_at_rest(),
         };
-        if !should_run {
+        // `CommitState::rest` / `trim_unused` call `LayoutStore::trim_in_place` first, which
+        // truncates trailing unmounted layout slots without firing `on_remap`; also trim any
+        // trailing dead `TreeState` tombstones (and dependent slot-indexed buffers) at rest.
+        let tail_stale = matches!(mode, CompactMode::TrimAtRest)
+            && self.tree.slot_cap() > self.commit.layout.slot_len();
+        if !layout_needs && !tail_stale {
             return;
         }
         let before_gen = self.tree.nodes_gen();
@@ -235,15 +240,47 @@ impl RuntimeCore {
                         }
                     }
                 };
-                match mode {
-                    CompactMode::IfSparseAtCommitEnd => {
-                        layout.compact_if_sparse_with_remap_table(None, true, |_| {}, on_remap);
+                if layout_needs {
+                    match mode {
+                        CompactMode::IfSparseAtCommitEnd => {
+                            layout.compact_if_sparse_with_remap_table(None, true, |_| {}, on_remap);
+                        }
+                        CompactMode::TrimAfterCommit => {
+                            layout.trim_with_remap_table(false, None, true, |_| {}, on_remap);
+                        }
+                        CompactMode::TrimAtRest => {
+                            layout.trim_with_remap_table(true, None, true, |_| {}, on_remap);
+                        }
                     }
-                    CompactMode::TrimAfterCommit => {
-                        layout.trim_with_remap_table(false, None, true, |_| {}, on_remap);
+                } else {
+                    drop(on_remap);
+                }
+                if matches!(mode, CompactMode::TrimAtRest) {
+                    let (old_len, target_len) = (tree.slot_cap(), layout.slot_len());
+                    let mut new_len = old_len;
+                    while new_len > target_len
+                        && !tree.is_alive(new_len - 1)
+                        && !tree.is_parked(new_len - 1)
+                    {
+                        new_len -= 1;
                     }
-                    CompactMode::TrimAtRest => {
-                        layout.trim_with_remap_table(true, None, true, |_| {}, on_remap);
+                    if new_len < old_len {
+                        let mut table = vec![u32::MAX; old_len];
+                        for (i, slot) in table[..new_len].iter_mut().enumerate() {
+                            *slot = i as u32;
+                        }
+                        if apply_compaction_remap(tree, scene, &mut targets, paint, &table, new_len) {
+                            remapped = true;
+                            if post_commit && tree.built {
+                                remap_built_slot_buffers(tree, paint, scroll, &table, new_len);
+                                tree.note_built();
+                            } else {
+                                #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+                                {
+                                    paint.pixel_probes = None;
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -195,6 +195,9 @@ fn a_drop_zone_over_other_elements_leaves_their_menus_and_help() {
     rt.secondary_up(10.0, 10.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.menus, 1, "the row's context menu");
+    // Leave and re-enter so the secondary press's tooltip suppression (#11151) clears.
+    rt.observe_pointer(200.0, 200.0);
+    rt.frame(1.0 / 60.0);
     rt.observe_pointer(10.0, 10.0);
     rt.frame(2.0 / 60.0);
     rt.frame(rt.help_delay);

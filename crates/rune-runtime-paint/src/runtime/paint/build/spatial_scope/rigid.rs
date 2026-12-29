@@ -599,6 +599,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     if !same_topo || !(s.is_finite() && s > 0.0) || n == 0 { return; }
     let (paint_changed, store) = (rt.scene.paint_changed(), rt.scene.store());
     let (geom, tree) = (rt.tree.geom(&rt.commit.layout), &rt.tree);
+    let origin_moved = &rt.paint.origin_moved;
     let SpatialTree { rigid, prev_node_sid, spilled_nodes, .. } = &mut rt.paint.spatial;
     let SpatialRigidState { prev_scopes, prev_children, promoted, from_scene_scratch, .. } = rigid;
     if prev_scopes.is_empty() { return; }
@@ -607,7 +608,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     let (scan_flags, prev_seen, prev_inh) = (&mut k.scan_flags, &k.seen, &k.inh);
     from_scene_scratch.clear();
     let has_implicit = tree.implicit_static_count() != 0 && tree.topo_is_synced();
-    for id in paint_changed {
+    for id in paint_changed.iter().chain(origin_moved.iter()) {
         if let Some(idx) = tree.slot_of_id(*id) && idx < n {
             debug_assert!(u32::try_from(idx).is_ok());
             let was = (scan_flags[idx] & FROM_SCENE) != 0;

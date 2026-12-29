@@ -975,24 +975,23 @@ fn fast_clean_own_stops_at_virtual_lists_with_non_monotonic_slots() {
     assert!(rt.core().tree.node(first_slot).virtual_list());
     assert!(rt.core().tree.node(second_slot).virtual_list());
 
+    let wait_fast = |rt: &mut Runtime<State>| {
+        (0..8).any(|_| {
+            rt.clock += DT;
+            rt.paint.keep.or_insert().frame += 1;
+            let _ = rt.build();
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            let k = rt.core().paint.keep.or_init();
+            k.on && k.last_same_topo_fast && k.last_clean_span_fast
+        })
+    };
     // Non-commit repaints exercise `fast_clean_own` with `stop_vlists = true`.
-    let mut hit_fast = false;
-    for _ in 0..8 {
-        rt.clock += DT;
-        rt.paint.keep.or_insert().frame += 1;
-        let _ = rt.build();
-        assert_eq!(rt.paint_keep_mismatches(), 0);
-        let k = rt.core().paint.keep.or_init();
-        if k.on && k.last_same_topo_fast && k.last_clean_span_fast {
-            hit_fast = true;
-            break;
-        }
-    }
-    assert!(hit_fast, "expected non-commit repaint to take fast_clean_own");
-
-    // A same-topology commit exercises the `dirty_clean_ok` branch with the same sorted list.
+    assert!(wait_fast(&mut rt), "expected non-commit repaint to take fast_clean_own");
+    // Same-topology commits gate `dirty_epochs_clean` on `summary.virtual_list.is_empty()`
+    // (`finalize.rs`); verify zero mismatches and that `fast_clean_own` resumes afterward.
     rt.update(|s, tx| { tx.instant(); s.tick = 1; });
     rt.frame(DT);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert!(rt.core().paint.keep.or_init().last_clean_span_fast, "expected dirty_clean_ok fast_clean_own");
+    assert!(!rt.core().paint.keep.or_init().last_clean_span_fast);
+    assert!(wait_fast(&mut rt), "expected post-commit repaint to resume fast_clean_own");
 }

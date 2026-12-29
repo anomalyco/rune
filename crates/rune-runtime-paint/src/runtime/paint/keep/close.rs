@@ -242,9 +242,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 k.bank.finish_capture(next_guard, 0, n);
                 #[cfg(debug_assertions)]
                 {
-                    let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
-                    debug_assert!(k.cur_bank_stamps == expected, "pre-captured BankStamp diverged from capture_all");
+                    // Reuse the now-dead `prev_bank_stamps` twin buffer so debug verification stays zero-alloc.
+                    super::bank::capture_all(&mut k.prev_bank_stamps, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == k.prev_bank_stamps, "pre-captured BankStamp diverged from capture_all");
+                    k.prev_bank_stamps.clear();
                 }
             } else if !k.swapped_from_bank
                 && k.on
@@ -284,9 +285,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 k.bank.finish_capture(next_guard, copied, recomputed);
                 #[cfg(debug_assertions)]
                 if incremental.is_some() {
-                    let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
-                    debug_assert!(k.cur_bank_stamps == expected, "incremental BankStamp diverged from capture_all");
+                    // Reuse the now-dead `prev_bank_stamps` twin buffer so debug verification stays zero-alloc.
+                    super::bank::capture_all(&mut k.prev_bank_stamps, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == k.prev_bank_stamps, "incremental BankStamp diverged from capture_all");
+                    k.prev_bank_stamps.clear();
                 }
             } else {
                 super::bank::capture_all(

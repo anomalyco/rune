@@ -464,6 +464,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
                 .gap(6.0)
                 .fill(STACK_BG)
                 .growth(GrowthSpec::default())
+                .child(col().key("before_row").w_full().h(s.after_h).fill(BADGE_BG))
                 .child(
                     col()
                         .key("secret_row")

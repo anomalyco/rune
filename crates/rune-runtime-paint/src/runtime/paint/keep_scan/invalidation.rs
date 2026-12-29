@@ -200,7 +200,7 @@ pub(crate) fn has_size_frac(r: &crate::runtime::types::NodeRare) -> bool {
 }
 
 /// Cascades `SCAN_MOVED` from `paint.origin_moved` into descendants that `Scene` does not report
-/// itself, then drains `paint.origin_moved`.
+/// itself. The caller clears `paint.origin_moved` after `reconcile_virtual_origin_steps`.
 ///
 /// Normally stops at scene-mounted (`!is_implicit_static()`) nodes because `Scene` propagates
 /// origin moves to them directly. When any live slot left `IMPLICIT_STATIC` since the last paint,
@@ -252,7 +252,6 @@ pub(crate) fn has_size_frac(r: &crate::runtime::types::NodeRare) -> bool {
             }
         }
     }
-    rt.paint.origin_moved.clear();
 }
 
 /// Marks only nodes whose link hover/press/focus paint is active on the current or previous

@@ -202,22 +202,39 @@ fn gliding_scroll_with_cold_parents_twins_inh_cold_and_allocates_nothing_steady(
     // grows `inh_cold`, `keep_swap` must twin the alternating buffer on the very next frame so
     // steady-state gliding frames allocate nothing.
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        let rows = (0..40).map(|i| {
-            col().key(format!("row{i}")).w_full().h(20.0).fill(Color::WHITE)
+        let rows = (0..60).map(|i| {
+            col().key(format!("row{i}")).w_full().h(40.0).fill(Color::WHITE)
                 .child(el().key(format!("dot{i}")).size(8.0, 8.0))
         });
         col().w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(col().w_full().children(rows))
     }
     let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    rt.fling(100.0, 100.0, -1500.0);
-    for _ in 0..4 { rt.frame(1.0 / 120.0); }
-    let mut steady = 0usize;
-    for f in 0..30 {
+    rt.fling(100.0, 100.0, -4000.0);
+    // With spatial nodes enabled, pure-scroll frames skip `keep_swap` until the fling crosses
+    // the overscanned cull window; warm past 3 full paint rebuilds so both alternating twin
+    // buffers are sized for the interior window before measuring steady-state allocations.
+    let mut warmup_rebuilds = 0usize;
+    for _ in 0..60 {
+        let hits_before = rt.core().paint.spatial.fast_scroll_hits;
+        assert!(rt.frame(1.0 / 120.0), "still gliding during warmup");
+        if rt.core().paint.spatial.fast_scroll_hits == hits_before {
+            warmup_rebuilds += 1;
+            if warmup_rebuilds >= 3 { break; }
+        }
+    }
+    assert!(warmup_rebuilds >= 3, "expected 3 warmup rebuilds, got {warmup_rebuilds}");
+    let (mut steady, mut measured_rebuilds) = (0usize, 0usize);
+    for _ in 0..30 {
+        let hits_before = rt.core().paint.spatial.fast_scroll_hits;
         let f0 = allocs();
         assert!(rt.frame(1.0 / 120.0), "still gliding");
-        if f >= 2 { steady += allocs() - f0; }
+        steady += allocs() - f0;
+        if rt.core().paint.spatial.fast_scroll_hits == hits_before {
+            measured_rebuilds += 1;
+        }
     }
+    assert!(measured_rebuilds >= 1, "expected at least one cull-window rebuild in steady window");
     assert_eq!(steady, 0, "gliding scroll with InhCold parents allocates nothing per steady-state frame");
 }
 
