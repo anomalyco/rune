@@ -34,7 +34,7 @@ use crate::window::{
 };
 
 use super::cursor::free_cursor;
-use super::hints::{cast_size_to_hint, set_motif_decorations};
+use super::hints::{cast_size_to_hint, move_to_fullscreen_monitor, set_motif_decorations};
 use super::make_window_id;
 use super::xim::ImeRequest;
 
@@ -125,12 +125,23 @@ impl WindowBackend for X11Window {
     fn set_outer_position(&self, position: Position) {
         let scale = self.scale_factor();
         let phys = position.to_physical::<i32>(scale);
+        let (x, y) = (i32::from(clamp_x11_coord_i16(phys.x)), i32::from(clamp_x11_coord_i16(phys.y)));
+        let update_hints = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.visibility != Visibility::Yes {
+                st.initial_position = Some((x, y));
+                true
+            } else {
+                false
+            }
+        };
         self.inner.xconn.xcb().configure_window(
             self.inner.xwindow,
-            &ConfigureWindowAux::new()
-                .x(i32::from(clamp_x11_coord_i16(phys.x)))
-                .y(i32::from(clamp_x11_coord_i16(phys.y))),
+            &ConfigureWindowAux::new().x(x).y(y),
         ).ok();
+        if update_hints {
+            self.inner.apply_normal_hints();
+        }
         self.inner.xconn.xcb().flush().ok();
     }
 
@@ -290,6 +301,23 @@ impl WindowBackend for X11Window {
         let want_fs = fullscreen.is_some();
         let mut st = self.inner.state.lock().unwrap();
         if should_defer_x11_fullscreen(st.visibility) {
+            let moved = if st.visibility == Visibility::No {
+                let moved = move_to_fullscreen_monitor(
+                    self.inner.xconn.xcb(),
+                    self.inner.xwindow,
+                    fullscreen.as_ref(),
+                    st.inner_position,
+                    st.inner_size,
+                );
+                if let Some((mx, my)) = moved {
+                    let (ix, iy) = (i32::from(mx), i32::from(my));
+                    st.inner_position = PhysicalPosition::new(ix, iy);
+                    st.initial_position = Some((ix, iy));
+                }
+                moved.is_some()
+            } else {
+                false
+            };
             st.desired_fullscreen = Some(fullscreen);
             if st.visibility == Visibility::No {
                 let atoms = self.inner.xconn.atoms();
@@ -306,6 +334,11 @@ impl WindowBackend for X11Window {
                         &[atoms._NET_WM_STATE_FULLSCREEN],
                     );
                 }
+            }
+            drop(st);
+            if moved {
+                self.inner.apply_normal_hints();
+                self.inner.xconn.xcb().flush().ok();
             }
             return;
         }

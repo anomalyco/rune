@@ -236,12 +236,7 @@ unsafe extern "C-unwind" fn imp_did_change_screen(this: *mut AnyObject, _cmd: Se
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
     let d = unsafe { del_ref(this) };
     if let Some(d) = d {
-        if d.ivars().is_simple_fullscreen.get()
-            && let Some(screen) = d.window().screen()
-        {
-            d.window().set_frame(screen.frame(), true);
-        }
-        d.queue_event(WindowEvent::ScreenChanged);
+        super::initial_frame::on_screen_changed(d);
     }
 }
 

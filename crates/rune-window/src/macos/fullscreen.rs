@@ -669,11 +669,11 @@ impl RuneWindowDelegate {
                 .screen()
                 .is_none_or(|s| !s.is_equal(Some(new_screen.as_any_object())))
             {
-                let origin = new_screen.frame().origin;
-                // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
-                unsafe {
-                    let (): () = msg_send![self.window(), setFrameOrigin: origin];
-                }
+                let fitted = super::initial_frame::fit_frame_on_screen(
+                    self.window().frame(),
+                    new_screen.frame(),
+                );
+                self.window().set_frame(fitted, false);
             }
         }
 
