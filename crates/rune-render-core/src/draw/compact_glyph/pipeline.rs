@@ -38,17 +38,24 @@ const _: () = {
     assert!(COMPACT_STYLE_BLOCK_BYTES >= COMPACT_STYLE_ENTRY_BYTES);
 };
 
-/// Whether `device`'s hardware/WebGL limits support the `24 B` compact gray-glyph pipeline
-/// (2 bind groups, 4 uniform buffers in vertex stage, and a 4 KiB uniform binding size).
+/// Pure adapter-policy and device-limits check behind [`supports_compact_glyphs`].
 #[inline]
-pub fn supports_compact_glyphs(device: &rune_gpu::Device) -> bool {
-    if rune_gpu::present_policy::dx12_disables_compact_glyphs(&device.adapter_info()) {
-        return false;
-    }
-    let limits = device.limits();
-    limits.max_bind_groups >= 2
+pub(super) fn supports_compact_glyphs_for(
+    info: &rune_gpu::AdapterInfo,
+    limits: &rune_gpu::Limits,
+    is_linux: bool,
+) -> bool {
+    !rune_gpu::present_policy::disables_compact_glyphs_for(info, is_linux)
+        && limits.max_bind_groups >= 2
         && limits.max_uniform_buffers_per_shader_stage >= MIN_UNIFORM_BUFFERS_PER_STAGE
         && limits.max_uniform_buffer_binding_size >= COMPACT_STYLE_BLOCK_BYTES
+}
+
+/// Whether `device`'s hardware/WebGL limits and driver policy support the `24 B` compact gray-glyph
+/// pipeline (2 bind groups, 4 uniform buffers in vertex stage, and a 4 KiB uniform binding size).
+#[inline]
+pub fn supports_compact_glyphs(device: &rune_gpu::Device) -> bool {
+    supports_compact_glyphs_for(&device.adapter_info(), &device.limits(), cfg!(target_os = "linux"))
 }
 
 #[inline]

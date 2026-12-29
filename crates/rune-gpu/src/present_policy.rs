@@ -227,6 +227,35 @@ pub fn dx12_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
     is_pre_27_or_haswell_intel_dx12(info)
 }
 
+/// Whether `info` disables the `24 B` compact glyph pipeline on Linux Vulkan Qualcomm Adreno
+/// (Mesa Turnip), where drivers prior to Mesa 27.0 promote the `4 KiB` compact style uniform
+/// block past vertex shader constant 256 and clobber it across draws from other pipelines
+/// (Mesa MR !47044).
+///
+/// Parameterized on `is_linux` so unit tests can exercise both Linux and non-Linux targets (such
+/// as Android proprietary Adreno drivers, which share [`QUALCOMM_VENDOR_ID`]). Rune's Vulkan
+/// backend currently reports `driver = "Vulkan"` with an empty `driver_info` without exposing
+/// Mesa versions on `AdapterInfo`, so all Linux Vulkan Qualcomm adapters stay on the wide glyph
+/// path for now.
+fn linux_vulkan_adreno_disables_compact_glyphs_for(
+    info: &crate::AdapterInfo,
+    is_linux: bool,
+) -> bool {
+    is_linux && info.backend == crate::Backend::Vulkan && info.vendor == QUALCOMM_VENDOR_ID
+}
+
+/// Whether `info` disables the `24 B` compact glyph pipeline for a known driver workaround
+/// (pre-27 or Haswell Intel DX12, or Linux Vulkan Qualcomm Adreno / Mesa Turnip).
+pub fn disables_compact_glyphs_for(info: &crate::AdapterInfo, is_linux: bool) -> bool {
+    dx12_disables_compact_glyphs(info)
+        || linux_vulkan_adreno_disables_compact_glyphs_for(info, is_linux)
+}
+
+/// Whether `info` disables the `24 B` compact glyph pipeline on the compiled target OS.
+pub fn disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
+    disables_compact_glyphs_for(info, cfg!(target_os = "linux"))
+}
+
 /// Returns the static diagnostic reason when `(info, build)` requires whole-frame redraws and
 /// whole-frame presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None`
 /// when partial presentation is safe.

@@ -939,3 +939,26 @@ fn inline_only_glyph_scene_without_root_glyphs_activates_compact_and_lcd() {
     plan.pack(&with_blend);
     assert!(plan.is_empty());
 }
+
+#[test]
+fn supports_compact_glyphs_for_gates_linux_vulkan_adreno_and_limits() {
+    use rune_gpu::{AdapterInfo, Backend, DeviceType, Limits, present_policy::QUALCOMM_VENDOR_ID};
+
+    let ok_limits = Limits::defaults();
+    let mut turnip = AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan);
+    turnip.name = "Turnip Adreno (TM) 750".into();
+    turnip.vendor = QUALCOMM_VENDOR_ID;
+    turnip.driver = "Vulkan".into();
+
+    assert!(!super::pipeline::supports_compact_glyphs_for(&turnip, &ok_limits, true));
+    assert!(super::pipeline::supports_compact_glyphs_for(&turnip, &ok_limits, false));
+
+    let mut non_qcom = AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Vulkan);
+    non_qcom.vendor = 0x1002;
+    non_qcom.driver = "Vulkan".into();
+    assert!(super::pipeline::supports_compact_glyphs_for(&non_qcom, &ok_limits, true));
+
+    let mut small_ubo = ok_limits.clone();
+    small_ubo.max_uniform_buffer_binding_size = super::COMPACT_STYLE_BLOCK_BYTES - 1;
+    assert!(!super::pipeline::supports_compact_glyphs_for(&non_qcom, &small_ubo, true));
+}

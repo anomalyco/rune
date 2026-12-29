@@ -434,9 +434,10 @@ mod imp {
     }
 
     /// Mirrors `rune-render`'s `supports_compact_glyphs` guard (rejecting pre-27 / Haswell Intel
-    /// DX12 drivers and adapters lacking the 2-group, 4-uniform, `4 KiB` dynamic style limits).
+    /// DX12 drivers, Linux Vulkan Qualcomm Adreno / Mesa Turnip, and adapters lacking the
+    /// 2-group, 4-uniform, `4 KiB` dynamic style limits).
     fn supports_compact_glyphs(info: &g::AdapterInfo, limits: &g::Limits) -> bool {
-        !g::present_policy::dx12_disables_compact_glyphs(info)
+        !g::present_policy::disables_compact_glyphs(info)
             && limits.max_bind_groups >= 2
             && limits.max_uniform_buffers_per_shader_stage >= MIN_UNIFORM_BUFFERS_PER_STAGE
             && limits.max_uniform_buffer_binding_size >= STYLE_BLOCK_BYTES
