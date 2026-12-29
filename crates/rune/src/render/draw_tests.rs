@@ -170,14 +170,14 @@ fn lcd_frame_keeps_pinned_rect_shadow_and_grayscale_glyph_in_order() {
         (70..80, RunPipeline::PinnedRect),
     ]);
 
-    // With outline-free `PinnedGlyphAtlas` active (Vulkan), atlas glyphs take `PinnedGlyphAtlas`
-    // while outline and LCD glyphs keep `PinnedGlyph` / `Lcd`.
+    // With outline-free `PinnedGlyphAtlas` and `PinnedGradient` active (Vulkan), atlas glyphs
+    // take `PinnedGlyphAtlas`, gradients take `PinnedGradient`, and outline/LCD keep `PinnedGlyph`.
     let (split_vk, draws_vk) = collect_draws(&kinds, 0..len, Some(MASK_VULKAN), false, false);
     assert!(split_vk);
     assert_eq!(draws_vk, vec![
         (0..10, RunPipeline::PinnedRect), (10..20, RunPipeline::PinnedShadow),
         (20..30, RunPipeline::PinnedGlyphAtlas), (30..60, RunPipeline::PinnedGlyph),
-        (60..70, RunPipeline::General), (70..80, RunPipeline::PinnedRect),
+        (60..70, RunPipeline::PinnedGradient), (70..80, RunPipeline::PinnedRect),
     ]);
 }
 

@@ -254,14 +254,22 @@ fn gpu_pinned_rect_and_gradient_core_rim_matches_full_and_uses_core() {
                          scene: &[Instance],
                          slot: usize,
                          pipe: Option<&rune_gpu::RenderPipeline>| {
-        ren.pinned = pipe.map(|p| {
-            let mut slots: Vec<Option<rune_gpu::RenderPipeline>> =
-                (0..variant::PINNED_SLOTS).map(|_| None).collect();
-            slots[slot] = Some(p.clone());
-            slots
-        });
+        let slots = match pipe {
+            Some(p) => {
+                let mut v: Vec<Option<rune_gpu::RenderPipeline>> =
+                    (0..variant::PINNED_SLOTS).map(|_| None).collect();
+                v[slot] = Some(p.clone());
+                v
+            }
+            // Use `Some(Vec::new())` rather than `None` so `prepare` does not spawn the background
+            // pinned-pipeline worker and overwrite `ren.pinned` on the next draw.
+            None => Vec::new(),
+        };
+        ren.pinned_building.cancel_and_join();
+        ren.pinned = Some(slots.clone());
         ren.set_spatial_nodes(&nodes);
         ren.prepare(device, queue, &mut text.atlas, scene, (w, h));
+        ren.pinned = Some(slots);
         let mut enc = device.create_command_encoder(&Default::default());
         ren.draw(&mut enc, &tgt.view, clear);
         tgt.copy(&mut enc);
@@ -275,11 +283,15 @@ fn gpu_pinned_rect_and_gradient_core_rim_matches_full_and_uses_core() {
     let r_mark = draw_slot(&mut ren, &target, &rect_scene, variant::PINNED_SLOT_RECT, Some(&rp_mark));
     assert_eq!(r_core, r_full, "pinned rect core+rim must match disabled-core quad bit-for-bit");
     assert_eq!(r_core, r_uber, "pinned rect core+rim must match general uber shader bit-for-bit");
-    assert!(count_magenta_in(&r_mark, w, 10, 10, 130, 90) > 4_500, "continuous-corner card must use core");
+    let c_card = count_magenta_in(&r_mark, w, 10, 10, 130, 90);
+    let c_sides = count_magenta_in(&r_mark, w, 290, 10, 410, 90);
+    let c_fade = count_magenta_in(&r_mark, w, 10, 110, 130, 190);
+    let c_sp = count_magenta_in(&r_mark, w, 150, 105, 275, 190);
+    assert!(c_card > 4_500, "continuous-corner card must use core, got {c_card}");
     assert_eq!(count_magenta_in(&r_mark, w, 150, 10, 270, 90), 0, "hollow rect must collapse core");
-    assert!(count_magenta_in(&r_mark, w, 290, 10, 410, 90) > 4_500, "per-side border card must use core");
-    assert!(count_magenta_in(&r_mark, w, 10, 110, 130, 190) > 3_500, "soft-faded rounded-clipped rect must use core");
-    assert!(count_magenta_in(&r_mark, w, 150, 105, 275, 190) > 5_000, "spatial-node rect must use core");
+    assert!(c_sides > 4_500, "per-side border card must use core, got {c_sides}");
+    assert!(c_fade > 3_500, "soft-faded rounded-clipped rect must use core, got {c_fade}");
+    assert!(c_sp > 5_000, "spatial-node rect must use core, got {c_sp}");
     assert_eq!(count_magenta_in(&r_mark, w, 285, 108, 415, 195), 0, "nested spatial-node rect must skip core");
     assert_eq!(count_magenta_in(&r_mark, w, 10, 210, 130, 290), 0, "slanted rect must skip core");
     assert_eq!(count_magenta_in(&r_mark, w, 150, 210, 270, 290), 0, "banded rect must skip core");
