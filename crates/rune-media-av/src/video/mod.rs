@@ -66,6 +66,9 @@ mod control;
     allow(dead_code)
 )]
 mod foreign;
+mod grade;
+#[cfg(test)]
+mod grade_tests;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod linux;
@@ -168,6 +171,9 @@ pub use control::Pulled;
 pub(crate) use control::Seek;
 pub use control::Shared;
 pub use control::Snapshot;
+#[doc(hidden)]
+pub use grade::{PlayerGrader, any_grade_active};
+pub use grade::{MAX_GRADE_OUTPUT_SCALE, MIN_GRADE_OUTPUT_SCALE};
 pub use player::Clock;
 pub use player::Kind;
 pub use player::Player;

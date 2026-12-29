@@ -134,4 +134,18 @@ impl NativeSurface {
     pub fn video_snapshot(&self) -> Option<Snapshot> {
         Some(self.video_source()?.snapshot())
     }
+
+    /// Bumps this surface's monotonic revision and notifies its waker when attached
+    /// post-processing state changes without pushing a new decoded frame.
+    #[doc(hidden)]
+    pub fn bump_revision(&self) {
+        let wake = {
+            let mut s = self.state();
+            s.revision = super::next_revision();
+            s.waker.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
 }

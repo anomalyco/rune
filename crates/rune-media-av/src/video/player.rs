@@ -201,6 +201,7 @@ impl Player {
             native: Mutex::new(backend::Native::default()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             text_tracks: super::text_track::TextTrackSlot::default(),
+            grade: Default::default(),
             backend: &BACKEND,
         });
         super::register_enable_hook();

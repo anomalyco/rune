@@ -268,6 +268,7 @@ impl VideoLayers {
                 && !status.refused
                 && !isolated
                 && !duplicate
+                && !entry.video.has_active_grade()
                 && d.opacity > 0.0
                 && d.filter == crate::ImageFilter::Linear;
             wanted |= layerable && still && env.enabled;
@@ -451,7 +452,7 @@ impl VideoLayers {
             || self.entries.iter().any(|e| match e.phase {
                 Phase::Drawn => false,
                 Phase::Placing { .. } => true,
-                Phase::Layered { size, .. } => e.isolated || !showing(&e.video, size),
+                Phase::Layered { size, .. } => e.isolated || e.video.has_active_grade() || !showing(&e.video, size),
             })
     }
 

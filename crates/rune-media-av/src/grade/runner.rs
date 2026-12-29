@@ -37,6 +37,15 @@ impl GradeInput<'_> {
     fn is_plain_texture_2d(&self) -> bool {
         matches!(self, Self::Texture2d { .. })
     }
+
+    #[must_use]
+    fn display_size(&self) -> [u32; 2] {
+        match self {
+            Self::Texture2d { size, .. } | Self::RawExternal { size, .. } => *size,
+            Self::Imported(imp) => imp.display_size(),
+            Self::External(ext) => ext.upright_size(),
+        }
+    }
 }
 
 /// Final render target destination for [`GradeRunner::encode`].
@@ -391,7 +400,15 @@ impl GradeRunner {
         let ping_pong: [Option<usize>; 2] = if total_steps <= 1 {
             [None, None]
         } else if total_steps == 2 {
-            [Some(self.pool.acquire_one(device, out_w, out_h, inter_fmt)?), None]
+            // Keep a single-stage decoded-surface ingest at native resolution when upscaling so
+            // spatial/upscaler passes sample un-upscaled source texels and save pool memory.
+            let [iw, ih] = if !primary_is_plain {
+                let [sw, sh] = primary.display_size();
+                if sw > 0 && sh > 0 && sw <= out_w && sh <= out_h { [sw, sh] } else { [out_w, out_h] }
+            } else {
+                [out_w, out_h]
+            };
+            [Some(self.pool.acquire_one(device, iw, ih, inter_fmt)?), None]
         } else {
             let [a, b] = self.pool.acquire_pair(device, out_w, out_h, inter_fmt)?;
             [Some(a), Some(b)]

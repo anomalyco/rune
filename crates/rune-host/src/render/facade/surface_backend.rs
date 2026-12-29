@@ -58,6 +58,8 @@ struct MediaSurfaceImporter(MediaSurfaceImporterInner);
 struct MediaSurfaceRenderer {
     inner: MediaSurfaceRendererInner,
     scratch: Vec<MediaSurfaceDraw>,
+    #[cfg(feature = "media")]
+    grader: Option<Box<std::sync::Mutex<crate::video::PlayerGrader>>>,
 }
 
 impl SurfaceBuildingBackend for MediaSurfaceBuilding {
@@ -66,6 +68,8 @@ impl SurfaceBuildingBackend for MediaSurfaceBuilding {
             Box::new(MediaSurfaceRenderer {
                 inner,
                 scratch: Vec::new(),
+                #[cfg(feature = "media")]
+                grader: None,
             }) as Box<dyn SurfaceRendererBackend>
         })
     }
@@ -76,6 +80,8 @@ impl SurfaceBuildingBackend for MediaSurfaceBuilding {
             Box::new(MediaSurfaceRenderer {
                 inner,
                 scratch: Vec::new(),
+                #[cfg(feature = "media")]
+                grader: None,
             }) as Box<dyn SurfaceRendererBackend>
         })
     }
@@ -192,6 +198,10 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
     ) {
         let len = draws.len();
         if len == 0 {
+            #[cfg(feature = "media")]
+            if let Some(grader) = &mut self.grader {
+                grader.get_mut().unwrap_or_else(|e| e.into_inner()).clear_entries();
+            }
             self.inner.prepare(device, queue, &[], viewport);
             return;
         }
@@ -219,6 +229,31 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
                 opacity: draw.opacity,
             });
         }
+        #[cfg(feature = "media")]
+        if crate::video::any_grade_active() {
+            let grader = self
+                .grader
+                .get_or_insert_with(|| {
+                    Box::new(std::sync::Mutex::new(crate::video::PlayerGrader::new(device, queue)))
+                })
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            grader.begin_prepare(device, queue);
+            self.inner.prepare_with_overrides(
+                device,
+                queue,
+                &self.scratch,
+                viewport,
+                Some(&mut |surface, imported| grader.prepare_surface(surface, imported)),
+            );
+            grader.end_prepare();
+        } else {
+            if let Some(grader) = &mut self.grader {
+                grader.get_mut().unwrap_or_else(|e| e.into_inner()).clear_entries();
+            }
+            self.inner.prepare(device, queue, &self.scratch, viewport);
+        }
+        #[cfg(not(feature = "media"))]
         self.inner.prepare(device, queue, &self.scratch, viewport);
         self.scratch.clear();
     }
@@ -280,6 +315,10 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
 
     fn encode_waits(&self, encoder: &mut rune_gpu::CommandEncoder) {
         self.inner.encode_waits(encoder);
+        #[cfg(feature = "media")]
+        if let Some(grader) = &self.grader {
+            grader.lock().unwrap_or_else(|e| e.into_inner()).encode(encoder);
+        }
     }
 
     fn submit(
@@ -287,20 +326,45 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
         queue: &rune_gpu::Queue,
         encoder: rune_gpu::CommandEncoder,
     ) -> rune_gpu::SubmissionIndex {
-        self.inner.submit(queue, encoder)
+        let index = self.inner.submit(queue, encoder);
+        #[cfg(feature = "media")]
+        if let Some(grader) = &self.grader {
+            grader.lock().unwrap_or_else(|e| e.into_inner()).note_submitted();
+        }
+        index
     }
 
     fn note_frame_submitted(&self) {
         self.inner.note_frame_submitted();
+        #[cfg(feature = "media")]
+        if let Some(grader) = &self.grader {
+            grader.lock().unwrap_or_else(|e| e.into_inner()).note_submitted();
+        }
     }
 
     fn trim_unused(&mut self) {
         self.inner.trim_unused();
+        #[cfg(feature = "media")]
+        if let Some(grader) = &mut self.grader {
+            grader.get_mut().unwrap_or_else(|e| e.into_inner()).trim_unused();
+        }
         self.scratch.shrink_to_fit();
     }
 
     fn residency(&self) -> ImportResidency {
-        self.inner.residency()
+        #[cfg_attr(not(feature = "media"), allow(unused_mut))]
+        let mut out = self.inner.residency();
+        #[cfg(feature = "media")]
+        if let Some(grader) = &self.grader {
+            let (used, evictable, allocs) =
+                grader.lock().unwrap_or_else(|e| e.into_inner()).residency();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(used).saturating_add(evictable);
+            out.used_bytes = out.used_bytes.saturating_add(used);
+            out.pinned_bytes = out.pinned_bytes.saturating_add(used);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(evictable);
+            out.allocations = out.allocations.saturating_add(allocs);
+        }
+        out
     }
 
     fn import_erased(
@@ -364,6 +428,8 @@ fn new_media_renderer(
     Box::new(MediaSurfaceRenderer {
         inner: MediaSurfaceRendererInner::new(device, format),
         scratch: Vec::new(),
+        #[cfg(feature = "media")]
+        grader: None,
     })
 }
 

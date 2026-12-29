@@ -541,6 +541,21 @@ struct VsOut {
     out.uv = vec2<f32>(x, y);
     return out;
 }
+fn grade_sample(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_a, s_lin, uv, 0.0);
+}
+fn grade_sample_secondary(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_b, s_lin, uv, 0.0);
+}
+fn grade_source_size() -> vec2<f32> {
+    return vec2<f32>(textureDimensions(t_a));
+}
+fn grade_texel_size() -> vec2<f32> {
+    return vec2<f32>(1.0) / max(grade_source_size(), vec2<f32>(1.0));
+}
+fn grade_output_size() -> vec2<f32> {
+    return vec2<f32>(f32(u.u0.x), f32(u.u0.y));
+}
 "#,
     );
     out.push_str(&custom.wgsl);

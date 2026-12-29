@@ -50,6 +50,7 @@ pub struct Shared {
     pub(super) native: Mutex<backend::Native>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(super) text_tracks: super::text_track::TextTrackSlot,
+    pub(super) grade: super::grade::GradeSlot,
     pub(super) backend: &'static Backend,
 }
 

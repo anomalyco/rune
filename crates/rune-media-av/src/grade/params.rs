@@ -443,6 +443,14 @@ impl WipeComposite {
 ///     params: array<vec4<f32>, 4>,
 /// ) -> vec4<f32>
 /// ```
+///
+/// Spatial passes (sharpening, denoise, upscaling) may also call these built-in WGSL helpers:
+/// - `grade_sample(uv: vec2<f32>) -> vec4<f32>` — bilinear, clamp-to-edge sample of the primary input.
+/// - `grade_sample_secondary(uv: vec2<f32>) -> vec4<f32>` — bilinear sample of the secondary input.
+/// - `grade_source_size() -> vec2<f32>` — pixel dimensions of the primary input texture.
+/// - `grade_texel_size() -> vec2<f32>` — `1.0 / grade_source_size()` for neighbor offsets.
+/// - `grade_output_size() -> vec2<f32>` — pixel dimensions of this pass's render target (may
+///   differ from `grade_source_size()` when upscaling or downscaling).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomPass {
     /// User WGSL source defining `grade_custom(...)`.
