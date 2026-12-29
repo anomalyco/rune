@@ -41,7 +41,7 @@ impl Markdown {
             stream_key: None,
             style: None,
             block_keys: Vec::new(),
-            highlights: Vec::new(),
+            highlights: highlight::Highlights::new(),
             dialect: Dialect::default(),
             input_transform: None,
             reveal: -1.0,
