@@ -747,6 +747,48 @@ pub(super) fn seek_preroll_with_retry<T>(
     Ok(pull_preroll())
 }
 
+/// Bus events relevant to headless `StillDecoder::scan_until`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StillScanEvent {
+    Eos,
+    Error(String),
+    Other,
+}
+
+/// Scans decoded samples forward up to `max_time`, draining any samples already queued in
+/// `appsink` after `StillScanEvent::Eos` (with a zero-timeout pull) before returning.
+pub(super) fn drive_still_scan<F>(
+    max_scan: usize,
+    max_time: f64,
+    pull_timeout_ns: u64,
+    current: &mut Option<(f64, F)>,
+    next: &mut Option<(f64, F)>,
+    mut pop_bus: impl FnMut() -> Option<StillScanEvent>,
+    mut pull_frame: impl FnMut(u64) -> Result<Option<(f64, F)>, String>,
+) -> Result<(), String> {
+    let shows = |t: f64| t <= max_time + 1e-6;
+    let mut eos = false;
+    for _ in 0..max_scan {
+        while let Some(ev) = pop_bus() {
+            match ev {
+                StillScanEvent::Error(message) => return Err(message),
+                StillScanEvent::Eos => eos = true,
+                StillScanEvent::Other => {}
+            }
+        }
+        let timeout_ns = if eos { 0 } else { pull_timeout_ns };
+        let Some((t, frame)) = pull_frame(timeout_ns)? else {
+            break;
+        };
+        if !shows(t) && current.is_some() {
+            *next = Some((t, frame));
+            break;
+        }
+        *current = Some((t, frame));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{DmabufLifecycle, MediaStreamSlot};

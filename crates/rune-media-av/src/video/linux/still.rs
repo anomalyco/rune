@@ -7,8 +7,8 @@ use super::super::{Kind, MediaSource, Meta};
 use super::abi::{GstState, GstStateChange, gst_api};
 use super::ffi::BusEvent;
 use super::lifecycle::{
-    STILL_TIMEOUT, StillPrerollEvent, drive_still_preroll, is_local_seekable_source,
-    seek_preroll_with_retry,
+    STILL_TIMEOUT, StillPrerollEvent, StillScanEvent, drive_still_preroll, drive_still_scan,
+    is_local_seekable_source, seek_preroll_with_retry,
 };
 use super::pipeline::{GstPipeline, POLL_NS};
 use super::state::{
@@ -166,9 +166,16 @@ impl StillDecoder {
             self.current = self.next.take();
         }
         if self.current.as_ref().is_some_and(|(t, _)| shows(*t)) {
+            if let Some(sink) = &self.pipe.appsink {
+                sink.appsink_set_max_buffers(1);
+            }
             let _state = self.pipe.playbin().set_state(GstState::Playing);
-            self.scan_until(at)?;
+            let scan_res = self.scan_until(at);
+            if let Some(sink) = &self.pipe.appsink {
+                sink.appsink_set_max_buffers(0);
+            }
             let _state = self.pipe.playbin().set_state(GstState::Paused);
+            scan_res?;
         }
         self.current
             .as_ref()
@@ -193,32 +200,34 @@ impl StillDecoder {
     }
 
     fn scan_until(&mut self, max_time: f64) -> Result<(), String> {
-        let shows = |t: f64| t <= max_time + 1e-6;
         let sink = self
             .pipe
             .appsink
             .as_ref()
             .ok_or_else(|| "missing GStreamer video appsink".to_owned())?;
-        for _ in 0..MAX_STILL_SCAN {
-            while let Some(ev) = self.pipe.bus().pop() {
-                match ev {
-                    BusEvent::Error { message, .. } => return Err(message),
-                    BusEvent::Eos => return Ok(()),
-                    _ => {}
-                }
-            }
-            let Some(sample) = sink.appsink_try_pull_sample(250_000_000) else {
-                break;
-            };
-            let (frame, _, pts) = sample.unpack(self.pipe.last_exact_seek())?;
-            let t = sanitize_time(pts.unwrap_or(max_time));
-            if !shows(t) && self.current.is_some() {
-                self.next = Some((t, frame));
-                break;
-            }
-            self.current = Some((t, frame));
-        }
-        Ok(())
+        let bus = self.pipe.bus();
+        let last_exact_seek = self.pipe.last_exact_seek();
+        drive_still_scan(
+            MAX_STILL_SCAN,
+            max_time,
+            250_000_000,
+            &mut self.current,
+            &mut self.next,
+            || {
+                bus.pop().map(|ev| match ev {
+                    BusEvent::Error { message, .. } => StillScanEvent::Error(message),
+                    BusEvent::Eos => StillScanEvent::Eos,
+                    _ => StillScanEvent::Other,
+                })
+            },
+            |timeout_ns| {
+                let Some(sample) = sink.appsink_try_pull_sample(timeout_ns) else {
+                    return Ok(None);
+                };
+                let (frame, _, pts) = sample.unpack(last_exact_seek)?;
+                Ok(Some((sanitize_time(pts.unwrap_or(max_time)), frame)))
+            },
+        )
     }
 }
 

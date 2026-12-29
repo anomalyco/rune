@@ -317,6 +317,9 @@ impl GstPipeline {
                 let caps = GstCapsRef::from_str(api, &c_caps)?;
                 let max_buffers = if headless { 1 } else { 2 };
                 sink.appsink_configure(&caps, !headless, !headless, max_buffers);
+                if headless && sink.has_property(c"wait-on-eos") {
+                    sink.set_bool_prop(c"wait-on-eos", false);
+                }
                 playbin.set_element_prop(c"video-sink", &sink);
                 Some(sink)
             }
