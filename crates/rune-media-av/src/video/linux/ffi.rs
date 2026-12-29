@@ -9,6 +9,7 @@
 mod appsrc;
 mod dmabuf;
 mod element;
+mod paired;
 mod restrict;
 #[cfg(test)]
 mod seek_pts_tests;

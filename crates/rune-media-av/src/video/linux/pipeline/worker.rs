@@ -75,12 +75,13 @@ pub(super) struct WorkerRun {
     pub(super) local_file: bool,
     pub(super) stall: StallWatch,
     pub(super) preroll: Option<PrerollWatch>,
+    pub(super) audio: Option<super::paired::ResolvedAudio>,
     pub(super) fatal: bool,
 }
 
 impl WorkerRun {
     fn build_meta(&self, pipe: &GstPipeline) -> Meta {
-        let duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
+        let duration = normalize_duration_ns(pipe.query_duration_ns());
         let sound = !self.video_only && pipe.detect_has_audio(self.kind, self.stream_has_audio);
         match self.kind {
             Kind::Video => {
@@ -314,9 +315,7 @@ impl WorkerRun {
 pub(super) fn run_worker(
     ch: Arc<WorkerChannel>,
     weak: Weak<Shared>,
-    source: MediaSource,
-    headers: Vec<(String, String)>,
-    kind: Kind,
+    source: MediaSource, headers: Vec<(String, String)>, audio: Option<crate::video::TrackSource>, kind: Kind,
     video_only: bool,
     init_muted: bool, init_volume: f32, init_output_device: Option<String>,
 ) {
@@ -327,7 +326,11 @@ pub(super) fn run_worker(
             return;
         }
     };
-    let local_seekable = is_local_seekable_source(&resolved);
+    let resolved_audio = match super::paired::resolve_audio(audio.as_ref()) {
+        Ok(a) => a,
+        Err(err) => { fail_worker(&ch, &weak, kind, err); return; }
+    };
+    let local_seekable = is_local_seekable_source(&resolved) && resolved_audio.as_ref().is_none_or(|(a, _)| is_local_seekable_source(a));
     let is_live_stream = source.is_live();
     let api = match gst_api() {
         Ok(api) => api,
@@ -336,9 +339,9 @@ pub(super) fn run_worker(
             return;
         }
     };
-    let mut pipe = match GstPipeline::start_live(
-        api, &resolved, &headers, kind, video_only, init_muted, init_volume, true,
-        init_output_device.as_deref(), PlaybinChoice::Default,
+    let mut pipe = match super::paired::start_live_or_paired(
+        api, &resolved, &headers, resolved_audio.as_ref(), kind, video_only, init_muted,
+        init_volume, true, init_output_device.as_deref(), PlaybinChoice::Default,
     ) {
         Ok(pipe) => Some(pipe),
         Err(err) => {
@@ -380,6 +383,7 @@ pub(super) fn run_worker(
                 pipe.as_ref().is_some_and(|p| p.used_playbin3),
             ),
         )),
+        audio: resolved_audio,
         fatal: false,
     };
 

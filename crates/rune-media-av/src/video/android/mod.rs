@@ -247,6 +247,10 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
 
 #[cfg(target_os = "android")]
 pub(super) fn created(shared: &Arc<Shared>) {
+    if shared.audio.is_some() {
+        lock(&shared.ctl).fail("paired video and audio sources (Player::tracks) aren't supported on Android yet".into());
+        return;
+    }
     if let Err(err) = validate_source_syntax(&shared.source, &shared.headers) {
         lock(&shared.ctl).fail(err);
         return;

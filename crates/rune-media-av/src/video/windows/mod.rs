@@ -257,6 +257,7 @@ impl Native {
         let weak = Arc::downgrade(shared);
         let job = Job {
             source: shared.source.clone(),
+            audio_source: shared.audio.as_ref().map(|a| a.source.clone()),
             kind: shared.kind,
             // Picture times count on through loops; the clip starts at its own time.
             start: c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(at, |d| at.rem_euclid(d)),

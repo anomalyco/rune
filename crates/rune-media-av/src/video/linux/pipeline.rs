@@ -3,6 +3,7 @@
 //! Contains zero `unsafe` code: all FFI calls and GObject / `GstMiniObject` reference counts are
 //! managed by RAII wrappers in [`super::ffi`].
 
+mod paired;
 mod preroll;
 mod worker;
 
@@ -76,6 +77,7 @@ pub(super) struct GstPipeline {
     bus: Option<GstBusRef>,
     playbin: Option<GstElementRef>,
     stream_slot: Option<MediaStreamSlot>,
+    paired: Option<paired::PairedState>,
     /// Explicit `(fourcc, modifier)` pairs advertised for zero-copy dmabuf import on this
     /// pipeline (empty for headless, audio-only, software renderer, downgraded playback, or
     /// missing `libgstallocators`).
@@ -111,9 +113,9 @@ impl GstPipeline {
         super::state::gst_ns_to_secs(self.last_exact_seek_ns.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    pub(super) fn playbin(&self) -> &GstElementRef {
-        self.playbin.as_ref().expect("GstPipeline used after teardown")
-    }
+    pub(super) fn playbin(&self) -> &GstElementRef { self.playbin.as_ref().expect("GstPipeline used after teardown") }
+    pub(super) fn audio_control(&self) -> &GstElementRef { self.paired.as_ref().map_or_else(|| self.playbin(), |p| &p.volume) }
+    pub(super) fn query_duration_ns(&self) -> Option<i64> { self.paired.as_ref().and_then(|p| p.volume.query_duration_ns()).filter(|&d| d > 0).or_else(|| self.playbin().query_duration_ns()) }
 
     pub(super) fn bus(&self) -> &GstBusRef {
         self.bus.as_ref().expect("GstPipeline used after teardown")
@@ -139,9 +141,8 @@ impl GstPipeline {
             drop(appsink);
         }
         self.plane_pool.close();
-        if let Some(slot) = self.stream_slot.take() {
-            slot.clear();
-        }
+        if let Some(slot) = self.stream_slot.take() { slot.clear(); }
+        if let Some(mut paired) = self.paired.take() { paired.clear_stream(); }
         let all_non_playsink_stopped =
             self.playbin.as_ref().is_some_and(GstElementRef::stop_non_playsink_children);
         if all_non_playsink_stopped {
@@ -351,6 +352,7 @@ impl GstPipeline {
             bus: Some(bus),
             playbin: Some(playbin),
             stream_slot,
+            paired: None,
             import_formats,
             dmabuf_disabled,
             used_playbin3,
@@ -384,7 +386,7 @@ impl GstPipeline {
     }
 
     pub(super) fn detect_has_audio(&self, kind: Kind, stream_has_audio: Option<bool>) -> bool {
-        if kind == Kind::Audio {
+        if kind == Kind::Audio || self.paired.is_some() {
             return true;
         }
         if let Some(has) = stream_has_audio {
@@ -547,7 +549,8 @@ impl WorkerHandle {
     ) -> Result<Self, String> {
         let init_muted = muted || video_only;
         let init_device = normalize_gst_audio_device(output_device);
-        let local_file = is_local_file_media_source(&source);
+        let audio = shared.audio.clone();
+        let local_file = is_local_file_media_source(&source) && audio.as_ref().is_none_or(|a| is_local_file_media_source(&a.source));
         let channel = Arc::new(WorkerChannel::new(
             kind,
             local_file,
@@ -563,9 +566,7 @@ impl WorkerHandle {
                 worker::run_worker(
                     worker_ch,
                     weak_shared,
-                    source,
-                    headers,
-                    kind,
+                    source, headers, audio, kind,
                     video_only,
                     init_muted,
                     volume,

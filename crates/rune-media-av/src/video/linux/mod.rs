@@ -214,6 +214,12 @@ impl LinuxMediaHost for GstHost<'_> {
 pub(super) fn created(shared: &Arc<Shared>) {
     if let Err(err) = validate_source_syntax(&shared.source, &shared.headers) {
         lock(&shared.ctl).fail(err);
+        return;
+    }
+    if let Some(audio) = &shared.audio
+        && let Err(err) = validate_source_syntax(&audio.source, &audio.headers)
+    {
+        lock(&shared.ctl).fail(err);
     }
 }
 

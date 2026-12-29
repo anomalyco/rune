@@ -398,7 +398,7 @@ impl Decoder {
         err: String,
         audio_end: &mut Option<f64>,
     ) -> Result<(), String> {
-        if job.kind == Kind::Audio {
+        if job.kind == Kind::Audio || self.audio_reader.is_some() {
             return Err(err);
         }
         if logging() {
@@ -440,7 +440,7 @@ impl Decoder {
         }
         let had_prewarmed = self.drop_pending_outputs();
         self.pending_audio.clear();
-        let reader_sound = match mf::current_sound_opt(&self.reader) {
+        let reader_sound = match mf::current_sound_opt(self.audio_reader.as_ref().unwrap_or(&self.reader)) {
             Ok(sound) => sound,
             Err(e) => {
                 return self.on_audio_format_error(
@@ -478,7 +478,7 @@ impl Decoder {
         audio_pts: &mut Option<f64>,
         audio_end: &mut Option<f64>,
     ) -> Result<(), String> {
-        let next = match mf::refresh_sound(&self.reader, stream, flags) {
+        let next = match mf::refresh_sound(self.audio_reader.as_ref().unwrap_or(&self.reader), stream, flags) {
             Ok(Some(next)) => next,
             Ok(None) => return Ok(()),
             Err(e) => {

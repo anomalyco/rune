@@ -324,6 +324,7 @@ fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let job = Job {
         source: MediaSource::File(path),
+        audio_source: None,
         kind: Kind::Video,
         start: 0.0,
         exact: true,

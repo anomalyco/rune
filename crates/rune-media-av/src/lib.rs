@@ -292,6 +292,7 @@ pub use video::Thumbnail;
 pub use video::ThumbnailPrecision;
 pub use video::ThumbnailRequest;
 pub use video::Thumbnails;
+pub use video::TrackSource;
 pub use video::Video;
 pub use video::probe_media;
 pub use voice::FakeVoice;
