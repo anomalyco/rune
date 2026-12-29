@@ -374,7 +374,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         { self.paint.spatial.full_builds = self.paint.spatial.full_builds.saturating_add(1); }
         let stamp_ok = self.paint.spatial.has_scroll_entry() && !build_changed && !self.paint.is_snapshot() && !self.paint.is_masked_snapshot_pass()
             && self.paint.paint_rank.is_none() && self.frame.queue.is_empty()
-            && self.scroll.requests.is_empty() && self.edit.input_scroll.is_empty()
+            && !self.scroll.requests.has_keeps() && self.edit.input_scroll.is_empty()
             && !self.motion.growth_active() && self.motion.flights().is_empty()
             && self.motion.flying.is_empty() && !self.motion.loops_active()
             && self.scene.exiting().is_empty() && !self.paint.videos_active()
@@ -403,7 +403,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
             || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
             || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()
-            || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
+            || !self.edit.input_scroll.is_empty() || self.scroll.requests.has_keeps()
             || self.motion.growth_active() || self.scene.store().has_pending_sets()
             || !self.images.all_shown_current() || self.virtual_viewport_uncovered()
             || self.text.has_pending_smoothing_change() || self.has_dirty_shape_for_mode() || self.help_changes() || self.has_visible_help()
