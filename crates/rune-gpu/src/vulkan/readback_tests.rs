@@ -1,12 +1,13 @@
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::types::{
-    BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, MapMode, PollType,
-    PowerPreference,
+    BufferAsyncError, BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, MapMode,
+    PollType, PowerPreference,
 };
 use crate::vulkan::device::VulkanDevice;
-use crate::vulkan::sync::{SubmitSignal, VulkanQueue};
+use crate::vulkan::sync::{RetainedObject, SubmitSignal, VulkanQueue};
 use crate::vulkan::{VulkanError, VulkanInstance, lock_unpoison, vk_ffi as vk};
 
 use super::upload_ring::{UPLOAD_SLAB_SIZE, validate_upload_slice_request};
@@ -332,4 +333,231 @@ fn validate_upload_slice_request_rejects_zero_oversized_and_overflowing_align() 
         validate_upload_slice_request(64, 1u64 << 63).expect("max power-of-two align"),
         (64, 1u64 << 63)
     );
+}
+
+#[test]
+fn map_buffer_on_submit_capturing_buffer_releases_device_without_poll() {
+    let Some((device, queue)) = open_test_device() else { return };
+    let weak = Arc::downgrade(&device.shared);
+    let buf = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("staging_cycle"),
+            size: 256,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+        .expect("create staging buffer");
+    buf.unmap().expect("unmap initial");
+
+    let outcome: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let outcome_c = Arc::clone(&outcome);
+    let held = buf.clone();
+    let mut enc = device.create_command_encoder().expect("create encoder");
+    enc.map_buffer_on_submit(
+        &buf,
+        MapMode::Write,
+        0..256,
+        Box::new(move |res| {
+            *lock_unpoison(&outcome_c) = Some(res.is_ok());
+            // Re-entrant buffer access and unmap inside the drained callback must not deadlock.
+            if res.is_ok() {
+                held.unmap().expect("re-entrant unmap");
+            }
+            drop(held);
+        }),
+    );
+    queue.submit(vec![enc.finish().expect("finish")]).expect("submit");
+
+    drop(buf);
+    drop(queue);
+    drop(device);
+
+    assert_eq!(*lock_unpoison(&outcome), Some(true));
+    assert!(weak.upgrade().is_none(), "VulkanDeviceShared leaked after dropping handles without poll");
+}
+
+#[test]
+fn map_async_capturing_buffer_device_or_queue_releases_device_without_poll() {
+    // 1. Capture `Buffer` + `Device`, drop `device` then `queue`.
+    {
+        let Some((device, queue)) = open_test_device() else { return };
+        let weak = Arc::downgrade(&device.shared);
+        let buf = create_readback_buffer(&device, "map_async_buf_dev", 64);
+        queue.write_buffer(&buf, 0, &[0xAB; 64]).expect("write_buffer");
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_c = Arc::clone(&fired);
+        let (held_buf, held_dev) = (buf.clone(), device.clone());
+        buf.map_async_range(
+            MapMode::Read,
+            0..64,
+            Box::new(move |res| {
+                assert!(res.is_ok());
+                assert!(!held_dev.is_lost());
+                held_buf.unmap().expect("unmap inside callback");
+                fired_c.store(true, Ordering::Release);
+            }),
+        );
+        drop(buf);
+        drop(device);
+        drop(queue);
+        assert!(fired.load(Ordering::Acquire));
+        assert!(weak.upgrade().is_none(), "Buffer+Device capture leaked VulkanDeviceShared");
+    }
+
+    // 2. Capture `Buffer` + `Queue`, drop `queue` then `device`.
+    {
+        let Some((device, queue)) = open_test_device() else { return };
+        let weak = Arc::downgrade(&device.shared);
+        let buf = create_readback_buffer(&device, "map_async_buf_queue", 64);
+        queue.write_buffer(&buf, 0, &[0xCD; 64]).expect("write_buffer");
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_c = Arc::clone(&fired);
+        let (held_buf, held_queue) = (buf.clone(), queue.clone());
+        buf.map_async_range(
+            MapMode::Read,
+            0..64,
+            Box::new(move |res| {
+                assert!(res.is_ok());
+                drop((held_buf, held_queue));
+                fired_c.store(true, Ordering::Release);
+            }),
+        );
+        drop(buf);
+        drop(queue);
+        drop(device);
+        assert!(fired.load(Ordering::Acquire));
+        assert!(weak.upgrade().is_none(), "Buffer+Queue capture leaked VulkanDeviceShared");
+    }
+
+    // 3. Capture `Device` + `Queue` (not `Buffer`) on an uncompleted serial: dropping `buf`
+    // immediately cancels the pending callback and releases the device.
+    {
+        let Some((device, queue)) = open_test_device() else { return };
+        let weak = Arc::downgrade(&device.shared);
+        let buf = create_readback_buffer(&device, "map_async_dev_only", 64);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_c = Arc::clone(&cancelled);
+        let (held_dev, held_queue) = (device.clone(), queue.clone());
+        let scheduled = {
+            let _submit = lock_unpoison(&device.shared.submit_lock);
+            buf.schedule_map_at_locked(
+                u64::MAX,
+                MapMode::Read,
+                0..64,
+                Box::new(move |res| {
+                    assert!(matches!(res, Err(BufferAsyncError)));
+                    drop((held_dev, held_queue));
+                    cancelled_c.store(true, Ordering::Release);
+                }),
+            )
+        };
+        let Ok(obj) = scheduled else { panic!("expected scheduled map") };
+        device.shared.sync.retire_at(&device.shared, u64::MAX, obj);
+        drop(buf);
+        assert!(cancelled.load(Ordering::Acquire), "dropping buffer must cancel pending map");
+        drop(queue);
+        drop(device);
+        assert!(weak.upgrade().is_none(), "Device+Queue capture leaked after buffer drop");
+    }
+}
+
+#[test]
+fn unmap_and_destroy_cancel_pending_map_outside_locks_without_double_fire() {
+    let Some((device, queue)) = open_test_device() else { return };
+    let weak = Arc::downgrade(&device.shared);
+    let buf = create_readback_buffer(&device, "cancel_pending_map", 64);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let (held_buf, held_dev, held_q) = (buf.clone(), device.clone(), queue.clone());
+    let scheduled_1 = {
+        let _submit = lock_unpoison(&device.shared.submit_lock);
+        buf.schedule_map_at_locked(
+            u64::MAX,
+            MapMode::Read,
+            0..64,
+            Box::new(move |res| {
+                assert!(matches!(res, Err(BufferAsyncError)));
+                assert!(held_buf.inner.map_state.try_lock().is_ok());
+                assert!(held_buf.inner.pending_map_cb.try_lock().is_ok());
+                assert!(held_dev.shared.submit_lock.try_lock().is_ok());
+                drop((held_buf, held_dev, held_q));
+                calls_c.fetch_add(1, Ordering::AcqRel);
+            }),
+        )
+    };
+    let Ok(RetainedObject::Callback(stale_cb_1)) = scheduled_1 else {
+        panic!("expected scheduled callback 1");
+    };
+    buf.unmap().expect("unmap cancels pending map");
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(!buf.inner.is_mapped_or_pending());
+
+    // Schedule a second pending map; running the stale first callback must not touch it.
+    let calls_2 = Arc::new(AtomicUsize::new(0));
+    let calls_2_c = Arc::clone(&calls_2);
+    let (held_buf, held_dev, held_q) = (buf.clone(), device.clone(), queue.clone());
+    let scheduled_2 = {
+        let _submit = lock_unpoison(&device.shared.submit_lock);
+        buf.schedule_map_at_locked(
+            u64::MAX,
+            MapMode::Read,
+            0..64,
+            Box::new(move |res| {
+                assert!(matches!(res, Err(BufferAsyncError)));
+                assert!(held_buf.inner.map_state.try_lock().is_ok());
+                assert!(held_buf.inner.pending_map_cb.try_lock().is_ok());
+                assert!(held_dev.shared.submit_lock.try_lock().is_ok());
+                drop((held_buf, held_dev, held_q));
+                calls_2_c.fetch_add(1, Ordering::AcqRel);
+            }),
+        )
+    };
+    let Ok(RetainedObject::Callback(stale_cb_2)) = scheduled_2 else {
+        panic!("expected scheduled callback 2");
+    };
+    stale_cb_1();
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(calls_2.load(Ordering::Acquire), 0);
+    assert!(buf.inner.is_mapped_or_pending());
+
+    buf.destroy();
+    assert_eq!(calls_2.load(Ordering::Acquire), 1);
+    assert!(!buf.inner.is_mapped_or_pending());
+    stale_cb_2();
+    assert_eq!(calls_2.load(Ordering::Acquire), 1);
+
+    drop(buf);
+    drop(queue);
+    drop(device);
+    assert!(weak.upgrade().is_none(), "cancelled pending maps must not leak VulkanDeviceShared");
+}
+
+#[test]
+fn device_destroy_drains_pending_map_capturing_all_handles() {
+    let Some((device, queue)) = open_test_device() else { return };
+    let weak = Arc::downgrade(&device.shared);
+    let buf = create_readback_buffer(&device, "destroy_drain_all", 64);
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_c = Arc::clone(&fired);
+    let (held_buf, held_dev, held_q) = (buf.clone(), device.clone(), queue.clone());
+    let mut enc = device.create_command_encoder().expect("create encoder");
+    enc.map_buffer_on_submit(
+        &buf,
+        MapMode::Read,
+        0..64,
+        Box::new(move |_res| {
+            drop((held_buf, held_dev, held_q));
+            fired_c.store(true, Ordering::Release);
+        }),
+    );
+    queue.submit(vec![enc.finish().expect("finish")]).expect("submit");
+
+    device.destroy();
+    assert!(fired.load(Ordering::Acquire), "device.destroy must drain pending map callbacks");
+    assert!(!device.is_lost(), "device.destroy must not mark is_lost before poll");
+    drop(buf);
+    drop(queue);
+    drop(device);
+    assert!(weak.upgrade().is_none(), "VulkanDeviceShared leaked after device.destroy");
 }

@@ -196,7 +196,6 @@ impl Drop for VulkanDeviceShared {
 }
 
 /// Concrete direct Vulkan logical device handle.
-#[derive(Clone)]
 pub struct VulkanDevice {
     pub(crate) shared: Arc<VulkanDeviceShared>,
 }
@@ -388,7 +387,7 @@ impl VulkanDevice {
         });
 
         let queue = VulkanQueue::new(Arc::clone(&shared));
-        Ok((Self { shared }, queue))
+        Ok((Self::from_shared(shared), queue))
     }
 
     #[must_use] pub fn key(&self) -> DeviceKey { self.shared.key }
@@ -419,6 +418,7 @@ impl VulkanDevice {
         self.shared.error_hub.destroy();
         super::sync::discard_pending_writes_shared(&self.shared);
         self.shared.encoder_scratch.clear();
+        self.shared.sync.drain_pending_callbacks(&self.shared);
     }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
         self.shared.counters.snapshot()

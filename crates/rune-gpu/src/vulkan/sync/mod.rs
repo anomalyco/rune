@@ -18,6 +18,7 @@ use super::device::VulkanDeviceShared;
 use super::swapchain::SwapchainRetired;
 
 pub(crate) mod fixup;
+mod handles;
 pub(crate) mod pending_init;
 #[cfg(test)]
 mod pending_init_tests;
@@ -41,7 +42,7 @@ pub use submit::{VkExternalSignal, VkExternalWait, VkSubmitError, VulkanQueue, V
 
 /// Cycle-free raw GPU handle kept alive until its submission serial finishes on the GPU (P1-4).
 ///
-/// None of these variants hold `Arc<VulkanDeviceShared>`, eliminating reference cycles on drop.
+/// Raw-handle variants never hold `Arc<VulkanDeviceShared>`; `Callback` is drained on handle drop.
 pub enum RetainedObject {
     CommandPool(VulkanCommandPool),
     UploadSlabPin(Arc<UploadSlab>),
@@ -205,6 +206,7 @@ pub struct VulkanSync {
     fb_destroy_lock: Mutex<()>,
     state: Mutex<SyncState>,
     callback_retires: CallbackRetireTracker,
+    handles: handles::HandleCounts,
     trim: trim::TrimState,
 }
 
@@ -213,7 +215,7 @@ impl VulkanSync {
     #[must_use]
     pub fn new_fence_ring() -> Self {
         let backend = SyncBackend::FenceRing { free_fences: Vec::new(), in_flight: VecDeque::new() };
-        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), trim: trim::TrimState::new() }
+        Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), handles: handles::HandleCounts::new(), trim: trim::TrimState::new() }
     }
 
     /// # Safety
@@ -226,7 +228,7 @@ impl VulkanSync {
         // SAFETY: both structs have Vulkan headers; timeline semaphores are verified enabled on `raw`.
         let semaphore = unsafe { vk::push_next(&mut info, &mut type_info); raw.create_semaphore(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(timeline)", e))?;
-        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), trim: trim::TrimState::new() })
+        Ok(Self { last_submitted: AtomicU64::new(0), last_completed: AtomicU64::new(0), retired_fb_in_flight: AtomicUsize::new(0), retired_iv_in_flight: AtomicUsize::new(0), iv_destroy_lock: Mutex::new(()), fb_destroy_lock: Mutex::new(()), state: Mutex::new(SyncState { backend: SyncBackend::Timeline { semaphore }, retired_framebuffers: Vec::new(), retired_image_views: Vec::new(), retained: RetainedResources::default() }), callback_retires: CallbackRetireTracker::default(), handles: handles::HandleCounts::new(), trim: trim::TrimState::new() })
     }
 
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool {
@@ -840,7 +842,5 @@ pub(crate) fn has_stale_swapchain_ref(cb: &super::command::VulkanCommandBuffer) 
 
 /// Drops or recycles cycle-free `RetainedObject`s strictly outside any sync or pool mutex.
 pub(crate) fn release_retained(shared: &VulkanDeviceShared, resources: Vec<RetainedObject>) {
-    for item in resources {
-        release_retained_one(shared, item);
-    }
+    for item in resources { release_retained_one(shared, item); }
 }

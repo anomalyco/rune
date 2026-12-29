@@ -19,6 +19,8 @@ use super::vk_ffi as vk;
 use super::{VulkanError, lock_unpoison};
 use crate::types::{BufferAsyncError, BufferUsages, MapMode};
 
+pub(crate) type MapAsyncCb = Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MapGeneration(pub u64);
 
@@ -157,7 +159,7 @@ impl BufferMapState {
 }
 
 impl VulkanBuffer {
-    fn begin_map_at_locked(&self, mode: MapMode, range: Range<u64>, wait_serial: u64) -> Result<MapGeneration, VulkanError> {
+    fn validate_map_mode(&self, mode: MapMode) -> Result<(), VulkanError> {
         let required = match mode { MapMode::Read => BufferUsages::MAP_READ, MapMode::Write => BufferUsages::MAP_WRITE };
         if !self.inner.usage.contains(required) {
             return Err(VulkanError::InvalidArgument("buffer lacks required MAP_READ/MAP_WRITE usage"));
@@ -168,6 +170,11 @@ impl VulkanBuffer {
         if alloc.mapped_ptr().is_none() {
             return Err(VulkanError::InvalidArgument("buffer is not host-visible"));
         }
+        Ok(())
+    }
+
+    fn begin_map_at_locked(&self, mode: MapMode, range: Range<u64>, wait_serial: u64) -> Result<MapGeneration, VulkanError> {
+        self.validate_map_mode(mode)?;
         let mut state = lock_unpoison(&self.inner.map_state);
         let res = state.begin_map(mode, range, self.inner.size, wait_serial);
         self.inner.sync_mapped_or_pending(&state);
@@ -183,10 +190,18 @@ impl VulkanBuffer {
     }
 
     fn rollback_pending_map(&self, map_gen: MapGeneration) {
-        let mut state = lock_unpoison(&self.inner.map_state);
-        if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
-            state.unmap().ok();
-            self.inner.sync_mapped_or_pending(&state);
+        let cancelled = {
+            let mut state = lock_unpoison(&self.inner.map_state);
+            if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
+                state.unmap().ok();
+                self.inner.sync_mapped_or_pending(&state);
+                self.inner.take_pending_map_cb(Some(map_gen.0))
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = cancelled {
+            cb(Err(BufferAsyncError));
         }
     }
 
@@ -260,9 +275,21 @@ impl VulkanBuffer {
     }
 
     pub fn unmap(&self) -> Result<MapGeneration, VulkanError> {
-        let mut state = lock_unpoison(&self.inner.map_state);
-        let res = state.unmap();
-        self.inner.sync_mapped_or_pending(&state);
+        let (res, cancelled) = {
+            let mut state = lock_unpoison(&self.inner.map_state);
+            let was_pending = matches!(*state, BufferMapState::Pending { .. });
+            let res = state.unmap();
+            self.inner.sync_mapped_or_pending(&state);
+            let cb = if was_pending && res.is_ok() {
+                self.inner.take_pending_map_cb(None)
+            } else {
+                None
+            };
+            (res, cb)
+        };
+        if let Some(cb) = cancelled {
+            cb(Err(BufferAsyncError));
+        }
         res
     }
 
@@ -272,23 +299,37 @@ impl VulkanBuffer {
         serial: u64,
         mode: MapMode,
         range: Range<u64>,
-        callback: Box<dyn FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static>,
+        callback: MapAsyncCb,
     ) -> Result<RetainedObject, Box<dyn FnOnce()>> {
-        let map_gen = match self.begin_map_at_locked(mode, range, serial) {
-            Ok(g) => g,
-            Err(_) => return Err(Box::new(move || callback(Err(BufferAsyncError)))),
+        if self.validate_map_mode(mode).is_err() {
+            return Err(Box::new(move || callback(Err(BufferAsyncError))));
+        }
+        let map_gen = {
+            let mut state = lock_unpoison(&self.inner.map_state);
+            match state.begin_map(mode, range, self.inner.size, serial) {
+                Ok(g) => {
+                    let prev = lock_unpoison(&self.inner.pending_map_cb).replace((g.0, callback));
+                    debug_assert!(prev.is_none(), "unmapped buffer must not retain a pending map callback");
+                    self.inner.sync_mapped_or_pending(&state);
+                    g
+                }
+                Err(_) => {
+                    self.inner.sync_mapped_or_pending(&state);
+                    return Err(Box::new(move || callback(Err(BufferAsyncError))));
+                }
+            }
         };
-        // Hold a weak buffer reference so an unpolled deferred map cannot form a
-        // `VulkanDeviceShared -> sync.retained -> Callback -> VulkanBufferInner -> VulkanDeviceShared`
-        // cycle (P1-4) and leak the live `VkDevice` (and driver worker threads) past drop.
+        // Store the user closure in `VulkanBufferInner::pending_map_cb` and keep only a weak buffer
+        // reference in `sync.retained` so `unmap`, `destroy`, and buffer drop cancel it immediately
+        // outside locks, while `VulkanSync::drain_pending_callbacks` breaks cycles when the closure
+        // itself captures the `Buffer` and all `Device`/`Queue` handles drop without polling.
         let inner = Arc::downgrade(&self.inner);
         Ok(RetainedObject::Callback(Box::new(move || {
             let Some(inner) = inner.upgrade() else {
-                callback(Err(BufferAsyncError));
                 return;
             };
             let completed = inner.shared.sync.last_completed_serial();
-            let res = {
+            let (res, callback) = {
                 let mut state = lock_unpoison(&inner.map_state);
                 let out = if completed >= serial {
                     let invalid_ok = match (&*state, inner.allocation.as_ref()) {
@@ -316,10 +357,13 @@ impl VulkanBuffer {
                     }
                     Err(BufferAsyncError)
                 };
+                let cb = inner.take_pending_map_cb(Some(map_gen.0));
                 inner.sync_mapped_or_pending(&state);
-                out
+                (out, cb)
             };
-            callback(res);
+            if let Some(cb) = callback {
+                cb(res);
+            }
         })))
     }
 
@@ -343,7 +387,12 @@ impl VulkanBuffer {
             (serial, self.schedule_map_at_locked(serial, mode, range, callback))
         };
         match scheduled {
-            Ok(obj) => self.inner.shared.sync.retire_at(&self.inner.shared, wait_serial, obj),
+            Ok(obj) => {
+                self.inner.shared.sync.retire_at(&self.inner.shared, wait_serial, obj);
+                if !self.inner.shared.sync.has_live_devices() {
+                    self.inner.shared.sync.drain_pending_callbacks(&self.inner.shared);
+                }
+            }
             Err(fail) => fail(),
         }
     }

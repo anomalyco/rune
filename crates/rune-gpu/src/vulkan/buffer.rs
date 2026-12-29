@@ -16,11 +16,13 @@ use super::command::VulkanCommandEncoder;
 use super::copy_check::BufferSpan;
 use super::descriptors::VulkanBindGroup;
 use super::device::VulkanDeviceShared;
-use super::readback::BufferMapState;
+use super::readback::{BufferMapState, MapAsyncCb};
 use super::sync::RetainedObject;
 use super::vk_ffi as vk;
 use super::{VulkanError, lock_unpoison};
-use crate::types::{BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, Label, MapMode};
+use crate::types::{
+    BufferAsyncError, BufferDescriptor, BufferUsages, COPY_BUFFER_ALIGNMENT, Label, MapMode,
+};
 
 #[path = "upload_ring.rs"]
 pub(super) mod upload_ring;
@@ -33,6 +35,9 @@ pub(crate) struct VulkanBufferInner {
     pub(crate) size: u64,
     pub(crate) usage: BufferUsages,
     pub(crate) map_state: Mutex<BufferMapState>,
+    /// Pending `map_async` / `map_buffer_on_submit` callback keyed by `MapGeneration`.
+    /// Lock order: `map_state` -> `pending_map_cb` (never held while invoking or dropping the cb).
+    pub(crate) pending_map_cb: Mutex<Option<(u64, MapAsyncCb)>>,
     /// Lock-free mirror of `map_state.is_mapped_or_pending()`, updated with `Ordering::Release`
     /// strictly while holding `map_state` and read with `Ordering::Acquire` in `submit_inner`.
     pub(crate) mapped_or_pending: AtomicBool,
@@ -79,16 +84,36 @@ impl VulkanBufferInner {
     pub(crate) fn sync_mapped_or_pending(&self, guard: &MutexGuard<'_, BufferMapState>) {
         sync_map_flag(&self.mapped_or_pending, guard);
     }
+
+    /// Extracts the stored pending map callback (optionally matching `expected_gen`).
+    /// Callers must hold `map_state` and invoke or drop the returned callback outside all locks.
+    pub(crate) fn take_pending_map_cb(&self, expected_gen: Option<u64>) -> Option<MapAsyncCb> {
+        let mut slot = lock_unpoison(&self.pending_map_cb);
+        if expected_gen.is_none_or(|g| slot.as_ref().is_some_and(|(stored, _)| *stored == g)) {
+            slot.take().map(|(_, cb)| cb)
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for VulkanBufferInner {
     fn drop(&mut self) {
+        let cancelled = self
+            .pending_map_cb
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|(_, cb)| cb);
         let used = self.last_used_serial.load(Ordering::Acquire);
         let obj = RetainedObject::Buffer {
             raw: self.raw,
             allocation: self.allocation.take(),
         };
         self.shared.sync.retire_at(&self.shared, used, obj);
+        if let Some(cb) = cancelled {
+            cb(Err(BufferAsyncError));
+        }
     }
 }
 
@@ -190,6 +215,7 @@ impl VulkanBuffer {
                 size,
                 usage: desc.usage,
                 map_state: Mutex::new(map_state),
+                pending_map_cb: Mutex::new(None),
                 mapped_or_pending,
                 destroyed: AtomicBool::new(false),
                 last_used_serial: AtomicU64::new(0),
@@ -224,9 +250,16 @@ impl VulkanBuffer {
 
     pub fn destroy(&self) {
         self.inner.destroyed.store(true, Ordering::Release);
-        let mut state = lock_unpoison(&self.inner.map_state);
-        state.unmap().ok();
-        self.inner.sync_mapped_or_pending(&state);
+        let cancelled = {
+            let mut state = lock_unpoison(&self.inner.map_state);
+            let was_pending = matches!(*state, BufferMapState::Pending { .. });
+            state.unmap().ok();
+            self.inner.sync_mapped_or_pending(&state);
+            if was_pending { self.inner.take_pending_map_cb(None) } else { None }
+        };
+        if let Some(cb) = cancelled {
+            cb(Err(BufferAsyncError));
+        }
     }
 }
 
