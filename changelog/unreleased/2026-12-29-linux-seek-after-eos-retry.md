@@ -1,0 +1,1 @@
+- **Linux seek-after-EOS retry (`rune-media-av`).** Retried a Linux GStreamer video seek once in both `StillDecoder` and the live playback worker when the first flushing seek yields EOS or an empty paused preroll without a frame (such as OpenH264 after EOS).
