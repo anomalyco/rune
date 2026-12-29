@@ -12,6 +12,7 @@ fn track(id: u64, label: &str, lang: &str, is_default: bool) -> AudioTrackInfo {
         channels: Some(2),
         codec: Some("aac".into()),
         is_default,
+        ..AudioTrackInfo::default()
     }
 }
 

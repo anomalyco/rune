@@ -9,6 +9,7 @@
 use super::Objects;
 use crate::video::Control;
 use crate::video::audio_track::{AudioTrackInfo, clean_opt, fourcc_codec};
+use crate::video::stream_info::codec::{audio_fourcc_profile, channel_layout_from_core_audio_tag};
 use rune_objc::av_foundation::{AVAsset, AVMediaTypeAudio, AVPlayerItem};
 use rune_objc::foundation::{NSArray, NSString};
 use rune_objc::{AnyObject, BOOL, Retained, from_objc_bool, msg_send, objc_bool};
@@ -36,31 +37,52 @@ unsafe extern "C" {
     static AVMediaCharacteristicAudible: *const AnyObject;
 }
 
+#[repr(C)]
+struct AudioChannelLayoutHeader {
+    channel_layout_tag: u32,
+    channel_bitmap: u32,
+    number_channel_descriptions: u32,
+}
+
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     fn CMFormatDescriptionGetMediaSubType(desc: *const c_void) -> u32;
     fn CMAudioFormatDescriptionGetStreamBasicDescription(
         desc: *const c_void,
     ) -> *const AudioStreamBasicDescription;
+    fn CMAudioFormatDescriptionGetChannelLayout(
+        desc: *const c_void,
+        size_out: *mut usize,
+    ) -> *const AudioChannelLayoutHeader;
 }
 
-/// Reads audio tracks once after `objects.item` becomes ready and applies any pending
-/// `Player::select_audio_track` request (including a selection preserved across park/unpark).
+/// Reads audio tracks (and video stream metadata when not yet loaded) once after `objects.item`
+/// becomes ready and applies any pending `Player::select_audio_track` request (including a
+/// selection preserved across park/unpark).
 pub(super) fn sync(
     objects: &Objects,
     read_done: &mut bool,
     applied_gen: &mut u64,
     c: &mut Control,
 ) {
-    if c.video_only {
-        return;
-    }
     let mut force_apply = false;
     if !*read_done {
         *read_done = true;
-        let (tracks, active) = inspect_item(&objects.item);
-        c.set_audio_tracks(tracks, active);
-        force_apply = c.audio_tracks.requested.is_some() && c.audio_tracks.requested != active;
+        if c.kind == crate::video::Kind::Video && c.video_streams.is_empty() {
+            let asset = objects.item.asset();
+            let streams = super::probe::read_video_streams(&asset);
+            if !streams.is_empty() {
+                c.merge_video_streams(streams);
+            }
+        }
+        if !c.video_only {
+            let (tracks, active) = inspect_item(&objects.item);
+            c.set_audio_tracks(tracks, active);
+            force_apply = c.audio_tracks.requested.is_some() && c.audio_tracks.requested != active;
+        }
+    }
+    if c.video_only {
+        return;
     }
     if !force_apply && c.audio_tracks.request_gen == *applied_gen {
         return;
@@ -92,17 +114,51 @@ pub(super) fn sync(
     }
 }
 
+/// Enumerates audio tracks on an `AVAsset` without creating an `AVPlayerItem`, using the same ID
+/// scheme as [`inspect_item`] so `MediaInfo::audio_streams` aligns with `Player::audio_tracks`.
+pub(super) fn inspect_asset(asset: &AVAsset) -> Vec<AudioTrackInfo> {
+    let (mut group_tracks, _) = inspect_selection_group(None, asset);
+    let asset_tracks = inspect_asset_tracks(asset);
+    if group_tracks.len() >= 2 || (group_tracks.len() == 1 && asset_tracks.len() <= 1) {
+        if group_tracks.len() == asset_tracks.len() {
+            for (dst, src) in group_tracks.iter_mut().zip(asset_tracks.iter()) {
+                fill_audio_format(dst, src);
+            }
+        }
+        return group_tracks;
+    }
+    asset_tracks
+}
+
+fn fill_audio_format(dst: &mut AudioTrackInfo, src: &AudioTrackInfo) {
+    if dst.channels.is_none() {
+        dst.channels = src.channels;
+    }
+    if dst.codec.is_none() {
+        dst.codec.clone_from(&src.codec);
+    }
+    if dst.profile.is_none() {
+        dst.profile.clone_from(&src.profile);
+    }
+    if dst.channel_layout.is_none() {
+        dst.channel_layout.clone_from(&src.channel_layout);
+    }
+    if dst.sample_rate.is_none() {
+        dst.sample_rate = src.sample_rate;
+    }
+    if dst.bitrate.is_none() {
+        dst.bitrate = src.bitrate;
+    }
+}
+
 fn inspect_item(item: &AVPlayerItem) -> (Vec<AudioTrackInfo>, Option<u64>) {
     let asset = item.asset();
-    let (mut group_tracks, group_active) = inspect_selection_group(item, &asset);
+    let (mut group_tracks, group_active) = inspect_selection_group(Some(item), &asset);
     let (item_tracks, item_active) = inspect_item_tracks(item);
     if group_tracks.len() >= 2 || (group_tracks.len() == 1 && item_tracks.len() <= 1) {
-        if group_tracks.len() == 1 && item_tracks.len() == 1 {
-            if group_tracks[0].channels.is_none() {
-                group_tracks[0].channels = item_tracks[0].channels;
-            }
-            if group_tracks[0].codec.is_none() {
-                group_tracks[0].codec.clone_from(&item_tracks[0].codec);
+        if group_tracks.len() == item_tracks.len() {
+            for (dst, src) in group_tracks.iter_mut().zip(item_tracks.iter()) {
+                fill_audio_format(dst, src);
             }
         }
         return (group_tracks, group_active);
@@ -124,7 +180,7 @@ fn audible_group(asset: &AVAsset) -> Option<Retained<AnyObject>> {
 }
 
 fn inspect_selection_group(
-    item: &AVPlayerItem,
+    item: Option<&AVPlayerItem>,
     asset: &AVAsset,
 ) -> (Vec<AudioTrackInfo>, Option<u64>) {
     let Some(group) = audible_group(asset) else {
@@ -141,16 +197,19 @@ fn inspect_selection_group(
     // SAFETY: `def_raw` is null or a `+0` autoreleased `AVMediaSelectionOption`.
     let default_opt = unsafe { Retained::retain_raw(def_raw) };
 
-    // SAFETY: `item` is a live `AVPlayerItem`; `currentMediaSelection` is 10.11+/iOS 9+.
-    let sel_raw: *mut AnyObject =
-        unsafe { msg_send![item.as_objc_ptr(), currentMediaSelection] };
-    // SAFETY: `sel_raw` is null or a `+0` autoreleased `AVMediaSelection`.
-    let selected_opt = unsafe { Retained::retain_raw(sel_raw) }.and_then(|sel| {
-        // SAFETY: `sel` and `group` are live; returns nullable `+0` `AVMediaSelectionOption *`.
-        let opt_raw: *mut AnyObject =
-            unsafe { msg_send![sel.as_ptr(), selectedMediaOptionInMediaSelectionGroup: group.as_ptr()] };
-        // SAFETY: `opt_raw` is null or a `+0` autoreleased `AVMediaSelectionOption`.
-        unsafe { Retained::retain_raw(opt_raw) }
+    let selected_opt = item.and_then(|item| {
+        // SAFETY: `item` is a live `AVPlayerItem`; `currentMediaSelection` is 10.11+/iOS 9+.
+        let sel_raw: *mut AnyObject =
+            unsafe { msg_send![item.as_objc_ptr(), currentMediaSelection] };
+        // SAFETY: `sel_raw` is null or a `+0` autoreleased `AVMediaSelection`.
+        unsafe { Retained::retain_raw(sel_raw) }.and_then(|sel| {
+            // SAFETY: `sel` and `group` are live; returns nullable `+0` `AVMediaSelectionOption *`.
+            let opt_raw: *mut AnyObject = unsafe {
+                msg_send![sel.as_ptr(), selectedMediaOptionInMediaSelectionGroup: group.as_ptr()]
+            };
+            // SAFETY: `opt_raw` is null or a `+0` autoreleased `AVMediaSelectionOption`.
+            unsafe { Retained::retain_raw(opt_raw) }
+        })
     });
 
     let mut tracks = Vec::new();
@@ -168,12 +227,20 @@ fn inspect_selection_group(
         // SAFETY: `opt` is a live `AVMediaSelectionOption`; `extendedLanguageTag` is nullable.
         let language = retain_string(unsafe { msg_send![opt.as_ptr(), extendedLanguageTag] })
             .or_else(|| option_locale_id(&opt));
-        let codec = option_codec(&opt);
+        let (codec, profile) = option_codec(&opt);
         let is_default = default_opt.as_ref().is_some_and(|d| objc_eq(&opt, d));
         if selected_opt.as_ref().is_some_and(|s| objc_eq(&opt, s)) {
             active = Some(id);
         }
-        tracks.push(AudioTrackInfo { id, label, language, channels: None, codec, is_default });
+        tracks.push(AudioTrackInfo {
+            id,
+            label,
+            language,
+            codec,
+            profile,
+            is_default,
+            ..AudioTrackInfo::default()
+        });
     }
     (tracks, active)
 }
@@ -187,15 +254,68 @@ fn option_locale_id(opt: &Retained<AnyObject>) -> Option<String> {
     retain_string(unsafe { msg_send![loc.as_ptr(), localeIdentifier] })
 }
 
-fn option_codec(opt: &Retained<AnyObject>) -> Option<String> {
+fn option_codec(opt: &Retained<AnyObject>) -> (Option<String>, Option<String>) {
     // SAFETY: `opt` is a live `AVMediaSelectionOption`; `mediaSubTypes` returns `NSArray<NSNumber *>`.
     let raw: *mut NSArray = unsafe { msg_send![opt.as_ptr(), mediaSubTypes] };
     // SAFETY: `raw` is null or a `+0` autoreleased `NSArray`.
-    let arr = unsafe { Retained::retain_raw(raw) }?;
-    let first = arr.object_at_index(0)?;
+    let Some(arr) = (unsafe { Retained::retain_raw(raw) }) else { return (None, None) };
+    let Some(first) = arr.object_at_index(0) else { return (None, None) };
     // SAFETY: `first` is a live `NSNumber` holding a FourCC `FourCharCode` (`u32`).
     let code: u32 = unsafe { msg_send![first.as_ptr(), unsignedIntValue] };
-    fourcc_codec(code)
+    (fourcc_codec(code), audio_fourcc_profile(code))
+}
+
+fn inspect_asset_tracks(asset: &AVAsset) -> Vec<AudioTrackInfo> {
+    // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation `NSString *`.
+    let Some(audio_type) = (unsafe { NSString::retain_ptr(AVMediaTypeAudio) }) else {
+        return Vec::new();
+    };
+    let arr = asset.tracks_with_media_type(&audio_type);
+    let mut out = Vec::new();
+    for i in 0..arr.count().min(64) {
+        let Some(at) = arr.object_at_index(i) else { continue };
+        if let Some(info) = audio_info_from_asset_track(&at) {
+            out.push(info);
+        }
+    }
+    out
+}
+
+fn audio_info_from_asset_track(at: &Retained<AnyObject>) -> Option<AudioTrackInfo> {
+    // SAFETY: `at` is a live `AVAssetTrack`.
+    let playable: BOOL = unsafe { msg_send![at.as_ptr(), isPlayable] };
+    if !from_objc_bool(playable) {
+        return None;
+    }
+    // SAFETY: `at` is a live `AVAssetTrack`; `trackID` is `CMPersistentTrackID` (`i32`).
+    let track_id: i32 = unsafe { msg_send![at.as_ptr(), trackID] };
+    let id = ITEM_TRACK_BIT | u64::from(track_id as u32);
+    // SAFETY: `at` is a live `AVAssetTrack`.
+    let language = retain_string(unsafe { msg_send![at.as_ptr(), extendedLanguageTag] })
+        .or_else(|| {
+            // SAFETY: `at` is a live `AVAssetTrack`.
+            retain_string(unsafe { msg_send![at.as_ptr(), languageCode] })
+        });
+    let label = asset_track_title(at);
+    let fmt = asset_track_format(at);
+    // SAFETY: `at` is a live `AVAssetTrack`; `estimatedDataRate` returns `float` bits/sec.
+    let rate: f32 = unsafe { msg_send![at.as_ptr(), estimatedDataRate] };
+    let bitrate = (rate.is_finite() && rate >= 1.0 && f64::from(rate) <= u64::MAX as f64)
+        .then_some(f64::from(rate).round() as u64);
+    // SAFETY: `at` is a live `AVAssetTrack`.
+    let is_default = from_objc_bool(unsafe { msg_send![at.as_ptr(), isEnabled] });
+    Some(AudioTrackInfo {
+        id,
+        label,
+        language,
+        channels: fmt.channels,
+        codec: fmt.codec,
+        profile: fmt.profile,
+        channel_layout: fmt.channel_layout,
+        sample_rate: fmt.sample_rate,
+        bitrate,
+        is_default,
+    })
 }
 
 fn inspect_item_tracks(item: &AVPlayerItem) -> (Vec<AudioTrackInfo>, Option<u64>) {
@@ -221,30 +341,13 @@ fn inspect_item_tracks(item: &AVPlayerItem) -> (Vec<AudioTrackInfo>, Option<u64>
         if !is_audio_asset_track(&at, audio_type) {
             continue;
         }
-        // SAFETY: `at` is a live `AVAssetTrack`.
-        let playable: BOOL = unsafe { msg_send![at.as_ptr(), isPlayable] };
-        if !from_objc_bool(playable) {
-            continue;
-        }
-        // SAFETY: `at` is a live `AVAssetTrack`; `trackID` is `CMPersistentTrackID` (`i32`).
-        let track_id: i32 = unsafe { msg_send![at.as_ptr(), trackID] };
-        let id = ITEM_TRACK_BIT | u64::from(track_id as u32);
-        // SAFETY: `at` is a live `AVAssetTrack`.
-        let language = retain_string(unsafe { msg_send![at.as_ptr(), extendedLanguageTag] })
-            .or_else(|| {
-                // SAFETY: `at` is a live `AVAssetTrack`.
-                retain_string(unsafe { msg_send![at.as_ptr(), languageCode] })
-            });
-        let label = asset_track_title(&at);
-        let (channels, codec) = asset_track_format(&at);
-        // SAFETY: `at` and `it` are live `AVAssetTrack` / `AVPlayerItemTrack`.
-        let is_default = from_objc_bool(unsafe { msg_send![at.as_ptr(), isEnabled] });
+        let Some(info) = audio_info_from_asset_track(&at) else { continue };
         // SAFETY: `it` is a live `AVPlayerItemTrack`.
         let enabled = from_objc_bool(unsafe { msg_send![it.as_ptr(), isEnabled] });
         if enabled && active.is_none() {
-            active = Some(id);
+            active = Some(info.id);
         }
-        out.push(AudioTrackInfo { id, label, language, channels, codec, is_default });
+        out.push(info);
     }
     (out, active)
 }
@@ -276,15 +379,24 @@ fn asset_track_title(at: &Retained<AnyObject>) -> Option<String> {
     None
 }
 
-fn asset_track_format(at: &Retained<AnyObject>) -> (Option<u32>, Option<String>) {
+#[derive(Default)]
+struct AssetAudioFormat {
+    channels: Option<u32>,
+    sample_rate: Option<u32>,
+    channel_layout: Option<String>,
+    codec: Option<String>,
+    profile: Option<String>,
+}
+
+fn asset_track_format(at: &Retained<AnyObject>) -> AssetAudioFormat {
     // SAFETY: `at` is a live `AVAssetTrack`; `formatDescriptions` returns `NSArray`.
     let raw: *mut NSArray = unsafe { msg_send![at.as_ptr(), formatDescriptions] };
     // SAFETY: `raw` is null or a `+0` autoreleased `NSArray`.
     let Some(descs) = (unsafe { Retained::retain_raw(raw) }) else {
-        return (None, None);
+        return AssetAudioFormat::default();
     };
     let Some(first) = descs.object_at_index(0) else {
-        return (None, None);
+        return AssetAudioFormat::default();
     };
     let ptr = first.as_ptr().cast_const().cast::<c_void>();
     // SAFETY: `first` is a live `CMAudioFormatDescriptionRef` from an audio `AVAssetTrack`.
@@ -292,14 +404,33 @@ fn asset_track_format(at: &Retained<AnyObject>) -> (Option<u32>, Option<String>)
     // SAFETY: `first` is a live `CMAudioFormatDescriptionRef`; returned pointer is borrowed from
     // `first` (or null) and read before `first` drops.
     let asbd = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(ptr) };
-    let channels = if asbd.is_null() {
-        None
+    let (channels, sample_rate) = if asbd.is_null() {
+        (None, None)
     } else {
         // SAFETY: `asbd` was checked non-null and points to a valid `AudioStreamBasicDescription`.
-        let ch = unsafe { (*asbd).channels_per_frame };
-        (ch > 0).then_some(ch)
+        let (ch, sr) = unsafe { ((*asbd).channels_per_frame, (*asbd).sample_rate) };
+        let sr = (sr.is_finite() && sr >= 1.0 && sr <= f64::from(u32::MAX))
+            .then_some(sr.round() as u32);
+        ((ch > 0).then_some(ch), sr)
     };
-    (channels, fourcc_codec(subtype))
+    let mut layout_size = 0usize;
+    // SAFETY: `first` is a live `CMAudioFormatDescriptionRef`; returned pointer is borrowed from
+    // `first` (or null) and `layout_size` receives its byte length.
+    let layout = unsafe { CMAudioFormatDescriptionGetChannelLayout(ptr, &mut layout_size) };
+    let channel_layout = if !layout.is_null() && layout_size >= size_of::<AudioChannelLayoutHeader>() {
+        // SAFETY: `layout` is non-null and at least `AudioChannelLayoutHeader` bytes.
+        let (tag, bitmap) = unsafe { ((*layout).channel_layout_tag, (*layout).channel_bitmap) };
+        channel_layout_from_core_audio_tag(tag, bitmap)
+    } else {
+        None
+    };
+    AssetAudioFormat {
+        channels,
+        sample_rate,
+        channel_layout,
+        codec: fourcc_codec(subtype),
+        profile: audio_fourcc_profile(subtype),
+    }
 }
 
 fn select_on_item(item: &AVPlayerItem, id: u64) -> bool {

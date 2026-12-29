@@ -376,6 +376,7 @@ pub(super) fn drive(shared: &Arc<Shared>) {
     }
     deferred_close.close_all();
     super::chapters::spawn_if_needed(shared);
+    super::stream_info::spawn_if_needed(shared);
     shared.settle(true);
 }
 
@@ -456,6 +457,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
     };
     deferred_close.close_all();
     super::chapters::spawn_if_needed(shared);
+    super::stream_info::spawn_if_needed(shared);
     if let Some((frame, orient, frame_id)) = pending_push
         && let Err(err) = frame.push_oriented_to(surface, frame_id, orient)
     {

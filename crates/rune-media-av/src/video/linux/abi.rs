@@ -337,6 +337,8 @@ pub(crate) struct GstApi {
     pub(super) gst_stream_get_caps: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub(super) gst_tag_list_get_string:
         Option<unsafe extern "C" fn(*const c_void, *const c_char, *mut *mut c_char) -> c_int>,
+    pub(super) gst_tag_list_get_uint:
+        Option<unsafe extern "C" fn(*const c_void, *const c_char, *mut c_uint) -> c_int>,
     pub(super) gst_event_new_select_streams:
         Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub(super) gst_caps_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
@@ -352,6 +354,8 @@ pub(crate) struct GstApi {
     pub(super) gst_structure_free: unsafe extern "C" fn(*mut c_void),
     pub(super) gst_structure_get_int:
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int) -> c_int,
+    pub(super) gst_structure_get_uint:
+        Option<unsafe extern "C" fn(*const c_void, *const c_char, *mut c_uint) -> c_int>,
     pub(super) gst_structure_get_fraction:
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int, *mut c_int) -> c_int,
     pub(super) gst_structure_get_name:
@@ -586,6 +590,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_stream_get_tags: dlsym_opt(gst, c"gst_stream_get_tags"),
             gst_stream_get_caps: dlsym_opt(gst, c"gst_stream_get_caps"),
             gst_tag_list_get_string: dlsym_opt(gst, c"gst_tag_list_get_string"),
+            gst_tag_list_get_uint: dlsym_opt(gst, c"gst_tag_list_get_uint"),
             gst_event_new_select_streams: dlsym_opt(gst, c"gst_event_new_select_streams"),
             gst_caps_from_string: dlsym_fn(gst, c"gst_caps_from_string")?,
             gst_caps_get_size: dlsym_fn(gst, c"gst_caps_get_size")?,
@@ -596,6 +601,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_structure_set_value: dlsym_fn(gst, c"gst_structure_set_value")?,
             gst_structure_free: dlsym_fn(gst, c"gst_structure_free")?,
             gst_structure_get_int: dlsym_fn(gst, c"gst_structure_get_int")?,
+            gst_structure_get_uint: dlsym_opt(gst, c"gst_structure_get_uint"),
             gst_structure_get_fraction: dlsym_fn(gst, c"gst_structure_get_fraction")?,
             gst_structure_get_name: dlsym_opt(gst, c"gst_structure_get_name"),
             gst_structure_get_string: dlsym_fn(gst, c"gst_structure_get_string")?,

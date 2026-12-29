@@ -57,6 +57,10 @@ mod pipeline;
 mod pool_tests;
 #[cfg(test)]
 mod preroll_tests;
+#[cfg(target_os = "linux")]
+mod probe;
+#[cfg(target_os = "linux")]
+pub(super) use probe::probe_info;
 pub(crate) mod state;
 #[cfg(target_os = "linux")]
 mod still;

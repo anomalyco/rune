@@ -61,6 +61,9 @@ impl WorkerRun {
         ch: &WorkerChannel,
         weak: &Weak<Shared>,
     ) {
+        if !streams.video.is_empty() {
+            crate::video::stream_info::publish_backend(weak, streams.video.clone());
+        }
         if self.video_only || pipe.paired.is_some() {
             return;
         }

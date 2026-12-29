@@ -308,6 +308,10 @@ impl Native {
                     c.chapters_loaded = true;
                     c.set_chapters(chapters);
                 }
+                News::VideoStreams(streams) => {
+                    c.video_streams_loaded = true;
+                    c.set_video_streams(streams);
+                }
                 News::AudioTracks { tracks, active } => {
                     c.set_audio_tracks(tracks, active);
                     if c.audio_tracks.requested.is_some() && c.audio_tracks.requested != active {

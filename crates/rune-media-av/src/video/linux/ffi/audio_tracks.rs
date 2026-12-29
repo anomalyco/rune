@@ -3,20 +3,27 @@
 #![allow(unsafe_code)]
 
 use super::GstElementRef;
+use crate::clock::FrameRate;
 use crate::video::audio_track::{AudioTrackInfo, clean_opt, gst_caps_codec};
 use crate::video::linux::abi::{
     GST_STREAM_FLAG_SELECT, GST_STREAM_TYPE_AUDIO, GST_STREAM_TYPE_VIDEO, GstApi,
 };
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use crate::video::stream_info::codec::{
+    gst_video_caps_codec, parse_gst_colorimetry, parse_gst_content_light_level,
+    parse_gst_hdr10_plus, parse_gst_mastering_display,
+};
+use crate::video::stream_info::{MAX_STREAMS, VideoStreamInfo};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
 const MAX_AUDIO_TRACKS: usize = 64;
 
-/// Audio tracks (paired with GStreamer `stream-id`s) and the primary video `stream-id` parsed
-/// from a `playbin3` `stream-collection` message.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Audio tracks (paired with GStreamer `stream-id`s), video streams, and the primary video
+/// `stream-id` parsed from a `playbin3` `stream-collection` message.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GstStreamInfo {
     pub(crate) audio: Vec<(AudioTrackInfo, String)>,
+    pub(crate) video: Vec<VideoStreamInfo>,
     pub(crate) video_id: Option<String>,
 }
 
@@ -50,8 +57,14 @@ pub(super) unsafe fn parse_stream_collection(
         // SAFETY: `s` is a live `GstStream*`.
         let stype = unsafe { stream_type(s) };
         let sid = stream_id(api, s);
-        if (stype & GST_STREAM_TYPE_VIDEO) != 0 && info.video_id.is_none() {
-            info.video_id = sid.clone();
+        if (stype & GST_STREAM_TYPE_VIDEO) != 0 {
+            if info.video_id.is_none() {
+                info.video_id = sid.clone();
+            }
+            if info.video.len() < MAX_STREAMS {
+                let idx = info.video.len();
+                info.video.push(parse_video_stream(api, s, idx));
+            }
         }
         if (stype & GST_STREAM_TYPE_AUDIO) == 0 {
             continue;
@@ -65,16 +78,20 @@ pub(super) unsafe fn parse_stream_collection(
             // SAFETY: `s` is a live `GstStream*`.
             (unsafe { f(s) } & GST_STREAM_FLAG_SELECT) != 0
         });
-        let (label, language, tag_codec) = stream_tags(api, s);
-        let (channels, caps_codec) = stream_caps(api, s);
+        let tags = stream_tags(api, s, c"audio-codec");
+        let caps = audio_stream_caps(api, s);
         let id = info.audio.len() as u64;
         info.audio.push((
             AudioTrackInfo {
                 id,
-                label,
-                language,
-                channels,
-                codec: caps_codec.or(tag_codec),
+                label: tags.label,
+                language: tags.language,
+                channels: caps.channels,
+                codec: caps.codec.or(tags.codec),
+                profile: caps.profile,
+                channel_layout: None,
+                sample_rate: caps.sample_rate,
+                bitrate: tags.bitrate,
                 is_default,
             },
             sid,
@@ -95,20 +112,25 @@ fn stream_id(api: GstApi, stream: *mut c_void) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-fn stream_tags(
-    api: GstApi,
-    stream: *mut c_void,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let (Some(get_tags), Some(get_str)) = (api.gst_stream_get_tags, api.gst_tag_list_get_string)
-    else {
-        return (None, None, None);
+#[derive(Default)]
+struct ParsedTags {
+    label: Option<String>,
+    language: Option<String>,
+    codec: Option<String>,
+    bitrate: Option<u64>,
+}
+
+fn stream_tags(api: GstApi, stream: *mut c_void, codec_key: &CStr) -> ParsedTags {
+    let Some(get_tags) = api.gst_stream_get_tags else {
+        return ParsedTags::default();
     };
     // SAFETY: `stream` is a live `GstStream*`; returned `GstTagList*` is transfer-full (or NULL).
     let tags = unsafe { get_tags(stream) };
     if tags.is_null() {
-        return (None, None, None);
+        return ParsedTags::default();
     }
-    let read_tag = |key: &CStr| -> Option<String> {
+    let read_str = |key: &CStr| -> Option<String> {
+        let get_str = api.gst_tag_list_get_string?;
         let mut out: *mut c_char = ptr::null_mut();
         // SAFETY: `tags` is a live `GstTagList*`, `key` is NUL-terminated; `out` is `g_free`-owned.
         let ok = unsafe { get_str(tags, key.as_ptr(), &mut out) } != 0;
@@ -121,63 +143,171 @@ fn stream_tags(
         unsafe { (api.g_free)(out.cast()) };
         clean_opt(val)
     };
-    let label = read_tag(c"title");
-    let language = read_tag(c"language-code");
-    let codec = read_tag(c"audio-codec");
+    let read_uint = |key: &CStr| -> Option<u64> {
+        let get_u = api.gst_tag_list_get_uint?;
+        let mut out: c_uint = 0;
+        // SAFETY: `tags` is a live `GstTagList*` and `key` is NUL-terminated.
+        (unsafe { get_u(tags, key.as_ptr(), &mut out) } != 0 && out > 0).then_some(u64::from(out))
+    };
+    let parsed = ParsedTags {
+        label: read_str(c"title"),
+        language: read_str(c"language-code"),
+        codec: read_str(codec_key),
+        bitrate: read_uint(c"bitrate").or_else(|| read_uint(c"nominal-bitrate")),
+    };
     // SAFETY: `tags` is an owned `GstTagList*` (`GstMiniObject` subclass).
     unsafe { (api.gst_mini_object_unref)(tags) };
-    (label, language, codec)
+    parsed
 }
 
-fn stream_caps(api: GstApi, stream: *mut c_void) -> (Option<u32>, Option<String>) {
-    let Some(get_caps) = api.gst_stream_get_caps else {
-        return (None, None);
-    };
+fn struct_int(api: GstApi, st: *const c_void, key: &CStr) -> Option<i32> {
+    let mut v: c_int = 0;
+    // SAFETY: `st` is a live `GstStructure*` and `key` is NUL-terminated.
+    (unsafe { (api.gst_structure_get_int)(st, key.as_ptr(), &mut v) } != 0).then_some(v)
+}
+
+fn struct_uint(api: GstApi, st: *const c_void, key: &CStr) -> Option<u32> {
+    if let Some(get_u) = api.gst_structure_get_uint {
+        let mut v: c_uint = 0;
+        // SAFETY: `st` is a live `GstStructure*` and `key` is NUL-terminated.
+        if unsafe { get_u(st, key.as_ptr(), &mut v) } != 0 {
+            return Some(v);
+        }
+    }
+    struct_int(api, st, key).and_then(|v| u32::try_from(v).ok())
+}
+
+fn struct_str(api: GstApi, st: *const c_void, key: &CStr) -> Option<String> {
+    // SAFETY: `st` is a live `GstStructure*`; returned string is borrowed (or NULL).
+    let p = unsafe { (api.gst_structure_get_string)(st, key.as_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `p` is non-null and NUL-terminated for the lifetime of `st`.
+    clean_opt(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+fn struct_fraction(api: GstApi, st: *const c_void, key: &CStr) -> Option<(u32, u32)> {
+    let (mut n, mut d) = (0 as c_int, 0 as c_int);
+    // SAFETY: `st` is a live `GstStructure*` and `key` is NUL-terminated.
+    if unsafe { (api.gst_structure_get_fraction)(st, key.as_ptr(), &mut n, &mut d) } != 0
+        && n > 0
+        && d > 0
+    {
+        Some((n as u32, d as u32))
+    } else {
+        None
+    }
+}
+
+fn with_first_caps_struct<T>(
+    api: GstApi,
+    stream: *mut c_void,
+    f: impl FnOnce(*const c_void) -> T,
+) -> Option<T> {
+    let get_caps = api.gst_stream_get_caps?;
     // SAFETY: `stream` is a live `GstStream*`; returned `GstCaps*` is transfer-full (or NULL).
     let caps = unsafe { get_caps(stream) };
     if caps.is_null() {
-        return (None, None);
+        return None;
     }
-    let mut channels = None;
-    let mut codec = None;
     // SAFETY: `caps` is a live `GstCaps*`.
-    if unsafe { (api.gst_caps_get_size)(caps) } > 0 {
+    let out = if unsafe { (api.gst_caps_get_size)(caps) } > 0 {
         // SAFETY: index 0 is within `caps` size; returned `GstStructure*` is borrowed.
         let st = unsafe { (api.gst_caps_get_structure)(caps, 0) };
-        if !st.is_null() {
-            let mut ch: c_int = 0;
-            // SAFETY: `st` is a live `GstStructure*`.
-            if unsafe { (api.gst_structure_get_int)(st, c"channels".as_ptr(), &mut ch) } != 0
-                && ch > 0
-            {
-                channels = Some(ch as u32);
-            }
-            if let Some(get_name) = api.gst_structure_get_name {
-                // SAFETY: `st` is a live `GstStructure*`; returned name is borrowed.
-                let name_ptr = unsafe { get_name(st) };
-                if !name_ptr.is_null() {
-                    // SAFETY: `name_ptr` is non-null and NUL-terminated.
-                    let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
-                    let mut mpegver: c_int = 0;
-                    // SAFETY: `st` is a live `GstStructure*`.
-                    let mv = (unsafe {
-                        (api.gst_structure_get_int)(st, c"mpegversion".as_ptr(), &mut mpegver)
-                    } != 0)
-                        .then_some(mpegver);
-                    let mut layer: c_int = 0;
-                    // SAFETY: `st` is a live `GstStructure*`.
-                    let ly = (unsafe {
-                        (api.gst_structure_get_int)(st, c"layer".as_ptr(), &mut layer)
-                    } != 0)
-                        .then_some(layer);
-                    codec = gst_caps_codec(&name, mv, ly);
-                }
-            }
-        }
-    }
+        (!st.is_null()).then(|| f(st))
+    } else {
+        None
+    };
     // SAFETY: `caps` is an owned `GstCaps*` (`GstMiniObject` subclass).
     unsafe { (api.gst_mini_object_unref)(caps) };
-    (channels, codec)
+    out
+}
+
+#[derive(Default)]
+struct ParsedAudioCaps {
+    channels: Option<u32>,
+    sample_rate: Option<u32>,
+    codec: Option<String>,
+    profile: Option<String>,
+}
+
+fn audio_stream_caps(api: GstApi, stream: *mut c_void) -> ParsedAudioCaps {
+    with_first_caps_struct(api, stream, |st| {
+        let channels = struct_int(api, st, c"channels").and_then(|c| u32::try_from(c).ok()).filter(|&c| c > 0);
+        let sample_rate = struct_int(api, st, c"rate").and_then(|r| u32::try_from(r).ok()).filter(|&r| r > 0);
+        let profile = struct_str(api, st, c"profile")
+            .or_else(|| struct_str(api, st, c"base-profile"))
+            .map(|p| p.to_ascii_lowercase());
+        let codec = api.gst_structure_get_name.and_then(|get_name| {
+            // SAFETY: `st` is a live `GstStructure*`; returned name is borrowed.
+            let name_ptr = unsafe { get_name(st) };
+            if name_ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `name_ptr` is non-null and NUL-terminated.
+            let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+            gst_caps_codec(&name, struct_int(api, st, c"mpegversion"), struct_int(api, st, c"layer"))
+        });
+        ParsedAudioCaps { channels, sample_rate, codec, profile }
+    })
+    .unwrap_or_default()
+}
+
+fn parse_video_stream(api: GstApi, stream: *mut c_void, index: usize) -> VideoStreamInfo {
+    let tags = stream_tags(api, stream, c"video-codec");
+    let mut info = VideoStreamInfo {
+        index,
+        id: index as u64,
+        bitrate: tags.bitrate,
+        ..VideoStreamInfo::default()
+    };
+    with_first_caps_struct(api, stream, |st| {
+        if let Some(get_name) = api.gst_structure_get_name {
+            // SAFETY: `st` is a live `GstStructure*`; returned name is borrowed.
+            let name_ptr = unsafe { get_name(st) };
+            if !name_ptr.is_null() {
+                // SAFETY: `name_ptr` is non-null and NUL-terminated.
+                let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+                info.codec = gst_video_caps_codec(&name, struct_int(api, st, c"mpegversion"));
+            }
+        }
+        info.profile = struct_str(api, st, c"profile").map(|p| p.to_ascii_lowercase());
+        info.bit_depth = struct_uint(api, st, c"bit-depth-luma")
+            .and_then(|b| u8::try_from(b).ok())
+            .filter(|&b| b > 0);
+        if let (Some(w), Some(h)) = (
+            struct_int(api, st, c"width").and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0),
+            struct_int(api, st, c"height").and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0),
+        ) {
+            info.coded_size = Some((w, h));
+            info.display_size = match struct_fraction(api, st, c"pixel-aspect-ratio") {
+                Some((pn, pd)) => {
+                    let dw = (u64::from(w) * u64::from(pn) + u64::from(pd) / 2) / u64::from(pd);
+                    u32::try_from(dw).ok().filter(|&v| v > 0).map(|dw| (dw, h)).or(Some((w, h)))
+                }
+                None => Some((w, h)),
+            };
+        }
+        info.frame_rate =
+            struct_fraction(api, st, c"framerate").and_then(|(n, d)| FrameRate::new(n, d));
+        if let Some(col) = struct_str(api, st, c"colorimetry") {
+            info.color = parse_gst_colorimetry(&col);
+        }
+        if let Some(md) = struct_str(api, st, c"mastering-display-info") {
+            info.hdr.mastering_display = parse_gst_mastering_display(&md);
+        }
+        if let Some(cll) = struct_str(api, st, c"content-light-level") {
+            info.hdr.content_light_level = parse_gst_content_light_level(&cll);
+        }
+        if let Some(hdr_fmt) = struct_str(api, st, c"hdr-format") {
+            info.hdr.hdr10_plus = parse_gst_hdr10_plus(&hdr_fmt);
+        }
+    });
+    if info.codec.is_none() {
+        info.codec = tags.codec;
+    }
+    info
 }
 
 /// Sends a `GST_EVENT_SELECT_STREAMS` event containing `stream_ids` to a `playbin3` element.

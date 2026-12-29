@@ -31,6 +31,16 @@ pub struct AudioTrackInfo {
     /// Short codec name (for example `"aac"`, `"mp3"`, `"opus"`, `"ac3"`, `"flac"`, or `"pcm"`)
     /// when exposed by the backend.
     pub codec: Option<String>,
+    /// Short lowercase codec profile (for example `"lc"`, `"he-aac"`, or `"he-aac-v2"`) when
+    /// exposed by the container or backend.
+    pub profile: Option<String>,
+    /// Short channel-layout label (for example `"mono"`, `"stereo"`, `"5.1"`, or `"7.1"`) when
+    /// explicitly reported by the container or backend (never guessed from channel count alone).
+    pub channel_layout: Option<String>,
+    /// Sample rate in Hz (for example `44100` or `48000`) when exposed by the container or backend.
+    pub sample_rate: Option<u32>,
+    /// Average or estimated bitrate in bits per second when exposed by the container or backend.
+    pub bitrate: Option<u64>,
     /// Whether the container or backend marks this track as the default selection.
     pub is_default: bool,
 }

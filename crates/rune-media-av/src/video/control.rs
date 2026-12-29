@@ -179,17 +179,27 @@ impl Shared {
                 }
                 res
             };
-            let chapters = if meta.is_ok() {
-                super::chapters::read_source_chapters(&self.source)
+            let (chapters, video_streams) = if meta.is_ok() {
+                let ch = super::chapters::read_source_chapters(&self.source);
+                let vs = if self.kind == Kind::Video {
+                    super::stream_info::read_source_streams(&self.source).video
+                } else {
+                    Vec::new()
+                };
+                (ch, vs)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             {
                 let mut c = lock(&self.ctl);
                 c.open(meta);
                 c.chapters_loaded = true;
+                c.video_streams_loaded = true;
                 if !chapters.is_empty() {
                     c.set_chapters(chapters);
+                }
+                if !video_streams.is_empty() {
+                    c.merge_video_streams(video_streams);
                 }
             }
             drop(native);
@@ -459,6 +469,10 @@ pub(crate) struct Control {
     pub(super) chapters_loaded: bool,
     /// Discovered audio tracks and pending selection intent.
     pub(super) audio_tracks: super::audio_track::AudioTrackState,
+    /// Discovered video stream metadata once opened.
+    pub(super) video_streams: Vec<super::VideoStreamInfo>,
+    /// Whether a container-header video-stream scan has already run or been scheduled.
+    pub(super) video_streams_loaded: bool,
     pub(super) run: Run,
     pub(super) stage: Stage,
     /// Fences poster requests: a request for a new time or a native player taking over moves
@@ -551,6 +565,42 @@ impl Control {
         }
     }
 
+    /// Replaces cached video stream metadata, bumping `generation` on change.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn set_video_streams(&mut self, streams: Vec<super::VideoStreamInfo>) -> bool {
+        if self.kind == Kind::Audio || self.video_streams == streams {
+            return false;
+        }
+        self.video_streams = streams;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Merges missing video stream fields from `streams` into cached metadata, bumping
+    /// `generation` on change.
+    pub(super) fn merge_video_streams(&mut self, streams: Vec<super::VideoStreamInfo>) -> bool {
+        if self.kind == Kind::Audio || streams.is_empty() {
+            return false;
+        }
+        let mut next = self.video_streams.clone();
+        super::stream_info::merge_video_streams(&mut next, &streams);
+        if next == self.video_streams {
+            return false;
+        }
+        self.video_streams = next;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
     /// Replaces cached chapter markers with the normalized list, bumping `generation` on change.
     pub(super) fn set_chapters(&mut self, chapters: Vec<super::Chapter>) -> bool {
         let chapters = super::chapters::normalize(chapters);
@@ -613,6 +663,8 @@ impl Default for Control {
             chapters: Vec::new(),
             chapters_loaded: false,
             audio_tracks: super::audio_track::AudioTrackState::default(),
+            video_streams: Vec::new(),
+            video_streams_loaded: false,
             run: Run::default(),
             stage: Stage::default(),
             posters: Seq::default(),

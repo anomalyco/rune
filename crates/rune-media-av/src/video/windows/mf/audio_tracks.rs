@@ -4,13 +4,18 @@
 
 use super::{Reader, Sound, current_sound, sound};
 use crate::video::audio_track::{AudioTrackInfo, clean_opt};
+use crate::video::stream_info::codec::{
+    aac_profile_level_indication, channel_layout_from_wave_mask,
+};
 use crate::win_com::Guid;
 use crate::win_com::mf::{
-    IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_SUBTYPE, MF_SD_LANGUAGE, MF_SD_STREAM_NAME,
-    MFAudioFormat_AAC, MFAudioFormat_ALAC, MFAudioFormat_DTS, MFAudioFormat_Dolby_AC3,
-    MFAudioFormat_Dolby_DDPlus, MFAudioFormat_FLAC, MFAudioFormat_Float, MFAudioFormat_MP3,
-    MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_Vorbis, MFAudioFormat_WMAudioV8,
-    MFAudioFormat_WMAudioV9, MFMediaType_Audio,
+    IMFSourceReader, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_SUBTYPE, MF_SD_LANGUAGE, MF_SD_STREAM_NAME, MFAudioFormat_AAC,
+    MFAudioFormat_ALAC, MFAudioFormat_DTS, MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus,
+    MFAudioFormat_FLAC, MFAudioFormat_Float, MFAudioFormat_MP3, MFAudioFormat_Opus,
+    MFAudioFormat_PCM, MFAudioFormat_Vorbis, MFAudioFormat_WMAudioV8, MFAudioFormat_WMAudioV9,
+    MFMediaType_Audio,
 };
 
 /// Enumerates all audio streams exposed by `reader` and returns `(tracks, active_id)`.
@@ -20,9 +25,18 @@ pub(in crate::video::windows) fn list_audio_tracks(
     let Some(raw) = reader.reader.as_ref() else {
         return (Vec::new(), None);
     };
+    let tracks = list_audio_tracks_raw(raw);
+    let active = reader.audio.map(u64::from);
+    (tracks, active)
+}
+
+/// Enumerates all audio streams exposed by a raw `IMFSourceReader`, using stream indices as IDs.
+pub(in crate::video::windows) fn list_audio_tracks_raw(
+    raw: &IMFSourceReader,
+) -> Vec<AudioTrackInfo> {
     let mut tracks = Vec::new();
     for index in 0..64u32 {
-        // SAFETY: `raw` is a live `IMFSourceReader` uniquely owned by the decoder thread; an
+        // SAFETY: `raw` is a live `IMFSourceReader` uniquely owned by the calling thread; an
         // index past the last stream returns an error and ends the scan.
         let Ok(media_type) = (unsafe { raw.GetNativeMediaType(index, 0) }) else {
             break;
@@ -35,11 +49,25 @@ pub(in crate::video::windows) fn list_audio_tracks(
         let label = presentation_string(raw, index, &MF_SD_STREAM_NAME);
         let language = presentation_string(raw, index, &MF_SD_LANGUAGE);
         // SAFETY: `media_type` is a live `IMFMediaType`.
-        let channels = unsafe { media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }
-            .ok()
-            .filter(|&c| c > 0);
-        // SAFETY: `media_type` is a live `IMFMediaType`.
-        let codec = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }.ok().and_then(mf_codec_name);
+        let (channels, sample_rate, channel_mask, avg_bytes, avg_bits, subtype, aac_pli) = unsafe {
+            (
+                media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).ok().filter(|&c| c > 0),
+                media_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).ok().filter(|&r| r > 0),
+                media_type.GetUINT32(&MF_MT_AUDIO_CHANNEL_MASK).ok(),
+                media_type.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND).ok().filter(|&b| b > 0),
+                media_type.GetUINT32(&MF_MT_AVG_BITRATE).ok().filter(|&b| b > 0),
+                media_type.GetGUID(&MF_MT_SUBTYPE).ok(),
+                media_type.GetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION).ok(),
+            )
+        };
+        let codec = subtype.and_then(mf_codec_name);
+        let profile = if codec.as_deref() == Some("aac") {
+            aac_pli.and_then(aac_profile_level_indication)
+        } else {
+            None
+        };
+        let channel_layout = channel_mask.and_then(channel_layout_from_wave_mask);
+        let bitrate = avg_bytes.map(|b| u64::from(b) * 8).or_else(|| avg_bits.map(u64::from));
         let is_default = tracks.is_empty();
         tracks.push(AudioTrackInfo {
             id: u64::from(index),
@@ -47,11 +75,14 @@ pub(in crate::video::windows) fn list_audio_tracks(
             language,
             channels,
             codec,
+            profile,
+            channel_layout,
+            sample_rate,
+            bitrate,
             is_default,
         });
     }
-    let active = reader.audio.map(u64::from);
-    (tracks, active)
+    tracks
 }
 
 /// Switches `reader`'s selected audio stream to `index`, negotiating 32-bit float PCM output.
