@@ -100,6 +100,10 @@ pub struct UpdaterConfig {
     pub initial_delay: Duration,
     /// Interval between scheduled background checks.
     pub check_interval: Duration,
+    /// Optional interval between scheduled background refresh checks while an update is already
+    /// `Ready` (or `DownloadRequired`). When `None`, uses the channel default from
+    /// `schedule::ready_refresh_interval` (6 hours on `dev`, 1 hour on other channels).
+    pub ready_refresh_interval: Option<Duration>,
     /// Whether periodic background checks are enabled.
     pub auto_check: bool,
     /// Whether to trigger installation automatically once an update enters `Ready`.
@@ -167,6 +171,7 @@ impl UpdaterConfig {
             prewarm: true,
             initial_delay: DEFAULT_INITIAL_DELAY,
             check_interval: DEFAULT_CHECK_INTERVAL,
+            ready_refresh_interval: None,
             auto_check: true,
             auto_install_on_ready: false,
             install_on_quit: false,
@@ -244,6 +249,16 @@ impl UpdaterConfig {
     /// transports implementing [`crate::transport::Transport::get_with_idle_timeout`].
     pub fn with_download_idle_timeout(mut self, timeout: Duration) -> Self {
         self.download_idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets how often scheduled background checks refresh the feed while an update is already
+    /// `Ready` (or `DownloadRequired`), overriding the per-channel default.
+    ///
+    /// Checks remain scheduled (non-manual) and keep respecting focus-deferral rules; the staged
+    /// update stays ready until a newer release finishes staging.
+    pub fn with_ready_refresh_interval(mut self, interval: Duration) -> Self {
+        self.ready_refresh_interval = Some(interval);
         self
     }
 
@@ -347,6 +362,11 @@ impl UpdaterConfig {
         if self.download_idle_timeout == Some(Duration::ZERO) {
             return Err(UpdateError::format(
                 "UpdaterConfig.download_idle_timeout must be non-zero",
+            ));
+        }
+        if self.ready_refresh_interval == Some(Duration::ZERO) {
+            return Err(UpdateError::format(
+                "UpdaterConfig.ready_refresh_interval must be non-zero",
             ));
         }
         if self.download_recheck_interval == Some(Duration::ZERO) {
