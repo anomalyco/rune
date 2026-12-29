@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, PointerHandler, PointerPress, Spring, Tx, TxHandler};
+use rune::{Color, Direction, Drag, DragHandler, El, Icon, Key, KeyEvent, Phase, PointerHandler, PointerPress, Spring, TextStyle, Tx, TxHandler};
 
 use crate::overlays::combobox::builder_setters;
 use crate::{IconButton, Kit};
@@ -712,6 +712,14 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         [some] pinned_tab_width(points: f32) => core.pinned_tab_width;
         /// Points between tabs (default 6 horizontal, 3 vertical).
         [some_max0] gap(points: f32) => core.gap;
+        /// The font of the tab titles, in place of the kit's compact UI type at medium weight.
+        /// [`TabItem::italic`] still applies on top of it; vertical tab subtitles keep the kit's
+        /// compact UI type.
+        ///
+        /// Used verbatim without re-applying [`Kit::with_text_scale`]; derive it from `k.ty` (for
+        /// example `k.ty.ui_compact` with the size and weight changed, or [`Kit::text`]) so it
+        /// follows the app's text scale.
+        [some] title_font(font: TextStyle) => core.title_font;
         /// Whether a press selects the tab as the button goes down, so a drag selects it too (default
         /// true, as tab-nav.tsx's onMouseDown does in either orientation), or the release does and
         /// a drag leaves the selection (for touch, where a long press opens a menu).

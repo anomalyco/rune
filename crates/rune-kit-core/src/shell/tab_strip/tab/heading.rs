@@ -113,8 +113,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     if let Some(field) = editor {
         return editor_title(field);
     }
-    let TitleLook { vertical, slot_at_rest, has_slot, room, italic } = look;
-    let font = title_font(k);
+    let TitleLook { vertical, slot_at_rest, has_slot, room, font, italic } = look;
     let font = if italic { font.italic() } else { font };
     let hide = if at.content_width {
         title_hides_on_hover(at, has_slot, room, k)
@@ -128,14 +127,14 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     let ink = if at.active { k.c.text_base } else { k.c.text_faint };
     let label = make_label(title, font, ink);
     let fade = k.text_size(FADE);
+    let fade_em = if font.size.is_finite() && font.size > 0.0 { fade / font.size } else { 0.0 };
     let end = if vertical && !at.content_width { 0.0 } else { PLAIN_END };
     if hide {
-        return hover_hide_title(label, end, fade / font.size);
+        return hover_hide_title(label, end, fade_em);
     }
     if at.content_width {
         // Content-width tabs reserve the close/status slot at rest so hovering never covers a
         // short label or shifts neighbours. Fade only when the label overflows its clamped box.
-        let fade_em = fade / font.size;
         if !has_slot || slot_at_rest {
             return fitted_title(label, if has_slot { room } else { PLAIN_END }, fade_em);
         }
@@ -149,7 +148,6 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     }
     // At rest it fades only an overflowing title, 4 points from a horizontal tab's end. A wider
     // tab's hover shows it faded clear of the slot instead, in the same place.
-    let fade_em = fade / font.size;
     if !has_slot {
         return fitted_title(label, end, fade_em);
     }

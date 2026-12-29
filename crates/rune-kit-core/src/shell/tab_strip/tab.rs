@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use rune::memo::{PairHasher, cached};
-use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Transition, col, el, icon, row, text};
+use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, TextStyle, Transition, col, el, icon, row, text};
 
 use super::drag::{
     DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane,
@@ -220,7 +220,7 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
     let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room, k));
     let auto_label_help = auto_help && !slot_auto_title;
     let title_el = (!icon_only).then(|| {
-        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room, italic: item.italic }, k)
+        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room, font: st.title_font, italic: item.italic }, k)
     });
     pill = match (item.subtitle, title_el) {
         (Some(sub), Some(t)) if vertical => attach_two_line(pill, lead_el, t, sub, auto_label_help, k),
@@ -595,6 +595,7 @@ struct TitleLook {
     slot_at_rest: bool,
     has_slot: bool,
     room: f32,
+    font: TextStyle,
     italic: bool,
 }
 
@@ -674,7 +675,7 @@ pub(super) struct StripMemo {
 impl StripMemo {
     pub(super) fn new(st: &Strip, pitches: &[f32], busy_essential: bool, bind: &dyn TabBind, k: &Kit) -> Self {
         let Strip {
-            drag, base, separator, gap, row_height, tab_radius, two_line_height, link_inset, count, spring,
+            drag, base, separator, gap, row_height, tab_radius, title_font, two_line_height, link_inset, count, spring,
             select_on_drag_start, allow_drop_onto, horizontal_lock, shrink_ratio, drag_threshold, matched,
             close_icon, close_tab_stop, hover_none, help_when_truncated, busy, custom_busy, words,
             scroll_key, list_key, layered: _, auto, memo: _,
@@ -686,7 +687,7 @@ impl StripMemo {
         let has_access = bind.has_access();
         let has_handlers = handler_mask != 0 || has_access;
         (reordering, handler_mask, bind.state_type_id(), rune::labels::epoch(), rune::text::font_epoch()).hash(&mut h);
-        (*base, *separator, f32_bits(*gap), f32_bits(*row_height), f32_bits(*tab_radius)).hash(&mut h);
+        (*base, *separator, f32_bits(*gap), f32_bits(*row_height), f32_bits(*tab_radius), *title_font).hash(&mut h);
         (f32_bits(*two_line_height), f32_bits(*link_inset), *count, f32_bits(spring.duration), f32_bits(spring.bounce)).hash(&mut h);
         (*select_on_drag_start, *allow_drop_onto, *horizontal_lock, shrink_ratio.map(f32_bits), drag_threshold.map(f32_bits)).hash(&mut h);
         (matched.as_deref(), close_icon.map(std::ptr::from_ref::<rune::Icon>), *close_tab_stop, *hover_none, *help_when_truncated).hash(&mut h);
@@ -1145,6 +1146,7 @@ mod memo_tests {
             gap: 6.0,
             row_height: 28.0,
             tab_radius: 4.0,
+            title_font: super::title_font(&k),
             two_line_height: 45.0,
             link_inset: 8.0,
             count: 1,
@@ -1238,5 +1240,75 @@ mod memo_tests {
         rt.frame(t);
         assert!(take_tab_builds() <= 1);
         assert!(!label_italic(&rt, "t-auto"));
+    }
+
+    #[test]
+    fn memo_invalidates_when_title_font_changes() {
+        use rune::TextStyle;
+
+        struct App {
+            font: Option<TextStyle>,
+            tick: u64,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            let mut strip = TabStrip::<App>::new("font-memo", TabOrientation::Horizontal)
+                .tabs([
+                    TabItem::new("auto", "Alpha.rs"),
+                    TabItem::new("ver", "Beta.rs").memo_version(Some(1)),
+                ])
+                .viewport_width(Some(600.0))
+                .overflow_chevrons(false);
+            if let Some(font) = s.font {
+                strip = strip.title_font(font);
+            }
+            col().size(600.0, 80.0).child(strip.build(&k))
+        }
+
+        fn label_metrics(rt: &Runtime<App>, tab_key: &str) -> (f32, f32, f32, f32, bool) {
+            let needle = format!("/{tab_key}/");
+            let s = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("label") && e.path.contains(&needle))
+                .and_then(|e| e.text_style)
+                .expect("tab title label text_style");
+            (s.size, s.weight, s.line_height, s.tracking, s.italic)
+        }
+
+        let want = |f: TextStyle| (f.size, f.weight, f.line_px(), f.tracking, f.italic);
+        let k = Kit::neutral(true);
+        let default_font = super::title_font(&k);
+        let custom_font = TextStyle::new(12.0, 400.0).lh(16.0);
+
+        let mut t = 0.0;
+        let mut rt = Runtime::new(App { font: None, tick: 0 }, view, (600.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 2);
+        assert_eq!(label_metrics(&rt, "t-auto"), want(default_font));
+        assert_eq!(label_metrics(&rt, "t-ver"), want(default_font));
+
+        // Unrelated state ticks reuse both memoized tabs.
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 0);
+
+        // Switching to a custom title_font invalidates both auto and versioned tabs.
+        t += DT;
+        rt.update(|s, _| s.font = Some(custom_font));
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 2);
+        assert_eq!(label_metrics(&rt, "t-auto"), want(custom_font));
+        assert_eq!(label_metrics(&rt, "t-ver"), want(custom_font));
+
+        // Steady frame with the custom font hits the memo cache again.
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 0);
     }
 }

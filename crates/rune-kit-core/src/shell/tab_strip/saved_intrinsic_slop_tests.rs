@@ -705,3 +705,93 @@ fn italic_tab_item_styles_and_measures_only_its_title() {
     assert_eq!(title_labels("t-v-plain"), vec![false]);
     assert!(!child_of(&rt, "t-v-plain", "subtitle").text_style.expect("subtitle text_style").italic);
 }
+
+#[test]
+fn title_font_styles_and_measures_titles_and_composes_with_italic() {
+    const TITLE: &str = "TitlebarDocumentTab.rs";
+    const CUSTOM: rune::TextStyle = rune::TextStyle::new(12.0, 400.0).lh(16.0);
+
+    fn view(_: &(), _: &mut rune::Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let default_strip = TabStrip::<()>::new("def", TabOrientation::Horizontal)
+            .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+            .tab_max_width(400.0)
+            .viewport_width(Some(900.0))
+            .overflow_chevrons(false)
+            .on_close(|_, _, _| {})
+            .tabs([TabItem::new("def-plain", TITLE)])
+            .build(&k);
+        let custom_horiz = TabStrip::<()>::new("cust-h", TabOrientation::Horizontal)
+            .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+            .tab_max_width(400.0)
+            .viewport_width(Some(900.0))
+            .overflow_chevrons(false)
+            .title_font(CUSTOM)
+            .on_close(|_, _, _| {})
+            .tabs([
+                TabItem::new("cust-plain", TITLE),
+                TabItem::new("cust-italic", TITLE).italic(true),
+            ])
+            .build(&k);
+        let custom_vert = TabStrip::<()>::new("cust-v", TabOrientation::Vertical)
+            .title_font(CUSTOM)
+            .tabs([
+                TabItem::new("cust-v-plain", TITLE).subtitle("workspace"),
+                TabItem::new("cust-v-italic", TITLE).subtitle("workspace").italic(true),
+            ])
+            .build(&k);
+        col().size(900.0, 400.0).child(default_strip).child(custom_horiz).child(custom_vert)
+    }
+
+    let k = Kit::neutral(true);
+    let mut rt = rune::Runtime::new((), view, (900.0, 400.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let want = |f: rune::TextStyle| (f.size, f.weight, f.line_px(), f.tracking, f.italic);
+    let title_styles = |tab_key: &str| -> Vec<(f32, f32, f32, f32, bool)> {
+        let needle = format!("/{tab_key}/");
+        rt.elements()
+            .into_iter()
+            .filter(|e| matches!(e.key.as_deref(), Some("label" | "label-rest")) && e.path.contains(&needle))
+            .map(|e| {
+                let s = e.text_style.expect("title label text_style");
+                (s.size, s.weight, s.line_height, s.tracking, s.italic)
+            })
+            .collect()
+    };
+
+    // Unset title_font keeps the kit's default title font and measured width.
+    let default_font = tab::title_font(&k);
+    assert_eq!(title_styles("t-def-plain"), vec![want(default_font), want(default_font)]);
+
+    // Custom title_font applies to drawn labels (both rest and hover) and composes with italic.
+    assert_eq!(title_styles("t-cust-plain"), vec![want(CUSTOM), want(CUSTOM)]);
+    assert_eq!(title_styles("t-cust-italic"), vec![want(CUSTOM.italic()), want(CUSTOM.italic())]);
+
+    // Intrinsic measurement uses the custom font (and its italic variant) and differs from default.
+    let want_def = tab::intrinsic_width(TITLE, true, false, default_font, &k);
+    let want_custom = tab::intrinsic_width(TITLE, true, false, CUSTOM, &k);
+    let want_custom_italic = tab::intrinsic_width(TITLE, true, false, CUSTOM.italic(), &k);
+    assert_ne!(want_custom, want_def);
+    let got_def = rect_of(&rt, "t-def-plain")[2];
+    let got_custom = rect_of(&rt, "t-cust-plain")[2];
+    let got_custom_italic = rect_of(&rt, "t-cust-italic")[2];
+    assert!((got_def - want_def).abs() < 0.01, "default tab width got {got_def}, want {want_def}");
+    assert!((got_custom - want_custom).abs() < 0.01, "custom tab width got {got_custom}, want {want_custom}");
+    assert!(
+        (got_custom_italic - want_custom_italic).abs() < 0.01,
+        "custom italic tab width got {got_custom_italic}, want {want_custom_italic}",
+    );
+
+    // Vertical two-line tabs apply title_font only to titles; subtitles stay on k.ty.ui_compact.
+    assert_eq!(title_styles("t-cust-v-plain"), vec![want(CUSTOM)]);
+    assert_eq!(title_styles("t-cust-v-italic"), vec![want(CUSTOM.italic())]);
+    let sub_metrics = |tab_key: &str| {
+        let s = child_of(&rt, tab_key, "subtitle").text_style.expect("subtitle text_style");
+        (s.size, s.weight, s.line_height, s.tracking, s.italic)
+    };
+    assert_eq!(sub_metrics("t-cust-v-plain"), want(k.ty.ui_compact));
+    assert_eq!(sub_metrics("t-cust-v-italic"), want(k.ty.ui_compact));
+}
