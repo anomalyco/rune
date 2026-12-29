@@ -1,0 +1,1 @@
+- **Metal pipeline cache (`rune-gpu`):** Forwarded `PipelineCache` (`desc.cache`) through `MTLBinaryArchive` when creating native Metal compute and render pipelines, so compiled pipelines are saved and returned by `PipelineCache::get_data()` on physical Apple Silicon GPUs.

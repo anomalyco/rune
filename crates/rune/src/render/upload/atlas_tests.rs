@@ -629,7 +629,8 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     text.release_masks_keeping_backing();
     text.begin_frame();
     assert!(text.icon_quad(&ICON, 1900, [0.0, 0.0]).is_some());
-    assert!(text.icon_quad(&ICON, 200, [0.0, 0.0]).is_some());
+    let surviving = text.icon_quad(&ICON, 200, [0.0, 0.0]).expect("page-1 surviving icon");
+    assert_eq!(surviving.atlas_page(), 1);
     assert_eq!(text.atlas.page_count(), 2);
     assert!(text.atlas.page_rows(1) <= ATLAS_START_ROWS);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
@@ -644,6 +645,8 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
         && has_copy_src
         && !cfg!(target_vendor = "apple"))
         || rune_gpu::uses_shared_textures(device);
+    let before_page = (can_shrink && gpu.backend() != rune_gpu::Backend::Noop && has_copy_src)
+        .then(|| read_page(device, queue, &renderer.atlas_pages[0].0));
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
     if !can_shrink {
         assert_eq!(
@@ -657,8 +660,33 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
             ATLAS_START_ROWS,
             "trim_unused must shrink 4x oversized idle glyph atlas page (1024 -> 256)",
         );
-        if gpu.backend() != rune_gpu::Backend::Noop && has_copy_src {
-            assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "after 4x hysteresis shrink");
+        if let Some(before_page) = before_page {
+            // Reusing the 1024-row GPU page after `release_masks_keeping_backing` only uploads the
+            // new sparse icon rect (leaving unallocated shelf columns from the prior 1000px icon
+            // untouched), so check both exact row-copy preservation and the live icon's texels.
+            let stride = ATLAS_SIZE as usize;
+            let live_rows = text.atlas.page_rows(1) as usize;
+            let after_page = read_page(device, queue, &renderer.atlas_pages[0].0);
+            assert!(
+                after_page[..live_rows * stride] == before_page[..live_rows * stride],
+                "after 4x hysteresis shrink: page 1's copied rows differ from pre-shrink GPU page",
+            );
+            let cpu = text.atlas.read_page_alpha(1);
+            let [ux, uy] = surviving.atlas_uv();
+            let (x0, y0) = ((ux as usize).saturating_sub(1), (uy as usize).saturating_sub(1));
+            let x1 = (ux as usize + surviving.rect[2].round() as usize + 1).min(stride);
+            let y1 = (uy as usize + surviving.rect[3].round() as usize + 1).min(live_rows);
+            let mut lit = false;
+            for y in y0..y1 {
+                let row = y * stride;
+                assert_eq!(
+                    &after_page[row + x0..row + x1],
+                    &cpu[row + x0..row + x1],
+                    "after 4x hysteresis shrink: surviving icon row {y} differs from CPU atlas",
+                );
+                lit |= after_page[row + x0..row + x1].iter().any(|&a| a > 0);
+            }
+            assert!(lit, "after 4x hysteresis shrink: surviving icon must have lit texels");
         }
     }
 

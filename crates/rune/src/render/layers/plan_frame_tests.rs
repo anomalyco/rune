@@ -46,6 +46,7 @@ fn a_layerless_frame_plans_nothing() {
 fn one_layer_left_of_a_burst_reads_no_spare() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let burst = burst();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &burst, (256, 256));
@@ -124,6 +125,7 @@ fn a_list_showing_twelve_and_thirteen_cached_rows_by_turns_allocates_nothing() {
 fn a_menu_after_a_burst_opens_and_closes_without_allocating() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.layers.spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let burst = burst();
     let menu = &burst[..3];
@@ -912,15 +914,15 @@ fn sdr_and_hdr_default_layer_budgets_scale_with_bpp_and_preserve_override() {
         (0..count).flat_map(|_| group([0.0, 0.0, 512.0, 512.0], 0.0)).collect()
     };
 
-    let sdr_budget = default_cache_budget_for_bpp(4);
-    let hdr_budget = default_cache_budget_for_bpp(8);
-    let sdr_spare = spare_bytes_for_bpp(4);
-    let hdr_spare = spare_bytes_for_bpp(8);
-    let max_cached_512 = (sdr_budget / (512 * 512 * 4)) as usize;
-    let max_spare_512 = (sdr_spare / (512 * 512 * 4)) as usize;
-
     // 1. SDR Bgra8Unorm (4 B/px): scales cache and spare caps proportionally to 4 B/px.
     let mut renderer = Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
+    let sdr_budget = default_cache_budget_for_bpp(4);
+    let hdr_budget = default_cache_budget_for_bpp(8);
+    let sdr_spare = renderer.layers.spare_policy.max_bytes_for_bpp(4);
+    let hdr_spare = renderer.layers.spare_policy.max_bytes_for_bpp(8);
+    assert_eq!(hdr_spare, sdr_spare * 2);
+    let max_cached_512 = (sdr_budget / (512 * 512 * 4)) as usize;
+    let max_spare_512 = (sdr_spare / (512 * 512 * 4)) as usize;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(max_cached_512 as u64 + 2), (512, 512));
     assert_eq!(renderer.cache_budget(), sdr_budget);
     assert_eq!(renderer.layer_stats().targets, max_cached_512);
