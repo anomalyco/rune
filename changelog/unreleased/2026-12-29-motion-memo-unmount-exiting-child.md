@@ -1,0 +1,1 @@
+- Motion: unmount still-exiting descendants from `Scene` when an enclosing `memo` unmounts immediately and is parked for reuse, so leaving children no longer freeze on screen or return when the memo is unparked (#13324).
