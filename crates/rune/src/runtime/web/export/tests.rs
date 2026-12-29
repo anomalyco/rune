@@ -222,6 +222,60 @@ fn html_export_blocks_unsafe_hrefs_and_sanitizes_named_fonts() {
 }
 
 #[test]
+fn html_export_splits_and_quotes_named_font_family_lists() {
+    fn styled(key: &'static str, name: &'static str) -> El {
+        let mut font = crate::tok::type_::BODY;
+        font.family = crate::tok::Family::Named(name);
+        crate::text(key).key(key).font(font)
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main")
+            .child(styled("f-list", "Georgia, Gelasio, serif"))
+            .child(styled("f-quoted", "\"Iosevka\", 'JetBrains Mono'"))
+            .child(styled(
+                "f-generics",
+                "\"Font, With Comma\", \"ui-monospace\", ui-monospace, system-ui, ui-sans-serif, monospace, SANS-SERIF",
+            ))
+            .child(styled("f-empty", " , \"\" , '   ' , "))
+            .child(styled("f-inject", "Bad\\, \"Evil\\\";}\nbody{color:red}</style>, serif"))
+            .child(styled("f-unicode", "Noto Sans 日本語, sans-serif"))
+            .child(styled("f-single", "Inter"))
+            .child(styled("f-single-generic", "serif"))
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let (_, css) = page(&[(400.0, nodes.clone())]);
+
+    let family_of = |key: &str| -> String {
+        let node = nodes.iter().find(|n| n.path.ends_with(key)).expect(key);
+        node.decls
+            .iter()
+            .find(|(k, _)| *k == "font-family")
+            .map(|(_, v)| v.to_string())
+            .expect("font-family decl")
+    };
+
+    assert_eq!(family_of("f-list"), "\"Georgia\",\"Gelasio\",serif,var(--rune-sans)");
+    assert_eq!(family_of("f-quoted"), "\"Iosevka\",\"JetBrains Mono\",var(--rune-sans)");
+    assert_eq!(
+        family_of("f-generics"),
+        "\"Font, With Comma\",\"ui-monospace\",ui-monospace,system-ui,ui-sans-serif,monospace,sans-serif,var(--rune-sans)",
+    );
+    assert_eq!(family_of("f-empty"), "var(--rune-sans)");
+    assert_eq!(family_of("f-inject"), "\"Bad\",\"Evilbodycolor:red/style\",serif,var(--rune-sans)");
+    assert_eq!(family_of("f-unicode"), "\"Noto Sans 日本語\",sans-serif,var(--rune-sans)");
+    assert_eq!(family_of("f-single"), "\"Inter\"");
+    assert_eq!(family_of("f-single-generic"), "\"serif\"");
+
+    assert!(css.contains("font-family:\"Georgia\",\"Gelasio\",serif,var(--rune-sans)"), "{css}");
+    assert!(!css.contains("</style>"), "CSS must not contain closing style tag: {css}");
+    assert!(!css.contains('\n'), "CSS must not contain raw newlines: {css}");
+    assert!(!css.contains("body{color:red}"), "CSS must not allow rule breakout: {css}");
+}
+
+#[test]
 fn html_export_omits_secure_fields_labels_and_containers() {
     struct S {
         pw: crate::TextEdit,

@@ -14,6 +14,7 @@ use super::page::BoundedWriter;
 use crate::color::Color;
 use crate::el::{GradientGeometry, RadialGradient, TextSpec, Visual};
 
+mod font;
 #[doc(hidden)] pub mod svg;
 #[doc(hidden)] pub use svg::svg;
 
@@ -508,40 +509,11 @@ fn mask([l, t, r, b]: [f32; 4], axes: crate::el::ClipAxes, d: &mut Decls) {
     if count == 2 { push_b(d, "-webkit-mask-composite", "source-in"); push_b(d, "mask-composite", "intersect"); }
 }
 
-fn sanitize_span_family(list: &str) -> String {
-    let base = crate::runtime::web_a11y::sanitize_font_family(list);
-    let mut out = String::with_capacity(base.len());
-    for ch in base.chars() {
-        if !matches!(ch, '(' | ')' | ':' | '/') {
-            out.push(ch);
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.len() == out.len() { out } else { trimmed.to_owned() }
-}
-
-fn family(f: crate::tok::Family) -> Cow<'static, str> {
-    match f {
-        crate::tok::Family::Sans => Cow::Borrowed("var(--rune-sans)"),
-        crate::tok::Family::Mono | crate::tok::Family::SystemMono => Cow::Borrowed("var(--rune-mono)"),
-        crate::tok::Family::Named(name) => {
-            let clean = crate::runtime::web_a11y::sanitize_font_family(name);
-            if clean.is_empty() {
-                Cow::Borrowed("var(--rune-sans)")
-            } else {
-                let mut s = String::with_capacity(clean.len() + 2);
-                s.push('"'); s.push_str(&clean); s.push('"');
-                Cow::Owned(s)
-            }
-        }
-    }
-}
-
 /// The text's font, colour, alignment and wrapping.
 #[doc(hidden)] pub fn text(spec: &TextSpec, d: &mut Decls) {
     let s = spec.style;
     if !d.iter().any(|(p, _)| *p == "display") { push_b(d, "display", "block"); }
-    d.push(("font-family", family(s.family)));
+    d.push(("font-family", font::family(s.family)));
     d.push(("font-size", px(s.size)));
     d.push(("font-weight", num(s.weight)));
     let lh = if matches!(spec.cold.line_height_mode, crate::text::LineHeightMode::FontMetrics) {
@@ -727,7 +699,7 @@ fn family(f: crate::tok::Family) -> Cow<'static, str> {
             Some(crate::text::SpanFamily::Mono) => style.push_str("font-family:var(--rune-mono);"),
             Some(crate::text::SpanFamily::SystemMono) => style.push_str("font-family:ui-monospace,monospace;"),
             Some(crate::text::SpanFamily::Named(list)) => {
-                let clean = sanitize_span_family(list);
+                let clean = font::sanitize_span_family(list);
                 if !clean.is_empty() {
                     style.push_str("font-family:");
                     style.push_str(&clean);
