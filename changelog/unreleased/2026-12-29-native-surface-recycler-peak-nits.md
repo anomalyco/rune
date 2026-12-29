@@ -1,0 +1,1 @@
+- **NativeSurface recycled HDR byte-frame pushes (`rune-media-surface`, `rune`):** Added `NativeSurface::push_bytes_with_recycler_and_peak_nits` so CPU HDR frame producers can reuse `ByteFrame` plane buffers via `PlaneRecycler` while attaching an explicit, sanitized HDR content peak luminance in `cd/m²` (#13438).
