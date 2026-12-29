@@ -129,11 +129,14 @@ pub(in crate::video) fn created(shared: &Arc<Shared>) {
         lock(&shared.ctl).fail(super::target::HLS_UNSUPPORTED_ERROR.to_owned());
         return;
     }
-    if let MediaSource::Stream(stream) = &shared.source
-        && stream.is_live()
-        && let Some(err) = super::target::unsupported_live_container(stream.ext())
-    {
-        lock(&shared.ctl).fail(err);
+    if let MediaSource::Stream(stream) = &shared.source {
+        if stream.is_live_segments() {
+            lock(&shared.ctl).fail(super::target::LIVE_SEGMENTS_UNSUPPORTED_ERROR.to_owned());
+        } else if stream.is_live()
+            && let Some(err) = super::target::unsupported_live_container(stream.ext())
+        {
+            lock(&shared.ctl).fail(err);
+        }
     }
 }
 

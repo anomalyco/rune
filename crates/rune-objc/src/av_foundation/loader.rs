@@ -7,7 +7,7 @@ use core::ffi::c_void;
 
 use crate::cf::NSString;
 #[cfg(feature = "foundation")]
-use crate::foundation::{NSArray, NSData, NSError};
+use crate::foundation::{NSArray, NSData, NSError, NSURLRequest, NSURLResponse};
 use crate::macros::{opt_ns_str, opt_ptr, responds_to};
 use crate::retained::Retained;
 use crate::runtime::{AnyObject, BOOL, NSInteger, from_objc_bool, objc_bool};
@@ -60,6 +60,17 @@ impl AVAssetResourceLoader {
 }
 
 impl AVAssetResourceLoadingRequest {
+    /// Returns the `NSURLRequest` describing the requested resource
+    /// (`-[AVAssetResourceLoadingRequest request]`; requires `foundation`).
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub fn request(&self) -> Option<Retained<NSURLRequest>> {
+        // SAFETY: `self` is a valid `AVAssetResourceLoadingRequest`.
+        let raw: *mut NSURLRequest = unsafe { msg_send![self.as_objc_ptr(), request] };
+        // SAFETY: Retains `raw` if non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
     /// Returns `true` if loading has finished (`-[AVAssetResourceLoadingRequest isFinished]`).
     #[inline]
     pub fn is_finished(&self) -> bool {
@@ -98,6 +109,28 @@ impl AVAssetResourceLoadingRequest {
             unsafe { msg_send![self.as_objc_ptr(), dataRequest] };
         // SAFETY: Retains `raw` if non-null.
         unsafe { Retained::retain_raw(raw) }
+    }
+
+    /// Sets (or clears when `None`) the URL response associated with this loading
+    /// request (`-[AVAssetResourceLoadingRequest setResponse:]`; requires `foundation`).
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub fn set_response(&self, response: Option<&NSURLResponse>) {
+        // SAFETY: `self` is valid; `response` is null or a valid `NSURLResponse`.
+        unsafe {
+            let (): () = msg_send![self.as_objc_ptr(), setResponse: opt_ptr(response)];
+        }
+    }
+
+    /// Sets (or clears when `None`) the redirect request for this loading request
+    /// (`-[AVAssetResourceLoadingRequest setRedirect:]`; requires `foundation`).
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub fn set_redirect(&self, redirect: Option<&NSURLRequest>) {
+        // SAFETY: `self` is valid; `redirect` is null or a valid `NSURLRequest`.
+        unsafe {
+            let (): () = msg_send![self.as_objc_ptr(), setRedirect: opt_ptr(redirect)];
+        }
     }
 
     /// Completes the loading request successfully

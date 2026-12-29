@@ -12,6 +12,8 @@ pub(super) const HLS_UNSUPPORTED_ERROR: &str =
 
 /// Returns an explicit error when `ext` (lowercase, no leading dot) cannot be played from a
 /// non-seekable, unknown-length live `IMFByteStream` on Windows Media Foundation.
+pub(super) const LIVE_SEGMENTS_UNSUPPORTED_ERROR: &str = "segment-based live streams (MediaStream::live_segments) are currently supported on macOS and iOS; use MediaStream::live on Windows";
+
 pub(super) fn unsupported_live_container(ext: &str) -> Option<String> {
     let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     if lower.is_empty() {
@@ -69,6 +71,9 @@ impl Target {
                 let ext = stream.ext();
                 if ext.is_empty() {
                     return Err("in-memory media has no container extension".into());
+                }
+                if stream.is_live_segments() {
+                    return Err(LIVE_SEGMENTS_UNSUPPORTED_ERROR.to_owned());
                 }
                 if stream.is_live()
                     && let Some(err) = unsupported_live_container(ext)

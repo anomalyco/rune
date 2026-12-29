@@ -202,6 +202,9 @@ pub(crate) fn validate_source_syntax(
         MediaSource::File(path) => validate_file_path_syntax(path).map(|_| ()),
         MediaSource::Url(url) => validate_url(url).map(|_| ()),
         MediaSource::Stream(stream) => {
+            if stream.is_live_segments() {
+                return Err("segment-based live streams (MediaStream::live_segments) aren't supported on Android yet; use Player::url with HLS or a finite MediaStream".into());
+            }
             if stream.is_live() {
                 return Err("live byte streams aren't supported on Android yet; use Player::url with HLS or a finite MediaStream".into());
             }
@@ -250,6 +253,9 @@ pub(crate) fn resolve_source_for_open(
         }
         MediaSource::Url(url) => validate_url(url).map(AndroidSourceSpec::Uri),
         MediaSource::Stream(stream) => {
+            if stream.is_live_segments() {
+                return Err("segment-based live streams (MediaStream::live_segments) aren't supported on Android yet; use Player::url with HLS or a finite MediaStream".into());
+            }
             if stream.is_live() {
                 return Err("live byte streams aren't supported on Android yet; use Player::url with HLS or a finite MediaStream".into());
             }

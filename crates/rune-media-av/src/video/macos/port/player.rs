@@ -171,6 +171,9 @@ pub(in super::super) fn release_objects(mut objects: Objects) {
         if let Some(output) = &objects.output {
             objects.item.remove_output(output);
         }
+        for stream in &objects._stream {
+            stream.cancel();
+        }
         let item_asset = objects.item.asset();
         // SAFETY: called on the main thread; any `AVPlayerLooper` was disabled and dropped above.
         unsafe { objects.queue.remove_all_items() };

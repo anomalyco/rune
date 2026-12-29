@@ -242,6 +242,9 @@ impl Drop for Player {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         let Some(objects) = self.objects.take() else { return };
+        for stream in &objects._stream {
+            stream.cancel();
+        }
         if MainThreadMarker::new().is_some() {
             port::release_objects(objects);
             return;
@@ -273,7 +276,7 @@ pub(super) fn created(shared: &Arc<Shared>) {
         }
         return;
     }
-    if shared.source.is_live() {
+    if shared.source.is_live() && !shared.source.is_live_segments() {
         lock(&shared.ctl).fail(stream::LIVE_UNSUPPORTED_ERROR.to_owned());
         return;
     }

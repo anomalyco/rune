@@ -192,6 +192,9 @@ pub(in crate::video::web) fn validate_source(
             Ok(trimmed.to_owned())
         }
         MediaSource::Stream(stream) => {
+            if stream.is_live_segments() {
+                return Err("segment-based live streams aren't supported via MediaStream::live_segments on web; use Player::web_custom (MediaSource/MSE) or Player::web_media_stream".into());
+            }
             if stream.is_live() {
                 return Err("live byte streams aren't supported via MediaStream::live on web; use Player::web_custom (MediaSource/MSE) or Player::web_media_stream".into());
             }
