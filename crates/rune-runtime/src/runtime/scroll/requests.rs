@@ -70,6 +70,7 @@ use crate::machine::{Attempt, Effects};
     web_wheel_claim: Option<(Attempt, WebWheelClaim)>,
     /// Opt-in gesture-phase inference for unphased precise browser wheel events.
     pub(crate) web_wheel_phase: super::trackpad::web_phase::WebWheelPhase,
+    pub(crate) touch_lift: super::touch::lift::LiftPhase,
     /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
     #[doc(hidden)] pub snap_scratch: super::drawn::SnapScratch,
     /// `(viewport_id, stop_offset)` pairs for `El::stick_bottom_stop_at` pre-paint re-anchoring.
@@ -106,6 +107,7 @@ impl ScrollTables {
             wheel_forward: None,
             web_wheel_claim: None,
             web_wheel_phase: Default::default(),
+            touch_lift: Default::default(),
             snap_scratch: Default::default(),
             stop_reanchor: Vec::new(),
             scroll_motion_frame: 0,
