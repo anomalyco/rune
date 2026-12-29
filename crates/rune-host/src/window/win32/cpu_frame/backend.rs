@@ -529,11 +529,16 @@ impl CpuFrameBackend for Win32CpuFrame {
             // it shows cloaked, takes the frame, then comes on screen, activating as the
             // cloak lifts.
             if !l.native.cloak.held() {
-                l.native
-                    .cloak
-                    .hold(&l.window, crate::time::now() + win::READY_FALLBACK, focus);
+                let until = crate::time::now() + win::READY_FALLBACK;
+                if crate::platform::win32::handover::is_incoming_window(&l.window) {
+                    l.native.cloak.hold_without_transitions(&l.window, until, false);
+                } else {
+                    l.native.cloak.hold(&l.window, until, focus);
+                }
                 crate::marks::mark("window.cloaked");
-                l.window.set_visible(true);
+                if !crate::platform::win32::handover::show_incoming_underneath(&l.window) {
+                    l.window.set_visible(true);
+                }
                 crate::platform::win32::apply_window_skip_taskbar(&l.window, &host.windows_window);
                 crate::marks::mark("window.visible");
             }

@@ -234,6 +234,8 @@ fn run_configured(
         crate::platform::macos::handover::register();
         crate::platform::macos::handover::note_launch_regular(!config.accessory);
     }
+    #[cfg(target_os = "windows")]
+    crate::platform::win32::handover::register();
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
     #[cfg(target_os = "macos")]

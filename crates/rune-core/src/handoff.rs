@@ -161,7 +161,7 @@ unsafe fn scrub_startup_env(legacy_env_prefix: Option<&str>) {
     // SAFETY: caller of `enter_main` guaranteed single-threaded startup before any threads exist.
     unsafe {
         remove_env_var(READY_DIR_ENV);
-        for suffix in ["PREV_PID", "WARMED", "WAIT_FD", "STDERR_PIPE", "READY_FD", "HANDOVER_FD"] {
+        for suffix in ["PREV_PID", "WARMED", "WAIT_FD", "STDERR_PIPE", "READY_FD", "HANDOVER_FD", "HANDOVER_PIPE"] {
             let primary_key = env_key(CANONICAL_ENV_PREFIX, suffix);
             remove_env_var(&primary_key);
             if let Some(legacy_key) = legacy_env_prefix
@@ -183,6 +183,8 @@ fn finish_enter(env: StartupEnv) {
     if env.warmed {
         UPDATE_WARMED.store(true, Ordering::Release);
     }
+    #[cfg(windows)]
+    crate::handover::read_captured_fd();
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -240,6 +242,8 @@ fn finish_enter(env: StartupEnv) {
 /// Fast-paths on a single relaxed atomic load once signalled (or when no readiness pipe was
 /// provided); safe and idempotent to call from any thread or multiple lifecycle sites.
 pub fn signal_ready() {
+    #[cfg(windows)]
+    crate::handover::signal_frame_ready();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if READY_FD.load(Ordering::Relaxed) < 3 {

@@ -113,6 +113,28 @@ use super::LoginItemStatus;
     hresult == HRESULT_ACCESS_DENIED
 }
 
+/// Resolves the stable root launcher `<root>\<exe>` when `exe` lives inside an opt-in versioned
+/// Windows install (`<root>\versions\<ver>\<exe>` with both `<root>\current` and `<root>\<exe>`
+/// present as regular files). Returns `exe` unchanged for flat installs.
+#[doc(hidden)] pub fn stable_launcher_exe(exe: &std::path::Path) -> std::path::PathBuf {
+    if let Some(exe_name) = exe.file_name()
+        && let Some(ver_dir) = exe.parent()
+        && let Some(versions_dir) = ver_dir.parent()
+        && versions_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("versions"))
+        && let Some(root) = versions_dir.parent()
+    {
+        let launcher = root.join(exe_name);
+        let current = root.join("current");
+        if launcher.is_file() && current.is_file() {
+            return launcher;
+        }
+    }
+    exe.to_path_buf()
+}
+
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub mod live {
     use super::{
@@ -160,8 +182,10 @@ use super::LoginItemStatus;
         options: &LoginItemOptions,
     ) -> Result<LoginItemStatus, LoginItemError> {
         let id = resolve_app_id(options)?;
-        let exe = std::env::current_exe()
-            .map_err(|e| LoginItemError::Failed(format!("current exe: {e}")))?;
+        let exe = super::stable_launcher_exe(
+            &std::env::current_exe()
+                .map_err(|e| LoginItemError::Failed(format!("current exe: {e}")))?,
+        );
         let exe_str = exe.to_string_lossy();
         if exe_str.is_empty()
             || exe_str.chars().any(|c| matches!(c, '"' | '\0' | '\r' | '\n'))
@@ -198,5 +222,37 @@ use super::LoginItemStatus;
         Err(LoginItemError::Unsupported(
             "opening login item settings is not supported on Windows".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stable_launcher_exe;
+
+    #[test]
+    fn stable_launcher_exe_prefers_root_launcher_only_for_versioned_layout() {
+        let base = std::env::temp_dir().join(format!(
+            "rune-login-item-versioned-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&base).ok();
+        let ver_dir = base.join("versions").join("1.4.0");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let ver_exe = ver_dir.join("App.exe");
+        std::fs::write(&ver_exe, b"v1").unwrap();
+
+        // Missing `current` and root launcher -> unchanged.
+        assert_eq!(stable_launcher_exe(&ver_exe), ver_exe);
+
+        let launcher = base.join("App.exe");
+        std::fs::write(&launcher, b"stub").unwrap();
+        // Missing `current` -> unchanged.
+        assert_eq!(stable_launcher_exe(&ver_exe), ver_exe);
+
+        std::fs::write(base.join("current"), b"1.4.0\n").unwrap();
+        assert_eq!(stable_launcher_exe(&ver_exe), launcher);
+        // Flat exe -> unchanged.
+        assert_eq!(stable_launcher_exe(&launcher), launcher);
+        std::fs::remove_dir_all(&base).ok();
     }
 }

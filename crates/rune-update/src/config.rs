@@ -41,9 +41,10 @@ pub enum RestartStyle {
     /// the replacement draws its first frame underneath at the same placement, then hand over
     /// activation and quit.
     ///
-    /// Supported on macOS when a single visible, non-fullscreen, non-minimized window is open.
-    /// Falls back automatically to [`Self::Standard`] on other platforms or when zero, multiple,
-    /// fullscreen, or minimized windows are open.
+    /// Supported on macOS and on Windows (when installed in the opt-in per-version layout,
+    /// `rune_update::windows::versioned`) when a single visible, non-fullscreen, non-minimized
+    /// window is open. Falls back automatically to [`Self::Standard`] on other platforms, on flat
+    /// Windows installs, or when zero, multiple, fullscreen, or minimized windows are open.
     Handover,
 }
 

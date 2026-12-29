@@ -93,7 +93,11 @@ pub(super) fn build_inner(
         }
     }
 
-    let root = exe.parent()?.to_path_buf();
+    let versioned = super::versioned::VersionedLayout::detect(exe);
+    let root = match versioned.as_ref() {
+        Some(layout) => layout.root().to_path_buf(),
+        None => exe.parent()?.to_path_buf(),
+    };
     let exe_name = exe.file_name()?.to_string_lossy().into_owned();
     let updates_dir = default_updates_dir(&root, config.updates_dir.as_deref());
     if rune_core::handoff::is_inside_install_dir(&updates_dir, &root) {
@@ -108,7 +112,7 @@ pub(super) fn build_inner(
         store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
     let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
 
-    if !root.join(&exe_name).is_file() {
+    if versioned.is_none() && !root.join(&exe_name).is_file() {
         plain::repair_interrupted_with(
             &root,
             &exe_name,
@@ -117,8 +121,11 @@ pub(super) fn build_inner(
             digest,
         );
     }
+    let active_dir = versioned
+        .as_ref()
+        .map(|l| l.current_dir().unwrap_or_else(|| l.running_version_dir().to_path_buf()));
     let _ = receipt::at_with_digest(
-        &root,
+        active_dir.as_deref().unwrap_or(&root),
         &exe_name,
         config.companion_dll.as_deref(),
         store.as_ref(),
@@ -135,6 +142,9 @@ pub(super) fn build_inner(
         None,
         digest,
     );
+    if let Some(ref layout) = versioned {
+        super::versioned::sweep_old_versions(layout, None);
+    }
 
     let owned = resolve_owned(&root, &config, &opts);
     let preferred_targets = if opts.preferred_targets.is_empty() {
@@ -158,6 +168,7 @@ pub(super) fn build_inner(
         store,
         hooks,
         root,
+        versioned,
         exe_name,
         updates_dir,
         owned,

@@ -162,10 +162,12 @@ impl Host {
         // While still hidden and after CustomFrame/menu bar adjusted the non-client height, so both GPU
         // and CPU-first windows appear centred on their first frame with no jump.
         #[cfg(target_os = "windows")]
-        if center_on_create {
-            let (min, _) = self.options.size_limits(self.geometry.min_size);
-            crate::platform::win32::apply_window_frame(&window, None, None, min, true, self.resize_anchor, self.aspect_ratio);
-        }
+        let (handover_placed, focus) = if crate::platform::win32::handover::apply_incoming_placement(&window) {
+            (true, false)
+        } else {
+            if center_on_create { let (min, _) = self.options.size_limits(self.geometry.min_size); crate::platform::win32::apply_window_frame(&window, None, None, min, true, self.resize_anchor, self.aspect_ratio); }
+            (false, focus)
+        };
         crate::marks::mark("window.frame_installed");
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         if !cfg!(feature = "cpu-boot") && !self.is_terminal_gpu_policy() {
@@ -185,14 +187,10 @@ impl Host {
         if visible && !cpu_first && cfg!(feature = "dx12-backend") {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
             let until = crate::time::now() + win::READY_FALLBACK;
-            if open_as.full_screens() { cloak.hold_fullscreen(&window, until, focus); } else if self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
-            window.set_visible(true);
-            chrome::open_as_on(&window, open_as, self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None)));
-            if open_as != crate::windows::OpenAs::Normal {
-                crate::platform::win32::apply_window_styles(&window, &self.windows_window);
-            } else {
-                crate::platform::win32::apply_window_skip_taskbar(&window, &self.windows_window);
-            }
+            if open_as.full_screens() && !handover_placed { cloak.hold_fullscreen(&window, until, focus); } else if self.recreating_for_transparency || handover_placed { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
+            if !crate::platform::win32::handover::show_incoming_underneath(&window) { window.set_visible(true); }
+            if !handover_placed { chrome::open_as_on(&window, open_as, self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None))); }
+            if open_as != crate::windows::OpenAs::Normal && !handover_placed { crate::platform::win32::apply_window_styles(&window, &self.windows_window); } else { crate::platform::win32::apply_window_skip_taskbar(&window, &self.windows_window); }
         }
         crate::marks::mark("window.framed");
         // On Windows, with no screen reader running, UI Automation's adapter (~7,500 us) waits for
