@@ -1,0 +1,1 @@
+- Focus: keep keyboard focus on a focused field or control with `El::focus_return` (such as `SidebarRow::renaming` inside `Sidebar::virtual_rows`) when its virtual row scrolls out of the mounted window and remains live offscreen, while still returning focus when the element, an enclosing container, or a still-mounted pane's `focus_return` sentinel is removed (#13349).
