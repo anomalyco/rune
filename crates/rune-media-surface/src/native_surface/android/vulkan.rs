@@ -5,10 +5,10 @@
 
 use super::abi::{
     AHB_FORCE_COPY_ENV, ALPHA_FILL_WGSL, AhbBarrierSpec, ExternalQueueFamily, ImportCapabilities,
-    ImportMode, ReadTarget, TransferPhase, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+    ImportMode, ImportOptions, ReadTarget, TransferPhase, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
     VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, ValidatedAhbDesc,
-    VulkanAhbFormatInfo, direct_wgpu_format_for_vk_raw, is_powervr_adapter, plan_import_mode,
+    VulkanAhbFormatInfo, direct_wgpu_format_for_vk_raw, is_powervr_adapter, plan_import_mode_with,
     resolve_prefer_copy, select_memory_type, select_ycbcr_linear_filter, unorm_twin_vk_format_raw,
 };
 use super::ycbcr_blit::BlitKey;
@@ -126,11 +126,13 @@ pub(super) enum ImportedAhbImage {
         opaque_alpha: bool,
     },
     /// External format (`vkFormat == VK_FORMAT_UNDEFINED`, `externalFormat != 0`), YCbCr format,
-    /// or non-wgpu RGB format routed through `YcbcrBlitCache`.
-    YcbcrBlit {
+    /// or non-wgpu RGB format. When `direct` is `true`, `Importer` attempts zero-copy immutable
+    /// `VkSamplerYcbcrConversion` direct sampling and fails closed to `YcbcrBlitCache` on error.
+    Ycbcr {
         image: vk::Image,
         memory: vk::DeviceMemory,
         key: BlitKey,
+        direct: bool,
     },
 }
 
@@ -144,6 +146,7 @@ pub(super) fn import_ahb_image(
     validated: ValidatedAhbDesc,
     explicit_color: Option<ColorInfo>,
     explicit_full_range: Option<bool>,
+    opts: ImportOptions,
 ) -> Result<ImportedAhbImage, String> {
     let (Some(instance), Some(physical), Some(raw_device)) = (
         device.try_raw_vk_instance(),
@@ -201,7 +204,7 @@ pub(super) fn import_ahb_image(
             .format_features
             .contains(vk::FormatFeatureFlags::TRANSFER_SRC),
     };
-    let mode = plan_import_mode(validated, vk_info, caps)?;
+    let mode = plan_import_mode_with(validated, vk_info, caps, opts)?;
     let [width, height] = validated.size;
 
     match mode {
@@ -289,7 +292,12 @@ pub(super) fn import_ahb_image(
                 opaque_alpha,
             })
         }
-        ImportMode::YcbcrBlit { needs_ycbcr, opaque_alpha } => {
+        ImportMode::DirectYcbcrSample { opaque_alpha } | ImportMode::YcbcrBlit { opaque_alpha, .. } => {
+            let (needs_ycbcr, direct) = if let ImportMode::YcbcrBlit { needs_ycbcr, .. } = mode {
+                (needs_ycbcr, false)
+            } else {
+                (true, true)
+            };
             let external_format = if vk_info.is_external { fmt_props.external_format } else { 0 };
             let (image, memory) = create_and_bind_ahb_image(
                 raw_device,
@@ -343,7 +351,7 @@ pub(super) fn import_ahb_image(
                 y_chroma_offset: fmt_props.suggested_y_chroma_offset,
                 linear_filter,
             };
-            Ok(ImportedAhbImage::YcbcrBlit { image, memory, key })
+            Ok(ImportedAhbImage::Ycbcr { image, memory, key, direct })
         }
     }
 }

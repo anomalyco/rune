@@ -181,6 +181,9 @@ impl VulkanBindGroupInner {
         for b in &self.bound_buffers { b.inner.mark_used(serial); }
         for (v, _) in &self.bound_view_layouts { v.inner.mark_used(serial); }
         for s in &self.bound_samplers { s.inner.mark_used(serial); }
+        if let Some(imm) = &self.layout.immutable_samplers {
+            for (_, s) in imm.iter() { s.inner.mark_used(serial); }
+        }
     }
 }
 
@@ -386,6 +389,27 @@ impl VulkanBindGroup {
                     if !view.usage().contains(req_usage) || view.raw() == vk::ImageView::null() {
                         return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
                     }
+                    let view_ycbcr = view
+                        .inner
+                        .texture
+                        .as_ref()
+                        .and_then(|t| t.ycbcr.as_ref())
+                        .map(|y| y.raw);
+                    let write_ty = if let Some(imm) = layout.immutable_sampler(entry.binding) {
+                        let imm_ycbcr = imm.inner.ycbcr.as_ref().map(|y| y.raw);
+                        if view_ycbcr != imm_ycbcr {
+                            return Err(VulkanError::InvalidArgument(
+                                "texture view YCbCr conversion does not match immutable sampler",
+                            ));
+                        }
+                        vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                    } else if view_ycbcr.is_some() {
+                        return Err(VulkanError::InvalidArgument(
+                            "YCbCr texture view requires an immutable sampler binding",
+                        ));
+                    } else {
+                        desc_type
+                    };
                     img_infos.push(vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),
                         image_view: view.raw(),
@@ -393,7 +417,7 @@ impl VulkanBindGroup {
                     });
                     write_specs.push(WriteSpec {
                         binding: entry.binding,
-                        ty: desc_type,
+                        ty: write_ty,
                         start,
                         count: 1,
                         is_buf: false,
@@ -420,6 +444,9 @@ impl VulkanBindGroup {
                         check_same_device(shared, &view.inner.shared)?;
                         if !view.usage().contains(req_usage) || view.raw() == vk::ImageView::null() {
                             return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
+                        }
+                        if view.inner.texture.as_ref().is_some_and(|t| t.ycbcr.is_some()) {
+                            return Err(VulkanError::InvalidArgument("YCbCr texture view cannot be bound in a binding array"));
                         }
                         img_infos.push(vk::DescriptorImageInfo {
                             sampler: vk::Sampler::null(),
@@ -488,7 +515,11 @@ impl VulkanBindGroup {
             }
         }
 
-        let (pool_id, raw) = shared.descriptor_arena.allocate(&shared.raw, layout.raw)?;
+        let (pool_id, raw) = shared.descriptor_arena.allocate(
+            &shared.raw,
+            layout.raw,
+            layout.has_immutable_samplers(),
+        )?;
         let guard = AllocSetGuard { shared, pool_id, set: raw, armed: true };
 
         // Freeze `buf_infos` and `img_infos` before forming raw pointers in `writes`; neither

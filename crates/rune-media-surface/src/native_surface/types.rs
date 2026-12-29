@@ -14,6 +14,22 @@ use super::windows;
 pub use rune_image::{ColorInfo, Matrix, Transfer};
 use std::sync::Arc;
 
+/// GPU import path used for a [`NativeSurface`](super::NativeSurface)'s most recently imported
+/// frame.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SurfaceImportPath {
+    /// Sampled directly in place from the producer's GPU buffer with no intermediate copy or blit.
+    Direct,
+    /// Copied on the GPU into a Rune-owned pooled texture.
+    Copy,
+    /// Converted or blitted on the GPU into a Rune-owned pooled RGB texture (for example an
+    /// Android `VkSamplerYcbcrConversion` fullscreen blit fallback).
+    Blit,
+    /// Uploaded from CPU memory ([`ByteFrame`] / [`MappedByteFrame`](super::MappedByteFrame)).
+    CpuUpload,
+}
+
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {

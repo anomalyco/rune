@@ -95,11 +95,13 @@ impl SurfaceImporter {
         frame: Arc<Frame>,
         revision: u64,
         byte_delta: Option<&ByteFrameDelta>,
+        allow_direct_ycbcr: bool,
     ) -> Result<Option<(Arc<Imported>, u64, Option<rune_gpu::Texture>)>, String> {
         let key = surface.key();
         if !frame.is_byte_source() {
             byte_rings.remove(key);
-            let Some(imported) = self.import_for_draw(queue, surface, frame.clone(), revision)?
+            let Some(imported) =
+                self.import_for_draw(queue, surface, frame.clone(), revision, allow_direct_ycbcr)?
             else {
                 return Ok(None);
             };
@@ -143,6 +145,7 @@ impl SurfaceImporter {
             byte_delta,
             true,
             false,
+            allow_direct_ycbcr,
         ) {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(
@@ -174,6 +177,7 @@ impl SurfaceImporter {
                         last_direct_gen,
                     },
                 );
+                surface.set_import_path(Some(imported.import_path));
                 surface.set_error(None);
                 Ok(Some((imported, revision, retired)))
             }
@@ -274,6 +278,7 @@ impl SurfaceImporter {
         if staging_coherent
             && let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
+            && !entry.imported.is_direct_ycbcr()
         {
             entry.revision = revision;
             entry.direct = true;
@@ -307,6 +312,7 @@ impl SurfaceImporter {
             byte_delta.as_ref(),
             false,
             true,
+            false,
         ) {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(
@@ -339,6 +345,7 @@ impl SurfaceImporter {
                         last_direct_gen: current_gen,
                     },
                 );
+                surface.set_import_path(Some(imported.import_path));
                 surface.set_error(None);
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.flush_platform() {
@@ -413,6 +420,7 @@ impl SurfaceImporter {
         surface: usize,
         frame: Arc<Frame>,
         batch: bool,
+        allow_direct_ycbcr: bool,
     ) -> Result<ImportResult, String> {
         let mut retired = None;
         self.import_frame_inner(
@@ -425,6 +433,7 @@ impl SurfaceImporter {
             None,
             batch,
             !batch,
+            allow_direct_ycbcr,
         )
     }
 
@@ -440,14 +449,29 @@ impl SurfaceImporter {
         byte_delta: Option<&ByteFrameDelta>,
         batch: bool,
         for_export: bool,
+        allow_direct_ycbcr: bool,
     ) -> Result<ImportResult, String> {
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
         let _ = batch;
+        #[cfg(not(target_os = "android"))]
+        let _ = allow_direct_ycbcr;
         let current_gen = *self.frame_gen.get_mut();
         let device = &self.device;
         let max_dim = self.max_texture_dimension_2d;
         #[cfg(target_arch = "wasm32")]
         let mut owned: Option<Arc<super::super::imported::OwnedPlanes>> = None;
+        #[cfg(target_os = "android")]
+        let mut ycbcr: Option<android::DirectYcbcrBinding> = None;
+        #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(unused_mut))]
+        let mut import_path = match &frame.source {
+            Source::Bytes(_) | Source::MappedBytes(_) => SurfaceImportPath::CpuUpload,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Source::PixelBuffer(_) => SurfaceImportPath::Direct,
+            #[cfg(target_os = "windows")]
+            Source::Decoded(..) => SurfaceImportPath::Direct,
+            #[allow(unreachable_patterns)]
+            _ => SurfaceImportPath::Copy,
+        };
         let (textures, reusable, lease) = match &frame.source {
             // Checks the size itself, so every failure reaches the producer.
             #[cfg(target_os = "linux")]
@@ -455,6 +479,11 @@ impl SurfaceImporter {
                 match linux::import(&mut self.linux, device, queue, surface, d, max_dim, batch)? {
                     fence::ImportStep::Ready((textures, reusable)) => {
                         if let Some(dmabuf) = &mut self.linux { dmabuf.note_import_gen(current_gen); }
+                        import_path = if d.is_direct_sampled() {
+                            SurfaceImportPath::Direct
+                        } else {
+                            SurfaceImportPath::Copy
+                        };
                         (textures, reusable, None)
                     }
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
@@ -462,11 +491,21 @@ impl SurfaceImporter {
             }
             #[cfg(target_os = "android")]
             Source::HardwareBuffer(b) => {
-                match android::import(&mut self.android, device, queue, surface, b, max_dim, batch)?
-                {
-                    fence::ImportStep::Ready((textures, lease)) => {
-                        let reusable = lease.is_some();
-                        (textures, reusable, lease)
+                match android::import(
+                    &mut self.android,
+                    device,
+                    queue,
+                    surface,
+                    b,
+                    max_dim,
+                    batch,
+                    allow_direct_ycbcr,
+                )? {
+                    fence::ImportStep::Ready(ahb) => {
+                        let reusable = ahb.lease.is_some();
+                        import_path = ahb.path;
+                        ycbcr = ahb.ycbcr;
+                        (ahb.textures, reusable, ahb.lease)
                     }
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
                 }
@@ -743,6 +782,9 @@ impl SurfaceImporter {
             textures,
             reusable,
             _lease: lease,
+            import_path,
+            #[cfg(target_os = "android")]
+            ycbcr,
             #[cfg(target_arch = "wasm32")]
             owned,
         }))

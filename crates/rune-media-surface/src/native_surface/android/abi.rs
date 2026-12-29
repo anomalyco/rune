@@ -7,7 +7,7 @@ pub(crate) use crate::native_surface::dmabuf_barrier::{
     BarrierSpec as AhbBarrierSpec, CacheLookup, ExternalQueueFamily, ExternalSlotRing, ReadTarget,
     TransferPhase, VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT,
 };
-use crate::native_surface::{Format, Transfer};
+use crate::native_surface::{Format, SurfaceImportPath, Transfer};
 use std::sync::Arc;
 
 /// Maximum width or height (in pixels) accepted for an imported `AHardwareBuffer`.
@@ -146,6 +146,14 @@ impl ImportCapabilities {
     /// `VkExternalFormatANDROID` + `VkSamplerYcbcrConversion`.
     pub const fn can_import_external_ycbcr(self) -> bool {
         self.external_memory_ahb && self.sampler_ycbcr_conversion
+    }
+
+    /// True when `SurfaceRenderer` may direct-sample YCbCr and `VkExternalFormatANDROID`
+    /// `AHardwareBuffer`s in place via an immutable `VkSamplerYcbcrConversion` sampler without
+    /// blitting into a pooled RGB texture. Returns `false` when [`Self::prefer_copy`] is set (for
+    /// example on PowerVR or under `RUNE_AHB_FORCE_COPY=1`).
+    pub const fn can_direct_sample_ycbcr(self) -> bool {
+        self.external_memory_ahb && self.sampler_ycbcr_conversion && !self.prefer_copy
     }
 }
 
@@ -366,12 +374,62 @@ pub(crate) enum ImportMode {
         wgpu_format: rune_gpu::TextureFormat,
         opaque_alpha: bool,
     },
+    /// External (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`) or YCbCr format sampled
+    /// directly in place by `SurfaceRenderer` via an immutable `VkSamplerYcbcrConversion`
+    /// `COMBINED_IMAGE_SAMPLER` with zero intermediate blit.
+    DirectYcbcrSample {
+        opaque_alpha: bool,
+    },
     /// External (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`), YCbCr, or non-wgpu RGB
     /// format: fullscreen Vulkan blit into a 3-slot pooled `BlitTarget`.
     YcbcrBlit {
         needs_ycbcr: bool,
         opaque_alpha: bool,
     },
+}
+
+impl ImportMode {
+    /// Diagnostic [`SurfaceImportPath`] corresponding to this import mode.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn import_path(self) -> SurfaceImportPath {
+        match self {
+            Self::DirectSample { .. } | Self::DirectYcbcrSample { .. } => SurfaceImportPath::Direct,
+            Self::DirectCopy { .. } => SurfaceImportPath::Copy,
+            Self::YcbcrBlit { .. } => SurfaceImportPath::Blit,
+        }
+    }
+}
+
+/// Per-import policy inputs influencing [`plan_import_mode_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImportOptions {
+    /// Caller/frame hint (`HardwareBuffer::prefer_copy`) favoring pooled copy/blit for prompt
+    /// `on_release` recycling.
+    pub(crate) prefer_copy: bool,
+    /// Whether the consumer can bind an immutable `VkSamplerYcbcrConversion`
+    /// `COMBINED_IMAGE_SAMPLER` (`true` for ungraded `SurfaceRenderer` draws; `false` for
+    /// standalone `SurfaceImporter::import`, `ExternalSurface`, and color-grading overrides).
+    pub(crate) allow_direct_ycbcr: bool,
+}
+
+/// Converts a clean-aperture crop rectangle `[x, y, w, h]` in coded buffer pixels into normalized
+/// UV coordinates for `video_ycbcr.frag` (avoiding `OpImageQuerySizeLod` on external formats).
+#[inline]
+pub(crate) fn normalize_ycbcr_crop(crop_px: [f32; 4], coded: [u32; 2]) -> [f32; 4] {
+    let w = coded[0].max(1) as f32;
+    let h = coded[1].max(1) as f32;
+    [crop_px[0] / w, crop_px[1] / h, crop_px[2] / w, crop_px[3] / h]
+}
+
+/// Encodes `u.sampling.yz` for `video_ycbcr.frag`: positive `crop_size` for linear filtering,
+/// negated for `ImageFilter::Nearest` so the shader still recovers texel-center UV spacing.
+#[inline]
+pub(crate) const fn ycbcr_sampling_dims(crop_size: [f32; 2], nearest: bool) -> [f32; 2] {
+    if nearest {
+        [-crop_size[0], -crop_size[1]]
+    } else {
+        crop_size
+    }
 }
 
 /// Vulkan format properties queried from `vkGetAndroidHardwareBufferPropertiesANDROID` used to
@@ -395,16 +453,31 @@ pub(crate) struct VulkanAhbFormatInfo {
 ///    forces alpha to `1.0` via `VkImageView` component swizzle).
 /// 3. [`ImportMode::DirectCopy`] when a standard format supports `TRANSFER_SRC` without
 ///    linear-filterable `SAMPLED_IMAGE`.
-/// 4. [`ImportMode::YcbcrBlit`] for external/vendor YUV, YCbCr, or non-wgpu RGB formats.
+/// 4. [`ImportMode::DirectYcbcrSample`] for external/vendor YUV or YCbCr formats when
+///    `opts.allow_direct_ycbcr` is set, neither `caps.prefer_copy` nor `opts.prefer_copy` is set,
+///    and `caps.can_direct_sample_ycbcr()` holds.
+/// 5. [`ImportMode::YcbcrBlit`] for remaining external/vendor YUV, YCbCr, or non-wgpu RGB formats.
+#[cfg(test)]
 pub(crate) fn plan_import_mode(
     validated: ValidatedAhbDesc,
     vk: VulkanAhbFormatInfo,
     caps: ImportCapabilities,
 ) -> Result<ImportMode, String> {
+    plan_import_mode_with(validated, vk, caps, ImportOptions::default())
+}
+
+/// Like [`plan_import_mode`], applying per-frame `prefer_copy` and consumer `allow_direct_ycbcr`.
+pub(crate) fn plan_import_mode_with(
+    validated: ValidatedAhbDesc,
+    vk: VulkanAhbFormatInfo,
+    caps: ImportCapabilities,
+    opts: ImportOptions,
+) -> Result<ImportMode, String> {
+    let prefer_copy = caps.prefer_copy || opts.prefer_copy;
     if !vk.is_external
         && let Some(wgpu_format) = vk.direct_wgpu_format
     {
-        if caps.prefer_copy && vk.has_transfer_src {
+        if prefer_copy && vk.has_transfer_src {
             return Ok(ImportMode::DirectCopy {
                 wgpu_format,
                 opaque_alpha: validated.opaque_alpha,
@@ -436,10 +509,11 @@ pub(crate) fn plan_import_mode(
                 .into(),
         );
     }
-    Ok(ImportMode::YcbcrBlit {
-        needs_ycbcr,
-        opaque_alpha: validated.opaque_alpha || needs_ycbcr,
-    })
+    let opaque_alpha = validated.opaque_alpha || needs_ycbcr;
+    if needs_ycbcr && opts.allow_direct_ycbcr && !prefer_copy && caps.can_direct_sample_ycbcr() {
+        return Ok(ImportMode::DirectYcbcrSample { opaque_alpha });
+    }
+    Ok(ImportMode::YcbcrBlit { needs_ycbcr, opaque_alpha })
 }
 
 /// Allocation identity key for caching imported Vulkan `VkImage` / `VkDeviceMemory` handles across

@@ -1,13 +1,13 @@
 //! Batched submission and YCbCr blit enqueueing for the [`Importer`](super::Importer).
 
-use super::super::HardwareBuffer;
+use super::super::{HardwareBuffer, ImportedAhb};
 use super::super::abi::{ReadTarget, TransferPhase};
 use super::super::acquire::{self, InFlightFrame};
 use super::super::blit_target::BlitTarget;
 use super::super::vulkan;
 use super::super::ycbcr_blit::CachedBlitSource;
 use super::{Importer, PendingFrame, READ_TIMEOUT};
-use crate::native_surface::fence;
+use crate::native_surface::{SurfaceImportPath, fence};
 use std::sync::Arc;
 
 impl Importer {
@@ -67,6 +67,7 @@ impl Importer {
                 self.device.clone(),
                 item.textures,
                 item.lease,
+                item.path,
             ));
             in_flight.push(item.in_flight);
         }
@@ -90,7 +91,7 @@ impl Importer {
         source: Arc<CachedBlitSource>,
         src_lease: Option<Arc<()>>,
         wait_sem: Option<rune_gpu::vk::Semaphore>,
-    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
+    ) -> Result<fence::ImportStep<ImportedAhb>, String> {
         let (target_tex, framebuffer, lease) =
             match self.acquire_blit_target(surface, frame.validated.size, source.key.target_format)
             {
@@ -125,22 +126,37 @@ impl Importer {
             self.pending_wait_sems.push(sem);
         }
         let textures = [target_tex.clone(), target_tex];
+        // Keep `ahb` and `on_release` on `frame.state` when a live direct-sampled import already
+        // owns this frame (e.g. an on-demand `surface_texture` export of a direct-sampled YCbCr
+        // frame) so the producer cannot overwrite the buffer before the direct draw retires.
+        let has_live_direct = crate::native_surface::lock::lock(&frame.state.direct).is_some();
+        let (ahb, release) = if has_live_direct {
+            (frame.state.borrow_ahb(), None)
+        } else {
+            (frame.state.take_ahb(), frame.state.take_release())
+        };
         self.pending_batch.push(PendingFrame {
             state: frame.state.clone(),
             textures: textures.clone(),
             lease: lease.clone(),
+            path: SurfaceImportPath::Blit,
             in_flight: InFlightFrame {
                 blit: Some(blit_flight),
                 src_lease,
                 target: Some(textures[0].clone()),
                 lease: lease.clone(),
-                ahb: frame.state.take_ahb(),
-                release: frame.state.take_release(),
+                ahb,
+                release,
             },
         });
         if !batch {
             self.flush_batch(queue);
         }
-        Ok(fence::ImportStep::Ready((textures, lease)))
+        Ok(fence::ImportStep::Ready(ImportedAhb {
+            textures,
+            lease,
+            ycbcr: None,
+            path: SurfaceImportPath::Blit,
+        }))
     }
 }

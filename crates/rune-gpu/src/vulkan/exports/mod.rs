@@ -8,7 +8,9 @@ pub mod resources;
 pub(crate) mod scratch;
 mod shader;
 pub mod surface;
+mod ycbcr;
 
+pub use ycbcr::{VkYcbcrConversionDesc, VkYcbcrSampler};
 pub use external_sync::{
     ExternalBarrierOp, ExternalQueueFamily, VkExternalSignal, VkExternalWait, VkSubmitError,
 };

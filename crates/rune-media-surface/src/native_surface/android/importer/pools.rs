@@ -4,6 +4,7 @@
 use super::super::abi::{AhbCacheKey, AhbSlotRing, CacheLookup};
 use super::super::blit_target::BlitTarget;
 use super::super::ycbcr_blit::CachedBlitSource;
+use super::super::ycbcr_direct::DirectYcbcrBinding;
 use super::Importer;
 use crate::native_surface::{ColorInfo, pipeline};
 use std::sync::{Arc, Weak};
@@ -22,6 +23,22 @@ pub(super) struct DirectAhbPool {
     pub(super) size: [u32; 2],
     pub(super) ahb_format: u32,
     pub(super) slots: AhbSlotRing<DirectAhbEntry>,
+}
+
+#[derive(Clone)]
+pub(super) struct DirectYcbcrEntry {
+    pub(super) explicit_color: Option<ColorInfo>,
+    pub(super) explicit_full_range: Option<bool>,
+    pub(super) texture: rune_gpu::Texture,
+    pub(super) raw_image: rune_gpu::vk::Image,
+    pub(super) binding: DirectYcbcrBinding,
+}
+
+pub(super) struct DirectYcbcrPool {
+    pub(super) surface: usize,
+    pub(super) size: [u32; 2],
+    pub(super) ahb_format: u32,
+    pub(super) slots: AhbSlotRing<DirectYcbcrEntry>,
 }
 
 #[derive(Clone)]
@@ -104,6 +121,58 @@ impl Importer {
             }
         };
         let pool = &mut self.direct_cache[i];
+        if pool.size != size || pool.ahb_format != ahb_format {
+            pool.size = size;
+            pool.ahb_format = ahb_format;
+            pool.slots.clear();
+        }
+        pool.slots.insert(cache_key, entry)
+    }
+
+    pub(super) fn lookup_direct_ycbcr_cache(
+        &mut self,
+        surface: usize,
+        size: [u32; 2],
+        ahb_format: u32,
+        cache_key: AhbCacheKey,
+        explicit_color: Option<ColorInfo>,
+        explicit_full_range: Option<bool>,
+    ) -> CacheLookup<DirectYcbcrEntry> {
+        let Some(pool) = self.direct_ycbcr_cache.iter_mut().find(|p| p.surface == surface) else {
+            return CacheLookup::Miss;
+        };
+        if pool.size != size || pool.ahb_format != ahb_format {
+            pool.size = size;
+            pool.ahb_format = ahb_format;
+            pool.slots.clear();
+            return CacheLookup::Miss;
+        }
+        pool.slots.lookup(cache_key, |e| {
+            e.explicit_color == explicit_color && e.explicit_full_range == explicit_full_range
+        })
+    }
+
+    pub(super) fn insert_direct_ycbcr_cache(
+        &mut self,
+        surface: usize,
+        size: [u32; 2],
+        ahb_format: u32,
+        cache_key: AhbCacheKey,
+        entry: DirectYcbcrEntry,
+    ) -> Option<Arc<()>> {
+        let i = match self.direct_ycbcr_cache.iter().position(|p| p.surface == surface) {
+            Some(i) => i,
+            None => {
+                self.direct_ycbcr_cache.push(DirectYcbcrPool {
+                    surface,
+                    size,
+                    ahb_format,
+                    slots: AhbSlotRing::new(),
+                });
+                self.direct_ycbcr_cache.len() - 1
+            }
+        };
+        let pool = &mut self.direct_ycbcr_cache[i];
         if pool.size != size || pool.ahb_format != ahb_format {
             pool.size = size;
             pool.ahb_format = ahb_format;

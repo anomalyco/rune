@@ -540,6 +540,7 @@ impl VulkanDevice {
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
                 view_aspect: None,
+                ycbcr: None,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
                 transient_valid_aspects,
                 last_used_serial: AtomicU64::new(0),
@@ -614,6 +615,7 @@ impl VulkanDevice {
                 desc,
                 drop_callback,
                 view_components,
+                None,
                 None,
                 initial_layout,
             )

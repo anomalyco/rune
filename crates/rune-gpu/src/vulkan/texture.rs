@@ -432,6 +432,8 @@ pub(crate) struct VulkanTextureInner {
     /// Optional single-plane aspect override (`PLANE_0` / `PLANE_1` / `PLANE_2`) for external
     /// `MUTABLE_FORMAT` multi-planar `VkImage` wrappers.
     pub(crate) view_aspect: Option<vk::ImageAspectFlags>,
+    /// Optional `VkSamplerYcbcrConversion` chained onto default 2D views of external YCbCr images.
+    pub(crate) ycbcr: Option<Arc<super::descriptors::VulkanYcbcrConversionInner>>,
     pub(crate) subresource_states: Mutex<Vec<ImageAccessState>>,
     pub(crate) transient_valid_aspects: Option<Mutex<Vec<vk::ImageAspectFlags>>>,
     pub(crate) last_used_serial: AtomicU64,
@@ -502,6 +504,9 @@ impl VulkanTextureInner {
         }
         if let Some((generation, _)) = &self.swapchain_frame {
             generation.mark_used(serial);
+        }
+        if let Some(ycbcr) = &self.ycbcr {
+            ycbcr.mark_used(serial);
         }
     }
 }
@@ -696,18 +701,38 @@ impl VulkanTexture {
         let raw = match view_plan {
             VulkanViewUsagePlan::SkipVkImageView => vk::ImageView::null(),
             VulkanViewUsagePlan::CreateVkImageView { override_usage } => {
-                let vk_format = if self.inner.format.is_combined_depth_stencil_format()
+                if self.inner.ycbcr.is_some()
+                    && (desc.aspect != TextureAspect::All
+                        || desc.format.is_some()
+                        || view_dim != TextureViewDimension::D2
+                        || desc.base_mip_level != 0
+                        || level_count != 1
+                        || desc.base_array_layer != 0
+                        || layer_count != 1)
+                {
+                    return Err(VulkanError::InvalidArgument(
+                        "YCbCr texture view must be a default full 2D view",
+                    ));
+                }
+                let vk_format = if let Some(ycbcr) = &self.inner.ycbcr {
+                    ycbcr.vk_format
+                } else if self.inner.format.is_combined_depth_stencil_format()
                     && matches!(desc.aspect, TextureAspect::DepthOnly | TextureAspect::StencilOnly)
                 {
                     super::texture_format_to_vk(self.inner.format)
                 } else {
                     super::texture_format_to_vk(format)
                 };
+                let components = if self.inner.ycbcr.is_some() {
+                    vk::ComponentMapping::default()
+                } else {
+                    self.inner.view_components
+                };
                 let mut info = vk::ImageViewCreateInfo {
                     image: self.inner.raw,
                     view_type: super::texture_view_dim_to_vk(view_dim),
                     format: vk_format,
-                    components: self.inner.view_components,
+                    components,
                     subresource_range: vk::ImageSubresourceRange {
                         aspect_mask: resolve_view_aspect(
                             self.inner.format,
@@ -731,7 +756,12 @@ impl VulkanTexture {
                         .filter(|u| !u.is_empty())
                 });
                 let mut usage_info = vk::ImageViewUsageCreateInfo::default();
-                if let Some(usage) = effective_override {
+                let mut ycbcr_info = vk::SamplerYcbcrConversionInfo::default();
+                if let Some(ycbcr) = &self.inner.ycbcr {
+                    ycbcr_info.conversion = ycbcr.raw;
+                    // SAFETY: `info` and `ycbcr_info` stay live across `vkCreateImageView`.
+                    unsafe { vk::push_next(&mut info, &mut ycbcr_info) };
+                } else if let Some(usage) = effective_override {
                     usage_info.usage = usage;
                     // SAFETY: `info` and `usage_info` have Vulkan headers and stay live across `vkCreateImageView`.
                     unsafe { vk::push_next(&mut info, &mut usage_info) };

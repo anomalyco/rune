@@ -1,20 +1,26 @@
 //! Per-device Android `AHardwareBuffer` importer, direct-sample / YCbCr source caches, 3-slot
 //! copy/blit target pools, and batched submission.
 
-use super::abi::{CacheLookup, ExternalQueueFamily};
+use super::abi::{CacheLookup, ExternalQueueFamily, ImportOptions};
 use super::acquire::{self, InFlightFrame};
 use super::vulkan::{self, AlphaFill, ImportedAhbImage};
-use super::ycbcr_blit::YcbcrBlitCache;
-use super::{DirectSampleState, HardwareBuffer, HardwareBufferState, ImportCapabilities};
-use crate::native_surface::fence;
+use super::ycbcr_blit::{BlitKey, YcbcrBlitCache};
+use super::ycbcr_direct::{self, DirectYcbcrBinding, YcbcrSamplerCache};
+use super::{
+    DirectSampleState, HardwareBuffer, HardwareBufferState, ImportCapabilities, ImportedAhb,
+};
 use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
+use crate::native_surface::{SurfaceImportPath, fence};
 use std::sync::Arc;
 use std::time::Duration;
 
 mod pools;
 mod submit;
 
-use self::pools::{BlitPool, BlitSourceEntry, BlitSourcePool, CopyPool, DirectAhbEntry, DirectAhbPool};
+use self::pools::{
+    BlitPool, BlitSourceEntry, BlitSourcePool, CopyPool, DirectAhbEntry, DirectAhbPool,
+    DirectYcbcrEntry, DirectYcbcrPool,
+};
 
 /// How long the read worker waits for a copy/blit submission before giving up.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,6 +29,7 @@ struct PendingFrame {
     state: Arc<HardwareBufferState>,
     textures: [rune_gpu::Texture; 2],
     lease: Option<Arc<()>>,
+    path: SurfaceImportPath,
     in_flight: InFlightFrame,
 }
 
@@ -36,6 +43,8 @@ pub(crate) struct Importer {
     // 4. `device` drops last.
     reads: ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
     direct_cache: Vec<DirectAhbPool>,
+    direct_ycbcr_cache: Vec<DirectYcbcrPool>,
+    ycbcr_samplers: YcbcrSamplerCache,
     blit_sources: Vec<BlitSourcePool>,
     copies: Vec<CopyPool>,
     blits: Vec<BlitPool>,
@@ -87,6 +96,8 @@ impl Importer {
         Ok(Self {
             reads,
             direct_cache: Vec::new(),
+            direct_ycbcr_cache: Vec::new(),
+            ycbcr_samplers: YcbcrSamplerCache::default(),
             blit_sources: Vec::new(),
             copies: Vec::new(),
             blits: Vec::new(),
@@ -119,14 +130,20 @@ impl Importer {
 
     pub(crate) fn forget_gone(&mut self, mut is_live_ahb: impl FnMut(usize) -> bool) -> bool {
         let before = self.direct_cache.len()
+            + self.direct_ycbcr_cache.len()
             + self.blit_sources.len()
             + self.copies.len()
             + self.blits.len();
         self.direct_cache.retain(|p| is_live_ahb(p.surface));
+        self.direct_ycbcr_cache.retain(|p| is_live_ahb(p.surface));
         self.blit_sources.retain(|p| is_live_ahb(p.surface));
         self.copies.retain(|p| is_live_ahb(p.surface));
         self.blits.retain(|p| is_live_ahb(p.surface));
-        self.direct_cache.len() + self.blit_sources.len() + self.copies.len() + self.blits.len()
+        self.direct_cache.len()
+            + self.direct_ycbcr_cache.len()
+            + self.blit_sources.len()
+            + self.copies.len()
+            + self.blits.len()
             < before
     }
 
@@ -156,35 +173,90 @@ impl Importer {
     }
 
 
+    #[allow(unsafe_code)]
+    fn try_wrap_direct_ycbcr(
+        &mut self,
+        size: [u32; 2],
+        image: rune_gpu::vk::Image,
+        memory: rune_gpu::vk::DeviceMemory,
+        key: &BlitKey,
+    ) -> Result<(rune_gpu::Texture, DirectYcbcrBinding), String> {
+        let raw_device = self
+            .device
+            .try_raw_vk_device()
+            .ok_or_else(|| "AHardwareBuffer direct YCbCr needs Rune's Vulkan backend".to_string())?
+            .clone();
+        let desc = ycbcr_direct::conversion_desc_from_blit_key(key);
+        let sampler = self.ycbcr_samplers.get_or_create(&self.device, desc)?;
+        let tex_desc =
+            crate::native_surface::pipeline::descriptor(size[0], size[1], key.target_format);
+        let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+            // SAFETY: invoked after all GPU commands referencing `image` complete while
+            // `raw_device` is still alive.
+            unsafe {
+                raw_device.destroy_image(image);
+                raw_device.free_memory(memory);
+            }
+        });
+        // SAFETY: `image` and `memory` belong to `self.device`, match `size` and `sampler`'s format
+        // / `VkExternalFormatANDROID`, and enter in `SHADER_READ_ONLY_OPTIMAL`. On `Err`, `drop_cb`
+        // is not invoked so the caller keeps ownership for the pooled blit fallback.
+        let texture = unsafe {
+            self.device.texture_from_vk_image_ycbcr(
+                image,
+                &tex_desc,
+                Some(drop_cb),
+                &sampler,
+                rune_gpu::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )
+        }?;
+        Ok((texture, DirectYcbcrBinding { sampler, opaque_alpha: key.opaque_alpha }))
+    }
+
     pub(super) fn import(
         &mut self,
         queue: &rune_gpu::Queue,
         surface: usize,
         frame: &HardwareBuffer,
         batch: bool,
-    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
+        allow_direct_ycbcr: bool,
+    ) -> Result<fence::ImportStep<ImportedAhb>, String> {
         if let Some(ds) = crate::native_surface::lock::lock(&frame.state.direct).as_ref() {
-            if ds.device == self.device {
-                return Ok(fence::ImportStep::Ready((ds.textures.clone(), ds.lease.clone())));
+            if ds.device != self.device {
+                return Err(
+                    "the producer may be writing this AHardwareBuffer again; another GPU device read it first"
+                        .into(),
+                );
             }
-            return Err(
-                "the producer may be writing this AHardwareBuffer again; another GPU device read it first"
-                    .into(),
-            );
+            if ds.ycbcr.is_none() || allow_direct_ycbcr {
+                return Ok(fence::ImportStep::Ready(ImportedAhb {
+                    textures: ds.textures.clone(),
+                    lease: ds.lease.clone(),
+                    ycbcr: ds.ycbcr.clone(),
+                    path: SurfaceImportPath::Direct,
+                }));
+            }
         }
-        if let Some((_, copy, lease)) = crate::native_surface::lock::lock(&frame.state.copies)
+        if let Some((_, copy, lease, path)) = crate::native_surface::lock::lock(&frame.state.copies)
             .iter()
-            .find(|(d, _, _)| *d == self.device)
+            .find(|(d, _, _, _)| *d == self.device)
         {
-            return Ok(fence::ImportStep::Ready((copy.clone(), lease.clone())));
+            return Ok(fence::ImportStep::Ready(ImportedAhb {
+                textures: copy.clone(),
+                lease: lease.clone(),
+                ycbcr: None,
+                path: *path,
+            }));
         }
         if let Some(pending) =
             self.pending_batch.iter().find(|p| Arc::ptr_eq(&p.state, &frame.state))
         {
-            return Ok(fence::ImportStep::Ready((
-                pending.textures.clone(),
-                pending.lease.clone(),
-            )));
+            return Ok(fence::ImportStep::Ready(ImportedAhb {
+                textures: pending.textures.clone(),
+                lease: pending.lease.clone(),
+                ycbcr: None,
+                path: pending.path,
+            }));
         }
 
         let mut wait_sem = None;
@@ -218,9 +290,18 @@ impl Importer {
         };
         let cache_key = owned_ahb.cache_key(frame.desc());
 
-        // Fast path 1: steady-state direct-sampled AHB cache hit (zero copy, zero Vulkan alloc).
-        let direct_lookup =
-            self.lookup_direct_cache(surface, frame.validated.size, frame.ahb_format(), cache_key);
+        let prefer_copy = frame.prefers_copy();
+        let want_direct_ycbcr = allow_direct_ycbcr
+            && !prefer_copy
+            && self.caps.can_direct_sample_ycbcr()
+            && !self.ycbcr_samplers.is_disabled();
+
+        // Fast path 1: steady-state direct-sampled RGB AHB cache hit (zero copy, zero Vulkan alloc).
+        let direct_lookup = if prefer_copy {
+            CacheLookup::Miss
+        } else {
+            self.lookup_direct_cache(surface, frame.validated.size, frame.ahb_format(), cache_key)
+        };
         if let CacheLookup::Hit { value: entry, lease } = direct_lookup {
             let textures = [entry.texture.clone(), entry.texture];
             *crate::native_surface::lock::lock(&frame.state.direct) = Some(DirectSampleState {
@@ -230,22 +311,67 @@ impl Importer {
                 external_queue_family: self.external_queue_family,
                 queue_family_index: self.queue_family_index,
                 lease: Some(lease.clone()),
+                ycbcr: None,
                 wait_sem,
             });
-            return Ok(fence::ImportStep::Ready((textures, Some(lease))));
+            return Ok(fence::ImportStep::Ready(ImportedAhb {
+                textures,
+                lease: Some(lease),
+                ycbcr: None,
+                path: SurfaceImportPath::Direct,
+            }));
         }
         let direct_in_use = matches!(direct_lookup, CacheLookup::InUse);
 
-        // Fast path 2: steady-state YCbCr/external AHB source cache hit (zero image/memory/view
-        // create/destroy per frame across ImageReader cycles).
-        let blit_lookup = self.lookup_blit_source_cache(
-            surface,
-            frame.validated.size,
-            frame.ahb_format(),
-            cache_key,
-            frame.explicit_color,
-            frame.explicit_full_range,
-        );
+        // Fast path 2: steady-state direct-sampled YCbCr/external AHB cache hit (zero blit).
+        let direct_ycbcr_lookup = if want_direct_ycbcr {
+            self.lookup_direct_ycbcr_cache(
+                surface,
+                frame.validated.size,
+                frame.ahb_format(),
+                cache_key,
+                frame.explicit_color,
+                frame.explicit_full_range,
+            )
+        } else {
+            CacheLookup::Miss
+        };
+        if let CacheLookup::Hit { value: entry, lease } = direct_ycbcr_lookup {
+            let textures = [entry.texture.clone(), entry.texture];
+            let ycbcr = Some(entry.binding);
+            *crate::native_surface::lock::lock(&frame.state.direct) = Some(DirectSampleState {
+                device: self.device.clone(),
+                textures: textures.clone(),
+                raw_image: entry.raw_image,
+                external_queue_family: self.external_queue_family,
+                queue_family_index: self.queue_family_index,
+                lease: Some(lease.clone()),
+                ycbcr: ycbcr.clone(),
+                wait_sem,
+            });
+            return Ok(fence::ImportStep::Ready(ImportedAhb {
+                textures,
+                lease: Some(lease),
+                ycbcr,
+                path: SurfaceImportPath::Direct,
+            }));
+        }
+        let direct_ycbcr_in_use = matches!(direct_ycbcr_lookup, CacheLookup::InUse);
+
+        // Fast path 3: steady-state YCbCr/external AHB blit-source cache hit (used when direct
+        // YCbCr sampling is disabled or not requested by the consumer).
+        let blit_lookup = if want_direct_ycbcr {
+            CacheLookup::Miss
+        } else {
+            self.lookup_blit_source_cache(
+                surface,
+                frame.validated.size,
+                frame.ahb_format(),
+                cache_key,
+                frame.explicit_color,
+                frame.explicit_full_range,
+            )
+        };
         if let CacheLookup::Hit { value: entry, lease: src_lease } = blit_lookup {
             drop(owned_ahb);
             return self.enqueue_ycbcr_blit(
@@ -261,6 +387,7 @@ impl Importer {
         let blit_in_use = matches!(blit_lookup, CacheLookup::InUse);
 
         // Cache miss (or concurrent InUse one-shot bypass): import AHB into Vulkan.
+        let opts = ImportOptions { prefer_copy, allow_direct_ycbcr: want_direct_ycbcr };
         let imported = match vulkan::import_ahb_image(
             &self.device,
             self.caps,
@@ -268,6 +395,7 @@ impl Importer {
             frame.validated,
             frame.explicit_color,
             frame.explicit_full_range,
+            opts,
         ) {
             Ok(img) => img,
             Err(e) => {
@@ -299,9 +427,15 @@ impl Importer {
                     external_queue_family: self.external_queue_family,
                     queue_family_index: self.queue_family_index,
                     lease: lease.clone(),
+                    ycbcr: None,
                     wait_sem,
                 });
-                Ok(fence::ImportStep::Ready((textures, lease)))
+                Ok(fence::ImportStep::Ready(ImportedAhb {
+                    textures,
+                    lease,
+                    ycbcr: None,
+                    path: SurfaceImportPath::Direct,
+                }))
             }
             ImportedAhbImage::DirectCopy { texture, raw_image, wgpu_format, opaque_alpha } => {
                 drop(owned_ahb);
@@ -335,6 +469,7 @@ impl Importer {
                     state: frame.state.clone(),
                     textures: textures.clone(),
                     lease: lease.clone(),
+                    path: SurfaceImportPath::Copy,
                     in_flight: InFlightFrame {
                         blit: None,
                         src_lease: None,
@@ -347,9 +482,55 @@ impl Importer {
                 if !batch {
                     self.flush_batch(queue);
                 }
-                Ok(fence::ImportStep::Ready((textures, lease)))
+                Ok(fence::ImportStep::Ready(ImportedAhb {
+                    textures,
+                    lease,
+                    ycbcr: None,
+                    path: SurfaceImportPath::Copy,
+                }))
             }
-            ImportedAhbImage::YcbcrBlit { image, memory, key } => {
+            ImportedAhbImage::Ycbcr { image, memory, key, direct } => {
+                if direct
+                    && let Ok((texture, binding)) =
+                        self.try_wrap_direct_ycbcr(frame.validated.size, image, memory, &key)
+                {
+                    let lease = if direct_ycbcr_in_use {
+                        None
+                    } else {
+                        self.insert_direct_ycbcr_cache(
+                            surface,
+                            frame.validated.size,
+                            frame.ahb_format(),
+                            cache_key,
+                            DirectYcbcrEntry {
+                                explicit_color: frame.explicit_color,
+                                explicit_full_range: frame.explicit_full_range,
+                                texture: texture.clone(),
+                                raw_image: image,
+                                binding: binding.clone(),
+                            },
+                        )
+                    };
+                    let textures = [texture.clone(), texture];
+                    let ycbcr = Some(binding);
+                    *crate::native_surface::lock::lock(&frame.state.direct) =
+                        Some(DirectSampleState {
+                            device: self.device.clone(),
+                            textures: textures.clone(),
+                            raw_image: image,
+                            external_queue_family: self.external_queue_family,
+                            queue_family_index: self.queue_family_index,
+                            lease: lease.clone(),
+                            ycbcr: ycbcr.clone(),
+                            wait_sem,
+                        });
+                    return Ok(fence::ImportStep::Ready(ImportedAhb {
+                        textures,
+                        lease,
+                        ycbcr,
+                        path: SurfaceImportPath::Direct,
+                    }));
+                }
                 drop(owned_ahb);
                 let cached_src = match self.ycbcr.create_source(image, memory, key) {
                     Ok(src) => src,

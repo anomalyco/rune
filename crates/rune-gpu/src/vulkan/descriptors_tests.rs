@@ -25,6 +25,7 @@ fn seed_chunks(arena: &DescriptorArena, specs: &[(u64, u64, u32)], next_id: u64)
             id,
             raw: vk::DescriptorPool::from_raw(raw),
             live_sets,
+            has_combined: false,
         })
         .collect();
 }
@@ -60,7 +61,7 @@ fn allocate_scans_reverse_skips_full_and_reuses_earlier_chunk_id() {
 
     let mut visited = Vec::new();
     let got = arena
-        .try_allocate_existing_with(|pool| {
+        .try_allocate_existing_with(false, |pool| {
             visited.push(pool.as_raw());
             Ok(vk::DescriptorSet::from_raw(777))
         })
@@ -80,7 +81,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
     let mut visited = Vec::new();
     assert_eq!(
         empty
-            .try_allocate_existing_with(|pool| {
+            .try_allocate_existing_with(false, |pool| {
                 visited.push(pool.as_raw());
                 Ok(vk::DescriptorSet::from_raw(1))
             })
@@ -94,7 +95,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
 
     let mut visited = Vec::new();
     let got = arena
-        .try_allocate_existing_with(|pool| {
+        .try_allocate_existing_with(false, |pool| {
             let raw = pool.as_raw();
             visited.push(raw);
             match raw {
@@ -113,7 +114,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
     // so `allocate` creates a fresh `VkDescriptorPool` outside `self.state`.
     let mut visited = Vec::new();
     let exhausted = arena
-        .try_allocate_existing_with(|pool| {
+        .try_allocate_existing_with(false, |pool| {
             visited.push(pool.as_raw());
             Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY)
         })
@@ -124,7 +125,7 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
 
     // Fatal driver errors stop the scan immediately without probing older chunks.
     let mut visited = Vec::new();
-    let fatal = arena.try_allocate_existing_with(|pool| {
+    let fatal = arena.try_allocate_existing_with(false, |pool| {
         let raw = pool.as_raw();
         visited.push(raw);
         if raw == 33 {
@@ -136,6 +137,38 @@ fn allocate_falls_through_on_pool_exhaustion_and_aborts_on_fatal_error() {
     assert!(matches!(fatal, Err(VulkanError::OutOfMemory)));
     assert_eq!(visited, vec![33, 22]);
     assert_eq!(chunk_live_counts(&arena), vec![(1, 6), (2, 4), (3, 3)]);
+}
+
+#[test]
+fn allocate_isolates_combined_image_sampler_chunks() {
+    let arena = DescriptorArena::new();
+    {
+        let mut state = lock_unpoison(&arena.state);
+        state.next_id = 3;
+        state.chunks = vec![
+            PoolChunk { id: 1, raw: vk::DescriptorPool::from_raw(10), live_sets: 0, has_combined: false },
+            PoolChunk { id: 2, raw: vk::DescriptorPool::from_raw(20), live_sets: 0, has_combined: true },
+        ];
+    }
+    let mut visited = Vec::new();
+    let got_std = arena
+        .try_allocate_existing_with(false, |pool| {
+            visited.push(pool.as_raw());
+            Ok(vk::DescriptorSet::from_raw(101))
+        })
+        .expect("standard allocation");
+    assert_eq!(got_std, Some((1, vk::DescriptorSet::from_raw(101))));
+    assert_eq!(visited, vec![10]);
+
+    visited.clear();
+    let got_comb = arena
+        .try_allocate_existing_with(true, |pool| {
+            visited.push(pool.as_raw());
+            Ok(vk::DescriptorSet::from_raw(202))
+        })
+        .expect("combined allocation");
+    assert_eq!(got_comb, Some((2, vk::DescriptorSet::from_raw(202))));
+    assert_eq!(visited, vec![20]);
 }
 
 #[test]
