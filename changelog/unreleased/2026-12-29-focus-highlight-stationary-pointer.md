@@ -1,0 +1,1 @@
+- Focus & hover: keep `focus_highlight` rows that scroll or shift beneath a stationary pointer from stealing focus after a non-modifier key press until the pointer actually moves (#13362).

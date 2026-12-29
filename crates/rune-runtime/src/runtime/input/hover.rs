@@ -9,6 +9,68 @@ use super::*;
 #[doc(hidden)] pub use hold::{HoverHold, TextHoverState};
 use hold::{Within, sync_within_paths_tree};
 
+/// Whether `focus_highlight` hover transitions may move focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum HoverFocusGate {
+    /// Pointer hover transitions emit `Action::HoverFocus` normally.
+    #[default]
+    Active,
+    /// A non-modifier key arrived and the pointer has not moved since, so layout or scroll motion
+    /// under the stationary pointer must not steal focus. `deferred` records that a
+    /// `focus_highlight` row passed under the pointer while suppressed.
+    StillAfterKey { deferred: bool },
+    /// The pointer moved after a suppressed `focus_highlight` change; the next unheld
+    /// `apply_hovered` pass re-evaluates `Action::HoverFocus` even when `hovered` is unchanged.
+    Pending,
+}
+
+impl HoverFocusGate {
+    /// Suppresses `Action::HoverFocus(Some(_))` until the pointer moves again, preserving any
+    /// already-deferred hover-focus update across consecutive key presses.
+    #[inline]
+    #[doc(hidden)] pub fn note_key(&mut self) {
+        let deferred = matches!(self, Self::StillAfterKey { deferred: true } | Self::Pending);
+        *self = Self::StillAfterKey { deferred };
+    }
+
+    /// Calls [`Self::note_key`] for non-modifier logical keys.
+    #[inline]
+    #[doc(hidden)] pub fn note_logical_key(&mut self, key: &crate::Key) {
+        if !matches!(key, crate::Key::Modifier { .. }) {
+            self.note_key();
+        }
+    }
+
+    /// Releases keyboard suppression after real pointer motion, re-entry, or touch input.
+    #[inline]
+    #[doc(hidden)] pub fn note_pointer_move(&mut self) {
+        *self = match *self {
+            Self::StillAfterKey { deferred: true } | Self::Pending => Self::Pending,
+            Self::Active | Self::StillAfterKey { deferred: false } => Self::Active,
+        };
+    }
+
+    #[inline]
+    fn is_still_after_key(self) -> bool {
+        matches!(self, Self::StillAfterKey { .. })
+    }
+
+    #[inline]
+    fn defer(&mut self) {
+        *self = Self::StillAfterKey { deferred: true };
+    }
+
+    #[inline]
+    fn take_pending(&mut self) -> bool {
+        if *self == Self::Pending {
+            *self = Self::Active;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// `inner` is `outer` or inside it.
 #[doc(hidden)] pub fn holds(outer: &str, inner: &str) -> bool {
     inner == outer || inner.len() > outer.len() && inner.starts_with(outer) && inner.as_bytes()[outer.len()] == b'/'
@@ -194,21 +256,34 @@ impl RuntimeCore {
         // What's hovered stays; what left the tree, turned inert, or scrolled off by hand lets go now.
         if held { hovered = self.pointer.hovered.as_deref().and_then(|p| self.held_stays(p, hovered)); }
         let next = hovered.map(|i| &self.tree.node(i).path);
-        if next == self.pointer.hovered.as_ref() { return false; }
-        self.pointer.hovered = next.cloned();
-        self.pointer.hover_dirty = true;
-        if let Some(i) = hovered && self.tree.node(i).handlers.get().is_some_and(|h| h.on_hover.is_some()) {
-            self.frame.queue.push(Action::Hover(self.tree.node(i).path.clone()));
+        let hovered_changed = next != self.pointer.hovered.as_ref();
+        let pending_focus = !held && self.pointer.hover_hold.hover_focus.take_pending();
+        if !hovered_changed && !pending_focus { return false; }
+        if hovered_changed {
+            self.pointer.hovered = next.cloned();
+            self.pointer.hover_dirty = true;
+            if let Some(i) = hovered && self.tree.node(i).handlers.get().is_some_and(|h| h.on_hover.is_some()) {
+                self.frame.queue.push(Action::Hover(self.tree.node(i).path.clone()));
+            }
         }
         // A row never takes focus from a text field (a search field above its results).
         let row = hovered.and_then(|i| self.highlight_row(i)).filter(|_| self.focused_input().is_none());
+        let mut focus_queued = false;
         match row {
-            Some(i) if self.kbd.focus.path() != Some(&self.tree.node(i).path) || !self.kbd.focus.hovered() =>
-                self.frame.queue.push(Action::HoverFocus(Some(self.tree.node(i).path.clone()))),
-            None if self.kbd.focus.hovered() => self.frame.queue.push(Action::HoverFocus(None)),
+            Some(_) if self.pointer.hover_hold.hover_focus.is_still_after_key() => {
+                self.pointer.hover_hold.hover_focus.defer();
+            }
+            Some(i) if self.kbd.focus.path() != Some(&self.tree.node(i).path) || !self.kbd.focus.hovered() => {
+                self.frame.queue.push(Action::HoverFocus(Some(self.tree.node(i).path.clone())));
+                focus_queued = true;
+            }
+            None if self.kbd.focus.hovered() => {
+                self.frame.queue.push(Action::HoverFocus(None));
+                focus_queued = true;
+            }
             _ => {}
         }
-        true
+        hovered_changed || focus_queued
     }
 
     /// Whether `hover_within` can change: an element tracks `on_hover_change` or waits on a delay.

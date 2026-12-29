@@ -147,6 +147,9 @@ impl RuntimeCore {
         self.observe_mods(&event);
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return; }
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return; }
+        if matches!(event, PhysicalInput::Key { key, pressed: true, .. } if !is_modifier_key(key)) {
+            self.pointer.hover_hold.hover_focus.note_key();
+        }
         self.frame.queue.push(Action::Physical(event, None, None));
         if self.has_active_pointer_or_touch_contact()
             && let Some(q) = self.frame.queue.last_queued_mut()
@@ -293,6 +296,12 @@ impl RuntimeCore {
             return self.physical_observation_with_modifier(app, event, logical_modifier);
         }
         self.observe_mods(&event);
+        if logical_modifier.is_none()
+            && matches!(event, PhysicalInput::Key { key: code, pressed: true, .. } if !is_modifier_key(code))
+            && !key.as_ref().is_some_and(|k| matches!(k.key, crate::Key::Modifier { .. }))
+        {
+            self.pointer.hover_hold.hover_focus.note_key();
+        }
         let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands, dead_preedit: None });
         self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
         if self.has_active_pointer_or_touch_contact()
