@@ -40,6 +40,7 @@ pub use rune_core::handoff::{
 };
 pub use rune_core::handover::{
     MAX_HANDOVER_STATE_BYTES, is_incoming as is_handover_incoming,
+    is_window_on_inactive_space as is_handover_window_on_inactive_space,
     take_incoming_state as take_handover_state,
 };
 

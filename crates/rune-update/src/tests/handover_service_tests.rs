@@ -251,3 +251,230 @@ fn standard_restart_skips_handover_hooks() {
     assert_eq!(*standard.lock().unwrap(), 1);
     assert_eq!(*events.lock().unwrap(), vec!["before:Relaunch".to_owned()]);
 }
+
+#[test]
+fn handover_space_policy_defaults_to_wait_for_active_space() {
+    let cfg = UpdaterConfig::new("demo", "1.0.0");
+    assert_eq!(
+        cfg.handover_space_policy,
+        crate::config::HandoverSpacePolicy::WaitForActiveSpace
+    );
+    let imm = cfg.with_handover_space_policy(crate::config::HandoverSpacePolicy::Immediate);
+    assert_eq!(
+        imm.handover_space_policy,
+        crate::config::HandoverSpacePolicy::Immediate
+    );
+}
+
+#[test]
+fn handover_defers_on_inactive_space_until_active_without_releasing_resources() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut svc, events, received, standard) =
+        start_and_stage(RestartStyle::Handover, Ok(()), b"v1:space1".to_vec());
+    let inactive = Arc::new(AtomicBool::new(true));
+    let probe = inactive.clone();
+    svc.set_inactive_space_probe_for_test(Arc::new(move || probe.load(Ordering::Acquire)));
+
+    let ticket = svc.install();
+    poll_until(&mut svc, |s| s.pending_quit_consent().is_some());
+    let attempt = svc.pending_quit_consent().unwrap();
+    svc.approve_quit(attempt);
+
+    // Still on an inactive Space: deferred before save, before on_before_handoff, and before install.
+    for _ in 0..5 {
+        svc.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(svc.is_waiting_for_active_space());
+    assert!(!svc.handoff_quit());
+    assert!(events.lock().unwrap().is_empty());
+    assert_eq!(*received.lock().unwrap(), None);
+    assert_eq!(*standard.lock().unwrap(), 0);
+    assert_eq!(svc.take_answer(ticket), None);
+
+    // User switches back to the window's Space: handover proceeds on the next poll.
+    inactive.store(false, Ordering::Release);
+    let mut answer = None;
+    for _ in 0..200 {
+        svc.poll();
+        if let Some(a) = svc.take_answer(ticket) {
+            answer = Some(a);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!svc.is_waiting_for_active_space());
+    assert_eq!(answer, Some(Answer::Installed(Ok(()))));
+    assert!(svc.handoff_quit());
+    assert_eq!(*received.lock().unwrap(), Some(b"v1:space1".to_vec()));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["save".to_owned(), "before:Relaunch".to_owned()]
+    );
+}
+
+#[test]
+fn handover_immediate_space_policy_does_not_defer_on_inactive_space() {
+    let mut cfg = UpdaterConfig::new("demo", "1.0.0")
+        .with_restart_style(RestartStyle::Handover)
+        .with_handover_space_policy(crate::config::HandoverSpacePolicy::Immediate);
+    cfg.auto_check = false;
+    cfg.initial_delay = Duration::ZERO;
+    let received = Arc::new(Mutex::new(None));
+    let plat = Arc::new(HandoverStubPlatform {
+        outcome: Ok(()),
+        received_handover: received.clone(),
+        standard_installs: Arc::new(Mutex::new(0)),
+    });
+    let hooks = Arc::new(TraceHooks {
+        payload: b"v1:now".to_vec(),
+        events: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat)),
+        Some(Arc::new(MemoryUpdateStore::default())),
+        Some(hooks),
+        None,
+        None,
+    );
+    svc.set_inactive_space_probe_for_test(Arc::new(|| true));
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Idle));
+    let _ = svc.check();
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Ready(_)));
+
+    let ticket = svc.install();
+    poll_until(&mut svc, |s| s.pending_quit_consent().is_some());
+    let attempt = svc.pending_quit_consent().unwrap();
+    svc.approve_quit(attempt);
+    assert!(!svc.is_waiting_for_active_space());
+    let mut answer = None;
+    for _ in 0..200 {
+        svc.poll();
+        if let Some(a) = svc.take_answer(ticket) {
+            answer = Some(a);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(answer, Some(Answer::Installed(Ok(()))));
+    assert_eq!(*received.lock().unwrap(), Some(b"v1:now".to_vec()));
+}
+
+#[test]
+fn auto_install_handover_defers_on_inactive_space_and_keeps_ready_view() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut cfg = UpdaterConfig::new("demo", "1.0.0").with_restart_style(RestartStyle::Handover);
+    cfg.auto_check = false;
+    cfg.auto_install_on_ready = true;
+    cfg.initial_delay = Duration::ZERO;
+    let plat = Arc::new(HandoverStubPlatform {
+        outcome: Ok(()),
+        received_handover: Arc::new(Mutex::new(None)),
+        standard_installs: Arc::new(Mutex::new(0)),
+    });
+    let mut svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat)),
+        Some(Arc::new(MemoryUpdateStore::default())),
+        None,
+        None,
+        None,
+    );
+    let inactive = Arc::new(AtomicBool::new(true));
+    let probe = inactive.clone();
+    svc.set_inactive_space_probe_for_test(Arc::new(move || probe.load(Ordering::Acquire)));
+
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Idle));
+    let _ = svc.check();
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Ready(_)));
+    svc.poll();
+    assert!(svc.is_waiting_for_active_space());
+    assert!(matches!(svc.snapshot().state, View::Ready(_)));
+    assert!(svc.pending_quit_consent().is_none());
+
+    inactive.store(false, Ordering::Release);
+    poll_until(&mut svc, |s| s.pending_quit_consent().is_some());
+    assert!(!svc.is_waiting_for_active_space());
+}
+
+#[test]
+fn deferred_handover_still_allows_install_on_quit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct IoqPlatform(Arc<AtomicBool>);
+    impl Platform for IoqPlatform {
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn check(&self) -> Result<Option<Target>, String> {
+            Ok(Some(Target::Restart("2.0.0".to_owned())))
+        }
+        fn stage(&self, _report: Report<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_install_on_quit(&self) -> bool {
+            true
+        }
+        fn install_on_quit(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let ioq_ran = Arc::new(AtomicBool::new(false));
+    let mut cfg = UpdaterConfig::new("demo", "1.0.0").with_restart_style(RestartStyle::Handover);
+    cfg.auto_check = false;
+    cfg.install_on_quit = true;
+    cfg.initial_delay = Duration::ZERO;
+    let plat = Arc::new(IoqPlatform(ioq_ran.clone()));
+    let mut svc = UpdaterService::start(
+        &cfg,
+        Box::new(move || Some(plat)),
+        Some(Arc::new(MemoryUpdateStore::default())),
+        None,
+        None,
+        None,
+    );
+    svc.set_inactive_space_probe_for_test(Arc::new(|| true));
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Idle));
+    let _ = svc.check();
+    poll_until(&mut svc, |s| matches!(s.snapshot().state, View::Ready(_)));
+    let _ = svc.install();
+    poll_until(&mut svc, |s| s.pending_quit_consent().is_some());
+    let attempt = svc.pending_quit_consent().unwrap();
+    svc.approve_quit(attempt);
+    assert!(svc.is_waiting_for_active_space());
+    assert!(svc.installs_on_quit());
+    assert!(svc.quitting());
+    svc.finish_quit();
+    assert!(ioq_ran.load(Ordering::Acquire));
+    assert!(!svc.is_waiting_for_active_space());
+}
+
+#[test]
+fn standard_restart_ignores_inactive_space() {
+    let (mut svc, _, _, standard) =
+        start_and_stage(RestartStyle::Standard, Ok(()), Vec::new());
+    svc.set_inactive_space_probe_for_test(Arc::new(|| true));
+    let ticket = svc.install();
+    poll_until(&mut svc, |s| s.pending_quit_consent().is_some());
+    let attempt = svc.pending_quit_consent().unwrap();
+    svc.approve_quit(attempt);
+    assert!(!svc.is_waiting_for_active_space());
+    let mut answer = None;
+    for _ in 0..200 {
+        svc.poll();
+        if let Some(a) = svc.take_answer(ticket) {
+            answer = Some(a);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(answer, Some(Answer::Installed(Ok(()))));
+    assert_eq!(*standard.lock().unwrap(), 1);
+}

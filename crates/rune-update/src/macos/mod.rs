@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use rune_core::handoff::without_relaunch_drops;
 
 use crate::apply::{MacosApplyArgs, build_macos_apply_argv};
-use crate::config::{RestartStyle, UpdaterConfig};
+use crate::config::{HandoverSpacePolicy, RestartStyle, UpdaterConfig};
 use crate::engine::UpdateEngine;
 use crate::feed::{FeedCandidate, FeedOutcome};
 use crate::hooks::{DefaultHooks, UpdateHooks};
@@ -610,6 +610,9 @@ impl Platform for MacPlatform {
     }
     fn install_with_click_epoch_us(&self, click_epoch_us: Option<u64>) -> Result<(), String> {
         if self.config.restart_style == RestartStyle::Handover {
+            if self.config.handover_space_policy == HandoverSpacePolicy::WaitForActiveSpace {
+                handover::wait_for_active_space_if_needed(self.hooks.as_ref());
+            }
             let state = self.hooks.on_handover_save();
             let res = self.install_handover(&state, click_epoch_us);
             if let Err(ref err) = res {

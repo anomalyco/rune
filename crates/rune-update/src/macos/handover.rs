@@ -177,6 +177,37 @@ impl Drop for HostAbortGuard {
     }
 }
 
+/// Blocks a background caller until the single eligible outgoing window is on the active Space,
+/// woken by `NSWorkspaceActiveSpaceDidChangeNotification` with zero polling.
+///
+/// Returns immediately when called on the main thread so AppKit cannot deadlock.
+pub(super) fn wait_for_active_space_if_needed(hooks: &dyn crate::hooks::UpdateHooks) {
+    if !rune_core::handover::is_window_on_inactive_space() {
+        return;
+    }
+    if rune_objc::foundation::NSThread::is_main_thread() {
+        hooks.on_log(
+            false,
+            "handover window is on an inactive Space, but install() ran on the main thread; proceeding without blocking",
+        );
+        return;
+    }
+    hooks.on_log(
+        false,
+        "handover deferred: window is on an inactive Space; waiting until it becomes active",
+    );
+    while rune_core::handover::is_window_on_inactive_space() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        rune_core::handover::watch_active_space(Some(Box::new(move || {
+            tx.send(()).ok();
+        })));
+        if rx.recv().is_err() {
+            break;
+        }
+    }
+    rune_core::handover::watch_active_space(None);
+}
+
 /// Runs a live, window-preserving handover when `rune-host` reports a single eligible window, or
 /// falls back seamlessly to the standard `--apply-update` restart otherwise.
 pub(super) fn run_handover(

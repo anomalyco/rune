@@ -47,6 +47,24 @@ pub enum RestartStyle {
     Handover,
 }
 
+/// What [`RestartStyle::Handover`] does on macOS when the single eligible window is on an
+/// inactive Space (`NSWindow.isOnActiveSpace == false`).
+///
+/// Public AppKit has no API to open a new process's window on a specific inactive Space; ordering
+/// a replacement window in while another Space is active places it on the active Space (even under
+/// a standard restart).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandoverSpacePolicy {
+    /// Defer the handover (before calling `on_handover_save`, `on_before_handoff`, freezing input,
+    /// or swapping the bundle) until the outgoing window's Space becomes active, woken by
+    /// `NSWorkspaceActiveSpaceDidChangeNotification` with zero polling (default).
+    #[default]
+    WaitForActiveSpace,
+    /// Proceed immediately even when the outgoing window is on an inactive Space, which causes
+    /// AppKit to place the replacement window on the currently active Space.
+    Immediate,
+}
+
 /// Complete configuration for an application's self-updater instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdaterConfig {
@@ -117,6 +135,9 @@ pub struct UpdaterConfig {
     /// Optional timeout waiting for a [`RestartStyle::Handover`] replacement to enter `main` and
     /// draw its first frame (defaults to [`DEFAULT_HANDOVER_TIMEOUT`]).
     pub handover_timeout: Option<Duration>,
+    /// Policy for [`RestartStyle::Handover`] when the outgoing macOS window is on an inactive
+    /// Space (defaults to [`HandoverSpacePolicy::WaitForActiveSpace`]).
+    pub handover_space_policy: HandoverSpacePolicy,
     /// Cryptographic and OS code-signing trust policy.
     pub trust: TrustPolicy,
 }
@@ -158,6 +179,7 @@ impl UpdaterConfig {
             resume_downloads: false,
             restart_style: RestartStyle::Standard,
             handover_timeout: None,
+            handover_space_policy: HandoverSpacePolicy::WaitForActiveSpace,
             trust: TrustPolicy::default(),
         }
     }
@@ -246,6 +268,11 @@ impl UpdaterConfig {
 
     pub fn with_handover_timeout(mut self, timeout: Duration) -> Self {
         self.handover_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_handover_space_policy(mut self, policy: HandoverSpacePolicy) -> Self {
+        self.handover_space_policy = policy;
         self
     }
 
