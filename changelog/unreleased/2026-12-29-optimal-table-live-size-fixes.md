@@ -1,0 +1,1 @@
+- **Keep optimal table resizing and deferred scroll-offset feedback monotonic (`rune-kit-core`, `rune-runtime`).** Prevent `TableShrink::Optimal` from shrinking a column at an unchanged total row-line count while widening, and only reopen quiet layout-read feedback during in-place `live_size` relayout when a recorded layout read actually moved.

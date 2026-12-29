@@ -267,10 +267,21 @@ impl Renderer<'_> {
             let bleed_pen = bleed_penalty(bleed_px, pricing) * spine_mult * row_factor;
             let scroll_pen = if overflow > 0.0 { 22.0 + overflow / 16.0 } else { 0.0 };
             let total = res.col_cost + weights.w_bleed * bleed_pen + weights.w_scroll * scroll_pen;
+            // At equal total row-line count, avoid shrinking an existing column (for example,
+            // wrapping a single-line inline-code cell whose taller line height increases row
+            // height even though `b_lines` is unchanged).
+            let no_col_shrank = || {
+                prof.cols
+                    .iter()
+                    .enumerate()
+                    .all(|(j, c)| c.bps[res.idx[j]].outer >= cur.cols[j] - 0.5)
+            };
             let accept = cur.cost.is_infinite()
                 || (total < cur.cost
                     && (cur.over > 1.0
-                        || (overflow <= 1.0 && eff_w >= cur.w - 0.5 && b_lines <= cur.lines)));
+                        || (overflow <= 1.0
+                            && eff_w >= cur.w - 0.5
+                            && (b_lines < cur.lines || (b_lines == cur.lines && no_col_shrank())))));
             if accept {
                 cur = Pick {
                     cost: total,

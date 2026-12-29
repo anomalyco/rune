@@ -198,9 +198,11 @@ impl RuntimeCore {
         if captured_reflow && !res.relaid_out {
             self.edit.reflow_caret = None;
         }
-        if res.relaid_out {
-            self.commit.step_feedback(layout_read::FeedbackEvent::Reopened);
-            if !self.commit.layout_seen.is_empty() && self.layout_reads_moved() {
+        if res.relaid_out && !self.commit.layout_seen.is_empty() {
+            if !self.layout_feedback_open() && self.layout_reads_moved_peek() {
+                self.commit.step_feedback(layout_read::FeedbackEvent::Reopened);
+            }
+            if self.layout_reads_moved() {
                 self.commit.dirty = true;
                 res.layout_reads_moved = true;
             }
