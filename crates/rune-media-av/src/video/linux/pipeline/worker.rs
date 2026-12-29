@@ -328,7 +328,7 @@ pub(super) fn run_worker(
         }
     };
     let local_seekable = is_local_seekable_source(&resolved);
-    let is_live_stream = matches!(&resolved, ResolvedSource::AppSrc(s) if s.is_live());
+    let is_live_stream = source.is_live();
     let api = match gst_api() {
         Ok(api) => api,
         Err(err) => {
