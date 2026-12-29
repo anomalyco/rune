@@ -722,6 +722,7 @@ mod hosted {
         fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, StartError> { self.spec.app.try_resolve_args(inherited) }
         fn build(self: Box<Self>, req: HostedBuildRequest<'_>, on_core: &mut dyn FnMut(&mut RuntimeCore)) -> Result<HostedBuiltWindow, StartError> {
             let Erased { spec: WindowSpec { key, mut app, options, .. }, handle, secondary } = *self;
+            app.apply_launch_reason(crate::app::launch_reason());
             if req.sync_window_options { app.window_options = options.clone(); } else { app.window_options.copy_runtime_overrides(&options); }
             let shared_defaults = SharedWindowDefaults::from_app(&app);
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

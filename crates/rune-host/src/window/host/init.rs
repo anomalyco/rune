@@ -166,6 +166,7 @@ impl Host {
         incoming: IncomingListeners,
     ) -> Self {
         let WindowSpec { mut app, options, key, on_created } = window_spec;
+        app.apply_launch_reason(crate::app::launch_reason());
         let open = app.open;
         let mut prep = core::prepare_window(
             core::WindowPrepare {

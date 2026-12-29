@@ -31,6 +31,7 @@ use super::Factory;
     #[doc(hidden)] pub single_instance_dbus: bool,
     #[doc(hidden)] pub prewarm: bool,
     #[doc(hidden)] pub opens_at_launch: bool,
+    #[doc(hidden)] pub needs_launch_reason: bool,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fonts: &'static [&'static [u8]],
@@ -51,6 +52,7 @@ impl LaunchConfig {
             single_instance_dbus: app.single_instance_dbus,
             prewarm: app.gpu.is_none() && opens_at_launch,
             opens_at_launch,
+            needs_launch_reason: app.needs_launch_reason(),
             cpu_first: app.cpu_first,
             fonts: app.spec.fonts,
             service_messages: app.collect_service_messages(),
@@ -67,6 +69,7 @@ impl LaunchConfig {
             single_instance_dbus: true,
             prewarm: opens_at_launch,
             opens_at_launch,
+            needs_launch_reason: false,
             cpu_first,
             #[cfg(not(target_arch = "wasm32"))]
             fonts: &[],
@@ -275,7 +278,8 @@ fn run_configured(
     // initialize. `RUNE_WINDOW_BEFORE_LAUNCH` opts back into `applicationWillFinishLaunching:`;
     // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
     #[cfg(target_os = "macos")]
-    if crate::platform::macos::launch_policy::should_init_before_finish_launching(
+    if !config.needs_launch_reason
+        && crate::platform::macos::launch_policy::should_init_before_finish_launching(
         config.accessory,
         std::env::var_os("RUNE_WINDOW_AFTER_LAUNCH").is_some(),
         std::env::var_os("RUNE_WINDOW_BEFORE_LAUNCH").is_some(),
@@ -408,6 +412,8 @@ fn run_configured(
     };
     super::shell_hooks::incoming_prepare();
     #[cfg(target_os = "macos")]
+    let _launch_reason_guard = crate::app::launch_reason::install_macos_guard();
+    #[cfg(target_os = "macos")]
     let _remote_notifications_guard = {
         crate::app::remote_notification::prepare();
         crate::platform::macos::remote_notification::install_guard()
@@ -455,6 +461,8 @@ fn run_configured(
     drop(_app_icon_guard);
     #[cfg(target_os = "macos")]
     drop(_remote_notifications_guard);
+    #[cfg(target_os = "macos")]
+    drop(_launch_reason_guard);
     // Mark every surviving Wayland helper dead, detach any surviving `SessionLockWire`, and shut
     // down global TLS helpers *before* `linux_display_guard` / `wayland_owned_display` drops the
     // last `OwnedDisplayHandle` and closes `wl_display`.
