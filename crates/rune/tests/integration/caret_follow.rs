@@ -91,7 +91,9 @@ fn single_line_fields_follow_the_caret_both_ways() {
     assert!(c[0] > field[0] + 60.0 && c[0] + c[2] <= field[0] + field[2] + 0.01, "caret {c:?} at the field's end {field:?}");
     // The reported caret is the drawn one.
     let want = caret_ink().premul(1.0);
-    let drawn = rt.instances.iter().find(|i| i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)).expect("drawn caret").rect;
+    let inst = rt.instances.iter().find(|i| i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)).expect("drawn caret");
+    let off = rt.spatial_nodes().get(usize::from(inst.spatial_id())).map_or([0.0; 2], |n| n.offset);
+    let drawn = [inst.rect[0] + off[0], inst.rect[1] + off[1], inst.rect[2], inst.rect[3]];
     assert!((drawn[0] / 2.0 - c[0]).abs() < 1.0, "drawn {drawn:?} vs {c:?}");
     assert!(drawn[1] / 2.0 >= c[1] && (drawn[1] + drawn[3]) / 2.0 <= c[1] + c[3], "drawn {drawn:?} inside the caret line {c:?}");
     // Home shifts back to the start.
