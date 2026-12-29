@@ -155,14 +155,14 @@ impl RuntimeCore {
 
     #[inline]
     fn picked_fast(&self, p: super::input::hit::PackedPick, x: f32, y: f32) -> Picked {
-        if p.unit_axis_aligned {
+        let n = self.tree.node(p.node_idx);
+        if p.unit_axis_aligned && !n.virtual_list() {
             let rect = self.spatial_offset_xywh(p.node_idx, p.drawn_rect.unwrap_or_else(|| self.paint.drawn[p.node_idx]));
             let data = if p.no_el_data {
                 Vec::new()
             } else {
                 self.data_path(p.node_idx)
             };
-            let n = self.tree.node(p.node_idx);
             return Picked {
                 path: n.path.clone(),
                 key: n.key.clone(),
