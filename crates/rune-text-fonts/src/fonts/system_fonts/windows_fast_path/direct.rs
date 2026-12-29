@@ -92,6 +92,11 @@ const CASCADIA_CODE: DirectFontSpec = DirectFontSpec {
     files: &["CascadiaCode.ttf"],
     preferred: &["Cascadia Code"],
 };
+const MYANMAR_TEXT: DirectFontSpec = DirectFontSpec {
+    bit: 1 << 11,
+    files: &["mmrtext.ttf"],
+    preferred: &["Myanmar Text"],
+};
 
 /// Primary upright CJK font specification for a BCP 47 `locale` tag, or `None` when absent or not
 /// one of Windows' bundled CJK locales (`zh`, `ja`, `ko`).
@@ -124,6 +129,7 @@ pub fn primary_spec_for_script(script: &[u8; 4]) -> Option<DirectFontSpec> {
         b"Arab" | b"Hebr" => Some(SEGOE),
         b"Deva" | b"Beng" | b"Taml" => Some(NIRMALA),
         b"Thai" => Some(LEELAW),
+        b"Mymr" => Some(MYANMAR_TEXT),
         _ => None,
     }
 }

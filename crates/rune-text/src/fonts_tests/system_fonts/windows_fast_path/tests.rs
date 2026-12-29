@@ -497,6 +497,7 @@ fn direct_locale_script_and_family_lookup_matches_expected_windows_primaries() {
         Some(&["Nirmala.ttf", "Nirmala.ttc"][..])
     );
     assert_eq!(primary_spec_for_script(b"Thai").map(|s| s.files), Some(&["LeelawUI.ttf"][..]));
+    assert_eq!(primary_spec_for_script(b"Mymr").map(|s| s.files), Some(&["mmrtext.ttf"][..]));
     assert_eq!(primary_spec_for_script(b"Latn"), None);
 }
 

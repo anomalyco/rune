@@ -40,6 +40,121 @@ fn tamil_script_fallback_is_registered_with_retry_locale_and_windows_defaults() 
 }
 
 #[test]
+fn myanmar_script_fallback_is_registered_and_beats_symbol_tail() {
+    use super::tests::{glyph_signature, register_test_font};
+    use crate::{FontConfig, TextStyle};
+
+    let mymr = fallback::SCRIPT_FONTS
+        .iter()
+        .find(|sf| sf.script == b"Mymr")
+        .expect("Mymr entry in SCRIPT_FONTS");
+    for ch in ['\u{1000}', 'တ', '\u{1031}', '\u{109F}', '\u{A9E0}', '\u{A9FF}', '\u{AA60}', '\u{AA7F}'] {
+        assert!(mymr.covers(ch), "Mymr should cover U+{:04X}", ch as u32);
+    }
+    assert!(!mymr.covers('a'));
+
+    assert_eq!(fallback_retry_locales(&['မ', '\u{103C}'], Some("my-MM")), vec!["my", ""]);
+    assert_eq!(fallback_retry_locales(&['မ'], Some("my")), vec![""]);
+    assert_eq!(fallback_retry_locales(&['မ'], Some("")), vec!["my"]);
+
+    #[cfg(windows)]
+    {
+        use crate::fonts::system_fonts::script_fallbacks::windows_script_default_families;
+        assert_eq!(windows_script_default_families(b"Mymr"), &["Myanmar Text"]);
+    }
+
+    // Even when a broad-coverage fallback font (such as GNU Unifont) is already in the symbol
+    // tail, a registered `Mymr` script fallback wins for Myanmar clusters.
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    let mut ts = TextSystem::with_config(
+        FontConfig::new().fonts(&[INTER]).families("Inter", "Inter").system_fonts(false),
+    );
+    ts.font_state.symbol_families.clear();
+    register_test_font(&mut ts, make_test_font("Mock Unifont", &['က', 'တ', '✦'], false));
+    ts.font_state.push_symbol_family_for_test("Mock Unifont", false);
+    let noto = register_test_font(&mut ts, make_test_font("Mock Noto Myanmar", &['က', 'တ'], false));
+    ts.font_state.append_script_fallbacks(b"Mymr", &[noto]);
+    let (glyphs, _, _) = glyph_signature(&mut ts, "ကတ", &[], TextStyle::new(14.0, 400.0));
+    assert_eq!(
+        glyphs,
+        vec![("Mock Noto Myanmar".to_owned(), 1), ("Mock Noto Myanmar".to_owned(), 2)],
+    );
+}
+
+#[test]
+fn myanmar_runs_preserve_shaped_mark_positions() {
+    use crate::layout::symbol_spacing::{RunMarkY, run_mark_y_offsets};
+    use crate::{FontConfig, PositionedItem, TextStyle};
+
+    let mock = make_test_font("Mock Mymr", &['ည', '\u{1037}', '\u{103A}'], false);
+    let mut ts = TextSystem::with_config(
+        FontConfig::new().with_font(mock).families("Mock Mymr", "Mock Mymr").system_fonts(false),
+    );
+    let layout = ts.layout_rich("ည့်", &[], TextStyle::new(16.0, 400.0), 1.0, None);
+    let mut saw_run = false;
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedItem::GlyphRun(gr) = item else { continue };
+            saw_run = true;
+            assert!(gr.run().raw().has_mark_pos(), "Myanmar run must set has_mark_pos");
+            assert!(run_mark_y_offsets(&gr).is_none(), "Myanmar run must skip RunMarkY");
+        }
+    }
+    assert!(saw_run);
+
+    #[cfg(target_os = "macos")]
+    let sys_fonts: &[(&str, &str)] = &[
+        ("/System/Library/Fonts/NotoSansMyanmar.ttc", "Noto Sans Myanmar"),
+        ("/System/Library/Fonts/Supplemental/Myanmar Sangam MN.ttc", "Myanmar Sangam MN"),
+        ("/System/Library/Fonts/Supplemental/Myanmar MN.ttc", "Myanmar MN"),
+    ];
+    #[cfg(target_os = "windows")]
+    let win_path = std::path::PathBuf::from(
+        std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+    )
+    .join("Fonts")
+    .join("mmrtext.ttf");
+    #[cfg(target_os = "windows")]
+    let win_str = win_path.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    let sys_fonts: &[(&str, &str)] = &[(win_str.as_str(), "Myanmar Text")];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let sys_fonts: &[(&str, &str)] = &[];
+
+    let words = [
+        "မင်္ဂလာပါ",
+        "မြန်မာ",
+        "ကျေးဇူးတင်ပါတယ်",
+        "နေကောင်းလား",
+        "ကြည့်ရှု",
+        "သိပ္ပံ",
+        "သင်္ကြန်",
+        "မန္တလေး",
+        "သုံး",
+    ];
+    for &(path, family) in sys_fonts {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let mut ts = TextSystem::with_config(
+            FontConfig::new().with_font(bytes).families(family, family).system_fonts(false),
+        );
+        for word in words {
+            let layout = ts.layout_rich(word, &[], TextStyle::new(16.0, 400.0), 1.0, None);
+            for line in layout.lines() {
+                for item in line.items() {
+                    let PositionedItem::GlyphRun(gr) = item else { continue };
+                    assert!(gr.run().raw().has_mark_pos(), "{family}: {word}");
+                    assert!(run_mark_y_offsets(&gr).is_none(), "{family}: {word}");
+                    let mut my = RunMarkY::new(&gr);
+                    for g in gr.glyphs() {
+                        assert_eq!(my.next_y(&gr, g).to_bits(), g.y.to_bits(), "{family}: {word}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn empty_script_fallback_never_permanently_latches_script_bit() {
     let arab_idx = fallback::SCRIPT_FONTS
         .iter()

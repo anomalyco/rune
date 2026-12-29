@@ -30,6 +30,7 @@ pub fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'sta
             b"Beng" => "bn",
             b"Taml" => "ta",
             b"Thai" => "th",
+            b"Mymr" => "my",
             _ => continue,
         };
         if locale.is_none_or(|l| !l.eq_ignore_ascii_case(base)) && !retries.contains(&base) {
@@ -50,6 +51,7 @@ pub fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static s
         b"Arab" | b"Hebr" => &["Segoe UI", "Arial"],
         b"Deva" | b"Beng" | b"Taml" => &["Nirmala UI", "Nirmala Text"],
         b"Thai" => &["Leelawadee UI", "Tahoma"],
+        b"Mymr" => &["Myanmar Text"],
         _ => &[],
     }
 }

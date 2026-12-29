@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 use crate::fonts::locale::{FallbackKey, Language, Script};
 
-use samples::preferred_otlayout_tag;
+pub(crate) use samples::{default_script_lang, preferred_otlayout_tag};
 
 #[repr(C)]
 struct FcConfig(c_void);
@@ -682,7 +682,8 @@ impl FontconfigSystem {
         let Some(mut pat) = PatternGuard::new(lib) else {
             return Vec::new();
         };
-        let lang_guard = key.locale_str().and_then(|loc| LangSetGuard::new(lib, loc));
+        let lang = key.locale_str().or_else(|| default_script_lang(script));
+        let lang_guard = lang.and_then(|loc| LangSetGuard::new(lib, loc));
         let char_guard = script_sample(script).and_then(|s| CharSetGuard::from_sample(lib, s));
         if let Some(ref ls) = lang_guard {
             pat.add_langset(ls);

@@ -304,7 +304,7 @@ fn italic_uses_the_real_face_or_a_synthetic_oblique() {
     }
 }
 
-/// Hebrew, Arabic, Devanagari, Bengali, Tamil, and Thai load their system fonts on first use and
+/// Hebrew, Arabic, Devanagari, Bengali, Tamil, Thai, and Myanmar load their system fonts on first use and
 /// shape with real glyphs; Latin text loads none of them.
 #[test]
 fn scripts_load_their_system_fonts_on_first_use() {
@@ -318,6 +318,7 @@ fn scripts_load_their_system_fonts_on_first_use() {
         (b"Beng", "ওহে বিশ্ব"),
         (b"Taml", "வணக்கம் உலகம்"),
         (b"Thai", "สวัสดีชาวโลก"),
+        (b"Mymr", "မင်္ဂလာပါ"),
     ];
     let mut tested = 0usize;
     for fonts in fallback::SCRIPT_FONTS {

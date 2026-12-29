@@ -358,12 +358,12 @@ impl Shaper {
                 last.flags |= super::super::shaped::RUN_FLAG_IS_CJK;
             }
             // Skip the post-shaping bbox mark-stacking guard when the plan already carries both
-            // GPOS mark-to-base/ligature and mark-to-mark lookups, or for Thai/Lao (where marks
-            // sit beside tall stems such as ป ฝ ฟ and tuck under descenders such as ฎ ฏ via GPOS,
-            // GSUB, AAT, or legacy PUA glyphs, including decomposed SARA AM). Gate Latn/Zyyy on
-            // non-ASCII combining marks so ASCII and UI-punct runs keep identical flags to the
-            // ASCII and segmented fast paths.
-            let has_mark_pos = matches!(&sc, b"Thai" | b"Laoo")
+            // GPOS mark-to-base/ligature and mark-to-mark lookups, or for Thai/Lao/Myanmar (where
+            // marks sit beside tall stems such as ป ฝ ฟ or tuck under descenders such as ฎ ฏ and ည
+            // via GPOS, GSUB, AAT morx/kerx, or legacy PUA glyphs, including decomposed SARA AM).
+            // Gate Latn/Zyyy on non-ASCII combining marks so ASCII and UI-punct runs keep identical
+            // flags to the ASCII and segmented fast paths.
+            let has_mark_pos = matches!(&sc, b"Thai" | b"Laoo" | b"Mymr")
                 || (plan.has_mark_positioning()
                     && (!matches!(&sc, b"Latn" | b"Zyyy")
                         || (ctx.byte_range.len() != ctx.char_range.len()

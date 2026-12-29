@@ -239,3 +239,44 @@ fn missing_char_fallback_finds_installed_common_and_rare_latin_fonts() {
         }
     }
 }
+
+#[test]
+fn myanmar_fallback_prefers_mym2_otlayout_and_my_lang() {
+    use super::super::fontconfig_ffi::{
+        capability_has_otlayout, default_script_lang, preferred_otlayout_tag,
+        select_fallback_candidate,
+    };
+
+    let mymr = Script::from_bytes(*b"Mymr");
+    let arab = Script::from_bytes(*b"Arab");
+    let latn = Script::from_bytes(*b"Latn");
+
+    assert_eq!(default_script_lang(mymr), Some("my"));
+    assert_eq!(default_script_lang(latn), None);
+    assert_eq!(preferred_otlayout_tag(mymr), Some("mym2"));
+    assert_eq!(preferred_otlayout_tag(arab), Some("arab"));
+    assert_eq!(preferred_otlayout_tag(latn), None);
+
+    let sample = script_sample(mymr).expect("Mymr sample");
+    let sample_len = sample.chars().count() as u32;
+    assert_eq!(sample_len, 8);
+
+    // GNU Unifont (`otlayout:DFLT otlayout:thai`) and Zawgyi (`otlayout:DFLT`) lack `mym2`.
+    let unifont_has = capability_has_otlayout("otlayout:DFLT otlayout:thai", "mym2");
+    let zawgyi_has = capability_has_otlayout("otlayout:DFLT", "mym2");
+    let noto_has = capability_has_otlayout("otlayout:mym2", "mym2");
+    assert!(!unifont_has && !zawgyi_has && noto_has);
+
+    assert_eq!(
+        select_fallback_candidate(
+            [
+                (Some(0), unifont_has, sample_len),
+                (Some(1), zawgyi_has, sample_len),
+                (Some(2), noto_has, sample_len),
+            ],
+            sample_len,
+            true,
+        ),
+        Some(2),
+    );
+}
