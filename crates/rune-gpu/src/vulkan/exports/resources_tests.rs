@@ -774,3 +774,212 @@ fn report_vk_error_for_prefixes_resource_label() {
     let tex_msg = rune_core::task::block_on(tex_scope.pop()).expect("texture error").to_string();
     assert!(tex_msg.contains("bad_tex:"), "{tex_msg}");
 }
+
+#[cfg(feature = "wgsl-compiler")]
+#[test]
+fn depth_prepass_then_mrt_same_encoder_preserves_attachment_1() {
+    use std::borrow::Cow;
+
+    use crate::types::{
+        BlendComponent, BlendFactor, BlendOperation, BlendState, COPY_BYTES_PER_ROW_ALIGNMENT,
+        Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor, CompareFunction,
+        DepthBiasState, DepthStencilState, LoadOp, MapMode, MultisampleState, Operations,
+        ShaderModuleDescriptor, ShaderSource, StencilState, StoreOp, TexelCopyBufferInfo,
+        TexelCopyBufferLayout,
+    };
+    use crate::vulkan::command::pass::needs_lavapipe_mrt_split;
+
+    use super::{
+        FragmentState, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
+        RenderPassDescriptor,
+    };
+
+    const WGSL: &str = r#"
+struct FsOut {
+    @location(0) att0: vec4<f32>,
+    @location(1) att1: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(pos[vid], 0.5, 1.0);
+}
+
+@fragment
+fn fs_mrt() -> FsOut {
+    return FsOut(vec4<f32>(1.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
+}
+"#;
+
+    crate::register_wgsl_compiler();
+    let Some((device, queue)) = try_create_device() else { return };
+    let is_lavapipe = needs_lavapipe_mrt_split(
+        device.0.shared.physical_properties.vendor_id,
+        device.0.shared.adapter_info.device_type,
+    );
+
+    let ext = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    let mk_tex = |label, format, usage| {
+        device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: ext,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let depth = mk_tex("prepass_depth", TextureFormat::Depth32Float, TextureUsages::RENDER_ATTACHMENT);
+    let att0 = mk_tex("mrt_att0", TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
+    let att1 = mk_tex("mrt_att1", TextureFormat::Rgba8Unorm, TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
+    let depth_view = depth.create_view(&TextureViewDescriptor::default());
+    let view0 = att0.create_view(&TextureViewDescriptor::default());
+    let view1 = att1.create_view(&TextureViewDescriptor::default());
+
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("depth_mrt"),
+        source: ShaderSource::Wgsl(Cow::Borrowed(WGSL)),
+    });
+    assert!(shader.is_valid());
+    let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("depth_mrt_pl"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let depth_pipe = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("depth_prepass"),
+        layout: Some(&pl),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState::default(),
+        depth_stencil: Some(DepthStencilState {
+            format: TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(CompareFunction::Less),
+            stencil: StencilState::default(),
+            bias: DepthBiasState::default(),
+        }),
+        multisample: MultisampleState::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let additive = BlendState {
+        color: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
+        alpha: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
+    };
+    let mut att0_blends = vec![None];
+    if device.0.shared.has_independent_blend {
+        // Reproduces OIT-style independent blend: if Lavapipe loses `independent_blend_enable`,
+        // att1 inherits att0's additive (ONE, ONE) blend and `0.0 + 1.0` leaves it at clear white.
+        att0_blends.push(Some(additive));
+    }
+
+    let row_bytes = COPY_BYTES_PER_ROW_ALIGNMENT;
+    let slice_bytes = u64::from(row_bytes) * u64::from(ext.height);
+    let rb = device.create_buffer(&BufferDescriptor {
+        label: Some("mrt_rb"),
+        size: slice_bytes * 2,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    for att0_blend in att0_blends {
+        let targets = [
+            Some(ColorTargetState { format: TextureFormat::Rgba8Unorm, blend: att0_blend, write_mask: ColorWrites::ALL }),
+            Some(ColorTargetState { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: ColorWrites::ALL }),
+        ];
+        let mrt_pipe = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("mrt_pipe"),
+            layout: Some(&pl),
+            vertex: VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mrt"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut rp = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("depth_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            rp.set_pipeline(&depth_pipe);
+            rp.draw(0..3, 0..1);
+        }
+        {
+            let mut rp = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("mrt_pass"),
+                color_attachments: &[
+                    Some(RenderPassColorAttachment {
+                        view: &view0, depth_slice: None, resolve_target: None,
+                        ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+                    }),
+                    Some(RenderPassColorAttachment {
+                        view: &view1, depth_slice: None, resolve_target: None,
+                        ops: Operations { load: LoadOp::Clear(Color::WHITE), store: StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            rp.set_pipeline(&mrt_pipe);
+            rp.draw(0..3, 0..1);
+        }
+        for (tex, offset) in [(&att0, 0), (&att1, slice_bytes)] {
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                TexelCopyBufferInfo {
+                    buffer: &rb,
+                    layout: TexelCopyBufferLayout {
+                        offset, bytes_per_row: Some(row_bytes), rows_per_image: Some(ext.height),
+                    },
+                },
+                ext,
+            );
+        }
+        enc.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
+        let cb = enc.finish();
+        let prefix_len = cb.raw.as_ref().expect("valid cb").uses.prefix_cbs.len();
+        assert_eq!(prefix_len, usize::from(is_lavapipe), "split only on Mesa Lavapipe");
+        queue.submit([cb]);
+        device.poll(PollType::wait_indefinitely()).expect("poll depth+mrt");
+        device.poll(PollType::Poll).expect("poll depth+mrt map");
+        assert!(rune_core::task::block_on(scope.pop()).is_none());
+        {
+            let mapped = rb.slice(..).get_mapped_range().expect("mrt readback");
+            let off1 = slice_bytes as usize;
+            assert_eq!(&mapped[0..4], &[255, 0, 0, 255], "att0 (blend={att0_blend:?})");
+            assert_eq!(&mapped[off1..off1 + 4], &[0, 0, 0, 255], "att1 (blend={att0_blend:?})");
+        }
+        rb.unmap();
+    }
+}

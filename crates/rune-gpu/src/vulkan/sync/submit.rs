@@ -437,9 +437,11 @@ fn push_raw_cb(
     take_pool: bool,
 ) {
     if let Some(pre) = preamble {
+        raw_cbs.extend_from_slice(&pre.uses.prefix_cbs);
         raw_cbs.push(pre.raw);
         if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
     }
+    raw_cbs.extend_from_slice(&cb.uses.prefix_cbs);
     raw_cbs.push(cb.raw);
     extra_slabs.extend(cb.uses.upload_slabs.iter().cloned());
     if take_pool { if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); } }

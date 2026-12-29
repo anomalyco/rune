@@ -488,3 +488,106 @@ fn framebuffer_mark_used_is_monotonic_under_relaxed_guard() {
     fb.mark_used(42);
     assert_eq!(fb.last_used_serial(), u64::MAX);
 }
+
+#[test]
+fn lavapipe_mrt_split_predicate_targets_only_mesa_cpu_and_multi_slot_passes() {
+    use crate::types::DeviceType;
+    use super::pass::{MESA_VENDOR_ID, needs_lavapipe_mrt_split, should_split_before_render_pass};
+
+    assert!(needs_lavapipe_mrt_split(MESA_VENDOR_ID, DeviceType::Cpu));
+    assert!(!needs_lavapipe_mrt_split(MESA_VENDOR_ID, DeviceType::DiscreteGpu));
+    assert!(!needs_lavapipe_mrt_split(MESA_VENDOR_ID, DeviceType::IntegratedGpu));
+    assert!(!needs_lavapipe_mrt_split(MESA_VENDOR_ID, DeviceType::VirtualGpu));
+    assert!(!needs_lavapipe_mrt_split(MESA_VENDOR_ID, DeviceType::Other));
+    for vendor in [0x1002, 0x10DE, 0x8086, 0x1AE0, 0x5143, 0x13B5] {
+        assert!(!needs_lavapipe_mrt_split(vendor, DeviceType::Cpu));
+        assert!(!needs_lavapipe_mrt_split(vendor, DeviceType::DiscreteGpu));
+    }
+
+    assert!(!should_split_before_render_pass(false, 0));
+    assert!(!should_split_before_render_pass(false, 1));
+    assert!(!should_split_before_render_pass(false, 2));
+    assert!(!should_split_before_render_pass(true, 0));
+    assert!(!should_split_before_render_pass(true, 1));
+    assert!(should_split_before_render_pass(true, 2));
+    assert!(should_split_before_render_pass(true, 4));
+}
+
+#[test]
+fn rotate_command_buffer_handles_success_and_error_paths_and_clears_uses() {
+    use super::pass::rotate_command_buffer_with;
+    use super::scratch::EncoderUses;
+
+    let cb1 = vk::CommandBuffer::from_raw(1);
+    let cb2 = vk::CommandBuffer::from_raw(2);
+    let cb3 = vk::CommandBuffer::from_raw(3);
+
+    // Happy path: prev moves to prefix_cbs, active becomes next, split flag clears.
+    let (mut active, mut recording) = (cb1, true);
+    let mut uses = EncoderUses::default();
+    uses.needs_mrt_cb_split = true;
+    assert!(!uses.is_empty());
+    let mut discarded = Vec::new();
+    let mut ended = Vec::new();
+    rotate_command_buffer_with(
+        &mut active, &mut recording, &mut uses, &mut discarded, cb2,
+        |_| Ok(()),
+        |cb| { ended.push(cb); Ok(()) },
+    ).expect("rotate ok");
+    assert_eq!(active, cb2);
+    assert!(recording);
+    assert_eq!(uses.prefix_cbs, vec![cb1]);
+    assert!(!uses.needs_mrt_cb_split);
+    assert!(!uses.is_empty());
+    assert!(discarded.is_empty());
+    assert_eq!(ended, vec![cb1]);
+
+    // Begin failure: next is discarded, active stays recording, split flag remains armed.
+    uses.needs_mrt_cb_split = true;
+    let err = rotate_command_buffer_with(
+        &mut active, &mut recording, &mut uses, &mut discarded, cb3,
+        |_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+        |_| panic!("end must not run when begin fails"),
+    );
+    assert!(err.is_err());
+    assert_eq!(active, cb2);
+    assert!(recording);
+    assert!(uses.needs_mrt_cb_split);
+    assert_eq!(uses.prefix_cbs, vec![cb1]);
+    assert_eq!(discarded, vec![cb3]);
+
+    // End(prev) failure: next is ended and discarded, recording becomes false, prev not prefixed.
+    discarded.clear();
+    ended.clear();
+    let err = rotate_command_buffer_with(
+        &mut active, &mut recording, &mut uses, &mut discarded, cb3,
+        |_| Ok(()),
+        |cb| {
+            ended.push(cb);
+            if cb == cb2 { Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY) } else { Ok(()) }
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(active, cb2);
+    assert!(!recording);
+    assert_eq!(ended, vec![cb2, cb3]);
+    assert_eq!(discarded, vec![cb3]);
+    assert_eq!(uses.prefix_cbs, vec![cb1]);
+
+    // Non-recording guard: discards next without calling begin or end.
+    discarded.clear();
+    let err = rotate_command_buffer_with(
+        &mut active, &mut recording, &mut uses, &mut discarded, cb3,
+        |_| panic!("begin must not run when not recording"),
+        |_| panic!("end must not run when not recording"),
+    );
+    assert!(err.is_err());
+    assert_eq!(discarded, vec![cb3]);
+
+    // EncoderUses::clear() resets both prefix_cbs and needs_mrt_cb_split for pooled reuse.
+    uses.needs_mrt_cb_split = true;
+    uses.clear();
+    assert!(uses.is_empty());
+    assert!(uses.prefix_cbs.is_empty());
+    assert!(!uses.needs_mrt_cb_split);
+}

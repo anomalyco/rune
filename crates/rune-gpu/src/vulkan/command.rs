@@ -679,6 +679,7 @@ impl VulkanCommandEncoder {
         let fb_raw = framebuffer.raw();
 
         self.flush_pending_transfer_barrier();
+        if pass::should_split_before_render_pass(self.uses.needs_mrt_cb_split, desc.color_attachments.len()) { self.split_command_buffer()?; }
         before_begin(self)?;
         self.flush_pending_transfer_barrier();
         let mut batch = ImageBarrierBatch::new();
@@ -741,7 +742,7 @@ impl VulkanCommandEncoder {
         if self.recording { self.flush_pending_transfer_barrier(); }
         self.end_recording_with(end)?;
         let mut pool = self.pool.take();
-        if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
+        if let Some(p) = pool.as_mut() { p.submitted.extend_from_slice(&self.uses.prefix_cbs); p.submitted.push(self.active); }
         let mut uses = core::mem::take(&mut self.uses);
         let has_raw = uses.has_raw_vk_cmd();
         for ((tex_key, mip, layer), (texture, assumed_initial, final_state, first_use_barrier, local_full, skip_preamble_fixup)) in self.local_images.drain() {
@@ -777,6 +778,7 @@ impl VulkanCommandEncoder {
         self.local_transient.clear();
         if let Some(mut pool) = self.pool.take() {
             if core::mem::replace(&mut self.recording, false) { end(&self.shared.raw, self.active).ok(); }
+            pool.discarded.extend(self.uses.prefix_cbs.drain(..));
             pool.discarded.push(self.active);
             self.shared.recycle_command_pool(pool);
         }
