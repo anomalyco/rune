@@ -12,9 +12,9 @@ use rune_objc::{
 
 use super::{
     AnchorBounds, DismissedAnchor, LeftMouseDownInfo, MenuOutcome, MouseEventStamp, OwnedMenu,
-    PENDING_DISMISS, Picks, RepostDecision, Target, build, clear_pending_for_window, collect_ids,
-    on_local_left_mouse_down, peek_decision, run_menu, step_decision,
-    will_suppress_left_mouse_down,
+    PENDING_DISMISS, Picks, Presentation, RepostDecision, Target, build, clear_pending_for_window,
+    collect_ids, context_menu_event, on_local_left_mouse_down, peek_decision, presentation_for,
+    run_menu, step_decision, will_suppress_left_mouse_down,
 };
 use crate::popup_menu::{PopupItem, PopupMenu, Session};
 
@@ -400,6 +400,98 @@ fn badge_items_attach_native_badge_or_fallback_title_on_main(_mtm: crate::testin
     }
 }
 
+#[test]
+fn presentation_uses_context_menu_only_for_unpositioned_point_anchors() {
+    assert_eq!(presentation_for(false, false), Presentation::Context);
+    assert_eq!(presentation_for(true, false), Presentation::Positioned);
+    assert_eq!(presentation_for(true, true), Presentation::Positioned);
+    assert_eq!(presentation_for(false, true), Presentation::Positioned);
+}
+
+unsafe extern "C-unwind" fn test_view_is_flipped(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    rune_objc::objc_bool(true)
+}
+
+fn flipped_test_view(frame: NSRect) -> Retained<NSView> {
+    static CLS: std::sync::OnceLock<&'static rune_objc::Class> = std::sync::OnceLock::new();
+    let cls = rune_objc::register_once(&CLS, class!(NSView), c"RunePopupMenuFlippedTestView", |builder| {
+        let types = if cfg!(target_arch = "aarch64") { c"B@:" } else { c"c@:" };
+        // SAFETY: `test_view_is_flipped` matches `-[NSView isFlipped]` ABI on arm64 and x86_64.
+        unsafe {
+            let imp = std::mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL,
+                rune_objc::Imp,
+            >(test_view_is_flipped);
+            assert!(builder.add_method(sel!(isFlipped), imp, types));
+        }
+    });
+    // SAFETY: main-thread `NSView` subclass `alloc`/`initWithFrame:` returns `+1` or null.
+    let raw: *mut NSView = unsafe {
+        let alloc: *mut AnyObject = msg_send![cls, alloc];
+        msg_send![alloc, initWithFrame: frame]
+    };
+    // SAFETY: `raw` is `+1` retained per the `init` method family.
+    unsafe { Retained::from_retained(raw) }.expect("flipped test NSView")
+}
+
+#[test]
+fn context_menu_event_converts_view_points_and_rejects_invalid_inputs() {
+    crate::testing::on_main();
+}
+
+fn context_menu_event_converts_view_points_and_rejects_invalid_inputs_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(200.0, 120.0));
+    // SAFETY: `on_main` runs this body on the macOS main thread.
+    let root = unsafe { NSView::with_frame(frame) };
+    let unflipped = context_menu_event(&root, NSPoint::new(40.0, 30.0), 7)
+        .expect("valid unflipped context menu event");
+    assert_eq!(unflipped.event_type(), NSEventType::RightMouseDown);
+    assert_eq!(unflipped.window_number(), 7);
+    assert_eq!(unflipped.location_in_window(), NSPoint::new(40.0, 30.0));
+    assert_eq!(unflipped.click_count(), Some(1));
+    assert_eq!(unflipped.modifier_flags(), NSEventModifierFlags::empty());
+    assert!(unflipped.timestamp() > 0.0);
+
+    // Flipped view inside an unflipped root converts top-left y=30 to bottom-left y=90.
+    let flipped = flipped_test_view(frame);
+    // SAFETY: both `root` and `flipped` are live main-thread `NSView` instances.
+    unsafe {
+        let (): () = msg_send![&root, addSubview: flipped.as_objc_ptr()];
+    }
+    assert!(flipped.is_flipped());
+    let flipped_ev = context_menu_event(&flipped, NSPoint::new(40.0, 30.0), 7)
+        .expect("valid flipped context menu event");
+    assert_eq!(flipped_ev.location_in_window(), NSPoint::new(40.0, 90.0));
+
+    // Reject non-positive window numbers and non-finite coordinates.
+    assert!(context_menu_event(&root, NSPoint::new(40.0, 30.0), 0).is_none());
+    assert!(context_menu_event(&root, NSPoint::new(40.0, 30.0), -1).is_none());
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(context_menu_event(&root, NSPoint::new(bad, 30.0), 7).is_none());
+        assert!(context_menu_event(&root, NSPoint::new(40.0, bad), 7).is_none());
+    }
+
+    // `NSEvent::mouse_event` rejects non-mouse event kinds.
+    for non_mouse in [NSEventType::KeyDown, NSEventType::ApplicationDefined] {
+        assert!(
+            NSEvent::mouse_event(
+                non_mouse,
+                NSPoint::new(10.0, 10.0),
+                NSEventModifierFlags::empty(),
+                1.0,
+                7,
+                None,
+                0,
+                1,
+                0.0,
+            )
+            .is_none()
+        );
+    }
+}
+
 crate::testing::register_main_thread_tests! {
     cancelled_session_still_clears_menu_and_submenu_targets => cancelled_session_still_clears_menu_and_submenu_targets_on_main,
     normal_and_unwinding_sessions_clear_targets_and_resolve_once => normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main,
@@ -407,4 +499,5 @@ crate::testing::register_main_thread_tests! {
     synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly => synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main,
     symbol_items_request_visible_image => symbol_items_request_visible_image_on_main,
     badge_items_attach_native_badge_or_fallback_title => badge_items_attach_native_badge_or_fallback_title_on_main,
+    context_menu_event_converts_view_points_and_rejects_invalid_inputs => context_menu_event_converts_view_points_and_rejects_invalid_inputs_on_main,
 }

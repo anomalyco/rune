@@ -13,7 +13,7 @@ use crate::{class, msg_send};
 
 use super::flags::NSEventModifierFlags;
 use super::sys::{
-    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem, NSView,
+    NSEvent, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem, NSView,
 };
 use super::types::NSControlStateValue;
 
@@ -188,6 +188,27 @@ impl NSMenu {
             ]
         };
         from_objc_bool(ok)
+    }
+
+    /// Displays the menu as a contextual menu for `event` over `view`
+    /// (`+[NSMenu popUpContextMenu:withEvent:forView:]`).
+    ///
+    /// Unlike [`Self::pop_up_menu`], AppKit applies native contextual-menu placement:
+    /// shifting upward near the bottom of the screen, flipping left near the right edge,
+    /// and opening without pre-highlighting the first item.
+    #[inline]
+    pub fn pop_up_context_menu(&self, event: &NSEvent, view: &NSView) {
+        let cls = class!(NSMenu);
+        // SAFETY: `self`, `event`, and `view` are valid AppKit objects; matches
+        // `+[NSMenu popUpContextMenu:withEvent:forView:]`.
+        unsafe {
+            let (): () = msg_send![
+                cls,
+                popUpContextMenu: self.as_objc_ptr(),
+                withEvent: event.as_objc_ptr(),
+                forView: view.as_objc_ptr()
+            ];
+        }
     }
 
     /// Dismisses the menu while tracking (`cancelTracking`).
