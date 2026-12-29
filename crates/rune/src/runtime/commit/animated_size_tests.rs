@@ -588,3 +588,197 @@ fn decay_curve_normalizes_to_instant_and_reaches_requested_target_from_rest() {
     assert!(node_height_is_auto(&rt, "panel"));
     assert!(!node_is_collapsing(&rt, "panel"));
 }
+
+#[test]
+fn animated_size_preserves_pending_target_across_back_to_back_commits() {
+    struct App {
+        w: f32,
+        h: f32,
+        unrelated: u32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let anim = Spring::new(0.25, 0.0);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                el().key("box")
+                    .fill(ACCENT)
+                    .animated_width(s.w, anim)
+                    .animated_height(s.h, anim),
+            )
+            .child(text(format!("{}", s.unrelated)).key("u").color(WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            w: 40.0,
+            h: 20.0,
+            unrelated: 0,
+        },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    assert!((rect_of(&rt, "box")[2] - 40.0).abs() < 1e-2);
+    assert!((rect_of(&rt, "box")[3] - 20.0).abs() < 1e-2);
+
+    // Commit 1 changes target A -> B; commit 2 runs before any frame with the same target B.
+    let mut anim_tx = Tx::default();
+    anim_tx.animated();
+    rt.state.w = 240.0;
+    rt.state.h = 160.0;
+    rt.commit(&anim_tx);
+    rt.state.unrelated += 1;
+    rt.commit(&anim_tx);
+
+    assert!(
+        rt.frame(0.06),
+        "pending animated width/height must still start after a second commit before a frame"
+    );
+    let mid = rect_of(&rt, "box");
+    assert!(
+        mid[2] > 42.0 && mid[2] < 238.0,
+        "expected mid-flight width in (40, 240), got {}",
+        mid[2]
+    );
+    assert!(
+        mid[3] > 22.0 && mid[3] < 158.0,
+        "expected mid-flight height in (20, 160), got {}",
+        mid[3]
+    );
+    for _ in 0..100 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!((rect_of(&rt, "box")[2] - 240.0).abs() < 0.2);
+    assert!((rect_of(&rt, "box")[3] - 160.0).abs() < 0.2);
+    assert!(!rt.animating);
+
+    // An instant change followed by an unrelated animated commit before a frame must still snap.
+    let mut instant_tx = Tx::default();
+    instant_tx.instant();
+    rt.state.w = 100.0;
+    rt.state.h = 50.0;
+    rt.commit(&instant_tx);
+    rt.state.unrelated += 1;
+    rt.commit(&anim_tx);
+
+    assert!(!rt.frame(1.0 / 60.0), "pending instant snap must not animate");
+    assert!((rect_of(&rt, "box")[2] - 100.0).abs() < 1e-2);
+    assert!((rect_of(&rt, "box")[3] - 50.0).abs() < 1e-2);
+
+    // Same invariant across two commits while the window is hidden (live latching paused).
+    rt.set_live_visible(false);
+    rt.update(|s, tx| {
+        s.w = 300.0;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.unrelated += 1;
+        tx.animated();
+    });
+    rt.frame(0.0);
+    rt.set_live_visible(true);
+    assert!(
+        rt.frame(0.06),
+        "pending animated width must survive back-to-back hidden commits"
+    );
+    let hidden_mid = rect_of(&rt, "box")[2];
+    assert!(
+        hidden_mid > 102.0 && hidden_mid < 298.0,
+        "expected mid-flight width in (100, 300), got {hidden_mid}"
+    );
+    for _ in 0..100 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!((rect_of(&rt, "box")[2] - 300.0).abs() < 0.2);
+    assert!(!rt.animating);
+}
+
+#[test]
+fn animated_height_auto_preserves_pending_open_and_close_across_back_to_back_commits() {
+    struct App {
+        open: bool,
+        unrelated: u32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("panel")
+                    .w_full()
+                    .fill(PANEL)
+                    .animated_height_auto(s.open, Spring::new(0.2, 0.0))
+                    .child(el().w_full().h(140.0).fill(ACCENT)),
+            )
+            .child(text(format!("{}", s.unrelated)).key("u").color(WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            open: false,
+            unrelated: 0,
+        },
+        view,
+        (300.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    assert_eq!(rect_of(&rt, "panel")[3], 0.0);
+
+    let mut anim_tx = Tx::default();
+    anim_tx.animated();
+
+    // Closed -> open, then unrelated commit before a frame: must still animate open (not snap).
+    rt.state.open = true;
+    rt.commit(&anim_tx);
+    rt.state.unrelated += 1;
+    rt.commit(&anim_tx);
+    assert!(rt.frame(0.05), "pending auto-open must animate, not snap");
+    let mid_open = rect_of(&rt, "panel")[3];
+    assert!(
+        mid_open > 1.0 && mid_open < 139.0,
+        "expected mid-open height in (0, 140), got {mid_open}"
+    );
+    assert!(node_is_collapsing(&rt, "panel"));
+    for _ in 0..80 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!((rect_of(&rt, "panel")[3] - 140.0).abs() < 0.2);
+    assert!(node_height_is_auto(&rt, "panel"));
+    assert!(!node_is_collapsing(&rt, "panel"));
+
+    // Open -> closed, then unrelated commit before a frame: must still animate closed (not drop).
+    rt.state.open = false;
+    rt.commit(&anim_tx);
+    rt.state.unrelated += 1;
+    rt.commit(&anim_tx);
+    assert!(rt.frame(0.05), "pending auto-close must not be dropped");
+    let mid_close = rect_of(&rt, "panel")[3];
+    assert!(
+        mid_close > 1.0 && mid_close < 139.0,
+        "expected mid-close height in (0, 140), got {mid_close}"
+    );
+    assert!(node_is_collapsing(&rt, "panel"));
+    for _ in 0..80 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rect_of(&rt, "panel")[3].abs() < 0.2);
+    assert!(!rt.animating);
+
+    // Closed -> open -> closed before a frame: must stay at 0 without jumping to 140.
+    rt.state.open = true;
+    rt.commit(&anim_tx);
+    rt.state.open = false;
+    rt.commit(&anim_tx);
+    assert!(!rt.frame(0.01), "cancelled pre-frame open must not animate from 140");
+    assert!(rect_of(&rt, "panel")[3].abs() < 0.2);
+}
