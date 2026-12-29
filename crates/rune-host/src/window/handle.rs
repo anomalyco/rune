@@ -349,7 +349,7 @@ impl WindowHandle {
                 }
             };
             match dispatch {
-                Dispatch::Bound(proxy, slot) => proxy.try_send(request(slot)),
+                Dispatch::Bound(proxy, slot) => requests::send_bound(&proxy, slot, request(slot)),
                 Dispatch::Callback(send, slot) => { send(request(slot)); true }
             }
         }

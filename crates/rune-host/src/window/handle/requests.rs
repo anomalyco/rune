@@ -606,3 +606,89 @@ impl WindowHandle {
         }
     }
 }
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+thread_local! {
+    static BOUND_CAPTURE: RefCell<Option<Vec<(BoundSink, usize, WakeEvent)>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn should_capture_bound(event: &WakeEvent) -> bool {
+    matches!(
+        event,
+        WakeEvent::Window(_, _)
+            | WakeEvent::Focus(_)
+            | WakeEvent::ReleaseFirstPresent(_)
+            | WakeEvent::Position(_, _)
+            | WakeEvent::LogicalPosition(_, _)
+            | WakeEvent::OuterFrame(_, _, _)
+            | WakeEvent::Place(_, _)
+            | WakeEvent::Frame(_, _)
+    )
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(super) fn send_bound(sink: &BoundSink, slot: usize, event: WakeEvent) -> bool {
+    if should_capture_bound(&event) {
+        let mut pending = Some(event);
+        let captured = BOUND_CAPTURE
+            .try_with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(queue) = guard.as_mut()
+                    && let Some(ev) = pending.take()
+                {
+                    queue.push((sink.clone(), slot, ev));
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+        if captured {
+            return true;
+        }
+        return pending.is_none_or(|ev| sink.try_send(ev));
+    }
+    sink.try_send(event)
+}
+
+/// Captures `WindowHandle` visibility, focus, and placement requests sent on the current thread
+/// so a synchronous turn (such as `Windows::reopen`) can apply them before inspecting live window
+/// state. Any events not taken via [`Self::take`] are forwarded to their original sinks on drop.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)]
+pub struct BoundRequestCapture {
+    prev: Option<Vec<(BoundSink, usize, WakeEvent)>>,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl BoundRequestCapture {
+    #[doc(hidden)]
+    pub fn start() -> Self {
+        let prev = BOUND_CAPTURE.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        Self { prev }
+    }
+
+    #[doc(hidden)]
+    pub fn take(&self) -> Vec<(BoundSink, usize, WakeEvent)> {
+        BOUND_CAPTURE.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl Drop for BoundRequestCapture {
+    fn drop(&mut self) {
+        let remaining = BOUND_CAPTURE
+            .try_with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.prev.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        for (sink, slot, event) in remaining {
+            send_bound(&sink, slot, event);
+        }
+    }
+}

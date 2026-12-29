@@ -35,9 +35,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The window the default reopen shows, when none shows: a minimized one, as AppKit restores
 /// them; else the one Rune hid last; else the first main window, which may never have shown.
 #[doc(hidden)] pub fn target(windows: &[Candidate]) -> Option<usize> {
-    if has_visible(windows) { return None; }
-    let ok = |w: &&Candidate| w.reopenable;
-    let indexed = || windows.iter().enumerate().filter(|(_, w)| ok(w));
+    target_after_hooks(&[], windows)
+}
+
+/// Like [`target`], after `App::on_reopen` hooks and their pending window requests have run.
+///
+/// A window that was visible or minimized in `before` and is neither in `after` was closed or
+/// hidden by a hook (for example a `keep_running` window dismissed via `WindowHandle::close` or
+/// `WindowHandle::hide`), so the default skips it instead of immediately bringing it back as the
+/// most recently hidden window.
+#[doc(hidden)] pub fn target_after_hooks(before: &[Candidate], after: &[Candidate]) -> Option<usize> {
+    if has_visible(after) { return None; }
+    let eligible = |&(i, w): &(usize, &Candidate)| {
+        if !w.reopenable { return false; }
+        let dismissed = before.get(i).is_some_and(|b| b.visible || b.minimized)
+            && !w.visible
+            && !w.minimized;
+        !dismissed
+    };
+    let indexed = || after.iter().enumerate().filter(eligible);
     indexed().find(|(_, w)| w.minimized).map(|(i, _)| i)
         .or_else(|| indexed().filter_map(|(i, w)| Some((w.hidden_at?, i))).max().map(|(_, i)| i))
         .or_else(|| indexed().find(|(_, w)| w.main).map(|(i, _)| i))
@@ -361,6 +377,36 @@ mod tests {
         assert!(!should_activate_on_reopen(true, false));
         assert!(!should_activate_on_reopen(false, true));
         assert!(!should_activate_on_reopen(true, true));
+    }
+
+    #[test]
+    fn target_after_hooks_skips_windows_closed_or_hidden_by_hook() {
+        let main_hidden = Candidate { main: true, ..window(false, Some(1)) };
+        let extra_open = window(true, None);
+        let before = [main_hidden, extra_open];
+
+        // Ephemeral extra window closed for good: main comes back.
+        let extra_gone = Candidate { reopenable: false, ..window(false, None) };
+        assert_eq!(target_after_hooks(&before, &[main_hidden, extra_gone]), Some(0));
+
+        // keep_running extra window closed or hidden in on_reopen gets a newer stamp, yet must
+        // not bounce straight back open ahead of main.
+        let extra_just_hidden = window(false, Some(2));
+        assert_eq!(target_after_hooks(&before, &[main_hidden, extra_just_hidden]), Some(0));
+
+        // Closing the only window inside on_reopen leaves nothing to reopen.
+        let main_open = Candidate { main: true, ..window(true, None) };
+        assert_eq!(target_after_hooks(&[main_open], &[main_hidden]), None);
+
+        // Minimized window dismissed by a hook is also skipped; an untouched one still returns.
+        let extra_min = Candidate { minimized: true, ..window(false, None) };
+        assert_eq!(target_after_hooks(&[main_hidden, extra_min], &[main_hidden, extra_just_hidden]), Some(0));
+        assert_eq!(target_after_hooks(&[main_hidden, extra_min], &[main_hidden, extra_min]), Some(1));
+
+        // Another window still visible (or reopened by the hook) skips the default.
+        assert_eq!(target_after_hooks(&before, &[main_hidden, extra_open]), None);
+        // A newly added slot beyond `before` is not treated as dismissed.
+        assert_eq!(target_after_hooks(&[extra_open], &[extra_just_hidden, main_hidden]), Some(1));
     }
 
     #[test]

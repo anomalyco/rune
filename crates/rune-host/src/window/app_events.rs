@@ -4,6 +4,7 @@ use super::*;
 
 #[doc(hidden)] pub mod cleanup;
 #[doc(hidden)] pub mod exit;
+#[cfg(test)] mod reopen_tests;
 
 use cleanup::{
     CleanupStep, abort_quit_cleanup_hosts, begin_quit_cleanup_hosts, poll_quit_cleanup_hosts,
@@ -123,6 +124,41 @@ use exit::{prepare_fast_exit_wayland_with, run_display_close};
     cleanup_active: bool,
 ) -> bool {
     quitting || exiting || cleanup_active
+}
+
+/// Drains pending `AppHandle` requests, `Tx::in_window` callbacks, and `WindowHandle` requests
+/// captured during `App::on_reopen` in bounded passes so the default reopen sees what the hooks
+/// did to other windows (including follow-up requests from `on_close`).
+#[doc(hidden)] pub fn drain_reopen_requests_with<S>(
+    state: &mut S,
+    capture: &handle::requests::BoundRequestCapture,
+    mut is_exiting: impl FnMut(&S) -> bool,
+    mut apply_pending: impl FnMut(&mut S),
+    mut dispatch_window_txs: impl FnMut(&mut S) -> bool,
+    mut dispatch_event: impl FnMut(&mut S, usize, WakeEvent),
+) {
+    const MAX_PASSES: usize = 8;
+    for _ in 0..MAX_PASSES {
+        if is_exiting(state) {
+            break;
+        }
+        apply_pending(state);
+        if is_exiting(state) {
+            break;
+        }
+        let delivered_tx = dispatch_window_txs(state);
+        let batch = capture.take();
+        if batch.is_empty() && !delivered_tx {
+            break;
+        }
+        for (sink, slot, event) in batch {
+            if is_exiting(state) {
+                sink.try_send(event);
+                continue;
+            }
+            dispatch_event(state, slot, event);
+        }
+    }
 }
 
 /// Syncs quit-request hooks and installs the platform quit listeners into the event loop proxy.
@@ -476,6 +512,32 @@ impl Windows {
         }
     }
 
+    fn drain_reopen_requests(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        capture: &handle::requests::BoundRequestCapture,
+    ) {
+        drain_reopen_requests_with(
+            self,
+            capture,
+            |_| event_loop.exiting(),
+            |this| {
+                for host in this.hosts.iter_mut().flatten() {
+                    host.apply_pending(event_loop);
+                }
+            },
+            |this| this.dispatch_window_txs(event_loop),
+            |this, slot, event| {
+                if matches!(event, WakeEvent::Focus(_)) {
+                    this.focus_order.promote(slot);
+                }
+                if let Some(Some(host)) = this.hosts.get_mut(slot) {
+                    host.user_event(event_loop, event);
+                }
+            },
+        );
+    }
+
     /// The app was reopened: every `on_reopen` hook runs, then, unless one handled it or the
     /// app is an accessory, the default brings back a window when none shows (`reopen::target`).
     #[doc(hidden)] pub fn reopen(&mut self, event_loop: &ActiveEventLoop) {
@@ -495,7 +557,9 @@ impl Windows {
         let candidates = |hosts: &[Option<Box<dyn AnyHost>>]| -> Vec<_> {
             hosts.iter().map(|h| h.as_ref().map(|h| h.reopen_candidate()).unwrap_or_default()).collect()
         };
-        let has_visible = crate::platform::reopen::has_visible(&candidates(&self.hosts));
+        let before = candidates(&self.hosts);
+        let has_visible = crate::platform::reopen::has_visible(&before);
+        let capture = handle::requests::BoundRequestCapture::start();
         let mut handled = false;
         for host in self.hosts.iter_mut().flatten() {
             handled |= host.reopen_hook(event_loop, has_visible);
@@ -505,7 +569,7 @@ impl Windows {
             #[cfg(target_os = "linux")]
             {
                 if handled && !event_loop.exiting() {
-                    for host in self.hosts.iter_mut().flatten() { host.apply_pending(event_loop); }
+                    self.drain_reopen_requests(event_loop, &capture);
                 }
                 crate::window::shell_hooks::instance_reopen_done();
             }
@@ -514,12 +578,21 @@ impl Windows {
         #[cfg(target_os = "macos")]
         if crate::platform::reopen::accessory() { return; }
         // The default sees what the hooks did, to other windows too.
-        for host in self.hosts.iter_mut().flatten() { host.apply_pending(event_loop); }
-        if event_loop.exiting() { return; }
+        self.drain_reopen_requests(event_loop, &capture);
+        drop(capture);
+        if should_suppress_reopen(
+            crate::quit::quitting(),
+            event_loop.exiting(),
+            self.quit_cleanup.is_active() || crate::quit::cleanup::has_pending_quit(),
+        ) {
+            #[cfg(target_os = "linux")]
+            crate::window::shell_hooks::instance_reopen_done();
+            return;
+        }
         #[cfg(target_os = "macos")]
         crate::platform::reopen::unhide();
         let windows = candidates(&self.hosts);
-        if let Some(Some(host)) = crate::platform::reopen::target(&windows).and_then(|i| self.hosts.get_mut(i)) {
+        if let Some(Some(host)) = crate::platform::reopen::target_after_hooks(&before, &windows).and_then(|i| self.hosts.get_mut(i)) {
             host.reopen(event_loop);
         } else {
             // macOS: returning `YES` from `applicationShouldHandleReopen:hasVisibleWindows:` alone

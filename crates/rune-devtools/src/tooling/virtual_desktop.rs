@@ -345,13 +345,14 @@ impl Desk {
     /// activates the app with it in front.
     #[doc(hidden)] pub fn reopen(&mut self, args: &Args, accessory: bool, desktop: &VirtualDesktop, t: f64, opened_on_frame: Option<usize>, selected: &mut Option<usize>) -> Result<(), StartError> {
         let candidates = |desk: &Self| -> Vec<_> { desk.members.iter().map(|m| m.reopen_candidate()).collect() };
-        let has_visible = crate::platform::reopen::has_visible(&candidates(self));
+        let before = candidates(self);
+        let has_visible = crate::platform::reopen::has_visible(&before);
         let mut handled = false;
         for m in &mut self.members { handled |= m.reopen_hook(has_visible); }
         if handled || accessory { return Ok(()); }
         // The default sees what the hooks did.
         self.drain(args, desktop, t, opened_on_frame, selected)?;
-        if let Some(i) = crate::platform::reopen::target(&candidates(self)) {
+        if let Some(i) = crate::platform::reopen::target_after_hooks(&before, &candidates(self)) {
             let changes = self.members[i].reopen();
             self.apply(i, changes);
         }
