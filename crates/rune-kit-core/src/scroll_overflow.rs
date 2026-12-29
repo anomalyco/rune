@@ -171,7 +171,8 @@ impl ScrollOverflow {
 
     /// Builds the wrapped viewport and edge chevrons using tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
-        let look = Look::from_kit(k, self.fill, self.corner_radius);
+        let mut look = Look::from_kit(k, self.fill);
+        look.corner_radius = self.corner_radius;
         let key = self.key;
         let viewport = self.viewport.key(key.as_str()).shrink().min_w(0.0).bind_path(|path, patch| {
             let area = path.rsplit_once('/').map_or("", |(p, _)| p);
@@ -202,7 +203,7 @@ struct Look {
 }
 
 impl Look {
-    fn from_kit(k: &Kit, fill: Option<Color>, corner_radius: f32) -> Self {
+    fn from_kit(k: &Kit, fill: Option<Color>) -> Self {
         let solid = k.is_increased_contrast() || k.forced.is_some();
         Self {
             fill: fill.unwrap_or(k.c.bg_base),
@@ -212,7 +213,7 @@ impl Look {
             solid,
             width: k.text_size(WIDTH),
             glyph: k.text_size(GLYPH),
-            corner_radius,
+            corner_radius: 0.0,
             chevron: k.glyph.chevron_down,
         }
     }
