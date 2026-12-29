@@ -17,7 +17,8 @@ use std::{
 };
 
 use rune_objc::app_kit::{
-    NSApplication, NSEvent, NSEventMask, NSEventType, NSMenu, NSMenuItem, NSView,
+    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
+    NSView,
 };
 use rune_objc::cf::kCFRunLoopDefaultMode;
 use rune_objc::foundation::{NSProcessInfo, NSThread};
@@ -452,6 +453,40 @@ impl Target {
     }
 }
 
+/// How AppKit presents an `NSMenu` for a [`Show`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum Presentation {
+    /// Point-anchored context menu (`+[NSMenu popUpContextMenu:withEvent:forView:]`).
+    Context,
+    /// Element-anchored or item-positioned menu (`-[NSMenu popUpMenuPositioningItem:atLocation:inView:]`).
+    Positioned,
+}
+
+#[doc(hidden)] pub fn presentation_for(has_element: bool, has_positioned: bool) -> Presentation {
+    if !has_element && !has_positioned { Presentation::Context } else { Presentation::Positioned }
+}
+
+/// Builds a synthetic `RightMouseDown` event in `NSWindow` coordinates for
+/// `+[NSMenu popUpContextMenu:withEvent:forView:]`.
+#[doc(hidden)] pub fn context_menu_event(
+    view: &NSView,
+    at_in_view: NSPoint,
+    window_number: isize,
+) -> Option<Retained<NSEvent>> {
+    if window_number <= 0 || !at_in_view.x.is_finite() || !at_in_view.y.is_finite() {
+        return None;
+    }
+    let location = view.convert_point_to_view(at_in_view, None);
+    if !location.x.is_finite() || !location.y.is_finite() {
+        return None;
+    }
+    let now = NSProcessInfo::process_info().system_uptime();
+    NSEvent::mouse_event(
+        NSEventType::RightMouseDown, location, NSEventModifierFlags::empty(),
+        now, window_number, None, 0, 1, 1.0,
+    )
+}
+
 /// Opens `show` over `window` once the current winit handler returns. The answer lands in
 /// `session` and `wake` brings the host to read it. False when the window has no AppKit view.
 /// A session cancelled before then never opens; one whose window was hidden by then answers
@@ -495,7 +530,9 @@ impl Target {
         }
     };
     let at = NSPoint::new(x, show.at.1 as f64);
+    let raw_at = NSPoint::new(f64::from(show.at.0), f64::from(show.at.1));
     let anchor_element = show.element;
+    let presentation = presentation_for(anchor_element.is_some(), owned.positioned.is_some());
     crate::platform::macos::run_later("pop-up menu", move || {
         if !NSThread::is_main_thread() {
             return;
@@ -509,10 +546,17 @@ impl Target {
             clear_pending_dismiss();
             let open_event = current_left_mouse_down();
             session.tracking(Some(Tracking { menu: menu.clone(), window_number }));
-            // winit's view is flipped, so `at` is in window points from the top-left, the
-            // coordinates Rune lays out in; AppKit maps them through the view to the screen at
-            // its backing scale.
-            let chose = menu.pop_up_menu(positioned, at, Some(&view));
+            // Unpositioned point anchors are context menus: `popUpContextMenu` shifts them up
+            // near the bottom edge, flips them left near the right edge, and avoids highlighting
+            // the first item. Element-anchored and item-positioned menus keep `popUpMenu`.
+            let chose = if presentation == Presentation::Context
+                && let Some(event) = context_menu_event(&view, raw_at, window_number)
+            {
+                menu.pop_up_context_menu(&event, &view);
+                false
+            } else {
+                menu.pop_up_menu(positioned, at, Some(&view))
+            };
             session.tracking(None);
             let picked = target.ivars().picked.borrow_mut().take();
             if chose && picked.is_none() {

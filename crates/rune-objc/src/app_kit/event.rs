@@ -282,6 +282,46 @@ impl NSEvent {
         Some(r)
     }
 
+    /// Creates a synthetic mouse event (`mouseEventWithType:...`).
+    ///
+    /// Returns `None` unless `event_type` is a mouse button, drag, or `MouseMoved` event.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse_event(
+        event_type: NSEventType,
+        location: NSPoint,
+        flags: NSEventModifierFlags,
+        timestamp: c_double,
+        window_number: NSInteger,
+        context: Option<&NSGraphicsContext>,
+        event_number: NSInteger,
+        click_count: NSInteger,
+        pressure: c_float,
+    ) -> Option<Retained<Self>> {
+        if !is_mouse_button_event(event_type) && event_type != NSEventType::MouseMoved {
+            return None;
+        }
+        let cls = class!(NSEvent);
+        // SAFETY: `event_type` is a valid mouse event kind and all arguments match AppKit's
+        // 9-parameter `mouseEventWithType:...` ABI.
+        let raw: *mut Self = unsafe {
+            msg_send![
+                cls,
+                mouseEventWithType: event_type,
+                location: location,
+                modifierFlags: flags,
+                timestamp: timestamp,
+                windowNumber: window_number,
+                context: opt_ptr(context),
+                eventNumber: event_number,
+                clickCount: click_count,
+                pressure: pressure
+            ]
+        };
+        // SAFETY: Retains `raw` if non-null.
+        unsafe { Retained::retain_raw(raw) }
+    }
+
     /// Creates a synthetic custom event (`otherEventWithType:...`).
     ///
     /// Returns `None` unless `event_type` is `AppKitDefined`, `SystemDefined`,
