@@ -4,6 +4,7 @@ use rune::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, text};
 fn pixels<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u8> {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, size.0, size.1);
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
@@ -181,6 +182,7 @@ fn nested_row_text_keeps_full_alpha_in_the_middle_of_a_faded_list() {
             if old_bug {
                 for instance in &mut rt.instances { instance.fade[2] = 0; }
             }
+            renderer.set_spatial_nodes(rt.spatial_nodes());
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &target.view, [0.0; 4]);

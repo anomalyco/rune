@@ -32,7 +32,20 @@ fn list(s: List) -> Runtime<List> {
 fn edges(rt: &Runtime<List>) -> ([f32; 2], [f32; 2]) {
     let row = rt.instances.iter().find(|i| i.fill[3] > 0.99).expect("a row");
     assert!(rt.instances.iter().all(|i| i.fade[3] == 0), "fade[3] stays reserved for the layer clip radius");
-    let (w, o) = unpack_fade(row.fade);
+    let (mut w, mut o) = unpack_fade(row.fade);
+    let nodes = rt.spatial_nodes();
+    let mut sid = usize::from(row.spatial_id());
+    for _ in 0..4 {
+        let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+        let (sw, so) = unpack_fade(sn.fade);
+        for e in 0..4 {
+            if sw[e].abs() > w[e].abs() {
+                w[e] = sw[e];
+                o[e] = so[e];
+            }
+        }
+        sid = ((sn.meta >> 8) & 0xFF) as usize;
+    }
     ([w[1], w[3]], [o[1], o[3]])
 }
 
@@ -110,6 +123,7 @@ fn edge_pixels_fade_by_the_hidden_extent() {
     let size = ((200.0 * SCALE) as u32, (300.0 * SCALE) as u32);
     let target = Offscreen::new(&gpu.device, size.0, size.1);
     let mut alpha_at = |rt: &mut Runtime<List>, y: f32| {
+        renderer.set_spatial_nodes(rt.spatial_nodes());
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);

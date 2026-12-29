@@ -13,6 +13,7 @@ fn find<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 
 fn pixels<S: 'static>(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u8> {
     let target = Offscreen::new(&gpu.device, size.0, size.1);
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
@@ -337,7 +338,19 @@ fn sticky_fade_exemption_is_continuous_on_each_axis_and_preserves_explicit_clips
                     let header = find(&rt, "header");
                     if fade > 0.0 && !explicit {
                         let fill = rt.instances.iter().find(|p| p.fill[0] > 0.99 && p.fill[1] == 0.0).unwrap();
-                        let widths = rune::render::unpack_fade(fill.fade).0;
+                        let mut widths = rune::render::unpack_fade(fill.fade).0;
+                        let nodes = rt.spatial_nodes();
+                        let mut sid = usize::from(fill.spatial_id());
+                        for _ in 0..4 {
+                            let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+                            let sw = rune::render::unpack_fade(sn.fade).0;
+                            for e in 0..4 {
+                                if sw[e].abs() > widths[e].abs() {
+                                    widths[e] = sw[e];
+                                }
+                            }
+                            sid = ((sn.meta >> 8) & 0xFF) as usize;
+                        }
                         let (sticking, opposite) = match edge { 0 => (1, 3), 1 => (3, 1), _ => (0, 2) };
                         assert_eq!(widths[sticking], 0.0);
                         assert_eq!(widths[opposite], 16.0, "only the sticking edge is exempt");

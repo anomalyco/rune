@@ -317,7 +317,7 @@ fn hidden_text_by_opacity_layer_opacity_live_opacity_and_collapsed_clip_cannot_s
 
 #[test]
 fn scrolled_offscreen_clipped_cards_still_select_all_without_painting_offscreen_selection() {
-    use rune::render::KIND_RECT;
+    use rune::render::Kind;
     use rune::{Key, KeyEvent, Mods, ScrollSpec};
 
     let hl = rune::color::hex("#3080ff").unwrap().alpha(0.35);
@@ -340,8 +340,23 @@ fn scrolled_offscreen_clipped_cards_still_select_all_without_painting_offscreen_
         "Select All inside a scroll view keeps offscreen clip_rounded cards",
     );
     let want_hl = hl.premul(1.0);
+    let nodes = rt.spatial_nodes();
+    // Spatial scroll scopes keep an overscan band in `rt.instances` and clip to `SpatialNode::clip`
+    // at draw time; count selection rects that survive the resolved clip.
     let hl_count = rt.instances.iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.fill.iter().zip(want_hl).all(|(a, b)| (a - b).abs() < 1e-3))
+        .filter(|i| i.kind() == Some(Kind::Rect) && i.fill.iter().zip(want_hl).all(|(a, b)| (a - b).abs() < 1e-3))
+        .filter(|i| {
+            let (dy, c0, c1) = match nodes.get(usize::from(i.spatial_id())) {
+                Some(n) if i.spatial_id() != 0 => (
+                    n.offset[1],
+                    n.clip[1].max(i.clip[1] + n.offset[1]),
+                    n.clip[3].min(i.clip[3] + n.offset[1]),
+                ),
+                _ => (0.0, i.clip[1], i.clip[3]),
+            };
+            let (y0, y1) = (i.rect[1] + dy, i.rect[1] + dy + i.rect[3]);
+            y1 > c0 && y0 < c1
+        })
         .count();
     assert_eq!(hl_count, 2, "only the 2 visible cards inside the 120pt scroll viewport paint selection rects");
 }
