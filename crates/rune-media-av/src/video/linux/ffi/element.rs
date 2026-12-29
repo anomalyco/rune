@@ -440,6 +440,13 @@ impl GstElementRef {
         self.set_bool_prop(c"sync", sync);
     }
 
+    pub(in crate::video::linux) fn appsink_set_max_buffers(&self, max_buffers: u32) {
+        // SAFETY: `self.ptr` is a live `GstAppSink` element.
+        unsafe {
+            (self.api.gst_app_sink_set_max_buffers)(self.ptr, max_buffers as c_uint);
+        }
+    }
+
     /// Replaces this `appsink`'s caps and pushes `GST_EVENT_RECONFIGURE` upstream on `"sink"`.
     pub(crate) fn appsink_set_caps_and_reconfigure(&self, caps: &GstCapsRef) {
         // SAFETY: `self.ptr` is a live `GstAppSink*` and `caps.ptr` is a live `GstCaps*`.

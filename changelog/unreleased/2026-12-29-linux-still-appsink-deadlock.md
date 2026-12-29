@@ -1,0 +1,1 @@
+- **Linux headless `StillDecoder` `appsink` deadlock fix (`rune-media-av`).** Disabled `wait-on-eos` on headless Linux video `appsink`s, lifted `max-buffers` back to `0` before transitioning `Playing -> Paused` (including when scanning returns an error), and drained already-queued samples after `BusEvent::Eos` before exiting `scan_until`.
