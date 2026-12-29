@@ -1,0 +1,1 @@
+- **Windows `SharedTexture` import-path reporting (`rune-media-surface`):** Fixed `NativeSurface::last_import_path` to report `SurfaceImportPath::Direct` when a `SharedTexture::direct_sample(true)` frame is sampled in place instead of always reporting `SurfaceImportPath::Copy`, while keeping `Copy` for default and fallback-copied frames (#13517).
