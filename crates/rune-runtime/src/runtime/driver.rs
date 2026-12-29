@@ -173,6 +173,10 @@ use crate::states::{States, StatesRef};
     fn on_magic_tap(&mut self, tx: &mut Tx) -> bool;
     fn has_on_back_gesture(&self) -> bool;
     fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool;
+    fn has_on_shake(&self) -> bool;
+    fn on_shake(&mut self, tx: &mut Tx);
+    fn has_on_screenshot(&self) -> bool;
+    fn on_screenshot(&mut self, tx: &mut Tx);
     fn has_on_field_menu(&self) -> bool;
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
@@ -233,6 +237,8 @@ type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
     #[doc(hidden)] pub on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
+    #[doc(hidden)] pub on_shake: Option<fn(&mut S, &mut Tx)>,
+    #[doc(hidden)] pub on_screenshot: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub turn_scope: Option<crate::app::TurnScope<S>>,
@@ -271,6 +277,8 @@ impl<S: 'static> RuntimeHooks<S> {
             on_ime: None,
             on_magic_tap: None,
             on_back_gesture: None,
+            on_shake: None,
+            on_screenshot: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
@@ -628,6 +636,10 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         key_state(self.hooks.playground.as_deref_mut(), self.state)
             .is_some_and(|s| Tx::took(app_call!(f, s, ev, tx), tx))
     }
+    fn has_on_shake(&self) -> bool { self.hooks.on_shake.is_some() }
+    fn on_shake(&mut self, tx: &mut Tx) { if let Some(f) = self.hooks.on_shake { app_call!(f, self.state, tx); } }
+    fn has_on_screenshot(&self) -> bool { self.hooks.on_screenshot.is_some() }
+    fn on_screenshot(&mut self, tx: &mut Tx) { if let Some(f) = self.hooks.on_screenshot { app_call!(f, self.state, tx); } }
 
     fn has_on_field_menu(&self) -> bool {
         self.hooks.on_field_menu.is_some()

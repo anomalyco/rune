@@ -415,6 +415,9 @@ mod tests {
             self.scroll_top_calls.fetch_add(1, Ordering::SeqCst);
             false
         }
+        fn has_on_screenshot(&self) -> bool { false }
+        fn shake(&mut self) -> bool { false }
+        fn screenshot(&mut self) -> bool { false }
         fn will_terminate(&mut self) {}
         fn touch(
             &mut self,

@@ -34,6 +34,7 @@ unsafe extern "C" {
     static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: *const AnyObject;
     static UIAccessibilityInvertColorsStatusDidChangeNotification: *const AnyObject;
     static UILargeContentViewerInteractionEnabledStatusDidChangeNotification: *const AnyObject;
+    static UIApplicationUserDidTakeScreenshotNotification: *const AnyObject;
 }
 
 /// Reads the live iOS Reduce Motion setting (`UIAccessibilityIsReduceMotionEnabled`).
@@ -293,6 +294,68 @@ pub(super) unsafe fn register_observers(slot: Arc<WakeSlot>) -> Vec<Retained<Any
         tokens.push(unsafe { center.add_observer_for_name(Some(&ns_name), None, None, &block) });
     }
     tokens
+}
+
+/// Registers or removes the opt-in `UIApplicationUserDidTakeScreenshotNotification` observer so
+/// apps without `App::on_screenshot` (or views that are hidden/paused) hold no observer.
+///
+/// # Safety
+/// Must be called on UIKit's main thread.
+pub(super) unsafe fn sync_screenshot_observer(
+    token: &mut Option<Retained<AnyObject>>,
+    slot: &Arc<WakeSlot>,
+    active: bool,
+) {
+    if !active {
+        // SAFETY: caller guarantees UIKit's main thread.
+        unsafe { remove_screenshot_observer(token) };
+        return;
+    }
+    if token.is_some() {
+        return;
+    }
+    // SAFETY: immutable UIKit `NSNotificationName` (`NSString * const`) exported since iOS 7.0.
+    let Some(ns_name) = (unsafe { NSString::retain_ptr(UIApplicationUserDidTakeScreenshotNotification) }) else {
+        return;
+    };
+    let slot_cb = Arc::clone(slot);
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        match lifecycle::classify_observer_dispatch(
+            NSThread::is_main_thread(),
+            slot_cb.is_alive(),
+        ) {
+            lifecycle::ObserverDispatch::DeliverImmediate => {
+                if let Some(view) = slot_cb.upgrade() {
+                    // SAFETY: main-thread notification delivery with a strongly retained live `RuneView`.
+                    unsafe { step_view_retained(&view, Event::Screenshot) };
+                }
+            }
+            lifecycle::ObserverDispatch::HopToMainQueue => {
+                let slot_main = Arc::clone(&slot_cb);
+                main_queue::on_main(move || {
+                    if let Some(view) = slot_main.upgrade() {
+                        // SAFETY: main-queue dispatch with a strongly retained live `RuneView`.
+                        unsafe { step_view_retained(&view, Event::Screenshot) };
+                    }
+                });
+            }
+            lifecycle::ObserverDispatch::DropDead => {}
+        }
+    });
+    let center = NSNotificationCenter::default_center();
+    // SAFETY: `block` captures only `Arc<WakeSlot>` (`Send + Sync`) and hops to the main queue when
+    // posted off-main; the returned token is removed on hide and teardown.
+    *token = Some(unsafe { center.add_observer_for_name(Some(&ns_name), None, None, &block) });
+}
+
+/// Removes a screenshot observer token previously installed by [`sync_screenshot_observer`].
+///
+/// # Safety
+/// Must be called on UIKit's main thread.
+pub(super) unsafe fn remove_screenshot_observer(token: &mut Option<Retained<AnyObject>>) {
+    if let Some(tok) = token.take() {
+        NSNotificationCenter::default_center().remove_observer(&tok);
+    }
 }
 
 /// Removes all notification tokens previously returned by [`register_observers`].

@@ -194,6 +194,28 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture; rune_core::render_used::mark_layer_isolation;
+    } app_setters! { @opt
+        /// Runs on the UI thread when the user shakes the device (for example to offer "Report a
+        /// problem" alongside [`Tx::capture_frame`]).
+        ///
+        /// - **iOS:** `UIResponder.motionEnded:withEvent:` (`UIEventSubtypeMotionShake`), only when
+        ///   no focused text field has undo or redo history so shake-to-undo keeps working.
+        /// - **Android:** `SensorManager` accelerometer (`SENSOR_DELAY_UI`), registered only while
+        ///   this callback is set and the view is resumed (unregistered on pause/stop/destroy).
+        /// - **Desktop & web:** never called by the host. Drive tests with
+        ///   [`Runtime::shake`](crate::Runtime::shake).
+        on_shake(f: fn(&mut S, &mut Tx)) => runtime.on_shake;
+        /// Runs on the UI thread when the user takes a screenshot while the app is visible.
+        ///
+        /// - **iOS:** `UIApplicationUserDidTakeScreenshotNotification`, observed only while this
+        ///   callback is set and the view is visible.
+        /// - **Android 14+ (API 34+):** `Activity.registerScreenCaptureCallback`, registered only
+        ///   while this callback is set, the activity is started, and
+        ///   `android.permission.DETECT_SCREEN_CAPTURE` is granted in `AndroidManifest.xml`
+        ///   (no-op on older Android versions or when the permission is omitted).
+        /// - **Desktop & web:** never called by the host. Drive tests with
+        ///   [`Runtime::screenshot`](crate::Runtime::screenshot).
+        on_screenshot(f: fn(&mut S, &mut Tx)) => runtime.on_screenshot;
     } app_setters! { @opt_hook
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS

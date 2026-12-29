@@ -511,6 +511,18 @@ impl<S: 'static> SharedRuntime<S> {
         self.hooks.as_ref().is_some_and(|h| h.on_back_gesture.is_some())
     }
 
+    #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]
+    #[inline]
+    #[doc(hidden)] pub fn has_on_shake(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.on_shake.is_some())
+    }
+
+    #[cfg(any(target_os = "android", any(test, feature = "test-helpers")))]
+    #[inline]
+    #[doc(hidden)] pub fn has_on_screenshot(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.on_screenshot.is_some())
+    }
+
     /// This window's retained tree. Panics while [`Self::with_runtime_temporarily_dyn`] has lent it.
     #[inline(always)]
     #[doc(hidden)] pub fn core_mut(&mut self) -> &mut RuntimeCore {

@@ -110,6 +110,9 @@ impl<S: 'static> IosRuntimeTarget for TypedIosRuntime<'_, S> {
     fn notify_network_path_change(&mut self);
     fn notify_clock_change(&mut self, kind: ClockChangeKind);
     fn scroll_to_top(&mut self) -> bool;
+    fn has_on_screenshot(&self) -> bool;
+    fn shake(&mut self) -> bool;
+    fn screenshot(&mut self) -> bool;
     fn dispatch_window_platform_pointer(
         &mut self,
         id: u64,
@@ -427,6 +430,23 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
 
     fn poll_hidden(&mut self) -> bool {
         self.rt.as_deref_mut().is_some_and(Runtime::poll_hidden)
+    }
+
+    fn has_on_screenshot(&self) -> bool {
+        if let Some(rt) = &self.rt {
+            return rt.hooks.on_screenshot.is_some();
+        }
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.runtime_config.on_screenshot.is_some())
+    }
+
+    fn shake(&mut self) -> bool {
+        self.rt.as_deref_mut().is_some_and(Runtime::shake)
+    }
+
+    fn screenshot(&mut self) -> bool {
+        self.rt.as_deref_mut().is_some_and(Runtime::screenshot)
     }
 
     #[cfg(feature = "accessibility")]

@@ -80,6 +80,9 @@ pub(super) trait AndroidPage {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn take_shell_action(&mut self) -> PageShellAction;
     fn has_back_gesture_handler(&self) -> bool;
+    fn device_signal_mask(&self) -> i32;
+    fn dispatch_shake(&mut self) -> bool;
+    fn dispatch_screenshot(&mut self) -> bool;
     fn dispatch_back_gesture(&mut self, event: crate::BackGestureEvent, env: StackEnv, wake: &Waker) -> bool;
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
@@ -265,6 +268,9 @@ impl AndroidPage for TypedPage {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.take_pending_shared_windows_inner() }
     fn take_shell_action(&mut self) -> PageShellAction { self.take_shell_action_inner() }
     fn has_back_gesture_handler(&self) -> bool { self.has_back_gesture_handler_inner() }
+    fn device_signal_mask(&self) -> i32 { self.device_signal_mask_inner() }
+    fn dispatch_shake(&mut self) -> bool { self.dispatch_shake_inner() }
+    fn dispatch_screenshot(&mut self) -> bool { self.dispatch_screenshot_inner() }
 
     fn dispatch_back_gesture(
         &mut self,

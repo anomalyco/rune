@@ -658,6 +658,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::ClockChanged(kind) => {
             effects.push(Effect::ClockChanged(kind));
         }
+        Event::Shake => {
+            if state.resumed && !state.detached && !state.destroyed {
+                effects.push(Effect::Shake);
+            }
+        }
+        Event::Screenshot => {
+            if state.started && !state.detached && !state.destroyed {
+                effects.push(Effect::Screenshot);
+            }
+        }
         Event::Destroy => {
             state.ime_inset_anim.reset();
             clear_mouse_buttons(state, &mut effects);

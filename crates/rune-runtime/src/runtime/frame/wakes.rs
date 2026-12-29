@@ -305,6 +305,54 @@ impl RuntimeCore {
         true
     }
 
+    /// Invokes [`App::on_shake`](crate::App::on_shake) when registered and the runtime is not
+    /// latched in a caught panic. Returns `true` when the callback ran.
+    #[doc(hidden)] pub fn shake(&mut self, app: &mut dyn AppDriver) -> bool {
+        if !app.has_on_shake() || self.is_panicked() {
+            return false;
+        }
+        self.invoke_app_signal(app, "on_shake", |a, tx| a.on_shake(tx))
+    }
+
+    /// Invokes [`App::on_screenshot`](crate::App::on_screenshot) when registered and the runtime is
+    /// not latched in a caught panic. Returns `true` when the callback ran.
+    #[doc(hidden)] pub fn screenshot(&mut self, app: &mut dyn AppDriver) -> bool {
+        if !app.has_on_screenshot() || self.is_panicked() {
+            return false;
+        }
+        self.invoke_app_signal(app, "on_screenshot", |a, tx| a.on_screenshot(tx))
+    }
+
+    fn invoke_app_signal(
+        &mut self,
+        app: &mut dyn AppDriver,
+        name: &'static str,
+        call: fn(&mut dyn AppDriver, &mut Tx),
+    ) -> bool {
+        let (mut one, stall) = self.begin_update(app);
+        if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+                self.panic_location_capture_enabled(),
+            );
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                call(app, &mut one);
+            })) {
+                Ok(()) => {
+                    self.finish_update(app, stall, one, true, false);
+                }
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named(name);
+                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                }
+            }
+        } else {
+            call(app, &mut one);
+            self.finish_update(app, stall, one, true, false);
+        }
+        true
+    }
+
     /// Delivers a browser history URL change (`popstate` / `hashchange`): updates
     /// [`Cx::current_url`](crate::Cx::current_url) and invokes
     /// [`App::on_url_change`](crate::App::on_url_change) when `url` is non-empty and differs

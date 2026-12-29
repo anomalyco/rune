@@ -32,6 +32,8 @@ mod color_scheme_tests;
 pub(crate) mod commit_content;
 #[cfg(test)]
 mod commit_content_tests;
+#[cfg(test)]
+mod device_signals_tests;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod dirs;
 #[cfg(test)]

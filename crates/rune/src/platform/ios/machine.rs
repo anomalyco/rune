@@ -557,6 +557,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 effects.push(Effect::ScrollToTop);
             }
         }
+        Event::Screenshot => {
+            if state.can_draw() {
+                effects.push(Effect::Screenshot);
+            }
+        }
         Event::DisplayLinkTick {
             target_timestamp,
             refresh_period_secs,

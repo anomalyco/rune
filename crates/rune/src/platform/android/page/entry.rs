@@ -326,6 +326,26 @@ impl TypedPage {
         };
         (dirty, wake_after_secs)
     }
+
+    pub(super) fn device_signal_mask_inner(&self) -> i32 {
+        self.state.device_signal_mask()
+    }
+
+    pub(super) fn dispatch_shake_inner(&mut self) -> bool {
+        let mut handled = false;
+        self.state.with_driver(&mut |core, app| {
+            handled = core.shake(app);
+        });
+        handled
+    }
+
+    pub(super) fn dispatch_screenshot_inner(&mut self) -> bool {
+        let mut handled = false;
+        self.state.with_driver(&mut |core, app| {
+            handled = core.screenshot(app);
+        });
+        handled
+    }
 }
 
 #[cfg(target_os = "android")]

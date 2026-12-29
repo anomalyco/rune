@@ -90,6 +90,9 @@ pub(crate) enum Event {
     LargeContentViewerEnabledChanged(bool),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
+    /// `UIApplicationUserDidTakeScreenshotNotification` fired while subscribed.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Screenshot,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
     DisplayLinkTick {
         target_timestamp: Option<f64>,
@@ -203,6 +206,7 @@ pub(crate) enum Effect {
         memory_warning: bool,
     },
     ScrollToTop,
+    Screenshot,
     WillTerminate,
     Touch {
         id: u64,

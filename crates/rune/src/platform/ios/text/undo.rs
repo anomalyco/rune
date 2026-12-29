@@ -150,6 +150,32 @@ impl UndoGestureState {
     pub(crate) fn claims_touches(&self) -> bool {
         !matches!(self.three_finger, ThreeFingerPhase::Idle)
     }
+
+    /// Records that a shake was accepted at `now_secs` so rapid follow-up shakes are debounced.
+    #[inline]
+    pub(crate) fn note_shake(&mut self, now_secs: f64) {
+        self.last_shake_at = Some(now_secs);
+    }
+}
+
+/// Returns `true` when an iOS `motionEnded:withEvent:` event should be forwarded to
+/// `App::on_shake`: it is a shake, no focused text field can undo or redo (so shake-to-undo keeps
+/// priority), no shake-to-undo alert is currently presented, and the cooldown has elapsed.
+#[inline]
+pub(crate) fn should_forward_app_shake(
+    state: &UndoGestureState,
+    subtype: isize,
+    now_secs: f64,
+    can_undo: bool,
+    can_redo: bool,
+) -> bool {
+    subtype == UI_EVENT_SUBTYPE_MOTION_SHAKE
+        && !can_undo
+        && !can_redo
+        && !matches!(state.shake, ShakePhase::Prompting { .. })
+        && state
+            .last_shake_at
+            .is_none_or(|prev| (now_secs - prev) >= SHAKE_COOLDOWN_SECS)
 }
 
 fn centroid(fingers: &[FingerSample]) -> (f32, f32) {
