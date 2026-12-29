@@ -345,6 +345,13 @@ impl VulkanRenderPass<'_> {
             self.encoder.pass_binds.clear_pipeline_layout();
             return Err(err);
         }
+        if let Err(err) = crate::vulkan::exports::density_map::check_pipeline_compatibility(
+            self.encoder.pass_binds.fragment_density_map,
+            pipeline.inner.fragment_density_map,
+        ) {
+            self.encoder.pass_binds.clear_pipeline_layout();
+            return Err(err);
+        }
         self.encoder.pass_binds.set_graphics_pipeline(Arc::clone(pipeline.layout()), pipeline.required_vertex_slots());
         // SAFETY: `self.encoder.active` is inside an active render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::GRAPHICS, pipeline.raw()) };

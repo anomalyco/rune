@@ -18,7 +18,8 @@ mod vulkan_stubs {
     use crate::noop::command::NoopCommandEncoder;
     use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
     use crate::noop::exports::{
-        BindGroupLayout, BindGroupLayoutDescriptor, CommandBuffer, ShaderModule, Texture,
+        BindGroupLayout, BindGroupLayoutDescriptor, CommandBuffer, RenderPass,
+        RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, ShaderModule, Texture,
         TextureDescriptor,
     };
     use core::any::Any;
@@ -27,8 +28,9 @@ mod vulkan_stubs {
         DeviceDescriptor, InstanceDescriptor, Label, RequestDeviceError, SubmissionIndex,
     };
     use crate::vulkan::exports::{
-        ExternalBarrierOp, VkCreateInstanceError, VkExternalSignal, VkExternalWait, VkSubmitError,
-        VkYcbcrConversionDesc, VkYcbcrSampler,
+        ExternalBarrierOp, VkCreateInstanceError, VkExternalSignal, VkExternalWait,
+        VkFragmentDensityMap, VkFragmentDensityMapDesc, VkSubmitError, VkYcbcrConversionDesc,
+        VkYcbcrSampler,
     };
 
     impl NoopInstance {
@@ -121,6 +123,34 @@ mod vulkan_stubs {
         #[must_use] pub const fn has_image_format_list(&self) -> bool { false }
         #[must_use] pub const fn has_android_hardware_buffer(&self) -> bool { false }
         #[must_use] pub const fn has_sampler_ycbcr_conversion(&self) -> bool { false }
+        #[must_use] pub const fn has_vk_fragment_density_map_non_subsampled_images(&self) -> bool { false }
+        #[must_use] pub const fn has_vk_fragment_density_map_dynamic(&self) -> bool { false }
+        #[must_use] pub const fn has_vk_fragment_density_map_deferred(&self) -> bool { false }
+
+        /// # Safety
+        /// No-op stub; always returns `Err` without invoking `_drop_callback`.
+        pub unsafe fn create_vk_fragment_density_map(
+            &self,
+            _raw_image: vk::Image,
+            _desc: &VkFragmentDensityMapDesc,
+            _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        ) -> Result<VkFragmentDensityMap, String> {
+            Err("Vulkan fragment density maps are unavailable on the noop backend".to_owned())
+        }
+
+        #[must_use]
+        pub fn create_vk_subsampled_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
+            self.create_texture(desc)
+        }
+
+        #[must_use]
+        pub fn create_render_pipeline_with_vk_fragment_density_map(
+            &self,
+            desc: &RenderPipelineDescriptor<'_>,
+            _density_map_format: vk::Format,
+        ) -> RenderPipeline {
+            self.create_render_pipeline(desc)
+        }
 
         /// # Safety
         /// No-op stub; returns a headless dummy texture.
@@ -256,6 +286,14 @@ mod vulkan_stubs {
             _texture: &Texture,
             _op: ExternalBarrierOp,
         ) {
+        }
+
+        pub fn begin_render_pass_with_vk_fragment_density_map<'a>(
+            &'a mut self,
+            desc: &RenderPassDescriptor<'_>,
+            _density_map: &VkFragmentDensityMap,
+        ) -> RenderPass<'a> {
+            self.begin_render_pass(desc)
         }
     }
 }

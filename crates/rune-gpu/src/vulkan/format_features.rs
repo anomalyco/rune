@@ -362,6 +362,9 @@ pub(crate) fn resolve_device_features(
     {
         features.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
     }
+    if !enabled_extensions.contains(&vk::EXT_FRAGMENT_DENSITY_MAP_NAME) {
+        features.remove(Features::VULKAN_FRAGMENT_DENSITY_MAP);
+    }
     if !shader_f16_mode.allows_storage() {
         features.remove(Features::SHADER_F16);
     }

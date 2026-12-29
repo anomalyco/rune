@@ -980,6 +980,7 @@ fn live_sparse_render_pass_key_and_3d_self_copy_layout() {
                 initial_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             })],
             depth_stencil: None,
+            fragment_density_map: None,
         };
         get_or_create_render_pass(&device.0.shared, &(key, 0)).expect("sparse render pass");
     }

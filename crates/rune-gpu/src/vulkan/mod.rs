@@ -728,6 +728,11 @@ pub(crate) const fn state_for_layout(layout: vk::ImageLayout) -> ImageAccessStat
             ),
             access: vk::AccessFlags::SHADER_READ,
         },
+        vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT => ImageAccessState {
+            layout,
+            stage: vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+            access: vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT,
+        },
         vk::ImageLayout::PRESENT_SRC_KHR => ImageAccessState {
             layout,
             stage: vk::PipelineStageFlags::BOTTOM_OF_PIPE,

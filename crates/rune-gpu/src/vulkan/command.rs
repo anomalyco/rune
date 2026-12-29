@@ -579,11 +579,9 @@ impl VulkanCommandEncoder {
         }
     }
 
-    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDesc<'_>) -> Result<VulkanRenderPass<'a>, VulkanError> {
-        self.begin_render_pass_with_pre(desc, None, |_| Ok(()))
-    }
+    pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDesc<'_>) -> Result<VulkanRenderPass<'a>, VulkanError> { self.begin_render_pass_with_pre(desc, None, None, |_| Ok(())) }
 
-    pub(crate) fn begin_render_pass_with_pre<'a>(&'a mut self, desc: &RenderPassDesc<'_>, multiview_mask: Option<core::num::NonZeroU32>, before_begin: impl FnOnce(&mut Self) -> Result<(), VulkanError>) -> Result<VulkanRenderPass<'a>, VulkanError> {
+    pub(crate) fn begin_render_pass_with_pre<'a>(&'a mut self, desc: &RenderPassDesc<'_>, multiview_mask: Option<core::num::NonZeroU32>, density_map: Option<(&VulkanTextureView, vk::Format)>, before_begin: impl FnOnce(&mut Self) -> Result<(), VulkanError>) -> Result<VulkanRenderPass<'a>, VulkanError> {
         let (view_mask, pass_layers) = super::multiview::validate_mask(multiview_mask, self.shared.features, self.shared.limits.max_multiview_view_count)?;
         if desc.color_attachments.len() > self.shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color attachments exceed max_color_attachments")); }
         const INLINE_PASS: usize = validate::INLINE_PASS_ATTACHMENTS;
@@ -672,7 +670,9 @@ impl VulkanCommandEncoder {
             .ok_or(VulkanError::InvalidArgument("render pass requires at least one attachment"))?;
         let vp = super::pass_state::flipped_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0)?;
         let sc = validate::validate_scissor_rect(0, 0, width, height, (width, height))?;
-        let cache_key = (RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key }, view_mask);
+        let fdm_format = super::exports::density_map::stage_pass_attachment(&self.shared, density_map, staged_views.iter().copied(), &mut fb_views, &mut fb_view_ids, &mut clears)?;
+        if let Some((dm_view, _)) = density_map { staged_views.push(dm_view); }
+        let cache_key = (RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key, fragment_density_map: fdm_format }, view_mask);
         let rp_res = get_or_create_render_pass(&self.shared, &cache_key);
         if let Some(s) = self.scratch.as_mut() {
             s.pass_color_keys = cache_key.0.color_attachments;
@@ -696,7 +696,7 @@ impl VulkanCommandEncoder {
         for st in &staged_transient { self.record_transient_attachment(st); }
         self.uses.framebuffers.push(framebuffer);
         self.uses.views.extend(staged_views.into_iter().cloned());
-        self.pass_binds.reset(); self.pass_binds.active_view_mask = view_mask;
+        self.pass_binds.reset(); self.pass_binds.active_view_mask = view_mask; self.pass_binds.fragment_density_map = fdm_format;
         let begin = vk::RenderPassBeginInfo { render_pass, framebuffer: fb_raw, render_area: sc, clear_value_count: clears.len() as u32, p_clear_values: clears.as_ptr(), ..Default::default() };
         // SAFETY: `self.active` is recording outside a render pass; `framebuffer` outlives submit.
         unsafe {

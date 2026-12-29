@@ -295,6 +295,7 @@ pub(crate) fn create_render_pipeline(
     multiview_mask: Option<NonZeroU32>,
     vertex: &VulkanShaderModule,
     fragment: Option<&VulkanShaderModule>,
+    fragment_density_map: Option<vk::Format>,
 ) -> Result<VulkanRenderPipeline, VulkanError> {
     check_same_device(&device.shared, &vertex.shared)?;
     if let Some(f) = fragment {
@@ -306,5 +307,6 @@ pub(crate) fn create_render_pipeline(
         multiview_mask,
         (vertex.raw(), vertex.renames()),
         fragment.map(|f| (f.raw(), f.renames())),
+        fragment_density_map,
     )
 }
