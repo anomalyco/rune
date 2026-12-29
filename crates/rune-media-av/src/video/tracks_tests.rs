@@ -40,8 +40,14 @@ fn player_tracks_exposes_both_sources_and_starts_muted() {
     assert!(!paired.is_video_only());
     assert!(crate::lock::lock(&paired.shared.ctl).muted);
 
-    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
     assert!(matches!(paired.state(), PlayerState::Failed(_)));
+    #[cfg(target_os = "android")]
+    {
+        assert!(!matches!(paired.state(), PlayerState::Failed(_)));
+        let hls = Player::tracks("https://example.com/v.mp4", "https://example.com/a.m3u8");
+        assert!(matches!(hls.state(), PlayerState::Failed(_)));
+    }
 }
 
 #[test]

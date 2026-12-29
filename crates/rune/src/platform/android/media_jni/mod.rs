@@ -10,6 +10,7 @@
 
 mod marshal;
 mod session;
+mod stream;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
@@ -18,10 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_core::android_ffi::{
-    JNI_FALSE, JNI_TRUE, JNIEnv, jbyte, jbyteArray, jclass, jint, jlong, jmethodID, jobject,
-    jsize, jvalue,
+    JNI_FALSE, JNI_TRUE, JNIEnv, jclass, jint, jlong, jmethodID, jobject, jvalue,
 };
-use rune_media_av::{MediaStream, ReadCancel};
 use rune_media_av::video::android_bridge::{
     AndroidDecodedFrame, AndroidOpenSpec, AndroidPlayerFactory, AndroidPlayerSession,
     AndroidSessionStatus, AndroidSourceSpec, install_android_player_factory,
@@ -29,6 +28,10 @@ use rune_media_av::video::android_bridge::{
 
 use self::marshal::{
     parse_frame_packet, parse_status_longs, take_exception_message, to_string_array,
+};
+use self::stream::{
+    native_stream_cancel, native_stream_close, native_stream_read, native_stream_size,
+    register_stream, unregister_stream,
 };
 use super::bridge::{
     self, LocalRef, from_jstring, jni_clear_exception, jni_delete_global_ref, jni_guard,
@@ -38,52 +41,13 @@ use super::bridge::{
 const SOURCE_FILE_PATH: jint = 0;
 const SOURCE_URI: jint = 1;
 const SOURCE_STREAM: jint = 2;
-const MAX_STREAM_READ_BYTES: usize = 1024 * 1024;
-const STREAM_READ_INTERRUPTED: jint = -2;
-const MAX_SPURIOUS_INTERRUPTS: usize = 8;
-
-struct ActiveRead {
-    id: u64,
-    epoch: u64,
-    token: ReadCancel,
-}
-
-#[derive(Default)]
-struct StreamReadSlot {
-    cancel_epoch: u64,
-    closed: bool,
-    next_read_id: u64,
-    active: Vec<ActiveRead>,
-}
-
-struct StreamEntry {
-    stream: MediaStream,
-    read: Mutex<StreamReadSlot>,
-}
-
-struct ActiveReadGuard<'a> {
-    entry: &'a StreamEntry,
-    read_id: u64,
-}
-
-impl Drop for ActiveReadGuard<'_> {
-    fn drop(&mut self) {
-        let mut slot = self.entry.read.lock().unwrap_or_else(|e| e.into_inner());
-        slot.active.retain(|item| item.id != self.read_id);
-    }
-}
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static WAKE_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
-static STREAM_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<StreamEntry>>>> = OnceLock::new();
 static MEDIA_CLASS: OnceLock<MediaClassCache> = OnceLock::new();
 
 fn wake_registry() -> &'static Mutex<HashMap<u64, Arc<dyn Fn() + Send + Sync>>> {
     WAKE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn stream_registry() -> &'static Mutex<HashMap<u64, Arc<StreamEntry>>> {
-    STREAM_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn register_wake(wake: Arc<dyn Fn() + Send + Sync>) -> u64 {
@@ -101,59 +65,6 @@ fn unregister_wake(id: u64) {
     map.remove(&id);
 }
 
-fn register_stream(stream: MediaStream) -> u64 {
-    let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let entry = Arc::new(StreamEntry { stream, read: Mutex::new(StreamReadSlot::default()) });
-    let mut map = stream_registry().lock().unwrap_or_else(|e| e.into_inner());
-    map.insert(id, entry);
-    id
-}
-
-fn cancel_stream_reads(id: u64, epoch: u64) {
-    if id == 0 {
-        return;
-    }
-    let entry = {
-        let map = stream_registry().lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&id).cloned()
-    };
-    let Some(entry) = entry else { return };
-    let to_cancel: Vec<ReadCancel> = {
-        let mut slot = entry.read.lock().unwrap_or_else(|e| e.into_inner());
-        if epoch > slot.cancel_epoch {
-            slot.cancel_epoch = epoch;
-        }
-        let cutoff = slot.cancel_epoch;
-        slot.active
-            .iter()
-            .filter(|item| item.epoch < cutoff)
-            .map(|item| item.token.clone())
-            .collect()
-    };
-    for token in to_cancel {
-        token.cancel();
-    }
-}
-
-fn unregister_stream(id: u64) {
-    if id == 0 {
-        return;
-    }
-    let entry = {
-        let mut map = stream_registry().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&id)
-    };
-    let Some(entry) = entry else { return };
-    let to_cancel: Vec<ReadCancel> = {
-        let mut slot = entry.read.lock().unwrap_or_else(|e| e.into_inner());
-        slot.closed = true;
-        slot.active.iter().map(|item| item.token.clone()).collect()
-    };
-    for token in to_cancel {
-        token.cancel();
-    }
-}
-
 fn prepare_source_spec(spec: &AndroidSourceSpec) -> (jint, String, u64) {
     match spec {
         AndroidSourceSpec::FilePath(path) => (SOURCE_FILE_PATH, path.clone(), 0),
@@ -166,6 +77,7 @@ struct MediaClassCache {
     cls: jclass,
     string_cls: jclass,
     open: jmethodID,
+    open_paired: jmethodID,
     probe_metadata: jmethodID,
     decode_still: jmethodID,
     get_status_longs: jmethodID,
@@ -240,6 +152,12 @@ pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
             c"open",
             c"(ILjava/lang/String;[Ljava/lang/String;[Ljava/lang/String;JZZFJ)Ldev/rune/RuneMediaPlayer;",
         );
+        let open_paired = static_method_id(
+            env,
+            cls,
+            c"openPaired",
+            c"(ILjava/lang/String;[Ljava/lang/String;[Ljava/lang/String;JILjava/lang/String;[Ljava/lang/String;[Ljava/lang/String;JZZFJ)Ldev/rune/RuneMediaPlayer;",
+        );
         let probe_metadata = static_method_id(
             env,
             cls,
@@ -294,6 +212,7 @@ pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
             cls: global_cls,
             string_cls: global_str,
             open,
+            open_paired,
             probe_metadata,
             decode_still,
             get_status_longs,
@@ -333,136 +252,6 @@ unsafe extern "system" fn native_on_event(_env: *mut JNIEnv, _cls: jclass, wake_
     });
 }
 
-unsafe extern "system" fn native_stream_size(
-    _env: *mut JNIEnv,
-    _cls: jclass,
-    stream_handle: jlong,
-) -> jlong {
-    jni_guard(-1, || {
-        let Ok(id) = u64::try_from(stream_handle) else { return -1 };
-        let entry = {
-            let map = stream_registry().lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&id).cloned()
-        };
-        let Some(entry) = entry else { return -1 };
-        jlong::try_from(entry.stream.len()).unwrap_or(jlong::MAX)
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn native_stream_read(
-    env: *mut JNIEnv,
-    _cls: jclass,
-    stream_handle: jlong,
-    position: jlong,
-    buffer: jbyteArray,
-    offset: jint,
-    size: jint,
-    epoch: jlong,
-) -> jint {
-    jni_guard(-1, || {
-        if buffer.is_null() || position < 0 || offset < 0 || size < 0 {
-            return -1;
-        }
-        if size == 0 {
-            return 0;
-        }
-        let Ok(id) = u64::try_from(stream_handle) else { return -1 };
-        let read_epoch = u64::try_from(epoch).unwrap_or(0);
-        let entry = {
-            let map = stream_registry().lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&id).cloned()
-        };
-        let Some(entry) = entry else { return -1 };
-
-        // SAFETY: `env` and `buffer` are valid JNI handles for the `byte[]` argument.
-        let arr_len = unsafe {
-            let Some(get_len) = (**env).GetArrayLength else { return -1 };
-            let len = get_len(env, buffer);
-            if jni_clear_exception(env) || len < 0 {
-                return -1;
-            }
-            len
-        };
-        let Some(avail) = arr_len.checked_sub(offset) else { return -1 };
-        if avail <= 0 {
-            return -1;
-        }
-        let (read_id, token) = {
-            let mut slot = entry.read.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.closed || read_epoch < slot.cancel_epoch {
-                return STREAM_READ_INTERRUPTED;
-            }
-            let read_id = slot.next_read_id;
-            slot.next_read_id = read_id.wrapping_add(1);
-            let token = ReadCancel::new();
-            slot.active.push(ActiveRead { id: read_id, epoch: read_epoch, token: token.clone() });
-            (read_id, token)
-        };
-        let _guard = ActiveReadGuard { entry: &entry, read_id };
-
-        let want = (size.min(avail) as usize).min(MAX_STREAM_READ_BYTES);
-        let mut scratch = vec![0u8; want];
-        let mut spurious = 0usize;
-        let read = loop {
-            match entry.stream.read_at_cancellable(position as u64, &mut scratch, &token) {
-                Ok(0) => {
-                    if token.is_cancelled() {
-                        return STREAM_READ_INTERRUPTED;
-                    }
-                    return -1;
-                }
-                Ok(n) => break n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                    if token.is_cancelled() {
-                        return STREAM_READ_INTERRUPTED;
-                    }
-                    spurious += 1;
-                    if spurious >= MAX_SPURIOUS_INTERRUPTS {
-                        return -1;
-                    }
-                }
-                Err(_) => return -1,
-            }
-        };
-        if token.is_cancelled() {
-            return STREAM_READ_INTERRUPTED;
-        }
-        let Ok(n_jsize) = jsize::try_from(read) else { return -1 };
-        // SAFETY: `env` and `buffer` are valid; `offset + n_jsize <= arr_len` and `scratch` holds
-        // at least `read` initialized bytes.
-        unsafe {
-            let Some(set_region) = (**env).SetByteArrayRegion else { return -1 };
-            set_region(env, buffer, offset, n_jsize, scratch.as_ptr().cast::<jbyte>());
-            if jni_clear_exception(env) {
-                return -1;
-            }
-        }
-        n_jsize
-    })
-}
-
-unsafe extern "system" fn native_stream_cancel(
-    _env: *mut JNIEnv,
-    _cls: jclass,
-    stream_handle: jlong,
-    epoch: jlong,
-) {
-    jni_guard((), || {
-        if let (Ok(id), Ok(cancel_epoch)) = (u64::try_from(stream_handle), u64::try_from(epoch)) {
-            cancel_stream_reads(id, cancel_epoch);
-        }
-    });
-}
-
-unsafe extern "system" fn native_stream_close(_env: *mut JNIEnv, _cls: jclass, stream_handle: jlong) {
-    jni_guard((), || {
-        if let Ok(id) = u64::try_from(stream_handle) {
-            unregister_stream(id);
-        }
-    });
-}
-
 struct JniMediaFactory;
 
 impl AndroidPlayerFactory for JniMediaFactory {
@@ -470,8 +259,13 @@ impl AndroidPlayerFactory for JniMediaFactory {
         let cache = MEDIA_CLASS
             .get()
             .ok_or_else(|| "dev.rune.RuneMediaPlayer JNI class is unavailable".to_owned())?;
+        if spec.audio_source.is_some() && cache.open_paired.is_null() {
+            return Err("dev.rune.RuneMediaPlayer.openPaired is unavailable".to_owned());
+        }
         let wake_id = register_wake(spec.wake);
         let (source_kind, source_str, stream_id) = prepare_source_spec(&spec.source);
+        let paired_audio = spec.audio_source.as_ref().map(prepare_source_spec);
+        let audio_stream_id = paired_audio.as_ref().map_or(0, |(_, _, id)| *id);
 
         let result = with_jni_env(|env| -> Result<jobject, String> {
             // SAFETY: `env` is attached and `cache` holds live process-wide class/method handles.
@@ -480,21 +274,47 @@ impl AndroidPlayerFactory for JniMediaFactory {
                     .ok_or_else(|| "failed to allocate JNI media source string".to_owned())?;
                 let keys_arr = to_string_array(env, cache.string_cls, &spec.headers, true)?;
                 let vals_arr = to_string_array(env, cache.string_cls, &spec.headers, false)?;
-                let args = [
-                    jvalue { i: source_kind },
-                    jvalue { l: src_jstr.obj() },
-                    jvalue { l: keys_arr.obj() },
-                    jvalue { l: vals_arr.obj() },
-                    jvalue { j: stream_id as jlong },
-                    jvalue { z: if spec.video_enabled { JNI_TRUE } else { JNI_FALSE } },
-                    jvalue { z: if spec.muted { JNI_TRUE } else { JNI_FALSE } },
-                    jvalue { f: spec.volume },
-                    jvalue { j: wake_id as jlong },
-                ];
                 let call = (**env)
                     .CallStaticObjectMethodA
                     .ok_or_else(|| "JNI CallStaticObjectMethodA unavailable".to_owned())?;
-                let local_obj = LocalRef::adopt(env, call(env, cache.cls, cache.open, args.as_ptr()));
+                let video_flag = if spec.video_enabled { JNI_TRUE } else { JNI_FALSE };
+                let muted_flag = if spec.muted { JNI_TRUE } else { JNI_FALSE };
+                let local_obj = if let Some((a_kind, ref a_str, a_stream_id)) = paired_audio {
+                    let a_jstr = to_jstring_ref(env, a_str)
+                        .ok_or_else(|| "failed to allocate JNI audio source string".to_owned())?;
+                    let a_keys = to_string_array(env, cache.string_cls, &spec.audio_headers, true)?;
+                    let a_vals = to_string_array(env, cache.string_cls, &spec.audio_headers, false)?;
+                    let args = [
+                        jvalue { i: source_kind },
+                        jvalue { l: src_jstr.obj() },
+                        jvalue { l: keys_arr.obj() },
+                        jvalue { l: vals_arr.obj() },
+                        jvalue { j: stream_id as jlong },
+                        jvalue { i: a_kind },
+                        jvalue { l: a_jstr.obj() },
+                        jvalue { l: a_keys.obj() },
+                        jvalue { l: a_vals.obj() },
+                        jvalue { j: a_stream_id as jlong },
+                        jvalue { z: video_flag },
+                        jvalue { z: muted_flag },
+                        jvalue { f: spec.volume },
+                        jvalue { j: wake_id as jlong },
+                    ];
+                    LocalRef::adopt(env, call(env, cache.cls, cache.open_paired, args.as_ptr()))
+                } else {
+                    let args = [
+                        jvalue { i: source_kind },
+                        jvalue { l: src_jstr.obj() },
+                        jvalue { l: keys_arr.obj() },
+                        jvalue { l: vals_arr.obj() },
+                        jvalue { j: stream_id as jlong },
+                        jvalue { z: video_flag },
+                        jvalue { z: muted_flag },
+                        jvalue { f: spec.volume },
+                        jvalue { j: wake_id as jlong },
+                    ];
+                    LocalRef::adopt(env, call(env, cache.cls, cache.open, args.as_ptr()))
+                };
                 if let Some(err) = take_exception_message(env) {
                     return Err(err);
                 }
@@ -518,11 +338,13 @@ impl AndroidPlayerFactory for JniMediaFactory {
                 obj: global,
                 wake_id,
                 stream_id,
+                audio_stream_id,
                 closed: AtomicBool::new(false),
             })),
             Err(err) => {
                 unregister_wake(wake_id);
                 unregister_stream(stream_id);
+                unregister_stream(audio_stream_id);
                 Err(err)
             }
         }
@@ -619,6 +441,7 @@ struct JniPlayerSession {
     obj: jobject,
     wake_id: u64,
     stream_id: u64,
+    audio_stream_id: u64,
     closed: AtomicBool,
 }
 
@@ -732,6 +555,7 @@ impl AndroidPlayerSession for JniPlayerSession {
         }
         unregister_wake(self.wake_id);
         unregister_stream(self.stream_id);
+        unregister_stream(self.audio_stream_id);
         if let Some(cache) = MEDIA_CLASS.get() {
             with_jni_env(|env| {
                 // SAFETY: `env` is attached and `self.obj` is still live until `Drop`.

@@ -12,6 +12,9 @@ mod focus_tests;
 mod hls;
 #[cfg(test)]
 mod hls_tests;
+mod paired;
+#[cfg(test)]
+mod paired_tests;
 pub(crate) mod state;
 #[cfg(test)]
 mod tests;
@@ -113,6 +116,17 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
         muted: bool,
         volume: f32,
     ) -> Result<(), String> {
+        let (audio_source, audio_headers) = match &self.shared.audio {
+            Some(audio) => (
+                Some(paired::resolve_paired_audio(
+                    &self.shared.source,
+                    &audio.source,
+                    &audio.headers,
+                )?),
+                audio.headers.clone(),
+            ),
+            None => (None, Vec::new()),
+        };
         let factory = bridge::factory()?;
         let weak: Weak<Shared> = Arc::downgrade(self.shared);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -127,6 +141,8 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
         let session = factory.open(AndroidOpenSpec {
             source: source.clone(),
             headers: headers.to_vec(),
+            audio_source,
+            audio_headers,
             video_enabled: kind == Kind::Video,
             muted,
             volume,
@@ -247,11 +263,16 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
 
 #[cfg(target_os = "android")]
 pub(super) fn created(shared: &Arc<Shared>) {
-    if shared.audio.is_some() {
-        lock(&shared.ctl).fail("paired video and audio sources (Player::tracks) aren't supported on Android yet".into());
-        return;
-    }
-    if let Err(err) = validate_source_syntax(&shared.source, &shared.headers) {
+    let check = match &shared.audio {
+        Some(audio) => paired::validate_paired_syntax(
+            &shared.source,
+            &shared.headers,
+            &audio.source,
+            &audio.headers,
+        ),
+        None => validate_source_syntax(&shared.source, &shared.headers),
+    };
+    if let Err(err) = check {
         lock(&shared.ctl).fail(err);
         return;
     }
