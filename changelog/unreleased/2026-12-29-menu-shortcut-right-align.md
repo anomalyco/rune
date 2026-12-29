@@ -1,0 +1,1 @@
+- **rune-kit:** Align `Menu` / `context_menu` shortcuts and badges flush to the trailing edge alongside lone submenu chevrons or check indicators when no item in that menu pairs a shortcut or badge with a trailing accessory, while still reserving trailing accessory column(s) whenever any item combines both.

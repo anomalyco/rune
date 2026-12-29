@@ -89,7 +89,7 @@ impl MenuItem {
         menu_closer: Option<&MenuCloser>,
         layer: &mut Vec<El>,
     ) -> El {
-        let MenuStyle { standard, look, leading_check, trailing_slots, show_cues } = style;
+        let MenuStyle { standard, look, leading_check, trailing_slots, dual_trailing, show_cues } = style;
         let key = self.key.take().unwrap_or_else(|| format!("{menu_key}-item{index}"));
         let a11y_name = self.a11y_label.take().unwrap_or_else(|| self.label.clone());
         let c = &k.c;
@@ -214,7 +214,7 @@ impl MenuItem {
         }
         let has_trailing_check = !leading_check && self.checked.is_some();
         let has_sub = self.sub.is_some();
-        let has_shortcut = self.display_shortcut.is_some() || self.shortcut.is_some() || self.shortcut_keybind.is_some();
+        let has_trailing_meta = self.has_trailing_meta();
         let slot = k.text_size(TRAILING_SLOT);
         if leading_check {
             if let Some(on) = self.checked {
@@ -224,7 +224,7 @@ impl MenuItem {
             }
         }
         e = e.child(content);
-        if has_shortcut || self.badge.is_some() || has_trailing_check || has_sub || trailing_slots > 0 {
+        if has_trailing_meta || has_trailing_check || has_sub || trailing_slots > 0 {
             e = e.child(spacer().a11y_hidden());
         }
         if let Some(s) = self.display_shortcut.take() {
@@ -353,7 +353,7 @@ impl MenuItem {
                 layer.push(anchored(k, surface, &key, self.sub_placement, self.sub_gutter));
                 layer.extend(deeper);
             }
-        } else if trailing_slots >= 2 {
+        } else if trailing_slots >= 2 || (dual_trailing && has_trailing_check) {
             e = e.child(el().key("chevron-slot").size(slot, slot).a11y_hidden());
         } else if trailing_slots == 1 && !has_trailing_check {
             e = e.child(el().key("trailing-slot").size(slot, slot).a11y_hidden());

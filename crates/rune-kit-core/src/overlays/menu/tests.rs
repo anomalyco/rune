@@ -290,6 +290,147 @@ fn narrow_clamped_menu_keeps_shortcuts_aligned_when_labels_truncate() {
 }
 
 #[test]
+fn context_menu_shortcut_aligns_flush_when_submenu_has_no_shortcut() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let colours = vec![MenuEntry::item(MenuItem::new("Yellow"))];
+        let body = context_menu("ctx-align", el().size(200.0, 40.0), Some(PointerPress { x: 160.0, y: 20.0 }))
+            .item(MenuItem::new("Add note").key("add-note"))
+            .item(MenuItem::new("Colour").key("colour").submenu(colours, false))
+            .item(MenuItem::new("Remove strike-through").key("remove").shortcut("⌫"))
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(body), layer)
+    }
+
+    let rt = settled((), view, (640.0, 480.0));
+    let row = find_key(&rt, "remove").rect;
+    let expected_right = row[0] + row[2] - 6.0; // Compact row: pr(6), no trailing slot reserved.
+    let right = shortcut_right(&rt, "remove");
+    assert!((right - expected_right).abs() < 0.01, "shortcut ended at x={right}, expected {expected_right}");
+    let chevron = find_under(&rt, "colour", "chevron").unwrap().rect;
+    assert!((right - (chevron[0] + chevron[2])).abs() < 0.01, "shortcut must align with lone submenu chevron");
+    assert!(find_under(&rt, "remove", "trailing-slot").is_none());
+    assert!(find_under(&rt, "add-note", "trailing-slot").is_none());
+}
+
+#[test]
+fn standard_menu_aligns_shortcuts_flush_with_lone_accessories() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let sub = vec![MenuEntry::item(MenuItem::new("PDF"))];
+        let std_menu = Menu::new("std-flush")
+            .standard()
+            .trigger(text("File"))
+            .item(MenuItem::new("Open...").key("open").shortcut("Ctrl+O"))
+            .item(MenuItem::new("Open recent").key("recent").submenu(sub, false))
+            .item(MenuItem::new("Show grid").key("grid").checked(true))
+            .item(MenuItem::new("Close tab").key("close").shortcut("Ctrl+W"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(std_menu), layer)
+    }
+
+    let rt = settled((), view, (640.0, 480.0));
+    let open_row = find_key(&rt, "open").rect;
+    let std_expected = open_row[0] + open_row[2] - 8.0; // Standard row: px(8), no trailing slot reserved.
+    for key in ["open", "close"] {
+        assert!(find_under(&rt, key, "trailing-slot").is_none());
+        let right = shortcut_right(&rt, key);
+        assert!((right - std_expected).abs() < 0.01, "standard shortcut in `{key}` ended at x={right}, expected {std_expected}");
+    }
+    let chevron = find_under(&rt, "recent", "chevron").unwrap().rect;
+    let ind = find_under(&rt, "grid", "indicator").unwrap().rect;
+    assert!((chevron[0] + chevron[2] - std_expected).abs() < 0.01);
+    assert!((ind[0] + ind[2] - std_expected).abs() < 0.01);
+}
+
+#[test]
+fn rtl_menu_aligns_shortcut_flush_with_lone_submenu_chevron() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let colours = vec![MenuEntry::item(MenuItem::new("Yellow"))];
+        let rtl_menu = Menu::new("rtl-flush")
+            .trigger(text("Edit"))
+            .item(MenuItem::new("Add note").key("rtl-note"))
+            .item(MenuItem::new("Colour").key("rtl-colour").submenu(colours, false))
+            .item(MenuItem::new("Remove strike-through").key("rtl-remove").shortcut("⌫"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(rtl_menu), layer).dir(Direction::Rtl)
+    }
+
+    let rt = settled((), view, (640.0, 480.0));
+    let rtl_remove = shortcut_left(&rt, "rtl-remove");
+    let rtl_chevron = find_under(&rt, "rtl-colour", "chevron").unwrap().rect[0];
+    assert!((rtl_remove - rtl_chevron).abs() < 0.01, "RTL shortcut left ({rtl_remove}) must align with chevron ({rtl_chevron})");
+    assert!(find_under(&rt, "rtl-remove", "trailing-slot").is_none());
+}
+
+#[test]
+fn dual_accessory_without_shortcut_keeps_checks_aligned_and_plain_shortcuts_flush() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let sub = || vec![MenuEntry::item(MenuItem::new("Option"))];
+        let flush = Menu::new("dual-flush")
+            .trigger(text("Dual Flush"))
+            .item(MenuItem::new("Both").key("df-both").checked(true).submenu(sub(), false))
+            .item(MenuItem::new("Checked").key("df-checked").checked(true))
+            .item(MenuItem::new("Plain").key("df-plain").shortcut("Ctrl+P"))
+            .open(true)
+            .build(&k, &mut layer);
+        let aligned = Menu::new("dual-aligned")
+            .trigger(text("Dual Aligned"))
+            .item(MenuItem::new("Both").key("da-both").checked(true).submenu(sub(), false))
+            .item(MenuItem::new("Checked").key("da-checked").checked(true).shortcut("Ctrl+2"))
+            .item(MenuItem::new("Plain").key("da-plain").shortcut("Ctrl+4"))
+            .open(true)
+            .build(&k, &mut layer);
+        let sub_meta = Menu::new("dual-sub-meta")
+            .trigger(text("Dual Sub Meta"))
+            .item(MenuItem::new("Both").key("ds-both").checked(true).submenu(sub(), false))
+            .item(MenuItem::new("Checked").key("ds-checked").checked(true))
+            .item(MenuItem::new("Sub").key("ds-sub").shortcut("Ctrl+3").submenu(sub(), false))
+            .item(MenuItem::new("Plain").key("ds-plain").shortcut("Ctrl+4"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(flush).child(el().mt(160.0).child(aligned)).child(el().mt(160.0).child(sub_meta)), layer)
+    }
+
+    let rt = settled((), view, (720.0, 720.0));
+    // (dual=true, meta_check=false, meta_sub=false) -> trailing_slots=0, checkmarks aligned.
+    let df_row = find_key(&rt, "df-plain").rect;
+    assert!((shortcut_right(&rt, "df-plain") - (df_row[0] + df_row[2] - 6.0)).abs() < 0.01);
+    assert!(find_under(&rt, "df-plain", "trailing-slot").is_none());
+    assert!(find_under(&rt, "df-plain", "chevron-slot").is_none());
+    assert!((find_under(&rt, "df-both", "indicator").unwrap().rect[0] - find_under(&rt, "df-checked", "indicator").unwrap().rect[0]).abs() < 0.01);
+
+    // (dual=true, meta_check=true, meta_sub=false) -> trailing_slots=2, checkmarks + shortcuts aligned.
+    let da_row = find_key(&rt, "da-plain").rect;
+    let da_expected = da_row[0] + da_row[2] - 54.0;
+    assert!((shortcut_right(&rt, "da-checked") - da_expected).abs() < 0.01);
+    assert!((shortcut_right(&rt, "da-plain") - da_expected).abs() < 0.01);
+    assert!((find_under(&rt, "da-both", "indicator").unwrap().rect[0] - find_under(&rt, "da-checked", "indicator").unwrap().rect[0]).abs() < 0.01);
+
+    // (dual=true, meta_check=false, meta_sub=true) -> trailing_slots=1, checkmarks + chevrons + shortcuts aligned.
+    let ds_row = find_key(&rt, "ds-plain").rect;
+    let ds_expected = ds_row[0] + ds_row[2] - 30.0;
+    assert!((shortcut_right(&rt, "ds-sub") - ds_expected).abs() < 0.01);
+    assert!((shortcut_right(&rt, "ds-plain") - ds_expected).abs() < 0.01);
+    assert!(find_under(&rt, "ds-plain", "trailing-slot").is_some());
+    assert!(find_under(&rt, "ds-plain", "indicator-slot").is_none());
+    assert!(find_under(&rt, "ds-checked", "chevron-slot").is_some());
+    assert!((find_under(&rt, "ds-both", "indicator").unwrap().rect[0] - find_under(&rt, "ds-checked", "indicator").unwrap().rect[0]).abs() < 0.01);
+    let ds_both_chev = find_under(&rt, "ds-both", "chevron").unwrap().rect;
+    let ds_sub_chev = find_under(&rt, "ds-sub", "chevron").unwrap().rect;
+    assert!((ds_both_chev[0] + ds_both_chev[2] - (ds_row[0] + ds_row[2] - 6.0)).abs() < 0.01);
+    assert!((ds_sub_chev[0] - ds_both_chev[0]).abs() < 0.01);
+}
+
+#[test]
 fn split_build_trigger_and_overlay_escape_clipped_memo_panel_and_close_submenus() {
     use std::cell::Cell;
     use std::rc::Rc;
