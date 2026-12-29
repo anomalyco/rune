@@ -738,20 +738,26 @@ impl SegmentedControl {
         let key = self.key.take();
         let scrolls = self.scrolls.unwrap_or(self.as_tabs && self.width == Width::Fit);
         let mut out = if !scrolls {
-            groove(self.control(k, &look), k, &look)
+            groove(self.control(k, &look, false), k, &look)
         } else {
             let radius = k.segmented_metrics().radius;
-            let viewport = row().scroll_x().clip_rounded(radius).child(self.control(k, &look));
-            groove(
-                ScrollOverflow::new("segments", viewport)
-                    .fill(look.track_fill)
-                    .build(k)
-                    .shrink()
-                    .min_w(0.0)
-                    .clip_rounded(radius),
-                k,
-                &look,
-            )
+            let fill_w = self.width == Width::Fill;
+            let mut viewport = row().scroll_x().clip_rounded(radius).child(self.control(k, &look, true));
+            if fill_w {
+                viewport = viewport.w_full();
+            }
+            // Round the viewport and chevron backings instead of calling `.clip_rounded(radius)` on
+            // `groove`, because `El::clip_rounded` clips the groove's own outer `box_shadow` ring.
+            let mut overflow = ScrollOverflow::new("segments", viewport)
+                .fill(look.track_fill)
+                .radius(radius)
+                .build(k)
+                .shrink()
+                .min_w(0.0);
+            if fill_w {
+                overflow = overflow.w_full();
+            }
+            groove(overflow, k, &look)
         };
         if let Some(key) = key {
             out = out.key(key);

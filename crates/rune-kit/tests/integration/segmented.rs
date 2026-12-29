@@ -720,3 +720,172 @@ fn segmented_scrolls_defaults_and_overrides() {
     tabs_off.frame(0.0);
     assert!(tabs_off.elements().into_iter().all(|e| e.key.as_deref() != Some("segments")));
 }
+
+#[test]
+fn scrolling_segmented_control_keeps_groove_and_selected_rings_unclipped() {
+    use rune::render::cpu_boot::{self, Scene, Target};
+    use rune_kit::SegmentedMetrics;
+
+    fn render_2x<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let core = rt.core();
+        let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, (w, h), [1.0; 4])
+            .srgb_blend(core.srgb_blend())
+            .fade_stops(core.fade_stops());
+        let sn = core.spatial_nodes();
+        if !sn.is_empty() {
+            scene = scene.spatial_nodes(sn);
+        }
+        cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
+        px
+    }
+
+    fn pixel_at(px: &[u8], stride_w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * stride_w + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    }
+
+    fn view(sel: &usize, _: &mut Cx<usize>) -> El {
+        let k = Kit::neutral(false);
+        let seg = SegmentedControl::new(&["General", "Network", "Security"], Some(*sel))
+            .as_tabs()
+            .fit()
+            .label("Sections")
+            .build(&k)
+            .key("seg");
+        rune::col().w_full().h_full().center().fill(k.c.page).child(seg)
+    }
+
+    // Issue repro at 2x scale: check first, middle, and last segment.
+    let (lw, lh) = (360.0f32, 120.0f32);
+    let (pw, ph) = ((lw * 2.0) as u32, (lh * 2.0) as u32);
+    for sel in 0..3usize {
+        let mut rt = Runtime::new(sel, view, (lw, lh), Env::new(false, 2.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let els = rt.elements();
+        let find = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}"));
+        let groove = find("seg");
+        let segments = find("segments");
+        let ov_start = find("overflow-start");
+        let ov_end = find("overflow-end");
+        let ind = find("indicator");
+        assert_eq!(segments.path, format!("{}/segments", groove.path), "sel={sel}: tree keeps seg/segments directly");
+        assert_eq!(ov_start.path, format!("{}/overflow-start", groove.path), "sel={sel}: tree keeps seg/overflow-start directly");
+        assert_eq!(ov_end.path, format!("{}/overflow-end", groove.path), "sel={sel}: tree keeps seg/overflow-end directly");
+        assert_eq!(groove.rect[3], 28.0, "sel={sel}: groove keeps 28pt height");
+        assert_eq!(ind.rect[3], 28.0, "sel={sel}: indicator keeps 28pt height");
+
+        let px = render_2x(&rt, pw, ph);
+        let bg = pixel_at(&px, pw, 4, 4);
+        let cx = ((ind.rect[0] + ind.rect[2] * 0.5) * 2.0).round() as u32;
+        let cy = ((ind.rect[1] + ind.rect[3] * 0.5) * 2.0).round() as u32;
+        let x0 = (ind.rect[0] * 2.0).round() as u32;
+        let x1 = ((ind.rect[0] + ind.rect[2]) * 2.0).round() as u32;
+        let y0 = (ind.rect[1] * 2.0).round() as u32;
+        let y1 = ((ind.rect[1] + ind.rect[3]) * 2.0).round() as u32;
+        let fill = pixel_at(&px, pw, cx, y0 + 6);
+
+        // Groove's outer 0.5pt ring (1 device px outside the 28pt box) is not clipped off.
+        let above = pixel_at(&px, pw, cx, y0 - 1);
+        let below = pixel_at(&px, pw, cx, y1);
+        assert!(above[0] + 10 < bg[0], "sel={sel}: groove top ring visible (above={above:?}, bg={bg:?})");
+        assert!(below[0] + 10 < bg[0], "sel={sel}: groove bottom ring visible (below={below:?}, bg={bg:?})");
+
+        // Selected indicator's 0.5pt inset ring is visible on all four edges (including start of seg 0 / end of seg 2).
+        let top_ring = pixel_at(&px, pw, cx, y0);
+        let bot_ring = pixel_at(&px, pw, cx, y1 - 1);
+        let left_ring = pixel_at(&px, pw, x0, cy);
+        let right_ring = pixel_at(&px, pw, x1 - 1, cy);
+        for (edge, p) in [("top", top_ring), ("bottom", bot_ring), ("left", left_ring), ("right", right_ring)] {
+            assert!(p[0] + 10 < fill[0], "sel={sel}: indicator {edge} ring visible ({p:?} vs fill {fill:?})");
+        }
+
+        let groove_shadows = rt.presented_pose(&groove.path).unwrap().shadows().to_vec();
+        assert_eq!(groove_shadows.len(), 1);
+        assert!(!groove_shadows[0].inset && (groove_shadows[0].spread - 0.5).abs() < 1e-4);
+
+        let ind_shadows = rt.presented_pose(&ind.path).unwrap().shadows().to_vec();
+        assert_eq!(ind_shadows.len(), 1);
+        assert!(ind_shadows[0].inset && (ind_shadows[0].spread - 0.5).abs() < 1e-4, "sel={sel}: indicator ring is inset when scrolling");
+    }
+
+    // Sibling paths: scrolling fill mode (column and row parents), grooved inset >= bw, and non-scrolling default.
+    fn siblings(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(false);
+        let mut grooved_k = k.clone();
+        grooved_k.metrics.segmented = Some(SegmentedMetrics { inset: 2.0, gap: 2.0, ..SegmentedMetrics::kit(&k) });
+        rune::col().w_full().h_full().items_start().child(
+            rune::col()
+                .w(300.0)
+                .gap(8.0)
+                .child(
+                    SegmentedControl::new(&["One", "Two"], Some(0))
+                        .width(None)
+                        .scrolls(true)
+                        .key("scroll-fill")
+                        .build(&k),
+                )
+                .child(
+                    rune::row().w(300.0).child(
+                        SegmentedControl::new(&["One", "Two"], Some(0))
+                            .width(None)
+                            .scrolls(true)
+                            .key("scroll-fill-row")
+                            .build(&k),
+                    ),
+                )
+                .child(
+                    SegmentedControl::new(&["One", "Two"], Some(0))
+                        .as_tabs()
+                        .fit()
+                        .key("scroll-grooved")
+                        .build(&grooved_k),
+                )
+                .child(
+                    SegmentedControl::new(&["One", "Two"], Some(0))
+                        .as_tabs()
+                        .fit()
+                        .scrolls(false)
+                        .key("no-scroll")
+                        .build(&k),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), siblings, (360.0, 240.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    let by_key = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}"));
+    let child_under = |root_key: &str, child_key: &str| {
+        let p = &by_key(root_key).path;
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(child_key) && e.path.starts_with(p) && e.path.as_bytes().get(p.len()) == Some(&b'/'))
+            .unwrap_or_else(|| panic!("no {root_key}/{child_key}"))
+    };
+
+    // Scrolling fill mode fills parent width (column and row) for groove, segments viewport, and equal segments.
+    for key in ["scroll-fill", "scroll-fill-row"] {
+        assert_eq!(by_key(key).rect[2], 300.0, "{key}: groove fills 300pt");
+        assert_eq!(child_under(key, "segments").rect[2], 300.0, "{key}: viewport fills 300pt");
+        assert_eq!(child_under(key, "segment0").rect[2], 150.0, "{key}: segment0 gets half width");
+        assert_eq!(child_under(key, "segment1").rect[2], 150.0, "{key}: segment1 gets half width");
+    }
+    let fill_seg0 = child_under("scroll-fill", "segment0");
+    let fill_shadows = rt.presented_pose(&fill_seg0.path).unwrap().shadows().to_vec();
+    assert!(fill_shadows.len() == 1 && fill_shadows[0].inset, "scroll-fill active ring is inset: {fill_shadows:?}");
+
+    // Grooved scrolling control (inset 2.0 >= 0.5) keeps outer ring since it fits inside the viewport.
+    let grooved_ind = child_under("scroll-grooved", "indicator");
+    let grooved_shadows = rt.presented_pose(&grooved_ind.path).unwrap().shadows().to_vec();
+    assert!(grooved_shadows.len() == 1 && !grooved_shadows[0].inset, "grooved indicator keeps outer ring: {grooved_shadows:?}");
+
+    // Non-scrolling control keeps single-element outer ring unchanged.
+    let plain_ind = child_under("no-scroll", "indicator");
+    let plain_shadows = rt.presented_pose(&plain_ind.path).unwrap().shadows().to_vec();
+    assert!(plain_shadows.len() == 1 && !plain_shadows[0].inset, "non-scrolling indicator keeps outer ring: {plain_shadows:?}");
+}

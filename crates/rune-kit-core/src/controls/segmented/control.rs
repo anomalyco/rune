@@ -7,12 +7,12 @@ use super::{Resolved, ResolvedWidth, Segment, SegmentGlyph, SegmentedControl};
 use crate::{Acts, FocusRingMetrics, Kit, SegmentedLook, State, headless};
 
 #[inline(never)]
-fn surface_ring(e: El, width: f32, color: Color, flat: bool) -> El {
+fn surface_ring(e: El, width: f32, color: Color, flat: bool, inset: bool) -> El {
     if width > 0.0 && color.a > 0.0 {
         if flat {
             e.border(width, color)
         } else {
-            e.box_shadow(rune::Shadow { spread: width, color, ..Default::default() })
+            e.box_shadow(rune::Shadow { spread: width, color, inset, ..Default::default() })
         }
     } else {
         e
@@ -50,6 +50,7 @@ struct IndicatorSpec {
     gap: f32,
     count: usize,
     uses_grid: bool,
+    scrolls: bool,
 }
 
 struct SegmentCtx<'a> {
@@ -60,6 +61,7 @@ struct SegmentCtx<'a> {
     inner_h: f32,
     inner_r: f32,
     uses_grid: bool,
+    scrolls: bool,
     icon_only: bool,
     aria_disabled: bool,
     selected: Option<usize>,
@@ -101,9 +103,14 @@ fn paint_pill(
     look: &SegmentedLook,
     active_fill: Option<Color>,
     active_border: Option<Color>,
+    scrolls: bool,
+    groove_inset: f32,
 ) -> El {
     let (fill, bw, bc) = resolve_active_surface(look, active_fill, active_border);
-    let e = surface_ring(e.fill(fill), bw, bc, look.flat);
+    // Inside a scrolling viewport, an outer spread shadow thicker than `groove_inset` would be
+    // clipped at the viewport edges; draw it inset so all four edges and corners stay visible.
+    let inset_ring = scrolls && groove_inset < bw;
+    let e = surface_ring(e.fill(fill), bw, bc, look.flat, inset_ring);
     if look.indicator_elevated {
         k.elevate(e, &k.elevation.elements)
     } else {
@@ -112,13 +119,15 @@ fn paint_pill(
 }
 
 #[inline(never)]
-fn build_indicator(k: &Kit, look: &SegmentedLook, seg_extra: Option<&Segment>, inner_h: f32, inner_r: f32) -> El {
+fn build_indicator(k: &Kit, look: &SegmentedLook, seg_extra: Option<&Segment>, spec: &IndicatorSpec) -> El {
     paint_pill(
-        el().key("indicator").h(inner_h).radius(inner_r).token_motion(k.motion.control).a11y_hidden(),
+        el().key("indicator").h(spec.inner_h).radius(spec.inner_r).token_motion(k.motion.control).a11y_hidden(),
         k,
         look,
         seg_extra.and_then(|s| s.active_fill),
         seg_extra.and_then(|s| s.active_border),
+        spec.scrolls,
+        spec.inset,
     )
 }
 
@@ -131,7 +140,7 @@ fn attach_indicator(
     k: &Kit,
     look: &SegmentedLook,
 ) -> El {
-    let indicator = build_indicator(k, look, seg_extra, spec.inner_h, spec.inner_r);
+    let indicator = build_indicator(k, look, seg_extra, &spec);
     if !spec.uses_grid && let ResolvedWidth::Points(w) = spec.rw {
         let n = spec.count.max(1);
         let (x, seg) = match sized {
@@ -255,8 +264,10 @@ fn apply_fill_active(
     look: &SegmentedLook,
     active_fill: Option<Color>,
     active_border: Option<Color>,
+    scrolls: bool,
+    groove_inset: f32,
 ) -> El {
-    paint_pill(seg, k, look, active_fill, active_border)
+    paint_pill(seg, k, look, active_fill, active_border, scrolls, groove_inset)
 }
 
 #[cold]
@@ -373,7 +384,7 @@ fn build_segment(
         seg = seg.grid_cell(i);
     }
     if ctx.rw == ResolvedWidth::Fill && on {
-        seg = apply_fill_active(ctx.k, seg, ctx.look, extra.active_fill, extra.active_border);
+        seg = apply_fill_active(ctx.k, seg, ctx.look, extra.active_fill, extra.active_border, ctx.scrolls, ctx.r.inset);
     }
     let forced_hover = st == State::Hover && !on && !aria_disabled;
     if visual_disabled || forced_hover {
@@ -399,7 +410,7 @@ fn build_segment(
 }
 
 impl SegmentedControl {
-    pub(super) fn control(self, k: &Kit, look: &SegmentedLook) -> El {
+    pub(super) fn control(self, k: &Kit, look: &SegmentedLook, scrolls: bool) -> El {
         let r = self.resolve(k);
         let rw = self.resolve_width(k, &r);
         let sized = match rw {
@@ -424,7 +435,7 @@ impl SegmentedControl {
                 root,
                 sized.as_deref(),
                 self.segments.get(sel),
-                IndicatorSpec { sel, rw, inner_h, inner_r, inset, gap, count, uses_grid },
+                IndicatorSpec { sel, rw, inner_h, inner_r, inset, gap, count, uses_grid, scrolls },
                 k,
                 look,
             );
@@ -437,6 +448,7 @@ impl SegmentedControl {
             inner_h,
             inner_r,
             uses_grid,
+            scrolls,
             icon_only: self.icon_only,
             aria_disabled: self.aria_disabled,
             selected: self.selected,
@@ -472,5 +484,5 @@ impl SegmentedControl {
 
 pub(super) fn groove(e: El, k: &Kit, look: &SegmentedLook) -> El {
     let e = e.radius(k.segmented_metrics().radius).fill(look.track_fill);
-    surface_ring(e, look.track_border_width, look.track_border_color, look.flat)
+    surface_ring(e, look.track_border_width, look.track_border_color, look.flat, false)
 }
