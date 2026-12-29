@@ -339,6 +339,66 @@ pub const fn is_direct_sample_eligible(
         && texture_layout == D3D12_TEX_LAYOUT_UNKNOWN
 }
 
+/// Validates a same-device D3D12 decoded-frame resource descriptor for direct in-place biplanar
+/// sampling (`NV12` or `P010`), returning its coded `[width, height]` and default video-range
+/// [`Format`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_d3d12_frame_desc(
+    is_texture_2d: bool,
+    width: u64,
+    height: u32,
+    array_size: u32,
+    mip_levels: u32,
+    sample_count: u32,
+    dxgi_format: i32,
+    resource_flags: i32,
+    texture_layout: i32,
+) -> Result<([u32; 2], Format), String> {
+    if !is_texture_2d {
+        return Err("D3D12 frame resource must be a 2D texture".into());
+    }
+    let format = match dxgi_format {
+        DXGI_FMT_NV12 => Format::Nv12Video,
+        DXGI_FMT_P010 => Format::P010Video,
+        other => {
+            return Err(format!(
+                "D3D12 frame resource must be NV12 or P010 (got DXGI format {other})"
+            ));
+        }
+    };
+    let width = u32::try_from(width).map_err(|_| "video size must be 1..16384".to_string())?;
+    let size = [width, height];
+    validate_dimensions(size, format)?;
+    if array_size != 1 {
+        return Err(format!(
+            "D3D12 frame resource must be a single-slice 2D texture (got array size {array_size})"
+        ));
+    }
+    if mip_levels != 1 {
+        return Err("D3D12 frame resource must have exactly 1 mip level".into());
+    }
+    if sample_count != 1 {
+        return Err("multisampled textures are not supported for D3D12 frame import".into());
+    }
+    if !is_direct_sample_eligible(
+        format,
+        is_texture_2d,
+        array_size,
+        0,
+        mip_levels,
+        sample_count,
+        resource_flags,
+        texture_layout,
+    ) {
+        return Err(
+            "D3D12 frame resource is not eligible for direct sampling (requires UNKNOWN layout \
+             and must not set DENY_SHADER_RESOURCE, ALLOW_DEPTH_STENCIL, or ALLOW_CROSS_ADAPTER)"
+                .into(),
+        );
+    }
+    Ok((size, format))
+}
+
 /// Computes the D3D11 subresource index for mip level 0 of `array_slice` (`D3D11CalcSubresource`).
 pub(crate) fn d3d11_mip0_subresource(array_slice: u32, mip_levels: u32) -> Result<u32, String> {
     array_slice

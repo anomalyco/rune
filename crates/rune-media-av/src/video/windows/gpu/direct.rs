@@ -207,7 +207,7 @@ impl DirectPool {
             size: [w, h],
             format: picture.format,
             crop,
-            fences: Arc::clone(fences),
+            fences: Some(Arc::clone(fences)),
             d3d12_sync: Some(guard),
             device: device.d3d12.as_raw() as usize,
         }))

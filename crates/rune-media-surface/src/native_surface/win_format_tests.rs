@@ -374,3 +374,90 @@ fn direct_sample_eligibility_fails_closed() {
     assert!(!ok(true, 1, 0, 1, 1, D3D12_RES_FLAG_ALLOW_CROSS_ADAPTER, D3D12_TEX_LAYOUT_UNKNOWN));
     assert!(!ok(true, 1, 0, 1, 1, 0, 1)); // D3D12_TEXTURE_LAYOUT_ROW_MAJOR
 }
+
+#[test]
+fn d3d12_frame_desc_validation_accepts_nv12_p010_and_fails_closed() {
+    use win_format::validate_d3d12_frame_desc;
+
+    assert_eq!(
+        validate_d3d12_frame_desc(
+            true,
+            1920,
+            1088,
+            1,
+            1,
+            1,
+            DXGI_FMT_NV12,
+            32, // ALLOW_SIMULTANEOUS_ACCESS
+            D3D12_TEX_LAYOUT_UNKNOWN,
+        ),
+        Ok(([1920, 1088], Format::Nv12Video))
+    );
+    assert_eq!(
+        validate_d3d12_frame_desc(
+            true,
+            3840,
+            2160,
+            1,
+            1,
+            1,
+            DXGI_FMT_P010,
+            0,
+            D3D12_TEX_LAYOUT_UNKNOWN,
+        ),
+        Ok(([3840, 2160], Format::P010Video))
+    );
+
+    // Non-biplanar or unknown formats.
+    for bad_fmt in [
+        DXGI_FMT_B8G8R8A8_UNORM,
+        DXGI_FMT_R16G16B16A16_FLOAT,
+        DXGI_FMT_AYUV,
+        DXGI_FMT_Y410,
+        0,
+        28,
+    ] {
+        let err = validate_d3d12_frame_desc(
+            true, 16, 16, 1, 1, 1, bad_fmt, 0, D3D12_TEX_LAYOUT_UNKNOWN,
+        )
+        .unwrap_err();
+        assert!(err.contains("NV12 or P010"), "fmt {bad_fmt}: {err}");
+    }
+
+    // Dimension and even-size checks.
+    assert!(validate_d3d12_frame_desc(false, 16, 16, 1, 1, 1, DXGI_FMT_NV12, 0, 0).is_err());
+    assert!(validate_d3d12_frame_desc(true, u64::MAX, 16, 1, 1, 1, DXGI_FMT_NV12, 0, 0).is_err());
+    assert!(validate_d3d12_frame_desc(true, 0, 16, 1, 1, 1, DXGI_FMT_NV12, 0, 0).is_err());
+    assert!(
+        validate_d3d12_frame_desc(
+            true,
+            u64::from(MAX_SHARED_DIM) + 2,
+            16,
+            1,
+            1,
+            1,
+            DXGI_FMT_NV12,
+            0,
+            0,
+        )
+        .is_err()
+    );
+    assert!(validate_d3d12_frame_desc(true, 15, 16, 1, 1, 1, DXGI_FMT_NV12, 0, 0).is_err());
+    assert!(validate_d3d12_frame_desc(true, 16, 15, 1, 1, 1, DXGI_FMT_P010, 0, 0).is_err());
+
+    // Array, mip, MSAA, disallowed flags, and non-UNKNOWN layout.
+    assert!(validate_d3d12_frame_desc(true, 16, 16, 0, 1, 1, DXGI_FMT_NV12, 0, 0).is_err());
+    assert!(validate_d3d12_frame_desc(true, 16, 16, 2, 1, 1, DXGI_FMT_NV12, 0, 0).is_err());
+    assert!(validate_d3d12_frame_desc(true, 16, 16, 1, 2, 1, DXGI_FMT_NV12, 0, 0).is_err());
+    assert!(validate_d3d12_frame_desc(true, 16, 16, 1, 1, 4, DXGI_FMT_NV12, 0, 0).is_err());
+    for bad_flag in [
+        D3D12_RES_FLAG_DENY_SHADER_RESOURCE,
+        D3D12_RES_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RES_FLAG_ALLOW_CROSS_ADAPTER,
+    ] {
+        assert!(
+            validate_d3d12_frame_desc(true, 16, 16, 1, 1, 1, DXGI_FMT_NV12, bad_flag, 0).is_err()
+        );
+    }
+    assert!(validate_d3d12_frame_desc(true, 16, 16, 1, 1, 1, DXGI_FMT_NV12, 0, 1).is_err());
+}

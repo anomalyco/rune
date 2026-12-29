@@ -4,7 +4,10 @@
 //! - a named shared texture ([`SharedTexture::named`]),
 //! - an unnamed NT shared handle ([`SharedTexture::from_nt_handle`]),
 //! - a shared `ID3D11Texture2D` ([`SharedTexture::from_d3d11_texture`]) or `ID3D12Resource`
-//!   ([`SharedTexture::from_d3d12_resource`]), including indexed slices of texture arrays, or
+//!   ([`SharedTexture::from_d3d12_resource`]), including indexed slices of texture arrays,
+//! - a non-shared same-device D3D12 `NV12`/`P010` decoder frame sampled directly in place via
+//!   [`D3d12Frame`] on the device from [`presenting_device`] / [`wait_presenting_device`] (paired
+//!   with [`device_generation`] for TDR recovery), or
 //! - a non-shared D3D11 decoder texture array copied on the GPU through [`D3d11FrameBridge`],
 //!   on the adapter from [`adapter_luid`] (or observe it without polling via
 //!   [`on_adapter_luid`] / [`wait_adapter_luid`]; callbacks run outside `GPU_INIT` and
@@ -26,20 +29,24 @@ mod acquire;
 mod cache;
 mod copy;
 mod d3d11;
+mod d3d12_frame;
 mod device;
 mod direct;
 pub(crate) mod format;
 mod shared;
 
-pub use rune_gpu::win_com::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D12Resource,
-};
+pub use crate::frame::CropRect;
 pub use d3d11::D3d11FrameBridge;
-pub use device::{adapter_luid, on_adapter_luid, wait_adapter_luid};
-#[doc(hidden)]
+pub use d3d12_frame::D3d12Frame;
 pub use device::{
-    D3d12SampleSync, DecodedPlanes, VideoFences, device_generation, presenting_device,
+    adapter_luid, device_generation, on_adapter_luid, presenting_device, wait_adapter_luid,
     wait_presenting_device,
+};
+#[doc(hidden)]
+pub use device::{D3d12SampleSync, DecodedPlanes, VideoFences};
+pub use rune_gpu::win_com::{
+    DxWrapper, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D12Device, ID3D12Fence,
+    ID3D12Resource,
 };
 #[doc(hidden)]
 pub use format::is_direct_sample_eligible;
@@ -55,7 +62,6 @@ use super::*;
 use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 #[cfg(test)]
 use rune_gpu::win_com::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, wide_nul};
-use rune_gpu::win_com::{DxWrapper, ID3D12Fence};
 use cache::{CachedFence, CachedTexture, RetainedFence, retire_fences_on};
 #[cfg(test)]
 use cache::{STALE_IMPORTS, TextureKey};
@@ -244,9 +250,9 @@ impl Importer {
                 .try_raw_d3d12_queue()
                 .ok_or("direct D3D12 video needs Rune's D3D12 command queue")?;
             sync.enqueue_ready_wait(raw_q)?;
-        } else {
+        } else if let Some(fences) = &planes.fences {
             queue
-                .wait_d3d12_fence(&planes.fences.ready, value)
+                .wait_d3d12_fence(&fences.ready, value)
                 .map_err(|e| format!("wait for the decoder: {e}"))?;
         }
         Ok(textures)
@@ -741,5 +747,7 @@ impl Importer {
 mod tests;
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod d3d12_frame_tests;
 #[cfg(test)]
 mod yuv_tests;
