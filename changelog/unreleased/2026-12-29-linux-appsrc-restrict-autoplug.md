@@ -1,0 +1,1 @@
+- Linux (`rune-media-av`): restricted GStreamer autoplugging on in-memory `MediaSource::Stream` (`appsrc://`) pipelines so caller-supplied bytes cannot autoplug playlist, adaptive-streaming (HLS/DASH/MSS), SDP, network, file, or URI-handler elements, forcing `playbin` and failing closed if the per-pipeline `autoplug-select` guard cannot attach (#13331).

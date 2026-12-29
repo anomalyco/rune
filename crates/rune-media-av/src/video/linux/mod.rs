@@ -33,6 +33,7 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod abi;
 mod audio_sink;
+mod autoplug;
 #[cfg(test)]
 mod autoplug_tests;
 #[cfg(test)]
