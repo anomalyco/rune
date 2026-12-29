@@ -26,6 +26,10 @@ mermaid = ["markdown", "rune-kit-core/mermaid"]
 # runs `ratex-math.wasm` inside `wasmi` with hard fuel and 16 MiB linear-memory caps on a lazy
 # background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
 math = ["markdown", "rune-kit-core/math"]
+# Styled subtitle overlay (`SubtitleOverlay`, `SubtitleOverlayStyle`) for active `rune::SubtitleCue`
+# values (ASS/SSA and WebVTT). Opt-in (outside `default` and `studio`) so apps without media
+# playback do not pull in `rune/media`.
+subtitles = ["rune-kit-core/subtitles"]
 # Optional `serde` serialization for headless state models such as `DockLayout`.
 serde = ["rune-kit-core/serde"]
 # Phase timings for the headless benches (`markdown_resize`).

@@ -205,25 +205,40 @@ impl TextSpec {
         self.cold.get().is_some_and(|c| {
             c.text_stroke.is_some_and(|st| st.width > 0.0 && st.color.a > 0.0)
                 || c.text_shadows.iter().any(|sh| sh.color.a > 0.0)
+                || c.text_stroke_ranges.iter().any(|&(s, e, st)| s < e && st.is_some_and(|st| st.width > 0.0 && st.color.a > 0.0))
+                || c.text_shadow_ranges.iter().any(|&(s, e, sh)| s < e && sh.is_some_and(|sh| sh.color.a > 0.0))
         })
     }
 
-    /// Maximum outward visual bleed in points caused by `text_stroke` and `text_shadows` beyond
-    /// normal glyph bounds (`0.0` for plain text).
+    /// Maximum outward visual bleed in points caused by `text_stroke`, `text_shadows`, and their
+    /// per-range overrides beyond normal glyph bounds (`0.0` for plain text).
     #[inline]
     #[doc(hidden)] pub fn effect_bleed_pt(&self) -> f32 {
         let Some(cold) = self.cold.get() else { return 0.0 };
-        let stroke = cold
+        let base_stroke = cold
             .text_stroke
             .filter(|st| st.width > 0.0 && st.color.a > 0.0)
             .map_or(0.0, |st| st.width);
-        let shadow = cold
+        let stroke = cold
+            .text_stroke_ranges
+            .iter()
+            .filter_map(|&(s, e, st)| (s < e).then_some(st).flatten())
+            .filter(|st| st.width > 0.0 && st.color.a > 0.0)
+            .fold(base_stroke, |acc, st| acc.max(st.width));
+        let shadow_bleed = |acc: f32, sh: &TextShadow| {
+            acc.max(sh.x.abs().max(sh.y.abs()) + sh.blur * 1.5 + stroke)
+        };
+        let base_shadow = cold
             .text_shadows
             .iter()
             .filter(|sh| sh.color.a > 0.0)
-            .fold(0.0f32, |acc, sh| {
-                acc.max(sh.x.abs().max(sh.y.abs()) + sh.blur * 1.5 + stroke)
-            });
+            .fold(0.0f32, shadow_bleed);
+        let shadow = cold
+            .text_shadow_ranges
+            .iter()
+            .filter_map(|(s, e, sh)| (s < e).then_some(sh.as_ref()).flatten())
+            .filter(|sh| sh.color.a > 0.0)
+            .fold(base_shadow, shadow_bleed);
         let bleed = stroke.max(shadow);
         if bleed > 0.0 { bleed + 1.0 } else { 0.0 }
     }

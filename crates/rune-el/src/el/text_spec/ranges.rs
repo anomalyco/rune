@@ -539,6 +539,8 @@ impl TextCold {
         e.text_decorations.clear();
         e.span_boxes.clear();
         e.case_ranges.clear();
+        e.text_stroke_ranges.clear();
+        e.text_shadow_ranges.clear();
         e.concealed.clear();
         if wipe_sensitive {
             wipe_replacements(&mut e.replacements);
@@ -632,6 +634,8 @@ impl TextSpec {
             for r in &mut extra.case_ranges {
                 (r.0, r.1) = map_range(r.0, r.1);
             }
+            for r in &mut extra.text_stroke_ranges { (r.0, r.1) = map_range(r.0, r.1); }
+            for r in &mut extra.text_shadow_ranges { (r.0, r.1) = map_range(r.0, r.1); }
             for r in &mut extra.concealed {
                 *r = map_range(r.0, r.1);
             }

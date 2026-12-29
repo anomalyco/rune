@@ -116,6 +116,10 @@ math = [
     "dep:wasm-bindgen",
     "dep:web-sys",
 ]
+# Styled subtitle overlay (`SubtitleOverlay`, `SubtitleOverlayStyle`) for active `rune::SubtitleCue`
+# values (ASS/SSA and WebVTT). Opt-in (outside `default` and `studio`) so apps without media
+# playback do not pull in `rune/media` (`rune-media-av`).
+subtitles = ["rune/media"]
 # Optional `serde` serialization for headless state models such as `DockLayout`.
 serde = ["rune-headless/serde"]
 # Phase timings for the headless benches (`markdown_resize`).

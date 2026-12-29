@@ -277,3 +277,75 @@ fn plain_text_keeps_text_quads_fast_path_with_zero_overhead() {
     rt.frame(2.0 / 60.0);
     assert!(rt.paint.quads_copied() > copies, "plain text must continue using TextQuads copy cache");
 }
+#[test]
+fn per_range_stroke_and_shadow_builders_override_suppress_and_order_passes() {
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+
+    // Invalid, empty, non-char-boundary, or transparent/zero overrides on plain text do not allocate.
+    let noop = text("éx")
+        .text_stroke_range(0..1, 2.0, RED) // splits UTF-8 'é'
+        .text_stroke_range(2..2, 2.0, RED)
+        .text_stroke_range(0..2, 0.0, RED)
+        .text_stroke_range(0..2, f32::NAN, RED)
+        .text_stroke_range(0..2, 2.0, Color::TRANSPARENT)
+        .text_shadow_range(0..1, 2.0, 2.0, 0.0, BLUE)
+        .text_shadow_range(0..2, 2.0, 2.0, 0.0, Color::TRANSPARENT)
+        .text_shadow_range(0..2, f32::INFINITY, 2.0, 0.0, BLUE);
+    assert!(noop.text.as_ref().unwrap().cold.is_empty());
+    assert!(!noop.text.as_ref().unwrap().has_glyph_effects());
+
+    // Range-only effects enable `has_glyph_effects`, clamp width/blur, and report bleed.
+    let ranged = text("AB")
+        .text_stroke_range(0..1, 50.0, RED)
+        .text_shadow_range(1..2, 6.0, 4.0, 99.0, BLUE);
+    let spec = ranged.text.as_ref().unwrap();
+    assert!(spec.has_glyph_effects());
+    assert_eq!(spec.cold.text_stroke_ranges[0].2.unwrap().width, 16.0);
+    assert_eq!(spec.cold.text_shadow_ranges[0].2.unwrap().blur, 32.0);
+    assert!(spec.effect_bleed_pt() > 48.0);
+
+    // "ABC": base stroke RED (2pt) + base shadow BLUE (4, 4).
+    // - 'A' (0..1): keeps base RED stroke + base BLUE shadow.
+    // - 'B' (1..2): overrides stroke to GREEN (4pt), suppresses shadow (transparent).
+    // - 'C' (2..3): suppresses stroke (0pt), overrides shadow to GREEN (8, 6).
+    fn view(flip: &bool, _: &mut Cx<bool>) -> El {
+        let b_stroke = if *flip { BLUE } else { GREEN };
+        col().padding(40.0).child(
+            text("ABC")
+                .key("t")
+                .font(TextStyle::new(28.0, 700.0))
+                .color(Color::WHITE)
+                .text_stroke(2.0, RED)
+                .text_shadow(4.0, 4.0, 0.0, BLUE)
+                .text_stroke_range(1..2, 4.0, b_stroke)
+                .text_stroke_range(2..3, 0.0, RED)
+                .text_shadow_range(1..2, 0.0, 0.0, 0.0, Color::TRANSPARENT)
+                .text_shadow_range(2..3, 8.0, 6.0, 0.0, GREEN),
+        )
+    }
+
+    let mut rt = Runtime::new(false, view, (260.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let glyphs = glyph_instances(&rt);
+    // 2 shadows (A: blue, C: green) + 2 strokes (A: red, B: green) + 3 fills (A, B, C: white) = 7.
+    assert_eq!(glyphs.len(), 7, "expected 2 shadows + 2 strokes + 3 fills, got {}", glyphs.len());
+    let is_red = |f: [f32; 4]| f[0] > 0.9 && f[1] < 0.05 && f[2] < 0.05;
+    let is_green = |f: [f32; 4]| f[1] > 0.9 && f[0] < 0.05 && f[2] < 0.05;
+    let is_blue = |f: [f32; 4]| f[2] > 0.9 && f[0] < 0.05 && f[1] < 0.05;
+    let is_white = |f: [f32; 4]| f[0] > 0.9 && f[1] > 0.9 && f[2] > 0.9;
+
+    assert!(is_blue(glyphs[0].fill), "shadow 0 should be A's blue base shadow: {:?}", glyphs[0].fill);
+    assert!(is_green(glyphs[1].fill), "shadow 1 should be C's green range shadow: {:?}", glyphs[1].fill);
+    assert!(is_red(glyphs[2].fill), "stroke 0 should be A's red base stroke: {:?}", glyphs[2].fill);
+    assert!(is_green(glyphs[3].fill), "stroke 1 should be B's green range stroke: {:?}", glyphs[3].fill);
+    for g in &glyphs[4..7] {
+        assert!(is_white(g.fill), "fills must sit on top in white: {:?}", g.fill);
+    }
+
+    // Mutating only a per-range stroke invalidates keep_epoch and repaints the new colour.
+    rt.update(|flip, _| *flip = true);
+    rt.frame(1.0 / 60.0);
+    let glyphs2 = glyph_instances(&rt);
+    assert_eq!(glyphs2.len(), 7);
+    assert!(is_blue(glyphs2[3].fill), "updated B stroke should repaint blue: {:?}", glyphs2[3].fill);
+}

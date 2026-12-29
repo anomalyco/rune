@@ -95,6 +95,11 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
   `rune_kit::syntax` (default feature `syntax`, `rune-highlights`), and 17 native diagram types via
   `mermaid` fences (feature `mermaid`,
   `rune-mermaid`).
+- **Subtitles (feature `subtitles`, opt-in outside `default`/`studio`):** `SubtitleOverlay` and
+  `SubtitleOverlayStyle` render active `rune::SubtitleCue` slices (ASS/SSA and WebVTT) over
+  `El::video` with `PlayRes` scaling, layer ordering, alignment/margins, `\pos`/`\move`, `\fad`,
+  `\k` syllable-step karaoke, per-run stroke/shadow, and opaque boxes without an internal timer
+  (enables `rune/media`).
 - **Diff (`rune_kit::diff`):** `diff::parse` and `FileDiff::from_texts` feed a virtualized
   `DiffView` supporting unified and split modes (wrapped via `set_wrap(true)` or unwrapped with
   horizontal `scroll_bar(true)`), word-level highlights, syntax colouring, expandable context

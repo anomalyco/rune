@@ -424,6 +424,8 @@ struct ExtraCursors {
     span_boxes: RangeCursor,
     line_fills: RangeCursor,
     pills: RangeCursor,
+    text_stroke_ranges: RangeCursor,
+    text_shadow_ranges: RangeCursor,
 }
 
 impl ExtraCursors {
@@ -446,6 +448,8 @@ impl ExtraCursors {
             span_boxes: RangeCursor::new(&ex.span_boxes, |b| (b.start, b.end)),
             line_fills: RangeCursor::new(&ex.line_fills, |f| (f.start, f.end)),
             pills: RangeCursor::new(&ex.pills, |c| (c.start, c.end)),
+            text_stroke_ranges: RangeCursor::new(&ex.text_stroke_ranges, |&(s, e, _)| (s, e)),
+            text_shadow_ranges: RangeCursor::new(&ex.text_shadow_ranges, |&(s, e, _)| (s, e)),
         }
     }
 }
@@ -483,6 +487,7 @@ impl ColdClipper {
                     || !ex.span_boxes.is_empty() || !ex.line_fills.is_empty()
                     || !ex.pills.is_empty() || !ex.blocks.is_empty()
                     || !ex.line_layouts.is_empty() || !ex.soft_breaks.is_empty()
+                    || !ex.text_stroke_ranges.is_empty() || !ex.text_shadow_ranges.is_empty()
             })
             .map(ExtraCursors::new);
         Self { rare, extra, base_extra: None, base_rare: None, base_cold: None }
@@ -597,6 +602,8 @@ fn cleared_extra(src: &TextExtra) -> Cold<TextExtra> {
     ex.blocks = Vec::new();
     ex.line_layouts = Vec::new();
     ex.soft_breaks = Vec::new();
+    ex.text_stroke_ranges = Vec::new();
+    ex.text_shadow_ranges = Vec::new();
     Cold::from_owned(ex)
 }
 
@@ -691,6 +698,8 @@ fn clip_extra_for(
     let line_fills = collect_window(&mut cur.line_fills, &src.line_fills, a32, b32, |f| (f.start, f.end), |f| clip_range_u32(f.start, f.end, a32, b32).map(|(start, end)| crate::el::LineFill { start, end, ..*f }));
     // A chip lies inside one line; one across a newline has no paragraph to sit in.
     let pills = collect_window(&mut cur.pills, &src.pills, a32, b32, |c| (c.start, c.end), |c| (a32 <= c.start && c.end <= b32).then(|| crate::text::PillChip { start: c.start - a32, end: c.end - a32, ..c.clone() }));
+    let text_stroke_ranges = collect_window(&mut cur.text_stroke_ranges, &src.text_stroke_ranges, a32, b32, |&(s, e, _)| (s, e), |&(s, e, st)| clip_range_u32(s, e, a32, b32).map(|(s, e)| (s, e, st)));
+    let text_shadow_ranges = collect_window(&mut cur.text_shadow_ranges, &src.text_shadow_ranges, a32, b32, |&(s, e, _)| (s, e), |&(s, e, sh)| clip_range_u32(s, e, a32, b32).map(|(s, e)| (s, e, sh)));
     let blocks: Vec<_> = src.blocks.get(k).copied().into_iter().collect();
     let line_layouts: Vec<_> = src.line_layouts.get(k).copied().filter(|l| !l.is_default()).into_iter().collect();
     let any = !helps.is_empty() || !span_hovers.is_empty() || !rings.is_empty() || !strikes.is_empty() || !double_strikes.is_empty()
@@ -698,7 +707,8 @@ fn clip_extra_for(
         || !case_ranges.is_empty() || !concealed.is_empty() || !replacements.is_empty()
         || !source_uncopied.is_empty() || !a11y_replacements.is_empty()
         || !source_a11y_replacements.is_empty() || !span_boxes.is_empty() || !line_fills.is_empty()
-        || !pills.is_empty() || !blocks.is_empty() || !line_layouts.is_empty();
+        || !pills.is_empty() || !blocks.is_empty() || !line_layouts.is_empty()
+        || !text_stroke_ranges.is_empty() || !text_shadow_ranges.is_empty();
     if !any {
         return None;
     }
@@ -722,6 +732,8 @@ fn clip_extra_for(
     ex.pills = pills;
     ex.blocks = blocks;
     ex.line_layouts = line_layouts;
+    ex.text_stroke_ranges = text_stroke_ranges;
+    ex.text_shadow_ranges = text_shadow_ranges;
     Some(Cold::from_owned(ex))
 }
 
