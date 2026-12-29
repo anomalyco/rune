@@ -616,10 +616,21 @@ impl Bound {
         let snap = self.source.snapshot();
         self.seen = Some((snap.value, snap.op_seq));
     }
+    /// Whether `self.seen` already matches this binding's current source snapshot.
+    #[inline]
+    pub fn is_seen_current(&self) -> bool {
+        let snap = self.source.snapshot();
+        self.seen == Some((snap.value, snap.op_seq))
+    }
     /// Arms `Bound::read` to emit `LatchOp::Set` instead of `LatchOp::Snap` on the next latch.
     #[inline]
     pub fn mark_pending_set(&mut self) {
         self.seen = Some((0, u64::MAX));
+    }
+    /// Whether [`Self::mark_pending_set`] armed a `LatchOp::Set` that has not been latched yet.
+    #[inline]
+    pub fn is_pending_set(&self) -> bool {
+        self.seen == Some((0, u64::MAX))
     }
     /// Replaces a freshly built declarative binding's target with a freshly measured intrinsic size
     /// without mutating any cached `Source`, preserving the binding mode.

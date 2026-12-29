@@ -91,9 +91,12 @@ fn carry_declarative_live(
         || scene.store().reduced_motion()
         || bound.enter.is_none_or(|a| a.is_instant());
     let snap_change = lands_all || tx.commit == Commit::Instant;
+    // A transition armed by an earlier commit that has not yet been latched by a frame is still
+    // pending: preserve its latch state across back-to-back commits with the same target.
+    let prev_pending_set = previous.is_pending_set();
     if bound.is_auto_open() {
         let measured = sanitize(local_h).unwrap_or(0.0);
-        let was_anim = scene.store().is_animating(old.id, prop);
+        let was_anim = scene.store().is_animating(old.id, prop) || prev_pending_set;
         bound.replace_target_f32(measured);
         if lands_all
             || (snap_change && !previous.is_auto_open())
@@ -117,7 +120,7 @@ fn carry_declarative_live(
         if lands_all || (snap_change && changed) {
             bound.seen = None;
         } else {
-            let was_anim = scene.store().is_animating(old.id, prop);
+            let was_anim = scene.store().is_animating(old.id, prop) || prev_pending_set;
             if (scene_access::get_custom(scene, old.id, prop).is_none() || (previous.is_auto_open() && !was_anim))
                 && let Some(cur) = old_local
             {
@@ -125,8 +128,10 @@ fn carry_declarative_live(
             }
             if changed {
                 bound.mark_pending_set();
-            } else {
+            } else if previous.is_seen_current() {
                 bound.mark_seen_current();
+            } else {
+                bound.seen = previous.seen;
             }
         }
     } else {
@@ -138,7 +143,11 @@ fn carry_declarative_live(
         } else if lands_all || (snap_change && new_bits != prev_bits) {
             bound.seen = None;
         } else if new_bits == prev_bits {
-            bound.mark_seen_current();
+            if previous.is_seen_current() {
+                bound.mark_seen_current();
+            } else {
+                bound.seen = previous.seen;
+            }
         } else {
             if scene_access::get_custom(scene, old.id, prop).is_none()
                 && let Some(cur) = old_local

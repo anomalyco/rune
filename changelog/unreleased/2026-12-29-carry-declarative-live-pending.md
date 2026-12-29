@@ -1,0 +1,1 @@
+- Motion: preserve pending declarative `animated_width`, `animated_height`, and `animated_height_auto` transitions across back-to-back commits before a frame latches, so size changes are no longer dropped or prematurely snapped (#13334).
