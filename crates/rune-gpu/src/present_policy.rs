@@ -227,6 +227,39 @@ pub fn dx12_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
     is_pre_27_or_haswell_intel_dx12(info)
 }
 
+/// Whether `info` disables the 2-group compact glyph pipeline on Linux Vulkan Qualcomm Adreno
+/// (Mesa Turnip) adapters for the given target OS (`is_linux`).
+///
+/// Mesa Turnip promotes the `4 KiB` (256 `vec4`) compact glyph style uniform buffer into the
+/// vertex shader constant file via early-preamble `ldc.k` writes reaching `c256` or beyond. Prior
+/// to Mesa MR !47044 (`QCTDD11168486_ep_ldc_k_sync`, targeting Mesa 27.0), switching the next draw
+/// to a vertex shader with a smaller constant length corrupts those constants and drops glyphs.
+///
+/// Scoped to `is_linux` so Android proprietary Adreno drivers (which share [`QUALCOMM_VENDOR_ID`])
+/// and non-Vulkan backends (such as Windows DX12 on Adreno X1) stay unaffected. Rune's native
+/// Vulkan backend does not yet populate Mesa's driver version in `AdapterInfo::driver_info`, so all
+/// Linux Vulkan Qualcomm adapters conservatively stay on the wide `128 B` glyph pipeline.
+pub fn vulkan_disables_compact_glyphs_for_target(
+    info: &crate::AdapterInfo,
+    is_linux: bool,
+) -> bool {
+    is_linux && info.backend == crate::Backend::Vulkan && info.vendor == QUALCOMM_VENDOR_ID
+}
+
+/// Whether `info` disables the 2-group compact glyph pipeline on Linux Vulkan Qualcomm Adreno
+/// (Mesa Turnip) adapters, delegating to [`vulkan_disables_compact_glyphs_for_target`] with
+/// `cfg!(target_os = "linux")`.
+pub fn vulkan_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
+    vulkan_disables_compact_glyphs_for_target(info, cfg!(target_os = "linux"))
+}
+
+/// Whether `info` disables the 2-group `24 B` compact glyph pipeline due to a known driver quirk
+/// ([`dx12_disables_compact_glyphs`] or [`vulkan_disables_compact_glyphs`]), keeping glyphs on the
+/// wide `128 B` pipeline.
+pub fn disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
+    dx12_disables_compact_glyphs(info) || vulkan_disables_compact_glyphs(info)
+}
+
 /// Returns the static diagnostic reason when `(info, build)` requires whole-frame redraws and
 /// whole-frame presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None`
 /// when partial presentation is safe.

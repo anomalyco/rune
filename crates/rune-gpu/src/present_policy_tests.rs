@@ -2,14 +2,16 @@ use super::{
     ARM_VENDOR_ID, CPU_FIRST_ENV, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
     MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR,
     MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD, NVIDIA_VENDOR_ID, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
-    defer_macos_intel_for, dx12_disables_compact_glyphs,
+    defer_macos_intel_for, disables_compact_glyphs, dx12_disables_compact_glyphs,
     dx12_disables_sub4byte_t2t_copy, dx12_driver_version, dx12_handover_swapchain_kind,
     dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
     is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
     is_low_fill_rate_intel_igpu, is_mobile_gpu, is_nvidia_kepler_device_id, is_nvidia_kepler_nvk,
     outline_gliding_for_adapter_with,
     parse_dx12_driver_version, parse_macos_intel_defer_override, parse_outline_glide_override,
-    pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu, warp_handover_prefers_hwnd,
+    pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu,
+    vulkan_disables_compact_glyphs, vulkan_disables_compact_glyphs_for_target,
+    warp_handover_prefers_hwnd,
     whole_frames_reason, whole_frames_reason_for_build,
 };
 
@@ -811,4 +813,63 @@ fn macos_intel_defer_override_honors_cpu_first_opt_outs() {
     }
     assert!(defer_macos_intel_for(true, None));
     assert!(!defer_macos_intel_for(false, None));
+}
+
+#[test]
+fn linux_vulkan_qualcomm_disables_compact_glyphs_only_on_linux_vulkan() {
+    use crate::{Backend, DeviceType};
+
+    // Real native Vulkan backend shape: driver == "Vulkan", driver_info == "".
+    let turnip_x1 = adapter(
+        Backend::Vulkan,
+        DeviceType::IntegratedGpu,
+        QUALCOMM_VENDOR_ID,
+        0x0704_0001,
+        "Turnip Adreno (TM) X1-85",
+        "Vulkan",
+    );
+    let turnip_a740 = adapter(
+        Backend::Vulkan,
+        DeviceType::IntegratedGpu,
+        QUALCOMM_VENDOR_ID,
+        0x0703_0001,
+        "Turnip Adreno (TM) 740",
+        "Vulkan",
+    );
+    for info in [&turnip_x1, &turnip_a740] {
+        assert!(vulkan_disables_compact_glyphs_for_target(info, true), "{}", info.name);
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, false), "{}", info.name);
+        assert_eq!(vulkan_disables_compact_glyphs(info), cfg!(target_os = "linux"));
+        assert_eq!(disables_compact_glyphs(info), cfg!(target_os = "linux"));
+    }
+
+    // Non-Qualcomm Linux Vulkan adapters keep compact glyphs enabled.
+    let other_vk = [
+        adapter(Backend::Vulkan, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX (RADV)", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x2684, "NVIDIA GeForce RTX 4090", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Xe Graphics (TGL GT2)", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::IntegratedGpu, ARM_VENDOR_ID, 0, "Mali-G610", "Vulkan"),
+        adapter(Backend::Vulkan, DeviceType::Cpu, 0x10005, 0, "llvmpipe (LLVM 19.1.0)", "Vulkan"),
+    ];
+    for info in &other_vk {
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, true), "{}", info.name);
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, false), "{}", info.name);
+        assert!(!disables_compact_glyphs(info), "{}", info.name);
+    }
+
+    // Non-Vulkan Qualcomm adapters (e.g. Windows DX12 Adreno X1, GLES) stay enabled.
+    let other_backends = [
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Qualcomm(R) Adreno(TM) X1-85 GPU", "31.0.96.0"),
+        adapter(Backend::Gl, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "FD740", ""),
+    ];
+    for info in &other_backends {
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, true), "{}", info.name);
+        assert!(!vulkan_disables_compact_glyphs_for_target(info, false), "{}", info.name);
+        assert!(!disables_compact_glyphs(info), "{}", info.name);
+    }
+
+    // Combined predicate still disables legacy Intel DX12 adapters.
+    let hd520_old = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550");
+    assert!(!vulkan_disables_compact_glyphs_for_target(&hd520_old, true));
+    assert!(disables_compact_glyphs(&hd520_old));
 }
