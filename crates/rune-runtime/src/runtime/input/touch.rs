@@ -770,6 +770,7 @@ impl RuntimeCore {
         }
         let on_link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging()).is_some();
         self.apply_press_focus(ti, x, y, on_link);
+        if !on_link { self.note_app_ime_tap(ti); }
     }
 
     /// Whether the held press suppresses touch long-press recognition: `El::touch_drags_at_once`

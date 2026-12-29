@@ -345,6 +345,103 @@ fn session_manager_dismiss_active_resigns_once_and_reopens_on_field_tap() {
 }
 
 #[test]
+fn retapping_app_ime_surface_reopens_dismissed_responder() {
+    let mut rt = crate::Runtime::new(
+        (),
+        |_: &(), _| {
+            crate::col()
+                .size(393.0, 852.0)
+                .child(
+                    crate::col()
+                        .key("term")
+                        .focusable(true)
+                        .size(300.0, 200.0)
+                        .child(
+                            crate::el()
+                                .key("caret")
+                                .absolute(10.0, 10.0)
+                                .size(2.0, 18.0)
+                                .ime_cursor()
+                                .ime_purpose(crate::ImePurpose::Terminal),
+                        ),
+                )
+                .child(
+                    crate::el()
+                        .key("other")
+                        .size(120.0, 40.0)
+                        .on_press(|_: &mut (), _: &mut crate::Tx| {}),
+                )
+        },
+        (393.0, 852.0),
+        crate::Env::default(),
+    );
+    rt.window_focus(true);
+    _ = rt.frame(0.0);
+
+    let (tx, ty) = rt.find("term").expect("term exists");
+    rt.touch(1, crate::TouchPhase::Started, tx, ty, 0.0);
+    rt.touch(1, crate::TouchPhase::Ended, tx, ty, 0.02);
+    _ = rt.frame(1.0 / 60.0);
+
+    let mut mgr = SessionManager::default();
+    let open = mgr.sync(sample_runtime(rt.core_mut()));
+    let id = mgr.active().expect("active app IME session").id;
+    assert!(matches!(open.effects.as_slice(), [SessionEffect::OpenResponder { id: opened, .. }] if *opened == id));
+    assert!(matches!(mgr.active().unwrap().target, crate::runtime::KeyboardTarget::App { .. }));
+
+    // External resign (e.g. iPad Hide Keyboard) keeps the session dismissed while caret stays mounted.
+    let closed = mgr.on_resigned(id).expect("active session");
+    rt.core_mut().queue_keyboard_closed(closed);
+    _ = rt.frame(1.0 / 60.0);
+    let after_resign = mgr.sync(sample_runtime(rt.core_mut()));
+    assert!(!after_resign.effects.iter().any(|e| matches!(e, SessionEffect::ReopenResponder { .. })));
+
+    // Tapping a sibling control outside the app-IME surface must not reopen the keyboard.
+    let (ox, oy) = rt.find("other").expect("other exists");
+    rt.touch(2, crate::TouchPhase::Started, ox, oy, 0.10);
+    rt.touch(2, crate::TouchPhase::Ended, ox, oy, 0.12);
+    _ = rt.frame(1.0 / 60.0);
+    let after_other = mgr.sync(sample_runtime(rt.core_mut()));
+    assert!(!after_other.effects.iter().any(|e| matches!(e, SessionEffect::ReopenResponder { .. })));
+
+    // A mouse click on the surface does not set field_tap.
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    _ = rt.frame(1.0 / 60.0);
+    let after_click = mgr.sync(sample_runtime(rt.core_mut()));
+    assert!(!after_click.effects.iter().any(|e| matches!(e, SessionEffect::ReopenResponder { .. })));
+
+    // Retapping the already-focused app-IME surface with touch reopens the responder once.
+    rt.touch(3, crate::TouchPhase::Started, tx, ty, 0.20);
+    rt.touch(3, crate::TouchPhase::Ended, tx, ty, 0.22);
+    _ = rt.frame(1.0 / 60.0);
+    let reopen = mgr.sync(sample_runtime(rt.core_mut()));
+    assert!(
+        reopen.effects.iter().any(|e| matches!(e, SessionEffect::ReopenResponder { id: reopened } if *reopened == id)),
+        "expected ReopenResponder for {id:?}, got {:?}",
+        reopen.effects
+    );
+    _ = rt.frame(1.0 / 60.0);
+    let steady = mgr.sync(sample_runtime(rt.core_mut()));
+    assert!(!steady.effects.iter().any(|e| matches!(e, SessionEffect::ReopenResponder { .. })));
+
+    // Scroll-dismiss (Dismissing) also reopens on retap.
+    assert_eq!(mgr.dismiss_active(), Some(SessionEffect::DismissResponder { id }));
+    rt.touch(4, crate::TouchPhase::Started, tx, ty, 0.30);
+    rt.touch(4, crate::TouchPhase::Ended, tx, ty, 0.32);
+    _ = rt.frame(1.0 / 60.0);
+    let reopen_after_dismiss = mgr.sync(sample_runtime(rt.core_mut()));
+    assert!(
+        reopen_after_dismiss
+            .effects
+            .iter()
+            .any(|e| matches!(e, SessionEffect::ReopenResponder { id: reopened } if *reopened == id)),
+        "expected ReopenResponder after dismiss_active for {id:?}, got {:?}",
+        reopen_after_dismiss.effects
+    );
+}
+
+#[test]
 fn rune_view_empty_input_view_only_when_live_first_responder() {
     // Non-editable selection / idle RuneView: RuneView itself is first responder -> return empty
     // zero-sized UIView so iOS 26+ edit-menu overflow ("›") does not raise the software keyboard.
