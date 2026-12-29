@@ -284,14 +284,7 @@ fn gpu_pinned_rect_and_gradient_core_rim_matches_full_and_uses_core() {
     assert_eq!(count_magenta_in(&r_mark, w, 10, 210, 130, 290), 0, "slanted rect must skip core");
     assert_eq!(count_magenta_in(&r_mark, w, 150, 210, 270, 290), 0, "banded rect must skip core");
 
-    // 2. Rebatch check: resizing a `Kind::Gradient` across `LARGE_IMAGE_MIN_AREA` updates `kinds`.
-    let side = LARGE_IMAGE_MIN_AREA.sqrt().ceil() + 4.0;
-    ren.prepare(device, queue, &mut text.atlas, &[gradient_inst(16.0, 16.0)], (w, h));
-    assert_eq!(ren.kinds, vec![RunKind::Gradient]);
-    ren.prepare(device, queue, &mut text.atlas, &[gradient_inst(side, side)], (w, h));
-    assert_eq!(ren.kinds, vec![RunKind::GradientLarge]);
-
-    // 3. Pinned two-colour `Kind::Gradient` (`PINNED_SLOT_GRADIENT`): sRGB & linear blend, dither
+    // 2. Pinned two-colour `Kind::Gradient` (`PINNED_SLOT_GRADIENT`): sRGB & linear blend, dither
     //    on & off, continuous corners, soft-fade clip, spatial node, gradient border (solid and
     //    hollow), all-zero gradient collapse, and tiny gradient.
     let grad_src = variant::pinned_classic_wgsl(Kind::Gradient.as_u32())
@@ -419,4 +412,12 @@ fn gpu_pinned_rect_and_gradient_core_rim_matches_full_and_uses_core() {
         assert_eq!(count_magenta_in(&g_mark, w, 150, 110, 270, 190), 0, "{format:?}: hollow gradient border must collapse core");
         assert_eq!(count_magenta_in(&g_mark, w, 290, 110, 410, 190), 0, "{format:?}: zero gradient must collapse core");
     }
+    drop(draw_slot);
+
+    // 3. Rebatch check: resizing a `Kind::Gradient` across `LARGE_IMAGE_MIN_AREA` updates `kinds`.
+    let side = LARGE_IMAGE_MIN_AREA.sqrt().ceil() + 4.0;
+    ren.prepare(device, queue, &mut text.atlas, &[gradient_inst(16.0, 16.0)], (w, h));
+    assert_eq!(ren.kinds, vec![RunKind::Gradient]);
+    ren.prepare(device, queue, &mut text.atlas, &[gradient_inst(side, side)], (w, h));
+    assert_eq!(ren.kinds, vec![RunKind::GradientLarge]);
 }
