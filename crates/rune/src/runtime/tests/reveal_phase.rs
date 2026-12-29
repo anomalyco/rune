@@ -160,8 +160,7 @@ impl Dev {
             let mut starts = Vec::new();
             word_starts(content, st.len, &mut starts);
             let own = st.words.last().map_or(now, |w| w.start.max(now));
-            let chained = !facts.time_scaled && self.chain - now <= f64::from(fade);
-            let chain = if chained { self.chain.max(now) } else { now };
+            let chain = if facts.time_scaled { now } else { self.chain.max(now).min(now + f64::from(fade.max(0.0))) };
             let queued = ((chain - now) / 0.0055) as usize;
             let pending = st.words.iter().filter(|w| w.start > now).count() + starts.len() + queued;
             let stagger = if facts.reduced_motion {

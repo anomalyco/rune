@@ -393,7 +393,8 @@ impl RuntimeCore {
         for stack in self.motion.stacks.values_mut() {
             stack.grown = 0.0;
         }
-        let reveals = self.motion.reveals_active(&self.scene);
+        let (mut reveals, reveal_finished) = self.motion.reveals_active(&self.scene);
+        if reveal_finished { self.paint.spatial.pure_scroll_stamp = None; }
         if self.reveal_fps() <= 0.0 {
             animating |= source(reveals, AnimSource::REVEAL);
         }
@@ -431,8 +432,13 @@ impl RuntimeCore {
         hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         let filled_text = hooks::paint::fill_text(self);
         self.project_shape_links();
+        if !reveals && self.motion.has_fading_reveals(&self.scene) {
+            reveals = true;
+            if self.reveal_fps() <= 0.0 { animating = true; sources |= AnimSource::REVEAL; }
+        }
         let mut non_text_fill = animating;
         if filled_text {
+            self.paint.spatial.pure_scroll_stamp = None;
             animating = true;
             sources |= AnimSource::TEXT_FILL;
         }
@@ -455,7 +461,7 @@ impl RuntimeCore {
             && !snap_anim
             && !snap_moved
             && hold_wake.is_none()
-            && !reveals
+            && !reveals && !reveal_finished
             && !told_scroll
             && !self.has_pending_scroll_end()
             && !materialized_scroll
@@ -473,6 +479,10 @@ impl RuntimeCore {
         let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
             && self.sync_scroll_observers_before_build(app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
+        if !reveals && self.motion.has_fading_reveals(&self.scene) {
+            reveals = true;
+            if self.reveal_fps() <= 0.0 { animating = true; non_text_fill = true; sources |= AnimSource::REVEAL; }
+        }
         if self.paint.repaint_pending { self.paint.spatial.pure_scroll_stamp = None; self.paint.repaint_pending = false; }
         self.paint.begin_frame();
         self.begin_exit_mask();

@@ -262,6 +262,17 @@ impl RuntimeCore {
                     *reduced_motion,
                 );
             }
+        } else if !self.motion.reveals_is_empty()
+            && (!was_present
+                || (tx_commit.snaps() && !matches!(tx_commit, Commit::Unprompted))
+                || concealing
+                || hidden_snap
+                || mount_whole_enter)
+        {
+            // A live animated commit keeps a negative-reveal node's tracked prefix and running
+            // fade (see `El::reveal`), but a remount or snapping commit without `.reveal(...)`
+            // must drop any retained reveal so settled text does not stay blank or mid-fade.
+            self.motion.remove_reveal(id);
         }
     }
 }

@@ -95,3 +95,48 @@ fn negative_reveal_opts_out_without_advancing_the_prefix() {
     rt.frame(0.0);
     assert_eq!(rt.motion.reveal_fade(id).unwrap().first_fading_byte(), Some(4));
 }
+
+#[test]
+fn negative_reveal_clears_orphaned_fade_on_remount_and_instant_commit() {
+    // Remount (e.g. tab switch away mid-fade, returning after stream end with no `.reveal()`),
+    // both animated and instant (which takes the plain-resting-mount fast path).
+    for instant_remount in [false, true] {
+        let mut rt = stream();
+        rt.frame(0.0);
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path == "root/p/t").unwrap().id;
+        rt.update(|s, _| *s = Some(Stream::streamed("old words pending")));
+        rt.frame(1.0 / 120.0);
+        rt.frame(1.0 / 120.0);
+        assert!(rt.motion.reveal_fading(id));
+        rt.update(|s, tx| {
+            *s = None;
+            tx.instant();
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(rt.motion.reveal_fading(id), "instant unmount keeps reveal while absent");
+        rt.update(|s, tx| {
+            *s = Some(Stream { reveal: -1.0, ..Stream::streamed("old words pending") });
+            if instant_remount { tx.instant(); }
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.motion.has_reveal(id), "instant_remount={instant_remount}: remounting with reveal < 0 must drop orphaned reveal");
+        assert_eq!(rt.motion.anim_sources & AnimSource::REVEAL, 0);
+    }
+
+    // Live `Tx::instant` and `Tx::settle` dropping `.reveal()` to negative.
+    for settle in [false, true] {
+        let mut rt = stream();
+        rt.frame(0.0);
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path == "root/p/t").unwrap().id;
+        rt.update(|s, _| *s = Some(Stream::streamed("old words pending")));
+        rt.frame(1.0 / 120.0);
+        assert!(rt.motion.reveal_fading(id));
+        rt.update(|s, tx| {
+            *s = Some(Stream { reveal: -1.0, ..Stream::streamed("old words pending") });
+            if settle { tx.settle(); } else { tx.instant(); }
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.motion.has_reveal(id), "settle={settle}: snapping with reveal < 0 must drop orphaned reveal");
+        assert_eq!(rt.motion.anim_sources & AnimSource::REVEAL, 0);
+    }
+}

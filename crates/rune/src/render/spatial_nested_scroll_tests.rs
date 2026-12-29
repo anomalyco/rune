@@ -22,7 +22,7 @@ fn swatch(i: usize) -> Color {
     }
 }
 
-fn render_cpu(rt: &Runtime<()>, w: u32, h: u32) -> Vec<u8> {
+fn render_cpu<S>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let core = rt.core();
     let mut scene = Scene::new(&core.instances, &core.text.atlas, &core.images, (w, h), CLEAR)
@@ -473,4 +473,150 @@ fn glide_reveal_allows_scroll_only_frames_and_matches_flat() {
     );
     assert!(on.core().scroll.requests.glide_reveal_is_idle());
     assert!((scroll_y(&on, "vp") - scroll_y(&off, "vp")).abs() < 1e-3);
+}
+
+#[derive(Clone, Default)]
+struct RevealScrollState {
+    cell: String,
+}
+
+fn reveal_scroll_view(s: &RevealScrollState, _: &mut Cx<RevealScrollState>) -> El {
+    col()
+        .key("vp")
+        .size(240.0, 160.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            row()
+                .key("r0")
+                .w_full()
+                .h(28.0)
+                .shrink_by(0.0)
+                .child(crate::text("header").key("c0").w(100.0).color(Color::WHITE))
+                .child(
+                    crate::text(s.cell.clone())
+                        .key("c1")
+                        .w(120.0)
+                        .color(Color::WHITE)
+                        .reveal(0.18),
+                ),
+        )
+        .child(el().key("spacer").size(240.0, 400.0).shrink_by(0.0).fill(swatch(1)))
+}
+
+fn glyph_count<S>(rt: &Runtime<S>) -> usize {
+    rt.core()
+        .instances
+        .iter()
+        .filter(|inst| inst.kind() == Some(crate::render::Kind::Glyph))
+        .count()
+}
+
+/// A `.reveal(...)` text node starting at `alpha = 0` inside a spatial scroll viewport must not
+/// record `pure_scroll_stamp` while fading: once `reveals_active` finishes the fade on a later
+/// frame with zero scroll delta, `try_spatial_pure_scroll` must not reuse the blank instances.
+#[test]
+fn fading_reveal_does_not_freeze_in_spatial_pure_scroll_cache() {
+    let make = |spatial: bool| {
+        with_spatial_nodes_enabled(spatial, || {
+            let mut rt = Runtime::new(
+                RevealScrollState::default(),
+                reveal_scroll_view,
+                (240.0, 160.0),
+                Env::new(true, 1.0),
+            );
+            if spatial {
+                rt.set_paint_keep_strict(true);
+            }
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let mut off = make(false);
+    let mut on = make(true);
+    let base_glyphs = glyph_count(&off);
+    assert!(base_glyphs > 0, "sibling header should emit glyphs");
+    assert_eq!(glyph_count(&on), base_glyphs);
+
+    for (rt, spatial) in [(&mut off, false), (&mut on, true)] {
+        with_spatial_nodes_enabled(spatial, || {
+            rt.update(|s, _| s.cell = "alpha beta".to_owned());
+            rt.frame(0.0);
+        });
+    }
+    assert!(!on.core().scene.store().running(), "scene tracks must be idle to hit the stamp bug");
+    assert!(
+        on.core().motion.has_fading_reveals(&on.core().scene),
+        "cell reveal must be actively fading at t=0",
+    );
+    assert_eq!(glyph_count(&on), base_glyphs, "cell starts at alpha=0 with no glyphs");
+    let stamped_while_fading = on.core().paint.spatial.pure_scroll_stamp.is_some();
+
+    // Step past the entire 0.18 s fade with zero scroll change.
+    for step in 0..2 {
+        with_spatial_nodes_enabled(false, || {
+            off.frame(0.25);
+        });
+        with_spatial_nodes_enabled(true, || {
+            on.frame(0.25);
+        });
+        let off_glyphs = glyph_count(&off);
+        let on_glyphs = glyph_count(&on);
+        assert!(off_glyphs > base_glyphs, "step {step}: flat runtime must show revealed glyphs");
+        assert_eq!(
+            on_glyphs, off_glyphs,
+            "step {step}: spatial runtime froze revealed cell ({on_glyphs} vs {off_glyphs} glyphs)",
+        );
+        assert_eq!(
+            max_channel_diff(&render_cpu(&off, 240, 160), &render_cpu(&on, 240, 160)),
+            0,
+            "step {step}: spatial pixels diverged from flat",
+        );
+        assert_eq!(on.paint_keep_mismatches(), 0, "step {step}: PaintKeep mismatch");
+    }
+    assert!(
+        !stamped_while_fading,
+        "pure_scroll_stamp must not be recorded while a reveal is fading",
+    );
+}
+
+/// Advancing `tree.text_fill_gen` must invalidate `pure_scroll_stamp` so a subsequent scroll-only
+/// frame rebuilds instead of reusing pre-fill instances.
+#[test]
+fn text_fill_gen_bump_invalidates_spatial_pure_scroll_stamp() {
+    let mut on = with_spatial_nodes_enabled(true, || {
+        let mut rt = Runtime::new(
+            RevealScrollState { cell: "ready".to_owned() },
+            reveal_scroll_view,
+            (240.0, 160.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt
+    });
+    assert!(on.core().paint.spatial.pure_scroll_stamp.is_some(), "settled viewport stamps");
+    let hits_before = on.core().paint.spatial.fast_scroll_hits;
+    let builds_before = on.core().paint.spatial.full_builds;
+    let vp_id = on
+        .core()
+        .tree
+        .iter_nodes()
+        .find(|n| n.key.as_deref() == Some("vp"))
+        .unwrap()
+        .id;
+    on.core_mut().tree.text_fill_gen = on.core().tree.text_fill_gen.wrapping_add(1);
+    on.core_mut().scroll.scrolls.get_mut(&vp_id).unwrap().offset = 4.0;
+    with_spatial_nodes_enabled(true, || {
+        on.frame(1.0 / 60.0);
+    });
+    assert_eq!(
+        on.core().paint.spatial.fast_scroll_hits, hits_before,
+        "text_fill_gen change must bypass pure_scroll_stamp",
+    );
+    assert!(
+        on.core().paint.spatial.full_builds > builds_before,
+        "text_fill_gen change must trigger a full spatial build",
+    );
 }

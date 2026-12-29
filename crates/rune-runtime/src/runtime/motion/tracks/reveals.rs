@@ -238,16 +238,22 @@ impl MotionState {
             .any(|(id, st)| st.fading() && store.node_time_scale(*id) > 0.0)
     }
 
-    /// Advances all reveal phases against `scene`'s node clocks; returns whether any are still fading.
-    #[doc(hidden)] pub fn reveals_active(&mut self, scene: &Scene) -> bool {
+    /// Advances all reveal phases against `scene`'s node clocks; returns `(any_fading, any_finished)`.
+    #[doc(hidden)] pub fn reveals_active(&mut self, scene: &Scene) -> (bool, bool) {
+        if self.reveals.is_empty() {
+            return (false, false);
+        }
         let store = scene.store();
-        let mut any = false;
+        let (mut any, mut finished) = (false, false);
         for (id, st) in self.reveals.iter_mut() {
+            let was_fading = st.fading();
             let now = store.node_time(*id);
             st.step(RevealEvent::Tick { now });
-            any |= st.fading() && store.node_time_scale(*id) > 0.0;
+            let fading = st.fading();
+            finished |= was_fading && !fading;
+            any |= fading && store.node_time_scale(*id) > 0.0;
         }
-        any
+        (any, finished)
     }
 
     /// Commits streaming word reveal state for node `id` during `apply`.

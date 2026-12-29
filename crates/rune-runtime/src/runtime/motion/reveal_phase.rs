@@ -349,10 +349,10 @@ fn unit_visible(t0: f64, now: f64, fade: f32) -> bool {
 }
 
 impl RevealChain {
-    /// Where `now`'s first new word starts: behind the newest one while it still fades, else
-    /// now.
+    /// Where `now`'s first new word starts: behind the newest one, clamped to one `fade` ahead
+    /// so overflowing bursts fade together without leapfrogging earlier queued texts.
     #[doc(hidden)] pub fn start(self, now: f64, fade: f32) -> f64 {
-        if self.until - now > f64::from(fade) { now } else { self.until.max(now) }
+        self.until.max(now).min(now + f64::from(fade.max(0.0)))
     }
 
     /// `at` is a word's start: the chain reaches no further back than it.
