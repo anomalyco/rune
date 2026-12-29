@@ -5,8 +5,8 @@
 #![forbid(unsafe_code)]
 
 use rune_media_surface::native_surface::{
-    ByteFrame, ColorInfo, Format, NativeSurface, Orient, PlaneRecycler, StridedByteFrame,
-    synthetic,
+    ByteFrame, ColorGamut, ColorInfo, DEFAULT_HDR_PEAK_NITS, Format, Matrix, NativeSurface, Orient,
+    PQ_PEAK_NITS, PlaneRecycler, SDR_REFERENCE_WHITE_NITS, StridedByteFrame, Transfer, synthetic,
 };
 use std::sync::{Arc, Mutex};
 
@@ -268,6 +268,114 @@ fn push_strided_bytes_with_recycler_returns_untouched_storage_on_replace_and_rej
         assert_eq!(returned.len(), 1, "case {idx} must recycle immediately");
         assert_eq!(returned[0][0].as_ptr(), bad_ptr, "case {idx} pointer mismatch");
     }
+
+    surface.clear();
+    assert_eq!(recycler.take_all().len(), 1);
+}
+
+#[test]
+fn push_bytes_with_recycler_and_peak_nits_recycles_planes_and_sanitizes_peak() {
+    let surface = NativeSurface::new();
+    let recycler = Arc::new(RecordingRecycler::default());
+
+    // Default `push_bytes_with_recycler` continues to leave `hdr_peak_nits` unset.
+    surface
+        .push_bytes_with_recycler(
+            synthetic(4, 4, 0),
+            1,
+            Arc::clone(&recycler) as Arc<dyn PlaneRecycler>,
+        )
+        .expect("push default recycled frame");
+    assert_eq!(surface.latest_video_frame().unwrap().hdr_peak_nits(), None);
+
+    // Biplanar 10-bit P010 HDR frame with explicit peak nits preserves both planes and peak.
+    let p010_color = ColorInfo {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Pq,
+        gamut: ColorGamut::Bt2020,
+    };
+    let y_plane = vec![0x40_u8; 4 * 4 * 2];
+    let uv_plane = vec![0x80_u8; 4 * 2 * 2];
+    let y_ptr = y_plane.as_ptr();
+    let y_cap = y_plane.capacity();
+    let uv_ptr = uv_plane.as_ptr();
+    let uv_cap = uv_plane.capacity();
+    let hdr_frame = ByteFrame::new(4, 4, Format::P010Video, p010_color, [y_plane, uv_plane]);
+
+    surface
+        .push_bytes_with_recycler_and_peak_nits(
+            hdr_frame,
+            2,
+            Arc::clone(&recycler) as Arc<dyn PlaneRecycler>,
+            4000.0,
+        )
+        .expect("push p010 hdr frame with recycler and peak nits");
+    // Replacing frame 1 returned frame 1's planes immediately.
+    assert_eq!(recycler.take_all().len(), 1);
+
+    let held = surface.latest_video_frame().expect("published hdr frame");
+    assert_eq!(held.hdr_peak_nits(), Some(4000.0));
+    assert_eq!(held.format(), Format::P010Video);
+
+    // Replacing while `held` is alive must defer recycling until `held` drops, and sanitize peak.
+    for (idx, (input, expected)) in [
+        (f32::NAN, DEFAULT_HDR_PEAK_NITS),
+        (0.0, DEFAULT_HDR_PEAK_NITS),
+        (-500.0, DEFAULT_HDR_PEAK_NITS),
+        (100.0, SDR_REFERENCE_WHITE_NITS),
+        (50_000.0, PQ_PEAK_NITS),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        surface
+            .push_bytes_with_recycler_and_peak_nits(
+                synthetic(4, 4, idx as u64 + 10),
+                10 + idx as u64,
+                Arc::clone(&recycler) as Arc<dyn PlaneRecycler>,
+                input,
+            )
+            .expect("push sanitized peak frame");
+        assert_eq!(
+            surface.latest_video_frame().unwrap().hdr_peak_nits(),
+            Some(expected),
+            "peak_nits={input:?}"
+        );
+    }
+    // The 4 replaced sanitized frames returned, while `held` still owns the P010 planes.
+    let returned_before_drop = recycler.take_all();
+    assert_eq!(returned_before_drop.len(), 4);
+    assert!(returned_before_drop.iter().all(|p| p[0].as_ptr() != y_ptr));
+
+    drop(held);
+    let returned_p010 = recycler.take_all();
+    assert_eq!(returned_p010.len(), 1);
+    assert_eq!(returned_p010[0][0].as_ptr(), y_ptr);
+    assert_eq!(returned_p010[0][0].capacity(), y_cap);
+    assert_eq!(returned_p010[0][1].as_ptr(), uv_ptr);
+    assert_eq!(returned_p010[0][1].capacity(), uv_cap);
+
+    // Validation rejection recycles planes immediately without disturbing the latched frame.
+    let bad_y = vec![0_u8; 6];
+    let bad_y_ptr = bad_y.as_ptr();
+    let bad = ByteFrame::new(3, 3, Format::P010Video, p010_color, [bad_y, vec![0_u8; 4]]);
+    assert!(
+        surface
+            .push_bytes_with_recycler_and_peak_nits(
+                bad,
+                99,
+                Arc::clone(&recycler) as Arc<dyn PlaneRecycler>,
+                2000.0,
+            )
+            .is_err()
+    );
+    let rejected = recycler.take_all();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0][0].as_ptr(), bad_y_ptr);
+    assert_eq!(
+        surface.latest_video_frame().unwrap().hdr_peak_nits(),
+        Some(PQ_PEAK_NITS)
+    );
 
     surface.clear();
     assert_eq!(recycler.take_all().len(), 1);

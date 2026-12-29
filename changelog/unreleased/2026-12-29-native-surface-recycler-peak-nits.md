@@ -1,0 +1,1 @@
+- `rune-media-surface`: Added `NativeSurface::push_bytes_with_recycler_and_peak_nits` so CPU/software HDR video producers can recycle `ByteFrame` plane buffers via `PlaneRecycler` while passing explicit sanitized peak luminance in `cd/m²` (#13438).

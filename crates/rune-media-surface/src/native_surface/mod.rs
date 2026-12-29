@@ -362,6 +362,20 @@ impl NativeSurface {
         self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, Some(recycler))
     }
 
+    /// Combines [`Self::push_bytes_with_recycler`] and [`Self::push_bytes_with_peak_nits`],
+    /// attaching a sanitized HDR content peak luminance in `cd/m²` (nits) while returning
+    /// `frame.planes` to `recycler` once the last frame handle drops (or on validation error).
+    pub fn push_bytes_with_recycler_and_peak_nits(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        recycler: Arc<dyn PlaneRecycler>,
+        peak_nits: f32,
+    ) -> Result<(), String> {
+        let peak = Some(hdr::sanitize_peak_nits(peak_nits));
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, peak, Some(recycler))
+    }
+
     /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
     pub fn push_dirty_bytes(&self, frame: DirtyByteFrame, frame_id: u64) -> Result<(), String> {
         let (frame, delta) = frame.into_parts();
