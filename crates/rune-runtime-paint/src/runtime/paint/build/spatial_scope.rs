@@ -378,9 +378,16 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             && !self.scroll.requests.has_keeps() && self.edit.input_scroll.is_empty()
             && !self.motion.growth_active() && self.motion.flights().is_empty()
             && self.motion.flying.is_empty() && !self.motion.loops_active()
-            && self.scene.exiting().is_empty() && !self.paint.videos_active()
-            && !self.paint.shader_clocks_active() && !self.paint.animated_icons()
-            && !self.has_pull_video_surface()
+            && !self.motion.has_fading_reveals(&self.scene)
+            && !self.motion.launches().placeholder_fading(self.t, self.reduced_motion)
+            && self.scene.exiting().is_empty() && !self.tree.text_fill_due(&self.paint.text_rows)
+            && !self.text.atlas.missed_this_frame() && !self.text.has_pending_smoothing_change()
+            && !self.edit.caret_blink.is_pulsing() && !self.edit.app_ime_composing()
+            && !self.paint.videos_active() && !self.paint.shader_clocks_active()
+            && !self.has_dynamic_or_unowned_element_shader() && !self.paint.animated_icons()
+            && !self.has_pull_video_surface() && self.images.all_shown_current()
+            && !self.has_dirty_shape_for_mode() && !self.paint.repaint_pending
+            && self.paint.layer_motion_blurs.is_empty()
             && !self.paint.has_lifted_anchors() && !self.paint.drawn_rect_wrote && !self.paint.scale_settling();
         let tracks_ok = !self.scene.store().running() || live_leaf::waiting_opacity_deadline(self).is_some();
         self.paint.spatial.pure_scroll_stamp = (stamp_ok && tracks_ok).then(|| SpatialPureScrollStamp {

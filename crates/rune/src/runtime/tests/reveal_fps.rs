@@ -462,3 +462,67 @@ fn capped_reveal_streaming_passes_motion_gate() {
     assert!(findings.is_empty(), "capped reveal streaming must pass motion_gate cleanly: {findings:?}");
     assert_eq!(run.rt.wake_deadline(), None);
 }
+
+/// A reveal started by a post-`reveals_active` scroll-read recommit must still arm the
+/// `reveal_fps` wake timer (when capped) or set `AnimSource::REVEAL` (when uncapped).
+#[test]
+fn reveal_started_by_scroll_read_recommit_arms_wake() {
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        let scrolled = cx.window_layout_with("row-0", |r| r[1] < -5.0).unwrap_or(false);
+        let content = if scrolled { "start added words" } else { "start" };
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(
+                text(content)
+                    .key("t")
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(14.0, 400.0))
+                    .reveal(0.2),
+            )
+            .child(
+                col()
+                    .key("scroller")
+                    .size(280.0, 80.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..10).map(|i| el().key(format!("row-{i}")).w_full().h(30.0).shrink_by(0.0))),
+            )
+    }
+
+    for fps in [30.0_f32, 0.0] {
+        let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.set_reveal_fps(fps);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.motion.has_fading_reveals(&rt.scene));
+        assert_eq!(rt.wake_deadline(), None);
+
+        rt.update_if(|_, tx| {
+            tx.animated();
+            tx.scroll_to_with("scroller", 0.0, 80.0, Spring::new(0.01, 0.0));
+            false
+        });
+        let animating = rt.frame(0.05);
+        assert!(
+            rt.motion.has_fading_reveals(&rt.scene),
+            "fps={fps}: scroll-read recommit should start a reveal",
+        );
+        if fps > 0.0 {
+            if animating {
+                assert_ne!(
+                    rt.motion.anim_sources & AnimSource::REVEAL, 0,
+                    "fps={fps}: animating frame with post-scroll reveal must report AnimSource::REVEAL",
+                );
+            } else {
+                assert!(
+                    rt.wake_deadline().is_some(),
+                    "fps={fps}: capped reveal started in scroll-read recommit must arm a wake",
+                );
+            }
+        } else {
+            assert!(animating, "fps=0: uncapped reveal started in scroll-read recommit must animate");
+            assert_ne!(rt.motion.anim_sources & AnimSource::REVEAL, 0);
+        }
+    }
+}

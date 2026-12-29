@@ -501,7 +501,7 @@ impl RuntimeCore {
                             && !parent_virtual_uses_growth
                             && !parent_virtual_replaced
                             && self.motion.flying.is_empty()
-                            && !self.motion.has_retreating_shadows(id)
+                            && !self.motion.has_retreating_shadows(id) && !self.motion.has_reveal(id)
                             && !self.scene.store().has_node_tracks(id)
                             && !time_scaled && n.time_scale == 1.0
                             && n.transition().is_none() && n.matched.is_none()
@@ -604,7 +604,7 @@ impl RuntimeCore {
                     }
                     let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !virtual_mount;
                     if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
-                        && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(self.tree.node(i))
+                        && holds.is_empty() && !self.motion.has_retreating_shadows(id) && !self.motion.has_reveal(id) && apply_scratch::is_plain_resting_mount(self.tree.node(i))
                         && !(reflow && !tx.relayout && !has_parent_virtual && in_flow && apply_scratch::precedes_reflowing_sibling(&self.tree, apply_geom(&self.tree, &taffy), i, &self.scene))
                     {
                         let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };

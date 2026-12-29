@@ -81,3 +81,20 @@ fn texts_behind_a_long_run_fade_together() {
     assert!(a.1 - a.0 > 0.3, "the first paragraph's run outlasts a fade: {a:?}");
     assert!(b.0 < a.1 && c.0 < a.1, "the rest don't wait for it: {a:?} {b:?} {c:?}");
 }
+
+/// When an earlier text queues just inside the fade window and pushes the chain past `fade`,
+/// later texts clamp at the fade cap and fade together instead of resetting to `now` and
+/// finishing before the earlier text even begins.
+#[test]
+fn overflowing_chain_does_not_invert_reading_order() {
+    let mut rt = runtime();
+    rt.state.paras = vec![words(50), words(10), words(10), words(10)];
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let [a, b, c, d] = ["p0", "p1", "p2", "p3"].map(|k| times(&rt, k).unwrap_or_else(|| panic!("{k} reveals")));
+    assert!(b.0 > a.1, "p1 queues behind p0: {a:?} {b:?}");
+    assert!(b.1 - a.0 > 0.3, "p1 pushes the chain past one fade: {a:?} {b:?}");
+    assert!(c.0 >= b.0, "p2 must not start before p1: {b:?} {c:?}");
+    assert!(d.0 >= c.0, "p3 must not start before p2: {c:?} {d:?}");
+    assert!((c.0 - d.0).abs() < 1e-9, "overflow texts fade together at the cap: {c:?} {d:?}");
+}

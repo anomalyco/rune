@@ -686,7 +686,7 @@ fn commit_cold_paint_with_prev(
         && !parent_virtual.is_some_and(crate::el::virtual_list::VirtualList::replaced_view)
         && (same_ptr || (memo_reuse::same_visual(&n.vis, &o.vis) && text_color(n) == text_color(o)))
         && n.text().is_none_or(|t| {
-            t.reveal < 0.0 || motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref()))
+            if t.reveal < 0.0 { !motion.has_reveal(n.id) } else { motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref())) }
         })
         && if tree.is_implicit_static(i) && o.is_implicit_static() && !n.geom_flags.has_local_override() {
             old_local == scene_rect
