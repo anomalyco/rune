@@ -529,20 +529,30 @@ impl Menu {
         });
         let mut list = col().key("rows").items_stretch().padding(pad);
         // Rows hear a resting pointer only when some row here has a submenu the menu controls:
-        // that row opens on it, and every other row closes the open one. Also reserve a trailing
-        // 16 pt accessory column on every row whenever any item in this menu has a check indicator
-        // or submenu chevron, so shortcuts end on one vertical edge across rows.
+        // that row opens on it, and every other row closes the open one. Reserve trailing 16 pt
+        // accessory spacer column(s) behind shortcuts/badges only when some row pairs a shortcut
+        // or badge with a trailing check indicator or submenu chevron; otherwise shortcuts and
+        // badges align flush to the trailing edge alongside lone checks or chevrons. When any row
+        // carries both a trailing check and a submenu, check-only rows still reserve the chevron
+        // column so trailing checkmarks stay aligned.
         let check_leading = look.check_placement.unwrap_or(mm.check_placement) == MenuCheckPlacement::Leading;
         let mut has_controlled_sub = false;
         let mut open_closers_vec: Vec<(usize, String, SetOpen)> = Vec::new();
         let mut has_checked_item = false;
-        let mut trailing_slots = 0u8;
+        let mut dual_trailing = false;
+        let mut meta_has_check = false;
+        let mut meta_has_sub = false;
         for (i, e) in self.entries.iter().enumerate() {
             if let MenuEntry::Item(item) = e {
-                if item.has_checked() {
-                    has_checked_item = true;
+                let item_checked = item.has_checked();
+                has_checked_item |= item_checked;
+                let item_check = !check_leading && item_checked;
+                let item_sub = item.sub.is_some();
+                dual_trailing |= item_check && item_sub;
+                if item.has_trailing_meta() {
+                    meta_has_check |= item_check;
+                    meta_has_sub |= item_sub;
                 }
-                trailing_slots = trailing_slots.max(item.trailing_slots(check_leading));
                 if let Some((_, open)) = &item.sub
                     && let Some(toggle) = &item.sub_toggle
                 {
@@ -554,6 +564,7 @@ impl Menu {
                 }
             }
         }
+        let trailing_slots = if dual_trailing && meta_has_check { 2 } else { u8::from(meta_has_check || meta_has_sub) };
         let leading_check = check_leading && has_checked_item;
         let (aim, aim_hold) =
             (has_controlled_sub || parent_menu_key.is_some()).then(aim::aim_store).unzip();
@@ -587,7 +598,7 @@ impl Menu {
                         .then_some(aim.as_ref())
                         .flatten()
                         .map(|aim| RowHover { index: i, close: open_closers.clone(), menu_key: self.key.clone(), aim: aim.clone() });
-                    let built = item.build(k, MenuStyle { standard, look, leading_check, trailing_slots, show_cues }, &self.key, i, hover, tree, menu_closer, layer);
+                    let built = item.build(k, MenuStyle { standard, look, leading_check, trailing_slots, dual_trailing, show_cues }, &self.key, i, hover, tree, menu_closer, layer);
                     match group.take() {
                         Some(PendingGroup::Label(index, name, label_row)) => {
                             let g = col()

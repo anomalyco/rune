@@ -267,5 +267,6 @@ pub(super) struct MenuStyle {
     pub(super) look: Look,
     pub(super) leading_check: bool,
     pub(super) trailing_slots: u8,
+    pub(super) dual_trailing: bool,
     pub(super) show_cues: bool,
 }

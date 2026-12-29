@@ -469,10 +469,12 @@ impl MenuItem {
         self.checked.is_some()
     }
 
-    /// Number of 16 pt trailing accessory columns this item occupies (trailing check/radio
-    /// indicator and/or submenu chevron).
-    pub(super) fn trailing_slots(&self, check_leading: bool) -> u8 {
-        u8::from(!check_leading && self.checked.is_some()) + u8::from(self.sub.is_some())
+    /// True when this item renders a trailing shortcut or badge before any trailing accessory.
+    pub(super) fn has_trailing_meta(&self) -> bool {
+        self.display_shortcut.is_some()
+            || self.shortcut.is_some()
+            || self.shortcut_keybind.is_some()
+            || self.badge.is_some()
     }
 }
 
