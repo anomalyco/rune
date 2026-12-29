@@ -8749,6 +8749,32 @@ export function cssEscape(value) {
     return out;
 }
 
+// Follows CSS Scroll Anchoring exclusion rules: elements with computed `position: sticky` or
+// `fixed` (and their descendants inside the export) stay pinned to the viewport at any scroll
+// offset, so anchoring on them jumps the page toward the top when the live mirror takes over.
+function isScrollAnchorPinned(el, root, win, cache) {
+    const trail = [];
+    let pinned = false;
+    for (let cur = el; cur; cur = cur === root ? null : cur.parentElement) {
+        const cached = cache.get(cur);
+        if (cached !== undefined) {
+            pinned = cached;
+            break;
+        }
+        trail.push(cur);
+        const cs = typeof win?.getComputedStyle === 'function'
+            ? win.getComputedStyle(cur)
+            : computedStyleOf(cur);
+        const pos = cs?.position;
+        if (pos === 'sticky' || pos === 'fixed' || pos === '-webkit-sticky') {
+            pinned = true;
+            break;
+        }
+    }
+    for (let i = 0; i < trail.length; i++) cache.set(trail[i], pinned);
+    return pinned;
+}
+
 function dropStatic(h) {
     const document = handleDoc(h);
     const window = handleWin(h);
@@ -8782,9 +8808,15 @@ function dropStatic(h) {
     }
     let anchor = null, offset = 0;
     if (h.page && window.scrollY > 0) {
+        const pinnedCache = new Map();
         for (const el of exported.querySelectorAll('[id]')) {
+            if (!el.id) continue;
             const r = el.getBoundingClientRect();
-            if (r.bottom > 0) { anchor = el.id; offset = r.top; break; }
+            if (r.bottom <= 0) continue;
+            if (isScrollAnchorPinned(el, exported, window, pinnedCache)) continue;
+            anchor = el.id;
+            offset = r.top;
+            break;
         }
     }
     let focusedId = null;

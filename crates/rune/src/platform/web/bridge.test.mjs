@@ -18881,3 +18881,139 @@ test('NativeView data-rune-forwards-keys forwards unhandled non-composing keydow
         bridge.destroy(h);
     }
 });
+
+test('dropStatic skips sticky and fixed elements and their descendants when picking a web_document scroll anchor (#13468)', () => {
+    const runCase = ({ menuPos, wrapperPos = 'relative', includeInFlow = true, liveSectionShift = 0, focusMenuLink = false }) => {
+        const { doc, body, win, h } = setup({ page: true });
+        const rafQueue = [];
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        const savedGcs = globalThis.getComputedStyle;
+        const styles = new WeakMap();
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: node => styles.get(node) ?? { position: 'relative', direction: 'ltr' },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            const scrolls = [];
+            win.scrollY = 300;
+            win.scrollTo = opts => {
+                scrolls.push(opts);
+                if (typeof opts === 'object' && opts && typeof opts.top === 'number') win.scrollY = opts.top;
+            };
+            h.lastScrollAt = -1000;
+
+            doc.append(body);
+            const staticStyle = doc.createElement('style');
+            staticStyle.setAttribute('data-rune-static', '');
+            const staticRoot = doc.createElement('main');
+            staticRoot.setAttribute('data-rune-static', '');
+
+            const sidebar = doc.createElement('aside');
+            styles.set(sidebar, { position: wrapperPos, direction: 'ltr' });
+            const menu = doc.createElement('nav');
+            menu.id = 'menu';
+            styles.set(menu, { position: menuPos, direction: 'ltr' });
+            menu.getBoundingClientRect = () => ({ left: 0, top: 0, right: 220, bottom: 500, width: 220, height: 500 });
+            const menuLink = doc.createElement('a');
+            menuLink.id = 'menu-link';
+            menuLink.getBoundingClientRect = () => ({ left: 0, top: 16, right: 200, bottom: 40, width: 200, height: 24 });
+            menu.append(menuLink);
+            sidebar.append(menu);
+            staticRoot.append(sidebar);
+
+            if (includeInFlow) {
+                const above = doc.createElement('section');
+                above.id = 'section-above';
+                above.getBoundingClientRect = () => ({ left: 240, top: -240, right: 980, bottom: -20, width: 740, height: 220 });
+                const current = doc.createElement('section');
+                current.id = 'section-current';
+                current.getBoundingClientRect = () => ({ left: 240, top: 20, right: 980, bottom: 420, width: 740, height: 400 });
+                staticRoot.append(above, current);
+            }
+            body.append(staticStyle, staticRoot);
+            if (focusMenuLink) menuLink.focus();
+
+            const liveItems = [
+                { k: 'group', p: '#0/menu', r: [0, 60, 220, 500], i: 'menu' },
+                { k: 'link', p: '#0/menu-link', r: [0, 76, 200, 24], t: 'Intro', h: '#intro', i: 'menu-link' },
+            ];
+            if (includeInFlow) {
+                liveItems.push(
+                    { k: 'group', p: '#0/section-above', r: [240, 60, 740, 220], i: 'section-above' },
+                    { k: 'group', p: '#0/section-current', r: [240, 320 + liveSectionShift, 740, 400], i: 'section-current' },
+                );
+            }
+            bridge.syncA11y(h, JSON.stringify(liveItems));
+
+            const liveMenu = h.a11y.querySelector('#menu');
+            liveMenu.getBoundingClientRect = () => ({ left: 0, top: 60 - win.scrollY, right: 220, bottom: 560 - win.scrollY, width: 220, height: 500 });
+            const liveMenuLink = h.a11y.querySelector('#menu-link');
+            liveMenuLink.getBoundingClientRect = () => ({ left: 0, top: 76 - win.scrollY, right: 200, bottom: 100 - win.scrollY, width: 200, height: 24 });
+            if (includeInFlow) {
+                const liveAbove = h.a11y.querySelector('#section-above');
+                liveAbove.getBoundingClientRect = () => ({ left: 240, top: 60 - win.scrollY, right: 980, bottom: 280 - win.scrollY, width: 740, height: 220 });
+                const liveCurrent = h.a11y.querySelector('#section-current');
+                liveCurrent.getBoundingClientRect = () => ({ left: 240, top: 20 + liveSectionShift, right: 980, bottom: 420 + liveSectionShift, width: 740, height: 400 });
+            }
+
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+
+            return {
+                scrollY: win.scrollY,
+                scrolls,
+                activeElement: doc.activeElement,
+                liveMenuLink,
+                staticHidden: staticRoot.hasAttribute('data-rune-static-hidden'),
+            };
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'getComputedStyle', { value: savedGcs, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    };
+
+    // Direct sticky, fixed, and -webkit-sticky menus skip to the in-flow section instead of jumping to y=60.
+    for (const pos of ['sticky', 'fixed', '-webkit-sticky']) {
+        const stay = runCase({ menuPos: pos, liveSectionShift: 0 });
+        assert.equal(stay.scrollY, 300, `${pos} menu must not jump scrollY`);
+        assert.deepEqual(stay.scrolls, [], `${pos} menu with matching in-flow section needs no scrollTo`);
+        assert.equal(stay.staticHidden, true);
+
+        const shifted = runCase({ menuPos: pos, liveSectionShift: 12 });
+        assert.equal(shifted.scrollY, 312, `${pos} menu must anchor on the next in-flow section`);
+        assert.deepEqual(shifted.scrolls, [{ top: 312, behavior: 'instant' }]);
+    }
+
+    // Descendant ids inside a sticky or fixed ancestor are also skipped, while focus still transfers.
+    for (const pos of ['sticky', 'fixed']) {
+        const nested = runCase({ menuPos: 'relative', wrapperPos: pos, liveSectionShift: 10, focusMenuLink: true });
+        assert.equal(nested.scrollY, 310, `descendant of ${pos} ancestor must be skipped as scroll anchor`);
+        assert.deepEqual(nested.scrolls, [{ top: 310, behavior: 'instant' }]);
+        assert.equal(nested.activeElement, nested.liveMenuLink, `focus inside ${pos} ancestor must still transfer`);
+    }
+
+    // When every visible id is pinned, dropStatic leaves window.scrollY alone.
+    const onlyPinned = runCase({ menuPos: 'sticky', includeInFlow: false });
+    assert.equal(onlyPinned.scrollY, 300, 'no in-flow anchor must preserve current scrollY');
+    assert.deepEqual(onlyPinned.scrolls, []);
+    assert.equal(onlyPinned.staticHidden, true);
+
+    // Control: an in-flow menu is still used as the anchor as before.
+    const inFlow = runCase({ menuPos: 'relative', wrapperPos: 'relative', liveSectionShift: 12 });
+    assert.equal(inFlow.scrollY, 60, 'in-flow first visible id must still anchor as before');
+    assert.deepEqual(inFlow.scrolls, [{ top: 60, behavior: 'instant' }]);
+});
