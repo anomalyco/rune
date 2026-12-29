@@ -21,6 +21,7 @@ fn make_rig() -> (Player, Arc<Pipe>) {
         natural: (2, 2),
         format: Format::Nv12Video,
         color: ColorInfo::default(),
+        hdr_peak_nits: None,
         orient: Orient::UP,
         frame_duration: Some(FRAME),
     };

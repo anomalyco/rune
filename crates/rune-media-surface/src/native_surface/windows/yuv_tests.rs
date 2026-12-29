@@ -13,7 +13,8 @@ use rune_gpu::win_com::{
     D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-    DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_Y410, DXGI_SAMPLE_DESC,
+    D3D12_FENCE_FLAG_NONE, DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_P010, DXGI_FORMAT_Y410,
+    DXGI_SAMPLE_DESC,
 };
 
 fn srgb_u8(x: f32) -> u8 {
@@ -209,5 +210,140 @@ fn shared_d3d12_ayuv_and_y410_odd_frames_render_full_chroma_and_ignore_alpha() {
             }
             assert_ne!(pixel(&out, w, 0, 2), pixel(&out, w, 1, 2));
         }
+    }
+}
+
+#[cfg(feature = "dx12-backend")]
+#[test]
+fn import_decoded_p010_wraps_r16_rg16_and_renders_hdr_pq() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let Some(raw) = gpu.device.try_raw_d3d12_device() else {
+        return;
+    };
+    let (w, h) = (16u32, 16u32);
+    let Some(resource) = try_make_shared_d3d12_tex(&gpu.device, w, h, DXGI_FORMAT_P010) else {
+        return;
+    };
+
+    // Write a 10-bit left-aligned neutral PQ highlight (Y10 = 700, Cb10 = Cr10 = 512) into both planes.
+    let y_val = 700u16 << 6;
+    let c_val = 512u16 << 6;
+    let y_bytes: Vec<u8> = std::iter::repeat_n(y_val, (w * h) as usize)
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let uv_bytes: Vec<u8> = std::iter::repeat_n(c_val, (w * h / 2) as usize)
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let p0_desc = rune_gpu::TextureDescriptor {
+        label: Some("p010_y"),
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::R16Unorm,
+        usage: rune_gpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    };
+    let p1_desc = rune_gpu::TextureDescriptor {
+        label: Some("p010_uv"),
+        size: rune_gpu::Extent3d { width: w / 2, height: h / 2, depth_or_array_layers: 1 },
+        format: rune_gpu::TextureFormat::Rg16Unorm,
+        ..p0_desc
+    };
+    let p0 = gpu.device.texture_from_d3d12_plane(resource.clone(), &p0_desc, D3D12_RESOURCE_STATE_COMMON, 0);
+    let p1 = gpu.device.texture_from_d3d12_plane(resource.clone(), &p1_desc, D3D12_RESOURCE_STATE_COMMON, 1);
+    gpu.queue.write_texture(
+        p0.as_image_copy(),
+        &y_bytes,
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 2), rows_per_image: None },
+        p0_desc.size,
+    );
+    gpu.queue.write_texture(
+        p1.as_image_copy(),
+        &uv_bytes,
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 2), rows_per_image: None },
+        p1_desc.size,
+    );
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.transition_resources(
+        std::iter::empty(),
+        [&p0, &p1].into_iter().map(|texture| rune_gpu::TextureTransition {
+            texture,
+            selector: None,
+            state: rune_gpu::TextureUses::PRESENT,
+        }),
+    );
+    gpu.queue.submit(std::iter::once(enc.finish()));
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+
+    // SAFETY: plain non-shared fences on the live D3D12 device; `ready` is pre-signaled to 1.
+    let (ready, release) = unsafe {
+        let ready: ID3D12Fence = raw.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        ready.Signal(1).unwrap();
+        let release: ID3D12Fence = raw.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        (ready, release)
+    };
+    let fences = Arc::new(VideoFences { ready, release });
+    let planes = Arc::new(DecodedPlanes {
+        resource: resource.clone(),
+        size: [w, h],
+        format: Format::P010Video,
+        fences: fences.clone(),
+        device: raw.as_raw() as usize,
+    });
+    let mut importer = Importer::new(&gpu.device).unwrap();
+    let textures = importer.import_decoded(&gpu.queue, &planes, 1).unwrap();
+    assert_eq!(textures[0].format(), rune_gpu::TextureFormat::R16Unorm);
+    assert_eq!(textures[1].format(), rune_gpu::TextureFormat::Rg16Unorm);
+
+    // Non-biplanar formats are rejected cleanly.
+    let bad = Arc::new(DecodedPlanes {
+        resource,
+        size: [w, h],
+        format: Format::Bgra,
+        fences,
+        device: raw.as_raw() as usize,
+    });
+    assert!(importer.import_decoded(&gpu.queue, &bad, 1).is_err());
+
+    let color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+    let surface = NativeSurface::new();
+    let mut render_peak = |id: u64, fmt: Format, peak: Option<f32>| {
+        surface.push_decoded(planes.clone(), 1, id, fmt, color, peak, Orient::UP);
+        let out = render_into(
+            &gpu,
+            &mut renderer,
+            &[draw(&surface, [0.0, 0.0, w as f32, h as f32])],
+            (w, h),
+            rune_gpu::TextureFormat::Rgba8Unorm,
+        );
+        assert_eq!(surface.last_error(), None);
+        pixel(&out, w, 4, 4)
+    };
+    let low_peak = render_peak(1, Format::P010Video, Some(1000.0));
+    let high_peak = render_peak(2, Format::P010Video, Some(4000.0));
+    let full_range = render_peak(3, Format::P010Full, Some(1000.0));
+    assert_eq!(low_peak[3], 255);
+    // Higher content peak luminance rolls off the same PQ code value more strongly onto SDR.
+    assert!(
+        high_peak[0] < low_peak[0],
+        "expected 4000-nit tone map ({high_peak:?}) darker than 1000-nit ({low_peak:?})"
+    );
+    // Limited-range Y10=700 maps above full-range Y10=700 (636/876 > 700/1023).
+    assert!(
+        low_peak[0] >= full_range[0],
+        "expected limited-range ({low_peak:?}) >= full-range ({full_range:?})"
+    );
+    // Matches CPU BT.2390 SDR tone-mapped reference within 2 LSB.
+    let lin = p010_reference(y_val, c_val, c_val, Format::P010Video, color);
+    let want = crate::native_surface::tone_map_bt2390(lin, 1000.0, 1.0).map(srgb_u8);
+    for c in 0..3 {
+        assert!(
+            low_peak[c].abs_diff(want[c]) <= 2,
+            "P010 PQ ch={c}: got {low_peak:?}, want {want:?}"
+        );
     }
 }

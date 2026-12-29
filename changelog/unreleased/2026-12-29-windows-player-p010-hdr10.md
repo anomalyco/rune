@@ -1,0 +1,1 @@
+- Support native 10-bit `P010` decode and HDR/wide-color metadata (`PQ`/`HLG` transfer, `BT.2020`/`Display P3` primaries, `BT.2020` matrix, and `MaxCLL`/mastering peak luminance) in Windows `Player` and `MediaInfo::probe`, with `R16Unorm`/`Rg16Unorm` DX12 plane views and automatic `NV12` fallback for SDR streams or unsupported decoders/adapters (#13420).

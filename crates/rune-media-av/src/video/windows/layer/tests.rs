@@ -8,6 +8,7 @@ fn test_picture(format: Format, matrix: Matrix) -> Picture {
         natural: (1920, 1080),
         format,
         color: ColorInfo { matrix, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb },
+        hdr_peak_nits: None,
         orient: Orient::UP,
         frame_duration: Some(1.0 / 30.0),
     }
@@ -49,6 +50,7 @@ fn mf_picture_color_pairs_srgb_transfer_with_matching_dxgi_g22_space() {
         natural: (1920, 1080),
         format,
         color,
+        hdr_peak_nits: None,
         orient: Orient::UP,
         frame_duration: None,
     };

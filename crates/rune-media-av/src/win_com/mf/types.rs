@@ -50,6 +50,18 @@ pub(crate) const MFNominalRange_0_255: MFNominalRange = MFNominalRange(1);
 media_enum!(pub(crate) struct MFVideoTransferMatrix(pub i32););
 pub(crate) const MFVideoTransferMatrix_BT709: MFVideoTransferMatrix = MFVideoTransferMatrix(1);
 pub(crate) const MFVideoTransferMatrix_BT601: MFVideoTransferMatrix = MFVideoTransferMatrix(2);
+pub(crate) const MFVideoTransferMatrix_BT2020_10: MFVideoTransferMatrix = MFVideoTransferMatrix(4);
+pub(crate) const MFVideoTransferMatrix_BT2020_12: MFVideoTransferMatrix = MFVideoTransferMatrix(5);
+
+media_enum!(pub(crate) struct MFVideoTransferFunction(pub i32););
+pub(crate) const MFVideoTransFunc_2084: MFVideoTransferFunction = MFVideoTransferFunction(15);
+pub(crate) const MFVideoTransFunc_HLG: MFVideoTransferFunction = MFVideoTransferFunction(16);
+
+media_enum!(pub(crate) struct MFVideoPrimaries(pub i32););
+pub(crate) const MFVideoPrimaries_BT709: MFVideoPrimaries = MFVideoPrimaries(2);
+pub(crate) const MFVideoPrimaries_BT2020: MFVideoPrimaries = MFVideoPrimaries(9);
+pub(crate) const MFVideoPrimaries_DCI_P3: MFVideoPrimaries = MFVideoPrimaries(11);
+pub(crate) const MFVideoPrimaries_Display_P3: MFVideoPrimaries = MFVideoPrimaries(13);
 
 media_enum!(pub(crate) struct MFBYTESTREAM_SEEK_ORIGIN(pub i32););
 

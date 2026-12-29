@@ -85,6 +85,8 @@ pub(crate) const MFMediaType_Audio: Guid =
     Guid::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
 pub(crate) const MFVideoFormat_NV12: Guid =
     Guid::from_u128(0x3231564e_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_P010: Guid =
+    Guid::from_u128(0x30313050_0000_0010_8000_00aa00389b71);
 pub(crate) const MFVideoFormat_YUY2: Guid =
     Guid::from_u128(0x32595559_0000_0010_8000_00aa00389b71);
 pub(crate) const MFVideoFormat_RGB32: Guid =

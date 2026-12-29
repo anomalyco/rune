@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-/// One NV12 picture Rune's video decoder (`video::windows`) wrote into a shared texture it opened
-/// on Rune's D3D12 device. Rune samples its two planes in place (`with_plane_slice`): no copy.
+/// One NV12 or P010 picture Rune's video decoder (`video::windows`) wrote into a shared texture it
+/// opened on Rune's D3D12 device. Rune samples its two planes in place (`with_plane_slice`): no copy.
 #[doc(hidden)]
 pub struct DecodedPlanes {
     pub resource: ID3D12Resource,
     pub size: [u32; 2],
+    pub format: crate::native_surface::Format,
     pub fences: Arc<VideoFences>,
     /// The raw `ID3D12Device` the resource and fences were opened on.
     pub device: usize,

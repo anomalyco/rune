@@ -1,10 +1,14 @@
 use super::{
     Anchor, LayerColorSpace, MAX_MF_AUDIO_RATE, MAX_MF_TICKS, MAX_MF_VIDEO_DIM,
-    MAX_MF_VIDEO_PIXELS, MIN_MF_AUDIO_RATE, clamp_aperture, even_layer_size, layer_input_space,
-    mf_picture_color, normalize_mf_duration_ticks, nv12_luma_rows, par_display_width,
-    seconds_to_mf_ticks, validate_mf_audio_rate, validate_mf_coded_size,
+    MAX_MF_VIDEO_PIXELS, MIN_MF_AUDIO_RATE, MfColorAttrs, biplanar_luma_rows, clamp_aperture,
+    even_layer_size, layer_input_space, layer_supports_picture, mf_picture_color,
+    mf_picture_color_attrs, mf_wants_p010, normalize_mf_duration_ticks, nv12_luma_rows,
+    par_display_width, seconds_to_mf_ticks, validate_mf_audio_rate, validate_mf_coded_size,
 };
-use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer, nv12_reference};
+use crate::native_surface::{
+    ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer, nv12_reference,
+    p010_reference,
+};
 use std::time::Duration;
 
 #[test]
@@ -82,8 +86,11 @@ fn mf_picture_color_maps_range_matrix_and_display_referred_transfer() {
         (None, None, 720, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
         (None, Some(0), 576, Format::Nv12Video, Matrix::Bt601, LayerColorSpace::StudioG22Bt601),
         (None, Some(0), 1080, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
-        // Unsupported matrix tags (e.g. BT.2020 = 4) fall back consistently across layer + shader.
-        (None, Some(4), 2160, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
+        // BT.2020 matrix tags (4 = 10-bit, 5 = 12-bit) map to Matrix::Bt2020.
+        (None, Some(4), 2160, Format::Nv12Video, Matrix::Bt2020, LayerColorSpace::StudioG22Bt709),
+        (None, Some(5), 2160, Format::Nv12Video, Matrix::Bt2020, LayerColorSpace::StudioG22Bt709),
+        // Unknown matrix tags still fall back by height.
+        (None, Some(99), 2160, Format::Nv12Video, Matrix::Bt709, LayerColorSpace::StudioG22Bt709),
     ];
 
     for (range, matrix_attr, height, want_fmt, want_matrix, want_space) in cases {
@@ -96,6 +103,143 @@ fn mf_picture_color_maps_range_matrix_and_display_referred_transfer() {
         );
         assert_eq!(layer_input_space(color.matrix, fmt), want_space);
     }
+}
+
+#[test]
+fn mf_p010_hdr10_color_metadata_and_layer_eligibility() {
+    // HDR10: limited-range P010, BT.2020 matrix + primaries, PQ (15), MaxCLL beats mastering peak.
+    let hdr10 = MfColorAttrs {
+        nominal_range: Some(2),
+        yuv_matrix: Some(4),
+        transfer: Some(15),
+        primaries: Some(9),
+        max_cll_nits: Some(1200),
+        max_mastering_nits: Some(4000),
+    };
+    assert!(mf_wants_p010(hdr10, false));
+    let (fmt, color, peak) = mf_picture_color_attrs(hdr10, true, 2160);
+    assert_eq!(fmt, Format::P010Video);
+    assert_eq!(
+        color,
+        ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 }
+    );
+    assert_eq!(peak, Some(1200.0));
+    assert!(!layer_supports_picture(fmt, color));
+
+    // Zero/absent MaxCLL falls back to mastering display max luminance, clamped to 10,000 nits.
+    let mastering_only = MfColorAttrs {
+        nominal_range: Some(1),
+        transfer: Some(15),
+        max_cll_nits: Some(0),
+        max_mastering_nits: Some(20_000),
+        ..MfColorAttrs::default()
+    };
+    let (fmt, color, peak) = mf_picture_color_attrs(mastering_only, true, 1080);
+    assert_eq!(fmt, Format::P010Full);
+    assert_eq!(color.transfer, Transfer::Pq);
+    assert_eq!(color.gamut, ColorGamut::Bt2020);
+    assert_eq!(color.matrix, Matrix::Bt2020);
+    assert_eq!(peak, Some(10_000.0));
+
+    // HLG (16) and Display P3 (13) / DCI-P3 (11) map cleanly; SDR ignores luminance tags.
+    let hlg = MfColorAttrs { transfer: Some(16), primaries: Some(9), ..MfColorAttrs::default() };
+    assert!(mf_wants_p010(hlg, false));
+    let (fmt, color, peak) = mf_picture_color_attrs(hlg, false, 1080);
+    assert_eq!(fmt, Format::Nv12Video);
+    assert_eq!(color.transfer, Transfer::Hlg);
+    assert_eq!(color.gamut, ColorGamut::Bt2020);
+    assert_eq!(peak, None);
+    assert!(!layer_supports_picture(fmt, color));
+
+    for p3 in [11, 13] {
+        let attrs = MfColorAttrs {
+            primaries: Some(p3),
+            max_cll_nits: Some(1000),
+            ..MfColorAttrs::default()
+        };
+        assert!(!mf_wants_p010(attrs, false));
+        let (fmt, color, peak) = mf_picture_color_attrs(attrs, false, 1080);
+        assert_eq!(color.gamut, ColorGamut::DisplayP3);
+        assert_eq!(color.transfer, Transfer::Srgb);
+        assert_eq!(peak, None);
+        assert!(!layer_supports_picture(fmt, color));
+    }
+
+    // 8-bit SDR BT.709 stays on NV12 and remains eligible for the DComp overlay layer.
+    let sdr = MfColorAttrs {
+        nominal_range: Some(2),
+        yuv_matrix: Some(1),
+        transfer: Some(5),
+        primaries: Some(2),
+        ..MfColorAttrs::default()
+    };
+    assert!(!mf_wants_p010(sdr, false));
+    assert!(mf_wants_p010(sdr, true));
+    let (fmt, color, peak) = mf_picture_color_attrs(sdr, false, 1080);
+    assert_eq!(fmt, Format::Nv12Video);
+    assert_eq!(color, ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb });
+    assert_eq!(peak, None);
+    assert!(layer_supports_picture(fmt, color));
+    assert!(!layer_supports_picture(Format::P010Video, color));
+    assert!(!layer_supports_picture(
+        Format::Nv12Video,
+        ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb }
+    ));
+
+    // P010 10-bit left-aligned (high-bit) normalization and CPU thumbnail conversion parity.
+    let y10 = 512u16 << 6;
+    let c10 = 512u16 << 6;
+    for (p010_fmt, range) in [(Format::P010Video, Some(2)), (Format::P010Full, Some(1))] {
+        let (fmt, color, _) = mf_picture_color_attrs(
+            MfColorAttrs { nominal_range: range, yuv_matrix: Some(4), transfer: Some(15), primaries: Some(9), ..MfColorAttrs::default() },
+            true,
+            2160,
+        );
+        assert_eq!(fmt, p010_fmt);
+        let lin = p010_reference(y10, c10, c10, fmt, color);
+        assert!(lin[0] > 0.0 && lin[0].is_finite());
+        let luma: Vec<u8> = [y10; 4].into_iter().flat_map(u16::to_le_bytes).collect();
+        let chroma: Vec<u8> = [c10; 2].into_iter().flat_map(u16::to_le_bytes).collect();
+        let frame = ByteFrame { width: 2, height: 2, format: fmt, color, planes: [luma, chroma] };
+        let (w, h, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+        assert_eq!((w, h, rgba.len()), (2, 2, 16));
+        assert_eq!(rgba[3], 255);
+    }
+}
+
+#[test]
+fn mf_biplanar_luma_rows_validates_p010_two_byte_samples() {
+    // 1920x1080 P010 needs pitch >= 3840 bytes and 3840 * 1080 * 3 / 2 bytes total.
+    assert_eq!(
+        biplanar_luma_rows(3840, 3840 * 1080 * 3 / 2, 1088, (0, 0, 1920, 1080), 2),
+        Some(1080)
+    );
+    // Pitch sized for 8-bit NV12 (1920) is rejected for P010 (bpc = 2).
+    assert_eq!(
+        biplanar_luma_rows(1920, 3840 * 1080 * 3 / 2, 1080, (0, 0, 1920, 1080), 2),
+        None
+    );
+    // Invalid bpc is rejected.
+    assert_eq!(biplanar_luma_rows(3840, 3840 * 1080 * 3 / 2, 1080, (0, 0, 1920, 1080), 4), None);
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+#[test]
+fn mf_ten_bit_native_profiles_detect_hevc_vp9_av1_and_p010() {
+    use crate::video::windows::mf::is_ten_bit_native_profile;
+    use crate::win_com::mf::{
+        MFVideoFormat_AV1, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_NV12,
+        MFVideoFormat_P010, MFVideoFormat_VP90,
+    };
+    assert!(is_ten_bit_native_profile(MFVideoFormat_P010, None));
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_NV12, Some(2)));
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_HEVC, Some(1))); // Main 8-bit
+    assert!(is_ten_bit_native_profile(MFVideoFormat_HEVC, Some(2))); // Main10
+    assert!(is_ten_bit_native_profile(MFVideoFormat_HEVC_ES, Some(2)));
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_VP90, Some(1))); // 420_8
+    assert!(is_ten_bit_native_profile(MFVideoFormat_VP90, Some(2))); // 420_10
+    assert!(!is_ten_bit_native_profile(MFVideoFormat_AV1, Some(1))); // Main_420_8
+    assert!(is_ten_bit_native_profile(MFVideoFormat_AV1, Some(2))); // Main_420_10
 }
 
 #[test]

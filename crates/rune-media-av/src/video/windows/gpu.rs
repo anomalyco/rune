@@ -8,14 +8,16 @@
 
 use super::mf::{self, Picture};
 use crate::lock::lock;
+use crate::native_surface::Format;
 use crate::native_surface::windows::{DecodedPlanes, VideoFences, device_generation, presenting_device};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use rune_gpu::win_com::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_SHARED,
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D12_FENCE_FLAG_NONE, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC, DxWrapper, HResult, ID3D11Device,
-    ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D, ID3D12Device, ID3D12Fence,
-    ID3D12Resource, IDXGIResource1, SendCom, hr_message,
+    D3D12_FENCE_FLAG_NONE, DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    DxWrapper, HResult, ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
+    ID3D11Texture2D, ID3D12Device, ID3D12Fence, ID3D12Resource, IDXGIResource1, SendCom,
+    hr_message,
 };
 use crate::win_com::mf::IMFDXGIDeviceManager;
 use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
@@ -35,6 +37,8 @@ pub(super) struct Device {
     /// `device_generation` when `d3d12` was Rune's device: a ring made on an older one is
     /// checked against the current device (`Ring::stale`).
     generation: u64,
+    /// Cached probe of whether shared NT-handle `DXGI_FORMAT_P010` textures open on `d3d12`.
+    p010: OnceLock<bool>,
 }
 
 static DEVICE: Mutex<Option<Arc<Device>>> = Mutex::new(None);
@@ -55,7 +59,7 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
         }
         if device.d3d12.as_raw() == d3d12.as_raw() {
             // Only the count moved (another window noted the same device).
-            let current = Arc::new(Device { device: device.device.clone(), context: device.context.clone(), device5: device.device5.clone(), d3d12, luid, generation });
+            let current = Arc::new(Device { device: device.device.clone(), context: device.context.clone(), device5: device.device5.clone(), d3d12, luid, generation, p010: device.p010.clone() });
             let prev = slot.replace(current.clone());
             drop(slot);
             drop(prev);
@@ -97,7 +101,7 @@ fn make(d3d12: ID3D12Device, luid: LUID, generation: u64) -> Result<Device, Stri
     // SAFETY: `d3d11.context` is created with `multithread = true` and every direct access is
     // serialized through the surrounding `Mutex` shared via `Arc`.
     let context = Arc::new(Mutex::new(unsafe { SendCom::from_wrapper(d3d11.context) }));
-    Ok(Device { device: d3d11.device, context, device5: d3d11.device5, d3d12, luid, generation })
+    Ok(Device { device: d3d11.device, context, device5: d3d11.device5, d3d12, luid, generation, p010: OnceLock::new() })
 }
 
 impl Device {
@@ -107,6 +111,20 @@ impl Device {
         // SAFETY: hands the manager a reference to the live device.
         unsafe { manager.ResetDevice(&self.device, token) }.map_err(hr_message)?;
         Ok(manager)
+    }
+
+    /// Whether this adapter can create a shared NT-handle `DXGI_FORMAT_P010` shader-resource
+    /// texture on D3D11 and open it on Rune's D3D12 device. Probed lazily and cached per device.
+    pub(super) fn supports_p010(&self) -> bool {
+        *self.p010.get_or_init(|| create_shared_texture(self, 16, 16, DXGI_FORMAT_P010).is_ok())
+    }
+}
+
+/// Maps a decoded biplanar [`Format`] to its D3D11/D3D12 `DXGI_FORMAT`.
+pub(super) const fn dxgi_format_for(format: Format) -> DXGI_FORMAT {
+    match format {
+        Format::P010Video | Format::P010Full => DXGI_FORMAT_P010,
+        _ => DXGI_FORMAT_NV12,
     }
 }
 
@@ -168,7 +186,7 @@ fn pack_nv12_into(scratch: &mut Vec<u8>, y: &[u8], uv: &[u8]) {
     scratch.extend_from_slice(uv);
 }
 
-/// A player's shared NV12 textures, the size of its pictures.
+/// A player's shared NV12 or P010 textures, the size of its pictures.
 pub(super) struct Ring {
     device: Arc<Device>,
     slots: Vec<Slot>,
@@ -176,6 +194,8 @@ pub(super) struct Ring {
     ready: ID3D11Fence,
     value: u64,
     crop: (u32, u32, u32, u32),
+    format: Format,
+    dxgi_format: DXGI_FORMAT,
     /// Reusable `[Y | UV]` staging buffer for synchronous software-decoded `UpdateSubresource` uploads.
     upload_scratch: Vec<u8>,
 }
@@ -207,6 +227,7 @@ impl Ring {
         let release: ID3D12Fence = unsafe { device.d3d12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|e| hr_err_cold("fence", &e))?;
         let fences = Arc::new(VideoFences { ready: shared.d3d12, release });
+        let format = picture.format;
         Ok(Self {
             device,
             slots: Vec::with_capacity(RING),
@@ -214,6 +235,8 @@ impl Ring {
             ready: shared.d3d11,
             value: 0,
             crop: picture.crop,
+            format,
+            dxgi_format: dxgi_format_for(format),
             upload_scratch: Vec::new(),
         })
     }
@@ -240,7 +263,7 @@ impl Ring {
             return Ok(None);
         }
         let (_, _, w, h) = self.crop;
-        self.slots.push(slot(&self.device, &self.fences, w, h)?);
+        self.slots.push(slot(&self.device, &self.fences, w, h, self.format, self.dxgi_format)?);
         Ok(Some(self.slots.len() - 1))
     }
 
@@ -255,12 +278,21 @@ impl Ring {
 
     /// Copies a decoder texture (array slice `index`) into slot `i` on the GPU.
     pub(super) fn copy(&mut self, i: usize, source: &ID3D11Texture2D, index: u32) -> Result<(Arc<DecodedPlanes>, u64), String> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a plain descriptor query on a live texture.
+        unsafe { source.GetDesc(&mut src_desc) };
+        if src_desc.Format != self.dxgi_format {
+            return Err(format!(
+                "decoder texture format {} does not match ring format {}",
+                src_desc.Format.0, self.dxgi_format.0
+            ));
+        }
         let (x, y, w, h) = self.crop;
         let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
         let next = self.value + 1;
         let slot = &mut self.slots[i];
         let ctx = lock(&self.device.context);
-        // SAFETY: both textures are NV12 on this device; the box lies inside the source.
+        // SAFETY: both textures share `self.dxgi_format` on this device; the box lies inside `source`.
         unsafe { ctx.CopySubresourceRegion(&slot.texture, 0, 0, 0, 0, source, index, Some(&area)) };
         // SAFETY: a signal after the copy on the immediate context; only advance and flush once
         // queued so D3D12 never waits on an unsignaled fence value.
@@ -271,17 +303,31 @@ impl Ring {
         Ok((slot.planes.clone(), value))
     }
 
-    /// Uploads packed NV12 planes (a software decoder's picture) into slot `i`.
+    /// Uploads packed NV12 or P010 planes (a software decoder's picture) into slot `i`.
     pub(super) fn upload(&mut self, i: usize, frame: &crate::native_surface::ByteFrame) -> Result<(Arc<DecodedPlanes>, u64), String> {
-        let w = frame.width as usize;
-        // D3D11 takes an NV12 subresource as one block: the chroma rows follow the luma rows.
+        let bpc = mf::sample_bytes(frame.format).ok_or("unsupported video upload format")?;
+        if dxgi_format_for(frame.format) != self.dxgi_format {
+            return Err("decoded frame format does not match video ring".into());
+        }
+        if frame.width != self.crop.2 || frame.height != self.crop.3 {
+            return Err("decoded frame dimensions do not match video ring".into());
+        }
+        let row_pitch = (frame.width as usize).checked_mul(bpc).ok_or("video row pitch overflow")?;
+        let h = frame.height as usize;
+        let want_y = row_pitch.checked_mul(h).ok_or("video plane size overflow")?;
+        let want_uv = row_pitch.checked_mul(h / 2).ok_or("video plane size overflow")?;
+        if frame.planes[0].len() != want_y || frame.planes[1].len() != want_uv {
+            return Err("decoded frame plane size does not match video ring".into());
+        }
+        let row_pitch_u32 = u32::try_from(row_pitch).map_err(|_| "video row pitch overflow")?;
+        // D3D11 takes an NV12/P010 subresource as one block: the chroma rows follow the luma rows.
         pack_nv12_into(&mut self.upload_scratch, &frame.planes[0], &frame.planes[1]);
         let next = self.value + 1;
         let slot = &mut self.slots[i];
         let ctx = lock(&self.device.context);
-        // SAFETY: `self.upload_scratch` holds `height * 1.5` rows of `w` bytes (the texture's
-        // layout), and `UpdateSubresource` consumes it synchronously before returning.
-        unsafe { ctx.UpdateSubresource(&slot.texture, 0, None, self.upload_scratch.as_ptr().cast(), w as u32, 0) };
+        // SAFETY: `self.upload_scratch` holds `height * 1.5` rows of `row_pitch` bytes (verified
+        // above to match the texture's layout), and `UpdateSubresource` reads it synchronously.
+        unsafe { ctx.UpdateSubresource(&slot.texture, 0, None, self.upload_scratch.as_ptr().cast(), row_pitch_u32, 0) };
         // SAFETY: a signal after the upload on the immediate context; only advance and flush once
         // queued so D3D12 never waits on an unsignaled fence value.
         let signaled = unsafe { ctx.Signal(&self.ready, next) };
@@ -292,14 +338,19 @@ impl Ring {
     }
 }
 
-/// A shared NV12 texture made on D3D11 and opened on Rune's D3D12 device.
-fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Slot, String> {
+/// Creates a shared NT-handle D3D11 texture of `dxgi_format` and opens it on Rune's D3D12 device.
+fn create_shared_texture(
+    device: &Device,
+    w: u32,
+    h: u32,
+    dxgi_format: DXGI_FORMAT,
+) -> Result<(ID3D11Texture2D, ID3D12Resource), String> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: dxgi_format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -316,14 +367,28 @@ fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Sl
         let opened = device.d3d12.OpenSharedHandle(handle, &mut resource);
         CloseHandle(handle);
         opened.map_err(|e| hr_err_cold("open video texture", &e))?;
-        let planes = Arc::new(DecodedPlanes {
-            resource: resource.ok_or("open video texture")?,
-            size: [w, h],
-            fences: fences.clone(),
-            device: device.d3d12.as_raw() as usize,
-        });
-        Ok(Slot { texture, planes, value: UNREAD })
+        Ok((texture, resource.ok_or("open video texture")?))
     }
+}
+
+/// A shared NV12 or P010 texture made on D3D11 and opened on Rune's D3D12 device.
+fn slot(
+    device: &Device,
+    fences: &Arc<VideoFences>,
+    w: u32,
+    h: u32,
+    format: Format,
+    dxgi_format: DXGI_FORMAT,
+) -> Result<Slot, String> {
+    let (texture, resource) = create_shared_texture(device, w, h, dxgi_format)?;
+    let planes = Arc::new(DecodedPlanes {
+        resource,
+        size: [w, h],
+        format,
+        fences: fences.clone(),
+        device: device.d3d12.as_raw() as usize,
+    });
+    Ok(Slot { texture, planes, value: UNREAD })
 }
 
 #[cfg(test)]

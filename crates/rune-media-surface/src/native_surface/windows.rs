@@ -173,11 +173,12 @@ impl Importer {
         })
     }
 
-    /// The two planes of a decoded picture as R8 and RG8 textures over its own resource, once the
-    /// decoder's write of `value` is done on the GPU. The wrappers start and stay in the combined
-    /// shader resource state (`NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`, matching DX12
-    /// bind-group tracking): a shared resource leaves every submission in COMMON and is promoted to
-    /// a read state implicitly, so Rune never emits an explicit transition barrier on it.
+    /// The two planes of a decoded NV12 (`R8Unorm`/`Rg8Unorm`) or P010 (`R16Unorm`/`Rg16Unorm`)
+    /// picture over its own resource, once the decoder's write of `value` is done on the GPU. The
+    /// wrappers start and stay in the combined shader resource state
+    /// (`NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`, matching DX12 bind-group tracking): a
+    /// shared resource leaves every submission in COMMON and is promoted to a read state
+    /// implicitly, so Rune never emits an explicit transition barrier on it.
     pub fn import_decoded(
         &mut self,
         queue: &rune_gpu::Queue,
@@ -190,6 +191,17 @@ impl Importer {
             .ok_or("decoded video needs Rune's D3D12 backend")?;
         if raw_dev.as_raw() as usize != planes.device {
             return Err("the video was decoded for another GPU device".into());
+        }
+        let (plane_formats, is_biplanar) = format::copy_plane_formats(planes.format);
+        if !is_biplanar {
+            return Err(format!("decoded video format {:?} is not biplanar", planes.format));
+        }
+        if matches!(planes.format, Format::P010Video | Format::P010Full)
+            && !pipeline::supports_16bit_unorm(&self.device)
+        {
+            return Err(
+                "10-bit P010 import requires rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM".into(),
+            );
         }
         let key = planes.resource.as_raw() as usize;
         let textures = match self
@@ -213,8 +225,8 @@ impl Importer {
                     )
                 };
                 let textures = [
-                    wrap(rune_gpu::TextureFormat::R8Unorm, w, h, 0),
-                    wrap(rune_gpu::TextureFormat::Rg8Unorm, w / 2, h / 2, 1),
+                    wrap(plane_formats[0], w, h, 0),
+                    wrap(plane_formats[1], w / 2, h / 2, 1),
                 ];
                 self.forget_gone_planes();
                 self.planes
