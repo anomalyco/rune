@@ -8780,6 +8780,15 @@ export function cssEscape(value) {
     return out;
 }
 
+function isPinnedInExport(el, exported) {
+    for (let cur = el; cur; cur = cur.parentElement) {
+        const pos = computedStyleOf(cur)?.position;
+        if (pos === 'sticky' || pos === 'fixed') return true;
+        if (cur === exported) break;
+    }
+    return false;
+}
+
 function dropStatic(h) {
     const document = handleDoc(h);
     const window = handleWin(h);
@@ -8815,7 +8824,7 @@ function dropStatic(h) {
     if (h.page && window.scrollY > 0) {
         for (const el of exported.querySelectorAll('[id]')) {
             const r = el.getBoundingClientRect();
-            if (r.bottom > 0) { anchor = el.id; offset = r.top; break; }
+            if (r.bottom > 0 && !isPinnedInExport(el, exported)) { anchor = el.id; offset = r.top; break; }
         }
     }
     let focusedId = null;
