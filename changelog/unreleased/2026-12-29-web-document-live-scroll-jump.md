@@ -1,0 +1,1 @@
+- Web: kept live `App::web_document` pages from staying blank after a same-frame scroll jump moves the viewport past the canvas band (such as `history.back()` followed by `window.scrollTo`), deferring stale-band `IntersectionObserver` occlusion to a catch-up redraw and repositioning the band when scrolled while occluded (#13492).

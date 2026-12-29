@@ -547,6 +547,15 @@ impl ApplicationHandler<Wake> for Browser {
         let Some(event) = self.islands.filter_primary_window_event(event_loop, primary_id, window_id, event, &self.proxy, &mut self.shared_webgpu) else { return };
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if let WindowEvent::Occluded(occluded) = event {
+            if occluded && self.document {
+                let deferred = self.window.as_ref().is_some_and(|window| {
+                    self.running.borrow_mut().as_mut().is_some_and(|r| r.defer_document_band_occlusion(window))
+                });
+                if deferred {
+                    self.request_primary_redraw();
+                    return;
+                }
+            }
             self.occluded = occluded;
             let (needs_redraw, should_end) = if let Some(window) = self.window.as_ref()
                 && let Some(r) = &mut *self.running.borrow_mut()

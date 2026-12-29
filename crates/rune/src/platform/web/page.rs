@@ -455,3 +455,94 @@ impl Borrowed {
         }
     }
 }
+
+impl super::Running {
+    /// Checks whether an incoming `WindowEvent::Occluded(true)` on a live `App::web_document`
+    /// canvas only reflects a stale `translate3d` band after a same-frame scroll jump (for example
+    /// `history.back()` followed by `window.scrollTo` before the queued `scroll` event runs).
+    ///
+    /// When the document is still visible and the canvas sits wholly outside its own window's
+    /// viewport, applies the live `window.scrollY`. Returns `true` when the band now needs to move
+    /// so the caller keeps the surface and caches live and requests a catch-up redraw instead of
+    /// entering `Occluded(true)`.
+    pub(super) fn defer_document_band_occlusion(&mut self, window: &rune_window::window::Window) -> bool {
+        use rune_window::platform::web::WindowExtWebSys as _;
+        use super::web_math::document_band::{
+            DocumentOcclusionInput, should_defer_document_occlusion, should_probe_document_scroll,
+        };
+        if !self.document
+            || !self.presented
+            || self.suspended
+            || self.raf_wake.is_occluded()
+            || matches!(self.draw, super::gpu::Draw::TerminalFailed)
+        {
+            return false;
+        }
+        // `rune-window` installs its `visibilitychange` listener before `platform.js`, so consult
+        // the live `Document::hidden` flag alongside the cached visibility bit.
+        let doc_hidden = self.is_doc_hidden() || self.owner_document().is_some_and(|d| d.hidden());
+        let Some(canvas) = window.html_canvas() else { return false };
+        let Some(win) = self.owner_window() else { return false };
+        let Some(view_h) = win.inner_height().ok().and_then(|v| v.as_f64()) else { return false };
+        let rect = canvas.get_bounding_client_rect();
+        let rect_top = rect.y();
+        let rect_bottom = rect_top + rect.height();
+        if !should_probe_document_scroll(DocumentOcclusionInput {
+            document: self.document,
+            presented: self.presented,
+            doc_hidden,
+            suspended: self.suspended,
+            already_occluded: self.raf_wake.is_occluded(),
+            rect_top,
+            rect_bottom,
+            view_h,
+        }) {
+            return false;
+        }
+        let scroll_moved = win
+            .scroll_y()
+            .ok()
+            .filter(|y| y.is_finite())
+            .is_some_and(|y| self.apply_scroll(y as f32, window));
+        let target_band = self.app.rt().page_offset();
+        if !should_defer_document_occlusion(scroll_moved, self.band, target_band) {
+            return false;
+        }
+        self.frame_touch.mark_full();
+        true
+    }
+
+    /// Moves an already-occluded live `App::web_document` canvas to its current `page_offset()`
+    /// without waiting for a frame, so `IntersectionObserver` can report it back in view once
+    /// visible. Returns `true` if the DOM band moved and the reveal redraw was marked dirty.
+    pub(super) fn sync_occluded_document_band(&mut self, window: &rune_window::window::Window) -> bool {
+        let target_band = self.app.rt().page_offset();
+        if !super::web_math::document_band::should_sync_occluded_band(
+            self.document,
+            self.presented,
+            self.raf_wake.is_occluded(),
+            self.band,
+            target_band,
+        ) {
+            return false;
+        }
+        self.sync_band(window);
+        self.frame_touch.mark_full();
+        self.last_presented = None;
+        self.note_covered_dirty();
+        true
+    }
+
+    /// Samples live `window.scrollY` when a hidden `App::web_document` tab becomes visible while
+    /// still marked occluded, repositioning the canvas if a scroll jump happened before its
+    /// `scroll` event was delivered.
+    pub(super) fn sync_occluded_document_scroll(&mut self, window: &rune_window::window::Window) {
+        if !self.document || !self.presented || !self.raf_wake.is_occluded() {
+            return;
+        }
+        if let Some(y) = self.owner_window().and_then(|w| w.scroll_y().ok()).filter(|y| y.is_finite()) {
+            let _ = self.apply_scroll(y as f32, window);
+        }
+        let _ = self.sync_occluded_document_band(window);
+    }
+}

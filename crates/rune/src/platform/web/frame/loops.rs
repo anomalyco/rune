@@ -285,6 +285,7 @@ impl Running {
             if self.unconfigure_webgpu_surface() {
                 dirty_from_rest = true;
             }
+            dirty_from_rest |= self.sync_occluded_document_band(window);
             let mut should_end = self.flush_pending_unseen_rest(window);
             if self.in_canvas.step_rest_unseen() {
                 self.last_presented = None;
