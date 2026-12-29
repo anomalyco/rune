@@ -28,6 +28,8 @@ use super::{Obj, Shared};
 #[cfg(test)]
 pub(super) use self::encoders::MAX_IN_FLIGHT_CHUNK_CBS;
 pub(super) use self::encoders::blit_encoders_created;
+#[cfg(target_os = "macos")]
+pub(super) use self::pace::ArmedPaceWake;
 pub(super) use self::pace::{DrainOutcome, FrameEntry, IN_FLIGHT, PaceWake};
 pub(super) use self::retire::shared_texture_waits;
 

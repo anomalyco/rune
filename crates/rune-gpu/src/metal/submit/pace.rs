@@ -130,7 +130,7 @@ impl PaceWake {
 }
 
 impl ArmedPaceWake {
-    fn run(&self) {
+    pub(in super::super) fn run(&self) {
         match self {
             Self::Plain(f) => f(),
             Self::Ticketed { ticket, wake } => wake(*ticket),

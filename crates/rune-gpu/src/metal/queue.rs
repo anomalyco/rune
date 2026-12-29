@@ -234,14 +234,17 @@ impl MetalQueue {
             };
             let (wait_cb, schedule_cb, queued) = if !output.transaction {
                 #[allow(unsafe_code)]
+                let present_async = || {
+                    output.post_evict.attach_before_present(mtl_drawable);
+                    // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
+                    unsafe { cb.present_drawable(mtl_drawable) };
+                };
                 let queued = match &output.present_gate {
-                    Some((gate, acquired)) => gate.run_if_current(*acquired, || {
-                        // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
-                        unsafe { cb.present_drawable(mtl_drawable) };
-                    }).is_some(),
+                    Some((gate, acquired)) => {
+                        gate.run_if_current(*acquired, present_async).is_some()
+                    }
                     None => {
-                        // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
-                        unsafe { cb.present_drawable(mtl_drawable) };
+                        present_async();
                         true
                     }
                 };
@@ -275,12 +278,14 @@ impl MetalQueue {
             }
             // Re-check under the gate lock after `wait_until_scheduled()` so a hide during the
             // wait or a full hide–restore cycle cannot present a stale drawable.
+            let present_sync = || {
+                output.post_evict.attach_before_present(mtl_drawable);
+                mtl_drawable.present();
+            };
             return match &output.present_gate {
-                Some((gate, acquired)) => {
-                    gate.run_if_current(*acquired, || mtl_drawable.present()).is_some()
-                }
+                Some((gate, acquired)) => gate.run_if_current(*acquired, present_sync).is_some(),
                 None => {
-                    mtl_drawable.present();
+                    present_sync();
                     true
                 }
             };
