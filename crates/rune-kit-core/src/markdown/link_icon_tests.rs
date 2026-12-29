@@ -650,3 +650,66 @@ fn link_mark_draws_for_touching_links() {
         );
     }
 }
+
+#[test]
+fn link_icon_table_column_accounts_for_pixel_rounding() {
+    // Tight auto-sized table columns containing a bare link icon (`link_mark` or `link_icons`)
+    // round `((size + gap) * scale).round()` during shaping, adding up to 0.5 device px (0.5 pt
+    // at 1x, or e.g. 0.33 pt at 1.5x for integer `14.0 + 3.0`). Without rounding headroom, the
+    // column comes up short and wraps onto 2 lines.
+    const TABLE_SRC: &str =
+        "| Link | Note |\n| --- | --- |\n| See [Heron](https://example.com/heron) | Ok |\n| Plain | Ok |";
+    let px = make_icon_px(60, 180, 220);
+
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        // Fractional `link_mark` (`10.5 + 4.0 = 14.5` -> `15.0` at 1x).
+        let mut rt = Runtime::new(
+            px.clone(),
+            |px: &Pixels, _: &mut Cx<Pixels>| {
+                let icon = px.clone();
+                col().w(480.0).child(
+                    Markdown::new(TABLE_SRC)
+                        .link_mark(move |_| Some(InlineIcon::image(icon.clone()).size(10.5).gap(4.0)))
+                        .render(&MarkdownStyle::neutral(true)),
+                )
+            },
+            (500.0, 200.0),
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+        let r0 = els.iter().find(|e| e.role == "row" && e.key.as_deref() == Some("r0")).expect("r0");
+        let r1 = els.iter().find(|e| e.role == "row" && e.key.as_deref() == Some("r1")).expect("r1");
+        assert!(
+            (r0.rect[3] - r1.rect[3]).abs() <= 1.0,
+            "link_mark at scale={scale}: tight auto-sized icon row wrapped: r0={:?} r1={:?}",
+            r0.rect,
+            r1.rect,
+        );
+
+        // Integer `MarkdownStyle::link_icons(14.0, 3.0)` (`17.0 * 1.5 = 25.5` -> `26.0 / 1.5 = 17.333`).
+        let mut rt_icon = Runtime::new(
+            px.clone(),
+            |px: &Pixels, _: &mut Cx<Pixels>| {
+                let icon = px.clone();
+                col().w(480.0).child(
+                    Markdown::new(TABLE_SRC)
+                        .link_favicon(move |_| Some(icon.clone()))
+                        .render(&MarkdownStyle::neutral(true).link_icons(14.0, 3.0)),
+                )
+            },
+            (500.0, 200.0),
+            Env::new(true, scale),
+        );
+        rt_icon.frame(0.0);
+        let els = rt_icon.elements();
+        let r0 = els.iter().find(|e| e.role == "row" && e.key.as_deref() == Some("r0")).expect("r0");
+        let r1 = els.iter().find(|e| e.role == "row" && e.key.as_deref() == Some("r1")).expect("r1");
+        assert!(
+            (r0.rect[3] - r1.rect[3]).abs() <= 1.0,
+            "link_icons at scale={scale}: tight auto-sized icon row wrapped: r0={:?} r1={:?}",
+            r0.rect,
+            r1.rect,
+        );
+    }
+}

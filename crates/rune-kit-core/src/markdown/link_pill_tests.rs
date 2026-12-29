@@ -537,3 +537,86 @@ fn link_pill_key_keeps_streaming_chunks_memoised_and_invalidates_only_link_chunk
     rt.frame(4.0 / 60.0);
     assert!(block_builds() >= 1, "unkeyed link_pill rebuilds settled block when output changes");
 }
+
+#[test]
+fn link_pill_table_column_accounts_for_per_side_pixel_rounding() {
+    const CHIP: Color = Color { r: 0.2, g: 0.5, b: 0.9, a: 0.22 };
+    const BORDER: Color = Color { r: 0.3, g: 0.6, b: 1.0, a: 0.85 };
+
+    // A tight auto-sized table column whose pill padding/margin rounds up independently on each
+    // side during shaping (`(lead * scale).round()` and `(trail * scale).round()`). Without
+    // per-side rounding headroom, the cell comes up short by up to 1.0 pt and wraps onto 2 lines.
+    const TABLE_SRC: &str =
+        "| App | Action |\n| --- | --- |\n| Go [Gmail](plugin:gmail) | Inbox |\n| Plain | Ok |";
+    let logo = make_pill_logo(220, 60, 50);
+    let cases = [
+        ("default", PillStyle::new().bg(CHIP).ring(BORDER, 1.0).radius(999.0), false),
+        ("default+image", PillStyle::new().bg(CHIP).ring(BORDER, 1.0).radius(999.0), true),
+        ("half-pt", PillStyle::new().bg(CHIP).ring(BORDER, 1.0).margin_x(0.0).pad_x(4.5), false),
+    ];
+    for (name, pill_style, with_image) in cases {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let mut rt = Runtime::new(
+                (pill_style, with_image.then(|| logo.clone())),
+                |(ps, img): &(PillStyle, Option<Pixels>), _: &mut Cx<(PillStyle, Option<Pixels>)>| {
+                    let ps = *ps;
+                    let img = img.clone();
+                    col().w(480.0).child(
+                        Markdown::new(TABLE_SRC)
+                            .link_pill(move |url| (url == "plugin:gmail").then(|| (ps, img.clone())))
+                            .render(&MarkdownStyle::neutral(true)),
+                    )
+                },
+                (500.0, 200.0),
+                Env::new(true, scale),
+            );
+            rt.frame(0.0);
+            let els = rt.elements();
+            let pill_row = els
+                .iter()
+                .find(|e| e.role == "row" && e.key.as_deref() == Some("r0"))
+                .expect("pill body row");
+            let plain_row = els
+                .iter()
+                .find(|e| e.role == "row" && e.key.as_deref() == Some("r1"))
+                .expect("plain body row");
+            assert!(
+                (pill_row.rect[3] - plain_row.rect[3]).abs() <= 1.0,
+                "{name} at scale={scale}: tight auto-sized pill row wrapped onto multiple lines: r0={:?} r1={:?}",
+                pill_row.rect,
+                plain_row.rect,
+            );
+        }
+    }
+
+    // Both `min` (`widest`) and `max` include the +1.0 pt rounding headroom when extra > 0, while
+    // a zero-extra pill (`margin_x(0.0)`, `pad_x(0.0)`, no image/icon) adds no spurious slack.
+    let style = MarkdownStyle::neutral(true);
+    let blocks = parse("Go [Gmail](plugin:gmail)");
+    let Block::Para(inl) = &blocks[0] else { panic!() };
+    let md = Markdown::new("");
+    let r = test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+    let spans = r.spans(inl, style.body);
+    let base = rune::text::content_widths(&inl.text, &spans, style.body);
+    let zero_pills = vec![(3, 8, PillStyle::new().margin_x(0.0).pad_x(0.0), None)];
+    let zero_adjusted = r.link_pill_content_widths(inl, &spans, &zero_pills, style.body, base);
+    assert_eq!(zero_adjusted.1, base.1, "zero-extra pill must not inflate max width");
+
+    let half_pt = PillStyle::new().margin_x(0.0).pad_x(4.5);
+    let half_pills = vec![(3, 8, half_pt, None)];
+    let half_adjusted = r.link_pill_content_widths(inl, &spans, &half_pills, style.body, base);
+    let want_extra = half_pt.extra_width(style.body.size, false) + 1.0;
+    assert!(
+        (half_adjusted.1 - (base.1 + want_extra)).abs() < 1e-3,
+        "max width should include +1.0 pt rounding headroom: got {}, base {}, extra {want_extra}",
+        half_adjusted.1,
+        base.1,
+    );
+    let label_w = rune::text::measure("Gmail", &[], style.body, None).0;
+    assert!(
+        half_adjusted.0 >= label_w + want_extra - 1e-3,
+        "min width should include +1.0 pt rounding headroom: got {}, want >= {}",
+        half_adjusted.0,
+        label_w + want_extra,
+    );
+}

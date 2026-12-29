@@ -543,8 +543,12 @@ impl Renderer<'_> {
         let mut max = max;
         let mut widest = 0.0f32;
         for (a, b, style, image) in pills {
-            let extra = style.extra_width(font.size, image.is_some());
-            if extra > 0.0 && extra.is_finite() {
+            // Text shaping rounds `lead * scale` and `trail * scale` independently
+            // (`rune-text::layout::shape_styles`), adding up to 0.5 device px per side
+            // (1.0 pt total at 1x) when non-zero.
+            let raw_extra = style.extra_width(font.size, image.is_some());
+            let extra = if raw_extra > 0.0 && raw_extra.is_finite() { raw_extra + 1.0 } else { 0.0 };
+            if extra > 0.0 {
                 max += extra;
             }
             let label_w = resolved.text.get(*a..*b).map_or(0.0, |t| {
@@ -561,7 +565,7 @@ impl Renderer<'_> {
                 let w = rune::text::measure(t, &sub, font, None).0;
                 if w.is_finite() { w.max(0.0) } else { 0.0 }
             });
-            widest = widest.max(label_w + if extra.is_finite() { extra.max(0.0) } else { 0.0 });
+            widest = widest.max(label_w + extra);
         }
         let max = max.max(widest);
         (min.min(max).max(widest), max)

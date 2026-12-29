@@ -1,0 +1,1 @@
+- `rune-kit-core` Markdown: add pixel-rounding headroom in table column width estimation for inline link pills (`+1.0` pt for independent lead/trail rounding) and bare link icons (`+0.5` pt for lead rounding), preventing tight auto-sized table columns from coming up short and wrapping or clipping at 1x and fractional scales (#13363).

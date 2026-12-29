@@ -219,6 +219,9 @@ impl Renderer<'_> {
             if !(extra > 0.0 && extra.is_finite()) {
                 continue;
             }
+            // Text shaping rounds `(size + gap) * scale` (`rune-text::layout::shape_styles`),
+            // adding up to 0.5 device px (0.5 pt at 1x) when non-zero.
+            let extra = extra + 0.5;
             max += extra;
             // The icon stays attached to the link's opening word so it is never orphaned alone;
             // widen `min` to fit the icon and gap alongside that first token's minimum width.
