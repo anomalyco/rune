@@ -473,3 +473,144 @@ fn scene_park_and_unpark_preserves_materialized_root_and_unmounts_on_eviction() 
     assert!(!rt_m.scene.contains(id_a), "evicted parked root must be unmounted from Scene");
     assert!(!rt_m.scene.has_parked());
 }
+
+#[test]
+fn exiting_child_under_parked_memo_unmounts_and_does_not_return_on_unpark() {
+    use crate::{Color, Spring, SpringPair, Transition};
+
+    struct State {
+        wrapped: bool,
+        moved: bool,
+        away: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let root = col().key("root").w_full().h_full();
+        if s.away {
+            return root.child(el().key("other").size(40.0, 40.0));
+        }
+        let moved = s.moved;
+        let body = memo("page.memo", moved, move || {
+            let tile = |key: &str| {
+                el().key(key.to_owned())
+                    .size(40.0, 40.0)
+                    .fill(Color::WHITE)
+                    .children((0..MIN_PARK_LEN).map(|i| el().key(format!("part.{i}")).size(1.0, 1.0)))
+            };
+            let host = el().w_full().h_full();
+            if moved {
+                host.child(tile("second")).child_exit(
+                    Transition::offset(-200.0, 0.0).fade_last(0.01).springs(SpringPair {
+                        enter: Spring::new(0.4, 0.0),
+                        exit: Spring::new(0.4, 0.0),
+                    }),
+                )
+            } else {
+                host.child(tile("first"))
+            }
+        });
+        if s.wrapped {
+            root.child(col().key("page").w_full().h_full().child(body))
+        } else {
+            root.child(body)
+        }
+    }
+
+    for (wrapped, instant) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut rt = Runtime::new(
+            State { wrapped, moved: false, away: false },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.core_mut().enable_motion_needs_cause();
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        rt.frame(1.0);
+        let first_slot = rt
+            .tree
+            .find_present_slot(|n| n.key.as_deref() == Some("first"))
+            .expect("first mounted");
+        let first_id = rt.tree.node(first_slot).id;
+
+        // Start `first` leaving while the memo stays mounted; confirm it actively moves.
+        rt.update_if(|s, tx| {
+            s.moved = true;
+            tx.animated();
+            true
+        });
+        rt.frame(0.0);
+        rt.frame(0.05);
+        let x1 = rt.presented("first").map(|(r, _)| r[0]).expect("first still exiting");
+        assert!(x1 < 0.0, "wrapped={wrapped}: expected first moving left, got {x1}");
+        rt.frame(0.05);
+        let x2 = rt.presented("first").map(|(r, _)| r[0]).expect("first keeps exiting");
+        assert!(x2 < x1, "wrapped={wrapped}: expected first to keep moving ({x2} < {x1})");
+        assert!(rt.tree.has_exiting());
+
+        // Unmount the memo at once (unprompted or explicit `tx.instant()`) while `first` is mid-exit.
+        rt.update_if(|s, tx| {
+            if instant {
+                tx.instant();
+            }
+            s.away = true;
+            true
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.commit.memo_reuse.parked.total_nodes() >= MIN_PARK_LEN,
+            "wrapped={wrapped}: memo should be parked for reuse",
+        );
+        assert!(rt.scene.has_parked(), "wrapped={wrapped}: memo scene subtree should be parked");
+        assert_eq!(rt.presented("first"), None, "wrapped={wrapped}: exiting child must unmount");
+        assert!(!rt.scene.contains(first_id), "wrapped={wrapped}: exiting child left in Scene");
+        assert!(!rt.tree.has_exiting(), "wrapped={wrapped}: no exiting slots should remain");
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.presented("first"), None);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "wrapped={wrapped}: PaintKeep mismatch on unmount");
+
+        // Warm-unpark the memo; `second` returns and `first` does not.
+        let splices_before = rt.commit.memo_reuse.parked.splice_count();
+        rt.update_if(|s, _| {
+            s.away = false;
+            true
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.commit.memo_reuse.parked.splice_count(),
+            splices_before + 1,
+            "wrapped={wrapped}: expected warm unpark",
+        );
+        assert!(rt.presented("second").is_some(), "wrapped={wrapped}: second should return");
+        assert_eq!(rt.presented("first"), None, "wrapped={wrapped}: first must not return");
+        assert!(!rt.scene.contains(first_id));
+        assert!(!rt.tree.has_exiting());
+        assert_eq!(rt.paint_keep_mismatches(), 0, "wrapped={wrapped}: PaintKeep mismatch on unpark");
+
+        // Remount `first` and leave again to confirm its clock was not left frozen at 0.
+        rt.update_if(|s, _| {
+            s.moved = false;
+            true
+        });
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(rt.presented("first").is_some());
+        rt.update_if(|s, tx| {
+            s.moved = true;
+            tx.animated();
+            true
+        });
+        rt.frame(0.0);
+        rt.frame(0.05);
+        assert!(
+            rt.presented("first").is_some_and(|(r, _)| r[0] < 0.0),
+            "wrapped={wrapped}: remounted first should exit normally",
+        );
+        for _ in 0..180 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.presented("first"), None, "wrapped={wrapped}: exit should settle while mounted");
+    }
+}
