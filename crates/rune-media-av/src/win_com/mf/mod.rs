@@ -26,6 +26,7 @@ media_interface!(pub(crate) struct IMFSample, vtbl = IMFSampleVtbl, iid = 0xc40a
 media_interface!(pub(crate) struct IMFMediaBuffer, vtbl = IMFMediaBufferVtbl, iid = 0x045fa593_8799_42b8_bc8d_8968c6453507);
 media_interface!(pub(crate) struct IMF2DBuffer2, vtbl = IMF2DBuffer2Vtbl, iid = 0x33ae5ea6_4316_436f_8ddd_d73d22f829ec);
 media_interface!(pub(crate) struct IMFDXGIBuffer, vtbl = IMFDXGIBufferVtbl, iid = 0xe7174cfa_1c9e_48b1_8866_626226bfc258);
+media_interface!(pub(crate) struct IMFD3D12SynchronizationObjectCommands, vtbl = IMFD3D12SynchronizationObjectCommandsVtbl, iid = 0x09d0f835_92ff_4e53_8efa_40faa551f233);
 media_interface!(pub(crate) struct IMFDXGIDeviceManager, vtbl = IMFDXGIDeviceManagerVtbl, iid = 0xeb533d5d_2db6_40f8_97a9_494692014f07);
 media_interface!(pub(crate) struct IMFByteStream, vtbl = IMFByteStreamVtbl, iid = 0xad4c1b00_4bf7_422f_9175_756693d9130d);
 media_interface!(pub(crate) struct IMFAsyncResult, vtbl = IMFAsyncResultVtbl, iid = 0xac6b7889_0740_4d51_8619_905994a55cc6);
@@ -224,6 +225,33 @@ impl IMFDXGIBuffer {
         unsafe { (self.vtbl().GetSubresourceIndex)(self.as_raw(), &mut out) }.ok()?;
         Ok(out)
     }
+
+    pub(crate) unsafe fn GetUnknown(
+        &self,
+        guid: &Guid,
+        riid: &Guid,
+        object: &mut *mut c_void,
+    ) -> ComResult<()> {
+        unsafe { (self.vtbl().GetUnknown)(self.as_raw(), guid, riid, object) }.ok()
+    }
+}
+
+impl IMFD3D12SynchronizationObjectCommands {
+    pub(crate) unsafe fn EnqueueResourceReadyWait(
+        &self,
+        consumer_queue: &impl DxWrapper,
+    ) -> ComResult<()> {
+        unsafe { (self.vtbl().EnqueueResourceReadyWait)(self.as_raw(), consumer_queue.as_raw()) }
+            .ok()
+    }
+
+    pub(crate) unsafe fn EnqueueResourceRelease(
+        &self,
+        consumer_queue: &impl DxWrapper,
+    ) -> ComResult<()> {
+        unsafe { (self.vtbl().EnqueueResourceRelease)(self.as_raw(), consumer_queue.as_raw()) }
+            .ok()
+    }
 }
 
 impl IMFDXGIDeviceManager {
@@ -251,6 +279,10 @@ impl IMFSourceReader {
         unsafe { (self.vtbl().GetStreamSelection)(self.as_raw(), stream_index, &mut selected) }
             .ok()?;
         Ok(selected != 0)
+    }
+
+    pub(crate) unsafe fn Flush(&self, stream_index: u32) -> ComResult<()> {
+        unsafe { (self.vtbl().Flush)(self.as_raw(), stream_index) }.ok()
     }
 
     pub(crate) unsafe fn SetStreamSelection(

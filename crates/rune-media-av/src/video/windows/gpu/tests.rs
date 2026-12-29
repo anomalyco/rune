@@ -159,3 +159,181 @@ fn pack_nv12_into_shrinks_only_above_hysteresis_and_floor() {
     assert_eq!(&floored[..12], &[7u8; 12]);
     assert_eq!(&floored[12..], &[9u8; 4]);
 }
+
+#[test]
+fn d3d12_sample_eligibility_fails_closed() {
+    use rune_gpu::win_com::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    let base = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 1920,
+        Height: 1088,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let crop = (0, 0, 1920, 1080);
+    assert!(direct::is_d3d12_sample_eligible(&base, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    let p010 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_P010, ..base };
+    assert!(direct::is_d3d12_sample_eligible(&p010, 0, Format::P010Video, DXGI_FORMAT_P010, crop));
+
+    // Format mismatch, multi-slice array, non-zero subresource, mips, MSAA, non-2D, flags, layout.
+    assert!(!direct::is_d3d12_sample_eligible(&p010, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { DepthOrArraySize: 4, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&base, 1, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { MipLevels: 2, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    // Odd coded size or crop exceeding coded resource size.
+    assert!(!direct::is_d3d12_sample_eligible(&D3D12_RESOURCE_DESC { Width: 1921, ..base }, 0, Format::Nv12Video, DXGI_FORMAT_NV12, crop));
+    assert!(!direct::is_d3d12_sample_eligible(&base, 0, Format::Nv12Video, DXGI_FORMAT_NV12, (0, 16, 1920, 1080)));
+}
+
+#[test]
+fn player_decode_path_starts_none_and_audio_stays_none() {
+    let video = crate::video::Player::file("missing.mp4");
+    assert_eq!(video.decode_path(), None);
+    let audio = crate::video::Player::audio("missing.mp3");
+    assert_eq!(audio.decode_path(), None);
+}
+
+#[cfg(feature = "dx12-backend")]
+#[test]
+fn live_mf_d3d12_open_and_fallback_on_h264_fixtures() {
+    use super::super::still::ComGuard;
+    use crate::video::{Kind, MediaSource};
+    use crate::win_com::mf::MF_SOURCE_READERF_ENDOFSTREAM;
+
+    let _com = ComGuard::enter();
+    let Ok(lib) = mf::library() else { return };
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = rune_gpu::Backends::DX12;
+    desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let instance = rune_gpu::Instance::new(desc);
+    let Ok(pick) = rune_gpu::pick::pick(&instance, None, false) else { return };
+    let Ok((gpu_dev, gpu_queue)) = rune_core::task::block_on(pick.adapter.request_device(
+        &rune_gpu::DeviceDescriptor {
+            label: Some("mf-d3d12-probe"),
+            required_features: pick.adapter.features() & rune_gpu::backend::free_features(&pick.adapter),
+            required_limits: rune_gpu::Limits::downlevel_defaults()
+                .using_resolution(pick.adapter.limits())
+                .using_alignment(pick.adapter.limits()),
+            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        },
+    )) else {
+        return;
+    };
+    let Some(raw_d3d12) = gpu_dev.try_raw_d3d12_device() else { return };
+    let Some(raw_queue) = gpu_queue.try_raw_d3d12_queue() else { return };
+    // SAFETY: plain query on a live D3D12 device.
+    let luid = unsafe { raw_d3d12.GetAdapterLuid() };
+    let Ok(dev) = make(raw_d3d12.clone(), luid, 0) else { return };
+    let dev = Arc::new(dev);
+    eprintln!(
+        "mf_d3d12_probe: adapter={:?} mf_supports_d3d12={} supports_p010={}",
+        pick.adapter.get_info().name,
+        mf_supports_d3d12(),
+        dev.supports_p010(),
+    );
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in ["../rune/tests/fixtures/rgbw.mp4", "../../demo/rune.mp4"] {
+        let path = root.join(rel);
+        if !path.exists() {
+            continue;
+        }
+        // One DXGI device manager per reader, matching `open_video_reader`.
+        let d3d11_mgr = dev.manager(lib).expect("D3D11 DXGI device manager");
+        let d3d12_mgr = dev.d3d12_manager(lib).ok();
+        let target = mf::Target::from_source(&MediaSource::File(path)).unwrap();
+        let source = lib.resolve(&target).unwrap();
+        let (mut opened, is_d3d12) = mf::open_gpu_prefer_d3d12(
+            lib,
+            source,
+            Kind::Video,
+            d3d12_mgr.as_ref(),
+            &d3d11_mgr,
+            true,
+            false,
+            || dev.supports_p010(),
+        )
+        .unwrap();
+        let video = opened.video.unwrap();
+        let pic = opened.picture.unwrap();
+        let ring = Ring::new(dev.clone(), &pic).unwrap();
+        let pool = DirectPool::new();
+        let mut decoded_count = 0usize;
+        for _ in 0..32 {
+            if decoded_count >= 3 {
+                break;
+            }
+            let r = match mf::read(&mut opened.reader, video) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("mf_d3d12_probe: {rel} is_d3d12={is_d3d12} read_err={e}");
+                    break;
+                }
+            };
+            let Some(sample) = r.sample else {
+                if r.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
+                    break;
+                }
+                continue;
+            };
+            if !is_d3d12 {
+                decoded_count += 1;
+                break;
+            }
+            match pool.try_wrap(&sample, &dev, ring.fences(), &pic, ring.dxgi_format()) {
+                Ok(planes) => {
+                    if decoded_count == 0 {
+                        eprintln!(
+                            "mf_d3d12_probe: {rel} DIRECT size={:?} crop={:?} format={:?}",
+                            planes.size, planes.crop, planes.format
+                        );
+                    }
+                    assert_eq!(ring.slot_count(), 0, "direct decode must not allocate ring slots");
+                    assert_eq!(pool.retained(), 1);
+                    let sync = planes.d3d12_sync.as_ref().unwrap();
+                    sync.enqueue_ready_wait(raw_queue).expect("EnqueueResourceReadyWait");
+                    sync.note_submitted(raw_queue);
+                    drop(sample);
+                    drop(planes);
+                    assert_eq!(pool.retained(), 0, "dropping DecodedPlanes must release sample");
+                    // Submit after `EnqueueResourceRelease` and wait so the release signal retires.
+                    let enc = gpu_dev.create_command_encoder(&Default::default());
+                    gpu_queue.submit(std::iter::once(enc.finish()));
+                    gpu_dev.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+                    decoded_count += 1;
+                }
+                Err(reason) => {
+                    eprintln!("mf_d3d12_probe: {rel} D3D12 fallback reason={reason}");
+                    drop(sample);
+                    let refreshed = mf::switch_manager(&mut opened.reader, d3d11_mgr.clone())
+                        .expect("switch_manager to D3D11");
+                    assert!(refreshed.is_some());
+                    decoded_count += 1;
+                    break;
+                }
+            }
+        }
+        assert!(decoded_count > 0, "{rel} must decode at least one frame");
+        drop(opened);
+    }
+    drop(dev);
+    drop(gpu_queue);
+    drop(gpu_dev);
+}

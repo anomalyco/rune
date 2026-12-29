@@ -290,7 +290,9 @@ fn import_decoded_p010_wraps_r16_rg16_and_renders_hdr_pq() {
         resource: resource.clone(),
         size: [w, h],
         format: Format::P010Video,
+        crop: None,
         fences: fences.clone(),
+        d3d12_sync: None,
         device: raw.as_raw() as usize,
     });
     let mut importer = Importer::new(&gpu.device).unwrap();
@@ -303,7 +305,9 @@ fn import_decoded_p010_wraps_r16_rg16_and_renders_hdr_pq() {
         resource,
         size: [w, h],
         format: Format::Bgra,
+        crop: None,
         fences,
+        d3d12_sync: None,
         device: raw.as_raw() as usize,
     });
     assert!(importer.import_decoded(&gpu.queue, &bad, 1).is_err());
@@ -346,4 +350,120 @@ fn import_decoded_p010_wraps_r16_rg16_and_renders_hdr_pq() {
             "P010 PQ ch={c}: got {low_peak:?}, want {want:?}"
         );
     }
+}
+
+#[cfg(feature = "dx12-backend")]
+#[test]
+fn import_decoded_d3d12_sync_and_crop_forwards_clean_aperture() {
+    use rune_gpu::win_com::{DXGI_FORMAT_NV12, ID3D12CommandQueue};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockSync {
+        waits: Arc<AtomicUsize>,
+        submits: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+    }
+    impl D3d12SampleSync for MockSync {
+        fn enqueue_ready_wait(&self, _queue: &ID3D12CommandQueue) -> Result<(), String> {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn note_submitted(&self, _queue: &ID3D12CommandQueue) {
+            self.submits.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl Drop for MockSync {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let Some(raw) = gpu.device.try_raw_d3d12_device() else { return };
+    let (w, h) = (16u32, 16u32);
+    let Some(resource) = try_make_shared_d3d12_tex(&gpu.device, w, h, DXGI_FORMAT_NV12) else {
+        return;
+    };
+    // Paint top 8 rows bright (Y=235) and bottom 8 padding rows dark (Y=16), neutral chroma.
+    let mut y_bytes = vec![16u8; (w * h) as usize];
+    y_bytes[..(w * 8) as usize].fill(235);
+    let uv_bytes = vec![128u8; (w * h / 2) as usize];
+    let p0_desc = rune_gpu::TextureDescriptor {
+        label: Some("nv12_y"),
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::R8Unorm,
+        usage: rune_gpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    };
+    let p1_desc = rune_gpu::TextureDescriptor {
+        label: Some("nv12_uv"),
+        size: rune_gpu::Extent3d { width: w / 2, height: h / 2, depth_or_array_layers: 1 },
+        format: rune_gpu::TextureFormat::Rg8Unorm,
+        ..p0_desc
+    };
+    let p0 = gpu.device.texture_from_d3d12_plane(resource.clone(), &p0_desc, D3D12_RESOURCE_STATE_COMMON, 0);
+    let p1 = gpu.device.texture_from_d3d12_plane(resource.clone(), &p1_desc, D3D12_RESOURCE_STATE_COMMON, 1);
+    gpu.queue.write_texture(p0.as_image_copy(), &y_bytes, rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: None }, p0_desc.size);
+    gpu.queue.write_texture(p1.as_image_copy(), &uv_bytes, rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: None }, p1_desc.size);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.transition_resources(
+        std::iter::empty(),
+        [&p0, &p1].into_iter().map(|texture| rune_gpu::TextureTransition { texture, selector: None, state: rune_gpu::TextureUses::PRESENT }),
+    );
+    gpu.queue.submit(std::iter::once(enc.finish()));
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+
+    // Note: `ready` is intentionally left at 0 — direct D3D12 sync must NOT wait on `ready` or
+    // signal `release`.
+    // SAFETY: plain non-shared fences on the live D3D12 device.
+    let (ready, release) = unsafe {
+        let ready: ID3D12Fence = raw.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let release: ID3D12Fence = raw.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        (ready, release)
+    };
+    let waits = Arc::new(AtomicUsize::new(0));
+    let submits = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let sync: Arc<dyn D3d12SampleSync> = Arc::new(MockSync {
+        waits: waits.clone(),
+        submits: submits.clone(),
+        drops: drops.clone(),
+    });
+    let fences = Arc::new(VideoFences { ready, release });
+    let planes = Arc::new(DecodedPlanes {
+        resource,
+        size: [w, h],
+        format: Format::Nv12Video,
+        crop: Some(crate::frame::CropRect::new(0, 0, w, 8)),
+        fences: fences.clone(),
+        d3d12_sync: Some(sync),
+        device: raw.as_raw() as usize,
+    });
+    let mut renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+    let surface = NativeSurface::new();
+    surface.push_decoded(planes, 99, 1, Format::Nv12Video, ColorInfo::default(), None, Orient::UP);
+    let out = render_into(
+        &gpu,
+        &mut renderer,
+        &[draw(&surface, [0.0, 0.0, w as f32, 8.0])],
+        (w, 8),
+        rune_gpu::TextureFormat::Rgba8Unorm,
+    );
+    assert_eq!(surface.last_error(), None);
+    // Bottom row of the 16x8 output must sample the bright cropped region, not the dark padding.
+    let bottom = pixel(&out, w, 8, 7);
+    assert!(bottom[0] > 200, "expected bright cropped pixel, got {bottom:?}");
+    assert_eq!(waits.load(Ordering::SeqCst), 1);
+    assert!(submits.load(Ordering::SeqCst) >= 1);
+    // SAFETY: plain read of the unused ring release fence.
+    assert_eq!(unsafe { fences.release.GetCompletedValue() }, 0);
+    // Still held while displayed on `surface` / cached in `renderer`.
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    surface.clear();
+    drop(renderer);
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }

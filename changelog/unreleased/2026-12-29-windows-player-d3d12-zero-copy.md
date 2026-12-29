@@ -1,0 +1,1 @@
+- Add Windows 11+ native D3D12 Media Foundation zero-copy video decoding (`IMFDXGIDeviceManager::ResetDevice(ID3D12Device)` + `IMFD3D12SynchronizationObjectCommands`) with clean-aperture crop forwarding, bounded sample retention, and fail-closed fallback to the D3D11 shared-ring copy path, plus `Player::decode_path` (`DecodePath`) diagnostics (#13418).

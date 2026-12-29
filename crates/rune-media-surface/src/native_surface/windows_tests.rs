@@ -842,7 +842,9 @@ fn import_decoded_tracks_combined_shader_resource_state() {
         resource,
         size: [16, 16],
         format: Format::Nv12Video,
+        crop: None,
         fences: Arc::new(VideoFences { ready, release }),
+        d3d12_sync: None,
         device: raw.as_raw() as usize,
     });
     let expected =

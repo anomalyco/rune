@@ -108,7 +108,7 @@ pub(super) struct Decoded {
 }
 
 pub(super) enum Pic {
-    Gpu(Arc<DecodedPlanes>, u64),
+    Gpu(Arc<DecodedPlanes>, u64, crate::video::DecodePath),
     Cpu(ByteFrame),
 }
 

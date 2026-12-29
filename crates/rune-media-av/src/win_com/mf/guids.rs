@@ -74,6 +74,10 @@ pub(crate) const MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING: Guid =
     Guid::from_u128(0x0f81da2c_b537_4672_a8b2_a681b17307a3);
 pub(crate) const MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: Guid =
     Guid::from_u128(0xa634a91c_822b_41b9_a494_4de4643612b0);
+pub(crate) const MF_D3D12_SYNCHRONIZATION_OBJECT: Guid =
+    Guid::from_u128(0x2a7c8d6a_85a6_494d_a046_06ea1a138f4b);
+pub(crate) const MF_SA_D3D12_AWARE: Guid =
+    Guid::from_u128(0x77f0bacb_17a8_4a50_9a7d_a5cc09d39d44);
 pub(crate) const MFT_CATEGORY_VIDEO_DECODER: Guid =
     Guid::from_u128(0xd6c02d4b_6833_45b4_971a_05a4b04bab91);
 pub(crate) const CODECAPI_AVDecNumWorkerThreads: Guid =

@@ -154,7 +154,28 @@ pub(crate) struct IMFDXGIBufferVtbl {
     ) -> HResult,
     pub GetSubresourceIndex:
         unsafe extern "system" fn(this: *mut c_void, subresource: *mut u32) -> HResult,
-    pub _pad_5_6: [usize; 2],
+    pub GetUnknown: unsafe extern "system" fn(
+        this: *mut c_void,
+        guid: *const Guid,
+        riid: *const Guid,
+        object: *mut *mut c_void,
+    ) -> HResult,
+    pub _pad_6: usize,
+}
+
+#[repr(C)]
+pub(crate) struct IMFD3D12SynchronizationObjectCommandsVtbl {
+    pub base: IUnknownVtbl,
+    pub _pad_3: usize,
+    pub EnqueueResourceReadyWait: unsafe extern "system" fn(
+        this: *mut c_void,
+        consumer_queue: *mut c_void,
+    ) -> HResult,
+    pub _pad_5: usize,
+    pub EnqueueResourceRelease: unsafe extern "system" fn(
+        this: *mut c_void,
+        consumer_queue: *mut c_void,
+    ) -> HResult,
 }
 
 #[repr(C)]
@@ -285,7 +306,8 @@ pub(crate) struct IMFSourceReaderVtbl {
         timestamp: *mut i64,
         sample: *mut *mut c_void,
     ) -> HResult,
-    pub _pad_10_11: [usize; 2],
+    pub Flush: unsafe extern "system" fn(this: *mut c_void, stream_index: u32) -> HResult,
+    pub _pad_11: usize,
     pub GetPresentationAttribute: unsafe extern "system" fn(
         this: *mut c_void,
         stream_index: u32,
@@ -400,6 +422,10 @@ const _: () = {
     assert!(size_of::<IMFDXGIBufferVtbl>() == 7 * PTR);
     assert!(offset_of!(IMFDXGIBufferVtbl, GetResource) == 3 * PTR);
     assert!(offset_of!(IMFDXGIBufferVtbl, GetSubresourceIndex) == 4 * PTR);
+    assert!(offset_of!(IMFDXGIBufferVtbl, GetUnknown) == 5 * PTR);
+    assert!(size_of::<IMFD3D12SynchronizationObjectCommandsVtbl>() == 7 * PTR);
+    assert!(offset_of!(IMFD3D12SynchronizationObjectCommandsVtbl, EnqueueResourceReadyWait) == 4 * PTR);
+    assert!(offset_of!(IMFD3D12SynchronizationObjectCommandsVtbl, EnqueueResourceRelease) == 6 * PTR);
     assert!(size_of::<IMFDXGIDeviceManagerVtbl>() == 10 * PTR);
     assert!(offset_of!(IMFDXGIDeviceManagerVtbl, ResetDevice) == 7 * PTR);
     assert!(size_of::<IMFByteStreamVtbl>() == 18 * PTR);

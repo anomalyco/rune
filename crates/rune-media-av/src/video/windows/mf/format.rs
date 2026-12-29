@@ -4,8 +4,8 @@
 use super::super::machine::{self, MfColorAttrs};
 use super::{Library, mf_message, no_decoder};
 use crate::native_surface::{ColorInfo, Format, Orient};
-use crate::win_com::Guid;
 use crate::win_com::mf::*;
+use crate::win_com::{DxWrapper, Guid};
 
 /// The first video stream's picture, as it comes out of the reader.
 #[derive(Clone, Copy, Debug)]
@@ -211,3 +211,29 @@ pub(super) unsafe fn picture_with_native(
         })
     }
 }
+
+/// Whether the video decoder MFT attached to `stream` advertises `MF_SA_D3D12_AWARE != 0`.
+pub(super) unsafe fn raw_is_d3d12_aware(reader: &IMFSourceReader, stream: u32) -> bool {
+    let Ok(ex) = reader.cast::<IMFSourceReaderEx>() else { return false };
+    for index in 0..4 {
+        let mut category = Guid::default();
+        let mut transform = None;
+        // SAFETY: querying transforms on a live reader owned by this thread.
+        if unsafe { ex.GetTransformForStream(stream, index, Some(&mut category), &mut transform) }
+            .is_err()
+        {
+            break;
+        }
+        if category == MFT_CATEGORY_VIDEO_DECODER
+            && let Some(transform) = transform
+            // SAFETY: reading the live transform's attribute store.
+            && let Ok(attrs) = unsafe { transform.GetAttributes() }
+        {
+            // SAFETY: plain read of `MF_SA_D3D12_AWARE` on the decoder MFT's attribute store.
+            return unsafe { attrs.GetUINT32(&MF_SA_D3D12_AWARE) }.is_ok_and(|v| v != 0);
+        }
+    }
+    false
+}
+
+

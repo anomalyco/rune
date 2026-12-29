@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_alloc::SmallBuf;
 use rune_win32::Win32::Foundation::{HANDLE, RECT};
-use crate::win_com::{DXGI_FRAME_STATISTICS, ID3D12Fence, IDXGISwapChain3};
+use crate::win_com::{DXGI_FRAME_STATISTICS, ID3D12CommandQueue, ID3D12Fence, IDXGISwapChain3};
 
 use crate::types::{
     BufferAddress, BufferSize, CommandEncoderDescriptor, DisplayHdrInfo, Extent3d, SubmissionIndex,
@@ -39,6 +39,11 @@ impl Queue {
 
     pub fn signal_d3d12_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
         self.0.signal_d3d12_fence(fence, value)
+    }
+
+    #[must_use]
+    pub fn try_raw_d3d12_queue(&self) -> Option<&ID3D12CommandQueue> {
+        Some(self.0.raw_queue())
     }
 
     #[cold]

@@ -662,15 +662,20 @@ impl Native {
         let Some(facts) = self.facts else { return };
         let Some(picture) = facts.picture else { return };
         let id = c.next_frame_id();
-        match frame.picture {
-            Pic::Gpu(planes, value) => surface.push_decoded(planes, value, id, picture.format, picture.color, picture.hdr_peak_nits, picture.orient),
+        let path = match frame.picture {
+            Pic::Gpu(planes, value, path) => {
+                surface.push_decoded(planes, value, id, picture.format, picture.color, picture.hdr_peak_nits, picture.orient);
+                path
+            }
             Pic::Cpu(bytes) => {
                 if let Err(e) = surface.push_bytes_oriented_with_peak_nits(bytes, id, picture.orient, picture.hdr_peak_nits) {
                     c.fail(e);
                     return;
                 }
+                crate::video::DecodePath::Software
             }
-        }
+        };
+        c.decode_path = Some(path);
         let duration = facts.meta.duration;
         if duration.is_finite()
             && duration > 0.0
