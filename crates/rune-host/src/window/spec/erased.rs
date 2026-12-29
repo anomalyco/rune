@@ -772,6 +772,7 @@ mod hosted {
         fn build(self: Box<Self>, req: HostedBuildRequest<'_>, on_core: &mut dyn FnMut(&mut RuntimeCore)) -> HostedBuiltWindow {
             let ErasedShared { mut spec, shared_state, handle } = *self;
             let defaults = shared_state.defaults_clone::<SharedWindowDefaults>();
+            let color_scheme = spec.color_scheme.unwrap_or(defaults.color_scheme);
             let shared: Arc<Shared<S>> = Arc::default();
             if req.connect_shared { shared.core.connect(req.waker.clone()); }
             #[cfg(not(target_arch = "wasm32"))] handle.bind_update_sink(defaults.owner_app_id, &shared);
@@ -792,7 +793,7 @@ mod hosted {
             let comp = spec.take_compositor();
             let on_ready = spec.on_ready.take().filter(|_| req.keep_on_ready).map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
             let app = Box::new(TypedHostedApp { rt: HostRuntime::Shared(shared_rt), shared, shared_waker: req.waker, shared_defaults: Some(defaults), comp, on_close_request: spec.on_close_request, on_quit_request: None, on_close: spec.on_close, on_quit: None, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen: None, on_power: None, on_clipboard_change: None, on_open_url: None, on_open_files: None, on_share: None, on_services: Default::default(), settle_ready: None });
-            HostedBuiltWindow { key: spec.key, app, handle: Some(handle), secondary: true, options: spec.options, shared_core, shortcuts_core, shortcuts: Some(shortcuts), menus: Some(menus), #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults: None, native: spec.macos_window, chrome: spec.chrome, titlebar: spec.titlebar, fit_height: spec.fit_content_height, centered: spec.placement.centered, color_scheme: spec.color_scheme, resize_anchor: spec.resize_anchor, aspect_ratio: spec.aspect_ratio, keep_awake: false, inhibit_shortcuts: spec.inhibit_shortcuts, cpu_first: crate::CpuFirst::Auto, open: true, keep_running: spec.keep_running, min_size: spec.min_size, initial_gpu: None, frame_sink: None, gpu_frame_sink: None, on_ready, on_frame_encoded, observability, on_frame_observation, #[cfg(feature = "hot")] state_addr: String::new() }
+            HostedBuiltWindow { key: spec.key, app, handle: Some(handle), secondary: true, options: spec.options, shared_core, shortcuts_core, shortcuts: Some(shortcuts), menus: Some(menus), #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults: None, native: spec.macos_window, chrome: spec.chrome, titlebar: spec.titlebar, fit_height: spec.fit_content_height, centered: spec.placement.centered, color_scheme, resize_anchor: spec.resize_anchor, aspect_ratio: spec.aspect_ratio, keep_awake: false, inhibit_shortcuts: spec.inhibit_shortcuts, cpu_first: crate::CpuFirst::Auto, open: true, keep_running: spec.keep_running, min_size: spec.min_size, initial_gpu: None, frame_sink: None, gpu_frame_sink: None, on_ready, on_frame_encoded, observability, on_frame_observation, #[cfg(feature = "hot")] state_addr: String::new() }
         }
     }
 }

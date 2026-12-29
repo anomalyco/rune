@@ -1,6 +1,6 @@
 //! Open, show, hide, and close secondary windows in a headless runtime.
 
-use super::HeadlessSharedPriv;
+use super::{HeadlessSharedExt, HeadlessSharedPriv};
 use crate::app::WindowRequest;
 use crate::el::Shell;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
@@ -72,7 +72,7 @@ impl<S: 'static> PendingSharedOpensOps for PendingSharedOpens<'_, S> {
         pending
     }
 
-    fn is_closed_or_quitted(&self) -> bool { self.rt.quitted() || self.rt.window_closed() }
+    fn is_closed_or_quitted(&self) -> bool { self.rt.quitted() || (self.rt.window_closed() && !self.rt.has_live_peer_window()) }
 
     fn reject_handle_opens(&mut self) {
         for (_, handle) in self.from_handle.drain(..) {
@@ -86,11 +86,12 @@ impl<S: 'static> PendingSharedOpensOps for PendingSharedOpens<'_, S> {
 
     fn push_handle_opens(&mut self, primary_key: &str, ctx: PushSpecCtx) -> bool {
         let mut added = false;
+        let primary_open = !self.rt.window_closed();
         for (spec, handle) in self.from_handle.drain(..) {
             let Some(host) = self.rt.headless_host_mut() else { break };
             added |= host.push_spec(
                 primary_key,
-                true,
+                primary_open,
                 ctx.env,
                 ctx.initial_network,
                 ctx.initial_virtual_wall,
@@ -115,10 +116,11 @@ impl<S: 'static> PendingSharedOpensOps for PendingSharedOpens<'_, S> {
                 return Some(false);
             }
         };
+        let primary_open = !self.rt.window_closed();
         let host = self.rt.headless_host_mut()?;
         Some(host.push_spec(
             primary_key,
-            true,
+            primary_open,
             ctx.env,
             ctx.initial_network,
             ctx.initial_virtual_wall,
@@ -239,6 +241,7 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
             let win = &mut host.windows[idx];
             win.hidden = true;
             finish_hide_secondary_core(&mut win.core, &win.key, &mut host.focused_window);
+            host.shared.clear_focused_menu_target_if(&win.shared);
         }
     }
 
@@ -268,8 +271,12 @@ impl<S: 'static> SecondaryHostOps for Runtime<S> {
     fn remove_secondary(&mut self, idx: usize) {
         if let Some(host) = self.headless_host_mut() {
             let win = host.windows.remove(idx);
+            host.shared.clear_focused_menu_target_if(&win.shared);
             win.handle.mark_closed(None);
             win.shared.close_host();
+        }
+        if self.window_closed() && !self.has_live_peer_window() {
+            self.close_headless_shared_window_queue();
         }
     }
 }

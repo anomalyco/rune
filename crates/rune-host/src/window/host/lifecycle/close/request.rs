@@ -14,6 +14,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn close_requested_with_native_dialogs(&mut self, event_loop: &ActiveEventLoop, native_dialogs: bool) {
+        if self.retired_app_owner { return; }
         if crate::quit::cleanup::is_active()
             && (self.closed_for_quit_cleanup || self.app.keep_visible_during_quit_cleanup())
         {

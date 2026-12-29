@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::headless::{HeadlessSecondaryOps, HeadlessSharedExt};
+use super::headless::{HeadlessSecondaryOps, HeadlessSharedExt, HeadlessSharedPriv};
 use crate::app::{QuitCleanupHook, QuitKeyHook, QuitRequestHook};
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
@@ -706,9 +706,14 @@ impl<S: 'static> HeadlessLifecyclePriv<S> for Runtime<S> {
             lifecycle.on_ready = None;
             lifecycle.on_close
         };
-        self.close_headless_shared_window_queue();
+        if self.quitted() || !self.has_live_peer_window() {
+            self.close_headless_shared_window_queue();
+        }
         if let Some(f) = on_close {
             self.update(f);
+        }
+        if !self.quitted() && self.has_live_peer_window() {
+            self.set_window_key(None);
         }
         self.in_turn_scope(|rt| {
             rt.keys_lost();

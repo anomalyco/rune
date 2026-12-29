@@ -162,6 +162,10 @@ use init::{HostInit, HostWaker};
     /// `on_close` already ran for a non-`keep_running` close (including a last-main-window close
     /// kept visible for `on_quit_cleanup`), so `terminate` must not invoke `on_close` again.
     #[doc(hidden)] pub closed_for_quit_cleanup: bool,
+    /// True after this primary window retired while keep-alive shared peer windows continue.
+    #[doc(hidden)] pub retired_app_owner: bool,
+    /// Keeps the owner app's live shared peer count raised while this keep-alive peer lives.
+    #[doc(hidden)] pub peer_guard: Option<crate::app::shared_runtime::SharedPeerGuard>,
     /// Whether a turn is inside `App::turn_scope` now.
     #[doc(hidden)] pub turn: any_host::Turn,
     /// Per-turn accessibility gating and `FrameStage::A11y` attribution state.

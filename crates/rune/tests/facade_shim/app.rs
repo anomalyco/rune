@@ -132,6 +132,8 @@ pub mod shared_runtime {
         mod handle_tests;
         #[path = "shared_runtime/headless_targeted_tests.rs"]
         mod targeted_tests;
+        #[path = "shared_runtime/headless_peer_tests.rs"]
+        mod peer_tests;
         #[path = "shared_runtime/headless_tests.rs"]
         mod tests;
     }

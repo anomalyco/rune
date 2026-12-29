@@ -249,6 +249,7 @@ impl<S: 'static> HeadlessSharedWindows<S> {
             spec,
             handle,
             &self.defaults,
+            &self.woken,
             self.turn_scope,
             env,
             self.revision,
@@ -269,6 +270,7 @@ impl<S: 'static> HeadlessSharedWindows<S> {
     #[doc(hidden)] pub on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     #[doc(hidden)] pub on_close: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub keep_running: bool,
+    #[doc(hidden)] pub keep_app_alive: bool,
     #[doc(hidden)] pub hidden: bool,
     seen_revision: u64,
     #[doc(hidden)] pub handle: WindowHandle,
@@ -281,6 +283,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         spec: SharedWindowSpec<S>,
         handle: WindowHandle,
         defaults: &SharedWindowDefaults,
+        woken: &Arc<AtomicBool>,
         turn_scope: Option<crate::app::TurnScope<S>>,
         env: Env,
         revision: u64,
@@ -288,18 +291,21 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
         initial_virtual_wall: Option<crate::time::SystemTime>,
     ) -> Self {
         let size = resolve_secondary_size(spec.options.physical_size, spec.size, env.scale);
+        let color_scheme = spec.color_scheme.unwrap_or(defaults.color_scheme);
         let (mut core, mut hooks) = shared_window_parts(
             &spec, defaults, turn_scope, size, env, Arc::new(|| {}), None, false,
         );
         let hidden = configure_secondary_core(&mut core, SecondaryCoreConfig {
             chrome: spec.chrome, titlebar: spec.titlebar, borderless: spec.options.borderless,
             transparent: spec.options.transparent, fit_content_height: spec.fit_content_height,
-            color_scheme: spec.color_scheme, resize_anchor: spec.resize_anchor,
+            color_scheme, resize_anchor: spec.resize_anchor,
             position: spec.options.position, visible: spec.options.visible,
             initial_network, initial_virtual_wall,
         });
         hooks.shared_windows = Some(Box::new(HeadlessSharedState::Secondary { mutated: false }));
         let shared: Arc<crate::app::Shared<S>> = Arc::default();
+        let wake_flag = Arc::clone(woken);
+        shared.core.connect(Arc::new(move || { wake_flag.store(true, Ordering::Release); }));
         #[cfg(not(target_arch = "wasm32"))] handle.bind_update_sink(defaults.owner_app_id, &shared);
         Self {
             key: spec.key,
@@ -310,6 +316,7 @@ impl<S: 'static> HeadlessSecondaryWindow<S> {
             on_close_request: spec.on_close_request,
             on_close: spec.on_close,
             keep_running: spec.keep_running,
+            keep_app_alive: spec.keep_app_alive,
             hidden,
             seen_revision: revision,
             handle,
@@ -398,6 +405,7 @@ impl<S: 'static> Drop for WindowSwapGuard<'_, S> {
     fn drain_pending_app_hide(&mut self);
     fn drain_pending_focus_window(&mut self) -> bool;
     fn focus_headless_window(&mut self, key: &str) -> bool;
+    fn has_live_peer_window(&self) -> bool;
 }
 
 #[inline(never)]
@@ -525,8 +533,8 @@ impl<S: 'static> HeadlessHostOps for Runtime<S> {
     fn secondary_open_focused(&self, idx: usize) -> Option<bool> { self.headless_host().and_then(|h| h.windows.get(idx)).filter(|w| !w.hidden).map(|w| w.core.is_window_focused()) }
     fn set_primary_focus(&mut self, focused: bool) -> bool { self.with_scoped_driver(|core, app| core.window_focus(app, focused)) }
     fn set_secondary_focus(&mut self, idx: usize, focused: bool) -> bool { self.with_secondary_index(idx, true, |w| w.with_scoped_driver(|core, app| core.window_focus(app, focused))) }
-    fn set_focused_window(&mut self, key: String) { if let Some(host) = self.headless_host_mut() { host.focused_window = Some(key); } }
-    fn clear_focused_window_if(&mut self, key: &str) { if let Some(host) = self.headless_host_mut() && host.focused_window.as_deref() == Some(key) { host.focused_window = None; } }
+    fn set_focused_window(&mut self, key: String) { peer::set_focused_window(self, key); }
+    fn clear_focused_window_if(&mut self, key: &str) { peer::clear_focused_window_if(self, key); }
     fn for_each_secondary_core_mut(&mut self, f: &mut dyn FnMut(&mut RuntimeCore)) { if let Some(host) = self.headless_host_mut() { for win in &mut host.windows { f(&mut win.core); } } }
     fn drain_pending_opens_step(&mut self) -> bool { self.drain_pending_shared_opens() }
     fn drain_secondary_handles_step(&mut self) -> bool { self.drain_secondary_handles() }
@@ -651,7 +659,7 @@ fn drain_pending_focus_window_dyn(ops: &mut dyn HeadlessHostOps) -> bool {
 #[inline(never)]
 fn focus_headless_window_dyn(ops: &mut dyn HeadlessHostOps, key: &str) -> bool {
     if key.is_empty() { return false; }
-    let target = if key == ops.primary_core().window_key().unwrap_or("main") {
+    let target = if key == ops.primary_core().window_key().unwrap_or("main") && !ops.is_window_closed() {
         if ops.is_window_closed() || ops.is_quitted() || !ops.primary_core().live_visible() { return false; }
         None
     } else {
@@ -774,7 +782,9 @@ impl<S: 'static> HeadlessSharedPriv<S> for Runtime<S> {
     fn drain_pending_app_hide(&mut self) { drain_pending_app_hide_dyn(self); }
     fn drain_pending_focus_window(&mut self) -> bool { drain_pending_focus_window_dyn(self) }
     fn focus_headless_window(&mut self, key: &str) -> bool { focus_headless_window_dyn(self, key) }
+    fn has_live_peer_window(&self) -> bool { self.headless_host().is_some_and(|h| h.has_live_peer_window()) }
 }
 
 #[doc(hidden)] pub mod secondary;
+mod peer;
 mod targeted;

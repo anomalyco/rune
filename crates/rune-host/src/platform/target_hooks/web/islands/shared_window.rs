@@ -124,8 +124,9 @@ impl<S: 'static> SharedIslandRuntime<S> {
             if let Some(smoothing) = spec.font_smoothing {
                 core.set_font_smoothing(smoothing);
             }
-            if spec.color_scheme != crate::ColorScheme::System {
-                let _ = core.set_color_scheme(spec.color_scheme);
+            let color_scheme = spec.color_scheme.unwrap_or(crate::ColorScheme::System);
+            if color_scheme != crate::ColorScheme::System {
+                let _ = core.set_color_scheme(color_scheme);
             }
             core.host.inhibit_shortcuts = spec.inhibit_shortcuts;
             if let Some(policy) = spec.options.blur_policy_override() {

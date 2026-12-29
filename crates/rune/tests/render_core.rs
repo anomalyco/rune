@@ -184,6 +184,9 @@ pub mod render {
         #[cfg(all(test, not(target_arch = "wasm32")))]
         #[path = "gpu_loss_tap_tests.rs"]
         mod gpu_loss_tap_tests;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        #[path = "gpu_loss_peer_tests.rs"]
+        mod peer_tests;
     }
     #[doc(hidden)]
     #[path = "."]

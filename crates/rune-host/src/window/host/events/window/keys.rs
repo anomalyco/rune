@@ -266,6 +266,7 @@ impl Host {
             }
             // The key window's App takes the menu bar, so its items act in this window.
             if focused { self.menus.claim(); }
+            self.app.set_menu_focus(focused);
             #[cfg(target_os = "windows")]
             if focused { self.sync_windows_menu_theme(); }
             self.shell(event_loop);

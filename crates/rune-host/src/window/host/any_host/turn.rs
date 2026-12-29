@@ -204,10 +204,12 @@ impl Host {
         self.shutdown_stall_present();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
+        self.app.clear_menu_focus();
+        self.peer_guard = None;
         self.native_handle.mark_closed(None);
         self.app.close_shared();
         // Once: a window that already closed ran its hook then.
-        if !self.closes() { return; }
+        if !self.closes() && !self.retired_app_owner { return; }
         self.recover_wake.disconnect();
         self.life.finish();
         if !self.closed_for_quit_cleanup {
@@ -270,7 +272,7 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn reopen_in_turn(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
+        if !self.started || self.life.finished() || self.poll_gpu_loss() || self.retired_app_owner { return; }
         self.open(event_loop, None);
         self.shell(event_loop);
         // winit's focus does nothing while the window is still deminiaturizing.

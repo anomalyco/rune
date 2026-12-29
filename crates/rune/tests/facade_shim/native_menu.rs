@@ -36,6 +36,9 @@ mod key_equivalent_tests;
 #[allow(unsafe_code)]
 #[path = "../../src/native_menu/tests.rs"]
 mod tests;
+#[cfg(all(feature = "desktop-shell", test))]
+#[path = "../../src/native_menu/peer_tests.rs"]
+mod peer_tests;
 #[doc(hidden)]
 #[path = "../../src/native_menu"]
 pub mod about_panel {

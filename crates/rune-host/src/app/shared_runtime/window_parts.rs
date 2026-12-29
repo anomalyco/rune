@@ -16,6 +16,10 @@ struct SharedWindowCoreParams<'a> {
     key: &'a str,
     title: &'a str,
     srgb_blend: Option<bool>,
+    wheel_glide: Option<bool>,
+    in_window_popup_menus: Option<bool>,
+    modifier_keys: Option<bool>,
+    tab_visits_controls: Option<bool>,
     blur_policy: Option<crate::BlurPolicy>,
     backdrop_blur_batching: Option<crate::BackdropBlurBatching>,
     text_drag_and_drop: Option<bool>,
@@ -61,7 +65,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     if let Some(emoji) = p.defaults.emoji_family.as_deref() {
         core.set_emoji_family(Some(emoji));
     }
-    core.set_wheel_glide(p.defaults.wheel_glide);
+    core.set_wheel_glide(p.wheel_glide.unwrap_or(p.defaults.wheel_glide));
     core.set_wheel_curve(p.defaults.wheel_curve);
     core.set_wheel_line(p.defaults.wheel_line);
     if let Some(on) = p.defaults.trackpad_momentum {
@@ -70,8 +74,13 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     core.set_scroll_physics(p.defaults.scroll_physics.clone());
     core.set_key_scroll(p.defaults.key_scroll);
     core.set_focus_reveal(p.defaults.focus_reveal);
-    core.set_in_window_popup_menus(p.defaults.in_window_popup_menus);
-    core.set_tab_visits_controls(p.defaults.tab_visits_controls);
+    core.set_in_window_popup_menus(p.in_window_popup_menus.unwrap_or(p.defaults.in_window_popup_menus));
+    core.set_modifier_keys(p.modifier_keys.unwrap_or(p.defaults.modifier_keys));
+    core.set_media_keys(p.defaults.media_keys);
+    if let Some(km) = p.defaults.keymap.clone() {
+        core.set_keymap(km);
+    }
+    core.set_tab_visits_controls(p.tab_visits_controls.unwrap_or(p.defaults.tab_visits_controls));
     core.set_max_native_materials(p.defaults.max_native_materials);
     core.set_blur_policy(p.blur_policy.unwrap_or(p.defaults.blur_policy));
     core.set_backdrop_blur_batching(p.backdrop_blur_batching.unwrap_or(p.defaults.backdrop_blur_batching));
@@ -105,6 +114,10 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
         key: &spec.key,
         title: &spec.title,
         srgb_blend: spec.srgb_blend,
+        wheel_glide: spec.wheel_glide,
+        in_window_popup_menus: spec.in_window_popup_menus,
+        modifier_keys: spec.modifier_keys,
+        tab_visits_controls: spec.tab_visits_controls,
         blur_policy: spec.options.blur_policy_override(),
         backdrop_blur_batching: spec.options.backdrop_blur_batching_override(),
         text_drag_and_drop: spec.options.text_drag_and_drop_override(),
@@ -130,6 +143,14 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     core.host.has_on_input_source_change = spec.on_input_source_change.is_some();
     hooks.on_clock_change = spec.on_clock_change;
     core.host.has_on_clock_change = spec.on_clock_change.is_some();
+    hooks.on_popup_menu = spec.on_popup_menu;
+    hooks.on_field_menu = spec.on_field_menu;
+    hooks.on_file_drag = spec.on_file_drag.as_ref().map(|f| {
+        let f = std::sync::Arc::clone(f);
+        std::rc::Rc::new(move |s: &mut S, active: bool, tx: &mut Tx| f(s, active, tx))
+            as std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>
+    });
+    core.set_has_on_file_drag(hooks.on_file_drag.is_some());
     hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {
         let f = std::sync::Arc::clone(f);
         std::rc::Rc::new(move |s: &mut S, landed: crate::FrameLanded, tx: &mut Tx| f(s, landed, tx))

@@ -100,6 +100,7 @@ use super::*;
                 crate::render::loss_latch::GpuFailureKind::UncapturedError,
                 format!("uncaptured GPU error: {message}"),
             );
+            latch.note_gpu_detached();
         }
         print_once(&printed, message);
     }));

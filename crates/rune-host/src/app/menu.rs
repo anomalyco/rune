@@ -55,7 +55,7 @@ impl<S: 'static> AppHandle<S> {
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         items::handle_set_menu(&self.shared, items)?;
-        self.shared.core.wake();
+        self.shared.wake_menu_peers();
         Ok(())
     }
 
@@ -81,7 +81,7 @@ impl<S: 'static> AppHandle<S> {
     /// unchanged with no duplication. Safe to call from any thread.
     pub fn set_app_menu_title(&self, title: Option<String>) {
         if super::shell_hooks::menu_set_app_menu_title(&self.shared.menus, title) {
-            self.shared.core.wake();
+            self.shared.wake_menu_peers();
         }
     }
 

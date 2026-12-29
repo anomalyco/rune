@@ -16,7 +16,9 @@ use super::linux;
 use super::{bar_wait, default_macos, macos, standard_macos};
 #[cfg(target_os = "windows")]
 use super::win32;
-use super::{HubCore, MenuError, Presence, enqueue_core, hooks, validate};
+#[cfg(target_os = "macos")]
+use super::Presence;
+use super::{HubCore, MenuError, enqueue_core, hooks, validate};
 
 #[cfg(target_os = "ios")]
 static NEXT_IOS_GUARD: AtomicU64 = AtomicU64::new(1);
@@ -26,7 +28,7 @@ static NEXT_IOS_GUARD: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "macos")]
 enum Bar {
     Free,
-    Owned { guard: u64, native: macos::Native },
+    Owned { guard: u64, core: usize, revision: Attempt, native: macos::Native },
 }
 
 /// `BAR`'s cell. Only the main thread holds a `Native`, so its thread-locals end only with the
@@ -180,7 +182,7 @@ impl MenuGuard {
     }
 
     fn attach_empty(core: &Arc<HubCore>, headless: bool) -> Self {
-        crate::sync::lock_unpoisoned(&core.state).presence = Presence::Running { headless };
+        crate::sync::lock_unpoisoned(&core.state).attach_guard(headless);
         Self {
             core: Arc::downgrade(core),
             placed: Placed::Fresh,
@@ -493,10 +495,12 @@ impl MenuGuard {
             let state = crate::sync::lock_unpoisoned(&core.state);
             if state.presence.headless() || state.descriptions.is_empty() { return; }
             drop(state);
-            let id = self.ensure_id();
+            let core_addr = Arc::as_ptr(&core).addr();
             let taken = BAR.with(|bar| match &bar.borrow().0 {
-                Bar::Owned { guard, .. } => *guard != id,
-                Bar::Free => true,
+                // A sibling window of the same app already owns the bar for this core; menu
+                // picks route to the focused window, so the items stay put.
+                Bar::Owned { core: owned_core, .. } if *owned_core == core_addr => false,
+                Bar::Owned { .. } | Bar::Free => true,
             });
             if taken {
                 // The previous holder's items leave with its `Native`, before this one's go in.
@@ -593,22 +597,33 @@ impl MenuGuard {
             };
             #[cfg(target_os = "macos")]
             {
+                let core_addr = Arc::as_ptr(&core).addr();
                 BAR.with(|bar| {
                     let mut bar = bar.borrow_mut();
                     let (next, result) = match std::mem::replace(&mut bar.0, Bar::Free) {
                         // Another window's App has the bar until this one's window takes focus.
-                        Bar::Owned { guard, native } if guard != id => (Bar::Owned { guard, native }, Ok(())),
+                        Bar::Owned { guard, core: owned_core, revision: owned_rev, native }
+                            if owned_core != core_addr =>
+                        {
+                            (Bar::Owned { guard, core: owned_core, revision: owned_rev, native }, Ok(()))
+                        }
                         // Dropping the `Native` takes its items out.
                         Bar::Owned { .. } | Bar::Free if descriptions.is_empty() => (Bar::Free, Ok(())),
-                        Bar::Owned { mut native, .. } => {
-                            let result = native.set(&descriptions, make_sink());
-                            (Bar::Owned { guard: id, native }, result)
+                        // A sibling window sharing this `HubCore` already synced this revision.
+                        Bar::Owned { guard, core: owned_core, revision: owned_rev, native }
+                            if owned_rev == revision =>
+                        {
+                            (Bar::Owned { guard, core: owned_core, revision: owned_rev, native }, Ok(()))
                         }
+                        Bar::Owned { mut native, .. } => match native.set(&descriptions, make_sink()) {
+                            Ok(()) => (Bar::Owned { guard: id, core: core_addr, revision, native }, Ok(())),
+                            Err(error) => (Bar::Free, Err(error)),
+                        },
                         Bar::Free => match macos::Native::new() {
-                            Ok(mut native) => {
-                                let result = native.set(&descriptions, make_sink());
-                                (Bar::Owned { guard: id, native }, result)
-                            }
+                            Ok(mut native) => match native.set(&descriptions, make_sink()) {
+                                Ok(()) => (Bar::Owned { guard: id, core: core_addr, revision, native }, Ok(())),
+                                Err(error) => (Bar::Free, Err(error)),
+                            },
                             Err(error) => (Bar::Free, Err(error)),
                         },
                     };
@@ -665,14 +680,27 @@ impl MenuGuard {
     }
 
     #[doc(hidden)] pub fn drop_guard_impl(&mut self) {
-        // The bar waits for the next window to take focus (`claim`).
+        // The bar waits for the next window to take focus (`claim`) once the last guard of this
+        // core drops; a sibling window keeps the shared items in place until then.
         #[cfg(target_os = "macos")]
-        if self.id != 0 {
-            let id = self.id;
-            BAR.try_with(|bar| {
-                let mut bar = bar.borrow_mut();
-                if matches!(&bar.0, Bar::Owned { guard, .. } if *guard == id) { bar.0 = Bar::Free; }
-            }).ok();
+        {
+            let last = self.core.upgrade().is_none_or(|core| {
+                crate::sync::lock_unpoisoned(&core.state).guards == 0
+            });
+            if last {
+                let core_addr = self.core.as_ptr().addr();
+                let id = self.id;
+                BAR.try_with(|bar| {
+                    let mut bar = bar.borrow_mut();
+                    if matches!(
+                        &bar.0,
+                        Bar::Owned { guard, core, .. }
+                            if *core == core_addr || (id != 0 && *guard == id)
+                    ) {
+                        bar.0 = Bar::Free;
+                    }
+                }).ok();
+            }
         }
         #[cfg(target_os = "ios")]
         if self.id != 0 {
@@ -691,10 +719,9 @@ impl MenuGuard {
 
 impl Drop for MenuGuard {
     fn drop(&mut self) {
+        // `drop_guard_impl` observes whether this was the last guard via `guards == 0`.
         if let Some(core) = self.core.upgrade() {
-            let mut state = crate::sync::lock_unpoisoned(&core.state);
-            state.presence = Presence::Absent;
-            state.clear();
+            let _last = crate::sync::lock_unpoisoned(&core.state).detach_guard();
         }
         hooks::drop_guard(self);
     }

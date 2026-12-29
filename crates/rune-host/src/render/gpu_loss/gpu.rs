@@ -203,7 +203,9 @@ impl Gpu {
         self.callbacks.detach_terminal_latch(latch);
         if is_last_arc && !latch.is_failed() {
             self.callbacks.mark_clean_drop();
-            latch.detach();
+            if latch.attached_gpus() == 0 {
+                latch.detach();
+            }
         }
     }
 

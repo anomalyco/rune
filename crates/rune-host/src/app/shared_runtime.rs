@@ -12,7 +12,7 @@ mod defaults;
 mod host_runtime;
 #[doc(hidden)] pub mod window_parts;
 
-#[doc(hidden)] pub use defaults::SharedWindowDefaults;
+#[doc(hidden)] pub use defaults::{SharedPeerGuard, SharedWindowDefaults};
 #[doc(hidden)] pub use headless::HeadlessSharedState;
 #[doc(hidden)] pub use headless_lifecycle::HeadlessLifecycle;
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]

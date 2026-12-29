@@ -3,17 +3,20 @@
 use super::*;
 use crate::window::DriverBridge;
 
+#[doc(hidden)] pub mod peer;
 mod release;
 #[doc(hidden)] pub mod request;
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use release::should_park_released_gpu;
+#[doc(hidden)] pub use peer::should_retire_as_app_owner;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use request::{quit_cleanup_hook_core, should_ask_quit_consent_on_last_window_close};
 #[doc(hidden)] pub use request::should_defer_close_for_quit_cleanup;
 
 impl Host {
     #[doc(hidden)] pub fn close(&mut self, event_loop: &ActiveEventLoop) {
+        if self.retired_app_owner { return; }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.deferred_flash_close.clear();
         if crate::quit::cleanup::is_active()
@@ -157,10 +160,7 @@ impl Host {
             if !ends && let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.reset_cursor_core(self.app.rt()); w.hide(); }
             crate::marks::mark("window.hidden");
             self.recover_wake.disconnect();
-            self.finish_host();
-            if self.keeps_loop {
-                crate::quit::cleanup::on_main_host_finished();
-            }
+            self.finish_or_retire(event_loop);
             return;
         }
         self.hide_window(event_loop, true);
@@ -173,6 +173,7 @@ impl Host {
         if self.life.finished() {
             return;
         }
+        self.app.clear_menu_focus();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.deferred_flash_close.clear();
         let window_existed = self.win.is_some();
@@ -256,22 +257,12 @@ impl Host {
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
 
-        let outcome = finish_destroyed_core(FinishDestroyedState {
-            life: &mut self.life,
-            keep_running: self.keep_running,
-            window_existed,
-            closed_for_quit_cleanup: &mut self.closed_for_quit_cleanup,
-            shared: &self.shared,
-            native_handle: &self.native_handle,
-            popup: &mut self.popup,
-            file_dialog: &mut self.file_dialog,
-            app: &mut *self.app,
-            clipboard: &mut self.clipboard,
-        });
+        let outcome = self.destroyed_outcome(event_loop, window_existed);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         match outcome {
             DestroyedOutcome::Finished { quit_after } => {
+                self.peer_guard = None;
                 if self.keeps_loop {
                     crate::quit::cleanup::on_main_host_finished();
                 }
@@ -324,6 +315,8 @@ impl Host {
         self.reset_minimized_gpu(); self.reset_hidden_surface();
         self.life.finish();
         self.native_handle.mark_closed(None);
+        self.app.clear_menu_focus();
+        self.peer_guard = None;
         self.app.close_shared();
     }
 
@@ -366,6 +359,7 @@ impl Host {
             self.recover_wake.disconnect();
             self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.reset_frame_hold();
+            self.peer_guard = None;
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
             self.cancel_window_after_presented();
@@ -421,12 +415,14 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn hide(&mut self, event_loop: &ActiveEventLoop) {
+        if self.retired_app_owner { return; }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.deferred_flash_close.clear();
         self.hide_window(event_loop, false);
     }
 
     fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
+        self.app.clear_menu_focus();
         self.first_present.cancel();
         self.revoke_stall_present();
         if !already_hidden {

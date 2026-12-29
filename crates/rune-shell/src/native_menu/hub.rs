@@ -41,6 +41,8 @@ impl Presence {
     /// guard that drained one, is stale. It is the version of `descriptions`, so it outlives a run.
     #[doc(hidden)] pub revision: Seq,
     #[doc(hidden)] pub presence: Presence,
+    /// Number of live `MenuGuard`s attached to this core across the app's windows.
+    #[doc(hidden)] pub guards: usize,
     #[doc(hidden)] pub errors: Vec<MenuError>,
     dispatch: Option<Dispatch>,
     #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
@@ -48,6 +50,23 @@ impl Presence {
 }
 
 impl CoreState {
+    #[doc(hidden)] pub fn attach_guard(&mut self, headless: bool) {
+        self.guards += 1;
+        self.presence = Presence::Running { headless };
+    }
+
+    /// Releases one guard; returns whether it was the last one and cleared the core.
+    #[doc(hidden)] pub fn detach_guard(&mut self) -> bool {
+        self.guards = self.guards.saturating_sub(1);
+        if self.guards == 0 {
+            self.presence = Presence::Absent;
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
     #[doc(hidden)] pub fn clear(&mut self) {
         self.descriptions.clear();
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
@@ -80,6 +99,7 @@ impl Default for HubCore {
                 clear_gen: 0,
                 revision: Seq::default(),
                 presence: Presence::Absent,
+                guards: 0,
                 errors: Vec::new(),
                 dispatch: None,
                 #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
