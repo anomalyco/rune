@@ -1,0 +1,1 @@
+- Give multi-select `Combobox` default desktop chips and their remove buttons a `24 pt` pointer hit-target floor via `El::hit_slop` (matching other compact `rune-kit` controls without changing layout or visuals), and add `Combobox::chip_hit_slop(f32)` to override or opt out (`0.0`) (#13567).

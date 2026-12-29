@@ -183,6 +183,7 @@ struct ComboboxCore {
     read_only: bool,
     plain: bool,
     chip_tab_stops: bool,
+    chip_hit_slop: Option<f32>,
     animate_filtering: bool,
     label: Option<String>,
     surface: PopupSurface,
@@ -201,7 +202,7 @@ impl ComboboxCore {
             fill: false, menu_width: MenuWidth::default(), max_height: 192.0,
             placement: Placement::BottomStart, trigger: None, footer: None, show_check: true,
             leading: None, trailing: None, render_option: None, disabled: false, invalid: false,
-            read_only: false, plain: false, chip_tab_stops: false, animate_filtering: false, label: None, surface: PopupSurface::default(),
+            read_only: false, plain: false, chip_tab_stops: false, chip_hit_slop: None, animate_filtering: false, label: None, surface: PopupSurface::default(),
             modal_wheel_outside: false,
         }
     }
@@ -247,6 +248,7 @@ impl ComboboxCore {
                 read_only: self.read_only,
                 plain: self.plain,
                 chip_tab_stops: self.chip_tab_stops,
+                chip_hit_slop: self.chip_hit_slop,
                 fill: self.fills_trigger(k),
                 width: self.resolved_width(),
                 label: self.label.as_deref(),
@@ -608,6 +610,12 @@ impl<S: 'static> Combobox<S> {
         /// (`tab_index(0)` + `tab_always(true)`) instead of using roving arrow-key navigation
         /// alone (`tab_index(-1)`). Default `false`.
         [set] chip_tab_stops(enabled: bool) => core.chip_tab_stops;
+        /// Overrides the pointer hit-area outset (in points) applied to each multi-select chip and
+        /// its default remove button via [`El::hit_slop`](rune::El::hit_slop) without changing
+        /// layout or visuals (negative and non-finite values clamp to `0.0`). When unset, default
+        /// desktop chips and remove buttons expand to a `24.0` pt minimum hit-target floor
+        /// (vertical-only on the chip, all four sides on the remove button); pass `0.0` to opt out.
+        [some] chip_hit_slop(points: f32) => core.chip_hit_slop;
         /// Animate each keystroke's filtering: the popover springs to its new height and the
         /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default.
         [set] animate_filtering(animate: bool) => core.animate_filtering;

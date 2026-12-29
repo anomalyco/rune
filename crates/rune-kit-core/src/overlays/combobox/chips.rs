@@ -99,6 +99,7 @@ pub(super) struct MultiTriggerSpec<'a> {
     pub(super) read_only: bool,
     pub(super) plain: bool,
     pub(super) chip_tab_stops: bool,
+    pub(super) chip_hit_slop: Option<f32>,
     pub(super) fill: bool,
     pub(super) width: f32,
     pub(super) label: Option<&'a str>,
@@ -232,6 +233,14 @@ pub(super) fn build_multi_trigger(
                             .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
                         if !spec.disabled { k.apply_hover_motion(b.hover(c.hover)) } else { b }
                     };
+                    let remove_visual = if !spec.disabled {
+                        let remove_slop = spec.chip_hit_slop.unwrap_or_else(|| {
+                            if touch { 0.0 } else { ((24.0 - btn_s) * 0.5).max(0.0) }
+                        });
+                        remove_visual.hit_slop(remove_slop)
+                    } else {
+                        remove_visual
+                    };
                     let remove_btn = remove_handle.bind(remove_visual);
                     pill.pl(if touch { 10.0 } else { 6.0 })
                         .pr(if touch { 0.0 } else { 2.0 })
@@ -249,6 +258,11 @@ pub(super) fn build_multi_trigger(
                 .tab_always(!spec.disabled && spec.chip_tab_stops)
                 .keyboard_focus_only();
             if !spec.disabled {
+                if let Some(slop) = spec.chip_hit_slop {
+                    chip = chip.hit_slop(slop);
+                } else if !touch && spec.render_chip_with.is_none() {
+                    chip = chip.hit_slop_xy(0.0, ((24.0 - chip_h) * 0.5).max(0.0));
+                }
                 chip = chip.focus_ring(1.5, 0.0, c.border_focus).focus_ring_always();
                 if copy_button_role {
                     let copy_label = label.to_owned();
