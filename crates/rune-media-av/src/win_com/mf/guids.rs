@@ -38,6 +38,10 @@ pub(crate) const MF_MT_AAC_PAYLOAD_TYPE: Guid =
     Guid::from_u128(0xbfbabe79_7434_4d1c_94f0_72a3b9e17188);
 pub(crate) const MF_PD_DURATION: Guid =
     Guid::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
+pub(crate) const MF_SD_LANGUAGE: Guid =
+    Guid::from_u128(0x00af2180_bdc2_423c_abca_f503593bc121);
+pub(crate) const MF_SD_STREAM_NAME: Guid =
+    Guid::from_u128(0x4f1b099d_d314_41e5_a781_7fefaa4c501f);
 pub(crate) const MF_TRANSCODE_CONTAINERTYPE: Guid =
     Guid::from_u128(0x150ff23f_4abc_478b_ac4f_e1916fba1cca);
 pub(crate) const MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN: Guid =
@@ -73,6 +77,26 @@ pub(crate) const MFAudioFormat_Float: Guid =
     Guid::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 pub(crate) const MFAudioFormat_AAC: Guid =
     Guid::from_u128(0x00001610_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_DTS: Guid =
+    Guid::from_u128(0x00000008_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_MP3: Guid =
+    Guid::from_u128(0x00000055_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_WMAudioV8: Guid =
+    Guid::from_u128(0x00000161_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_WMAudioV9: Guid =
+    Guid::from_u128(0x00000162_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_ALAC: Guid =
+    Guid::from_u128(0x00006c61_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_Opus: Guid =
+    Guid::from_u128(0x0000704f_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_FLAC: Guid =
+    Guid::from_u128(0x0000f1ac_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_Dolby_AC3: Guid =
+    Guid::from_u128(0xe06d802c_db46_11cf_b4d1_00805f6cbbea);
+pub(crate) const MFAudioFormat_Dolby_DDPlus: Guid =
+    Guid::from_u128(0xa7fb87af_2d02_42fb_a4d4_05cd93843bdd);
+pub(crate) const MFAudioFormat_Vorbis: Guid =
+    Guid::from_u128(0x8d2fd10b_5841_4a6b_8905_588fec1aded9);
 pub(crate) const MFTranscodeContainerType_MPEG4: Guid =
     Guid::from_u128(0xdc6cd05d_b9d0_40ef_bd35_fa622c1ab28a);
 

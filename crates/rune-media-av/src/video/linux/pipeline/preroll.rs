@@ -27,7 +27,133 @@ pub(super) fn notify_buffering(weak: &Weak<Shared>, ch: &WorkerChannel) {
     }
 }
 
+/// Per-pipeline audio-track state owned by the Linux GStreamer worker thread.
+#[derive(Default)]
+pub(super) struct WorkerAudioTracks {
+    streams: super::super::ffi::GstStreamInfo,
+    has_collection: bool,
+    legacy_published: bool,
+    applied_gen: u64,
+    active: Option<u64>,
+}
+
+impl super::WorkerHandle {
+    /// Forwards the latest `Player::select_audio_track` request to the worker thread.
+    pub(in crate::video::linux) fn sync_audio_track(&self, requested: Option<u64>, req_gen: u64) {
+        let next = requested.map(|id| (id, req_gen));
+        let mut s = lock(&self.channel.state);
+        if s.want_audio_track == next {
+            return;
+        }
+        s.want_audio_track = next;
+        s.cmd_gen = s.cmd_gen.wrapping_add(1);
+        self.channel.cv.notify_one();
+    }
+}
+
 impl WorkerRun {
+    /// Records a `playbin3` `stream-collection` update, publishes selectable audio tracks, and
+    /// re-applies any preserved track selection.
+    pub(super) fn on_stream_collection(
+        &mut self,
+        streams: super::super::ffi::GstStreamInfo,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if self.video_only || pipe.paired.is_some() {
+            return;
+        }
+        let tracks: Vec<_> = streams.audio.iter().map(|(info, _)| info.clone()).collect();
+        let active = self
+            .audio_tracks
+            .active
+            .filter(|&id| tracks.iter().any(|t| t.id == id))
+            .or_else(|| tracks.iter().find(|t| t.is_default).map(|t| t.id))
+            .or_else(|| tracks.first().map(|t| t.id));
+        self.audio_tracks.streams = streams;
+        self.audio_tracks.has_collection = true;
+        self.audio_tracks.active = active;
+        crate::video::audio_track::publish(weak, tracks, active);
+        let want = lock(&ch.state).want_audio_track;
+        if let Some((want_id, req_gen)) = want
+            && Some(want_id) != active
+        {
+            self.audio_tracks.applied_gen = req_gen.wrapping_sub(1);
+            self.sync_audio_track(pipe, ch, weak);
+        }
+    }
+
+    /// Publishes legacy `playbin` `n-audio` tracks once preroll completes if no
+    /// `stream-collection` message arrived.
+    pub(super) fn publish_legacy_audio_tracks(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if self.video_only
+            || pipe.paired.is_some()
+            || pipe.used_playbin3
+            || self.audio_tracks.has_collection
+            || self.audio_tracks.legacy_published
+        {
+            return;
+        }
+        self.audio_tracks.legacy_published = true;
+        let (tracks, active) = super::super::ffi::legacy_playbin_tracks(pipe.playbin());
+        if tracks.is_empty() {
+            return;
+        }
+        self.audio_tracks.active = active;
+        crate::video::audio_track::publish(weak, tracks, active);
+        self.sync_audio_track(pipe, ch, weak);
+    }
+
+    /// Applies any pending `Player::select_audio_track` request on `pipe`.
+    pub(super) fn sync_audio_track(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        if self.video_only || pipe.paired.is_some() {
+            return;
+        }
+        let Some((id, req_gen)) = lock(&ch.state).want_audio_track else { return };
+        if req_gen == self.audio_tracks.applied_gen {
+            return;
+        }
+        self.audio_tracks.applied_gen = req_gen;
+        let ok = if self.audio_tracks.has_collection {
+            if let Some((_, audio_sid)) =
+                self.audio_tracks.streams.audio.iter().find(|(t, _)| t.id == id)
+            {
+                let mut ids = Vec::with_capacity(2);
+                if self.kind == Kind::Video
+                    && let Some(vid) = self.audio_tracks.streams.video_id.as_deref()
+                {
+                    ids.push(vid);
+                }
+                ids.push(audio_sid.as_str());
+                super::super::ffi::send_select_streams(pipe.playbin(), &ids)
+            } else {
+                false
+            }
+        } else if !pipe.used_playbin3
+            && let Ok(idx) = i32::try_from(id)
+            && pipe.playbin().has_property(c"current-audio")
+        {
+            pipe.playbin().set_int_prop(c"current-audio", idx);
+            true
+        } else {
+            false
+        };
+        if ok {
+            self.audio_tracks.active = Some(id);
+        }
+        crate::video::audio_track::publish_active(weak, self.audio_tracks.active);
+    }
     /// Executes a flushing seek and returns whether GStreamer accepted it.
     pub(super) fn execute_seek(
         &mut self,
@@ -278,6 +404,7 @@ impl WorkerRun {
         self.eos = false;
         self.paused_since = None;
         self.stream_has_audio = None;
+        self.audio_tracks = WorkerAudioTracks::default();
         self.has_audio = !self.video_only;
         self.prerolling_unpark = self.ready;
         self.stall.reset();

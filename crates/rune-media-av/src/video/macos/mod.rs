@@ -2,6 +2,7 @@
 //! posters and headless frames, and a bare AVPlayer for audio.
 
 mod asset;
+mod audio_tracks;
 mod compose;
 mod park;
 #[cfg(target_os = "macos")]
@@ -174,6 +175,10 @@ pub(super) struct Player {
     pub(super) looper_failed: bool,
     /// Latched when `AVPlayerLooper` advances across a loop seam; drained by `Port::take_loop_wrap`.
     pub(super) loop_wrapped: bool,
+    /// Whether audio tracks have been read from the ready `AVPlayerItem`.
+    pub(super) audio_tracks_read: bool,
+    /// Last `AudioTrackState::request_gen` applied to this player.
+    pub(super) applied_audio_track_gen: u64,
 }
 
 /// Active (or draining-after-disable) `AVPlayerLooper` and its per-replica video outputs.
@@ -234,6 +239,8 @@ impl Player {
             want_looping: false,
             looper_failed: false,
             loop_wrapped: false,
+            audio_tracks_read: false,
+            applied_audio_track_gen: 0,
         }
     }
 }

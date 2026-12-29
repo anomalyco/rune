@@ -67,6 +67,8 @@ pub(crate) struct Native {
     /// The intent last folded into the phase.
     playing: bool,
     rate: f32,
+    /// Last `AudioTrackState::request_gen` forwarded to the decoder thread.
+    audio_track_gen: u64,
     /// When the frame that draws the clip next should come.
     due: Option<Instant>,
     /// Headless pictures.
@@ -306,6 +308,15 @@ impl Native {
                     c.chapters_loaded = true;
                     c.set_chapters(chapters);
                 }
+                News::AudioTracks { tracks, active } => {
+                    c.set_audio_tracks(tracks, active);
+                    if c.audio_tracks.requested.is_some() && c.audio_tracks.requested != active {
+                        self.audio_track_gen = c.audio_tracks.request_gen.wrapping_sub(1);
+                    }
+                }
+                News::AudioTrackSelected(active) => {
+                    c.set_active_audio_track(active);
+                }
                 News::AudioLost => {
                     if let Some(facts) = &mut self.facts {
                         facts.sound = None;
@@ -401,6 +412,21 @@ impl Native {
         if c.rate != self.rate {
             self.rate = c.rate;
             self.event(shared, c, Event::Rate { target, rate: f64::from(c.rate) });
+        }
+        if !shared.video_only
+            && self.facts.is_some()
+            && c.audio_tracks.request_gen != self.audio_track_gen
+            && let Some(pipe) = &self.pipe
+        {
+            self.audio_track_gen = c.audio_tracks.request_gen;
+            if let Some(id) = c.audio_tracks.requested {
+                pipe.lock().audio_track = Some(id);
+                pipe.poke();
+                let pos = clip_time(c, self.held(shared.kind, target));
+                if pos > 0.0 && c.pending.is_none() {
+                    self.event(shared, c, Event::Seek { to: pos, exact: true });
+                }
+            }
         }
         if let Some(pipe) = &self.pipe {
             let mut inbox = pipe.lock();

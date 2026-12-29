@@ -7,10 +7,14 @@
 #![allow(unsafe_code)]
 
 mod appsrc;
+mod audio_tracks;
 mod dmabuf;
 mod element;
 mod paired;
 mod restrict;
+
+pub(crate) use audio_tracks::GstStreamInfo;
+pub(in crate::video::linux) use audio_tracks::{legacy_playbin_tracks, send_select_streams};
 #[cfg(test)]
 mod seek_pts_tests;
 
@@ -19,7 +23,7 @@ pub(crate) use element::GstElementRef;
 use super::abi::{
     GError, GST_MAP_READ, GST_MESSAGE_ASYNC_DONE, GST_MESSAGE_BUFFERING,
     GST_MESSAGE_DURATION_CHANGED,
-    GST_MESSAGE_ELEMENT, GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GST_STREAM_TYPE_AUDIO, GstApi,
+    GST_MESSAGE_ELEMENT, GST_MESSAGE_EOS, GST_MESSAGE_ERROR, GstApi,
     GstBuffer, GstMapInfo, GstMessage, take_gerror,
 };
 use super::caps::{
@@ -45,7 +49,7 @@ pub(crate) enum BusEvent {
     AsyncDone,
     Buffering { percent: i32 },
     DurationChanged,
-    StreamCollection { has_audio: bool },
+    StreamCollection { has_audio: bool, streams: GstStreamInfo },
     Other,
 }
 
@@ -215,21 +219,13 @@ impl GstBusRef {
         if coll.is_null() {
             return BusEvent::Other;
         }
-        let mut has_audio = false;
-        // SAFETY: `coll` is a live `GstStreamCollection*`; elements returned by
-        // `gst_stream_collection_get_stream` are borrowed (transfer-none).
-        unsafe {
-            let n = coll_size(coll);
-            for i in 0..n {
-                let s = coll_stream(coll, i);
-                if !s.is_null() && (stream_type(s) & GST_STREAM_TYPE_AUDIO) != 0 {
-                    has_audio = true;
-                    break;
-                }
-            }
-            (self.api.gst_object_unref)(coll);
-        }
-        BusEvent::StreamCollection { has_audio }
+        let _ = (coll_size, coll_stream, stream_type);
+        // SAFETY: `coll` is a live, non-null `GstStreamCollection*` and the three collection
+        // function pointers were verified `Some` above.
+        let (has_audio, streams) = unsafe { audio_tracks::parse_stream_collection(self.api, coll) };
+        // SAFETY: `coll` is transfer-full from `gst_message_parse_stream_collection`.
+        unsafe { (self.api.gst_object_unref)(coll) };
+        BusEvent::StreamCollection { has_audio, streams }
     }
 }
 

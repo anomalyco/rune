@@ -901,7 +901,7 @@ pub use rune_media_av::{
     AudioInputFeeder, AudioInputState, AudioInputStream, AudioLoopBounds, AudioMixerOutput,
     AudioOutput, AudioOutputDevice, AudioOutputError, AudioOutputSpec, AudioOutputState,
     AudioPosition, AudioPushError, AudioRenderCallback,
-    AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
+    AudioRenderInfo, AudioTrackInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
     CallbackPcmSource, Camera, CameraConfig, CameraDevice, CameraError, CameraPosition, Chapter, ClockError, ClockMode,
     DEFAULT_FALLBACK_GOP_WINDOW, DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket,
     DecodedThumbnail, FakeAudioDevices, FakeAudioDevicesGuard, FakeCamera, FakeCameraGuard,

@@ -68,6 +68,7 @@ pub(super) struct WorkerRun {
     pub(super) paused_since: Option<Instant>,
     pub(super) has_audio: bool,
     pub(super) stream_has_audio: Option<bool>,
+    pub(super) audio_tracks: super::preroll::WorkerAudioTracks,
     video_caps: Option<NegotiatedCaps>,
     pub(super) dmabuf_disabled: bool,
     pub(super) awaiting_cpu_replacement: bool,
@@ -138,7 +139,8 @@ impl WorkerRun {
                 wake_owner(weak, self.kind);
             }
             BusEvent::Buffering { percent } => self.on_buffering_message(percent, ch, weak),
-            BusEvent::StreamCollection { has_audio } => {
+            BusEvent::StreamCollection { has_audio, streams } => {
+                self.on_stream_collection(streams, pipe, ch, weak);
                 if let Some(watch) = &mut self.preroll {
                     watch.note_bus_activity(rune_core::time::now());
                 }
@@ -306,6 +308,7 @@ impl WorkerRun {
                 }
             }
         }
+        self.publish_legacy_audio_tracks(pipe, ch, weak);
         super::preroll::notify_buffering(weak, ch);
         wake_owner(weak, self.kind);
     }
@@ -370,6 +373,7 @@ pub(super) fn run_worker(
         paused_since: None,
         has_audio: !video_only,
         stream_has_audio: None,
+        audio_tracks: Default::default(),
         video_caps: None,
         dmabuf_disabled: pipe.as_ref().is_some_and(|p| p.dmabuf_disabled),
         awaiting_cpu_replacement: false,
@@ -603,6 +607,7 @@ pub(super) fn run_worker(
             WorkerDrive::WaitBeforePark { remaining, undrawn } => {
                 if let Some(p) = &pipe {
                     run.sync_audio_props(p, want_muted, want_volume);
+                    run.sync_audio_track(p, &ch, &weak);
                 }
                 run.applied_gen = cmd_gen;
                 if run.paused_since.is_none() {
@@ -637,6 +642,7 @@ pub(super) fn run_worker(
             || (want_playing && !run.applied_playing)
         {
             run.sync_audio_props(p, want_muted, want_volume);
+            run.sync_audio_track(p, &ch, &weak);
             run.applied_gen = cmd_gen;
             if let Some(seek) = pending_seek {
                 let _ok = run.execute_seek(p, &ch, seek, want_playing, true);

@@ -456,6 +456,8 @@ pub(crate) struct Control {
     pub(super) chapters: Vec<super::Chapter>,
     /// Whether a chapter scan has already run or been scheduled for this clip.
     pub(super) chapters_loaded: bool,
+    /// Discovered audio tracks and pending selection intent.
+    pub(super) audio_tracks: super::audio_track::AudioTrackState,
     pub(super) run: Run,
     pub(super) stage: Stage,
     /// Fences poster requests: a request for a new time or a native player taking over moves
@@ -474,6 +476,56 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    /// Replaces the discovered audio-track list and active track ID, bumping `generation` on change.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn set_audio_tracks(
+        &mut self,
+        tracks: Vec<super::AudioTrackInfo>,
+        active: Option<u64>,
+    ) -> bool {
+        if self.video_only {
+            return false;
+        }
+        if self.audio_tracks.set_tracks(tracks, active) {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates the active audio track ID, bumping `generation` on change.
+    #[cfg_attr(
+        not(any(
+            all(target_os = "macos", feature = "macos-media"),
+            all(target_os = "ios", feature = "ios-media"),
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
+            test,
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn set_active_audio_track(&mut self, active: Option<u64>) -> bool {
+        if self.video_only {
+            return false;
+        }
+        if self.audio_tracks.set_active(active) {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Replaces cached chapter markers with the normalized list, bumping `generation` on change.
     pub(super) fn set_chapters(&mut self, chapters: Vec<super::Chapter>) -> bool {
         let chapters = super::chapters::normalize(chapters);
@@ -535,6 +587,7 @@ impl Default for Control {
             meta: None,
             chapters: Vec::new(),
             chapters_loaded: false,
+            audio_tracks: super::audio_track::AudioTrackState::default(),
             run: Run::default(),
             stage: Stage::default(),
             posters: Seq::default(),
