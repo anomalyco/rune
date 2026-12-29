@@ -134,7 +134,8 @@ impl MeasureSpec {
         let closable_slot = item.closable && self.has_close;
         let has_slot = closable_slot || item.status.is_some();
         let touch_status = self.hover_none && closable_slot && item.status.is_some();
-        tab::intrinsic_width(&item.title, has_slot, touch_status, self.font, k)
+        let font = if item.italic { self.font.italic() } else { self.font };
+        tab::intrinsic_width(&item.title, has_slot, touch_status, font, k)
     }
 
     pub(super) fn measure(self, item: &TabItemCore<'_>, slot_width: Option<f32>, k: &Kit) -> f32 {

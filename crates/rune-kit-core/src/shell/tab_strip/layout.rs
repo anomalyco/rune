@@ -76,6 +76,7 @@ pub(super) struct TabItemCore<'a> {
     pub closable: bool,
     pub close_label: Option<String>,
     pub marked: bool,
+    pub italic: bool,
     pub pulse_seq: u32,
     pub editor: Option<El>,
     pub window_drag: bool,
@@ -94,7 +95,7 @@ impl<'a> TabItemCore<'a> {
     pub(super) fn new(id: Cow<'a, str>, title: Cow<'a, str>) -> Self {
         TabItemCore {
             id, title, subtitle: None, help: None, help_detail: None, avatar: None, icon: None,
-            status: None, pinned: false, closable: true, close_label: None, marked: false,
+            status: None, pinned: false, closable: true, close_label: None, marked: false, italic: false,
             pulse_seq: 0, editor: None, window_drag: false, drag_out: false, press_on_down: false,
             on_secondary_press: None, controls: None, description: None, allow_drop_onto: None, width: None, wrap: None,
             memo_version: None,

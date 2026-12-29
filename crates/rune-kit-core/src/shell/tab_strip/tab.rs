@@ -220,7 +220,7 @@ fn build_inner(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, s
     let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room, k));
     let auto_label_help = auto_help && !slot_auto_title;
     let title_el = (!icon_only).then(|| {
-        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room }, k)
+        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room, italic: item.italic }, k)
     });
     pill = match (item.subtitle, title_el) {
         (Some(sub), Some(t)) if vertical => attach_two_line(pill, lead_el, t, sub, auto_label_help, k),
@@ -595,6 +595,7 @@ struct TitleLook {
     slot_at_rest: bool,
     has_slot: bool,
     room: f32,
+    italic: bool,
 }
 
 /// What the status slot needs to know about its tab.
@@ -750,11 +751,11 @@ fn tab_memo_digest(id: &str, item: &TabItemCore<'_>, at: &Place, prev: Option<&s
     (st.memo.strip, id).hash(&mut h);
     let TabItemCore {
         id: _, title, subtitle, help, help_detail, avatar, icon, status, pinned, closable, close_label,
-        marked, pulse_seq, editor: _, window_drag, drag_out, press_on_down, on_secondary_press, controls, description,
+        marked, italic, pulse_seq, editor: _, window_drag, drag_out, press_on_down, on_secondary_press, controls, description,
         allow_drop_onto, width: item_width, wrap, memo_version,
     } = item;
     (*memo_version, title, subtitle.as_deref(), help.as_deref(), help_detail.as_deref(), avatar.is_some()).hash(&mut h);
-    (icon.map(std::ptr::from_ref::<rune::Icon>), *status, *pinned, *closable, close_label.as_deref(), *marked).hash(&mut h);
+    (icon.map(std::ptr::from_ref::<rune::Icon>), *status, *pinned, *closable, close_label.as_deref(), *marked, *italic).hash(&mut h);
     (*pulse_seq, *window_drag, *drag_out, *press_on_down, on_secondary_press.is_some(), controls.as_deref(), description.as_deref()).hash(&mut h);
     (*allow_drop_onto, item_width.map(f32_bits), wrap.is_some()).hash(&mut h);
     let Place {
@@ -1170,5 +1171,72 @@ mod memo_tests {
         let a = CaptureBind { pitches: RefCell::new(Vec::new()), state_type: std::any::TypeId::of::<u8>() };
         let b = CaptureBind { pitches: RefCell::new(Vec::new()), state_type: std::any::TypeId::of::<u16>() };
         assert_ne!(StripMemo::new(&st, &[100.0], false, &a, &k).strip, StripMemo::new(&st, &[100.0], false, &b, &k).strip);
+    }
+
+    #[test]
+    fn memo_invalidates_when_italic_toggles() {
+        struct App {
+            auto_italic: bool,
+            ver_italic: bool,
+            tick: u64,
+        }
+
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            let k = Kit::neutral(true);
+            let strip = TabStrip::<App>::new("italic-memo", TabOrientation::Horizontal)
+                .tabs([
+                    TabItem::new("auto", "Preview.rs").italic(s.auto_italic),
+                    TabItem::new("ver", "Pinned.rs").italic(s.ver_italic).memo_version(Some(1)),
+                    TabItem::new("stay", "Other.rs"),
+                ])
+                .viewport_width(Some(600.0))
+                .overflow_chevrons(false)
+                .build(&k);
+            col().size(600.0, 80.0).child(strip)
+        }
+
+        fn label_italic(rt: &Runtime<App>, tab_key: &str) -> bool {
+            let needle = format!("/{tab_key}/");
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("label") && e.path.contains(&needle))
+                .and_then(|e| e.text_style)
+                .expect("tab title label text_style")
+                .italic
+        }
+
+        let mut t = 0.0;
+        let mut rt = Runtime::new(App { auto_italic: false, ver_italic: false, tick: 0 }, view, (600.0, 80.0), Env::new(true, 1.0));
+        rt.frame(t);
+        t += DT;
+        rt.frame(t);
+        assert!(take_tab_builds() >= 3);
+        assert!(!label_italic(&rt, "t-auto"));
+        assert!(!label_italic(&rt, "t-ver"));
+
+        t += DT;
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 0);
+
+        t += DT;
+        rt.update(|s, _| s.auto_italic = true);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 1);
+        assert!(label_italic(&rt, "t-auto"));
+        assert!(!label_italic(&rt, "t-ver"));
+
+        t += DT;
+        rt.update(|s, _| s.ver_italic = true);
+        rt.frame(t);
+        assert_eq!(take_tab_builds(), 1);
+        assert!(label_italic(&rt, "t-ver"));
+
+        // Toggling back may hit the previously cached upright digest, so only assert the output.
+        t += DT;
+        rt.update(|s, _| s.auto_italic = false);
+        rt.frame(t);
+        assert!(take_tab_builds() <= 1);
+        assert!(!label_italic(&rt, "t-auto"));
     }
 }

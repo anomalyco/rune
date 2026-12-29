@@ -113,8 +113,9 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     if let Some(field) = editor {
         return editor_title(field);
     }
-    let TitleLook { vertical, slot_at_rest, has_slot, room } = look;
+    let TitleLook { vertical, slot_at_rest, has_slot, room, italic } = look;
     let font = title_font(k);
+    let font = if italic { font.italic() } else { font };
     let hide = if at.content_width {
         title_hides_on_hover(at, has_slot, room, k)
     } else {

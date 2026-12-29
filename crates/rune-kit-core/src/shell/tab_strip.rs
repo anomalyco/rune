@@ -162,6 +162,8 @@ impl<'a, S: 'static> TabItem<'a, S> {
         [set] closable(closable: bool) => core.closable;
         /// Highlights the tab while its context menu is open.
         [set] marked(marked: bool) => core.marked;
+        /// Draws and measures the title in italics (for example, a preview tab that the next open replaces). Default `false`.
+        [set] italic(italic: bool) => core.italic;
         /// Raise it to ring a background tab once (900 ms), as a prompt arriving does.
         [set] pulse(seq: u32) => core.pulse_seq;
         /// A field in place of the title while renaming in place. The tab doesn't drag meanwhile.
