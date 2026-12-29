@@ -162,3 +162,96 @@ fn a_shown_zone_leaving_hears_its_leave() {
     assert_eq!(leaving(0.05, false), [true, false], "through its exit");
     assert_eq!(leaving(0.05, true), [true, false], "at once");
 }
+
+#[test]
+fn pure_press_on_down_allows_delayed_enter_and_defer_while_capturing_presses_block() {
+    #[derive(Default)]
+    struct S {
+        heard: Vec<bool>,
+        self_heard: Vec<bool>,
+        defer_once: bool,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .child(el().key("normal").size(80.0, 24.0).on_press(|_: &mut S| {}))
+            .child(
+                el().key("drag-down")
+                    .size(80.0, 24.0)
+                    .press_on_down()
+                    .on_press(|_: &mut S| {})
+                    .on_drag(|_: &mut S, _, _| {}),
+            )
+            .child(
+                el().key("pure-down")
+                    .size(80.0, 24.0)
+                    .press_on_down()
+                    .on_press(|_: &mut S| {})
+                    .hover_delays(Duration::from_millis(40), Duration::ZERO)
+                    .on_hover_change(|s: &mut S, inside, _| s.self_heard.push(inside)),
+            )
+            .child(
+                el().key("zone")
+                    .size(80.0, 40.0)
+                    .hover_delays(Duration::from_millis(40), Duration::ZERO)
+                    .on_hover_change(|s: &mut S, inside, tx| {
+                        if inside && s.defer_once {
+                            s.defer_once = false;
+                            tx.defer_hover_enter(Duration::from_millis(50));
+                            return;
+                        }
+                        s.heard.push(inside);
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (nx, ny) = rt.find("normal").unwrap();
+    let (dx, dy) = rt.find("drag-down").unwrap();
+    let (px, py) = rt.find("pure-down").unwrap();
+    let (zx, zy) = rt.find("zone").unwrap();
+
+    // A normal held press blocks delayed hover enters.
+    rt.pointer_move(nx, ny);
+    rt.pointer_down(nx, ny);
+    rt.pointer_move(zx, zy);
+    rt.frame(0.1);
+    assert!(rt.state.heard.is_empty(), "normal held press must block delayed enter");
+    rt.pointer_up(zx, zy);
+    rt.pointer_move(180.0, 180.0);
+    rt.frame(0.0);
+
+    // A press_on_down trigger that also drags keeps capturing hover and blocks delayed enters.
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_move(zx, zy);
+    rt.frame(0.1);
+    assert!(rt.state.heard.is_empty(), "draggable press_on_down must block delayed enter");
+    rt.pointer_up(zx, zy);
+    rt.pointer_move(180.0, 180.0);
+    rt.frame(0.0);
+
+    // Pressing a pure press_on_down trigger cancels its own pending wait while stationary.
+    rt.pointer_move(px, py);
+    rt.frame(0.02);
+    rt.pointer_down(px, py);
+    rt.frame(0.1);
+    assert!(rt.state.self_heard.is_empty(), "stationary press must stay paused until move");
+
+    // Moving onto a delayed-hover zone while still holding the pure press_on_down trigger starts
+    // the wait, and `defer_hover_enter` re-arms it while the button remains held.
+    rt.state.defer_once = true;
+    rt.pointer_move(zx, zy);
+    rt.frame(0.03);
+    assert!(rt.state.heard.is_empty());
+    rt.frame(0.02);
+    assert!(!rt.state.defer_once, "first enter fired and deferred");
+    assert!(rt.state.heard.is_empty(), "deferred enter must wait again");
+    rt.frame(0.03);
+    assert!(rt.state.heard.is_empty());
+    rt.frame(0.03);
+    assert_eq!(rt.state.heard, [true], "deferred enter must fire while pure press_on_down is held");
+    rt.pointer_up(zx, zy);
+}

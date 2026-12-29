@@ -19,8 +19,8 @@ use super::*;
 
 #[derive(Debug, PartialEq)]
 #[doc(hidden)] pub enum Event {
-    /// Whether the pointer is inside it now; `may_enter` is false while a held press, or a
-    /// press or blur the pointer hasn't moved since, keeps an enter from starting its wait.
+    /// Whether the pointer is inside it now; `may_enter` is false while a held press that
+    /// blocks hover, or a press or blur the pointer hasn't moved since, blocks an enter wait.
     /// `delay` is its [enter, exit] delay in seconds.
     Settle {
         inside: bool,
@@ -224,6 +224,20 @@ impl capture::PointerState {
 }
 
 impl RuntimeCore {
+    /// Whether a `hover_delays` element may start or re-arm an enter wait.
+    ///
+    /// A press or blur pauses enters until the pointer next moves, and a held press that retains
+    /// hover capture (or an `on_press_with` modified press) keeps blocking enters. Pure
+    /// `El::press_on_down` triggers (such as menu bar titles) already fired on down and do not
+    /// capture hover, so sliding from one onto a delayed-hover row starts its wait once the
+    /// pointer moves.
+    #[inline]
+    fn hover_delay_may_enter(&self) -> bool {
+        !self.pointer.hover_paused
+            && !self.press_retains_hover_capture()
+            && !self.pointer.press.held().is_some_and(|h| h.modified_press.is_some())
+    }
+
     /// Starts or drops the waits of `hover_delays` elements whose inside changed.
     #[doc(hidden)] pub fn settle_hover_delays(&mut self) {
         let mut paths: Vec<types::NodePath> =
@@ -236,9 +250,7 @@ impl RuntimeCore {
         rune_core::sort::small_sort_unstable_by(&mut paths, |a, b| a < b);
         paths.dedup();
         let now = self.now_clock();
-        // A held button, or a press or blur until the pointer next moves, never starts the
-        // wait to report an enter.
-        let may_enter = !self.pointer.press.is_held() && !self.pointer.hover_paused;
+        let may_enter = self.hover_delay_may_enter();
         for path in paths {
             // Gone or on its way out: a shown hover hears its leave now, a pending enter just
             // stops waiting.
@@ -270,8 +282,7 @@ impl RuntimeCore {
     /// Re-arms `path`'s delayed enter for `delay` from `self.clock` while the pointer remains
     /// inside `path` (`Tx::defer_hover_enter`).
     #[doc(hidden)] pub fn defer_hover_enter(&mut self, path: &types::NodePath, delay: std::time::Duration) {
-        if self.pointer.press.is_held()
-            || self.pointer.hover_paused
+        if !self.hover_delay_may_enter()
             || !self.pointer.hover_within.iter().any(|p| p.as_str() == path.as_str())
             || !self.node(path).is_some_and(|n| n.handlers.hover_delay != [0.0; 2])
         {
