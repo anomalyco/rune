@@ -217,6 +217,7 @@ impl WebMediaHost for DomMediaHost<'_> {
                 self.deferred.dropped_attaches.push(uninvoked);
             }
             self.native.pip_active = false;
+            self.native.ass_tracks.reset_active();
             let _ = self.native.tracks.clear_active_cues();
         }
     }

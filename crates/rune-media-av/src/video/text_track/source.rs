@@ -9,22 +9,32 @@ use std::path::{Path, PathBuf};
 /// Maximum byte length accepted for a percent-decoded local `file://` URL path.
 const MAX_FILE_URL_PATH_BYTES: usize = 32 * 1024;
 
-/// Loads UTF-8 WebVTT text from a local path, local `file://` URL, or `data:text/vtt` URL,
-/// returning `(normalized_key, vtt_text)`. Returns `None` for empty strings, network schemes,
+/// Format hint inferred from a native subtitle source's MIME type (for `data:` URLs) or left to
+/// header sniffing (for local files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceFormat {
+    Auto,
+    WebVtt,
+    Ass,
+}
+
+/// Loads UTF-8 WebVTT or ASS/SSA text from a local path, local `file://` URL, or `data:` URL
+/// (`text/vtt`, `text/x-ssa`, `text/x-ass`, `text/ass`, `text/ssa`), returning
+/// `(normalized_key, text, format_hint)`. Returns `None` for empty strings, network schemes,
 /// remote `file://` hosts, symlinks/non-regular files, oversized payloads, or invalid UTF-8.
-pub(super) fn load_native_track_source(url: &str) -> Option<(String, String)> {
+pub(super) fn load_native_track_source(url: &str) -> Option<(String, String, SourceFormat)> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
     if starts_with_ignore_ascii_case(trimmed, "data:") {
-        let vtt = parse_data_vtt_url(trimmed)?;
-        return Some((trimmed.to_owned(), vtt));
+        let (text, fmt) = parse_data_track_url(trimmed)?;
+        return Some((trimmed.to_owned(), text, fmt));
     }
     if starts_with_ignore_ascii_case(trimmed, "file:") {
         let path = parse_file_url_to_path(trimmed)?;
-        let vtt = read_local_vtt(&path)?;
-        return Some((trimmed.to_owned(), vtt));
+        let text = read_local_vtt(&path)?;
+        return Some((trimmed.to_owned(), text, SourceFormat::Auto));
     }
     if has_unsupported_scheme(trimmed)
         || trimmed.starts_with("\\\\")
@@ -32,8 +42,8 @@ pub(super) fn load_native_track_source(url: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    let vtt = read_local_vtt(Path::new(trimmed))?;
-    Some((trimmed.to_owned(), vtt))
+    let text = read_local_vtt(Path::new(trimmed))?;
+    Some((trimmed.to_owned(), text, SourceFormat::Auto))
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -59,16 +69,32 @@ fn has_unsupported_scheme(s: &str) -> bool {
 }
 
 /// Decodes a `data:text/vtt` URL (percent-encoded or `;base64`, optional UTF-8 charset).
+#[cfg(test)]
 pub(super) fn parse_data_vtt_url(url: &str) -> Option<String> {
+    let (text, fmt) = parse_data_track_url(url)?;
+    (fmt == SourceFormat::WebVtt).then_some(text)
+}
+
+/// Decodes a `data:` subtitle URL (`text/vtt`, `text/x-ssa`, `text/x-ass`, `text/ass`, or
+/// `text/ssa`; percent-encoded or `;base64`, optional UTF-8 charset).
+fn parse_data_track_url(url: &str) -> Option<(String, SourceFormat)> {
     if !starts_with_ignore_ascii_case(url, "data:") {
         return None;
     }
     let (meta, payload) = url[5..].split_once(',')?;
     let mut parts = meta.split(';').map(str::trim);
     let mime = parts.next()?;
-    if !mime.eq_ignore_ascii_case("text/vtt") {
+    let fmt = if mime.eq_ignore_ascii_case("text/vtt") {
+        SourceFormat::WebVtt
+    } else if mime.eq_ignore_ascii_case("text/x-ssa")
+        || mime.eq_ignore_ascii_case("text/x-ass")
+        || mime.eq_ignore_ascii_case("text/ass")
+        || mime.eq_ignore_ascii_case("text/ssa")
+    {
+        SourceFormat::Ass
+    } else {
         return None;
-    }
+    };
     let params: Vec<&str> = parts.collect();
     let is_base64 = params.last().is_some_and(|p| p.eq_ignore_ascii_case("base64"));
     let param_end = if is_base64 { params.len() - 1 } else { params.len() };
@@ -89,7 +115,7 @@ pub(super) fn parse_data_vtt_url(url: &str) -> Option<String> {
     } else {
         percent_decode_bounded(payload, MAX_WEBVTT_BYTES)?
     };
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes).ok().map(|text| (text, fmt))
 }
 
 /// Converts a local `file:///...` or `file://localhost/...` URL into a local filesystem path,

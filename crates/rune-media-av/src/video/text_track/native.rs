@@ -1,11 +1,14 @@
-//! Native and headless WebVTT text-track state attached lazily to `video::Shared`.
+//! Native and headless WebVTT and ASS/SSA text-track state attached lazily to `video::Shared`.
 //!
 //! `TextTrackSlot` keeps its mutex strictly as a leaf lock (never acquiring `ctl`, `native`,
 //! `wakes`, or `waker` while held) and gates playback-tick synchronization behind an `AtomicBool`
 //! so clips without active captions pay a single acquire load per tick and zero heap allocation.
 
-use super::registry::{TextTrackRegistry, join_active_cues};
-use super::source::load_native_track_source;
+use super::ass::{AssCueTable, has_ass_header, parse_ass};
+use super::cue::SubtitleCue;
+use super::has_webvtt_header;
+use super::registry::{TextTrackKind, TextTrackRegistry, join_active_cues};
+use super::source::{SourceFormat, load_native_track_source};
 use super::webvtt::{CueTable, parse_webvtt, sanitize_time};
 use crate::lock::lock;
 use crate::video::Shared;
@@ -13,12 +16,65 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const INLINE_SOURCE_KEY: &str = "inline:webvtt";
+const INLINE_WEBVTT_KEY: &str = "inline:webvtt";
+const INLINE_ASS_KEY: &str = "inline:ass";
+
+#[derive(PartialEq)]
+enum ParsedCues {
+    WebVtt(CueTable),
+    Ass(AssCueTable),
+}
+
+impl ParsedCues {
+    fn kind(&self) -> TextTrackKind {
+        match self {
+            Self::WebVtt(_) => TextTrackKind::WebVtt,
+            Self::Ass(_) => TextTrackKind::Ass,
+        }
+    }
+
+    fn active_texts_at(&self, time: f64) -> Vec<String> {
+        match self {
+            Self::WebVtt(table) => table.active_at(time),
+            Self::Ass(table) => table.active_texts_at(time),
+        }
+    }
+
+    fn active_styled_at(&self, time: f64) -> Vec<SubtitleCue> {
+        match self {
+            Self::WebVtt(table) => table.active_styled_at(time),
+            Self::Ass(table) => table.active_styled_at(time),
+        }
+    }
+
+    fn next_boundary_after(&self, time: f64) -> Option<f64> {
+        match self {
+            Self::WebVtt(table) => table.next_boundary_after(time),
+            Self::Ass(table) => table.next_boundary_after(time),
+        }
+    }
+}
+
+fn parse_source_payload(text: &str, fmt: SourceFormat) -> Option<ParsedCues> {
+    match fmt {
+        SourceFormat::WebVtt => parse_webvtt(text).ok().map(ParsedCues::WebVtt),
+        SourceFormat::Ass => parse_ass(text).ok().map(ParsedCues::Ass),
+        SourceFormat::Auto => {
+            if has_webvtt_header(text) {
+                parse_webvtt(text).ok().map(ParsedCues::WebVtt)
+            } else if has_ass_header(text) {
+                parse_ass(text).ok().map(ParsedCues::Ass)
+            } else {
+                None
+            }
+        }
+    }
+}
 
 struct ParsedTrack {
     id: u64,
     revision: u64,
-    cues: CueTable,
+    cues: ParsedCues,
 }
 
 struct TrackMeta<'a> {
@@ -32,21 +88,25 @@ struct NativeTextTracks {
     registry: TextTrackRegistry,
     parsed: Vec<ParsedTrack>,
     last_eval: Option<(u64, u64, u64)>,
+    /// Active cue indices for the currently selected ASS/SSA track so transitions between cues
+    /// with identical plain text (for example style or position changes) still wake views.
+    active_ass_indices: Vec<usize>,
 }
 
 impl NativeTextTracks {
     fn add_parsed(
         &mut self,
         meta: TrackMeta<'_>,
-        cues: CueTable,
+        cues: ParsedCues,
         time: f64,
     ) -> Option<(u64, bool)> {
         let (id, mut view_dirty) =
-            self.registry.add_validated(meta.key, meta.language, meta.label)?;
+            self.registry.add_validated_kind(cues.kind(), meta.key, meta.language, meta.label)?;
         let revision = self.registry.revision_of(id)?;
         self.parsed.push(ParsedTrack { id, revision, cues });
         if self.registry.active() == Some(id) {
             self.last_eval = None;
+            self.active_ass_indices.clear();
             if self.sync_at(time) {
                 view_dirty = true;
             }
@@ -58,12 +118,13 @@ impl NativeTextTracks {
         &mut self,
         id: u64,
         meta: TrackMeta<'_>,
-        cues: CueTable,
+        cues: ParsedCues,
         time: f64,
     ) -> Option<bool> {
         let cues_changed = self.parsed.iter().find(|p| p.id == id).is_none_or(|p| p.cues != cues);
-        let outcome = self.registry.replace_validated(
+        let outcome = self.registry.replace_validated_kind(
             id,
+            cues.kind(),
             meta.key,
             meta.language,
             meta.label,
@@ -79,6 +140,7 @@ impl NativeTextTracks {
             }
             if self.registry.active() == Some(id) {
                 self.last_eval = None;
+                self.active_ass_indices.clear();
             }
         }
         let mut view_dirty = outcome.view_dirty;
@@ -93,6 +155,7 @@ impl NativeTextTracks {
         self.parsed.retain(|p| p.id != id);
         if self.last_eval.is_some_and(|(eid, _, _)| eid == id) {
             self.last_eval = None;
+            self.active_ass_indices.clear();
         }
         Some(view_dirty)
     }
@@ -101,6 +164,7 @@ impl NativeTextTracks {
         let (_, view_dirty) = self.registry.clear();
         self.parsed.clear();
         self.last_eval = None;
+        self.active_ass_indices.clear();
         view_dirty
     }
 
@@ -110,6 +174,7 @@ impl NativeTextTracks {
             return Some(false);
         }
         self.last_eval = None;
+        self.active_ass_indices.clear();
         self.sync_at(time);
         Some(true)
     }
@@ -117,10 +182,12 @@ impl NativeTextTracks {
     fn sync_at(&mut self, time: f64) -> bool {
         let Some(id) = self.registry.active() else {
             self.last_eval = None;
+            self.active_ass_indices.clear();
             return self.registry.clear_active_cues();
         };
         let Some(track) = self.parsed.iter().find(|p| p.id == id) else {
             self.last_eval = None;
+            self.active_ass_indices.clear();
             return self.registry.clear_active_cues();
         };
         let t = sanitize_time(time);
@@ -129,8 +196,22 @@ impl NativeTextTracks {
             return false;
         }
         self.last_eval = Some(key);
-        let cues = track.cues.active_at(t);
-        self.registry.set_active_cues(cues)
+        match &track.cues {
+            ParsedCues::WebVtt(table) => {
+                self.active_ass_indices.clear();
+                self.registry.set_active_cues(table.active_at(t))
+            }
+            ParsedCues::Ass(table) => {
+                let indices = table.active_indices_at(t);
+                if self.active_ass_indices == indices {
+                    return false;
+                }
+                let texts = table.texts_for_indices(&indices);
+                self.active_ass_indices = indices;
+                let _ = self.registry.set_active_cues(texts);
+                true
+            }
+        }
     }
 
     /// Evaluates active cues at `time` without updating `last_eval` or the cached snapshot so
@@ -147,8 +228,19 @@ impl NativeTextTracks {
         if self.last_eval == Some(key) {
             Cow::Borrowed(self.registry.active_cues())
         } else {
-            Cow::Owned(track.cues.active_at(t))
+            Cow::Owned(track.cues.active_texts_at(t))
         }
+    }
+
+    /// Evaluates active structured cues at `time` without mutating `last_eval` or cached state.
+    fn active_styled_cues_at(&self, time: f64) -> Vec<SubtitleCue> {
+        let Some(id) = self.registry.active() else {
+            return Vec::new();
+        };
+        let Some(track) = self.parsed.iter().find(|p| p.id == id) else {
+            return Vec::new();
+        };
+        track.cues.active_styled_at(sanitize_time(time))
     }
 
     fn next_boundary_after(&self, time: f64) -> Option<f64> {
@@ -206,7 +298,7 @@ fn notify_view_change(shared: &Shared) {
     shared.settle(true);
 }
 
-fn insert_parsed(shared: &Shared, meta: TrackMeta<'_>, cues: CueTable) -> Option<u64> {
+fn insert_parsed(shared: &Shared, meta: TrackMeta<'_>, cues: ParsedCues) -> Option<u64> {
     let time = shared.text_track_time();
     if lock(&shared.ctl).failed() {
         return None;
@@ -224,7 +316,7 @@ fn insert_parsed(shared: &Shared, meta: TrackMeta<'_>, cues: CueTable) -> Option
     Some(id)
 }
 
-fn swap_parsed(shared: &Shared, id: u64, meta: TrackMeta<'_>, cues: CueTable) -> bool {
+fn swap_parsed(shared: &Shared, id: u64, meta: TrackMeta<'_>, cues: ParsedCues) -> bool {
     let time = shared.text_track_time();
     if lock(&shared.ctl).failed() {
         return false;
@@ -255,8 +347,8 @@ pub(super) fn add_text_track(
     if lock(&shared.ctl).failed() {
         return None;
     }
-    let (key, vtt) = load_native_track_source(url)?;
-    let cues = parse_webvtt(&vtt).ok()?;
+    let (key, text, fmt) = load_native_track_source(url)?;
+    let cues = parse_source_payload(&text, fmt)?;
     insert_parsed(shared, TrackMeta { key, language, label }, cues)
 }
 
@@ -269,8 +361,21 @@ pub(super) fn add_text_track_webvtt(
     if lock(&shared.ctl).failed() {
         return None;
     }
-    let cues = parse_webvtt(vtt).ok()?;
-    insert_parsed(shared, TrackMeta { key: INLINE_SOURCE_KEY.to_owned(), language, label }, cues)
+    let cues = ParsedCues::WebVtt(parse_webvtt(vtt).ok()?);
+    insert_parsed(shared, TrackMeta { key: INLINE_WEBVTT_KEY.to_owned(), language, label }, cues)
+}
+
+pub(super) fn add_text_track_ass(
+    shared: &Shared,
+    ass: &str,
+    language: &str,
+    label: Option<&str>,
+) -> Option<u64> {
+    if lock(&shared.ctl).failed() {
+        return None;
+    }
+    let cues = ParsedCues::Ass(parse_ass(ass).ok()?);
+    insert_parsed(shared, TrackMeta { key: INLINE_ASS_KEY.to_owned(), language, label }, cues)
 }
 
 pub(super) fn replace_text_track(
@@ -283,10 +388,10 @@ pub(super) fn replace_text_track(
     if lock(&shared.ctl).failed() || !shared.text_tracks.contains(id) {
         return false;
     }
-    let Some((key, vtt)) = load_native_track_source(url) else {
+    let Some((key, text, fmt)) = load_native_track_source(url) else {
         return false;
     };
-    let Ok(cues) = parse_webvtt(&vtt) else {
+    let Some(cues) = parse_source_payload(&text, fmt) else {
         return false;
     };
     swap_parsed(shared, id, TrackMeta { key, language, label }, cues)
@@ -305,7 +410,33 @@ pub(super) fn replace_text_track_webvtt(
     let Ok(cues) = parse_webvtt(vtt) else {
         return false;
     };
-    swap_parsed(shared, id, TrackMeta { key: INLINE_SOURCE_KEY.to_owned(), language, label }, cues)
+    swap_parsed(
+        shared,
+        id,
+        TrackMeta { key: INLINE_WEBVTT_KEY.to_owned(), language, label },
+        ParsedCues::WebVtt(cues),
+    )
+}
+
+pub(super) fn replace_text_track_ass(
+    shared: &Shared,
+    id: u64,
+    ass: &str,
+    language: &str,
+    label: Option<&str>,
+) -> bool {
+    if lock(&shared.ctl).failed() || !shared.text_tracks.contains(id) {
+        return false;
+    }
+    let Ok(cues) = parse_ass(ass) else {
+        return false;
+    };
+    swap_parsed(
+        shared,
+        id,
+        TrackMeta { key: INLINE_ASS_KEY.to_owned(), language, label },
+        ParsedCues::Ass(cues),
+    )
 }
 
 pub(super) fn remove_text_track(shared: &Shared, id: u64) -> bool {
@@ -383,4 +514,13 @@ pub(super) fn active_text_cue(shared: &Shared) -> Option<String> {
     let time = shared.text_track_time();
     let guard = lock(&shared.text_tracks.inner);
     guard.as_deref().and_then(|state| join_active_cues(&state.active_cues_at(time)))
+}
+
+pub(super) fn active_styled_cues(shared: &Shared) -> Vec<SubtitleCue> {
+    if !shared.text_tracks.has_active() {
+        return Vec::new();
+    }
+    let time = shared.text_track_time();
+    let guard = lock(&shared.text_tracks.inner);
+    guard.as_deref().map_or_else(Vec::new, |state| state.active_styled_cues_at(time))
 }

@@ -1,11 +1,20 @@
 //! Platform-independent WebVTT text-track registry and active-cue snapshot shared by web and
 //! native `Player` backends.
 
-/// Normalized description of a registered WebVTT subtitle track.
+/// Format of a registered subtitle track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::video) enum TextTrackKind {
+    #[default]
+    WebVtt,
+    Ass,
+}
+
+/// Normalized description of a registered subtitle track (WebVTT or ASS/SSA).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::video) struct TextTrackSpec {
     pub(in crate::video) id: u64,
     pub(in crate::video) revision: u64,
+    pub(in crate::video) kind: TextTrackKind,
     pub(in crate::video) url: String,
     pub(in crate::video) language: String,
     pub(in crate::video) label: Option<String>,
@@ -70,6 +79,15 @@ impl TextTrackRegistry {
         self.active
     }
 
+    #[cfg_attr(
+        not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")),
+        allow(dead_code)
+    )]
+    pub(in crate::video) fn active_kind(&self) -> Option<TextTrackKind> {
+        let id = self.active?;
+        self.tracks.iter().find(|t| t.id == id).map(|t| t.kind)
+    }
+
     pub(in crate::video) fn active_cues(&self) -> &[String] {
         &self.active_cues
     }
@@ -90,10 +108,26 @@ impl TextTrackRegistry {
         self.revision_of(id) == Some(revision)
     }
 
-    /// Registers a track whose normalized `url`/source key has already been validated.
+    /// Registers a WebVTT track whose normalized `url`/source key has already been validated.
     /// Returns `Some((id, view_dirty))`, or `None` if IDs overflow.
+    #[cfg_attr(
+        not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test)),
+        allow(dead_code)
+    )]
     pub(in crate::video) fn add_validated(
         &mut self,
+        url: String,
+        language: &str,
+        label: Option<&str>,
+    ) -> Option<(u64, bool)> {
+        self.add_validated_kind(TextTrackKind::WebVtt, url, language, label)
+    }
+
+    /// Registers a track of `kind` whose normalized `url`/source key has already been validated.
+    /// Returns `Some((id, view_dirty))`, or `None` if IDs overflow.
+    pub(in crate::video) fn add_validated_kind(
+        &mut self,
+        kind: TextTrackKind,
         url: String,
         language: &str,
         label: Option<&str>,
@@ -105,6 +139,7 @@ impl TextTrackRegistry {
         self.tracks.push(TextTrackSpec {
             id,
             revision: self.next_revision,
+            kind,
             url,
             language: language.trim().to_owned(),
             label: normalize_label(label),
@@ -118,9 +153,11 @@ impl TextTrackRegistry {
         }
     }
 
-    /// Replaces track `id` in place using an already-validated `url`/source key, keeping its ID
-    /// and whether it is active. Set `force_dirty` when underlying parsed cues changed even though
-    /// the normalized metadata matches. Returns `None` if `id` does not exist.
+    /// Replaces track `id` in place as a WebVTT track using an already-validated `url`/source key.
+    #[cfg_attr(
+        not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test)),
+        allow(dead_code)
+    )]
     pub(in crate::video) fn replace_validated(
         &mut self,
         id: u64,
@@ -129,14 +166,35 @@ impl TextTrackRegistry {
         label: Option<&str>,
         force_dirty: bool,
     ) -> Option<TrackReplaceOutcome> {
+        self.replace_validated_kind(id, TextTrackKind::WebVtt, url, language, label, force_dirty)
+    }
+
+    /// Replaces track `id` in place using an already-validated `kind` and `url`/source key,
+    /// keeping its ID and whether it is active. Set `force_dirty` when underlying parsed cues
+    /// changed even though the normalized metadata matches. Returns `None` if `id` does not exist.
+    pub(in crate::video) fn replace_validated_kind(
+        &mut self,
+        id: u64,
+        kind: TextTrackKind,
+        url: String,
+        language: &str,
+        label: Option<&str>,
+        force_dirty: bool,
+    ) -> Option<TrackReplaceOutcome> {
         let language = language.trim().to_owned();
         let label = normalize_label(label);
         let track = self.tracks.iter_mut().find(|t| t.id == id)?;
-        if !force_dirty && track.url == url && track.language == language && track.label == label {
+        if !force_dirty
+            && track.kind == kind
+            && track.url == url
+            && track.language == language
+            && track.label == label
+        {
             return Some(TrackReplaceOutcome { dom_dirty: false, view_dirty: false });
         }
         self.next_revision = self.next_revision.wrapping_add(1);
         track.revision = self.next_revision;
+        track.kind = kind;
         track.url = url;
         track.language = language;
         track.label = label;
