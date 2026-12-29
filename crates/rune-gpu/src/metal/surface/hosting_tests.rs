@@ -167,28 +167,8 @@ fn get_current_texture_honors_override_and_ignoring_occlusion_bypasses_it() {
 }
 
 #[cfg(not(feature = "test-gpu-noop"))]
-fn layer_residency(layer: &CAMetalLayer) -> Option<(usize, u64)> {
-    // `CAMetalLayer.residencySet` is public API starting on macOS 15.
-    // SAFETY: `CAMetalLayer` is an `NSObject` subclass and `layer` is a live reference.
-    let obj = unsafe { &*layer.as_ptr().cast::<rune_objc::foundation::NSObject>() };
-    if !obj.responds_to_selector(sel!(residencySet)) {
-        return None;
-    }
-    // SAFETY: `layer` is a live `CAMetalLayer` verified to respond to `residencySet`.
-    let rs: *mut AnyObject = unsafe { msg_send![layer.as_any_object(), residencySet] };
-    if rs.is_null() {
-        return None;
-    }
-    // SAFETY: `rs` is a live `id<MTLResidencySet>` returning `NSUInteger` and `uint64_t`.
-    let (count, bytes): (usize, u64) = unsafe {
-        (msg_send![rs, allocationCount], msg_send![rs, allocatedSize])
-    };
-    Some((count, bytes))
-}
-
-#[cfg(not(feature = "test-gpu-noop"))]
 #[test]
-fn demoting_frame_latency_evicts_idle_drawables_and_preserves_layer_state() {
+fn demoting_frame_latency_updates_maximum_drawable_count_and_preserves_layer_state() {
     use crate::metal::exports;
     use crate::types::{
         CompositeAlphaMode, DeviceDescriptor, InstanceDescriptor, PollType, PresentMode,
@@ -252,31 +232,12 @@ fn demoting_frame_latency_evicts_idle_drawables_and_preserves_layer_state() {
         }
         let _ = device.poll(PollType::wait_indefinitely());
 
-        let before = layer_residency(&layer);
         assert!(crate::metal::set_surface_frame_latency(&surface, 1));
         assert_eq!(layer.maximum_drawable_count(), 2);
         assert_eq!(layer.drawable_size(), expected_size);
         assert_eq!(layer.pixel_format(), expected_format);
         assert_eq!(layer.framebuffer_only(), expected_fb_only);
         assert_eq!(layer.colorspace().map(|cs| cs.as_ptr()), expected_colorspace);
-
-        if let (Some((before_count, before_bytes)), Some((after_count, after_bytes))) =
-            (before, layer_residency(&layer))
-        {
-            let one_drawable = u64::from(width) * u64::from(height) * 4;
-            assert!(
-                before_count >= 3,
-                "expected 3 pooled drawables before demotion, got {before_count}",
-            );
-            assert!(
-                after_count <= 2,
-                "expected idle drawables evicted on demotion, got {after_count} (was {before_count})",
-            );
-            assert!(
-                after_bytes + one_drawable <= before_bytes,
-                "expected at least one full drawable ({one_drawable} B) released: {before_bytes} -> {after_bytes}",
-            );
-        }
 
         // Next frame after demotion receives a full-size drawable and can re-promote to 3.
         match surface.get_current_texture() {

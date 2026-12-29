@@ -409,3 +409,39 @@ fn demote_expose_consumes_once_within_window_expires_and_clears_on_events() {
     state.clear();
     assert!(!state.consume_if_within(t0 + Duration::from_millis(5)));
 }
+
+#[test]
+fn metal_visible_latency_demotion_never_cycles_drawable_size_or_acquires() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let surface_src = std::fs::read_to_string(manifest.join("../rune-gpu/src/metal/surface.rs"))
+        .expect("read metal/surface.rs");
+    let start = surface_src
+        .find("pub(super) fn set_frame_latency(")
+        .expect("MetalSurface::set_frame_latency must exist");
+    let rest = &surface_src[start..];
+    let end = rest[1..]
+        .find("\n    pub(super) fn ")
+        .map(|i| i + 1)
+        .expect("end of MetalSurface::set_frame_latency");
+    let body = &rest[..end];
+    assert!(
+        body.contains("set_maximum_drawable_count("),
+        "set_frame_latency must still update CAMetalLayer.maximumDrawableCount",
+    );
+    assert!(
+        !body.contains("set_drawable_size(")
+            && !body.contains("next_drawable(")
+            && !body.contains("demote_layer_drawables("),
+        "visible set_frame_latency demotion must not cycle drawableSize or acquire/drop a drawable",
+    );
+
+    let hosting_src =
+        std::fs::read_to_string(manifest.join("../rune-gpu/src/metal/surface/hosting.rs"))
+            .expect("read metal/surface/hosting.rs");
+    assert!(
+        !hosting_src.contains("demote_layer_drawables")
+            && !hosting_src.contains("set_drawable_size(")
+            && !hosting_src.contains("next_drawable("),
+        "metal/surface/hosting.rs must not cycle drawableSize or acquire/drop drawables on demotion",
+    );
+}

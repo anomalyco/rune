@@ -6,9 +6,8 @@
 //! when continuous multi-frame motion (`>= 2` consecutive active frames) or an active
 //! wheel/trackpad gesture begins so 60 Hz and 120 Hz ProMotion scrolling never stall on
 //! `nextDrawable()`. Demotes back to 2 drawables on idle rest (`RestEffect::GiveBackUnused` /
-//! `GiveBackAll`) once GPU work has drained (`0` frames in flight), evicting idle back-buffer
-//! `IOSurface`s on macOS by transiently cycling `drawableSize` through `1×1` and restoring it
-//! inside an action-disabled `CATransaction` without touching `layer.contents` or redrawing.
+//! `GiveBackAll`) once GPU work has drained (`0` frames in flight), with zero touch to
+//! `drawableSize` or `layer.contents`.
 
 use std::time::Duration;
 

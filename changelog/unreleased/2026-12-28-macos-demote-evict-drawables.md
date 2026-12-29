@@ -1,1 +1,0 @@
-- macOS: demoting a visible window's `CAMetalLayer` from 3 drawables back to 2 at idle rest now evicts idle full-size back-buffer `IOSurface`s immediately instead of leaving the extra surface retained in Core Animation's pool, keeping the displayed frame intact with no redraw (#13145).

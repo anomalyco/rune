@@ -317,6 +317,11 @@ impl MetalSurface {
     /// Updates `max_in_flight` (`1` for 2 drawables, `2` for 3 drawables) and
     /// `CAMetalLayer.maximumDrawableCount` atomically under `layer_lock` without running a full
     /// `Surface::configure`.
+    ///
+    /// Leaves `drawableSize` and the layer's drawable pool untouched on visible demotion: cycling
+    /// `drawableSize` through `1×1` with an unpresented `nextDrawable()` detaches the still-shown
+    /// front buffer from the rebuilt 2-drawable pool and can cause Core Animation to drop the
+    /// second of two closely spaced post-idle presents (#13480).
     pub(super) fn set_frame_latency(&self, max_in_flight: u32) -> bool {
         let clamped = max_in_flight.clamp(1, 2) as usize;
         let _layer_guard = self.layer_lock.lock();
@@ -356,11 +361,6 @@ impl MetalSurface {
                 return false;
             };
             (cfg.max_in_flight, cfg.config.desired_maximum_frame_latency) = (clamped, clamped as u32);
-        }
-        #[cfg(target_os = "macos")]
-        if clamped < prev {
-            self.demote_layer_drawables(&shared, clamped + 1);
-            return true;
         }
         self.layer.set_maximum_drawable_count(clamped + 1);
         true

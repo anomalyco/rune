@@ -1,0 +1,1 @@
+- macOS: stopped cycling `CAMetalLayer.drawableSize` through `1×1` with an unpresented `nextDrawable()` on visible `Three -> Two` idle demotion, preventing the second of two closely spaced post-idle frames from being silently dropped (#13480).
