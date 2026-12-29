@@ -1,0 +1,1 @@
+- Replace interior line breaks (`\n`, `\r\n`, `\r`, U+2028, U+2029) with a single space when pasting, dropping, or committing plain text into a single-line non-secure `TextEdit` (unless either side is already a space), while still dropping leading and trailing line breaks and leaving single-line secure/password fields stripping line breaks unchanged (#13435).

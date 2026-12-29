@@ -108,6 +108,34 @@ fn insert_text_at_respects_single_line_and_selects_inserted_range() {
 }
 
 #[test]
+fn single_line_plain_drag_joins_lines_with_space_and_matches_budget() {
+    let mut dst = TextEdit::new("");
+    dst.set_single_line(true);
+    assert!(dst.insert_text_at(0, "12 Harbor Street\r\nBoston\n"));
+    assert_eq!(dst.text, "12 Harbor Street Boston");
+    assert_eq!((dst.anchor, dst.focus), (0, 23));
+
+    let mut src = TextEdit::new("hi\nthere");
+    src.set_selection(0, 8);
+    let slice = src.extract_drag_slice().expect("plain multi-line slice");
+
+    let mut tight = TextEdit::new("").with_input_budget(InputBudget::chars(7));
+    tight.set_single_line(true);
+    assert!(!tight.can_insert_full_drag_slice_at(0, &slice));
+
+    let mut exact = TextEdit::new("").with_input_budget(InputBudget::chars(8));
+    exact.set_single_line(true);
+    assert!(exact.can_insert_full_drag_slice_at(0, &slice));
+    assert_eq!(exact.insert_drag_slice_at(0, &slice), Some((0, 8)));
+    assert_eq!(exact.text, "hi there");
+
+    let mut secure = TextEdit::new("").secure();
+    secure.set_single_line(true);
+    assert!(secure.insert_text_at(0, "hi\nthere\n"));
+    assert_eq!(secure.text, "hithere");
+}
+
+#[test]
 fn drag_slice_full_fit_checks_budget_and_over_budget_same_field_move_is_noop() {
     let mut src = TextEdit::new("hello world");
     src.set_selection(6, 11);

@@ -207,10 +207,11 @@ impl std::ops::Deref for Sanitized<'_> {
 }
 
 impl TextEdit {
-    /// Text typed, pasted or committed into this field. Single-line fields strip only line breaks
-    /// (`\n`, `\r`, U+2028, U+2029 — matching HTML `<input type=text>` / `<input type=password>`
-    /// value sanitization plus Parley's hard-break separators) so tabs and other characters in
-    /// pasted values and passwords stay intact; multi-line fields normalize CRLF (and lone CR in
+    /// Text typed, pasted or committed into this field. Single-line non-secure fields drop leading
+    /// and trailing line breaks (`\n`, `\r`, U+2028, U+2029) and collapse each interior run of
+    /// line breaks into one ASCII space unless either side is already `' '`, keeping tabs and
+    /// other characters intact; single-line secure fields strip line breaks without inserting
+    /// spaces so pasted passwords stay exact. Multi-line fields normalize CRLF (and lone CR in
     /// secure fields) to LF. Sized up front so no partial copy of a secret is left behind by a
     /// reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
@@ -233,13 +234,31 @@ impl TextEdit {
             };
             let mut out = Wiped(String::with_capacity(s.len()));
             let mut seg_start = 0;
+            let mut pending_space = false;
+            let push_seg = |out: &mut String, seg: &str, pending_space: &mut bool| {
+                if seg.is_empty() {
+                    return;
+                }
+                // UTF-8 continuations are `>= 0x80`, so `b' '` matches iff the scalar is `' '`.
+                if *pending_space
+                    && out.as_bytes().last() != Some(&b' ')
+                    && seg.as_bytes()[0] != b' '
+                {
+                    out.push(' ');
+                }
+                *pending_space = false;
+                out.push_str(seg);
+            };
             loop {
-                out.0.push_str(&s[seg_start..hit]);
+                push_seg(&mut out.0, &s[seg_start..hit], &mut pending_space);
+                if !secure && !out.0.is_empty() {
+                    pending_space = true;
+                }
                 seg_start = hit + step;
                 let Some((rel, next_step)) = find_line_break(&bytes[seg_start..]) else { break; };
                 (hit, step) = (seg_start + rel, next_step);
             }
-            out.0.push_str(&s[seg_start..]);
+            push_seg(&mut out.0, &s[seg_start..], &mut pending_space);
             return Sanitized::Owned(out);
         }
         let Some(mut cr) = find_byte(bytes, b'\r') else {
