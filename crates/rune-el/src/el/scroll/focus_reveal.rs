@@ -44,10 +44,10 @@ impl FocusReveal {
     /// `None` (the default) or [`Curve::Instant`](rune_motion::Curve::Instant) jumps immediately.
     /// Applies to both axes and to enclosing ancestor scroll viewports. When a repeat retargets an
     /// in-flight glide on the same axis, the current offset and velocity are preserved and a
-    /// spring curve's duration is automatically halved so held navigation keys stay responsive. A
-    /// focus reveal whose target is already visible at the in-flight glide's destination leaves
-    /// that glide running. Reduced motion, [`Tx::instant`](crate::Tx::instant), and settled frames
-    /// always jump.
+    /// spring curve's duration scales smoothly toward half by how much of the glide is still under
+    /// way, so held keys stay responsive and repeated taps keep an even pace. A target already
+    /// visible at the active glide's destination leaves it running. Reduced motion,
+    /// [`Tx::instant`](crate::Tx::instant), and settled frames always jump.
     #[inline]
     #[must_use]
     pub const fn glide(mut self, curve: Option<rune_motion::Curve>) -> Self {

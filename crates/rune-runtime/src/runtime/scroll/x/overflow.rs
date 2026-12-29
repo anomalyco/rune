@@ -236,7 +236,7 @@ impl RuntimeCore {
         exact_virtual: Option<(&str, &str)>,
         focus_ring: bool,
     ) {
-        let mut was: Option<(NodeId, f64, Option<f32>, f64, scroll_offset::GlideCurve)> = None;
+        let mut was: Option<(NodeId, f64, Option<super::super::reveal::focus::PrevGlide>, f64, scroll_offset::GlideCurve)> = None;
         for pass in 0..4 {
             let mut estimated = false;
             let mut target_idx = None;
@@ -326,7 +326,7 @@ impl RuntimeCore {
                 } else {
                     st.x.offset
                 };
-                (st.x.offset, base, super::super::reveal::focus::glide_vel_x(st))
+                (st.x.offset, base, super::super::reveal::focus::prev_glide_x(st, max))
             };
             let raw_offset = if focus_ring {
                 scroll_edge::reveal_focus_sides(base, left, width, viewport, margin)
