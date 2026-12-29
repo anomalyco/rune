@@ -1,5 +1,5 @@
-//! Vulkan `Features::SHADER_F16` physical-device probing, logical-device enablement, and
-//! SPIR-V / WGSL 16-bit capability gating.
+//! Vulkan `Features::SHADER_F16` and `Features::SHADER_F16_ARITHMETIC` physical-device probing,
+//! logical-device enablement, and SPIR-V / WGSL 16-bit capability gating.
 
 use core::ffi::CStr;
 
@@ -25,7 +25,55 @@ pub(crate) struct VulkanShaderF16Support {
     pub(crate) storage_input_output_16: bool,
 }
 
+pub(crate) const F16_UNSUPPORTED_ERR: &str =
+    "shader uses `enable f16;`, which requires `Features::SHADER_F16` or `Features::SHADER_F16_ARITHMETIC` on the Vulkan device";
+
+/// Enabled 16-bit float tier on a logical Vulkan device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShaderF16Mode {
+    #[default]
+    Disabled,
+    /// `Features::SHADER_F16_ARITHMETIC` only: `shaderFloat16` (`Float16` SPIR-V capability).
+    ArithmeticOnly,
+    /// `Features::SHADER_F16`: `shaderFloat16` plus 16-bit storage, uniform, and stage I/O.
+    Full,
+}
+
+impl ShaderF16Mode {
+    /// Derives the active 16-bit float tier from a logical device's enabled [`Features`].
+    #[inline]
+    pub(crate) const fn from_features(features: Features) -> Self {
+        if features.contains(Features::SHADER_F16) {
+            Self::Full
+        } else if features.contains(Features::SHADER_F16_ARITHMETIC) {
+            Self::ArithmeticOnly
+        } else {
+            Self::Disabled
+        }
+    }
+
+    /// Returns `true` when `shaderFloat16` (`Float16` arithmetic, private, and workgroup `f16`)
+    /// is enabled.
+    #[inline]
+    pub(crate) const fn allows_arithmetic(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    /// Returns `true` when 16-bit storage buffers, uniform buffers, and stage I/O are enabled.
+    #[inline]
+    pub(crate) const fn allows_storage(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
 impl VulkanShaderF16Support {
+    /// Returns `true` when the physical device supports `shaderFloat16` for
+    /// `Features::SHADER_F16_ARITHMETIC` (16-bit float arithmetic, private, and workgroup values).
+    #[inline]
+    pub(crate) const fn supports_shader_f16_arithmetic(self) -> bool {
+        self.shader_float16
+    }
+
     /// Returns `true` when the physical device supports every Vulkan feature required to expose
     /// `Features::SHADER_F16` (`shaderFloat16` plus 16-bit storage, uniform, and inter-stage I/O).
     #[inline]
@@ -34,6 +82,18 @@ impl VulkanShaderF16Support {
             && self.storage_buffer_16bit
             && self.uniform_and_storage_buffer_16bit
             && self.storage_input_output_16
+    }
+
+    /// Returns the `Features` bits advertised by an adapter with this 16-bit float support.
+    #[inline]
+    pub(crate) const fn adapter_features(self) -> Features {
+        if self.supports_shader_f16() {
+            Features::SHADER_F16.union(Features::SHADER_F16_ARITHMETIC)
+        } else if self.supports_shader_f16_arithmetic() {
+            Features::SHADER_F16_ARITHMETIC
+        } else {
+            Features::empty()
+        }
     }
 }
 
@@ -45,14 +105,15 @@ pub(crate) const fn can_query_shader_f16(device_api_version: u32, has_float16_in
         && (device_api_version >= vk::API_VERSION_1_2 || has_float16_int8_ext)
 }
 
-/// Returns the device extension to enable for `Features::SHADER_F16` on Vulkan 1.1 (pre-1.2), or
-/// `None` when `SHADER_F16` is not enabled or Vulkan 1.2+ already promotes it to core.
+/// Returns the device extension to enable for `shaderFloat16` on Vulkan 1.1 (pre-1.2), or `None`
+/// when neither `SHADER_F16` nor `SHADER_F16_ARITHMETIC` is enabled or Vulkan 1.2+ promotes it to
+/// core.
 #[inline]
 pub(crate) const fn required_device_extension(
-    enable_shader_f16: bool,
+    mode: ShaderF16Mode,
     device_api_version: u32,
 ) -> Option<&'static CStr> {
-    if enable_shader_f16
+    if mode.allows_arithmetic()
         && device_api_version >= vk::API_VERSION_1_1
         && device_api_version < vk::API_VERSION_1_2
     {
@@ -95,40 +156,51 @@ where
     }
 }
 
-/// Validates whether `required_features` may request `Features::SHADER_F16` on `adapter_features`.
+/// Validates whether `required_features` may request `Features::SHADER_F16` or
+/// `Features::SHADER_F16_ARITHMETIC` on `adapter_features`, returning the resolved tier.
 pub(crate) const fn resolve_requested(
     adapter_features: Features,
     required_features: Features,
-) -> Result<bool, &'static str> {
-    if !required_features.contains(Features::SHADER_F16) {
-        return Ok(false);
+) -> Result<ShaderF16Mode, &'static str> {
+    let want_full = required_features.contains(Features::SHADER_F16);
+    let want_arith = required_features.contains(Features::SHADER_F16_ARITHMETIC);
+    if want_full && !adapter_features.contains(Features::SHADER_F16) {
+        return Err("SHADER_F16 requested but not supported by this Vulkan adapter");
     }
-    if adapter_features.contains(Features::SHADER_F16) {
-        Ok(true)
+    if want_arith && !adapter_features.contains(Features::SHADER_F16_ARITHMETIC) {
+        return Err("SHADER_F16_ARITHMETIC requested but not supported by this Vulkan adapter");
+    }
+    if want_full {
+        Ok(ShaderF16Mode::Full)
+    } else if want_arith {
+        Ok(ShaderF16Mode::ArithmeticOnly)
     } else {
-        Err("SHADER_F16 requested but not supported by this Vulkan adapter")
+        Ok(ShaderF16Mode::Disabled)
     }
 }
 
 /// Builds the `VkPhysicalDeviceShaderFloat16Int8Features` and `VkPhysicalDevice16BitStorageFeatures`
-/// structs to chain into `VkDeviceCreateInfo::p_next` when `Features::SHADER_F16` is requested.
+/// structs to chain into `VkDeviceCreateInfo::p_next` for `mode`.
 ///
-/// The caller must keep both returned structs live and pinned on its stack frame across
-/// `vkCreateDevice`.
+/// In [`ShaderF16Mode::ArithmeticOnly`], only `shaderFloat16` is set and callers should chain only
+/// the first struct. The caller must keep any chained struct live and pinned on its stack frame
+/// across `vkCreateDevice`.
 #[inline]
 pub(crate) fn enable_feature_structs(
+    mode: ShaderF16Mode,
     support: VulkanShaderF16Support,
 ) -> (vk::PhysicalDeviceShaderFloat16Int8Features, vk::PhysicalDevice16BitStorageFeatures) {
     let en_f16 = vk::PhysicalDeviceShaderFloat16Int8Features {
-        shader_float16: vk::TRUE,
+        shader_float16: vk::Bool32::from(mode.allows_arithmetic()),
         shader_int8: vk::FALSE,
         ..Default::default()
     };
+    let full = mode.allows_storage();
     let en_16bit = vk::PhysicalDevice16BitStorageFeatures {
-        storage_buffer16_bit_access: vk::TRUE,
-        uniform_and_storage_buffer16_bit_access: vk::TRUE,
-        storage_push_constant16: vk::Bool32::from(support.storage_push_constant_16),
-        storage_input_output16: vk::TRUE,
+        storage_buffer16_bit_access: vk::Bool32::from(full),
+        uniform_and_storage_buffer16_bit_access: vk::Bool32::from(full),
+        storage_push_constant16: vk::Bool32::from(full && support.storage_push_constant_16),
+        storage_input_output16: vk::Bool32::from(full),
         ..Default::default()
     };
     (en_f16, en_16bit)
@@ -236,7 +308,7 @@ pub(crate) fn wgsl_enables_f16(source: &str) -> bool {
 /// reports the original error.
 pub(crate) fn check_spv_capabilities(
     words: &[u32],
-    shader_f16: bool,
+    mode: ShaderF16Mode,
     has_storage_push_constant_16: bool,
 ) -> Result<(), &'static str> {
     if words.len() < SPIRV_HEADER_WORDS
@@ -258,17 +330,27 @@ pub(crate) fn check_spv_capabilities(
         if wc >= 2 {
             let cap = words[i + 1];
             match cap {
-                CAP_FLOAT16
-                | CAP_STORAGE_BUFFER_16BIT_ACCESS
-                | CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS
-                | CAP_STORAGE_INPUT_OUTPUT_16
-                    if !shader_f16 =>
-                {
+                CAP_FLOAT16 if !mode.allows_arithmetic() => {
                     return Err(
-                        "SPIR-V shader requires 16-bit float capability; enable `Features::SHADER_F16` on the device",
+                        "SPIR-V shader requires 16-bit float capability; enable `Features::SHADER_F16` or `Features::SHADER_F16_ARITHMETIC` on the device",
                     );
                 }
-                CAP_STORAGE_PUSH_CONSTANT_16 if !shader_f16 => {
+                CAP_STORAGE_BUFFER_16BIT_ACCESS if !mode.allows_storage() => {
+                    return Err(
+                        "SPIR-V shader uses f16 in a storage buffer; enable `Features::SHADER_F16` on the device",
+                    );
+                }
+                CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS if !mode.allows_storage() => {
+                    return Err(
+                        "SPIR-V shader uses f16 in a uniform buffer; enable `Features::SHADER_F16` on the device",
+                    );
+                }
+                CAP_STORAGE_INPUT_OUTPUT_16 if !mode.allows_storage() => {
+                    return Err(
+                        "SPIR-V shader uses f16 in stage input/output; enable `Features::SHADER_F16` on the device",
+                    );
+                }
+                CAP_STORAGE_PUSH_CONSTANT_16 if !mode.allows_storage() => {
                     return Err(
                         "SPIR-V shader requires 16-bit push-constant capability; enable `Features::SHADER_F16` on the device",
                     );

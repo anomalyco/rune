@@ -4,6 +4,7 @@ use super::format_features::{
     has_importable_dmabuf_modifier, has_importable_sampled_planar_modifier,
     resolve_device_features, supports_16bit_norm_with, validate_required_features,
 };
+use super::shader_f16::ShaderF16Mode;
 use super::vk_ffi as vk;
 use crate::types::{
     Backends, DeviceDescriptor, ErrorFilter, Features, InstanceDescriptor, Limits,
@@ -170,16 +171,30 @@ fn has_importable_sampled_planar_modifier_requires_linear_and_mutable_flags() {
 #[test]
 fn validate_required_features_rejects_missing_features_and_tracks_shader_f16() {
     let supported = Features::PIPELINE_CACHE | Features::TEXTURE_FORMAT_16BIT_NORM;
-    assert!(!validate_required_features(supported, Features::empty()).unwrap());
-    assert!(
-        !validate_required_features(supported, Features::TEXTURE_FORMAT_16BIT_NORM).unwrap()
+    assert_eq!(
+        validate_required_features(supported, Features::empty()).unwrap(),
+        ShaderF16Mode::Disabled,
     );
-    assert!(
-        validate_required_features(supported | Features::SHADER_F16, Features::SHADER_F16).unwrap()
+    assert_eq!(
+        validate_required_features(supported, Features::TEXTURE_FORMAT_16BIT_NORM).unwrap(),
+        ShaderF16Mode::Disabled,
+    );
+    assert_eq!(
+        validate_required_features(
+            supported | Features::SHADER_F16_ARITHMETIC,
+            Features::SHADER_F16_ARITHMETIC,
+        )
+        .unwrap(),
+        ShaderF16Mode::ArithmeticOnly,
+    );
+    assert_eq!(
+        validate_required_features(supported | Features::SHADER_F16, Features::SHADER_F16).unwrap(),
+        ShaderF16Mode::Full,
     );
 
     for missing in [
         Features::SHADER_F16,
+        Features::SHADER_F16_ARITHMETIC,
         Features::TEXTURE_FORMAT_NV12,
         Features::TEXTURE_FORMAT_P010,
         Features::EXPERIMENTAL_MESH_SHADER,
@@ -235,24 +250,28 @@ fn resolve_device_features_keeps_only_requested_and_masks_disabled_guards() {
     let empty_v10 = vk::PhysicalDeviceFeatures::default();
 
     assert_eq!(
-        resolve_device_features(Features::empty(), &dma_exts, true, &full_v10),
+        resolve_device_features(Features::empty(), &dma_exts, ShaderF16Mode::Full, &full_v10),
         Features::empty(),
     );
 
     let subset = Features::PIPELINE_CACHE | Features::TIMESTAMP_QUERY;
-    assert_eq!(resolve_device_features(subset, &dma_exts, true, &full_v10), subset);
+    assert_eq!(resolve_device_features(subset, &dma_exts, ShaderF16Mode::Full, &full_v10), subset);
     assert_eq!(
-        resolve_device_features(Features::IMMEDIATES, &[], false, &empty_v10),
+        resolve_device_features(Features::IMMEDIATES, &[], ShaderF16Mode::Disabled, &empty_v10),
         Features::IMMEDIATES,
     );
 
     let guarded = Features::PIPELINE_CACHE
         | Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
         | Features::SHADER_F16
+        | Features::SHADER_F16_ARITHMETIC
         | Features::DEPTH_CLIP_CONTROL
         | Features::POLYGON_MODE_LINE
         | Features::POLYGON_MODE_POINT;
-    assert_eq!(resolve_device_features(guarded, &dma_exts, true, &full_v10), guarded);
+    assert_eq!(
+        resolve_device_features(guarded, &dma_exts, ShaderF16Mode::Full, &full_v10),
+        guarded,
+    );
 
     for partial in [
         &[vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME][..],
@@ -260,17 +279,21 @@ fn resolve_device_features_keeps_only_requested_and_masks_disabled_guards() {
         &[][..],
     ] {
         assert_eq!(
-            resolve_device_features(guarded, partial, true, &full_v10),
+            resolve_device_features(guarded, partial, ShaderF16Mode::Full, &full_v10),
             guarded - Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
         );
     }
 
     assert_eq!(
-        resolve_device_features(guarded, &dma_exts, false, &full_v10),
+        resolve_device_features(guarded, &dma_exts, ShaderF16Mode::ArithmeticOnly, &full_v10),
         guarded - Features::SHADER_F16,
     );
     assert_eq!(
-        resolve_device_features(guarded, &dma_exts, true, &empty_v10),
+        resolve_device_features(guarded, &dma_exts, ShaderF16Mode::Disabled, &full_v10),
+        guarded - (Features::SHADER_F16 | Features::SHADER_F16_ARITHMETIC),
+    );
+    assert_eq!(
+        resolve_device_features(guarded, &dma_exts, ShaderF16Mode::Full, &empty_v10),
         guarded
             - (Features::DEPTH_CLIP_CONTROL
                 | Features::POLYGON_MODE_LINE

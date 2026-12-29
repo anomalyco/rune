@@ -205,9 +205,9 @@ impl VulkanDevice {
         adapter: &VulkanAdapter,
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
-        let enable_shader_f16 = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
+        let shader_f16_mode = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
         let mut enabled_extensions = collect_device_extensions(adapter);
-        if let Some(ext) = super::shader_f16::required_device_extension(enable_shader_f16, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
+        if let Some(ext) = super::shader_f16::required_device_extension(shader_f16_mode, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
             enabled_extensions.push(ext);
         }
         let dev_ver = adapter.device_api_version;
@@ -287,18 +287,16 @@ impl VulkanDevice {
             p_enabled_features: &enabled_v10,
             ..Default::default()
         };
-        let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(adapter.shader_f16_support);
-        // SAFETY: all chained feature structs (including `en_f16` and `en_16bit` when
-        // `enable_shader_f16` is true) start with `(s_type, p_next)` and remain live and pinned
-        // on this stack frame through `vkCreateDevice` below.
+        let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(shader_f16_mode, adapter.shader_f16_support);
+        // SAFETY: all chained feature structs (including `en_f16` and `en_16bit` when enabled by
+        // `shader_f16_mode`) start with `(s_type, p_next)` and remain live and pinned on this
+        // stack frame through `vkCreateDevice` below.
         unsafe {
             if has_ycbcr { vk::push_next(&mut create_info, &mut en_ycbcr); }
             if has_timeline { vk::push_next(&mut create_info, &mut en_timeline); }
             if has_indexing { vk::push_next(&mut create_info, &mut en_indexing); }
-            if enable_shader_f16 {
-                vk::push_next(&mut create_info, &mut en_f16);
-                vk::push_next(&mut create_info, &mut en_16bit);
-            }
+            if shader_f16_mode.allows_arithmetic() { vk::push_next(&mut create_info, &mut en_f16); }
+            if shader_f16_mode.allows_storage() { vk::push_next(&mut create_info, &mut en_16bit); }
         }
 
         let dev_exts = vk::DeviceExtensions::from_enabled(&enabled_extensions);
@@ -332,7 +330,7 @@ impl VulkanDevice {
         let features = super::format_features::resolve_device_features(
             desc.required_features,
             &enabled_extensions,
-            enable_shader_f16,
+            shader_f16_mode,
             &enabled_v10,
         );
         let shared = Arc::new(VulkanDeviceShared {
@@ -361,7 +359,7 @@ impl VulkanDevice {
             has_descriptor_binding_partially_bound: has_partially_bound,
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
-            has_storage_push_constant_16: enable_shader_f16 && adapter.shader_f16_support.storage_push_constant_16,
+            has_storage_push_constant_16: shader_f16_mode.allows_storage() && adapter.shader_f16_support.storage_push_constant_16,
             pipeline_limits: adapter.pipeline_limits,
             features,
             enabled_extensions,
@@ -665,11 +663,9 @@ impl VulkanDevice {
         wgsl: &str,
         constants: &[(&str, f64)],
     ) -> Result<VulkanShaderModule, VulkanError> {
-        let shader_f16 = self.shared.features.contains(Features::SHADER_F16);
+        let shader_f16 = super::shader_f16::ShaderF16Mode::from_features(self.shared.features).allows_arithmetic();
         if !shader_f16 && super::shader_f16::wgsl_enables_f16(wgsl) {
-            return Err(VulkanError::Unsupported(
-                "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device",
-            ));
+            return Err(VulkanError::Unsupported(super::shader_f16::F16_UNSUPPORTED_ERR));
         }
         let props = &self.shared.physical_properties;
         let bypass_builtin = super::spv_entry::needs_builtin_spv_bypass(
