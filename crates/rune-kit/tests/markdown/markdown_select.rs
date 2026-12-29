@@ -274,3 +274,95 @@ fn a_drag_inside_a_markdown_link_selects_without_opening_while_a_click_opens() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.opened, ["https://example.com/report"], "plain click on Markdown link still opens it");
 }
+
+#[test]
+fn drag_selection_forwards_to_all_selectable_texts_and_invalidates_memo() {
+    use rune::TextEdit;
+    use rune_kit::{MissingImage, TextInput};
+
+    const DOC: &str = "\
+# Heading
+
+Hello `code` and [link](https://example.com).
+
+- item
+
+> quote
+
+```rust
+fn main() {}
+```
+
+```diff
+-old
++new
+```
+
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+![missing alt](missing.png)
+";
+
+    struct State {
+        drag_sel: Option<bool>,
+        scroll_wide: bool,
+        with_input: bool,
+        edit: TextEdit,
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            drag_sel: None,
+            scroll_wide: false,
+            with_input: false,
+            edit: TextEdit::new("field"),
+        },
+        |s: &State, _: &mut Cx<State>| {
+            let k = Kit::neutral(true);
+            let mut md = Markdown::new(DOC)
+                .selectable(true)
+                .scroll_wide(s.scroll_wide)
+                .missing_image(MissingImage::AltText);
+            if let Some(on) = s.drag_sel {
+                md = md.drag_selection(on);
+            }
+            let mut root = col().size(480.0, 900.0).child(md.build(&k).key("md"));
+            if s.with_input {
+                root = root.child(
+                    TextInput::new(&s.edit)
+                        .on_edit(|a: &mut State| &mut a.edit)
+                        .build(&k),
+                );
+            }
+            root
+        },
+        (480.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.set_os_drag(true);
+    rt.frame(0.0);
+    assert!(rt.core().has_drag_out(), "default Markdown::selectable allows selection drag");
+
+    rt.update(|s, _| s.drag_sel = Some(false));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().has_drag_out(), "drag_selection(false) opts out every selectable Markdown text");
+
+    rt.update(|s, _| s.scroll_wide = true);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().has_drag_out(), "scroll_wide code blocks also honor drag_selection(false)");
+
+    rt.update(|s, _| s.with_input = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().has_drag_out(), "sibling TextInput keeps selection drag enabled");
+
+    rt.update(|s, _| {
+        s.with_input = false;
+        s.scroll_wide = false;
+        s.drag_sel = Some(true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().has_drag_out(), "re-enabling drag_selection(true) invalidates memo and restores drag");
+}

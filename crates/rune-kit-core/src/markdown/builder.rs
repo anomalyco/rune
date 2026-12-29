@@ -71,6 +71,7 @@ impl Markdown {
             on_task: None,
             tasks_read_only: false,
             selectable: false,
+            drag_selection: true,
             word_at: None,
             copy_source: false,
             copy_source_with: None,
@@ -346,6 +347,12 @@ impl Markdown {
         /// source, with [`Self::copy_source`]). Links still open on a click.
         /// The highlight is [`MarkdownStyle::selection`].
         [set] selectable(on: bool) => selectable;
+        /// With [`Self::selectable`], whether pressing inside an existing non-empty selection and
+        /// dragging starts a built-in text drag (forwarded to [`El::drag_selection`]). On by
+        /// default (`true`); pass `false` so pressing inside a selection starts a new selection
+        /// (keeping the I-beam cursor) without turning off `App::text_drag_and_drop` for text
+        /// fields in the same window.
+        [set] drag_selection(on: bool) => drag_selection;
         /// With [`Self::selectable`], copying a selection copies the Markdown source instead of the
         /// text as drawn ([`El::selection_copy`]), by whole top-level blocks: each block the
         /// selection touches, from its first line to the next block, without trailing blank
@@ -609,6 +616,7 @@ impl Markdown {
             inline_text,
             inline_text_key,
             selectable,
+            drag_selection,
             word_at,
             copy_source,
             copy_source_with,
@@ -687,6 +695,7 @@ impl Markdown {
             inline_text: inline_text.clone(),
             inline_text_key: *inline_text_key,
             selectable: *selectable,
+            drag_selection: *drag_selection,
             word_at: word_at.clone(),
             copy_source: *copy_source,
             copy_source_with: copy_source_with.clone(),
