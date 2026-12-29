@@ -473,4 +473,12 @@ impl PageStack {
         }
         handled
     }
+
+    /// Union of [`crate::Compositor::features`] requested by all pages currently in the stack.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn compositor_features(&self) -> rune_gpu::Features {
+        self.slots.iter().flatten().fold(rune_gpu::Features::empty(), |acc, page| {
+            acc | page.compositor_features()
+        })
+    }
 }

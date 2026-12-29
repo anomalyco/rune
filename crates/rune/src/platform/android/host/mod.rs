@@ -693,19 +693,20 @@ pub(super) fn cached_cpu_first_env() -> Option<&'static str> {
 #[allow(dead_code)]
 pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect_endpoint = app.inspect_socket.take();
-    if super::prewarm::should_auto_prewarm(
+    let want_prewarm = super::prewarm::should_auto_prewarm(
         app.cpu_first,
         cached_cpu_first_env(),
         app.gpu.is_some(),
-    ) {
-        crate::platform::embed::prewarm();
-    }
+    );
     inspect::set_explicit_endpoint(inspect_endpoint);
     let key = app.primary_window_key().to_owned();
     let (specs, render_mode) = render_error::resolve_render_mode_for_initial_specs(
         vec![WindowSpec::from_app(key, app).into()],
         None,
     );
+    if want_prewarm {
+        super::prewarm::start_with_features(super::prewarm::specs_compositor_features(&specs));
+    }
     install_initial_specs(specs, render_mode);
     Ok(())
 }
@@ -737,7 +738,7 @@ pub(crate) fn run_windows(
     let (specs, render_mode) =
         render_error::resolve_render_mode_for_initial_specs(specs, render_policy);
     if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
-        crate::platform::embed::prewarm();
+        super::prewarm::start_with_features(super::prewarm::specs_compositor_features(&specs));
     }
     inspect::set_explicit_endpoint(inspect_endpoint);
     install_initial_specs(specs, render_mode);

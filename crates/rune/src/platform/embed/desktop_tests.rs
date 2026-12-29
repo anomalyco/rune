@@ -356,6 +356,47 @@ fn shared_gpu_cache_recovers_from_poisoned_mutex() {
 }
 
 #[test]
+fn shared_gpu_cache_replaces_device_missing_requested_compositor_features() {
+    use crate::render::translucency::device_serves_features;
+    use rune_gpu::Features;
+
+    let adapter = Features::IMMEDIATES | Features::TIMESTAMP_QUERY;
+    let cache: Mutex<Option<Arc<Features>>> = Mutex::new(None);
+    let (plain, _) = acquire_or_create_gpu(
+        &cache,
+        |_| false,
+        |_| Ok(1usize),
+        |dev, _| device_serves_features(*dev, adapter, Features::empty()),
+        || Ok((Arc::new(Features::empty()), 1usize)),
+    )
+    .unwrap();
+    assert_eq!(*plain, Features::empty());
+
+    // A later embedded host requesting IMMEDIATES must replace the under-featured cached device.
+    let (upgraded, _) = acquire_or_create_gpu(
+        &cache,
+        |_| false,
+        |_| Ok(2usize),
+        |dev, _| device_serves_features(*dev, adapter, Features::IMMEDIATES),
+        || Ok((Arc::new(Features::IMMEDIATES), 2usize)),
+    )
+    .unwrap();
+    assert_eq!(*upgraded, Features::IMMEDIATES);
+    assert!(!Arc::ptr_eq(&plain, &upgraded));
+
+    // Subsequent hosts wanting no extra features reuse the upgraded device.
+    let (reused, _) = acquire_or_create_gpu(
+        &cache,
+        |_| false,
+        |_| Ok(3usize),
+        |dev, _| device_serves_features(*dev, adapter, Features::empty()),
+        || panic!("upgraded cached GPU should be reused"),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&upgraded, &reused));
+}
+
+#[test]
 fn runtime_set_on_popup_menu_routes_and_clears_without_app() {
     #[derive(Default)]
     struct S {

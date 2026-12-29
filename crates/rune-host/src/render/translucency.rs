@@ -24,13 +24,31 @@
         .find(|mode| caps.alpha_modes.contains(mode))
 }
 
+/// Whether a device with `device_features` opened on an adapter advertising `adapter_features`
+/// already enables every effective (experimental-filtered) feature in `wanted` that the adapter
+/// supports.
+#[doc(hidden)] pub fn device_serves_features(
+    device_features: rune_gpu::Features,
+    adapter_features: rune_gpu::Features,
+    wanted: rune_gpu::Features,
+) -> bool {
+    let wanted = crate::gpu::experimental::filter(wanted);
+    device_features.contains(wanted & adapter_features)
+}
+
+/// Whether `gpu` already enables every effective feature in `wanted` that its adapter supports and
+/// its backend can serve `wanted`.
+#[doc(hidden)] pub fn serves_features(gpu: &crate::render::Gpu, wanted: rune_gpu::Features) -> bool {
+    let wanted = crate::gpu::experimental::filter(wanted);
+    gpu.device.features().contains(wanted & gpu.adapter.features())
+        && crate::gpu::backend::serves(&gpu.device, wanted)
+}
+
 /// Whether `gpu` can draw `surface` with `wanted`'s features its adapter supports, and, for a
 /// `translucent` surface, composite translucent pixels on it.
 #[doc(hidden)] pub fn serves(gpu: &crate::render::Gpu, surface: &rune_gpu::Surface<'_>, wanted: rune_gpu::Features, translucent: bool) -> bool {
-    let wanted = crate::gpu::experimental::filter(wanted);
     gpu.adapter.is_surface_supported(surface)
-        && gpu.device.features().contains(wanted & gpu.adapter.features())
-        && crate::gpu::backend::serves(&gpu.device, wanted)
+        && serves_features(gpu, wanted)
         && (!translucent || mode(surface, &gpu.adapter).is_some())
 }
 
@@ -117,5 +135,50 @@ mod tests {
         }
         #[cfg(not(target_os = "windows"))]
         assert_eq!(backends, rune_gpu::Backends::all());
+    }
+
+    #[test]
+    fn device_serves_features_checks_only_adapter_supported_wanted_bits() {
+        use super::device_serves_features;
+        use rune_gpu::Features;
+
+        let adapter_with_imm = Features::IMMEDIATES | Features::TIMESTAMP_QUERY;
+        // Cached device opened with empty features must not serve a compositor wanting IMMEDIATES
+        // when the adapter advertises it.
+        assert!(!device_serves_features(Features::empty(), adapter_with_imm, Features::IMMEDIATES));
+        // Once enabled on the device, it serves both IMMEDIATES and empty requests.
+        assert!(device_serves_features(Features::IMMEDIATES, adapter_with_imm, Features::IMMEDIATES));
+        assert!(device_serves_features(Features::IMMEDIATES, adapter_with_imm, Features::empty()));
+        // A feature the adapter does not advertise cannot be gained by recreating the device.
+        assert!(device_serves_features(Features::empty(), Features::TIMESTAMP_QUERY, Features::IMMEDIATES));
+    }
+
+    #[test]
+    fn erased_window_specs_preserve_compositor_features() {
+        use crate::compose::{Compositor, Frame};
+        use crate::{App, AppSpec, Cx, El, SharedWindowSpec, WindowSpec};
+
+        struct Wants(rune_gpu::Features);
+        impl Compositor<()> for Wants {
+            fn features(&self) -> rune_gpu::Features { self.0 }
+            fn render(&mut self, f: &mut Frame<'_, ()>) { f.draw_ui(); }
+        }
+        fn view(_: &(), _: &mut Cx<()>) -> El { crate::el::el() }
+
+        let plain: crate::AnyWindowSpec =
+            WindowSpec::new("plain", AppSpec::new("Plain", (320.0, 240.0), || (), view)).into();
+        assert_eq!(plain.compositor_features(), rune_gpu::Features::empty());
+
+        let app = App::new(AppSpec::new("Imm", (320.0, 240.0), || (), view))
+            .compositor(Wants(rune_gpu::Features::IMMEDIATES));
+        let with_imm: crate::AnyWindowSpec = WindowSpec::from_app("imm", app).into();
+        assert_eq!(with_imm.compositor_features(), rune_gpu::Features::IMMEDIATES);
+
+        let shared_spec = SharedWindowSpec::new("shared", "Shared", (320.0, 240.0), view)
+            .compositor(Wants(rune_gpu::Features::POLYGON_MODE_LINE));
+        assert_eq!(
+            shared_spec.compositor.as_ref().map(|c| c.features()),
+            Some(rune_gpu::Features::POLYGON_MODE_LINE),
+        );
     }
 }

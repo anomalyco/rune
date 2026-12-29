@@ -681,3 +681,66 @@ fn acquire_android_gpu_and_surface_configured_reuses_healthy_vulkan_and_handles_
     assert_eq!(reprobed.gpu.0, "vk-surface-adapter");
     assert_eq!(probed, [rune_gpu::Backends::VULKAN]);
 }
+
+#[test]
+fn specs_and_stack_union_compositor_features_and_evict_underfeatured_cached_gpu() {
+    use super::prewarm::{CachedGpuOrigin, keep_cached_for_features, specs_compositor_features};
+    use crate::compose::{Compositor, Frame};
+    use crate::{App, AppSpec, Cx, El, WindowSpec, el};
+
+    struct Wants(rune_gpu::Features);
+    impl Compositor<()> for Wants {
+        fn features(&self) -> rune_gpu::Features { self.0 }
+        fn render(&mut self, f: &mut Frame<'_, ()>) { f.draw_ui(); }
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El { el() }
+
+    let a = App::new(AppSpec::new("A", (360.0, 800.0), || (), view))
+        .compositor(Wants(rune_gpu::Features::IMMEDIATES));
+    let b = App::new(AppSpec::new("B", (360.0, 800.0), || (), view))
+        .compositor(Wants(rune_gpu::Features::POLYGON_MODE_LINE));
+    let specs: Vec<crate::windows::AnyWindowSpec> = vec![
+        WindowSpec::from_app("a", a).into(),
+        WindowSpec::from_app("b", b).into(),
+    ];
+    let expected = rune_gpu::Features::IMMEDIATES | rune_gpu::Features::POLYGON_MODE_LINE;
+    assert_eq!(specs_compositor_features(&specs), expected);
+
+    let mut stack = super::stack::PageStack::new(Arc::new(|| {}));
+    stack.set_initial(specs);
+    assert_eq!(stack.compositor_features(), expected);
+
+    // Healthy cached GPU missing requested features is dropped before discard_cached runs so the
+    // caller re-probes the full backend list from Vulkan instead of skipping to GL.
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut discarded_after_drop = false;
+    let kept = keep_cached_for_features(
+        Some((DropCounter { drops: Arc::clone(&drops) }, CachedGpuOrigin::SurfacelessPrewarm)),
+        |_| false,
+        |_| false,
+        || discarded_after_drop = drops.load(Ordering::SeqCst) == 1,
+    );
+    assert!(kept.is_none());
+    assert!(discarded_after_drop);
+
+    // Healthy cached GPU that already serves the features is kept untouched.
+    let mut discarded = false;
+    let kept = keep_cached_for_features(
+        Some(("vk-ok", CachedGpuOrigin::SurfacelessPrewarm)),
+        |_| false,
+        |_| true,
+        || discarded = true,
+    );
+    assert_eq!(kept, Some(("vk-ok", CachedGpuOrigin::SurfacelessPrewarm)));
+    assert!(!discarded);
+
+    // Lost cached GPU is left to device-loss recovery rather than evicted as a feature mismatch.
+    let kept = keep_cached_for_features(
+        Some(("vk-lost", CachedGpuOrigin::SurfacelessPrewarm)),
+        |_| true,
+        |_| false,
+        || discarded = true,
+    );
+    assert_eq!(kept, Some(("vk-lost", CachedGpuOrigin::SurfacelessPrewarm)));
+    assert!(!discarded);
+}

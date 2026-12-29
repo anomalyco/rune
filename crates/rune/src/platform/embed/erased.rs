@@ -62,6 +62,7 @@ impl ErasedLayerHost {
             Some(frames) => LayerHostOptions::default().frame_latency(frames),
             None => LayerHostOptions::default(),
         };
+        let features = state.compositor_features();
         // SAFETY: caller upholds `from_core_animation_layer`'s safety contract.
         let (mut core, size, scale, now) = unsafe {
             LayerHostCore::from_core_animation_layer_with(
@@ -73,6 +74,7 @@ impl ErasedLayerHost {
                 wide_color_depth,
                 options.is_transparent(),
                 options.requested_frame_latency(),
+                features,
             )
         }
         .map_err(String::from)?;

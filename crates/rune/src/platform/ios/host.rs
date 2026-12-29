@@ -647,7 +647,7 @@ mod native {
             env_cpu_first.as_deref(),
             app.has_gpu,
         ) {
-            crate::platform::embed::prewarm();
+            crate::platform::embed::prewarm_with_features(app.compositor_features);
         }
         crate::open_url::incoming::prepare();
         crate::app::remote_notification::prepare();

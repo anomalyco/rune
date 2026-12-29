@@ -230,6 +230,7 @@ unsafe fn create_desktop_surface(
 unsafe fn desktop_gpu_and_surface(
     display: RawDisplayHandle,
     window: RawWindowHandle,
+    features: rune_gpu::Features,
 ) -> Result<(Arc<Gpu>, rune_gpu::Surface<'static>), String> {
     validate_desktop_handles(display, window)?;
     acquire_or_create_gpu(
@@ -239,12 +240,15 @@ unsafe fn desktop_gpu_and_surface(
             // SAFETY: caller guarantees `(display, window)` name a live window outliving the surface.
             unsafe { create_desktop_surface(&gpu.instance, display, window) }
         },
-        |gpu, surface| gpu.adapter.is_surface_supported(surface),
+        |gpu, surface| {
+            gpu.adapter.is_surface_supported(surface)
+                && crate::render::translucency::serves_features(gpu, features)
+        },
         || {
             let instance = Gpu::instance();
             // SAFETY: caller guarantees `(display, window)` name a live window outliving the surface.
             let surface = unsafe { create_desktop_surface(&instance, display, window) }?;
-            let gpu = Arc::new(Gpu::try_new(instance, Some(&surface))?);
+            let gpu = Arc::new(Gpu::try_with_features(instance, Some(&surface), features)?);
             Ok((gpu, surface))
         },
     )
@@ -262,11 +266,12 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
+        features: rune_gpu::Features,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         // SAFETY: caller guarantees `(display, window)` name a live window outliving this surface.
-        let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window) }.map_err(EmbedError::Surface)?;
+        let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window, features) }.map_err(EmbedError::Surface)?;
         Self::from_gpu_and_surface(
-            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
+            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, features,
         )
     }
 
@@ -345,6 +350,7 @@ impl<S: 'static> LayerHost<S> {
                 crate::WideColorDepth::Float16,
                 false,
                 None,
+                rune_gpu::Features::empty(),
             )
         }
         .map_err(String::from)?;
@@ -420,6 +426,7 @@ impl<S: 'static> LayerHost<S> {
         let wide_color_depth = app.wide_color_depth;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
+        let features = compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         let observability = app.observability.take();
         // Validate handles and build the surface before running `App::init` so invalid handles or
         // unsupported surface options fail fast without constructing app state.
@@ -435,6 +442,7 @@ impl<S: 'static> LayerHost<S> {
                 wide_color_depth,
                 transparent,
                 frame_latency,
+                features,
             )
         }?;
         let (spec, state, _shared, runtime_config) = app.into_parts(None);

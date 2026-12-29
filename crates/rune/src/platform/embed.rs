@@ -88,6 +88,7 @@ struct LayerHostCore {
     wide_color_blend: crate::WideColorBlend,
     wide_color_depth: crate::WideColorDepth,
     frame_latency: Option<u32>,
+    #[cfg_attr(not(any(target_os = "android", target_vendor = "apple")), allow(dead_code))] requested_features: rune_gpu::Features,
     surface_health: EmbedSurfaceHealth,
     #[cfg(target_os = "android")]
     has_presented: bool,
@@ -149,6 +150,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
+        requested_features: rune_gpu::Features,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         #[cfg(target_os = "android")]
@@ -175,6 +177,7 @@ impl LayerHostCore {
             wide_color_blend,
             wide_color_depth,
             frame_latency,
+            requested_features,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "android")]
             has_presented: false,
@@ -201,6 +204,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
+        requested_features: rune_gpu::Features,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let (config, vp, srgb_blend) = Self::configure_embed_surface(
             &gpu,
@@ -216,7 +220,7 @@ impl LayerHostCore {
             "embedded native surface has no supported wgpu surface configuration",
         )?;
         Self::finish_from_configured(
-            gpu, surface, #[cfg(target_vendor = "apple")] layer, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
+            gpu, surface, #[cfg(target_vendor = "apple")] layer, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency, requested_features,
         )
     }
 
@@ -513,6 +517,7 @@ impl<S: 'static> LayerHost<S> {
     pub(crate) fn set_boxed_compositor(&mut self, compositor: Box<dyn Compositor<S>>) {
         crate::gpu::register_wgsl_compiler();
         self.rt.track_marks = true;
+        self.core.requested_features |= compositor.features();
         self.compositor = Some(compositor);
     }
 
@@ -769,6 +774,7 @@ use options::select_embed_alpha_mode;
 mod apple;
 #[cfg(target_vendor = "apple")]
 pub use apple::prewarm;
+#[cfg(target_os = "ios")] pub(crate) use apple::prewarm_with_features;
 #[cfg(target_os = "ios")]
 mod erased;
 #[cfg(target_os = "ios")]

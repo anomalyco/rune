@@ -1,0 +1,1 @@
+- `rune`: Android, iOS, and embedded `LayerHost` hosts (Android, Apple, and desktop) now forward `Compositor::features` when prewarming, creating, and reattaching GPU devices, and replace a cached shared device that lacks adapter-supported requested features (restoring `Features::IMMEDIATES` and `max_immediate_size` on Android Vulkan and embedded hosts) (#13485).

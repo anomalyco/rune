@@ -46,6 +46,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
+        features: rune_gpu::Features,
     ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         let mut last_embed_err: Option<EmbedError> = None;
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
@@ -53,6 +54,7 @@ impl LayerHostCore {
             crate::platform::android::prewarm::gpu_and_surface_configured(
                 native_window,
                 transparent,
+                features,
                 |gpu, surface| {
                     match Self::configure_embed_surface(
                         gpu,
@@ -93,6 +95,7 @@ impl LayerHostCore {
             wide_color_depth,
             transparent,
             frame_latency,
+            features,
         )
     }
 
@@ -120,6 +123,7 @@ impl LayerHostCore {
                 self.has_presented,
                 native_window,
                 transparent,
+                self.requested_features,
                 |gpu, surface| {
                     Self::configure_embed_surface(
                         gpu,
@@ -250,6 +254,7 @@ impl<S: 'static> LayerHost<S> {
         let wide_color_depth = app.wide_color_depth;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
+        let features = compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         let observability = app.observability.take();
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` until detached.
         let (core, size, scale, now) = unsafe {
@@ -262,6 +267,7 @@ impl<S: 'static> LayerHost<S> {
                 wide_color_depth,
                 transparent,
                 frame_latency,
+                features,
             )
         }?;
         let (spec, state, _shared, runtime_config) = app.into_parts(None);
@@ -308,6 +314,7 @@ impl<S: 'static> LayerHost<S> {
                 crate::WideColorDepth::Float16,
                 false,
                 None,
+                rune_gpu::Features::empty(),
             )
         }
         .map_err(String::from)?;

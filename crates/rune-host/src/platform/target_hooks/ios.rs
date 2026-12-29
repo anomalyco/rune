@@ -82,6 +82,7 @@ impl<S: 'static> IosRuntimeTarget for TypedIosRuntime<'_, S> {
     fn has_pending(&self) -> bool;
     fn start_runtime(&mut self, size: (f32, f32), env: Env, wake: Waker) -> Result<(), String>;
     fn has_compositor(&self) -> bool;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn drop_runtime_and_pending(&mut self);
 
     fn core(&self) -> Option<&RuntimeCore>;
@@ -190,6 +191,10 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
 
     fn has_compositor(&self) -> bool {
         self.compositor.is_some()
+    }
+
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
 
     fn drop_runtime_and_pending(&mut self) {
@@ -594,14 +599,17 @@ impl PreparedIosApp {
 #[doc(hidden)] pub struct ErasedIosApp {
     #[doc(hidden)] pub cpu_first: CpuFirst,
     #[doc(hidden)] pub has_gpu: bool,
+    #[doc(hidden)] pub compositor_features: rune_gpu::Features,
     init: IosAppInit,
 }
 
 impl ErasedIosApp {
     #[doc(hidden)] pub fn from_app<S: 'static>(app: App<S>) -> Self {
+        let compositor_features = app.compositor.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features());
         Self {
             cpu_first: app.cpu_first,
             has_gpu: app.gpu.is_some(),
+            compositor_features,
             init: Box::new(move |subscribe| PreparedIosApp::from_app(app, subscribe)),
         }
     }
