@@ -608,6 +608,7 @@ impl Importer {
                     textures,
                     lease: None,
                     reusable,
+                    path: SurfaceImportPath::Direct,
                 },
                 true,
             ));
@@ -645,6 +646,7 @@ impl Importer {
                 textures: owned,
                 lease,
                 reusable,
+                path: SurfaceImportPath::Copy,
             },
             false,
         ))

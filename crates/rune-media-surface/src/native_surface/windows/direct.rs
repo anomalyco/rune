@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use super::cache::RetainedFence;
+use crate::native_surface::SurfaceImportPath;
 use rune_gpu::win_com::ID3D12Fence;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
@@ -15,6 +16,7 @@ pub(crate) struct ImportedShared {
     pub(crate) textures: [rune_gpu::Texture; 2],
     pub(crate) lease: Option<Arc<()>>,
     pub(crate) reusable: bool,
+    pub(crate) path: SurfaceImportPath,
 }
 
 /// Serializes monotonic signal values across copy-path queue signals and direct-sample

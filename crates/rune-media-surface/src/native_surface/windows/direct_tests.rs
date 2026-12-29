@@ -8,7 +8,7 @@ use crate::native_surface::gpu_tests::{Gpu, draw};
 use crate::native_surface::transfer_tests::render_into_on;
 use crate::native_surface::{
     ColorGamut, ColorInfo, Format, GpuFrame, Matrix, NativeSurface, ProducerFence,
-    SurfaceImporter, SurfaceRenderer, Transfer,
+    SurfaceImportPath, SurfaceImporter, SurfaceRenderer, Transfer,
 };
 use rune_gpu::win_com::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_SHARED,
@@ -242,6 +242,7 @@ fn render_pair_and_assert_parity(
         size,
         target_format,
     );
+    assert_eq!(copy_surface.last_import_path(), Some(SurfaceImportPath::Copy), "{label}: copy path");
     assert_eq!(copy_released.load(Ordering::SeqCst), 1, "{label}: copy releases after copy");
     assert_eq!(
         copy_renderer.windows_importer().unwrap().copies_encoded_count(),
@@ -280,6 +281,7 @@ fn render_pair_and_assert_parity(
         target_format,
     );
     let imp = direct_renderer.windows_importer().unwrap();
+    assert_eq!(direct_surface.last_import_path(), Some(SurfaceImportPath::Direct), "{label}: direct path");
     assert_eq!(imp.copies_encoded_count(), 0, "{label}: direct path must not copy");
     assert!(imp.copy_pool_counts().is_empty(), "{label}: direct path must not allocate CopyRing");
     assert_eq!(imp.submit_count(), 0, "{label}: direct path with no pending fence must not submit");
@@ -624,6 +626,7 @@ fn d3d11_producer_shared_fence_direct_sample_and_bind_fallbacks() {
             (w, h),
             rune_gpu::TextureFormat::Rgba8Unorm,
         );
+        assert_eq!(surface.last_import_path(), Some(SurfaceImportPath::Copy));
         assert_eq!(renderer.windows_importer().unwrap().copies_encoded_count(), 1);
         assert_eq!(rt_rel.load(Ordering::SeqCst), 1);
     }
@@ -812,6 +815,7 @@ fn direct_sample_fallback_matrix_cache_keying_and_monotonic_fence() {
             (w, h),
             rune_gpu::TextureFormat::Rgba8Unorm,
         );
+        assert_eq!(surface.last_import_path(), Some(SurfaceImportPath::Copy));
         assert_eq!(rel.load(Ordering::SeqCst), 1, "array slice {slice} releases after copy");
     }
     let imp = renderer.windows_importer().unwrap();
@@ -839,6 +843,7 @@ fn direct_sample_fallback_matrix_cache_keying_and_monotonic_fence() {
             (w, h),
             rune_gpu::TextureFormat::Rgba8Unorm,
         );
+        assert_eq!(ayuv_surface.last_import_path(), Some(SurfaceImportPath::Copy));
         assert_eq!(ayuv_renderer.windows_importer().unwrap().copies_encoded_count(), 1);
         assert_eq!(rel.load(Ordering::SeqCst), 1);
     }
@@ -867,6 +872,7 @@ fn direct_sample_fallback_matrix_cache_keying_and_monotonic_fence() {
         (w, h),
         rune_gpu::TextureFormat::Rgba8Unorm,
     );
+    assert_eq!(both_surface.last_import_path(), Some(SurfaceImportPath::Direct));
     assert_eq!(both_renderer.windows_importer().unwrap().cached_texture_count(), 1);
     assert_eq!(both_renderer.windows_importer().unwrap().copies_encoded_count(), 0);
     assert_eq!(r1.load(Ordering::SeqCst), 0);
@@ -887,6 +893,7 @@ fn direct_sample_fallback_matrix_cache_keying_and_monotonic_fence() {
         rune_gpu::TextureFormat::Rgba8Unorm,
     );
     fence.wait_for(&gpu.device, 2, "direct->copy monotonic fence");
+    assert_eq!(both_surface.last_import_path(), Some(SurfaceImportPath::Copy));
     assert_eq!(both_renderer.windows_importer().unwrap().cached_texture_count(), 2);
     assert_eq!(both_renderer.windows_importer().unwrap().copies_encoded_count(), 1);
     assert_eq!(r1.load(Ordering::SeqCst), 1);
@@ -932,6 +939,7 @@ fn direct_sample_standalone_surface_importer_tracks_submit() {
 
     let mut importer = SurfaceImporter::new(&gpu.device);
     let imported = importer.import(&gpu.queue, &surface).unwrap().expect("imported");
+    assert_eq!(surface.last_import_path(), Some(SurfaceImportPath::Direct));
     assert!(importer.has_pending_submit(), "direct-sampled frame must be submit-tracked");
     assert_eq!(importer.windows_importer().unwrap().copies_encoded_count(), 0);
     drop(imported);
@@ -944,6 +952,36 @@ fn direct_sample_standalone_surface_importer_tracks_submit() {
     surface.clear();
     importer.clear();
     gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(surface.last_import_path(), None);
     assert_eq!(released.load(Ordering::SeqCst), 1);
     assert_eq!(fence.completed(), 1);
+}
+
+#[test]
+fn direct_sample_reports_import_path_for_direct_and_fallback() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let single = make_named_tex(&gpu.device, "path-direct", 8, 8, 1, DXGI_FORMAT_B8G8R8A8_UNORM);
+    let array = make_named_tex(&gpu.device, "path-array", 8, 8, 2, DXGI_FORMAT_B8G8R8A8_UNORM);
+    let mut importer = SurfaceImporter::new(&gpu.device);
+    let surface = NativeSurface::new();
+    assert_eq!(surface.last_import_path(), None);
+
+    surface
+        .push_shared(SharedTexture::named(&single.name, 8, 8).direct_sample(true), 1)
+        .unwrap();
+    let _ = importer.import(&gpu.queue, &surface).unwrap().expect("direct imported");
+    assert_eq!(surface.last_import_path(), Some(SurfaceImportPath::Direct));
+
+    surface
+        .push_shared(SharedTexture::named(&array.name, 8, 8).direct_sample(true), 2)
+        .unwrap();
+    let _ = importer.import(&gpu.queue, &surface).unwrap().expect("fallback imported");
+    assert_eq!(surface.last_import_path(), Some(SurfaceImportPath::Copy));
+
+    surface.clear();
+    importer.clear();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(surface.last_import_path(), None);
 }
