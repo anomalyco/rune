@@ -663,6 +663,45 @@ impl StallWatch {
     }
 }
 
+/// Outcome of a UI `note_pulled` call against parked and undrawn worker flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PullWake {
+    /// Worker stays asleep or is already running normally.
+    None,
+    /// Wake the worker to resume an undrawn-paused, suppressed, or playing parked pipeline.
+    Wake,
+    /// Enqueue an exact seek to the current position and wake the worker to restore a paused
+    /// frame that `ParkToNull` dropped before it was drawn.
+    RestoreParkedFrame,
+}
+
+/// Decides whether `note_pulled` should wake the worker or enqueue a restore seek for a paused
+/// frame dropped during `ParkToNull`. Always consumes `parked_undrawn`.
+#[inline]
+pub(super) fn decide_pull_wake(
+    parked_undrawn: &mut bool,
+    undrawn_suppressed: &mut bool,
+    undrawn_paused: bool,
+    parked: bool,
+    want_playing: bool,
+    has_pending_seek: bool,
+    has_error: bool,
+) -> PullWake {
+    let restore =
+        std::mem::take(parked_undrawn) && !want_playing && !has_pending_seek && !has_error;
+    let wake = *undrawn_suppressed || undrawn_paused || (parked && want_playing);
+    if wake {
+        *undrawn_suppressed = false;
+    }
+    if restore {
+        PullWake::RestoreParkedFrame
+    } else if wake {
+        PullWake::Wake
+    } else {
+        PullWake::None
+    }
+}
+
 #[cfg(test)]
 mod lifecycle_tests {
     use super::{DmabufLifecycle, MediaStreamSlot};

@@ -310,6 +310,7 @@ impl WorkerRun {
             }
             if let Some((frame, pts)) = preroll_frame {
                 s.latest_frame = Some((frame, pts));
+                s.parked_undrawn = false;
                 s.position = pts;
                 self.parked_position = pts;
                 if self.kind == Kind::Video && s.first_frame_hold.on_frame_queued(now) {
@@ -558,7 +559,13 @@ pub(super) fn run_worker(
             }
             WorkerDrive::ParkToNull => {
                 run.applied_gen = cmd_gen;
-                let stale = { let mut s = lock(&ch.state); s.first_frame_hold.clear(); s.latest_frame.take() };
+                let stale = {
+                    let mut s = lock(&ch.state);
+                    s.first_frame_hold.clear();
+                    let frame = s.latest_frame.take();
+                    s.parked_undrawn = frame.is_some();
+                    frame
+                };
                 drop(stale);
                 if let Some(mut p) = pipe.take() {
                     if let Some(pos_ns) = p.playbin().query_position_ns() {
@@ -725,7 +732,7 @@ pub(super) fn run_worker(
                                 let undrawn = sample_now.saturating_duration_since(s.last_pulled_at) > UNDRAWN_PAUSE;
                                 let displaced = s.latest_frame.replace((frame, pos)).map(|(f, _)| f);
                                 s.position = pos;
-                                s.seeking = false;
+                                (s.seeking, s.parked_undrawn) = (false, false);
                                 s.position_at = (!s.first_frame_hold.on_frame_queued(sample_now)).then_some(sample_now);
                                 if let Some(meta) = new_meta {
                                     s.meta = Some(meta);

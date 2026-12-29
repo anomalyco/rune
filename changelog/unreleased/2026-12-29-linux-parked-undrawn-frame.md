@@ -1,0 +1,1 @@
+- **Linux paused video restore after park (`rune-media-av`).** Tracked when parking a Linux GStreamer video pipeline to `NULL` discards an undrawn frame and queued an exact seek to the saved position when the paused video is pulled again, preventing a blank frame on redraw.
