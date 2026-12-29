@@ -255,8 +255,13 @@ impl LayoutStore {
     /// ancestors above it are cleared in full so a later `mark_dirty_and_ancestors` cannot stop
     /// early on an `AlreadyEmpty` barrier.
     pub(super) fn clear_prev_box_finals(&mut self, limit: usize) {
+        self.clear_prev_box_finals_from(0, limit);
+    }
+
+    /// Like [`Self::clear_prev_box_finals`], scoped to `prev_boxes[start..]`.
+    pub(super) fn clear_prev_box_finals_from(&mut self, start: usize, limit: usize) {
         let prev_len = self.prev_boxes.get_mut().len();
-        for i in 0..prev_len {
+        for i in start..prev_len {
             let mut cur = self.prev_boxes.get_mut()[i].0 as usize;
             if cur >= limit {
                 continue;

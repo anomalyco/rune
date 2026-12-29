@@ -10,7 +10,7 @@ use core::mem::size_of;
 
 use crate::cache::{CompactCache, NO_OVERFLOW, OverflowSnapshot};
 use crate::style::LayoutStyle;
-use crate::types::DetailedLayoutInfo;
+use crate::types::{ClearState, DetailedLayoutInfo};
 
 use super::slot::{BoxLayout, SlotId, SlotMeta, encode_style_flags};
 use super::tables::{KeyMap, detailed_grid_info_bytes};
@@ -421,10 +421,10 @@ impl LayoutStore {
     }
 
     #[inline]
-    pub(super) fn partial_clear_cache(&mut self, idx: usize) {
+    pub(super) fn partial_clear_cache(&mut self, idx: usize) -> ClearState {
         let old_ov = self.cache_overflow[idx];
         if self.caches[idx].is_empty() && old_ov == NO_OVERFLOW {
-            return;
+            return ClearState::AlreadyEmpty;
         }
         self.partial.cache_undo.push(PartialCacheUndo {
             slot: idx as u32,
@@ -437,7 +437,19 @@ impl LayoutStore {
             self.partial.deferred_overflow_releases.push(old_ov);
             self.cache_overflow[idx] = NO_OVERFLOW;
         }
-        self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        let state = self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        if old_ov != NO_OVERFLOW { ClearState::Cleared } else { state }
+    }
+
+    #[inline]
+    pub(super) fn clear_cache_journaled(&mut self, idx: usize) -> ClearState {
+        if self.phase == CommitPhase::PartialFlattening
+            && idx < self.partial.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen
+        {
+            return self.partial_clear_cache(idx);
+        }
+        self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows)
     }
 
     #[inline]
@@ -754,9 +766,12 @@ impl LayoutStore {
         }
         self.boxes_clean_since_apply = self.partial.saved_boxes_clean;
         {
-            let prev = self.prev_boxes.get_mut();
-            let saved_prev = self.partial.saved_prev_boxes_len.min(prev.len());
+            let saved_prev = self.partial.saved_prev_boxes_len.min(self.prev_boxes.get_mut().len());
             let saved_meta = self.partial.saved_meta_len.min(self.boxes.len());
+            // Drop `PerformLayout` caches from a speculative solve before restoring boxes, so a
+            // fallback solve cannot cache-hit a clean sibling with rolled-back descendant boxes.
+            self.clear_prev_box_finals_from(saved_prev, saved_meta);
+            let prev = self.prev_boxes.get_mut();
             for &(s, b) in prev[saved_prev..].iter().rev() {
                 let idx = s as usize;
                 if idx < saved_meta {

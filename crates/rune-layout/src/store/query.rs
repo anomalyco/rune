@@ -359,13 +359,13 @@ impl LayoutStore {
                 self.evict_uniform_grid_unjournaled(id.0 as u64);
             }
         }
-        self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        self.clear_cache_journaled(idx);
         let mut had_ancestors = false;
         for anc in ancestors {
             had_ancestors = true;
             let ai = anc.0 as usize;
             let was_empty = matches!(
-                self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
+                self.clear_cache_journaled(ai),
                 ClearState::AlreadyEmpty
             );
             if self.has_uniform_grid_tracking() {
@@ -419,7 +419,7 @@ impl LayoutStore {
         ancestors: impl IntoIterator<Item = SlotId>,
     ) {
         let idx = id.0 as usize;
-        self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        self.clear_cache_journaled(idx);
         if self.has_uniform_grid_tracking() {
             if self.phase == CommitPhase::BetweenCommits {
                 self.invalidate_uniform_grid_ancestor_slot(id.0, false);
@@ -430,7 +430,7 @@ impl LayoutStore {
         for anc in ancestors {
             let ai = anc.0 as usize;
             let was_empty = matches!(
-                self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
+                self.clear_cache_journaled(ai),
                 ClearState::AlreadyEmpty
             );
             if self.has_uniform_grid_tracking() {
