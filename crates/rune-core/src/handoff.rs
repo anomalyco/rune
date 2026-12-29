@@ -142,6 +142,7 @@ fn read_startup_env(legacy_env_prefix: Option<&str>) -> StartupEnv {
         read_dual_env("STDERR_PIPE", legacy_env_prefix).is_some_and(|v| v == "1");
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let raw_ready_fd = read_dual_env("READY_FD", legacy_env_prefix);
+    crate::handover::capture_startup_fd();
     StartupEnv {
         ready_dir,
         prev_pid,
@@ -160,7 +161,7 @@ unsafe fn scrub_startup_env(legacy_env_prefix: Option<&str>) {
     // SAFETY: caller of `enter_main` guaranteed single-threaded startup before any threads exist.
     unsafe {
         remove_env_var(READY_DIR_ENV);
-        for suffix in ["PREV_PID", "WARMED", "WAIT_FD", "STDERR_PIPE", "READY_FD"] {
+        for suffix in ["PREV_PID", "WARMED", "WAIT_FD", "STDERR_PIPE", "READY_FD", "HANDOVER_FD"] {
             let primary_key = env_key(CANONICAL_ENV_PREFIX, suffix);
             remove_env_var(&primary_key);
             if let Some(legacy_key) = legacy_env_prefix
@@ -228,6 +229,7 @@ fn finish_enter(env: StartupEnv) {
             }
         }
 
+        crate::handover::read_captured_fd();
         READY_FD.store(fd, Ordering::Release);
         crate::marks::mark("update.ready.main");
     }

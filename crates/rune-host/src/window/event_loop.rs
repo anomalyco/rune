@@ -227,7 +227,13 @@ fn run_configured(
     )
     .with_inspect_background(
         args.inspect_background && super::tooling_hooks::dev_tooling_enabled(),
-    );
+    )
+    .with_handover_incoming(rune_core::handover::is_incoming());
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::handover::register();
+        crate::platform::macos::handover::note_launch_regular(!config.accessory);
+    }
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
     #[cfg(target_os = "macos")]

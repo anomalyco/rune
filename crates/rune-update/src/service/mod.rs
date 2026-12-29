@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use rune_core::Waker;
 use rune_core::time::now;
 
-use crate::config::UpdaterConfig;
+use crate::config::{RestartStyle, UpdaterConfig};
 use crate::hooks::{DefaultHooks, HandoffKind, ProfileLease, UpdateHooks};
 use crate::machine::{self, Attempt, Effect, Event, Plan, State, View};
 use crate::model::BuildChannel;
@@ -68,6 +68,8 @@ pub struct UpdaterService {
     auto_install_on_ready: bool,
     auto_install_attempted: Option<(String, Option<String>)>,
     install_on_quit_opt_in: bool,
+    restart_style: RestartStyle,
+    pending_handover_attempt: Option<Attempt>,
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
     failed_apply: Option<FailedApply>,
@@ -108,6 +110,7 @@ impl UpdaterService {
         let store: Arc<dyn UpdateStore> =
             store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
         let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
+        let _ = crate::hooks::restore_handover_state(hooks.as_ref());
 
         let worker = Worker {
             messages: msg_tx.clone(),
@@ -163,6 +166,8 @@ impl UpdaterService {
             auto_install_on_ready: config.auto_install_on_ready,
             auto_install_attempted: None,
             install_on_quit_opt_in: config.install_on_quit,
+            restart_style: config.restart_style,
+            pending_handover_attempt: None,
             auto_check: AutoCheckState::default(),
             stage_backoff: StageBackoff::Ready,
             failed_apply: None,
@@ -591,6 +596,21 @@ impl UpdaterService {
             _ => {}
         }
 
+        let handover_abort = match &event {
+            Event::RestartSucceeded(a) if self.pending_handover_attempt == Some(*a) => {
+                self.pending_handover_attempt = None;
+                None
+            }
+            Event::RestartFailed(a, why)
+            | Event::RestartInvalidated(a, why)
+            | Event::RestartFallback(a, _, why)
+                if self.pending_handover_attempt == Some(*a) =>
+            {
+                self.pending_handover_attempt = None;
+                Some(why.clone())
+            }
+            _ => None,
+        };
         let (next, effects) = machine::transition(&self.state, event);
         self.state = next;
         let view = machine::view(&self.state);
@@ -629,6 +649,9 @@ impl UpdaterService {
         if staging != self.snapshot.staging.as_deref() {
             self.snapshot.staging = staging.map(str::to_owned);
             self.revision += 1;
+        }
+        if let Some(reason) = handover_abort {
+            self.hooks.on_handover_abort(&reason);
         }
         for effect in effects {
             self.run(effect);
@@ -694,8 +717,11 @@ impl UpdaterService {
                     .pending_install_click_epoch_us
                     .take()
                     .or_else(crate::apply::take_click_epoch_us_from_env);
+                let handover_state = (self.restart_style == RestartStyle::Handover)
+                    .then(|| self.hooks.on_handover_save());
                 self.hooks.on_before_handoff(HandoffKind::Relaunch);
-                self.send(Job::Install(a, target_ver, click_epoch_us));
+                self.pending_handover_attempt = handover_state.is_some().then_some(a);
+                self.send(Job::Install(a, target_ver, click_epoch_us, handover_state));
             }
             Effect::External(a, url) => self.send(Job::External(a, url)),
             Effect::Cancel(a) => {
@@ -759,7 +785,7 @@ impl UpdaterService {
                     Event::CheckFailed(attempt, reason)
                 }
                 Job::Stage(a, _) => Event::StageFailed(a, reason),
-                Job::Install(a, _, _) => Event::RestartFailed(a, reason),
+                Job::Install(a, _, _, _) => Event::RestartFailed(a, reason),
                 Job::External(a, _) => Event::ExternalFailed(a, reason),
                 Job::PersistReady(_) | Job::PersistClear => return,
             };

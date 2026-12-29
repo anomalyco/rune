@@ -114,6 +114,13 @@ enum Written {
     if READY.load(Ordering::Relaxed) {
         return;
     }
+    // During a live handover the outgoing window must remain visible until a real first frame is
+    // presented, so do not let windowless/fallback readiness signal `'R'` early.
+    if rune_core::handover::is_incoming()
+        && matches!(source, ReadySource::WindowlessTurn | ReadySource::SkippedOrMinimized)
+    {
+        return;
+    }
     let dir = rune_core::handoff::resolve_ready_dir();
     note_ready_in(source, dir.as_deref().map(Path::as_os_str));
 }
@@ -125,6 +132,10 @@ enum Written {
     }
     READY.store(true, Ordering::Release);
     rune_core::handoff::signal_ready();
+    #[cfg(target_os = "macos")]
+    if matches!(source, ReadySource::Presented) {
+        crate::platform::macos::handover::on_first_frame_presented();
+    }
     let Some(dir) = dir.filter(|dir| !dir.is_empty()) else {
         *written = Written::NoFile;
         return;

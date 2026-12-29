@@ -36,6 +36,7 @@ use crate::{KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySuppor
 #[doc(hidden)] pub mod drop;
 #[doc(hidden)] pub mod edr;
 #[doc(hidden)] pub mod geometry;
+#[doc(hidden)] pub mod handover;
 #[doc(hidden)] pub mod haptics;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod help;

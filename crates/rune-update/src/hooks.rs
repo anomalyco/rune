@@ -3,6 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+/// Maximum opaque application state payload passed across a live handover (1 MiB).
+#[cfg(feature = "in-app")]
+pub use rune_core::handover::MAX_HANDOVER_STATE_BYTES;
+
+/// Maximum opaque application state payload passed across a live handover (1 MiB).
+#[cfg(not(feature = "in-app"))]
+pub const MAX_HANDOVER_STATE_BYTES: usize = 1024 * 1024;
+
 /// Why the updater is about to hand off to an out-of-process `--apply-update` supervisor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoffKind {
@@ -46,6 +54,28 @@ pub trait UpdateHooks: Send + Sync {
     /// Runs synchronously right before spawning `--apply-update` (e.g. flushing SQLite/WAL
     /// handoff state or detaching sidecar grace timers depending on `kind`).
     fn on_before_handoff(&self, _kind: HandoffKind) {}
+
+    /// Captures small, app-versioned state to pass over a private channel to the replacement
+    /// process during a [`crate::config::RestartStyle::Handover`] update.
+    ///
+    /// Called before [`Self::on_before_handoff`] so the app can read state before releasing
+    /// exclusive resources. Payloads larger than [`MAX_HANDOVER_STATE_BYTES`] are rejected before
+    /// swapping the bundle.
+    fn on_handover_save(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Restores app-versioned state saved by the outgoing process's [`Self::on_handover_save`]
+    /// during a [`crate::config::RestartStyle::Handover`] update.
+    ///
+    /// Called automatically when [`crate::service::UpdaterService::start`] runs, or earlier
+    /// (before the first view is built) by calling [`restore_handover_state`].
+    fn on_handover_restore(&self, _state: &[u8]) {}
+
+    /// Called when a [`crate::config::RestartStyle::Handover`] attempt fails after
+    /// [`Self::on_before_handoff`] ran and the previous bundle and window input have been
+    /// restored, so the app can re-acquire released databases, locks, or child processes.
+    fn on_handover_abort(&self, _reason: &str) {}
 
     /// Optional URL policy preflight before opening a manual download link in the system browser.
     fn preflight_external_url(&self, url: &str) -> Result<(), String> {
@@ -91,3 +121,17 @@ pub trait UpdateHooks: Send + Sync {
 pub struct DefaultHooks;
 
 impl UpdateHooks for DefaultHooks {}
+
+/// Delivers any pending incoming live-handover state to [`UpdateHooks::on_handover_restore`] at
+/// most once per process. Returns `true` when state was present and delivered.
+///
+/// Call this early in startup (before the first view is built) when
+/// [`crate::service::UpdaterService::start`] is deferred until after the first frame.
+#[cfg(feature = "in-app")]
+pub fn restore_handover_state(hooks: &dyn UpdateHooks) -> bool {
+    let Some(state) = rune_core::handover::take_incoming_state() else {
+        return false;
+    };
+    hooks.on_handover_restore(&state);
+    true
+}

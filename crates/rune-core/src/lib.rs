@@ -63,6 +63,7 @@ pub mod gpu_resources;
 pub mod gradient;
 pub mod growth;
 pub mod handoff;
+pub mod handover;
 pub mod headless;
 #[doc(hidden)]
 pub mod hosted_surface;

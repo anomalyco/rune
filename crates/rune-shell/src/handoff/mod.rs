@@ -38,6 +38,10 @@ pub use rune_core::handoff::{
     enter_main, is_inside_install_dir, ready_dir_cached, resolve_ready_dir,
     strip_pca_compat_layers, without_relaunch_drops,
 };
+pub use rune_core::handover::{
+    MAX_HANDOVER_STATE_BYTES, is_incoming as is_handover_incoming,
+    take_incoming_state as take_handover_state,
+};
 
 /// Builder for single-threaded startup handoff initialization at the top of `main()`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -281,6 +285,11 @@ pub fn leave_install_folder() {
     #[doc(hidden)] pub fn drain_prev_pid_asn() {
         static RELAUNCH_ASN_DRAINED: AtomicBool = AtomicBool::new(false);
 
+        if rune_core::handover::is_incoming() {
+            // During a live handover the outgoing process intentionally stays alive until Frame 1.
+            let _ = rune_core::handoff::take_prev_pid();
+            return;
+        }
         let update_prev_pid = rune_core::handoff::take_prev_pid();
         let (prev_pid, from_update) = if update_prev_pid != 0 {
             (update_prev_pid, true)

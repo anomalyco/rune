@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use rune_core::handoff::without_relaunch_drops;
 
 use crate::apply::{MacosApplyArgs, build_macos_apply_argv};
-use crate::config::UpdaterConfig;
+use crate::config::{RestartStyle, UpdaterConfig};
 use crate::engine::UpdateEngine;
 use crate::feed::{FeedCandidate, FeedOutcome};
 use crate::hooks::{DefaultHooks, UpdateHooks};
@@ -24,12 +24,13 @@ use crate::machine::Target;
 use crate::model::{DeliveryMode, InstallKind, TargetArch, TargetOs, TargetPlatform};
 use crate::platform::{Platform, Report};
 use crate::store::{FileUpdateStore, UpdateStore};
-use crate::tx::macos::DestDirLock;
-
 pub mod bundle;
 #[cfg(test)]
 mod bundle_tests;
 pub mod clone;
+pub mod handover;
+#[cfg(test)]
+mod handover_tests;
 pub mod ls_fallback;
 #[cfg(feature = "privileged-helper")]
 pub mod privileged;
@@ -45,6 +46,7 @@ pub use self::bundle::{
     BundleInfo, DEFAULT_VERSION_KEY, ReplaceableError, bundle_info, bundle_info_with_key,
     bundle_root_from_exe, check_replaceable_reason, verify_bundle,
 };
+pub use self::handover::PendingSwap;
 pub use self::ls_fallback::drain_prev_pid_asn;
 pub use self::receipt::updates_disabled_by_policy;
 pub use self::supervisor::{SupervisorOptions, run_if_asked, run_if_asked_with, run_supervisor};
@@ -409,39 +411,19 @@ impl MacPlatform {
         }
     }
 
+    /// Verifies the staged bundle, acquires the destination install lock, and atomically swaps
+    /// the staged bundle into place while keeping the displaced previous bundle for rollback.
+    ///
+    /// Call [`PendingSwap::commit`] to finalize and remove the displaced bundle, or
+    /// [`PendingSwap::rollback`] to restore it. Dropping the handle without committing rolls back
+    /// on a best-effort basis.
+    pub fn begin_swap(&self) -> Result<PendingSwap<'_>, String> {
+        PendingSwap::begin(self).map_err(|(_, msg)| msg)
+    }
+
     /// Synchronously swaps the staged bundle into place without spawning a relaunch helper.
     pub fn apply_sync(&self) -> Result<(), String> {
-        let staged = self
-            .staged
-            .lock()
-            .ok()
-            .and_then(|s| s.clone())
-            .ok_or_else(|| "No staged update ready to install.".to_owned())?;
-        self.verify_staged_channel(&staged)?;
-        if let Err(e) = self.verify_staged(&staged, self.check_gatekeeper()) {
-            if let Ok(mut slot) = self.staged.lock() {
-                *slot = None;
-            }
-            receipt::clear_staged_receipt(&self.updates_dir);
-            std::fs::remove_dir_all(&staged.dir).ok();
-            return Err(e.to_string());
-        }
-        let _install_lock =
-            DestDirLock::acquire(&self.bundle.path, false).map_err(|e| e.to_string())?;
-        bundle::swap(&staged.app, &self.bundle.path)?;
-        if let Ok(mut slot) = self.staged.lock() {
-            *slot = None;
-        }
-        receipt::clear_staged_receipt(&self.updates_dir);
-        receipt::write_installed_receipt(
-            &self.updates_dir,
-            &self.bundle.path.join(&self.exe_rel),
-            &staged.version,
-            &staged.sha256,
-        );
-        receipt::record_installed_in_store(self.store.as_ref(), staged.version, staged.sha256);
-        std::fs::remove_dir_all(&staged.dir).ok();
-        Ok(())
+        self.begin_swap()?.commit()
     }
 
     /// Builds the frozen `v1`-compatible [`MacosApplyArgs`] for the currently staged bundle.
@@ -624,10 +606,21 @@ impl Platform for MacPlatform {
     }
 
     fn install(&self) -> Result<(), String> {
-        self.hand_off(true)
+        self.install_with_click_epoch_us(crate::apply::handoff_click_epoch_us(true))
     }
     fn install_with_click_epoch_us(&self, click_epoch_us: Option<u64>) -> Result<(), String> {
+        if self.config.restart_style == RestartStyle::Handover {
+            let state = self.hooks.on_handover_save();
+            let res = self.install_handover(&state, click_epoch_us);
+            if let Err(ref err) = res {
+                self.hooks.on_handover_abort(err);
+            }
+            return res;
+        }
         self.hand_off_at(true, click_epoch_us)
+    }
+    fn install_handover(&self, state: &[u8], click_epoch_us: Option<u64>) -> Result<(), String> {
+        handover::run_handover(self, state, click_epoch_us)
     }
     fn relaunches(&self) -> bool {
         false
