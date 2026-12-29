@@ -382,9 +382,15 @@ impl PooledByteFrame {
         let frame = self.frame.take().expect("PooledByteFrame consumed twice");
         let recycler = self.recycler.take().expect("PooledByteFrame consumed twice");
         let packed_stride = match frame.format {
-            Format::Bgra | Format::Bgrx | Format::Rgbx => (frame.width as usize).checked_mul(4),
+            Format::Bgra
+            | Format::Bgrx
+            | Format::Rgbx
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => (frame.width as usize).checked_mul(4),
             Format::Rgba16Float => (frame.width as usize).checked_mul(8),
-            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => None,
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full | _ => None,
         };
         if let Some(stride) = packed_stride {
             return surface.push_strided_bytes_oriented_with_recycler(

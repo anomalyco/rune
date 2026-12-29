@@ -519,6 +519,7 @@ pub(crate) fn build_uav_desc(
         || format.has_stencil_aspect()
         || format.is_compressed()
         || format.is_multi_planar_format()
+        || matches!(format, types::TextureFormat::AYUV | types::TextureFormat::Y410)
     {
         return None;
     }

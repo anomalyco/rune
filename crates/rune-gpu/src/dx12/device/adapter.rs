@@ -94,6 +94,28 @@ pub(super) fn take_precreated<T>(slot: &Mutex<Option<T>>) -> Option<T> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Returns whether `device` supports 2D texture creation, shader load, and shader sampling for
+/// `format` (used to probe optional packed 4:4:4 YCbCr formats `AYUV` and `Y410`).
+fn supports_d3d12_sampled_texture2d(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    let required = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    // SAFETY: `data` matches `D3D12_FEATURE_FORMAT_SUPPORT` in type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            ptr::from_mut(&mut data).cast(),
+            size_of_val(&data) as u32,
+        )
+    }
+    .is_ok()
+        && data.Support1.contains(required)
+}
+
 fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
     (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
         || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C)
@@ -546,6 +568,16 @@ impl Dx12Adapter {
             features |= types::Features::PIPELINE_CACHE;
         } else {
             features -= types::Features::PIPELINE_CACHE;
+        }
+        for (dxgi_fmt, flag) in [
+            (DXGI_FORMAT_AYUV, types::Features::TEXTURE_FORMAT_AYUV),
+            (DXGI_FORMAT_Y410, types::Features::TEXTURE_FORMAT_Y410),
+        ] {
+            if supports_d3d12_sampled_texture2d(&raw, dxgi_fmt) {
+                features |= flag;
+            } else {
+                features -= flag;
+            }
         }
 
         let device = Dx12Device {

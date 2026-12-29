@@ -105,6 +105,22 @@ pub(in crate::native_surface::pipeline) fn byte_plane_formats(format: Format) ->
             biplanar: true,
             transform: rune_staging::RowTransform::Copy,
         },
+        Format::AyuvVideo | Format::AyuvFull => BytePlaneLayout {
+            formats: [
+                rune_gpu::TextureFormat::Rgba8Unorm,
+                rune_gpu::TextureFormat::Rgba8Unorm,
+            ],
+            biplanar: false,
+            transform: rune_staging::RowTransform::Copy,
+        },
+        Format::Y410Video | Format::Y410Full => BytePlaneLayout {
+            formats: [
+                rune_gpu::TextureFormat::Rgb10a2Unorm,
+                rune_gpu::TextureFormat::Rgb10a2Unorm,
+            ],
+            biplanar: false,
+            transform: rune_staging::RowTransform::Copy,
+        },
     }
 }
 

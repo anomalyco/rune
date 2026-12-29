@@ -33,7 +33,7 @@ fn ycbcr_to_linear_srgb(y: f32, u: f32, v: f32, color: ColorInfo) -> [f32; 3] {
 
 /// Independent scalar colour oracle: encoded 8-bit NV12 YCbCr -> extended-range linear sRGB.
 pub fn nv12_reference(y: u8, cb: u8, cr: u8, format: Format, color: ColorInfo) -> [f32; 3] {
-    let (y, u, v) = if format == Format::Nv12Video {
+    let (y, u, v) = if matches!(format, Format::Nv12Video | Format::AyuvVideo) {
         (
             (y as f32 - 16.0) / 219.0,
             (cb as f32 - 128.0) / 224.0,

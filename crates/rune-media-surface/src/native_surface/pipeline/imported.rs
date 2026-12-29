@@ -126,11 +126,20 @@ impl ImportedSurface {
     /// - [`Format::P010Video`] / [`Format::P010Full`]: 2 planes: plane 0 is 10-bit left-aligned
     ///   luma (`R16Unorm`, `size()`) and plane 1 is interleaved chroma (`Rg16Unorm`, half width
     ///   and height).
+    /// - [`Format::AyuvVideo`] / [`Format::AyuvFull`]: 1 packed 4:4:4 plane (`AYUV` on DX12 shared
+    ///   imports, `Rgba8Unorm` for `ByteFrame` and Linux dmabuf; sampled as `[V, U, Y, A]`).
+    /// - [`Format::Y410Video`] / [`Format::Y410Full`]: 1 packed 4:4:4 plane (`Y410` on DX12 shared
+    ///   imports, `Rgb10a2Unorm` for `ByteFrame` and Linux dmabuf; sampled as `[U, Y, V, A]`).
     pub fn planes(&self) -> &[rune_gpu::Texture] {
         match self.imported.frame.format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => {
-                &self.imported.textures[..1]
-            }
+            Format::Bgra
+            | Format::Rgbx
+            | Format::Bgrx
+            | Format::Rgba16Float
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => &self.imported.textures[..1],
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
                 &self.imported.textures[..2]
             }
@@ -148,7 +157,14 @@ impl ImportedSurface {
     /// or `None` for single-plane RGB formats.
     pub fn chroma(&self) -> Option<&rune_gpu::Texture> {
         match self.imported.frame.format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => None,
+            Format::Bgra
+            | Format::Rgbx
+            | Format::Bgrx
+            | Format::Rgba16Float
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => None,
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
                 Some(&self.imported.textures[1])
             }
@@ -299,7 +315,14 @@ impl Imported {
     /// Exact logical mip-chain texel bytes and plane count for this imported frame.
     pub(super) fn logical_plane_bytes(&self) -> (u64, u32) {
         let planes: &[rune_gpu::Texture] = match self.frame.format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => &self.textures[..1],
+            Format::Bgra
+            | Format::Rgbx
+            | Format::Bgrx
+            | Format::Rgba16Float
+            | Format::AyuvVideo
+            | Format::AyuvFull
+            | Format::Y410Video
+            | Format::Y410Full => &self.textures[..1],
             Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => &self.textures[..2],
         };
         let mut total = 0u64;

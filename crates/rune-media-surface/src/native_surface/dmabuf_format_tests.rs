@@ -3,6 +3,7 @@ use super::dmabuf_format::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB2101010, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_XBGR16161616F,
     DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB2101010, DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_XVYU2101010, DRM_FORMAT_XYUV8888,
     ImportMode, ImportPlan, MAX_DMABUF_DIM, MAX_DMABUF_PLANES, ModifierProps, PlaneMeta,
     RawModifierCandidate, SUPPORTED_FORMATS, SWAP_RB_WGSL, VkFormatTag, barrier_aspects,
     build_import_formats, check_format_features, checked_plane_span, filter_supported_modifiers,
@@ -80,6 +81,8 @@ fn drm_fourcc_constants_match_kernel_little_endian_codes() {
     assert_eq!(DRM_FORMAT_XBGR16161616F, u32::from_le_bytes(*b"XB4H"));
     assert_eq!(DRM_FORMAT_NV12, u32::from_le_bytes(*b"NV12"));
     assert_eq!(DRM_FORMAT_P010, u32::from_le_bytes(*b"P010"));
+    assert_eq!(DRM_FORMAT_XYUV8888, u32::from_le_bytes(*b"XYUV"));
+    assert_eq!(DRM_FORMAT_XVYU2101010, u32::from_le_bytes(*b"XV30"));
     assert_eq!(DRM_FORMAT_MOD_LINEAR, 0);
     assert_eq!(DRM_FORMAT_MOD_INVALID, 0x00ff_ffff_ffff_ffff);
 }
@@ -99,6 +102,8 @@ fn supported_format_mappings_match_vulkan_and_wgpu_formats() {
         (DRM_FORMAT_XBGR16161616F, VkFormatTag::R16G16B16A16Sfloat, rune_gpu::TextureFormat::Rgba16Float, [rune_gpu::TextureFormat::Rgba16Float; 2], Format::Rgba16Float, Format::Rgba16Float, Transfer::Linear, 1, true, false, true),
         (DRM_FORMAT_NV12, VkFormatTag::G8B8R82Plane420Unorm, rune_gpu::TextureFormat::NV12, [rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm], Format::Nv12Video, Format::Nv12Full, Transfer::Bt709, 2, false, false, false),
         (DRM_FORMAT_P010, VkFormatTag::G10X6B10X6R10X62Plane420Unorm3Pack16, rune_gpu::TextureFormat::P010, [rune_gpu::TextureFormat::R16Unorm, rune_gpu::TextureFormat::Rg16Unorm], Format::P010Video, Format::P010Full, Transfer::Bt709, 2, false, false, false),
+        (DRM_FORMAT_XYUV8888, VkFormatTag::R8G8B8A8Unorm, rune_gpu::TextureFormat::Rgba8Unorm, [rune_gpu::TextureFormat::Rgba8Unorm; 2], Format::AyuvVideo, Format::AyuvFull, Transfer::Bt709, 1, false, false, true),
+        (DRM_FORMAT_XVYU2101010, VkFormatTag::A2B10G10R10UnormPack32, rune_gpu::TextureFormat::Rgb10a2Unorm, [rune_gpu::TextureFormat::Rgb10a2Unorm; 2], Format::Y410Video, Format::Y410Full, Transfer::Bt709, 1, false, false, true),
     ];
     assert_eq!(cases.len(), SUPPORTED_FORMATS.len());
     for (fourcc, vk, hal, copy, fmt_vid, fmt_full, transfer, planes, opaque, swap_rb, direct_ok) in cases {
@@ -448,7 +453,9 @@ fn feature_gating_controls_import_formats_and_plan_binding() {
     assert!(check_format_features(lookup_format(DRM_FORMAT_ARGB8888).unwrap(), rune_gpu::Features::empty()).is_err());
 
     let base_pairs = build_import_formats(base_features(), lookup);
-    assert_eq!(base_pairs.len(), 10);
+    assert_eq!(base_pairs.len(), 12);
+    assert!(base_pairs.contains(&(DRM_FORMAT_XYUV8888, DRM_FORMAT_MOD_LINEAR)));
+    assert!(base_pairs.contains(&(DRM_FORMAT_XVYU2101010, DRM_FORMAT_MOD_LINEAR)));
     assert!(base_pairs.contains(&(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)));
     assert!(base_pairs.contains(&(DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR)));
     assert!(base_pairs.contains(&(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR)));
@@ -465,7 +472,9 @@ fn feature_gating_controls_import_formats_and_plan_binding() {
         | rune_gpu::Features::TEXTURE_FORMAT_P010
         | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     let sampled_pairs = build_import_formats(all_feats, |_| sampled_only.as_slice());
-    assert_eq!(sampled_pairs.len(), 8);
+    assert_eq!(sampled_pairs.len(), 10);
+    assert!(sampled_pairs.contains(&(DRM_FORMAT_XYUV8888, MOD_ARM_AFBC)));
+    assert!(sampled_pairs.contains(&(DRM_FORMAT_XVYU2101010, MOD_ARM_AFBC)));
     assert!(sampled_pairs.contains(&(DRM_FORMAT_ARGB8888, MOD_ARM_AFBC)));
     assert!(sampled_pairs.contains(&(DRM_FORMAT_XRGB8888, MOD_ARM_AFBC)));
     assert!(!sampled_pairs.iter().any(|(f, _)| {
@@ -488,6 +497,11 @@ fn feature_gating_controls_import_formats_and_plan_binding() {
     assert!(!build_import_formats(only_16norm, lookup).iter().any(|(f, _)| *f == DRM_FORMAT_P010));
     assert!(plan_import_binding(p010_spec, DRM_FORMAT_MOD_LINEAR, 2, true, &linear_2, both_p010).is_ok());
     assert!(build_import_formats(both_p010, lookup).contains(&(DRM_FORMAT_P010, DRM_FORMAT_MOD_LINEAR)));
+
+    // Packed 4:4:4 formats accept odd dimensions on a single 4 B/px linear plane.
+    let odd_plane = [PlaneMeta { offset: 0, stride: 24, modifier: DRM_FORMAT_MOD_LINEAR, fd_len: 120, dev_ino: Some((1, 99)) }];
+    assert!(validate_buffer_planes(&odd_plane, [6, 5], DRM_FORMAT_XYUV8888).is_ok());
+    assert!(validate_buffer_planes(&odd_plane, [6, 5], DRM_FORMAT_XVYU2101010).is_ok());
 }
 
 #[test]

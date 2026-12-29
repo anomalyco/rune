@@ -258,6 +258,8 @@ pub const fn texture_format_to_vk(format: TextureFormat) -> vk::Format {
         TextureFormat::Depth32FloatStencil8 => vk::Format::D32_SFLOAT_S8_UINT,
         TextureFormat::NV12 => vk::Format::G8_B8R8_2PLANE_420_UNORM,
         TextureFormat::P010 => vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        TextureFormat::AYUV => vk::Format::R8G8B8A8_UNORM,
+        TextureFormat::Y410 => vk::Format::A2B10G10R10_UNORM_PACK32,
         TextureFormat::Bc1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
         TextureFormat::Bc1RgbaUnormSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
         TextureFormat::Bc2RgbaUnorm => vk::Format::BC2_UNORM_BLOCK,

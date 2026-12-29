@@ -5,7 +5,8 @@ use super::win_format;
 
 use super::{ColorInfo, Format, Transfer};
 use win_format::{
-    DXGI_FMT_B8G8R8A8_UNORM, DXGI_FMT_NV12, DXGI_FMT_P010, DXGI_FMT_R16G16B16A16_FLOAT,
+    DXGI_FMT_AYUV, DXGI_FMT_B8G8R8A8_UNORM, DXGI_FMT_NV12, DXGI_FMT_P010,
+    DXGI_FMT_R16G16B16A16_FLOAT, DXGI_FMT_Y410,
     MAX_SHARED_DIM, copy_plane_formats, d3d11_mip0_subresource, default_color, dxgi_format_label,
     expected_dxgi_format, format_from_dxgi, is_valid_win_handle_raw, validate_crop_rect,
     validate_dimensions, validate_nt_handle_texture, validate_shared_resource_desc,
@@ -16,6 +17,8 @@ use win_format::{
 fn dxgi_format_roundtrip_and_rejection() {
     assert_eq!(format_from_dxgi(DXGI_FMT_B8G8R8A8_UNORM), Ok(Format::Bgra));
     assert_eq!(format_from_dxgi(DXGI_FMT_R16G16B16A16_FLOAT), Ok(Format::Rgba16Float));
+    assert_eq!(format_from_dxgi(DXGI_FMT_AYUV), Ok(Format::AyuvVideo));
+    assert_eq!(format_from_dxgi(DXGI_FMT_Y410), Ok(Format::Y410Video));
     assert_eq!(format_from_dxgi(DXGI_FMT_NV12), Ok(Format::Nv12Video));
     assert_eq!(format_from_dxgi(DXGI_FMT_P010), Ok(Format::P010Video));
 
@@ -25,6 +28,10 @@ fn dxgi_format_roundtrip_and_rejection() {
     assert_eq!(expected_dxgi_format(Format::Nv12Full), DXGI_FMT_NV12);
     assert_eq!(expected_dxgi_format(Format::P010Video), DXGI_FMT_P010);
     assert_eq!(expected_dxgi_format(Format::P010Full), DXGI_FMT_P010);
+    assert_eq!(expected_dxgi_format(Format::AyuvVideo), DXGI_FMT_AYUV);
+    assert_eq!(expected_dxgi_format(Format::AyuvFull), DXGI_FMT_AYUV);
+    assert_eq!(expected_dxgi_format(Format::Y410Video), DXGI_FMT_Y410);
+    assert_eq!(expected_dxgi_format(Format::Y410Full), DXGI_FMT_Y410);
 
     assert_eq!(dxgi_format_label(Format::Bgra), "BGRA8");
     assert_eq!(dxgi_format_label(Format::Rgba16Float), "RGBA16F");
@@ -32,6 +39,10 @@ fn dxgi_format_roundtrip_and_rejection() {
     assert_eq!(dxgi_format_label(Format::Nv12Full), "NV12");
     assert_eq!(dxgi_format_label(Format::P010Video), "P010");
     assert_eq!(dxgi_format_label(Format::P010Full), "P010");
+    assert_eq!(dxgi_format_label(Format::AyuvVideo), "AYUV");
+    assert_eq!(dxgi_format_label(Format::AyuvFull), "AYUV");
+    assert_eq!(dxgi_format_label(Format::Y410Video), "Y410");
+    assert_eq!(dxgi_format_label(Format::Y410Full), "Y410");
 
     for bad in [0, 28, 61, 105, -1] {
         let err = format_from_dxgi(bad).unwrap_err();
@@ -47,10 +58,23 @@ fn range_toggle_default_color_and_plane_copy_targets() {
     assert_eq!(with_full_range(Format::Nv12Full, false), Format::Nv12Video);
     assert_eq!(with_full_range(Format::P010Video, true), Format::P010Full);
     assert_eq!(with_full_range(Format::P010Full, false), Format::P010Video);
+    assert_eq!(with_full_range(Format::AyuvVideo, true), Format::AyuvFull);
+    assert_eq!(with_full_range(Format::AyuvFull, false), Format::AyuvVideo);
+    assert_eq!(with_full_range(Format::Y410Video, true), Format::Y410Full);
+    assert_eq!(with_full_range(Format::Y410Full, false), Format::Y410Video);
 
     assert_eq!(default_color(Format::Bgra), ColorInfo::default());
     assert_eq!(default_color(Format::Rgba16Float).transfer, Transfer::Linear);
-    for yuv in [Format::Nv12Video, Format::Nv12Full, Format::P010Video, Format::P010Full] {
+    for yuv in [
+        Format::Nv12Video,
+        Format::Nv12Full,
+        Format::P010Video,
+        Format::P010Full,
+        Format::AyuvVideo,
+        Format::AyuvFull,
+        Format::Y410Video,
+        Format::Y410Full,
+    ] {
         assert_eq!(default_color(yuv).transfer, Transfer::Bt709);
     }
 
@@ -70,12 +94,24 @@ fn range_toggle_default_color_and_plane_copy_targets() {
         copy_plane_formats(Format::P010Full),
         ([rune_gpu::TextureFormat::R16Unorm, rune_gpu::TextureFormat::Rg16Unorm], true)
     );
+    assert_eq!(
+        copy_plane_formats(Format::AyuvVideo),
+        ([rune_gpu::TextureFormat::AYUV, rune_gpu::TextureFormat::AYUV], false)
+    );
+    assert_eq!(
+        copy_plane_formats(Format::Y410Full),
+        ([rune_gpu::TextureFormat::Y410, rune_gpu::TextureFormat::Y410], false)
+    );
 }
 
 #[test]
 fn dimension_crop_and_handle_validation() {
     assert!(validate_dimensions([1, 1], Format::Bgra).is_ok());
     assert!(validate_dimensions([5, 3], Format::Rgba16Float).is_ok());
+    assert!(validate_dimensions([6, 5], Format::AyuvVideo).is_ok());
+    assert!(validate_dimensions([5, 3], Format::Y410Full).is_ok());
+    assert!(validate_crop_rect([6, 5], [1, 1, 3, 3], Format::AyuvFull).is_ok());
+    assert!(validate_crop_rect([6, 5], [1, 1, 3, 3], Format::Y410Video).is_ok());
     assert!(validate_dimensions([16, 16], Format::Nv12Video).is_ok());
     assert!(validate_dimensions([MAX_SHARED_DIM, MAX_SHARED_DIM], Format::P010Video).is_ok());
 
@@ -260,6 +296,10 @@ fn nt_handle_texture_validation_rejects_cpu_only_formats_before_wrap() {
         Format::Nv12Full,
         Format::P010Video,
         Format::P010Full,
+        Format::AyuvVideo,
+        Format::AyuvFull,
+        Format::Y410Video,
+        Format::Y410Full,
     ] {
         assert!(
             validate_nt_handle_texture(valid_handle, [16, 16], supported).is_ok(),

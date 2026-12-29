@@ -27,8 +27,8 @@ impl SharedTexture {
     /// `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` (for example from a D3D11 video pipeline or DXGI
     /// producer on the adapter from [`super::adapter_luid`]).
     ///
-    /// Inspects `texture`'s descriptor automatically, accepting `BGRA8`, `RGBA16F`, `NV12`, and
-    /// `P010` (single texture or slice `array_slice` of a texture array), and exports an unnamed
+    /// Inspects `texture`'s descriptor automatically, accepting `BGRA8`, `RGBA16F`, `AYUV`,
+    /// `Y410`, `NV12`, and `P010` (single texture or slice `array_slice` of a texture array), and exports an unnamed
     /// NT handle via `IDXGIResource1::CreateSharedHandle` without copying pixels.
     ///
     /// For non-shared decoder textures (such as `D3D11_BIND_DECODER` texture arrays without
@@ -89,8 +89,8 @@ impl SharedTexture {
     /// `D3D12_HEAP_FLAG_SHARED` heap (for example from a D3D12 video decoder on the adapter from
     /// [`super::adapter_luid`]).
     ///
-    /// Inspects `resource`'s descriptor automatically, accepting 2D `BGRA8`, `RGBA16F`, `NV12`,
-    /// and `P010` resources (single texture or slice `array_slice` of a texture array), and
+    /// Inspects `resource`'s descriptor automatically, accepting 2D `BGRA8`, `RGBA16F`, `AYUV`,
+    /// `Y410`, `NV12`, and `P010` resources (single texture or slice `array_slice` of a texture array), and
     /// exports an unnamed NT handle via `ID3D12Device::CreateSharedHandle` without copying pixels.
     ///
     /// **Producer contract:** GPU writes to `resource` must complete before pushing unless a
@@ -215,7 +215,7 @@ impl D3d11FrameBridge {
     /// [`SharedTexture`] ready for [`NativeSurface::push_shared`](crate::NativeSurface::push_shared)
     /// or [`GpuFrame::from`](crate::native_surface::GpuFrame).
     ///
-    /// Supports `BGRA8`, `RGBA16F`, `NV12`, and `P010`. Chain `.with_color(...)`,
+    /// Supports `BGRA8`, `RGBA16F`, `AYUV`, `Y410`, `NV12`, and `P010`. Chain `.with_color(...)`,
     /// `.with_full_range(...)`, and `.with_hdr_peak_nits(...)` on the returned [`SharedTexture`]
     /// before pushing.
     pub fn import_slice(

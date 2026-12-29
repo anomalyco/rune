@@ -103,13 +103,7 @@ pub(super) fn color_uniform(
         0.0
     };
     [
-        match format {
-            Format::Bgra | Format::Rgbx | Format::Bgrx | Format::Rgba16Float => 0.0,
-            Format::Nv12Video => 1.0,
-            Format::Nv12Full => 2.0,
-            Format::P010Video => 3.0,
-            Format::P010Full => 4.0,
-        },
+        format.shader_code() as f32,
         match color.matrix {
             Matrix::Bt601 => 0.0,
             Matrix::Bt709 => 1.0,

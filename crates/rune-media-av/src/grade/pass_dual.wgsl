@@ -140,18 +140,31 @@ fn apply_gamut(c: vec3<f32>, color_flags: u32) -> vec3<f32> {
     } else {
         let uv_c = textureSampleLevel(t_b, s_lin, sample_uv, 0.0).rg;
         var y = a.r;
+        var cbcr = uv_c;
+        if fmt == 5u || fmt == 6u {
+            y = a.b;
+            cbcr = a.gr;
+        } else if fmt >= 7u {
+            y = a.g;
+            cbcr = a.rb;
+        }
         var c: vec2<f32>;
-        if fmt == 1u {
+        if fmt == 1u || fmt == 5u {
             y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-            c = (uv_c - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0);
-        } else if fmt == 2u {
-            c = uv_c - vec2<f32>(128.0 / 255.0);
+            c = (cbcr - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0);
+        } else if fmt == 2u || fmt == 6u {
+            c = cbcr - vec2<f32>(128.0 / 255.0);
         } else if fmt == 3u {
             y = (y - 4096.0 / 65535.0) * (65535.0 / 56064.0);
-            c = (uv_c - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 57344.0);
-        } else {
+            c = (cbcr - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 57344.0);
+        } else if fmt == 4u {
             y = y * (65535.0 / 65472.0);
-            c = (uv_c - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 65472.0);
+            c = (cbcr - vec2<f32>(32768.0 / 65535.0)) * (65535.0 / 65472.0);
+        } else if fmt == 7u {
+            y = (y - 64.0 / 1023.0) * (1023.0 / 876.0);
+            c = (cbcr - vec2<f32>(512.0 / 1023.0)) * (1023.0 / 896.0);
+        } else {
+            c = cbcr - vec2<f32>(512.0 / 1023.0);
         }
         var kr = 0.299;
         var kb = 0.114;

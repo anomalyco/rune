@@ -823,6 +823,8 @@ fn unmapped_and_missing_feature_texture_formats_report_empty_features() {
     for fmt in [
         Tf::NV12,
         Tf::P010,
+        Tf::AYUV,
+        Tf::Y410,
         Tf::R64Uint,
         Tf::R16Snorm,
         Tf::Rg16Snorm,

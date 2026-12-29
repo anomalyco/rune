@@ -43,6 +43,8 @@ impl TextureFormat {
             Self::R64Uint => Features::TEXTURE_INT64_ATOMIC,
             Self::NV12 => Features::TEXTURE_FORMAT_NV12,
             Self::P010 => Features::TEXTURE_FORMAT_P010,
+            Self::AYUV => Features::TEXTURE_FORMAT_AYUV,
+            Self::Y410 => Features::TEXTURE_FORMAT_Y410,
             Self::R16Unorm
             | Self::R16Snorm
             | Self::Rg16Unorm
@@ -188,6 +190,7 @@ impl TextureFormat {
             | Self::Rgba32Sint
             | Self::Rgba32Float => (s_ro_wo, all_flags),
             Self::NV12 | Self::P010 => (none, binding),
+            Self::AYUV | Self::Y410 => (none, basic),
             Self::R16Unorm
             | Self::R16Snorm
             | Self::Rg16Unorm
