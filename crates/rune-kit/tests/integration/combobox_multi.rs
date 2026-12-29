@@ -213,3 +213,160 @@ fn single_select_combobox_remains_unchanged_without_multiselectable() {
     assert!(!rt.state.combo.is_open());
     assert_eq!(rt.state.current.as_deref(), Some("b"));
 }
+
+#[test]
+fn multi_select_chip_hit_slop_defaults_to_24pt_floor_and_supports_override() {
+    use rune::{A11yAuditOptions, A11yAuditRule, el, row, text};
+
+    struct App {
+        combo: ComboboxState,
+        selected: Vec<String>,
+        chip_hit_slop: Option<f32>,
+        read_only: bool,
+        custom_with: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let options = [
+            ComboboxOption::new("alpha", "Alpha"),
+            ComboboxOption::new("beta", "Beta"),
+        ];
+        let mut layer = Vec::new();
+        let mut cb = Combobox::new("tags", &s.combo, &options, |s: &mut App| &mut s.combo)
+            .label("Tags")
+            .width(280.0)
+            .multiple(true)
+            .read_only(s.read_only)
+            .selected(&s.selected)
+            .on_remove(|s: &mut App, id, _| s.selected.retain(|x| x != id));
+        if let Some(slop) = s.chip_hit_slop {
+            cb = cb.chip_hit_slop(slop);
+        }
+        if s.custom_with {
+            cb = cb.render_chip_with(|st, remove| {
+                row()
+                    .h(18.0)
+                    .center_y()
+                    .hit_slop(6.0)
+                    .child(text(st.label).a11y_hidden())
+                    .child(remove.bind(el().size(16.0, 16.0).hit_slop(4.0)))
+            });
+        }
+        rune_kit::root(col().padding(24.0).child(cb.build(&Kit::neutral(true), &mut layer)), layer)
+    }
+
+    fn small_target_keys(rt: &Runtime<App>, opts: &A11yAuditOptions) -> Vec<Option<String>> {
+        rt.a11y_audit_with(opts)
+            .into_iter()
+            .filter(|i| i.rule == A11yAuditRule::SmallTarget)
+            .map(|i| i.key)
+            .collect()
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            combo: ComboboxState::default(),
+            selected: vec!["alpha".into(), "beta".into()],
+            chip_hit_slop: None,
+            read_only: false,
+            custom_with: false,
+        },
+        view,
+        (480.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Default desktop chips and remove buttons keep compact drawn rects and pass 24 pt SmallTarget.
+    let alpha_chip = find(&rt, &combobox_chip_key("tags", "alpha")).expect("alpha chip").rect;
+    let alpha_rm = find(&rt, &combobox_chip_remove_key("tags", "alpha")).expect("alpha rm").rect;
+    assert_eq!(alpha_chip[3], 20.0);
+    assert_eq!((alpha_rm[2], alpha_rm[3]), (16.0, 16.0));
+    let default_issues = small_target_keys(&rt, &A11yAuditOptions::all());
+    assert!(default_issues.is_empty(), "unexpected default SmallTarget issues: {default_issues:?}");
+
+    // Clicking 3 pt above the 16x16 remove button (inside its 4 pt floor slop, above the 20 pt chip)
+    // hits the remove button rather than the parent chip/trigger.
+    let (rx, ry) = (alpha_rm[0] + alpha_rm[2] * 0.5, alpha_rm[1] - 3.0);
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(0.0);
+    assert_eq!(rt.state.selected, vec!["beta"]);
+    assert!(!rt.state.combo.is_open());
+
+    // chip_hit_slop(0.0) opts out of the default floor without changing layout.
+    rt.update(|s, _| s.chip_hit_slop = Some(0.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    let beta_chip_zero = find(&rt, &combobox_chip_key("tags", "beta")).expect("beta chip").rect;
+    let beta_rm_zero = find(&rt, &combobox_chip_remove_key("tags", "beta")).expect("beta rm").rect;
+    assert_eq!(beta_chip_zero[3], 20.0);
+    assert_eq!((beta_rm_zero[2], beta_rm_zero[3]), (16.0, 16.0));
+    let zero_issues = small_target_keys(&rt, &A11yAuditOptions::all());
+    assert!(
+        zero_issues.contains(&Some(combobox_chip_key("tags", "beta"))),
+        "expected SmallTarget on chip with 0.0 slop, got {zero_issues:?}"
+    );
+    assert!(
+        zero_issues.contains(&Some(combobox_chip_remove_key("tags", "beta"))),
+        "expected SmallTarget on remove button with 0.0 slop, got {zero_issues:?}"
+    );
+    rt.pointer_down(beta_rm_zero[0] + beta_rm_zero[2] * 0.5, beta_rm_zero[1] - 3.0);
+    rt.pointer_up(beta_rm_zero[0] + beta_rm_zero[2] * 0.5, beta_rm_zero[1] - 3.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.selected, vec!["beta"]);
+
+    // Close popover if the click above the chip hit the trigger, then test a larger override.
+    if rt.state.combo.is_open() {
+        press(&mut rt, Key::Escape, Mods::default());
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+    rt.update(|s, _| s.chip_hit_slop = Some(8.0));
+    rt.frame(0.0);
+    let beta_chip_big = find(&rt, &combobox_chip_key("tags", "beta")).expect("beta chip").rect;
+    let beta_rm_big = find(&rt, &combobox_chip_remove_key("tags", "beta")).expect("beta rm").rect;
+    assert_eq!(beta_chip_big, beta_chip_zero);
+    assert_eq!(beta_rm_big, beta_rm_zero);
+    let big_issues = small_target_keys(&rt, &A11yAuditOptions::all().min_target_size(32.0));
+    assert!(
+        !big_issues.contains(&Some(combobox_chip_key("tags", "beta")))
+            && !big_issues.contains(&Some(combobox_chip_remove_key("tags", "beta"))),
+        "expected 8 pt slop to clear 32 pt floor, got {big_issues:?}"
+    );
+    rt.pointer_down(beta_rm_big[0] + beta_rm_big[2] * 0.5, beta_rm_big[1] - 6.0);
+    rt.pointer_up(beta_rm_big[0] + beta_rm_big[2] * 0.5, beta_rm_big[1] - 6.0);
+    rt.frame(0.0);
+    assert!(rt.state.selected.is_empty());
+    assert!(!rt.state.combo.is_open());
+
+    // Read-only default chips also clear the 24 pt floor and copy when clicked in their top slop.
+    rt.update(|s, _| {
+        s.selected = vec!["alpha".into()];
+        s.chip_hit_slop = None;
+        s.read_only = true;
+    });
+    rt.settle_all();
+    rt.frame(0.0);
+    let ro_issues = small_target_keys(&rt, &A11yAuditOptions::all());
+    assert!(ro_issues.is_empty(), "unexpected read-only SmallTarget issues: {ro_issues:?}");
+    let ro_chip = find(&rt, &combobox_chip_key("tags", "alpha")).expect("ro chip").rect;
+    rt.pointer_down(ro_chip[0] + ro_chip[2] * 0.5, ro_chip[1] - 1.5);
+    rt.pointer_up(ro_chip[0] + ro_chip[2] * 0.5, ro_chip[1] - 1.5);
+    rt.frame(0.0);
+    assert_eq!(rt.take_copy_request().expect("slop click copies").content().text(), "Alpha");
+
+    // render_chip_with keeps its own hit_slop when chip_hit_slop is unset (18 + 2*6 = 30 pt).
+    rt.update(|s, _| {
+        s.read_only = false;
+        s.custom_with = true;
+        s.chip_hit_slop = None;
+    });
+    rt.settle_all();
+    rt.frame(0.0);
+    let custom_issues = small_target_keys(&rt, &A11yAuditOptions::all().min_target_size(30.0));
+    assert!(
+        !custom_issues.contains(&Some(combobox_chip_key("tags", "alpha"))),
+        "unset chip_hit_slop must not overwrite render_chip_with hit_slop: {custom_issues:?}"
+    );
+}
