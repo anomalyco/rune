@@ -17,6 +17,8 @@ enum KeyDownPhase {
     #[default]
     Idle,
     Active,
+    /// `setMarkedText:` cleared an active `Preedit` during this `keyDown:`.
+    ClearedMarked,
     Committed,
 }
 
@@ -262,7 +264,13 @@ impl MacosIme {
         if has_marked_text {
             self.state = ImeState::Preedit;
             self.forward_key_to_app = false;
+            if self.key_down_phase == KeyDownPhase::ClearedMarked {
+                self.key_down_phase = KeyDownPhase::Active;
+            }
         } else {
+            if self.state == ImeState::Preedit && self.key_down_phase != KeyDownPhase::Idle {
+                self.key_down_phase = KeyDownPhase::ClearedMarked;
+            }
             self.state = ImeState::Ground;
         }
         emit_enabled
@@ -312,12 +320,16 @@ impl MacosIme {
             return InsertTextAction::CommitMarked;
         }
 
-        if self.key_down_phase == KeyDownPhase::Idle
-            && !has_marked_text
+        if !has_marked_text
             && !text.is_empty()
             && insertable
+            && (self.key_down_phase == KeyDownPhase::Idle
+                || (self.key_down_phase == KeyDownPhase::ClearedMarked && self.is_enabled()))
         {
-            if self.state == ImeState::Committed {
+            if self.key_down_phase == KeyDownPhase::ClearedMarked {
+                self.state = ImeState::Committed;
+                self.key_down_phase = KeyDownPhase::Committed;
+            } else if self.state == ImeState::Committed {
                 self.state = ImeState::Ground;
             }
             if self.mouse_down_phase == MouseDownPhase::Active {
@@ -326,7 +338,7 @@ impl MacosIme {
             return InsertTextAction::CommitDirect;
         }
 
-        if self.key_down_phase == KeyDownPhase::Active {
+        if matches!(self.key_down_phase, KeyDownPhase::Active | KeyDownPhase::ClearedMarked) {
             self.saw_insert_or_command = true;
         } else if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !has_control {
             self.forward_key_to_app = true;
@@ -353,7 +365,8 @@ impl MacosIme {
     }
 
     pub(crate) fn finish_key_down(&mut self, frame: KeyDownFrame, handled_by_ime: bool) -> bool {
-        let committed_in_key_down = self.key_down_phase == KeyDownPhase::Committed;
+        let committed_in_key_down =
+            matches!(self.key_down_phase, KeyDownPhase::Committed | KeyDownPhase::ClearedMarked);
         let forward = self.forward_key_to_app;
         let saw_callback = self.saw_insert_or_command;
         self.restore_key_down(frame);

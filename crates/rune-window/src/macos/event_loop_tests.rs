@@ -80,6 +80,10 @@ const CHILD_TESTS: &[ChildBody] = &[
         "unmark_text_commits_and_preserves_ime_document",
         super::ime_tests::unmark_text_commits_and_preserves_ime_document_on_main,
     ),
+    (
+        "intermediate_commit_preserves_order",
+        super::ime_tests::intermediate_commit_preserves_order_on_main,
+    ),
     #[cfg(not(feature = "apple-private-apis"))]
     ("ctrl_tab_and_ctrl_shift_tab_deliver_to_rune_view", ctrl_tab::deliver_to_rune_view),
     #[cfg(not(feature = "apple-private-apis"))]

@@ -414,3 +414,253 @@ fn unmark_text_commits_and_preserves_ime_document() {
         true,
     );
 }
+
+#[test]
+fn intermediate_commit_after_clearing_marked_text_commits_before_new_preedit() {
+    let mut ime = MacosIme::default();
+
+    // Active composition -> setMarkedText("") -> insertText("prefix") -> setMarkedText(placeholder)
+    // inside a single keyDown: (e.g. vChewing overflow commit).
+    assert!(ime.set_marked_text(true));
+    let frame = ime.begin_key_down();
+    assert!(!ime.set_marked_text(false));
+    assert_eq!(ime.state(), ImeState::Ground);
+    assert_eq!(ime.insert_text(false, "prefix"), InsertTextAction::CommitDirect);
+    assert_eq!(ime.state(), ImeState::Committed);
+    assert!(!ime.set_marked_text(true));
+    assert_eq!(ime.state(), ImeState::Preedit);
+    assert!(!ime.finish_key_down(frame, true));
+    assert_eq!(ime.state(), ImeState::Preedit);
+
+    // Multiline intermediate commit after clearing marked text is also accepted.
+    let frame = ime.begin_key_down();
+    assert!(!ime.set_marked_text(false));
+    assert_eq!(ime.insert_text(false, "第一行\n第二行"), InsertTextAction::CommitDirect);
+    assert!(!ime.set_marked_text(true));
+    assert!(!ime.finish_key_down(frame, true));
+    assert_eq!(ime.state(), ImeState::Preedit);
+
+    // Final commit after clearing marked text without reopening preedit commits and suppresses key.
+    let frame = ime.begin_key_down();
+    assert!(!ime.set_marked_text(false));
+    assert_eq!(ime.insert_text(false, "final"), InsertTextAction::CommitDirect);
+    assert!(!ime.do_command_by_selector(false, true));
+    assert!(!ime.finish_key_down(frame, true));
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Trailing printable delimiter after a cleared-marked commit still forwards the key.
+    assert!(!ime.set_marked_text(true));
+    let frame = ime.begin_key_down();
+    assert!(!ime.set_marked_text(false));
+    assert_eq!(ime.insert_text(false, "final"), InsertTextAction::CommitDirect);
+    assert_eq!(ime.insert_text(false, " "), InsertTextAction::None);
+    assert!(ime.finish_key_down(frame, true));
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Empty, bare line-break, and control-only insertions after clearing marked text are rejected.
+    for rejected in ["", "\n", "\r\n", "\x1b", "a\0b"] {
+        assert!(!ime.set_marked_text(true));
+        let frame = ime.begin_key_down();
+        assert!(!ime.set_marked_text(false));
+        assert_eq!(ime.insert_text(false, rejected), InsertTextAction::None, "{rejected:?}");
+        assert!(!ime.finish_key_down(frame, true));
+        assert_eq!(ime.state(), ImeState::Ground);
+    }
+
+    // Defensive empty setMarkedText: from Ground (no prior Preedit) keeps plain key forwarding.
+    let frame = ime.begin_key_down();
+    assert!(!ime.set_marked_text(false));
+    assert_eq!(ime.insert_text(false, "a"), InsertTextAction::None);
+    assert!(ime.finish_key_down(frame, true));
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Opening and clearing a Preedit in the same keyDown: suppresses raw key forwarding even on
+    // the interpretKeyEvents: fallback where handled_by_ime is false.
+    let frame = ime.begin_key_down();
+    assert!(!ime.set_marked_text(true));
+    assert!(!ime.set_marked_text(false));
+    assert!(!ime.finish_key_down(frame, false));
+    assert_eq!(ime.state(), ImeState::Ground);
+
+    // Nested keyDown: preserves an outer cleared-marked phase across restore.
+    assert!(!ime.set_marked_text(true));
+    let outer = ime.begin_key_down();
+    assert!(!ime.set_marked_text(false));
+    let inner = ime.begin_key_down();
+    assert!(!ime.finish_key_down(inner, true));
+    assert_eq!(ime.insert_text(false, "outer"), InsertTextAction::CommitDirect);
+    assert!(!ime.finish_key_down(outer, true));
+    assert_eq!(ime.state(), ImeState::Ground);
+}
+
+#[allow(unsafe_code)]
+pub(super) fn intermediate_commit_preserves_order_on_main(mtm: super::MainThreadMarker) {
+    use std::cell::RefCell;
+    use std::ops::Range;
+    use std::rc::Rc;
+
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use rune_objc::foundation::NSNotFound;
+    use rune_objc::{NSRange, NSString, NSUInteger, msg_send};
+
+    use super::app::RuneApplicationDelegate;
+    use super::event_loop::PanicInfo;
+    use super::hooks::ActiveDirectKeyDown;
+    use super::window_delegate::RuneWindowDelegate;
+    use crate::event::{Event, Ime, WindowEvent};
+    use crate::keyboard::SmolStr;
+    use crate::platform::macos::MacosImeDocument;
+    use crate::window::WindowAttributes;
+
+    // SAFETY: `mtm` proves execution on the AppKit main thread.
+    let app = unsafe { NSApplication::shared_application() };
+    let _ = app.set_activation_policy(NSApplicationActivationPolicy::Accessory);
+
+    let app_delegate =
+        RuneApplicationDelegate::new(mtm, None, false, false, false, Rc::new(PanicInfo::default()));
+    app_delegate.set_is_running(true);
+    // SAFETY: `app_delegate` conforms to `NSApplicationDelegate` and is cleared below.
+    unsafe { app.set_delegate(Some(app_delegate.as_any_object())) };
+
+    let mut attrs = WindowAttributes::default();
+    attrs.visible = false;
+    let window_delegate =
+        RuneWindowDelegate::new(&app_delegate, attrs, mtm).expect("create RuneWindowDelegate");
+    let view = window_delegate.view();
+    let not_found = NSRange::new(NSNotFound as NSUInteger, 0);
+
+    let set_marked = |text: &str, utf16_len: usize, rep: NSRange| {
+        let ns = NSString::from_str(text);
+        // SAFETY: `view` is a live `RuneView` and `ns` stays alive across the message send.
+        unsafe {
+            let (): () = msg_send![
+                view.as_any_object(),
+                setMarkedText: ns.as_objc_ptr(),
+                selectedRange: NSRange::new(utf16_len, 0),
+                replacementRange: rep
+            ];
+        }
+    };
+    let insert_text = |text: &str, rep: NSRange| {
+        let ns = NSString::from_str(text);
+        // SAFETY: `view` is a live `RuneView` and `ns` stays alive across the message send.
+        unsafe {
+            let (): () = msg_send![
+                view.as_any_object(),
+                insertText: ns.as_objc_ptr(),
+                replacementRange: rep
+            ];
+        }
+    };
+    let push_key_down = |chars: &str, defer_dead_key_preedit: bool| {
+        let frame = view.with_ime(MacosIme::begin_key_down);
+        view.view_state().active_key_down.borrow_mut().push(ActiveDirectKeyDown {
+            chars: Some(SmolStr::new(chars)),
+            chars_ignoring_mods: Some(SmolStr::new(chars)),
+            ctrl: false,
+            cmd: false,
+            alt: false,
+            option_as_alt: false,
+            commit: None,
+            replacement: None,
+            defer_dead_key_preedit,
+            deferred_preedit: None,
+        });
+        frame
+    };
+
+    let events: Rc<RefCell<Vec<(Ime, Option<Range<usize>>)>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&events);
+    let sink_view = view.clone();
+    app_delegate.set_event_handler(
+        move |event, _| {
+            if let Event::WindowEvent {
+                event: WindowEvent::Ime(ime @ (Ime::Preedit(..) | Ime::Commit(_))),
+                ..
+            } = event
+            {
+                let non_empty = match &ime {
+                    Ime::Preedit(s, _) | Ime::Commit(s) => !s.is_empty(),
+                    _ => false,
+                };
+                let rep = non_empty.then(|| sink_view.take_ime_replacement()).flatten();
+                sink.borrow_mut().push((ime, rep));
+            }
+        },
+        || {
+            view.ime_set_allowed(true);
+            view.set_ime_document(Some(MacosImeDocument {
+                text: "some words".into(),
+                selection: 10..10,
+                start_offset: 0,
+            }));
+
+            // (1) Overflow commit inside keyDown:: setMarkedText("") -> insertText(prefix) ->
+            // setMarkedText(placeholder) emits Commit strictly before the resumed Preedit.
+            set_marked("舊", 1, not_found);
+            events.borrow_mut().clear();
+            let frame = push_key_down("a", false);
+            set_marked("", 0, not_found);
+            insert_text("溢位前綴", not_found);
+            set_marked(" ", 1, not_found);
+            let active = view.view_state().active_key_down.borrow_mut().pop().expect("active keyDown");
+            assert_eq!(active.commit, None);
+            assert!(!view.with_ime(|ime| ime.finish_key_down(frame, true)));
+            assert!(view.ime_has_marked_text());
+            assert_eq!(
+                std::mem::take(&mut *events.borrow_mut()),
+                vec![
+                    (Ime::Preedit(String::new(), None), None),
+                    (Ime::Commit("溢位前綴".into()), None),
+                    (Ime::Preedit(" ".into(), Some((1, 1))), None),
+                ],
+            );
+
+            // (2) Overflow commit whose text matches the raw key's characters is still emitted.
+            let frame = push_key_down("a", false);
+            set_marked("", 0, not_found);
+            insert_text("a", not_found);
+            set_marked(" ", 1, not_found);
+            let active = view.view_state().active_key_down.borrow_mut().pop().expect("active keyDown");
+            assert_eq!(active.commit, None);
+            assert!(!view.with_ime(|ime| ime.finish_key_down(frame, true)));
+            assert_eq!(
+                std::mem::take(&mut *events.borrow_mut()),
+                vec![
+                    (Ime::Preedit(String::new(), None), None),
+                    (Ime::Commit("a".into()), None),
+                    (Ime::Preedit(" ".into(), Some((1, 1))), None),
+                ],
+            );
+
+            // (3) Buffered direct commit from Ground before setMarkedText: flushes with its own
+            // replacement range ahead of the new Preedit and cancels Option dead-key deferral.
+            set_marked("", 0, not_found);
+            events.borrow_mut().clear();
+            let frame = push_key_down(",", true);
+            insert_text("，", NSRange::new(5, 5));
+            set_marked("注", 1, not_found);
+            let active = view.view_state().active_key_down.borrow_mut().pop().expect("active keyDown");
+            assert_eq!(active.commit, None);
+            assert_eq!(active.deferred_preedit, None);
+            assert!(!view.with_ime(|ime| ime.finish_key_down(frame, true)));
+            assert_eq!(
+                std::mem::take(&mut *events.borrow_mut()),
+                vec![
+                    (Ime::Commit("，".into()), Some(5..10)),
+                    (Ime::Preedit("注".into(), Some((3, 3))), None),
+                ],
+            );
+        },
+    );
+
+    drop(view);
+    drop(window_delegate);
+    // SAFETY: Main thread; detach delegate before dropping it.
+    unsafe { app.set_delegate(None) };
+}
+
+#[test]
+fn intermediate_commit_preserves_order() {
+    super::event_loop_tests::run_child_expect("intermediate_commit_preserves_order", 0, true);
+}
