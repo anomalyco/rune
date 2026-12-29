@@ -333,3 +333,84 @@ fn native_surface_id_is_monotonic_shared_by_clones_and_never_reused_after_drop()
         prev = id;
     }
 }
+
+#[test]
+fn push_bytes_with_recycler_and_peak_nits_records_sanitized_peak_and_recycles() {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recording(Mutex<Vec<[Vec<u8>; 2]>>);
+
+    impl Recording {
+        fn take(&self) -> Vec<[Vec<u8>; 2]> {
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl PlaneRecycler for Recording {
+        fn recycle(&self, planes: [Vec<u8>; 2]) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(planes);
+        }
+    }
+
+    let surface = NativeSurface::new();
+    let recycler = Arc::new(Recording::default());
+    let as_dyn = || Arc::clone(&recycler) as Arc<dyn PlaneRecycler>;
+
+    let first = synthetic(8, 4, 1);
+    let first_ptr = first.planes[0].as_ptr();
+    let first_cap = first.planes[0].capacity();
+    surface
+        .push_bytes_with_recycler_and_peak_nits(first, 1, as_dyn(), 4000.0)
+        .unwrap();
+    let held = surface.latest().unwrap();
+    assert_eq!(held.hdr_peak_nits, Some(4000.0));
+    assert!(recycler.take().is_empty());
+
+    // Non-finite and out-of-range peak values are sanitized identically to push_bytes_with_peak_nits.
+    surface
+        .push_bytes_with_recycler_and_peak_nits(synthetic(8, 4, 2), 2, as_dyn(), f32::NAN)
+        .unwrap();
+    assert_eq!(surface.latest().unwrap().hdr_peak_nits, Some(DEFAULT_HDR_PEAK_NITS));
+    assert!(recycler.take().is_empty(), "held frame must defer recycling");
+
+    drop(held);
+    let returned = recycler.take();
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0][0].as_ptr(), first_ptr);
+    assert_eq!(returned[0][0].capacity(), first_cap);
+
+    surface
+        .push_bytes_with_recycler_and_peak_nits(synthetic(8, 4, 3), 3, as_dyn(), 50_000.0)
+        .unwrap();
+    assert_eq!(surface.latest().unwrap().hdr_peak_nits, Some(PQ_PEAK_NITS));
+    assert_eq!(recycler.take().len(), 1);
+
+    surface
+        .push_bytes_with_recycler_and_peak_nits(synthetic(8, 4, 4), 4, as_dyn(), 50.0)
+        .unwrap();
+    assert_eq!(surface.latest().unwrap().hdr_peak_nits, Some(SDR_REFERENCE_WHITE_NITS));
+    assert_eq!(recycler.take().len(), 1);
+
+    // Validation failure returns the rejected buffers immediately and leaves the latest frame intact.
+    let bad_buf = vec![0_u8; 4];
+    let bad_ptr = bad_buf.as_ptr();
+    let bad = ByteFrame {
+        width: 8,
+        height: 8,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [bad_buf, Vec::new()],
+    };
+    assert!(surface.push_bytes_with_recycler_and_peak_nits(bad, 5, as_dyn(), 1000.0).is_err());
+    let rejected = recycler.take();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0][0].as_ptr(), bad_ptr);
+    let current = surface.latest().unwrap();
+    assert_eq!(current.id, 4);
+    assert_eq!(current.hdr_peak_nits, Some(SDR_REFERENCE_WHITE_NITS));
+    drop(current);
+
+    surface.clear();
+    assert_eq!(recycler.take().len(), 1);
+}

@@ -60,6 +60,64 @@ fn push_bytes_with_recycler_returns_planes_on_replace_and_clear() {
 }
 
 #[test]
+fn push_bytes_with_recycler_and_peak_nits_returns_planes_on_replace_clear_and_rejection() {
+    let surface = NativeSurface::new();
+    let recycler = Arc::new(RecordingRecycler::default());
+
+    let first = synthetic(8, 4, 1);
+    let first_ptr = first.planes[0].as_ptr();
+    let first_cap = first.planes[0].capacity();
+    surface
+        .push_bytes_with_recycler_and_peak_nits(
+            first,
+            1,
+            Arc::clone(&recycler) as Arc<dyn PlaneRecycler>,
+            4000.0,
+        )
+        .expect("push first HDR frame");
+    assert!(recycler.take_all().is_empty());
+
+    surface
+        .push_bytes_with_recycler_and_peak_nits(
+            synthetic(8, 4, 2),
+            2,
+            Arc::clone(&recycler) as Arc<dyn PlaneRecycler>,
+            1000.0,
+        )
+        .expect("push second HDR frame");
+    let recycled = recycler.take_all();
+    assert_eq!(recycled.len(), 1);
+    assert_eq!(recycled[0][0].as_ptr(), first_ptr);
+    assert_eq!(recycled[0][0].capacity(), first_cap);
+
+    let bad_buf = vec![0_u8; 4];
+    let bad_ptr = bad_buf.as_ptr();
+    let bad = ByteFrame {
+        width: 8,
+        height: 8,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [bad_buf, Vec::new()],
+    };
+    assert!(
+        surface
+            .push_bytes_with_recycler_and_peak_nits(
+                bad,
+                3,
+                Arc::clone(&recycler) as Arc<dyn PlaneRecycler>,
+                1000.0,
+            )
+            .is_err()
+    );
+    let rejected = recycler.take_all();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0][0].as_ptr(), bad_ptr);
+
+    surface.clear();
+    assert_eq!(recycler.take_all().len(), 1);
+}
+
+#[test]
 fn push_bytes_with_recycler_waits_for_last_frame_handle_drop() {
     let surface = NativeSurface::new();
     let recycler = Arc::new(RecordingRecycler::default());
