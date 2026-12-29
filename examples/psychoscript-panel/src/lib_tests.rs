@@ -81,11 +81,18 @@ fn default_list_view_renders_without_errors_and_rests_idle() {
     );
     rt.poll = Some(|s, now, tx| s.script.poll(now, tx));
     rt.frame(0.0);
-    for _ in 0..10 {
-        if !rt.frame(1.0 / 60.0) {
+    // Drain budgeted virtual-list overscan fills and the deferred idle-tail wake before checking
+    // steady-state idle frames.
+    for _ in 0..60 {
+        if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
+    assert!(
+        rt.wake_deadline().is_none(),
+        "default panel must settle without a pending wake deadline: {:?}",
+        rt.wake_deadline()
+    );
     assert!(
         rt.state.script.log().is_empty(),
         "unexpected logs: {:?}",
@@ -99,6 +106,10 @@ fn default_list_view_renders_without_errors_and_rests_idle() {
         assert!(
             !rt.frame(1.0 / 60.0),
             "idle default panel must not ask for frames"
+        );
+        assert!(
+            rt.wake_deadline().is_none(),
+            "idle default panel must not arm a wake deadline"
         );
     }
     assert_eq!(
