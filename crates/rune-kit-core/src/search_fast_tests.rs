@@ -153,7 +153,7 @@ fn scan_ascii_empty_short_and_contains_edges() {
 
 #[test]
 fn scan_ascii_single_byte_alignments_and_early_stop() {
-    for target in [b'a', b'A', b'z', b'[', b'{', b'@', b'`', b'\0', b'0', b' '] {
+    for target in *b"aAz[{@`\x000 " {
         let alt = if target.is_ascii_alphabetic() { target ^ 0x20 } else { target };
         for align in 0..=16 {
             let mut hay = vec![b'.'; align];

@@ -190,6 +190,7 @@ macro_rules! slider_common_setters {
         }
     };
 }
+#[cfg(feature = "extra-widgets")]
 pub(super) use slider_common_setters;
 
 /// An accessible range slider control following the WAI-ARIA Slider pattern.

@@ -63,7 +63,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     } = *cfg;
     let mut h = PairHasher::new();
     // `InlineTextCtx::style()` exposes `text_width` to memoizable `on_inline_text` callbacks.
-    super::super::style::hash::hash_style(*s, inline_text.is_some(), &mut h);
+    super::super::style::hash::hash_style(s, inline_text.is_some(), &mut h);
     (
         highlights,
         reveal.to_bits(),

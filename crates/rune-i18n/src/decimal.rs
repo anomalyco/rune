@@ -684,7 +684,7 @@ pub(crate) fn reduce_decimal_for_plural(unsigned: &str) -> (f64, u8) {
     }
 
     let mut buf = String::with_capacity(12);
-    let _ = write!(buf, "{red_int}.{red_frac}");
+    write!(buf, "{red_int}.{red_frac}").ok();
     (
         buf.parse::<f64>().unwrap_or(red_int as f64),
         red_frac.len() as u8,

@@ -868,7 +868,7 @@ mod tests {
         // Free-list reuse of slot `a`, plus head, middle, and tail touches.
         let x = lru.push("x");
         assert_eq!(x, a);
-        let y = lru.push("y");
+        let _y = lru.push("y");
         let z = lru.push("z");
         lru.touch(z);
         assert_eq!(lru.iter().copied().collect::<Vec<_>>(), ["x", "y", "z"]);
