@@ -140,8 +140,8 @@ fn default_offscreen_matches_app_window_within_1_lsb() {
     near(pixel(&offscreen, w, 16, 16), [200, 201, 203, 255], "black 0.19 on #F7F8FA");
     // White 0.10 over #2B2D30 in sRGB: 64, 66, 69.
     near(pixel(&offscreen, w, 48, 16), [64, 66, 69, 255], "white 0.10 on #2B2D30");
-    // BT.709 NV12 full-range luma 54 decoded to linear then sRGB-encoded: 70.
-    near(pixel(&offscreen, w, 80, 16), [70, 70, 70, 255], "BT.709 video luma 54 in default sRGB");
+    // BT.709 NV12 full-range luma 54 through the 1.961 display gamma then sRGB-encoded: 62.
+    near(pixel(&offscreen, w, 80, 16), [62, 62, 62, 255], "BT.709 video luma 54 in default sRGB");
 }
 
 #[cfg(feature = "media")]
@@ -171,8 +171,8 @@ fn explicit_linear_opt_in_matches_app_linear_within_1_lsb() {
     near(pixel(&offscreen, w, 16, 16), [225, 226, 228, 255], "black 0.19 on #F7F8FA (linear)");
     // White 0.10 over #2B2D30 in linear light: 98, 99, 100.
     near(pixel(&offscreen, w, 48, 16), [98, 99, 100, 255], "white 0.10 on #2B2D30 (linear)");
-    // BT.709 NV12 full-range luma 54 in linear light (hardware sRGB encode): 70.
-    near(pixel(&offscreen, w, 80, 16), [70, 70, 70, 255], "BT.709 video luma 54 in linear opt-in");
+    // BT.709 NV12 full-range luma 54 in linear light (hardware sRGB encode): 62.
+    near(pixel(&offscreen, w, 80, 16), [62, 62, 62, 255], "BT.709 video luma 54 in linear opt-in");
 
     // Verify a nested isolated layer also stays consistent between default offscreen and App.
     fn layered_view(_: &(), _: &mut Cx<()>) -> El {

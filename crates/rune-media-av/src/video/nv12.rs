@@ -20,7 +20,7 @@ fn build_decode_lut(transfer: Transfer) -> [f32; LUT_STEPS + 1] {
     std::array::from_fn(|i| crate::native_surface::linear(i as f32 / LUT_STEPS as f32, transfer))
 }
 
-/// Precomputed BT.709 optical transfer -> sRGB 8-bit encoding LUT (matches `video.wgsl`).
+/// Precomputed BT.709 display gamma -> sRGB 8-bit encoding LUT (matches `video.wgsl`).
 static BT709_TO_SRGB: LazyLock<[u8; LUT_STEPS + 1]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         let x = i as f32 / LUT_STEPS as f32;

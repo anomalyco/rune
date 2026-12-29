@@ -35,6 +35,8 @@ pub enum Matrix {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transfer {
     Srgb,
+    /// BT.709 SDR video transfer, decoded for display with the 1.961 gamma of Apple's
+    /// CoreMedia709 ICC profile (H.273 transfer code 1/14).
     Bt709,
     Linear,
     /// SMPTE ST 2084 / ITU-R BT.2100 Perceptual Quantizer (H.273 code 16).

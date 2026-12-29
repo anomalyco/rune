@@ -35,11 +35,12 @@ const SRGB_TF: rune_gpu::ExternalTextureTransferFunction = rune_gpu::ExternalTex
     k: 12.92,
 };
 
+// CoreMedia709's 502/256 gamma, matching AVFoundation/QuickTime SDR video display.
 const BT709_TF: rune_gpu::ExternalTextureTransferFunction = rune_gpu::ExternalTextureTransferFunction {
-    a: 1.099,
-    b: 0.018,
-    g: 1.0 / 0.45,
-    k: 4.5,
+    a: 1.0,
+    b: 0.0,
+    g: 1.9609375,
+    k: 1.0,
 };
 
 pub(super) fn validate_transfer_for_color_space(
