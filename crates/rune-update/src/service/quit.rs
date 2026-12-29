@@ -5,9 +5,10 @@
 use std::sync::atomic::Ordering;
 
 use crate::hooks::{HandoffKind, ProfileLease};
-use crate::machine::{Attempt, Event};
+use crate::machine::{Attempt, Event, State};
 
 use super::UpdaterService;
+use super::worker::{InstallOrigin, QuitRequesterWithOrigin};
 
 impl UpdaterService {
     /// Pending quit-consent attempt awaiting host decision when no [`super::QuitRequester`] was
@@ -16,27 +17,43 @@ impl UpdaterService {
         self.pending_quit_attempt
     }
 
+    /// Whether the currently pending quit-consent attempt was triggered manually or automatically,
+    /// or `None` when no quit consent is awaiting a decision.
+    pub fn pending_quit_consent_origin(&self) -> Option<InstallOrigin> {
+        self.pending_quit_attempt
+            .map(|_| self.current_install_origin())
+    }
+
+    /// Installs or replaces the quit-consent callback with one that also receives
+    /// [`InstallOrigin`], without changing [`Self::start`]'s signature.
+    pub fn set_quit_requester_with_origin(&mut self, requester: Option<QuitRequesterWithOrigin>) {
+        self.quit_requester = requester;
+    }
+
+    pub(super) fn current_install_origin(&self) -> InstallOrigin {
+        match &self.state {
+            State::Installing { info, .. }
+                if !info.installs.is_empty()
+                    && info.installs.iter().all(|w| self.own.contains(w)) =>
+            {
+                InstallOrigin::Automatic
+            }
+            _ => InstallOrigin::Manual,
+        }
+    }
+
     /// Delivers [`Event::QuitApproved`] for an awaiting quit-consent attempt.
     pub fn approve_quit(&mut self, attempt: Attempt) {
-        if self.pending_quit_attempt == Some(attempt) {
-            self.pending_quit_attempt = None;
-        }
         self.dispatch(Event::QuitApproved(attempt));
     }
 
     /// Delivers [`Event::QuitCancelled`] for an awaiting quit-consent attempt.
     pub fn cancel_quit(&mut self, attempt: Attempt) {
-        if self.pending_quit_attempt == Some(attempt) {
-            self.pending_quit_attempt = None;
-        }
         self.dispatch(Event::QuitCancelled(attempt));
     }
 
     /// Delivers [`Event::QuitDeferred`] for an awaiting quit-consent attempt.
     pub fn defer_quit(&mut self, attempt: Attempt) {
-        if self.pending_quit_attempt == Some(attempt) {
-            self.pending_quit_attempt = None;
-        }
         self.dispatch(Event::QuitDeferred(attempt));
     }
 

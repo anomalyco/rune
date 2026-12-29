@@ -33,7 +33,8 @@ mod recheck;
 mod worker;
 
 pub use self::worker::{
-    Answer, MakePlatform, Progress, QuitDecision, QuitRequester, Snapshot, Ticket,
+    Answer, InstallOrigin, MakePlatform, Progress, QuitDecision, QuitRequester,
+    QuitRequesterWithOrigin, Snapshot, Ticket,
 };
 use self::worker::{
     ChannelSwitchPayload, Job, Message, PendingChannelSwitch, Published, Worker, wake_all,
@@ -53,7 +54,7 @@ pub struct UpdaterService {
     apply_error: Option<String>,
     platform: OnceCell<Arc<dyn Platform>>,
     hooks: Arc<dyn UpdateHooks>,
-    quit_requester: Option<QuitRequester>,
+    quit_requester: Option<QuitRequesterWithOrigin>,
     pending_quit_attempt: Option<Attempt>,
     pending_install_click_epoch_us: Option<u64>,
     jobs: rune_core::task::Queue<Job>,
@@ -73,6 +74,8 @@ pub struct UpdaterService {
     auto_check_enabled: bool,
     auto_install_on_ready: bool,
     auto_install_attempted: Option<(String, Option<String>)>,
+    auto_install_held: Option<(String, Option<String>)>,
+    auto_install_deferred_at_quit: bool,
     install_on_quit_opt_in: bool,
     handover: HandoverCoord,
     quiet: QuietCoord,
@@ -156,7 +159,9 @@ impl UpdaterService {
             apply_error: None,
             platform: OnceCell::new(),
             hooks,
-            quit_requester,
+            quit_requester: quit_requester.map(|req| -> QuitRequesterWithOrigin {
+                Arc::new(move |attempt, _origin, reply| req(attempt, reply))
+            }),
             pending_quit_attempt: None,
             pending_install_click_epoch_us: None,
             jobs,
@@ -176,6 +181,8 @@ impl UpdaterService {
             auto_check_enabled: config.auto_check,
             auto_install_on_ready: config.auto_install_on_ready,
             auto_install_attempted: None,
+            auto_install_held: None,
+            auto_install_deferred_at_quit: false,
             install_on_quit_opt_in: config.install_on_quit,
             handover: HandoverCoord::new(config.restart_style, config.handover_space_policy),
             quiet: QuietCoord::new(),
@@ -470,7 +477,10 @@ impl UpdaterService {
                 }
                 Ok(Message::Tick) => self.handle_scheduled_tick(false),
                 Ok(Message::ReadyTick) => self.handle_scheduled_tick(true),
-                Ok(Message::QuietExpired) => self.refresh_quiet_expiry(true),
+                Ok(Message::QuietExpired) => {
+                    self.auto_install_held = None;
+                    self.refresh_quiet_expiry(true);
+                }
                 Ok(Message::Event(event)) => {
                     if event == Event::Unavailable {
                         self.cancel_pending_channel_switch(View::Disabled);
@@ -563,8 +573,16 @@ impl UpdaterService {
         );
         match &event {
             Event::ApplyFailed(why) => self.apply_error = Some(why.clone()),
-            Event::QuitApproved(a) | Event::QuitCancelled(a) | Event::QuitDeferred(a) => {
+            Event::QuitApproved(a) | Event::QuitCancelled(a) => {
                 if self.pending_quit_attempt == Some(*a) {
+                    self.pending_quit_attempt = None;
+                    self.auto_install_deferred_at_quit = false;
+                }
+            }
+            Event::QuitDeferred(a) => {
+                if self.pending_quit_attempt == Some(*a) {
+                    self.auto_install_deferred_at_quit =
+                        self.current_install_origin() == InstallOrigin::Automatic;
                     self.pending_quit_attempt = None;
                 }
             }
@@ -684,8 +702,10 @@ impl UpdaterService {
                 if let Some(requester) = self.quit_requester.clone() {
                     let tx = self.msg_tx.clone();
                     let wakers = self.wakers.clone();
+                    let origin = self.current_install_origin();
                     requester(
                         a,
+                        origin,
                         Box::new(move |decision| {
                             let ev = match decision {
                                 QuitDecision::Approved => Event::QuitApproved(a),

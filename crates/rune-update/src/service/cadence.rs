@@ -25,6 +25,7 @@ impl UpdaterService {
     }
 
     pub(super) fn handle_scheduled_tick_at(&mut self, at: Instant, ready_only: bool) {
+        self.auto_install_held = None;
         if !self.auto_check_enabled {
             return;
         }
@@ -93,20 +94,43 @@ impl UpdaterService {
             return;
         }
         let staged_key = (ver.clone(), self.staged_digest_for(ver));
-        if self.auto_install_attempted.as_ref() == Some(&staged_key) {
+        if self.auto_install_attempted.as_ref() == Some(&staged_key)
+            || self.auto_install_held.as_ref() == Some(&staged_key)
+        {
             return;
         }
         if self.handover.should_defer_for_space() {
             self.handover.auto_install_deferred = true;
             self.arm_active_space_watch();
-        } else {
-            self.handover.auto_install_deferred = false;
-            self.disarm_active_space_watch();
-            self.auto_install_attempted = Some(staged_key);
-            let t = self.ticket();
-            self.own.insert(t);
-            self.dispatch(Event::InstallRequested(t));
+            return;
         }
+        self.handover.auto_install_deferred = false;
+        self.disarm_active_space_watch();
+        if !self.hooks.may_auto_install() {
+            self.auto_install_held = Some(staged_key);
+            return;
+        }
+        self.auto_install_held = None;
+        self.auto_install_deferred_at_quit = false;
+        self.auto_install_attempted = Some(staged_key);
+        let t = self.ticket();
+        self.own.insert(t);
+        self.dispatch(Event::InstallRequested(t));
+    }
+
+    /// Re-evaluates whether a staged `Ready` update may start an automatic install now.
+    ///
+    /// Clears any hold from a prior `false` return of
+    /// [`crate::hooks::UpdateHooks::may_auto_install`] (as well as an automatic install that was
+    /// deferred via [`super::QuitDecision::Deferred`] / [`Self::defer_quit`]), while keeping
+    /// explicit cancellations respected.
+    pub fn reconsider_auto_install(&mut self) {
+        self.auto_install_held = None;
+        if std::mem::take(&mut self.auto_install_deferred_at_quit) {
+            self.auto_install_attempted = None;
+        }
+        self.refresh_quiet_expiry(false);
+        self.maybe_start_auto_install();
     }
 
     #[cfg(test)]
