@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune_core::Waker;
-use rune_core::time::{Instant, now};
+use rune_core::time::{Instant, SystemTime, now, system_now};
 
 use crate::feed::{ChannelSwitch, Feed};
 use crate::hooks::UpdateHooks;
 use crate::machine::{Attempt, Event, Target, View};
 use crate::platform::{Platform, StageStep};
-use crate::store::{ApplyFailureKind, FailedApply, StoreData, UpdateStore};
+use crate::store::{ApplyFailureKind, FailedApply, QuietState, StoreData, UpdateStore};
 
 /// Caller ticket returned by [`super::UpdaterService::check`] and [`super::UpdaterService::install`].
 pub type Ticket = u64;
@@ -61,6 +61,8 @@ pub struct Snapshot {
     pub staging: Option<String>,
     pub version: String,
     pub channel: String,
+    /// Active post-update quiet-period deadline when `UpdaterConfig::quiet_after_update` is set.
+    pub quiet_until: Option<SystemTime>,
 }
 
 /// Settled answer for a caller [`Ticket`].
@@ -98,21 +100,26 @@ pub(super) enum Job {
     External(Attempt, String),
     PersistReady(String),
     PersistClear,
+    PersistQuiet(QuietState),
+}
+
+pub(super) struct StartedPayload {
+    pub(super) platform: Arc<dyn Platform>,
+    pub(super) event: Event,
+    pub(super) failed_apply: Option<FailedApply>,
+    pub(super) staged_digest: Option<String>,
+    pub(super) quiet_state: Option<QuietState>,
 }
 
 pub(super) enum Message {
-    Started(
-        Arc<dyn Platform>,
-        Event,
-        Option<FailedApply>,
-        Option<String>,
-    ),
+    Started(Box<StartedPayload>),
     CandidateDigest(Attempt, String, Option<String>),
     StagedDigest(Attempt, Option<String>),
     ChannelSwitchFailed(Attempt, String, String),
     FailedApply(Option<FailedApply>),
     Tick,
     ReadyTick,
+    QuietExpired,
     Event(Event),
 }
 
@@ -205,6 +212,7 @@ pub(super) struct Worker {
     pub(super) initial_delay: Duration,
     pub(super) check_interval: Duration,
     pub(super) download_recheck_interval: Option<Duration>,
+    pub(super) quiet_after_update: Option<Duration>,
 }
 
 impl Worker {
@@ -297,6 +305,12 @@ impl Worker {
                 }
                 return ControlFlow::Continue(());
             }
+            Job::PersistQuiet(state) => {
+                if let Err(err) = self.store.write_quiet_state(&state) {
+                    eprintln!("updater: failed to persist quiet state: {err}");
+                }
+                return ControlFlow::Continue(());
+            }
             _ if self.is_stopped() => return ControlFlow::Continue(()),
             _ => {}
         }
@@ -317,21 +331,33 @@ impl Worker {
                         .map(|f| (f.version.as_str(), f.digest.as_deref(), f.kind)),
                     last_failure.is_some(),
                 );
+                let quiet_state = self.quiet_after_update.and_then(|duration| {
+                    super::quiet::init_quiet_state(
+                        self.store.as_ref(),
+                        platform.version(),
+                        loaded_snapshot
+                            .as_ref()
+                            .and_then(|d| d.installed_release.as_ref()),
+                        duration,
+                        system_now(),
+                    )
+                });
                 let persisted = loaded_snapshot
                     .and_then(|d| d.ready_version)
                     .filter(|v| !v.is_empty());
                 let initial_staged_digest =
                     persisted.as_ref().and_then(|_| platform.staged_digest());
-                if !self.send(Message::Started(
-                    platform.clone(),
-                    Event::Started {
+                if !self.send(Message::Started(Box::new(StartedPayload {
+                    platform: platform.clone(),
+                    event: Event::Started {
                         current: platform.version().to_owned(),
                         persisted,
                         external: platform.external(),
                     },
                     failed_apply,
-                    initial_staged_digest,
-                )) {
+                    staged_digest: initial_staged_digest,
+                    quiet_state,
+                }))) {
                     return ControlFlow::Break(());
                 }
                 if let Some(failure) = last_failure
@@ -591,7 +617,9 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::PersistReady(_) | Job::PersistClear => ControlFlow::Continue(()),
+            Job::PersistReady(_) | Job::PersistClear | Job::PersistQuiet(_) => {
+                ControlFlow::Continue(())
+            }
         }
     }
 

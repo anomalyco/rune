@@ -107,6 +107,11 @@ mod handover_service_tests;
     feature = "in-app",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
+mod quiet_period_tests;
+#[cfg(all(
+    feature = "in-app",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
 mod ready_refresh_tests;
 #[cfg(all(
     feature = "in-app",
