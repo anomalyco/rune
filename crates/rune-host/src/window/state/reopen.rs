@@ -56,6 +56,7 @@ use crate::windows::OpenAs;
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub struct ReopenState {
     #[doc(hidden)] pub open_as: OpenAs,
+    #[doc(hidden)] pub offscreen_placement: crate::OffscreenPlacement,
     #[doc(hidden)] pub full_screen_display: Option<crate::DisplayTarget>,
     #[doc(hidden)] pub maximized_before_full_screen: bool,
     #[doc(hidden)] pub restored_size: Option<RestoredSize>,
@@ -66,6 +67,7 @@ impl ReopenState {
     #[doc(hidden)] pub fn new(initial: OpenAs) -> Self {
         Self {
             open_as: initial,
+            offscreen_placement: crate::OffscreenPlacement::Drop,
             full_screen_display: None,
             maximized_before_full_screen: initial.maximizes(),
             restored_size: None,

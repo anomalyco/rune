@@ -1,6 +1,6 @@
 //! Secondary native windows that share an existing app's state `S`.
 
-use super::{LinuxWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
+use super::{LinuxWindowOptions, MacWindowOptions, OffscreenPlacement, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
 use crate::{CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
@@ -456,6 +456,13 @@ impl<S: 'static> SharedWindowSpec<S> {
         self.placement.initial_placement = Some(placement);
         self.placement.centered = false;
         self.open_as = OpenAs::Normal.maximized(placement.maximized).full_screen(placement.full_screen);
+        self
+    }
+
+    /// Sets how a restored window frame is handled when it lies outside the connected displays,
+    /// like [`App::offscreen_placement`](crate::App::offscreen_placement).
+    pub fn offscreen_placement(mut self, policy: OffscreenPlacement) -> Self {
+        self.placement.offscreen_placement = policy;
         self
     }
 

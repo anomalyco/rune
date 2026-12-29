@@ -11,7 +11,7 @@ mod erased_tests;
 #[doc(hidden)] pub mod shared;
 #[doc(hidden)] pub mod transient;
 
-pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
+pub use display::{Display, OffscreenPlacement, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
 pub use options::{LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;

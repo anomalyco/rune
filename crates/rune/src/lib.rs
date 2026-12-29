@@ -1080,7 +1080,7 @@ pub use window::{
 #[cfg(feature = "full-runtime")]
 pub use windows::{
     AnyWindowSpec, Display, LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions,
-    ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
+    OffscreenPlacement, ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
     TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
     scene_window,
 };

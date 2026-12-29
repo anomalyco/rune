@@ -360,7 +360,7 @@ pub(crate) use window::{
 #[allow(unused_imports)]
 pub(crate) use windows::{
     AnyWindowSpec, Display, LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions,
-    ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
+    OffscreenPlacement, ResizeAnchor, ResizeEdge, ResizeEdges, RunOptions, SharedWindowSpec, TransientOutcome,
     TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions,
 };
 

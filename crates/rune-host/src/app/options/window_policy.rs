@@ -320,6 +320,38 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Sets how a restored window frame (from [`Self::window_placement`] or a recreated hidden
+    /// window) is handled when it lies outside the connected displays.
+    ///
+    /// Defaults to [`OffscreenPlacement::Drop`](crate::OffscreenPlacement::Drop), which drops the
+    /// saved position when no connected display shows a grabbable portion of the frame's top strip
+    /// and leaves the saved size unchanged. Pass
+    /// [`OffscreenPlacement::ClampToNearest`](crate::OffscreenPlacement::ClampToNearest) to pick
+    /// the most-overlapping (or nearest) display, shrink an oversized frame proportionally to fit,
+    /// and shift the origin inside its work area before the first frame is shown.
+    ///
+    /// Applies on macOS, Windows, and X11; ignored on Wayland (where compositors own window
+    /// positions), web, iOS, and Android.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, OffscreenPlacement, WindowPlacement, el};
+    ///
+    /// let saved = WindowPlacement {
+    ///     position: (2000, 100),
+    ///     content_size: (1600, 1000),
+    ///     scale: 1.0,
+    ///     ..Default::default()
+    /// };
+    /// App::new(AppSpec::new("Notes", (640.0, 480.0), || (), |_, _| el()))
+    ///     .window_placement(saved)
+    ///     .offscreen_placement(OffscreenPlacement::ClampToNearest)
+    ///     .run();
+    /// ```
+    pub fn offscreen_placement(mut self, policy: crate::OffscreenPlacement) -> Self {
+        self.placement.offscreen_placement = policy;
+        self
+    }
+
     /// Opts into Rune's loopback-only live inspector socket (`rune-inspect` v2 JSON-RPC) on
     /// Android and iOS for real-device automation over `adb forward` or `iproxy`.
     ///

@@ -271,16 +271,25 @@ fn builders_preserve_hooks_positions_and_override_precedence() {
     assert!(app.placement.on_placement.is_none());
     assert!(app.placement.logical_position.is_none());
     assert!(app.placement.initial_placement.is_none());
+    assert_eq!(app.placement.offscreen_placement, crate::OffscreenPlacement::Drop);
 
-    // App -> WindowSpec::from_app preserves on_placement, logical_position, and window_placement.
+    // App -> WindowSpec::from_app preserves on_placement, logical_position, window_placement, and
+    // offscreen_placement (regardless of builder order).
     let saved = sample_placement((-500, -1300), (1500, 900), 1.0, true, true, false);
-    let app = make().window_placement(saved).on_placement(|_, _, _| false);
+    let app = make()
+        .offscreen_placement(crate::OffscreenPlacement::ClampToNearest)
+        .window_placement(saved)
+        .on_placement(|_, _, _| false);
     assert_eq!(app.open_as, OpenAs::Maximized);
     assert!(app.placement.on_placement.is_some());
     assert_eq!(app.placement.initial_placement, Some(saved));
+    assert_eq!(app.placement.offscreen_placement, crate::OffscreenPlacement::ClampToNearest);
     let spec = crate::WindowSpec::from_app("main", app);
     assert!(spec.app.placement.on_placement.is_some());
     assert_eq!(spec.app.placement.initial_placement, Some(saved));
+    assert_eq!(spec.app.placement.offscreen_placement, crate::OffscreenPlacement::ClampToNearest);
+    let spec_drop = spec.offscreen_placement(crate::OffscreenPlacement::Drop);
+    assert_eq!(spec_drop.app.placement.offscreen_placement, crate::OffscreenPlacement::Drop);
 
     // Precedence: logical_position overrides WindowOptions::position, and later WindowOptions::position
     // overrides logical_position, while WindowOptions { position: None, .. } keeps logical_position.
@@ -468,8 +477,11 @@ fn shared_window_placement_builders_preserve_hooks_positions_and_override_preced
     assert!(spec.placement.on_placement.is_none());
     assert!(spec.placement.logical_position.is_none());
     assert!(spec.placement.initial_placement.is_none());
+    assert_eq!(spec.placement.offscreen_placement, crate::OffscreenPlacement::Drop);
     assert!(!spec.placement.centered);
     assert_eq!(spec.open_as, OpenAs::Normal);
+    let clamped_spec = make().offscreen_placement(crate::OffscreenPlacement::ClampToNearest);
+    assert_eq!(clamped_spec.placement.offscreen_placement, crate::OffscreenPlacement::ClampToNearest);
 
     // window_placement restores position/size/maximized/full_screen, ignores minimized, clears
     // prior position/physical_size/logical_position/centered, and keeps SharedWindowSpec Send

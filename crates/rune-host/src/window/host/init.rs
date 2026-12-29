@@ -89,6 +89,7 @@ impl HostWaker {
     #[doc(hidden)] pub options: WindowOptions,
     #[doc(hidden)] pub logical_position: Option<(f64, f64)>,
     #[doc(hidden)] pub initial_placement: Option<crate::WindowPlacement>,
+    #[doc(hidden)] pub offscreen_placement: crate::OffscreenPlacement,
     #[doc(hidden)] pub full_screen_display: Option<crate::DisplayTarget>,
     #[doc(hidden)] pub centered: bool,
     #[doc(hidden)] pub macos_window: crate::MacWindowOptions,
@@ -224,6 +225,7 @@ impl Host {
             on_placement,
             logical_position,
             initial_placement,
+            offscreen_placement,
             full_screen_display,
             centered,
         } = std::mem::take(&mut app.placement);
@@ -232,6 +234,7 @@ impl Host {
             titlebar: app.titlebar,
             logical_position,
             initial_placement,
+            offscreen_placement,
             full_screen_display,
             centered,
             macos_window: std::mem::take(&mut app.macos_window),
@@ -395,6 +398,7 @@ impl Host {
             mut options,
             logical_position,
             initial_placement,
+            offscreen_placement,
             full_screen_display,
             centered,
             macos_window,
@@ -583,6 +587,7 @@ impl Host {
             native_handle.native.skip_taskbar.store(windows_window.skip_taskbar, Ordering::Release);
         }
         let mut reopen = ReopenState::new(open_as);
+        reopen.offscreen_placement = offscreen_placement;
         reopen.full_screen_display = full_screen_display;
         if let Some(saved) = initial_placement {
             let (pos, size) = crate::window::placement::placement_to_reopen_state(

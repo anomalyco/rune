@@ -282,6 +282,31 @@ pub struct WindowPlacement {
     pub work_area: Option<((i32, i32), (u32, u32))>,
 }
 
+/// How a restored window frame (from [`App::window_placement`](crate::App::window_placement),
+/// [`WindowSpec::window_placement`](crate::WindowSpec::window_placement),
+/// [`SharedWindowSpec::window_placement`](crate::SharedWindowSpec::window_placement), or a
+/// recreated hidden window) is handled when it lies outside the connected displays.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OffscreenPlacement {
+    /// Keep the saved position when a connected display shows a grabbable portion of the frame's
+    /// top strip (or full-display overlap for full-screen windows); otherwise drop the position
+    /// so the OS opens the window at its default spot while keeping the saved size.
+    #[default]
+    Drop,
+    /// Pick the connected display with the largest overlap with the saved frame, or the nearest
+    /// display by edge-to-edge distance when disjoint, shrink the frame proportionally to fit its
+    /// usable work area (or full bounds when full-screen) if oversized, and shift the origin
+    /// inside it before the window is created.
+    ///
+    /// A frame already completely inside the chosen display's target area is left untouched.
+    /// When shrinking an oversized frame, the window's configured `aspect_ratio` is preserved if
+    /// set (otherwise the saved frame's aspect ratio), and `min_size` is respected whenever the
+    /// target area can hold it. If no valid display is connected or the saved coordinates are
+    /// non-finite, the position is dropped.
+    ClampToNearest,
+}
+
 /// How a window opens or reopens (`App::maximized`, `App::full_screen`, and state captured before hiding).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum OpenAs {
@@ -327,6 +352,13 @@ impl<S: 'static> super::WindowSpec<S> {
     /// [`App::full_screen_on`](crate::App::full_screen_on).
     pub fn full_screen_on(mut self, display: crate::DisplayTarget) -> Self {
         self.app = self.app.full_screen_on(display);
+        self
+    }
+
+    /// Sets how a restored window frame is handled when it lies outside the connected displays,
+    /// like [`App::offscreen_placement`](crate::App::offscreen_placement).
+    pub fn offscreen_placement(mut self, policy: OffscreenPlacement) -> Self {
+        self.app = self.app.offscreen_placement(policy);
         self
     }
 }

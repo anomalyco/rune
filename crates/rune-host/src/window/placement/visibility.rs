@@ -2,12 +2,14 @@
 //! `WindowSpec::window_placement`, `SharedWindowSpec::window_placement`, and recreated hidden
 //! windows via `ReopenState`).
 //!
-//! When a saved display is no longer connected (external monitor unplugged, laptop lid shut, or
-//! desktop layout rearranged), the saved position is dropped so the OS or window manager places
-//! the window where a new window would open, while preserving the saved size and maximized or
-//! full-screen state.
+//! By default (`OffscreenPlacement::Drop`), when a saved display is no longer connected (external
+//! monitor unplugged, laptop lid shut, or desktop layout rearranged), the saved position is
+//! dropped so the OS or window manager places the window where a new window would open, while
+//! preserving the saved size and maximized or full-screen state. With
+//! `OffscreenPlacement::ClampToNearest`, the frame is instead clamped onto the most-overlapping
+//! (or nearest) connected display and shrunk proportionally if oversized.
 
-use winit::dpi::{LogicalSize, PhysicalSize, Position, Size};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use winit::event_loop::ActiveEventLoop;
 
 use crate::window::state::reopen::RestoredSize;
@@ -78,6 +80,32 @@ impl DesktopRect {
         let bottom = (self.y + self.height).min(other.y + other.height);
         ((right - left).max(0.0), (bottom - top).max(0.0))
     }
+
+    fn contains_rect(self, other: Self) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.x + other.width <= self.x + self.width
+            && other.y + other.height <= self.y + self.height
+    }
+
+    /// Overflow-safe Euclidean edge-to-edge distance (`0.0` when overlapping or touching).
+    fn distance_to(self, other: Self) -> f64 {
+        let dx = if self.x + self.width < other.x {
+            other.x - (self.x + self.width)
+        } else if other.x + other.width < self.x {
+            self.x - (other.x + other.width)
+        } else {
+            0.0
+        };
+        let dy = if self.y + self.height < other.y {
+            other.y - (self.y + self.height)
+        } else if other.y + other.height < self.y {
+            self.y - (other.y + other.height)
+        } else {
+            0.0
+        };
+        dx.hypot(dy)
+    }
 }
 
 /// One connected display's full bounds, usable work area, and scale factors.
@@ -142,17 +170,9 @@ fn size_in_display_space(
     display_scale: f64,
     fallback_scale: f64,
 ) -> (f64, f64) {
-    let fallback = sanitize_scale(fallback_scale);
-    let display = sanitize_scale(display_scale);
-    let raw = match size {
-        Some(Size::Logical(s)) if macos => (s.width, s.height),
-        Some(Size::Physical(s)) if macos => {
-            (f64::from(s.width) / fallback, f64::from(s.height) / fallback)
-        }
-        Some(Size::Physical(s)) => (f64::from(s.width), f64::from(s.height)),
-        Some(Size::Logical(s)) => (s.width * display, s.height * display),
-        None => (1.0, 1.0),
-    };
+    let raw = size.map_or((1.0, 1.0), |s| {
+        raw_size_in_display_space(s, macos, display_scale, fallback_scale)
+    });
     if raw.0.is_finite() && raw.1.is_finite() && raw.0 > 0.0 && raw.1 > 0.0 {
         raw
     } else {
@@ -160,10 +180,7 @@ fn size_in_display_space(
     }
 }
 
-fn is_frame_visible_on(frame: DesktopRect, display: DisplayArea, full_screen: bool) -> bool {
-    if !frame.is_valid() {
-        return false;
-    }
+fn display_target_rect(display: DisplayArea, full_screen: bool) -> Option<DesktopRect> {
     let target = if full_screen {
         display.bounds
     } else if display.work_area.is_valid() {
@@ -171,9 +188,16 @@ fn is_frame_visible_on(frame: DesktopRect, display: DisplayArea, full_screen: bo
     } else {
         display.bounds
     };
-    if !target.is_valid() {
+    target.is_valid().then_some(target)
+}
+
+fn is_frame_visible_on(frame: DesktopRect, display: DisplayArea, full_screen: bool) -> bool {
+    if !frame.is_valid() {
         return false;
     }
+    let Some(target) = display_target_rect(display, full_screen) else {
+        return false;
+    };
     let scale = sanitize_scale(display.threshold_scale);
     if full_screen {
         let (ow, oh) = frame.overlap_size(target);
@@ -215,6 +239,173 @@ fn is_frame_visible_on(frame: DesktopRect, display: DisplayArea, full_screen: bo
         is_frame_visible_on(DesktopRect { x, y, width, height }, display, full_screen)
     });
     visible.then_some(pos)
+}
+
+fn raw_size_in_display_space(
+    size: Size,
+    macos: bool,
+    display_scale: f64,
+    fallback_scale: f64,
+) -> (f64, f64) {
+    let fallback = sanitize_scale(fallback_scale);
+    let display = sanitize_scale(display_scale);
+    match size {
+        Size::Logical(s) if macos => (s.width, s.height),
+        Size::Physical(s) if macos => {
+            (f64::from(s.width) / fallback, f64::from(s.height) / fallback)
+        }
+        Size::Physical(s) => (f64::from(s.width), f64::from(s.height)),
+        Size::Logical(s) => (s.width * display, s.height * display),
+    }
+}
+
+fn min_size_in_display_space(
+    min_size: Option<Size>,
+    macos: bool,
+    display_scale: f64,
+    fallback_scale: f64,
+) -> (f64, f64) {
+    let Some(size) = min_size else { return (0.0, 0.0) };
+    let (w, h) = raw_size_in_display_space(size, macos, display_scale, fallback_scale);
+    let clean = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    (clean(w), clean(h))
+}
+
+fn has_positive_size(size: Option<Size>) -> bool {
+    match size {
+        Some(Size::Logical(s)) => {
+            s.width.is_finite() && s.height.is_finite() && s.width > 0.0 && s.height > 0.0
+        }
+        Some(Size::Physical(s)) => s.width > 0 && s.height > 0,
+        None => false,
+    }
+}
+
+fn shrink_to_fit(
+    frame: (f64, f64),
+    target: (f64, f64),
+    min_size: (f64, f64),
+    aspect_ratio: Option<(f32, f32)>,
+) -> (f64, f64) {
+    let box_w = frame.0.min(target.0);
+    let box_h = frame.1.min(target.1);
+    let ratio = aspect_ratio
+        .and_then(|(rw, rh)| {
+            let r = f64::from(rw) / f64::from(rh);
+            (rw.is_finite() && rh.is_finite() && rw > 0.0 && rh > 0.0 && r.is_finite() && r > 0.0)
+                .then_some(r)
+        })
+        .unwrap_or(frame.0 / frame.1);
+    let (fit_w, fit_h) = if ratio.is_finite() && ratio > 0.0 {
+        if box_w <= box_h * ratio {
+            (box_w, box_w / ratio)
+        } else {
+            (box_h * ratio, box_h)
+        }
+    } else {
+        (box_w, box_h)
+    };
+    let cap_w = if box_w >= 1.0 { box_w.floor() } else { box_w };
+    let cap_h = if box_h >= 1.0 { box_h.floor() } else { box_h };
+    let floor_w = min_size.0.max(1.0).min(cap_w);
+    let floor_h = min_size.1.max(1.0).min(cap_h);
+    let w = if cap_w >= 1.0 { fit_w.round() } else { fit_w }.clamp(floor_w, cap_w);
+    let h = if cap_h >= 1.0 { fit_h.round() } else { fit_h }.clamp(floor_h, cap_h);
+    (w, h)
+}
+
+/// Clamps a restored window frame onto the best-matching connected display in `displays`
+/// (largest overlap area, or nearest by edge-to-edge Euclidean distance when disjoint).
+///
+/// Uses `display.bounds` when `full_screen` is set and `display.work_area` (falling back to
+/// `display.bounds` if invalid) otherwise. A frame already completely inside the chosen target
+/// rect is returned unchanged. Oversized frames shrink proportionally (preserving `aspect_ratio`
+/// when valid, otherwise the saved frame's aspect ratio, while respecting `min_inner_size` when
+/// the target rect can hold it) and shift inside the target rect. Returns `(None, plan_size)` when
+/// `position` is `None`, coordinates are non-finite, or no valid display is connected.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn clamp_reopen_frame(
+    position: Option<Position>,
+    plan_size: Option<RestoredSize>,
+    fallback_inner_size: Option<Size>,
+    min_inner_size: Option<Size>,
+    aspect_ratio: Option<(f32, f32)>,
+    full_screen: bool,
+    macos: bool,
+    displays: &[DisplayArea],
+    fallback_scale: f64,
+) -> (Option<Position>, Option<RestoredSize>) {
+    let Some(pos) = position else { return (None, plan_size) };
+    let Some((x, y)) = origin_in_desktop_space(pos, macos, fallback_scale) else {
+        return (None, plan_size);
+    };
+    let frame_size = size_for_plan(plan_size, fallback_inner_size);
+    let mut best: Option<(DisplayArea, DesktopRect, DesktopRect, f64, f64)> = None;
+    for display in displays.iter().copied() {
+        let Some(target) = display_target_rect(display, full_screen) else { continue };
+        let (width, height) =
+            size_in_display_space(frame_size, macos, display.backing_scale, fallback_scale);
+        let frame = DesktopRect { x, y, width, height };
+        if !frame.is_valid() {
+            continue;
+        }
+        let (ow, oh) = frame.overlap_size(target);
+        let area = ow * oh;
+        let dist = if area > 0.0 { 0.0 } else { frame.distance_to(target) };
+        let is_better = match best {
+            None => true,
+            Some((_, _, _, best_area, best_dist)) => {
+                if area > 0.0 || best_area > 0.0 {
+                    area > best_area
+                } else {
+                    dist < best_dist
+                }
+            }
+        };
+        if is_better {
+            best = Some((display, target, frame, area, dist));
+        }
+    }
+    let Some((chosen, target, frame, _, _)) = best else {
+        return (None, plan_size);
+    };
+    if target.contains_rect(frame) {
+        return (Some(pos), plan_size);
+    }
+    let oversized = has_positive_size(frame_size)
+        && (frame.width > target.width || frame.height > target.height);
+    let (final_w, final_h, out_size) = if oversized {
+        let min_sz =
+            min_size_in_display_space(min_inner_size, macos, chosen.backing_scale, fallback_scale);
+        let (w, h) = shrink_to_fit(
+            (frame.width, frame.height),
+            (target.width, target.height),
+            min_sz,
+            aspect_ratio,
+        );
+        if macos {
+            let (wf, hf) = (w as f32, h as f32);
+            (f64::from(wf), f64::from(hf), Some(RestoredSize::Logical(wf, hf)))
+        } else {
+            let wu = w.clamp(1.0, f64::from(u32::MAX)) as u32;
+            let hu = h.clamp(1.0, f64::from(u32::MAX)) as u32;
+            (f64::from(wu), f64::from(hu), Some(RestoredSize::Physical(wu, hu)))
+        }
+    } else {
+        (frame.width, frame.height, plan_size)
+    };
+    let max_x = (target.x + target.width - final_w).max(target.x);
+    let max_y = (target.y + target.height - final_h).max(target.y);
+    let new_x = x.clamp(target.x, max_x);
+    let new_y = y.clamp(target.y, max_y);
+    let out_pos = if macos {
+        Position::Logical(LogicalPosition::new(new_x, new_y))
+    } else {
+        let ix = new_x.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let iy = new_y.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        Position::Physical(PhysicalPosition::new(ix, iy))
+    };
+    (Some(out_pos), out_size)
 }
 
 /// Reads all currently connected displays and their usable work areas from `event_loop` in the

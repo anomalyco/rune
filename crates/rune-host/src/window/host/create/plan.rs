@@ -163,15 +163,35 @@ impl Host {
         if !self.wayland && plan.position.is_some() {
             let (displays, fallback_scale) =
                 crate::window::placement::event_loop_display_areas(event_loop, self.wayland);
-            let frame_size = crate::window::placement::size_for_plan(plan.size, attrs.inner_size);
-            plan.position = crate::window::placement::filter_reopen_position(
-                plan.position,
-                frame_size,
-                plan.open_as.full_screens(),
-                cfg!(target_os = "macos"),
-                &displays,
-                fallback_scale,
-            );
+            match self.reopen.offscreen_placement {
+                crate::OffscreenPlacement::Drop => {
+                    let frame_size =
+                        crate::window::placement::size_for_plan(plan.size, attrs.inner_size);
+                    plan.position = crate::window::placement::filter_reopen_position(
+                        plan.position,
+                        frame_size,
+                        plan.open_as.full_screens(),
+                        cfg!(target_os = "macos"),
+                        &displays,
+                        fallback_scale,
+                    );
+                }
+                crate::OffscreenPlacement::ClampToNearest => {
+                    let (pos, clamped_size) = crate::window::placement::clamp_reopen_frame(
+                        plan.position,
+                        plan.size,
+                        attrs.inner_size,
+                        attrs.min_inner_size,
+                        self.aspect_ratio,
+                        plan.open_as.full_screens(),
+                        cfg!(target_os = "macos"),
+                        &displays,
+                        fallback_scale,
+                    );
+                    plan.position = pos;
+                    plan.size = clamped_size;
+                }
+            }
         }
         let center_on_create = crate::window::placement::should_center_on_create(
             self.centered,
