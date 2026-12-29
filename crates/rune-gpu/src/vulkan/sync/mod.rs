@@ -267,20 +267,20 @@ impl VulkanSync {
         }
     }
 
-    /// Publishes `last_submitted` ONLY after `vkQueueSubmit` succeeds (P1-5).
-    pub(crate) fn commit_submit(&self, signal: SubmitSignal, retained: Vec<RetainedObject>) {
+    /// Publishes `last_submitted` after `vkQueueSubmit` succeeds (P1-5); returns if prior callback-free work existed.
+    pub(crate) fn commit_submit(&self, signal: SubmitSignal, retained: Vec<RetainedObject>) -> bool {
         let mut state = lock_unpoison(&self.state);
+        let had_prior = state.has_callback_free_work();
         let serial = match signal {
             SubmitSignal::Timeline { value, .. } => value,
             SubmitSignal::Fence { slot, serial } => {
-                if let SyncBackend::FenceRing { in_flight, .. } = &mut state.backend {
-                    in_flight.push_back((serial, slot));
-                }
+                if let SyncBackend::FenceRing { in_flight, .. } = &mut state.backend { in_flight.push_back((serial, slot)); }
                 serial
             }
         };
         state.retained.push(serial, retained);
         self.last_submitted.store(serial, Ordering::Release); self.trim.cancel(serial);
+        had_prior
     }
 
     pub(crate) fn rollback_submit(&self, signal: SubmitSignal) {

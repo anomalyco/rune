@@ -121,6 +121,9 @@ impl VulkanQueue {
 
     /// Atomically submits `command_buffers` with cross-device validation (P0-5), mapped-buffer
     /// rejection (P0-2), submission-ordered layout fixups (P1-1), and cycle-free retirement (P1-4).
+    ///
+    /// After releasing `submit_lock`, opportunistically reclaims earlier GPU-completed work without
+    /// waiting or running queued callbacks; callbacks (and batches behind them) run on `poll`/wait.
     pub fn submit(&self, mut cbs: Vec<VulkanCommandBuffer>) -> Result<u64, VulkanError> {
         let (res, callbacks) = self.submit_inner(&mut cbs, &mut [], false);
         drop(cbs);
@@ -408,10 +411,15 @@ fn submit_shared_with_sync(
             if pending_reserved != 0 && serial > pending_reserved {
                 shared.pending_writes.record_remap(pending_reserved, serial, shared.sync.last_completed_serial());
             }
-            shared.sync.commit_submit(signal, retained.into_vec());
+            let had_prior = shared.sync.commit_submit(signal, retained.into_vec());
             drop((pending_guard, submit_guard));
             // Drop all scratch/resource containers strictly outside `submit_lock` and pool locks.
             drop((extra_slabs, deferred_encoders, preambles, pending_cb, pending_enc, discarded_pending, pending_work_done, init_cb, init_encoder, pending_inits));
+            // Reclaim earlier finished submissions without waiting or running user callbacks so
+            // surface-less callers (such as OpenXR or off-screen loops) do not retain old frames.
+            if had_prior {
+                shared.sync.try_reap_after_submit(shared, serial.saturating_sub(1));
+            }
             (Ok(Some(serial)), immediate_fail_maps)
         }
         Err(err) => {

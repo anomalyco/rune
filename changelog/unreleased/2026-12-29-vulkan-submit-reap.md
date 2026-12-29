@@ -1,0 +1,1 @@
+- Reclaim earlier GPU-completed Vulkan submissions (command pools, upload slabs, retired handles, and fallback fences) opportunistically after `Queue::submit` without waiting or running user callbacks, preventing unbounded memory growth in surface-less apps (such as OpenXR or off-screen loops) that do not call `Device::poll` every frame (#13555).

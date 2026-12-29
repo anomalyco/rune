@@ -88,6 +88,10 @@ impl Queue {
         }
     }
 
+    /// Submits `command_buffers` to the Vulkan graphics queue and returns the submission index.
+    ///
+    /// After submission, earlier GPU-completed work is freed without waiting or running callbacks;
+    /// map/work-done callbacks (and batches behind them) run during `Device::poll` or waits.
     #[inline]
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_vec(command_buffers.into_iter().filter_map(|cb| cb.raw).collect()) }
     #[inline(never)]
