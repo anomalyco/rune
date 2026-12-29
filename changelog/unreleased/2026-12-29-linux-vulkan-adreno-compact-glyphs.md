@@ -1,0 +1,1 @@
+- Linux (Vulkan): disabled the 24-byte compact glyph pipeline on Qualcomm Adreno (Mesa Turnip) adapters so text stays on the wide 128-byte glyph pipeline instead of losing glyphs when the 4 KiB style uniform block triggers Turnip's early-preamble vertex constant corruption across pipeline switches (#13332).

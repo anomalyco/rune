@@ -42,7 +42,7 @@ const _: () = {
 /// (2 bind groups, 4 uniform buffers in vertex stage, and a 4 KiB uniform binding size).
 #[inline]
 pub fn supports_compact_glyphs(device: &rune_gpu::Device) -> bool {
-    if rune_gpu::present_policy::dx12_disables_compact_glyphs(&device.adapter_info()) {
+    if rune_gpu::present_policy::disables_compact_glyphs(&device.adapter_info()) {
         return false;
     }
     let limits = device.limits();
