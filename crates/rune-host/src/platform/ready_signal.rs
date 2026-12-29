@@ -140,7 +140,7 @@ enum Written {
         *written = Written::NoFile;
         return;
     };
-    let ready_ms = crate::runtime::tooling_hooks::process_age()
+    let ready_ms = crate::platform::process_age::process_age()
         .or_else(|| RUN.get().map(Instant::elapsed))
         .map_or(0, |age| age.as_millis() as u64);
     let receipt = ReadyReceipt::new(

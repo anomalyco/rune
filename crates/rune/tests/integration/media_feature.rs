@@ -32,15 +32,15 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         .expect("crates/rune/Cargo.toml must define native-surface feature");
     assert_eq!(
         native_surface_line.trim(),
-        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
+        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools?/native-surface"]"#,
     );
     assert!(
         !native_surface_line.contains("rune-media-av"),
         "rune native-surface must not pull in rune-media-av: {native_surface_line}"
     );
     assert!(
-        rune_manifest.contains(r#"media = ["native-surface", "dep:rune-media-av", "rune-host/media", "rune-devtools/media"]"#),
-        "rune media feature must imply native-surface and enable dep:rune-media-av, rune-host/media, and rune-devtools/media"
+        rune_manifest.contains(r#"media = ["native-surface", "dep:rune-media-av", "rune-host/media", "rune-devtools?/media"]"#),
+        "rune media feature must imply native-surface and enable dep:rune-media-av, rune-host/media, and rune-devtools?/media"
     );
     for (name, rel) in [
         ("crates/rune-host/Cargo.toml", "/../rune-host/Cargo.toml"),

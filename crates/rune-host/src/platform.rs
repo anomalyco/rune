@@ -51,6 +51,7 @@
 #[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
 #[doc(hidden)] pub mod portal_appearance;
 #[doc(hidden)] pub mod preferences;
+#[doc(hidden)] pub mod process_age;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub mod ready_signal;
 #[doc(hidden)] pub mod reopen;

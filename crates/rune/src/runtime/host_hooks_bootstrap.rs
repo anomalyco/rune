@@ -311,12 +311,7 @@ fn ensure_hot_dlopen_hooks() {
     crate::hot::ensure_dlopen_hooks();
 }
 
-#[cfg(any(
-    not(target_arch = "wasm32"),
-    all(not(target_os = "unknown"), any(debug_assertions, feature = "tooling")),
-    feature = "devtools",
-    test,
-))]
+#[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 #[cold]
 #[inline(never)]
 fn ensure_runtime_tooling_hooks() {
@@ -328,7 +323,7 @@ fn ensure_runtime_tooling_hooks() {
     any(
         feature = "tooling",
         feature = "hot",
-        all(debug_assertions, feature = "json"),
+        all(debug_assertions, feature = "devtools"),
         test,
     ),
 ))]
@@ -443,16 +438,11 @@ pub(crate) fn register_bootstraps() {
             );
         }
     }
+    #[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
     crate::app::tooling_hooks::register_bootstrap(crate::tooling::ensure_registered);
     #[cfg(all(
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-        any(
-            debug_assertions,
-            feature = "tooling",
-            feature = "hot",
-            feature = "devtools",
-            test,
-        ),
+        any(feature = "devtools", test),
     ))]
     crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
     #[cfg(any(feature = "layer-effects", test))]
@@ -472,19 +462,14 @@ pub(crate) fn register_bootstraps() {
     host_hooks::register_media_headless_bootstrap(ensure_media_headless);
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        all(not(target_os = "unknown"), any(debug_assertions, feature = "tooling")),
-        feature = "devtools",
-        test,
-    ))]
+    #[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
     host_hooks::register_runtime_tooling_bootstrap(ensure_runtime_tooling_hooks);
     #[cfg(all(
         any(target_os = "android", target_os = "ios"),
         any(
             feature = "tooling",
             feature = "hot",
-            all(debug_assertions, feature = "json"),
+            all(debug_assertions, feature = "devtools"),
             test,
         ),
     ))]
