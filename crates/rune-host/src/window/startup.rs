@@ -462,10 +462,12 @@ impl Windows {
     }
 
     /// Drains any `Tx::in_window(key, f)` callbacks queued this turn and runs each against the
-    /// matching live host, bounded to avoid infinite cross-window ping-pong loops.
-    #[doc(hidden)] pub fn dispatch_window_txs(&mut self, event_loop: &ActiveEventLoop) {
+    /// matching live host, bounded to avoid infinite cross-window ping-pong loops. Returns `true`
+    /// when at least one callback was delivered.
+    #[doc(hidden)] pub fn dispatch_window_txs(&mut self, event_loop: &ActiveEventLoop) -> bool {
         const MAX_WINDOW_TX_PASSES: usize = 8;
-        if self.factory.is_some() { return; }
+        if self.factory.is_some() { return false; }
+        let mut any_delivered = false;
         for _ in 0..MAX_WINDOW_TX_PASSES {
             if event_loop.exiting() {
                 self.drop_pending_window_txs();
@@ -479,6 +481,7 @@ impl Windows {
                 |h, f| h.apply_window_tx(event_loop, f),
             );
             if !delivered { break; }
+            any_delivered = true;
             if !event_loop.exiting()
                 && !self.quit_cleanup.is_active()
                 && !crate::quit::quitting()
@@ -489,6 +492,7 @@ impl Windows {
                 self.open_requested(event_loop);
             }
         }
+        any_delivered
     }
 
     /// Drops any queued `Tx::in_window` callbacks when the event loop is exiting.

@@ -1,0 +1,1 @@
+- Windowing: apply `WindowHandle` visibility, focus, and placement requests (and queued `Tx::in_window` callbacks) issued during `App::on_reopen` before choosing the default window to restore, and skip windows just closed or hidden by the hook so a previously hidden window comes back instead of leaving the app windowless (#13328).
