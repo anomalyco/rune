@@ -1,0 +1,1 @@
+- Web: kept an `App::web_document` canvas (and its `overflow: clip` band wrapper) overlapping the viewport at mount and on scroll until the first frame presents, so pages opened already scrolled past the canvas (via a `#section` link, reload, or back navigation) are not left occluded before `sync_band` runs (#13471).

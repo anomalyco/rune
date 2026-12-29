@@ -11198,6 +11198,94 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
     }
 });
 
+test('web_document keeps an offscreen canvas over the viewport until the first frame presents (#13471)', () => {
+    const makeScrolled = (scrollY, page = true) => {
+        const { doc, win, body } = installDom();
+        win.scrollY = scrollY;
+        win.innerHeight = 800;
+        doc.documentElement.scrollHeight = 4860;
+        const canvas = doc.createElement('canvas');
+        canvas.style.transform = 'translate3d(0,0,0)';
+        canvas.getBoundingClientRect = () => {
+            const m = /translate3d\(0,\s*(-?[\d.]+)(?:px)?,\s*0\)/.exec(canvas.style.transform ?? '');
+            const docTop = m ? Number(m[1]) : 0;
+            const top = docTop - win.scrollY;
+            return { left: 0, top, right: 1000, bottom: top + 1312, width: 1000, height: 1312 };
+        };
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, false, false, page);
+        return { doc, win, canvas, h };
+    };
+
+    // 1. Opened scrolled past the canvas: moved over scrollY on mount and band wrapper covers it.
+    {
+        const { win, canvas, h } = makeScrolled(2000);
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            assert.equal(canvas.style.transform, 'translate3d(0,2000px,0)');
+            assert.equal(h.band.style.height, '4860px');
+
+            // Still overlapping the viewport: leave transform alone.
+            win.scrollY = 2200;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,2000px,0)');
+
+            // Scrolled wholly below the canvas: follow scrollY again.
+            win.scrollY = 3500;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,3500px,0)');
+
+            // Scrolled back up above the canvas (including negative overscroll): clamp to 0.
+            win.scrollY = -40;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,0px,0)');
+
+            // Shorter pre-present syncPage still keeps the band unclipped until presented().
+            win.scrollY = 2000;
+            win.dispatchEvent({ type: 'scroll' });
+            bridge.syncPage(h, 1312, false);
+            assert.equal(h.band.style.height, '4860px');
+
+            // Once presented, band height returns to the live page height and scrolls stop moving it.
+            canvas.style.transform = 'translate3d(0,1744px,0)';
+            bridge.presented(h);
+            assert.equal(h.band.style.height, '1312px');
+            win.scrollY = 4000;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,1744px,0)');
+        } finally {
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Opened scrolled while the canvas still overlaps the viewport: transform is untouched.
+    {
+        const { canvas, h } = makeScrolled(660);
+        try {
+            assert.equal(canvas.style.transform, 'translate3d(0,0,0)');
+            assert.equal(h.band.style.height, '4860px');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 3. Full-window mode (!page) is untouched.
+    {
+        const { canvas, h } = makeScrolled(2000, false);
+        try {
+            assert.equal(canvas.style.transform, 'translate3d(0,0,0)');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+});
+
 test('holdStaticForA11y keeps [data-rune-static] until first syncA11y flush or explicit release', () => {
     for (const mode of ['patch', 'snapshot', 'release']) {
         const { doc, body, canvas, h } = setup({ page: false });
