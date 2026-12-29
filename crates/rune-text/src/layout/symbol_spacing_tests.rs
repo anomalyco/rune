@@ -903,11 +903,13 @@ fn run_mark_y_skips_gpos_mark_mkmk_and_thai_runs() {
         crate::FontConfig::new().fonts(&[INTER]).families("Inter", "Inter").system_fonts(false),
     );
     let style = TextStyle::new(14.0, 400.0);
-    let marked = ts_inter.layout_rich("a\u{0308}\u{0304}", &[], style, 1.5, None);
+    // Use `q` so NFC/ccmp cannot fold the marks into a single precomposed glyph (unlike `a` -> `ǟ`).
+    let marked = ts_inter.layout_rich("q\u{0308}\u{0304}", &[], style, 1.5, None);
     reset_glyph_bounds_calls();
     for line in marked.lines() {
         for item in line.items() {
             let PositionedItem::GlyphRun(gr) = item else { continue };
+            assert!(gr.glyphs().any(|g| g.advance == 0.0), "expected uncomposed zero-advance mark");
             assert!(gr.run().raw().has_mark_pos(), "Inter Latin mark+mkmk run must set flag");
             assert!(run_mark_y_offsets(&gr).is_none());
             let mut my = RunMarkY::new(&gr);
