@@ -572,6 +572,10 @@ impl FocusPass {
     #[doc(hidden)] pub in_magic_tap: bool,
     /// Re-entrancy guard active while `back_gesture` is dispatching.
     #[doc(hidden)] pub in_back_gesture: bool,
+    /// Active while `focus_virtual_row` scrolls and mounts an unmounted target row before
+    /// `finish_landed_virtual_focus` runs `focus_follows`, so `sync_follows` does not pull focus
+    /// back to a still-mounted previously selected row.
+    pub(crate) in_virtual_focus_move: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
     /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
@@ -622,6 +626,7 @@ impl KeyboardState {
             last_key_consumed: false,
             in_magic_tap: false,
             in_back_gesture: false,
+            in_virtual_focus_move: false,
             native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rune_core::fx::FxHashMap::default(),

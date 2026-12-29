@@ -657,6 +657,7 @@ impl RuntimeCore {
                 ring: true,
             });
             self.kbd.focus_cb_dirty = false;
+            let prev_in_move = std::mem::replace(&mut self.kbd.in_virtual_focus_move, true);
             self.reveal_row_resolved(
                 app,
                 &crate::runtime::ScrollReveal::for_focus(None, row_path.clone()),
@@ -671,6 +672,7 @@ impl RuntimeCore {
             {
                 self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             }
+            self.kbd.in_virtual_focus_move = prev_in_move;
             sync_cb |= self.kbd.focus_cb_dirty;
             self.kbd.focus_cb_dirty = prev_cb_dirty || sync_cb;
             if self.kbd.pending_virtual_focus.is_none() {

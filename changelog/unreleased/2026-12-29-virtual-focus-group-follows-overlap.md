@@ -1,0 +1,1 @@
+- Fix virtual `focus_group().focus_follows()` navigation (`End`, `Home`, `Arrow`, `PageUp`/`PageDown`, and type-select) snapping focus back to a previously `focus_selected` row when jumping to an unmounted row whose new mounted window still overlaps the old one (#13350).
