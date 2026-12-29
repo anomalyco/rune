@@ -8,6 +8,7 @@ pub(crate) mod a11y_split;
 pub(crate) mod canvas;
 pub(crate) mod click_through;
 pub(crate) mod cpu_canvas;
+pub(crate) mod document_band;
 pub(crate) mod draw_mode;
 pub(crate) mod focus_policy;
 pub(crate) mod gpu_recovery;
