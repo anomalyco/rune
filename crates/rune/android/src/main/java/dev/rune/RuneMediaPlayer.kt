@@ -19,9 +19,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.view.Surface
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -70,6 +72,7 @@ class RuneMediaPlayer private constructor(
     private var activeVideoCodec: MediaCodec? = null
     private var activeAudioCodec: MediaCodec? = null
     private var activeImageReader: ImageReader? = null
+    private var activeAhbSurface: Surface? = null
     private val audioTrackSlot = RuneAudioTrackSlot<AudioTrack>(
         initialMuted = initialMuted,
         initialVolume = initialVolume,
@@ -103,6 +106,11 @@ class RuneMediaPlayer private constructor(
     @Volatile private var colorStandard: Int = 1 // COLOR_STANDARD_BT709
     @Volatile private var colorRange: Int = 2 // COLOR_RANGE_LIMITED
     @Volatile private var colorTransfer: Int = 3 // COLOR_TRANSFER_SDR_VIDEO
+    @Volatile private var hdrPeakNits: Int = 0
+    @Volatile private var cropLeft: Int = -1
+    @Volatile private var cropTop: Int = -1
+    @Volatile private var cropRight: Int = -1
+    @Volatile private var cropBottom: Int = -1
 
     @Volatile private var targetRate: Float = 0f
     @Volatile private var muted: Boolean = initialMuted
@@ -624,6 +632,88 @@ class RuneMediaPlayer private constructor(
         return accepted
     }
 
+    private fun registerAhbSurface(surface: Surface): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeAhbSurface = surface
+                true
+            }
+        }
+        if (!accepted) {
+            try { surface.release() } catch (_: Throwable) {}
+        }
+        return accepted
+    }
+
+    private fun clearAhbSurface(surface: Surface) {
+        val owned = synchronized(resourceLock) {
+            if (activeAhbSurface === surface) {
+                activeAhbSurface = null
+                true
+            } else {
+                false
+            }
+        }
+        if (owned) {
+            try { surface.release() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun clearVideoCodec(codec: MediaCodec) {
+        val owned = synchronized(resourceLock) {
+            if (activeVideoCodec === codec) {
+                activeVideoCodec = null
+                true
+            } else {
+                false
+            }
+        }
+        if (owned) {
+            safeReleaseCodec(codec)
+        }
+    }
+
+    private fun updateCropFromFormat(format: MediaFormat) {
+        if (format.containsKey("crop-left") &&
+            format.containsKey("crop-top") &&
+            format.containsKey("crop-right") &&
+            format.containsKey("crop-bottom")
+        ) {
+            cropLeft = getIntOrDefault(format, "crop-left", -1)
+            cropTop = getIntOrDefault(format, "crop-top", -1)
+            cropRight = getIntOrDefault(format, "crop-right", -1)
+            cropBottom = getIntOrDefault(format, "crop-bottom", -1)
+        } else {
+            cropLeft = -1
+            cropTop = -1
+            cropRight = -1
+            cropBottom = -1
+        }
+    }
+
+    private fun acquireAhbFrame(ptsUs: Long): Int {
+        if (wakeHandle == 0L || closed.get()) return 0
+        return try {
+            nativeAhbAcquireFrame(
+                wakeHandle,
+                ptsUs,
+                rotationDegrees,
+                colorStandard,
+                colorRange,
+                colorTransfer,
+                hdrPeakNits,
+                cropLeft,
+                cropTop,
+                cropRight,
+                cropBottom,
+            )
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
     private fun registerVideoCodec(codec: MediaCodec): Boolean {
         val accepted = synchronized(resourceLock) {
             if (resourcesReleased.get() || closed.get()) {
@@ -731,6 +821,7 @@ class RuneMediaPlayer private constructor(
         val aCodec: MediaCodec?
         val track: AudioTrack?
         val reader: ImageReader?
+        val ahbSurface: Surface?
         val ext: MediaExtractor?
         val fd: ParcelFileDescriptor?
         val ds: Closeable?
@@ -748,6 +839,8 @@ class RuneMediaPlayer private constructor(
             track = audioTrackSlot.detachForRelease()
             reader = activeImageReader
             activeImageReader = null
+            ahbSurface = activeAhbSurface
+            activeAhbSurface = null
             ext = activeExtractor
             activeExtractor = null
             fd = activePfd
@@ -766,6 +859,10 @@ class RuneMediaPlayer private constructor(
         safeReleaseCodec(aCodec)
         safeReleaseAudioTrack(track)
         try { reader?.close() } catch (_: Throwable) {}
+        try { ahbSurface?.release() } catch (_: Throwable) {}
+        if (ahbSurface != null && wakeHandle != 0L) {
+            try { nativeAhbRelease(wakeHandle) } catch (_: Throwable) {}
+        }
         try { ext?.release() } catch (_: Throwable) {}
         try { fd?.close() } catch (_: Throwable) {}
         try { ds?.close() } catch (_: Throwable) {}
@@ -1063,6 +1160,7 @@ class RuneMediaPlayer private constructor(
         var videoCodec: MediaCodec? = null
         var audioCodec: MediaCodec? = null
         var imageReader: ImageReader? = null
+        var useAhb = false
         var audioTrack: AudioTrack? = null
 
         try {
@@ -1176,15 +1274,45 @@ class RuneMediaPlayer private constructor(
                 videoHeight = h
                 val vMime = vFmt.getString(MediaFormat.KEY_MIME)
                     ?: throw IOException("video track missing MIME type")
+                hdrPeakNits = readHdrPeakNits(vFmt)
+                updateCropFromFormat(vFmt)
                 extractor.selectTrack(tracks.videoIndex)
-                val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 3)
-                if (!registerImageReader(reader)) return
-                imageReader = reader
-                val vCodec = MediaCodec.createDecoderByType(vMime)
-                if (!registerVideoCodec(vCodec)) return
-                videoCodec = vCodec
-                vCodec.configure(vFmt, reader.surface, null, 0)
-                vCodec.start()
+                val ahbSurface = if (Build.VERSION.SDK_INT >= 26 && wakeHandle != 0L) {
+                    try { nativeAhbCreateSurface(wakeHandle, w, h) } catch (_: Throwable) { null }
+                } else {
+                    null
+                }
+                if (ahbSurface != null) {
+                    if (!registerAhbSurface(ahbSurface)) return
+                    var candidateCodec: MediaCodec? = null
+                    try {
+                        val vCodec = MediaCodec.createDecoderByType(vMime)
+                        candidateCodec = vCodec
+                        if (!registerVideoCodec(vCodec)) return
+                        vCodec.configure(vFmt, ahbSurface, null, 0)
+                        vCodec.start()
+                        videoCodec = vCodec
+                        useAhb = true
+                    } catch (_: Throwable) {
+                        if (isClosedOrReleased()) return
+                        if (candidateCodec != null) {
+                            clearVideoCodec(candidateCodec)
+                        }
+                        clearAhbSurface(ahbSurface)
+                        try { nativeAhbRelease(wakeHandle) } catch (_: Throwable) {}
+                    }
+                    if (!useAhb && isClosedOrReleased()) return
+                }
+                if (!useAhb) {
+                    val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 3)
+                    if (!registerImageReader(reader)) return
+                    imageReader = reader
+                    val vCodec = MediaCodec.createDecoderByType(vMime)
+                    if (!registerVideoCodec(vCodec)) return
+                    videoCodec = vCodec
+                    vCodec.configure(vFmt, reader.surface, null, 0)
+                    vCodec.start()
+                }
             }
 
             if (audioTrackIndex >= 0 && aFmt != null) {
@@ -1365,6 +1493,9 @@ class RuneMediaPlayer private constructor(
                     // Flush codecs before seeking so any input buffer dequeued prior to a cancelled
                     // stream read is reclaimed even if this seek is superseded again.
                     videoCodec?.flush()
+                    if (useAhb && wakeHandle != 0L) {
+                        try { nativeAhbFlush(wakeHandle) } catch (_: Throwable) {}
+                    }
                     audioCodec?.flush()
                     val mode = if (seekExact) {
                         MediaExtractor.SEEK_TO_PREVIOUS_SYNC
@@ -1675,6 +1806,11 @@ class RuneMediaPlayer private constructor(
                         colorStandard = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_STANDARD, colorStandard)
                         colorRange = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_RANGE, colorRange)
                         colorTransfer = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_TRANSFER, colorTransfer)
+                        val fmtPeak = readHdrPeakNits(fmt)
+                        if (fmtPeak > 0) {
+                            hdrPeakNits = fmtPeak
+                        }
+                        updateCropFromFormat(fmt)
                     } else if (outIdx >= 0) {
                         val pts = videoInfo.presentationTimeUs.coerceAtLeast(0L)
                         val isEosFrame = (videoInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -1718,53 +1854,89 @@ class RuneMediaPlayer private constructor(
                                 }
                             }
                             videoCodec.releaseOutputBuffer(outIdx, true)
-                            val image = imageReader?.acquireLatestImage()
-                            if (image != null) {
-                                try {
-                                    val packet = extractYuvFramePacket(
-                                        image,
-                                        rotationDegrees,
-                                        pts,
-                                        colorStandard,
-                                        colorRange,
-                                        colorTransfer,
-                                    )
-                                    var clearedSeek = false
-                                    val superseded = stateLock.withLock {
-                                        val waiting = pendingSeekUs >= 0L || pendingRestart
-                                        if (!waiting) {
-                                            latestFrame = packet
-                                            val clampedPts = if (hasPairedAudio && durationUs > 0L) {
-                                                pts.coerceAtMost(durationUs)
-                                            } else {
-                                                pts
-                                            }
-                                            positionUs = if (pairedSeekFloorUs > clampedPts) pairedSeekFloorUs else clampedPts
-                                            if (audioCodec == null && buffering) {
-                                                buffering = false
-                                            }
-                                            if (!deliveredInitialFrame || seeking) {
-                                                seeking = false
-                                                clearedSeek = true
-                                            }
+                            var deliveredPacket: Array<Any>? = null
+                            var delivered = false
+                            var ahbError = false
+                            if (useAhb) {
+                                var ahbStatus = acquireAhbFrame(pts)
+                                if (ahbStatus == 0 && (!deliveredInitialFrame || seekingSnapshot)) {
+                                    // Some hardware codecs queue to the AImageReader BufferQueue
+                                    // asynchronously; briefly retry initial/seek frames so paused
+                                    // playback lands promptly without stalling steady-state decode.
+                                    var retries = 0
+                                    while (ahbStatus == 0 && retries < 5 && !isClosedOrReleased()) {
+                                        try {
+                                            Thread.sleep(2L)
+                                        } catch (_: InterruptedException) {
+                                            break
                                         }
-                                        waiting
+                                        ahbStatus = acquireAhbFrame(pts)
+                                        retries += 1
                                     }
-                                    if (!superseded) {
-                                        if (!deliveredInitialFrame || clearedSeek) {
-                                            deliveredInitialFrame = true
-                                            videoSeekDropUntilUs = -1L
-                                            if (!hasPairedAudio) {
-                                                audioSeekDropUntilUs = -1L
-                                            }
-                                            clockAnchorMediaUs = pts
-                                            clockAnchorWallMs = SystemClock.elapsedRealtime()
-                                        }
-                                        notifyNative()
-                                    }
-                                } finally {
-                                    image.close()
                                 }
+                                if (ahbStatus > 0) {
+                                    delivered = true
+                                } else if (ahbStatus < 0) {
+                                    ahbError = true
+                                }
+                            } else {
+                                val image = imageReader?.acquireLatestImage()
+                                if (image != null) {
+                                    try {
+                                        deliveredPacket = extractYuvFramePacket(
+                                            image,
+                                            rotationDegrees,
+                                            pts,
+                                            colorStandard,
+                                            colorRange,
+                                            colorTransfer,
+                                        )
+                                        delivered = true
+                                    } finally {
+                                        image.close()
+                                    }
+                                }
+                            }
+                            if (delivered) {
+                                var clearedSeek = false
+                                val superseded = stateLock.withLock {
+                                    val waiting = pendingSeekUs >= 0L || pendingRestart
+                                    if (!waiting) {
+                                        deliveredPacket?.let { latestFrame = it }
+                                        val clampedPts = if (hasPairedAudio && durationUs > 0L) {
+                                            pts.coerceAtMost(durationUs)
+                                        } else {
+                                            pts
+                                        }
+                                        positionUs = if (pairedSeekFloorUs > clampedPts) pairedSeekFloorUs else clampedPts
+                                        if (audioCodec == null && buffering) {
+                                            buffering = false
+                                        }
+                                        if (!deliveredInitialFrame || seeking) {
+                                            seeking = false
+                                            clearedSeek = true
+                                        }
+                                    }
+                                    waiting
+                                }
+                                if (superseded) {
+                                    if (useAhb && wakeHandle != 0L) {
+                                        try { nativeAhbFlush(wakeHandle) } catch (_: Throwable) {}
+                                    }
+                                } else {
+                                    if (!deliveredInitialFrame || clearedSeek) {
+                                        deliveredInitialFrame = true
+                                        videoSeekDropUntilUs = -1L
+                                        if (!hasPairedAudio) {
+                                            audioSeekDropUntilUs = -1L
+                                        }
+                                        clockAnchorMediaUs = pts
+                                        clockAnchorWallMs = SystemClock.elapsedRealtime()
+                                    }
+                                    notifyNative()
+                                }
+                            } else if (ahbError) {
+                                notifyNative()
                             }
                         }
                         if (isEosFrame) {
@@ -2728,5 +2900,52 @@ class RuneMediaPlayer private constructor(
 
         @JvmStatic
         private external fun nativeStreamClose(streamHandle: Long)
+
+        private const val KEY_HDR_STATIC_INFO = "hdr-static-info"
+
+        /**
+         * Reads CTA-861.3 Static Metadata Descriptor Type 1 peak luminance (in cd/m^2) from
+         * `MediaFormat`'s 25-byte `hdr-static-info` buffer, preferring MaxCLL over max mastering
+         * display luminance. Returns 0 when absent or malformed.
+         */
+        private fun readHdrPeakNits(format: MediaFormat): Int {
+            if (!format.containsKey(KEY_HDR_STATIC_INFO)) return 0
+            return try {
+                val buf = format.getByteBuffer(KEY_HDR_STATIC_INFO)?.duplicate() ?: return 0
+                if (buf.remaining() < 25) return 0
+                buf.order(ByteOrder.LITTLE_ENDIAN)
+                val base = buf.position()
+                if ((buf.get(base).toInt() and 0xFF) != 0) return 0
+                val maxMastering = buf.getShort(base + 17).toInt() and 0xFFFF
+                val maxCll = buf.getShort(base + 21).toInt() and 0xFFFF
+                if (maxCll > 0) maxCll else maxMastering
+            } catch (_: Throwable) {
+                0
+            }
+        }
+
+        @JvmStatic
+        private external fun nativeAhbCreateSurface(wakeHandle: Long, width: Int, height: Int): Surface?
+
+        @JvmStatic
+        private external fun nativeAhbAcquireFrame(
+            wakeHandle: Long,
+            ptsUs: Long,
+            rotationDegrees: Int,
+            colorStandard: Int,
+            colorRange: Int,
+            colorTransfer: Int,
+            hdrPeakNits: Int,
+            cropLeft: Int,
+            cropTop: Int,
+            cropRight: Int,
+            cropBottom: Int,
+        ): Int
+
+        @JvmStatic
+        private external fun nativeAhbFlush(wakeHandle: Long)
+
+        @JvmStatic
+        private external fun nativeAhbRelease(wakeHandle: Long)
     }
 }
