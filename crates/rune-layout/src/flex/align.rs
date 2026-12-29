@@ -288,7 +288,13 @@ pub(super) fn resolve_cross_axis_auto_margins(
                     AlignItemsKeyword::FlexEnd => {
                         if c.is_wrap_reverse ^ cross_rev { 0.0 } else { free }
                     }
-                    AlignItemsKeyword::Center => free * 0.5,
+                    AlignItemsKeyword::Center => super::setup::center_cross_offset(
+                        line.cross_size,
+                        it.target_size.cross_axis(dir),
+                        it.margin.cross_start(dir),
+                        free,
+                        it.align_self.safety,
+                    ),
                     AlignItemsKeyword::Baseline => {
                         if c.is_row {
                             let offset = if c.is_wrap_reverse {

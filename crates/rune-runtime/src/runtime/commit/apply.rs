@@ -756,6 +756,12 @@ impl RuntimeCore {
                     if let Some(f) = flying {
                         self.retarget_flying_cold(f, i, parent_slid, (node_local, scene_rect), (layout_anim, anim_l));
                     } else if !live_rect {
+                        if layout_anim.x != Anim::INSTANT
+                            && let Some(p) = parent
+                            && live_size::is_center_clamped(&taffy, self.tree.node(i))
+                        {
+                            self.rebase_center_clamped_in_apply(id, p, old, &taffy, &old_scratch, &undo, scene_rect);
+                        }
                         let was = self.scene.store().target(id, prop::FRAME).or_else(|| self.scene.get(id, prop::FRAME));
                         let mut frame_anim = if has_above_node
                             && !self.scene.store().is_animating(id, prop::FRAME)

@@ -730,7 +730,7 @@ pub(crate) fn step_fast_row(
                 (fc.cross, true)
             };
             let cx = s.cursor_x + off_m + fc.margin.left;
-            let cy = s.inset.top + fast_cross_offset(s.eff_inner_h, target_h + mv, fc.aself) + fc.margin.top;
+            let cy = s.inset.top + fast_cross_offset(s.eff_inner_h, target_h, fc.margin.top, target_h + mv, fc.aself) + fc.margin.top;
             if s.single_pass_done && active_k == s.single_pass_active {
                 let lo = LayoutOutput::from_sizes_and_baselines(
                     s.single_pass_size,

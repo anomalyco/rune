@@ -391,6 +391,12 @@ impl Markdown {
         };
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
+        let mut fence_doc = doc_id;
+        let table_stamp = if !self.streaming && self.scroll_wide && cache_meta.as_ref().is_none_or(|(h, _)| h.has_pipe()) {
+            table::maybe_advance_settled_doc(style, &mut fence_doc, view_doc_slot)
+        } else {
+            0
+        };
         let root = if let Some((hints, src_digest)) = cache_meta {
             let renderer_gen =
                 if hints.has_fence() || hints.may_have_math() { renderers::renderer_generation() } else { 0 };
@@ -400,7 +406,7 @@ impl Markdown {
             // `text_width` (`diagram_frame`, `code_wrap`, `link_help`, and `link_favicon` do not).
             let include_text_width =
                 self.windowed || self.on_visible_blocks.is_some() || hints.has_pipe() || self.code_frame.is_some();
-            let h = self.memo_digest(
+            let mut h = self.memo_digest(
                 src_ref.len(),
                 src_digest,
                 style,
@@ -410,12 +416,17 @@ impl Markdown {
                 settled_greedy_tail,
                 renderer_gen,
             );
+            if table_stamp != 0 {
+                let mut mh = memo::PairHasher::new();
+                (h, table_stamp).hash(&mut mh);
+                h = mh.finish128();
+            }
             rune::memo::cached(h, || {
-                let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
+                let fence_doc = fence_doc.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
                 self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail, true)
             })
         } else {
-            let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
+            let fence_doc = fence_doc.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
             self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail, false)
         };
         let root = if let Some(k) = root_key { root.key(k) } else { root };

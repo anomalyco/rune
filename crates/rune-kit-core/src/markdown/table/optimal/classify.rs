@@ -262,8 +262,31 @@ fn is_strict_num(t: &str) -> bool {
     s.is_empty()
 }
 
+fn is_signed_int_commas(s: &str) -> bool {
+    let Some((&sign, rest)) = s.as_bytes().split_first() else {
+        return false;
+    };
+    if !matches!(sign, b'+' | b'-') || rest.first().is_none_or(|b| !b.is_ascii_digit()) {
+        return false;
+    }
+    rest.iter().all(|b| b.is_ascii_digit() || *b == b',')
+}
+
+/// Matches compact ASCII diff-stats such as `"+1,152 / -87"` so they stay atomic `CellKind::Num`.
+fn is_diff_stat(t: &str, vis_chars: usize) -> bool {
+    if vis_chars > 18 {
+        return false;
+    }
+    let Some((lhs, rhs)) = t.split_once('/') else {
+        return false;
+    };
+    let lhs = lhs.strip_suffix(' ').unwrap_or(lhs);
+    let rhs = rhs.strip_prefix(' ').unwrap_or(rhs);
+    is_signed_int_commas(lhs) && is_signed_int_commas(rhs)
+}
+
 fn has_multi_sep(t: &str, vis_chars: usize) -> bool {
-    if vis_chars < 12 {
+    if vis_chars < 12 || is_diff_stat(t, vis_chars) {
         return false;
     }
     let mut prev_ws = false;

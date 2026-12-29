@@ -221,6 +221,9 @@ pub enum AlignmentSafety {
     Default = 0,
     Unsafe = 1,
     Safe = 2,
+    /// Clamps a centred item's border box inside `[0, line_cross_size]` after applying
+    /// cross-axis margins (falling back to `0` when the border box itself is wider).
+    Clamp = 3,
 }
 
 /// Self/item alignment keyword.
@@ -260,6 +263,10 @@ impl AlignItems {
     pub const SELF_START: Self = Self::new(AlignItemsKeyword::SelfStart);
     pub const SELF_END: Self = Self::new(AlignItemsKeyword::SelfEnd);
     pub const CENTER: Self = Self::new(AlignItemsKeyword::Center);
+    pub const CENTER_CLAMPED: Self = Self {
+        keyword: AlignItemsKeyword::Center,
+        safety: AlignmentSafety::Clamp,
+    };
     pub const BASELINE: Self = Self::new(AlignItemsKeyword::Baseline);
     pub const STRETCH: Self = Self::new(AlignItemsKeyword::Stretch);
 

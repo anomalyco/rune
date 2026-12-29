@@ -67,6 +67,30 @@ impl Scene {
         self.slot(id).map_or(0.0, |i| self.node_ride_vertical(i))
     }
 
+    /// Shifts `id`'s stored frame and active `prop::FRAME` track horizontally by `dx` in parent
+    /// space, preserving in-flight velocity and curve state (used to keep a clamped horizontal
+    /// spring inside a rapidly shrinking parent during in-place live resize).
+    #[doc(hidden)]
+    pub fn translate_frame_x(&mut self, id: NodeId, dx: f32) {
+        if dx == 0.0 || !dx.is_finite() {
+            return;
+        }
+        let Some(i) = self.active_or_promote(id) else { return };
+        let frame_track = self.sync_node_track(i, prop::FRAME);
+        self.nodes[i].frame.x += dx;
+        self.bump_frame_land_gen();
+        if let Some(path) = self.node_path_mut(i) {
+            path.end_local.x += dx;
+        }
+        if let Some(t) = frame_track {
+            self.store.translate(t.index_usize(), &[dx, 0.0, dx, 0.0]);
+        } else {
+            let f = self.nodes[i].frame;
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(f));
+        }
+        self.mark_dirty(i);
+    }
+
     /// Shifts a root node's stored frame and any active frame track vertically by `dy` (without
     /// rebasing children) and shifts any in-flight screen paths' root-space starts by the same
     /// `dy`, so a sudden change in the renderer's root viewport offset leaves drawn positions and
