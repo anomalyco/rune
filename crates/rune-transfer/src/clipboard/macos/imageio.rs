@@ -16,6 +16,7 @@ use rune_objc::{
 };
 
 use super::static_nsstring;
+use super::super::content::{PngHeader, inspect_png_header};
 use super::super::{ClipboardImage, MAX_IMAGE_BYTES, valid_image_size};
 
 /// TIFF for PNG bytes, through `NSBitmapImageRep`.
@@ -316,8 +317,19 @@ pub(super) fn image_to_png(bytes: &[u8], max_input_bytes: usize) -> Option<Clipb
     cg_image_to_png(&cg_image)
 }
 
-/// The pasteboard's PNG as is, else its JPEG, HEIC, GIF or TIFF decoded to upright PNG through
-/// ImageIO.
+/// Accepts raw PNG bytes untouched, rejects oversized PNG headers without decoding, and falls
+/// back to ImageIO when an app placed non-PNG raster bytes (for example JPEG) under
+/// `NSPasteboardTypePNG` (`public.png`).
+fn decode_png_or_imageio(bytes: &[u8]) -> Option<ClipboardImage> {
+    match inspect_png_header(bytes) {
+        PngHeader::Valid(_) => ClipboardImage::from_png_slice(bytes),
+        PngHeader::Oversized => None,
+        PngHeader::NotPng => image_to_png(bytes, MAX_IMAGE_BYTES),
+    }
+}
+
+/// The pasteboard's PNG as is, else non-PNG raster bytes under `NSPasteboardTypePNG`, or its
+/// JPEG, HEIC, GIF or TIFF decoded to upright PNG through ImageIO.
 pub(super) fn read_image(pb: &NSPasteboard) -> Option<ClipboardImage> {
     let fits = |d: &Retained<NSData>, max: usize| !d.is_empty() && d.len() <= max;
     autoreleasepool(|| {
@@ -332,8 +344,8 @@ pub(super) fn read_image(pb: &NSPasteboard) -> Option<ClipboardImage> {
             .data_for_type(&ty_png)
             .filter(|d| fits(d, MAX_IMAGE_BYTES))
             .and_then(|d| {
-                // SAFETY: `d` is alive and unmutated while `ClipboardImage::from_png` reads it.
-                ClipboardImage::from_png(unsafe { d.as_bytes() })
+                // SAFETY: `d` is alive and unmutated while `decode_png_or_imageio` reads it.
+                decode_png_or_imageio(unsafe { d.as_bytes() })
             })
         {
             return Some(png);

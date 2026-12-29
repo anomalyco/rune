@@ -425,6 +425,35 @@ pub fn valid_image_size(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS
 }
 
+/// Classification of a candidate PNG buffer's header without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PngHeader {
+    /// Valid PNG signature + `IHDR` within [`MAX_IMAGE_BYTES`] and [`valid_image_size`].
+    Valid((u32, u32)),
+    /// PNG signature + `IHDR` present, but byte length or pixel dimensions exceed limits.
+    Oversized,
+    /// Missing PNG signature / `IHDR` (for example JPEG bytes placed under `public.png`).
+    NotPng,
+}
+
+/// Inspects `png` for a PNG signature + `IHDR` chunk and validates [`MAX_IMAGE_BYTES`] and
+/// [`valid_image_size`] without allocating.
+pub(crate) fn inspect_png_header(png: &[u8]) -> PngHeader {
+    if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return PngHeader::NotPng;
+    }
+    if png.len() > MAX_IMAGE_BYTES {
+        return PngHeader::Oversized;
+    }
+    let be = |at: usize| u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]);
+    let size = (be(16), be(20));
+    if valid_image_size(size.0, size.1) {
+        PngHeader::Valid(size)
+    } else {
+        PngHeader::Oversized
+    }
+}
+
 /// An image as PNG bytes: one to copy, or one a paste found in whatever form the clipboard held
 /// it (TIFF on macOS, a DIB on Windows). Cheap to clone. Debug output shows only its size.
 ///
@@ -443,11 +472,18 @@ impl ClipboardImage {
     /// [`MAX_IMAGE_BYTES`].
     pub fn from_png(png: impl Into<Arc<[u8]>>) -> Option<Self> {
         let png = png.into();
-        if png.len() > MAX_IMAGE_BYTES || png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" { return None; }
-        let be = |at: usize| u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]);
-        let size = (be(16), be(20));
-        if !valid_image_size(size.0, size.1) { return None; }
-        Some(Self { png, size })
+        match inspect_png_header(&png) {
+            PngHeader::Valid(size) => Some(Self { png, size }),
+            PngHeader::Oversized | PngHeader::NotPng => None,
+        }
+    }
+    /// Like [`Self::from_png`], checking the PNG header before allocating an `Arc<[u8]>` copy.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn from_png_slice(bytes: &[u8]) -> Option<Self> {
+        match inspect_png_header(bytes) {
+            PngHeader::Valid(size) => Some(Self { png: Arc::from(bytes), size }),
+            PngHeader::Oversized | PngHeader::NotPng => None,
+        }
     }
     /// Straight-alpha sRGB RGBA8 pixels (`width * height * 4` bytes, rows top first), encoded
     /// synchronously as PNG on the calling thread (required because [`Self::png`] is

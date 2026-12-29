@@ -4,6 +4,7 @@ use super::html::declare_utf8;
 use super::ios::{
     IosItemValue, UTI_HTML, UTI_PNG, UTI_RTF, UTI_UTF8_PLAIN_TEXT, assemble_content,
     change_count_to_revision, map_pasteboard_types, prepare_offer, prepare_write,
+    resolve_png_bytes,
 };
 use std::sync::Condvar;
 
@@ -832,4 +833,66 @@ fn ios_clear_advances_write_gen_and_invalidates_stale_prefetched_paste() {
         _ => panic!("expected PasteEmpty after Clear"),
     }
     assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ios_resolve_png_bytes_falls_back_when_public_png_holds_non_png_bytes() {
+    let png = sample_png();
+
+    // Valid PNG under `public.png` passes through untouched without invoking the UIImage fallback.
+    let mut fallback_called = false;
+    let direct = resolve_png_bytes(Some(&png), || {
+        fallback_called = true;
+        None
+    });
+    assert_eq!(direct, Some(png.clone()));
+    assert!(!fallback_called, "valid PNG must not invoke UIImage fallback");
+
+    // Non-PNG bytes (e.g. JPEG) under `public.png` fall back to UIImagePNGRepresentation.
+    let jpeg_like = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    let mut fallback_called = false;
+    let converted = resolve_png_bytes(Some(&jpeg_like), || {
+        fallback_called = true;
+        Some(png.clone())
+    });
+    assert!(fallback_called, "non-PNG bytes under public.png must fall back");
+    assert_eq!(converted, Some(png.clone()));
+
+    // Corrupt non-PNG bytes with no UIImage fallback return None instead of leaking raw bytes.
+    assert_eq!(resolve_png_bytes(Some(b"not-a-png"), || None), None);
+
+    // Oversized PNG header (> 64 MP) under `public.png` is rejected without calling UIKit fallback.
+    let mut bomb = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+    bomb.extend_from_slice(&9000u32.to_be_bytes());
+    bomb.extend_from_slice(&9000u32.to_be_bytes());
+    let mut bomb_fallback = false;
+    let bomb_out = resolve_png_bytes(Some(&bomb), || {
+        bomb_fallback = true;
+        Some(png.clone())
+    });
+    assert!(!bomb_fallback, "oversized PNG must not trigger UIImage fallback decode");
+    assert_eq!(bomb_out, None);
+
+    // Byte-oversized `public.png` (> MAX_IMAGE_BYTES) is rejected without calling UIKit fallback.
+    let mut huge = vec![0u8; MAX_IMAGE_BYTES + 1];
+    huge[..png.len()].copy_from_slice(&png);
+    let mut huge_fallback = false;
+    let huge_out = resolve_png_bytes(Some(&huge), || {
+        huge_fallback = true;
+        Some(png.clone())
+    });
+    assert!(!huge_fallback, "byte-oversized public.png must not trigger UIImage fallback decode");
+    assert_eq!(huge_out, None);
+
+    // Oversized or invalid PNG produced by the UIImage fallback is rejected too.
+    assert_eq!(
+        resolve_png_bytes(Some(&jpeg_like), || Some(bomb.clone())),
+        None,
+        "oversized fallback PNG must be rejected"
+    );
+    assert_eq!(
+        resolve_png_bytes(None, || Some(b"not-a-png".to_vec())),
+        None,
+        "invalid fallback PNG must be rejected"
+    );
 }

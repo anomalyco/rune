@@ -177,6 +177,30 @@ pub(super) fn map_pasteboard_types(types: impl IntoIterator<Item = String>) -> V
     normalize_offered_types(mapped)
 }
 
+/// Returns raw `public.png` bytes untouched when they carry a valid PNG header within
+/// [`MAX_IMAGE_BYTES`] and [`valid_image_size`], rejects byte-oversized or dimension-oversized
+/// `public.png` payloads without invoking UIKit decoding, and falls back to `fallback_uiimage_png`
+/// (`UIPasteboard.image` -> `UIImagePNGRepresentation`) only when `public.png` is absent, empty,
+/// or holds non-PNG bytes within [`MAX_IMAGE_BYTES`] (such as JPEG). Any fallback PNG is also
+/// validated through [`content::inspect_png_header`] before being returned.
+pub(super) fn resolve_png_bytes(
+    raw_public_png: Option<&[u8]>,
+    fallback_uiimage_png: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = raw_public_png {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        match content::inspect_png_header(bytes) {
+            content::PngHeader::Valid(_) => return Some(bytes.to_vec()),
+            content::PngHeader::Oversized => return None,
+            content::PngHeader::NotPng => {}
+        }
+    }
+    fallback_uiimage_png()
+        .filter(|png| matches!(content::inspect_png_header(png), content::PngHeader::Valid(_)))
+}
+
 /// Assembles a [`ClipboardContent`] from raw forms read from `UIPasteboard`, sharing the
 /// rich-text and image caps with every other backend (`ClipboardContent::from_read_forms`).
 pub(super) fn assemble_content(
@@ -363,27 +387,38 @@ mod uikit {
     }
 
     fn read_png(pb: &AnyObject) -> Option<Vec<u8>> {
-        if let Some(png) = read_data_for_type(pb, UTI_PNG, MAX_IMAGE_BYTES) {
-            return Some(png);
-        }
-        // SAFETY: `hasImages` is a metadata-only `BOOL` property on `UIPasteboard`.
-        let has_images: BOOL = unsafe { msg_send![pb, hasImages] };
-        if !from_objc_bool(has_images) {
-            return None;
-        }
-        // SAFETY: `image` returns an autoreleased `UIImage *` or `nil` inside this autoreleasepool.
-        let img_raw: *mut AnyObject = unsafe { msg_send![pb, image] };
-        // SAFETY: `img_raw` is null or a valid `UIImage` instance.
-        let img = unsafe { Retained::retain_raw(img_raw) }?;
-        // SAFETY: `img` is a live retained `UIImage`; `UIImagePNGRepresentation` returns null or
-        // an autoreleased `NSData *` in the enclosing `autoreleasepool`.
-        let data_ptr = unsafe { UIImagePNGRepresentation(img.as_ptr()) };
-        if data_ptr.is_null() {
-            return None;
-        }
-        // SAFETY: non-null `NSData *` autoreleased in the enclosing `autoreleasepool`.
-        let data: &NSData = unsafe { &*data_ptr };
-        (!data.is_empty() && data.len() <= MAX_IMAGE_BYTES).then(|| data.to_vec())
+        let ns_ty = NSString::from_str(UTI_PNG);
+        // SAFETY: `dataForPasteboardType:` returns an unowned/autoreleased `NSData *` or `nil`.
+        let raw: *mut NSData = unsafe { msg_send![pb, dataForPasteboardType: ns_ty.as_objc_ptr()] };
+        // SAFETY: `raw` is null or a valid `NSData` instance; retain before reading.
+        let retained = unsafe { Retained::retain_raw(raw) };
+        let raw_slice = retained.as_deref().map(|d| {
+            // SAFETY: `d` is alive and unmutated while `resolve_png_bytes` inspects it.
+            unsafe { d.as_bytes() }
+        });
+        resolve_png_bytes(raw_slice, || {
+            // SAFETY: `hasImages` is a metadata-only `BOOL` property on `UIPasteboard`.
+            let has_images: BOOL = unsafe { msg_send![pb, hasImages] };
+            if !from_objc_bool(has_images) {
+                return None;
+            }
+            // SAFETY: `image` returns an autoreleased `UIImage *` or `nil` inside this autoreleasepool.
+            let img_raw: *mut AnyObject = unsafe { msg_send![pb, image] };
+            // SAFETY: `img_raw` is null or a valid `UIImage` instance.
+            let img = unsafe { Retained::retain_raw(img_raw) }?;
+            // SAFETY: `img` is a live retained `UIImage`; `UIImagePNGRepresentation` returns null or
+            // an autoreleased `NSData *` in the enclosing `autoreleasepool`.
+            let data_ptr = unsafe { UIImagePNGRepresentation(img.as_ptr()) };
+            if data_ptr.is_null() {
+                return None;
+            }
+            // SAFETY: non-null `NSData *` autoreleased in the enclosing `autoreleasepool`.
+            let data: &NSData = unsafe { &*data_ptr };
+            // SAFETY: `data` is alive and unmutated in the enclosing `autoreleasepool`.
+            let bytes = unsafe { data.as_bytes() };
+            matches!(content::inspect_png_header(bytes), content::PngHeader::Valid(_))
+                .then(|| bytes.to_vec())
+        })
     }
 
     fn read_available_formats(pb: &AnyObject) -> Vec<String> {

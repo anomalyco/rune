@@ -431,6 +431,7 @@ fn oversized_headers_and_invalid_bytes_are_rejected_before_decode() {
 
     // Invalid bytes on any image UTI return None safely.
     for uti in [
+        "public.png",
         "public.jpeg",
         "public.heic",
         "com.compuserve.gif",
@@ -440,6 +441,51 @@ fn oversized_headers_and_invalid_bytes_are_rejected_before_decode() {
         set_pb_data(&pb, uti, b"not an image");
         assert!(read_image(&pb).is_none(), "corrupt {uti} returns None");
     }
+}
+
+#[test]
+fn non_png_bytes_under_public_png_fall_back_to_imageio() {
+    let Some(pb) = test_pasteboard::unique() else {
+        return;
+    };
+    let png = png_2x3();
+
+    // Non-PNG bytes (JPEG) placed under `public.png` (`NSPasteboardTypePNG`) fall back to ImageIO.
+    let jpeg = encode_with_imageio(&png, "public.jpeg", None).expect("encode JPEG");
+    set_pb_data(&pb, "public.png", &jpeg);
+    let pasted = read_image(&pb).expect("JPEG under public.png decodes via ImageIO");
+    assert_eq!(pasted.size(), (2, 3));
+    assert!(pasted.png().starts_with(b"\x89PNG"));
+    assert_eq!(
+        read(&pb, true).unwrap().image().map(ClipboardImage::size),
+        Some((2, 3))
+    );
+    assert!(read_format(&pb, MIME_PNG).is_some_and(|b| b.starts_with(b"\x89PNG")));
+
+    // EXIF orientation on a JPEG stored under `public.png` is applied by the ImageIO fallback.
+    let src = png_16x8_red_left_blue_right();
+    let jpeg_rot6 = encode_with_imageio(&src, "public.jpeg", Some(6)).expect("encode EXIF-6 JPEG");
+    set_pb_data(&pb, "public.png", &jpeg_rot6);
+    let upright = read_image(&pb).expect("rotated JPEG under public.png decodes upright");
+    assert_eq!(upright.size(), (8, 16));
+
+    // Oversized JPEG header bomb stored under `public.png` is still rejected before pixel decode.
+    let mut jpeg_bomb = encode_with_imageio(&png, "public.jpeg", None).expect("encode JPEG");
+    assert!(patch_jpeg_sof_dimensions(&mut jpeg_bomb, 9000, 9000));
+    set_pb_data(&pb, "public.png", &jpeg_bomb);
+    assert!(read_image(&pb).is_none());
+
+    // Corrupt `public.png` bytes fall through to a valid `public.jpeg` when both are offered.
+    // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit static.
+    let ty_png = unsafe { static_nsstring(NSPasteboardTypePNG) };
+    pb.clear_contents();
+    assert!(pb.set_data_for_type(Some(&NSData::with_bytes(b"not an image")), &ty_png));
+    assert!(pb.set_data_for_type(
+        Some(&NSData::with_bytes(&jpeg)),
+        &NSString::from_str("public.jpeg")
+    ));
+    let fallback = read_image(&pb).expect("valid public.jpeg still decodes after corrupt public.png");
+    assert_eq!(fallback.size(), (2, 3));
 }
 
 #[test]

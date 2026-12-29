@@ -420,6 +420,15 @@ fn clipboard_image_from_rgba_enforces_contract_without_panicking() {
     let rgba = [255, 0, 0, 255, 10, 200, 30, 77, 1, 2, 3, 0];
     let img = ClipboardImage::from_rgba(3, 1, &rgba).expect("valid 3x1 RGBA");
     assert_eq!(img.size(), (3, 1));
+    assert_eq!(ClipboardImage::from_png_slice(img.png()), Some(img.clone()));
+    assert!(ClipboardImage::from_png_slice(b"\xFF\xD8\xFF\xE0not-png").is_none());
+    assert!(ClipboardImage::from_png_slice(b"\x89PNG\r\n\x1a\n").is_none());
+    assert_eq!(content::inspect_png_header(img.png()), content::PngHeader::Valid((3, 1)));
+    assert_eq!(content::inspect_png_header(b"\xFF\xD8\xFF\xE0not-png"), content::PngHeader::NotPng);
+    let mut bomb = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+    bomb.extend_from_slice(&9000u32.to_be_bytes());
+    bomb.extend_from_slice(&9000u32.to_be_bytes());
+    assert_eq!(content::inspect_png_header(&bomb), content::PngHeader::Oversized);
     #[cfg(feature = "png")]
     assert_eq!(rune_image::png_rgba8(img.png()).unwrap().into_raw(), rgba);
 }
