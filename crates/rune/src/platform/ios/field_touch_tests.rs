@@ -566,7 +566,7 @@ fn empty_field_second_tap_offers_paste_through_runtime() {
         // Simulate an intermediate frame while the finger is down (as on 60/120 Hz displays).
         let mid = t0 + 0.03;
         rt.frame.test_clock_mut().unwrap().seek(mid);
-        rt.frame(mid);
+        rt.frame(0.03);
         let mid_menu = rt.core_mut().take_text_menu();
         let _ = step_field_touch(
             ft,
@@ -589,7 +589,7 @@ fn empty_field_second_tap_offers_paste_through_runtime() {
         );
         rt.frame.test_clock_mut().unwrap().seek(t1);
         rt.touch(id, TouchPhase::Ended, x, y, t1);
-        rt.frame(t1);
+        rt.frame(0.05);
         let end_menu = rt.core_mut().take_text_menu();
         step_field_touch(
             ft,
