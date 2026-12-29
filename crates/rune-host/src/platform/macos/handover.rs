@@ -13,11 +13,12 @@ use std::time::Duration;
 use rune_core::handover::{HandoverHost, HandoverWindow, PromoteSignal};
 use rune_objc::app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSWindow,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowAnimationBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use rune_objc::foundation::NSThread;
 use rune_objc::{
-    BOOL, NSPoint, NSRect, NSSize, Retained, autoreleasepool, class, from_objc_bool, msg_send,
+    BOOL, Class, NSInteger, NSPoint, NSRect, NSSize, Retained, autoreleasepool, class,
+    from_objc_bool, msg_send,
 };
 use winit::platform::macos::WindowExtMacOS;
 use winit::window::Window;
@@ -27,6 +28,37 @@ const MAIN_YIELD_TIMEOUT: Duration = Duration::from_secs(1);
 const PROMOTE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `NSApplicationActivateIgnoringOtherApps` (fallback flag for macOS < 14).
 const ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
+/// `NSNormalWindowLevel` (`kCGNormalWindowLevel`, public AppKit/CoreGraphics constant).
+pub(crate) const NORMAL_WINDOW_LEVEL: NSInteger = 0;
+
+/// Returns `true` for a top-level, non-panel window at [`NORMAL_WINDOW_LEVEL`].
+///
+/// Excludes AppKit-owned auxiliary windows that appear in `NSApplication.windows`, such as menu
+/// bar status-item windows (level 25), menus, tooltips, and floating overlays.
+#[inline]
+pub(crate) const fn is_ordinary_window_attrs(
+    is_panel: bool,
+    level: NSInteger,
+    has_parent: bool,
+) -> bool {
+    !is_panel && level == NORMAL_WINDOW_LEVEL && !has_parent
+}
+
+/// Resolves whether releasing a `defer_first_present` hold should request focus immediately.
+///
+/// When an incoming handover will place the window beneath the outgoing one, focus is suppressed
+/// on reveal so post-frame promotion decides whether to activate based on the outgoing app's state.
+#[inline]
+#[doc(hidden)]
+pub const fn first_present_focus(requested_focus: bool, will_apply_handover: bool) -> bool {
+    requested_focus && !will_apply_handover
+}
+
+fn is_ordinary_window(win: &Retained<NSWindow>, panel_cls: &Class) -> bool {
+    // SAFETY: `win` is a valid `NSWindow` and `panel_cls` is the `NSPanel` class object.
+    let is_panel: BOOL = unsafe { msg_send![win, isKindOfClass: panel_cls] };
+    is_ordinary_window_attrs(from_objc_bool(is_panel), win.level(), win.parent_window().is_some())
+}
 
 #[derive(Clone, Copy, Debug)]
 struct IncomingTarget {
@@ -97,17 +129,33 @@ pub fn has_pending_placement() -> bool {
     rune_core::handover::has_pending_window()
 }
 
+/// Returns `true` when `window` is eligible to consume a pending incoming handover placement.
+/// Fast-paths on a single atomic load when no handover is incoming.
+#[doc(hidden)]
+pub fn can_apply_incoming_placement(window: &Window) -> bool {
+    if !has_pending_placement() || !NSThread::is_main_thread() {
+        return false;
+    }
+    let Some(ns) = super::ns_window(window) else {
+        return false;
+    };
+    autoreleasepool(|| is_ordinary_window(&ns, class!(NSPanel)))
+}
+
 /// Applies the outgoing window's exact AppKit frame to `window` and orders it directly beneath the
-/// outgoing window without stealing focus or activating the app.
+/// outgoing window without opening animation, stealing focus, or activating the app.
 #[doc(hidden)]
 pub fn apply_incoming_placement(window: &Window) -> bool {
-    if !NSThread::is_main_thread() {
+    if !has_pending_placement() || !NSThread::is_main_thread() {
+        return false;
+    }
+    let Some(ns) = super::ns_window(window) else {
+        return false;
+    };
+    if !autoreleasepool(|| is_ordinary_window(&ns, class!(NSPanel))) {
         return false;
     }
     let Some((old_pid, placement)) = rune_core::handover::take_incoming_window() else {
-        return false;
-    };
-    let Some(ns) = super::ns_window(window) else {
         return false;
     };
     let Ok(anchor) = isize::try_from(placement.window_number) else {
@@ -125,11 +173,16 @@ pub fn apply_incoming_placement(window: &Window) -> bool {
                 height: placement.height,
             },
         };
+        // Suppress AppKit's opening zoom while ordering beneath the outgoing window, then restore
+        // the window's prior animation behavior.
+        let prev_animation = ns.animation_behavior();
+        ns.set_animation_behavior(NSWindowAnimationBehavior::None);
         ns.set_frame(frame, false);
         ns.order_window(NSWindowOrderingMode::Below, anchor);
         if !ns.is_visible() {
             ns.order_front(None);
         }
+        ns.set_animation_behavior(prev_animation);
         let target = IncomingTarget {
             old_pid,
             was_active: placement.was_active,
@@ -171,7 +224,14 @@ fn promote_on_main() {
     let target = INCOMING_TARGET
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take();
+        .take()
+        .or_else(|| {
+            rune_core::handover::take_incoming_window().map(|(old_pid, p)| IncomingTarget {
+                old_pid,
+                was_active: p.was_active,
+                window_number: 0,
+            })
+        });
     autoreleasepool(|| {
         if WANT_REGULAR.load(Ordering::Acquire) {
             super::set_dock_icon(true);
@@ -181,7 +241,7 @@ fn promote_on_main() {
         let win = target
             .and_then(|t| find_window_by_number(&app, t.window_number))
             .or_else(|| first_visible_ordinary_window(&app));
-        let was_active = target.is_none_or(|t| t.was_active);
+        let was_active = target.is_some_and(|t| t.was_active);
         if was_active {
             if let Some(old_pid) = target.map(|t| t.old_pid).filter(|&p| p != 0)
                 && let Some(old_app) = NSRunningApplication::with_process_identifier(old_pid as i32)
@@ -238,9 +298,7 @@ fn prepare_on_main() -> Option<HandoverWindow> {
             if !win.is_visible() && !win.is_miniaturized() {
                 continue;
             }
-            // SAFETY: `win` is a valid `NSWindow` and `panel_cls` is the `NSPanel` class object.
-            let is_panel: BOOL = unsafe { msg_send![&win, isKindOfClass: panel_cls] };
-            if from_objc_bool(is_panel) || win.parent_window().is_some() {
+            if !is_ordinary_window(&win, panel_cls) {
                 continue;
             }
             let frame = win.frame();
@@ -270,6 +328,7 @@ fn yield_activation(child_pid: i32, was_active: bool) {
             // SAFETY: `NSThread::is_main_thread()` was verified above.
             let app = unsafe { NSApplication::shared_application() };
             if was_active
+                && app.is_active()
                 && child_pid > 0
                 && let Some(target) = NSRunningApplication::with_process_identifier(child_pid)
             {
@@ -314,9 +373,7 @@ fn first_visible_ordinary_window(app: &NSApplication) -> Option<Retained<NSWindo
         };
         // SAFETY: `NSApplication.windows` contains only `NSWindow` instances.
         let win: Retained<NSWindow> = unsafe { raw.cast() };
-        // SAFETY: `win` is a valid `NSWindow` and `panel_cls` is the `NSPanel` class object.
-        let is_panel: BOOL = unsafe { msg_send![&win, isKindOfClass: panel_cls] };
-        if win.is_visible() && !from_objc_bool(is_panel) && win.parent_window().is_none() {
+        if win.is_visible() && is_ordinary_window(&win, panel_cls) {
             return Some(win);
         }
     }
@@ -358,5 +415,27 @@ mod tests {
         assert_eq!(picked.window_number, 77);
         assert_eq!(picked.width, 900.0);
         assert!(!picked.was_active);
+    }
+
+    #[test]
+    fn ordinary_window_filter_excludes_status_bar_panels_and_children() {
+        // Normal top-level window (NSNormalWindowLevel = 0).
+        assert!(is_ordinary_window_attrs(false, NORMAL_WINDOW_LEVEL, false));
+        // Menu bar status-item window (NSStatusWindowLevel = 25), floating (3), pop-up menu (101).
+        assert!(!is_ordinary_window_attrs(false, 25, false));
+        assert!(!is_ordinary_window_attrs(false, 3, false));
+        assert!(!is_ordinary_window_attrs(false, 101, false));
+        assert!(!is_ordinary_window_attrs(false, -1, false));
+        // Panels and attached child windows.
+        assert!(!is_ordinary_window_attrs(true, NORMAL_WINDOW_LEVEL, false));
+        assert!(!is_ordinary_window_attrs(false, NORMAL_WINDOW_LEVEL, true));
+    }
+
+    #[test]
+    fn first_present_focus_defers_to_handover_promotion() {
+        assert!(!first_present_focus(true, true));
+        assert!(!first_present_focus(false, true));
+        assert!(first_present_focus(true, false));
+        assert!(!first_present_focus(false, false));
     }
 }

@@ -239,6 +239,13 @@ impl NSWindow {
         }
     }
 
+    /// Returns the window's order-in/order-out animation behavior.
+    #[inline]
+    pub fn animation_behavior(&self) -> NSWindowAnimationBehavior {
+        // SAFETY: `self` is a valid `NSWindow`.
+        unsafe { msg_send![self.as_objc_ptr(), animationBehavior] }
+    }
+
     /// Sets the window's order-in/order-out animation behavior.
     #[inline]
     pub fn set_animation_behavior(&self, behavior: NSWindowAnimationBehavior) {

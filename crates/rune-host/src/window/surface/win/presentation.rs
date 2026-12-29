@@ -166,7 +166,9 @@ impl Win {
             // keep presuming shown until AppKit reports occlusion or `REVEAL_PRIME_LIMIT` expires.
             self.native.prime.arm_window(crate::time::now());
             if !focus {
-                if !crate::platform::macos::transient::show_attached_without_focus(&self.window, &self.native.transient_parent) {
+                if !crate::platform::macos::transient::show_attached_without_focus(&self.window, &self.native.transient_parent)
+                    && !crate::platform::macos::handover::apply_incoming_placement(&self.window)
+                {
                     crate::platform::macos::show_without_focus(&self.window);
                 }
                 return;

@@ -1,0 +1,1 @@
+- **rune-host (macOS):** Fix `RestartStyle::Handover` to ignore non-normal-level windows in `NSApplication.windows` (such as menu bar status-item windows) and to apply incoming handover placement beneath the outgoing window without opening animation or premature focus when releasing a `defer_first_present` window (#13457, #13458).
