@@ -168,6 +168,7 @@ pub struct VulkanInstanceShared {
     pub api_version: u32,
     pub flags: InstanceFlags,
     pub enabled_extensions: Vec<&'static CStr>,
+    pub(crate) wayland_surface_cache: super::surface_cache::WaylandSurfaceCache,
     #[cfg(target_os = "linux")]
     _direct_drivers: Vec<vk::DynLib>,
     pub entry: vk::Entry,
@@ -278,6 +279,7 @@ impl VulkanInstance {
                 api_version,
                 flags,
                 enabled_extensions: extensions,
+                wayland_surface_cache: super::surface_cache::WaylandSurfaceCache::new(),
                 #[cfg(target_os = "linux")]
                 _direct_drivers: direct_driver_libs,
                 entry,

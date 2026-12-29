@@ -45,6 +45,7 @@ mod spv_entry_tests;
 pub mod query;
 pub mod readback;
 pub mod surface;
+pub(crate) mod surface_cache;
 pub mod swapchain;
 pub mod sync;
 pub mod texture;
