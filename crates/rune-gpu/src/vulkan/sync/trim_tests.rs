@@ -5,12 +5,17 @@ use std::sync::{Arc, Barrier, Mutex, Weak};
 use super::trim::{
     PendingTrim, TRIM_PENDING_NONE, TRIM_PENDING_REST, TRIM_PENDING_SOFT, TrimState, WeakRegistry,
 };
-use super::{RetainedObject, RetainedResources, SubmitSignal, VulkanSync};
+use core::time::Duration;
+
+use super::{FenceSlot, RetainedObject, RetainedResources, SubmitSignal, SyncBackend, VulkanSync};
+use crate::types::{
+    BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, PollType, PowerPreference,
+};
 use crate::vulkan::buffer::UploadRing;
 use crate::vulkan::buffer::upload_ring::UploadTrimOutcome;
 use crate::vulkan::command::scratch::EncoderScratchPool;
 use crate::vulkan::vk_ffi as vk;
-use crate::vulkan::{lock_unpoison, try_lock_unpoison};
+use crate::vulkan::{VulkanInstance, lock_unpoison, try_lock_unpoison};
 
 #[test]
 fn pending_trim_tracks_serial_mode_upgrades_lag_and_cancel() {
@@ -241,4 +246,134 @@ fn scratch_try_clear_reap_guard_commit_cancel_and_poison_recovery() {
     let mutex = Mutex::new(7u32);
     assert!(catch_unwind(AssertUnwindSafe(|| { let _guard = lock_unpoison(&mutex); panic!("poison"); })).is_err());
     assert_eq!(*try_lock_unpoison(&mutex).expect("recover poisoned"), 7);
+}
+
+#[test]
+fn has_callback_free_work_tracks_prior_work_and_callback_cap() {
+    let buf = |id| RetainedObject::Buffer { raw: vk::Buffer::from_raw(id), allocation: None };
+    let tl = |value| SubmitSignal::Timeline { semaphore: vk::Semaphore::null(), value };
+    let sync = VulkanSync::new_fence_ring();
+    assert!(!lock_unpoison(&sync.state).has_callback_free_work());
+
+    // Empty timeline submissions leave nothing to reap; a retained batch triggers the next submit.
+    assert!(!sync.commit_submit(tl(1), Vec::new()));
+    assert!(!sync.commit_submit(tl(2), vec![buf(1)]));
+    assert!(sync.commit_submit(tl(3), Vec::new()));
+    drop(lock_unpoison(&sync.state).retained.drain_all());
+    assert!(!lock_unpoison(&sync.state).has_callback_free_work());
+
+    // In-flight fallback fences count as reapable work even when no retained objects are queued.
+    let fence = Arc::new(FenceSlot::new(vk::Fence::from_raw(10)));
+    assert!(!sync.commit_submit(SubmitSignal::Fence { slot: fence, serial: 4 }, Vec::new()));
+    assert!(sync.commit_submit(tl(5), Vec::new()));
+    {
+        let mut state = lock_unpoison(&sync.state);
+        if let SyncBackend::FenceRing { in_flight, .. } = &mut state.backend {
+            in_flight.clear();
+        }
+        assert!(!state.has_callback_free_work());
+
+        // A callback at the head (including a sibling non-callback at the same serial) blocks
+        // callback-free reaping, while strictly earlier batches, framebuffers, or views stay eligible.
+        state.retained.push(10, vec![buf(2)]);
+        state.retained.push(10, vec![RetainedObject::Callback(Box::new(|| {}))]);
+        assert!(!state.has_callback_free_work());
+
+        state.retired_framebuffers.push((10, vk::Framebuffer::from_raw(1)));
+        state.retired_image_views.push((11, vk::ImageView::from_raw(2)));
+        assert!(!state.has_callback_free_work());
+
+        state.retired_framebuffers.push((9, vk::Framebuffer::from_raw(3)));
+        assert!(state.has_callback_free_work());
+        state.retired_framebuffers.clear();
+        assert!(!state.has_callback_free_work());
+
+        state.retired_image_views.push((9, vk::ImageView::from_raw(4)));
+        assert!(state.has_callback_free_work());
+        state.retired_image_views.clear();
+        assert!(!state.has_callback_free_work());
+
+        state.retained.push(9, vec![buf(3)]);
+        assert!(state.has_callback_free_work());
+
+        // A callback at serial 0 suppresses callback-free reaping completely.
+        state.retained.push(0, vec![RetainedObject::Callback(Box::new(|| {}))]);
+        assert!(!state.has_callback_free_work());
+    }
+}
+
+#[test]
+fn submit_reaps_completed_work_without_poll_and_defers_callbacks() {
+    let Ok(inst) = VulkanInstance::new(InstanceFlags::empty()) else { return };
+    let Ok(Some(adapter)) = inst.request_adapter(PowerPreference::None, None) else { return };
+    let Ok((device, queue)) = adapter.open(&DeviceDescriptor::default()) else { return };
+
+    let upload_bytes = 256 * 1024;
+    let buffer = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("submit_reap_dst"),
+            size: upload_bytes as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+        .expect("create buffer");
+    let data = vec![1u8; upload_bytes];
+
+    // 200 * 256 KiB = 50 MiB (~25 standard 2 MiB slabs) submitted without calling `Device::poll`.
+    // `wait_idle` waits on the GPU without invoking `poll_completed`, keeping the check deterministic.
+    let mut last_serial = 0u64;
+    for _ in 0..200 {
+        queue.write_buffer(&buffer, 0, &data).expect("write_buffer");
+        let cb = device.create_command_encoder().expect("enc").finish().expect("finish");
+        last_serial = queue.submit_one(cb).expect("submit");
+        assert!(
+            lock_unpoison(&device.shared.sync.state).retained.pending_batches() <= 2,
+            "completed batches must be reclaimed on subsequent submit without poll",
+        );
+        assert!(
+            device.shared.upload_ring.live_slab_count() <= 5,
+            "upload slabs must stay bounded across surface-less submits without poll",
+        );
+        queue.wait_idle().expect("wait_idle");
+    }
+    assert!(device.shared.sync.last_completed_serial() >= last_serial.saturating_sub(1));
+
+    // Queued user callbacks stay deferred across `submit` and run only on `poll`/wait.
+    let cb_ran = Arc::new(AtomicBool::new(false));
+    let cb_flag = Arc::clone(&cb_ran);
+    let cb = device.create_command_encoder().expect("enc").finish().expect("finish");
+    let cb_serial = queue.submit_one(cb).expect("submit");
+    assert!(device.shared.sync.last_completed_serial() < cb_serial);
+    queue.on_submitted_work_done(move || cb_flag.store(true, Ordering::Release));
+    assert!(!cb_ran.load(Ordering::Acquire));
+    queue.wait_idle().expect("wait_idle");
+
+    let follow_cb = device.create_command_encoder().expect("enc").finish().expect("finish");
+    let follow_serial = queue.submit_one(follow_cb).expect("follow submit");
+    assert!(!cb_ran.load(Ordering::Acquire), "submit must not invoke queued user callbacks");
+    assert!(device.shared.sync.last_completed_serial() < cb_serial);
+
+    device
+        .poll(PollType::Wait {
+            submission_index: Some(follow_serial),
+            timeout: Some(Duration::from_secs(5)),
+        })
+        .expect("poll wait");
+    assert!(cb_ran.load(Ordering::Acquire), "poll must run deferred callbacks");
+    assert_eq!(lock_unpoison(&device.shared.sync.state).retained.pending_batches(), 0);
+
+    // Contended `sync.state` returns immediately without blocking, and reaping never takes `queue_lock`.
+    let probe_cb = device.create_command_encoder().expect("enc").finish().expect("finish");
+    let probe_serial = queue.submit_one(probe_cb).expect("probe submit");
+    queue.wait_idle().expect("wait_idle");
+    {
+        let state_guard = lock_unpoison(&device.shared.sync.state);
+        device.shared.sync.try_reap_after_submit(&device.shared, probe_serial);
+        assert!(state_guard.retained.pending_batches() >= 1);
+    }
+    {
+        let _q_guard = lock_unpoison(&device.shared.queue_lock);
+        device.shared.sync.try_reap_after_submit(&device.shared, probe_serial);
+    }
+    assert_eq!(lock_unpoison(&device.shared.sync.state).retained.pending_batches(), 0);
 }

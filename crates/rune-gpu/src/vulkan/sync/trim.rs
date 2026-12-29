@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 
 use super::super::device::VulkanDeviceShared;
 use super::super::{VulkanError, lock_unpoison, try_lock_unpoison};
-use super::{InFlightGuard, RetainedObject, RetainedResources, SyncBackend, VulkanSync};
+use super::{InFlightGuard, RetainedObject, RetainedResources, SyncBackend, SyncState, VulkanSync};
 
 pub(super) const TRIM_PENDING_NONE: u8 = 0;
 pub(super) const TRIM_PENDING_SOFT: u8 = 1;
@@ -176,7 +176,41 @@ impl RetainedResources {
     }
 }
 
+impl SyncState {
+    /// Returns `true` when queued retirement work or in-flight fences exist strictly before any
+    /// pending callback, so a non-blocking, callback-free reap may reclaim them.
+    #[inline]
+    pub(super) fn has_callback_free_work(&self) -> bool {
+        let has_any = self.retained.pending_batches() != 0
+            || !self.retired_framebuffers.is_empty()
+            || !self.retired_image_views.is_empty()
+            || matches!(&self.backend, SyncBackend::FenceRing { in_flight, .. } if !in_flight.is_empty());
+        if !has_any {
+            return false;
+        }
+        let Some(cap) = self.retained.trim_reap_cap() else {
+            return false;
+        };
+        self.retained.entries.front().is_some_and(|&(s, _)| s <= cap)
+            || matches!(&self.backend, SyncBackend::FenceRing { in_flight, .. } if in_flight.front().is_some_and(|&(s, _)| s <= cap))
+            || self.retired_framebuffers.iter().any(|&(s, _)| s <= cap)
+            || self.retired_image_views.iter().any(|&(s, _)| s <= cap)
+    }
+}
+
 impl VulkanSync {
+    /// Opportunistically reaps completed submissions through `max_serial` without waiting on the
+    /// GPU or running queued `RetainedObject::Callback` closures.
+    ///
+    /// Must be called strictly outside `submit_lock`, `queue_lock`, and `self.state`. Uses
+    /// `try_lock` on `self.state` so contention with a concurrent poll, wait, or submit returns
+    /// immediately without stalling the caller, and ignores poll errors so an already-accepted
+    /// `vkQueueSubmit` still returns its serial (device loss is surfaced on the next poll/submit).
+    #[inline]
+    pub(super) fn try_reap_after_submit(&self, shared: &VulkanDeviceShared, max_serial: u64) {
+        self.poll_completed_inner(shared, max_serial, false).ok();
+    }
+
     #[cold] #[inline(never)] pub(super) fn trim_idle(&self, shared: &VulkanDeviceShared, rest: bool) {
         let mut had_reap = self.trim.active_reaps() != 0;
         let device_lost = shared.is_hardware_lost()

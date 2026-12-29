@@ -420,6 +420,9 @@ impl Device {
         Texture::valid(raw)
     }
 
+    /// Checks or waits for GPU progress, frees completed retained resources (including batches
+    /// behind pending callbacks that `Queue::submit` skips), and runs ready map, work-done, and
+    /// external-texture drop callbacks.
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         let mapped = poll_type.map_index(|idx| idx.index);
         match self.0.poll(mapped) {
