@@ -4,6 +4,7 @@
 use super::*;
 use crate::machine::Effects;
 use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
+pub(crate) mod lift;
 
 /// Rubber-band resistance coefficient and asymptote dimension shared by touch pans,
 /// trackpad pans and anchor-shift alignment.
@@ -502,6 +503,7 @@ impl RuntimeCore {
             return;
         }
         self.scroll.physics.clear_for(p.id(), p.horizontal());
+        self.scroll.touch_lift.clear_for(p.id(), p.horizontal());
         let stick = !p.horizontal()
             && self.tree.slot_of_id(p.id())
                 .and_then(|i| self.tree.node(i).scroll)
@@ -550,16 +552,6 @@ impl RuntimeCore {
         self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).hidden())
     }
 
-    /// Own the touched viewport's panned axis through momentum and its edge return. Other
-    /// viewports use the native wheel path, including native clamping and stick-to-bottom.
-    #[doc(hidden)] pub fn step_touch_scroll(&mut self, id: NodeId, overflow: f64, dt: f32, horizontal: bool) -> Option<bool> {
-        if self.is_touch_viewport_hidden(id) {
-            return None;
-        }
-        let effects = step(self.pointer.touch_scroll_mut(), TouchEvent::Tick { id, horizontal, overflow, dt });
-        self.apply_touch(effects)
-    }
-
     /// Step the pan and carry out what the transition asked for.
     pub(crate) fn step_touch(&mut self, event: TouchEvent) {
         let effects = step(self.pointer.touch_scroll_mut(), event);
@@ -574,6 +566,7 @@ impl RuntimeCore {
             match effect {
                 TouchEffect::Halt(id) => {
                     self.scroll.physics.clear_for(id, false);
+                    self.scroll.touch_lift.clear_for(id, false);
                     let was_snap = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
                         let was_snap = matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. });
                         if was_snap { sanitize_axis(st, false); }
@@ -588,6 +581,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::StopAcross(id) => {
                     self.scroll.physics.clear_for(id, true);
+                    self.scroll.touch_lift.clear_for(id, true);
                     let was_snap = if let Some(st) = self.scroll.scrolls.get_mut(&id)
                         && (matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. })
                             || st.coast_elastic[0]
@@ -606,13 +600,13 @@ impl RuntimeCore {
                     }
                 }
                 TouchEffect::Fling { id, horizontal, velocity, touch_origin } => {
-                    if self.is_touch_viewport_hidden(id) { continue; }
+                    if self.is_touch_viewport_hidden(id) { self.scroll.touch_lift.clear_for(id, horizontal); continue; }
                     let clean_v = if velocity.is_finite() { velocity.clamp(-8000.0, 8000.0) } else { 0.0 };
                     let clamped = f64::from(clean_v);
                     let Some((offset_vel, off, max)) = self.scroll.scrolls.get_mut(&id).map(|st| {
                         let (off, max) = sanitize_axis(st, horizontal);
                         (if horizontal { st.x.toward(clamped) as f32 } else { -clamped as f32 }, off, max)
-                    }) else { continue };
+                    }) else { self.scroll.touch_lift.clear_for(id, horizontal); continue };
                     self.scroll.physics.clear_for(id, horizontal);
                     let at_wall = !self.allows_rubber_band(id, horizontal)
                         && ((off <= 0.0 && offset_vel < 0.0) || (off >= max && offset_vel > 0.0));
@@ -628,14 +622,17 @@ impl RuntimeCore {
                             st.x.motion = XMotion::Rest;
                         }
                         *self.pointer.touch_scroll_mut() = None;
+                        self.scroll.touch_lift.clear_for(id, horizontal);
                         self.snap_at_rest(id, horizontal);
                         continue;
                     }
                     let keep_reduced = touch_origin && self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).scroll_edges.keep_under_reduced_motion());
                     if self.start_snap_fling_with_stop(id, horizontal, offset_vel, coast_stop_vel(touch_origin), keep_reduced) {
                         *self.pointer.touch_scroll_mut() = None;
+                        self.scroll.touch_lift.clear_for(id, horizontal);
                         continue;
                     }
+                    self.scroll.touch_lift.note_lift(id, horizontal, touch_origin && offset_vel != 0.0);
                     self.begin_touch_fling(id, horizontal, off, offset_vel, max);
                 }
                 TouchEffect::Pan { id, origin, horizontal, d } => {
@@ -661,6 +658,7 @@ impl RuntimeCore {
                         st.moved();
                         st.note_source(crate::ScrollSource::Direct);
                     }
+                    if moved { self.scroll.touch_lift.note_pan(id, horizontal, self.pointer.touch.event_time); }
                     if moved && track_hand {
                         self.note_hand_scroll_step(id, now);
                     }

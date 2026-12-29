@@ -1,0 +1,1 @@
+- **Touch scroll lift-frame continuity (`rune-runtime`):** Trim the first momentum coast step after a touchscreen flick by the time the finger already spent panning since the previous drawn frame (measured on the touch event's own steady clock, so it works across Android, iOS, desktop, Web, and headless clock epochs), eliminating the jump when a finger lifts mid-frame (#13455).
