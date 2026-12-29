@@ -278,7 +278,7 @@ impl RuntimeCore {
     /// ([`El::reveal_caret_on_focus`]) or an `on_focus_change` / `on_focus_within_change` handler
     /// redirects focus (`Tx::focus*`, `Tx::blur`, `Tx::return_focus`,
     /// `Tx::restore_menu_return_focus`); a handler scroll on an ancestor viewport suppresses only
-    /// the axis it scrolls. Callback requests merge
+    /// that viewport on the axis it scrolls. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     #[doc(hidden)] pub fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
         self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::None, tx);
