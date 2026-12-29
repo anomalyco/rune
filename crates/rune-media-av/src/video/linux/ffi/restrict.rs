@@ -134,6 +134,21 @@ pub(super) fn connect_restrict_appsrc_autoplug(
         return false;
     }
 
+    // Guard `playbin_ptr` itself when called directly on a `uridecodebin` (for example in a
+    // paired pipeline), and reject `playbin3`-style bins immediately.
+    // SAFETY: `playbin_ptr` is a non-null, live `GstBin*` in `GST_STATE_NULL`.
+    let self_ok = unsafe {
+        let g_type = g_type_from_instance(playbin_ptr);
+        g_type_name_str(api, g_type).is_some_and(|type_name| {
+            !is_forbidden_appsrc_bin_type_name(type_name)
+                && (!is_autoplug_continue_type_name(type_name)
+                    || attach_restrict_hook(api, playbin_ptr))
+        })
+    };
+    if !self_ok {
+        return false;
+    }
+
     let mut existing_ok = true;
     // SAFETY: `playbin_ptr` is a freshly constructed `GstBin*` in `GST_STATE_NULL`; each `child`
     // passed to the closure is a live ref-counted `GstElement*` held alive for the callback.

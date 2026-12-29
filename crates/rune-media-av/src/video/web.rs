@@ -143,6 +143,7 @@ pub(super) fn create_media_stream(stream: JsValue) -> Player {
     let shared = Arc::new(Shared {
         source: MediaSource::Url("mediastream:".to_owned()),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Video,
         video_only: false,
         ctl: Mutex::new(ctl),
@@ -166,6 +167,7 @@ pub(super) fn create_custom(
     let shared = Arc::new(Shared {
         source: MediaSource::Url("custom:".to_owned()),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Video,
         video_only: false,
         ctl: Mutex::new(ctl),
@@ -323,6 +325,10 @@ pub(super) fn created(shared: &Arc<Shared>) {
         if native.is_live_stream() || native.is_custom_source() {
             return;
         }
+    }
+    if shared.audio.is_some() {
+        lock(&shared.ctl).fail("paired video and audio sources (Player::tracks) aren't supported on web yet; use Player::web_custom with MediaSource (MSE)".into());
+        return;
     }
     if let Err(err) = validate_source(&shared.source, &shared.headers, shared.kind) {
         lock(&shared.ctl).fail(err);

@@ -2,6 +2,7 @@
 //! posters and headless frames, and a bare AVPlayer for audio.
 
 mod asset;
+mod compose;
 mod park;
 #[cfg(target_os = "macos")]
 mod pip;
@@ -205,7 +206,7 @@ pub(super) struct Objects {
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
     /// Keeps an in-memory stream's loader delegate alive while the item can still load.
-    pub(super) _stream: Option<stream::StreamHandle>,
+    pub(super) _stream: Vec<stream::StreamHandle>,
     /// Shared refcounted iOS `AVAudioSessionCategoryPlayback` lease held by `Player::audio`.
     #[cfg(target_os = "ios")]
     pub(super) _ios_session: Option<crate::audio::ios::IosSessionLease>,
@@ -266,6 +267,12 @@ static AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
 static TICKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn created(shared: &Arc<Shared>) {
+    if let Some(audio) = &shared.audio {
+        if let Some(e) = compose::validate_paired(&shared.source, &audio.source) {
+            lock(&shared.ctl).fail(e);
+        }
+        return;
+    }
     if shared.source.is_live() {
         lock(&shared.ctl).fail(stream::LIVE_UNSUPPORTED_ERROR.to_owned());
         return;

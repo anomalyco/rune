@@ -377,6 +377,13 @@ pub(crate) struct GstApi {
     pub(super) gst_event_new_reconfigure: Option<unsafe extern "C" fn() -> *mut c_void>,
     pub(super) gst_pad_push_event:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_pad_link:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pub(super) gst_pad_is_linked: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    pub(super) gst_pad_get_current_caps:
+        Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub(super) gst_pad_query_caps:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>,
 
     // libgstapp-1.0.so.0
     pub(super) gst_app_sink_set_caps: unsafe extern "C" fn(*mut c_void, *const c_void),
@@ -588,6 +595,10 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_element_get_static_pad: dlsym_opt(gst, c"gst_element_get_static_pad"),
             gst_event_new_reconfigure: dlsym_opt(gst, c"gst_event_new_reconfigure"),
             gst_pad_push_event: dlsym_opt(gst, c"gst_pad_push_event"),
+            gst_pad_link: dlsym_opt(gst, c"gst_pad_link"),
+            gst_pad_is_linked: dlsym_opt(gst, c"gst_pad_is_linked"),
+            gst_pad_get_current_caps: dlsym_opt(gst, c"gst_pad_get_current_caps"),
+            gst_pad_query_caps: dlsym_opt(gst, c"gst_pad_query_caps"),
 
             gst_app_sink_set_caps: dlsym_fn(gstapp, c"gst_app_sink_set_caps")?,
             gst_app_sink_set_drop: dlsym_fn(gstapp, c"gst_app_sink_set_drop")?,

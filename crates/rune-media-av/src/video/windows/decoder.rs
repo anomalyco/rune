@@ -9,6 +9,7 @@
 #![allow(unsafe_code)]
 
 mod format;
+mod paired;
 
 use self::format::PendingAudio;
 use super::audio::{self, Output, Queue};
@@ -19,12 +20,12 @@ use super::machine::Anchor;
 use super::mf::{self, Decode, Picture, Sound};
 use super::state::{
     AudioSkip, EosEvent, LAYER_LEAD, Landing, LayerAction, LayerEvent, MUTE_MARGIN, Stream, StreamTrack,
-    clip_done, drain_end, empty_audio_eos, loop_audio_skip, muted_audio_target, muted_audio_want, next_loop_epoch,
+    drain_end, empty_audio_eos, loop_audio_skip, muted_audio_target, muted_audio_want, next_loop_epoch,
     next_read, step_eos,
     step_layer, superseded,
 };
 #[cfg(test)]
-use super::state::{LAYER_STARVED, SOUND_BURST};
+use super::state::{LAYER_STARVED, SOUND_BURST, clip_done};
 use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
 use self::format::{PendingAction, earlier_deadline};
@@ -33,7 +34,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use super::still::ComGuard;
 use crate::win_com::mf::{
-    IMFDXGIBuffer, IMFSample, MF_SOURCE_READER_ANY_STREAM,
+    IMFDXGIBuffer, IMFSample,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
 };
@@ -74,6 +75,7 @@ pub(super) fn layer_due(initial: Anchor, current: Option<Anchor>, pts: f64) -> O
 /// What a decoder starts with.
 pub(super) struct Job {
     pub source: MediaSource,
+    pub audio_source: Option<MediaSource>,
     pub kind: Kind,
     /// Clip seconds to start at, whether that start is exact (vs keyframe-only), and that
     /// start's generation.
@@ -215,6 +217,8 @@ fn run(pipe: &Pipe, job: Job) {
 
 struct Decoder {
     reader: mf::Reader,
+    audio_reader: Option<mf::Reader>,
+    video_duration: f64,
     facts: Facts,
     ring: Option<Ring>,
     audio_queue: Option<Queue>,
@@ -251,14 +255,14 @@ impl Decoder {
         rune_core::marks::mark("video.mf");
         let software = force_software_decode();
         let (device, mut opened, t_device, t_source) = if job.kind == Kind::Audio {
-            let opened = mf::open_audio_with_cancel(lib, &target, cancel)?;
+            let opened = mf::open_audio_with_cancel(lib, &target, cancel.clone())?;
             (None, opened, 0, us(t0))
         } else {
             // The decoders' D3D11 device (made once per process) comes up on a thread of its own
             // while this one resolves the source: the two don't depend on each other.
             let (device, source, t_device) = std::thread::scope(|s| {
                 let device = s.spawn(|| (rune_device(), us(t0)));
-                let source = lib.resolve_with_cancel(&target, cancel);
+                let source = lib.resolve_with_cancel(&target, cancel.clone());
                 let (device, t_device) = device.join().ok().unwrap_or((None, 0));
                 (device, source, t_device)
             });
@@ -268,10 +272,10 @@ impl Decoder {
             // Software decoding still uploads its pictures from this thread, not the UI's.
             let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
             let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
-            (device, mf::open(lib, source.take()?, job.kind, decode, true)?, t_device, t_source)
+            (device, mf::open(lib, source.take()?, job.kind, decode, job.audio_source.is_none())?, t_device, t_source)
         };
-        let t_reader = us(t0);
-        let duration = opened.duration;
+        let (audio_reader, video_duration) = paired::open_paired_audio(lib, job.audio_source.as_ref(), &mut opened, cancel)?;
+        let (t_reader, duration) = (us(t0), opened.duration);
         let picture = opened.picture;
         let awaiting_gpu = !job.source.is_live() && !software && device.is_none() && picture.is_some() && crate::native_surface::windows::presenting_device().is_none();
         let ring = match (&device, &picture) {
@@ -279,9 +283,6 @@ impl Decoder {
             _ => None,
         };
         let hardware = false;
-        if job.start > 0.0 {
-            mf::seek(&mut opened.reader, job.start)?;
-        }
         let meta = Meta { duration, size: picture.map(|p| p.natural), frame: picture.and_then(|p| p.frame_duration), sound: opened.has_sound };
         let facts = Facts { meta, picture, sound: opened.sound, hardware, gpu: ring.is_some() };
         let opened_us = us(t0);
@@ -289,7 +290,8 @@ impl Decoder {
         let audio_queue = opened.sound.map(Queue::new);
         let video = StreamTrack::from_index(opened.video);
         let audio = StreamTrack::from_index(opened.audio);
-        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, pending_audio: VecDeque::new(), audio_queued_end: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        let mut d = Self { reader: opened.reader, audio_reader, video_duration, facts, ring, audio_queue, output: None, pending_audio: VecDeque::new(), audio_queued_end: None, output_on: false, output_device: None, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        if job.start > 0.0 { d.seek_readers(job.start)?; }
         d.set_output(job.sound, &job.output_device, &job.clock);
         Ok(d)
     }
@@ -364,7 +366,7 @@ impl Decoder {
                             audio_end = None;
                             last_video_pts = None;
                             audio_skip = AudioSkip::for_seek(ask.to, ask.exact, self.video.is_present());
-                            mf::seek(&mut self.reader, ask.to)?;
+                            self.seek_readers(ask.to)?;
                             self.reopen_streams();
                             self.flush_pending_audio_for_seek(pipe, job, generation, &mut audio_end)?;
                             if let Some(q) = &self.audio_queue {
@@ -421,7 +423,7 @@ impl Decoder {
                         step_eos(&mut s.eos, EosEvent::VideoEnded { generation });
                     }
                     let audio_drained = self.pending_audio.is_empty() || (self.video.is_present() && self.output.is_none());
-                    if !ended && audio_drained && clip_done(self.video, self.audio, self.output.is_some()) {
+                    if !ended && audio_drained && self.is_clip_done() {
                         let active_audio_end = self.output.is_some().then_some(audio_end).flatten();
                         if s.looping && self.facts.meta.duration > 0.0 {
                             epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
@@ -430,7 +432,7 @@ impl Decoder {
                             audio_skip = AudioSkip::Before(loop_audio_skip(epoch, active_audio_end));
                             step_eos(&mut s.eos, EosEvent::Reset);
                             drop(s);
-                            mf::seek(&mut self.reader, 0.0)?;
+                            self.seek_readers(0.0)?;
                             self.reopen_streams();
                             if !self.pending_audio.is_empty() {
                                 self.flush_pending_audio_for_seek(pipe, job, generation, &mut audio_end)?;
@@ -511,11 +513,10 @@ impl Decoder {
                 Stream::Sound => { burst += 1; self.audio.index() }
                 Stream::Picture => { burst = 0; self.video.index() }
             };
-            let mut read = mf::read(&mut self.reader, index.unwrap_or(MF_SOURCE_READER_ANY_STREAM.0 as u32))?;
+            let (mut read, video) = self.read_stream(stream, index)?;
             if read.flags & MF_SOURCE_READERF_ERROR.0 != 0 {
                 return Err("the decoder stopped with an error".into());
             }
-            let video = self.video.matches_stream(read.stream);
             if read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
                 if video { self.video.mark_ended(); } else { self.audio.mark_ended(); }
             }
@@ -591,7 +592,7 @@ impl Decoder {
             if self.video.is_ended()
                 && let Some(last) = landing.ended()
             {
-                mf::seek(&mut self.reader, last)?;
+                self.seek_readers(last)?;
                 self.reopen_streams();
                 (audio_pts, audio_end, last_video_pts) = (None, None, None);
                 audio_skip = AudioSkip::Before(last);

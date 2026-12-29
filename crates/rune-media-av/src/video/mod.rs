@@ -192,6 +192,7 @@ pub use source::MediaSource;
 pub use source::MediaStream;
 pub use source::ReadCancel;
 pub use source::ReadCancelGuard;
+pub use source::TrackSource;
 pub use text_track::SubtitleAlign;
 pub use text_track::SubtitleBorderStyle;
 pub use text_track::SubtitleCue;
@@ -501,6 +502,8 @@ mod source_tests;
 mod tests;
 #[cfg(test)]
 mod thumbnails_tests;
+#[cfg(test)]
+mod tracks_tests;
 #[cfg(test)]
 #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))))]
 #[path = "macos/pip_state.rs"]

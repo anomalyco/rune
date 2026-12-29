@@ -498,6 +498,15 @@ impl GstElementRef {
         super::dmabuf::connect_skip_audio_autoplug(self.api, self.ptr);
     }
 
+    pub(in crate::video::linux) fn connect_pad_added_link(
+        &self,
+        sink_elem: &GstElementRef,
+        media_prefix: &'static str,
+        missing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        super::paired::connect_pad_added_link(self.api, self.ptr, sink_elem.ptr, media_prefix, missing)
+    }
+
     pub(in crate::video::linux) fn connect_restrict_appsrc_autoplug(
         &self,
         stream: MediaStreamSlot,

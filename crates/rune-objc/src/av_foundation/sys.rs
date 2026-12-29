@@ -16,7 +16,7 @@ use crate::quartz_core::CALayer;
 #[cfg(feature = "foundation")]
 use crate::retained::Retained;
 use crate::runtime::AnyObject;
-#[cfg(all(feature = "foundation", target_os = "ios"))]
+#[cfg(all(feature = "foundation", any(target_os = "ios", all(feature = "core-media", not(target_os = "watchos")))))]
 use crate::runtime::{BOOL, from_objc_bool};
 
 /// Converts a `+1` retained pointer plus autoreleased `NSError *` out-parameter
@@ -73,7 +73,7 @@ pub(super) unsafe fn finish_cf_create_err<T>(
 /// # Safety
 ///
 /// When `ok` is `NO`, `err` must be null or a valid autoreleased `NSError *`.
-#[cfg(all(feature = "foundation", target_os = "ios"))]
+#[cfg(all(feature = "foundation", any(target_os = "ios", all(feature = "core-media", not(target_os = "watchos")))))]
 #[inline]
 pub(super) unsafe fn finish_bool_err(ok: BOOL, err: *mut NSError) -> FoundationResult<()> {
     if from_objc_bool(ok) {
@@ -91,6 +91,16 @@ define_objc_type! {
 define_objc_type! {
     /// Opaque `AVURLAsset` instance (subclass of [`AVAsset`]).
     pub struct AVURLAsset;
+}
+#[cfg(not(target_os = "watchos"))]
+define_objc_type! {
+    /// Opaque `AVMutableComposition` instance (subclass of [`AVAsset`]; unavailable on `watchos`).
+    pub struct AVMutableComposition;
+}
+#[cfg(not(target_os = "watchos"))]
+define_objc_type! {
+    /// Opaque `AVMutableCompositionTrack` instance (subclass of [`AVAssetTrack`]; unavailable on `watchos`).
+    pub struct AVMutableCompositionTrack;
 }
 define_objc_type! {
     /// Opaque `AVAssetTrack` instance.
@@ -184,6 +194,10 @@ define_objc_type! {
 }
 
 impl_objc_deref!(AVURLAsset => AVAsset);
+#[cfg(not(target_os = "watchos"))]
+impl_objc_deref!(AVMutableComposition => AVAsset);
+#[cfg(not(target_os = "watchos"))]
+impl_objc_deref!(AVMutableCompositionTrack => AVAssetTrack);
 impl_objc_deref!(AVAssetReaderTrackOutput => AVAssetReaderOutput);
 impl_objc_deref!(AVQueuePlayer => AVPlayer);
 impl_objc_deref!(AVPlayerItemVideoOutput => AVPlayerItemOutput);

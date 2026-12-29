@@ -457,6 +457,70 @@ impl From<MediaStream> for MediaSource {
     }
 }
 
+/// One leg (video or audio) passed to [`Player::tracks`], carrying its own [`MediaSource`] and
+/// optional HTTP request headers.
+///
+/// Convert from a path, URL, [`MediaSource`], [`MediaStream`], or [`MediaRequest`] (for per-leg
+/// authentication headers). Header values never appear in `Debug` output or logs.
+#[derive(Clone)]
+pub struct TrackSource {
+    pub(super) source: MediaSource,
+    pub(super) headers: Vec<(String, String)>,
+}
+
+impl TrackSource {
+    /// The underlying [`MediaSource`] for this leg.
+    pub fn source(&self) -> &MediaSource {
+        &self.source
+    }
+}
+
+impl std::fmt::Debug for TrackSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("TrackSource")
+            .field("source", &self.source)
+            .field("headers", &names)
+            .finish()
+    }
+}
+
+impl From<MediaSource> for TrackSource {
+    fn from(source: MediaSource) -> Self {
+        Self { source, headers: Vec::new() }
+    }
+}
+impl From<MediaRequest> for TrackSource {
+    fn from(req: MediaRequest) -> Self {
+        Self { source: MediaSource::Url(req.url), headers: req.headers }
+    }
+}
+impl From<MediaStream> for TrackSource {
+    fn from(stream: MediaStream) -> Self {
+        Self::from(MediaSource::Stream(stream))
+    }
+}
+impl From<&str> for TrackSource {
+    fn from(s: &str) -> Self {
+        Self::from(MediaSource::from(s))
+    }
+}
+impl From<String> for TrackSource {
+    fn from(s: String) -> Self {
+        Self::from(MediaSource::from(s))
+    }
+}
+impl From<PathBuf> for TrackSource {
+    fn from(path: PathBuf) -> Self {
+        Self::from(MediaSource::File(path))
+    }
+}
+impl From<&Path> for TrackSource {
+    fn from(path: &Path) -> Self {
+        Self::from(MediaSource::File(path.into()))
+    }
+}
+
 /// A media URL with HTTP request headers, for clips behind authentication. Build it with
 /// [`Player::request`], then make the player with [`audio`](Self::audio) or
 /// [`video`](Self::video). Every request the player makes for the clip sends the headers.

@@ -15,6 +15,7 @@ fn bare_player(kind: Kind) -> Player {
     let shared = Arc::new(Shared {
         source: MediaSource::from("clip.mp4"),
         headers: Vec::new(),
+        audio: None,
         kind,
         video_only: false,
         ctl: Mutex::new(Control { muted: kind == Kind::Video, kind, ..Control::default() }),

@@ -104,6 +104,7 @@ impl Port for Av<'_> {
         let (mut objects, is_local) = create_player(
             &shared.source,
             &shared.headers,
+            shared.audio.as_ref(),
             shared.kind,
             &self.native.decoded,
             mtm,

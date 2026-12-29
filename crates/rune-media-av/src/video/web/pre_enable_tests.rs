@@ -12,6 +12,7 @@ fn make_shared(kind: Kind, url: &str) -> Arc<Shared> {
     Arc::new(Shared {
         source: MediaSource::Url(url.into()),
         headers: Vec::new(),
+        audio: None,
         kind,
         video_only: false,
         ctl: Mutex::new(Control { muted: kind == Kind::Video, kind, ..Control::default() }),

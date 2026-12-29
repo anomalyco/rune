@@ -175,6 +175,33 @@ impl Player {
     pub fn request(url: impl Into<String>) -> MediaRequest {
         MediaRequest::new(url)
     }
+    /// Pairs a separate video source and audio source (such as split DASH renditions) into one
+    /// synchronized [`Player`], starting muted like [`Player::new`].
+    ///
+    /// Each leg accepts a path, URL, [`MediaSource`], [`MediaStream`], or [`MediaRequest`] (so
+    /// each leg can carry its own signed URL and HTTP headers). [`source`](Self::source) returns
+    /// the video leg and [`audio_source`](Self::audio_source) returns the audio leg. Either leg
+    /// failing to open fails the whole player in [`PlayerState::Failed`]. When the two legs differ
+    /// in length, the audio leg's duration drives `duration()` and `Ended` (a shorter video leg
+    /// holds its last frame until audio ends). Live byte streams ([`MediaStream::live`]) are not
+    /// supported on either leg.
+    ///
+    /// Platform support:
+    /// - **macOS / iOS:** single `AVMutableComposition` (direct media containers; HLS `.m3u8`
+    ///   legs fail immediately).
+    /// - **Windows:** dual Media Foundation readers sharing one clock and WASAPI output (custom
+    ///   HTTP headers and remote HLS `.m3u8` legs fail immediately, matching [`Player::request`]).
+    /// - **Linux:** single-clock GStreamer `GstPipeline` with two `uridecodebin` legs (preserving
+    ///   the local-only `autoplug-select` guard for `MediaStream` legs).
+    /// - **Android / web:** fail immediately in [`PlayerState::Failed`].
+    pub fn tracks(
+        video: impl Into<super::TrackSource>,
+        audio: impl Into<super::TrackSource>,
+    ) -> Self {
+        let video = video.into();
+        let audio = audio.into();
+        Self::create_with_audio(video.source, Kind::Video, video.headers, false, Some(audio))
+    }
 
     pub(super) fn create(
         source: MediaSource,
@@ -182,7 +209,18 @@ impl Player {
         headers: Vec<(String, String)>,
         video_only: bool,
     ) -> Self {
-        let video_only = video_only && kind == Kind::Video;
+        Self::create_with_audio(source, kind, headers, video_only, None)
+    }
+
+    fn create_with_audio(
+        source: MediaSource,
+        kind: Kind,
+        headers: Vec<(String, String)>,
+        video_only: bool,
+        audio: Option<super::TrackSource>,
+    ) -> Self {
+        let video_only = video_only && kind == Kind::Video && audio.is_none();
+        let paired_live = audio.as_ref().is_some_and(|a| source.is_live() || a.source.is_live());
         let ctl = Control {
             muted: kind == Kind::Video || video_only,
             kind,
@@ -193,6 +231,7 @@ impl Player {
         let shared = Arc::new(Shared {
             source,
             headers,
+            audio,
             kind,
             video_only,
             ctl: Mutex::new(ctl),
@@ -206,7 +245,14 @@ impl Player {
             backend: &BACKEND,
         });
         super::register_enable_hook();
-        backend::created(&shared);
+        if paired_live {
+            lock(&shared.ctl).fail(
+                "paired video and audio sources (Player::tracks) do not support live byte streams"
+                    .into(),
+            );
+        } else {
+            backend::created(&shared);
+        }
         if kind == Kind::Audio && !playback_enabled() {
             HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
         }
@@ -215,6 +261,10 @@ impl Player {
 
     pub fn source(&self) -> &MediaSource {
         &self.shared.source
+    }
+    /// The separate audio leg passed to [`Player::tracks`], or `None` for single-source players.
+    pub fn audio_source(&self) -> Option<&MediaSource> {
+        self.shared.audio.as_ref().map(|a| &a.source)
     }
     /// Whether this is an audio-only player from [`Player::audio`].
     pub fn is_audio(&self) -> bool {

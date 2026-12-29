@@ -40,6 +40,8 @@ pub struct Shared {
     pub(super) source: MediaSource,
     /// HTTP request headers for a URL source. Never logged.
     pub(super) headers: Vec<(String, String)>,
+    /// Optional separate audio leg for [`Player::tracks`](super::Player::tracks).
+    pub(super) audio: Option<super::source::TrackSource>,
     pub(super) kind: Kind,
     pub(super) video_only: bool,
     pub(super) ctl: Mutex<Control>,
@@ -154,10 +156,28 @@ impl Shared {
     pub(super) fn open_now(&self) {
         let mut native = lock(&self.native);
         if !lock(&self.ctl).opened() {
-            let meta = if self.source.is_live() {
+            let meta = if self.source.is_live()
+                || self.audio.as_ref().is_some_and(|a| a.source.is_live())
+            {
                 Err("live media streams cannot be opened in headless virtual-clock mode".into())
             } else {
-                (self.backend.probe)(&mut native, &self.source, &self.headers, self.kind)
+                let mut res = (self.backend.probe)(&mut native, &self.source, &self.headers, self.kind);
+                if let (Ok(v_meta), Some(audio)) = (&mut res, &self.audio) {
+                    // Probe the audio leg into a temporary `Native` so the video leg's cached
+                    // still/virtual reader stays intact.
+                    let mut audio_native = backend::Native::default();
+                    match (self.backend.probe)(&mut audio_native, &audio.source, &audio.headers, Kind::Audio) {
+                        Ok(a_meta) if a_meta.sound => {
+                            if let Some(d) = a_meta.known_duration() {
+                                v_meta.duration = d;
+                            }
+                            v_meta.sound = true;
+                        }
+                        Ok(_) => res = Err("audio source has no playable audio track".into()),
+                        Err(e) => res = Err(e),
+                    }
+                }
+                res
             };
             let chapters = if meta.is_ok() {
                 super::chapters::read_source_chapters(&self.source)

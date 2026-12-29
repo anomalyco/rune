@@ -100,11 +100,11 @@ impl WorkerRun {
             return;
         }
         if want_muted != self.applied_muted {
-            pipe.playbin().set_bool_prop(c"mute", want_muted);
+            pipe.audio_control().set_bool_prop(c"mute", want_muted);
             self.applied_muted = want_muted;
         }
         if (want_volume - self.applied_volume).abs() > 1e-4 {
-            pipe.playbin().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
+            pipe.audio_control().set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
             self.applied_volume = want_volume;
         }
     }
@@ -263,9 +263,9 @@ impl WorkerRun {
         playbin_choice: PlaybinChoice,
         fresh_preroll_at: Option<Instant>,
     ) -> Result<GstPipeline, String> {
-        let fresh = GstPipeline::start_live(
-            api, resolved, headers, self.kind, self.video_only, want_muted, want_volume,
-            !self.dmabuf_disabled, output_device.as_deref(), playbin_choice,
+        let fresh = super::paired::start_live_or_paired(
+            api, resolved, headers, self.audio.as_ref(), self.kind, self.video_only, want_muted,
+            want_volume, !self.dmabuf_disabled, output_device.as_deref(), playbin_choice,
         )?;
         self.applied_muted = want_muted;
         self.applied_volume = want_volume;
@@ -329,6 +329,10 @@ impl WorkerRun {
     ) -> bool {
         if !self.is_prerolling() {
             return true;
+        }
+        if let Some(err) = pipe.as_ref().and_then(|p| p.paired.as_ref()).and_then(|p| p.missing_track_error()) {
+            fail_worker(ch, weak, self.kind, err.to_owned());
+            return false;
         }
         let Some(action) = self.preroll.as_mut().map(|w| w.poll(rune_core::time::now())) else {
             return true;

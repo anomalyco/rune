@@ -120,6 +120,7 @@ fn bare_audio() -> Arc<Shared> {
     Arc::new(Shared {
         source: MediaSource::from("missing.m4a"),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Audio,
         video_only: false,
         ctl: Mutex::new(Control { muted: false, kind: Kind::Audio, ..Control::default() }),
@@ -144,6 +145,7 @@ fn bare_video() -> Arc<Shared> {
     Arc::new(Shared {
         source: MediaSource::from("missing.mp4"),
         headers: Vec::new(),
+        audio: None,
         kind: Kind::Video,
         video_only: false,
         ctl: Mutex::new(Control { muted: true, kind: Kind::Video, ..Control::default() }),
