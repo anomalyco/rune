@@ -898,7 +898,9 @@ fn rest_and_trim_after_parking_memo_then_same_topo_commits_stay_in_sync() {
                     .child(text("e").key("m-5"))
             }));
         }
-        root
+        // Keep a live trailing slot so the parked memo sits in the interior and `rest()`'s
+        // trailing-tombstone trim does not shrink `slot_cap` before the no-compaction check.
+        root.child(text("tail").key("tail"))
     }
 
     for use_rest in [true, false] {

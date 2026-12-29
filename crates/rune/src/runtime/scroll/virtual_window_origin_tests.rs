@@ -321,18 +321,29 @@ fn real_tail_growth_still_moves_the_probe() {
 
 #[test]
 fn real_scroll_still_moves_the_probe() {
-    let mut rt = start(64., true, false, false);
-    let end = sample(&rt, true).offset;
-    rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 150.));
-    advance(&mut rt);
-    let before = sample(&rt, false);
-    rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 190.));
-    advance(&mut rt);
-    let after = sample(&rt, false);
-    assert_eq!(after.target_y, before.target_y);
-    assert_eq!(after.offset - before.offset, -40.);
-    for movement in delta(&before, &after) {
-        assert!((movement - 40. * SCALE).abs() < 0.04, "{movement}");
+    for spatial in [false, true] {
+        let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(spatial);
+        let mut rt = start(64., true, false, false);
+        let end = sample(&rt, true).offset;
+        rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 150.));
+        advance(&mut rt);
+        let before = sample(&rt, false);
+        rt.update(move |_, tx| tx.scroll_to_y("scroll", end - 190.));
+        advance(&mut rt);
+        let after = sample(&rt, false);
+        assert_eq!(after.target_y, before.target_y);
+        assert_eq!(after.offset - before.offset, -40.);
+        // With spatial nodes enabled, the scrollport's shared `SpatialNode::offset` rounds to
+        // whole device pixels at rest even when a descendant sets `pixel_snap(false)`.
+        let expected = if spatial {
+            let s = f64::from(SCALE);
+            ((-f64::from(after.offset) * s).round() - (-f64::from(before.offset) * s).round()) as f32
+        } else {
+            40. * SCALE
+        };
+        for movement in delta(&before, &after) {
+            assert!((movement - expected).abs() < 0.04, "spatial={spatial}: {movement} vs {expected}");
+        }
     }
 }
 

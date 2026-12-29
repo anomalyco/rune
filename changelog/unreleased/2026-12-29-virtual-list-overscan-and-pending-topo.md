@@ -1,0 +1,2 @@
+- Require still-drawn virtual-list rows above a mounted window to strictly overlap the overscan band (`< overscan_px`) instead of merely touching its outer edge, so zero-overscan and small-overscan windows no longer retain one extra row above `start`.
+- Preserve `PaintKeep`'s retained previous-epoch topology delta when `note_commit_delta` records a structural commit so two-frame `cur_topo` swaps can patch incrementally instead of falling back to a full copy.
