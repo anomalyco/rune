@@ -502,3 +502,199 @@ fn stretch_height_child_inside_auto_height_retained_host_matches_root_solve() {
         assert_layout_parity(&rt_iso, &rt_full, label);
     }
 }
+
+#[test]
+fn composer_retained_growth_moves_bottom_pinned_sibling_overlay() {
+    use crate::{Live, Spring, region_with, text};
+
+    const GAP: f32 = 10.0;
+    const CHIP_H: f32 = 32.0;
+
+    struct State {
+        edit: TextEdit,
+        editor_region: RetainedRegion,
+        jump_region: RetainedRegion,
+        lane_lift: Live<[f32; 2]>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let has_newline = s.edit.text.contains('\n');
+        let timeline = region_with("session-content", 1u64, || {
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .w_full()
+                .child(el().key("msg-0").w_full().h(40.0))
+        });
+        let jump_controls = col()
+            .key("session-jump-controls")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .retained(&s.jump_region, |s: &State, _| {
+                let pills = region_with("session-pills", 1u64, || {
+                    row().key("session-pills").shrink().min_w(0.0).center_y().child(
+                        row()
+                            .key("activity-chip")
+                            .h(CHIP_H)
+                            .px(10.0)
+                            .center_y()
+                            .fill(Color::WHITE)
+                            .child(text("1 subagent").font(TextStyle::new(13.0, 500.0))),
+                    )
+                });
+                let activity = row()
+                    .key("activity-lane")
+                    .w_full()
+                    .min_h(CHIP_H)
+                    .center_y()
+                    .animate_layout()
+                    .animated_changes()
+                    .motion(Spring::new(0.2, 0.0))
+                    .child(pills);
+                let lane = row()
+                    .key("jump-lane")
+                    .pin(Some(0.0), None, Some(0.0), Some(GAP))
+                    .live_offset(s.lane_lift.smooth_with(Spring::new(0.2, 0.0)))
+                    .child(activity);
+                col()
+                    .key("session-jump-controls-inner")
+                    .w_full()
+                    .h_full()
+                    .child(lane)
+            });
+        let timeline_stack = col()
+            .key("timeline-stack")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .child(
+                col()
+                    .key("timeline-width-frame")
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .w_full()
+                    .child(
+                        col()
+                            .key("session-body")
+                            .grow(1.0)
+                            .shrink()
+                            .min_h(0.0)
+                            .w_full()
+                            .child(timeline)
+                            .child(jump_controls),
+                    ),
+            );
+        let composer_body = region_with("composer-body", has_newline, || {
+            let host = s
+                .editor_region
+                .view("composer-host", |s: &State, _| {
+                    col().key("editor-pad").w_full().child(
+                        text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(22.0))
+                            .key("prompt")
+                            .w_full()
+                            .animate_edit_layout()
+                            .on_edit(|a: &mut State| &mut a.edit),
+                    )
+                })
+                .w_full();
+            col().w_full().child(host)
+        });
+        let dock = col()
+            .key("composer-dock")
+            .w_full()
+            .pb(12.0)
+            .child(composer_body);
+        col()
+            .key("session")
+            .w_full()
+            .h_full()
+            .child(timeline_stack)
+            .child(dock)
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            State {
+                edit: TextEdit::new("asdfasdf"),
+                editor_region: RetainedRegion::new(),
+                jump_region: RetainedRegion::new(),
+                lane_lift: Live::new([0.0, 0.0]),
+            },
+            view,
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        rt.click("prompt");
+        rt.frame(DT);
+        rt
+    };
+
+    let assert_chip_clears_dock = |rt: &Runtime<State>, label: &str| {
+        let chip = rt.presented("activity-chip").expect("activity-chip presented").0;
+        let dock = rt.presented("composer-dock").expect("composer-dock presented").0;
+        let gap = dock[1] - (chip[1] + chip[3]);
+        assert!(
+            (gap - GAP).abs() < 0.5,
+            "{label}: expected {GAP}pt gap above composer-dock, got {gap} (chip={chip:?}, dock={dock:?})",
+        );
+    };
+
+    for instant in [true, false] {
+        let (mut rt_iso, mut rt_full) = (make(), make());
+        let settle = |a: &mut Runtime<State>, b: &mut Runtime<State>| {
+            let steps = if instant { 1 } else { 40 };
+            for _ in 0..steps {
+                a.frame(DT);
+                b.frame(DT);
+            }
+        };
+
+        // Line 1 -> 2: direct full commit (mirrors `has_newline` flipping false -> true).
+        rt_iso.update(|s, tx| {
+            s.edit.insert("\n");
+            if instant { tx.instant(); } else { tx.follow_edge(); }
+        });
+        rt_full.update(|s, tx| {
+            s.edit.insert("\n");
+            if instant { tx.instant(); } else { tx.follow_edge(); }
+        });
+        settle(&mut rt_iso, &mut rt_full);
+        assert_layout_parity(&rt_iso, &rt_full, "line 1 -> 2");
+        assert_chip_clears_dock(&rt_iso, "line 1 -> 2");
+
+        // Line 2 -> 3, 3 -> 4, and 4 -> 2 via `tx.retained_only`, forcing `LayoutBoundsChanged`
+        // fallback after a speculative root solve inside `PartialFlattening`.
+        for (label, next_text) in [
+            ("line 2 -> 3", "asdfasdf\n\n"),
+            ("line 3 -> 4", "asdfasdf\n\n\n"),
+            ("line 4 -> 2", "asdfasdf\n"),
+        ] {
+            rt_iso.update_retained(|s, tx| {
+                let len = s.edit.text.len();
+                s.edit.set_selection(0, len);
+                s.edit.insert(next_text);
+                if instant { tx.instant(); } else { tx.follow_edge(); }
+                tx.retained_only(s.editor_region.token());
+            });
+            rt_full.update(|s, tx| {
+                let len = s.edit.text.len();
+                s.edit.set_selection(0, len);
+                s.edit.insert(next_text);
+                if instant { tx.instant(); } else { tx.follow_edge(); }
+            });
+            settle(&mut rt_iso, &mut rt_full);
+            assert_eq!(
+                rt_iso.retained_stats().last_fallback,
+                Some(RetainedFallbackReason::LayoutBoundsChanged),
+                "{label} (instant={instant}): expected LayoutBoundsChanged fallback",
+            );
+            assert_layout_parity(&rt_iso, &rt_full, label);
+            assert_chip_clears_dock(&rt_iso, label);
+        }
+    }
+}

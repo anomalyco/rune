@@ -731,3 +731,96 @@ fn abort_full_commit_and_restore_and_clear_prev_boxes_restore_geometry() {
     assert!(st.box_layout(root).bit_eq(&b_root));
     assert!(!st.has_any_box_written());
 }
+
+#[test]
+fn abort_partial_commit_clears_sibling_final_caches_after_speculative_solve() {
+    let col_style = || LayoutStyle::rune_base(FlexDirection::Column);
+    let mut root_style = col_style();
+    root_style.set_size(Size::new(length(400.0), length(400.0)));
+    let mut grow_style = col_style();
+    grow_style.set_flex_grow(1.0);
+    grow_style.set_flex_shrink(1.0);
+    grow_style.set_min_height(LengthPercentageAuto::length(0.0));
+    let mut pill_style = col_style();
+    pill_style.set_position(Position::Absolute);
+    pill_style.set_inset(Rect {
+        left: LengthPercentageAuto::length(0.0),
+        right: LengthPercentageAuto::length(0.0),
+        top: LengthPercentageAuto::AUTO,
+        bottom: LengthPercentageAuto::length(10.0),
+    });
+    pill_style.set_height(length(32.0));
+    let dock_style = col_style();
+    let editor_style = |h: f32| {
+        let mut s = col_style();
+        s.set_height(length(h));
+        s
+    };
+    let room = Size::new(AvailableSpace::Definite(400.0), AvailableSpace::Definite(400.0));
+
+    let sync_full = |st: &mut LayoutStore, editor_h: f32| {
+        st.begin_commit();
+        let mp = st.begin_children();
+        let (pill, pd) = st.sync_node(10, 0, pill_style.clone(), None, false, mp, false);
+        let mi = st.begin_children();
+        st.push_child(pill);
+        let (inner, id) = st.sync_node(11, 1, grow_style.clone(), None, false, mi, pd);
+        let ms = st.begin_children();
+        st.push_child(inner);
+        let (sibling, sd) = st.sync_node(12, 2, grow_style.clone(), None, false, ms, id);
+        let me = st.begin_children();
+        let (editor, ed) = st.sync_node(20, 3, editor_style(editor_h), None, false, me, false);
+        let md = st.begin_children();
+        st.push_child(editor);
+        let (dock, dd) = st.sync_node(21, 4, dock_style.clone(), None, false, md, ed);
+        let mr = st.begin_children();
+        st.push_child(sibling);
+        st.push_child(dock);
+        let (root, _) = st.sync_node(1, 5, root_style.clone(), None, false, mr, sd || dd);
+        st.finish_flatten();
+        (root, sibling, inner, pill, dock, editor)
+    };
+
+    let mut st = LayoutStore::new();
+    let (root, sibling, inner, pill, dock, editor) = sync_full(&mut st, 40.0);
+    st.compute_layout(root, room, zero_leaf);
+    st.clear_box_written();
+    assert_eq!(st.box_layout(sibling).h, 360.0);
+    assert_eq!(st.box_layout(inner).h, 360.0);
+    assert_eq!(st.box_layout(pill).y, 318.0);
+    assert_eq!(st.box_layout(dock).h, 40.0);
+
+    // Speculative partial solve grows `editor` 40 -> 64, shrinking `sibling` and moving `pill` up,
+    // then aborts. Re-solving the rolled-back tree must keep `dock` at 40 (no stale 64 measure).
+    let run_aborted_growth = |st: &mut LayoutStore| {
+        st.begin_partial_commit([editor]);
+        let me = st.begin_children();
+        st.sync_node(20, 3, editor_style(64.0), None, false, me, false);
+        st.mark_dirty_and_ancestors(editor, [dock, root]);
+        st.compute_layout(root, room, zero_leaf);
+        assert_eq!(st.box_layout(pill).y, 294.0);
+        st.abort_partial_commit();
+        assert_eq!(st.box_layout(sibling).h, 360.0);
+        assert_eq!(st.box_layout(inner).h, 360.0);
+        assert_eq!(st.box_layout(pill).y, 318.0);
+        assert_eq!(st.box_layout(dock).h, 40.0);
+    };
+
+    run_aborted_growth(&mut st);
+    st.compute_layout(root, room, zero_leaf);
+    st.clear_box_written();
+    assert_eq!(st.box_layout(dock).h, 40.0);
+    assert_eq!(st.box_layout(sibling).h, 360.0);
+    assert_eq!(st.box_layout(inner).h, 360.0);
+    assert_eq!(st.box_layout(pill).y, 318.0);
+
+    // Now abort a speculative 40 -> 64 growth and immediately run the fallback full commit at 64.
+    // Clean `sibling` must not hit the aborted `PerformLayout` cache with rolled-back child boxes.
+    run_aborted_growth(&mut st);
+    sync_full(&mut st, 64.0);
+    st.compute_layout(root, room, zero_leaf);
+    assert_eq!(st.box_layout(dock).h, 64.0);
+    assert_eq!(st.box_layout(sibling).h, 336.0);
+    assert_eq!(st.box_layout(inner).h, 336.0);
+    assert_eq!(st.box_layout(pill).y, 294.0);
+}
