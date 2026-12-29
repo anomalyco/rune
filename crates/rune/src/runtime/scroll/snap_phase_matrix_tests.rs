@@ -145,8 +145,13 @@ fn sample(rt: &Runtime<State>) -> Sample {
     let ink = els.iter().find(|e| e.key.as_deref() == Some("ink")).unwrap();
     let spacer = els.iter().find(|e| e.key.as_deref() == Some("spacer")).unwrap();
     assert!(ink.rect[3] > 0. && ink.visible[3] >= ink.rect[3] - 0.01);
-    let glyphs: Vec<_> =
-        rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).map(|q| q.rect[1]).collect();
+    let nodes = rt.spatial_nodes();
+    let glyphs: Vec<_> = rt
+        .instances
+        .iter()
+        .filter(|q| q.kind() == Some(crate::render::Kind::Glyph))
+        .map(|q| q.rect[1] + nodes.get(usize::from(q.spatial_id())).map_or(0.0, |n| n.offset[1]))
+        .collect();
     assert_eq!(glyphs.len(), 10, "the label must remain painted: {ink:?}");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     Sample {

@@ -5,6 +5,64 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+/// Accumulates enclosing `SpatialNode` scroll offsets (logical pt), `snap_phase_px[1]` (device px),
+/// and the nearest enclosing scroll scope's `(rigid_gliding, rigid_corr_px)` so a nested scrollport
+/// steps its rigid-glide track on the combined window-space offset and observes parent glides even
+/// though `try_open_scroll_spatial_scope` resets `InhCold` to content-local coordinates.
+pub(in crate::runtime::paint::build) fn spatial_ancestor_scroll_rigid(
+    entries: &[crate::runtime::paint::spatial::SpatialEntry],
+    mut sid: u16,
+) -> Option<([f64; 2], f64, [bool; 2], [f32; 2])> {
+    let mut off_pt = [0.0f64; 2];
+    let mut phase_y = 0.0f64;
+    let mut nearest: Option<([bool; 2], [f32; 2])> = None;
+    let mut saw_scroll = false;
+    while sid != 0 {
+        let e = entries.get(usize::from(sid))?;
+        off_pt[0] += e.offset_pt[0];
+        off_pt[1] += e.offset_pt[1];
+        phase_y += e.snap_phase_px[1];
+        if e.is_scroll() {
+            saw_scroll = true;
+            if nearest.is_none() {
+                nearest = Some(([!e.snap_int[0], !e.snap_int[1]], e.rigid_corr_px));
+            }
+        }
+        if e.parent >= sid {
+            break;
+        }
+        sid = e.parent;
+    }
+    saw_scroll.then(|| {
+        let (gliding, corr) = nearest.unwrap_or(([false; 2], [0.0; 2]));
+        (off_pt, phase_y, gliding, corr)
+    })
+}
+
+/// Folds an enclosing spatial scroll chain's `(off_pt, phase_y, gliding, corr)` into temporary
+/// `step_node_rigid_glide` inputs without mutating the node's content-local `InhCold` offsets.
+pub(in crate::runtime::paint::build) fn apply_spatial_ancestor_rigid(
+    pcold: &mut InhCold,
+    next_cold: &mut InhCold,
+    next_rigid: &mut [f32; 2],
+    (anc_off, anc_phase_y, anc_gliding, anc_corr): ([f64; 2], f64, [bool; 2], [f32; 2]),
+) {
+    let anc_sp = anc_phase_y as f32;
+    pcold.in_scroll = true;
+    pcold.snap_phase = anc_sp;
+    pcold.snap_phase_err = anc_phase_y - f64::from(anc_sp);
+    pcold.rigid_gliding = anc_gliding;
+    pcold.rigid_corr = anc_corr;
+    next_rigid[0] += anc_off[0] as f32;
+    add_f64_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, anc_off[1]);
+    let total_phase = f64::from(next_cold.snap_phase) + next_cold.snap_phase_err + anc_phase_y;
+    let tsp = total_phase as f32;
+    next_cold.snap_phase = tsp;
+    next_cold.snap_phase_err = total_phase - f64::from(tsp);
+    next_cold.rigid_gliding = anc_gliding;
+    next_cold.rigid_corr = anc_corr;
+}
+
 /// Environment variable overriding whole-pixel scroll snapping (`"1"` / `"true"` / `"on"` / `"yes"`
 /// forces whole-pixel snapping; `"0"` / `"false"` / `"off"` / `"no"` forces continuous sub-pixel
 /// scroll glides for A/B testing).

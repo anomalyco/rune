@@ -786,6 +786,7 @@ fn resolve_scroll_pose_y_active(
     Some(hi + b_eff_shift + by_y)
 }
 
+pub(super) use rigid::{apply_spatial_ancestor_rigid, spatial_ancestor_scroll_rigid};
 #[cfg(any(test, feature = "test-helpers"))]
 #[allow(unused_imports)]
 use rigid::{SCROLL_PIXEL_SNAP_ENV, TEST_SCROLL_PIXEL_SNAP, parse_scroll_pixel_snap_override, scroll_pixel_snap_for};

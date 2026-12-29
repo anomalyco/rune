@@ -188,15 +188,18 @@ fn sample(rt: &Runtime<State>, pinned: bool) -> Sample {
         let element = get(key);
         assert!(element.visible[3] > 15., "probe must remain visible");
         let [x, y, w, h] = element.rect.map(|p| p * SCALE);
-        let mut quads = rt.instances.iter().filter(|q| {
-            let [a, b, c, d] = q.rect;
-            q.kind() == crate::render::Kind::from_f32(kind)
+        let nodes = rt.spatial_nodes();
+        let mut quads = rt.instances.iter().filter_map(|q| {
+            let off = nodes.get(usize::from(q.spatial_id())).map_or([0.0; 2], |n| n.offset);
+            let [a, b, c, d] = [q.rect[0] + off[0], q.rect[1] + off[1], q.rect[2], q.rect[3]];
+            (q.kind() == crate::render::Kind::from_f32(kind)
                 && ((a + c / 2.) - (x + w / 2.)).abs() < 2.
-                && ((b + d / 2.) - (y + h / 2.)).abs() < 2.
+                && ((b + d / 2.) - (y + h / 2.)).abs() < 2.)
+                .then_some(b)
         });
-        let q = quads.next().expect("probe paint instance");
+        let y = quads.next().expect("probe paint instance");
         assert!(quads.next().is_none(), "ambiguous probe instance");
-        q.rect[1]
+        y
     };
     Sample {
         head: first.target[1] - list.target[1],

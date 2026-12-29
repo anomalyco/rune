@@ -13,9 +13,33 @@ fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
+fn resolve_instances<S: 'static>(rt: &Runtime<S>) -> Vec<Instance> {
+    let nodes = rt.spatial_nodes();
+    rt.instances.iter().map(|&inst| {
+        let sid = usize::from(inst.spatial_id());
+        let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { return inst };
+        assert_eq!(sn.opacity, 1.0, "unexpected non-unit spatial opacity");
+        let mut out = inst.with_spatial_id(0);
+        let [dx, dy] = sn.offset;
+        out.rect[0] += dx;
+        out.rect[1] += dy;
+        let c = inst.clip;
+        out.clip = [
+            if c[0] <= -9e5 { sn.clip[0] } else { (c[0] + dx).max(sn.clip[0]) },
+            if c[1] <= -9e5 { sn.clip[1] } else { (c[1] + dy).max(sn.clip[1]) },
+            if c[2] >= 9e5 { sn.clip[2] } else { (c[2] + dx).min(sn.clip[2]) },
+            if c[3] >= 9e5 { sn.clip[3] } else { (c[3] + dy).min(sn.clip[3]) },
+        ];
+        if out.fade == [0; 4] { out.fade = sn.fade; }
+        out
+    }).collect()
+}
+
 fn assert_bit_exact<S: 'static>(copied: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
-    let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);
-    let b = bytemuck::cast_slice::<Instance, u8>(&fresh.instances);
+    let copied_insts = resolve_instances(copied);
+    let fresh_insts = resolve_instances(fresh);
+    let a = bytemuck::cast_slice::<Instance, u8>(&copied_insts);
+    let b = bytemuck::cast_slice::<Instance, u8>(&fresh_insts);
     assert_eq!(a.len(), b.len(), "{label}: instance byte count differs");
     assert_eq!(a, b, "{label}: instances are not byte-identical");
 
