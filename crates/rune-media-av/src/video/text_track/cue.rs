@@ -271,7 +271,7 @@ impl SubtitleStyle {
 }
 
 /// A contiguous span of subtitle text sharing one resolved [`SubtitleStyle`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct SubtitleRun {
     /// Run text with ASS escapes (`\N`, `\n`, `\h`) resolved.
@@ -293,7 +293,7 @@ pub struct SubtitleRun {
 /// populated. For WebVTT tracks, each active cue is wrapped as a single default-styled run with
 /// `play_res: None`, `layer: 0`, and [`SubtitleAlign::BottomCenter`] so callers can render both
 /// formats through one code path.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct SubtitleCue {
     /// Cue start timestamp in seconds (inclusive). `0.0` for browser-timed WebVTT cues on web.

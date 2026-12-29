@@ -483,6 +483,8 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.rich_style == rb.rich_style
         && ra.text_stroke == rb.text_stroke
         && ra.text_shadows == rb.text_shadows
+        && ra.text_stroke_ranges == rb.text_stroke_ranges
+        && ra.text_shadow_ranges == rb.text_shadow_ranges
         && ra.code_block_style == rb.code_block_style
         && opt_box_eq(&ra.text_gradient, &rb.text_gradient)
         && match (&ra.text_path, &rb.text_path) {

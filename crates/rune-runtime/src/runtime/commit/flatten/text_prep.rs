@@ -44,6 +44,10 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
         Some("it has `.no_wrap_range(..)` ranges")
     } else if !t.cold.case_ranges.is_empty() {
         Some("it has `.text_case_range(..)` ranges")
+    } else if !t.cold.text_stroke_ranges.is_empty() {
+        Some("it has `.text_stroke_range(..)` ranges")
+    } else if !t.cold.text_shadow_ranges.is_empty() {
+        Some("it has `.text_shadow_range(..)` ranges")
     } else if !t.cold.concealed.is_empty() {
         Some("it has `.conceal(..)` ranges")
     } else if !t.cold.replacements.is_empty() {

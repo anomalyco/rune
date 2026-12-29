@@ -657,7 +657,7 @@ impl NodePrint {
             return Some(Difference { path: self.path.clone(), what: "text", values: Some((snippet_str(a, ca), snippet_str(b, cb))) });
         }
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 36] = [
+        let parts: [TextPart; 38] = [
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
@@ -737,6 +737,12 @@ impl NodePrint {
             ("text stroke", |t| key(|h| t.cold.text_stroke.map(|s| (s.width.to_bits(), rgba(s.color))).hash(h)), None),
             ("text shadows", |t| key(|h| for sh in &t.cold.text_shadows {
                 (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
+            }), None),
+            ("text stroke ranges", |t| key(|h| for &(a, b, st) in &t.cold.text_stroke_ranges {
+                (a, b, st.map(|s| (s.width.to_bits(), rgba(s.color)))).hash(h);
+            }), None),
+            ("text shadow ranges", |t| key(|h| for &(a, b, sh) in &t.cold.text_shadow_ranges {
+                (a, b, sh.map(|s| (s.x.to_bits(), s.y.to_bits(), s.blur.to_bits(), rgba(s.color)))).hash(h);
             }), None),
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
             ("text path", |t| key(|h| t.cold.text_path.as_deref().map(crate::TextPath::hash_bits).hash(h)), None),
