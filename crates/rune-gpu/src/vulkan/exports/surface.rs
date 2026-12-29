@@ -572,10 +572,12 @@ impl<'window> Surface<'window> {
             Ok(()) => {
                 let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
                 let mut bound = self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner());
-                *bound = Some((device.0.clone(), config.usage, Arc::from(config.view_formats.as_slice())));
+                let prev = bound.replace((device.0.clone(), config.usage, Arc::from(config.view_formats.as_slice())));
                 self.inner.swapchain_gen.fetch_add(1, Ordering::AcqRel);
                 slot.configuring = slot.configuring.saturating_sub(1);
                 guard.active = false;
+                drop((bound, slot, guard, cfg_guard));
+                drop(prev);
             }
             Err(err) => {
                 drop(guard);
@@ -586,7 +588,7 @@ impl<'window> Surface<'window> {
     }
 
     pub fn unconfigure(&self) {
-        let _cfg = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (surf, mut guard) = {
             let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
             slot.configuring += 1;
@@ -598,10 +600,12 @@ impl<'window> Surface<'window> {
         }
         let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
         let mut bound = self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner());
-        *bound = None;
+        let prev = bound.take();
         self.inner.swapchain_gen.fetch_add(1, Ordering::AcqRel);
         slot.configuring = slot.configuring.saturating_sub(1);
         guard.active = false;
+        drop((bound, slot, guard, cfg_guard));
+        drop(prev);
     }
 
     #[must_use]
