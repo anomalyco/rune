@@ -8,6 +8,7 @@ use rune_font::{
 
 use crate::path_stroke::PathBuilder;
 
+use super::fallback::FallbackScratch;
 use super::layout::TextLayoutScratch;
 
 /// Maximum number of compiled [`ShapePlan`] entries retained for a single SVG compile pass.
@@ -185,6 +186,7 @@ pub(crate) struct TextCompileScratch {
     pub(crate) glyph: GlyphScratch,
     pub(crate) coords_heap: Vec<F2Dot14>,
     pub(crate) layout: TextLayoutScratch,
+    pub(crate) fallback: FallbackScratch,
 }
 
 impl TextCompileScratch {
@@ -197,6 +199,7 @@ impl TextCompileScratch {
             glyph: GlyphScratch::new(),
             coords_heap: Vec::new(),
             layout: TextLayoutScratch::new(),
+            fallback: FallbackScratch::new(),
         }
     }
 }

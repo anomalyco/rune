@@ -6,15 +6,201 @@ use crate::text::TextSystem;
 use super::{AppSpec, RuntimeConfig};
 
 /// Seeds `ImageCache`'s process-wide default SVG text font set once from app-bundled font bytes
-/// when no SVG font set has been registered yet, skipping unsupported or malformed faces.
+/// when no SVG font set has been registered yet, skipping unsupported or malformed faces, and
+/// installs a lazy system-font fallback resolver for missing glyphs (such as CJK) on native hosts.
 #[inline]
 pub(crate) fn seed_default_svg_fonts(fonts: &[&'static [u8]], families: (&str, &str)) {
     #[cfg(feature = "svg-text")]
-    if !fonts.is_empty() {
-        let _seeded = crate::ImageCache::seed_default_svg_fonts_if_unset(fonts, families.0);
+    {
+        if !fonts.is_empty() {
+            let _seeded = crate::ImageCache::seed_default_svg_fonts_if_unset(fonts, families.0);
+        }
+        #[cfg(all(feature = "text-full", not(target_arch = "wasm32")))]
+        install_svg_font_fallback();
     }
     #[cfg(not(feature = "svg-text"))]
     let _ = (fonts, families);
+}
+
+#[cfg(all(feature = "svg-text", feature = "text-full", not(target_arch = "wasm32")))]
+fn install_svg_font_fallback() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let _ = crate::ImageCache::set_seeded_svg_font_fallback_if_unset(std::sync::Arc::new(
+            resolve_svg_font_fallback,
+        ));
+    });
+}
+
+/// Resolves outline-bearing system font blobs lazily for SVG `<text>` characters missing from the
+/// app's seeded font set, reusing `rune-text`'s platform fallback and shared `mmap` blob cache.
+#[cfg(all(feature = "svg-text", feature = "text-full", not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
+pub(crate) fn resolve_svg_font_fallback(
+    chars: &[char],
+    family_list: &str,
+) -> Vec<rune_image::SvgSharedFontBytes> {
+    use std::path::PathBuf;
+
+    use crate::text::fonts::{language, system_fonts};
+
+    const MAX_NAMED_FAMILIES: usize = 8;
+    const MAX_FALLBACK_PATHS: usize = 16;
+
+    if chars.is_empty() || !system_fonts::system_fonts_enabled() {
+        return Vec::new();
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let push_unique = |dst: &mut Vec<PathBuf>, src: Vec<PathBuf>| {
+        for path in src {
+            if dst.len() >= MAX_FALLBACK_PATHS {
+                break;
+            }
+            if !dst.contains(&path) {
+                dst.push(path);
+            }
+        }
+    };
+
+    // Prefer installed families explicitly named in the SVG's `font-family` list when they map at
+    // least one missing character.
+    let mut checked_names = 0usize;
+    for raw in family_list.split(',') {
+        if checked_names >= MAX_NAMED_FAMILIES || paths.len() >= MAX_FALLBACK_PATHS {
+            break;
+        }
+        let name = raw.trim().trim_matches('"').trim_matches('\'').trim();
+        if name.is_empty() || is_generic_css_family(name) {
+            continue;
+        }
+        checked_names += 1;
+        if system_fonts::family_coverage(name, chars).is_some_and(|n| n > 0) {
+            push_unique(&mut paths, system_fonts::installed_family_files(name));
+        }
+    }
+
+    let locale = language::chosen_tag();
+    if paths.len() < MAX_FALLBACK_PATHS {
+        push_unique(
+            &mut paths,
+            system_fonts::fallback_family_files(chars, locale.as_deref()),
+        );
+    }
+
+    let mut out: Vec<rune_image::SvgSharedFontBytes> = Vec::new();
+    #[cfg(target_vendor = "apple")]
+    let mut saw_non_outline = false;
+    for path in &paths {
+        let Some(blob) = system_fonts::blobs::load_blob(path) else {
+            continue;
+        };
+        if has_standard_sfnt_outlines(blob.data()) {
+            out.push(blob.into_raw_parts().0);
+        } else {
+            #[cfg(target_vendor = "apple")]
+            {
+                saw_non_outline = true;
+            }
+        }
+    }
+
+    // On macOS 15+ / iOS 18+, CoreText's default Chinese fallback (PingFang) can expose `hvgl`-only
+    // outlines that `rune-svg`'s pure-Rust SFNT outliner cannot read; try standard-outline CJK
+    // stand-in families when needed.
+    #[cfg(target_vendor = "apple")]
+    if (out.is_empty() || saw_non_outline) && chars.iter().copied().any(system_fonts::is_cjk) {
+        let traditional = ["TC", "HK", "MO"].iter().any(|tag| family_list.contains(tag))
+            || locale
+                .as_deref()
+                .is_some_and(|l| ["Hant", "TW", "HK", "MO"].iter().any(|tag| l.contains(tag)));
+        let candidates: &[&str] = if traditional {
+            &["Heiti TC", "Heiti SC", "Hiragino Sans GB", "STHeiti", "Songti TC", "Hiragino Sans"]
+        } else {
+            &["Hiragino Sans GB", "Heiti SC", "Heiti TC", "STHeiti", "Songti SC", "Hiragino Sans"]
+        };
+        for &candidate in candidates {
+            let mut added = false;
+            for path in system_fonts::installed_family_files(candidate) {
+                if paths.contains(&path) {
+                    continue;
+                }
+                if let Some(blob) = system_fonts::blobs::load_blob(&path)
+                    && has_standard_sfnt_outlines(blob.data())
+                {
+                    paths.push(path);
+                    out.push(blob.into_raw_parts().0);
+                    added = true;
+                }
+            }
+            if added {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(all(feature = "svg-text", feature = "text-full", not(target_arch = "wasm32")))]
+fn is_generic_css_family(name: &str) -> bool {
+    name.eq_ignore_ascii_case("serif")
+        || name.eq_ignore_ascii_case("sans-serif")
+        || name.eq_ignore_ascii_case("monospace")
+        || name.eq_ignore_ascii_case("cursive")
+        || name.eq_ignore_ascii_case("fantasy")
+        || name.eq_ignore_ascii_case("system-ui")
+        || name.eq_ignore_ascii_case("ui-sans-serif")
+        || name.eq_ignore_ascii_case("ui-serif")
+        || name.eq_ignore_ascii_case("ui-monospace")
+        || name.eq_ignore_ascii_case("ui-rounded")
+}
+
+/// Returns `true` when an SFNT or TTC blob contains at least one face with `glyf`, `CFF `, or
+/// `CFF2` outlines readable by `rune-svg` (skipping `hvgl`-only and bitmap-only fonts).
+#[cfg(all(feature = "svg-text", feature = "text-full", not(target_arch = "wasm32")))]
+pub(crate) fn has_standard_sfnt_outlines(data: &[u8]) -> bool {
+    let read_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    };
+    if data.get(0..4) == Some(b"ttcf") {
+        let Some(num) = read_u32(8) else {
+            return false;
+        };
+        let count = (num as usize).min(64);
+        return (0..count).any(|i| {
+            read_u32(12 + i * 4).is_some_and(|off| sfnt_face_has_outlines(data, off as usize))
+        });
+    }
+    sfnt_face_has_outlines(data, 0)
+}
+
+#[cfg(all(feature = "svg-text", feature = "text-full", not(target_arch = "wasm32")))]
+fn sfnt_face_has_outlines(data: &[u8], base: usize) -> bool {
+    let Some(ver) = base.checked_add(4).and_then(|end| data.get(base..end)) else {
+        return false;
+    };
+    if !matches!(ver, b"\x00\x01\x00\x00" | b"OTTO" | b"true") {
+        return false;
+    }
+    let Some(nt) = base.checked_add(6).and_then(|end| data.get(base + 4..end)) else {
+        return false;
+    };
+    let count = usize::from(u16::from_be_bytes([nt[0], nt[1]]));
+    let Some(dir) = base.checked_add(12) else {
+        return false;
+    };
+    let Some(dir_end) = count.checked_mul(16).and_then(|n| dir.checked_add(n)) else {
+        return false;
+    };
+    let Some(records) = data.get(dir..dir_end) else {
+        return false;
+    };
+    records
+        .chunks_exact(16)
+        .any(|rec| matches!(&rec[0..4], b"glyf" | b"CFF " | b"CFF2"))
 }
 
 #[inline(never)]
@@ -128,3 +314,7 @@ fn run_setup_scoped(
     }
     rt
 }
+
+#[cfg(all(test, feature = "svg-text", feature = "text-full", not(target_arch = "wasm32")))]
+#[path = "runtime_init_tests.rs"]
+mod tests;

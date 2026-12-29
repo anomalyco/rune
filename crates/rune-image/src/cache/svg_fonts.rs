@@ -55,6 +55,17 @@ impl SvgFontSnapshot {
     }
 }
 
+#[cfg(feature = "svg-text")]
+impl crate::ImageCache {
+    /// Registers a lazy fallback font resolver once for default SVG font sets seeded via
+    /// `seed_default_svg_fonts_if_unset`. Explicit `set_default_svg_fonts` calls and
+    /// `svg_rgba_with_options` remain strictly isolated from host OS fonts.
+    #[doc(hidden)]
+    pub fn set_seeded_svg_font_fallback_if_unset(resolver: crate::SvgFontFallbackFn) -> bool {
+        crate::svg::set_seeded_svg_font_fallback_if_unset(resolver)
+    }
+}
+
 #[inline]
 pub(crate) fn preflight_dimensions(
     bytes: &[u8],

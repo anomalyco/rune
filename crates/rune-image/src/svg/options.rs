@@ -176,6 +176,7 @@ pub(super) const NO_SVG_FONTS_HASH: [u8; 32] = [0u8; 32];
 struct DefaultSvgFontsInner {
     hash: [u8; 32],
     set: Arc<rune_svg::FontSet>,
+    has_fallback: bool,
 }
 
 /// Pre-validated, shared SVG `<text>` font collection paired with its deterministic BLAKE3 digest.
@@ -187,7 +188,29 @@ pub(crate) struct DefaultSvgFonts(Arc<DefaultSvgFontsInner>);
 #[cfg(feature = "svg-text")]
 impl DefaultSvgFonts {
     fn new(hash: [u8; 32], set: Arc<rune_svg::FontSet>) -> Self {
-        Self(Arc::new(DefaultSvgFontsInner { hash, set }))
+        Self(Arc::new(DefaultSvgFontsInner {
+            hash,
+            set,
+            has_fallback: false,
+        }))
+    }
+
+    /// Returns a copy with `resolver` attached and a domain-separated digest. Idempotent when a
+    /// fallback resolver is already attached.
+    pub(super) fn with_fallback(&self, resolver: rune_svg::FontFallbackFn) -> Self {
+        if self.0.has_fallback {
+            return self.clone();
+        }
+        let mut set = (*self.0.set).clone();
+        set.set_fallback_resolver(Some(resolver));
+        let mut hasher = rune_core::blake3::Hasher::new();
+        hasher.update(b"rune-svg-fonts-fallback-v1\0");
+        hasher.update(&self.0.hash);
+        Self(Arc::new(DefaultSvgFontsInner {
+            hash: *hasher.finalize().as_bytes(),
+            set: Arc::new(set),
+            has_fallback: true,
+        }))
     }
 
     #[inline]
@@ -213,7 +236,10 @@ enum DefaultSvgFontsState {
     #[default]
     Unset,
     Pending(Arc<PendingSvgFonts>),
-    Resolved(DefaultSvgFonts),
+    Resolved {
+        fonts: DefaultSvgFonts,
+        seeded: bool,
+    },
 }
 
 #[cfg(feature = "svg-text")]
@@ -228,6 +254,8 @@ impl DefaultSvgFontsState {
 static HAS_DEFAULT_SVG_FONTS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "svg-text")]
 static DEFAULT_SVG_FONTS: OnceLock<RwLock<DefaultSvgFontsState>> = OnceLock::new();
+#[cfg(feature = "svg-text")]
+static SEEDED_SVG_FONT_FALLBACK: OnceLock<rune_svg::FontFallbackFn> = OnceLock::new();
 
 #[cfg(feature = "svg-text")]
 #[inline]
@@ -327,7 +355,7 @@ pub(crate) fn snapshot_default_svg_fonts() -> Option<DefaultSvgFonts> {
         .clone();
     let pending = match state {
         DefaultSvgFontsState::Unset => return None,
-        DefaultSvgFontsState::Resolved(fonts) => return Some(fonts),
+        DefaultSvgFontsState::Resolved { fonts, .. } => return Some(fonts),
         DefaultSvgFontsState::Pending(pending) => pending,
     };
     resolve_pending_default_svg_fonts(pending)
@@ -340,7 +368,11 @@ fn resolve_pending_default_svg_fonts(
     mut pending: Arc<PendingSvgFonts>,
 ) -> Option<DefaultSvgFonts> {
     loop {
-        let built = build_default_from_slices(&pending.fonts, pending.fallback_family.as_deref());
+        let mut built =
+            build_default_from_slices(&pending.fonts, pending.fallback_family.as_deref());
+        if let (Some(fonts), Some(resolver)) = (built.as_ref(), SEEDED_SVG_FONT_FALLBACK.get()) {
+            built = Some(fonts.with_fallback(Arc::clone(resolver)));
+        }
         let (outcome, retired_state, retired_built) = {
             let mut guard = default_svg_fonts_lock()
                 .write()
@@ -349,8 +381,16 @@ fn resolve_pending_default_svg_fonts(
                 &*guard,
                 DefaultSvgFontsState::Pending(current) if Arc::ptr_eq(current, &pending)
             ) {
+                if let (Some(fonts), Some(resolver)) =
+                    (built.as_ref(), SEEDED_SVG_FONT_FALLBACK.get())
+                {
+                    built = Some(fonts.with_fallback(Arc::clone(resolver)));
+                }
                 let next = match &built {
-                    Some(fonts) => DefaultSvgFontsState::Resolved(fonts.clone()),
+                    Some(fonts) => DefaultSvgFontsState::Resolved {
+                        fonts: fonts.clone(),
+                        seeded: true,
+                    },
                     None => DefaultSvgFontsState::Unset,
                 };
                 let old = std::mem::replace(&mut *guard, next);
@@ -358,7 +398,9 @@ fn resolve_pending_default_svg_fonts(
                 (Ok(built), Some(old), None)
             } else {
                 match &*guard {
-                    DefaultSvgFontsState::Resolved(fonts) => (Ok(Some(fonts.clone())), None, built),
+                    DefaultSvgFontsState::Resolved { fonts, .. } => {
+                        (Ok(Some(fonts.clone())), None, built)
+                    }
                     DefaultSvgFontsState::Unset => (Ok(None), None, built),
                     DefaultSvgFontsState::Pending(current) => {
                         (Err(Arc::clone(current)), None, built)
@@ -387,7 +429,10 @@ pub(crate) fn hash_svg_fonts_digest(hasher: &mut rune_core::blake3::Hasher, font
 #[cfg(feature = "svg-text")]
 pub(super) fn set_default_svg_fonts(options: &SvgRasterOptions) -> Result<(), ImageError> {
     let next = match options.build_default_svg_fonts()? {
-        Some(fonts) => DefaultSvgFontsState::Resolved(fonts),
+        Some(fonts) => DefaultSvgFontsState::Resolved {
+            fonts,
+            seeded: false,
+        },
         None => DefaultSvgFontsState::Unset,
     };
     let has_fonts = next.is_set();
@@ -421,9 +466,41 @@ pub(crate) fn set_default_svg_fonts_if_unset(
         drop(next);
         return Ok(false);
     }
-    *guard = DefaultSvgFontsState::Resolved(next);
+    *guard = DefaultSvgFontsState::Resolved {
+        fonts: next,
+        seeded: false,
+    };
     HAS_DEFAULT_SVG_FONTS.store(true, Ordering::Release);
     Ok(true)
+}
+
+/// Registers a lazy fallback font resolver once for default SVG font sets seeded via
+/// [`seed_default_svg_fonts_if_unset`]. Explicit [`set_default_svg_fonts`] calls and
+/// [`crate::svg_rgba_with_options`] remain strictly isolated and never invoke `resolver`.
+#[cfg(feature = "svg-text")]
+pub(crate) fn set_seeded_svg_font_fallback_if_unset(
+    resolver: rune_svg::FontFallbackFn,
+) -> bool {
+    if SEEDED_SVG_FONT_FALLBACK.set(Arc::clone(&resolver)).is_err() {
+        return false;
+    }
+    let retired = {
+        let mut guard = default_svg_fonts_lock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            DefaultSvgFontsState::Resolved {
+                fonts,
+                seeded: true,
+            } => {
+                let upgraded = fonts.with_fallback(resolver);
+                Some(std::mem::replace(fonts, upgraded))
+            }
+            _ => None,
+        }
+    };
+    drop(retired);
+    true
 }
 
 /// Records `'static` startup font slices as a pending default SVG font set when none is set,
