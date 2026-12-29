@@ -109,3 +109,155 @@ fn frame_answered_read_callbacks_see_the_frame_clock() {
     assert_eq!(rt.state.layout_clock, Some(60.0));
     assert_eq!(rt.state.presented_clock, Some(60.0));
 }
+
+#[test]
+fn batched_read_layout_builds_key_index_and_matches_linear_scan() {
+    use crate::runtime::{key_index::SCAN_READS, layout_read::window_key};
+
+    struct State {
+        panel_base: f32,
+        show_leaving: bool,
+        show_first_dup: bool,
+        show_slash_literal: bool,
+        results: Vec<(String, Option<[f32; 4]>)>,
+    }
+
+    fn batch_view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(400.0, 400.0);
+        if s.show_slash_literal {
+            root = root.child(el().key("a/b").size(77.0, 10.0));
+        }
+        root = root
+            .child(col().key("a").child(el().key("b").size(33.0, 10.0)))
+            .child(col().key("other").children((0..12).map(|i| el().key(format!("cell-{i}")).size(10.0 + i as f32, 8.0))))
+            .child(col().key("panel").children((0..12).map(|i| el().key(format!("cell-{i}")).size(s.panel_base + i as f32, 8.0))));
+        if s.show_first_dup {
+            root = root.child(col().key("dup-a").child(el().key("dup-exit").size(21.0, 10.0)));
+        }
+        root = root.child(col().key("dup-b").child(el().key("dup-exit").size(42.0, 10.0)));
+        if s.show_leaving {
+            root = root.child(el().key("leaving").size(64.0, 10.0));
+        }
+        let srows = col().key("srows").w_full().children((0..6).map(|i| el().key(format!("srow-{i}")).size(100.0, 20.0)));
+        root.child(col().key("scroll").size(100.0, 60.0).scroll(ScrollSpec { stick_bottom: false }).child(srows))
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            panel_base: 50.0,
+            show_leaving: true,
+            show_first_dup: true,
+            show_slash_literal: false,
+            results: Vec::new(),
+        },
+        batch_view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().key_index().is_none(), "initial frame should not eagerly build KeyIndex");
+
+    // Up to SCAN_READS non-empty layout reads (even alongside empty-key and non-layout pick reads)
+    // keep scanning instead of building KeyIndex.
+    let stale = rt.update_if(|s, tx| {
+        s.results.clear();
+        for i in 0..SCAN_READS {
+            let key = format!("cell-{i}");
+            tx.read_layout(key.clone(), move |s: &mut State, r, tx| {
+                s.results.push((key, r));
+                tx.live_only();
+            });
+        }
+        for _ in 0..2 {
+            tx.read_layout("", |s: &mut State, r, tx| {
+                s.results.push((String::new(), r));
+                tx.live_only();
+            });
+            tx.read_frame_damage(|_: &mut State, _, tx| tx.live_only());
+        }
+        false
+    });
+    assert!(!stale);
+    assert!(rt.core().key_index().is_none(), "at most SCAN_READS non-empty layout reads should not index");
+    assert_eq!(rt.state.results.len(), SCAN_READS + 2);
+
+    // Scroll, start exits on `leaving` and `dup-a/dup-exit`, and prepend literal `a/b` so it gets
+    // a newer slot than `a`'s child `b` while appearing earlier in pre-order.
+    rt.update(|s, tx| {
+        s.show_leaving = false;
+        s.show_first_dup = false;
+        s.show_slash_literal = true;
+        tx.scroll_to_instant("scroll", 0.0, 40.0);
+    });
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("leaving") && e.exiting));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("dup-exit") && e.exiting));
+    assert!(rt.core().key_index().is_none(), "new commit starts without a KeyIndex");
+
+    let mut queries: Vec<String> = (0..12).map(|i| format!("cell-{i}")).collect();
+    queries.extend(
+        ["panel/cell-3", "other/cell-3", "panel/missing", "nowhere", "", "srow-3", "leaving", "dup-exit", "dup-a/dup-exit", "a/b"]
+            .into_iter()
+            .map(String::from),
+    );
+    assert!(queries.len() > SCAN_READS);
+
+    let expected: Vec<(String, Option<[f32; 4]>)> = queries
+        .iter()
+        .map(|k| {
+            let rect = (!k.is_empty()).then(|| rt.core().layout_of_tree(None, &window_key(k))).flatten();
+            (k.clone(), rect)
+        })
+        .collect();
+
+    let batch = queries.clone();
+    let stale = rt.update_if(move |s, tx| {
+        s.results.clear();
+        for key in batch {
+            tx.read_layout(key.clone(), move |s: &mut State, r, tx| {
+                s.results.push((key, r));
+                tx.live_only();
+            });
+        }
+        false
+    });
+    assert!(!stale);
+    assert!(rt.core().key_index().is_some(), "batch exceeding SCAN_READS must build KeyIndex");
+    assert_eq!(rt.state.results, expected, "indexed batch must match unindexed linear scan");
+
+    let got = |k: &str| rt.state.results.iter().find(|(name, _)| name == k).and_then(|(_, r)| *r);
+    assert_eq!(got("cell-3").map(|r| r[2]), Some(13.0), "duplicate bare key picks first present node");
+    assert_eq!(got("panel/cell-3").map(|r| r[2]), Some(53.0), "scoped key picks panel child");
+    assert_eq!(got("panel/missing"), None);
+    assert_eq!(got("nowhere"), None);
+    assert_eq!(got(""), None);
+    assert_eq!(got("leaving").map(|r| r[2]), Some(64.0), "exiting-only key still resolves");
+    assert_eq!(got("dup-exit").map(|r| r[2]), Some(42.0), "present duplicate beats exiting duplicate");
+    assert_eq!(got("dup-a/dup-exit").map(|r| r[2]), Some(21.0), "scoped exiting key still resolves");
+    assert_eq!(got("a/b").map(|r| r[2]), Some(77.0), "multi-tail tie follows pre-order, not slot index");
+    for (k, rect) in &expected {
+        assert_eq!(rt.core().window_layout_now(k), *rect, "window_layout_now({k:?})");
+    }
+
+    // A later commit invalidates the old KeyIndex and a fresh batch reads the updated geometry.
+    rt.update(|s, tx| {
+        s.panel_base = 90.0;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert!(rt.core().key_index().is_none(), "commit must invalidate prior KeyIndex");
+    let stale = rt.update_if(|s, tx| {
+        s.results.clear();
+        for i in 0..=SCAN_READS {
+            let key = format!("panel/cell-{i}");
+            tx.read_layout(key.clone(), move |s: &mut State, r, tx| {
+                s.results.push((key, r));
+                tx.live_only();
+            });
+        }
+        false
+    });
+    assert!(!stale);
+    assert!(rt.core().key_index().is_some());
+    assert_eq!(rt.state.results[3].1.map(|r| r[2]), Some(93.0));
+}

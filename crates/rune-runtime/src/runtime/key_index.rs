@@ -324,20 +324,25 @@ impl KeyIndex {
 
     /// `TreeState` counterpart of [`Self::first_in`].
     #[doc(hidden)] pub fn first_in_tree(&self, tree: &types::TreeState, scope: Option<&str>, selector: &str) -> Option<usize> {
-        tails(selector).filter_map(|key| {
-            let mut i = *self.keys.get(&hash(key))?;
+        let mut best: Option<usize> = None;
+        for key in tails(selector) {
+            let Some(&(mut i)) = self.keys.get(&hash(key)) else { continue };
             while i != NONE {
                 let idx = i as usize;
                 let n = tree.node(idx);
                 if crate::flight::selects(selector, &n.path, n.key.as_deref())
                     && node_in_scope_tree(tree, idx, scope)
                 {
-                    return Some(idx);
+                    best = Some(match best {
+                        None => idx,
+                        Some(prev) => earlier_in_tree_walk(tree, prev, idx),
+                    });
+                    break;
                 }
                 i = self.next_key[idx];
             }
-            None
-        }).min()
+        }
+        best
     }
 
     /// The nodes keyed exactly `key`, in order.
@@ -400,6 +405,21 @@ impl KeyIndex {
             && crate::flight::selects(selector, &n.path, n.key.as_deref())
             && node_in_scope(nodes, i, scope)
     })
+}
+
+/// Returns whichever of `a` and `b` appears first in [`types::TreeState::walk_nodes`].
+///
+/// Only called when two distinct `/`-tails of the same selector both match, where slot indices can
+/// diverge from pre-order or present-before-exiting order after exits or slot reuse.
+fn earlier_in_tree_walk(tree: &types::TreeState, a: usize, b: usize) -> usize {
+    if a == b || !tree.topo_is_synced() {
+        return a.min(b);
+    }
+    match (tree.is_present(a), tree.is_present(b)) {
+        (true, false) => a,
+        (false, true) => b,
+        _ => tree.walk_nodes().find_map(|(i, _)| (i == a || i == b).then_some(i)).unwrap_or(a),
+    }
 }
 
 /// `TreeState` counterpart of [`node_in_scope`].
