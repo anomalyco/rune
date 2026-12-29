@@ -469,6 +469,7 @@ fn resolve_wide_pipeline<'a>(
         (Some(p), RunPipeline::PinnedImage) => pick(p, variant::PINNED_SLOT_IMAGE),
         (Some(p), RunPipeline::PinnedImageFast) => pick(p, variant::PINNED_SLOT_IMAGE_FAST),
         (Some(p), RunPipeline::PinnedTriangle) => pick(p, variant::PINNED_SLOT_TRIANGLE),
+        (Some(p), RunPipeline::PinnedGradient) => pick(p, variant::PINNED_SLOT_GRADIENT),
         (Some(_), RunPipeline::General) => base,
     }
 }
@@ -525,6 +526,10 @@ impl Renderer {
             }
             // Core-and-rim fast shaders place their interior core in prepared `g.viewport` pixels,
             // so mask them off whenever the hardware viewport is scaled or offset.
+            if !unscaled_viewport {
+                ready[variant::PINNED_SLOT_RECT] = false;
+                ready[variant::PINNED_SLOT_GRADIENT] = false;
+            }
             if !unscaled_viewport || sp_blocks.1 {
                 ready[variant::PINNED_SLOT_RECT_FAST] = false;
             }

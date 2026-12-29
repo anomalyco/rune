@@ -81,8 +81,8 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
 /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
 /// 7=Triangle (Windfoil DX12/Vulkan), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
-/// plain/circular-rounded rect), 10=LayerOpaque (write-only `blend: None` Classic composite).
-pub const PINNED_SLOTS: usize = 11;
+/// plain/circular-rounded rect), 10=LayerOpaque (write-only `blend: None`), 11=Gradient (Classic).
+pub const PINNED_SLOTS: usize = 12;
 pub const PINNED_SLOT_RECT: usize = 0;
 pub const PINNED_SLOT_SHADOW: usize = 1;
 pub const PINNED_SLOT_GLYPH: usize = 2;
@@ -94,6 +94,7 @@ pub const PINNED_SLOT_TRIANGLE: usize = 7;
 pub const PINNED_SLOT_RECT_OPAQUE: usize = 8;
 pub const PINNED_SLOT_RECT_FAST: usize = 9;
 pub const PINNED_SLOT_LAYER_OPAQUE: usize = 10;
+pub const PINNED_SLOT_GRADIENT: usize = 11;
 
 /// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
 /// `Kind` discriminant, whether it compiles from outline-free Classic WGSL, and its `.dxbc`
@@ -138,7 +139,7 @@ const _: () = {
         assert!(slot < PINNED_SLOTS);
         assert!(slot != PINNED_SLOT_IMAGE_FAST);
         assert!(slot != PINNED_SLOT_RECT_OPAQUE);
-        assert!(slot != PINNED_SLOT_RECT_FAST && slot != PINNED_SLOT_LAYER_OPAQUE);
+        assert!(slot != PINNED_SLOT_RECT_FAST && slot != PINNED_SLOT_LAYER_OPAQUE && slot != PINNED_SLOT_GRADIENT);
         let mut j = i + 1;
         while j < DXBC_PINNED.len() {
             assert!(DXBC_PINNED[j].slot != slot);

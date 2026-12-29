@@ -83,7 +83,8 @@ impl HoistKey {
             RunPipeline::PinnedShadow
             | RunPipeline::PinnedImage
             | RunPipeline::PinnedImageFast
-            | RunPipeline::PinnedTriangle => None,
+            | RunPipeline::PinnedTriangle
+            | RunPipeline::PinnedGradient => None,
         }
     }
 
@@ -193,6 +194,8 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
         | RunKind::Image
         | RunKind::ImageLarge
         | RunKind::Triangle
+        | RunKind::Gradient
+        | RunKind::GradientLarge
         | RunKind::Other
         | RunKind::Unknown => None,
     }

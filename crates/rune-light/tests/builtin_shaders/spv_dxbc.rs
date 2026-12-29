@@ -99,6 +99,7 @@ fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
         ("rune/pinned_windfoil (k2 glyph)", pin(&windfoil, 2)),
         ("rune/pinned_windfoil (k6 triangle)", pin(&windfoil, 6)),
         ("rune/pinned_classic (k2 glyph_atlas)", pin(&classic, 2)),
+        ("rune/pinned_classic (k4 gradient)", pin(&classic, 4)),
         ("rune/pinned_classic (k7 image)", pin(&classic, 7)),
         ("rune/pinned_classic (k8 layer)", pin(&classic, 8)),
     ]
@@ -246,8 +247,8 @@ fn every_builtin_shader_has_precompiled_spv() {
     );
     assert_eq!(
         all_table_keys.len(),
-        73,
-        "expected 68 built-in shaders + 5 layer_blur override variants = 73 SPIR-V entries"
+        74,
+        "expected 69 built-in shaders + 5 layer_blur override variants = 74 SPIR-V entries"
     );
 }
 
@@ -388,5 +389,5 @@ fn every_builtin_shader_has_precompiled_dxbc() {
     all_keys.sort();
     all_keys.dedup();
     assert_eq!(all_keys.len(), total, "split DXBC tables must not overlap");
-    assert_eq!(all_keys.len(), 161, "expected all 161 precompiled DXBC SM 5.1 stage entries across 68 built-in shaders");
+    assert_eq!(all_keys.len(), 163, "expected all 163 precompiled DXBC SM 5.1 stage entries across 69 built-in shaders");
 }

@@ -225,6 +225,7 @@ pub(in crate::upload) fn hash_block_batch_and_flags(block: &[Instance]) -> (u64,
                 flags |= BLOCK_FLAG_COMPACT_GLYPH;
                 (inst.params[2].to_bits(), RunKind::of(inst) as u32)
             }
+            Some(Kind::Gradient) => (0u32, RunKind::of(inst) as u32),
             Some(Kind::Layer) => {
                 flags |= layer_block_flag(inst);
                 (0u32, 0u32)

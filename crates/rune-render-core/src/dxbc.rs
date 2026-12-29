@@ -54,6 +54,11 @@ pub fn vertex() -> Option<&'static [u8]> {
     lookup_uber_dxbc(super::uber_wgsl::UBER_DXBC_VS_KEY)
 }
 
+/// Precompiled 14-vertex core-and-rim vertex stage for `PINNED_SLOT_RECT` (`pinned_classic` `k0`).
+pub fn vertex_pinned_rect() -> Option<&'static [u8]> {
+    lookup_uber_dxbc(super::uber_wgsl::PINNED_RECT_DXBC_VS_KEY)
+}
+
 /// Precompiled Windfoil uber fragment stage, resolved from `rune-gpu`'s lazy `uber_dx12.dxbc`.
 pub fn fragment() -> Option<&'static [u8]> {
     lookup_uber_dxbc(super::uber_wgsl::UBER_DXBC_FS_KEY)
@@ -235,7 +240,11 @@ pub fn uber_pinned_slot<T>(
     }
     let at = pinned_spec_index(slot)?;
     let spec = super::variant::DXBC_PINNED[at];
-    let vs = vertex()?;
+    let vs = if slot == super::variant::PINNED_SLOT_RECT {
+        vertex_pinned_rect()?
+    } else {
+        vertex()?
+    };
     let fragment = fragment_pinned(at).filter(|f| !f.is_empty())?;
     load(
         device,

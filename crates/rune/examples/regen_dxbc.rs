@@ -81,6 +81,9 @@ fn main() {
         let archive_wgsl = rune::render::pinned_spec_wgsl_blake3(archive_spec)
             .expect("shader.wgsl's PINNED_KIND");
         let (fs_pinned_len, _) = uber_arch.stage(&archive_wgsl, "fs");
+        if spec.kind == 0 {
+            let _ = uber_arch.stage(&archive_wgsl, "vs");
+        }
         let tag = spec.tag;
         pinned_wgsl.push(format!("\"{spec_wgsl}\""));
         pinned_names.push(tag.to_owned());

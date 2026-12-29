@@ -179,6 +179,7 @@ mod flat_core_stub {
         UBER_DUAL_DXBC_FS_KEY,
         UBER_DUAL_DXBC_VS_KEY,
         UBER_DXBC_FS_KEY,
+        PINNED_RECT_DXBC_VS_KEY,
         UBER_DXBC_VS_KEY,
     );
 }

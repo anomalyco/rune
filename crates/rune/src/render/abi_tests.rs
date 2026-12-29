@@ -545,11 +545,11 @@ fn pipeline_runs_matches_reference_across_valid_unknown_and_out_of_bounds_spans(
     ];
     for lcd in [false, true] {
         for pinned in [
-            [true, true, true, true, true, true, false, true, true, true, false],
-            [true, true, true, true, true, false, false, false, false, true, false],
-            [true, true, false, true, false, true, false, true, true, false, false],
-            [true, false, false, false, false, false, false, false, false, false, false],
-            [false, false, false, false, false, false, false, false, false, false, false],
+            [true, true, true, true, true, true, false, true, true, true, false, true],
+            [true, true, true, true, true, false, false, false, false, true, false, false],
+            [true, true, false, true, false, true, false, true, true, false, false, true],
+            [true, false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false, false],
         ] {
             for span in [0..0, 0..1, 0..9, 2..7, 3..6, 7..13, 9..13, 11..11] {
                 let got: Vec<_> = pipeline_runs(&kinds, span.clone(), pinned, lcd).collect();
@@ -860,7 +860,7 @@ fn wgsl_generated_constants_match_naga_ir() {
     assert_eq!(windfoil.const_bool("OUTLINE_SUBPIXEL").unwrap(), sc::OUTLINE_SUBPIXEL);
 
     // Every pinned variant (Windfoil and outline-free Classic) and dual-source resolve cleanly.
-    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Triangle.as_u32(), Kind::Image.as_u32(), Kind::Layer.as_u32()] {
+    for kind in [variant::PINNED[0], variant::PINNED[1], variant::PINNED[2], Kind::Gradient.as_u32(), Kind::Triangle.as_u32(), Kind::Image.as_u32(), Kind::Layer.as_u32()] {
         let src = variant::pinned_wgsl(kind).expect("pinned_wgsl");
         let m = parse_and_validate(&src).expect("parse pinned WGSL");
         assert_eq!(m.const_f32("PINNED_KIND").unwrap(), kind as f32);

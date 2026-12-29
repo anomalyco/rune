@@ -33,7 +33,7 @@ const fn is_effect_record(inst: &Instance) -> bool {
 #[inline]
 fn batch_key_changed(old: &Instance, new: &Instance) -> bool {
     bytemuck::cast::<[f32; 4], u128>(old.params) != bytemuck::cast::<[f32; 4], u128>(new.params)
-        || (matches!(new.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph))
+        || (matches!(new.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph | Kind::Gradient))
             && RunKind::of(old) != RunKind::of(new))
 }
 

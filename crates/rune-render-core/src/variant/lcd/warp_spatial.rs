@@ -185,6 +185,7 @@ pub(crate) const fn conservative_ready_mask(
         return [false; PINNED_SLOTS];
     }
     ready[PINNED_SLOT_RECT_OPAQUE] = false;
+    ready[crate::variant::PINNED_SLOT_GRADIENT] = false;
     if sp_blocks.1 {
         ready[PINNED_SLOT_RECT_FAST] = false;
     }
