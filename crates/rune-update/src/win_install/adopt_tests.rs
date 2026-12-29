@@ -470,3 +470,88 @@ fn adopt_rejects_mismatch_traversal_other_owner_and_unsigned_policy() {
     );
     assert!(registry::entry_root_under(&sb.targets.uninstall_key, "Example.App").is_some());
 }
+
+#[test]
+fn adopt_preserves_velopack_string_vector_app_user_model_id() {
+    let sb = Sandbox::new("velopack-vec-aumid");
+    let spec = demo_spec();
+    let (parent, _current, exe) = sb.make_velopack_layout("ExampleApp", "Example.exe");
+    let update_exe = parent.join("Update.exe");
+    sb.write_foreign_entry("Example.App", &parent, "Example");
+
+    let start_lnk = sb
+        .targets
+        .start_menu_dir
+        .as_ref()
+        .unwrap()
+        .join("Example.lnk");
+    let desktop_lnk = sb.targets.desktop_dir.as_ref().unwrap().join("Example.lnk");
+    for lnk in [&start_lnk, &desktop_lnk] {
+        shortcut::create(lnk, &update_exe, "", None, "Example", &parent).unwrap();
+        shortcut::set_arguments_for_test(lnk, "--processStart Example.exe").unwrap();
+        // Match Velopack's `InitPropVariantFromStringVector` (`VT_VECTOR | VT_LPWSTR`).
+        shortcut::set_app_id_vector_for_test(lnk, &["velopack.Example.App"]).unwrap();
+    }
+
+    let empty_vec_lnk = sb
+        .targets
+        .taskbar_pins_dir
+        .as_ref()
+        .unwrap()
+        .join("EmptyVec.lnk");
+    shortcut::create(&empty_vec_lnk, &update_exe, "", None, "Example", &parent).unwrap();
+    shortcut::set_app_id_vector_for_test(&empty_vec_lnk, &[]).unwrap();
+
+    let outcome = adopt_in(
+        &sb.targets,
+        &spec,
+        &exe,
+        &[velopack_candidate("Example.App")],
+        &WindowsPublisherPolicy::Disabled,
+    )
+    .expect("adopt succeeds");
+
+    match outcome {
+        AdoptOutcome::Adopted {
+            repaired_shortcuts,
+            preserved_app_user_model_ids,
+            ..
+        } => {
+            assert_eq!(repaired_shortcuts, 3);
+            assert_eq!(
+                preserved_app_user_model_ids,
+                vec!["velopack.Example.App".to_owned()]
+            );
+        }
+        other => panic!("expected Adopted, got {other:?}"),
+    }
+
+    for lnk in [&start_lnk, &desktop_lnk] {
+        assert!(shortcut::target_of(lnk).is_some_and(|t| same_path(&t, &exe)));
+        assert_eq!(shortcut::arguments_of_for_test(lnk).as_deref(), Some(""));
+        assert_eq!(
+            shortcut::app_id_of_for_test(lnk).as_deref(),
+            Some("velopack.Example.App")
+        );
+    }
+    // An empty string vector has no AUMID to preserve, so adopt stamps `spec.app_id`.
+    assert_eq!(
+        shortcut::app_id_of_for_test(&empty_vec_lnk).as_deref(),
+        Some(spec.app_id.as_str())
+    );
+
+    let again = adopt_in(
+        &sb.targets,
+        &spec,
+        &exe,
+        &[velopack_candidate("Example.App")],
+        &WindowsPublisherPolicy::Disabled,
+    )
+    .unwrap();
+    assert_eq!(
+        again,
+        AdoptOutcome::AlreadyOwned {
+            preserved_app_user_model_ids: vec!["velopack.Example.App".to_owned()],
+        }
+    );
+}

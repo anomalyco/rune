@@ -7,13 +7,14 @@ use super::{ComPtr, ComResult, Guid, HResult, IUnknown};
 use core::mem::size_of;
 use core::ptr;
 use core::slice;
-use rune_win32::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
-use rune_win32::Win32::System::Com::CoTaskMemAlloc;
-use rune_win32::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+use rune_win32::Win32::Foundation::{SysStringLen, VARIANT_FALSE, VARIANT_TRUE};
+use rune_win32::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
+use rune_win32::Win32::System::Com::StructuredStorage::{CALPWSTR, PROPVARIANT, PropVariantClear};
 use rune_win32::Win32::System::Variant::{
     VARENUM, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_CLSID, VT_I4, VT_I8, VT_LPWSTR,
     VT_R8, VT_TYPEMASK, VT_UI4, VT_UI8, VT_UNKNOWN, VT_VECTOR, VariantClear, VariantInit,
 };
+use rune_win32::core::PWSTR;
 
 /// Owning RAII wrapper around a Win32 OLE `VARIANT` (`VariantClear` on `Drop`).
 #[repr(transparent)]
@@ -187,22 +188,57 @@ impl PropVariant {
 
     /// Allocates a `VT_LPWSTR` `PROPVARIANT` backed by `CoTaskMemAlloc` (freed by `PropVariantClear`).
     pub fn from_wide(s: &str) -> ComResult<Self> {
-        let mut wide: Vec<u16> = s.encode_utf16().collect();
-        wide.push(0);
-        let bytes = wide
-            .len()
-            .checked_mul(size_of::<u16>())
-            .ok_or(HResult::E_OUTOFMEMORY)?;
-        // SAFETY: Requesting `bytes` bytes from the COM task allocator (`PropVariantClear` frees it).
-        let buf = unsafe { CoTaskMemAlloc(bytes) }.cast::<u16>();
-        if buf.is_null() {
-            return Err(HResult::E_OUTOFMEMORY);
-        }
-        // SAFETY: `buf` is non-null and holds at least `wide.len()` `u16` elements.
-        unsafe { ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len()) };
+        let buf = alloc_wide_co_task(s)?;
         let mut pv = Self::empty();
         pv.0.Anonymous.Anonymous.vt = VT_LPWSTR;
         pv.0.Anonymous.Anonymous.Anonymous.pwszVal = buf;
+        Ok(pv)
+    }
+
+    /// Allocates a `VT_VECTOR | VT_LPWSTR` `PROPVARIANT` backed by `CoTaskMemAlloc` (freed by
+    /// `PropVariantClear`), matching Win32's `InitPropVariantFromStringVector`.
+    pub fn from_wide_vector(values: &[&str]) -> ComResult<Self> {
+        let count = u32::try_from(values.len()).map_err(|_| HResult::E_INVALIDARG)?;
+        let mut pv = Self::empty();
+        pv.0.Anonymous.Anonymous.vt = VT_VECTOR | VT_LPWSTR;
+        if count == 0 {
+            pv.0.Anonymous.Anonymous.Anonymous.calpwstr = CALPWSTR {
+                cElems: 0,
+                pElems: ptr::null_mut(),
+            };
+            return Ok(pv);
+        }
+        let array_bytes = values
+            .len()
+            .checked_mul(size_of::<PWSTR>())
+            .ok_or(HResult::E_OUTOFMEMORY)?;
+        // SAFETY: Requesting `array_bytes` bytes for `values.len()` `PWSTR` pointers from the COM
+        // task allocator (`PropVariantClear` frees the array and every element on drop).
+        let elems = unsafe { CoTaskMemAlloc(array_bytes) }.cast::<PWSTR>();
+        if elems.is_null() {
+            return Err(HResult::E_OUTOFMEMORY);
+        }
+        for (i, s) in values.iter().enumerate() {
+            match alloc_wide_co_task(s) {
+                Ok(buf) => {
+                    // SAFETY: `i < values.len()` and `elems` holds `values.len()` `PWSTR` slots.
+                    unsafe { elems.add(i).write(buf) };
+                }
+                Err(err) => {
+                    for prev in 0..i {
+                        // SAFETY: Slots `0..i` hold `CoTaskMemAlloc` buffers initialized above.
+                        unsafe { CoTaskMemFree(elems.add(prev).read().cast()) };
+                    }
+                    // SAFETY: `elems` was allocated by `CoTaskMemAlloc` above.
+                    unsafe { CoTaskMemFree(elems.cast()) };
+                    return Err(err);
+                }
+            }
+        }
+        pv.0.Anonymous.Anonymous.Anonymous.calpwstr = CALPWSTR {
+            cElems: count,
+            pElems: elems,
+        };
         Ok(pv)
     }
 
@@ -246,23 +282,34 @@ impl PropVariant {
         }
     }
 
-    /// Reads a `VT_LPWSTR` `PROPVARIANT` into a UTF-8 `String`.
+    /// Reads a wide-string `PROPVARIANT` (`VT_LPWSTR`, `VT_BSTR`, or the first element of
+    /// `VT_VECTOR | VT_LPWSTR` / `VT_VECTOR | VT_BSTR`) into a UTF-8 `String`.
     pub fn as_wide_string(&self) -> Option<String> {
-        // SAFETY: Checks `vt == VT_LPWSTR` and non-null `pwszVal` before scanning to NUL.
+        const VT_LPWSTR_VEC: VARENUM = VT_VECTOR | VT_LPWSTR;
+        const VT_BSTR_VEC: VARENUM = VT_VECTOR | VT_BSTR;
+        // SAFETY: Each match arm reads only the union member corresponding to `inner.vt`, checks
+        // vector counts and pointers for null before dereferencing, and decodes only valid buffers.
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;
-            if inner.vt != VT_LPWSTR {
-                return None;
+            match inner.vt {
+                VT_LPWSTR => Some(read_wide_nul(inner.Anonymous.pwszVal)),
+                VT_LPWSTR_VEC => {
+                    let vec = inner.Anonymous.calpwstr;
+                    if vec.cElems == 0 || vec.pElems.is_null() {
+                        return None;
+                    }
+                    Some(read_wide_nul(*vec.pElems))
+                }
+                VT_BSTR => Some(read_bstr(inner.Anonymous.bstrVal)),
+                VT_BSTR_VEC => {
+                    let vec = inner.Anonymous.cabstr;
+                    if vec.cElems == 0 || vec.pElems.is_null() {
+                        return None;
+                    }
+                    Some(read_bstr(*vec.pElems))
+                }
+                _ => None,
             }
-            let p = inner.Anonymous.pwszVal;
-            if p.is_null() {
-                return Some(String::new());
-            }
-            let mut len = 0usize;
-            while *p.add(len) != 0 {
-                len += 1;
-            }
-            Some(String::from_utf16_lossy(slice::from_raw_parts(p, len)))
         }
     }
 
@@ -340,4 +387,57 @@ impl Drop for PropVariant {
     fn drop(&mut self) {
         self.clear();
     }
+}
+
+fn alloc_wide_co_task(s: &str) -> ComResult<PWSTR> {
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide
+        .len()
+        .checked_mul(size_of::<u16>())
+        .ok_or(HResult::E_OUTOFMEMORY)?;
+    // SAFETY: Requesting `bytes` bytes from the COM task allocator (`PropVariantClear` /
+    // `CoTaskMemFree` frees it).
+    let buf = unsafe { CoTaskMemAlloc(bytes) }.cast::<u16>();
+    if buf.is_null() {
+        return Err(HResult::E_OUTOFMEMORY);
+    }
+    // SAFETY: `buf` is non-null and holds at least `wide.len()` `u16` elements.
+    unsafe { ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len()) };
+    Ok(buf)
+}
+
+/// Decodes a NUL-terminated UTF-16 string pointer into a UTF-8 `String` (null -> empty).
+///
+/// # Safety
+/// `p` must be null or point to a valid NUL-terminated UTF-16 buffer.
+unsafe fn read_wide_nul(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: Caller guarantees `p` is a valid NUL-terminated UTF-16 buffer.
+    unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(slice::from_raw_parts(p, len))
+    }
+}
+
+/// Decodes a COM `BSTR` pointer into a UTF-8 `String` (null -> empty).
+///
+/// # Safety
+/// `b` must be null or a valid COM `BSTR`.
+unsafe fn read_bstr(b: *const u16) -> String {
+    if b.is_null() {
+        return String::new();
+    }
+    // SAFETY: Caller guarantees `b` is a valid non-null `BSTR`.
+    let len = unsafe { SysStringLen(b) as usize };
+    if len == 0 {
+        return String::new();
+    }
+    // SAFETY: `b` is non-null with at least `len` initialized UTF-16 code units.
+    String::from_utf16_lossy(unsafe { slice::from_raw_parts(b, len) })
 }

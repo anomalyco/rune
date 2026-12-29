@@ -502,6 +502,35 @@ pub(crate) fn arguments_of_for_test(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 #[allow(unsafe_code)]
+pub(crate) fn set_app_id_vector_for_test(path: &Path, app_ids: &[&str]) -> Result<(), String> {
+    let path_w = wide_nul(path.as_os_str()).map_err(|e| e.to_string())?;
+    let _com = CoGuard::init().map_err(|e| e.to_string())?;
+    let value = PropVariant::from_wide_vector(app_ids).map_err(|e| e.to_string())?;
+    // SAFETY: COM calls on an owned `IShellLinkW` instance; `value` is a valid
+    // `VT_VECTOR | VT_LPWSTR` `PropVariant` cleared on drop.
+    unsafe {
+        let link: ComPtr<IShellLinkW> =
+            co_create(&CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+        let file: ComPtr<IPersistFile> = link.cast().map_err(|e| e.to_string())?;
+        (file.vtbl().Load)(file.as_raw(), path_w.as_ptr(), STGM_READWRITE)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        let store: ComPtr<IPropertyStore> = link.cast().map_err(|e| e.to_string())?;
+        (store.vtbl().SetValue)(store.as_raw(), &PKEY_APP_USER_MODEL_ID, value.as_raw_ptr())
+            .ok()
+            .map_err(|e| e.to_string())?;
+        (store.vtbl().Commit)(store.as_raw())
+            .ok()
+            .map_err(|e| e.to_string())?;
+        (file.vtbl().Save)(file.as_raw(), ptr::null(), 1)
+            .ok()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
 pub(crate) fn app_id_of_for_test(path: &Path) -> Option<String> {
     let path_w = wide_nul(path.as_os_str()).ok()?;
     let _com = CoGuard::init().ok()?;

@@ -18,10 +18,13 @@ use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use rune_win32::Win32::System::Com::CoTaskMemAlloc;
+use rune_win32::Win32::System::Com::StructuredStorage::{CABSTR, PROPVARIANT};
 use rune_win32::Win32::System::Variant::{
     VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_CLSID, VT_EMPTY, VT_I4, VT_I8, VT_LPWSTR, VT_R8,
-    VT_UNKNOWN,
+    VT_UNKNOWN, VT_VECTOR,
 };
+use rune_win32::core::BSTR;
 
 #[test]
 fn guid_layout_and_conversion() {
@@ -333,6 +336,69 @@ fn prop_variant_round_trip() {
 
     let pv_clsid = PropVariant::from_clsid(&IStream::IID).expect("VT_CLSID");
     assert_eq!(pv_clsid.vt(), VT_CLSID);
+}
+
+#[test]
+fn prop_variant_wide_string_vectors_and_bstr() {
+    assert_eq!(PropVariant::empty().as_wide_string(), None);
+    assert_eq!(PropVariant::from_i64(42).as_wide_string(), None);
+    assert_eq!(
+        PropVariant::from_wide("").expect("empty VT_LPWSTR").as_wide_string().as_deref(),
+        Some("")
+    );
+
+    // Velopack stores PKEY_AppUserModel_ID as a 1-element VT_VECTOR | VT_LPWSTR.
+    let pv_vec_one =
+        PropVariant::from_wide_vector(&["velopack.Example.App"]).expect("VT_VECTOR | VT_LPWSTR");
+    assert_eq!(pv_vec_one.vt(), VT_VECTOR | VT_LPWSTR);
+    assert_eq!(
+        pv_vec_one.as_wide_string().as_deref(),
+        Some("velopack.Example.App")
+    );
+
+    let pv_vec_many =
+        PropVariant::from_wide_vector(&["first.App", "second.App"]).expect("multi string vector");
+    assert_eq!(pv_vec_many.as_wide_string().as_deref(), Some("first.App"));
+
+    let pv_vec_empty = PropVariant::from_wide_vector(&[]).expect("empty string vector");
+    assert_eq!(pv_vec_empty.vt(), VT_VECTOR | VT_LPWSTR);
+    assert_eq!(pv_vec_empty.as_wide_string(), None);
+
+    // VT_BSTR and VT_VECTOR | VT_BSTR.
+    let mut raw_bstr = PROPVARIANT::default();
+    raw_bstr.Anonymous.Anonymous.vt = VT_BSTR;
+    raw_bstr.Anonymous.Anonymous.Anonymous.bstrVal = BStr::new("bstr.Example.App").unwrap().into_raw();
+    // SAFETY: `raw_bstr` is an owned `VT_BSTR` `PROPVARIANT` cleared on drop.
+    let pv_bstr = unsafe { PropVariant::from_raw(raw_bstr) };
+    assert_eq!(pv_bstr.as_wide_string().as_deref(), Some("bstr.Example.App"));
+
+    // SAFETY: Allocates a 1-element `CABSTR` array via `CoTaskMemAlloc` freed by `PropVariantClear`.
+    let bstr_elems = unsafe { CoTaskMemAlloc(size_of::<BSTR>()) }.cast::<BSTR>();
+    assert!(!bstr_elems.is_null());
+    // SAFETY: `bstr_elems` holds 1 `BSTR` slot.
+    unsafe { bstr_elems.write(BStr::new("vec.bstr.Example.App").unwrap().into_raw()) };
+    let mut raw_bstr_vec = PROPVARIANT::default();
+    raw_bstr_vec.Anonymous.Anonymous.vt = VT_VECTOR | VT_BSTR;
+    raw_bstr_vec.Anonymous.Anonymous.Anonymous.cabstr = CABSTR {
+        cElems: 1,
+        pElems: bstr_elems,
+    };
+    // SAFETY: `raw_bstr_vec` is an owned `VT_VECTOR | VT_BSTR` `PROPVARIANT` cleared on drop.
+    let pv_bstr_vec = unsafe { PropVariant::from_raw(raw_bstr_vec) };
+    assert_eq!(
+        pv_bstr_vec.as_wide_string().as_deref(),
+        Some("vec.bstr.Example.App")
+    );
+
+    let mut raw_bstr_vec_empty = PROPVARIANT::default();
+    raw_bstr_vec_empty.Anonymous.Anonymous.vt = VT_VECTOR | VT_BSTR;
+    raw_bstr_vec_empty.Anonymous.Anonymous.Anonymous.cabstr = CABSTR {
+        cElems: 0,
+        pElems: ptr::null_mut(),
+    };
+    // SAFETY: `raw_bstr_vec_empty` is a valid empty `VT_VECTOR | VT_BSTR` `PROPVARIANT`.
+    let pv_bstr_vec_empty = unsafe { PropVariant::from_raw(raw_bstr_vec_empty) };
+    assert_eq!(pv_bstr_vec_empty.as_wide_string(), None);
 }
 
 #[test]
