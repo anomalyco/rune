@@ -3,7 +3,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::rc::{Rc, Weak};
+
+use rune::TextStyle;
+use rune::memo::PairHasher;
 
 use super::layout::SlotRef;
 use super::{TabOverflow, TabSlot};
@@ -15,18 +19,21 @@ pub(super) const FALLBACK_CONTENT_WIDTH: f32 = 120.0;
 /// Maximum strip entries kept in the runtime-scoped natural-width cache.
 const KEPT: usize = 64;
 
-/// Cache epoch: invalidates cached raw intrinsic widths when text scale, hover mode, or
-/// close-button presence changes.
+/// Cache epoch: invalidates cached raw intrinsic widths when text scale, hover mode,
+/// close-button presence, or resolved title font changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CacheEpoch {
     text_scale_bits: u32,
     hover_none: bool,
     has_close: bool,
+    font_digest: (u64, u64),
 }
 
 impl CacheEpoch {
-    pub(super) fn new(text_scale: f32, hover_none: bool, has_close: bool) -> Self {
-        Self { text_scale_bits: text_scale.to_bits(), hover_none, has_close }
+    pub(super) fn new(text_scale: f32, hover_none: bool, has_close: bool, font: TextStyle) -> Self {
+        let mut h = PairHasher::new();
+        font.hash(&mut h);
+        Self { text_scale_bits: text_scale.to_bits(), hover_none, has_close, font_digest: h.finish128() }
     }
 }
 

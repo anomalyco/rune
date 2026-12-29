@@ -9274,6 +9274,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn TabStrip::row_height(self, points: f32) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub fn TabStrip::tab_radius(self, radius: f32) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub fn TabStrip::tabs(self, tabs: impl IntoIterator<Item = TabItem<'a, S>>) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
+- `pub fn TabStrip::title_font(self, font: TextStyle) -> Self` [crates/rune-kit-core/src/shell/tab_strip.rs]
 - `pub struct TabStripMetrics` [crates/rune-kit-core/src/tokens/metrics/containers.rs]
 - `pub TabStripMetrics.radius: f32` [crates/rune-kit-core/src/tokens/metrics/containers.rs]
 - `pub fn TabStripMetrics::kit(k: &Kit) -> TabStripMetrics` [crates/rune-kit-core/src/tokens/metrics/containers.rs]

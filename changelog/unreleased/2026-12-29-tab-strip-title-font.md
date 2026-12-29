@@ -1,0 +1,1 @@
+- Add `TabStrip::title_font(TextStyle)` (`rune-kit-core`) to override the font used to draw and measure tab titles, keeping `TabItem::italic` layered on top, vertical subtitles on `k.ty.ui_compact`, and tab memoization and lazy intrinsic-width caching keyed on the resolved font (#13554).

@@ -4,7 +4,8 @@ use super::*;
 fn warm_open_get_and_record_preserve_and_update_cached_widths() {
     natural_cache().borrow_mut().0.clear();
     let probe = NaturalCacheProbe::current();
-    let epoch = CacheEpoch::new(1.0, false, true);
+    let font = TextStyle::new(13.0, 500.0);
+    let epoch = CacheEpoch::new(1.0, false, true, font);
     let slots = [TabSlot::new("a"), TabSlot::new("b")];
 
     let cache = StripNaturalCache::open("strip-warm", epoch, &slots);
@@ -31,7 +32,7 @@ fn warm_open_get_and_record_preserve_and_update_cached_widths() {
     assert_eq!(warm.get("a"), Some(96.0));
 
     // Epoch change invalidates cached tab widths; stale handles read None.
-    let epoch2 = CacheEpoch::new(1.25, false, true);
+    let epoch2 = CacheEpoch::new(1.25, false, true, font);
     let next = StripNaturalCache::open("strip-warm", epoch2, &slots);
     assert_eq!(next.get("a"), None);
     next.record("a", 110.0);
@@ -44,13 +45,19 @@ fn warm_open_get_and_record_preserve_and_update_cached_widths() {
     next.record("a", 120.0);
     assert!(probe.contains("strip-warm"));
     assert_eq!(next.get("a"), Some(120.0));
+
+    // Title-font change also invalidates cached tab widths.
+    let font_epoch = CacheEpoch::new(1.25, false, true, TextStyle::new(12.0, 400.0));
+    let refonted = StripNaturalCache::open("strip-warm", font_epoch, &slots);
+    assert_eq!(refonted.get("a"), None);
+    assert_eq!(next.get("a"), None);
 }
 
 #[test]
 fn open_evicts_at_kept_cap_and_prunes_stale_tab_ids() {
     natural_cache().borrow_mut().0.clear();
     let probe = NaturalCacheProbe::current();
-    let epoch = CacheEpoch::new(1.0, false, false);
+    let epoch = CacheEpoch::new(1.0, false, false, TextStyle::new(13.0, 500.0));
 
     for i in 0..KEPT {
         let _ = StripNaturalCache::open(&format!("s-{i}"), epoch, &[]);
@@ -82,8 +89,9 @@ fn open_evicts_at_kept_cap_and_prunes_stale_tab_ids() {
 fn warm_open_shares_slot_and_rest_eviction_round_trips() {
     natural_cache().borrow_mut().0.clear();
     let probe = NaturalCacheProbe::current();
-    let epoch = CacheEpoch::new(1.0, false, true);
-    let epoch2 = CacheEpoch::new(1.5, false, true);
+    let font = TextStyle::new(13.0, 500.0);
+    let epoch = CacheEpoch::new(1.0, false, true, font);
+    let epoch2 = CacheEpoch::new(1.5, false, true, font);
     let slots = [TabSlot::new("a")];
 
     let first = StripNaturalCache::open("strip-shared", epoch, &slots);
