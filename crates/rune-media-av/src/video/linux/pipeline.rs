@@ -139,11 +139,11 @@ impl GstPipeline {
             drop(appsink);
         }
         self.plane_pool.close();
-        let all_non_playsink_stopped =
-            self.playbin.as_ref().is_some_and(GstElementRef::stop_non_playsink_children);
         if let Some(slot) = self.stream_slot.take() {
             slot.clear();
         }
+        let all_non_playsink_stopped =
+            self.playbin.as_ref().is_some_and(GstElementRef::stop_non_playsink_children);
         if all_non_playsink_stopped {
             self.dmabuf_lifecycle.mark_pipeline_stopped();
         }

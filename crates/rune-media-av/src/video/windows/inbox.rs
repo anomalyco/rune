@@ -146,11 +146,14 @@ impl Inbox {
 pub(super) struct Pipe {
     inbox: Mutex<Inbox>,
     wake: Condvar,
+    /// Cancels in-flight blocking reads on live [`MediaStream`](crate::video::MediaStream) sources
+    /// when the player drops.
+    pub(super) cancel: crate::video::ReadCancel,
 }
 
 impl Pipe {
     pub(super) fn new(inbox: Inbox) -> Arc<Pipe> {
-        Arc::new(Pipe { inbox: Mutex::new(inbox), wake: Condvar::new() })
+        Arc::new(Pipe { inbox: Mutex::new(inbox), wake: Condvar::new(), cancel: crate::video::ReadCancel::new() })
     }
     pub(super) fn lock(&self) -> MutexGuard<'_, Inbox> {
         lock(&self.inbox)

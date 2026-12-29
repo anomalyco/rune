@@ -36,6 +36,9 @@ impl Drop for Still {
 
 /// Opens `source` and reads its facts; for video, a reader for its pictures too.
 pub(super) fn open(source: &MediaSource, kind: Kind) -> Result<(Option<Still>, Meta), String> {
+    if source.is_live() {
+        return Err("live media streams cannot be decoded as headless stills".into());
+    }
     let target = mf::Target::from_source(source)?;
     let _com = ComGuard::init_mta()?;
     let lib = mf::library()?;

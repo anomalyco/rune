@@ -237,19 +237,24 @@ pub(super) const fn should_await_replacement_on_live_downgrade(seeking: bool) ->
 /// Clearing the slot during teardown drops the backing stream deterministically even if `playbin`
 /// stays alive while an audio sink blocks inside `set_state(Null)`.
 #[derive(Clone)]
-pub(super) struct MediaStreamSlot(Arc<Mutex<Option<MediaStream>>>);
+pub(super) struct MediaStreamSlot(Arc<Mutex<Option<MediaStream>>>, crate::video::ReadCancel);
 
 impl MediaStreamSlot {
     pub(super) fn new(stream: MediaStream) -> Self {
-        Self(Arc::new(Mutex::new(Some(stream))))
+        Self(Arc::new(Mutex::new(Some(stream))), crate::video::ReadCancel::new())
     }
 
     pub(super) fn get(&self) -> Option<MediaStream> {
         crate::lock::lock(&self.0).clone()
     }
 
-    /// Clears the slot and drops any previously held [`MediaStream`] outside the mutex lock.
+    pub(super) fn cancel(&self) -> &crate::video::ReadCancel {
+        &self.1
+    }
+
+    /// Cancels in-flight reads, clears the slot, and drops any held [`MediaStream`] unlocked.
     pub(super) fn clear(&self) {
+        self.1.cancel();
         let prev = crate::lock::lock(&self.0).take();
         drop(prev);
     }
@@ -320,7 +325,7 @@ pub(super) const PREROLL_TIMEOUT_ERROR: &str = "timed out waiting for GStreamer 
 /// URIs) that can safely rebuild a fresh GStreamer pipeline on a preroll stall.
 pub(super) fn is_local_seekable_source(source: &ResolvedSource) -> bool {
     match source {
-        ResolvedSource::AppSrc(_) => true,
+        ResolvedSource::AppSrc(stream) => !stream.is_live(),
         ResolvedSource::Uri(uri) => {
             uri.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
         }

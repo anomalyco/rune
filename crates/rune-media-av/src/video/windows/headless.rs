@@ -125,6 +125,13 @@ pub(in crate::video) fn created(shared: &Arc<Shared>) {
         && super::target::is_remote_hls_url(url)
     {
         lock(&shared.ctl).fail(super::target::HLS_UNSUPPORTED_ERROR.to_owned());
+        return;
+    }
+    if let MediaSource::Stream(stream) = &shared.source
+        && stream.is_live()
+        && let Some(err) = super::target::unsupported_live_container(stream.ext())
+    {
+        lock(&shared.ctl).fail(err);
     }
 }
 

@@ -266,6 +266,10 @@ static AUDIO_BUSY: AtomicBool = AtomicBool::new(false);
 static TICKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn created(shared: &Arc<Shared>) {
+    if shared.source.is_live() {
+        lock(&shared.ctl).fail(stream::LIVE_UNSUPPORTED_ERROR.to_owned());
+        return;
+    }
     if let Some(e) = asset::unsupported_format(&shared.source, shared.kind) {
         lock(&shared.ctl).fail(e);
         return;

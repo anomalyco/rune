@@ -360,7 +360,7 @@ fn opened(c: &mut Control, mut meta: Meta) {
     if c.video_only {
         meta.sound = false;
     }
-    let duration = finite_positive_duration(meta.duration);
+    let duration = if c.live_stream { None } else { finite_positive_duration(meta.duration) };
     c.meta = Some(meta);
     c.duration = duration;
     c.size = meta.size;

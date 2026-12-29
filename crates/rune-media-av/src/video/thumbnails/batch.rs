@@ -308,6 +308,10 @@ mod worker {
                 );
                 return;
             }
+            if self.source.is_live() {
+                self.fail_remaining("thumbnails are not supported for live media streams");
+                return;
+            }
             #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
             self.open_and_drive(
                 crate::video::macos::open_thumbnails(&self.source, &self.headers, self.max_size, self.precision),

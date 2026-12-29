@@ -406,8 +406,17 @@ impl std::ops::Deref for StreamAsset {
     }
 }
 
+pub(super) const LIVE_UNSUPPORTED_ERROR: &str = if cfg!(target_os = "ios") {
+    "raw live byte streams aren't supported on iOS (AVFoundation requires a known-length random-access stream or an HLS .m3u8 URL); use Player::url with HLS or a finite MediaStream"
+} else {
+    "raw live byte streams aren't supported on macOS (AVFoundation requires a known-length random-access stream or an HLS .m3u8 URL); use Player::url with HLS or a finite MediaStream"
+};
+
 /// Opens `stream` behind a synthetic `rune-stream://<id>.<ext>` URL served by a loader delegate.
 pub(super) fn open(stream: &MediaStream) -> Result<StreamAsset, String> {
+    if stream.is_live() {
+        return Err(LIVE_UNSUPPORTED_ERROR.to_owned());
+    }
     let ext = if stream.ext().is_empty() { "bin" } else { stream.ext() };
     let text = format!("{SCHEME}://{}.{ext}", stream.id());
     let url = NSURL::with_string(&NSString::from_str(&text)).ok_or_else(|| format!("invalid media stream URL: {text}"))?;

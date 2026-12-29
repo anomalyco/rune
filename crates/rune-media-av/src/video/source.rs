@@ -174,6 +174,7 @@ pub trait ByteStream: Send + Sync {
 pub struct MediaStream {
     id: u64,
     stream: Arc<dyn ByteStream>,
+    live: Option<super::live::LiveStreamReader>,
 }
 
 static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
@@ -181,7 +182,83 @@ static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 impl MediaStream {
     /// Wraps `stream` in a handle with a fresh identity.
     pub fn new(stream: Arc<dyn ByteStream>) -> Self {
-        Self { id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed), stream }
+        Self { id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed), stream, live: None }
+    }
+
+    /// Creates a bounded, appendable, sequential live byte stream (4 MiB default capacity) and its
+    /// [`LiveStreamWriter`](super::LiveStreamWriter) producer handle.
+    ///
+    /// Pass the returned [`MediaStream`] to [`Player::stream`] or [`Player::audio_stream`] and
+    /// push container bytes as they arrive from an app-owned demuxer or transmuxer. Live players
+    /// report `duration() == None`, treat `seek`, `seek_fast`, `step`, and `set_looping` as
+    /// no-ops, and do not restart after [`PlayerState::Ended`](super::PlayerState::Ended).
+    ///
+    /// Platform support:
+    /// - **Linux (GStreamer):** sequential `appsrc` (`GST_APP_STREAM_TYPE_STREAM`, unknown size)
+    ///   for locally demuxable containers supported by installed plugins (such as fMP4, MPEG-TS,
+    ///   and FLV), keeping the local-only `autoplug-select` restriction active (playlists,
+    ///   adaptive manifests, SDP, and network/URI-handler elements remain blocked).
+    /// - **Windows (Media Foundation):** non-seekable, unknown-length `IMFByteStream` for
+    ///   streaming containers accepted by Media Foundation (such as MPEG-TS, MP3, and ADTS/AAC).
+    ///   FLV and seek-requiring containers (such as MP4/MOV/M4A/3GP) fail immediately with a
+    ///   clear error.
+    /// - **macOS, iOS, Android, and web:** fail immediately in `PlayerState::Failed` (use
+    ///   [`Player::url`] with HLS on Apple/Android, or `Player::web_custom` /
+    ///   `Player::web_media_stream` on web).
+    ///
+    /// Synchronous metadata probing ([`probe_media`](super::probe_media)), thumbnails, and
+    /// headless virtual-clock stills reject live streams immediately instead of blocking.
+    pub fn live(
+        mime: impl Into<String>,
+        ext: impl Into<String>,
+    ) -> (Self, super::live::LiveStreamWriter) {
+        Self::live_with_capacity(mime, ext, super::live::DEFAULT_LIVE_CAPACITY)
+    }
+
+    /// Like [`MediaStream::live`], with an explicit bounded buffer `capacity` in bytes (clamped
+    /// to at least 1 byte).
+    pub fn live_with_capacity(
+        mime: impl Into<String>,
+        ext: impl Into<String>,
+        capacity: usize,
+    ) -> (Self, super::live::LiveStreamWriter) {
+        let buf = super::live::LiveBuffer::new(mime.into(), normalize_ext(ext.into()), capacity);
+        let stream = Self {
+            id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
+            stream: Arc::new(super::live::LiveByteStream::new(Arc::clone(&buf))),
+            live: Some(super::live::LiveStreamReader::new(Arc::clone(&buf))),
+        };
+        (stream, super::live::LiveStreamWriter::new(buf))
+    }
+
+    /// Whether this handle is an appendable, unknown-length live stream created by
+    /// [`MediaStream::live`] or [`MediaStream::live_with_capacity`].
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn read_live(&self, dst: &mut [u8], cancel: &ReadCancel) -> io::Result<usize> {
+        match &self.live {
+            Some(reader) => reader.read(dst, cancel),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "media stream is not live")),
+        }
+    }
+
+    #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
+    pub(crate) fn try_read_live(&self, dst: &mut [u8]) -> io::Result<usize> {
+        match &self.live {
+            Some(reader) => reader.try_read(dst),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, "media stream is not live")),
+        }
+    }
+
+    #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
+    pub(crate) fn is_live_eof(&self) -> bool {
+        self.live.as_ref().is_some_and(super::live::LiveStreamReader::is_eof)
     }
 
     /// A handle over an owned byte slice, described by its `mime` type hint and `ext`ension.
@@ -345,6 +422,13 @@ pub enum MediaSource {
     Url(String),
     /// In-memory media described by a [`MediaStream`].
     Stream(MediaStream),
+}
+
+impl MediaSource {
+    /// Whether this source is an appendable live [`MediaStream`].
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self, Self::Stream(stream) if stream.is_live())
+    }
 }
 
 impl From<&str> for MediaSource {
