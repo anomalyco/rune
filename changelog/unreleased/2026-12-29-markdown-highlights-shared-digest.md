@@ -1,0 +1,1 @@
+- `rune-kit`: Share `Markdown::highlights` storage behind an `Rc` (zero-alloc when empty) and cache its 128-bit memo digest once at construction, so windowed Markdown documents and tables no longer deep-clone or re-hash all document highlights per virtual row (#13335).

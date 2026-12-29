@@ -175,6 +175,63 @@ impl std::hash::Hash for Highlight {
     }
 }
 
+pub(in crate::markdown) type HighlightEntry = (Vec<Range<usize>>, Highlight);
+
+/// Shared, immutable [`Markdown::highlights`] storage paired with a precomputed 128-bit
+/// [`memo::PairHasher`] digest so virtual-row clones and per-row memo base hashing stay `O(1)`.
+///
+/// Empty instances store `None` and never allocate.
+#[derive(Clone, Default)]
+pub(in crate::markdown) struct Highlights {
+    items: Option<Rc<[HighlightEntry]>>,
+    digest: (u64, u64),
+}
+
+impl Highlights {
+    #[inline]
+    pub(in crate::markdown) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn as_slice(&self) -> &[HighlightEntry] {
+        self.items.as_deref().unwrap_or_default()
+    }
+
+    fn from_vec(items: Vec<HighlightEntry>) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut h = memo::PairHasher::new();
+        items.as_slice().hash(&mut h);
+        let digest = h.finish128();
+        Self { items: Some(Rc::from(items)), digest }
+    }
+}
+
+impl std::ops::Deref for Highlights {
+    type Target = [HighlightEntry];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl FromIterator<HighlightEntry> for Highlights {
+    fn from_iter<T: IntoIterator<Item = HighlightEntry>>(iter: T) -> Self {
+        Self::from_vec(iter.into_iter().collect())
+    }
+}
+
+impl std::hash::Hash for Highlights {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.items.is_some().hash(state);
+        self.digest.hash(state);
+    }
+}
+
 /// An item accepted by [`Markdown::highlights`]: a `Range<usize>`, a match `Vec<Range<usize>>`
 /// from [`find`], or either paired with a [`Highlight`] (by value or reference).
 pub trait HighlightItem: Sized {
@@ -270,5 +327,126 @@ mod tests {
         assert!(struck.resolved_key_matches(3, &Markdown::highlight_key(3)));
         assert!(full.resolved_key_matches(3, "match-0"));
         assert!(!full.resolved_key_matches(3, &Markdown::highlight_key(3)));
+    }
+
+    fn hls_hash(h: &Highlights) -> u64 {
+        let mut s = DefaultHasher::new();
+        h.hash(&mut s);
+        s.finish()
+    }
+
+    #[derive(Default)]
+    struct CountingHasher {
+        bytes: usize,
+    }
+
+    impl Hasher for CountingHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.bytes += bytes.len();
+        }
+    }
+
+    fn hls_hashed_bytes(h: &Highlights) -> usize {
+        let mut s = CountingHasher::default();
+        h.hash(&mut s);
+        s.bytes
+    }
+
+    #[test]
+    fn highlights_empty_is_zero_alloc_and_matches_default() {
+        let new = Highlights::new();
+        let def = Highlights::default();
+        let collected: Highlights = std::iter::empty().collect();
+        for h in [&new, &def, &collected] {
+            assert!(h.items.is_none(), "empty Highlights must not allocate an Rc");
+            assert!(h.is_empty());
+            assert_eq!(h.len(), 0);
+        }
+        assert_eq!(hls_hash(&new), hls_hash(&def));
+        assert_eq!(hls_hash(&new), hls_hash(&collected));
+        assert!(Markdown::new("hello").highlights.items.is_none());
+        assert!(Markdown::new("hello").highlights(std::iter::empty::<Range<usize>>()).highlights.items.is_none());
+    }
+
+    #[test]
+    fn highlights_share_storage_across_clone_and_virtual_clone() {
+        let md = Markdown::new("alpha beta gamma").highlights([
+            (vec![0..5, 6..10], Highlight::new().key("k0")),
+            (vec![11..16], Highlight::current()),
+        ]);
+        let direct = md.highlights.clone();
+        let virt = md.clone_for_virtual();
+
+        let orig_rc = md.highlights.items.as_ref().expect("non-empty highlights");
+        let direct_rc = direct.items.as_ref().expect("cloned highlights");
+        let virt_rc = virt.highlights.items.as_ref().expect("virtual-cloned highlights");
+        assert!(Rc::ptr_eq(orig_rc, direct_rc));
+        assert!(Rc::ptr_eq(orig_rc, virt_rc));
+        assert_eq!(virt.highlights.len(), 2);
+        assert_eq!(virt.highlights[0].0, vec![0..5, 6..10]);
+        assert!(virt.highlights[1].1.current);
+        assert_eq!(hls_hash(&md.highlights), hls_hash(&virt.highlights));
+    }
+
+    #[test]
+    fn highlights_hash_is_constant_size_and_tracks_all_changes() {
+        let base_items = || [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0))];
+        let base: Highlights = base_items().into_iter().collect();
+        let same: Highlights = base_items().into_iter().collect();
+        let neg_zero_and_cleared_ring: Highlights = [(
+            vec![0..2, 4..6],
+            Highlight::new().pad(-0.0).radius(-0.0).vpad(-0.0).ring(Color::WHITE, 1.0).ring(Color::WHITE, 0.0),
+        )]
+        .into_iter()
+        .collect();
+        assert_eq!(hls_hash(&base), hls_hash(&same));
+        assert_eq!(hls_hash(&base), hls_hash(&neg_zero_and_cleared_ring));
+        assert_ne!(hls_hash(&base), hls_hash(&Highlights::default()));
+
+        // Hashing writes only the cached presence flag + 128-bit digest regardless of entry count.
+        let many: Highlights = (0..1_000usize).map(|i| (vec![i..i + 1], Highlight::new())).collect();
+        assert_eq!(hls_hashed_bytes(&base), hls_hashed_bytes(&many));
+        assert_eq!(hls_hashed_bytes(&many), 1 + 16);
+
+        let variants: Vec<(&str, Highlights)> = vec![
+            ("range start", [(vec![1..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0))].into_iter().collect()),
+            ("range end", [(vec![0..3, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0))].into_iter().collect()),
+            ("range order", [(vec![4..6, 0..2], Highlight::new().pad(0.0).radius(0.0).vpad(0.0))].into_iter().collect()),
+            (
+                "range grouping",
+                [
+                    (vec![0..2], Highlight::new().pad(0.0).radius(0.0).vpad(0.0)),
+                    (vec![4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ("current", [(vec![0..2, 4..6], Highlight::current().pad(0.0).radius(0.0).vpad(0.0))].into_iter().collect()),
+            ("bg", [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0).bg(Color::WHITE))].into_iter().collect()),
+            ("fg", [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0).fg(Color::BLACK))].into_iter().collect()),
+            ("ring", [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0).ring(Color::WHITE, 1.5))].into_iter().collect()),
+            ("pad", [(vec![0..2, 4..6], Highlight::new().pad(2.0).radius(0.0).vpad(0.0))].into_iter().collect()),
+            ("radius", [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(2.0).vpad(0.0))].into_iter().collect()),
+            ("vpad", [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(2.0))].into_iter().collect()),
+            ("key", [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0).key("m"))].into_iter().collect()),
+            ("strike", [(vec![0..2, 4..6], Highlight::new().pad(0.0).radius(0.0).vpad(0.0).strike())].into_iter().collect()),
+        ];
+        for (label, variant) in &variants {
+            assert_ne!(hls_hash(&base), hls_hash(variant), "digest must diverge on {label}");
+        }
+
+        // Memo digest on `Markdown` matches across `clone_for_virtual` and invalidates on change.
+        let style = MarkdownStyle::neutral(true);
+        let md_a = Markdown::new("abcdef").highlights([(0..2, Highlight::new())]);
+        let md_b = Markdown::new("abcdef").highlights([(0..2, Highlight::current())]);
+        let md_a_virt = md_a.clone_for_virtual();
+        let d_a = md_a.memo_digest(6, (1, 2), &style, false, None, None, false, 0);
+        let d_a_virt = md_a_virt.memo_digest(6, (1, 2), &style, false, None, None, false, 0);
+        let d_b = md_b.memo_digest(6, (1, 2), &style, false, None, None, false, 0);
+        assert_eq!(d_a, d_a_virt);
+        assert_ne!(d_a, d_b);
     }
 }

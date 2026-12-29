@@ -229,7 +229,7 @@ pub struct Markdown {
     stream_key: Option<StreamSourceKey>,
     style: Option<MarkdownStyle>,
     block_keys: Vec<(usize, String)>,
-    highlights: Vec<(Vec<Range<usize>>, Highlight)>,
+    highlights: highlight::Highlights,
     dialect: Dialect,
     input_transform: Option<InputTransform>,
     reveal: f32,
