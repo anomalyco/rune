@@ -1,0 +1,1 @@
+- Linux (`rune-media-av`): stopped clamping small non-zero GStreamer `appsrc` `need-data` reads up to 4096 bytes so pull-mode random-access demuxers such as `qtdemux` receive exact small header reads when playing in-memory MP4 streams (#13330).

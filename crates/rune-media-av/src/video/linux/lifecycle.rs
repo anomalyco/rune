@@ -255,6 +255,25 @@ impl MediaStreamSlot {
     }
 }
 
+/// Default read size in bytes when GStreamer's `appsrc` `need-data` passes `length == 0`.
+pub(super) const APPSRC_DEFAULT_CHUNK: usize = 64 * 1024;
+/// Upper bound in bytes for a single `appsrc` `need-data` read.
+pub(super) const APPSRC_MAX_CHUNK: usize = 256 * 1024;
+
+/// Computes the byte count to read for an `appsrc` `need-data` request.
+///
+/// Uses [`APPSRC_DEFAULT_CHUNK`] when `length == 0`, and otherwise preserves small requests
+/// (such as 8–16 byte MP4 box headers pulled by `qtdemux` in random-access mode) capped at
+/// [`APPSRC_MAX_CHUNK`].
+#[inline]
+pub(super) fn appsrc_read_len(length: std::ffi::c_uint) -> usize {
+    if length == 0 {
+        APPSRC_DEFAULT_CHUNK
+    } else {
+        (length as usize).min(APPSRC_MAX_CHUNK)
+    }
+}
+
 /// Playbin factory selection policy when constructing a Linux GStreamer pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaybinChoice {
@@ -701,5 +720,22 @@ mod lifecycle_tests {
             0,
             "retain_unstopped must keep quarantined and late samples alive",
         );
+    }
+
+    #[test]
+    fn appsrc_read_len_preserves_small_reads_and_bounds_extremes() {
+        use super::{APPSRC_DEFAULT_CHUNK, APPSRC_MAX_CHUNK, appsrc_read_len};
+        use std::ffi::c_uint;
+
+        assert_eq!(appsrc_read_len(0), APPSRC_DEFAULT_CHUNK);
+        for small in [1, 8, 16, 512, 4095] {
+            assert_eq!(appsrc_read_len(small), small as usize);
+        }
+        assert_eq!(appsrc_read_len(4096), 4096);
+        assert_eq!(appsrc_read_len(64 * 1024), 64 * 1024);
+        let max = c_uint::try_from(APPSRC_MAX_CHUNK).expect("max chunk fits in c_uint");
+        assert_eq!(appsrc_read_len(max), APPSRC_MAX_CHUNK);
+        assert_eq!(appsrc_read_len(max + 1), APPSRC_MAX_CHUNK);
+        assert_eq!(appsrc_read_len(c_uint::MAX), APPSRC_MAX_CHUNK);
     }
 }
