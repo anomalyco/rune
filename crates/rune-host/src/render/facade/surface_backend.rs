@@ -59,7 +59,7 @@ struct MediaSurfaceRenderer {
     inner: MediaSurfaceRendererInner,
     scratch: Vec<MediaSurfaceDraw>,
     #[cfg(feature = "media")]
-    grader: Option<Box<std::sync::Mutex<crate::video::PlayerGrader>>>,
+    grader: Option<std::sync::Mutex<Box<dyn crate::video::PlayerGraderBackend>>>,
 }
 
 impl SurfaceBuildingBackend for MediaSurfaceBuilding {
@@ -231,22 +231,25 @@ impl SurfaceRendererBackend for MediaSurfaceRenderer {
         }
         #[cfg(feature = "media")]
         if crate::video::any_grade_active() {
-            let grader = self
-                .grader
-                .get_or_insert_with(|| {
-                    Box::new(std::sync::Mutex::new(crate::video::PlayerGrader::new(device, queue)))
-                })
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner());
-            grader.begin_prepare(device, queue);
-            self.inner.prepare_with_overrides(
-                device,
-                queue,
-                &self.scratch,
-                viewport,
-                Some(&mut |surface, imported| grader.prepare_surface(surface, imported)),
-            );
-            grader.end_prepare();
+            if self.grader.is_none()
+                && let Some(grader) = crate::video::new_player_grader(device, queue)
+            {
+                self.grader = Some(std::sync::Mutex::new(grader));
+            }
+            if let Some(grader) = &mut self.grader {
+                let grader = grader.get_mut().unwrap_or_else(|e| e.into_inner());
+                grader.begin_prepare(device, queue);
+                self.inner.prepare_with_overrides(
+                    device,
+                    queue,
+                    &self.scratch,
+                    viewport,
+                    Some(&mut |surface, imported| grader.prepare_surface(surface, imported)),
+                );
+                grader.end_prepare();
+            } else {
+                self.inner.prepare(device, queue, &self.scratch, viewport);
+            }
         } else {
             if let Some(grader) = &mut self.grader {
                 grader.get_mut().unwrap_or_else(|e| e.into_inner()).clear_entries();

@@ -7,8 +7,10 @@
 mod slot;
 mod temporal;
 
-pub use slot::any_grade_active;
+#[cfg(test)]
+pub(super) use slot::grader_factory_registered;
 pub(super) use slot::GradeSlot;
+pub use slot::{GraderSend, PlayerGraderBackend, any_grade_active, new_player_grader};
 pub use temporal::{GradeCadence, MAX_GRADE_SUBFRAMES};
 use temporal::{HistoryRing, PendingTemporal, max_ring_bytes};
 
@@ -693,5 +695,50 @@ impl PlayerGrader {
     #[cfg(test)]
     pub(super) fn primary_pipeline_stats(&self) -> Option<crate::grade::PipelineCacheStats> {
         self.runners.first().map(GradeRunner::pipeline_stats)
+    }
+}
+
+pub(super) fn new_boxed_player_grader(
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+) -> Box<dyn PlayerGraderBackend> {
+    Box::new(PlayerGrader::new(device, queue))
+}
+
+impl PlayerGraderBackend for PlayerGrader {
+    fn begin_prepare(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) {
+        PlayerGrader::begin_prepare(self, device, queue);
+    }
+
+    fn prepare_surface(
+        &mut self,
+        surface: &NativeSurface,
+        imported: &ImportedSurface,
+    ) -> Option<SurfaceFrameOverride> {
+        PlayerGrader::prepare_surface(self, surface, imported)
+    }
+
+    fn end_prepare(&mut self) {
+        PlayerGrader::end_prepare(self);
+    }
+
+    fn clear_entries(&mut self) {
+        PlayerGrader::clear_entries(self);
+    }
+
+    fn encode(&mut self, encoder: &mut rune_gpu::CommandEncoder) {
+        PlayerGrader::encode(self, encoder);
+    }
+
+    fn note_submitted(&mut self) {
+        PlayerGrader::note_submitted(self);
+    }
+
+    fn trim_unused(&mut self) {
+        PlayerGrader::trim_unused(self);
+    }
+
+    fn residency(&self) -> (u64, u64, u32) {
+        PlayerGrader::residency(self)
     }
 }
