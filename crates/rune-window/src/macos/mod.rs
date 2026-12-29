@@ -13,6 +13,7 @@ pub(crate) mod fullscreen;
 pub(crate) mod gestures;
 pub(crate) mod hooks;
 pub(crate) mod ime;
+pub(crate) mod initial_frame;
 pub(crate) mod keyboard;
 pub(crate) mod menu;
 pub(crate) mod monitor;

@@ -136,11 +136,22 @@ impl Host {
         if self.macos_window.nonactivating_panel || defer_show {
             attrs = attrs.with_visible(false).with_active(false);
         }
+        let panel = cfg!(target_os = "macos") && self.macos_window.nonactivating_panel;
+        let mut plan = self.reopen.create_plan(self.options.resizable, panel);
+        let full_screen_monitor = plan
+            .open_as
+            .full_screens()
+            .then(|| self.reopen.full_screen_display.as_ref())
+            .flatten()
+            .and_then(|target| crate::overlay::monitor_at(event_loop, target, None));
         #[cfg(target_os = "macos")]
         let mac_screens = (self.logical_position.is_none() && self.options.position.is_some())
             .then(crate::platform::macos::screen_bounds);
         #[cfg(target_os = "macos")]
-        let mac_screens_ref = mac_screens.as_ref().map(|(s, f)| (s.as_slice(), *f));
+        let mac_screens_ref = mac_screens.as_ref().map(|(s, f)| {
+            let fallback = full_screen_monitor.as_ref().map_or(*f, |m| m.scale_factor());
+            (s.as_slice(), fallback)
+        });
         #[cfg(not(target_os = "macos"))]
         let mac_screens_ref = None;
         attrs = crate::window::placement::apply_initial_position_attrs(
@@ -149,8 +160,6 @@ impl Host {
             &self.options,
             mac_screens_ref,
         );
-        let panel = cfg!(target_os = "macos") && self.macos_window.nonactivating_panel;
-        let mut plan = self.reopen.create_plan(self.options.resizable, panel);
         if !self.wayland && plan.position.is_some() {
             let (displays, fallback_scale) =
                 crate::window::placement::event_loop_display_areas(event_loop, self.wayland);
@@ -174,11 +183,8 @@ impl Host {
         #[cfg(any(target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let open_as = plan.open_as;
         attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show || x11_defer_show);
-        if attrs.fullscreen.is_some()
-            && let Some(target) = self.reopen.full_screen_display.as_ref()
-        {
-            let monitor = crate::overlay::monitor_at(event_loop, target, None);
-            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
+        if attrs.fullscreen.is_some() && self.reopen.full_screen_display.is_some() {
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(full_screen_monitor)));
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
