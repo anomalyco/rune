@@ -692,6 +692,7 @@ impl RuntimeCore {
     /// In a group whose selection follows focus, focus follows selection too: when the app
     /// selects another item (a shortcut, say), focus in that group moves to it.
     #[doc(hidden)] pub fn sync_follows(&mut self, app: &mut dyn AppDriver) -> bool {
+        if self.kbd.in_virtual_focus_move { return false; }
         let Some(i) = self.focused_index() else { return false };
         if self.tree.node(i).input.is_some() || self.tree.node(i).focus.selected || self.tree.node(i).focus.follows == crate::el::FocusFollows::Never {
             return false;
