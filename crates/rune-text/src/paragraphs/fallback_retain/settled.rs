@@ -57,7 +57,7 @@ impl TextSystem {
                 forced,
             )
                 .hash(&mut h);
-            hash::mix_font_extras(hash::mix_word_break(hash::mix_language(h.finish(), spec.language), spec.word_break), spec.word_spacing, spec.font_width, spec.font_synthesis)
+            hash::mix_font_extras(hash::mix_wrap_trailing_spaces(hash::mix_word_break(hash::mix_language(h.finish(), spec.language), spec.word_break), spec.wrap_trailing_spaces), spec.word_spacing, spec.font_width, spec.font_synthesis)
         };
         let (layout_spans, layout_disjoint, _) = span::resolve_layout_spans(spec.spans, SpanProof::UNCERTIFIED);
         let raw_hint = lookup_edit_hint(spec.content);
@@ -184,6 +184,7 @@ impl TextSystem {
                     line_height_mode: spec.line_height_mode,
                     word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis,
                     wrap_anywhere: spec.wrap_anywhere,
+                    wrap_trailing_spaces: spec.wrap_trailing_spaces,
                     pretty: para_pretty,
                     dir: para_dir,
                     language: spec.language,
@@ -211,7 +212,7 @@ impl TextSystem {
             }
         }
         let old_str = old_content.as_deref();
-        self.reflow_after_dirty(&mut pl, dirty_indices[0], primary, hi, spec.style, scale, max_width, spec.wrap_anywhere, align, |a, b| {
+        self.reflow_after_dirty(&mut pl, dirty_indices[0], primary, hi, spec.style, scale, max_width, spec.wrap_anywhere, spec.wrap_trailing_spaces, align, |a, b| {
             Cow::Borrowed(old_str.map_or("", |s| &s[a..b]))
         });
         *laid = Rc::new(pl);

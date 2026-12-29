@@ -178,7 +178,7 @@ impl<'a, 'b> ParagraphPlacer<'a, 'b> {
                 if spec.redacted { l.redacted.set(true); }
                 let text = if spec.hanging_indent.reads_text() { para_text(&isolates) } else { Cow::Borrowed("") };
                 defer_rebreak::note_shaped_rebreak();
-                line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, ctx.scale, ctx.max_width, spec.wrap_anywhere, ctx.align, 0.0, &[]);
+                line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, ctx.scale, ctx.max_width, spec.wrap_anywhere, spec.wrap_trailing_spaces, ctx.align, 0.0, &[]);
                 id::stamp(&l);
                 let (h, w) = (if a == b { l.height().max(ctx.line) } else { l.height() }, [l.width(), l.full_width()]);
                 if blank_eligible && l.len() <= 1 { self.shared_blank = Some((l.clone(), h, w)); }
@@ -213,7 +213,7 @@ impl<'a, 'b> ParagraphPlacer<'a, 'b> {
             let text = para_text(&isolates);
             self.scratch.clear_and_fill(spec, ctx.layout_spans, ctx.layout_disjoint, (a, b), &isolates);
             let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-            let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &self.scratch.pills, span_boxes: &self.scratch.span_boxes, no_wrap_ranges: &self.scratch.no_wrap, span_styles: &self.scratch.span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis, wrap_anywhere: spec.wrap_anywhere, pretty: ctx.pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(&text, &self.scratch.spans, style) };
+            let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &self.scratch.pills, span_boxes: &self.scratch.span_boxes, no_wrap_ranges: &self.scratch.no_wrap, span_styles: &self.scratch.span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis, wrap_anywhere: spec.wrap_anywhere, wrap_trailing_spaces: spec.wrap_trailing_spaces, pretty: ctx.pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(&text, &self.scratch.spans, style) };
             let prev_hint = if ctx.old_len == ctx.n && ctx.before + 1 + ctx.after == ctx.n && k == ctx.before { source.old_slice().get(k).filter(|p| p.is_shaped()).map(|p| &*p.layout) } else { None };
             let l = ts.layout_input_with_prev(&para_in, ctx.scale, ctx.max_width, ctx.align, Keep::Owned, prev_hint);
             let (h, w) = (if a == b { l.height().max(ctx.line) } else { l.height() }, [l.width(), l.full_width()]);
@@ -226,7 +226,7 @@ impl<'a, 'b> ParagraphPlacer<'a, 'b> {
         if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !resolved_widgets.interior_gaps.is_empty()) {
             let old_id = id::of(&layout);
             let text = if spec.hanging_indent.reads_text() { para_text(&isolates) } else { Cow::Borrowed("") };
-            line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut layout, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, ctx.scale, ctx.max_width, spec.wrap_anywhere, ctx.align, f64::from(want_frac), &resolved_widgets.interior_gaps);
+            line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut layout, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, ctx.scale, ctx.max_width, spec.wrap_anywhere, spec.wrap_trailing_spaces, ctx.align, f64::from(want_frac), &resolved_widgets.interior_gaps);
             let new_id = id::stamp(&layout);
             if resolved_widgets.interior_gaps.is_empty() && let Some(old_id) = old_id { ts.rebind_incremental_layout_id(old_id, new_id); }
             let base_h = if a == b { layout.height().max(ctx.line) } else { layout.height() };

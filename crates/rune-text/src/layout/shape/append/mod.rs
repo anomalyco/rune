@@ -198,6 +198,7 @@ fn spec_is_eligible(
         && stamp_id
         && base != BaseDirection::Rtl
         && spec.word_break == WordBreak::Normal
+        && !spec.wrap_trailing_spaces
         && !spec.balance
         && spec.text_box_trim == crate::TextBoxTrim::None && spec.has_default_font_extras()
         && spec.inline_boxes.is_empty()

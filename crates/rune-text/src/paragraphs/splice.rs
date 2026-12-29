@@ -415,7 +415,7 @@ impl TextSystem {
                     } else {
                         let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
                         let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
-                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(words, &spans_vec, style) };
+                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis, wrap_anywhere: spec.wrap_anywhere, wrap_trailing_spaces: spec.wrap_trailing_spaces, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(words, &spans_vec, style) };
                         let prev_hint = match old_mid { [only] if dirty_len == 1 && only.is_shaped() => Some(&*only.layout), _ => None };
                         #[cfg(test)]
                         if idx < 32 && MID_SPLICE_FALLBACK_MASK.with(|c| { let b = 1u32 << idx; let m = c.get(); c.set(m & !b); m & b != 0 }) { self.invalidate_for_system_fallback(); }
@@ -697,7 +697,7 @@ impl TextSystem {
         let (is_blank, rebind_id) = flags;
         let old_id = if rebind_id { crate::layout::id::of(layout) } else { None };
         let text = if spec.hanging_indent.reads_text() { words } else { "" };
-        line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, layout, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[]);
+        line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, layout, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, spec.wrap_trailing_spaces, align, f64::from(want_frac), &[]);
         let new_id = crate::layout::id::stamp(layout);
         if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
         (if is_blank { layout.height().max(line) } else { layout.height() }, [layout.width(), layout.full_width()])

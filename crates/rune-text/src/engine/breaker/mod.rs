@@ -152,6 +152,7 @@ const _: () = assert!(std::mem::size_of::<BreakerCursor>() == 48);
 const BC_HAS_CONTENT: u32 = 1 << 0;
 const BC_TEXT_WRAP: u32 = 1 << 1;
 const BC_NO_BREAK_AFTER: u32 = 1 << 2;
+const BC_AFTER_SPACE: u32 = 1 << 3;
 
 impl BreakerCursor {
     fn reset_for_line(&mut self, shaped: &ShapedParagraph) {
@@ -187,6 +188,8 @@ impl BreakerCursor {
     #[inline] fn set_text_wrap(&mut self, v: bool) { if v { self.flags |= BC_TEXT_WRAP; } else { self.flags &= !BC_TEXT_WRAP; } }
     #[inline] fn no_break_after(self) -> bool { (self.flags & BC_NO_BREAK_AFTER) != 0 }
     #[inline] fn set_no_break_after(&mut self, v: bool) { if v { self.flags |= BC_NO_BREAK_AFTER; } else { self.flags &= !BC_NO_BREAK_AFTER; } }
+    #[inline] fn after_space(self) -> bool { (self.flags & BC_AFTER_SPACE) != 0 }
+    #[inline] fn set_after_space(&mut self, v: bool) { if v { self.flags |= BC_AFTER_SPACE; } else { self.flags &= !BC_AFTER_SPACE; } }
 }
 
 /// Parameters controlling Stage-2 line breaking and alignment.
@@ -201,6 +204,7 @@ pub struct BreakParams<'a> {
     pub first_indent: f32,
     pub hanging_indent: f32,
     pub wrap_anywhere: bool,
+    pub wrap_trailing_spaces: bool,
     pub total_fit: Option<(&'a str, TotalFitConfig<'a>)>,
 }
 
@@ -209,7 +213,7 @@ impl Default for BreakParams<'_> {
         Self {
             max_width: None, alignment: Alignment::Start, alignment_options: AlignmentOptions::default(),
             y_frac: 0.0, line_gaps: &[], line_boxes: &[], first_indent: 0.0, hanging_indent: 0.0,
-            wrap_anywhere: false, total_fit: None,
+            wrap_anywhere: false, wrap_trailing_spaces: false, total_fit: None,
         }
     }
 }
@@ -436,6 +440,7 @@ struct LineSink<'a> {
     line_gaps: &'a [(usize, f64)],
     isolate_cursor: align::IsolateCursor,
     overlay_cursor: usize,
+    wrap_trailing_spaces: bool,
 }
 
 impl<'a> LineSink<'a> {
@@ -500,8 +505,9 @@ impl<'a> LineSink<'a> {
             BreakReason::Regular | BreakReason::Emergency => f32::INFINITY,
             BreakReason::Explicit | BreakReason::None => cur.x - (line_max - line_indent),
         };
-        let (hanging_adv, justify_end, hanging_gaps) =
+        let (mut hanging_adv, justify_end, hanging_gaps) =
             align::compute_hanging_whitespace(self.shaped, &scratch.raw_items, para_level, overflow);
+        if self.wrap_trailing_spaces { hanging_adv = 0.0; }
         let num_justify_gaps = cur.num_word_separators.saturating_sub(hanging_gaps);
 
         if needs_reorder && scratch.raw_items.len() > 1 {

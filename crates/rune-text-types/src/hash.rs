@@ -482,6 +482,18 @@ pub fn mix_word_break(key: u64, mode: WordBreak) -> u64 {
     h.finish()
 }
 
+/// Mixes `wrap_trailing_spaces` into a [`shape_key`]. Returns `key` unchanged when `false`,
+/// keeping default text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_wrap_trailing_spaces(key: u64, enabled: bool) -> u64 {
+    if !enabled {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x7772_6170_7473_7063u64).hash(&mut h);
+    h.finish()
+}
+
 /// Mixes a non-default [`TextBoxTrim`] and [`TextBoxEdge`] into a [`shape_key`]. Returns `key`
 /// unchanged when `trim` is [`TextBoxTrim::None`], keeping untrimmed text keys bit-identical.
 #[doc(hidden)]

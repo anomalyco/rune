@@ -104,6 +104,7 @@ impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
                 mask_input.text_indent = 0.0;
                 mask_input.hanging_indent = crate::text::HangingIndent::None;
                 mask_input.wrap_anywhere = false;
+                mask_input.wrap_trailing_spaces = false;
                 mask_input.pretty = false;
                 mask_input.total_fit = false;
                 mask_input.redacted = true;

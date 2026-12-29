@@ -48,6 +48,7 @@ pub struct TextInput<'a, P> {
     pub style: TextStyle,
     pub shape_key: Option<u64>,
     pub wrap_anywhere: bool,
+    pub wrap_trailing_spaces: bool,
     pub pretty: bool,
     pub balance: bool,
     /// Break and space justified lines total-fit (see `justify`), when the text is aligned
@@ -110,6 +111,7 @@ impl<'a, P> TextInput<'a, P> {
             style,
             shape_key: None,
             wrap_anywhere: false,
+            wrap_trailing_spaces: false,
             pretty: false,
             balance: false,
             total_fit: false,
@@ -241,6 +243,7 @@ impl<P> TextInput<'_, P> {
         let key = crate::mix_mono_tab_columns(key, self.mono_tab_columns);
         let key = crate::mix_line_height_mode(key, self.line_height_mode);
         let key = crate::mix_word_break(key, self.word_break);
+        let key = crate::mix_wrap_trailing_spaces(key, self.wrap_trailing_spaces);
         let key = crate::mix_text_box_trim(key, self.text_box_trim, self.text_box_edge);
         let key = crate::mix_font_extras(key, self.word_spacing, self.font_width, self.font_synthesis);
         let key = crate::mix_language(key, self.language);

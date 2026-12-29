@@ -122,7 +122,7 @@ impl TextSystem {
             && !scan.has_ctrl
             && scan.first_tab.is_none()
             && (!scan.has_newline || !pretty)
-            && !balance && !trimmed
+            && !balance && !trimmed && !spec.wrap_trailing_spaces
             && !text.is_empty()
             && plain_single
             && no_inline_extras
@@ -289,7 +289,7 @@ impl TextSystem {
 
         let can_record_incr = keep != Keep::Secret
             && !spec.redacted
-            && spec.word_break == crate::WordBreak::Normal && spec.has_default_font_extras()
+            && spec.word_break == crate::WordBreak::Normal && !spec.wrap_trailing_spaces && spec.has_default_font_extras()
             && stamp_id
             && text.len() >= incremental::MIN_INCR_TEXT_BYTES
             && text.len() <= incremental::MAX_INCR_TEXT_BYTES
@@ -447,7 +447,7 @@ impl TextSystem {
         scratch.dirty |= crate::layout::shape_styles::DIRTY_ARENA;
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id,
-            plain_single && !scan.has_newline, plain_single && !scan.has_newline && !pretty && !balance,
+            plain_single && !scan.has_newline, plain_single && !scan.has_newline && !pretty && !balance && !spec.wrap_trailing_spaces,
             wrap_anywhere, cache, shape_key, key, g,
         );
         if let Some(owned_span) = final_default_span

@@ -201,13 +201,7 @@ fn next_break_at_index(
                 }
                 let style_idx = shaped.cluster_style_index(ri as usize, ci);
                 let overflow_wrap = params.wrap_anywhere || shaped.span_overflow_wrap(style_idx);
-                let hangs = matches!(
-                    ws,
-                    Whitespace::Space
-                        | Whitespace::Tab
-                        | Whitespace::IdeographicSpace
-                        | Whitespace::OtherSpaceSeparator
-                );
+                let hangs = !params.wrap_trailing_spaces && matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
                 return (c.is_soft_wrap_before(), overflow_wrap, hangs);
             }
         }
@@ -251,7 +245,7 @@ fn break_into_vecs_dyn(
     let mut sink = LineSink {
         shaped, lines, items, glyph_slices, line_extras, large_line_item_lens,
         line_y: params.y_frac, height_f64: 0.0, gap_cursor: 0, line_gaps: params.line_gaps,
-        isolate_cursor: align::IsolateCursor::default(), overlay_cursor: 0,
+        isolate_cursor: align::IsolateCursor::default(), overlay_cursor: 0, wrap_trailing_spaces: params.wrap_trailing_spaces,
     };
     let mut cur = BreakerCursor::default();
     cur.reset_for_line(shaped);
@@ -314,7 +308,7 @@ fn break_into_vecs_dyn(
                     };
                 let can_break_before = !cur.no_break_after()
                     && !keep_with_prev
-                    && (!transparent || natural_break_at_index);
+                    && (!transparent || natural_break_at_index || cur.after_space());
                 let can_emerg_before = !cur.no_break_after()
                     && !keep_with_prev
                     && transparent
@@ -346,6 +340,7 @@ fn break_into_vecs_dyn(
                 if fits {
                     cur.x = next_x;
                     cur.flags |= BC_HAS_CONTENT;
+                    if !transparent_zero { cur.set_after_space(false); }
                     cur.max_over = cur.max_over.max(sb.ascent + sb.baseline_offset);
                     cur.max_under = cur.max_under.max(sb.descent - sb.baseline_offset);
                     cur.content_over = cur.content_over.max(sb.ascent + sb.baseline_offset);
@@ -417,6 +412,7 @@ fn break_into_vecs_dyn(
                 } else {
                     cur.x = next_x;
                     cur.flags |= BC_HAS_CONTENT;
+                    if !transparent_zero { cur.set_after_space(false); }
                     cur.max_over = cur.max_over.max(sb.ascent + sb.baseline_offset);
                     cur.max_under = cur.max_under.max(sb.descent - sb.baseline_offset);
                     cur.content_over = cur.content_over.max(sb.ascent + sb.baseline_offset);
@@ -442,7 +438,7 @@ fn break_into_vecs_dyn(
                 if cur.cluster_idx < run.cluster_start { cur.cluster_idx = run.cluster_start; }
                 let mut broke = false;
                 if (!run.has_multi_span() || uniform_span_props) && shaped.ligature_advances().is_empty()
-                    && lc.char_cap.is_none() && !keep_prev.enabled && !keep_prev.has_zero_keep_prev && !has_zero_keep_next
+                    && lc.char_cap.is_none() && !params.wrap_trailing_spaces && !keep_prev.enabled && !keep_prev.has_zero_keep_prev && !has_zero_keep_next
                 {
                     let (run_end, mut ci) = (run.cluster_end as usize, cur.cluster_idx as usize);
                     if ci < run_end {
@@ -579,14 +575,15 @@ fn break_into_vecs_dyn(
                     let suppress_before = (is_horizontal_ws(ws) && keep_prev.at(shaped, cur.item_idx, ci as u32))
                         || (keep_prev.has_zero_keep_prev && has_zero_keep_prev_at(shaped, cr.start));
                     if !cur.no_break_after() && !suppress_before && prev_wrap && cur.x != 0.0 {
-                        if c.is_soft_wrap_before() { soft_break = Some(cur); }
+                        if c.is_soft_wrap_before() || cur.after_space() { soft_break = Some(cur); }
                         else if overflow_wrap { emerg_break = Some(cur); }
                     }
 
                     let next_x = cur.x + shaped.atom_raw_advance(ci, atom_end);
-                    let hangs_full = matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
+                    let break_space = params.wrap_trailing_spaces && matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace);
+                    let hangs_full = !params.wrap_trailing_spaces && matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
                     if next_x <= avail || hangs_full {
-                        cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
+                        cur.x = next_x; cur.flags |= BC_HAS_CONTENT; cur.set_after_space(break_space);
                         if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
                         if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
                         if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
@@ -615,7 +612,7 @@ fn break_into_vecs_dyn(
                         avail = lc.break_max - lc.indent;
                         broke = true; break;
                     } else {
-                        cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
+                        cur.x = next_x; cur.flags |= BC_HAS_CONTENT; cur.set_after_space(break_space);
                         if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
                         if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
                         if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }

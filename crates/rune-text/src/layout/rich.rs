@@ -22,6 +22,7 @@ fn keep_cache(cache: bool) -> Keep {
 pub struct RichLayoutOptions {
     align: Alignment,
     wrap_anywhere: bool,
+    wrap_trailing_spaces: bool,
     direction: crate::BaseDirection,
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
@@ -40,6 +41,7 @@ impl Default for RichLayoutOptions {
         RichLayoutOptions {
             align: Alignment::Start,
             wrap_anywhere: false,
+            wrap_trailing_spaces: false,
             direction: crate::BaseDirection::Auto,
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
@@ -71,6 +73,14 @@ impl RichLayoutOptions {
     /// `El::wrap_anywhere` does. Words that fit still break at spaces.
     pub fn wrap_anywhere(mut self) -> Self {
         self.wrap_anywhere = true;
+        self
+    }
+
+    /// Wraps overflowing trailing spaces, tabs, and ideographic spaces onto the next line instead
+    /// of letting them hang past the wrap width, matching CSS `white-space: break-spaces` and
+    /// `El::wrap_trailing_spaces`. Off by default.
+    pub fn wrap_trailing_spaces(mut self) -> Self {
+        self.wrap_trailing_spaces = true;
         self
     }
 
@@ -223,6 +233,10 @@ impl RichLayoutOptions {
     #[inline]
     pub(crate) fn is_wrap_anywhere(self) -> bool {
         self.wrap_anywhere
+    }
+    #[inline]
+    pub(crate) fn is_wrap_trailing_spaces(self) -> bool {
+        self.wrap_trailing_spaces
     }
     #[inline]
     pub(crate) fn mono_tab_columns_value(self) -> NonZeroU8 {
@@ -403,6 +417,7 @@ impl TextSystem {
                 text_box_trim: options.text_box_trim,
                 text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
                 wrap_anywhere: options.wrap_anywhere,
+                wrap_trailing_spaces: options.wrap_trailing_spaces,
                 dir: options.text_dir(),
                 language: options.language,
                 ..TextInput::plain(text, spans, style)
@@ -452,6 +467,7 @@ impl TextSystem {
             && span_styles.is_empty()
             && options.language.is_none()
             && options.word_break == WordBreak::Normal
+            && !options.wrap_trailing_spaces
             && options.text_box_trim == TextBoxTrim::None
             && options.has_default_font_extras()
             && options.text_dir() != TextDir::Fixed(Flow::Rtl)
@@ -496,6 +512,7 @@ impl TextSystem {
             text_box_trim: options.text_box_trim,
             text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
             wrap_anywhere: options.wrap_anywhere,
+            wrap_trailing_spaces: options.wrap_trailing_spaces,
             dir: options.text_dir(),
             language: options.language,
             ..TextInput::plain(text, spans, style)
@@ -525,7 +542,9 @@ impl TextSystem {
             true,
         );
         let max = l.width();
-        let min = super::shape::min_content::scan_min_content_width(&l.shaped, options.wrap_anywhere)
+        let min = (!options.wrap_trailing_spaces)
+            .then(|| super::shape::min_content::scan_min_content_width(&l.shaped, options.wrap_anywhere))
+            .flatten()
             .map_or_else(
                 || {
                     let params = crate::engine::BreakParams {
@@ -533,6 +552,7 @@ impl TextSystem {
                         alignment: options.align,
                         alignment_options: crate::AlignmentOptions::default(),
                         wrap_anywhere: options.wrap_anywhere,
+                        wrap_trailing_spaces: options.wrap_trailing_spaces,
                         ..crate::engine::BreakParams::default()
                     };
                     self.engine_scratch
@@ -567,6 +587,7 @@ impl TextSystem {
                 text_box_trim: options.text_box_trim,
                 text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
                 wrap_anywhere: options.wrap_anywhere,
+                wrap_trailing_spaces: options.wrap_trailing_spaces,
                 dir: options.text_dir(),
                 language: options.language,
                 ..TextInput::plain(text, spans, style)

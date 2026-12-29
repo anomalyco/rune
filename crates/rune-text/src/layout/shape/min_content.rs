@@ -553,6 +553,7 @@ impl TextSystem {
             || spec.blocks.iter().any(|&b| b != Block::Paragraph)
             || spec.redacted
             || spec.total_fit
+            || spec.wrap_trailing_spaces
             || spec.style.size <= 0.0
             || !(scale.is_finite() && scale > 0.0)
             || spec.content.len() < MIN_INCR_TEXT_BYTES

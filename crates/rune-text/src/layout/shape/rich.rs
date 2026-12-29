@@ -328,11 +328,11 @@ pub(super) fn run_build_pass(
             sys.engine_scratch.shaper.clear_last_ascii_table();
             **final_certified_ascii = None;
         }
-        line_break::break_new(
+        line_break::break_new_with_trailing(
             sys.engine_scratch, sys.target, shaped, ctx.spec.content, ctx.spec.blocks,
             ctx.spec.code_block, ctx.spec.text_indent, ctx.spec.hanging_indent,
             ctx.spec.line_layouts, ctx.indented, style.size, ctx.scale, ctx.max_width,
-            ctx.spec.wrap_anywhere, ctx.pretty, &ctx.scratch.no_wrap,
+            ctx.spec.wrap_anywhere, ctx.spec.wrap_trailing_spaces, ctx.pretty, &ctx.scratch.no_wrap,
             ctx.fit.then_some(-justify::BASE_EM * style.size * ctx.scale), ctx.align,
         );
     });

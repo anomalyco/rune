@@ -86,6 +86,7 @@ impl El {
                 if t.truncate || t.truncate_fade { TextSpec::ensure_unsealed_isolates(t); }
                 t.wrap = false;
                 t.set_wrap_anywhere(false);
+                if let Some(extra) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) && extra.wrap_trailing_spaces { extra.wrap_trailing_spaces = false; t.clear_shape(); }
             }
         };
         /// Sets the line-wrapping style for this element and its descendants
@@ -215,6 +216,40 @@ impl El {
             #[cfg(debug_assertions)]
             crate::tooling::perf_warn::text_wrap_ignored(
                 ".wrap_anywhere()",
+                std::panic::Location::caller(),
+            );
+        }
+        self
+    }
+
+    /// Wrap text at the element's width and move overflowing trailing spaces, tabs, and
+    /// ideographic spaces onto the next line instead of letting them hang past the right edge,
+    /// matching CSS `white-space: break-spaces`.
+    ///
+    /// Preserved spaces remain non-hanging (they count toward line width and alignment), and a
+    /// soft break opportunity exists after every preserved space, tab, or ideographic space so
+    /// runs of spaces wrap cleanly with or without [`El::wrap_anywhere`]. Default is off, keeping
+    /// trailing whitespace hanging with zero extra allocation. Ignored on [`El::single_line`]
+    /// inputs and cleared by [`El::nowrap`], [`El::single_line`], and single-line truncation.
+    ///
+    /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`). In debug builds,
+    /// calling this on a non-text element logs a once-per-call-site warning on stderr (silenced
+    /// by `RUNE_PERF_WARN=0`).
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn wrap_trailing_spaces(mut self) -> Self {
+        if self.cold.input.as_ref().is_some_and(|i| i.single_line) {
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            t.wrap = true;
+            if !t.cold.wrap_trailing_spaces {
+                t.cold.wrap_trailing_spaces = true;
+                t.clear_shape();
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::text_wrap_ignored(
+                ".wrap_trailing_spaces()",
                 std::panic::Location::caller(),
             );
         }
@@ -377,6 +412,7 @@ impl El {
             TextSpec::ensure_unsealed_isolates(t);
             t.wrap = false;
             t.set_wrap_anywhere(false);
+            if let Some(extra) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) && extra.wrap_trailing_spaces { extra.wrap_trailing_spaces = false; t.clear_shape(); }
             t.max_lines = 0;
             cut(t);
         }
@@ -567,6 +603,7 @@ impl El {
             if let Some(t) = &mut self.text {
                 t.wrap = false;
                 t.set_wrap_anywhere(false);
+                if let Some(extra) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) && extra.wrap_trailing_spaces { extra.wrap_trailing_spaces = false; t.clear_shape(); }
                 if !t.cold.line_widgets.is_empty() {
                     t.cold.line_widgets.clear();
                     t.clear_shape();

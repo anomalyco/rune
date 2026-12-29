@@ -60,7 +60,7 @@ pub(crate) fn apply_balance(
         return;
     }
     let orig_emergency = emergency_count(target);
-    let break_spec = BreakSpec::resolve(
+    let mut break_spec = BreakSpec::resolve(
         &shaped,
         spec.content,
         spec.blocks,
@@ -75,6 +75,7 @@ pub(crate) fn apply_balance(
         align,
         super::super::justify::alignment(false),
     );
+    break_spec.wrap_trailing_spaces = spec.wrap_trailing_spaces;
     let no_indent = break_spec.first_indent == 0.0 && break_spec.hanging.is_none();
     let mut lo = 0.0_f32;
     let mut hi = if no_indent { max_line_w.min(max_width) } else { max_width };
@@ -123,6 +124,7 @@ pub(crate) fn apply_balance(
             first_indent: break_spec.first_indent,
             hanging_indent: break_spec.hanging.uniform().unwrap_or(0.0),
             wrap_anywhere: spec.wrap_anywhere,
+            wrap_trailing_spaces: spec.wrap_trailing_spaces,
             ..EngineBreakParams::default()
         };
         scratch.rebreak_into(target, shaped, &params);
