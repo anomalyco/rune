@@ -125,6 +125,8 @@ fn dragging_a_text_selection_across_hover_rows_blames_no_hover_handler() {
     let code = |rt: &Runtime<Rows>, row: &str| rt.tree.iter_nodes()
         .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.node(p).key.as_deref() == Some(row)))
         .unwrap().path.clone();
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(1.0 / 60.0);
     rt.pointer_move(60.0, row_y(0));
     rt.pointer_down(60.0, row_y(0));
     for _ in 0..30 { rt.frame(1.0 / 60.0); }

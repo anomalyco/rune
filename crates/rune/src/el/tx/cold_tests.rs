@@ -313,6 +313,7 @@ fn wheel_forward_event_is_tx_owned_and_cleared_on_override_or_drop() {
         Some((1.0, 2.0))
     );
     drop(outer.take_cold(|c| &mut c.wheel_route));
+    assert!(outer.take_cold(|c| &mut c.wheel_forward_keep_handler));
     assert!(outer.is_clean_for_text_coalesce());
 
     // forward_wheel_to and release_wheel_owner clear any pending transformed event.

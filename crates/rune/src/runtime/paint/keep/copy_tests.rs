@@ -144,7 +144,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
             .key("vgrid")
             .w_full()
             .gap(4.0)
-            .virtual_grid_cols(6)
+            .virtual_grid_cols(6).virtual_overscan(2.0, 1.75)
             .virtual_grid(
                 120,
                 (96.0, 32.0),

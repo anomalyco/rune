@@ -18,6 +18,14 @@ fn by_key<S>(rt: &Runtime<S>, key: &str) -> rune::runtime::ElementInfo {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}"))
 }
 
+fn code_card<S>(rt: &Runtime<S>, key: &str) -> rune::runtime::ElementInfo {
+    let b = by_key(rt, key);
+    if b.role == "code" { return b; }
+    assert_eq!(b.role, "group");
+    let p = format!("{}/", b.path);
+    rt.elements().into_iter().find(|e| e.role == "code" && e.path.starts_with(&p)).unwrap()
+}
+
 fn keys(rt: &Runtime<String>) -> Vec<String> {
     rt.elements().into_iter().filter_map(|e| e.key).collect()
 }
@@ -80,7 +88,7 @@ fn renders_each_block_type_with_kit_tokens() {
         assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}");
     }
     assert_eq!(by_key(&rt, "b6").rect[3], 0.5, "a rule is a half-point line");
-    let code = by_key(&rt, "b7");
+    let code = code_card(&rt, "b7");
     assert_eq!(code.fill, k.c.layer_01);
     assert!(title.rect[1] < by_key(&rt, "b1").rect[1] && by_key(&rt, "b1").rect[1] < code.rect[1]);
 }
@@ -97,7 +105,7 @@ fn style_builders_override_kit_tokens() {
     let mut rt = Runtime::new(DOC.to_owned(), styled, (480.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(by_key(&rt, "b0").text_color, Some(red));
-    assert_eq!(by_key(&rt, "b7").fill, red);
+    assert_eq!(code_card(&rt, "b7").fill, red);
     assert_ne!(k.c.text_base, red);
 }
 
@@ -541,7 +549,7 @@ fn markdown_and_tooltips_render_without_a_kit() {
     rt.frame(0.0);
     let k = Kit::neutral(true);
     assert_eq!(by_key(&rt, "b0").text_color, Some(k.c.text_base));
-    assert_eq!(by_key(&rt, "b7").fill, k.c.layer_01, "neutral(dark) matches Kit::neutral(dark)");
+    assert_eq!(code_card(&rt, "b7").fill, k.c.layer_01, "neutral(dark) matches Kit::neutral(dark)");
     let tip = by_key(&rt, "t-tooltip");
     assert_eq!(tip.role, "tooltip");
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Help")));

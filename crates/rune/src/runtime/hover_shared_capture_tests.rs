@@ -196,6 +196,7 @@ fn hover_group_shared_footer_never_flickers_during_clicks_double_clicks_and_sele
         assert_turn1_lit(&rt, &format!("focusable={focusable_container} dbl up 2"));
 
         // 4. Dragging text selection across sibling rows in the SAME shared group keeps footer lit.
+        rt.update(|_, tx| tx.clear_text_selection());
         rt.frame(1.0);
         rt.pointer_move(p1[0] + 4.0, p1y);
         rt.pointer_down(p1[0] + 4.0, p1y);

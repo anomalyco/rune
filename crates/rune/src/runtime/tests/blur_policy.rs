@@ -594,7 +594,7 @@ fn blur_allowed_read_tracks_retained_regions_across_splices_and_unmount() {
                     .view("panel-a", |s: &S, cx: &mut Cx<S>| {
                         let body = if s.a_read {
                             memo("ret-a-bp", 0u8, || {
-                                text(if cx.blur_allowed() { "a-on" } else { "a-off" }).key("a-lbl")
+                                el().child(text(if cx.blur_allowed() { "a-on" } else { "a-off" }).key("a-lbl"))
                             })
                         } else {
                             text(format!("a-p{}", s.phase)).key("a-lbl")

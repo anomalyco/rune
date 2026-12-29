@@ -98,6 +98,8 @@ fn single_whole_list_item_keeps_marker_and_partial_drops_it_across_plain_html_an
             assert_eq!(html.as_deref(), Some(format!("<p>{partial}</p>").as_str()), "html partial item copy_source={copy_source}");
 
             // 3. Two whole items (guard): keeps both markers and wraps in <ol>/<ul>.
+            rt.update(|_, tx| tx.clear_text_selection());
+            tick(&mut rt);
             let r0 = elem(&rt, "note/b0/i0/#1/b0").rect;
             let r1 = elem(&rt, "note/b0/i1/#1/b0").rect;
             drag(&mut rt, (r0[0] + 0.5, r0[1] + r0[3] / 2.0), (r1[0] + r1[2] - 1.0, r1[1] + r1[3] / 2.0));
@@ -106,6 +108,8 @@ fn single_whole_list_item_keeps_marker_and_partial_drops_it_across_plain_html_an
             assert!(html.as_deref().is_some_and(|h| h.starts_with(&format!("<{tag}><li>")) && h.contains("</li><li>")), "html two items: {html:?}");
 
             // 4. Drag starting one character into item 1 through item 2: item 1 drops its marker, item 2 keeps its.
+            rt.update(|_, tx| tx.clear_text_selection());
+            tick(&mut rt);
             let item0_len = word.len();
             drag(&mut rt, (r0[0] + 10.0, r0[1] + r0[3] / 2.0), (r1[0] + r1[2] - 1.0, r1[1] + r1[3] / 2.0));
             let (plain, _) = cmd_c(&mut rt, &clip);
@@ -124,6 +128,8 @@ fn copy_source_slices_whole_list_item_subsets_preserving_inline_markdown_and_sou
     rt.update(|_, tx| tx.select_all_text(i0.clone()));
     tick(&mut rt);
     assert_eq!(cmd_c(&mut rt, &clip).0, "3) **Third**");
+    rt.update(|_, tx| tx.clear_text_selection());
+    tick(&mut rt);
     let r0 = elem(&rt, "note/b0/i0/#1/b0").rect;
     let r1 = elem(&rt, "note/b0/i1/#1/b0").rect;
     drag(&mut rt, (r0[0] + 0.5, r0[1] + r0[3] / 2.0), (r1[0] + r1[2] - 1.0, r1[1] + r1[3] / 2.0));
@@ -451,6 +457,8 @@ fn copy_source_slices_items_across_streaming_list_chunk_boundaries() {
     assert_eq!(copy_now(&mut rt), "- **Item 30**");
 
     // Range spanning the c0 -> c1 chunk boundary (i30..=i32).
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(1.0 / 60.0);
     let r30 = elem(&rt, "note/b0/g0/c0/i30/#1/b0").rect;
     let r32 = elem(&rt, "note/b0/g0/c1/i32/#1/b0").rect;
     let from = (r30[0] + 0.5, r30[1] + r30[3] / 2.0);

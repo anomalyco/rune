@@ -115,7 +115,10 @@ fn drag_forward_backward_double_triple_shift_and_select_all() {
     assert_eq!(glyph_quad_count(&rt), 0);
     assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Rect)), "selection highlight painted");
 
-    // Backward drag over `"foo"` (`x = 67 -> 45`).
+    // Backward drag over `"foo"` (`x = 67 -> 45`). Clear the prior selection first so
+    // pressing inside `"P1 foo"` starts a new selection instead of a copy-only text drag.
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(1.0 / 60.0);
     drag(&mut rt, (67.0, 27.0), (45.0, 27.0), 1.0);
     assert_eq!(rt.selected_text().as_deref(), Some("foo"));
     assert!(rt.selection().unwrap().backward());

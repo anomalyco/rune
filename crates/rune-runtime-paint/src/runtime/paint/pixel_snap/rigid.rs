@@ -419,7 +419,10 @@ impl Glides {
                     RigidPhase::Settling { from_corr, since } => {
                         let x = ((t - since) / RIGID_SETTLE).clamp(0.0, 1.0) as f32;
                         let smooth = x * x * (3.0 - 2.0 * x);
-                        let c = quantize_px(from_corr + (rc - from_corr) * smooth);
+                        // Clamp to `[from_corr, rc]` so rounding an unquantized `from_corr` to the
+                        // 1/64 px grid cannot step backward away from `rc` or overshoot it.
+                        let (lo, hi) = (from_corr.min(rc), from_corr.max(rc));
+                        let c = quantize_px(from_corr + (rc - from_corr) * smooth).max(lo).min(hi);
                         if x >= 1.0 || (rc - c).abs() < RIGID_EPS {
                             tr.phase[a] = RigidPhase::Rest;
                             tr.corr[a] = rc;

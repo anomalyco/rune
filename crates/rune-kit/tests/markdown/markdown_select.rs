@@ -239,6 +239,8 @@ fn a_quote_with_paragraphs_a_list_and_code_copies_as_plain_text() {
     let two = glyphs(&rt, "m0/b1/#1/b2/i1/#1/b0");
     drag(&mut rt, (two[0].0 - 1.0, two[0].1), (two[2].0 + 3.0, two[2].1));
     assert_eq!(rt.selected_text().as_deref(), Some("- two"));
+    rt.pointer_down(470.0, 790.0);
+    rt.pointer_up(470.0, 790.0);
     rt.frame(1.0);
     drag(&mut rt, (two[0].0 - 1.0, two[0].1), (two[1].0 + 2.0, two[1].1));
     assert_eq!(rt.selected_text().as_deref(), Some("tw"));
