@@ -113,6 +113,10 @@ impl SharedTexture {
     /// color metadata from `format` (`Transfer::Bt709` for `NV12`/`P010`, `Transfer::Linear` for
     /// `Rgba16Float`, `Transfer::Srgb` for `Bgra`); override with [`Self::with_color`] and
     /// [`Self::with_hdr_peak_nits`].
+    ///
+    /// Duplicated handles referring to the same shared texture reuse Rune's cached D3D12 resource
+    /// without calling `OpenSharedHandle` again; cloning a template [`SharedTexture`] per ring
+    /// image also avoids per-frame handle duplication.
     pub fn from_nt_handle(
         handle: OwnedHandle,
         width: u32,

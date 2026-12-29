@@ -13,11 +13,11 @@ use rune_gpu::win_com::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, DxWrapper, ID3D12Device, ID3D12Fence, ID3D12Resource,
     wide_nul,
 };
-use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+use rune_win32::Win32::Foundation::{CloseHandle, CompareObjectHandles, GENERIC_ALL, HANDLE};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// How many opened textures and fences an importer keeps across active surfaces (matches 5-slot
 /// producer rings plus 1 spare slot without pinning 16 full-resolution WDDM shared commits).
@@ -29,7 +29,9 @@ pub(super) const STALE_IMPORTS: u64 = OPENED as u64;
 
 pub(super) enum TextureKey {
     Named(String),
-    NtHandle(usize),
+    /// Retained live kernel handle for ABA-free identity matching across `Arc` clones and
+    /// `DuplicateHandle` copies (`CompareObjectHandles`), bounded by `OPENED` / `STALE_IMPORTS`.
+    NtHandle(Arc<OwnedHandle>),
 }
 
 pub(super) struct ResolvedTexture {
@@ -46,8 +48,6 @@ pub(super) struct CachedTexture {
     pub(super) direct: bool,
     /// Whether the opened `ID3D12Resource` descriptor satisfies direct-sampling eligibility.
     direct_eligible: bool,
-    /// Keeps `TextureKey::NtHandle` immune to pointer ABA reuse: valid only while live.
-    handle_live: Option<Weak<OwnedHandle>>,
     size: [u32; 2],
     format: Format,
     array_size: u32,
@@ -57,23 +57,21 @@ pub(super) struct CachedTexture {
 }
 
 impl CachedTexture {
-    pub(super) fn is_live(&self) -> bool {
-        self.handle_live
-            .as_ref()
-            .is_none_or(|w| w.strong_count() > 0)
-    }
-
     fn matches(&self, surface: usize, source: &SharedSource, direct: bool) -> bool {
         if self.surface != surface || self.direct != direct {
             return false;
         }
         match (&self.key, source) {
             (TextureKey::Named(a), SharedSource::Named(b)) => a == b,
-            (TextureKey::NtHandle(addr), SharedSource::NtHandle(h)) => {
-                *addr == Arc::as_ptr(h).addr()
-                    && self.handle_live.as_ref().is_some_and(|w| {
-                        w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(h))
-                    })
+            (TextureKey::NtHandle(cached), SharedSource::NtHandle(incoming)) => {
+                Arc::ptr_eq(cached, incoming) || {
+                    // SAFETY: both `cached` and `incoming` are live kernel handles owned by
+                    // `OwnedHandle`; `CompareObjectHandles` (Windows 10+) returns non-zero iff
+                    // both refer to the same underlying kernel object.
+                    unsafe {
+                        CompareObjectHandles(cached.as_raw_handle(), incoming.as_raw_handle()) != 0
+                    }
+                }
             }
             _ => false,
         }
@@ -191,14 +189,13 @@ impl Importer {
         let size = frame.size();
         let fmt = frame.format();
         let slice = frame.array_slice_index();
-        // Drop dead NT handles, mismatched sizes/formats on this surface, or stale entries.
+        // Drop mismatched sizes/formats on this surface or stale entries.
         let before = self.textures.len();
         self.textures.retain(|e| {
-            e.is_live()
-                && (e.surface != surface
-                    || (e.size == size
-                        && e.format == fmt
-                        && import_gen.saturating_sub(e.last_import) <= STALE_IMPORTS))
+            e.surface != surface
+                || (e.size == size
+                    && e.format == fmt
+                    && import_gen.saturating_sub(e.last_import) <= STALE_IMPORTS)
         });
         if self.textures.len() < before {
             self.needs_poll = true;
@@ -226,12 +223,9 @@ impl Importer {
         } else {
             None
         };
-        let (key, handle_live) = match frame.source() {
-            SharedSource::Named(name) => (TextureKey::Named(name.clone()), None),
-            SharedSource::NtHandle(handle) => (
-                TextureKey::NtHandle(Arc::as_ptr(handle).addr()),
-                Some(Arc::downgrade(handle)),
-            ),
+        let key = match frame.source() {
+            SharedSource::Named(name) => TextureKey::Named(name.clone()),
+            SharedSource::NtHandle(handle) => TextureKey::NtHandle(Arc::clone(handle)),
         };
         let (resource, array_size, direct_eligible) = if let Some((res, array_size, eligible)) =
             reused
@@ -298,7 +292,6 @@ impl Importer {
             key,
             direct: use_direct,
             direct_eligible,
-            handle_live,
             size,
             format: fmt,
             array_size,

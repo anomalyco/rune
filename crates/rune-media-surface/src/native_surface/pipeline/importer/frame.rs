@@ -462,7 +462,10 @@ impl SurfaceImporter {
         let mut owned: Option<Arc<super::super::imported::OwnedPlanes>> = None;
         #[cfg(target_os = "android")]
         let mut ycbcr: Option<android::DirectYcbcrBinding> = None;
-        #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(unused_mut))]
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "android", target_os = "windows")),
+            allow(unused_mut)
+        )]
         let mut import_path = match &frame.source {
             Source::Bytes(_) | Source::MappedBytes(_) => SurfaceImportPath::CpuUpload,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -758,7 +761,14 @@ impl SurfaceImporter {
                     importer.import(queue, surface, t)?
                 };
                 match step {
-                    fence::ImportStep::Ready(imp) => (imp.textures, imp.reusable, imp.lease),
+                    fence::ImportStep::Ready(imp) => {
+                        import_path = if t.is_direct_sampled() {
+                            SurfaceImportPath::Direct
+                        } else {
+                            SurfaceImportPath::Copy
+                        };
+                        (imp.textures, imp.reusable, imp.lease)
+                    }
                     fence::ImportStep::Deferred(step) => return Ok(ImportResult::Deferred(step)),
                 }
             }

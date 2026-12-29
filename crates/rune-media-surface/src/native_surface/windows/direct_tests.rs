@@ -8,7 +8,7 @@ use crate::native_surface::gpu_tests::{Gpu, draw};
 use crate::native_surface::transfer_tests::render_into_on;
 use crate::native_surface::{
     ColorGamut, ColorInfo, Format, GpuFrame, Matrix, NativeSurface, ProducerFence,
-    SurfaceImporter, SurfaceRenderer, Transfer,
+    SurfaceImportPath, SurfaceImporter, SurfaceRenderer, Transfer,
 };
 use rune_gpu::win_com::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_FENCE_FLAG_SHARED,
@@ -244,6 +244,11 @@ fn render_pair_and_assert_parity(
     );
     assert_eq!(copy_released.load(Ordering::SeqCst), 1, "{label}: copy releases after copy");
     assert_eq!(
+        copy_surface.last_import_path(),
+        Some(SurfaceImportPath::Copy),
+        "{label}: copy path must report Copy"
+    );
+    assert_eq!(
         copy_renderer.windows_importer().unwrap().copies_encoded_count(),
         1,
         "{label}: default path must copy"
@@ -280,6 +285,11 @@ fn render_pair_and_assert_parity(
         target_format,
     );
     let imp = direct_renderer.windows_importer().unwrap();
+    assert_eq!(
+        direct_surface.last_import_path(),
+        Some(SurfaceImportPath::Direct),
+        "{label}: direct path must report Direct"
+    );
     assert_eq!(imp.copies_encoded_count(), 0, "{label}: direct path must not copy");
     assert!(imp.copy_pool_counts().is_empty(), "{label}: direct path must not allocate CopyRing");
     assert_eq!(imp.submit_count(), 0, "{label}: direct path with no pending fence must not submit");
@@ -932,6 +942,7 @@ fn direct_sample_standalone_surface_importer_tracks_submit() {
 
     let mut importer = SurfaceImporter::new(&gpu.device);
     let imported = importer.import(&gpu.queue, &surface).unwrap().expect("imported");
+    assert_eq!(surface.last_import_path(), Some(SurfaceImportPath::Direct));
     assert!(importer.has_pending_submit(), "direct-sampled frame must be submit-tracked");
     assert_eq!(importer.windows_importer().unwrap().copies_encoded_count(), 0);
     drop(imported);

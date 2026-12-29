@@ -448,8 +448,7 @@ impl Importer {
         self.forget_gone_planes();
         // Dropping cached `ID3D12Resource` clones here is GPU-safe: every submitted copy already
         // moved its own COM reference into a `rune_gpu::Texture` retained by wgpu until completion.
-        self.textures
-            .retain(|e| e.is_live() && is_live_shared(e.surface));
+        self.textures.retain(|e| is_live_shared(e.surface));
         self.copies.retain(|c| is_live_shared(c.surface));
         self.import_counts
             .retain(|(surface, _)| is_live_shared(*surface));
@@ -747,6 +746,8 @@ impl Importer {
 mod tests;
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod import_path_tests;
 #[cfg(test)]
 mod d3d12_frame_tests;
 #[cfg(test)]
