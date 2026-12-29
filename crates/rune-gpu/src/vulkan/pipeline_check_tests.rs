@@ -2,7 +2,7 @@ use super::pipeline::{ColorTargetDesc, VertexBufferDesc};
 use super::pipeline_check::{
     RenderPipelineCaps, VulkanPipelineLimits, check_requested_raster_features,
     clamp_pipeline_limits, first_non_renderable_color_target, mask_unsupported_raster_features,
-    probe_raster_features, resolve_device_limits, validate_color_targets,
+    probe_immediate_features, probe_raster_features, resolve_device_limits, validate_color_targets,
     validate_multisample_count, validate_primitive_features, validate_vertex_input,
 };
 use super::query::validate::check_attachment_samples;
@@ -512,6 +512,21 @@ fn resolve_device_limits_honors_lowered_requests_and_clamps_to_adapter() {
     assert_eq!(resolved.max_color_attachments, 4);
     assert_eq!(resolved.min_uniform_buffer_offset_alignment, 256);
     assert_eq!(resolved.min_storage_buffer_offset_alignment, 128);
+
+    required.max_immediate_size = 16;
+    assert_eq!(resolve_device_limits(&required, &adapter).max_immediate_size, 16);
+    required.max_immediate_size = 256;
+    assert_eq!(resolve_device_limits(&required, &adapter).max_immediate_size, 128);
+}
+
+#[test]
+fn probe_immediate_features_requires_at_least_one_aligned_word() {
+    for too_small in [0, 1, 3] {
+        assert_eq!(probe_immediate_features(too_small), Features::empty());
+    }
+    for supported in [4, 128, 256] {
+        assert_eq!(probe_immediate_features(supported), Features::IMMEDIATES);
+    }
 }
 
 #[test]

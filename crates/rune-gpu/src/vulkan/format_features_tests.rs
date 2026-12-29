@@ -5,7 +5,9 @@ use super::format_features::{
     resolve_device_features, supports_16bit_norm_with, validate_required_features,
 };
 use super::vk_ffi as vk;
-use crate::types::{Backends, DeviceDescriptor, Features, InstanceDescriptor};
+use crate::types::{
+    Backends, DeviceDescriptor, ErrorFilter, Features, InstanceDescriptor, Limits,
+};
 
 #[test]
 fn supports_16bit_norm_requires_sampled_and_linear_for_all_six_formats() {
@@ -239,6 +241,10 @@ fn resolve_device_features_keeps_only_requested_and_masks_disabled_guards() {
 
     let subset = Features::PIPELINE_CACHE | Features::TIMESTAMP_QUERY;
     assert_eq!(resolve_device_features(subset, &dma_exts, true, &full_v10), subset);
+    assert_eq!(
+        resolve_device_features(Features::IMMEDIATES, &[], false, &empty_v10),
+        Features::IMMEDIATES,
+    );
 
     let guarded = Features::PIPELINE_CACHE
         | Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
@@ -311,4 +317,30 @@ fn request_device_reports_only_requested_features_when_adapter_present() {
         .expect("open Vulkan device with TIMESTAMP_QUERY");
         assert_eq!(ts_dev.features(), Features::TIMESTAMP_QUERY);
     }
+
+    let adapter_max_imm = adapter.limits().max_immediate_size;
+    assert!(adapter_max_imm >= 128, "Vulkan guarantees maxPushConstantsSize >= 128");
+    assert!(
+        supported.contains(Features::IMMEDIATES),
+        "Vulkan adapters with push constants must advertise IMMEDIATES",
+    );
+    assert_eq!(empty_dev.limits().max_immediate_size, 0);
+    let (imm_dev, _q) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor {
+        required_features: Features::IMMEDIATES,
+        required_limits: Limits { max_immediate_size: adapter_max_imm, ..Limits::defaults() },
+        ..Default::default()
+    }))
+    .expect("open Vulkan device with IMMEDIATES");
+    assert_eq!(imm_dev.features(), Features::IMMEDIATES);
+    assert_eq!(imm_dev.limits().max_immediate_size, adapter_max_imm);
+    let scope = imm_dev.push_error_scope(ErrorFilter::Validation);
+    let _layout = imm_dev.create_pipeline_layout(&super::exports::PipelineLayoutDescriptor {
+        label: Some("imm_16"),
+        bind_group_layouts: &[],
+        immediate_size: 16,
+    });
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "16-byte immediate pipeline layout must succeed when IMMEDIATES is enabled",
+    );
 }
