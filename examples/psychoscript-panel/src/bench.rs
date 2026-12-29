@@ -98,7 +98,7 @@ fn runtime() -> (Runtime<State>, f64) {
     for _ in 0..600 {
         now += DT;
         let stale = rt.update_if(|s, tx| s.script.poll(now, tx));
-        if !rt.frame(DT) && !stale {
+        if !rt.frame(DT) && !stale && rt.wake_deadline().is_none() {
             break;
         }
     }
