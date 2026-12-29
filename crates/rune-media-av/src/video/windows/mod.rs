@@ -101,6 +101,7 @@ impl Drop for Native {
         self.clock.set(None);
         if let Some(pipe) = self.pipe.take() {
             pipe.lock().stop = true;
+            pipe.cancel.cancel();
             pipe.poke();
         }
     }

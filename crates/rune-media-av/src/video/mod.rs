@@ -84,6 +84,7 @@ mod pcm;
 mod playout;
 #[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"))), allow(dead_code))]
 mod phases;
+mod live;
 mod player;
 mod probe;
 mod source;
@@ -175,6 +176,8 @@ pub use player::PlayerState;
 pub use player::Video;
 pub use probe::MediaInfo;
 pub use probe::probe_media;
+pub use live::LiveStreamError;
+pub use live::LiveStreamWriter;
 pub use source::ByteStream;
 pub use source::MediaRequest;
 pub use source::MediaSource;
@@ -471,6 +474,8 @@ pub(crate) fn headless_clock() -> Option<f64> {
 
 #[cfg(test)]
 mod clock_tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]

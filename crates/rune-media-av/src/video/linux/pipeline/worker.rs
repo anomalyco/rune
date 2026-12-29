@@ -328,6 +328,7 @@ pub(super) fn run_worker(
         }
     };
     let local_seekable = is_local_seekable_source(&resolved);
+    let is_live_stream = matches!(&resolved, ResolvedSource::AppSrc(s) if s.is_live());
     let api = match gst_api() {
         Ok(api) => api,
         Err(err) => {
@@ -497,7 +498,7 @@ pub(super) fn run_worker(
             has_audio: run.has_audio,
             is_parked: pipe.is_none(),
             applied_playing: run.applied_playing,
-            paused_since: run.paused_since,
+            paused_since: (!is_live_stream).then_some(run.paused_since).flatten(),
             last_pulled_at,
             now,
         });

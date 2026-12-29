@@ -22,7 +22,7 @@ mod format;
 mod reader_state;
 
 pub(super) use error::no_decoder;
-pub(super) use foreign::open_audio;
+pub(super) use foreign::{open_audio, open_audio_with_cancel};
 use error::{mf_message, open_error};
 use format::rotation;
 pub(super) use format::{Picture, Sound};
@@ -188,6 +188,10 @@ impl Library {
     /// and wildcard handler sniffing), or a remote URL whose first bytes say what it holds.
     /// It needs no GPU, so it runs while the decoders' device comes up.
     pub(super) fn resolve(&self, target: &Target) -> Result<IMFMediaSource, String> {
+        self.resolve_with_cancel(target, crate::video::ReadCancel::new())
+    }
+
+    pub(super) fn resolve_with_cancel(&self, target: &Target, cancel: crate::video::ReadCancel) -> Result<IMFMediaSource, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`; then a blocking resolve into an owned `IMFMediaSource`.
         unsafe {
@@ -210,7 +214,7 @@ impl Library {
                     resolver.CreateObjectFromByteStream(&stream, hint.as_ptr(), flags, None, &mut kind, &mut object).map_err(open_error)?;
                 }
                 Target::Stream { stream, ext } => {
-                    let byte_stream = super::stream::ByteStreamCom::create(stream.clone());
+                    let byte_stream = super::stream::ByteStreamCom::create_with_cancel(stream.clone(), cancel);
                     // The same extension-matched, read-only, plugin-free resolution as a local
                     // file, but from the in-memory byte stream instead of the filesystem.
                     let flags = (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_READ | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS).0 as u32;

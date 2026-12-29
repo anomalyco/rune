@@ -36,8 +36,16 @@ pub(in super::super) fn open_audio(
     lib: &'static Library,
     target: &Target,
 ) -> Result<Opened, String> {
+    open_audio_with_cancel(lib, target, crate::video::ReadCancel::new())
+}
+
+pub(in super::super) fn open_audio_with_cancel(
+    lib: &'static Library,
+    target: &Target,
+    cancel: crate::video::ReadCancel,
+) -> Result<Opened, String> {
     let native = lib
-        .resolve(target)
+        .resolve_with_cancel(target, cancel)
         .and_then(|source| super::open(lib, source, Kind::Audio, Decode::Cpu, true));
     let err = match native {
         Ok(opened) => return Ok(opened),
@@ -99,7 +107,8 @@ fn open_decoded_wav(lib: &'static Library, bytes: Vec<u8>) -> Result<Opened, Str
 fn read_target_bytes(target: &Target, sniff: bool) -> Result<Option<Vec<u8>>, String> {
     match target {
         Target::Local { path, .. } => read_local_bytes(&wide_nul_to_path(path), sniff),
-        Target::Stream { stream, .. } => read_stream_bytes(stream, sniff),
+        Target::Stream { stream, .. } if !stream.is_live() => read_stream_bytes(stream, sniff),
+        Target::Stream { .. } => Ok(None),
         Target::Remote(_) => Ok(None),
     }
 }

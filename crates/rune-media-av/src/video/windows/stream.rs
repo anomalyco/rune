@@ -4,7 +4,12 @@
 #![allow(unsafe_code)]
 
 use super::mf;
-use crate::video::MediaStream;
+use crate::video::{MediaStream, ReadCancel};
+
+/// `MF_E_INVALIDREQUEST` (`<mferror.h>`): returned for seek operations on a non-seekable stream.
+const MF_E_INVALIDREQUEST: HResult = HResult(0xC00D_36B2_u32 as i32);
+/// `MF_E_BYTESTREAM_UNKNOWN_LENGTH` (`<mferror.h>`): returned by `GetLength` on live streams.
+const MF_E_BYTESTREAM_UNKNOWN_LENGTH: HResult = HResult(0xC00D_36FB_u32 as i32);
 use crate::win_com::mf::{
     IMFAsyncCallback, IMFAsyncResult, IMFByteStream, IMFByteStreamVtbl,
     MFBYTESTREAM_IS_READABLE, MFBYTESTREAM_IS_SEEKABLE, MFBYTESTREAM_SEEK_ORIGIN,
@@ -26,6 +31,7 @@ pub(super) struct ByteStreamCom {
     refs: AtomicU32,
     ftm: AtomicPtr<c_void>,
     stream: MediaStream,
+    cancel: ReadCancel,
     /// The cursor `Read` and `Seek` share. One lock covers reading at the cursor and moving it,
     /// so concurrent reads each start where the previous one ended.
     position: Mutex<u64>,
@@ -89,12 +95,18 @@ impl ByteStreamCom {
         Close: Self::close,
     };
 
+    #[cfg(test)]
     pub(super) fn create(stream: MediaStream) -> IMFByteStream {
+        Self::create_with_cancel(stream, ReadCancel::new())
+    }
+
+    pub(super) fn create_with_cancel(stream: MediaStream, cancel: ReadCancel) -> IMFByteStream {
         let raw = Box::into_raw(Box::new(Self {
             vtbl: &Self::VTBL,
             refs: AtomicU32::new(1),
             ftm: AtomicPtr::new(core::ptr::null_mut()),
             stream,
+            cancel,
             position: Mutex::new(0),
         }))
         .cast::<c_void>();
@@ -108,7 +120,47 @@ impl ByteStreamCom {
     }
 
     fn position(&self) -> u64 {
-        (*self.cursor()).min(self.stream.len())
+        let pos = *self.cursor();
+        if self.stream.is_live() { pos } else { pos.min(self.stream.len()) }
+    }
+
+    /// Reads sequentially from a live stream: blocks for the first available chunk, then drains
+    /// any further already-buffered bytes up to `cb` without stalling on an incomplete buffer.
+    fn read_live_at_cursor(&self, pb: *mut u8, cb: u32) -> ComResult<u32> {
+        const STACK_CHUNK: usize = 16 * 1024;
+        let want = (cb as usize).min(isize::MAX as usize);
+        if want == 0 {
+            return Ok(0);
+        }
+        let mut position = self.cursor();
+        let mut buf = [0u8; STACK_CHUNK];
+        let mut copied = 0usize;
+        while copied < want {
+            let step = (want - copied).min(STACK_CHUNK);
+            let res = if copied == 0 {
+                self.stream.read_live(&mut buf[..step], &self.cancel)
+            } else {
+                self.stream.try_read_live(&mut buf[..step])
+            };
+            let n = match res {
+                Ok(n) => n,
+                Err(_) if copied > 0 => break,
+                Err(err) => return Err(io_error_to_hresult(err)),
+            };
+            if n == 0 {
+                break;
+            }
+            let n = n.min(step);
+            // SAFETY: `pb` is non-null with at least `cb` writable bytes (`copied + n <= want <= cb`)
+            // and `buf` is an initialized local array disjoint from `pb`.
+            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), pb.add(copied), n) };
+            copied += n;
+            if n < step {
+                break;
+            }
+        }
+        *position = position.saturating_add(copied as u64);
+        Ok(copied as u32)
     }
 
     /// Reads at the cursor into `dst` and advances it, returning the bytes read.
@@ -120,6 +172,9 @@ impl ByteStreamCom {
         }
         if pb.is_null() {
             return Err(HResult::E_POINTER);
+        }
+        if self.stream.is_live() {
+            return self.read_live_at_cursor(pb, cb);
         }
         const STACK_CHUNK: usize = 16 * 1024;
         let len = self.stream.len();
@@ -164,8 +219,15 @@ impl ByteStreamCom {
         if this.is_null() || caps.is_null() {
             return HResult::E_POINTER;
         }
+        // SAFETY: `this` is slot 0 of a live `ByteStreamCom`.
+        let me = unsafe { &*base_from_slot::<Self, 0>(this) };
+        let flags = if me.stream.is_live() {
+            MFBYTESTREAM_IS_READABLE
+        } else {
+            MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE
+        };
         // SAFETY: `caps` was checked non-null and receives the single capabilities word.
-        unsafe { caps.write(MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE) };
+        unsafe { caps.write(flags) };
         HResult::S_OK
     }
 
@@ -176,6 +238,9 @@ impl ByteStreamCom {
         ffi_guard(|| {
             // SAFETY: `this` is slot 0 of a live `ByteStreamCom`.
             let me = unsafe { &*base_from_slot::<Self, 0>(this) };
+            if me.stream.is_live() {
+                return Err(MF_E_BYTESTREAM_UNKNOWN_LENGTH);
+            }
             // SAFETY: `length` was checked non-null.
             unsafe { length.write(me.stream.len()) };
             Ok(())
@@ -206,6 +271,9 @@ impl ByteStreamCom {
         ffi_guard(|| {
             // SAFETY: `this` is slot 0 of a live `ByteStreamCom`.
             let me = unsafe { &*base_from_slot::<Self, 0>(this) };
+            if me.stream.is_live() {
+                return if pos == *me.cursor() { Ok(()) } else { Err(MF_E_INVALIDREQUEST) };
+            }
             *me.cursor() = pos.min(me.stream.len());
             Ok(())
         })
@@ -218,8 +286,13 @@ impl ByteStreamCom {
         ffi_guard(|| {
             // SAFETY: `this` is slot 0 of a live `ByteStreamCom`.
             let me = unsafe { &*base_from_slot::<Self, 0>(this) };
+            let at_end = if me.stream.is_live() {
+                me.stream.is_live_eof()
+            } else {
+                me.position() >= me.stream.len()
+            };
             // SAFETY: `eos` was checked non-null.
-            unsafe { eos.write(i32::from(me.position() >= me.stream.len())) };
+            unsafe { eos.write(i32::from(at_end)) };
             Ok(())
         })
     }
@@ -325,6 +398,9 @@ impl ByteStreamCom {
         ffi_guard(|| {
             // SAFETY: `this` is slot 0 of a live `ByteStreamCom`.
             let me = unsafe { &*base_from_slot::<Self, 0>(this) };
+            if me.stream.is_live() {
+                return Err(MF_E_INVALIDREQUEST);
+            }
             let len = me.stream.len();
             let mut position = me.cursor();
             let base = match seekorigin.0 {
@@ -346,7 +422,12 @@ impl ByteStreamCom {
         HResult::S_OK
     }
 
-    unsafe extern "system" fn close(_: *mut c_void) -> HResult {
+    unsafe extern "system" fn close(this: *mut c_void) -> HResult {
+        if !this.is_null() {
+            // SAFETY: `this` is slot 0 of a live `ByteStreamCom`.
+            let me = unsafe { &*base_from_slot::<Self, 0>(this) };
+            me.cancel.cancel();
+        }
         HResult::S_OK
     }
 }
@@ -436,6 +517,44 @@ mod tests {
             assert!(!client_marshal.is_null());
             let unk = &*(*client_marshal.cast::<*const crate::win_com::IUnknownVtbl>());
             assert_eq!((unk.Release)(client_marshal), 1, "FTM QI must add exactly one ref");
+        }
+    }
+
+    #[test]
+    fn live_byte_stream_is_non_seekable_unknown_length_and_cancellable() {
+        let (live, writer) = MediaStream::live_with_capacity("video/mp2t", "ts", 64);
+        let cancel = ReadCancel::new();
+        let com = ByteStreamCom::create_with_cancel(live, cancel.clone());
+        let vtbl = com.vtbl();
+        let raw = com.as_raw();
+        let mut caps = 0u32;
+        let mut len = 0u64;
+        let mut pos = 0u64;
+        let mut eos: BOOL = 1;
+        // SAFETY: `raw` is a live `ByteStreamCom` and all out-pointers are valid locals.
+        unsafe {
+            assert_eq!((vtbl.GetCapabilities)(raw, &mut caps), HResult::S_OK);
+            assert_eq!(caps, MFBYTESTREAM_IS_READABLE);
+            assert_eq!((vtbl.GetLength)(raw, &mut len), MF_E_BYTESTREAM_UNKNOWN_LENGTH);
+            assert_eq!((vtbl.Seek)(raw, MFBYTESTREAM_SEEK_ORIGIN(0), 0, 0, &mut pos), MF_E_INVALIDREQUEST);
+            assert_eq!((vtbl.SetCurrentPosition)(raw, 4), MF_E_INVALIDREQUEST);
+            assert_eq!((vtbl.SetCurrentPosition)(raw, 0), HResult::S_OK);
+            assert_eq!((vtbl.IsEndOfStream)(raw, &mut eos), HResult::S_OK);
+            assert_eq!(eos, 0);
+
+            writer.push(b"pkt1").unwrap();
+            let mut buf = [0u8; 32];
+            let mut read = 0u32;
+            // Must return immediately with the 4 available bytes without waiting for 32 or EOF.
+            assert_eq!((vtbl.Read)(raw, buf.as_mut_ptr(), 32, &mut read), HResult::S_OK);
+            assert_eq!(read, 4);
+            assert_eq!(&buf[..4], b"pkt1");
+            assert_eq!((vtbl.GetCurrentPosition)(raw, &mut pos), HResult::S_OK);
+            assert_eq!(pos, 4);
+
+            assert_eq!((vtbl.Close)(raw), HResult::S_OK);
+            assert!(cancel.is_cancelled());
+            assert_ne!((vtbl.Read)(raw, buf.as_mut_ptr(), 32, &mut read), HResult::S_OK);
         }
     }
 }

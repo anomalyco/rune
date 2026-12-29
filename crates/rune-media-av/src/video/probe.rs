@@ -104,6 +104,9 @@ pub fn probe_media(source: impl Into<MediaSource>) -> Result<MediaInfo, String> 
 }
 
 pub(super) fn probe_with_headers(source: &MediaSource, headers: &[(String, String)]) -> Result<MediaInfo, String> {
+    if source.is_live() {
+        return Err("live media streams cannot be probed synchronously".into());
+    }
     #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
     {
         super::macos::probe_info(source, headers)

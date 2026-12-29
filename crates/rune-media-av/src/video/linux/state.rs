@@ -136,7 +136,7 @@ pub(super) fn validate_headers(headers: &[(String, String)]) -> Result<(), Strin
 
 /// Fast, side-effect-free syntax validation run when a [`Player`](super::super::Player) is
 /// constructed. Never touches the filesystem or loads GStreamer.
-pub(super) fn validate_source_syntax(
+pub(in crate::video) fn validate_source_syntax(
     source: &MediaSource,
     headers: &[(String, String)],
 ) -> Result<(), String> {

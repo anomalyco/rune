@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+mod appsrc;
 mod dmabuf;
 mod element;
 mod restrict;

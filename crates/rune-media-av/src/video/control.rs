@@ -153,7 +153,11 @@ impl Shared {
     pub(super) fn open_now(&self) {
         let mut native = lock(&self.native);
         if !lock(&self.ctl).opened() {
-            let meta = (self.backend.probe)(&mut native, &self.source, &self.headers, self.kind);
+            let meta = if self.source.is_live() {
+                Err("live media streams cannot be opened in headless virtual-clock mode".into())
+            } else {
+                (self.backend.probe)(&mut native, &self.source, &self.headers, self.kind)
+            };
             lock(&self.ctl).open(meta);
             drop(native);
             self.settle(false);

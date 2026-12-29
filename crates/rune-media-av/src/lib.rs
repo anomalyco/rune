@@ -270,6 +270,8 @@ pub use thumbnail::TimestampTarget;
 pub use thumbnail::plan_gop_batches;
 pub use thumbnail::resolve_thumbnail_layout;
 pub use video::ByteStream;
+pub use video::LiveStreamError;
+pub use video::LiveStreamWriter;
 pub use video::MediaInfo;
 pub use video::MediaRequest;
 pub use video::MediaSource;

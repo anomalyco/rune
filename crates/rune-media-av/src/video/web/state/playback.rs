@@ -191,7 +191,12 @@ pub(in crate::video::web) fn validate_source(
             }
             Ok(trimmed.to_owned())
         }
-        MediaSource::Stream(stream) => Ok(format!("rune-stream://{}.{}", stream.id(), stream.ext())),
+        MediaSource::Stream(stream) => {
+            if stream.is_live() {
+                return Err("live byte streams aren't supported via MediaStream::live on web; use Player::web_custom (MediaSource/MSE) or Player::web_media_stream".into());
+            }
+            Ok(format!("rune-stream://{}.{}", stream.id(), stream.ext()))
+        }
     }
 }
 

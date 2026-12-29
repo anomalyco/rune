@@ -35,6 +35,7 @@ pub(super) const GST_SEEK_TYPE_SET: c_int = 1;
 pub(super) const GST_MAP_READ: c_int = 1 << 0;
 
 // `GstAppStreamType` (`<gst/app/gstappsrc.h>`).
+pub(super) const GST_APP_STREAM_TYPE_STREAM: c_int = 0;
 pub(super) const GST_APP_STREAM_TYPE_RANDOM_ACCESS: c_int = 2;
 
 // `GstMessageType` bitmasks (`<gst/gstmessage.h>`).

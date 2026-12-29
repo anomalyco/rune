@@ -187,6 +187,7 @@ impl Player {
             muted: kind == Kind::Video || video_only,
             kind,
             video_only,
+            live_stream: source.is_live(),
             ..Control::default()
         };
         let shared = Arc::new(Shared {

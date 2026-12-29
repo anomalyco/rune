@@ -177,7 +177,7 @@ fn rune_device() -> Option<Arc<gpu::Device>> {
 fn run(pipe: &Pipe, job: Job) {
     rune_core::marks::mark("video.open");
     let generation = crate::native_surface::windows::device_generation();
-    let mut d = match Decoder::open(&job) {
+    let mut d = match Decoder::open_with_cancel(&job, pipe.cancel.clone()) {
         Ok(d) => d,
         // An open that failed as Rune lost its device opens again on the next one.
         Err(_) if gpu::lost_since(generation) => {
@@ -240,7 +240,10 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn open(job: &Job) -> Result<Self, String> {
+    #[cfg(test)]
+    fn open(job: &Job) -> Result<Self, String> { Self::open_with_cancel(job, crate::video::ReadCancel::new()) }
+
+    fn open_with_cancel(job: &Job, cancel: crate::video::ReadCancel) -> Result<Self, String> {
         let t0 = job.started;
         let target = mf::Target::from_source(&job.source)?;
         let lib = mf::library()?;
@@ -248,14 +251,14 @@ impl Decoder {
         rune_core::marks::mark("video.mf");
         let software = force_software_decode();
         let (device, mut opened, t_device, t_source) = if job.kind == Kind::Audio {
-            let opened = mf::open_audio(lib, &target)?;
+            let opened = mf::open_audio_with_cancel(lib, &target, cancel)?;
             (None, opened, 0, us(t0))
         } else {
             // The decoders' D3D11 device (made once per process) comes up on a thread of its own
             // while this one resolves the source: the two don't depend on each other.
             let (device, source, t_device) = std::thread::scope(|s| {
                 let device = s.spawn(|| (rune_device(), us(t0)));
-                let source = lib.resolve(&target);
+                let source = lib.resolve_with_cancel(&target, cancel);
                 let (device, t_device) = device.join().ok().unwrap_or((None, 0));
                 (device, source, t_device)
             });
@@ -270,7 +273,7 @@ impl Decoder {
         let t_reader = us(t0);
         let duration = opened.duration;
         let picture = opened.picture;
-        let awaiting_gpu = !software && device.is_none() && picture.is_some() && crate::native_surface::windows::presenting_device().is_none();
+        let awaiting_gpu = !job.source.is_live() && !software && device.is_none() && picture.is_some() && crate::native_surface::windows::presenting_device().is_none();
         let ring = match (&device, &picture) {
             (Some(device), Some(picture)) => Some(Ring::new(device.clone(), picture)?),
             _ => None,
@@ -489,7 +492,7 @@ impl Decoder {
                         s = pipe.lock();
                         continue;
                     }
-                    if job.kind == Kind::Video && !playing_sound && touched.elapsed() > PARK {
+                    if !job.source.is_live() && job.kind == Kind::Video && !playing_sound && touched.elapsed() > PARK {
                         s.news.push(News::Parked);
                         drop(s);
                         (job.notify)();
