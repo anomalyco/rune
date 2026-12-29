@@ -72,12 +72,23 @@ fn gpu_full_window_standalone_shader_draws_in_place_and_matches_layer() {
             renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
             frames.push(target.read(&gpu.device));
         }
-        (frames, renderer.layer_encode_passes(), renderer.layer_stats().extra_passes)
+        let stats = renderer.layer_stats();
+        (frames, renderer.layer_encode_passes(), stats.extra_passes, stats.bytes)
     });
 
     assert_eq!(shots[0].1, 0, "standalone full-window shader must skip offscreen layer passes");
     assert_eq!(shots[0].2, 0, "standalone full-window shader must report zero extra passes");
+    assert!(
+        shots[0].3 <= 16,
+        "in-place shader must use 1x1 stand-in textures, got {} bytes",
+        shots[0].3
+    );
     assert!(shots[1].1 > 0, "shader naming t_src must keep the layered path");
+    assert!(
+        shots[1].3 >= 48 * 48 * 4 * 2,
+        "layered shader should allocate full-size target and scratch, got {} bytes",
+        shots[1].3
+    );
     for (n, (direct, layered)) in shots[0].0.iter().zip(&shots[1].0).enumerate() {
         let worst = max_channel_diff(direct, layered);
         assert!(worst <= 1, "frame {n}: direct vs layered differed by {worst}");
@@ -117,6 +128,7 @@ fn gpu_in_place_shader_reencodes_when_leaving_fast_path() {
         rt.frame(0.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         let passes0 = renderer.layer_encode_passes();
+        let bytes0 = renderer.layer_stats().bytes;
         let frame0 = target.read(&gpu.device);
 
         // Drop opacity below 1.0 and settle the default opacity spring immediately.
@@ -126,20 +138,120 @@ fn gpu_in_place_shader_reencodes_when_leaving_fast_path() {
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         let passes1 = renderer.layer_encode_passes();
+        let bytes1 = renderer.layer_stats().bytes;
         let frame1 = target.read(&gpu.device);
-        (passes0, frame0, passes1, frame1)
+        (passes0, bytes0, frame0, passes1, bytes1, frame1)
     };
 
-    let (direct_p0, direct_f0, direct_p1, direct_f1) = run(STANDALONE_WGSL);
-    let (layered_p0, _layered_f0, _layered_p1, layered_f1) = run(LAYERED_WGSL);
+    let (direct_p0, direct_b0, direct_f0, direct_p1, direct_b1, direct_f1) = run(STANDALONE_WGSL);
+    let (layered_p0, _layered_b0, _layered_f0, _layered_p1, _layered_b1, layered_f1) =
+        run(LAYERED_WGSL);
 
-    // Frame 0: eligible for in-place drawing, so the backing layer target stays undrawn.
+    // Frame 0: eligible for in-place drawing, so the backing layer target is a 1x1 stand-in.
     assert_eq!(direct_p0, 0, "frame 0 must draw in place");
+    assert!(direct_b0 <= 16, "frame 0 must allocate 1x1 stand-ins, got {direct_b0} bytes");
     assert!(layered_p0 > 0, "reference shader must use the layered path");
-    // Frame 1: opacity < 1.0 must encode the offscreen layer instead of reusing the undrawn target.
+    // Frame 1: opacity < 1.0 must upgrade the stand-in to full-size and encode the offscreen layer.
     assert!(direct_p1 > 0, "opacity < 1 must fall back to layer encode");
+    assert!(
+        direct_b1 >= 32 * 32 * 4 * 2,
+        "frame 1 must upgrade stand-in to full-size textures, got {direct_b1} bytes"
+    );
     assert_ne!(direct_f0, direct_f1, "opacity change must alter rendered pixels");
 
     let worst = max_channel_diff(&direct_f1, &layered_f1);
     assert!(worst <= 1, "fallback frame differed from layered reference by {worst}");
+}
+
+#[test]
+fn gpu_in_place_shader_skips_occluded_rows_and_matches_layer() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    #[derive(Clone, Copy)]
+    enum Cover {
+        TopAndBottom,
+        Full,
+        None,
+        RoundedFull,
+        TranslucentFull,
+    }
+    struct State {
+        source: &'static str,
+        cover: Cover,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let root = el()
+            .size(48.0, 48.0)
+            .fill(srgb_color(0.15, 0.25, 0.35))
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(48.0, 48.0)
+                    .fill(Color::WHITE)
+                    .shader(ElementShader::new(s.source).uniform_f32(0.6)),
+            );
+        match s.cover {
+            Cover::TopAndBottom => root
+                .child(el().absolute(0.0, 0.0).size(48.0, 16.0).fill(srgb_color(0.8, 0.1, 0.1)))
+                .child(el().absolute(0.0, 32.0).size(48.0, 16.0).fill(srgb_color(0.1, 0.8, 0.2))),
+            Cover::Full => {
+                root.child(el().absolute(0.0, 0.0).size(48.0, 48.0).fill(srgb_color(0.2, 0.2, 0.9)))
+            }
+            Cover::None => root,
+            Cover::RoundedFull => root.child(
+                el().absolute(0.0, 0.0)
+                    .size(48.0, 48.0)
+                    .radius(12.0)
+                    .fill(srgb_color(0.9, 0.5, 0.1)),
+            ),
+            Cover::TranslucentFull => root.child(
+                el().absolute(0.0, 0.0)
+                    .size(48.0, 48.0)
+                    .fill(Color { r: 0.2, g: 0.2, b: 0.9, a: 0.5 }),
+            ),
+        }
+    }
+
+    let cases = [
+        Cover::TopAndBottom,
+        Cover::Full,
+        Cover::None,
+        Cover::RoundedFull,
+        Cover::TranslucentFull,
+    ];
+    let run = |source: &'static str| {
+        let mut rt = Runtime::new(
+            State { source, cover: cases[0] },
+            view,
+            (48.0, 48.0),
+            Env::new(true, 1.0),
+        );
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, 48, 48);
+        let mut out = Vec::new();
+        for (n, cover) in cases.into_iter().enumerate() {
+            rt.state.cover = cover;
+            rt.invalidate();
+            rt.frame(n as f64 / 60.0);
+            renderer.reset_frame_draw_stats();
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+            let stats = renderer.take_frame_draw_stats();
+            out.push((target.read(&gpu.device), stats.draw_calls));
+        }
+        (out, renderer.layer_encode_passes())
+    };
+
+    let (direct, direct_passes) = run(STANDALONE_WGSL);
+    let (layered, _layered_passes) = run(LAYERED_WGSL);
+    assert_eq!(direct_passes, 0, "all frames must remain on the in-place path");
+    for (n, ((df, _), (lf, _))) in direct.iter().zip(&layered).enumerate() {
+        let worst = max_channel_diff(df, lf);
+        assert!(worst <= 1, "case {n}: direct vs layered differed by {worst}");
+    }
+    // Fully covered frame skips the shader draw altogether, whereas the translucent full cover
+    // keeps the shader draw (same primitive count, one extra draw call for the shader).
+    assert!(
+        direct[1].1 < direct[4].1,
+        "fully occluded shader must skip its draw (full={}, translucent={})",
+        direct[1].1,
+        direct[4].1
+    );
 }

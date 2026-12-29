@@ -73,7 +73,8 @@ impl LayersPrepareFxExt for crate::Renderer {
         bindings_before: u64,
     ) {
         let has_layers = self.uploads.has_layers;
-        let no_stale_img_cache = !self.layers.fx.layers_ref().is_some_and(|fx| fx.has_invalidated_image_cache);
+        let no_stale_img_cache = !self.layers.fx.layers_ref().is_some_and(|fx| fx.has_invalidated_image_cache)
+            && !encode::shader_in_place::has_stale_stand_in(self);
         let layers_kept = no_stale_img_cache && ((self.uploads.patched
             && self.cycle_leaves_layers()
             && self.can_keep_blur_atlas_pages_on_loop(staging))
@@ -112,6 +113,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                 self.position_layer_surfaces(queue);
             }
             self.sync_kept_layer_reuse(instances, staging);
+            encode::shader_in_place::refresh_shader_seen(self, instances, viewport);
         }
         self.sync_resident_caches(atlas.resident_caches_mut());
         self.sync_resident_cache_tiles(atlas.resident_cache_tiles_mut());
@@ -387,6 +389,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             Some(self.layer_plan_guard(instances.len(), viewport))
         };
         self.layers.fx.layers_mut().unwrap().plan_guard = guard;
+        encode::shader_in_place::refresh_shader_seen(self, instances, viewport);
         self.sync_layers_and_staging_gauges();
     }
 
@@ -506,7 +509,13 @@ impl LayersPreparePrivFxExt for crate::Renderer {
                 }
                 Move::Create { slot, size } => {
                     let mips = self.layers.fx.layers_ref().unwrap().plan[slot].mips;
-                    let t = self.make_target_with_mips(device, size, mips);
+                    let t = if !mips && encode::shader_in_place::shader_needs_no_target(self, slot) {
+                        let mut t = self.make_target(device, [1, 1]);
+                        t.stands_for = Some(size);
+                        t
+                    } else {
+                        self.make_target_with_mips(device, size, mips)
+                    };
                     self.layers.fx.layers_mut().unwrap().targets[slot] = Some(t);
                 }
                 Move::Unblur(slot) => {
@@ -524,6 +533,28 @@ impl LayersPreparePrivFxExt for crate::Renderer {
             }
             #[cfg(any(test, feature = "test-hooks"))]
             self.layers.fx.layers_mut().unwrap().watch_peak();
+        }
+        // Upgrade any 1×1 stand-in whose slot is drawn into after all (for example, opacity
+        // dropped below 1.0 or another layer claimed the slot).
+        if element_shader::abi::IN_PLACE_ENABLED {
+            let target_len = self.layers.fx.layers_ref().map_or(0, |fx| fx.targets.len());
+            for slot in 0..target_len {
+                let Some((size, mips)) = self.layers.fx.layers_ref().and_then(|fx| {
+                    let size = fx.targets[slot].as_ref()?.stands_for?;
+                    Some((size, fx.plan[slot].mips))
+                }) else {
+                    continue;
+                };
+                if !mips && encode::shader_in_place::shader_needs_no_target(self, slot) {
+                    continue;
+                }
+                let t = self.make_target_with_mips(device, size, mips);
+                if let Some(fx) = self.layers.fx.layers_mut() {
+                    fx.targets[slot] = Some(t);
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    fx.watch_peak();
+                }
+            }
         }
     }
 

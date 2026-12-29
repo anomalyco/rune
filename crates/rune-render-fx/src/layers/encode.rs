@@ -327,6 +327,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             }
             if shader_in_place::shader_draws_in_place(self, index) { continue; }
             let Some(target) = mip_guard::render_target_or_note_reused(fx, index, disposition, encode_mask.as_deref(), &mut mip_degraded) else { continue };
+            debug_assert!(target.stands_for.is_none(), "stand-in target must only be used by in-place element shaders");
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -467,7 +468,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                 let need_bd = !l.blend_mode.is_normal()
                     && super::difference::needs_backdrop_blend(self, fx, index, &l, target.is_some());
                 if target.is_none() && shader_in_place::shader_draws_in_place(self, index) {
-                    shader_in_place::draw_in_place(self, pass, format, t);
+                    shader_in_place::draw_in_place(self, pass, format, t, l.begin, range.end);
                 } else if need_bd
                     && super::difference::is_specialized_layer(&l)
                     && super::difference::try_draw_specialized(

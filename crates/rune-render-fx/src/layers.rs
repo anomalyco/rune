@@ -83,6 +83,8 @@ pub struct Layers {
     pub has_invalidated_image_cache: bool,
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     pub plan_guard: Option<PlanGuard>,
+    /// Visible vertical rows of the frame's first in-place standalone `El::shader` layer.
+    pub(in crate::layers) shader_seen: Option<encode::shader_in_place::ShaderSeen>,
     /// Per-renderer `rune.render.layers_cpu` heap-breakdown lease (auto-released on `Drop`).
     pub(crate) layers_cpu_gauge: procwatch::Lease,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
@@ -527,6 +529,7 @@ impl Default for Layers {
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             has_invalidated_image_cache: false,
             plan_guard: None,
+            shader_seen: None,
             layers_cpu_gauge: procwatch::Lease::empty(&rest::LAYERS_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             peak: 0,

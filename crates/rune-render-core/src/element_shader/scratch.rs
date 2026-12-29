@@ -147,16 +147,22 @@ impl Cache {
         pass.draw(0..3, 0..1);
     }
 
+    /// Returns `true` when `hash` has a compiled, cached pipeline matching `format`.
+    #[inline]
+    pub fn has_working_pipeline(&self, hash: u64, format: rune_gpu::TextureFormat) -> bool {
+        self.format == format
+            && self
+                .entries
+                .iter()
+                .any(|e| e.hash == hash && matches!(e.state, CompileState::Working(_)))
+    }
+
     /// Returns `true` when `scratch` references a compiled, cached pipeline matching `format`.
     #[inline]
     pub fn can_draw_in_place(&self, scratch: &Scratch, format: rune_gpu::TextureFormat) -> bool {
-        if self.format != format {
-            return false;
-        }
-        let Some(hash) = scratch.pipeline_hash else { return false };
-        self.entries
-            .iter()
-            .any(|e| e.hash == hash && matches!(e.state, CompileState::Working(_)))
+        scratch
+            .pipeline_hash
+            .is_some_and(|hash| self.has_working_pipeline(hash, format))
     }
 
     /// Draws the compiled fragment shader across the full viewport of an already-open render pass,

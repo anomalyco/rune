@@ -54,7 +54,10 @@ fn sort_dedup_u64(v: &mut Vec<u64>) {
 
 #[inline]
 fn target_is_reusable(t: &Target) -> bool {
-    t.texture.mip_level_count() == 1 && !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers()
+    t.stands_for.is_none()
+        && t.texture.mip_level_count() == 1
+        && !t.encode_sync.has_unsubmitted()
+        && !t.encode_sync.has_unsubmitted_readers()
 }
 
 fn take_coord_buf(pool: &mut Vec<Vec<u64>>, min_cap: usize) -> Vec<u64> {

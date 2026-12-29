@@ -167,3 +167,201 @@ fn layer_eligible_fails_closed_on_every_incompatible_gate() {
         assert!(!layer_eligible(&l, full_disp(), false, VIEWPORT, true), "must reject {name}");
     }
 }
+
+fn solid_rect(rect: [f32; 4]) -> Instance {
+    Instance {
+        rect,
+        fill: [0.2, 0.3, 0.4, 1.0],
+        params: [0.0, Kind::Rect.as_f32(), 0.0, 0.0],
+        clip: NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    }
+}
+
+fn shader_scope(vp: (u32, u32)) -> Vec<Instance> {
+    let mut begin = Instance::begin_layer(
+        [0.0, 0.0, vp.0 as f32, vp.1 as f32],
+        NO_CLIP,
+        LayerSpec::default(),
+    );
+    begin.params[3] = LAYER_SHADER_PARAM;
+    vec![begin, Instance::end_layer()]
+}
+
+fn kind_marker(kind: Kind) -> Instance {
+    Instance {
+        params: [0.0, kind.as_f32(), 0.0, 0.0],
+        clip: NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    }
+}
+
+#[test]
+fn visible_rows_trims_top_bottom_stacked_and_full_covers() {
+    let vp = (100, 200);
+
+    // Top + bottom covers leave the middle band and track the last contributing instance.
+    let mut insts = shader_scope(vp);
+    insts.push(solid_rect([0.0, 0.0, 100.0, 40.0])); // idx 2 -> end 3
+    insts.push(solid_rect([0.0, 150.0, 100.0, 50.0])); // idx 3 -> end 4
+    insts.push(solid_rect([0.0, 80.0, 100.0, 20.0])); // idx 4 (isolated middle, ignored)
+    assert_eq!(compute_visible_rows(&insts, 0, 1, vp, &[], None), Some(([40, 150], 4)));
+
+    // Out-of-order adjacent strips chain from the top edge.
+    let mut chained = shader_scope(vp);
+    chained.push(solid_rect([0.0, 30.0, 100.0, 50.0])); // idx 2
+    chained.push(solid_rect([-10.0, -5.0, 120.0, 35.0])); // idx 3 (covers [0, 30))
+    assert_eq!(compute_visible_rows(&chained, 0, 1, vp, &[], None), Some(([80, 200], 4)));
+
+    // Full cover collapses to [0, 0].
+    let mut full = shader_scope(vp);
+    full.push(solid_rect([0.0, 0.0, 100.0, 120.0]));
+    full.push(solid_rect([0.0, 120.0, 100.0, 80.0]));
+    assert_eq!(compute_visible_rows(&full, 0, 1, vp, &[], None), Some(([0, 0], 4)));
+
+    // Middle-only cover cannot shrink a single scissor band.
+    let mut mid = shader_scope(vp);
+    mid.push(solid_rect([0.0, 20.0, 100.0, 160.0]));
+    assert_eq!(compute_visible_rows(&mid, 0, 1, vp, &[], None), None);
+
+    // Axis-aligned integer clip trims the covered vertical range.
+    let mut clipped = shader_scope(vp);
+    let mut r = solid_rect([0.0, 0.0, 100.0, 200.0]);
+    r.clip = [0.0, 0.0, 100.0, 60.0];
+    clipped.push(r);
+    assert_eq!(compute_visible_rows(&clipped, 0, 1, vp, &[], None), Some(([60, 200], 3)));
+}
+
+#[test]
+fn visible_rows_rejects_non_opaque_rounded_clipped_and_nested_rects() {
+    let vp = (100, 200);
+    let mutations: [(&str, fn(&mut Instance)); 13] = [
+        ("translucent", |r| r.fill[3] = 0.99),
+        ("over-opaque", |r| r.fill[3] = 1.5),
+        ("rounded", |r| r.radii[0] = 4.0),
+        ("bordered width", |r| r.params[0] = 1.0),
+        ("bordered color", |r| r.border = [1.0, 0.0, 0.0, 1.0]),
+        ("feathered", |r| r.params[2] = 1.0),
+        ("slanted uv", |r| r.uv = [0.0, 0.0, 0.0, -1.0]),
+        ("fractional rect", |r| r.rect[3] = 40.5),
+        ("fractional clip", |r| r.clip = [0.0, 0.0, 100.0, 40.5]),
+        ("soft fade", |r| r.fade[0] = 1),
+        ("rounded clip", |r| r.fade[3] = 8),
+        ("narrow rect", |r| r.rect[2] = 99.0),
+        ("narrow clip", |r| r.clip = [1.0, 0.0, 100.0, 200.0]),
+    ];
+    for (name, mutate) in mutations {
+        let mut insts = shader_scope(vp);
+        let mut r = solid_rect([0.0, 0.0, 100.0, 200.0]);
+        mutate(&mut r);
+        insts.push(r);
+        assert_eq!(compute_visible_rows(&insts, 0, 1, vp, &[], None), None, "must reject {name}");
+    }
+
+    // Rect inside a nested layer must never occlude (layer may have opacity/transform/mask/etc.),
+    // while a normal-blend layer does not block a later top-level opaque rect.
+    let mut nested = shader_scope(vp);
+    nested.push(Instance::begin_layer([0.0, 0.0, 100.0, 200.0], NO_CLIP, LayerSpec::default()));
+    nested.push(solid_rect([0.0, 0.0, 100.0, 100.0]));
+    nested.push(Instance::end_layer());
+    assert_eq!(compute_visible_rows(&nested, 0, 1, vp, &[], None), None);
+    nested.push(solid_rect([0.0, 160.0, 100.0, 40.0])); // idx 5 -> end 6
+    assert_eq!(compute_visible_rows(&nested, 0, 1, vp, &[], None), Some(([0, 160], 6)));
+}
+
+#[test]
+fn visible_rows_stops_at_backdrop_reads_and_non_normal_layers() {
+    let vp = (100, 200);
+    let unknown = Instance {
+        params: [0.0, 99.0, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let multiply = Instance::begin_layer([0.0, 0.0, 100.0, 200.0], NO_CLIP, LayerSpec::default())
+        .with_blend_mode(BlendMode::Multiply);
+    let additive = Instance::begin_layer(
+        [0.0, 0.0, 100.0, 200.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..Default::default() },
+    );
+    for (name, barrier) in [
+        ("backdrop blur", kind_marker(Kind::BackdropBlur)),
+        ("effect", kind_marker(Kind::Effect)),
+        ("unknown kind", unknown),
+        ("multiply layer", multiply),
+        ("additive layer", additive),
+    ] {
+        let mut insts = shader_scope(vp);
+        insts.push(solid_rect([0.0, 0.0, 100.0, 25.0])); // idx 2: before barrier, kept
+        insts.push(barrier); // idx 3: stops scan
+        insts.push(solid_rect([0.0, 100.0, 100.0, 100.0])); // idx 4: after barrier, ignored
+        assert_eq!(
+            compute_visible_rows(&insts, 0, 1, vp, &[], None),
+            Some(([25, 200], 3)),
+            "barrier {name} must stop scanning"
+        );
+    }
+
+    // Explicit `stop_before` effect-hook index also stops scanning.
+    let mut insts = shader_scope(vp);
+    insts.push(solid_rect([0.0, 0.0, 100.0, 25.0]));
+    insts.push(solid_rect([0.0, 100.0, 100.0, 100.0]));
+    assert_eq!(compute_visible_rows(&insts, 0, 1, vp, &[], Some(3)), Some(([25, 200], 3)));
+    assert_eq!(compute_visible_rows(&insts, 0, 1, vp, &[], Some(2)), None);
+}
+
+#[test]
+fn visible_rows_validates_spatial_nodes_strictly() {
+    use rune_paint::{SpatialNode, pack_kind_spatial};
+    let vp = (100, 200);
+    let mut insts = shader_scope(vp);
+    let mut r = solid_rect([0.0, 20.0, 100.0, 100.0]);
+    r.params[1] = pack_kind_spatial(Kind::Rect, 1);
+    insts.push(r);
+
+    // Integer scroll offset (-20) shifts [20, 120) to [0, 100), clipped to [0, 60).
+    let ok = SpatialNode {
+        offset: [0.0, -20.0],
+        clip: [0.0, 0.0, 100.0, 60.0],
+        ..SpatialNode::IDENTITY
+    };
+    assert_eq!(
+        compute_visible_rows(&insts, 0, 1, vp, &[SpatialNode::IDENTITY, ok], None),
+        Some(([60, 200], 3))
+    );
+    // Missing / out-of-bounds spatial slot fails closed.
+    assert_eq!(compute_visible_rows(&insts, 0, 1, vp, &[SpatialNode::IDENTITY], None), None);
+
+    let bad_nodes = [
+        SpatialNode { opacity: 0.9, ..ok },
+        SpatialNode { fade: [1, 0, 0, 0], ..ok },
+        SpatialNode { fade: [0, 0, 0, 4], ..ok },
+        SpatialNode { meta: 0x0100, ..ok }, // ancestor fade_parent
+        SpatialNode { meta: 1 << 20, ..ok }, // reserved bit
+        SpatialNode { offset: [0.0, -20.5], ..ok },
+        SpatialNode { clip: [0.0, 0.0, 100.0, 60.5], ..ok },
+        SpatialNode { clip: [0.0, 0.0, 99.0, 60.0], ..ok },
+        SpatialNode { offset: [0.0, -2_000_000.0], ..ok },
+    ];
+    for (i, bad) in bad_nodes.into_iter().enumerate() {
+        assert_eq!(
+            compute_visible_rows(&insts, 0, 1, vp, &[SpatialNode::IDENTITY, bad], None),
+            None,
+            "bad spatial node {i} must fail closed"
+        );
+    }
+}
+
+#[test]
+fn scissor_for_rows_intersects_outer_and_bound() {
+    let size = [100, 200];
+    assert_eq!(scissor_for_rows([40, 150], size, None, None), Some([0, 40, 100, 110]));
+    assert_eq!(
+        scissor_for_rows([40, 150], size, Some([10, 20, 50, 100]), None),
+        Some([10, 40, 50, 80])
+    );
+    // Disjoint from outer scissor or borrowed bound skips the draw.
+    assert_eq!(scissor_for_rows([40, 150], size, Some([0, 0, 100, 40]), None), None);
+    assert_eq!(scissor_for_rows([40, 150], size, None, Some([0, 150, 100, 50])), None);
+    assert_eq!(scissor_for_rows([0, 0], size, None, None), None);
+}

@@ -15,6 +15,9 @@ pub enum CompositeGlobalsState {
 }
 
 pub struct Target {
+    /// Logical bucket size this 1×1 stand-in target represents while an in-place standalone
+    /// `El::shader` leaves its offscreen texture undrawn.
+    pub stands_for: Option<[u32; 2]>,
     pub identity: u64,
     pub composite_parent: Option<(u64, u32)>,
     pub composite_slab_gen: u64,
@@ -84,7 +87,7 @@ impl Describe for Target {
     /// What the plan reads about it: its size, what it keeps and what it costs, with no handle.
     fn held(&self) -> Held {
         Held {
-            size: [self.texture.width(), self.texture.height()],
+            size: self.stands_for.unwrap_or([self.texture.width(), self.texture.height()]),
             bytes: <Renderer as LayersFxExt>::target_bytes(self),
             cache: self.cache.filter(|_| filter::target_cache_ready(self)),
             last_used: self.last_used,
@@ -260,7 +263,7 @@ impl LayersPrivFxExt for crate::Renderer {
         fx.allocations += 1;
         let identity = fx.allocations;
         crate::build_obs::emit_layer_target_allocated(size, texture.format(), false);
-        Target { texture, view, slab_slot, slab_gen,
+        Target { stands_for: None, texture, view, slab_slot, slab_gen,
             identity, composite_parent: None, composite_slab_gen: slab_gen,
             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
             base, composite, images: Vec::new(), glyphs: Vec::new(),
