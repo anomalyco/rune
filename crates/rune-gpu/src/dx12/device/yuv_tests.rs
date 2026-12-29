@@ -3,7 +3,8 @@
 use super::Dx12Instance;
 use crate::dx12::{map_texture_format, map_texture_format_srv};
 use crate::types::{
-    CommandEncoderDescriptor, DeviceDescriptor, Extent3d, Features, InstanceFlags, PollType,
+    CommandEncoderDescriptor, DeviceDescriptor, Extent3d, Features, InstanceFlags, Origin3d,
+    PollType,
     TexelCopyBufferLayout, TextureAspect, TextureDescriptor, TextureDimension,
     TextureFormat as Tf, TextureFormatFeatureFlags, TextureUsages, TextureViewDescriptor,
 };
@@ -72,14 +73,19 @@ fn packed_444_yuv_format_mappings_validation_and_warp_copy() {
         let bytes = vec![0x80u8; (odd.width * odd.height * 4) as usize];
         queue
             .write_texture(
-                src.as_image_copy(),
+                &src,
+                0,
+                Origin3d::ZERO,
                 &bytes,
                 TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(odd.width * 4), rows_per_image: None },
                 odd,
             )
             .expect("write_texture packed 4:4:4");
-        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("yuv copy") });
-        enc.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), odd).expect("copy same format");
+        let mut enc = device
+            .create_command_encoder(&CommandEncoderDescriptor { label: Some("yuv copy") })
+            .expect("create encoder");
+        enc.copy_texture_to_texture(&src, 0, Origin3d::ZERO, &dst, 0, Origin3d::ZERO, odd)
+            .expect("copy same format");
         queue.submit(std::iter::once(enc.finish().expect("finish"))).expect("submit");
         device.poll(PollType::wait_indefinitely()).expect("poll");
     }

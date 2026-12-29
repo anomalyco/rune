@@ -1065,6 +1065,11 @@ mod tests {
 
     #[test]
     fn ayuv_and_y410_cpu_decode_preserves_444_chroma_and_ignores_alpha() {
+        let ref_srgb_u8 = |x: f32| {
+            let v = x.clamp(0.0, 1.0);
+            let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            (e.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
         let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, gamut: ColorGamut::Srgb };
         let ayuv_cols = [(128u8, 80u8, 200u8), (128u8, 200u8, 80u8), (180u8, 128u8, 128u8)];
         let ayuv_plane: Vec<u8> = ayuv_cols.iter().flat_map(|&(y, u, v)| [v, u, y, 0]).collect();
