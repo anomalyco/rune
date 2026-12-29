@@ -246,23 +246,25 @@ impl GstPipeline {
     ) -> Result<Self, String> {
         let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
         let skip_audio = kind == Kind::Video && video_only;
-        // Prefer `playbin` (`uridecodebin` / `decodebin`, which exposes per-pipeline
-        // `autoplug-sort` and `autoplug-continue` across all GStreamer 1.x versions) on recognized
-        // NVIDIA/Intel/AMD GPUs, for `video_only` playback, and when retrying a stalled local
-        // preroll (`PlaybinChoice::PreferPlaybin`) so decoder preference, audio autoplug
-        // suppression, and `playbin3` stall recovery stay scoped strictly to this pipeline.
-        let (playbin, used_playbin3) =
-            if should_use_playbin(playbin_choice, gpu.as_ref(), skip_audio) {
-                match GstElementRef::make(api, c"playbin") {
-                    Ok(el) => (el, false),
-                    Err(_) => (GstElementRef::make(api, c"playbin3")?, true),
-                }
-            } else {
-                match GstElementRef::make(api, c"playbin3") {
-                    Ok(el) => (el, true),
-                    Err(_) => (GstElementRef::make(api, c"playbin")?, false),
-                }
-            };
+        let is_appsrc = matches!(source, ResolvedSource::AppSrc(_));
+        // Force `playbin` (never falling back to `playbin3`) for `appsrc://` byte streams so
+        // `uridecodebin` / `decodebin` expose per-pipeline `autoplug-select` and cannot bypass
+        // the local-only factory filter. Also prefer `playbin` on recognized NVIDIA/Intel/AMD
+        // GPUs, for `video_only` playback, and when retrying a stalled local preroll
+        // (`PlaybinChoice::PreferPlaybin`) so hooks stay scoped strictly to this pipeline.
+        let (playbin, used_playbin3) = if is_appsrc {
+            (GstElementRef::make(api, c"playbin")?, false)
+        } else if should_use_playbin(playbin_choice, gpu.as_ref(), skip_audio) {
+            match GstElementRef::make(api, c"playbin") {
+                Ok(el) => (el, false),
+                Err(_) => (GstElementRef::make(api, c"playbin3")?, true),
+            }
+        } else {
+            match GstElementRef::make(api, c"playbin3") {
+                Ok(el) => (el, true),
+                Err(_) => (GstElementRef::make(api, c"playbin")?, false),
+            }
+        };
         if let Some(gpu) = gpu {
             playbin.connect_gpu_decoder_sort(gpu);
         }
@@ -281,8 +283,14 @@ impl GstPipeline {
                 None
             }
             ResolvedSource::AppSrc(stream) => {
-                playbin.set_string_prop(c"uri", c"appsrc://");
                 let slot = MediaStreamSlot::new(stream.clone());
+                if !playbin.connect_restrict_appsrc_autoplug(slot.clone()) {
+                    return Err(
+                        "could not restrict GStreamer autoplugging for in-memory media stream"
+                            .to_owned(),
+                    );
+                }
+                playbin.set_string_prop(c"uri", c"appsrc://");
                 playbin.connect_source_setup_stream(slot.clone());
                 Some(slot)
             }

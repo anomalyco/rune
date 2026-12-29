@@ -279,3 +279,291 @@ fn rgba_and_rgbx_swizzle_matches_across_batch_boundaries_and_pool_reuse() {
         }
     }
 }
+
+#[test]
+fn appsrc_autoplug_blocks_network_playlist_and_sdp_factories() {
+    use super::autoplug::{
+        AUTOPLUG_SELECT_SKIP, AUTOPLUG_SELECT_TRY, URI_TYPE_UNKNOWN,
+        appsrc_autoplug_select_decision, is_blocked_appsrc_caps_media_type,
+        is_blocked_appsrc_factory_klass, is_blocked_appsrc_factory_name,
+        is_forbidden_appsrc_bin_type_name,
+    };
+
+    for blocked in [
+        "",
+        "hlsdemux",
+        "hlsdemux2",
+        "HLSDEMUX",
+        "dashdemux",
+        "dashdemux2",
+        "mssdemux",
+        "mssdemux2",
+        "sdpdemux",
+        "adaptivedemux",
+        "rtspsrc",
+        "rtspdemux",
+        "uridecodebin",
+        "uridecodebin3",
+        "urisourcebin",
+        "playbin",
+        "playbin3",
+        "avdemux_hls",
+        "avdemux_applehttp",
+        "avdemux_dash",
+        "avdemux_sdp",
+        "avdemux_rtsp",
+        "avdemux_rtp",
+        "avdemux_sap",
+        "avdemux_concat",
+        "avdemux_image2",
+        "avdemux_m3u8",
+        "avdemux_http",
+        "avdemux_mmsh",
+        "avdemux_mmst",
+        "avdemux_gopher",
+        "avdemux_icecast",
+    ] {
+        assert!(is_blocked_appsrc_factory_name(blocked), "expected blocked factory: {blocked}");
+    }
+    for allowed in [
+        "qtdemux",
+        "matroskademux",
+        "oggdemux",
+        "avidemux",
+        "flvdemux",
+        "tsdemux",
+        "mpegpsdemux",
+        "asfdemux",
+        "mxfdemux",
+        "wavparse",
+        "id3demux",
+        "apedemux",
+        "flacparse",
+        "mpegaudioparse",
+        "aacparse",
+        "h264parse",
+        "h265parse",
+        "avdec_h264",
+        "dav1ddec",
+        "vp9dec",
+        "opusdec",
+        "vorbisdec",
+        "vah264dec",
+        "nvh264dec",
+        "typefind",
+    ] {
+        assert!(!is_blocked_appsrc_factory_name(allowed), "expected allowed factory: {allowed}");
+    }
+
+    for blocked in [
+        "",
+        "   ",
+        "Codec/Demuxer/Adaptive",
+        "Codec/Demuxer/Network/RTP",
+        "Codec/Depayloader/Network/RTP",
+        "Codec/Demuxer/Playlist",
+        "Source/Network",
+        "Source/File",
+        "Sink/Network",
+        "Sink/File",
+        "Generic/Source",
+    ] {
+        assert!(is_blocked_appsrc_factory_klass(blocked), "expected blocked klass: {blocked}");
+    }
+    for allowed in [
+        "Codec/Demuxer",
+        "Codec/Demuxer/Audio",
+        "Codec/Demuxer/Metadata",
+        "Codec/Parser/Converter/Video",
+        "Codec/Parser/Audio",
+        "Codec/Decoder/Video",
+        "Codec/Decoder/Video/Hardware",
+        "Codec/Decoder/Audio",
+        "Sink/Audio",
+        "Sink/Video",
+    ] {
+        assert!(!is_blocked_appsrc_factory_klass(allowed), "expected allowed klass: {allowed}");
+    }
+
+    for blocked in [
+        "",
+        "application/x-hls",
+        "APPLICATION/X-HLS",
+        "application/vnd.apple.mpegurl",
+        "audio/mpegurl",
+        "audio/x-mpegurl",
+        "application/dash+xml",
+        "application/vnd.ms-sstr+xml",
+        "application/sdp",
+        "application/x-rtp",
+        "application/x-rtcp",
+        "application/x-srtp",
+        "application/x-srtcp",
+        "application/x-rtsp",
+        "application/xspf+xml",
+        "application/smil",
+        "application/smil+xml",
+        "audio/x-scpls",
+        "audio/x-ms-asx",
+        "video/x-ms-asx",
+        "text/uri-list",
+    ] {
+        assert!(is_blocked_appsrc_caps_media_type(blocked), "expected blocked caps: {blocked}");
+    }
+    for allowed in [
+        "video/quicktime",
+        "video/x-matroska",
+        "video/webm",
+        "video/x-msvideo",
+        "video/x-ms-asf",
+        "video/mpegts",
+        "video/x-h264",
+        "video/x-h265",
+        "video/x-vp9",
+        "video/x-av1",
+        "audio/mpeg",
+        "audio/x-wav",
+        "audio/x-flac",
+        "audio/x-opus",
+        "application/ogg",
+        "application/mxf",
+        "application/x-id3",
+    ] {
+        assert!(!is_blocked_appsrc_caps_media_type(allowed), "expected allowed caps: {allowed}");
+    }
+
+    for name in ["GstURIDecodeBin3", "GstDecodeBin3", "GstURISourceBin", "GstPlayBin3"] {
+        assert!(is_forbidden_appsrc_bin_type_name(name), "expected forbidden bin: {name}");
+    }
+    for name in ["GstURIDecodeBin", "GstDecodeBin", "GstParseBin", "GstPlayBin"] {
+        assert!(!is_forbidden_appsrc_bin_type_name(name), "expected allowed bin: {name}");
+    }
+
+    // Normal local container/decoder passes.
+    assert_eq!(
+        appsrc_autoplug_select_decision(
+            Some("qtdemux"),
+            Some("Codec/Demuxer"),
+            URI_TYPE_UNKNOWN,
+            [Some("video/quicktime")],
+        ),
+        AUTOPLUG_SELECT_TRY,
+    );
+    // Any URI handler (GST_URI_SINK = 1, GST_URI_SRC = 2) is rejected.
+    for uri_type in [1, 2] {
+        assert_eq!(
+            appsrc_autoplug_select_decision(
+                Some("customdemux"),
+                Some("Codec/Demuxer"),
+                uri_type,
+                [Some("video/quicktime")],
+            ),
+            AUTOPLUG_SELECT_SKIP,
+        );
+    }
+    // Missing metadata, empty caps, or mixed caps with a blocked/unknown entry fail closed.
+    assert_eq!(
+        appsrc_autoplug_select_decision(None, Some("Codec/Demuxer"), 0, [Some("video/quicktime")]),
+        AUTOPLUG_SELECT_SKIP,
+    );
+    assert_eq!(
+        appsrc_autoplug_select_decision(Some("qtdemux"), None, 0, [Some("video/quicktime")]),
+        AUTOPLUG_SELECT_SKIP,
+    );
+    assert_eq!(
+        appsrc_autoplug_select_decision(Some("qtdemux"), Some("Codec/Demuxer"), 0, []),
+        AUTOPLUG_SELECT_SKIP,
+    );
+    assert_eq!(
+        appsrc_autoplug_select_decision(
+            Some("qtdemux"),
+            Some("Codec/Demuxer"),
+            0,
+            [Some("video/quicktime"), None],
+        ),
+        AUTOPLUG_SELECT_SKIP,
+    );
+    assert_eq!(
+        appsrc_autoplug_select_decision(
+            Some("customdemux"),
+            Some("Codec/Demuxer"),
+            0,
+            [Some("video/quicktime"), Some("application/x-hls")],
+        ),
+        AUTOPLUG_SELECT_SKIP,
+    );
+    assert_eq!(
+        appsrc_autoplug_select_decision(
+            Some("customdemux"),
+            Some("Codec/Demuxer/Adaptive"),
+            0,
+            [Some("video/quicktime")],
+        ),
+        AUTOPLUG_SELECT_SKIP,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn appsrc_rejects_hls_and_sdp_without_fetching() {
+    use super::super::{Kind, MediaSource, MediaStream};
+    use super::abi::gst_api;
+    use super::ffi::GstElementRef;
+    use super::lifecycle::PlaybinChoice;
+    use super::pipeline::GstPipeline;
+    use super::state::ResolvedSource;
+    use super::still::StillDecoder;
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    let Ok(api) = gst_api() else {
+        return;
+    };
+    if GstElementRef::make(api, c"playbin").is_err()
+        || GstElementRef::make(api, c"appsink").is_err()
+        || GstElementRef::make(api, c"fakesink").is_err()
+    {
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    listener.set_nonblocking(true).expect("set loopback listener nonblocking");
+    let port = listener.local_addr().expect("loopback local_addr").port();
+
+    let hls = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nhttp://127.0.0.1:{port}/seg.ts\n#EXT-X-ENDLIST\n"
+    );
+    let hls_stream = MediaStream::from_bytes(Arc::from(hls.as_bytes()), "video/mp4", "mp4");
+    let pipe = GstPipeline::build(
+        api,
+        &ResolvedSource::AppSrc(hls_stream.clone()),
+        &[],
+        Kind::Video,
+        true,
+        PlaybinChoice::Default,
+    )
+    .expect("build restricted appsrc playbin pipeline");
+    assert!(!pipe.used_playbin3, "appsrc must force playbin rather than playbin3");
+    drop(pipe);
+
+    assert!(
+        StillDecoder::open(&MediaSource::Stream(hls_stream), &[], Kind::Video).is_err(),
+        "HLS playlist bytes must fail to open from appsrc"
+    );
+
+    let sdp = format!(
+        "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=test\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video {port} RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+    );
+    let sdp_stream = MediaStream::from_bytes(Arc::from(sdp.as_bytes()), "video/mp4", "mp4");
+    assert!(
+        StillDecoder::open(&MediaSource::Stream(sdp_stream), &[], Kind::Video).is_err(),
+        "SDP bytes must fail to open from appsrc"
+    );
+
+    match listener.accept() {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+        Ok((_sock, addr)) => panic!("appsrc playlist triggered outbound connection from {addr}"),
+        Err(err) => panic!("unexpected loopback accept error: {err}"),
+    }
+}

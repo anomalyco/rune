@@ -197,14 +197,14 @@ struct AutoplugSortCtx {
     gpu: RenderGpuInfo,
 }
 
-unsafe extern "C" fn drop_boxed<T>(data: *mut c_void, _closure: *mut c_void) {
+pub(super) unsafe extern "C" fn drop_boxed<T>(data: *mut c_void, _closure: *mut c_void) {
     if !data.is_null() {
         // SAFETY: `data` was allocated with `Box::into_raw` and GLib invokes `GClosureNotify` once.
         drop(unsafe { Box::from_raw(data.cast::<T>()) });
     }
 }
 
-unsafe fn g_type_from_instance(obj: *mut c_void) -> usize {
+pub(super) unsafe fn g_type_from_instance(obj: *mut c_void) -> usize {
     if obj.is_null() {
         return 0;
     }
@@ -219,7 +219,7 @@ unsafe fn g_type_from_instance(obj: *mut c_void) -> usize {
     }
 }
 
-fn has_signal(api: GstApi, obj: *mut c_void, signal_name: &CStr) -> bool {
+pub(super) fn has_signal(api: GstApi, obj: *mut c_void, signal_name: &CStr) -> bool {
     let Some(signal_lookup) = api.g_signal_lookup else {
         return false;
     };
@@ -450,7 +450,7 @@ unsafe fn connect_skip_audio_signal(
     }
 }
 
-fn g_type_name_str(api: GstApi, g_type: usize) -> Option<&'static str> {
+pub(super) fn g_type_name_str(api: GstApi, g_type: usize) -> Option<&'static str> {
     let type_name = api.g_type_name?;
     if g_type == 0 {
         return None;
@@ -565,7 +565,7 @@ unsafe fn attach_skip_audio_hooks(api: GstApi, sub_bin: *mut c_void, element: *m
     }
 }
 
-unsafe fn for_each_existing_child(api: GstApi, bin_ptr: *mut c_void, mut f: impl FnMut(*mut c_void)) {
+pub(super) unsafe fn for_each_existing_child(api: GstApi, bin_ptr: *mut c_void, mut f: impl FnMut(*mut c_void)) {
     let (Some(iterate), Some(next), Some(resync), Some(free), Some(get_obj), Some(obj_ref)) = (
         api.gst_bin_iterate_elements,
         api.gst_iterator_next,

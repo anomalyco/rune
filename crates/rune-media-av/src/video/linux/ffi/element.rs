@@ -498,6 +498,13 @@ impl GstElementRef {
         super::dmabuf::connect_skip_audio_autoplug(self.api, self.ptr);
     }
 
+    pub(in crate::video::linux) fn connect_restrict_appsrc_autoplug(
+        &self,
+        stream: MediaStreamSlot,
+    ) -> bool {
+        super::restrict::connect_restrict_appsrc_autoplug(self.api, self.ptr, stream)
+    }
+
     /// Connects `playbin3`/`playbin`'s `source-setup` signal to attach custom HTTP headers to any
     /// source element exposing an `extra-headers` property (such as `souphttpsrc`).
     pub(in crate::video::linux) fn connect_source_setup_headers(&self, headers: Vec<(String, String)>) {
@@ -629,6 +636,8 @@ unsafe extern "C" fn on_source_setup_stream(
         // SAFETY: `user_data` points to a live `StreamSetupCtx` owned by the signal closure.
         let ctx = unsafe { &*user_data.cast::<StreamSetupCtx>() };
         let Some(stream) = ctx.stream.get() else {
+            // SAFETY: `source` is the `appsrc` element created by `playbin` for `appsrc://`.
+            let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(source) };
             return;
         };
         let len = i64::try_from(stream.len()).unwrap_or(-1);

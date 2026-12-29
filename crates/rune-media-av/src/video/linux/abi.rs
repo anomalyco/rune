@@ -281,6 +281,10 @@ pub(crate) struct GstApi {
     pub(super) gst_element_factory_make:
         unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void,
     pub(super) gst_element_factory_find: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    pub(super) gst_element_factory_get_metadata:
+        Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char>,
+    pub(super) gst_element_factory_get_uri_type:
+        Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     pub(super) gst_pipeline_new: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     pub(super) gst_bin_add: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     pub(super) gst_element_link: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
@@ -523,6 +527,8 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_structure_get_type: dlsym_fn(gst, c"gst_structure_get_type")?,
             gst_element_factory_make: dlsym_fn(gst, c"gst_element_factory_make")?,
             gst_element_factory_find: dlsym_opt(gst, c"gst_element_factory_find"),
+            gst_element_factory_get_metadata: dlsym_opt(gst, c"gst_element_factory_get_metadata"),
+            gst_element_factory_get_uri_type: dlsym_opt(gst, c"gst_element_factory_get_uri_type"),
             gst_pipeline_new: dlsym_opt(gst, c"gst_pipeline_new"),
             gst_bin_add: dlsym_opt(gst, c"gst_bin_add"),
             gst_element_link: dlsym_opt(gst, c"gst_element_link"),
