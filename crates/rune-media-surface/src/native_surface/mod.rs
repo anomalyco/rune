@@ -137,7 +137,7 @@ pub use types::Frame;
 pub(crate) use types::WebVideoFrame;
 pub use types::{
     ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, PlaneRecycler,
-    StridedByteFrame, Transfer,
+    StridedByteFrame, SurfaceImportPath, Transfer,
 };
 pub(crate) use mapped::BytePlanesRef;
 pub use mapped::{MappedByteFrame, MappedBytes, MappedPlane};
@@ -190,6 +190,7 @@ struct State {
     submitted: u64,
     completed: u64,
     error: Option<String>,
+    import_path: Option<SurfaceImportPath>,
     mirrored: bool,
     /// The player feeding this surface, pulled once per frame that draws it.
     video: Option<Arc<dyn SurfaceVideoSource>>,
@@ -208,6 +209,7 @@ impl Default for State {
             submitted: 0,
             completed: 0,
             error: None,
+            import_path: None,
             mirrored: false,
             video: None,
         }
@@ -286,11 +288,23 @@ impl NativeSurface {
         self.state().error.clone()
     }
 
+    /// GPU import path used for this surface's most recently imported frame, or `None` before any
+    /// frame is imported or after [`Self::clear`].
+    #[must_use]
+    pub fn last_import_path(&self) -> Option<SurfaceImportPath> {
+        self.state().import_path
+    }
+
+    pub(crate) fn set_import_path(&self, path: Option<SurfaceImportPath>) {
+        self.state().import_path = path;
+    }
+
     pub fn clear(&self) {
         let (old, old_delta, wake) = {
             let mut s = self.state();
             let old = s.latest.take();
             let old_delta = s.latest_byte_delta.take();
+            s.import_path = None;
             if old.is_some() {
                 s.revision = next_revision();
             }

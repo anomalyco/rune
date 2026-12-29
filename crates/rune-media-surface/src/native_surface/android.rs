@@ -18,12 +18,23 @@
 //!   GLES-written buffers. Reported 8-bit `*_SRGB` Vulkan formats are imported through their UNORM
 //!   twin so the video shader does not decode sRGB twice.
 //! - Opaque/vendor-tiled MediaCodec YUV buffers (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`)
-//!   and YCbCr formats (`Y8Cb8Cr8_420`, `YCbCr_P010`, `IMPLEMENTATION_DEFINED`) reuse cached
-//!   imported `VkImage`/`VkDeviceMemory`/`VkImageView` handles and blit via a raw Vulkan
+//!   and YCbCr formats (`Y8Cb8Cr8_420`, `YCbCr_P010`, `IMPLEMENTATION_DEFINED`) are sampled directly
+//!   in place by ungraded [`SurfaceRenderer`] draws through an immutable
+//!   `VkSamplerYcbcrConversion` `COMBINED_IMAGE_SAMPLER` (cached by AHB allocation identity) when
+//!   `samplerYcbcrConversion` is enabled and neither `ImportCapabilities::prefer_copy` (PowerVR /
+//!   `RUNE_AHB_FORCE_COPY`) nor [`HardwareBuffer::prefer_copy`] is set. Otherwise — and for
+//!   standalone [`SurfaceImporter::import`] / [`ExternalSurface`] callers, active color-grading
+//!   overrides, or if direct-YCbCr setup fails — Rune reuses cached imported
+//!   `VkImage`/`VkDeviceMemory`/`VkImageView` handles and blits via a raw Vulkan
 //!   `VkSamplerYcbcrConversion` pass into a 3-slot pooled `rune_gpu::Texture` with zero CPU readback.
-//! - Once the sampling or copy/blit submission completes on the GPU (or immediately on drop,
-//!   clear, skip, or validation/import error), Rune releases its `AHardwareBuffer` reference and
-//!   invokes `on_release` once so fixed-size `AImageReader` pools recycle slots promptly.
+//! - Protected buffers (`AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT`) are explicitly rejected because
+//!   non-protected Vulkan queues can neither sample nor blit them.
+//! - Direct-sampled frames (RGB and YCbCr/external) stay retained so Rune can redraw without
+//!   copying: `AHardwareBuffer_release` and `on_release` run once the frame is retired (replaced,
+//!   cleared, or dropped) and every GPU submission sampling it completes. Copy/blit-fallback
+//!   frames release as soon as the copy/blit submission completes (or immediately on drop, clear,
+//!   skip, or validation/import error). Tight `AImageReader` pools can set
+//!   [`HardwareBuffer::prefer_copy`]`(true)` to request prompt copy/blit recycling.
 
 pub(crate) mod abi;
 mod acquire;
@@ -32,10 +43,14 @@ mod importer;
 mod ndk;
 mod vulkan;
 mod ycbcr_blit;
+mod ycbcr_direct;
 
 use super::*;
 use abi::ValidatedAhbDesc;
 pub(crate) use importer::Importer;
+pub(crate) use ycbcr_direct::{
+    DirectYcbcrBinding, YcbcrPipelineCache, bind_group as ycbcr_bind_group,
+};
 use std::ffi::c_void;
 use std::os::fd::OwnedFd;
 
@@ -54,7 +69,15 @@ const _: () = {
     assert!(abi::VK_QUEUE_FAMILY_FOREIGN_EXT == rune_gpu::vk::QUEUE_FAMILY_FOREIGN_EXT);
 };
 
-type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>);
+type CopyEntry = (rune_gpu::Device, [rune_gpu::Texture; 2], Option<Arc<()>>, SurfaceImportPath);
+
+/// Result of importing an Android `AHardwareBuffer` onto a `rune_gpu::Device`.
+pub(crate) struct ImportedAhb {
+    pub(crate) textures: [rune_gpu::Texture; 2],
+    pub(crate) lease: Option<Arc<()>>,
+    pub(crate) ycbcr: Option<DirectYcbcrBinding>,
+    pub(crate) path: SurfaceImportPath,
+}
 
 /// Live direct-sampled Vulkan AHB binding attached to a [`HardwareBufferState`].
 ///
@@ -68,6 +91,7 @@ pub(super) struct DirectSampleState {
     pub(super) external_queue_family: abi::ExternalQueueFamily,
     pub(super) queue_family_index: u32,
     pub(super) lease: Option<Arc<()>>,
+    pub(super) ycbcr: Option<DirectYcbcrBinding>,
     pub(super) wait_sem: Option<rune_gpu::vk::Semaphore>,
 }
 
@@ -113,6 +137,7 @@ pub struct HardwareBuffer {
     pub(super) explicit_color: Option<ColorInfo>,
     pub(super) explicit_full_range: Option<bool>,
     hdr_peak_nits: Option<f32>,
+    prefer_copy: bool,
 }
 
 impl std::fmt::Debug for HardwareBuffer {
@@ -181,6 +206,7 @@ impl HardwareBuffer {
             explicit_color: None,
             explicit_full_range: None,
             hdr_peak_nits: None,
+            prefer_copy: false,
         })
     }
 
@@ -224,9 +250,32 @@ impl HardwareBuffer {
         self
     }
 
+    /// Hints whether Rune should prefer copying or blitting this frame into its 3-slot pooled
+    /// texture instead of direct-sampling it in place (`false` by default).
+    ///
+    /// Tight `AImageReader` pools can pass `true` so [`on_release`](Self::on_release) fires once
+    /// the GPU copy/blit finishes rather than waiting for a replacement frame. This is a hint: for
+    /// standard RGB formats without `TRANSFER_SRC`, Rune falls back to direct sampling instead of
+    /// failing, keeping the buffer retained until retired and GPU sampling completes.
+    pub fn prefer_copy(mut self, prefer_copy: bool) -> Self {
+        self.prefer_copy = prefer_copy;
+        self
+    }
+
+    /// Whether [`Self::prefer_copy`] is enabled for this frame.
+    #[must_use]
+    pub fn prefers_copy(&self) -> bool {
+        self.prefer_copy
+    }
+
     /// Runs `f` once when Rune is done reading this `AHardwareBuffer` (and after Rune has called
     /// `AHardwareBuffer_release`) — including on drop, push validation error, import error,
     /// `NativeSurface::clear`, or superseding push before draw.
+    ///
+    /// For direct-sampled RGB and YCbCr/external frames, `f` fires only after the frame is retired
+    /// (replaced, cleared, or dropped) and its last GPU sampling submission completes. For
+    /// copy/blit-fallback frames (including [`Self::prefer_copy`]`(true)`, PowerVR, and standalone
+    /// [`SurfaceImporter::import`]), `f` fires once the GPU copy/blit completes.
     pub fn on_release(self, f: impl FnOnce() + Send + 'static) -> Self {
         self.set_release_guard(Arc::new(release::ReleaseGuard::new(f)));
         self
@@ -333,6 +382,7 @@ pub(crate) fn note_device(device: &rune_gpu::Device) {
 }
 
 /// Imports `frame` onto `device` through the per-device `Importer` in `slot`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn import(
     slot: &mut Option<Importer>,
     device: &rune_gpu::Device,
@@ -341,7 +391,8 @@ pub(crate) fn import(
     frame: &HardwareBuffer,
     max_texture_dimension_2d: u32,
     batch: bool,
-) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
+    allow_direct_ycbcr: bool,
+) -> Result<fence::ImportStep<ImportedAhb>, String> {
     let result = if frame.size().iter().any(|v| *v > max_texture_dimension_2d) {
         Err("video dimensions exceed this GPU device's texture limit".into())
     } else {
@@ -349,7 +400,7 @@ pub(crate) fn import(
             Some(importer) => Ok(importer),
             empty => Importer::new(device).map(|importer| empty.insert(importer)),
         }
-        .and_then(|importer| importer.import(queue, surface, frame, batch))
+        .and_then(|importer| importer.import(queue, surface, frame, batch, allow_direct_ycbcr))
     };
     if result.is_err() && crate::native_surface::lock::lock(&frame.state.direct).is_none() {
         // Release NDK AHB refcount before firing `on_release` on failure, unless another device

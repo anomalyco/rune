@@ -343,6 +343,10 @@ impl Dmabuf {
         self.prefer_copy
     }
 
+    pub(crate) fn is_direct_sampled(&self) -> bool {
+        crate::native_surface::lock::lock(&self.state.direct).is_some()
+    }
+
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
     /// (`Err`).
     ///

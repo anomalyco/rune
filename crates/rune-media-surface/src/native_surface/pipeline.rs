@@ -31,6 +31,8 @@ pub(super) use imported::copy_slot_bytes;
 pub use imported::ImportedToken;
 #[doc(hidden)]
 pub use post::{SurfaceFrameOverride, SurfaceOverrideFn};
+#[cfg(target_os = "android")]
+pub(super) use build::blend_state;
 pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;
@@ -473,6 +475,8 @@ pub struct SurfaceRenderer {
     /// Lazily boxed staging handle, 2-slot `ByteFrame` texture ring, reusable live-key set, and
     /// per-surface damage state. Stored behind `Option<Box<_>>` so `SurfaceRenderer::with_pipeline`
     /// initializes `staging: None`.
+    #[cfg(target_os = "android")]
+    ycbcr_pipelines: std::sync::Mutex<android::YcbcrPipelineCache>,
     staging: Option<Box<SurfaceExtras>>,
     #[cfg(test)]
     uniform_writes: std::sync::atomic::AtomicUsize,
@@ -587,6 +591,8 @@ impl SurfaceRenderer {
         }
         if self.draws.is_empty() {
             self.draws.shrink_to_fit();
+            #[cfg(target_os = "android")]
+            self.ycbcr_pipelines.get_mut().unwrap_or_else(|e| e.into_inner()).trim_idle();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.draws.is_empty() && !self.importer.has_pending_submit() {

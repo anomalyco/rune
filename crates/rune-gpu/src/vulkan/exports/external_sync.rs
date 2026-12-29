@@ -202,6 +202,7 @@ impl crate::vulkan::texture::VulkanTexture {
         drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
         view_components: crate::vulkan::vk_ffi::ComponentMapping,
         view_aspect: Option<crate::vulkan::vk_ffi::ImageAspectFlags>,
+        ycbcr: Option<std::sync::Arc<crate::vulkan::descriptors::VulkanYcbcrConversionInner>>,
         initial_layout: crate::vulkan::vk_ffi::ImageLayout,
     ) -> Self {
         use crate::types::TextureDimension;
@@ -231,6 +232,7 @@ impl crate::vulkan::texture::VulkanTexture {
                 view_formats: std::sync::Arc::from(desc.view_formats),
                 view_components,
                 view_aspect,
+                ycbcr,
                 subresource_states: std::sync::Mutex::new(vec![init_state; subresources]),
                 transient_valid_aspects: initial_transient_valid_aspects(
                     desc.usage,
@@ -282,6 +284,7 @@ impl super::Device {
                 drop_callback,
                 crate::vulkan::vk_ffi::ComponentMapping::default(),
                 Some(plane_aspect),
+                None,
                 initial_layout,
             )
         };

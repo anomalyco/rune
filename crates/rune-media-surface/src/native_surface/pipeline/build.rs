@@ -11,7 +11,7 @@ const PUNCH: rune_gpu::BlendState = rune_gpu::BlendState { color: CLEAR, alpha: 
 #[cfg(target_os = "windows")]
 const CLEAR: rune_gpu::BlendComponent = rune_gpu::BlendComponent { src_factor: rune_gpu::BlendFactor::Zero, dst_factor: rune_gpu::BlendFactor::OneMinusSrcAlpha, operation: rune_gpu::BlendOperation::Add };
 
-fn blend_state(blend: Blend) -> rune_gpu::BlendState {
+pub(in crate::native_surface) fn blend_state(blend: Blend) -> rune_gpu::BlendState {
     match blend {
         Blend::SourceOver => rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         Blend::PlusLighter => {
@@ -277,6 +277,8 @@ impl SurfaceRenderer {
             punch_building: None,
             srgb_blend: matches!(format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm),
             edr_headroom: 1.0,
+            #[cfg(target_os = "android")]
+            ycbcr_pipelines: std::sync::Mutex::new(crate::native_surface::android::YcbcrPipelineCache::default()),
             staging: None,
             #[cfg(test)]
             uniform_writes: std::sync::atomic::AtomicUsize::new(0),

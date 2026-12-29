@@ -25,6 +25,7 @@ use crate::types::{
 };
 
 const MAX_SETS_PER_CHUNK: u32 = 256;
+const MAX_COMBINED_SETS_PER_CHUNK: u32 = 64;
 const INLINE_LAYOUT_BINDINGS: usize = 16;
 const INLINE_EXTERNAL_PARAMS_BINDINGS: usize = 4;
 
@@ -37,6 +38,9 @@ pub struct VulkanBindGroupLayout {
     /// Maps each `BindingType::ExternalTexture` declared binding index to its companion
     /// 208-byte `ExternalTextureParams` `UNIFORM_BUFFER` binding index.
     pub(crate) external_params_bindings: SmallVec<(u32, u32), INLINE_EXTERNAL_PARAMS_BINDINGS>,
+    /// Optional immutable samplers turning declared non-array `BindingType::Texture` slots into
+    /// `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` bindings (e.g. `VkSamplerYcbcrConversion`).
+    pub(crate) immutable_samplers: Option<Box<[(u32, VulkanSampler)]>>,
 }
 
 struct PlannedBindGroupLayout {
@@ -120,10 +124,38 @@ impl VulkanBindGroupLayout {
         shared: &Arc<VulkanDeviceShared>,
         entries: &[BindGroupLayoutEntry],
     ) -> Result<Self, VulkanError> {
-        let planned = plan_bind_group_layout_bindings(
+        Self::new_with_immutable_samplers(shared, entries, &[])
+    }
+
+    pub(crate) fn new_with_immutable_samplers(
+        shared: &Arc<VulkanDeviceShared>,
+        entries: &[BindGroupLayoutEntry],
+        immutable_samplers: &[(u32, VulkanSampler)],
+    ) -> Result<Self, VulkanError> {
+        let mut planned = plan_bind_group_layout_bindings(
             entries,
             shared.has_descriptor_binding_partially_bound,
         )?;
+        let raw_samplers: Vec<vk::Sampler> =
+            immutable_samplers.iter().map(|(_, s)| s.raw()).collect();
+        for (i, (binding, sampler)) in immutable_samplers.iter().enumerate() {
+            check_same_device(shared, &sampler.inner.shared)?;
+            if immutable_samplers[..i].iter().any(|(prev, _)| prev == binding) {
+                return Err(VulkanError::InvalidArgument("duplicate immutable sampler binding"));
+            }
+            let Some(entry) = entries.iter().find(|e| e.binding == *binding) else {
+                return Err(VulkanError::InvalidArgument("immutable sampler binding not in layout"));
+            };
+            if !matches!(entry.ty, BindingType::Texture { .. }) || entry.count.is_some() {
+                return Err(VulkanError::InvalidArgument(
+                    "immutable sampler requires a non-array texture binding",
+                ));
+            }
+            if let Some(vk_b) = planned.vk_bindings.iter_mut().find(|b| b.binding == *binding) {
+                vk_b.descriptor_type = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+                vk_b.p_immutable_samplers = &raw_samplers[i];
+            }
+        }
 
         let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo { binding_count: planned.binding_flags.len() as u32, p_binding_flags: planned.binding_flags.as_ptr(), ..Default::default() };
         let mut create_info = vk::DescriptorSetLayoutCreateInfo { binding_count: planned.vk_bindings.len() as u32, p_bindings: planned.vk_bindings.as_ptr(), ..Default::default() };
@@ -132,9 +164,11 @@ impl VulkanBindGroupLayout {
             unsafe { vk::push_next(&mut create_info, &mut flags_info) };
         }
 
-        // SAFETY: `create_info` and optional `flags_info` reference live slices on `shared.raw`.
+        // SAFETY: `create_info`, `raw_samplers`, and optional `flags_info` stay live and unmoved.
         let raw = unsafe { shared.raw.create_descriptor_set_layout(&create_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateDescriptorSetLayout", e))?;
+        let stored_imm = (!immutable_samplers.is_empty())
+            .then(|| immutable_samplers.to_vec().into_boxed_slice());
 
         Ok(Self {
             shared: Arc::clone(shared),
@@ -142,7 +176,24 @@ impl VulkanBindGroupLayout {
             entries: entries.to_vec(),
             dynamic_offset_count: planned.dynamic_offset_count,
             external_params_bindings: planned.external_params_bindings,
+            immutable_samplers: stored_imm,
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_immutable_samplers(&self) -> bool {
+        self.immutable_samplers.is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn immutable_sampler(&self, binding: u32) -> Option<&VulkanSampler> {
+        self.immutable_samplers
+            .as_deref()?
+            .iter()
+            .find(|(b, _)| *b == binding)
+            .map(|(_, s)| s)
     }
 
     #[must_use] pub const fn raw(&self) -> vk::DescriptorSetLayout { self.raw }
@@ -159,6 +210,10 @@ impl VulkanBindGroupLayout {
         self.dynamic_offset_count == other.dynamic_offset_count
             && self.entries.len() == other.entries.len()
             && self.external_params_bindings == other.external_params_bindings
+            && immutable_samplers_match(
+                self.immutable_samplers.as_deref(),
+                other.immutable_samplers.as_deref(),
+            )
             && (self.entries == other.entries
                 || (self.entries.iter().all(|e| other.entries.contains(e))
                     && other.entries.iter().all(|e| self.entries.contains(e))))
@@ -172,10 +227,27 @@ impl Drop for VulkanBindGroupLayout {
     }
 }
 
+fn immutable_samplers_match(
+    a: Option<&[(u32, VulkanSampler)]>,
+    b: Option<&[(u32, VulkanSampler)]>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(ab, asmp)| {
+                    b.iter().any(|(bb, bsmp)| ab == bb && asmp.raw() == bsmp.raw())
+                })
+        }
+        _ => false,
+    }
+}
+
 struct PoolChunk {
     id: u64,
     raw: vk::DescriptorPool,
     live_sets: u32,
+    has_combined: bool,
 }
 
 struct ArenaState {
@@ -201,11 +273,13 @@ impl DescriptorArena {
 
     fn try_allocate_existing_with(
         &self,
+        has_combined: bool,
         mut alloc_from_pool: impl FnMut(vk::DescriptorPool) -> vk::VkResult<vk::DescriptorSet>,
     ) -> Result<Option<(u64, vk::DescriptorSet)>, VulkanError> {
+        let max_sets = if has_combined { MAX_COMBINED_SETS_PER_CHUNK } else { MAX_SETS_PER_CHUNK };
         let mut state = lock_unpoison(&self.state);
         for chunk in state.chunks.iter_mut().rev() {
-            if chunk.live_sets >= MAX_SETS_PER_CHUNK {
+            if chunk.has_combined != has_combined || chunk.live_sets >= max_sets {
                 continue;
             }
             match alloc_from_pool(chunk.raw) {
@@ -220,9 +294,14 @@ impl DescriptorArena {
         Ok(None)
     }
 
-    pub(crate) fn allocate(&self, raw: &vk::Device, layout: vk::DescriptorSetLayout) -> Result<(u64, vk::DescriptorSet), VulkanError> {
+    pub(crate) fn allocate(
+        &self,
+        raw: &vk::Device,
+        layout: vk::DescriptorSetLayout,
+        has_combined: bool,
+    ) -> Result<(u64, vk::DescriptorSet), VulkanError> {
         let layouts = [layout];
-        if let Some(allocated) = self.try_allocate_existing_with(|descriptor_pool| {
+        if let Some(allocated) = self.try_allocate_existing_with(has_combined, |descriptor_pool| {
             let info = vk::DescriptorSetAllocateInfo { descriptor_pool, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
             let mut sets = [vk::DescriptorSet::null(); 1];
             // SAFETY: `descriptor_pool` and `layout` are live handles on `raw`, synchronized by `self.state`, and `sets.len() == info.descriptor_set_count`.
@@ -232,16 +311,22 @@ impl DescriptorArena {
             return Ok(allocated);
         }
 
+        let max_sets = if has_combined { MAX_COMBINED_SETS_PER_CHUNK } else { MAX_SETS_PER_CHUNK };
+        // Multi-planar / external-format YCbCr immutable samplers can consume multiple
+        // COMBINED_IMAGE_SAMPLER descriptors per set; keep them in dedicated chunks so normal UI
+        // descriptor pools pay zero extra memory.
         let pool_sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: MAX_SETS_PER_CHUNK * 4 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: MAX_SETS_PER_CHUNK * 2 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: MAX_SETS_PER_CHUNK * 4 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: MAX_SETS_PER_CHUNK * 2 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: MAX_SETS_PER_CHUNK * 4 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: MAX_SETS_PER_CHUNK * 8 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: MAX_SETS_PER_CHUNK * 4 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: max_sets * 4 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: max_sets * 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: max_sets * 4 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, descriptor_count: max_sets * 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: max_sets * 4 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: max_sets * 8 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: max_sets * 4 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: max_sets * 4 },
         ];
-        let pool_info = vk::DescriptorPoolCreateInfo { flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET, max_sets: MAX_SETS_PER_CHUNK, pool_size_count: pool_sizes.len() as u32, p_pool_sizes: pool_sizes.as_ptr(), ..Default::default() };
+        let size_count = if has_combined { pool_sizes.len() } else { pool_sizes.len() - 1 };
+        let pool_info = vk::DescriptorPoolCreateInfo { flags: vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET, max_sets, pool_size_count: size_count as u32, p_pool_sizes: pool_sizes.as_ptr(), ..Default::default() };
         // SAFETY: `pool_info` has positive `max_sets` and valid `pool_sizes`.
         let pool = unsafe { raw.create_descriptor_pool(&pool_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateDescriptorPool", e))?;
@@ -258,7 +343,7 @@ impl DescriptorArena {
         let mut state = lock_unpoison(&self.state);
         let id = state.next_id;
         state.next_id += 1;
-        state.chunks.push(PoolChunk { id, raw: pool, live_sets: 1 });
+        state.chunks.push(PoolChunk { id, raw: pool, live_sets: 1, has_combined });
         Ok((id, sets[0]))
     }
 
@@ -426,9 +511,36 @@ impl Drop for VulkanPipelineLayout {
     }
 }
 
+pub(crate) struct VulkanYcbcrConversionInner {
+    pub(crate) shared: Arc<VulkanDeviceShared>,
+    pub(crate) raw: vk::SamplerYcbcrConversion,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) last_used_serial: AtomicU64,
+}
+
+impl VulkanYcbcrConversionInner {
+    pub(crate) fn mark_used(&self, serial: u64) {
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for VulkanYcbcrConversionInner {
+    fn drop(&mut self) {
+        let used = self.last_used_serial.load(Ordering::Acquire);
+        self.shared.sync.retire_at(
+            &self.shared,
+            used,
+            RetainedObject::SamplerYcbcrConversion(self.raw),
+        );
+    }
+}
+
 pub(crate) struct VulkanSamplerInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::Sampler,
+    pub(crate) ycbcr: Option<Arc<VulkanYcbcrConversionInner>>,
     pub(crate) last_used_serial: AtomicU64,
 }
 
@@ -436,6 +548,9 @@ impl VulkanSamplerInner {
     pub(crate) fn mark_used(&self, serial: u64) {
         if self.last_used_serial.load(Ordering::Relaxed) < serial {
             self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
+        if let Some(ycbcr) = &self.ycbcr {
+            ycbcr.mark_used(serial);
         }
     }
 }
@@ -484,6 +599,7 @@ impl VulkanSampler {
             inner: Arc::new(VulkanSamplerInner {
                 shared: Arc::clone(shared),
                 raw,
+                ycbcr: None,
                 last_used_serial: AtomicU64::new(0),
             }),
         })

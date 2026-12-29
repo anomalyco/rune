@@ -49,6 +49,7 @@ pub enum RetainedObject {
     Image { raw: vk::Image, allocation: Option<VulkanAllocation> },
     ImageView(vk::ImageView),
     Sampler(vk::Sampler),
+    SamplerYcbcrConversion(vk::SamplerYcbcrConversion),
     DescriptorSet { pool_id: u64, set: vk::DescriptorSet },
     Pipeline(vk::Pipeline),
     Semaphore(vk::Semaphore),
@@ -774,6 +775,10 @@ pub(crate) fn release_retained_one(shared: &VulkanDeviceShared, item: RetainedOb
         RetainedObject::Sampler(sampler) => {
             // SAFETY: submission using `sampler` has completed.
             unsafe { shared.raw.destroy_sampler(sampler) };
+        }
+        RetainedObject::SamplerYcbcrConversion(conv) => {
+            // SAFETY: submission using `conv` and dependent samplers/views has completed.
+            unsafe { shared.raw.destroy_sampler_ycbcr_conversion(conv) };
         }
         RetainedObject::DescriptorSet { pool_id, set } => {
             shared.descriptor_arena.free(&shared.raw, pool_id, set);

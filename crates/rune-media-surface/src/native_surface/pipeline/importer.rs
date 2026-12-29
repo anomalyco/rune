@@ -240,6 +240,7 @@ impl SurfaceImporter {
         let current_gen = *self.frame_gen.get_mut();
         if let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
+            && !entry.imported.is_direct_ycbcr()
         {
             entry.revision = revision;
             entry.direct = true;
@@ -253,7 +254,7 @@ impl SurfaceImporter {
             return Ok(Some(ImportedSurface { imported, mirrored, revision }));
         }
 
-        let result = self.import_frame(queue, key, frame.clone(), false);
+        let result = self.import_frame(queue, key, frame.clone(), false, false);
         self.finish_import_direct(
             queue,
             key,
@@ -298,6 +299,7 @@ impl SurfaceImporter {
                     exported: true,
                     last_direct_gen: current_gen,
                 });
+                surface.set_import_path(Some(imported.import_path));
                 surface.set_error(None);
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.flush_platform() { self.wake_completion(completion); }
@@ -362,13 +364,17 @@ impl SurfaceImporter {
         surface: &NativeSurface,
         frame: Arc<Frame>,
         revision: u64,
+        allow_direct_ycbcr: bool,
     ) -> Result<Option<Arc<Imported>>, String> {
         let key = surface.key();
-        if let Some(entry) = self.cache.get(&key) && Arc::ptr_eq(&entry.imported.frame, &frame) {
+        if let Some(entry) = self.cache.get(&key)
+            && Arc::ptr_eq(&entry.imported.frame, &frame)
+            && (allow_direct_ycbcr || !entry.imported.is_direct_ycbcr())
+        {
             return Ok(Some(entry.imported.clone()));
         }
         let prev = self.cache.get(&key).map(|e| (e.direct, e.last_direct_gen));
-        let result = self.import_frame(queue, key, frame.clone(), true);
+        let result = self.import_frame(queue, key, frame.clone(), true, allow_direct_ycbcr);
         self.finish_import_for_draw(key, surface, &frame, revision, prev, result)
     }
 
@@ -398,6 +404,7 @@ impl SurfaceImporter {
                     exported: false,
                     last_direct_gen,
                 });
+                surface.set_import_path(Some(imported.import_path));
                 surface.set_error(None);
                 Ok(Some(imported))
             }

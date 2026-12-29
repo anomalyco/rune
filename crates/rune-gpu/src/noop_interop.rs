@@ -17,10 +17,14 @@ mod vulkan_stubs {
 
     use crate::noop::command::NoopCommandEncoder;
     use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
-    use crate::noop::exports::{CommandBuffer, Texture, TextureDescriptor};
+    use crate::noop::exports::{
+        BindGroupLayout, BindGroupLayoutDescriptor, CommandBuffer, ShaderModule, Texture,
+        TextureDescriptor,
+    };
     use crate::types::SubmissionIndex;
     use crate::vulkan::exports::{
-        ExternalBarrierOp, VkExternalSignal, VkExternalWait, VkSubmitError,
+        ExternalBarrierOp, VkExternalSignal, VkExternalWait, VkSubmitError, VkYcbcrConversionDesc,
+        VkYcbcrSampler,
     };
 
     impl NoopInstance {
@@ -91,6 +95,39 @@ mod vulkan_stubs {
             _initial_layout: vk::ImageLayout,
         ) -> Texture {
             self.create_texture(desc)
+        }
+
+        pub fn create_vk_ycbcr_sampler(
+            &self,
+            _desc: &VkYcbcrConversionDesc,
+        ) -> Result<VkYcbcrSampler, String> {
+            Err("Vulkan YCbCr samplers are unavailable on the noop backend".to_owned())
+        }
+
+        pub fn create_bind_group_layout_with_ycbcr_sampler(
+            &self,
+            _desc: &BindGroupLayoutDescriptor<'_>,
+            _binding: u32,
+            _sampler: &VkYcbcrSampler,
+        ) -> Result<BindGroupLayout, String> {
+            Err("Vulkan YCbCr bind group layouts are unavailable on the noop backend".to_owned())
+        }
+
+        /// # Safety
+        /// No-op stub; always returns `Err` without invoking `_drop_callback`.
+        pub unsafe fn texture_from_vk_image_ycbcr(
+            &self,
+            _raw_image: vk::Image,
+            _desc: &TextureDescriptor<'_>,
+            _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+            _sampler: &VkYcbcrSampler,
+            _initial_layout: vk::ImageLayout,
+        ) -> Result<Texture, String> {
+            Err("Vulkan YCbCr textures are unavailable on the noop backend".to_owned())
+        }
+
+        pub fn try_create_shader_spv(&self, _spirv: &[u32]) -> Result<ShaderModule, String> {
+            Err("raw SPIR-V shaders are unavailable on the noop backend".to_owned())
         }
     }
 

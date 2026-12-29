@@ -51,6 +51,12 @@ pub(crate) struct Imported {
     /// Keeps a pooled copy target reserved while this `Imported` is live (in `cache`,
     /// `Prepared`, `ImportedSurface`, or an in-flight submission callback).
     pub(super) _lease: Option<Arc<()>>,
+    /// Diagnostic GPU import path taken when producing `textures`.
+    pub(super) import_path: SurfaceImportPath,
+    /// Present when `textures[0]` is a direct-sampled Android YCbCr / `VkExternalFormatANDROID`
+    /// `AHardwareBuffer` requiring an immutable-sampler `COMBINED_IMAGE_SAMPLER` pipeline.
+    #[cfg(target_os = "android")]
+    pub(super) ycbcr: Option<android::DirectYcbcrBinding>,
     /// Explicit `wasm32` GPU texture owner destroyed when zero strong holders remain (unless
     /// exported to an external caller via `ImportedSurface`).
     #[cfg(target_arch = "wasm32")]
@@ -312,6 +318,23 @@ impl ImportedSurface {
 pub use rune_image::place::ImportResidency;
 
 impl Imported {
+    #[inline]
+    pub(super) fn is_direct_ycbcr(&self) -> bool {
+        #[cfg(target_os = "android")]
+        { self.ycbcr.is_some() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    }
+
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
+    #[inline]
+    pub(super) fn ycbcr_id(&self) -> Option<u64> {
+        #[cfg(target_os = "android")]
+        { self.ycbcr.as_ref().map(android::DirectYcbcrBinding::id) }
+        #[cfg(not(target_os = "android"))]
+        { None }
+    }
+
     /// Exact logical mip-chain texel bytes and plane count for this imported frame.
     pub(super) fn logical_plane_bytes(&self) -> (u64, u32) {
         let planes: &[rune_gpu::Texture] = match self.frame.format {
