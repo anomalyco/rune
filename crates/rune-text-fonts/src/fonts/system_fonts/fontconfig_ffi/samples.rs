@@ -109,11 +109,25 @@ const _: () = {
     }
 };
 
-/// Returns the preferred OpenType layout script tag for `script` when picking a fallback font.
+/// Returns the preferred OpenType layout script tag for `script` when picking a fallback font, so
+/// shaping-capable fonts beat broad-coverage fallback fonts without script layout (such as GNU
+/// Unifont or Zawgyi).
 #[inline]
-pub(super) fn preferred_otlayout_tag(script: Script) -> Option<&'static str> {
+pub(crate) fn preferred_otlayout_tag(script: Script) -> Option<&'static str> {
     match script.to_bytes() {
         [b'A', b'r', b'a', b'b'] => Some("arab"),
+        [b'M', b'y', b'm', b'r'] => Some("mym2"),
+        _ => None,
+    }
+}
+
+/// Returns a default Fontconfig `FC_LANG` tag when a script fallback query carries no canonical
+/// locale, preventing `FcDefaultSubstitute` from ranking fonts matching the process locale (such as
+/// `en`) ahead of dedicated script fonts.
+#[inline]
+pub(crate) fn default_script_lang(script: Script) -> Option<&'static str> {
+    match script.to_bytes() {
+        [b'M', b'y', b'm', b'r'] => Some("my"),
         _ => None,
     }
 }

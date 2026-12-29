@@ -76,6 +76,7 @@ const DEVANAGARI: &[(u32, u32)] = &[(0x0900, 0x097F), (0xA8E0, 0xA8FF)];
 const BENGALI: &[(u32, u32)] = &[(0x0980, 0x09FF)];
 const TAMIL: &[(u32, u32)] = &[(0x0B80, 0x0BFF)];
 const THAI: &[(u32, u32)] = &[(0x0E00, 0x0E7F)];
+const MYANMAR: &[(u32, u32)] = &[(0x1000, 0x109F), (0xA9E0, 0xA9FF), (0xAA60, 0xAA7F)];
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const SCRIPT_FONTS: &[ScriptFonts] = &[
@@ -85,6 +86,7 @@ pub const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Beng", blocks: BENGALI, files: &["kohinoorbangla", "banglamn"] },
     ScriptFonts { script: b"Taml", blocks: TAMIL, files: &["sftamil", "tamilsangammn", "tamilmn"] },
     ScriptFonts { script: b"Thai", blocks: THAI, files: &["thonburi"] },
+    ScriptFonts { script: b"Mymr", blocks: MYANMAR, files: &["notosansmyanmar", "myanmarsangammn", "myanmarmn"] },
 ];
 #[cfg(windows)]
 pub const SCRIPT_FONTS: &[ScriptFonts] = &[
@@ -94,6 +96,7 @@ pub const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Beng", blocks: BENGALI, files: &["nirmala"] },
     ScriptFonts { script: b"Taml", blocks: TAMIL, files: &["nirmala"] },
     ScriptFonts { script: b"Thai", blocks: THAI, files: &["leelawui", "tahomattf"] },
+    ScriptFonts { script: b"Mymr", blocks: MYANMAR, files: &["mmrtext"] },
 ];
 #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 pub const SCRIPT_FONTS: &[ScriptFonts] = &[
@@ -103,6 +106,7 @@ pub const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Beng", blocks: BENGALI, files: &["notosansbengali", "lohitbengali", "freesans"] },
     ScriptFonts { script: b"Taml", blocks: TAMIL, files: &["notosanstamil", "lohittamil", "freesans"] },
     ScriptFonts { script: b"Thai", blocks: THAI, files: &["notosansthai", "tlwg", "freesans"] },
+    ScriptFonts { script: b"Mymr", blocks: MYANMAR, files: &["notosansmyanmar", "notoserifmyanmar", "padauk"] },
 ];
 
 /// Whether `ch` is in a symbol block the eager symbol fallbacks often miss. General punctuation
