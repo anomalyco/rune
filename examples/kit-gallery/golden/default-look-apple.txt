@@ -22,10 +22,10 @@ ui-menu--rich|opencode|dark=false|els=47|chrome=23|layout=8d98068f13a6ab02|paint
 ui-menu--rich|opencode|dark=true|els=47|chrome=28|layout=90ccefbdb51f51b6|paint=b6824b1e2a9659e2
 ui-menu--rich|neutral|dark=false|els=47|chrome=19|layout=f4c9989f34b6c020|paint=a3f88c16b2ab3443
 ui-menu--rich|neutral|dark=true|els=47|chrome=19|layout=c8b5980aaaaaf1f3|paint=5f1dbd633815b667
-ui-menu--with-submenu|opencode|dark=false|els=69|chrome=94|layout=4452b83f6f3ff281|paint=68d9548ae646487a
-ui-menu--with-submenu|opencode|dark=true|els=69|chrome=103|layout=5390c12bb1667da7|paint=ad62a2a3c3496fef
-ui-menu--with-submenu|neutral|dark=false|els=69|chrome=86|layout=4c84a8daae4783b1|paint=c2cdd5ad07b12707
-ui-menu--with-submenu|neutral|dark=true|els=69|chrome=86|layout=b96f1db48d34d3db|paint=1b7c4cb2dfc2d895
+ui-menu--with-submenu|opencode|dark=false|els=65|chrome=94|layout=6bfb729d08da58e5|paint=68d9548ae646487a
+ui-menu--with-submenu|opencode|dark=true|els=65|chrome=103|layout=26b245b1720cf5bf|paint=ad62a2a3c3496fef
+ui-menu--with-submenu|neutral|dark=false|els=65|chrome=86|layout=56037ffbe46dd621|paint=c2cdd5ad07b12707
+ui-menu--with-submenu|neutral|dark=true|els=65|chrome=86|layout=56ee310347fd24b7|paint=1b7c4cb2dfc2d895
 rune-menu--submenu-options|opencode|dark=false|els=65|chrome=36|layout=e926b71a2d6bb332|paint=12dae852f9edfedb
 rune-menu--submenu-options|opencode|dark=true|els=65|chrome=39|layout=7f3509f0bc36d8e7|paint=57c4111d3c5f0097
 rune-menu--submenu-options|neutral|dark=false|els=65|chrome=34|layout=62b98be784c91b9a|paint=ec0cb3253dfe6aee
