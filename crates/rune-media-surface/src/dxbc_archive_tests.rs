@@ -48,3 +48,28 @@ fn surface_dxbc_archive_and_table_are_valid_and_sorted() {
         "video.wgsl::fs must resolve via lookup_builtin_dxbc after registration"
     );
 }
+
+#[test]
+fn video_wgsl_gen_sentinel_matches_source_and_dxbc_hash() {
+    let video = include_str!("native_surface/video.wgsl").replace("\r\n", "\n");
+    let hex = rune_core::blake3::hash(video.as_bytes()).to_hex();
+    let sentinel = format!("b3:{hex}");
+    let gen_src = include_str!("native_surface/wgsl_gen.rs.inc").replace("\r\n", "\n");
+    let needle = format!("pub(super) const WGSL: &str = \"{sentinel}\";");
+    assert!(
+        gen_src.contains(&needle),
+        "native_surface/wgsl_gen.rs.inc sentinel drifted from video.wgsl; expected {needle}"
+    );
+    let dxbc_hash = include_str!("native_surface/dxbc_hash.rs");
+    assert!(
+        dxbc_hash.contains(&format!("\"{hex}\"")),
+        "native_surface/dxbc_hash.rs drifted from video.wgsl (expected {hex})"
+    );
+    rune_gpu::register_builtin_dxbc_library(dxbc_archive::LIBRARY, dxbc_archive::table::ENTRIES);
+    for entry in ["vs", "fs"] {
+        assert!(
+            rune_gpu::lookup_builtin_dxbc(&sentinel, entry).is_some(),
+            "video.wgsl sentinel {sentinel}::{entry} must resolve in surface_dx12.dxbc"
+        );
+    }
+}

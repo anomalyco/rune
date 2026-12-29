@@ -768,3 +768,118 @@ fn checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh() {
         precompiled_check::format_require_error(&report.messages)
     );
 }
+
+fn assert_wgsl_gen_entry(
+    gen_rel: &str,
+    gen_src: &str,
+    vis: &str,
+    name: &str,
+    raw_for_min: Option<&str>,
+    raw_for_b3: Option<&str>,
+) {
+    if let Some(raw) = raw_for_min {
+        let min = wgsl_minify::minify(raw);
+        let needle = format!("{vis} const {name}: &str = {min:?};");
+        assert!(
+            gen_src.contains(&needle),
+            "{gen_rel} wasm32 minified literal drifted for {name}; regenerate via wgsl_minify::minify"
+        );
+    }
+    if let Some(raw) = raw_for_b3 {
+        let hex = precompiled_check::blake3_hex(raw.as_bytes());
+        let needle = format!("{vis} const {name}: &str = \"b3:{hex}\";");
+        assert!(
+            gen_src.contains(&needle),
+            "{gen_rel} lean-native sentinel drifted for {name}; expected {needle}"
+        );
+    }
+}
+
+#[test]
+fn companion_wgsl_gen_files_match_sources() {
+    let fx_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut noop = |_: &str| {};
+
+    if fx_root.join("../rune-media-surface").is_dir() {
+        let rel = "crates/rune-media-surface/src/native_surface/wgsl_gen.rs.inc";
+        let gen_src = read_lf_rel(fx_root, "../rune-media-surface/src/native_surface/wgsl_gen.rs.inc", &mut noop);
+        let video = read_lf_rel(fx_root, "../rune-media-surface/src/native_surface/video.wgsl", &mut noop);
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(super)", "WGSL", Some(&video), Some(&video));
+    }
+
+    if fx_root.join("../rune-media-av").is_dir() {
+        let rel = "crates/rune-media-av/src/grade/wgsl_gen.rs.inc";
+        let gen_src = read_lf_rel(fx_root, "../rune-media-av/src/grade/wgsl_gen.rs.inc", &mut noop);
+        for (name, file) in [
+            ("PASS_SINGLE_WGSL", "pass_single.wgsl"),
+            ("PASS_LUT_WGSL", "pass_lut.wgsl"),
+            ("PASS_DUAL_WGSL", "pass_dual.wgsl"),
+            ("PASS_EXTERNAL_WGSL", "pass_external.wgsl"),
+        ] {
+            let src = read_lf_rel(fx_root, &format!("../rune-media-av/src/grade/{file}"), &mut noop);
+            assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", name, Some(&src), Some(&src));
+        }
+    }
+
+    if fx_root.join("../rune-fx").is_dir() {
+        let rel = "crates/rune-fx/src/wgsl_gen.rs.inc";
+        let gen_src = read_lf_rel(fx_root, "../rune-fx/src/wgsl_gen.rs.inc", &mut noop);
+        let clip = read_lf_rel(fx_root, "../rune-fx/src/shaders/clip.wgsl", &mut noop);
+        let common = read_lf_rel(fx_root, "../rune-fx/src/shaders/common.wgsl", &mut noop);
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", "CLIP", Some(&clip), None);
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", "COMMON", Some(&common), None);
+        for (name, file) in [
+            ("GLOW", "glow"),
+            ("PULSE", "pulse"),
+            ("ELECTRIC", "electric"),
+            ("FIRE", "fire"),
+            ("DISTORT", "distort"),
+            ("MOTION", "motion"),
+            ("EXTRAS", "extras"),
+            ("FILL", "fill"),
+        ] {
+            let body = read_lf_rel(fx_root, &format!("../rune-fx/src/shaders/{file}.wgsl"), &mut noop);
+            let assembled = format!("{clip}\n{common}\n{body}");
+            assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", name, Some(&body), Some(&assembled));
+        }
+        for (name, file) in [("MIP", "mip"), ("BLUR", "blur"), ("FIRESIM", "firesim")] {
+            let body = read_lf_rel(fx_root, &format!("../rune-fx/src/shaders/{file}.wgsl"), &mut noop);
+            assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", name, Some(&body), Some(&body));
+        }
+    }
+
+    if fx_root.join("../rune-light").is_dir() {
+        let rel = "crates/rune-light/src/wgsl_gen.rs.inc";
+        let gen_src = read_lf_rel(fx_root, "../rune-light/src/wgsl_gen.rs.inc", &mut noop);
+        let common = read_lf_rel(fx_root, "../rune-light/src/shaders/common.wgsl", &mut noop);
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", "COMMON", Some(&common), None);
+        for (name, file) in [
+            ("GBUFFER", "gbuffer"),
+            ("FIELD", "field"),
+            ("SHADOW", "shadow"),
+            ("COMPOSITE", "composite"),
+        ] {
+            let body = read_lf_rel(fx_root, &format!("../rune-light/src/shaders/{file}.wgsl"), &mut noop);
+            let assembled = format!("{common}\n{body}");
+            assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", name, Some(&body), Some(&assembled));
+        }
+        let noop_src = format!("{common}\n@compute @workgroup_size(1) fn noop() {{}}");
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", "NOOP", None, Some(&noop_src));
+        let gi = read_lf_rel(fx_root, "../rune-light/src/shaders/gi.wgsl", &mut noop);
+        let mut gi_parts = gi.split("// ---- ");
+        let gi_header = gi_parts.next().unwrap_or_default();
+        let gi_rest: Vec<&str> = gi_parts.collect();
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", "GI_HEADER", Some(gi_header), None);
+        for (name, sec) in [("GI_SCENE", "scene"), ("GI_CASCADES", "cascades"), ("GI_FLUENCE", "fluence")] {
+            let body = gi_rest.iter().copied().find(|p| p.starts_with(sec)).unwrap_or_default();
+            let sec_src = format!("// ---- {body}");
+            let assembled = format!("{common}\n{}", gi_section(&gi, sec));
+            assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", name, Some(&sec_src), Some(&assembled));
+        }
+        let glass = read_lf_rel(fx_root, "../rune-light/src/shaders/glass.wgsl", &mut noop);
+        let glass_main = glass_section(&glass, "glass");
+        let glass_pyr = glass_section(&glass, "pyramid");
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", "GLASS", Some(&glass_main), Some(&glass_main));
+        assert_wgsl_gen_entry(rel, &gen_src, "pub(crate)", "GLASS_PYRAMID", Some(&glass_pyr), Some(&glass_pyr));
+    }
+}
