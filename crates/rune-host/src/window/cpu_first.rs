@@ -64,7 +64,8 @@
 ///   surface can be made; under [`CpuFirst::Auto`], [`CpuFirst::Gpu`], or [`CpuFirst::Only`] with
 ///   automatic adapter selection
 ///   (`WGPU_ADAPTER_NAME` unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver
-///   is installed), a
+///   is installed), or if an X11 display lacks `DRI3` and only a software Vulkan adapter
+///   (`llvmpipe`/`lavapipe`) is available, a
 ///   visible transparent window falls back to `CpuPainter` with alpha buffers (`wl_shm` ARGB8888
 ///   on Wayland; a 32-bit ARGB TrueColor visual on X11, or a 24-bit opaque window with the theme
 ///   background if the X server has no 32-bit visual) and stays on the CPU without retrying

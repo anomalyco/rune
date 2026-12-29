@@ -49,6 +49,33 @@ mod x11_dri3 {
             meta.rdev(),
         )
     }
+
+    /// Queries whether the default X11 server advertises the `DRI3` extension via
+    /// `QueryExtension` over a short-lived `libxcb` connection. Returns `Some(true)` when
+    /// present, `Some(false)` when absent, and `None` if connecting or querying fails.
+    #[doc(hidden)]
+    pub fn has_dri3() -> Option<bool> {
+        let (conn, _screen_num) = x11::connect(None).ok()?;
+        let info = conn.extension_information(x11::dri3::X11_EXTENSION_NAME).ok()?;
+        Some(info.is_some())
+    }
+}
+
+/// Whether the X11 server advertises the `DRI3` extension, queried at most once per process.
+/// Returns `Some(true)` when present, `Some(false)` when confirmed absent, and `None` when the
+/// query fails or when built without the `x11` feature (Wayland-only builds).
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn x11_has_dri3() -> Option<bool> {
+    #[cfg(feature = "x11")]
+    {
+        static HAS_DRI3: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *HAS_DRI3.get_or_init(x11_dri3::has_dri3)
+    }
+    #[cfg(not(feature = "x11"))]
+    {
+        None
+    }
 }
 
 /// The X11 server's DRM render device, queried once per process via DRI3 `Open` and sysfs.
