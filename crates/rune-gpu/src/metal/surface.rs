@@ -8,6 +8,9 @@ mod edr;
 mod hosting;
 #[cfg(test)]
 mod hosting_tests;
+mod post_evict;
+#[cfg(test)]
+mod post_evict_tests;
 pub(super) mod raw_layer;
 
 use std::sync::Arc;
@@ -33,6 +36,7 @@ use super::{MetalDevice, Obj, Shared, send_sync};
 pub(super) use self::edr::{edr_metadata_available, set_edr_metadata};
 #[cfg(target_os = "macos")]
 use hosting::CachedWindow;
+use post_evict::{PostEvictGate, PostEvictLease};
 
 /// Monotonic surface identifier for per-surface in-flight pacing and completion wakes.
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -111,6 +115,8 @@ pub(crate) struct MetalSurface {
     /// Serialized `(suppressed, generation)` gate shared with each checked-out `MetalOutput`
     /// so stale or hidden drawables are never presented.
     present_gate: Arc<PresentGate>,
+    /// Holds the second acquire after a macOS `1×1` eviction until the first frame presents.
+    post_evict: PostEvictGate,
 }
 
 impl Drop for MetalSurface {
@@ -126,6 +132,7 @@ impl Drop for MetalSurface {
         self.drawables_released.store(false, Ordering::Relaxed);
         self.host_occluded.store(hosting::HOST_OCCLUSION_AUTO, Ordering::Relaxed);
         self.off_main_lease.store(false, Ordering::Relaxed);
+        self.post_evict.reset();
         self.present_gate.allow();
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
@@ -146,6 +153,8 @@ pub(crate) struct MetalOutput {
     acquired_drawables: Option<Arc<AtomicUsize>>,
     /// Shared `(gate, acquired_generation)` checked under lock right before `presentDrawable:`.
     pub(super) present_gate: Option<(Arc<PresentGate>, u64)>,
+    /// One-shot post-eviction lease for the first drawable acquired after a macOS `1×1` shrink.
+    pub(super) post_evict: PostEvictLease,
 }
 
 impl Drop for MetalOutput {
@@ -153,6 +162,7 @@ impl Drop for MetalOutput {
         // Release the `CAMetalDrawable` ref before decrementing `acquired_drawables` so a
         // concurrent `set_frame_latency(1)` observing `0` never races with a held drawable.
         let _ = self.drawable.take();
+        self.post_evict.release_unpresented();
         if let Some(acquired) = self.acquired_drawables.take() {
             acquired.fetch_sub(1, Ordering::AcqRel);
         }
@@ -201,6 +211,7 @@ pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
         host_occluded: AtomicU8::new(hosting::HOST_OCCLUSION_AUTO),
         off_main_lease: AtomicBool::new(false),
         present_gate: Arc::new(PresentGate::new()),
+        post_evict: PostEvictGate::new(),
     }
 }
 
@@ -250,69 +261,6 @@ impl MetalSurface {
         self.configured.lock().as_ref().and_then(|c| c.compact)
     }
 
-    /// Releases `CAMetalLayer` drawables while the hosting window is hidden or minimised.
-    ///
-    /// Suppresses new acquires and unsubmitted `presentDrawable:` calls, shrinks `drawableSize` to
-    /// `1×1` inside an action-disabled `CATransaction` (without touching `CALayer.contents`, which
-    /// `CAMetalLayer` owns for its private `CAImageQueue`, and without flushing synchronously
-    /// while holding `layer_lock`), reaps completed submissions, and lowers `maximumDrawableCount`
-    /// to `2` once idle. Returns `true` when a drawable is still checked out or in flight on the
-    /// GPU so the caller can re-run after retirement drains.
-    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
-    pub(super) fn release_hidden_drawables(&self) -> bool {
-        let _layer_guard = self.layer_lock.lock();
-        let _ = self.present_gate.suppress_and_bump();
-        self.drawables_released.store(true, Ordering::Release);
-        let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
-        if let Some(shared) = &shared {
-            shared.reap();
-            shared.cancel_pace_wake(self.id);
-        }
-        self.wake_armed.store(false, Ordering::Release);
-        let still_busy = self.acquired_drawables.load(Ordering::Acquire) != 0
-            || shared.as_ref().is_some_and(|s| s.oldest_in_flight_surface(self.id).is_some());
-        in_disabled_transaction(|| {
-            self.layer.set_drawable_size(CGSize::new(1.0, 1.0));
-            if !still_busy && shared.is_some() {
-                // Minimum valid `CAMetalLayer.maximumDrawableCount` on Apple platforms is 2;
-                // safe here because `acquired_drawables == 0` and no GPU frame is in flight.
-                self.layer.set_maximum_drawable_count(2);
-            }
-        });
-        still_busy
-    }
-
-    /// Restores `CAMetalLayer.maximumDrawableCount` and `drawableSize` to the configured dimensions
-    /// and re-enables drawable acquisition and presentation.
-    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
-    pub(super) fn restore_hidden_drawables(&self, width: u32, height: u32) {
-        let _layer_guard = self.layer_lock.lock();
-        let (shared, target_count) = match self.configured.lock().as_ref() {
-            Some(cfg) => (Some(cfg.shared.clone()), Some((cfg.max_in_flight + 1).clamp(2, 3))),
-            None => (None, None),
-        };
-        let can_lower = target_count == Some(2)
-            && self.acquired_drawables.load(Ordering::Acquire) == 0
-            && shared.as_ref().is_none_or(|s| {
-                s.reap();
-                s.oldest_in_flight_surface(self.id).is_none()
-            });
-        let (restored_w, restored_h) = (width.max(1), height.max(1));
-        let count_applied = target_count.is_none_or(|count| count > 2 || can_lower);
-        in_disabled_transaction(|| {
-            if let Some(count) = target_count
-                && (count > 2 || can_lower)
-            {
-                self.layer.set_maximum_drawable_count(count);
-            }
-            self.layer.set_drawable_size(CGSize::new(f64::from(restored_w), f64::from(restored_h)));
-        });
-        if let Some(cfg) = self.configured.lock().as_mut() {
-            (cfg.config.width, cfg.config.height) = (restored_w, restored_h);
-        }
-        self.drawables_released.store(!count_applied, Ordering::Release);
-        self.present_gate.allow();
-    }
 
     /// Updates `max_in_flight` (`1` for 2 drawables, `2` for 3 drawables) and
     /// `CAMetalLayer.maximumDrawableCount` atomically under `layer_lock` without running a full
@@ -369,6 +317,7 @@ impl MetalSurface {
     pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
         let prev = std::mem::replace(&mut *self.pace_wake.lock(), wake);
         drop(prev);
+        self.post_evict.clear_wake();
         let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
         self.wake_armed.store(false, Ordering::Release);
         if let Some(shared) = shared {
@@ -558,6 +507,7 @@ impl MetalSurface {
             self.wake_armed.store(false, Ordering::Release);
             self.needs_reconfigure.store(false, Ordering::Release);
             self.drawables_released.store(false, Ordering::Release);
+            self.post_evict.reset();
             self.present_gate.allow();
 
             layer.set_device(Some(&device.shared.device));
@@ -608,6 +558,7 @@ impl MetalSurface {
                     shared,
                     acquired_drawables: None,
                     present_gate: None,
+                    post_evict: PostEvictLease::none(),
                 },
             )
         };
@@ -660,6 +611,10 @@ impl MetalSurface {
                 return none(crate::types::SurfaceStatus::Timeout, Some(shared.clone()));
             }
         }
+        if self.post_evict_busy(shared.as_deref(), off_main) {
+            drop(layer_guard);
+            return none(crate::types::SurfaceStatus::Timeout, shared);
+        }
         let Some((drawable, raw_texture)) = autoreleasepool(|| {
             let drawable = self.layer.next_drawable()?;
             let texture = drawable.texture();
@@ -685,6 +640,7 @@ impl MetalSurface {
             shared: shared.clone(),
             acquired_drawables: Some(Arc::clone(&self.acquired_drawables)),
             present_gate: Some((Arc::clone(&self.present_gate), present_generation)),
+            post_evict: self.post_evict.claim(),
         };
         drop(layer_guard);
         if self.wake_armed.swap(false, Ordering::AcqRel)

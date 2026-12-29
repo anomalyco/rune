@@ -250,7 +250,7 @@ fn demoting_frame_latency_evicts_idle_drawables_and_preserves_layer_state() {
         for st in held {
             st.present();
         }
-        let _ = device.poll(PollType::wait_indefinitely());
+        device.poll(PollType::wait_indefinitely()).expect("poll device");
 
         let before = layer_residency(&layer);
         assert!(crate::metal::set_surface_frame_latency(&surface, 1));
@@ -303,5 +303,89 @@ fn demoting_frame_latency_evicts_idle_drawables_and_preserves_layer_state() {
         assert!(crate::metal::set_surface_frame_latency(&surface, 1));
         assert_eq!(layer.maximum_drawable_count(), 2);
         assert_eq!(layer.drawable_size(), rune_objc::CGSize::new(1.0, 1.0));
+        assert!(!surface.raw.post_evict.is_active(), "1×1 demotion skips eviction and stays idle");
+    });
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[test]
+fn demotion_and_hidden_restore_arm_post_evict_gate_until_first_present_settles() {
+    use crate::metal::exports;
+    use crate::types::{
+        CompositeAlphaMode, DeviceDescriptor, InstanceDescriptor, PollType, PresentMode,
+        RequestAdapterOptions, SurfaceConfiguration, TextureFormat, TextureUsages,
+    };
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) =
+        rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, _queue)) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    autoreleasepool(|| {
+        let layer = new_metal_layer();
+        // SAFETY: `layer` is a live `CAMetalLayer` retained by `Surface::from_ca_layer`.
+        let surface = unsafe { exports::Surface::from_ca_layer(layer.as_ptr().cast()) }
+            .expect("wrap CAMetalLayer as Surface");
+        let config = SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format: TextureFormat::Bgra8Unorm,
+            color_space: Default::default(),
+            width: 128,
+            height: 128,
+            present_mode: PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: CompositeAlphaMode::Opaque,
+            view_formats: Vec::new(),
+        };
+        surface.configure(&device, &config);
+        assert!(!surface.raw.post_evict.is_active());
+
+        // Demoting 3 -> 2 arms the one-shot gate; discarding the first drawable re-arms it.
+        assert!(crate::metal::set_surface_frame_latency(&surface, 1));
+        assert!(surface.raw.post_evict.is_armed());
+        let discarded = match surface.get_current_texture() {
+            crate::CurrentSurfaceTexture::Success(st) => st,
+            other => panic!("expected first post-evict drawable, got {other:?}"),
+        };
+        assert!(!surface.raw.post_evict.is_armed());
+        drop(discarded);
+        assert!(surface.raw.post_evict.is_armed());
+
+        // Presenting the first post-evict drawable transitions to `Presented` (and yields
+        // `SlotBusy` if a second acquire arrives before `addPresentedHandler:` fires).
+        let first = match surface.get_current_texture() {
+            crate::CurrentSurfaceTexture::Success(st) => st,
+            other => panic!("expected re-armed post-evict drawable, got {other:?}"),
+        };
+        first.present();
+        device.poll(PollType::wait_indefinitely()).expect("poll device");
+        match surface.get_current_texture() {
+            crate::CurrentSurfaceTexture::Timeout => {
+                assert_eq!(
+                    surface.raw.take_last_timeout_reason(),
+                    Some(crate::MetalTimeoutReason::SlotBusy),
+                );
+            }
+            crate::CurrentSurfaceTexture::Success(st) => {
+                assert!(!surface.raw.post_evict.is_active());
+                drop(st);
+            }
+            other => panic!("unexpected second post-evict acquire result: {other:?}"),
+        }
+
+        // Hidden release resets the gate; restoring above 1×1 re-arms it; full configure resets it.
+        assert_eq!(crate::metal::release_surface_drawables(&surface), Some(false));
+        assert!(!surface.raw.post_evict.is_active());
+        assert!(crate::metal::restore_surface_drawables(&surface, 128, 128));
+        assert!(surface.raw.post_evict.is_armed());
+        surface.configure(&device, &config);
+        assert!(!surface.raw.post_evict.is_active());
     });
 }

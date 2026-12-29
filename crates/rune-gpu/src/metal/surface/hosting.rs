@@ -1,6 +1,5 @@
 //! Look up the hosting window, display HDR headroom, and drawable occlusion for a Metal layer.
 
-#[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -477,7 +476,83 @@ impl MetalSurface {
                     drop(self.layer.next_drawable());
                 });
                 self.layer.set_drawable_size(size);
+                self.post_evict.arm();
             }
         });
+    }
+}
+
+impl MetalSurface {
+    /// Releases `CAMetalLayer` drawables while the hosting window is hidden or minimised.
+    ///
+    /// Suppresses new acquires and unsubmitted `presentDrawable:` calls, shrinks `drawableSize` to
+    /// `1×1` inside an action-disabled `CATransaction` (without touching `CALayer.contents`, which
+    /// `CAMetalLayer` owns for its private `CAImageQueue`, and without flushing synchronously
+    /// while holding `layer_lock`), reaps completed submissions, and lowers `maximumDrawableCount`
+    /// to `2` once idle. Returns `true` when a drawable is still checked out or in flight on the
+    /// GPU so the caller can re-run after retirement drains.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(super) fn release_hidden_drawables(&self) -> bool {
+        let _layer_guard = self.layer_lock.lock();
+        let _ = self.present_gate.suppress_and_bump();
+        self.post_evict.reset();
+        self.drawables_released.store(true, Ordering::Release);
+        let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+        if let Some(shared) = &shared {
+            shared.reap();
+            shared.cancel_pace_wake(self.id);
+        }
+        self.wake_armed.store(false, Ordering::Release);
+        let still_busy = self.acquired_drawables.load(Ordering::Acquire) != 0
+            || shared.as_ref().is_some_and(|s| s.oldest_in_flight_surface(self.id).is_some());
+        super::in_disabled_transaction(|| {
+            self.layer.set_drawable_size(rune_objc::CGSize::new(1.0, 1.0));
+            if !still_busy && shared.is_some() {
+                // Minimum valid `CAMetalLayer.maximumDrawableCount` on Apple platforms is 2;
+                // safe here because `acquired_drawables == 0` and no GPU frame is in flight.
+                self.layer.set_maximum_drawable_count(2);
+            }
+        });
+        still_busy
+    }
+
+    /// Restores `CAMetalLayer.maximumDrawableCount` and `drawableSize` to the configured dimensions
+    /// and re-enables drawable acquisition and presentation.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(super) fn restore_hidden_drawables(&self, width: u32, height: u32) {
+        let _layer_guard = self.layer_lock.lock();
+        let was_shrunk = self.present_gate.is_suppressed()
+            || self.drawables_released.load(Ordering::Acquire);
+        let (shared, target_count) = match self.configured.lock().as_ref() {
+            Some(cfg) => (Some(cfg.shared.clone()), Some((cfg.max_in_flight + 1).clamp(2, 3))),
+            None => (None, None),
+        };
+        let can_lower = target_count == Some(2)
+            && self.acquired_drawables.load(Ordering::Acquire) == 0
+            && shared.as_ref().is_none_or(|s| {
+                s.reap();
+                s.oldest_in_flight_surface(self.id).is_none()
+            });
+        let (restored_w, restored_h) = (width.max(1), height.max(1));
+        let count_applied = target_count.is_none_or(|count| count > 2 || can_lower);
+        super::in_disabled_transaction(|| {
+            if let Some(count) = target_count
+                && (count > 2 || can_lower)
+            {
+                self.layer.set_maximum_drawable_count(count);
+            }
+            self.layer.set_drawable_size(rune_objc::CGSize::new(
+                f64::from(restored_w),
+                f64::from(restored_h),
+            ));
+        });
+        if let Some(cfg) = self.configured.lock().as_mut() {
+            (cfg.config.width, cfg.config.height) = (restored_w, restored_h);
+        }
+        if was_shrunk && (restored_w > 1 || restored_h > 1) {
+            self.post_evict.arm();
+        }
+        self.drawables_released.store(!count_applied, Ordering::Release);
+        self.present_gate.allow();
     }
 }

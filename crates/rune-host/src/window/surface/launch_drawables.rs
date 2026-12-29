@@ -8,7 +8,8 @@
 //! `nextDrawable()`. Demotes back to 2 drawables on idle rest (`RestEffect::GiveBackUnused` /
 //! `GiveBackAll`) once GPU work has drained (`0` frames in flight), evicting idle back-buffer
 //! `IOSurface`s on macOS by transiently cycling `drawableSize` through `1×1` and restoring it
-//! inside an action-disabled `CATransaction` without touching `layer.contents` or redrawing.
+//! inside an action-disabled `CATransaction` without touching `layer.contents` or redrawing;
+//! on wake, `MetalSurface` holds a second acquire until the first post-eviction frame presents.
 
 use std::time::Duration;
 
