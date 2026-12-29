@@ -52,11 +52,16 @@ pub fn glyphs<S: 'static>(rt: &Runtime<S>, key: &str) -> Vec<(f32, f32)> {
 /// [`glyphs`] for the element at `path`.
 pub fn glyphs_at<S: 'static>(rt: &Runtime<S>, path: &str) -> Vec<(f32, f32)> {
     let e = rt.elements().into_iter().find(|e| e.path == path).unwrap_or_else(|| panic!("{path}"));
+    let nodes = rt.spatial_nodes();
     let mut out: Vec<(f32, f32)> = rt
         .instances
         .iter()
-        .filter(|i| i.params[1] == rune::render::KIND_GLYPH)
-        .map(|i| ((i.rect[0] + i.rect[2] / 2.0) / 2.0, (i.rect[1] + i.rect[3] / 2.0) / 2.0))
+        .filter(|i| i.kind() == Some(rune::render::Kind::Glyph))
+        .map(|i| {
+            let sid = usize::from(i.spatial_id());
+            let off = if sid != 0 { nodes.get(sid).map_or([0.0; 2], |n| n.offset) } else { [0.0; 2] };
+            ((i.rect[0] + off[0] + i.rect[2] / 2.0) / 2.0, (i.rect[1] + off[1] + i.rect[3] / 2.0) / 2.0)
+        })
         .filter(|&(x, y)| x >= e.rect[0] && x <= e.rect[0] + e.rect[2] && y >= e.rect[1] && y <= e.rect[1] + e.rect[3])
         .collect();
     // Rows by ink centre, a new row when the centre jumps by more than a third of a line: a

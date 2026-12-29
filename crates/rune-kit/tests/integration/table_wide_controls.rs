@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rune::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, unpack_fade};
+use rune::render::{Instance, Kind, NO_CLIP, unpack_fade};
 use rune::runtime::ElementInfo;
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, ScrollBars, ScrollFade, col};
 use rune_kit::{Cell, Kit, ScrollBarStyle, Table, TableColumn, TableState};
@@ -401,19 +401,44 @@ fn rect_close(a: [f32; 4], b: [f32; 4]) -> bool {
     edges(a).into_iter().zip(edges(b)).all(|(ae, be)| (ae - be).abs() <= 1.0)
 }
 
-fn effective_clip_fade(instances: &[Instance], target_idx: usize) -> ([f32; 4], [f32; 4]) {
+fn resolve_spatial<S: 'static>(rt: &Runtime<S>, mut inst: Instance) -> Instance {
+    let sid = usize::from(inst.spatial_id());
+    if let Some(sn0) = (sid != 0).then(|| rt.spatial_nodes().get(sid)).flatten() {
+        inst.translate(sn0.offset[0], sn0.offset[1]);
+        let mut cur = sid;
+        for _ in 0..4 {
+            let Some(sn) = rt.spatial_nodes().get(cur) else { break };
+            inst.clip = [
+                inst.clip[0].max(sn.clip[0]),
+                inst.clip[1].max(sn.clip[1]),
+                inst.clip[2].min(sn.clip[2]),
+                inst.clip[3].min(sn.clip[3]),
+            ];
+            if inst.fade == [0; 4] && sn.fade != [0; 4] {
+                inst.fade = sn.fade;
+            }
+            let parent = ((sn.meta >> 8) & 0xFF) as usize;
+            if parent == 0 { break; }
+            cur = parent;
+        }
+    }
+    inst
+}
+
+fn effective_clip_fade<S: 'static>(rt: &Runtime<S>, target_idx: usize) -> ([f32; 4], [f32; 4]) {
+    let instances = rt.instances();
     let mut stack: Vec<usize> = Vec::new();
     for (idx, inst) in instances[..target_idx].iter().enumerate() {
-        if inst.params[1] == KIND_LAYER {
+        if inst.kind() == Some(Kind::Layer) {
             stack.push(idx);
-        } else if inst.params[1] == KIND_LAYER_END {
+        } else if inst.kind() == Some(Kind::LayerEnd) {
             stack.pop();
         }
     }
     let mut clip = NO_CLIP;
     let mut fade = [0.0f32; 4];
     for idx in stack.into_iter().chain(std::iter::once(target_idx)) {
-        let inst = &instances[idx];
+        let inst = resolve_spatial(rt, instances[idx]);
         clip[0] = clip[0].max(inst.clip[0]);
         clip[1] = clip[1].max(inst.clip[1]);
         clip[2] = clip[2].min(inst.clip[2]);
@@ -427,16 +452,22 @@ fn effective_clip_fade(instances: &[Instance], target_idx: usize) -> ([f32; 4], 
     (clip, fade)
 }
 
-fn glyphs_in<S>(rt: &Runtime<S>, bounds: [f32; 4]) -> Vec<&Instance> {
+fn glyphs_in<S: 'static>(rt: &Runtime<S>, bounds: [f32; 4]) -> Vec<Instance> {
     rt.instances()
         .iter()
+        .filter(|i| i.kind() == Some(Kind::Glyph))
+        .map(|&i| resolve_spatial(rt, i))
         .filter(|i| {
-            if i.params[1] != KIND_GLYPH {
-                return false;
-            }
             let cx = i.rect[0] + i.rect[2] * 0.5;
             let cy = i.rect[1] + i.rect[3] * 0.5;
-            cx >= bounds[0] && cx <= bounds[0] + bounds[2] && cy >= bounds[1] && cy <= bounds[1] + bounds[3]
+            cx >= bounds[0]
+                && cx <= bounds[0] + bounds[2]
+                && cy >= bounds[1]
+                && cy <= bounds[1] + bounds[3]
+                && cx >= i.clip[0]
+                && cx <= i.clip[2]
+                && cy >= i.clip[1]
+                && cy <= i.clip[3]
         })
         .collect()
 }
@@ -447,12 +478,14 @@ fn below_y(rect: [f32; 4], min_y: f32) -> [f32; 4] {
     [rect[0], y0, rect[2], y1 - y0]
 }
 
-fn thumb_fade<S>(rt: &Runtime<S>, track: &str) -> [f32; 4] {
+fn thumb_fade<S: 'static>(rt: &Runtime<S>, track: &str) -> [f32; 4] {
     let r = find_thumb(rt, track).rect;
     let inst = rt
         .instances()
         .iter()
-        .find(|i| i.params[1] == KIND_RECT && rect_close(i.rect, r) && i.fill[3] > 0.0)
+        .filter(|i| i.kind() == Some(Kind::Rect) && i.fill[3] > 0.0)
+        .map(|&i| resolve_spatial(rt, i))
+        .find(|i| rect_close(i.rect, r))
         .unwrap_or_else(|| panic!("missing rendered thumb instance for {track}: {r:?}"));
     unpack_fade(inst.fade).0
 }
@@ -470,7 +503,8 @@ fn table_scroll_fade_default_zero_and_narrow_vertical() {
             rt.update(|_, tx| tx.scroll_to_instant("grid/viewport", 120.0, 120.0));
             frames(&mut rt, 2);
             assert!(
-                rt.instances().iter().all(|i| unpack_fade(i.fade).0 == [0.0; 4]),
+                rt.instances().iter().all(|i| unpack_fade(i.fade).0 == [0.0; 4])
+                    && rt.spatial_nodes().iter().all(|n| unpack_fade(n.fade).0 == [0.0; 4]),
                 "default/zero scroll_fade must emit zero fade widths (wide={scroll_wide}, fade={fade:?})",
             );
         }
@@ -554,18 +588,18 @@ fn table_scroll_fade_wide_below_sticky_and_end_only() {
     let c0_hdr_idx = rt
         .instances()
         .iter()
-        .position(|i| i.params[1] == KIND_RECT && rect_close(i.rect, c0_hdr) && i.fill[3] >= 0.99)
+        .position(|i| i.kind() == Some(Kind::Rect) && rect_close(resolve_spatial(&rt, *i).rect, c0_hdr) && i.fill[3] >= 0.99)
         .expect("frozen c0 header fill");
-    let (_, c0_hdr_fade) = effective_clip_fade(rt.instances(), c0_hdr_idx);
+    let (_, c0_hdr_fade) = effective_clip_fade(&rt, c0_hdr_idx);
     assert_eq!((c0_hdr_fade[0], c0_hdr_fade[1]), (0.0, 0.0), "frozen c0 header exempt from left & top fade: {c0_hdr_fade:?}");
 
     let r5_c0 = find_suffix(&rt, "/r5/c0").expect("frozen r5/c0").rect;
     let c0_row_idx = rt
         .instances()
         .iter()
-        .position(|i| i.params[1] == KIND_RECT && rect_close(i.rect, r5_c0) && i.fill[3] >= 0.99)
+        .position(|i| i.kind() == Some(Kind::Rect) && rect_close(resolve_spatial(&rt, *i).rect, r5_c0) && i.fill[3] >= 0.99)
         .expect("frozen r5/c0 fill");
-    let (c0_row_clip, c0_row_fade) = effective_clip_fade(rt.instances(), c0_row_idx);
+    let (c0_row_clip, c0_row_fade) = effective_clip_fade(&rt, c0_row_idx);
     assert!((c0_row_clip[1] - 30.0).abs() < 0.5, "frozen body cell clips at sticky header bottom 30.0: {c0_row_clip:?}");
     assert_eq!(c0_row_fade[0], 0.0, "frozen c0 body cell left fade stays 0.0: {c0_row_fade:?}");
     assert!(c0_row_fade[1] > 0.0, "frozen c0 body cell still fades under sticky header: {c0_row_fade:?}");
@@ -669,9 +703,9 @@ fn table_scroll_fade_wide_frozen_leading_and_trailing_bands() {
         let idx = rt
             .instances()
             .iter()
-            .position(|i| i.params[1] == KIND_RECT && rect_close(i.rect, rect) && i.fill[3] >= 0.99)
+            .position(|i| i.kind() == Some(Kind::Rect) && rect_close(resolve_spatial(&rt, *i).rect, rect) && i.fill[3] >= 0.99)
             .unwrap_or_else(|| panic!("missing opaque fill for {label}: {rect:?}"));
-        let (clip, fade) = effective_clip_fade(rt.instances(), idx);
+        let (clip, fade) = effective_clip_fade(&rt, idx);
         assert!((clip[0] - c0_hdr[0]).abs() < 0.5, "{label} keeps viewport left clip: {clip:?}");
         assert!((clip[2] - c9_right).abs() < 0.5, "{label} keeps viewport right clip: {clip:?}");
         let [l, t, r, _] = fade;
@@ -764,10 +798,12 @@ fn table_scroll_fade_fades_row_own_paint_beside_frozen_columns() {
         let c0_hdr = header_by_id(&rt, "c0").expect("c0 header").rect;
         let c0_right = c0_hdr[0] + c0_hdr[2];
         let c9_left = (trail > 0).then(|| header_by_id(&rt, "c9").expect("c9 header").rect[0]);
-        let row_rects: Vec<&Instance> = rt
+        let row_rects: Vec<Instance> = rt
             .instances()
             .iter()
-            .filter(|i| i.params[1] == KIND_RECT && i.rect[2] > 600.0 && i.rect[1] > c0_hdr[1] + c0_hdr[3] - 1.0 && i.fill[3] > 0.005)
+            .filter(|i| i.kind() == Some(Kind::Rect) && i.fill[3] > 0.005)
+            .map(|&i| resolve_spatial(&rt, i))
+            .filter(|i| i.rect[2] > 600.0 && i.rect[1] > c0_hdr[1] + c0_hdr[3] - 1.0)
             .collect();
         assert!(!row_rects.is_empty(), "trail={trail} custom={custom_fill}: expected wide row rects");
         for inst in row_rects {

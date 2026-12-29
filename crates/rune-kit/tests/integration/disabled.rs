@@ -1,5 +1,5 @@
 use rune::{Color, Cx, El, Env, Runtime, TextEdit, col, el, text};
-use rune::render::{KIND_LAYER, KIND_LAYER_END};
+use rune::render::Kind;
 use rune_kit::*;
 
 #[derive(Default)]
@@ -48,8 +48,8 @@ fn disabled_controls_balance_their_compositing_scopes() {
             assert!(!rt.instances.is_empty(), "case {case} must paint");
             let mut depth = 0i32;
             for i in &rt.instances {
-                if i.params[1] == KIND_LAYER { depth += 1; }
-                if i.params[1] == KIND_LAYER_END { depth -= 1; }
+                if i.kind() == Some(Kind::Layer) { depth += 1; }
+                if i.kind() == Some(Kind::LayerEnd) { depth -= 1; }
                 assert!(depth >= 0, "case {case}: unmatched end");
             }
             assert_eq!(depth, 0, "case {case}: unclosed layer");
@@ -79,6 +79,7 @@ fn a_disabled_contrast_button_fades_as_the_browser_does() {
         rt.frame(0.0);
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let target = Offscreen::new(&gpu.device, w, h);
+        renderer.set_spatial_nodes(rt.spatial_nodes());
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, rt.clear_color());

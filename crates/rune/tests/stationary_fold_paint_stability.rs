@@ -9,7 +9,7 @@
 //!    and vertical destination rects stay 0.00 px invariant with zero horizontal resampling across
 //!    every frame (#6620).
 
-use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_LAYER_END, KIND_RECT, unpack_fade};
+use rune::render::{Instance, Kind, unpack_fade};
 use rune::{Color, Cx, El, Env, FontSmoothing, GesturePhase, GrowthSpec, InlineImage, Pixels, Runtime, ScrollSpec, Spring, TextStyle, WheelEvent, col, el, row, text};
 
 fn sticky_fold_view(open: &bool, _: &mut Cx<bool>) -> El {
@@ -49,20 +49,22 @@ fn live_rect<S: 'static>(r: &Runtime<S>, key: &str) -> [f32; 4] {
         .rect
 }
 
-fn glyph_tops<S: 'static>(r: &Runtime<S>) -> Vec<f32> {
-    r.instances
-        .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH)
-        .map(|i| i.rect[1])
-        .collect()
+fn resolve_spatial<S: 'static>(r: &Runtime<S>, mut inst: Instance) -> Instance {
+    let sid = usize::from(inst.spatial_id());
+    if let Some(sn0) = (sid != 0).then(|| r.spatial_nodes().get(sid)).flatten() {
+        inst.translate(sn0.offset[0], sn0.offset[1]);
+        inst.clip = [inst.clip[0].max(sn0.clip[0]), inst.clip[1].max(sn0.clip[1]), inst.clip[2].min(sn0.clip[2]), inst.clip[3].min(sn0.clip[3])];
+        if inst.fade == [0; 4] { inst.fade = sn0.fade; }
+    }
+    inst
 }
 
-fn kind_rects<S: 'static>(r: &Runtime<S>, kind: f32) -> Vec<[f32; 4]> {
-    r.instances
-        .iter()
-        .filter(|i| i.params[1] == kind)
-        .map(|i| i.rect)
-        .collect()
+fn glyph_tops<S: 'static>(r: &Runtime<S>) -> Vec<f32> {
+    r.instances.iter().filter(|i| i.kind() == Some(Kind::Glyph)).map(|&i| resolve_spatial(r, i).rect[1]).collect()
+}
+
+fn kind_rects<S: 'static>(r: &Runtime<S>, kind: Kind) -> Vec<[f32; 4]> {
+    r.instances.iter().filter(|i| i.kind() == Some(kind)).map(|&i| resolve_spatial(r, i).rect).collect()
 }
 
 #[test]
@@ -195,7 +197,7 @@ fn run_pinned_suffix_cycle(scale: f32, image: bool, nested: bool) {
         (y0 - 504.0).abs() < 1e-3,
         "scale={scale} image={image} nested={nested}: expected suffix y=504, got {y0}"
     );
-    let kind = if image { KIND_IMAGE } else { KIND_GLYPH };
+    let kind = if image { Kind::Image } else { Kind::Glyph };
     let before = kind_rects(&r, kind);
     assert!(!before.is_empty(), "scale={scale} image={image} nested={nested}: expected painted instances");
     if image && (scale - 1.0).abs() < 1e-5 {
@@ -280,7 +282,7 @@ fn horizontal_scroll_inline_image_glides_subpixel_on_x_and_keeps_y_snapped() {
     for _ in 0..30 {
         r.frame(1.0 / 60.0);
     }
-    let before = kind_rects(&r, KIND_IMAGE);
+    let before = kind_rects(&r, Kind::Image);
     assert_eq!(before.len(), 1, "expected one inline image");
     let img0 = before[0];
     assert_eq!(img0[0], img0[0].round(), "resting x must be integer-snapped: {img0:?}");
@@ -292,7 +294,7 @@ fn horizontal_scroll_inline_image_glides_subpixel_on_x_and_keeps_y_snapped() {
     let mut prev_x = img0[0];
     for f in 0..180 {
         r.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
-        let cur = kind_rects(&r, KIND_IMAGE);
+        let cur = kind_rects(&r, Kind::Image);
         assert_eq!(cur.len(), 1, "frame {f}: expected inline image");
         let img = cur[0];
         assert_eq!(img[1], img0[1], "frame {f}: y shifted during horizontal scroll: {img:?}");
@@ -311,7 +313,7 @@ fn horizontal_scroll_inline_image_glides_subpixel_on_x_and_keeps_y_snapped() {
         saw_fractional_x,
         "expected inline image to glide through fractional horizontal positions while scrolling"
     );
-    let after = kind_rects(&r, KIND_IMAGE)[0];
+    let after = kind_rects(&r, Kind::Image)[0];
     assert_eq!(after[0], after[0].round(), "settled x must land on integer grid: {after:?}");
     assert!(
         (after[0] - (img0[0] - 60.0)).abs() <= 1e-3,
@@ -345,7 +347,7 @@ fn bottom_pinned_reversing_fold_and_empty_body_keep_zero_subpixel_drift() {
             r.frame(1.0 / 60.0);
         }
         assert_eq!(r.scroll_pinned("v"), Some(true));
-        let kind = if image { KIND_IMAGE } else { KIND_GLYPH };
+        let kind = if image { Kind::Image } else { Kind::Glyph };
         let base = kind_rects(&r, kind);
         assert!(!base.is_empty(), "scale={scale} nested={nested} dh={dh} image={image}: missing instances");
 
@@ -434,10 +436,9 @@ fn bottom_pinned_reversing_fold_and_empty_body_keep_zero_subpixel_drift() {
     let title_glyphs = |rt: &Runtime<EmptyFoldState>| -> Vec<([f32; 4], [f32; 4])> {
         rt.instances
             .iter()
-            .filter(|i| {
-                i.params[1] == KIND_GLYPH
-                    && (y_px..y_px + 28.0 * scale).contains(&(i.rect[1] + i.rect[3] * 0.5))
-            })
+            .filter(|i| i.kind() == Some(Kind::Glyph))
+            .map(|&i| resolve_spatial(rt, i))
+            .filter(|i| (y_px..y_px + 28.0 * scale).contains(&(i.rect[1] + i.rect[3] * 0.5)))
             .map(|i| (i.rect, i.clip))
             .collect()
     };
@@ -516,10 +517,10 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
     }
 
     let is_fold_glyph = |i: &rune::render::Instance| {
-        i.params[1] == KIND_GLYPH && i.fill[0] > 0.5 && i.fill[2] < 0.1
+        i.kind() == Some(Kind::Glyph) && i.fill[0] > 0.5 && i.fill[2] < 0.1
     };
     let is_held_glyph = |i: &rune::render::Instance| {
-        i.params[1] == KIND_GLYPH && i.fill[2] > 0.5 && i.fill[0] < 0.1
+        i.kind() == Some(Kind::Glyph) && i.fill[2] > 0.5 && i.fill[0] < 0.1
     };
 
     for (scale, hs, hz) in [(1.0_f32, 64.0_f32, 60.0_f64), (1.8125, 83.0, 120.0)] {
@@ -537,7 +538,7 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
         let held_y_pt = live_rect(&r, "held")[1];
         let next_top_px = (held_y_pt * scale + 0.5).floor();
         let held_glyphs = |rt: &Runtime<ClipFoldState>| -> Vec<[f32; 4]> {
-            rt.instances.iter().filter(|i| is_held_glyph(i)).map(|i| i.rect).collect()
+            rt.instances.iter().filter(|i| is_held_glyph(i)).map(|&i| resolve_spatial(rt, i).rect).collect()
         };
         let orig_held = held_glyphs(&r);
         assert_eq!(orig_held.len(), 4);
@@ -562,7 +563,7 @@ fn shared_edge_fold_clip_never_bleeds_into_next_row() {
             if (change_r[1] * scale - (change_r[1] * scale).round()).abs() > 1e-3 {
                 saw_fractional_change_top = true;
             }
-            for inst in r.instances.iter().filter(|i| is_fold_glyph(i)) {
+            for inst in r.instances.iter().filter(|i| is_fold_glyph(i)).map(|&i| resolve_spatial(&r, i)) {
                 let painted_bottom = (inst.rect[1] + inst.rect[3]).min(inst.clip[3]);
                 assert!(
                     painted_bottom <= next_top_px,
@@ -648,13 +649,13 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
     }
 
     let is_fold_glyph = |i: &rune::render::Instance| {
-        i.params[1] == KIND_GLYPH && i.fill[0] > 0.5 && i.fill[2] < 0.1
+        i.kind() == Some(Kind::Glyph) && i.fill[0] > 0.5 && i.fill[2] < 0.1
     };
     let is_held_glyph = |i: &rune::render::Instance| {
-        i.params[1] == KIND_GLYPH && i.fill[2] > 0.5 && i.fill[0] < 0.1
+        i.kind() == Some(Kind::Glyph) && i.fill[2] > 0.5 && i.fill[0] < 0.1
     };
     let is_fold_bg = |i: &rune::render::Instance| {
-        i.params[1] == KIND_RECT && i.fill[1] > 0.5 && i.fill[0] < 0.1 && i.fill[2] < 0.1
+        i.kind() == Some(Kind::Rect) && i.fill[1] > 0.5 && i.fill[0] < 0.1 && i.fill[2] < 0.1
     };
 
     for (scale, hs, hz, feather, round_r) in [
@@ -676,7 +677,7 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
         }
         let next_top_px = (live_rect(&r, "held")[1] * scale + 0.5).floor();
         let held_glyphs = |rt: &Runtime<StyledFoldState>| -> Vec<[f32; 4]> {
-            rt.instances.iter().filter(|i| is_held_glyph(i)).map(|i| i.rect).collect()
+            rt.instances.iter().filter(|i| is_held_glyph(i)).map(|&i| resolve_spatial(rt, i).rect).collect()
         };
         let orig_held = held_glyphs(&r);
         assert_eq!(orig_held.len(), 4);
@@ -699,7 +700,7 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
                 );
                 let change_r = live_rect(&r, "change");
                 let actively_clipping = (change_r[3] - target_h).abs() > 1e-3;
-                let bg = r.instances.iter().find(|i| is_fold_bg(i)).expect("expected fold background rect");
+                let bg = r.instances.iter().find(|i| is_fold_bg(i)).map(|&i| resolve_spatial(&r, i)).expect("expected fold background rect");
                 assert!(
                     bg.rect[1] + bg.rect[3] <= next_top_px + 1e-4,
                     "scale={scale} feather={feather} round_r={round_r} {phase} frame {f}: fold bg bottom {} exceeded {next_top_px}",
@@ -712,8 +713,9 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
                     change_r[3] * scale
                 );
                 let mut layer_clips: Vec<f32> = Vec::new();
-                for inst in &r.instances {
-                    if inst.params[1] == KIND_LAYER {
+                for &raw in &r.instances {
+                    let inst = resolve_spatial(&r, raw);
+                    if inst.kind() == Some(Kind::Layer) {
                         layer_clips.push(inst.clip[3]);
                         if feather > 0.0 && unpack_fade(inst.fade).0[3] > 0.0 {
                             saw_feather = true;
@@ -727,11 +729,11 @@ fn rounded_and_feathered_folds_preserve_interior_without_bleeding_shared_edge() 
                         }
                         continue;
                     }
-                    if inst.params[1] == KIND_LAYER_END {
+                    if inst.kind() == Some(Kind::LayerEnd) {
                         layer_clips.pop();
                         continue;
                     }
-                    if !is_fold_glyph(inst) {
+                    if !is_fold_glyph(&inst) {
                         continue;
                     }
                     let eff_clip_b = layer_clips.iter().copied().fold(inst.clip[3], f32::min);
@@ -843,7 +845,7 @@ fn detached_scrollport_fling_momentum_stays_identical_under_offscreen_growth() {
                     "scale={scale} frame {n}: offscreen tail unexpectedly entered viewport"
                 );
             }
-            let (ga, gb) = (kind_rects(&a, KIND_GLYPH), kind_rects(&b, KIND_GLYPH));
+            let (ga, gb) = (kind_rects(&a, Kind::Glyph), kind_rects(&b, Kind::Glyph));
             assert!(!ga.is_empty(), "scale={scale} frame {n}: expected visible label glyphs during fling");
             assert_eq!(
                 ga, gb,
@@ -925,7 +927,7 @@ fn detached_scrollport_offscreen_streaming_growth_keeps_above_label_identical() 
                     "scale={scale} frame {n}: tail unexpectedly entered viewport"
                 );
             }
-            let (ga, gb) = (kind_rects(&a, KIND_GLYPH), kind_rects(&b, KIND_GLYPH));
+            let (ga, gb) = (kind_rects(&a, Kind::Glyph), kind_rects(&b, Kind::Glyph));
             assert!(!ga.is_empty(), "scale={scale} frame {n}: expected visible label glyphs");
             assert_eq!(
                 ga, gb,
@@ -966,8 +968,8 @@ fn detached_scrollport_offscreen_streaming_growth_keeps_above_label_identical() 
             assert!(live_rect(r, "tail")[1] >= 600.0);
         }
         assert_eq!(
-            kind_rects(&a, KIND_GLYPH),
-            kind_rects(&b, KIND_GLYPH),
+            kind_rects(&a, Kind::Glyph),
+            kind_rects(&b, Kind::Glyph),
             "discrete notch frame {n}: offscreen streaming growth perturbed detached label glyphs"
         );
     }

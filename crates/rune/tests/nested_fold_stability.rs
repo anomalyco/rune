@@ -548,7 +548,22 @@ fn give_way_fractional_height_125x_no_post_settle_jump() {
 #[test]
 fn folding_card_keeps_its_inset_and_only_feathers_hidden_content() {
     use rune::Spring;
-    use rune::render::{KIND_RECT, unpack_fade};
+    use rune::render::{Instance, Kind, unpack_fade};
+
+    fn resolve_spatial<S: 'static>(rt: &Runtime<S>, mut inst: Instance) -> Instance {
+        let sid = usize::from(inst.spatial_id());
+        if let Some(sn0) = (sid != 0).then(|| rt.spatial_nodes().get(sid)).flatten() {
+            inst.translate(sn0.offset[0], sn0.offset[1]);
+            inst.clip = [
+                inst.clip[0].max(sn0.clip[0]),
+                inst.clip[1].max(sn0.clip[1]),
+                inst.clip[2].min(sn0.clip[2]),
+                inst.clip[3].min(sn0.clip[3]),
+            ];
+            if inst.fade == [0; 4] { inst.fade = sn0.fade; }
+        }
+        inst
+    }
 
     fn view(open: &bool, _: &mut Cx<bool>) -> El {
         let content = el().w_full().h(320.0).fill(Color::WHITE);
@@ -574,8 +589,8 @@ fn folding_card_keeps_its_inset_and_only_feathers_hidden_content() {
             let card = at("card");
             let available = row[3] - 28.0 - 10.0 - 6.0;
             if available < 5.0 { continue; }
-            let ink = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[0] > 0.95).unwrap();
-            let rim = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.radii[0] > 0.0).unwrap();
+            let ink = resolve_spatial(&rt, *rt.instances.iter().find(|i| i.kind() == Some(Kind::Rect) && i.fill[0] > 0.95).unwrap());
+            let rim = resolve_spatial(&rt, *rt.instances.iter().find(|i| i.kind() == Some(Kind::Rect) && i.radii[0] > 0.0).unwrap());
             assert_eq!(unpack_fade(rim.fade).0[3], 0.0, "faded rim at {tick}");
             assert!(rim.clip[3] <= 2.0 * (row[1] + row[3]) + 0.5 || available >= 122.0);
             let [left, _, right, bottom_fade] = unpack_fade(ink.fade).0;

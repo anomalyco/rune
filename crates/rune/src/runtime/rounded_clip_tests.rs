@@ -395,6 +395,7 @@ fn rounded_clip_leaves_central_scroll_rectangles_on_the_direct_path() {
         for rounded in [false, true] {
             let mut rt = Runtime::new((rounded, horizontal), view, (96.0, 64.0), Env::new(true, 1.0));
             rt.frame(0.0);
+            renderer.set_spatial_nodes(rt.spatial_nodes());
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (96, 64));
             assert_eq!(renderer.layer_stats().targets, 0);
             frames.push(pixels(&gpu, &renderer, &target));

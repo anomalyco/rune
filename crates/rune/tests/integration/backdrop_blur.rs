@@ -1,6 +1,6 @@
 //! `El::backdrop_blur`: an element blurs what is drawn behind it in the same window, inside its
 //! rounded rect and clip, under its fill.
-use rune::render::{Gpu, KIND_BACKDROP_BLUR, KIND_LAYER, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
+use rune::render::{Gpu, Kind, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use rune::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, row};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -9,6 +9,7 @@ const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 fn pixels<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u8> {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT_LINEAR);
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
@@ -67,7 +68,7 @@ fn render(scene: Scene, scale: f32) -> Option<(Runtime<Scene>, Vec<u8>)> {
 }
 
 fn records<S>(rt: &Runtime<S>) -> usize {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_BACKDROP_BLUR).count()
+    rt.instances.iter().filter(|i| i.kind() == Some(Kind::BackdropBlur)).count()
 }
 
 #[test]
@@ -130,6 +131,7 @@ fn more_than_four_bars_all_blur() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, 200, 120);
     let draw = |renderer: &mut Renderer, rt: &mut Runtime<Scene>| -> Vec<u8> {
+        renderer.set_spatial_nodes(rt.spatial_nodes());
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (200, 120));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
@@ -161,8 +163,8 @@ fn more_than_four_bars_all_blur() {
 fn a_faded_bar_blurs_the_window_not_its_own_layer() {
     let faded = Bar { opacity: 0.5, fill: Color::WHITE.alpha(0.2), ..BAR };
     let Some((rt, px)) = render(Scene { bars: vec![faded], blur: true }, 1.0) else { return };
-    let record = rt.instances.iter().position(|i| i.params[1] == KIND_BACKDROP_BLUR).expect("a record");
-    let layer = rt.instances.iter().position(|i| i.params[1] == KIND_LAYER).expect("the faded bar's layer");
+    let record = rt.instances.iter().position(|i| i.kind() == Some(Kind::BackdropBlur)).expect("a record");
+    let layer = rt.instances.iter().position(|i| i.kind() == Some(Kind::Layer)).expect("the faded bar's layer");
     assert!(record < layer, "the record sits ahead of the bar's layer");
     assert_eq!(rt.instances[record].fill[3], 0.5);
     // Half the blur over the stripes: still striped, at half the contrast.
@@ -173,7 +175,7 @@ fn a_faded_bar_blurs_the_window_not_its_own_layer() {
 #[test]
 fn hidpi_blurs_in_device_pixels() {
     let Some((rt, px)) = render(Scene { bars: vec![BAR], blur: true }, 2.0) else { return };
-    let record = rt.instances.iter().find(|i| i.params[1] == KIND_BACKDROP_BLUR).unwrap();
+    let record = rt.instances.iter().find(|i| i.kind() == Some(Kind::BackdropBlur)).unwrap();
     assert_eq!(record.params[0], 16.0);
     assert_eq!(record.rect, [80.0, 60.0, 240.0, 120.0]);
     assert!(spread(&px, 400, 120, 120, 280) <= 3);
@@ -269,7 +271,7 @@ fn inside_a_layer_the_blur_reads_the_layer() {
     let mut rt = Runtime::new(Grouped, grouped, (200.0, 120.0), Env::new(false, 1.0));
     rt.frame(0.0);
     assert_eq!(records(&rt), 1);
-    assert!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), "the group is a layer");
+    assert!(rt.instances.iter().any(|i| i.kind() == Some(Kind::Layer)), "the group is a layer");
     let px = pixels(&gpu, &mut rt, (200, 120));
     assert!(spread(&px, 200, 60, 60, 140) <= 3, "blurred inside: {}", spread(&px, 200, 60, 60, 140));
     assert!(spread(&px, 200, 10, 60, 140) > 60, "faded stripes outside");
@@ -304,11 +306,11 @@ fn entering_and_exiting_element_blurs_while_fading() {
     let mut saw_enter = false;
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
-        if let Some(alpha) = rt.instances.iter().find(|i| i.params[1] == KIND_BACKDROP_BLUR).map(|i| i.fill[3])
+        if let Some(alpha) = rt.instances.iter().find(|i| i.kind() == Some(Kind::BackdropBlur)).map(|i| i.fill[3])
             && (0.25..0.75).contains(&alpha)
         {
-            let record = rt.instances.iter().position(|i| i.params[1] == KIND_BACKDROP_BLUR).unwrap();
-            let layer = rt.instances.iter().position(|i| i.params[1] == KIND_LAYER).expect("fading card opens a layer");
+            let record = rt.instances.iter().position(|i| i.kind() == Some(Kind::BackdropBlur)).unwrap();
+            let layer = rt.instances.iter().position(|i| i.kind() == Some(Kind::Layer)).expect("fading card opens a layer");
             assert!(record < layer, "backdrop blur sits ahead of the card's own fading layer");
             let px = pixels(&gpu, &mut rt, (200, 120));
             let s = spread(&px, 200, 60, 60, 140);
@@ -326,7 +328,7 @@ fn entering_and_exiting_element_blurs_while_fading() {
     let mut saw_exit = false;
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
-        if let Some(alpha) = rt.instances.iter().find(|i| i.params[1] == KIND_BACKDROP_BLUR).map(|i| i.fill[3])
+        if let Some(alpha) = rt.instances.iter().find(|i| i.kind() == Some(Kind::BackdropBlur)).map(|i| i.fill[3])
             && (0.25..0.75).contains(&alpha)
         {
             let px = pixels(&gpu, &mut rt, (200, 120));
@@ -408,7 +410,7 @@ fn reduced_transparency_skips_backdrop_blur_rebuilds_view_and_keeps_fill() {
     assert_eq!(views.get(), 1);
     assert_eq!(memo_builds.get(), 1);
     assert!(
-        rt.instances.iter().any(|i| i.params[1] == KIND_BACKDROP_BLUR),
+        rt.instances.iter().any(|i| i.kind() == Some(Kind::BackdropBlur)),
         "backdrop_blur emits a blur record when Reduce Transparency is off",
     );
     if let Some(gpu) = Gpu::test_headless() {
@@ -424,7 +426,7 @@ fn reduced_transparency_skips_backdrop_blur_rebuilds_view_and_keeps_fill() {
     assert_eq!(views.get(), 2, "toggling reduced transparency must re-run the view");
     assert_eq!(memo_builds.get(), 2, "toggling reduced transparency must rebuild memos");
     assert!(
-        !rt.instances.iter().any(|i| i.params[1] == KIND_BACKDROP_BLUR),
+        !rt.instances.iter().any(|i| i.kind() == Some(Kind::BackdropBlur)),
         "backdrop_blur must emit no blur record while Reduce Transparency is on",
     );
     if let Some(gpu) = Gpu::test_headless() {
@@ -444,7 +446,7 @@ fn reduced_transparency_skips_backdrop_blur_rebuilds_view_and_keeps_fill() {
     assert!(!seen.get());
     assert_eq!(views.get(), 3);
     assert!(
-        rt.instances.iter().any(|i| i.params[1] == KIND_BACKDROP_BLUR),
+        rt.instances.iter().any(|i| i.kind() == Some(Kind::BackdropBlur)),
         "backdrop_blur resumes blurring once Reduce Transparency turns off",
     );
 }
@@ -459,6 +461,7 @@ fn pixels_with<S: 'static>(
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(!format.is_srgb());
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, clear);

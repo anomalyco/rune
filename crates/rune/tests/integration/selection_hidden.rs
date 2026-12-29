@@ -317,7 +317,7 @@ fn hidden_text_by_opacity_layer_opacity_live_opacity_and_collapsed_clip_cannot_s
 
 #[test]
 fn scrolled_offscreen_clipped_cards_still_select_all_without_painting_offscreen_selection() {
-    use rune::render::KIND_RECT;
+    use rune::render::Kind;
     use rune::{Key, KeyEvent, Mods, ScrollSpec};
 
     let hl = rune::color::hex("#3080ff").unwrap().alpha(0.35);
@@ -340,10 +340,33 @@ fn scrolled_offscreen_clipped_cards_still_select_all_without_painting_offscreen_
         "Select All inside a scroll view keeps offscreen clip_rounded cards",
     );
     let want_hl = hl.premul(1.0);
-    let hl_count = rt.instances.iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.fill.iter().zip(want_hl).all(|(a, b)| (a - b).abs() < 1e-3))
+    let nodes = rt.spatial_nodes();
+    let visible_hl = rt.instances.iter()
+        .filter(|i| i.kind() == Some(Kind::Rect) && i.fill.iter().zip(want_hl).all(|(a, b)| (a - b).abs() < 1e-3))
+        .filter(|i| {
+            let sid = usize::from(i.spatial_id());
+            let (oy, cy0, cy1) = if sid != 0 {
+                nodes.get(sid).map_or((0.0, i.clip[1], i.clip[3]), |n| {
+                    (n.offset[1], i.clip[1].max(n.clip[1]), i.clip[3].min(n.clip[3]))
+                })
+            } else {
+                (0.0, i.clip[1], i.clip[3])
+            };
+            i.rect[1] + oy < cy1 && i.rect[1] + oy + i.rect[3] > cy0
+        })
         .count();
-    assert_eq!(hl_count, 2, "only the 2 visible cards inside the 120pt scroll viewport paint selection rects");
+    assert_eq!(visible_hl, 2, "only the 2 visible cards inside the 120pt scroll viewport paint visible selection rects");
+
+    let mut flat = Runtime::new(hl, scroll_view, (300.0, 120.0), Env::new(true, 1.0));
+    flat.set_srgb_blend(false);
+    flat.set_spatial_nodes_enabled(false);
+    flat.frame(0.0);
+    flat.key(KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } });
+    flat.frame(1.0 / 60.0);
+    let flat_hl = flat.instances.iter()
+        .filter(|i| i.kind() == Some(Kind::Rect) && i.fill.iter().zip(want_hl).all(|(a, b)| (a - b).abs() < 1e-3))
+        .count();
+    assert_eq!(flat_hl, 2, "non-spatial path culls offscreen selection rects to the 2 visible cards");
 }
 
 #[test]

@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use rune::render::KIND_GLYPH;
+use rune::render::{Instance, Kind};
 use rune::{Color, Cx, El, Env, FontSmoothing, GrowthSpec, Runtime, ScrollSpec, Spring, col, el, row, text};
 
 const UPPER_COLOR: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -21,11 +21,17 @@ fn is_upper(f: [f32; 4]) -> bool { f[0] > 0.95 && f[1] < 0.05 && f[2] < 0.05 }
 fn is_middle(f: [f32; 4]) -> bool { f[1] > 0.95 && f[0] < 0.05 && f[2] < 0.05 }
 fn is_footer(f: [f32; 4]) -> bool { f[2] > 0.95 && f[0] < 0.05 && f[1] < 0.05 }
 
+fn glyph_y<S: 'static>(rt: &Runtime<S>, i: &Instance) -> f32 {
+    let sid = usize::from(i.spatial_id());
+    let oy = if sid != 0 { rt.spatial_nodes().get(sid).map_or(0.0, |n| n.offset[1]) } else { 0.0 };
+    i.rect[1] + oy
+}
+
 fn glyph_ys<S: 'static>(rt: &Runtime<S>, pred: fn([f32; 4]) -> bool) -> Vec<f32> {
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == KIND_GLYPH && pred(i.fill))
-        .map(|i| i.rect[1])
+        .filter(|i| i.kind() == Some(Kind::Glyph) && pred(i.fill))
+        .map(|i| glyph_y(rt, i))
         .collect()
 }
 

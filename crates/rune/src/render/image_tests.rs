@@ -115,6 +115,7 @@ fn an_image_over_its_fill_fades_into_a_soft_edge_like_a_flat_fill() {
     let target = Offscreen::new(&gpu.device, 100, 60);
     let mut rt = Runtime::new(image.pixels().clone(), view, (100.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (100, 60));
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     let mut enc = gpu.device.create_command_encoder(&Default::default());

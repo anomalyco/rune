@@ -13,6 +13,7 @@ fn find<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 
 fn pixels<S: 'static>(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u8> {
     let target = Offscreen::new(&gpu.device, size.0, size.1);
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
@@ -272,12 +273,18 @@ fn sticky_three_column_repro_orders_rows_before_opaque_or_translucent_headers() 
             });
             for _ in 0..120 { rt.frame(1.0 / 120.0); }
             // Verify the stream itself, not just an opaque fill hiding a bad ordering.
+            let nodes = rt.spatial_nodes();
+            let x_of = |p: &rune::render::Instance| {
+                let sid = usize::from(p.spatial_id());
+                let ox = if sid != 0 { nodes.get(sid).map_or(0.0, |n| n.offset[0]) } else { 0.0 };
+                p.rect[0] + ox
+            };
             for column in 0..3 {
                 let x = 20.0 + column as f32 * 220.0;
-                let header = rt.instances.iter().position(|p| p.rect[0] == x && p.fill[0] > 0.0
+                let header = rt.instances.iter().position(|p| x_of(p) == x && p.fill[0] > 0.0
                     && p.fill[1] == 0.0 && p.fill[2] == 0.0).unwrap();
                 for (index, p) in rt.instances.iter().enumerate() {
-                    if p.rect[0] >= x && p.rect[0] < x + 200.0 && p.fill[1] > 0.0 && p.fill[0] == 0.0 {
+                    if x_of(p) >= x && x_of(p) < x + 200.0 && p.fill[1] > 0.0 && p.fill[0] == 0.0 {
                         assert!(index < header, "column {column}, alpha {alpha}: row primitive {index} follows header {header}");
                     }
                 }
@@ -337,7 +344,13 @@ fn sticky_fade_exemption_is_continuous_on_each_axis_and_preserves_explicit_clips
                     let header = find(&rt, "header");
                     if fade > 0.0 && !explicit {
                         let fill = rt.instances.iter().find(|p| p.fill[0] > 0.99 && p.fill[1] == 0.0).unwrap();
-                        let widths = rune::render::unpack_fade(fill.fade).0;
+                        let sid = usize::from(fill.spatial_id());
+                        let eff_fade = if fill.fade == [0; 4] && sid != 0 {
+                            rt.spatial_nodes().get(sid).map_or(fill.fade, |n| n.fade)
+                        } else {
+                            fill.fade
+                        };
+                        let widths = rune::render::unpack_fade(eff_fade).0;
                         let (sticking, opposite) = match edge { 0 => (1, 3), 1 => (3, 1), _ => (0, 2) };
                         assert_eq!(widths[sticking], 0.0);
                         assert_eq!(widths[opposite], 16.0, "only the sticking edge is exempt");

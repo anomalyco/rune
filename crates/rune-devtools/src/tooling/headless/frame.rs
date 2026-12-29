@@ -548,6 +548,7 @@ impl HeadlessLoop<'_> {
                     ui.set_layer_render_effects(ort.layer_render_effects());
                     ui.set_backdrop_filters(ort.backdrop_filters());
                     ui.set_effect_backdrops(ort.effect_backdrops());
+                    ui.set_spatial_nodes(ort.spatial_nodes());
                     ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                     ui.draw_over(&mut encoder, view);
                     overlay_drawn = true;

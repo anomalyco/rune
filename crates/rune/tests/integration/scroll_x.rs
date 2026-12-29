@@ -1,7 +1,7 @@
 //! `El::scroll_x` and `El::scroll_xy`: horizontal offsets, clamping, momentum, the axis a wheel
 //! gesture locks to in nested viewports, `Tx::scroll_into_view` and `Tx::scroll_to_x` on x, and
 //! left and right edge fades.
-use rune::render::{KIND_GLYPH, unpack_fade};
+use rune::render::{Kind, unpack_fade};
 use rune::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row, text};
 
 const FADE: f32 = 24.0;
@@ -246,7 +246,13 @@ fn scroll_xy_scrolls_both_axes_one_gesture_at_a_time() {
 /// The (left, right) fade widths in device px of the tiles' fill.
 fn sides(rt: &Runtime<S>) -> [f32; 2] {
     let tile = rt.instances.iter().find(|i| i.fill[3] > 0.99).expect("a tile");
-    let (w, _) = unpack_fade(tile.fade);
+    let sid = usize::from(tile.spatial_id());
+    let fade = if tile.fade == [0; 4] && sid != 0 {
+        rt.spatial_nodes().get(sid).map_or(tile.fade, |n| n.fade)
+    } else {
+        tile.fade
+    };
+    let (w, _) = unpack_fade(fade);
     assert_eq!((w[1], w[3]), (0.0, 0.0), "no top or bottom fade on a horizontal-only viewport");
     [w[0], w[2]]
 }
@@ -373,14 +379,48 @@ fn a_gesture_begun_outside_the_strip_stays_vertical_over_it() {
 
 #[test]
 fn glyphs_scrolled_out_of_sight_are_not_drawn() {
+    let all = "Wrapping text in a horizontal viewport keeps to one line and scrolls instead."
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count();
+    let drawn = |rt: &Runtime<S>| {
+        let nodes = rt.spatial_nodes();
+        rt.instances
+            .iter()
+            .filter(|i| i.kind() == Some(Kind::Glyph))
+            .map(|i| {
+                let sid = usize::from(i.spatial_id());
+                let (ox, c0, c1) = if sid != 0 {
+                    nodes.get(sid).map_or((0.0, i.clip[0], i.clip[2]), |n| {
+                        (n.offset[0], i.clip[0].max(n.clip[0]), i.clip[2].min(n.clip[2]))
+                    })
+                } else {
+                    (0.0, i.clip[0], i.clip[2])
+                };
+                (i.rect[0] + ox, i.rect[0] + ox + i.rect[2], c0, c1)
+            })
+            .collect::<Vec<_>>()
+    };
     let mut rt = app(S { prose: true, ..S::default() });
-    let drawn = |rt: &Runtime<S>| rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH)
-        .map(|i| (i.rect[0], i.rect[0] + i.rect[2])).collect::<Vec<_>>();
-    let all = "Wrapping text in a horizontal viewport keeps to one line and scrolls instead.".chars().filter(|c| !c.is_whitespace()).count();
+    for _ in 0..2 {
+        let glyphs = drawn(&rt);
+        let visible: Vec<_> = glyphs.iter().copied().filter(|&(a, b, _, _)| b >= 0.0 && a <= 200.0).collect();
+        assert!(!visible.is_empty() && visible.len() < all * 2 / 3, "{} of {all}", visible.len());
+        assert!(glyphs.len() < all, "glyphs past spatial overscan are culled: {} of {all}", glyphs.len());
+        assert!(
+            glyphs.iter().all(|&(a, b, c0, c1)| b >= -102.0 && a <= 302.0 && c0 >= 0.0 && c1 <= 200.0),
+            "each emitted glyph stays in spatial overscan and clips to the 200 pt viewport: {glyphs:?}",
+        );
+        rt.update(|_, tx| tx.scroll_to_x("line", 10_000.0));
+        rt.frame(1.0 / 60.0);
+    }
+    let mut rt = Runtime::new(S { prose: true, ..S::default() }, view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.set_spatial_nodes_enabled(false);
+    rt.frame(0.0);
     for _ in 0..2 {
         let glyphs = drawn(&rt);
         assert!(!glyphs.is_empty() && glyphs.len() < all * 2 / 3, "{} of {all}", glyphs.len());
-        assert!(glyphs.iter().all(|&(a, b)| b >= 0.0 && a <= 200.0), "each draws inside the 200 pt viewport: {glyphs:?}");
+        assert!(glyphs.iter().all(|&(a, b, _, _)| b >= 0.0 && a <= 200.0), "each draws inside the 200 pt viewport: {glyphs:?}");
         rt.update(|_, tx| tx.scroll_to_x("line", 10_000.0));
         rt.frame(1.0 / 60.0);
     }

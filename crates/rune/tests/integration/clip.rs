@@ -1,9 +1,10 @@
-use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+use rune::render::{Gpu, Kind, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el, text};
 
 fn pixels<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u8> {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, size.0, size.1);
+    renderer.set_spatial_nodes(rt.spatial_nodes());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
@@ -106,7 +107,7 @@ fn packed_fades_survive_group_layer_projection_without_double_application() {
         let mut plain = Runtime::new((1.0, rounded), layered, (128.0, 128.0), env);
         let mut isolated = Runtime::new((0.5, rounded), layered, (128.0, 128.0), env);
         plain.frame(0.0); isolated.frame(0.0);
-        assert!(isolated.instances.iter().any(|i| i.params[1] == rune::render::KIND_LAYER));
+        assert!(isolated.instances.iter().any(|i| i.kind() == Some(Kind::Layer)));
         assert!(isolated.instances.iter().any(|i| i.fade[2] != 0), "exercise inherited origin offsets");
         assert_eq!(isolated.instances.iter().any(|i| i.fade[3] != 0), rounded);
         let a = pixels(&gpu, &mut plain, size);
@@ -181,6 +182,7 @@ fn nested_row_text_keeps_full_alpha_in_the_middle_of_a_faded_list() {
             if old_bug {
                 for instance in &mut rt.instances { instance.fade[2] = 0; }
             }
+            renderer.set_spatial_nodes(rt.spatial_nodes());
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &target.view, [0.0; 4]);
@@ -284,7 +286,7 @@ fn scaled_world_hits_sibling_overlap_unless_unscaled_parent_viewport_clips() {
 
 #[test]
 fn inner_digit_wheel_fade_does_not_clobber_growing_row_feather() {
-    use rune::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, unpack_fade};
+    use rune::render::unpack_fade;
     let Some(gpu) = Gpu::test_headless() else { return };
     #[derive(Clone, Copy)]
     struct S {
@@ -343,11 +345,11 @@ fn inner_digit_wheel_fade_does_not_clobber_growing_row_feather() {
                 checked_overlap = true;
                 let mut layer_bottoms = Vec::new();
                 for inst in &wheeled.instances {
-                    if inst.params[1] == KIND_LAYER {
+                    if inst.kind() == Some(Kind::Layer) {
                         layer_bottoms.push(unpack_fade(inst.fade).0[3]);
-                    } else if inst.params[1] == KIND_LAYER_END {
+                    } else if inst.kind() == Some(Kind::LayerEnd) {
                         layer_bottoms.pop();
-                    } else if inst.params[1] == KIND_GLYPH {
+                    } else if inst.kind() == Some(Kind::Glyph) {
                         let own_b = unpack_fade(inst.fade).0[3];
                         let outer_smooth = layer_bottoms.iter().copied().fold(own_b, f32::max);
                         assert!(
@@ -370,7 +372,7 @@ fn inner_digit_wheel_fade_does_not_clobber_growing_row_feather() {
         let settled_linear = wheeled
             .instances
             .iter()
-            .filter(|i| i.params[1] == KIND_GLYPH)
+            .filter(|i| i.kind() == Some(Kind::Glyph))
             .map(|i| unpack_fade(i.fade).0[3])
             .any(|w| (w + 1.5 * scale).abs() < 0.25);
         assert!(settled_linear, "scale {scale}: settled digit keeps its own -1.5 pt linear wheel fade");
