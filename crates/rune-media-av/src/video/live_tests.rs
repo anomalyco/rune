@@ -102,7 +102,7 @@ fn live_stream_push_larger_than_capacity_streams_before_eof() {
         got.extend_from_slice(&buf[..n]);
         if !signaled {
             signaled = true;
-            let _ = first_tx.send(());
+            first_tx.send(()).ok();
         }
     }
     producer.join().unwrap();
@@ -120,7 +120,7 @@ fn live_stream_read_cancel_and_writer_cancel_unblock_reader() {
     let t = std::thread::spawn(move || {
         let mut buf = [0u8; 8];
         let res = reader_stream.read_live(&mut buf, &cancel_clone);
-        let _ = tx.send(res.map_err(|e| e.kind()));
+        tx.send(res.map_err(|e| e.kind())).ok();
     });
     std::thread::sleep(Duration::from_millis(20));
     cancel.cancel();
@@ -147,7 +147,7 @@ fn live_stream_dropping_last_reader_unblocks_writer() {
     writer.push(b"1234").unwrap();
     let (tx, rx) = mpsc::channel();
     let t = std::thread::spawn(move || {
-        let _ = tx.send(writer.push(b"5678"));
+        tx.send(writer.push(b"5678")).ok();
     });
     std::thread::sleep(Duration::from_millis(20));
     drop(clone);
