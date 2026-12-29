@@ -217,7 +217,13 @@ impl Device {
                     words,
                     f16_mode,
                     self.0.shared.has_storage_push_constant_16,
-                ) {
+                )
+                .and_then(|()| {
+                    super::super::multiview::check_spv_multiview(
+                        words,
+                        self.0.shared.features.contains(crate::types::Features::MULTIVIEW),
+                    )
+                }) {
                     report_vk_error(
                         &self.0.shared.error_hub,
                         &VulkanError::Shader(ShaderError::WgslCompile(msg.to_owned())),

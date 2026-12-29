@@ -639,6 +639,7 @@ impl VulkanAdapter {
             },
         );
         features |= shader_f16_support.adapter_features();
+        super::multiview::probe_adapter(&instance, physical_device, device_api_version, &mut features, &mut limits);
         features |= super::format_features::probe(&instance, physical_device, device_api_version, &supported_extensions);
         features |= Features::PIPELINE_CACHE;
 

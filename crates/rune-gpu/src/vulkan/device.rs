@@ -123,7 +123,7 @@ pub struct VulkanDeviceShared {
     pub(crate) queue_lock: Mutex<()>,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
-    pub(crate) render_pass_cache: Mutex<FxHashMap<RenderPassKey, vk::RenderPass>>,
+    pub(crate) render_pass_cache: Mutex<FxHashMap<(RenderPassKey, u32), vk::RenderPass>>,
     pub(crate) framebuffers: framebuffer_cache::FramebufferCache,
     pub(crate) command_pools: CommandPoolRecycler,
     pub(crate) encoder_scratch: EncoderScratchPool,
@@ -214,6 +214,7 @@ impl VulkanDevice {
         create: impl FnOnce(&vk::Instance, vk::PhysicalDevice, &vk::DeviceCreateInfo, u32, vk::DeviceExtensions) -> vk::VkResult<vk::Device>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
         let shader_f16_mode = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
+        let enable_multiview = super::multiview::resolve_requested(adapter.features(), desc.required_features).map_err(VulkanError::Unsupported)?;
         let mut enabled_extensions = collect_device_extensions(adapter);
         if let Some(ext) = super::shader_f16::required_device_extension(shader_f16_mode, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
             enabled_extensions.push(ext);
@@ -296,15 +297,17 @@ impl VulkanDevice {
             ..Default::default()
         };
         let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(shader_f16_mode, adapter.shader_f16_support);
-        // SAFETY: all chained feature structs (including `en_f16` and `en_16bit` when enabled by
-        // `shader_f16_mode`) start with `(s_type, p_next)` and remain live and pinned on this
-        // stack frame through `vkCreateDevice` below.
+        let mut en_multiview = super::multiview::enable_feature_struct();
+        // SAFETY: all chained feature structs (including `en_f16`, `en_16bit`, and `en_multiview`
+        // when enabled) start with `(s_type, p_next)` and remain live and pinned on this stack
+        // frame through `vkCreateDevice` below.
         unsafe {
             if has_ycbcr { vk::push_next(&mut create_info, &mut en_ycbcr); }
             if has_timeline { vk::push_next(&mut create_info, &mut en_timeline); }
             if has_indexing { vk::push_next(&mut create_info, &mut en_indexing); }
             if shader_f16_mode.allows_arithmetic() { vk::push_next(&mut create_info, &mut en_f16); }
             if shader_f16_mode.allows_storage() { vk::push_next(&mut create_info, &mut en_16bit); }
+            if enable_multiview { vk::push_next(&mut create_info, &mut en_multiview); }
         }
 
         let dev_exts = vk::DeviceExtensions::from_enabled(&enabled_extensions);
@@ -374,7 +377,7 @@ impl VulkanDevice {
             hardware_lost: AtomicBool::new(false),
             error_gen: AtomicU64::new(0),
             adapter_info: adapter.get_info(),
-            limits: super::pipeline_check::resolve_device_limits(&desc.required_limits, adapter.limits()),
+            limits: super::multiview::resolve_device_limits(&desc.required_limits, adapter.limits(), enable_multiview),
             error_hub: ErrorHub::new(),
             counters: super::query::VulkanCounters::default(),
             active_surfaces: Mutex::new(FxHashMap::default()),
@@ -724,7 +727,7 @@ impl VulkanDevice {
     ) -> Result<VulkanRenderPipeline, VulkanError> {
         check_same_device(&self.shared, &vertex.shared)?;
         if let Some(f) = fragment { check_same_device(&self.shared, &f.shared)?; }
-        VulkanRenderPipeline::from_modules(&self.shared, desc, (vertex.raw(), vertex.renames()), fragment.map(|f| (f.raw(), f.renames())))
+        VulkanRenderPipeline::from_modules(&self.shared, desc, None, (vertex.raw(), vertex.renames()), fragment.map(|f| (f.raw(), f.renames())))
     }
 
     pub fn create_render_pipeline_from_spv(

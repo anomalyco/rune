@@ -549,8 +549,15 @@ pub(crate) fn check_render_attachment(
     view: &VulkanTextureView,
     expected_extent: &mut Option<(u32, u32)>,
     expected_samples: &mut Option<u32>,
+    view_mask: u32,
+    required_layers: u32,
 ) -> Result<(), VulkanError> {
     check_attachment_view(shared, view)?;
+    crate::vulkan::multiview::validate_attachment_layers(
+        view.inner.array_layer_count,
+        required_layers,
+        view_mask,
+    )?;
     check_attachment_extent(expected_extent, view.extent())?;
     check_attachment_samples(expected_samples, view.sample_count())
 }
@@ -585,6 +592,7 @@ pub(crate) type StagedViewTransition =
 pub(crate) fn stage_view_transition(
     view: &VulkanTextureView,
     layout: vk::ImageLayout,
+    layer_count: u32,
     preserve_contents: bool,
     clears_all_aspects: bool,
     out: &mut SmallBuf<StagedViewTransition, INLINE_PASS_ATTACHMENTS>,
@@ -602,13 +610,13 @@ pub(crate) fn stage_view_transition(
                 view.extent(),
                 true,
             );
-        // Framebuffers are created with `layers: 1` (single mip, single layer).
+        // Framebuffers use `layers: 1`; multiview passes render `layer_count` contiguous layers.
         out.push((
             tex,
             view.inner.base_mip_level,
             view.inner.mip_level_count.min(1),
             view.inner.base_array_layer,
-            view.inner.array_layer_count.min(1),
+            view.inner.array_layer_count.min(layer_count),
             layout,
             preserve_contents,
             full_overwrite,
@@ -633,6 +641,7 @@ pub(crate) struct StagedTransient {
 pub(crate) fn stage_transient_view(
     view: &VulkanTextureView,
     layout: vk::ImageLayout,
+    layer_count: u32,
     required: vk::ImageAspectFlags,
     stored: vk::ImageAspectFlags,
     out: &mut SmallBuf<StagedTransient, INLINE_PASS_ATTACHMENTS>,
@@ -643,7 +652,7 @@ pub(crate) fn stage_transient_view(
             base_mip: view.inner.base_mip_level,
             mip_count: view.inner.mip_level_count.min(1),
             base_layer: view.inner.base_array_layer,
-            layer_count: view.inner.array_layer_count.min(1),
+            layer_count: view.inner.array_layer_count.min(layer_count),
             layout,
             required,
             stored,

@@ -386,7 +386,8 @@ impl CommandEncoder {
         let queries = validate::resolve_pass_timestamps(&enc.shared, ts_in)
             .and_then(|(b, e)| validate::resolve_pass_occlusion(&enc.shared, occ_in).map(|o| (b, e, o)));
         let began = queries.and_then(|(begin_ts, end_ts, oqs)| {
-            enc.begin_render_pass_with_pre(&raw_desc, |e| {
+            super::super::multiview::validate_pass_occlusion(desc.multiview_mask, oqs.is_some())?;
+            enc.begin_render_pass_with_pre(&raw_desc, desc.multiview_mask, |e| {
                 // Reset occlusion pool outside the pass and write begin timestamp only after pass setup succeeds (P1-7).
                 if let Some(ref o) = oqs { e.reset_query_set(o, 0..o.count())?; }
                 if let Some((qs, idx)) = begin_ts { e.write_timestamp(qs, idx)?; }

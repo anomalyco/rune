@@ -338,6 +338,13 @@ pub struct VulkanRenderPass<'a> {
 impl VulkanRenderPass<'_> {
     pub fn set_pipeline(&mut self, pipeline: &VulkanRenderPipeline) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &pipeline.inner.shared)?;
+        if let Err(err) = crate::vulkan::multiview::validate_pipeline_view_mask(
+            self.encoder.pass_binds.active_view_mask,
+            pipeline.inner.view_mask,
+        ) {
+            self.encoder.pass_binds.clear_pipeline_layout();
+            return Err(err);
+        }
         self.encoder.pass_binds.set_graphics_pipeline(Arc::clone(pipeline.layout()), pipeline.required_vertex_slots());
         // SAFETY: `self.encoder.active` is inside an active render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::GRAPHICS, pipeline.raw()) };

@@ -981,7 +981,7 @@ fn live_sparse_render_pass_key_and_3d_self_copy_layout() {
             })],
             depth_stencil: None,
         };
-        get_or_create_render_pass(&device.0.shared, &key).expect("sparse render pass");
+        get_or_create_render_pass(&device.0.shared, &(key, 0)).expect("sparse render pass");
     }
     let mut enc = device.0.create_command_encoder().expect("enc");
     let too_many: Vec<Option<ColorAttachment<'_>>> = (0..=device.0.shared.limits.max_color_attachments).map(|_| None).collect();

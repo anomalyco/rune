@@ -235,6 +235,15 @@ vk_out_struct!(PhysicalDeviceShaderFloat16Int8Features, PHYSICAL_DEVICE_SHADER_F
     shader_float16: Bool32,
     shader_int8: Bool32,
 });
+vk_out_struct!(PhysicalDeviceMultiviewFeatures, PHYSICAL_DEVICE_MULTIVIEW_FEATURES, {
+    multiview: Bool32,
+    multiview_geometry_shader: Bool32,
+    multiview_tessellation_shader: Bool32,
+});
+vk_out_struct!(PhysicalDeviceMultiviewProperties, PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES, {
+    max_multiview_view_count: u32,
+    max_multiview_instance_index: u32,
+});
 vk_out_struct!(PhysicalDeviceDescriptorIndexingFeatures, PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, {
     shader_input_attachment_array_dynamic_indexing: Bool32,
     shader_uniform_texel_buffer_array_dynamic_indexing: Bool32,
@@ -537,6 +546,10 @@ vk_plain_struct!(SubpassDependency, {
 vk_in_struct!(RenderPassCreateInfo, RENDER_PASS_CREATE_INFO, {
     flags: Flags, attachment_count: u32, p_attachments: *const AttachmentDescription, subpass_count: u32,
     p_subpasses: *const SubpassDescription, dependency_count: u32, p_dependencies: *const SubpassDependency,
+});
+vk_in_struct!(RenderPassMultiviewCreateInfo, RENDER_PASS_MULTIVIEW_CREATE_INFO, {
+    subpass_count: u32, p_view_masks: *const u32, dependency_count: u32, p_view_offsets: *const i32,
+    correlation_mask_count: u32, p_correlation_masks: *const u32,
 });
 vk_in_struct!(FramebufferCreateInfo, FRAMEBUFFER_CREATE_INFO, {
     flags: Flags, render_pass: RenderPass, attachment_count: u32, p_attachments: *const ImageView,
