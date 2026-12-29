@@ -243,14 +243,18 @@ fn live_segments_player_controls_and_platform_validation() {
     let (stream, _writer) = MediaStream::live_segments(LiveSegmentFormat::MpegTs, None);
     assert!(probe_media(MediaSource::Stream(stream.clone())).is_err());
 
-    // Linux and Android reject segment-based live streams explicitly.
+    // Linux rejects segment-based live streams; Android accepts MPEG-TS and rejects fMP4.
     assert!(
         super::linux::state::validate_source_syntax(&MediaSource::Stream(stream.clone()), &[])
             .is_err()
     );
     assert!(
         super::android::state::validate_source_syntax(&MediaSource::Stream(stream.clone()), &[])
-            .is_err()
+            .is_ok()
+    );
+    let (fmp4, _fmp4_w) = MediaStream::live_segments(LiveSegmentFormat::Fmp4, None);
+    assert!(
+        super::android::state::validate_source_syntax(&MediaSource::Stream(fmp4), &[]).is_err()
     );
 
     let player = Player::stream(stream);
@@ -264,13 +268,15 @@ fn live_segments_player_controls_and_platform_validation() {
 
     #[cfg(any(
         all(target_os = "macos", feature = "macos-media"),
-        all(target_os = "ios", feature = "ios-media")
+        all(target_os = "ios", feature = "ios-media"),
+        target_os = "android"
     ))]
     assert!(!matches!(player.state(), PlayerState::Failed(_)), "got {:?}", player.state());
 
     #[cfg(not(any(
         all(target_os = "macos", feature = "macos-media"),
-        all(target_os = "ios", feature = "ios-media")
+        all(target_os = "ios", feature = "ios-media"),
+        target_os = "android"
     )))]
     assert!(matches!(player.state(), PlayerState::Failed(_)), "got {:?}", player.state());
 }

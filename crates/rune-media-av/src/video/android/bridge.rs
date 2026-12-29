@@ -16,6 +16,8 @@ pub use super::ahb::{
     AHB_FORCE_CPU_ENV, AHB_READER_MAX_IMAGES, AIMAGE_FORMAT_PRIVATE, format_crop_from_jni,
     log_video, resolve_ahb_crop,
 };
+#[cfg(target_os = "android")]
+pub use super::live::AndroidLiveStreamReader;
 pub use super::yuv::{
     check_plane_bounds, color_info_from_media_format, validate_frame_dimensions,
 };

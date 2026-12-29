@@ -18,6 +18,9 @@ mod focus_tests;
 mod hls;
 #[cfg(test)]
 mod hls_tests;
+mod live;
+#[cfg(test)]
+mod live_tests;
 mod paired;
 #[cfg(test)]
 mod paired_tests;
@@ -421,6 +424,9 @@ pub(super) fn probe(
     headers: &[(String, String)],
     kind: Kind,
 ) -> Result<Meta, String> {
+    if source.is_live() {
+        return Err(live::LIVE_PROBE_UNSUPPORTED_ERROR.to_owned());
+    }
     let resolved = resolve_source_for_open(source, headers)?;
     let status = bridge::factory()?.probe_metadata(&resolved, headers, kind == Kind::Video)?;
     if let Some(err) = status.error {
@@ -434,6 +440,9 @@ pub(super) fn probe_info(
     source: &MediaSource,
     headers: &[(String, String)],
 ) -> Result<MediaInfo, String> {
+    if source.is_live() {
+        return Err(live::LIVE_PROBE_UNSUPPORTED_ERROR.to_owned());
+    }
     let resolved = resolve_source_for_open(source, headers)?;
     let status = bridge::factory()?.probe_metadata(&resolved, headers, true)?;
     if let Some(err) = status.error {
@@ -451,6 +460,9 @@ pub(super) fn decode(
     headers: &[(String, String)],
     req: VirtualFrameRequest,
 ) -> Result<(VirtualPicture, f64), String> {
+    if source.is_live() {
+        return Err(live::LIVE_PROBE_UNSUPPORTED_ERROR.to_owned());
+    }
     let resolved = resolve_source_for_open(source, headers)?;
     let decoded = bridge::factory()?.decode_still(&resolved, headers, secs_to_us(req.at))?;
     let (frame, orient, pts) = decode_frame_to_byte_frame(decoded)?;

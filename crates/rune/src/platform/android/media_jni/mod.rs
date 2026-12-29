@@ -44,6 +44,7 @@ use super::bridge::{
 const SOURCE_FILE_PATH: jint = 0;
 const SOURCE_URI: jint = 1;
 const SOURCE_STREAM: jint = 2;
+const SOURCE_LIVE_STREAM: jint = 3;
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static WAKE_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
@@ -72,7 +73,10 @@ fn prepare_source_spec(spec: &AndroidSourceSpec) -> (jint, String, u64) {
     match spec {
         AndroidSourceSpec::FilePath(path) => (SOURCE_FILE_PATH, path.clone(), 0),
         AndroidSourceSpec::Uri(uri) => (SOURCE_URI, uri.clone(), 0),
-        AndroidSourceSpec::Stream(stream) => (SOURCE_STREAM, String::new(), register_stream(stream.clone())),
+        AndroidSourceSpec::Stream(stream) => {
+            let kind = if stream.is_live() { SOURCE_LIVE_STREAM } else { SOURCE_STREAM };
+            (kind, String::new(), register_stream(stream.clone()))
+        }
     }
 }
 

@@ -206,8 +206,12 @@ impl MediaStream {
     /// - **macOS and iOS:** fail immediately in `PlayerState::Failed` (use
     ///   [`MediaStream::live_segments`] for app-fed fMP4/MPEG-TS segments, or [`Player::url`]
     ///   with HLS).
-    /// - **Android and web:** fail immediately in `PlayerState::Failed` (use [`Player::url`] with
-    ///   HLS on Android, or `Player::web_custom` / `Player::web_media_stream` on web).
+    /// - **Android (`MediaExtractor`, API 23+):** unknown-length `MediaDataSource` backed by a
+    ///   bounded 4 MiB sliding lookback window for MPEG-TS (`.ts`/`.m2ts`/`.mts`), MP3 (`.mp3`),
+    ///   and ADTS AAC (`.aac`/`.adts`). FLV (no platform demuxer) and seek-requiring containers
+    ///   (such as MP4/MOV/M4A/3GP/WebM/MKV/Ogg) fail immediately with a clear error.
+    /// - **Web:** fails immediately in `PlayerState::Failed` (use `Player::web_custom` /
+    ///   `Player::web_media_stream`).
     ///
     /// Synchronous metadata probing ([`probe_media`](super::probe_media)), thumbnails, and
     /// headless virtual-clock stills reject live streams immediately instead of blocking.
@@ -252,8 +256,15 @@ impl MediaStream {
     ///   (or dropping the writer) appends `#EXT-X-ENDLIST`.
     /// - **Linux and Windows:** fail immediately in `PlayerState::Failed`; use
     ///   [`MediaStream::live`] for sequential app-fed byte streams on those platforms.
-    /// - **Android and web:** fail immediately in `PlayerState::Failed` (use [`Player::url`] with
-    ///   HLS on Android, or `Player::web_custom` / `Player::web_media_stream` on web).
+    /// - **Android (`MediaExtractor`, API 23+):** supports
+    ///   [`LiveSegmentFormat::MpegTs`](super::LiveSegmentFormat::MpegTs) by streaming the optional
+    ///   init segment and media segments sequentially through a bounded 4 MiB `MediaDataSource`
+    ///   window (no loopback socket or temporary file).
+    ///   [`LiveSegmentFormat::Fmp4`](super::LiveSegmentFormat::Fmp4) fails immediately in
+    ///   `PlayerState::Failed` because neither `MediaExtractor` nor framework `MediaPlayer` HLS
+    ///   supports streaming fMP4 without a bundled demuxer.
+    /// - **Web:** fails immediately in `PlayerState::Failed` (use `Player::web_custom` /
+    ///   `Player::web_media_stream`).
     ///
     /// Synchronous metadata probing ([`probe_media`](super::probe_media)), thumbnails, and
     /// headless virtual-clock stills reject live segment streams immediately instead of blocking.

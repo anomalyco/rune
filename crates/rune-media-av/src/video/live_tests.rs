@@ -164,8 +164,10 @@ fn live_stream_player_controls_and_probe_rejection() {
 
     // Linux syntax validation accepts an initially empty live stream.
     assert!(super::linux::state::validate_source_syntax(&MediaSource::Stream(stream.clone()), &[]).is_ok());
-    // Android and web reject live byte streams explicitly.
-    assert!(super::android::state::validate_source_syntax(&MediaSource::Stream(stream.clone()), &[]).is_err());
+    // Android accepts live MPEG-TS byte streams and rejects FLV/MP4 explicitly.
+    assert!(super::android::state::validate_source_syntax(&MediaSource::Stream(stream.clone()), &[]).is_ok());
+    let (flv, _flv_w) = MediaStream::live("video/x-flv", "flv");
+    assert!(super::android::state::validate_source_syntax(&MediaSource::Stream(flv), &[]).is_err());
 
     let player = Player::stream(stream);
     assert_eq!(player.duration(), None);
@@ -176,9 +178,9 @@ fn live_stream_player_controls_and_probe_rejection() {
     player.step(1);
     assert!(!player.is_seeking());
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_arch = "wasm32"))]
     assert!(matches!(player.state(), PlayerState::Failed(_)));
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android", target_arch = "wasm32")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32")))]
     let _ = PlayerState::Loading;
 }
 

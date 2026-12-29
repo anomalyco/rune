@@ -371,6 +371,38 @@ impl LiveSegmentBuffer {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    fn wait_next_segment(
+        self: &Arc<Self>,
+        min_seq: u64,
+        cancel: &ReadCancel,
+    ) -> io::Result<Option<(u64, Arc<[u8]>)>> {
+        let wake = Arc::clone(self);
+        let _guard = cancel.on_cancel(move || {
+            let _state = lock(&wake.state);
+            wake.not_empty.notify_all();
+        });
+        let mut state = lock(&self.state);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if state.cancelled {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "live segment stream was cancelled",
+                ));
+            }
+            if let Some(entry) = state.segments.iter().find(|entry| entry.seq >= min_seq) {
+                return Ok(Some((entry.seq, Arc::clone(&entry.bytes))));
+            }
+            if state.finished {
+                return Ok(None);
+            }
+            state = self.not_empty.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn init_bytes(&self) -> io::Result<Arc<[u8]>> {
         let state = lock(&self.state);
         if state.cancelled {
@@ -474,6 +506,15 @@ impl LiveSegmentReader {
         is_request_cancelled: impl Fn() -> bool,
     ) -> io::Result<String> {
         self.inner.wait_playlist(stream_id, cancel, is_request_cancelled)
+    }
+
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(super) fn wait_next_segment(
+        &self,
+        min_seq: u64,
+        cancel: &ReadCancel,
+    ) -> io::Result<Option<(u64, Arc<[u8]>)>> {
+        self.inner.wait_next_segment(min_seq, cancel)
     }
 
     pub(super) fn init_bytes(&self) -> io::Result<Arc<[u8]>> {
