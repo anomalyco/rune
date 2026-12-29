@@ -127,6 +127,42 @@ pub struct InstalledRelease {
     pub sequence: Option<u64>,
 }
 
+/// Persisted post-update quiet-period state tracked across launches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuietState {
+    /// Running version most recently observed while tracking quiet periods.
+    pub version: String,
+    /// Optional installed-release SHA-256 digest observed for `version` (distinguishes
+    /// same-version rebuilds when known).
+    pub sha256: Option<String>,
+    /// Active quiet-period deadline as Unix epoch milliseconds, or `None` when inactive.
+    pub quiet_until_epoch_ms: Option<u64>,
+}
+
+impl crate::json::JsonEncode for QuietState {
+    fn encode(
+        &self,
+        w: &mut rune_json::JsonWriter<'_, dyn rune_json::JsonSink>,
+    ) -> Result<(), String> {
+        w.begin_object().map_err(crate::json::jerr)?;
+        crate::json::field(w, "version", &self.version)?;
+        crate::json::field_opt(w, "sha256", &self.sha256)?;
+        crate::json::field_opt(w, "quiet_until_epoch_ms", &self.quiet_until_epoch_ms)?;
+        w.end_object().map_err(crate::json::jerr)
+    }
+}
+
+impl crate::json::JsonDecode for QuietState {
+    fn decode(node: rune_json::Node<'_>) -> Result<Self, String> {
+        let obj = crate::json::Obj::from_node(node, "QuietState")?;
+        Ok(Self {
+            version: obj.req("version")?,
+            sha256: obj.opt("sha256")?,
+            quiet_until_epoch_ms: obj.opt("quiet_until_epoch_ms")?,
+        })
+    }
+}
+
 /// Persisted updater key-value state shared across launches.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreData {
@@ -344,18 +380,30 @@ pub trait UpdateStore: Send + Sync {
         self.modify(&mut |data| data.ready_version.take().is_some())
             .map(|_| ())
     }
+
+    /// Reads the persisted post-update quiet-period state, if supported by this store.
+    fn read_quiet_state(&self) -> Result<Option<QuietState>, UpdateError> {
+        Ok(None)
+    }
+
+    /// Persists the post-update quiet-period state, if supported by this store.
+    fn write_quiet_state(&self, _state: &QuietState) -> Result<(), UpdateError> {
+        Ok(())
+    }
 }
 
 /// Thread-safe in-memory [`UpdateStore`] for tests and ephemeral hosts.
 #[derive(Debug, Default)]
 pub struct MemoryUpdateStore {
     data: Mutex<StoreData>,
+    quiet: Mutex<Option<QuietState>>,
 }
 
 impl MemoryUpdateStore {
     pub fn new(initial: StoreData) -> Self {
         Self {
             data: Mutex::new(initial),
+            quiet: Mutex::new(None),
         }
     }
 }
@@ -383,6 +431,22 @@ impl UpdateStore for MemoryUpdateStore {
             .lock()
             .map_err(|_| UpdateError::io("memory update store lock poisoned"))?;
         Ok(f(&mut guard))
+    }
+
+    fn read_quiet_state(&self) -> Result<Option<QuietState>, UpdateError> {
+        self.quiet
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| UpdateError::io("memory update store quiet lock poisoned"))
+    }
+
+    fn write_quiet_state(&self, state: &QuietState) -> Result<(), UpdateError> {
+        let mut guard = self
+            .quiet
+            .lock()
+            .map_err(|_| UpdateError::io("memory update store quiet lock poisoned"))?;
+        *guard = Some(state.clone());
+        Ok(())
     }
 }
 
@@ -417,59 +481,19 @@ impl FileUpdateStore {
         }
     }
 
-    fn save_unlocked(&self, data: &StoreData) -> Result<(), UpdateError> {
-        use std::io::Write as _;
-
-        let parent = self
+    fn quiet_path(&self) -> PathBuf {
+        let name = self
             .path
-            .parent()
-            .ok_or_else(|| UpdateError::io("updater store path has no parent directory"))?;
-        std::fs::create_dir_all(parent).map_err(|e| {
-            UpdateError::io(format!("creating store dir {}: {e}", parent.display()))
-        })?;
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("updater-store.json");
+        self.path.with_file_name(format!("{name}.quiet.json"))
+    }
 
+    fn save_unlocked(&self, data: &StoreData) -> Result<(), UpdateError> {
         let bytes = crate::json::to_vec_pretty(data)
             .map_err(|e| UpdateError::format(format!("serializing updater store: {e}")))?;
-
-        let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp.{}-{seq}",
-            self.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("updater-store.json"),
-            std::process::id()
-        );
-        let tmp_path = parent.join(tmp_name);
-
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-
-        let mut file = opts.open(&tmp_path).map_err(|e| {
-            UpdateError::io(format!(
-                "opening temporary store file {}: {e}",
-                tmp_path.display()
-            ))
-        })?;
-        file.write_all(&bytes)
-            .map_err(|e| UpdateError::io(format!("writing temporary store file: {e}")))?;
-        file.sync_data()
-            .map_err(|e| UpdateError::io(format!("syncing temporary store file: {e}")))?;
-        drop(file);
-
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-            std::fs::remove_file(&tmp_path).ok();
-            UpdateError::io(format!(
-                "renaming updater store into {}: {e}",
-                self.path.display()
-            ))
-        })?;
-        Ok(())
+        write_atomic_file(&self.path, &bytes)
     }
 }
 
@@ -502,4 +526,81 @@ impl UpdateStore for FileUpdateStore {
         self.save_unlocked(&data)?;
         Ok(true)
     }
+
+    fn read_quiet_state(&self) -> Result<Option<QuietState>, UpdateError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| UpdateError::io("file update store lock poisoned"))?;
+        let path = self.quiet_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => crate::json::from_str(&text)
+                .map(Some)
+                .map_err(|e| UpdateError::format(format!("corrupt updater quiet state JSON: {e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(UpdateError::io(format!(
+                "reading updater quiet state {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn write_quiet_state(&self, state: &QuietState) -> Result<(), UpdateError> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| UpdateError::io("file update store lock poisoned"))?;
+        let bytes = crate::json::to_vec_pretty(state)
+            .map_err(|e| UpdateError::format(format!("serializing updater quiet state: {e}")))?;
+        write_atomic_file(&self.quiet_path(), &bytes)
+    }
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| UpdateError::io("updater store path has no parent directory"))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| UpdateError::io(format!("creating store dir {}: {e}", parent.display())))?;
+
+    let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}-{seq}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("updater-store.json"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path).map_err(|e| {
+        UpdateError::io(format!(
+            "opening temporary store file {}: {e}",
+            tmp_path.display()
+        ))
+    })?;
+    file.write_all(bytes)
+        .map_err(|e| UpdateError::io(format!("writing temporary store file: {e}")))?;
+    file.sync_data()
+        .map_err(|e| UpdateError::io(format!("syncing temporary store file: {e}")))?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        std::fs::remove_file(&tmp_path).ok();
+        UpdateError::io(format!(
+            "renaming updater store into {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(())
 }

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rune_core::time::{Instant, now};
 
+use crate::machine::{Event, View};
 use crate::schedule::{AutoCheckEffect, AutoCheckEvent, AutoCheckState, ready_refresh_interval};
 
 use super::UpdaterService;
@@ -75,6 +76,36 @@ impl UpdaterService {
     pub(super) fn cancel_ready_refresh_tick(&self) {
         if self.ready_refresh_override.is_some() {
             self.ready_tick_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn maybe_start_auto_install(&mut self) {
+        if !(self.auto_install_on_ready || self.platform.get().is_some_and(|p| p.auto_install())) {
+            return;
+        }
+        if self.is_quiet_active() {
+            return;
+        }
+        let View::Ready(ref ver) = self.snapshot.state else {
+            return;
+        };
+        if self.is_staged_quarantined(ver) {
+            return;
+        }
+        let staged_key = (ver.clone(), self.staged_digest_for(ver));
+        if self.auto_install_attempted.as_ref() == Some(&staged_key) {
+            return;
+        }
+        if self.handover.should_defer_for_space() {
+            self.handover.auto_install_deferred = true;
+            self.arm_active_space_watch();
+        } else {
+            self.handover.auto_install_deferred = false;
+            self.disarm_active_space_watch();
+            self.auto_install_attempted = Some(staged_key);
+            let t = self.ticket();
+            self.own.insert(t);
+            self.dispatch(Event::InstallRequested(t));
         }
     }
 

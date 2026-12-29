@@ -108,6 +108,11 @@ pub struct UpdaterConfig {
     pub auto_check: bool,
     /// Whether to trigger installation automatically once an update enters `Ready`.
     pub auto_install_on_ready: bool,
+    /// Optional quiet period after an update lands. While active, background checks, downloads,
+    /// and install-on-quit continue, `auto_install_on_ready` waits until the deadline, and
+    /// `Snapshot::quiet_until` exposes the deadline. A manual check ends it; a first install does
+    /// not start one (defaults to `None`).
+    pub quiet_after_update: Option<Duration>,
     /// Whether quitting while a verified update is staged installs it on the way out.
     pub install_on_quit: bool,
     /// Optional explicit directory for staging updates and writing apply receipts/logs.
@@ -174,6 +179,7 @@ impl UpdaterConfig {
             ready_refresh_interval: None,
             auto_check: true,
             auto_install_on_ready: false,
+            quiet_after_update: None,
             install_on_quit: false,
             updates_dir: None,
             user_agent: None,
@@ -259,6 +265,14 @@ impl UpdaterConfig {
     /// update stays ready until a newer release finishes staging.
     pub fn with_ready_refresh_interval(mut self, interval: Duration) -> Self {
         self.ready_refresh_interval = Some(interval);
+        self
+    }
+
+    /// Sets an optional quiet period after an update lands during which `auto_install_on_ready`
+    /// waits and `Snapshot::quiet_until` reports the deadline. Passing `Duration::ZERO` disables
+    /// the quiet period.
+    pub fn with_quiet_after_update(mut self, duration: Duration) -> Self {
+        self.quiet_after_update = Some(duration);
         self
     }
 
