@@ -41,7 +41,12 @@ pub(crate) const MAX_DEPTH: usize = 32;
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug)]
 pub enum Arg<'a> {
-    /// Plain string value for `{name}` / `{{name}}`.
+    /// Plain string value for `{name}` / `{{name}}`. In `plural` and `selectordinal`, plain ASCII
+    /// integers (optional leading `-` followed by ASCII digits) pick exact `=N` and CLDR branches,
+    /// keeping the text as given for `#` when no `offset:` is applied (and formatting the
+    /// offset-adjusted value when `offset:` is non-zero). Other text, including grouped or decimal
+    /// strings whose separators are ambiguous across locales, falls back to `other`; pass
+    /// [`Arg::Decimal`] for decimal counts.
     Text(&'a str),
     /// Signed integer formatted with the locale's digits and grouping, also usable in `plural` and
     /// `selectordinal`.
@@ -530,8 +535,61 @@ fn resolve_plural<'a>(
                 (exact, cat, PluralHash::Decimal(d))
             }
         }
-        Some(Arg::Text(s) | Arg::Select(s)) => (ExactTarget::None, PluralCategory::Other, PluralHash::Str(s)),
+        Some(Arg::Text(s)) => resolve_text_plural(s, offset, is_ordinal, formats),
+        Some(Arg::Select(s)) => (ExactTarget::None, PluralCategory::Other, PluralHash::Str(s)),
         None => (ExactTarget::None, PluralCategory::Other, PluralHash::Str("")),
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn resolve_text_plural<'a>(
+    s: &'a str,
+    offset: u64,
+    is_ordinal: bool,
+    formats: &Formats,
+) -> (ExactTarget, PluralCategory, PluralHash<'a>) {
+    let fallback = (ExactTarget::None, PluralCategory::Other, PluralHash::Str(s));
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return fallback;
+    }
+    let sig = digits.trim_start_matches('0');
+    let (neg, sig) = if sig.is_empty() { (false, "0") } else { (neg, sig) };
+    let exact_and_val = if !neg {
+        sig.parse::<u64>().ok().map(|n| (ExactTarget::U64(n), i128::from(n)))
+    } else {
+        sig.parse::<u64>().ok().and_then(|m| {
+            (m <= i64::MIN.unsigned_abs()).then(|| {
+                let n = (m as i64).wrapping_neg();
+                (ExactTarget::I64(n), i128::from(n))
+            })
+        })
+    };
+    let pick_cat = |abs: u64| if is_ordinal { formats.ordinal(abs) } else { formats.plural(abs) };
+    if let Some((exact, val)) = exact_and_val {
+        let eff = val - i128::from(offset);
+        let cat = pick_cat(reduce_u128_for_plural(eff.unsigned_abs()));
+        let hash = if offset == 0 { PluralHash::Str(s) } else { PluralHash::Int(eff) };
+        return (exact, cat, hash);
+    }
+    // Plain ASCII integer outside `i64::MIN..=u64::MAX`: cannot match any `=N` selector.
+    if offset == 0 {
+        let Some(abs) = reduce_integral_decimal_for_ordinal(sig) else { return fallback };
+        return (ExactTarget::None, pick_cat(abs), PluralHash::Str(s));
+    }
+    if let Some(adj) = subtract_decimal_offset(s, offset) {
+        let cat = if is_ordinal {
+            reduce_integral_decimal_for_ordinal(&adj.to_string())
+                .map_or(PluralCategory::Other, |n| formats.ordinal(n))
+        } else {
+            formats.plural_decimal(&adj)
+        };
+        (ExactTarget::None, cat, PluralHash::Adjusted(adj))
+    } else {
+        fallback
     }
 }
 
