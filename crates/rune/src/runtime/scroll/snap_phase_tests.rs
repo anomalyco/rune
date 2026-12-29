@@ -391,6 +391,7 @@ fn paint_keep_scroll_shift_still_hits_after_reflow_at_fractional_scales() {
 
 #[test]
 fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct St {
         top_h: f32,
         next_h: f32,
@@ -402,6 +403,7 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
             .key("stack")
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 60,
                 28.0,

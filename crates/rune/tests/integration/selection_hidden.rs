@@ -295,6 +295,7 @@ fn hidden_text_by_opacity_layer_opacity_live_opacity_and_collapsed_clip_cannot_s
 
     // 3. Selecting a live_opacity(1.0) text and then hiding it via live_opacity.set(0.0) hides both
     // its painted selection and its selected/copied text.
+    rt.update(|_, tx| tx.clear_text_selection());
     live_op.set(1.0);
     rt.frame(6.0 / 60.0);
     let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("h_live")).unwrap().rect;

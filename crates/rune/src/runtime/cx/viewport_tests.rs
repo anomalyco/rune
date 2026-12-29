@@ -506,9 +506,10 @@ fn keyboard_inset_read_resets_per_commit_and_replays_through_memo_and_relayout()
     assert!(!rt.core().app_handles_keyboard());
 
     // Direct reads latch for that commit, survive resize-only Relayout, and release when removed.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.mode = Mode::Inset;
         s.tick += 1;
+        tx.instant();
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.core().keyboard_inset_read());
@@ -888,7 +889,7 @@ fn keyboard_shift_policy_in_retained_region_restores_auto_when_removed() {
             let pa = s.a.view("panel-a", |s: &S, cx: &mut Cx<S>| {
                 let body = if s.a_memo {
                     let p = s.a_p.unwrap();
-                    memo("ret-a-ks", p, || { s.a_builds.set(s.a_builds.get() + 1); cx.keyboard_shift(p); text("a-m").key("a-lbl") })
+                    memo("ret-a-ks", p, || { s.a_builds.set(s.a_builds.get() + 1); cx.keyboard_shift(p); el().child(text("a-m").key("a-lbl")) })
                 } else {
                     if let Some(p) = s.a_p { cx.keyboard_shift(p); }
                     text(format!("a-p{}", s.phase)).key("a-lbl")
@@ -921,7 +922,7 @@ fn keyboard_shift_policy_in_retained_region_restores_auto_when_removed() {
     assert_eq!(rt.state.views.get(), 2);
 
     // Memo inside region_a replays across both retained splice and full rebuild, and restores Auto on removal.
-    rt.update(|s, _| { s.a_p = Some(K::Disabled); s.a_memo = true; });
+    rt.update(|s, tx| { s.a_p = Some(K::Disabled); s.a_memo = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert_eq!((rt.state.views.get(), rt.state.a_builds.get(), rt.core().commit.defaults.keyboard_shift), (3, 1, K::Disabled));
     splice(&mut rt, true, |_| {});

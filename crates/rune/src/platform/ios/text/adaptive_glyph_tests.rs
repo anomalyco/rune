@@ -685,6 +685,7 @@ fn stale_replacement_range_dropped_when_commit_or_text_diverges() {
                  max_len: Option<usize>| {
         rt.update(|s, _| {
             let mut ed = TextEdit::new(text).rich();
+            ed.focused = true;
             ed.set_selection(caret, caret);
             s.rich = ed;
             s.max_len = max_len;
@@ -793,7 +794,11 @@ fn stale_replacement_range_dropped_when_commit_or_text_diverges() {
         rt.core_mut()
             .queue_keyboard_edit(same_len.target.clone(), edit);
     }
-    rt.update(|s, _| s.rich = TextEdit::new("ayb").rich());
+    rt.update(|s, _| {
+        let mut ed = TextEdit::new("ayb").rich();
+        ed.focused = true;
+        s.rich = ed;
+    });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.received.is_empty());
     assert_eq!(rt.state.rich.text, "ayb");

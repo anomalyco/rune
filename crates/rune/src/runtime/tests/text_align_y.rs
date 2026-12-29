@@ -441,12 +441,28 @@ fn accessibility_tree_web_mirror_html_export_and_idle_frame_respect_align_y() {
 
     // AccessKit TextRun bounds shift down by 18pt on the centred input vs 0pt on the default input.
     let tree = rt.accessibility_tree();
+    let mut by_id = std::collections::HashMap::new();
+    let mut parent = std::collections::HashMap::new();
+    for (id, n) in &tree.nodes {
+        by_id.insert(*id, n);
+        for &child in n.children() {
+            parent.insert(child, *id);
+        }
+    }
     let run_y = |prefix: &str| -> f64 {
-        tree.nodes.iter()
+        let (id, node) = tree.nodes.iter()
             .find(|(_, n)| n.role() == rune_a11y::Role::TextRun && n.value().is_some_and(|v| v.starts_with(prefix)))
-            .and_then(|(_, n)| n.bounds())
-            .expect("TextRun bounds")
-            .y0
+            .expect("TextRun node");
+        let mut y0 = node.bounds().expect("TextRun bounds").y0;
+        let mut cur = *id;
+        while let Some(n) = by_id.get(&cur) {
+            if let Some(t) = n.transform() {
+                y0 += t.as_coeffs()[5];
+            }
+            let Some(&p) = parent.get(&cur) else { break };
+            cur = p;
+        }
+        y0
     };
     let cr = rect_of(&rt, "centered-field");
     let pr = rect_of(&rt, "plain-field");

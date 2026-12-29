@@ -306,7 +306,6 @@ impl RuntimeCore {
                 && !bumped_reused_epoch
                 && undo.inserted.is_empty()
                 && undo.exiting_changed.is_empty()
-                && summary.virtual_list.is_empty()
                 && summary.node_lists.live.is_empty();
             let dirty_clean = base_clean
                 && if undo.updated_nodes.len().saturating_mul(delta.updated.len()) <= 1024 {

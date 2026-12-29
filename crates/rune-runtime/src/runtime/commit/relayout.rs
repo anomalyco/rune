@@ -505,6 +505,10 @@ impl RuntimeCore {
                         self.retained_global_blocker(tx).unwrap_or(Reason::GlobalBlocked)
                     };
                     self.commit.retained.note_fallback(reason);
+                } else if !self.commit.state_dirty && self.kbd.focus_request.is_some() {
+                    // `Tx::focus` / `Tx::blur` marks `commit.dirty` when latched, clearing
+                    // `state_unchanged` even during a retained-only update.
+                    self.commit.retained.note_fallback(Reason::FocusOrIme);
                 }
             }
             self.commit.set_state_unchanged(false);

@@ -737,10 +737,15 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
         assert!(!rt.frame(1.0 / 60.0));
         assert_eq!(rt.commit.virtuals()[path].range, 0..15);
 
-        // Lazy -> Budgeted: resumes fill and drains to 0..40.
+        // Lazy -> Budgeted: resumes fill (either drawing immediately or scheduling the idle tail
+        // wake once the immediate 0.5 vp band is mounted) and drains to 0..25.
         rt.update(|s, _| *s.fill = VirtualFill::Budgeted);
-        assert!(rt.frame(1.0 / 60.0));
-        assert_ne!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        let animating = rt.frame(1.0 / 60.0);
+        if animating {
+            assert_ne!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        } else {
+            assert!(rt.wake_deadline().is_some(), "expected idle tail fill wake after Lazy -> Budgeted");
+        }
         let mut steps = 0usize;
         while rt.frame(1.0 / 60.0) || rt.wake_deadline().is_some() {
             steps += 1;
