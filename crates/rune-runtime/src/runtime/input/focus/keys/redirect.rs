@@ -78,23 +78,27 @@ impl RuntimeCore {
                     }
                     None => false,
                 };
-            if hop.reveal && !reveal_caret && !redirected {
-                let (tx_x, tx_y) = self.scroll_overrides_target_axes(tx, target);
-                let (cb_x, cb_y) = self.scroll_overrides_target_axes(&cb_tx, target);
-                if let Some(r) = crate::runtime::ScrollReveal::for_focus(None, path.to_string())
-                    .without_axes(tx_x || cb_x, tx_y || cb_y)
-                {
-                    tx.cold_mut().scroll_to.push(r);
-                }
-            }
             merge(tx, cb_tx);
-        } else if hop.reveal && !reveal_caret {
-            let (skip_x, skip_y) = self.scroll_overrides_target_axes(tx, target);
-            if let Some(r) = crate::runtime::ScrollReveal::for_focus(None, path.to_string())
-                .without_axes(skip_x, skip_y)
+            if hop.reveal
+                && !reveal_caret
+                && !redirected
+                && let Some(r) = self.trim_focus_reveal(
+                    crate::runtime::ScrollReveal::for_focus(None, path.to_string()),
+                    target,
+                    &[tx],
+                )
             {
                 tx.cold_mut().scroll_to.push(r);
             }
+        } else if hop.reveal
+            && !reveal_caret
+            && let Some(r) = self.trim_focus_reveal(
+                crate::runtime::ScrollReveal::for_focus(None, path.to_string()),
+                target,
+                &[tx],
+            )
+        {
+            tx.cold_mut().scroll_to.push(r);
         }
         (changed, cb_changed)
     }

@@ -64,21 +64,27 @@ impl RuntimeCore {
                 (start, start + f64::from(self.node_h(n)))
             };
             let (clo, chi) = (lo.max(iv_lo), hi.min(iv_hi));
-            if clo < chi {
+            if clo < chi || (lo == hi && clo == chi) {
                 (lo, hi) = (clo, chi);
+            } else if iv_lo < iv_hi {
+                // Completely clipped outside `iv` (e.g. when a handler overrode `iv`'s scroll on
+                // this axis): reveal `iv`'s visible window instead of pulling the outer viewport
+                // past `iv` toward hidden overflow.
+                (lo, hi) = (iv_lo, iv_hi);
             }
             inner = next(iv);
         }
         (lo, hi)
     }
 
-    /// Whether `cb_tx` asks to scroll (or halt) any ancestor scroll viewport of `target`, returned
-    /// per axis as `(horizontal, vertical)` so scrolling a horizontal shelf does not suppress a
-    /// vertical page reveal (and vice versa).
-    pub(crate) fn scroll_overrides_target_axes(&self, cb_tx: &Tx, target: usize) -> (bool, bool) {
-        let Some(cold) = cb_tx.cold() else { return (false, false) };
+    /// Records every ancestor scroll viewport of `target` that `cb_tx` asks to scroll (or halt)
+    /// into `out`, scoped per viewport and per axis so scrolling one viewport (such as an outer
+    /// vertical container or a horizontal shelf) never suppresses focus reveal on an untouched
+    /// viewport or axis.
+    fn record_scroll_overrides(&self, cb_tx: &Tx, target: usize, out: &mut ScrollReveal) {
+        let Some(cold) = cb_tx.cold() else { return };
         if !cold.scrolls() {
-            return (false, false);
+            return;
         }
         let inside = |v: usize| crate::runtime::input::focus::path_inside(&self.tree, target, v);
         let ancestor_viewport_on = |selector: &str, want_x: bool, want_y: bool| -> Option<usize> {
@@ -97,21 +103,19 @@ impl RuntimeCore {
             }
             self.scroll_viewport_on(selector, want_x, want_y).filter(|&v| inside(v))
         };
-        let (mut skip_x, mut skip_y) = (false, false);
         for r in &cold.scroll_offsets {
             if r.anchor != scroll_offset::ScrollKeyAnchor::None {
                 if let Some((v, horiz, _)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor)
                     && inside(v)
                 {
-                    if horiz { skip_x = true; } else { skip_y = true; }
+                    out.skip_viewport(self.tree.node(v).id, horiz, !horiz);
                 }
                 continue;
             }
             let (want_x, want_y) = (r.x.is_some_and(|v| !v.is_nan()), r.y.is_some_and(|v| !v.is_nan()));
             if let Some(v) = ancestor_viewport_on(&r.key, want_x, want_y) {
-                let axes = self.tree.node(v).scroll_axes;
-                skip_x |= want_x && axes.x();
-                skip_y |= want_y && axes.y();
+                let n = self.tree.node(v);
+                out.skip_viewport(n.id, want_x && n.scroll_axes.x(), want_y && n.scroll_axes.y());
             }
         }
         for (k, [vx, vy], _) in &cold.scroll_flings {
@@ -125,29 +129,53 @@ impl RuntimeCore {
                 (true, true)
             };
             if let Some(v) = ancestor_viewport_on(k, want_x, want_y) {
-                let axes = self.tree.node(v).scroll_axes;
-                skip_x |= want_x && axes.x();
-                skip_y |= want_y && axes.y();
+                let n = self.tree.node(v);
+                out.skip_viewport(n.id, want_x && n.scroll_axes.x(), want_y && n.scroll_axes.y());
             }
         }
-        if !skip_y
-            && (cold.scroll_bottom.iter().any(|(k, _)| ancestor_viewport_on(k, false, true).is_some())
-                || cold.scroll_pages.iter().any(|(k, ..)| ancestor_viewport_on(k, false, true).is_some())
-                || cold.scroll_holds.iter().any(|(k, op)| op.is_some() && ancestor_viewport_on(k, false, true).is_some()))
-        {
-            skip_y = true;
+        for (k, _) in &cold.scroll_bottom {
+            if let Some(v) = ancestor_viewport_on(k, false, true) {
+                out.skip_viewport(self.tree.node(v).id, false, true);
+            }
+        }
+        for (k, ..) in &cold.scroll_pages {
+            if let Some(v) = ancestor_viewport_on(k, false, true) {
+                out.skip_viewport(self.tree.node(v).id, false, true);
+            }
+        }
+        for (k, op) in &cold.scroll_holds {
+            if op.is_some()
+                && let Some(v) = ancestor_viewport_on(k, false, true)
+            {
+                out.skip_viewport(self.tree.node(v).id, false, true);
+            }
         }
         for k in &cold.scroll_stops {
             if let Some(v) = ancestor_viewport_on(k, true, true) {
-                let axes = self.tree.node(v).scroll_axes;
-                skip_x |= axes.x();
-                skip_y |= axes.y();
+                let n = self.tree.node(v);
+                out.skip_viewport(n.id, n.scroll_axes.x(), n.scroll_axes.y());
             }
         }
-        for r in &cold.scroll_to {
-            if skip_x && skip_y {
-                break;
+        let skip_chain = |out: &mut ScrollReveal, start: Option<usize>, r: &ScrollReveal, horizontal: bool| {
+            let scope = r.scope.as_deref();
+            let limit = if r.all_ancestors { usize::MAX } else { 1 };
+            let next = |v| if horizontal { self.scroll_viewport_x(v) } else { self.scroll_viewport_y(v) };
+            for v in std::iter::successors(start, |&v| next(v))
+                .take_while(|&v| in_scope(&self.tree.node(v).path, scope))
+                .take(limit)
+            {
+                if !inside(v) {
+                    continue;
+                }
+                let id = self.tree.node(v).id;
+                if horizontal {
+                    out.skip_viewport(id, r.allows_x(id), false);
+                } else {
+                    out.skip_viewport(id, false, r.allows_y(id));
+                }
             }
+        };
+        for r in &cold.scroll_to {
             let scope = r.scope.as_deref();
             if let Some(s) = scope
                 && !std::iter::successors(Some(target), |&p| self.tree.parent_of(p))
@@ -156,33 +184,30 @@ impl RuntimeCore {
                 continue;
             }
             if let Some((i, _, _)) = self.resolve_reveal_target(scope, &r.key, r.highlight.as_deref()) {
-                if r.axes.x()
-                    && self.scroll_viewport_x(i)
-                        .filter(|&v| in_scope(&self.tree.node(v).path, scope))
-                        .is_some_and(inside)
-                {
-                    skip_x = true;
+                if r.axes.x() {
+                    skip_chain(out, self.scroll_viewport_x(i), r, true);
                 }
-                if r.axes.y()
-                    && self.scroll_viewport_y(i)
-                        .filter(|&v| in_scope(&self.tree.node(v).path, scope))
-                        .is_some_and(inside)
-                {
-                    skip_y = true;
+                if r.axes.y() {
+                    skip_chain(out, self.scroll_viewport_y(i), r, false);
                 }
             } else if let Some((list, _)) = self.resolve_virtual_row(scope, &r.key) {
-                if let Some(v) = self.tree.path_ids.get(list.scroll_path.as_str()).and_then(|&id| self.tree.slot_of_id(id))
-                    && inside(v)
-                {
+                if let Some(v) = self.tree.path_ids.get(list.scroll_path.as_str()).and_then(|&id| self.tree.slot_of_id(id)) {
                     if list.horizontal {
-                        skip_x |= r.axes.x();
+                        if r.axes.x() {
+                            skip_chain(out, Some(v), r, true);
+                        }
                     } else {
-                        skip_y |= r.axes.y();
-                        skip_x |= r.axes.x()
-                            && (self.tree.node(v).scroll_axes.x()
-                                || self.scroll_viewport_x(v)
-                                    .filter(|&xv| in_scope(&self.tree.node(xv).path, scope))
-                                    .is_some_and(inside));
+                        if r.axes.y() {
+                            skip_chain(out, Some(v), r, false);
+                        }
+                        if r.axes.x() {
+                            let start_x = if self.tree.node(v).scroll_axes.x() {
+                                Some(v)
+                            } else {
+                                self.scroll_viewport_x(v)
+                            };
+                            skip_chain(out, start_x, r, true);
+                        }
                     }
                 }
             } else {
@@ -191,20 +216,50 @@ impl RuntimeCore {
                 for p in std::iter::successors(self.tree.parent_of(target), |&p| self.tree.parent_of(p)) {
                     let n = self.tree.node(p);
                     if n.scroll.is_some() && in_scope(&n.path, scope) {
-                        skip_x |= r.axes.x() && n.scroll_axes.x();
-                        skip_y |= r.axes.y() && n.scroll_axes.y();
+                        out.skip_viewport(
+                            n.id,
+                            r.allows_x(n.id) && n.scroll_axes.x(),
+                            r.allows_y(n.id) && n.scroll_axes.y(),
+                        );
                     }
                 }
             }
         }
-        (skip_x, skip_y)
+    }
+
+    /// Applies per-viewport, per-axis handler scroll overrides from `txs` to focus reveal `r`,
+    /// returning `None` when every enclosing scroll viewport of `target` is overridden on all of
+    /// its axes.
+    pub(crate) fn trim_focus_reveal(
+        &self,
+        mut r: ScrollReveal,
+        target: usize,
+        txs: &[&Tx],
+    ) -> Option<ScrollReveal> {
+        for tx in txs {
+            self.record_scroll_overrides(tx, target, &mut r);
+        }
+        if r.skip_viewports.is_empty() {
+            return Some(r);
+        }
+        let scope = r.scope.as_deref();
+        let has_remaining = std::iter::successors(self.scroll_parent(target), |&p| self.scroll_parent(p))
+            .any(|p| {
+                let n = self.tree.node(p);
+                n.scroll.is_some()
+                    && in_scope(&n.path, scope)
+                    && ((n.scroll_axes.x() && r.allows_x(n.id))
+                        || (n.scroll_axes.y() && r.allows_y(n.id)))
+            });
+        has_remaining.then_some(r)
     }
 
     /// Moves reveals queued on `self.frame.pending` (from `Tx::focus_and_reveal`,
     /// `Tx::focus_next_in`, or focus callbacks) into `tx`. Explicit reveals land first so a
     /// scroll requested by the same handler or an `on_focus_change` callback wins over an
-    /// automatic focus reveal on each axis it scrolls; focus reveals are also skipped when focus
-    /// moved elsewhere or the target reveals its own caret (`El::reveal_caret_on_focus`).
+    /// automatic focus reveal on each viewport and axis it scrolls; focus reveals are also skipped
+    /// when focus moved elsewhere or the target reveals its own caret
+    /// (`El::reveal_caret_on_focus`).
     pub(crate) fn take_pending_reveals(&mut self, tx: &mut Tx) {
         let pending = self.frame.pending.take_cold(|c| &mut c.scroll_to);
         if pending.is_empty() {
@@ -227,9 +282,7 @@ impl RuntimeCore {
                 if reveal_caret {
                     continue;
                 }
-                let (tx_x, tx_y) = self.scroll_overrides_target_axes(tx, target);
-                let (pend_x, pend_y) = self.scroll_overrides_target_axes(&self.frame.pending, target);
-                let Some(trimmed) = r.without_axes(tx_x || pend_x, tx_y || pend_y) else {
+                let Some(trimmed) = self.trim_focus_reveal(r, target, &[tx, &self.frame.pending]) else {
                     continue;
                 };
                 r = trimmed;
@@ -356,6 +409,9 @@ impl RuntimeCore {
                 .collect();
             let last_y = outer_y.len().saturating_sub(1);
             for (idx, id) in outer_y.into_iter().enumerate() {
+                if !r.allows_y(id) {
+                    continue;
+                }
                 self.reveal_outer_y(app, r, id, idx == last_y, instant, released, exact_virtual);
             }
         }
@@ -370,6 +426,9 @@ impl RuntimeCore {
                 .map(|v| self.tree.node(v).id)
                 .collect();
             for id in outer_x {
+                if !r.allows_x(id) {
+                    continue;
+                }
                 self.reveal_outer_x(app, r, id, instant, exact_virtual);
             }
         }
