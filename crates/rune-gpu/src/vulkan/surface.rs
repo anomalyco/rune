@@ -3,6 +3,7 @@
 //! Every surface creation path returns a typed `Result<VulkanSurface, CreateSurfaceError>` —
 //! Wayland surface creation never `.expect()` panics when `vkCreateWaylandSurfaceKHR` fails.
 
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, Weak};
@@ -12,6 +13,7 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::{VulkanError, lock_unpoison};
 use super::device::{VulkanDevice, VulkanDeviceShared};
+use super::surface_cache;
 use super::sync::VulkanQueue;
 use super::instance::{VulkanAdapter, VulkanInstance, VulkanInstanceShared};
 use super::swapchain::{AcquireOutcome, ActiveSwapchainConfig, VulkanSurfaceTexture, VulkanSwapchain, acquire_requires_recreate, present_requires_recreate, uses_pass_through_color_space, vk_color_space_to_flags};
@@ -37,13 +39,15 @@ enum SurfaceDestroyer {
 pub(crate) struct VulkanSurfaceHandle {
     pub(crate) raw: vk::SurfaceKHR,
     pub(crate) is_wayland: bool,
+    /// Opaque `wl_display` pointer address (never dereferenced) used to key Wayland query caching.
+    pub(crate) wayland_display: Option<NonZeroUsize>,
     pub(crate) pass_through_color_space: AtomicBool,
     destroy: SurfaceDestroyer,
 }
 
 impl VulkanSurfaceHandle {
-    pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR, is_wayland: bool) -> Self {
-        Self { raw, is_wayland, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Live { instance } }
+    pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR, wayland_display: Option<NonZeroUsize>) -> Self {
+        Self { raw, is_wayland: wayland_display.is_some(), wayland_display, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Live { instance } }
     }
 
     #[cfg(test)]
@@ -51,7 +55,7 @@ impl VulkanSurfaceHandle {
         raw: vk::SurfaceKHR,
         on_drop: impl FnOnce(vk::SurfaceKHR) + Send + Sync + 'static,
     ) -> Self {
-        Self { raw, is_wayland: false, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
+        Self { raw, is_wayland: false, wayland_display: None, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
     }
 }
 
@@ -234,11 +238,14 @@ impl VulkanInstance {
             }
         };
 
-        let is_wayland = cfg!(target_os = "linux")
-            && matches!((display, window), (Some(RawDisplayHandle::Wayland(_)), RawWindowHandle::Wayland(_)));
+        let wayland_display = match (display, window) {
+            #[cfg(target_os = "linux")]
+            (Some(RawDisplayHandle::Wayland(d)), RawWindowHandle::Wayland(_)) => Some(d.display.addr()),
+            _ => None,
+        };
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, is_wayland)),
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, wayland_display)),
             config_lock: Mutex::new(()),
             state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
@@ -261,7 +268,7 @@ impl VulkanInstance {
         }
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, false)),
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, None)),
             config_lock: Mutex::new(()),
             state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
@@ -292,18 +299,12 @@ impl VulkanSurface {
     /// Checks whether `adapter`'s graphics queue family supports presenting to this surface.
     #[must_use]
     pub fn is_adapter_supported(&self, adapter: &VulkanAdapter) -> bool {
-        if !self.instance.raw.has_surface() {
-            return false;
-        }
-        let raw = self.surface_handle.raw;
-        // SAFETY: `adapter.physical_device` and `raw` belong to the same `VkInstance`.
-        unsafe {
-            self.instance.raw.get_physical_device_surface_support(
-                adapter.physical_device,
-                adapter.graphics_queue_family,
-                raw,
-            )
-        }
+        surface_cache::query_surface_support(
+            &self.instance,
+            adapter.physical_device,
+            adapter.graphics_queue_family,
+            &self.surface_handle,
+        )
         .unwrap_or(false)
     }
 
@@ -312,29 +313,12 @@ impl VulkanSurface {
         &self,
         adapter: &VulkanAdapter,
     ) -> Result<SurfaceCapabilities, VulkanError> {
-        if !self.instance.raw.has_surface() {
-            return Err(VulkanError::Unsupported("VK_KHR_surface"));
-        }
-        let raw = self.surface_handle.raw;
-        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
-        let caps = unsafe {
-            self.instance.raw.get_physical_device_surface_capabilities(adapter.physical_device, raw)
-        }
-        .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
-        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
-        let vk_formats = unsafe {
-            self.instance.raw.get_physical_device_surface_formats(adapter.physical_device, raw)
-        }
-        .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
-        // SAFETY: `adapter.physical_device` and `raw` are live on `self.instance`.
-        let vk_modes = unsafe {
-            self.instance.raw.get_physical_device_surface_present_modes(adapter.physical_device, raw)
-        }
-        .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
+        let info = surface_cache::query_surface_info(&self.instance, adapter.physical_device, &self.surface_handle)?;
+        let caps = info.caps;
 
         let mut formats: Vec<TextureFormat> = Vec::new();
         let mut format_capabilities: Vec<SurfaceFormatCapabilities> = Vec::new();
-        for sf in vk_formats {
+        for sf in info.formats.iter().copied() {
             let Some(fmt) = super::vk_format_to_texture_format(sf.format) else {
                 continue;
             };
@@ -353,7 +337,7 @@ impl VulkanSurface {
         }
 
         let mut present_modes: Vec<PresentMode> = Vec::new();
-        for m in vk_modes {
+        for m in info.present_modes.iter().copied() {
             let mapped = match m {
                 vk::PresentModeKHR::IMMEDIATE => Some(PresentMode::Immediate),
                 vk::PresentModeKHR::MAILBOX => Some(PresentMode::Mailbox),
@@ -431,6 +415,7 @@ impl VulkanSurface {
         {
             configured.mark_dirty();
         }
+        surface_cache::invalidate_display(&self.instance, &self.surface_handle);
     }
 
     /// Configures or reconfigures the active `VkSwapchainKHR` on `device`.
@@ -456,6 +441,9 @@ impl VulkanSurface {
                 false
             }
         };
+        if needs_handoff {
+            surface_cache::invalidate_surface(&self.instance, &self.surface_handle, device.shared.physical_device);
+        }
         let res = self.configure_with(&device.shared, config, |dev, cfg, old| {
             VulkanSwapchain::create(dev, &self.surface_handle, cfg, old)
         });

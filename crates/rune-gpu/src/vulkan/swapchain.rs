@@ -12,6 +12,7 @@ use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::VulkanDeviceShared;
 use super::display_timing::{self, PresentTimingState};
 use super::surface::VulkanSurfaceHandle;
+use super::surface_cache;
 use super::sync::{RetainedObject, VulkanQueue, submit_empty_drain};
 use crate::types::{Extent3d, PastPresentationTiming, SurfaceConfiguration, SurfaceStatus, TextureFormat};
 
@@ -356,32 +357,23 @@ impl VulkanSwapchain {
         if !device.instance.raw.has_surface() {
             return Err(VulkanError::Unsupported("VK_KHR_surface"));
         }
-        let (inst, phd) = (&device.instance.raw, device.physical_device);
-        // SAFETY: `phd` and `surface` belong to `device.instance`, and `graphics_queue_family` is valid on `phd`.
-        let (caps, formats, modes) = unsafe {
-            let can_present = inst
-                .get_physical_device_surface_support(phd, device.graphics_queue_family, surface)
-                .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceSupportKHR", e))?;
-            if !can_present {
-                return Err(VulkanError::Unsupported("graphics queue family does not support presenting to surface"));
-            }
-            (
-                inst.get_physical_device_surface_capabilities(phd, surface)
-                    .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?,
-                inst.get_physical_device_surface_formats(phd, surface)
-                    .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?,
-                inst.get_physical_device_surface_present_modes(phd, surface)
-                    .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?,
-            )
-        };
+        let phd = device.physical_device;
         let supports_mutable = device.has_image_format_list
             && device.enabled_extensions.contains(&vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME);
         let old_handle = old
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
-        let Some(mut plan) =
-            plan_swapchain_create_with_pass_through(surface, config, &caps, &formats, &modes, supports_mutable, surface_handle.is_wayland && device.has_incremental_present, surface_handle.pass_through_color_space.load(Ordering::Acquire), old_handle)?
-        else {
+        let allow_preserving = surface_handle.is_wayland && device.has_incremental_present;
+        let pass_through = surface_handle.pass_through_color_space.load(Ordering::Acquire);
+        let Some(mut plan) = surface_cache::with_swapchain_surface_info(
+            &device.instance,
+            phd,
+            device.graphics_queue_family,
+            surface_handle,
+            |caps, formats, modes| {
+                plan_swapchain_create_with_pass_through(surface, config, caps, formats, modes, supports_mutable, allow_preserving, pass_through, old_handle)
+            },
+        )? else {
             return Ok(None);
         };
         let (extent, vk_format) = (plan.create_info.image_extent, plan.create_info.image_format);
@@ -393,8 +385,10 @@ impl VulkanSwapchain {
             unsafe { vk::push_next(&mut plan.create_info, &mut format_list) };
         }
         // SAFETY: `plan.create_info` and any chained `format_list` reference live handles/slices on `device`.
-        let raw = unsafe { device.raw.create_swapchain(&plan.create_info) }
-            .map_err(|e| VulkanError::from_vk("vkCreateSwapchainKHR", e))?;
+        let raw = unsafe { device.raw.create_swapchain(&plan.create_info) }.map_err(|e| {
+            surface_cache::invalidate_surface(&device.instance, surface_handle, phd);
+            VulkanError::from_vk("vkCreateSwapchainKHR", e)
+        })?;
         let mut guard = SwapchainBuildGuard { device, raw, views: Vec::new(), semaphores: Vec::new() };
 
         // SAFETY: `guard.raw` is a newly created live `VkSwapchainKHR`.
