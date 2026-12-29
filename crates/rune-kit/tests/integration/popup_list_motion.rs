@@ -175,10 +175,12 @@ fn settled_long() -> Runtime<S> {
 #[test]
 fn filtered_out_rows_clipped_away_leave_at_once() {
     let mut rt = settled_long();
-    assert!(rt.presented("p-option-a20").is_some(), "a row below the viewport is mounted");
+    // Row a17 starts at 476 pt: past the 300 pt viewport and its 0.5 vp spatial paint margin, yet
+    // inside the settled 0.75 vp default virtual-list overscan (525 pt).
+    assert!(rt.presented("p-option-a17").is_some(), "a row below the viewport is mounted");
     rt.update(|s, _| s.ids = ids(&["a0"]));
     rt.frame(1.0 / 120.0);
-    assert!(rt.presented("p-option-a20").is_none(), "a row nobody sees has no fade to show");
+    assert!(rt.presented("p-option-a17").is_none(), "a row nobody sees has no fade to show");
     for _ in 0..4 {
         rt.frame(1.0 / 120.0);
     }

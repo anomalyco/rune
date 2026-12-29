@@ -102,7 +102,7 @@ pub(super) fn verify_nested_lists(
         } else {
             SelectBudget::None
         };
-        if m.hold_windows && m.pass.spreads_rows() && !v.needs_window(list_offset, list_pinned) {
+        if m.hold_windows && m.pass.spreads_rows() && !v.needs_mounted_window(list_offset, list_pinned) {
             v.hold(list_offset, list_pinned);
         } else {
             v.select_with(list_offset, list_pinned, budget, false);

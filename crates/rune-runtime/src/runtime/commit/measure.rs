@@ -177,7 +177,7 @@ impl RuntimeCore {
             virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs, virtual_focus: &mut self.commit.virtual_focus,
             stats: &mut self.stats, key_diagnostics: &mut self.commit.key_diagnostics,
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
-            focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
+            focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows, idle_fill_waiting: self.commit.virtual_fill.is_idle_waiting_before(self.clock),
             windowed, kept_lists,
             released_layouts: &mut self.commit.apply_scratch.released_layouts, departing_glides: &mut self.commit.apply_scratch.departing_glides,
             panic: &mut self.commit.panic, frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),

@@ -180,6 +180,7 @@ impl RuntimeCore {
             state_unchanged: false,
             pass: measure::Pass::First,
             hold_windows: false,
+            idle_fill_waiting: false,
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
             released_layouts: &mut released_layouts,

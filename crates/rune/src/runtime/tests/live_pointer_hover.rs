@@ -107,6 +107,13 @@ fn live_only_pointer_move_over_virtual_list_updates_highlight_with_zero_rebuilds
             break;
         }
     }
+    // Advance past the 100 ms deferred idle-tail overscan fill so it does not fire mid-sweep.
+    rt.frame(0.15);
+    for _ in 0..16 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
 
     let views0 = rt.state.views.get();
     let commits0 = rt.commit.commits;

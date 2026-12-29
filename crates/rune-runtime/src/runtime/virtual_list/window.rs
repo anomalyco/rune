@@ -96,14 +96,14 @@ fn extend_for_active_growth_with<'a>(
     pinned: bool,
 ) {
     let rows = v.row_count();
-    let (start, end) = (v.range.start, v.range.end);
+    let (start, end) = (v.range.start.min(rows), v.range.end.min(rows));
     if pinned
         || !v.uses_growth_rows()
         || !v.viewport.is_finite()
         || v.viewport <= 0.0
         || !offset.is_finite()
-        || start >= end
-        || end >= rows
+        || rows == 0
+        || (start == 0 && end >= rows)
         || (v.keep_mounted_up_to != 0 && v.keeps_all_mounted())
     {
         return;
@@ -111,13 +111,18 @@ fn extend_for_active_growth_with<'a>(
     let Some(motion) = motion.filter(|m| !m.stacks.is_empty() && !m.grows.is_empty()) else {
         return;
     };
-    let Some(stack) = list
-        .and_then(|li| get_node(li))
-        .and_then(|n| motion.stacks.get(&n.id))
-        .filter(|s| s.moving || s.growing || !s.nested_deficits.is_empty())
-    else {
+    let Some(stack) = list.and_then(|li| get_node(li)).and_then(|n| motion.stacks.get(&n.id)) else {
         return;
     };
+    let stack_active = stack.moving || stack.growing || !stack.nested_deficits.is_empty();
+    let check_trailing = stack_active && start < end && end < rows;
+    // Shrinking rows above `start` can still fill the presented viewport (including when a nested
+    // list's settled extent shrinks below `offset - overscan` and empties `v.range`, or on a
+    // pre-`apply` retry before `stack.moving` flips).
+    let check_leading = start > 0;
+    if !check_trailing && !check_leading {
+        return;
+    }
     // `node_index` can describe a provisional retried pass after `recycle_pass()`, so fall back to
     // scanning committed nodes by `NodeId` when the indexed slot misses.
     let committed_node = |id: &NodeId| {
@@ -136,7 +141,7 @@ fn extend_for_active_growth_with<'a>(
         };
         Some((f64::from(g.h) - nested).max(0.0))
     };
-    let mut deficit = 0.0_f64;
+    let (mut deficit, mut surplus) = (0.0_f64, 0.0_f64);
     for id in &stack.order {
         if stack.closing.contains_key(id) {
             continue;
@@ -144,51 +149,63 @@ fn extend_for_active_growth_with<'a>(
         let Some(key) = committed_node(id).and_then(|n| n.key.as_deref()) else {
             continue;
         };
-        let Some(idx) = v.index_of(key).filter(|&idx| idx >= start && idx < end) else {
+        let Some(idx) = v.index_of(key) else {
             continue;
         };
-        if let Some(ph) = presented_h(id) {
+        if check_leading && idx < start && let Some(ph) = presented_h(id) {
+            surplus += ph - v.item_extent_f64(idx);
+        } else if check_trailing && idx >= start && idx < end && let Some(ph) = presented_h(id) {
             deficit += v.item_extent_f64(idx) - ph;
         }
     }
-    if deficit <= 0.5 || !deficit.is_finite() {
+    let grow_leading = surplus > 0.5 && surplus.is_finite();
+    let grow_trailing = deficit > 0.5 && deficit.is_finite();
+    if !grow_leading && !grow_trailing {
         return;
     }
-    let clamped = if v.nested && v.passed() {
-        offset
-    } else {
-        offset.min(v.camera_max_offset())
-    };
-    let limit = clamped + f64::from(v.viewport) * (1.0 + f64::from(v.overscan_vp()));
-    let gap = f64::from(v.gap_val());
-    let mut y = f64::from(v.pad_start()) + v.prefix(end) - deficit;
-    if !limit.is_finite() || !y.is_finite() {
-        return;
-    }
-    let mut hi = end;
-    while hi < rows && y < limit {
-        let row_h = v
-            .keys
-            .get(hi)
+    let row_presented_h = |idx: usize| {
+        v.keys
+            .get(idx)
             .and_then(|key| {
                 stack.order.iter().find_map(|id| {
                     if stack.closing.contains_key(id) {
                         return None;
                     }
                     let node = committed_node(id)?;
-                    if node.key.as_deref() == Some(key.as_str()) {
-                        presented_h(id)
-                    } else {
-                        None
-                    }
+                    (node.key.as_deref() == Some(key.as_str())).then(|| presented_h(id)).flatten()
                 })
             })
-            .unwrap_or_else(|| v.item_extent_f64(hi));
-        y += row_h + gap;
-        hi += 1;
+            .unwrap_or_else(|| v.item_extent_f64(idx))
+    };
+    let clamped = if v.nested && v.passed() {
+        offset
+    } else {
+        offset.min(v.camera_max_offset())
+    };
+    let (lo_limit, _) = v.overscan_bounds(clamped);
+    let hi_limit = clamped + f64::from(v.viewport) * (1.0 + f64::from(v.overscan_vp()));
+    let (pad, gap) = (f64::from(v.pad_start()), f64::from(v.gap_val()));
+    let (mut lo, mut hi) = (start, end);
+    if grow_leading {
+        let mut y_end = pad + v.row_end(start) + surplus;
+        if lo_limit.is_finite() && y_end.is_finite() {
+            while lo > 0 && y_end > lo_limit {
+                lo -= 1;
+                y_end -= row_presented_h(lo) + gap;
+            }
+        }
     }
-    if hi > end {
-        v.place(start..hi);
+    if grow_trailing {
+        let mut y = pad + v.prefix(end) - deficit;
+        if hi_limit.is_finite() && y.is_finite() {
+            while hi < rows && y < hi_limit {
+                y += row_presented_h(hi) + gap;
+                hi += 1;
+            }
+        }
+    }
+    if lo < start || hi > end {
+        v.place(lo..hi);
     }
 }
 

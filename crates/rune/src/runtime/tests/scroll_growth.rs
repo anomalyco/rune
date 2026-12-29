@@ -575,7 +575,7 @@ fn virtual_list_measure_above_mid_glide_shifts_glide_target() {
             80,
             20.0,
             |_: &(), i| format!("r{i}").into(),
-            |_: &(), i| el().w_full().h(if i < 25 { 50.0 } else { 20.0 }),
+            |_: &(), i| el().w_full().h(if i < 29 { 50.0 } else { 20.0 }),
         );
         col().size(200.0, 200.0).child(
             col().key("scroll").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(rows),
@@ -583,11 +583,11 @@ fn virtual_list_measure_above_mid_glide_shifts_glide_target() {
     }
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    // Opens pinned at the bottom: rows 0..25 are unmounted and still at the 20 pt estimate.
+    // Opens pinned at the bottom: rows 0..29 are unmounted and still at the 20 pt estimate.
     assert_eq!(rt.scroll.scrolls.values().next().unwrap().offset, 1400.0);
 
-    // Glide up toward r30 (estimated at 600 pt). As the glide enters overscan of rows < 25,
-    // those rows measure 50 pt instead of 20 pt and push r30 down.
+    // Glide up toward r30 (estimated at 600 pt). As the glide enters the default 0.75 vp overscan
+    // (0.35 vp = 70 pt edge) of rows < 29 (ending at 580 pt), they measure 50 pt and push r30 down.
     rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 600.0));
     for _ in 0..240 {
         rt.frame(1.0 / 60.0);

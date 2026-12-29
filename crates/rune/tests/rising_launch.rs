@@ -364,17 +364,28 @@ fn follow_up(gap: usize, leading: f32, wheel: Option<(usize, f32)>, height: f32)
                 assert!(b[1] <= last_y + 0.02, "second send dipped at {gap}/{k}: {last_y} -> {b:?}");
             }
             last_y = b[1];
-            let a = rt.presented("first/bubble").unwrap().0;
-            if let Some((start, dy)) = wheel && dy > 0.0 && k >= start + 5 && height == 37.0 {
-                // Once the wheel stops, the first row should only get closer
-                // to its landing, even when the second launch is still rising.
-                let end = leading + 4.0 - rt.scroll_offset_f64("list").unwrap().1 as f32;
-                let distance = (a[1] - end).abs();
-                assert!(distance <= remaining + 0.02, "passed the row at {gap}/{k}: {a:?} vs {end}");
-                remaining = distance;
-            }
-            if b[0] + b[2] > a[0] {
-                assert!(b[1] >= a[1] + a[3] + 1.98, "touching at {gap}/{k}: {a:?} {b:?}");
+            if let Some((a, _)) = rt.presented("first/bubble") {
+                if let Some((start, dy)) = wheel && dy > 0.0 && k >= start + 5 && height == 37.0 {
+                    // Once the wheel stops, the first row should only get closer
+                    // to its landing, even when the second launch is still rising.
+                    let end = leading + 4.0 - rt.scroll_offset_f64("list").unwrap().1 as f32;
+                    let distance = (a[1] - end).abs();
+                    assert!(distance <= remaining + 0.02, "passed the row at {gap}/{k}: {a:?} vs {end}");
+                    remaining = distance;
+                }
+                if b[0] + b[2] > a[0] {
+                    assert!(b[1] >= a[1] + a[3] + 1.98, "touching at {gap}/{k}: {a:?} {b:?}");
+                }
+            } else {
+                // A tall settled first row may leave the default 0.75 vp overscan once the second
+                // row scrolls it well above the 555 pt viewport.
+                let scroll_y = rt.scroll_offset_f64("list").unwrap().1 as f32;
+                let first_bottom = leading + 4.0 + height - scroll_y;
+                assert!(
+                    wheel.is_none() && first_bottom <= 0.0,
+                    "first/bubble unmounted while still in range at {gap}/{k}: bottom={first_bottom}",
+                );
+                assert!(b[1] >= first_bottom + 1.98, "touching unmounted first at {gap}/{k}: {first_bottom} {b:?}");
             }
         }
     }

@@ -181,6 +181,10 @@ pub mod window {
             false
         }
         #[inline]
+        pub fn is_idle_waiting_before(&self, _: f64) -> bool {
+            false
+        }
+        #[inline]
         pub fn is_active(&self) -> bool {
             false
         }

@@ -289,7 +289,9 @@ fn a_grown_viewport_does_not_make_the_overscan_a_view_change() {
 /// live-only handler that changes it is still named after the viewport grows.
 #[test]
 fn a_stale_row_mounted_below_the_viewport_still_warns_after_the_viewport_grows() {
-    let mut rt = long_app(30);
+    // At the initial 300 pt viewport with 0.75 vp default overscan, rows r0..r26 (540 pt) are
+    // mounted; after growing to 360 pt (r0..r17 visible), r22 sits mounted below the viewport.
+    let mut rt = long_app(22);
     rt.set_viewport((400.0, 360.0), 2.0);
     for _ in 0..10 { rt.frame(1.0 / 60.0); }
     rt.frame(0.3);
@@ -297,7 +299,7 @@ fn a_stale_row_mounted_below_the_viewport_still_warns_after_the_viewport_grows()
     for _ in 0..3 { rt.frame(1.0 / 60.0); }
     assert_eq!(rt.frame.live_only_warnings().len(), 1, "{:#?}", rt.frame.live_only_warnings());
     let w = &rt.frame.live_only_warnings()[0];
-    assert!(w.contains("text of") && w.contains("/rows/r30/cell"), "{w}");
+    assert!(w.contains("text of") && w.contains("/rows/r22/cell"), "{w}");
 }
 
 /// A `Tx::live_only` handler that delegates its work to a same-frame follow-up `poll` via

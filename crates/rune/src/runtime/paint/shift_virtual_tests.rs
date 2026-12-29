@@ -229,6 +229,8 @@ fn virtual_rows_rebased_past_threshold_copies_surviving_rows_across_window_moves
             .key("rows")
             .w_full()
             .growth(GrowthSpec::default())
+            // Keep the 2.0 vp window this test's >=50% surviving-node copy ratio expects.
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 ROWS,
                 ROW_H,
