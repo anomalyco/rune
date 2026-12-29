@@ -414,12 +414,28 @@ impl RuntimeCore {
         ])
     }
 
+    /// Drains queued pick reads and prepares the tree's `KeyIndex` when a batch holds more than
+    /// [`crate::runtime::key_index::SCAN_READS`] non-empty `Tx::read_layout` queries.
+    pub(super) fn take_pick_reads(&mut self, tx: &mut Tx) -> Vec<crate::el::PickRead> {
+        let reads = tx.take_cold(|cold| &mut cold.pick_reads);
+        if reads.len() > crate::runtime::key_index::SCAN_READS && !self.tree.is_empty() {
+            let layout_reads = reads
+                .iter()
+                .filter(|r| matches!(r, crate::el::PickRead::Layout { key, .. } if !key.is_empty()))
+                .count();
+            if layout_reads > crate::runtime::key_index::SCAN_READS {
+                self.tree.prepare_key_index(self.commit.commit_gen(), layout_reads);
+            }
+        }
+        reads
+    }
+
     /// The current tree's laid-out rect of `key` (a key or key path) in window points, after its
     /// viewports' scrolling, for [`Tx::read_layout`](crate::Tx::read_layout). It notes no layout
     /// read, so nothing re-runs when the rect moves.
     #[doc(hidden)] pub fn window_layout_now(&self, key: &str) -> Option<[f32; 4]> {
         if key.is_empty() { return None; }
-        self.layout_of_tree(None, &crate::runtime::layout_read::window_key(key))
+        self.layout_of_tree(self.key_index(), &crate::runtime::layout_read::window_key(key))
     }
 
     fn live_virtual_with_scroll_offset(&self, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, f64)> {

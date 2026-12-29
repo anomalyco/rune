@@ -1,0 +1,1 @@
+- Runtime (`rune-runtime`): batched `Tx::read_layout` (and `Tx::read_layout_erased`) calls with more than 8 non-empty queries now prepare and reuse the tree's `KeyIndex` instead of linearly scanning the tree per read, and `KeyIndex::first_in_tree` breaks multi-tail `/` selector ties in tree-walk order so present-before-exiting and pre-order semantics match linear scans (#13333).

@@ -511,7 +511,7 @@ impl RuntimeCore {
         self.capture_highlight_read_anchors(tx);
         let (mut elements, mut frame_damage) = (None::<Vec<ElementInfo>>, None::<FrameDamage>);
         let (mut ran_shared, mut dirtied) = (false, false);
-        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
+        for read in self.take_pick_reads(tx) {
             // Run on the caller's `tx` so callbacks can inspect or replace it (e.g. discarding an
             // earlier `Tx::minimize`), while scoping `live_only`/`local_only` (and restoring commit
             // motion on `live_only`) so neither suppresses outer peer wakes or alters outer motion.
