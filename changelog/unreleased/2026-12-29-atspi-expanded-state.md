@@ -1,0 +1,1 @@
+- Report AT-SPI2 `Expandable` and `Expanded` states (and emit `StateChanged` signals on transitions) for nodes with `expanded` set on Linux, matching macOS, Windows, and web (#13402).

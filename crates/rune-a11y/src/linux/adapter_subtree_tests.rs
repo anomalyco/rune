@@ -623,3 +623,113 @@ fn popup_menu_emits_showing_after_registration_and_before_defunct() {
         assert_eq!(showing_pos(&sigs, NodeId(2), false), None, "plain button must not emit showing=0");
     }
 }
+
+#[test]
+fn expandable_and_expanded_states_report_bits_and_emit_state_changed() {
+    use super::encode_single;
+    use super::super::wire::StateSet;
+
+    assert_eq!(State::Expandable as u8, 9);
+    assert_eq!(State::Expanded as u8, 10);
+    assert_eq!(State::Expandable.to_static_str(), "expandable");
+    assert_eq!(State::Expanded.to_static_str(), "expanded");
+    assert_eq!(
+        encode_single(&StateSet::from(State::Expandable)),
+        &[8, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        encode_single(&(StateSet::from(State::Expandable) | StateSet::from(State::Expanded))),
+        &[8, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0]
+    );
+
+    let button = |expanded: Option<bool>| {
+        let mut node = Node::new(Role::Button);
+        if let Some(value) = expanded {
+            node.set_expanded(value);
+        }
+        node
+    };
+    let mut tree_item = Node::new(Role::TreeItem);
+    tree_item.set_expanded(false);
+
+    let (mut adapter, log) = build_adapter(TreeUpdate {
+        nodes: vec![
+            (NodeId(0), with_children(Role::Window, &[NodeId(1), NodeId(2), NodeId(3), NodeId(4)])),
+            (NodeId(1), button(None)),
+            (NodeId(2), button(Some(false))),
+            (NodeId(3), button(Some(true))),
+            (NodeId(4), tree_item),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    });
+
+    let plain = adapter.platform_node(NodeId(1)).state();
+    assert!(!plain.contains(State::Expandable));
+    assert!(!plain.contains(State::Expanded));
+
+    let collapsed = adapter.platform_node(NodeId(2)).state();
+    assert!(collapsed.contains(State::Expandable));
+    assert!(!collapsed.contains(State::Expanded));
+    assert_eq!(collapsed.bits() & ((1 << 9) | (1 << 10)), 1 << 9);
+
+    let expanded = adapter.platform_node(NodeId(3)).state();
+    assert!(expanded.contains(State::Expandable));
+    assert!(expanded.contains(State::Expanded));
+    assert_eq!(expanded.bits() & ((1 << 9) | (1 << 10)), (1 << 9) | (1 << 10));
+    assert_eq!(adapter.platform_node(NodeId(3)).cache_node().unwrap().states, expanded);
+
+    let row = adapter.platform_node(NodeId(4)).state();
+    assert!(row.contains(State::Expandable));
+    assert!(!row.contains(State::Expanded));
+
+    let take_expand_events = |log: &Arc<Mutex<Vec<TestSignal>>>, id: NodeId| {
+        let mut sigs = log.lock().unwrap();
+        let events: Vec<(State, bool)> = sigs
+            .iter()
+            .filter_map(|sig| match sig {
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(t),
+                    event: ObjectEvent::StateChanged(state, active),
+                }) if *t == id && matches!(state, State::Expandable | State::Expanded) => {
+                    Some((*state, *active))
+                }
+                _ => None,
+            })
+            .collect();
+        sigs.clear();
+        events
+    };
+    log.lock().unwrap().clear();
+
+    // Collapsed -> expanded emits only StateChanged(Expanded, true).
+    adapter.update(update(vec![(NodeId(2), button(Some(true)))]));
+    assert_eq!(take_expand_events(&log, NodeId(2)), vec![(State::Expanded, true)]);
+    let now_open = adapter.platform_node(NodeId(2)).state();
+    assert!(now_open.contains(State::Expandable) && now_open.contains(State::Expanded));
+
+    // Unchanged expanded state emits nothing.
+    adapter.update(update(vec![(NodeId(2), button(Some(true)))]));
+    assert!(take_expand_events(&log, NodeId(2)).is_empty());
+
+    // Expanded -> collapsed emits only StateChanged(Expanded, false).
+    adapter.update(update(vec![(NodeId(2), button(Some(false)))]));
+    assert_eq!(take_expand_events(&log, NodeId(2)), vec![(State::Expanded, false)]);
+    let now_closed = adapter.platform_node(NodeId(2)).state();
+    assert!(now_closed.contains(State::Expandable) && !now_closed.contains(State::Expanded));
+
+    // Collapsed -> unset clears Expandable.
+    adapter.update(update(vec![(NodeId(2), button(None))]));
+    assert_eq!(take_expand_events(&log, NodeId(2)), vec![(State::Expandable, false)]);
+    let now_plain = adapter.platform_node(NodeId(2)).state();
+    assert!(!now_plain.contains(State::Expandable) && !now_plain.contains(State::Expanded));
+
+    // Unset -> expanded emits both Expandable and Expanded.
+    adapter.update(update(vec![(NodeId(2), button(Some(true)))]));
+    assert_eq!(
+        take_expand_events(&log, NodeId(2)),
+        vec![(State::Expandable, true), (State::Expanded, true)]
+    );
+}
