@@ -380,7 +380,7 @@ impl VirtualList {
             for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
                 if self.is_sticky_header(i) { continue; }
                 let r = self.row_of_item(i);
-                if r < start && self.prefix(start) - self.prefix(r) <= overscan_px { lo = lo.min(r); }
+                if r < start && self.prefix(start) - self.row_end(r + 1) <= overscan_px { lo = lo.min(r); }
                 if r >= end && self.row_end(r + 1) - self.row_end(end) <= overscan_px { hi = hi.max(r + 1); }
             }
         }

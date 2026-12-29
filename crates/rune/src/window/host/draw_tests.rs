@@ -309,6 +309,10 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
+    for _ in 0..8 { if !rt.frame(0.016) { break; } }
+    // Finish the deferred 100 ms idle-tail overscan fill before counting live_only commits.
+    rt.frame(0.15);
+    for _ in 0..8 { if !rt.frame(0.016) { break; } }
     let mut app = TypedWindowApp {
         rt: rt.into(),
         shared: Arc::new(Shared::default()),

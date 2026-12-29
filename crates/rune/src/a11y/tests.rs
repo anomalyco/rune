@@ -243,8 +243,8 @@ fn list_items_are_named_from_their_content_only_when_they_take_focus() {
 
 #[test]
 fn scrolling_changes_only_the_viewport_node() {
-    // 20 rows (400 pt) fit within initial overscan so scroll-only delta stays free of overscan churn.
-    let mut rt = Runtime::new(List { rows: 20 }, list, (300.0, 200.0), Env::new(true, 1.0));
+    // 14 rows (280 pt) fit within initial 0.5 vp overscan (300 pt), avoiding overscan churn.
+    let mut rt = Runtime::new(List { rows: 14 }, list, (300.0, 200.0), Env::new(true, 1.0));
     for _ in 0..4 { rt.frame(0.0); }
     rt.a11y_activate("List");
     rt.a11y_update();

@@ -344,7 +344,11 @@ impl Measurement<'_> {
                 ),
                 _ => v.at(raw, held),
             };
-            v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
+            let needs = v.needs_window(offset, pinned)
+                && !(self.idle_fill_waiting
+                    && !v.needs_mounted_window(offset, pinned)
+                    && v.idle_overscan_covered(offset, pinned));
+            needs || v.spare(offset, pinned) > v.viewport
         }) || self.virtual_items.iter().any(|(path, c)| {
             !exclude(path)
                 && !node_idx_at(path, Node::virtual_items).is_some_and(|i| tree.node(i).hidden())

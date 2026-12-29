@@ -12,6 +12,7 @@ pub(super) struct PrefixContext<'a> {
     pub commits: u64,
     pub committing: bool,
     pub state_unchanged: bool,
+    pub hold_windows: bool,
     pub pass: Pass,
     pub focused: Option<&'a str>,
     pub path: &'a str,
@@ -325,13 +326,18 @@ pub(super) fn frame0_prefix_cap(ctx: &PrefixContext<'_>) -> Option<usize> {
 pub(super) fn keep_prefix_target(ctx: &PrefixContext<'_>, has_frame0_cap: bool) -> Option<usize> {
     let total = ctx.prev_prefix_total?;
     let keep_eligible = !has_frame0_cap
-        && (ctx.state_unchanged || (ctx.version.is_some() && ctx.prev_version.is_some()))
+        && (ctx.state_unchanged
+            || ctx.hold_windows
+            || (ctx.version.is_some() && ctx.prev_version.is_some()))
         && total == ctx.rows.count
         && !ctx.v.keys.is_empty()
         && ctx.v.keys.len() < ctx.rows.count
         && common_eligible(ctx);
     if !keep_eligible {
         return None;
+    }
+    if ctx.hold_windows {
+        return Some(ctx.v.keys.len());
     }
     let target = ctx
         .v
