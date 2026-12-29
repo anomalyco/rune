@@ -1,0 +1,1 @@
+- Resolve plain ASCII integer `Arg::Text` and `Arg::Select` values (optional `-` followed by ASCII digits within `i64::MIN..=u64::MAX`) in `rune-i18n` ICU `plural` and `selectordinal` blocks, matching exact `=N` selectors and CLDR categories while keeping the original text for `#` when `offset` is `0` and leaving non-integer or locale-formatted strings on `other` (`#13449`).

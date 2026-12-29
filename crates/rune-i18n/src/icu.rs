@@ -41,7 +41,8 @@ pub(crate) const MAX_DEPTH: usize = 32;
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug)]
 pub enum Arg<'a> {
-    /// Plain string value for `{name}` / `{{name}}`.
+    /// Plain string value for `{name}` / `{{name}}`. Plain ASCII integers (`-?[0-9]+`) also
+    /// resolve `plural` and `selectordinal` branches.
     Text(&'a str),
     /// Signed integer formatted with the locale's digits and grouping, also usable in `plural` and
     /// `selectordinal`.
@@ -492,11 +493,11 @@ fn resolve_plural<'a>(
     is_ordinal: bool,
     formats: &Formats,
 ) -> (ExactTarget, PluralCategory, PluralHash<'a>) {
-    let int_plan = |exact, eff: i128| {
+    let int_category = |eff: i128| {
         let abs = reduce_u128_for_plural(eff.unsigned_abs());
-        let cat = if is_ordinal { formats.ordinal(abs) } else { formats.plural(abs) };
-        (exact, cat, PluralHash::Int(eff))
+        if is_ordinal { formats.ordinal(abs) } else { formats.plural(abs) }
     };
+    let int_plan = |exact, eff: i128| (exact, int_category(eff), PluralHash::Int(eff));
     match arg {
         Some(Arg::Plural(n)) => int_plan(ExactTarget::U64(n), i128::from(n) - i128::from(offset)),
         Some(Arg::Int(n) | Arg::PluralSigned(n)) => {
@@ -530,8 +531,34 @@ fn resolve_plural<'a>(
                 (exact, cat, PluralHash::Decimal(d))
             }
         }
-        Some(Arg::Text(s) | Arg::Select(s)) => (ExactTarget::None, PluralCategory::Other, PluralHash::Str(s)),
+        Some(Arg::Text(s) | Arg::Select(s)) => {
+            if let Some((exact, value)) = parse_plain_int(s) {
+                let eff = value - i128::from(offset);
+                let hash = if offset == 0 { PluralHash::Str(s) } else { PluralHash::Int(eff) };
+                (exact, int_category(eff), hash)
+            } else {
+                (ExactTarget::None, PluralCategory::Other, PluralHash::Str(s))
+            }
+        }
         None => (ExactTarget::None, PluralCategory::Other, PluralHash::Str("")),
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn parse_plain_int(s: &str) -> Option<(ExactTarget, i128)> {
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if neg {
+        let n = s.parse::<i64>().ok()?;
+        Some((ExactTarget::I64(n), i128::from(n)))
+    } else {
+        let n = digits.parse::<u64>().ok()?;
+        Some((ExactTarget::U64(n), i128::from(n)))
     }
 }
 

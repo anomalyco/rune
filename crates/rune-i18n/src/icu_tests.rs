@@ -503,3 +503,82 @@ fn unclosed_braces_do_not_rescan_quadratically() {
     let many_open = format!("{}}}", "{".repeat(20_000));
     assert_eq!(fmt.format_icu(&many_open, &[]), many_open);
 }
+
+#[test]
+fn plural_and_selectordinal_resolve_plain_integer_text_args() {
+    let en = LocaleFormats::new("en");
+    let people = "{count, plural, =0 {nobody} one {# person} other {# people}}";
+    assert_eq!(en.format_icu(people, &[("count", Arg::Int(1))]), "1 person");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Text("1"))]), "1 person");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Text("0"))]), "nobody");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Text("2"))]), "2 people");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Select("1"))]), "1 person");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Select("0"))]), "nobody");
+
+    // Keep text verbatim for `#` when `offset` is 0.
+    assert_eq!(en.format_icu(people, &[("count", Arg::Text("1000"))]), "1000 people");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Text("01"))]), "01 person");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Text("-1"))]), "-1 person");
+    assert_eq!(en.format_icu(people, &[("count", Arg::Text("-0"))]), "nobody");
+
+    // Exact signed/unsigned bounds and negative zero match like `Arg::Int` / `Arg::Plural`.
+    let bounds = "{n, plural, =-9223372036854775808 {min} =-1 {neg1} =1 {pos1} =18446744073709551615 {max} other {other}}";
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("-9223372036854775808"))]), "min");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("-1"))]), "neg1");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("1"))]), "pos1");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("18446744073709551615"))]), "max");
+    assert_eq!(
+        en.format_icu("{n, plural, =-0 {nz} other {o}}", &[("n", Arg::Text("-0"))]),
+        "nz"
+    );
+
+    // Offset subtraction applies to both category and `#` while exact matches stay pre-offset.
+    let offset_tpl = "{count, plural, offset:1 =0 {nobody} =1 {Alice} one {Alice and # other} other {Alice and # others}}";
+    assert_eq!(en.format_icu(offset_tpl, &[("count", Arg::Text("0"))]), "nobody");
+    assert_eq!(en.format_icu(offset_tpl, &[("count", Arg::Text("1"))]), "Alice");
+    assert_eq!(en.format_icu(offset_tpl, &[("count", Arg::Text("2"))]), "Alice and 1 other");
+    assert_eq!(en.format_icu(offset_tpl, &[("count", Arg::Text("1001"))]), "Alice and 1,000 others");
+
+    // `selectordinal` and multi-category locales.
+    let ord = "Finished in {rank, selectordinal, one {#st} two {#nd} few {#rd} other {#th}} place";
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("1"))]), "Finished in 1st place");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("2"))]), "Finished in 2nd place");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("3"))]), "Finished in 3rd place");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("11"))]), "Finished in 11th place");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("23"))]), "Finished in 23rd place");
+
+    let pl = LocaleFormats::new("pl");
+    let pl_tpl = "{n, plural, one {# plik} few {# pliki} many {# plików} other {# pliku}}";
+    assert_eq!(pl.format_icu(pl_tpl, &[("n", Arg::Text("1"))]), "1 plik");
+    assert_eq!(pl.format_icu(pl_tpl, &[("n", Arg::Text("2"))]), "2 pliki");
+    assert_eq!(pl.format_icu(pl_tpl, &[("n", Arg::Text("5"))]), "5 plików");
+
+    let fr = LocaleFormats::new("fr");
+    assert_eq!(
+        fr.format_icu("{n, plural, one {# fichier} other {# fichiers}}", &[("n", Arg::Text("0"))]),
+        "0 fichier"
+    );
+
+    // Non-plain-integer strings (grouped, decimal, signed `+`, whitespace, overflow, words) stay on `other`.
+    for raw in [
+        "",
+        "-",
+        "+1",
+        " 1",
+        "1 ",
+        "1.234",
+        "1,000",
+        "1.0",
+        "1e2",
+        "many",
+        "--1",
+        "18446744073709551616",
+        "-9223372036854775809",
+    ] {
+        assert_eq!(
+            en.format_icu(people, &[("count", Arg::Text(raw))]),
+            format!("{raw} people"),
+            "raw={raw:?}"
+        );
+    }
+}
