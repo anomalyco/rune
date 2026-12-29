@@ -9,7 +9,7 @@ const WINDOWS: KeyPlatform = KeyPlatform::Windows;
 fn plain(c: char) -> KeyEvent { KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() } }
 fn text(s: &str) -> KeyEvent { KeyEvent { key: Key::Text(s.to_owned()), mods: Mods::default() } }
 fn command(c: char, mods: Mods) -> KeyEvent { KeyEvent { key: Key::Command(c), mods } }
-fn ctrl_cmd() -> Mods { Mods { ctrl: true, cmd: true, ..Mods::default() } }
+fn ctrl_mods() -> Mods { Mods { ctrl: true, ..Mods::default() } }
 fn shift_mods() -> Mods { Mods { shift: true, ..Mods::default() } }
 fn stroke_on<'a>(ev: &'a KeyEvent, physical: Option<PhysicalKeyCode>, platform: KeyPlatform) -> StrokeRef<'a> {
     StrokeRef { ev, key_base: None, physical_key: physical, key_modifier_state: KeyModifierState::default(), key_platform: Some(platform) }
@@ -138,7 +138,7 @@ fn leader_conflicts_continuations_and_late_leader_change() {
     let f_ev = plain('f');
     let old_match = resolve_strokes(&late, &[stroke_on(&space_ev, None, LINUX), stroke_on(&f_ev, None, LINUX)], &context, options);
     assert_eq!(first_action(&old_match), Some("find.open"));
-    let ctrl_k = command('k', ctrl_cmd());
+    let ctrl_k = command('k', ctrl_mods());
     let g_ev = plain('g');
     let new_match = resolve_strokes(&late, &[stroke_on(&ctrl_k, None, LINUX), stroke_on(&g_ev, None, LINUX)], &context, options);
     assert_eq!(first_action(&new_match), Some("mark.jump"));
@@ -385,7 +385,7 @@ fn layout_fallback_respects_shift_and_ctrl_modifiers() {
     let plain_only = Keymap::new().platform(LINUX).bind("j", "nav.down");
     assert!(resolve_one(&plain_only, stroke, &empty, options).is_empty());
     let ctrl_km = Keymap::new().platform(LINUX).bind("ctrl+d", "nav.bottom");
-    let mods = ctrl_cmd();
+    let mods = ctrl_mods();
     for ev in [command('в', mods), KeyEvent { key: Key::Text("в".to_owned()), mods }] {
         let stroke = stroke_on(&ev, Some(PhysicalKeyCode::KeyD), LINUX);
         assert_eq!(stroke.non_ascii_physical_char(LINUX), Some('d')); assert!(resolve_one(&ctrl_km, stroke, &empty, MatchOptions::logical_only()).is_empty());
@@ -679,7 +679,7 @@ fn hud_single_stroke_and_count_plus_stroke_labels() {
     assert_eq!(state.to_string(), "g"); assert_eq!(state.label_on(LINUX).as_deref(), Some("G"));
     assert_eq!(state.label_on(MAC).as_deref(), Some("G")); assert_eq!(appended_label(&g_machine, LINUX), "pre:G");
     let mod_km = Keymap::new().platform(LINUX).bind("mod+k mod+s", "item.select");
-    let mod_ev = command('k', ctrl_cmd());
+    let mod_ev = command('k', ctrl_mods());
     let mut mod_machine = ChordMachine::new();
     assert_pending(feed_key_l(&mut mod_machine, &mod_km, stroke_on(&mod_ev, None, LINUX), &scope, options)); assert_eq!(mod_machine.pending_count(), None);
     assert_eq!(mod_machine.pending_strokes()[0].chord, Chord::parse("mod+k").unwrap());
