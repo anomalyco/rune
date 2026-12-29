@@ -51,6 +51,17 @@ pub trait UpdateHooks: Send + Sync {
         ProfileLease::Unknown
     }
 
+    /// Asked before starting an automatic install (`auto_install_on_ready` or
+    /// `Platform::auto_install`).
+    ///
+    /// Returning `false` keeps the update `Ready` without consuming the automatic-install attempt;
+    /// the updater asks again on its next scheduled tick or when
+    /// `UpdaterService::reconsider_auto_install` is called. Manual installs and passive
+    /// install-on-quit do not call this hook.
+    fn may_auto_install(&self) -> bool {
+        true
+    }
+
     /// Runs synchronously right before spawning `--apply-update` (e.g. flushing SQLite/WAL
     /// handoff state or detaching sidecar grace timers depending on `kind`).
     fn on_before_handoff(&self, _kind: HandoffKind) {}

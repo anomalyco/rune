@@ -34,9 +34,23 @@ pub enum QuitDecision {
     Deferred,
 }
 
+/// What initiated an install awaiting quit consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOrigin {
+    /// Triggered explicitly by a caller via [`super::UpdaterService::install`].
+    Manual,
+    /// Triggered automatically by `auto_install_on_ready` or `Platform::auto_install`.
+    Automatic,
+}
+
 /// Host callback wired to `AppHandle::request_quit_then(QuitReason::Update, ...)` when the
 /// updater machine emits [`crate::machine::Effect::AskQuit`].
 pub type QuitRequester = Arc<dyn Fn(Attempt, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
+
+/// Like [`QuitRequester`], also reporting whether the install was triggered manually or
+/// automatically so hosts can handle the two differently when a user becomes active.
+pub type QuitRequesterWithOrigin =
+    Arc<dyn Fn(Attempt, InstallOrigin, Box<dyn FnOnce(QuitDecision) + Send>) + Send + Sync>;
 
 /// Staging progress published from the background worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
