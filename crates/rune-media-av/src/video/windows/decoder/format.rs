@@ -370,6 +370,37 @@ impl Decoder {
         }
     }
 
+    /// Applies a pending `Inbox::audio_track` switch with the inbox unlocked, returning a freshly
+    /// locked inbox guard.
+    pub(super) fn take_audio_track<'a>(
+        &mut self,
+        pipe: &'a Pipe,
+        mut s: std::sync::MutexGuard<'a, super::super::inbox::Inbox>,
+        job: &Job,
+        audio_end: &mut Option<f64>,
+    ) -> std::sync::MutexGuard<'a, super::super::inbox::Inbox> {
+        let Some(id) = s.audio_track.take() else { return s };
+        let (want, want_device) = (s.sound, s.output_device.clone());
+        drop(s);
+        let selected = match u32::try_from(id)
+            .ok()
+            .and_then(|index| mf::select_audio_stream(self.audio_reader.as_mut().unwrap_or(&mut self.reader), index).ok().map(|n| (index, n)))
+        {
+            Some((index, next)) => {
+                self.pending_audio.clear();
+                self.audio = StreamTrack::from_index(Some(index));
+                self.apply_audio_format(next, want, &want_device, &job.clock, audio_end);
+                Some(id)
+            }
+            None => self.audio.index().map(u64::from),
+        };
+        let mut s = pipe.lock();
+        s.news.push(News::AudioTrackSelected(selected));
+        drop(s);
+        (job.notify)();
+        pipe.lock()
+    }
+
     fn apply_audio_format(
         &mut self,
         next: Sound,

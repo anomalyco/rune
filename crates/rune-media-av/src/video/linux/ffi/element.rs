@@ -17,8 +17,8 @@ use super::{GstBusRef, GstCapsRef, GstSampleRef};
 
 /// Owned, sunk reference to a `GstElement` (always released with `gst_object_unref` on `Drop`).
 pub(crate) struct GstElementRef {
-    api: GstApi,
-    ptr: *mut c_void,
+    pub(super) api: GstApi,
+    pub(super) ptr: *mut c_void,
 }
 
 // SAFETY: GStreamer elements are internally thread-safe refcounted GObjects; each `GstElementRef`

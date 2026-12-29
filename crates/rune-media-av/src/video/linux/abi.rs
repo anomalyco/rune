@@ -49,6 +49,7 @@ pub(super) const GST_MESSAGE_ASYNC_DONE: c_int = 1 << 21;
 // `GstStreamType` (`<gst/gststreams.h>`).
 pub(super) const GST_STREAM_TYPE_AUDIO: c_uint = 1 << 1;
 pub(super) const GST_STREAM_TYPE_VIDEO: c_uint = 1 << 2;
+pub(super) const GST_STREAM_FLAG_SELECT: c_uint = 1 << 1;
 
 // `GstIteratorResult` (`<gst/gstiterator.h>`).
 pub(super) const GST_ITERATOR_DONE: c_int = 0;
@@ -241,6 +242,8 @@ pub(crate) struct GstApi {
     // libglib-2.0.so.0
     pub(super) g_free: unsafe extern "C" fn(*mut c_void),
     pub(super) g_error_free: unsafe extern "C" fn(*mut GError),
+    pub(super) g_list_append: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>,
+    pub(super) g_list_free: Option<unsafe extern "C" fn(*mut c_void)>,
 
     // libgobject-2.0.so.0
     pub(super) g_value_init: unsafe extern "C" fn(*mut GValue, usize) -> *mut GValue,
@@ -328,6 +331,14 @@ pub(crate) struct GstApi {
     pub(super) gst_stream_collection_get_stream:
         Option<unsafe extern "C" fn(*mut c_void, c_uint) -> *mut c_void>,
     pub(super) gst_stream_get_stream_type: Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
+    pub(super) gst_stream_get_stream_id: Option<unsafe extern "C" fn(*mut c_void) -> *const c_char>,
+    pub(super) gst_stream_get_stream_flags: Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
+    pub(super) gst_stream_get_tags: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub(super) gst_stream_get_caps: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+    pub(super) gst_tag_list_get_string:
+        Option<unsafe extern "C" fn(*const c_void, *const c_char, *mut *mut c_char) -> c_int>,
+    pub(super) gst_event_new_select_streams:
+        Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     pub(super) gst_caps_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
     pub(super) gst_caps_get_size: unsafe extern "C" fn(*const c_void) -> c_uint,
     pub(super) gst_caps_get_structure: unsafe extern "C" fn(*const c_void, c_uint) -> *const c_void,
@@ -508,6 +519,8 @@ fn load_and_init_api() -> Result<GstApi, String> {
         GstApi {
             g_free: dlsym_fn(glib, c"g_free")?,
             g_error_free: dlsym_fn(glib, c"g_error_free")?,
+            g_list_append: dlsym_opt(glib, c"g_list_append"),
+            g_list_free: dlsym_opt(glib, c"g_list_free"),
 
             g_value_init: dlsym_fn(gobj, c"g_value_init")?,
             g_value_unset: dlsym_fn(gobj, c"g_value_unset")?,
@@ -568,6 +581,12 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_stream_collection_get_size: dlsym_opt(gst, c"gst_stream_collection_get_size"),
             gst_stream_collection_get_stream: dlsym_opt(gst, c"gst_stream_collection_get_stream"),
             gst_stream_get_stream_type: dlsym_opt(gst, c"gst_stream_get_stream_type"),
+            gst_stream_get_stream_id: dlsym_opt(gst, c"gst_stream_get_stream_id"),
+            gst_stream_get_stream_flags: dlsym_opt(gst, c"gst_stream_get_stream_flags"),
+            gst_stream_get_tags: dlsym_opt(gst, c"gst_stream_get_tags"),
+            gst_stream_get_caps: dlsym_opt(gst, c"gst_stream_get_caps"),
+            gst_tag_list_get_string: dlsym_opt(gst, c"gst_tag_list_get_string"),
+            gst_event_new_select_streams: dlsym_opt(gst, c"gst_event_new_select_streams"),
             gst_caps_from_string: dlsym_fn(gst, c"gst_caps_from_string")?,
             gst_caps_get_size: dlsym_fn(gst, c"gst_caps_get_size")?,
             gst_caps_get_structure: dlsym_fn(gst, c"gst_caps_get_structure")?,

@@ -47,6 +47,9 @@
 mod android;
 #[cfg(target_os = "android")]
 use self::android as backend;
+mod audio_track;
+#[cfg(test)]
+mod audio_track_tests;
 mod chapters;
 mod control;
 #[cfg(all(
@@ -164,6 +167,7 @@ mod windows {
     pub(crate) fn unlayer(_: &Arc<Shared>, _: &NativeSurface) {}
 }
 
+pub use audio_track::AudioTrackInfo;
 pub use chapters::Chapter;
 pub(crate) use control::Control;
 pub use control::fold;

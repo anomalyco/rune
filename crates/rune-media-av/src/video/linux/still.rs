@@ -92,7 +92,7 @@ impl StillDecoder {
                 pipe.bus().timed_pop(POLL_NS).map(|ev| match ev {
                     BusEvent::AsyncDone => StillPrerollEvent::AsyncDone,
                     BusEvent::Error { message, .. } => StillPrerollEvent::Error(message),
-                    BusEvent::StreamCollection { has_audio } => {
+                    BusEvent::StreamCollection { has_audio, .. } => {
                         StillPrerollEvent::StreamCollection { has_audio }
                     }
                     _ => StillPrerollEvent::Other,

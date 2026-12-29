@@ -33,6 +33,8 @@ pub(super) trait Port {
     fn set_output_device(&mut self, uid: Option<&str>);
     /// Syncs native gapless looping (such as `AVPlayerLooper`) with the handle's `looping` flag.
     fn set_looping(&mut self, _looping: bool) {}
+    /// Discovers audio tracks once ready and applies any pending audio-track selection.
+    fn sync_audio_tracks(&mut self, _c: &mut Control) {}
     /// Whether the backend currently loops natively without needing `Effect::Restart`.
     fn native_looping(&self) -> bool { false }
     /// Returns `true` once when a native loop wrapped back to the start since the last turn.
@@ -137,6 +139,7 @@ pub(super) fn reconcile(c: &mut Control, port: &mut impl Port, now: Instant) {
     if port.alive() {
         if c.stage.ready() {
             port.set_looping(c.looping && !c.live_stream);
+            port.sync_audio_tracks(c);
         }
         send(c, port, Event::Reconcile { now });
     }

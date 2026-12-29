@@ -285,6 +285,9 @@ pub(super) fn drive(shared: &Arc<Shared>) {
             rune_core::time::now(),
             false,
         );
+        if let Some(w) = &native.worker {
+            w.sync_audio_track(ctl.audio_tracks.requested, ctl.audio_tracks.request_gen);
+        }
     }
     shared.settle(true);
 }
@@ -349,7 +352,11 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
             rune_core::time::now(),
             true,
         );
-        (active, host.pending_push)
+        let pending = host.pending_push;
+        if let Some(w) = &native.worker {
+            w.sync_audio_track(ctl.audio_tracks.requested, ctl.audio_tracks.request_gen);
+        }
+        (active, pending)
     };
     if let Some((frame, frame_id)) = pending_push {
         let res = match frame {

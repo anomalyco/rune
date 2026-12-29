@@ -197,7 +197,7 @@ fn run(pipe: &Pipe, job: Job) {
         }
     };
     rune_core::marks::mark("video.opened");
-    super::inbox::push_opened(pipe, d.facts, &job.source);
+    super::inbox::push_opened(pipe, d.facts, &job.source, d.audio_reader.as_ref().unwrap_or(&d.reader));
     (job.notify)();
     match d.decode(pipe, &job) {
         Err(e) if e == DEVICE_CHANGED || gpu::lost_since(generation) => {
@@ -353,6 +353,7 @@ impl Decoder {
                     if s.stop {
                         return Ok(());
                     }
+                    if s.audio_track.is_some() { s = self.take_audio_track(pipe, s, job, &mut audio_end); continue; }
                     if s.seek.is_some() {
                         end_due = None;
                         // The source moves with the inbox unlocked: the UI thread never waits

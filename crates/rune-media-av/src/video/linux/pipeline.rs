@@ -429,6 +429,7 @@ struct WorkerState {
     want_muted: bool,
     want_volume: f32,
     want_output_device: Option<String>,
+    want_audio_track: Option<(u64, u64)>,
     pending_seek: Option<SeekCmd>,
     last_pulled_at: Instant,
 
@@ -490,6 +491,7 @@ impl WorkerChannel {
                 want_muted: muted,
                 want_volume: volume,
                 want_output_device: output_device,
+                want_audio_track: None,
                 pending_seek: None,
                 last_pulled_at: rune_core::time::now(),
                 ready: false,

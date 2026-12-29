@@ -16,8 +16,11 @@ use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 use rune_win32::Win32::System::Variant::VT_UI8;
 use rune_win32::core::PCWSTR;
 
+mod audio_tracks;
 mod error;
 mod foreign;
+
+pub(super) use audio_tracks::{list_audio_tracks, select_audio_stream};
 mod format;
 mod reader_state;
 
