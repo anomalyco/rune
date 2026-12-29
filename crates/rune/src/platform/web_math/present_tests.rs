@@ -389,3 +389,49 @@ fn commit_web_event_frame_handles_max_gap_post_event_hitch_and_retarget() {
     let d_after = bar_x(&rt, "a") - a0;
     assert!((d_after - 19.0).abs() < 0.5, "overrun should hold new track, got {d_after:.2}");
 }
+
+#[test]
+fn reconcile_web_page_scroll_clears_band_cache_and_marks_covered_dirty() {
+    // Normal scroll inside the current band: keeps cached band and skips redraw.
+    let mut band = Some(1275.0);
+    assert_eq!(
+        reconcile_web_page_scroll(&mut band, false, false, false),
+        WebPageScrollAction { request_redraw: false, mark_covered_dirty: false }
+    );
+    assert_eq!(band, Some(1275.0));
+
+    // Normal scroll to a new band while visible: requests redraw without discarding band cache
+    // (sync_band compares against the new page_offset()).
+    assert_eq!(
+        reconcile_web_page_scroll(&mut band, true, false, false),
+        WebPageScrollAction { request_redraw: true, mark_covered_dirty: false }
+    );
+    assert_eq!(band, Some(1275.0));
+
+    // #13492: canvas landed offscreen -> Occluded(true), then scroll arrives with canvas_moved=true.
+    // Must clear cached_band so sync_band always rewrites transform on reveal, and mark covered
+    // dirty instead of firing a suppressed occluded rAF.
+    assert_eq!(
+        reconcile_web_page_scroll(&mut band, true, true, true),
+        WebPageScrollAction { request_redraw: false, mark_covered_dirty: true }
+    );
+    assert_eq!(band, None);
+
+    // Preemptive visible jump where keepPageCanvasInView temporarily moved transform, even if
+    // page_offset() did not change (band_moved=false): must clear cached_band and request redraw
+    // so sync_band restores the exact band transform.
+    band = Some(0.0);
+    assert_eq!(
+        reconcile_web_page_scroll(&mut band, false, true, false),
+        WebPageScrollAction { request_redraw: true, mark_covered_dirty: false }
+    );
+    assert_eq!(band, None);
+
+    // Covered scroll where canvas moved even if page_offset() matched: still marks covered dirty.
+    band = Some(0.0);
+    assert_eq!(
+        reconcile_web_page_scroll(&mut band, false, true, true),
+        WebPageScrollAction { request_redraw: false, mark_covered_dirty: true }
+    );
+    assert_eq!(band, None);
+}

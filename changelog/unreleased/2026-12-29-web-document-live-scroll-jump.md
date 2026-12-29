@@ -1,0 +1,1 @@
+- Web: kept a live `App::web_document` canvas overlapping the viewport on scroll jumps that leave it wholly outside the window, and invalidated the cached band transform (and marked covered state dirty when occluded) whenever `bridge.js` temporarily repositions it, so pages do not stall blank after `IntersectionObserver` reports the canvas offscreen (#13492).

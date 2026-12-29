@@ -417,6 +417,42 @@ pub(crate) fn commit_web_event_frame<T: ?Sized>(
     now_animating
 }
 
+/// Outcome of reconciling an `App::web_document` scroll event with the cached canvas band
+/// transform (`Running::band`) and surface coverage state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebPageScrollAction {
+    /// Request a browser `rAF` redraw now (`false` while covered so a suppressed redraw cannot
+    /// clear `WebRafPhase::Occluded { dirty: true }`).
+    pub(crate) request_redraw: bool,
+    /// Mark covered state dirty (`Running::note_covered_dirty`) so `Occluded(false)` triggers a
+    /// catch-up redraw on both GPU and CPU-canvas backends.
+    pub(crate) mark_covered_dirty: bool,
+}
+
+/// Reconciles `cached_band` (`Running::band`) and redraw scheduling after `set_page_scroll` for
+/// an `App::web_document` scroll event.
+///
+/// When `bridge.js::keepPageCanvasInView` temporarily moved `canvas.style.transform` to keep an
+/// offscreen canvas intersecting the viewport, `cached_band` is cleared so `sync_band` always
+/// writes the true `page_offset()` on the next frame (even when `page_offset()` matches the prior
+/// cached band) and a redraw or covered-dirty wake is scheduled even when `band_moved` is `false`.
+#[inline]
+pub(crate) fn reconcile_web_page_scroll(
+    cached_band: &mut Option<f32>,
+    band_moved: bool,
+    canvas_moved: bool,
+    covered: bool,
+) -> WebPageScrollAction {
+    if canvas_moved {
+        *cached_band = None;
+    }
+    let needs_redraw = band_moved || canvas_moved;
+    WebPageScrollAction {
+        request_redraw: needs_redraw && !covered,
+        mark_covered_dirty: needs_redraw && covered,
+    }
+}
+
 #[cfg(test)]
 #[path = "present_tests.rs"]
 mod tests;

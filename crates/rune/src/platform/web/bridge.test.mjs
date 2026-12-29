@@ -11288,7 +11288,7 @@ test('presented hands off [data-rune-static] in web_document and full-window mod
     }
 });
 
-test('web_document keeps an offscreen canvas over the viewport until the first frame presents (#13471)', () => {
+test('web_document keeps an offscreen canvas over the viewport before and after present (#13471, #13492)', () => {
     const makeScrolled = (scrollY, page = true) => {
         const { doc, win, body } = installDom();
         win.scrollY = scrollY;
@@ -11341,13 +11341,32 @@ test('web_document keeps an offscreen canvas over the viewport until the first f
             bridge.syncPage(h, 1312, false);
             assert.equal(h.band.style.height, '4860px');
 
-            // Once presented, band height returns to the live page height and scrolls stop moving it.
+            // Once presented, band height returns to the live page height and stays there, while
+            // scrolls that leave the canvas wholly offscreen still move it over the viewport (#13492).
             canvas.style.transform = 'translate3d(0,1744px,0)';
             bridge.presented(h);
             assert.equal(h.band.style.height, '1312px');
-            win.scrollY = 4000;
+
+            // Still overlapping the viewport after present: leave transform alone.
+            win.scrollY = 2000;
             win.dispatchEvent({ type: 'scroll' });
             assert.equal(canvas.style.transform, 'translate3d(0,1744px,0)');
+            assert.equal(h.band.style.height, '1312px');
+
+            // Wholly offscreen after present (e.g. scrollTo(0, 0) in the same frame sync_band
+            // moved the canvas to 1275px): pull back over scrollY without expanding band height.
+            canvas.style.transform = 'translate3d(0,1275px,0)';
+            win.scrollY = 0;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,0px,0)');
+            assert.equal(h.band.style.height, '1312px');
+
+            // Jumping wholly below the canvas after present also keeps it in view without
+            // re-expanding the live band height.
+            win.scrollY = 4000;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,4000px,0)');
+            assert.equal(h.band.style.height, '1312px');
         } finally {
             Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
             bridge.destroy(h);
@@ -11371,6 +11390,69 @@ test('web_document keeps an offscreen canvas over the viewport until the first f
         try {
             assert.equal(canvas.style.transform, 'translate3d(0,0,0)');
         } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 4. Post-present scrolls signal `canvasMoved` on both fast and JSON paths only when
+    // keepPageCanvasInView moved `canvas.style.transform`, so Rust invalidates `Running::band`.
+    for (const useFast of [true, false]) {
+        const { doc, win, body } = installDom();
+        win.scrollY = 0;
+        win.innerHeight = 800;
+        doc.documentElement.scrollHeight = 4860;
+        const canvas = doc.createElement('canvas');
+        canvas.style.transform = 'translate3d(0,0,0)';
+        canvas.getBoundingClientRect = () => {
+            const m = /translate3d\(0,\s*(-?[\d.]+)(?:px)?,\s*0\)/.exec(canvas.style.transform ?? '');
+            const docTop = m ? Number(m[1]) : 0;
+            const top = docTop - win.scrollY;
+            return { left: 0, top, right: 1280, bottom: top + 1312, width: 1280, height: 1312 };
+        };
+        body.append(canvas);
+        const fastEvents = [];
+        const jsonEvents = [];
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        const h = bridge.mount(
+            canvas,
+            msg => jsonEvents.push(JSON.parse(msg)),
+            false, false, true, 'data-testid', false, false, false,
+            useFast ? (tag, arg0, x, y) => fastEvents.push([tag, arg0, x, y]) : null,
+        );
+        try {
+            bridge.syncPage(h, 4860, false);
+            bridge.presented(h);
+            fastEvents.length = 0;
+            jsonEvents.length = 0;
+
+            // Live scroll inside the current band: transform untouched, canvasMoved = false.
+            canvas.style.transform = 'translate3d(0,1275px,0)';
+            win.scrollY = 1531;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,1275px,0)');
+            if (useFast) assert.deepEqual(fastEvents.pop(), [8, 0, 1531, 0]);
+            else assert.deepEqual(jsonEvents.pop(), { kind: 'scroll', y: 1531 });
+
+            // Jump to top while canvas sits at 1275..2587 (#13492): moves canvas and sets flag.
+            win.scrollY = 0;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,0px,0)');
+            if (useFast) assert.deepEqual(fastEvents.pop(), [8, 1, 0, 0]);
+            else assert.deepEqual(jsonEvents.pop(), { kind: 'scroll', y: 0, canvasMoved: true });
+
+            // Follow-up wheel scroll to y=40 overlaps the canvas: transform stays, flag = false.
+            win.scrollY = 40;
+            win.dispatchEvent({ type: 'scroll' });
+            assert.equal(canvas.style.transform, 'translate3d(0,0px,0)');
+            if (useFast) assert.deepEqual(fastEvents.pop(), [8, 0, 40, 0]);
+            else assert.deepEqual(jsonEvents.pop(), { kind: 'scroll', y: 40 });
+        } finally {
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
             bridge.destroy(h);
         }
     }

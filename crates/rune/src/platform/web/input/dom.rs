@@ -217,7 +217,7 @@ impl Running {
         true
     }
 
-    fn apply_scroll(&mut self, y: f32) -> bool {
+    fn apply_scroll(&mut self, y: f32, canvas_moved: bool) -> bool {
         let (moved, hover) = {
             let rt = self.app.rt_mut();
             let before = rt.page_scroll_y();
@@ -230,7 +230,10 @@ impl Running {
         if let Some((x, y)) = hover {
             self.app.pointer_move(x, y);
         }
-        moved
+        let covered = self.is_covered_now();
+        let action = web_math::present::reconcile_web_page_scroll(&mut self.band, moved, canvas_moved, covered);
+        if action.mark_covered_dirty { self.note_covered_dirty(); }
+        action.request_redraw
     }
 
     fn apply_hover(&mut self, wx: f32, wy: f32) -> bool {
@@ -274,7 +277,7 @@ impl Running {
             }
             FAST_SCROLL => {
                 self.frame_touch.mark_full();
-                self.apply_scroll(x)
+                self.apply_scroll(x, arg0 != 0)
             }
             FAST_TOUCH_HANDLE_DRAG => self.apply_touch_handle_drag(x, y, window),
             FAST_TOUCH_HOLD_CONFIRM => self.apply_touch_hold_confirm(arg0, window),
@@ -729,7 +732,10 @@ impl Running {
             Some("secondary_browser") => { self.app.rt_mut().secondary_abandon(); return false; }
             // The page scrolled: draw the band in view, and hover what is now under the pointer.
             // The redraw that follows the event draws it; nothing commits.
-            Some("scroll") => return self.apply_scroll(event["y"].as_f64().unwrap_or(0.0) as f32),
+            Some("scroll") => return self.apply_scroll(
+                event["y"].as_f64().unwrap_or(0.0) as f32,
+                event["canvasMoved"].as_bool().unwrap_or(false),
+            ),
             // A page's horizontal viewport scrolled natively, by the browser's own compositor.
             Some("scroll_x") => {
                 let path = event["path"].as_str().unwrap_or_default();

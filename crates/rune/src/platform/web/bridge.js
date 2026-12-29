@@ -2633,10 +2633,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (page) {
         const scrolled = () => {
             h.lastScrollAt = performance.now();
-            if (!h.presented) keepPageCanvasInView(h);
+            const movedCanvas = keepPageCanvasInView(h);
             if ((h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h);
-            if (sendFast) sendFast(FAST_SCROLL, 0, window.scrollY, 0);
-            else send({ kind: 'scroll', y: window.scrollY });
+            if (sendFast) sendFast(FAST_SCROLL, movedCanvas ? 1 : 0, window.scrollY, 0);
+            else send({ kind: 'scroll', y: window.scrollY, ...(movedCanvas ? { canvasMoved: true } : {}) });
         };
         keepPageCanvasInView(h);
         listen(window, 'scroll', scrolled, { passive: true });
@@ -7487,29 +7487,33 @@ export function scheduleA11y(h, attempt = 0, delayMs = 150) {
     entry.cancel = cancelFn;
 }
 
-// Until the first frame presents, keep a page's canvas overlapping the viewport so
+// Keep a page's canvas overlapping the viewport whenever it lands wholly outside the window so
 // IntersectionObserver does not leave it stuck occluded while `sync_band` waits for a frame.
+// Returns true when this call moved `canvas.style.transform`.
 function keepPageCanvasInView(h) {
-    if (!h.page || h.presented || h.disposed) return;
+    if (!h.page || h.disposed) return false;
     const win = handleWin(h);
     const y = win?.scrollY;
     const viewH = win?.innerHeight ?? globalThis.innerHeight;
-    if (!Number.isFinite(y) || !Number.isFinite(viewH) || viewH <= 0) return;
+    if (!Number.isFinite(y) || !Number.isFinite(viewH) || viewH <= 0) return false;
     const r = h.canvas.getBoundingClientRect?.();
-    if (!r || !(r.bottom > r.top)) return;
+    if (!r || !(r.bottom > r.top)) return false;
     const top = Math.max(0, y);
+    let moved = false;
     if (r.bottom <= 0 || r.top >= viewH) {
         h.canvas.style.transform = `translate3d(0,${top}px,0)`;
+        moved = true;
     }
     // Before `syncPage` sizes the `overflow: clip` band wrapper (or when the static export is
     // taller than the initial layout), keep it covering the scrolled viewport so it does not clip
     // the canvas out of IntersectionObserver.
-    if (h.band && top > 0 && h.pageHeight <= top) {
+    if (!h.presented && h.band && top > 0 && h.pageHeight <= top) {
         const docH = handleDoc(h)?.documentElement?.scrollHeight;
         const targetH = Number.isFinite(docH) && docH > top ? docH : top + viewH;
         const curH = parseFloat(h.band.style.height) || 0;
         if (targetH > curH) h.band.style.height = `${targetH}px`;
     }
+    return moved;
 }
 
 // A page's height and whether a Rune control has the keyboard (scroll keys are the page's
