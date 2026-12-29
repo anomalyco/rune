@@ -17,9 +17,9 @@ default = ["embedded-fonts", "web-browser"]
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`.
 embedded-fonts = ["embedded-sans", "embedded-mono"]
 # Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
-# as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
-# first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
-# demand.
+# as raw RFC 1951 DEFLATE streams (~0.58 MiB on macOS with `post` v2 glyph names; ~0.42 MiB unhinted
+# on other native/WASI targets) and inflated lazily on first use; on browser `wasm32`, cut-Inter
+# faces are embedded and full Inter faces are fetched on demand.
 embedded-sans = ["dep:rune-deflate"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
