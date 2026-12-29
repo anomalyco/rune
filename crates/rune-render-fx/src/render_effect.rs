@@ -41,7 +41,7 @@ const MAX_AUX_SLOTS: u8 = 8;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct EffectUniforms {
-    meta: [u32; 4],
+    effect_meta: [u32; 4],
     sizes: [f32; 4],
     params0: [f32; 4],
     params1: [f32; 4],
@@ -53,12 +53,12 @@ struct EffectUniforms {
 
 const _: () = {
     assert!(size_of::<EffectUniforms>() == 624);
-    assert!(offset_of!(EffectUniforms, meta) == 0);
+    assert!(offset_of!(EffectUniforms, effect_meta) == 0);
     assert!(offset_of!(EffectUniforms, sizes) == 16);
     assert!(offset_of!(EffectUniforms, taps) == 112);
 };
 crate::pod::impl_pod_zeroable!(EffectUniforms {
-    meta: [u32; 4],
+    effect_meta: [u32; 4],
     sizes: [f32; 4],
     params0: [f32; 4],
     params1: [f32; 4],
@@ -483,7 +483,7 @@ fn clip_alpha_pass(
     alpha: f32,
 ) -> PlannedPass {
     let mut u = EffectUniforms::zeroed();
-    u.meta = [OP_CLIP_ALPHA, u32::from(clip.is_some()), 0, 0];
+    u.effect_meta = [OP_CLIP_ALPHA, u32::from(clip.is_some()), 0, 0];
     u.sizes = [size[0] as f32, size[1] as f32, size[0] as f32, size[1] as f32];
     if let Some(c) = clip {
         u.params0 = c;
@@ -506,7 +506,7 @@ fn push_blur(
     for &next_size in &plan.down_steps {
         let dst = cur.other_ping();
         let mut u = EffectUniforms::zeroed();
-        u.meta = [OP_RESAMPLE, tile.as_u32(), 0, 0];
+        u.effect_meta = [OP_RESAMPLE, tile.as_u32(), 0, 0];
         u.sizes = [cur_size[0] as f32, cur_size[1] as f32, next_size[0] as f32, next_size[1] as f32];
         passes.push(PlannedPass { a: cur, b: cur, dst, viewport: next_size, uniforms: u });
         cur = dst;
@@ -519,7 +519,7 @@ fn push_blur(
         }
         let dst = cur.other_ping();
         let mut u = EffectUniforms::zeroed();
-        u.meta = [op, tile.as_u32(), k.radius as u32, 0];
+        u.effect_meta = [op, tile.as_u32(), k.radius as u32, 0];
         u.sizes = [cur_size[0] as f32, cur_size[1] as f32, cur_size[0] as f32, cur_size[1] as f32];
         for (idx, &w) in k.weights[..=k.radius].iter().enumerate() {
             u.taps[idx][0] = w;
@@ -530,7 +530,7 @@ fn push_blur(
     if cur_size != size {
         let dst = cur.other_ping();
         let mut u = EffectUniforms::zeroed();
-        u.meta = [OP_RESAMPLE, tile.as_u32(), 0, 0];
+        u.effect_meta = [OP_RESAMPLE, tile.as_u32(), 0, 0];
         u.sizes = [cur_size[0] as f32, cur_size[1] as f32, size[0] as f32, size[1] as f32];
         passes.push(PlannedPass { a: cur, b: cur, dst, viewport: size, uniforms: u });
         cur = dst;
@@ -589,7 +589,7 @@ fn plan_step(
             let blurred = push_blur(passes, orig, size, *sigma_x, *sigma_y, TileMode::Decal);
             let dst = blurred.other_ping();
             let mut u = EffectUniforms::zeroed();
-            u.meta = [OP_BLUR_MASK, style.as_u32(), 0, 0];
+            u.effect_meta = [OP_BLUR_MASK, style.as_u32(), 0, 0];
             u.sizes = sz;
             passes.push(PlannedPass { a: blurred, b: orig, dst, viewport: size, uniforms: u });
             *aux_depth = saved_depth;
@@ -607,7 +607,7 @@ fn plan_step(
             let blurred = push_blur(passes, orig, size, *sigma_x, *sigma_y, TileMode::Decal);
             let dst = blurred.other_ping();
             let mut u = EffectUniforms::zeroed();
-            u.meta = [OP_DROP_SHADOW, u32::from(*shadow_only), 0, 0];
+            u.effect_meta = [OP_DROP_SHADOW, u32::from(*shadow_only), 0, 0];
             u.sizes = sz;
             u.params0 = [
                 if dx.is_finite() { *dx } else { 0.0 },
@@ -631,7 +631,7 @@ fn plan_step(
                 match f {
                     ColorFilterStep::Matrix(m) => {
                         let rows = m.to_rows();
-                        u.meta = [OP_COLOR_MATRIX, u32::from(srgb), 0, 0];
+                        u.effect_meta = [OP_COLOR_MATRIX, u32::from(srgb), 0, 0];
                         u.params0 = [rows[0][0], rows[0][1], rows[0][2], rows[0][3]];
                         u.params1 = [rows[1][0], rows[1][1], rows[1][2], rows[1][3]];
                         u.params2 = [rows[2][0], rows[2][1], rows[2][2], rows[2][3]];
@@ -642,7 +642,7 @@ fn plan_step(
                         if mode.as_u8() > MAX_INLINE_WGSL_BLEND_MODE {
                             return None;
                         }
-                        u.meta = [OP_COLOR_BLEND, u32::from(mode.as_u8()), u32::from(srgb), 0];
+                        u.effect_meta = [OP_COLOR_BLEND, u32::from(mode.as_u8()), u32::from(srgb), 0];
                         u.params1 = color;
                     }
                 }
@@ -654,7 +654,7 @@ fn plan_step(
         RenderEffect::Offset { dx, dy } => {
             let dst = cur.other_ping();
             let mut u = EffectUniforms::zeroed();
-            u.meta = [OP_OFFSET, 0, 0, 0];
+            u.effect_meta = [OP_OFFSET, 0, 0, 0];
             u.sizes = sz;
             u.params0 = [
                 if dx.is_finite() { *dx } else { 0.0 },
@@ -692,7 +692,7 @@ fn plan_step(
             let src_out = plan_chain_inner(passes, saved_in, size, src, srgb, aux_depth, max_aux)?;
             let out = src_out.other_ping();
             let mut u = EffectUniforms::zeroed();
-            u.meta = [OP_BLEND_IMAGES, u32::from(mode.as_u8()), 0, 0];
+            u.effect_meta = [OP_BLEND_IMAGES, u32::from(mode.as_u8()), 0, 0];
             u.sizes = sz;
             passes.push(PlannedPass { a: src_out, b: saved_dst, dst: out, viewport: size, uniforms: u });
             *aux_depth = saved_depth;

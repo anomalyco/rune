@@ -38,7 +38,7 @@ pub struct GpuShaderImage<'a> {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ShaderUniforms {
-    meta: [u32; 4],
+    shader_meta: [u32; 4],
     meta2: [u32; 4],
     inv0: [f32; 4],
     inv1: [f32; 4],
@@ -53,12 +53,12 @@ struct ShaderUniforms {
 
 const _: () = {
     assert!(size_of::<ShaderUniforms>() == 464);
-    assert!(offset_of!(ShaderUniforms, meta) == 0);
+    assert!(offset_of!(ShaderUniforms, shader_meta) == 0);
     assert!(offset_of!(ShaderUniforms, stop_colors) == 144);
     assert!(offset_of!(ShaderUniforms, stop_pos) == 400);
 };
 crate::pod::impl_pod_zeroable!(ShaderUniforms {
-    meta: [u32; 4],
+    shader_meta: [u32; 4],
     meta2: [u32; 4],
     inv0: [f32; 4],
     inv1: [f32; 4],
@@ -491,7 +491,7 @@ impl PaintShaderPass {
 
 fn color_draw(dst: TexRef, color: [f32; 4]) -> PlannedDraw {
     let mut u = ShaderUniforms::zeroed();
-    u.meta[0] = OP_COLOR;
+    u.shader_meta[0] = OP_COLOR;
     u.color = color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
     PlannedDraw { a: TexRef::Dummy, b: TexRef::Dummy, dst, uniforms: u }
 }
@@ -524,7 +524,7 @@ fn plan_filter_steps(
         match step {
             ColorFilterStep::Matrix(m) => {
                 let rows = m.to_rows();
-                u.meta = [OP_COLOR_MATRIX, u32::from(srgb), 0, 0];
+                u.shader_meta = [OP_COLOR_MATRIX, u32::from(srgb), 0, 0];
                 for (r, row) in rows.iter().enumerate() {
                     u.stop_colors[r] = [row[0], row[1], row[2], row[3]];
                 }
@@ -534,7 +534,7 @@ fn plan_filter_steps(
                 if mode.as_u8() > MAX_INLINE_WGSL_BLEND_MODE {
                     return false;
                 }
-                u.meta = [OP_COLOR_BLEND, u32::from(mode.as_u8()), u32::from(srgb), 0];
+                u.shader_meta = [OP_COLOR_BLEND, u32::from(mode.as_u8()), u32::from(srgb), 0];
                 u.color = *color;
             }
         }
@@ -572,7 +572,7 @@ fn plan_shader(
                 return true;
             };
             let mut u = ShaderUniforms::zeroed();
-            u.meta = [OP_IMAGE, tile_x.as_u32(), tile_y.as_u32(), sampling.as_u32()];
+            u.shader_meta = [OP_IMAGE, tile_x.as_u32(), tile_y.as_u32(), sampling.as_u32()];
             [u.inv0, u.inv1, u.inv2] = inv;
             u.geom0 = [origin[0], origin[1], img.size[0] as f32, img.size[1] as f32];
             out.push(PlannedDraw { a: TexRef::Image(idx), b: TexRef::Dummy, dst, uniforms: u });
@@ -611,7 +611,7 @@ fn plan_shader(
                     3
                 }
             };
-            u.meta = [OP_GRADIENT, kind_id, tile.as_u32(), interpolation.as_u32()];
+            u.shader_meta = [OP_GRADIENT, kind_id, tile.as_u32(), interpolation.as_u32()];
             u.meta2 = [norm.len() as u32, 0, 0, 0];
             [u.inv0, u.inv1, u.inv2] = inv;
             u.geom0 = [origin[0], origin[1], 0.0, 0.0];
@@ -636,7 +636,7 @@ fn plan_shader(
                 return false;
             }
             let mut u = ShaderUniforms::zeroed();
-            u.meta = [OP_COMPOSE, u32::from(mode.as_u8()), 0, 0];
+            u.shader_meta = [OP_COMPOSE, u32::from(mode.as_u8()), 0, 0];
             out.push(PlannedDraw {
                 a: TexRef::Scratch(slot_d),
                 b: TexRef::Scratch(slot_s),

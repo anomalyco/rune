@@ -486,22 +486,22 @@ alias BufAlias = Buffer;
 @group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
 
 fn short(long: f32) -> f32 {
-    let auto = long + 1.0;
-    let this = auto * 2.0;
-    return this;
+    let signed = long + 1.0;
+    let char = signed * 2.0;
+    return char;
 }
 
 @compute @workgroup_size(1)
 fn cs_main() {
     let private = Buffer(1.0, 4u, vec2<f32>(2.0, 3.0));
-    let template = BufAlias();
-    let typename = BufAlias(5.0, 6u, vec2<f32>(7.0, 8.0));
+    let dword = BufAlias();
+    let technique = BufAlias(5.0, 6u, vec2<f32>(7.0, 8.0));
     let loaded = s_buf;
     let q = loaded.int / 2u;
     let f = f32(1);
     let sf = float(2.0);
     let mv = u_mat.m * vec2<f32>(1.0, 0.0);
-    out_buf[0u] = short(private.float + template.float + typename.float + u_buf.float)
+    out_buf[0u] = short(private.float + dword.float + technique.float + u_buf.float)
         + f32(q)
         + f
         + sf.x
@@ -521,8 +521,8 @@ fn cs_main() {
         "_r_Buffer _rune_load_ro_Buffer(ByteAddressBuffer _b, uint _off)",
         "float _r_short(float _r_long)",
         "const _r_Buffer _r_private = _ctor__r_Buffer(1.0, 4u, float2(2.0, 3.0));",
-        "const _r_Buffer _r_template = ((_r_Buffer)0);",
-        "const _r_Buffer _r_typename = _ctor__r_Buffer(5.0, 6u, float2(7.0, 8.0));",
+        "const _r_Buffer _r_dword = ((_r_Buffer)0);",
+        "const _r_Buffer _r_technique = _ctor__r_Buffer(5.0, 6u, float2(7.0, 8.0));",
         "_rune_div_uint(loaded._r_int, 2u)",
         "const float f = ((float)(1));",
         "const _r_float sf = _ctor__r_float(2.0);",

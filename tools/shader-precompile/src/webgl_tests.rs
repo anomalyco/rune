@@ -301,3 +301,42 @@ fn blur_atlas_shaders_translate_to_valid_webgl2_glsl() {
     check_webgl2_shader("blur_atlas_blur", &blur, &[]).unwrap_or_else(|e| panic!("{e}"));
     check_webgl2_shader("blur_atlas_composite", &comp, &[]).unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[test]
+fn runtime_wgsl_shaders_validate_in_naga() {
+    let root = repo_root();
+    let paint_rs = read_lf(&root, "crates/rune-render-fx/src/paint_shader/wgsl.rs");
+    let common = extract_raw_wgsl(&paint_rs, "pub(crate) const COMMON_WGSL: &str = r#\"");
+    let paint_body = extract_raw_wgsl(&paint_rs, "pub(super) const BODY_WGSL: &str = r#\"");
+    let effect_rs = read_lf(&root, "crates/rune-render-fx/src/render_effect/wgsl.rs");
+    let effect_body = extract_raw_wgsl(&effect_rs, "pub(super) const BODY_WGSL: &str = r#\"");
+
+    let grade_rs = read_lf(&root, "crates/rune-media-av/src/grade/shader.rs");
+    let grade_base = extract_raw_wgsl(&grade_rs, "    out.push_str(\n        r#\"");
+    let grade_temporal = extract_raw_wgsl(&grade_rs, "        out.push_str(\n            r#\"");
+    let grade_hist1 = crate::inventory::extract_escaped_wgsl(
+        &grade_rs,
+        "        if depth == 1 {\n            out.push_str(\"",
+    );
+    let grade_hist2 = crate::inventory::extract_escaped_wgsl(
+        &grade_rs,
+        "        } else {\n            out.push_str(\"",
+    );
+    let grade_tail = "fn grade_custom(a: vec4<f32>, b: vec4<f32>, uv: vec2<f32>, p: array<vec4<f32>, 4>) -> vec4<f32> { return a + b * 0.0 + vec4<f32>(uv * 0.0, f32(grade_frame_index() + grade_history_count()) * 0.0, p[0].x * 0.0); }\n@fragment fn fs_custom(in: VsOut) -> @location(0) vec4<f32> { return grade_custom(grade_sample(in.uv), grade_sample_secondary(in.uv), in.uv, array<vec4<f32>, 4>(u.v0, u.v1, u.v2, u.v3)); }\n";
+
+    let cases = [
+        ("render_effect", format!("{common}\n{effect_body}")),
+        ("paint_shader", format!("{common}\n{paint_body}")),
+        ("grade_temporal_d1", format!("{grade_base}{grade_temporal}{grade_hist1}{grade_tail}")),
+        ("grade_temporal_d2", format!("{grade_base}{grade_temporal}{grade_hist2}{grade_tail}")),
+    ];
+    for (name, src) in &cases {
+        let m = wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&m)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for (name, src) in &cases[..2] {
+        check_webgl2_shader(name, src, &[]).unwrap_or_else(|e| panic!("{e}"));
+    }
+}

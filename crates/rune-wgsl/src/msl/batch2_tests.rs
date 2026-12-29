@@ -363,25 +363,25 @@ fn issue_8517_reserved_table_is_sorted_and_identifiers_escape() {
     assert_eq!(msl_fn_name("kernel", false), "_r_kernel");
 
     let src = r#"
-const class: f32 = 1.5;
-override template: u32 = 2u;
+const constant: f32 = 1.5;
+override threadgroup: u32 = 2u;
 
 struct device {
-    operator: f32,
+    vertex: f32,
     kernel: u32,
 }
 
 alias DevAlias = device;
 
 @group(0) @binding(0) var<uniform> thread: device;
-@group(0) @binding(1) var<storage, read_write> union: array<f32>;
+@group(0) @binding(1) var<storage, read_write> metal: array<f32>;
 
-fn friend(double: f32) -> f32 {
+fn stitchable(double: f32) -> f32 {
     let kernel = 1i;
     let _r_kernel = 2i;
     let INFINITY = 3.0;
     let float4 = 4.0;
-    return double + class + f32(template + u32(kernel + _r_kernel)) + INFINITY + float4;
+    return double + constant + f32(threadgroup + u32(kernel + _r_kernel)) + INFINITY + float4;
 }
 
 @compute @workgroup_size(1)
@@ -389,24 +389,24 @@ fn main() {
     let a = device(1.0, 2u);
     let b = DevAlias(3.0, 4u);
     let rsqrt = 4.0;
-    union[0u] = friend(thread.operator + a.operator + b.operator) + inverseSqrt(rsqrt);
+    metal[0u] = stitchable(thread.vertex + a.vertex + b.vertex) + inverseSqrt(rsqrt);
 }
 "#;
     let opts = MslOptions {
-        overrides: BTreeMap::from([("template".to_owned(), 7.0)]),
+        overrides: BTreeMap::from([("threadgroup".to_owned(), 7.0)]),
         ..Default::default()
     };
     let out = compile_to_msl(src, &opts).expect("compile #8517 MSL");
     assert_eq!(out.entry_points, vec![("main_".to_owned(), WgslStage::Compute, [1, 1, 1])]);
     for expected in [
-        "constant float _r_class = 1.5f;",
-        "constant uint _r_template = 7u;",
+        "constant float _r_constant = 1.5f;",
+        "constant uint _r_threadgroup = 7u;",
         "struct _r_device {",
-        "float _r_operator;",
+        "float _r_vertex;",
         "uint _r_kernel;",
         "constant _r_device& _r_thread",
-        "device float* _r_union",
-        "float _r_friend(float _r_double",
+        "device float* _r_metal",
+        "float _r_stitchable(float _r_double",
         "const auto _r_kernel = 1;",
         "const auto _rune_loc__r_kernel_0 = 2;",
         "const auto _r_INFINITY = 3.0f;",
@@ -726,20 +726,20 @@ fn main() {
 fn issue_8518_filtered_entry_point_forwards_workgroup_globals() {
     let src = r#"
 @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
-var<workgroup> shared: u32;
+var<workgroup> wg_val: u32;
 var<workgroup> unused_wg: u32;
 
 fn wg_leaf(delta: u32) -> u32 {
-    shared = shared + delta;
-    return shared;
+    wg_val = wg_val + delta;
+    return wg_val;
 }
 
 fn wg_mid(delta: u32) -> u32 {
     return wg_leaf(delta);
 }
 
-fn wg_shadow(shared: u32) -> u32 {
-    return wg_leaf(shared) + shared;
+fn wg_shadow(wg_val: u32) -> u32 {
+    return wg_leaf(wg_val) + wg_val;
 }
 
 fn plain(x: u32) -> u32 {
@@ -761,21 +761,21 @@ fn cs_other() {
     let out = compile_to_msl(src, &opts).expect("compile filtered workgroup helper MSL");
     assert_eq!(
         fn_signature(&out.source, "uint wg_leaf("),
-        "uint wg_leaf(uint delta, threadgroup uint& shared)"
+        "uint wg_leaf(uint delta, threadgroup uint& wg_val)"
     );
     assert_eq!(
         fn_signature(&out.source, "uint wg_mid("),
-        "uint wg_mid(uint delta, threadgroup uint& shared)"
+        "uint wg_mid(uint delta, threadgroup uint& wg_val)"
     );
     assert_eq!(
         fn_signature(&out.source, "uint wg_shadow("),
-        "uint wg_shadow(uint shared, threadgroup uint& _rune_wg_shared_0)"
+        "uint wg_shadow(uint wg_val, threadgroup uint& _rune_wg_wg_val_0)"
     );
     assert_eq!(fn_signature(&out.source, "uint plain("), "uint plain(uint x)");
-    assert!(out.source.contains("wg_leaf(delta, shared)"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("wg_leaf(shared, _rune_wg_shared_0)"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("wg_mid(2u, shared)"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("wg_shadow(3u, shared)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_leaf(delta, wg_val)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_leaf(wg_val, _rune_wg_wg_val_0)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_mid(2u, wg_val)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_shadow(3u, wg_val)"), "MSL:\n{}", out.source);
     assert!(out.source.contains("plain(4u)"), "MSL:\n{}", out.source);
     assert!(!out.source.contains("unused_wg"), "unused workgroup leaked:\n{}", out.source);
     assert!(!out.source.contains("cs_other"), "unused entry point leaked:\n{}", out.source);

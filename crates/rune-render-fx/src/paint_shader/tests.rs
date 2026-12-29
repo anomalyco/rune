@@ -478,3 +478,11 @@ fn gpu_conformance_all_29_blend_modes_and_color_filters() {
         }
     }
 }
+
+#[cfg(feature = "sksl")]
+#[test]
+fn paint_shader_wgsl_parses_and_validates() {
+    let src = [super::wgsl::COMMON_WGSL, "\n", super::wgsl::BODY_WGSL].concat();
+    rune_wgsl::parse_and_validate(&src)
+        .unwrap_or_else(|err| panic!("paint shader WGSL failed validation: {err}"));
+}
