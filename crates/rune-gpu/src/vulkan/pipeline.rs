@@ -314,7 +314,7 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
     let mut subpass = vk::SubpassDescription {
         pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
         color_attachment_count: color_refs.len() as u32,
-        p_color_attachments: color_refs.as_ptr(),
+        p_color_attachments: if color_refs.is_empty() { core::ptr::null() } else { color_refs.as_ptr() },
         ..Default::default()
     };
     if any_resolve { subpass.p_resolve_attachments = resolve_refs.as_ptr(); }
@@ -395,7 +395,7 @@ pub struct ComputePipelineDesc<'a> {
 pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::Pipeline,
-    pub(crate) layout: Arc<VulkanPipelineLayout>, pub(crate) required_vertex_slots: u32,
+    pub(crate) layout: Arc<VulkanPipelineLayout>, pub(crate) required_vertex_slots: u32, pub(crate) has_color_targets: bool,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
 }
@@ -503,7 +503,7 @@ impl VulkanRenderPipeline {
         let blend_attachments = build_color_blend_attachments(desc.targets, shared.has_independent_blend)?;
         let color_blend = vk::PipelineColorBlendStateCreateInfo {
             attachment_count: blend_attachments.len() as u32,
-            p_attachments: blend_attachments.as_ptr(),
+            p_attachments: if blend_attachments.is_empty() { core::ptr::null() } else { blend_attachments.as_ptr() },
             ..Default::default()
         };
         let dynamic_states = [
@@ -562,7 +562,7 @@ impl VulkanRenderPipeline {
             inner: Arc::new(VulkanRenderPipelineInner {
                 shared: Arc::clone(shared),
                 raw,
-                layout: Arc::clone(desc.layout), required_vertex_slots,
+                layout: Arc::clone(desc.layout), required_vertex_slots, has_color_targets: desc.targets.iter().any(Option::is_some),
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),
