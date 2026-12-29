@@ -1,0 +1,1 @@
+- `rune-http`: added `Method::Patch` (`"PATCH"`), sending `Content-Length: 0` when no body is attached like `Method::Post` and `Method::Put` (exhaustive matches on `rune_http::Method` now need a `Method::Patch` arm; #13351).

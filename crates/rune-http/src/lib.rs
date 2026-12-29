@@ -28,6 +28,8 @@ mod connect_tests;
 mod error;
 mod headers;
 mod message;
+#[cfg(test)]
+mod message_tests;
 mod parse;
 mod proxy;
 #[cfg(test)]
