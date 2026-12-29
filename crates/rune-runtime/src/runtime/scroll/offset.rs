@@ -158,7 +158,7 @@ impl RuntimeCore {
                     self.interrupt_scroll_coast(Some((id, true)));
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.x.motion = XMotion::Rest; }
                 } else {
-                    self.cancel_glide_reveal_for(id);
+                    self.scroll.cancel_viewport(self.tree.node(i).path.as_str(), Some(id));
                     self.interrupt_scroll_coast(Some((id, false)));
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.drop_slack_away_from_end(clamp_axis_offset(to, st.max));
@@ -172,7 +172,7 @@ impl RuntimeCore {
             let (id, axes) = (self.tree.node(i).id, self.tree.node(i).scroll_axes);
             if rx.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
             if ry.is_some() && axes.y() {
-                self.cancel_glide_reveal_for(id);
+                self.scroll.cancel_viewport(self.tree.node(i).path.as_str(), Some(id));
                 self.interrupt_scroll_coast(Some((id, false)));
             }
             let (vw, vh) = self.node_size(self.tree.node(i));
@@ -311,7 +311,8 @@ impl RuntimeCore {
         // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
         // layout_moving() == true and releases hover through the glide, matching wheel_notch.
         if any_hand {
-            self.scroll_input_begins();
+            self.release_hover_hold();
+            self.dismiss_help_on_scroll();
             for id in hand_moved {
                 self.scroll_cancels_press(id);
             }

@@ -447,3 +447,181 @@ fn hold_key_at_is_scoped_and_isolated_across_sibling_viewports() {
     assert_eq!(rt.state.left_held, Some(true));
     assert_eq!(rt.state.right_held, Some(false));
 }
+
+#[test]
+fn targeted_scroll_destinations_preserve_sibling_holds_keeps_and_reveals() {
+    use super::super::requests::{Event, Request};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Bottom,
+        BottomInstant,
+        ScrollTo,
+        ScrollToY,
+        ScrollToTop,
+    }
+
+    struct Dual {
+        lead_h: f32,
+        left_extra: f32,
+        left_held: Option<bool>,
+        right_held: Option<bool>,
+    }
+
+    // `right` is wider than `left` so `Runtime::scroll_to_top` selects `right` by area.
+    fn dual_view(s: &Dual, _: &mut Cx<Dual>) -> El {
+        let pane = |name: &'static str, w: f32, extra: f32| {
+            let mut inner = col().w_full().child(
+                el().key("lead")
+                    .size(w, s.lead_h)
+                    .motion(crate::Spring::new(0.4, 0.0)),
+            );
+            for i in 1..40 {
+                let h = if i == 9 { 40.0 + extra } else { 40.0 };
+                inner = inner.child(el().key(format!("r{i}")).size(w, h));
+            }
+            col()
+                .key(name)
+                .size(w, 200.0)
+                .scroll(ScrollSpec::default())
+                .child(inner)
+        };
+        row()
+            .size(360.0, 200.0)
+            .child(pane("left", 140.0, s.left_extra))
+            .child(pane("right", 220.0, 0.0))
+    }
+
+    let make_keep = |viewport: &str| Keep {
+        path: "item".into(),
+        viewport: viewport.into(),
+        was: 5.0,
+        virtual_row: None,
+        hold: None,
+        fallbacks: Vec::new(),
+        explicit: true,
+        viewport_was: None,
+    };
+
+    let run_op = |rt: &mut Runtime<Dual>, op: Op| match op {
+        Op::Bottom => rt.update(|_, tx| tx.scroll_to_bottom("right")),
+        Op::BottomInstant => rt.update(|_, tx| tx.scroll_to_bottom_instant("right")),
+        Op::ScrollTo => rt.update(|_, tx| tx.scroll_to("right", 0.0, 120.0)),
+        Op::ScrollToY => rt.update(|_, tx| tx.scroll_to_y("right", 120.0)),
+        Op::ScrollToTop => assert!(rt.scroll_to_top(), "right is scrolled down"),
+    };
+
+    let ops = [
+        Op::Bottom,
+        Op::BottomInstant,
+        Op::ScrollTo,
+        Op::ScrollToY,
+        Op::ScrollToTop,
+    ];
+
+    for op in ops {
+        // 1. Active `Keep` (`keep_on_screen` / `scroll_anchor`) stays on `left`, drops on `right`.
+        let mut rt = Runtime::new(
+            Dual { lead_h: 40.0, left_extra: 0.0, left_held: None, right_held: None },
+            dual_view,
+            (360.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| {
+            tx.scroll_to_instant("left", 0.0, 200.0);
+            tx.scroll_to_instant("right", 0.0, 200.0);
+        });
+        rt.frame(1.0 / 120.0);
+        // Keep both subtrees animating so `finish_keeps` retains live keeps.
+        rt.update(|s, _| s.lead_h = 80.0);
+        rt.frame(1.0 / 120.0);
+        let left_path = rt.tree.node(rt.core().scroll_viewport("left").unwrap()).path.to_string();
+        let right_path = rt.tree.node(rt.core().scroll_viewport("right").unwrap()).path.to_string();
+        rt.scroll.requests.step(Event::Arrive(Request::Capture(make_keep(&left_path))));
+        rt.scroll.requests.step(Event::Arrive(Request::Capture(make_keep(&right_path))));
+
+        // A missing target key must not clear either viewport's keep.
+        rt.update(|_, tx| tx.scroll_to_bottom("missing-vp"));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.scroll.requests.keeps().count(), 2, "{op:?}: missing key dropped a keep");
+
+        run_op(&mut rt, op);
+        rt.frame(1.0 / 120.0);
+        let kept: Vec<&str> = rt.scroll.requests.keeps().map(|k| k.viewport.as_str()).collect();
+        assert_eq!(kept, vec![left_path.as_str()], "{op:?}: must keep only sibling viewport");
+
+        // 2. Active `Reveal` (`scroll_center`) stays on `left`, drops on `right`.
+        let mut rt = Runtime::new(
+            Dual { lead_h: 40.0, left_extra: 0.0, left_held: None, right_held: None },
+            dual_view,
+            (360.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| {
+            tx.scroll_center("left/r25");
+            tx.scroll_center("right/r25");
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 120.0);
+        }
+        assert_eq!(rt.scroll.requests.reveals().count(), 2, "{op:?}: both reveals active");
+        run_op(&mut rt, op);
+        rt.frame(1.0 / 120.0);
+        let revealed: Vec<&str> = rt.scroll.requests.reveals().map(|r| r.viewport.as_str()).collect();
+        assert_eq!(revealed, vec![left_path.as_str()], "{op:?}: must preserve sibling reveal");
+
+        // 3. Active `Tx::hold_key_at` stays on `left` and keeps compensating, drops on `right`.
+        let mut rt = Runtime::new(
+            Dual { lead_h: 40.0, left_extra: 0.0, left_held: None, right_held: None },
+            dual_view,
+            (360.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.hold_key_at("left", "r10", 50.0);
+            tx.hold_key_at("right", "r10", 80.0);
+        });
+        rt.frame(1.0 / 120.0);
+        let left_before = vp_offset(&rt, "left");
+        run_op(&mut rt, op);
+        rt.frame(1.0 / 120.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.left_extra = 60.0;
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(
+            (vp_offset(&rt, "left") - (left_before + 60.0)).abs() < 0.5,
+            "{op:?}: left hold should compensate +60 pt (before={left_before}, after={})",
+            vp_offset(&rt, "left")
+        );
+        rt.update(|_, tx| {
+            tx.read_scroll_offset("left", |s: &mut Dual, p, _| s.left_held = p.map(|p| p.held));
+            tx.read_scroll_offset("right", |s: &mut Dual, p, _| s.right_held = p.map(|p| p.held));
+        });
+        assert_eq!(rt.state.left_held, Some(true), "{op:?}: left must stay held");
+        assert_eq!(rt.state.right_held, Some(false), "{op:?}: right hold must be cleared");
+    }
+
+    // 4. Same-transaction reveal + `scroll_to_bottom` cancels only the targeted viewport's reveal.
+    let mut rt = Runtime::new(
+        Dual { lead_h: 40.0, left_extra: 0.0, left_held: None, right_held: None },
+        dual_view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let left_path = rt.tree.node(rt.core().scroll_viewport("left").unwrap()).path.to_string();
+    rt.update(|_, tx| {
+        tx.scroll_center("left/r25");
+        tx.scroll_center("right/r25");
+        tx.scroll_to_bottom("right");
+    });
+    rt.frame(1.0 / 120.0);
+    let revealed: Vec<&str> = rt.scroll.requests.reveals().map(|r| r.viewport.as_str()).collect();
+    assert_eq!(revealed, vec![left_path.as_str()]);
+}

@@ -1,0 +1,1 @@
+- Scope scroll hold, `keep_on_screen`/`scroll_anchor`, and pending reveal cancellation for `Tx::scroll_to_bottom`, `Tx::scroll_to_bottom_instant`, `Tx::scroll_to*` offset requests, and `Runtime::scroll_to_top` to the targeted vertical viewport instead of clearing sibling viewports (#13361).
