@@ -596,7 +596,7 @@ fn combobox_chains_caller_trigger_search_and_option_handlers() {
             .current(s.current.as_deref())
             .trigger(
                 row()
-                    .key("cb-trigger")
+                    .key("cb-value-trigger")
                     .size(160.0, 28.0)
                     .on_press(|a: &mut App| a.log.push("caller-trigger")),
             )
@@ -612,7 +612,7 @@ fn combobox_chains_caller_trigger_search_and_option_handlers() {
                 a.current = Some(id.to_owned());
                 a.log.push("builder-choose");
             });
-        root(cb.build(&mut layer), layer)
+        root(col().w_full().h_full().child(cb.build(&mut layer)), layer)
     }
 
     let app = App {
@@ -628,7 +628,7 @@ fn combobox_chains_caller_trigger_search_and_option_handlers() {
     let mut rt = Runtime::new(app, view, (400.0, 320.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    click_el(&mut rt, "cb-trigger");
+    click_el(&mut rt, "cb-value-trigger");
     assert!(rt.state.combo.is_open());
     assert!(rt.state.combo.search().focused);
     assert_eq!(rt.state.log, ["caller-trigger"]);
@@ -661,7 +661,7 @@ fn combobox_chains_caller_option_hover_with_active_highlight() {
         let cb = Combobox::new("cb", &s.combo, &s.options, |a: &mut App| &mut a.combo)
             .label("Model")
             .current(Some("fast"))
-            .trigger(row().key("cb-trigger").size(160.0, 28.0))
+            .trigger(row().key("cb-value-trigger").size(160.0, 28.0))
             .render_option(|st| {
                 let id = st.option.id.clone();
                 row()
@@ -672,7 +672,7 @@ fn combobox_chains_caller_option_hover_with_active_highlight() {
                     })
                     .child(text(&st.option.label).a11y_hidden())
             });
-        root(cb.build(&mut layer), layer)
+        root(col().w_full().h_full().child(cb.build(&mut layer)), layer)
     }
 
     let app = App {
@@ -687,7 +687,7 @@ fn combobox_chains_caller_option_hover_with_active_highlight() {
     let mut rt = Runtime::new(app, view, (400.0, 320.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    click_el(&mut rt, "cb-trigger");
+    click_el(&mut rt, "cb-value-trigger");
     assert!(rt.state.combo.is_open());
     assert_eq!(rt.state.combo.active(), Some("fast"));
 

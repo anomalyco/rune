@@ -437,18 +437,26 @@ pub(in crate::markdown) fn code_overflows(
     }
     let key = make_key();
     if digest.is_none() && let Some(v) = cached_hit(&key) { return v; }
+    let pre_inv = rune::text::metrics_invalidation_epoch();
     let (hit_nl, overflows) = scan_overflow_slice(code, font, avail, pre_epoch, Some(mk));
-    if crate::settled_metrics_key(pre_epoch) != Some(mk) {
+    let Some(post_mk) = crate::settled_metrics_key(pre_epoch) else {
+        return overflows;
+    };
+    // Keep a cold full scan under `post_mk` when only purely additive lazy font-slot loads
+    // (such as `ui-monospace`) bumped `metrics_stamp` without advancing `metrics_invalidation_epoch`.
+    if post_mk != mk && !(pre_inv.is_some() && pre_inv == rune::text::metrics_invalidation_epoch()) {
         return overflows;
     }
+    let store_ctx: OverflowCtx = (ctx.0, ctx.1, post_mk);
+    let store_key = OverflowKey { metrics: post_mk, ..key };
     let settled_nl = hit_nl.unwrap_or_else(|| code.rfind('\n').map_or(0, |i| i + 1));
     let mut g = caches.borrow_mut();
     if settled_nl > 0 {
-        let mut slot = StreamOverflowSlot { ctx, stream, ..StreamOverflowSlot::default() };
+        let mut slot = StreamOverflowSlot { ctx: store_ctx, stream, ..StreamOverflowSlot::default() };
         slot.extend_to(bytes, settled_nl, hit_nl.is_some());
         g.stream_overflow.upsert(slot, false);
     }
-    g.overflow.insert(key, overflows);
+    g.overflow.insert(store_key, overflows);
     overflows
 }
 

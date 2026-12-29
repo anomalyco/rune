@@ -70,6 +70,8 @@ return {
   }
 
   let activeSpawn = null;
+  let nextWaiterId = 1;
+  const waiterRemovers = createObj(null);
 
   function removeItem(list, item) {
     const idx = arrIndexOf(list, item);
@@ -102,7 +104,12 @@ return {
         }
         state.pending.length = 0;
         for (let i = 0; i < state.waiters.length; i++) {
-          state.waiters[i].remove();
+          const wid = state.waiters[i];
+          const remove = waiterRemovers[wid];
+          if (remove) {
+            delete waiterRemovers[wid];
+            remove();
+          }
         }
         state.waiters.length = 0;
       },
@@ -436,6 +443,9 @@ return {
       if (res && typeof res === "object" && typeof res.then === "function") {
         const finish = function() {
           state.pending.length = 0;
+          for (let i = 0; i < state.waiters.length; i++) {
+            delete waiterRemovers[state.waiters[i]];
+          }
           state.waiters.length = 0;
         };
         res.then(finish, finish);
@@ -533,7 +543,8 @@ return {
         for (let i = 0; i < w.length; i++) {
           const waiter = w[i];
           if (waiter.owner) {
-            removeItem(waiter.owner.waiters, waiter);
+            delete waiterRemovers[waiter.id];
+            removeItem(waiter.owner.waiters, waiter.id);
             if (waiter.owner.cancelled) continue;
           }
           settleForOwner(waiter.owner, waiter.resolve, payload);
@@ -548,16 +559,16 @@ return {
         const owner = activeSpawn;
         return new PromiseCtor(function(resolve) {
           if (owner && owner.cancelled) return;
-          const waiter = {
-            resolve,
-            owner,
-            remove() {
-              removeItem(waiting, waiter);
-            },
-          };
+          // Store only a numeric ID in `owner.waiters` so `owner` and `waiter`
+          // do not form a circular object graph rejected by `Array.push`.
+          const id = owner ? nextWaiterId++ : 0;
+          const waiter = { id, resolve, owner };
           arrPush(waiting, waiter);
           if (owner) {
-            arrPush(owner.waiters, waiter);
+            waiterRemovers[id] = function() {
+              removeItem(waiting, waiter);
+            };
+            arrPush(owner.waiters, id);
           }
         });
       },

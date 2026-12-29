@@ -628,7 +628,11 @@ fn jsx_numeric_text_children_match_js_string_verbatim() {
     let src = r#"
 const vals = [1e21, 1e-7, -0, 0.1 + 0.2, NaN, Infinity, -Infinity, 1e20, 1e-6, 0, 42];
 const expectedStr = vals.map(String).join("|");
-String = () => "tampered";
+Number.prototype.toString = () => "tampered";
+String.prototype.toString = () => "tampered";
+if (typeof globalThis !== "undefined") {
+  try { globalThis.String = () => "tampered"; } catch {}
+}
 export default {
   expected() {
     return expectedStr;

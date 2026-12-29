@@ -256,7 +256,7 @@ fn menu_entries_skip_non_items_and_emit_separator_and_group_roles() {
 
     let tree = rt.accessibility_json();
     assert_eq!(find_a11y(&tree, "edit-menu-group-0").unwrap()["role"], "group");
-    assert_eq!(find_a11y(&tree, "edit-menu-sep-3").unwrap()["role"], "separator");
+    assert_eq!(find_a11y(&tree, "edit-menu-sep-3").unwrap()["role"], "splitter");
     assert_eq!(find_a11y(&tree, "edit-menu-group-5").unwrap()["role"], "group");
     // Trailing label with no following item emits no empty group.
     assert!(find_a11y(&tree, "edit-menu-group-7").is_none());

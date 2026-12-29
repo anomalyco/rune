@@ -825,7 +825,7 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
     let brush_spans: Vec<Span> = zero_pad_runs
         .iter()
         .enumerate()
-        .map(|(i, r)| Span::new(r.start as usize, r.end as usize).underline(if i % 2 == 0 { OVER_C } else { UNDER_C }))
+        .map(|(i, r)| Span::new(r.start as usize, r.end as usize).weight(style.weight).underline(if i % 2 == 0 { OVER_C } else { UNDER_C }))
         .collect();
     let split_input = TextInput {
         content: &src, spans: &brush_spans, blocks: &[], code_block: crate::CodeBlockLayout::DEFAULT,
