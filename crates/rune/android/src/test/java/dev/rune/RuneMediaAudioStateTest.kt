@@ -546,6 +546,25 @@ private fun testAudioTrackSelectionHelpers() {
     assertEq(encodeActiveAudioTrack(-1, -1, -1), -1L, "no active track")
 }
 
+private fun testLiveStreamHelpers() {
+    assertEq(resolveStreamDurationUs(isLiveStream = true, trackDurationUs = 42_000_000L), 0L, "live duration is unknown")
+    assertEq(resolveStreamDurationUs(isLiveStream = false, trackDurationUs = 42_000_000L), 42_000_000L, "vod keeps duration")
+    assertEq(resolveStreamDurationUs(isLiveStream = false, trackDurationUs = -10L), 0L, "negative vod clamps to 0")
+
+    assertTrue(!shouldRestartOnPlayAfterEnd(isLiveStream = true, ended = true, rate = 1f)) {
+        "live stream must not rewind after EOS"
+    }
+    assertTrue(shouldRestartOnPlayAfterEnd(isLiveStream = false, ended = true, rate = 1f)) {
+        "vod rewinds on play after EOS"
+    }
+    assertTrue(!shouldRestartOnPlayAfterEnd(isLiveStream = false, ended = true, rate = 0f)) {
+        "pause after EOS does not rewind"
+    }
+    assertTrue(!shouldRestartOnPlayAfterEnd(isLiveStream = false, ended = false, rate = 1f)) {
+        "playing before EOS does not rewind"
+    }
+}
+
 fun main() {
     testFocusClassification()
     testClockTracksHeardPositionSmoothlyAcrossBurstWrites()
@@ -557,5 +576,6 @@ fun main() {
     testTrackSlotSerializesGainAgainstReplaceAndRelease()
     testPairedPlaybackHelpers()
     testAudioTrackSelectionHelpers()
-    println("RuneMediaAudioStateTest: all 10 tests passed")
+    testLiveStreamHelpers()
+    println("RuneMediaAudioStateTest: all 11 tests passed")
 }

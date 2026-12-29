@@ -57,6 +57,7 @@ class RuneMediaPlayer private constructor(
     private val audioStreamHandle: Long = 0L,
 ) {
     private val hasPairedAudio: Boolean = audioSourceKind != SOURCE_NONE
+    private val isLiveStream: Boolean = sourceKind == SOURCE_LIVE_STREAM
     private val stateLock = ReentrantLock()
     private val stateChanged = stateLock.newCondition()
     private val closed = AtomicBoolean(false)
@@ -322,10 +323,13 @@ class RuneMediaPlayer private constructor(
                 buffering = false
                 cancelBufferWatchLocked()
             }
+            if (isLiveStream && ended && clean > 0f) {
+                return
+            }
             targetRate = clean
             resumeRateOnFocusGain = 0f
             audioFocusState = FOCUS_ACTIVE
-            if (clean > 0f && ended) {
+            if (shouldRestartOnPlayAfterEnd(isLiveStream, ended, clean)) {
                 ended = false
                 videoLegEnded = false
                 pendingSeekUs = 0L
@@ -380,6 +384,7 @@ class RuneMediaPlayer private constructor(
     }
 
     fun seekTo(targetUs: Long, exact: Boolean) {
+        if (isLiveStream) return
         val clamped = targetUs.coerceAtLeast(0L)
         var cancelEpoch = -1L
         val engine = stateLock.withLock {
@@ -404,6 +409,7 @@ class RuneMediaPlayer private constructor(
     }
 
     fun restart(rate: Float) {
+        if (isLiveStream) return
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 1f
         var cancelEpoch = -1L
         val engine = stateLock.withLock {
@@ -454,7 +460,7 @@ class RuneMediaPlayer private constructor(
     }
 
     fun getAudioTracks(): Array<Any?>? {
-        if (hlsEngine != null || hasPairedAudio || !videoEnabled) return null
+        if (hlsEngine != null || hasPairedAudio || isLiveStream || !videoEnabled) return null
         return stateLock.withLock {
             if (closed.get() || hlsEngine != null || !ready || errorMessage != null || audioTracks.isEmpty()) {
                 return@withLock null
@@ -483,7 +489,7 @@ class RuneMediaPlayer private constructor(
     }
 
     fun getActiveAudioTrack(): Long {
-        if (hlsEngine != null || hasPairedAudio || !videoEnabled) return -1L
+        if (hlsEngine != null || hasPairedAudio || isLiveStream || !videoEnabled) return -1L
         return stateLock.withLock {
             if (closed.get() || hlsEngine != null || !ready || errorMessage != null) {
                 -1L
@@ -498,7 +504,7 @@ class RuneMediaPlayer private constructor(
     }
 
     fun selectAudioTrack(trackIndex: Int): Boolean {
-        if (hlsEngine != null || hasPairedAudio || !videoEnabled) return false
+        if (hlsEngine != null || hasPairedAudio || isLiveStream || !videoEnabled) return false
         return stateLock.withLock {
             if (closed.get() || hlsEngine != null) return@withLock false
             when (
@@ -968,7 +974,7 @@ class RuneMediaPlayer private constructor(
     }
 
     private fun cancelNativeStreamRead(epoch: Long) {
-        if (sourceKind == SOURCE_STREAM && streamHandle != 0L) {
+        if ((sourceKind == SOURCE_STREAM || sourceKind == SOURCE_LIVE_STREAM) && streamHandle != 0L) {
             try {
                 nativeStreamCancel(streamHandle, epoch)
             } catch (_: Throwable) {
@@ -1255,7 +1261,7 @@ class RuneMediaPlayer private constructor(
             } else {
                 audioTrackIndex = tracks.audioIndex
                 aFmt = tracks.audioFormat
-                durationUs = tracks.durationUs
+                durationUs = resolveStreamDurationUs(isLiveStream, tracks.durationUs)
             }
 
             rotationDegrees = tracks.rotationDegrees
@@ -1328,7 +1334,7 @@ class RuneMediaPlayer private constructor(
             }
 
             stateLock.withLock {
-                if (videoEnabled && !hasPairedAudio) {
+                if (videoEnabled && !hasPairedAudio && !isLiveStream) {
                     audioTracks = tracks.audioTracks
                     activeAudioTrackIndex = audioTrackIndex
                 }
@@ -1694,6 +1700,10 @@ class RuneMediaPlayer private constructor(
                             continue
                         }
                     }
+                }
+
+                if (streamDataSource?.wasStreamCancelled() == true && !closed.get()) {
+                    throw IOException(LIVE_STREAM_CANCELLED_ERROR)
                 }
 
                 val pairedAudioExt = audioExtractor
@@ -2186,12 +2196,15 @@ class RuneMediaPlayer private constructor(
         private val closedFlag = AtomicBoolean(false)
         private val activeEpoch = AtomicLong(0L)
         private val readInterrupted = AtomicBoolean(false)
+        private val streamCancelled = AtomicBoolean(false)
 
         fun updateActiveEpoch(epoch: Long) {
             activeEpoch.set(epoch)
         }
 
         fun wasReadInterrupted(): Boolean = readInterrupted.get()
+
+        fun wasStreamCancelled(): Boolean = streamCancelled.get()
 
         fun consumeReadInterrupted(): Boolean = readInterrupted.getAndSet(false)
 
@@ -2215,6 +2228,10 @@ class RuneMediaPlayer private constructor(
                 readInterrupted.set(true)
                 return -1
             }
+            if (result == STREAM_READ_CANCELLED) {
+                streamCancelled.set(true)
+                throw IOException(LIVE_STREAM_CANCELLED_ERROR)
+            }
             return result
         }
 
@@ -2234,6 +2251,7 @@ class RuneMediaPlayer private constructor(
         internal const val SOURCE_FILE_PATH = 0
         internal const val SOURCE_URI = 1
         private const val SOURCE_STREAM = 2
+        private const val SOURCE_LIVE_STREAM = 3
         private const val PAIRED_HLS_ERROR =
             "paired video and audio sources (Player::tracks) do not support HLS (.m3u8) on Android"
 
@@ -2250,6 +2268,8 @@ class RuneMediaPlayer private constructor(
         internal const val FLAG_BUFFERING = 1L shl 7
 
         private const val STREAM_READ_INTERRUPTED = -2
+        private const val STREAM_READ_CANCELLED = -3
+        private const val LIVE_STREAM_CANCELLED_ERROR = "live media stream was cancelled"
         private const val BUFFER_WATCH_GRACE_MS = 50L
         private const val BUFFER_WATCH_POLL_MS = 25L
 
@@ -2596,7 +2616,7 @@ class RuneMediaPlayer private constructor(
                             else -> throw IOException("unsupported media URI scheme")
                         }
                     }
-                    SOURCE_STREAM -> {
+                    SOURCE_STREAM, SOURCE_LIVE_STREAM -> {
                         if (Build.VERSION.SDK_INT < 23) {
                             throw IOException("in-memory media streams require Android 6.0 (API 23) or newer")
                         }

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_core::android_ffi::{JNIEnv, jbyte, jbyteArray, jclass, jint, jlong, jsize};
+use rune_media_av::video::android_bridge::AndroidLiveStreamReader;
 use rune_media_av::{MediaStream, ReadCancel};
 
 use super::NEXT_HANDLE;
@@ -15,6 +16,7 @@ use super::super::bridge::{jni_clear_exception, jni_guard};
 
 const MAX_STREAM_READ_BYTES: usize = 1024 * 1024;
 const STREAM_READ_INTERRUPTED: jint = -2;
+const STREAM_READ_CANCELLED: jint = -3;
 const MAX_SPURIOUS_INTERRUPTS: usize = 8;
 
 struct ActiveRead {
@@ -33,6 +35,7 @@ struct StreamReadSlot {
 
 struct StreamEntry {
     stream: MediaStream,
+    live: Option<AndroidLiveStreamReader>,
     read: Mutex<StreamReadSlot>,
 }
 
@@ -56,7 +59,8 @@ fn stream_registry() -> &'static Mutex<HashMap<u64, Arc<StreamEntry>>> {
 
 pub(super) fn register_stream(stream: MediaStream) -> u64 {
     let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let entry = Arc::new(StreamEntry { stream, read: Mutex::new(StreamReadSlot::default()) });
+    let live = AndroidLiveStreamReader::new(&stream);
+    let entry = Arc::new(StreamEntry { stream, live, read: Mutex::new(StreamReadSlot::default()) });
     let mut map = stream_registry().lock().unwrap_or_else(|e| e.into_inner());
     map.insert(id, entry);
     id
@@ -119,6 +123,9 @@ pub(super) unsafe extern "system" fn native_stream_size(
             map.get(&id).cloned()
         };
         let Some(entry) = entry else { return -1 };
+        if entry.live.is_some() {
+            return -1;
+        }
         jlong::try_from(entry.stream.len()).unwrap_or(jlong::MAX)
     })
 }
@@ -179,7 +186,11 @@ pub(super) unsafe extern "system" fn native_stream_read(
         let mut scratch = vec![0u8; want];
         let mut spurious = 0usize;
         let read = loop {
-            match entry.stream.read_at_cancellable(position as u64, &mut scratch, &token) {
+            let outcome = match &entry.live {
+                Some(live) => live.read_at(position as u64, &mut scratch, &token),
+                None => entry.stream.read_at_cancellable(position as u64, &mut scratch, &token),
+            };
+            match outcome {
                 Ok(0) => {
                     if token.is_cancelled() {
                         return STREAM_READ_INTERRUPTED;
@@ -195,6 +206,11 @@ pub(super) unsafe extern "system" fn native_stream_read(
                     if spurious >= MAX_SPURIOUS_INTERRUPTS {
                         return -1;
                     }
+                }
+                Err(err)
+                    if entry.live.is_some() && err.kind() == std::io::ErrorKind::BrokenPipe =>
+                {
+                    return STREAM_READ_CANCELLED;
                 }
                 Err(_) => return -1,
             }

@@ -129,6 +129,14 @@ internal fun encodeActiveAudioTrack(
     else -> -1L
 }
 
+/** Returns `0L` (unknown duration) for live streams, otherwise clamps [trackDurationUs] to `>= 0`. */
+internal fun resolveStreamDurationUs(isLiveStream: Boolean, trackDurationUs: Long): Long =
+    if (isLiveStream) 0L else trackDurationUs.coerceAtLeast(0L)
+
+/** Returns `true` when `setRate(rate)` after EOS should rewind to `0` (never for live streams). */
+internal fun shouldRestartOnPlayAfterEnd(isLiveStream: Boolean, ended: Boolean, rate: Float): Boolean =
+    !isLiveStream && ended && rate > 0f
+
 /** Clamps a finite linear audio volume into `0f..=1f`, mapping non-finite values to `0f`. */
 internal fun sanitizeAudioVolume(value: Float): Float =
     if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
