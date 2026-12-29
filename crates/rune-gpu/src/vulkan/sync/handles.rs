@@ -124,7 +124,7 @@ impl VulkanSync {
             self.drain_hardware_lost(shared);
             return;
         }
-        let _ = self.poll_completed(shared);
+        self.poll_completed(shared).ok();
         // Only drain leftover uncompleted/deferred callbacks once no `VulkanQueue` remains to
         // submit concurrent work after `wait_graphics_queue_idle` returned.
         if !self.handles.has_queues() {

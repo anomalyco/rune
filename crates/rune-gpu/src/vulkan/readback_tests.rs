@@ -383,7 +383,7 @@ fn map_async_capturing_buffer_device_or_queue_releases_device_without_poll() {
         let Some((device, queue)) = open_test_device() else { return };
         let weak = Arc::downgrade(&device.shared);
         let buf = create_readback_buffer(&device, "map_async_buf_dev", 64);
-        let _ = queue.write_buffer(&buf, 0, &[0xAB; 64]).expect("write_buffer");
+        queue.write_buffer(&buf, 0, &[0xAB; 64]).expect("write_buffer");
         let fired = Arc::new(AtomicBool::new(false));
         let fired_c = Arc::clone(&fired);
         let (held_buf, held_dev) = (buf.clone(), device.clone());
@@ -392,7 +392,7 @@ fn map_async_capturing_buffer_device_or_queue_releases_device_without_poll() {
             0..64,
             Box::new(move |res| {
                 assert!(res.is_ok());
-                let _ = held_dev.is_lost();
+                assert!(!held_dev.is_lost());
                 held_buf.unmap().expect("unmap inside callback");
                 fired_c.store(true, Ordering::Release);
             }),
@@ -409,7 +409,7 @@ fn map_async_capturing_buffer_device_or_queue_releases_device_without_poll() {
         let Some((device, queue)) = open_test_device() else { return };
         let weak = Arc::downgrade(&device.shared);
         let buf = create_readback_buffer(&device, "map_async_buf_queue", 64);
-        let _ = queue.write_buffer(&buf, 0, &[0xCD; 64]).expect("write_buffer");
+        queue.write_buffer(&buf, 0, &[0xCD; 64]).expect("write_buffer");
         let fired = Arc::new(AtomicBool::new(false));
         let fired_c = Arc::clone(&fired);
         let (held_buf, held_queue) = (buf.clone(), queue.clone());
