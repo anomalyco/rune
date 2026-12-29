@@ -100,13 +100,13 @@ fn box_drawing_characters_are_not_collision_guarded() {
 /// HarfRust does not run fallback mark stacking, while remapping `U+0628`/`U+064E`/`U+0651` to
 /// `PLEX`'s `a`/`U+0308`/`U+0304` glyphs for deterministic native RTL `[mark2, mark1, base]`).
 fn make_mkmk_free_arabic_plex() -> Vec<u8> {
+    remap_plex_cmap(&[(0x0628, 'a'), (0x064E, '\u{0308}'), (0x0651, '\u{0304}')])
+}
+
+fn remap_plex_cmap(mapping: &[(u32, char)]) -> Vec<u8> {
     let cm = FontRef::from_data(PLEX).unwrap().cmap().unwrap();
     let gid = |ch| u32::from(cm.map(ch).filter(|&g| g != GlyphId::NOTDEF).unwrap().to_u16());
-    let entries = [
-        (0x0628u32, gid('a')),
-        (0x064Eu32, gid('\u{0308}')),
-        (0x0651u32, gid('\u{0304}')),
-    ];
+    let entries: Vec<(u32, u32)> = mapping.iter().map(|&(cp, ch)| (cp, gid(ch))).collect();
     let num = u16::from_be_bytes([PLEX[4], PLEX[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = PLEX[12..12 + num * 16]
         .as_chunks::<16>().0.iter()
@@ -888,6 +888,108 @@ fn guarded_symbol_followed_by_space_combining_mark_is_not_skipped() {
         for (a, e) in actual.iter().zip(&expected) {
             assert_eq!(a.0, e.0);
             assert_eq!(a.1.to_bits(), e.1.to_bits());
+        }
+    }
+}
+
+#[test]
+fn run_mark_y_skips_gpos_mark_mkmk_and_thai_runs() {
+    use super::{RunMarkY, glyph_bounds_calls, reset_glyph_bounds_calls};
+    const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+
+    // 1. Inter has both GPOS `mark` and `mkmk` for Latin: combining-mark runs skip `RunMarkY`,
+    //    while ASCII + UI-punct runs keep `has_mark_pos() == false` to match ASCII fast paths.
+    let mut ts_inter = TextSystem::with_config(
+        crate::FontConfig::new().fonts(&[INTER]).families("Inter", "Inter").system_fonts(false),
+    );
+    let style = TextStyle::new(14.0, 400.0);
+    // Use `q` so NFC/ccmp cannot fold the marks into a single precomposed glyph (unlike `a` -> `ǟ`).
+    let marked = ts_inter.layout_rich("q\u{0308}\u{0304}", &[], style, 1.5, None);
+    reset_glyph_bounds_calls();
+    for line in marked.lines() {
+        for item in line.items() {
+            let PositionedItem::GlyphRun(gr) = item else { continue };
+            assert!(gr.glyphs().any(|g| g.advance == 0.0), "expected uncomposed zero-advance mark");
+            assert!(gr.run().raw().has_mark_pos(), "Inter Latin mark+mkmk run must set flag");
+            assert!(run_mark_y_offsets(&gr).is_none());
+            let mut my = RunMarkY::new(&gr);
+            for g in gr.glyphs() { assert_eq!(my.next_y(&gr, g).to_bits(), g.y.to_bits()); }
+        }
+    }
+    assert_eq!(glyph_bounds_calls(), 0);
+    let plain = ts_inter.layout_rich("hello \u{2014} world\u{200B}", &[], style, 1.5, None);
+    for line in plain.lines() {
+        for item in line.items() {
+            let PositionedItem::GlyphRun(gr) = item else { continue };
+            assert!(!gr.run().raw().has_mark_pos(), "ASCII/UI-punct run must not set flag");
+        }
+    }
+
+    // 2. Thai runs skip `RunMarkY` even without GPOS `mkmk` (covers GSUB/AAT/PUA Thai fonts and
+    //    decomposed SARA AM `U+0E33` -> `U+0E4D` + `U+0E32`).
+    let thai_font = remap_plex_cmap(&[
+        (0x0E0E, 'g'), (0x0E1B, '\u{00E4}'), (0x0E32, 'a'), (0x0E33, 'a'),
+        (0x0E38, '\u{0323}'), (0x0E49, '\u{0304}'), (0x0E4D, '\u{0308}'),
+    ]);
+    let mut ts_thai = TextSystem::with_config(
+        crate::FontConfig::new().with_font(thai_font).families("IBM Plex Mono", "IBM Plex Mono").system_fonts(false),
+    );
+    reset_glyph_bounds_calls();
+    for sample in ["\u{0E1B}\u{0E49}", "\u{0E0E}\u{0E38}", "\u{0E1B}\u{0E33}"] {
+        let layout = ts_thai.layout_rich(sample, &[], style.mono(), 1.5, None);
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedItem::GlyphRun(gr) = item else { continue };
+                assert!(gr.run().raw().has_mark_pos(), "Thai run must set flag for {sample:?}");
+                assert!(run_mark_y_offsets(&gr).is_none(), "Thai run must not adjust y for {sample:?}");
+                let mut my = RunMarkY::new(&gr);
+                for g in gr.glyphs() { assert_eq!(my.next_y(&gr, g).to_bits(), g.y.to_bits()); }
+            }
+        }
+    }
+    assert_eq!(glyph_bounds_calls(), 0);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_thai_fonts_preserve_shaped_mark_positions() {
+    use super::RunMarkY;
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let fonts_dir = std::path::PathBuf::from(windir).join("Fonts");
+    let words = [
+        "ป้า", "ป่า", "ปู่", "ฝ่า", "ฟ้า", "เป็น", "เก็บ", "ปี่", "ปิ่น", "ฝึก", "ฟื้น", "ปั้น",
+        "กิ้ง", "ที่นั่ง", "น้ำ", "ป้ำ", "ฟ่ำ", "ฬ่อ", "จุฬา", "ป๊อป", "ฟิล์ม", "ผู้ใหญ่",
+        "กตัญญู", "ฐูป", "ฎุ", "ฏู", "ปฏิบัติ", "สิทธิ์", "ปำ",
+    ];
+    let mut path_glyphs = Vec::new();
+    for (file, family) in [("tahoma.ttf", "Tahoma"), ("LeelawUI.ttf", "Leelawadee UI")] {
+        let Ok(bytes) = std::fs::read(fonts_dir.join(file)) else { continue };
+        let fr = FontRef::from_data(&bytes).unwrap();
+        let plan = rune_font::ShapePlan::new(&fr, tags::THAI, None, rune_font::Direction::Ltr, &[], &[]).unwrap();
+        assert!(plan.has_mark_positioning(), "{file} should expose GPOS mark+mkmk for thai");
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new().with_font(bytes).families(family, family).system_fonts(false),
+        );
+        let style = TextStyle::new(14.0, 400.0);
+        for word in words {
+            let layout = ts.layout_rich(word, &[], style, 1.5, None);
+            let mut shaped_ys = Vec::new();
+            for line in layout.lines() {
+                for item in line.items() {
+                    let PositionedItem::GlyphRun(gr) = item else { continue };
+                    assert!(gr.run().raw().has_mark_pos(), "{file}: {word}");
+                    assert!(run_mark_y_offsets(&gr).is_none(), "{file}: {word}");
+                    let mut my = RunMarkY::new(&gr);
+                    for g in gr.glyphs() {
+                        assert_eq!(my.next_y(&gr, g).to_bits(), g.y.to_bits(), "{file}: {word}");
+                        shaped_ys.push(g.y.to_bits());
+                    }
+                }
+            }
+            path_glyphs.clear();
+            ts.path_glyphs_for_layout(&layout, 1.0, &mut path_glyphs);
+            let emitted: Vec<u32> = path_glyphs.iter().map(|p| p.pen_offset[1].to_bits()).collect();
+            assert_eq!(emitted, shaped_ys, "{file}: emitted y drifted for {word}");
         }
     }
 }

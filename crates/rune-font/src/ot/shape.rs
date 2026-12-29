@@ -251,6 +251,7 @@ pub struct ShapePlan {
     complex: ComplexShaper,
     has_rphf: bool,
     has_thai_ot: bool,
+    has_mark_pos: bool,
     pub(super) gsub_digests: super::digest::TableDigests,
     gsub_sig: Option<super::digest::TableSig>,
     pub(super) gsub_lig_luts: OnceCell<super::gsub_lig::GsubLigLuts>,
@@ -339,6 +340,14 @@ impl ShapePlan {
     #[inline]
     pub const fn has_rphf(&self) -> bool {
         self.has_rphf
+    }
+
+    /// True when this plan includes active global `GPOS` mark-to-base/ligature (types 4/5) and
+    /// mark-to-mark (type 6) lookups.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn has_mark_positioning(&self) -> bool {
+        self.has_mark_pos
     }
 
     /// Resolved `GSUB` lookup schedule `(index, value, mask, feat_mask, flags)` in execution order,

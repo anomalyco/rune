@@ -120,6 +120,7 @@ impl ShapedRun {
     #[inline] pub const fn cluster_range(&self) -> Range<usize> { self.cluster_start as usize..self.cluster_end as usize }
     #[inline] pub const fn is_rtl(&self) -> bool { self.bidi_level.is_rtl() }
     #[inline] pub const fn has_multi_span(&self) -> bool { false }
+    #[inline] pub const fn has_mark_pos(&self) -> bool { false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

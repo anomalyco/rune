@@ -161,6 +161,9 @@ pub enum L1Class {
 pub const RUN_FLAG_HAS_MULTI_SPAN: u16 = 1 << 0;
 pub const RUN_FLAG_IS_EMOJI: u16 = 1 << 1;
 pub const RUN_FLAG_IS_CJK: u16 = 1 << 2;
+/// Set when shaping already positioned combining marks (active `GPOS` `mark` + `mkmk`, or
+/// Thai/Lao script shaping), so the post-shaping bbox mark-stacking guard leaves `y` untouched.
+pub const RUN_FLAG_HAS_MARK_POS: u16 = 1 << 3;
 
 /// Compact `56 B` shaped text run carrying `span_id`, `mono_shift_px`, `synth_bold`, and `face_id`
 /// directly on the run (no `Ink(u32)` smuggling).
@@ -206,6 +209,11 @@ impl ShapedRun {
     #[inline]
     pub const fn has_multi_span(&self) -> bool {
         (self.flags & RUN_FLAG_HAS_MULTI_SPAN) != 0
+    }
+
+    #[inline]
+    pub const fn has_mark_pos(&self) -> bool {
+        (self.flags & RUN_FLAG_HAS_MARK_POS) != 0
     }
 }
 

@@ -348,12 +348,37 @@ impl Shaper {
             gbuf.glyph_infos(), gbuf.glyph_positions(), coords, &mut self.char_bytes_scratch,
         );
         if builder.runs.len() > prev_runs
-            && (matches!(&ctx.script.to_bytes(), b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo" | b"Yiii")
-                || (&ctx.script.to_bytes() == b"Zyyy"
-                    && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, rune_unicode::Script::Common))))
             && let Some(last) = builder.runs.last_mut()
         {
-            last.flags |= super::super::shaped::RUN_FLAG_IS_CJK;
+            let sc = ctx.script.to_bytes();
+            if matches!(&sc, b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo" | b"Yiii")
+                || (&sc == b"Zyyy"
+                    && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, rune_unicode::Script::Common)))
+            {
+                last.flags |= super::super::shaped::RUN_FLAG_IS_CJK;
+            }
+            // Skip the post-shaping bbox mark-stacking guard when the plan already carries both
+            // GPOS mark-to-base/ligature and mark-to-mark lookups, or for Thai/Lao (where marks
+            // sit beside tall stems such as ป ฝ ฟ and tuck under descenders such as ฎ ฏ via GPOS,
+            // GSUB, AAT, or legacy PUA glyphs, including decomposed SARA AM). Gate Latn/Zyyy on
+            // non-ASCII combining marks so ASCII and UI-punct runs keep identical flags to the
+            // ASCII and segmented fast paths.
+            let has_mark_pos = matches!(&sc, b"Thai" | b"Laoo")
+                || (plan.has_mark_positioning()
+                    && (!matches!(&sc, b"Latn" | b"Zyyy")
+                        || (ctx.byte_range.len() != ctx.char_range.len()
+                            && gbuf.glyph_positions().iter().any(|p| p.x_advance == 0)
+                            && run_text.chars().any(|c| {
+                                !c.is_ascii()
+                                    && matches!(
+                                        rune_unicode::general_category(c),
+                                        rune_unicode::GeneralCategory::NonspacingMark
+                                            | rune_unicode::GeneralCategory::EnclosingMark
+                                    )
+                            }))));
+            if has_mark_pos {
+                last.flags |= super::super::shaped::RUN_FLAG_HAS_MARK_POS;
+            }
         }
         self.buffer = Some(gbuf.clear());
         true
