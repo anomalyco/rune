@@ -107,6 +107,7 @@ pub struct VulkanDeviceShared {
     pub has_extended_usage: bool,
     pub has_image_format_list: bool,
     pub has_storage_push_constant_16: bool,
+    pub(crate) externally_created: bool,
     pub(crate) pipeline_limits: super::pipeline_check::VulkanPipelineLimits,
 
     hardware_lost: AtomicBool,
@@ -201,9 +202,16 @@ pub struct VulkanDevice {
 }
 
 impl VulkanDevice {
-    pub(crate) fn open(
+    pub(crate) fn open(adapter: &VulkanAdapter, desc: &DeviceDescriptor<Label<'_>>) -> Result<(Self, VulkanQueue), VulkanError> {
+        // SAFETY: delegates directly to `Instance::create_device` with Rune's `DeviceCreateInfo`.
+        unsafe { Self::open_with_create(adapter, desc, false, |inst, phd, info, ver, exts| inst.create_device(phd, info, ver, exts)) }
+    }
+
+    pub(crate) unsafe fn open_with_create(
         adapter: &VulkanAdapter,
         desc: &DeviceDescriptor<Label<'_>>,
+        externally_created: bool,
+        create: impl FnOnce(&vk::Instance, vk::PhysicalDevice, &vk::DeviceCreateInfo, u32, vk::DeviceExtensions) -> vk::VkResult<vk::Device>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
         let shader_f16_mode = super::format_features::validate_required_features(adapter.features(), desc.required_features)?;
         let mut enabled_extensions = collect_device_extensions(adapter);
@@ -300,8 +308,7 @@ impl VulkanDevice {
         }
 
         let dev_exts = vk::DeviceExtensions::from_enabled(&enabled_extensions);
-        // SAFETY: `create_info` and all chained structs outlive `vkCreateDevice`, matching `dev_exts`.
-        let raw = unsafe { adapter.instance.raw.create_device(adapter.physical_device, &create_info, dev_ver, dev_exts) }
+        let raw = create(&adapter.instance.raw, adapter.physical_device, &create_info, dev_ver, dev_exts)
             .map_err(|e| VulkanError::from_vk("vkCreateDevice", e))?;
         // SAFETY: queue 0 on `graphics_queue_family` was requested in `queue_infos`.
         let graphics_queue = unsafe { raw.get_device_queue(adapter.graphics_queue_family, 0) };
@@ -360,6 +367,7 @@ impl VulkanDevice {
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
             has_storage_push_constant_16: shader_f16_mode.allows_storage() && adapter.shader_f16_support.storage_push_constant_16,
+            externally_created,
             pipeline_limits: adapter.pipeline_limits,
             features,
             enabled_extensions,
@@ -403,24 +411,16 @@ impl VulkanDevice {
     #[must_use] pub fn features(&self) -> Features { self.shared.features }
     #[must_use] pub fn limits(&self) -> Limits { self.shared.limits.clone() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.shared.adapter_info.clone() }
-    #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
-        self.shared.error_hub.push_error_scope(filter)
-    }
-    pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) {
-        self.shared.error_hub.on_uncaptured_error(handler);
-    }
-    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) {
-        self.shared.error_hub.set_device_lost_callback(cb);
-    }
+    #[must_use] pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard { self.shared.error_hub.push_error_scope(filter) }
+    pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) { self.shared.error_hub.on_uncaptured_error(handler); }
+    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) { self.shared.error_hub.set_device_lost_callback(cb); }
     pub fn destroy(&self) {
         self.shared.error_hub.destroy();
         super::sync::discard_pending_writes_shared(&self.shared);
         self.shared.encoder_scratch.clear();
         self.shared.sync.drain_pending_callbacks(&self.shared);
     }
-    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
-        self.shared.counters.snapshot()
-    }
+    #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.shared.counters.snapshot() }
     #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.shared.graphics_queue_family }
     #[must_use] pub fn uses_timeline_semaphore(&self) -> bool { self.shared.sync.uses_timeline_semaphore() }
     #[must_use] pub fn allocator_stats(&self) -> AllocatorStats { self.shared.allocator.stats() }

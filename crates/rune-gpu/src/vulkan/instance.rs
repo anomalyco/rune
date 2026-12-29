@@ -162,7 +162,7 @@ pub fn with_direct_drivers<R>(_paths: Vec<PathBuf>, f: impl FnOnce() -> R) -> R 
 /// Shared Vulkan instance state kept alive by adapters, surfaces, and devices.
 ///
 /// Field drop order is significant: `Drop::drop` calls `vkDestroyInstance` first, then
-/// `_direct_drivers` drops before `entry` (`libvulkan.so`).
+/// `_direct_drivers` and `_keep_alive` drop before `entry` (`libvulkan.so`).
 pub struct VulkanInstanceShared {
     pub raw: vk::Instance,
     pub api_version: u32,
@@ -171,6 +171,7 @@ pub struct VulkanInstanceShared {
     pub(crate) wayland_surface_cache: super::surface_cache::WaylandSurfaceCache,
     #[cfg(target_os = "linux")]
     _direct_drivers: Vec<vk::DynLib>,
+    _keep_alive: Option<Box<dyn core::any::Any + Send + Sync>>,
     pub entry: vk::Entry,
 }
 
@@ -191,6 +192,23 @@ pub struct VulkanInstance {
 impl VulkanInstance {
     /// Loads `libvulkan` and creates a Vulkan instance.
     pub fn new(flags: InstanceFlags) -> Result<Self, VulkanError> {
+        // SAFETY: delegates directly to `Entry::create_instance` with Rune's `InstanceCreateInfo`.
+        unsafe {
+            Self::new_with_create_inner(flags, vk::API_VERSION_1_3, None, |entry, info, ver, exts| {
+                entry.create_instance(info, ver, exts)
+            })
+        }
+    }
+
+    pub(crate) unsafe fn new_with_create_inner(
+        flags: InstanceFlags,
+        max_api_version: u32,
+        keep_alive: Option<Box<dyn core::any::Any + Send + Sync>>,
+        create: impl FnOnce(&vk::Entry, &vk::InstanceCreateInfo, u32, vk::InstanceExtensions) -> vk::VkResult<vk::Instance>,
+    ) -> Result<Self, VulkanError> {
+        if max_api_version < vk::API_VERSION_1_0 {
+            return Err(VulkanError::InvalidArgument("max_api_version must be at least Vulkan 1.0"));
+        }
         // SAFETY: loads the platform Vulkan loader (`libvulkan.so.1` / `libvulkan.so`).
         let entry = unsafe { vk::Entry::load() }
             .map_err(|e| VulkanError::Loader(format!("failed to load Vulkan loader: {e}")))?;
@@ -199,7 +217,7 @@ impl VulkanInstance {
         let loader_version = unsafe { entry.try_enumerate_instance_version() }
             .map_err(|e| VulkanError::from_vk("vkEnumerateInstanceVersion", e))?
             .unwrap_or(vk::API_VERSION_1_0);
-        let api_version = loader_version.min(vk::API_VERSION_1_3);
+        let api_version = loader_version.min(vk::API_VERSION_1_3).min(max_api_version);
 
         #[cfg(target_os = "linux")]
         let direct_drivers = if !flags.intersects(
@@ -263,9 +281,7 @@ impl VulkanInstance {
         }
 
         let inst_exts = vk::InstanceExtensions::from_enabled(&extensions);
-        // SAFETY: `create_info` and any chained `DirectDriverLoadingListLUNARG` remain live across
-        // `vkCreateInstance`, and all extension pointers are static C strings matching `inst_exts`.
-        let raw = unsafe { entry.create_instance(&create_info, api_version, inst_exts) }
+        let raw = create(&entry, &create_info, api_version, inst_exts)
             .map_err(|e| VulkanError::from_vk("vkCreateInstance", e))?;
 
         #[cfg(target_os = "linux")]
@@ -281,25 +297,15 @@ impl VulkanInstance {
                 wayland_surface_cache: super::surface_cache::WaylandSurfaceCache::new(),
                 #[cfg(target_os = "linux")]
                 _direct_drivers: direct_driver_libs,
+                _keep_alive: keep_alive,
                 entry,
             }),
         })
     }
 
-    #[must_use]
-    pub fn api_version(&self) -> u32 {
-        self.shared.api_version
-    }
-
-    #[must_use]
-    pub fn raw(&self) -> &vk::Instance {
-        &self.shared.raw
-    }
-
-    #[must_use]
-    pub fn supports_extension(&self, name: &CStr) -> bool {
-        self.shared.enabled_extensions.contains(&name)
-    }
+    #[must_use] pub fn api_version(&self) -> u32 { self.shared.api_version }
+    #[must_use] pub fn raw(&self) -> &vk::Instance { &self.shared.raw }
+    #[must_use] pub fn supports_extension(&self, name: &CStr) -> bool { self.shared.enabled_extensions.contains(&name) }
 
     /// Whether this instance was created via `VK_LUNARG_direct_driver_loading` exclusive mode.
     #[must_use]
@@ -493,7 +499,7 @@ pub(crate) const fn vulkan_supports_timestamp_query(timestamp_valid_bits: u32, t
 }
 
 impl VulkanAdapter {
-    fn probe(
+    pub(crate) fn probe(
         instance: Arc<VulkanInstanceShared>,
         physical_device: vk::PhysicalDevice,
     ) -> Result<Option<Self>, VulkanError> {
@@ -702,30 +708,11 @@ impl VulkanAdapter {
         PresentationTimestamp::INVALID_TIMESTAMP
     }
 
-    #[must_use]
-    pub fn physical_properties(&self) -> &VulkanPhysicalProperties {
-        &self.physical_properties
-    }
-
-    #[must_use]
-    pub fn limits(&self) -> &Limits {
-        &self.limits
-    }
-
-    #[must_use]
-    pub fn features(&self) -> Features {
-        self.features
-    }
-
-    #[must_use]
-    pub fn graphics_queue_family(&self) -> u32 {
-        self.graphics_queue_family
-    }
-
-    #[must_use]
-    pub fn raw_physical_device(&self) -> vk::PhysicalDevice {
-        self.physical_device
-    }
+    #[must_use] pub fn physical_properties(&self) -> &VulkanPhysicalProperties { &self.physical_properties }
+    #[must_use] pub fn limits(&self) -> &Limits { &self.limits }
+    #[must_use] pub fn features(&self) -> Features { self.features }
+    #[must_use] pub fn graphics_queue_family(&self) -> u32 { self.graphics_queue_family }
+    #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.physical_device }
 
     #[must_use]
     pub fn supports_extension(&self, name: &CStr) -> bool {

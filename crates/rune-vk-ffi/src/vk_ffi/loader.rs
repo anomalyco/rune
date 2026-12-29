@@ -346,23 +346,49 @@ impl Entry {
         unsafe { enumerate_vec(|c, p| (self.enumerate_instance_extension_properties)(lp, c, p)) }
     }
 
-    /// Creates a Vulkan instance and loads its 23 instance-level function pointers.
+    /// Loads the 23 instance-level function pointers for an existing `VkInstance` handle.
+    ///
+    /// Does not destroy `handle` if loading fails.
     ///
     /// # Safety
-    /// `info` and all structs/strings reachable from it must remain valid during `vkCreateInstance`.
-    pub unsafe fn create_instance(
+    /// `handle` must be a live, non-null `VkInstance` created through this loader with at least
+    /// `api_version` and every extension marked enabled in `exts`.
+    pub unsafe fn load_instance(
+        &self,
+        handle: InstanceHandle,
+        api_version: u32,
+        exts: InstanceExtensions,
+    ) -> VkResult<Instance> {
+        if handle.is_null() {
+            return Err(Result::ERROR_INITIALIZATION_FAILED);
+        }
+        // SAFETY: caller guarantees `handle` is live with `api_version` and `exts`.
+        unsafe {
+            Instance::load(Arc::clone(&self._lib), self.get_instance_proc_addr, handle, api_version, exts)
+        }
+    }
+
+    /// Creates a Vulkan instance via `create` and loads its 23 instance-level function pointers,
+    /// destroying the returned handle if function-table loading fails.
+    ///
+    /// # Safety
+    /// `info` and all structs/strings reachable from it must remain valid during `create`. On
+    /// `Ok(handle)`, `create` must return a newly created `VkInstance` compatible with `info`,
+    /// `api_version`, and `exts`, allocated with the default (`NULL`) allocator and owned
+    /// exclusively by the caller.
+    pub unsafe fn create_instance_with(
         &self,
         info: &InstanceCreateInfo,
         api_version: u32,
         exts: InstanceExtensions,
+        create: impl FnOnce(PFN_vkGetInstanceProcAddr, &InstanceCreateInfo) -> VkResult<InstanceHandle>,
     ) -> VkResult<Instance> {
-        let mut handle = InstanceHandle::null();
-        // SAFETY: `info` and `handle` are valid pointers for `vkCreateInstance`.
-        vk_ok(unsafe { (self.create_instance)(info, ptr::null(), &mut handle) })?;
-        // SAFETY: `handle` was just created by `vkCreateInstance` with `api_version` and `exts`.
-        match unsafe {
-            Instance::load(Arc::clone(&self._lib), self.get_instance_proc_addr, handle, api_version, exts)
-        } {
+        let handle = create(self.get_instance_proc_addr, info)?;
+        if handle.is_null() {
+            return Err(Result::ERROR_INITIALIZATION_FAILED);
+        }
+        // SAFETY: `handle` was just created by `create` with `api_version` and `exts`.
+        match unsafe { self.load_instance(handle, api_version, exts) } {
             Ok(inst) => Ok(inst),
             Err(e) => {
                 // SAFETY: resolving `vkDestroyInstance` to clean up `handle` on load failure.
@@ -375,6 +401,26 @@ impl Entry {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// Creates a Vulkan instance and loads its 23 instance-level function pointers.
+    ///
+    /// # Safety
+    /// `info` and all structs/strings reachable from it must remain valid during `vkCreateInstance`.
+    pub unsafe fn create_instance(
+        &self,
+        info: &InstanceCreateInfo,
+        api_version: u32,
+        exts: InstanceExtensions,
+    ) -> VkResult<Instance> {
+        // SAFETY: `info` stays valid across `vkCreateInstance`, which returns a fresh owned handle.
+        unsafe {
+            self.create_instance_with(info, api_version, exts, |_, ci| {
+                let mut handle = InstanceHandle::null();
+                vk_ok((self.create_instance)(ci, ptr::null(), &mut handle))?;
+                Ok(handle)
+            })
         }
     }
 }
@@ -536,6 +582,66 @@ impl Instance {
         unsafe { enumerate_vec(|c, p| (self.enumerate_device_extension_properties)(phd, ptr::null(), c, p)) }
     }
 
+    /// Loads the device-level function pointers for an existing `VkDevice` handle.
+    ///
+    /// Does not destroy `handle` if loading fails.
+    ///
+    /// # Safety
+    /// `handle` must be a live, non-null `VkDevice` created from a physical device of this
+    /// instance with at least `api_version` and every extension marked enabled in `exts`.
+    pub unsafe fn load_device(
+        &self,
+        handle: DeviceHandle,
+        api_version: u32,
+        exts: DeviceExtensions,
+    ) -> VkResult<Device> {
+        if handle.is_null() {
+            return Err(Result::ERROR_INITIALIZATION_FAILED);
+        }
+        // SAFETY: caller guarantees `handle` is live with `api_version` and `exts`.
+        unsafe {
+            Device::load(Arc::clone(&self._lib), self.get_device_proc_addr, handle, api_version, exts)
+        }
+        .ok_or(Result::ERROR_INITIALIZATION_FAILED)
+    }
+
+    /// Creates a Vulkan logical device via `create` and loads its device-level function pointers,
+    /// destroying the returned handle if function-table loading fails.
+    ///
+    /// # Safety
+    /// `phd` must belong to this instance and `info` (plus its `p_next` chain and strings) must
+    /// remain valid during `create`. On `Ok(handle)`, `create` must return a newly created
+    /// `VkDevice` compatible with `phd`, `info`, `api_version`, and `exts`, allocated with the
+    /// default (`NULL`) allocator and owned exclusively by the caller.
+    pub unsafe fn create_device_with(
+        &self,
+        phd: PhysicalDevice,
+        info: &DeviceCreateInfo,
+        api_version: u32,
+        exts: DeviceExtensions,
+        create: impl FnOnce(PhysicalDevice, &DeviceCreateInfo) -> VkResult<DeviceHandle>,
+    ) -> VkResult<Device> {
+        let dev = create(phd, info)?;
+        if dev.is_null() {
+            return Err(Result::ERROR_INITIALIZATION_FAILED);
+        }
+        // SAFETY: `dev` was just created by `create` with `api_version` and `exts`.
+        match unsafe { self.load_device(dev, api_version, exts) } {
+            Ok(loaded) => Ok(loaded),
+            Err(e) => {
+                // SAFETY: resolving `vkDestroyDevice` to clean up `dev` on load failure.
+                if let Some(p) = unsafe { (self.get_device_proc_addr)(dev, c"vkDestroyDevice".as_ptr()) } {
+                    // SAFETY: `p` is `vkDestroyDevice` for the just-created `dev`.
+                    let destroy: unsafe extern "system" fn(DeviceHandle, *const c_void) =
+                        unsafe { mem::transmute(p) };
+                    // SAFETY: `dev` has no live child objects.
+                    unsafe { destroy(dev, ptr::null()) };
+                }
+                Err(e)
+            }
+        }
+    }
+
     pub unsafe fn create_device(
         &self,
         phd: PhysicalDevice,
@@ -543,24 +649,13 @@ impl Instance {
         api_version: u32,
         exts: DeviceExtensions,
     ) -> VkResult<Device> {
-        let mut dev = DeviceHandle::null();
-        // SAFETY: `phd` and `info` are valid for `vkCreateDevice`.
-        vk_ok(unsafe { (self.create_device)(phd, info, ptr::null(), &mut dev) })?;
-        // SAFETY: `dev` was just created by `vkCreateDevice` with `api_version` and `exts`.
-        if let Some(loaded) = unsafe {
-            Device::load(Arc::clone(&self._lib), self.get_device_proc_addr, dev, api_version, exts)
-        } {
-            Ok(loaded)
-        } else {
-            // SAFETY: resolving `vkDestroyDevice` to clean up `dev` on load failure.
-            if let Some(p) = unsafe { (self.get_device_proc_addr)(dev, c"vkDestroyDevice".as_ptr()) } {
-                // SAFETY: `p` is `vkDestroyDevice` for the just-created `dev`.
-                let destroy: unsafe extern "system" fn(DeviceHandle, *const c_void) =
-                    unsafe { mem::transmute(p) };
-                // SAFETY: `dev` has no live child objects.
-                unsafe { destroy(dev, ptr::null()) };
-            }
-            Err(Result::ERROR_INITIALIZATION_FAILED)
+        // SAFETY: `phd` and `info` stay valid across `vkCreateDevice`, returning a fresh handle.
+        unsafe {
+            self.create_device_with(phd, info, api_version, exts, |p, ci| {
+                let mut dev = DeviceHandle::null();
+                vk_ok((self.create_device)(p, ci, ptr::null(), &mut dev))?;
+                Ok(dev)
+            })
         }
     }
 

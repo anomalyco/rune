@@ -4,12 +4,14 @@
 pub mod command;
 pub mod descriptors;
 mod external_sync;
+mod raw_create;
 pub mod resources;
 pub(crate) mod scratch;
 mod shader;
 pub mod surface;
 mod ycbcr;
 
+pub use raw_create::VkCreateInstanceError;
 pub use ycbcr::{VkYcbcrConversionDesc, VkYcbcrSampler};
 pub use external_sync::{
     ExternalBarrierOp, ExternalQueueFamily, VkExternalSignal, VkExternalWait, VkSubmitError,
@@ -790,6 +792,8 @@ const INLINE_PIPELINE_LAYOUTS: usize = 8;
 
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod raw_create_tests;
 #[cfg(test)]
 mod resources_tests;
 #[cfg(test)]
