@@ -794,6 +794,8 @@ impl NativeSurface {
 pub struct PendingDeviceNotify {
     #[cfg(target_os = "windows")]
     windows: Option<windows::PendingAdapterNotify>,
+    #[cfg(target_os = "linux")]
+    linux: Option<linux::PendingDeviceUuidNotify>,
     _private: (),
 }
 
@@ -802,6 +804,10 @@ impl PendingDeviceNotify {
     pub fn dispatch(self) {
         #[cfg(target_os = "windows")]
         if let Some(pending) = self.windows {
+            pending.dispatch();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pending) = self.linux {
             pending.dispatch();
         }
     }
@@ -822,12 +828,18 @@ pub fn note_device_deferred(device: &rune_gpu::Device, presented: bool) -> Pendi
     #[cfg(target_os = "windows")]
     let windows = if presented { windows::note_adapter(device) } else { None };
     #[cfg(target_os = "linux")]
-    if presented { linux::note_device(device); }
+    let linux = if presented { linux::note_device(device) } else { None };
     #[cfg(target_os = "android")]
     if presented { android::note_device(device); }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     let _ = (device, presented);
-    PendingDeviceNotify { #[cfg(target_os = "windows")] windows, _private: () }
+    PendingDeviceNotify {
+        #[cfg(target_os = "windows")]
+        windows,
+        #[cfg(target_os = "linux")]
+        linux,
+        _private: (),
+    }
 }
 
 #[cfg(target_os = "windows")]

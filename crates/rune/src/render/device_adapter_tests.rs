@@ -182,6 +182,7 @@ fn adapter_info_and_device_type_are_reexported_at_crate_root() {
     #[cfg(all(target_os = "linux", feature = "native-surface"))]
     {
         let _: fn() -> Option<[u8; 16]> = crate::native_surface::linux::device_uuid;
+        let _: fn(fn([u8; 16])) = crate::native_surface::linux::on_device_uuid;
     }
 }
 
