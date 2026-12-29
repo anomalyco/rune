@@ -79,3 +79,34 @@ fn frame_profile_does_not_imply_tooling_or_shader_stack() {
     let host = feature_entries(&read_manifest("../rune-host/Cargo.toml"), "frame-profile");
     assert!(host.iter().any(|entry| entry == "dep:rune-json"));
 }
+
+#[test]
+fn rune_devtools_is_only_enabled_by_tooling_features() {
+    let manifest = read_manifest("Cargo.toml");
+    let full_runtime = feature_entries(&manifest, "full-runtime");
+    assert!(
+        !full_runtime.iter().any(|entry| entry == "dep:rune-devtools"),
+        "`full-runtime` must not pull in `dep:rune-devtools`: {full_runtime:?}"
+    );
+
+    let devtools = feature_entries(&manifest, "devtools");
+    assert!(
+        devtools.iter().any(|entry| entry == "dep:rune-devtools"),
+        "`devtools` must enable `dep:rune-devtools`: {devtools:?}"
+    );
+
+    for feat in ["json", "cpu-boot", "headless", "native-surface", "media", "png", "frame-profile"]
+    {
+        let entries = feature_entries(&manifest, feat);
+        let weak = format!("rune-devtools?/{feat}");
+        let strong = format!("rune-devtools/{feat}");
+        assert!(
+            entries.iter().any(|entry| entry == &weak),
+            "`{feat}` must forward weakly via `{weak}`, got {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry == &strong),
+            "`{feat}` must not unconditionally enable `{strong}`, got {entries:?}"
+        );
+    }
+}

@@ -99,6 +99,10 @@ fn workspace_pre_main_ctors_keep_windows_on_crt_xcu() {
             include_str!("../../../rune-shell/src/system_material/windows.rs"),
         ),
         (
+            "crates/rune-host/src/platform/process_age.rs",
+            include_str!("../../../rune-host/src/platform/process_age.rs"),
+        ),
+        (
             "crates/rune-devtools/src/tooling/perf_warn/launch.rs",
             include_str!("../../../rune-devtools/src/tooling/perf_warn/launch.rs"),
         ),

@@ -136,22 +136,20 @@ pub mod message_dialog;
 #[allow(unused_imports)]
 pub(crate) use rune_shell::message_dialog;
 #[cfg(feature = "full-runtime")]
-#[cfg(any(feature = "devtools", test))]
+#[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 pub mod motion_gate;
 #[cfg(feature = "full-runtime")]
-#[cfg(not(any(feature = "devtools", test)))]
+#[cfg(not(any(feature = "devtools", all(test, not(target_arch = "wasm32")))))]
 #[doc(hidden)]
-#[allow(unused_imports)]
-pub use rune_devtools::motion_gate;
+pub mod motion_gate {
+    #[doc(hidden)]
+    pub use rune_el::runtime_pods::motion_gate::VerticalThumbMetrics;
+}
 #[cfg(feature = "full-runtime")]
 pub mod native_view;
 #[cfg(feature = "full-runtime")]
-#[cfg(any(feature = "devtools", test))]
+#[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 pub mod playground;
-#[cfg(feature = "full-runtime")]
-#[cfg(not(any(feature = "devtools", test)))]
-#[allow(unused_imports)]
-pub(crate) use rune_devtools::playground;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
 pub mod popup;
@@ -177,12 +175,8 @@ pub(crate) use rune_shell::print;
 #[cfg(feature = "full-runtime")]
 pub mod render;
 #[cfg(feature = "full-runtime")]
-#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 pub mod rewind;
-#[cfg(feature = "full-runtime")]
-#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-#[allow(unused_imports)]
-pub(crate) use rune_devtools::rewind;
 #[cfg(feature = "full-runtime")]
 pub mod runtime;
 #[cfg(feature = "full-runtime")]
@@ -260,6 +254,7 @@ pub(crate) use runtime::{
     SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows,
 };
 #[cfg(feature = "full-runtime")]
+#[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 pub(crate) use tooling::virtual_desktop as desktop;
 #[cfg(feature = "full-runtime")]
 #[cfg(not(target_arch = "wasm32"))]
@@ -764,17 +759,13 @@ pub mod web {
 #[cfg(target_os = "windows")]
 pub use platform::win32::raise_threads;
 #[cfg(feature = "full-runtime")]
-#[cfg(any(feature = "devtools", test))]
+#[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
 pub use playground::{Play, Playground, Stage, Step, Story};
 #[cfg(feature = "full-runtime")]
-#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-#[allow(unused_imports)]
-pub(crate) use rune_devtools::playground::Playground;
-#[cfg(feature = "full-runtime")]
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))))]
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub use rune_devtools::playground::Playground;
+pub use app::tooling_hooks::ErasedPlayground as Playground;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
 pub use popup::{
@@ -1187,6 +1178,7 @@ fn init_rune_el_hooks_cold() {
             let _ = (at, wait);
         },
     });
+    #[cfg(any(feature = "devtools", all(test, not(target_arch = "wasm32"))))]
     rune_el::hooks::register_perf_warn(rune_el::hooks::PerfWarnHooks {
         live_text_ignored: |site, reason| { #[cfg(debug_assertions)] runtime::tooling_hooks::live_text_ignored(site, reason); #[cfg(not(debug_assertions))] let _ = (site, reason); },
         text_wrap_ignored: |method, site| { #[cfg(debug_assertions)] tooling::perf_warn::text_wrap_ignored(method, site); #[cfg(not(debug_assertions))] let _ = (method, site); },
