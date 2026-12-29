@@ -1,13 +1,17 @@
-//! Shared WebVTT text-track registry, pure-Rust parser, and `Player` text-track methods.
+//! Shared WebVTT and ASS/SSA text-track registry, pure-Rust parsers, structured cue types, and
+//! `Player` text-track methods.
 //!
-//! On web (`wasm32`, `web-video`), cues are fetched and timed by the browser via detached
-//! `<track kind="subtitles">` elements while `TextTrackRegistry` owns track metadata, selection,
-//! and the cached active-cue snapshot. On native targets and in headless runs, `webvtt` parses
-//! inline/local/`data:text/vtt` payloads into an interval-indexed `CueTable` evaluated directly
-//! against `Player`'s clock, waking registered wakers and windows whenever active cues change.
+//! On web (`wasm32`, `web-video`), WebVTT cues are fetched and timed by the browser via detached
+//! `<track kind="subtitles">` elements, while in-memory ASS/SSA tracks are parsed and timed in
+//! pure Rust because browser `<track>` only supports WebVTT. On native targets and in headless
+//! runs, both WebVTT and ASS/SSA payloads are parsed into interval-indexed cue tables evaluated
+//! directly against `Player`'s clock, waking registered wakers and windows on cue boundaries.
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+mod ass;
+mod cue;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod native;
 #[cfg_attr(
@@ -22,14 +26,22 @@ mod tests;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 mod webvtt;
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub(in crate::video) use self::ass::{AssCueTable, parse_ass};
+pub use self::cue::{
+    SubtitleAlign, SubtitleBorderStyle, SubtitleCue, SubtitleFade, SubtitleMargins,
+    SubtitlePosition, SubtitleRun, SubtitleStyle,
+};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(in crate::video) use self::native::TextTrackSlot;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub(in crate::video) use self::registry::TextTrackKind;
 pub(in crate::video) use self::registry::{
     TextTrackRegistry, TextTrackSpec, TrackReplaceOutcome, join_active_cues,
 };
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(in crate::video) use self::webvtt::count_webvtt_cues;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
 pub(in crate::video) use self::webvtt::sanitize_time;
 
 use super::Player;
@@ -58,15 +70,17 @@ pub(in crate::video) fn has_webvtt_header(input: &str) -> bool {
 }
 
 impl Player {
-    /// Registers a WebVTT subtitle track by `url`, BCP 47 `language` tag (for example `"en"`),
-    /// and optional display `label`, returning its stable track ID.
+    /// Registers a subtitle track by `url`, BCP 47 `language` tag (for example `"en"`), and
+    /// optional display `label`, returning its stable track ID.
     ///
     /// - **Native (macOS, iOS, Windows, Linux, Android, and headless):** accepts local regular
-    ///   file paths, local `file://` URLs, and `data:text/vtt` URLs (percent-encoded or
-    ///   `;base64`), parsing them immediately with the pure-Rust WebVTT parser. Network URLs such
+    ///   file paths, local `file://` URLs, and `data:` URLs (`text/vtt`, `text/x-ssa`,
+    ///   `text/x-ass`, `text/ass`, `text/ssa`; percent-encoded or `;base64`), parsing WebVTT or
+    ///   ASS/SSA immediately in pure Rust (local files are detected by header). Network URLs such
     ///   as `http(s)://` are not fetched and return `None`; fetch remote captions with your own
     ///   HTTP client and pass the UTF-8 payload to
-    ///   [`add_text_track_webvtt`](Self::add_text_track_webvtt).
+    ///   [`add_text_track_webvtt`](Self::add_text_track_webvtt) or
+    ///   [`add_text_track_ass`](Self::add_text_track_ass).
     /// - **Web (`wasm32`, with `web-video`):** tracks attach as `<track kind="subtitles">`
     ///   children of the underlying media element (immediately if it exists, or once it is
     ///   created) with the selected track in `"hidden"` mode (switching to `"showing"` during
@@ -146,7 +160,63 @@ impl Player {
         }
     }
 
-    /// Replaces the WebVTT track identified by `id` in place with a new `url`, `language`, and
+    /// Registers an in-memory ASS (v4+) or SSA (v4) styled subtitle track from UTF-8 `ass` text,
+    /// a BCP 47 `language` tag (for example `"en"`), and an optional display `label`, returning
+    /// its stable track ID in the same registry as WebVTT tracks.
+    ///
+    /// Works on native targets (macOS, iOS, Windows, Linux, Android, and headless runs) and on web
+    /// (`wasm32`, with `web-video`) using the pure-Rust parser and player-clock timing (no
+    /// temporary files or network I/O). On web, ASS/SSA tracks do not attach a browser `<track>`
+    /// element, so native Picture-in-Picture captions do not render them.
+    ///
+    /// Read structured styling, positioning, layer order, and inline runs via
+    /// [`active_styled_cues`](Self::active_styled_cues). [`active_text_cues`](Self::active_text_cues)
+    /// and [`active_text_cue`](Self::active_text_cue) continue returning plain text with override
+    /// tags stripped for accessibility and simple fallback overlays.
+    ///
+    /// # Supported subset and limitations
+    ///
+    /// Parses `[Script Info]` (`PlayResX`, `PlayResY`, `WrapStyle`), `[V4+ Styles]` /
+    /// `[V4 Styles]`, and `[Events]` (`Dialogue:` only; `Comment:` and non-dialogue events are
+    /// skipped), plus `\an`, `\a`, `\pos`, `\move`, `\fad`, `\b`, `\i`, `\u`, `\s`, `\fn`, `\fs`,
+    /// `\fscx`, `\fscy`, `\fsp`, `\frz`/`\fr`, `\c`/`\1c`–`\4c`, `\alpha`/`\1a`–`\4a`, `\bord`,
+    /// `\shad`, `\blur`/`\be`, `\k`/`\K`/`\kf`/`\ko` (raw syllable duration in ms), `\q`, and
+    /// `\r`, as well as `\N`, `\n`, and `\h` escapes.
+    ///
+    /// `Player` stays rendering-free and wakes views only on discrete cue start/end boundaries;
+    /// apps animating `\move`, `\fad`, or karaoke `\k` timing evaluate them on their own frame
+    /// loop (see [`SubtitlePosition::at`] and [`SubtitleFade::opacity_at`]). `libass`-only
+    /// features are not rendered or evaluated: `\p<n>` vector drawing blocks (`n > 0`) are
+    /// suppressed until `\p0`, and `\t(...)` animations, 7-argument `\fade(...)`,
+    /// `\clip`/`\iclip`, `\org`, `\frx`/`\fry`, `\fax`/`\fay`, per-axis
+    /// `\xbord`/`\ybord`/`\xshad`/`\yshad`, `\pbo`, `\fe`, `\kt`, and embedded
+    /// `[Fonts]`/`[Graphics]` sections are ignored while keeping surrounding styled text.
+    ///
+    /// Returns `None` when `ass` exceeds the 8 MiB, 4,096-style, or 65,536-cue limit, lacks a
+    /// recognized ASS/SSA section header, the clip has failed, or the build targets `wasm32`
+    /// without `web-video`.
+    pub fn add_text_track_ass(
+        &self,
+        ass: &str,
+        language: &str,
+        label: Option<&str>,
+    ) -> Option<u64> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+        {
+            backend::add_text_track_ass(&self.shared, ass, language, label)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            native::add_text_track_ass(&self.shared, ass, language, label)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+        {
+            let _ = (ass, language, label);
+            None
+        }
+    }
+
+    /// Replaces the subtitle track identified by `id` in place with a new `url`, `language`, and
     /// optional `label`, keeping `id` and whether the track is currently active.
     ///
     /// Calling this with an unchanged normalized track is a no-op and returns `true`. If the
@@ -204,7 +274,35 @@ impl Player {
         }
     }
 
-    /// Removes the WebVTT track identified by `id`. If it was active, clears the active track and
+    /// Replaces the subtitle track identified by `id` in place with new in-memory UTF-8 ASS/SSA
+    /// `ass` text, `language`, and optional `label`, keeping `id` and whether the track is
+    /// currently active. May replace either a WebVTT or an ASS/SSA track.
+    ///
+    /// Returns `false` if `id` is unknown, `ass` fails header, size, style-limit, or cue-limit
+    /// validation, the clip has failed, or the build targets `wasm32` without `web-video`.
+    pub fn replace_text_track_ass(
+        &self,
+        id: u64,
+        ass: &str,
+        language: &str,
+        label: Option<&str>,
+    ) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+        {
+            backend::replace_text_track_ass(&self.shared, id, ass, language, label)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            native::replace_text_track_ass(&self.shared, id, ass, language, label)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+        {
+            let _ = (id, ass, language, label);
+            false
+        }
+    }
+
+    /// Removes the subtitle track identified by `id`. If it was active, clears the active track and
     /// any active cues and wakes windows drawing this clip.
     ///
     /// Returns `false` if `id` is unknown or on `wasm32` builds without `web-video`.
@@ -306,6 +404,30 @@ impl Player {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
         {
             None
+        }
+    }
+
+    /// Returns the structured, styled subtitle cues currently active on the selected track.
+    ///
+    /// For ASS/SSA tracks, cues are ordered by `(layer, start, order)` so higher layers draw on
+    /// top, and preserve `play_res`, margins, alignment, `\pos`/`\move`, `\fad`, base style, and
+    /// inline styled [`SubtitleRun`]s. For WebVTT tracks, each active cue is returned as a single
+    /// default-styled run with `play_res: None` so apps can draw both formats through one path.
+    ///
+    /// Returns an empty `Vec` when no track is active, between cues, or on `wasm32` builds without
+    /// `web-video`.
+    pub fn active_styled_cues(&self) -> Vec<SubtitleCue> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+        {
+            backend::active_styled_cues(&self.shared)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            native::active_styled_cues(&self.shared)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+        {
+            Vec::new()
         }
     }
 }

@@ -41,7 +41,6 @@ pub(super) struct CueTable {
 }
 
 /// Normalizes a playback timestamp to a finite, non-negative value (collapsing `-0.0` to `0.0`).
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(in crate::video) fn sanitize_time(t: f64) -> f64 {
     if t.is_finite() && t > 0.0 { t } else { 0.0 }
 }
@@ -63,9 +62,7 @@ impl CueTable {
         &self.cues
     }
 
-    /// Returns all cues active at `time` (`start <= time < end`), ordered by start time then
-    /// source order.
-    pub(super) fn active_at(&self, time: f64) -> Vec<String> {
+    fn active_indices_at(&self, time: f64) -> Vec<usize> {
         let t = sanitize_time(time);
         let upper = self.cues.partition_point(|c| c.start <= t);
         let mut indices = Vec::new();
@@ -81,7 +78,27 @@ impl CueTable {
             }
         }
         indices.reverse();
-        indices.into_iter().map(|idx| self.cues[idx].text.to_string()).collect()
+        indices
+    }
+
+    /// Returns all cues active at `time` (`start <= time < end`), ordered by start time then
+    /// source order.
+    pub(super) fn active_at(&self, time: f64) -> Vec<String> {
+        self.active_indices_at(time)
+            .into_iter()
+            .map(|idx| self.cues[idx].text.to_string())
+            .collect()
+    }
+
+    /// Returns all cues active at `time` wrapped as default-styled [`super::cue::SubtitleCue`]s.
+    pub(super) fn active_styled_at(&self, time: f64) -> Vec<super::cue::SubtitleCue> {
+        self.active_indices_at(time)
+            .into_iter()
+            .map(|idx| {
+                let cue = &self.cues[idx];
+                super::cue::SubtitleCue::plain(cue.text.to_string(), cue.start, cue.end, cue.order)
+            })
+            .collect()
     }
 
     /// Returns the earliest cue boundary (`start` or `end`) strictly after `time`, or `None`
