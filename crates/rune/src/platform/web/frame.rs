@@ -584,7 +584,7 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.frame_reports.end_attempt(saved);
         }
         // In the same commit as the frame: the canvas moves to where this frame drew it.
-        self.r.sync_band(self.window);
+        if self.drawn || self.r.presented { self.r.sync_band(self.window); }
         self.r.sync_web_images();
         self.r.sync_native_views();
         // Only an ambient loop's step (a frame its wake asked for, no commit, nothing else moving).

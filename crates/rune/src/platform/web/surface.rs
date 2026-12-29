@@ -716,7 +716,7 @@ impl Running {
     pub(super) fn sync_band(&mut self, window: &Window) {
         if !self.document { return; }
         let top = self.app.rt().page_offset();
-        if self.band == Some(top) { return; }
+        if self.presented && self.band == Some(top) { return; }
         self.band = Some(top);
         if let Some(canvas) = window.html_canvas() {
             canvas.style().set_property("transform", super::page::fmt_translate_y(top).as_str()).ok();
