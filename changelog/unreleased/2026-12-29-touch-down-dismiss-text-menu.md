@@ -1,0 +1,1 @@
+- Runtime: dismiss an open or queued native text edit menu on touch down when `host.text_menus` is enabled, while leaving non-text popups and in-window fallback text menus intact (#13358).
