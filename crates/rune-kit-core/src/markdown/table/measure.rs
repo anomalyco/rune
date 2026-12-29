@@ -353,27 +353,30 @@ impl Renderer<'_> {
                 inline_code_key,
                 mk,
             );
-            let mut kh = super::memo::PairHasher::new();
-            (2u8, self.doc_id.or(self.fence_doc), self.current_top_block.get(), n, head_rkey, body, self.s.text)
-                .hash(&mut kh);
-            (
-                inline_code_key,
-                mk,
-                self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
-                self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
-                self.s.link_icon.map(|v| v.map(f32::to_bits)),
-                cap.to_bits(),
-                self.s.table_pad.map(f32::to_bits),
-                head_pad.map(f32::to_bits),
-                self.s.table_flush_left,
-                self.word_break,
-            )
-                .hash(&mut kh);
-            if self.inline_text.is_some() {
-                let flow = self.flow.get();
-                (self.base_hash(), flow.lists, flow.quoted, flow.alert).hash(&mut kh);
-            }
-            let prefix_key = kh.finish128();
+            let make_prefix_key = |key_mk: crate::MetricsKey, key_head_rkey| {
+                let mut kh = super::memo::PairHasher::new();
+                (2u8, self.doc_id.or(self.fence_doc), self.current_top_block.get(), n, key_head_rkey, body, self.s.text)
+                    .hash(&mut kh);
+                (
+                    inline_code_key,
+                    key_mk,
+                    self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+                    self.link_mark.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_mark)),
+                    self.s.link_icon.map(|v| v.map(f32::to_bits)),
+                    cap.to_bits(),
+                    self.s.table_pad.map(f32::to_bits),
+                    head_pad.map(f32::to_bits),
+                    self.s.table_flush_left,
+                    self.word_break,
+                )
+                    .hash(&mut kh);
+                if self.inline_text.is_some() {
+                    let flow = self.flow.get();
+                    (self.base_hash(), flow.lists, flow.quoted, flow.alert).hash(&mut kh);
+                }
+                kh.finish128()
+            };
+            let prefix_key = make_prefix_key(mk, head_rkey);
             let cached = caches.borrow_mut().prefix_widths.get(&prefix_key).cloned().filter(|c| {
                 c.measured <= rows.len()
                     && c.natural.len() == n
@@ -416,6 +419,7 @@ impl Renderer<'_> {
                 color: self.s.table_head_text,
                 store: true,
             });
+            let pre_inv = (start_idx == 0).then(rune::text::metrics_invalidation_epoch).flatten();
             let measured = self.measure_rows_batched(&reqs, n, head, body, true, &caches, &mut is_settled);
             for rw in &measured[..delta] {
                 if rw.natural.len() == n && rw.fit.len() == n {
@@ -440,7 +444,37 @@ impl Renderer<'_> {
                 fit: padded(&head_rw.fit, &body_fit),
             });
             let prefix_hash = pt.prefix_hash(rows.len());
-            if (prefix_hash.is_some() || fast_key.is_some()) && is_settled() {
+            // Keep a cold full prefix pass (`start_idx == 0`) under `post_mk` when only purely
+            // additive lazy font-slot loads (such as bundled Inter header weights) bumped
+            // `metrics_stamp` without advancing `metrics_invalidation_epoch`.
+            let store_mk = if !(prefix_hash.is_some() || fast_key.is_some()) {
+                None
+            } else if is_settled() {
+                Some(mk)
+            } else {
+                crate::settled_metrics_key(pre_epoch).filter(|_| {
+                    pre_inv.is_some() && pre_inv == rune::text::metrics_invalidation_epoch()
+                })
+            };
+            if let Some(store_mk) = store_mk {
+                let (store_prefix_key, store_fast_key) = if store_mk == mk {
+                    (prefix_key, fast_key)
+                } else {
+                    let post_head_rkey = self.table_row_width_key(
+                        &t.head,
+                        Some(&pt.head),
+                        (n, true, self.s.table_head_text),
+                        head,
+                        inline_code_key,
+                        store_mk,
+                    );
+                    let post_fk = fast_key.and_then(|_| {
+                        self.table_widths_fast_key(
+                            pb, n, sampled, rows.len(), head, body, inline_code_key, store_mk, cap, head_pad,
+                        )
+                    });
+                    (make_prefix_key(store_mk, post_head_rkey), post_fk)
+                };
                 let mut guard = caches.borrow_mut();
                 if let Some(prefix_hash) = prefix_hash {
                     let entry = PrefixWidths {
@@ -449,9 +483,9 @@ impl Renderer<'_> {
                         natural: body_natural.into_boxed_slice(),
                         fit: body_fit.into_boxed_slice(),
                     };
-                    guard.prefix_widths.insert(prefix_key, entry, 8 * n + 64);
+                    guard.prefix_widths.insert(store_prefix_key, entry, 8 * n + 64);
                 }
-                if let Some(fk) = fast_key {
+                if let Some(fk) = store_fast_key {
                     guard.widths.insert(fk, cols.clone(), 12 * n + 64);
                 }
             }

@@ -347,6 +347,7 @@ pub(super) fn splice_shaped_tail(
     let mut span_metrics = old.span_metrics.clone();
     let mut span_flags = old.span_flags.clone();
     let mut style_span_ids = old.style_span_ids.clone();
+    let old_style_len = old.span_metrics.len();
     let mut style_map = vec![u32::MAX; tail.span_metrics.len()];
     style_map[0] = 0;
 
@@ -358,11 +359,18 @@ pub(super) fn splice_shaped_tail(
         let tm = tail.span_metrics[tsi as usize];
         let tf = tail.span_flags[tsi as usize];
         let mapped_id = *span_id_map.get(tail.caller_span_id(tsi) as usize)?;
-        let scan_lo = span_metrics.len().saturating_sub(STYLE_DEDUP_WINDOW);
-        for i in (scan_lo..span_metrics.len()).rev() {
-            let cid = style_span_ids.get(i).copied().unwrap_or(i as u32);
-            if cid == mapped_id && span_flags[i] == tf && span_metrics_eq(span_metrics[i], tm) {
-                let idx = i as u32;
+        // Keep `style_map` injective and never collapse a non-default tail style onto slot 0,
+        // so multi-span runs (e.g. an unclosed LRI override sharing default metrics) split into
+        // the exact same `GlyphSliceRecord` boundaries as cold shaping.
+        let scan_lo = old_style_len.saturating_sub(STYLE_DEDUP_WINDOW).max(1);
+        for i in (scan_lo..old_style_len).rev() {
+            let idx = i as u32;
+            let cid = style_span_ids.get(i).copied().unwrap_or(idx);
+            if cid == mapped_id
+                && span_flags[i] == tf
+                && span_metrics_eq(span_metrics[i], tm)
+                && !style_map.contains(&idx)
+            {
                 style_map[tsi as usize] = idx;
                 return Some(idx);
             }
