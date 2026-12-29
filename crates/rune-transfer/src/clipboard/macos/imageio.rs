@@ -316,8 +316,22 @@ pub(super) fn image_to_png(bytes: &[u8], max_input_bytes: usize) -> Option<Clipb
     cg_image_to_png(&cg_image)
 }
 
-/// The pasteboard's PNG as is, else its JPEG, HEIC, GIF or TIFF decoded to upright PNG through
-/// ImageIO.
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Decodes bytes advertised under `public.png`: keeps valid PNG bytes as is, and falls back to
+/// ImageIO when another app places non-PNG raster bytes (such as JPEG) under `public.png`.
+pub(super) fn decode_png_slot(bytes: &[u8]) -> Option<ClipboardImage> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    if bytes.starts_with(PNG_SIGNATURE) {
+        return ClipboardImage::from_png(bytes);
+    }
+    image_to_png(bytes, MAX_IMAGE_BYTES)
+}
+
+/// The pasteboard's PNG as is (or non-PNG raster bytes placed under `public.png` decoded through
+/// ImageIO), else its JPEG, HEIC, GIF or TIFF decoded to upright PNG through ImageIO.
 pub(super) fn read_image(pb: &NSPasteboard) -> Option<ClipboardImage> {
     let fits = |d: &Retained<NSData>, max: usize| !d.is_empty() && d.len() <= max;
     autoreleasepool(|| {
@@ -332,8 +346,8 @@ pub(super) fn read_image(pb: &NSPasteboard) -> Option<ClipboardImage> {
             .data_for_type(&ty_png)
             .filter(|d| fits(d, MAX_IMAGE_BYTES))
             .and_then(|d| {
-                // SAFETY: `d` is alive and unmutated while `ClipboardImage::from_png` reads it.
-                ClipboardImage::from_png(unsafe { d.as_bytes() })
+                // SAFETY: `d` is alive and unmutated while `decode_png_slot` reads it.
+                decode_png_slot(unsafe { d.as_bytes() })
             })
         {
             return Some(png);
