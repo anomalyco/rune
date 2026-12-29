@@ -30,7 +30,7 @@ pub(in crate::video) fn evictable_with(
     pip: PipPhase,
     now: Instant,
 ) -> bool {
-    if !evictable_guard(!c.playing() && c.stage.has_player(), pip) {
+    if c.live_stream || !evictable_guard(!c.playing() && c.stage.has_player(), pip) {
         return false;
     }
     if c.kind != Kind::Video {

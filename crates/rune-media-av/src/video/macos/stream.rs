@@ -4,16 +4,20 @@
 
 #![allow(unsafe_code)]
 
-use crate::video::source::{ByteStream, MediaStream};
+use crate::video::live_segments::{
+    HlsResource, LiveSegmentReader, encode_data_uri, parse_hls_uri, playlist_url,
+};
+use crate::video::source::{ByteStream, MediaStream, ReadCancel};
 #[cfg(target_os = "macos")]
 use rune_objc::av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
 use rune_objc::av_foundation::{
-    AVAssetReferenceRestrictions, AVAssetResourceLoadingContentInformationRequest,
-    AVAssetResourceLoadingDataRequest, AVAssetResourceLoadingRequest, AVURLAsset,
-    AVURLAssetReferenceRestrictionsKey,
+    AVAssetReferenceRestrictions, AVAssetResourceLoader,
+    AVAssetResourceLoadingContentInformationRequest, AVAssetResourceLoadingDataRequest,
+    AVAssetResourceLoadingRequest, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
 };
 use rune_objc::foundation::{
-    NSData, NSDictionary, NSError, NSLocalizedDescriptionKey, NSNumber, NSString, NSURL,
+    NSData, NSDictionary, NSError, NSHTTPURLResponse, NSLocalizedDescriptionKey, NSNumber,
+    NSString, NSURL, NSURLRequest,
 };
 use rune_objc::runtime::objc_getProtocol;
 use rune_objc::{
@@ -45,8 +49,17 @@ const SHOULD_WAIT_ENC: &CStr = if cfg!(any(
 
 static STREAM_LOADER_CLS: OnceLock<&'static Class> = OnceLock::new();
 
+enum LoaderKind {
+    Bytes(Arc<dyn ByteStream>),
+    LiveSegments {
+        stream_id: u64,
+        reader: LiveSegmentReader,
+        cancel: ReadCancel,
+    },
+}
+
 struct LoaderIvars {
-    stream: Arc<dyn ByteStream>,
+    kind: LoaderKind,
 }
 
 unsafe extern "C-unwind" fn stream_loader_dealloc(this: *mut AnyObject, _cmd: Sel) {
@@ -85,8 +98,11 @@ unsafe extern "C-unwind" fn stream_loader_should_wait(
     // SAFETY: `raw` is the live `Box<LoaderIvars>` owned by `this`, and `request` is a live
     // non-null `AVAssetResourceLoadingRequest` for the duration of this delegate callback.
     let (ivars, req) = unsafe { (&*raw.cast::<LoaderIvars>(), &*request) };
-    let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        serve(ivars.stream.as_ref(), req);
+    let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &ivars.kind {
+        LoaderKind::Bytes(stream) => serve(stream.as_ref(), req),
+        LoaderKind::LiveSegments { stream_id, reader, cancel } => {
+            rune_objc::autoreleasepool(|| serve_live_segments(*stream_id, reader, cancel, req));
+        }
     }))
     .is_ok();
     if completed || req.is_finished() { YES } else { NO }
@@ -238,6 +254,166 @@ fn respond(stream: &dyn ByteStream, data: &AVAssetResourceLoadingDataRequest) ->
     Ok(())
 }
 
+/// Serves one synthetic `rune-hls://` request (playlist, init segment, or media segment).
+fn serve_live_segments(
+    stream_id: u64,
+    reader: &LiveSegmentReader,
+    cancel: &ReadCancel,
+    request: &AVAssetResourceLoadingRequest,
+) {
+    let Some(uri) = request
+        .request()
+        .and_then(|req| req.url())
+        .and_then(|url| url.absolute_string())
+        .map(|s| s.to_string())
+    else {
+        finish_with_error(request, "live HLS loading request has no URL");
+        return;
+    };
+    let format = reader.format();
+    let Some(resource) = parse_hls_uri(&uri, stream_id, format) else {
+        finish_with_error(request, "rejected live HLS resource URI");
+        return;
+    };
+    match resource {
+        HlsResource::Playlist => {
+            match reader.wait_playlist(stream_id, cancel, || request.is_cancelled()) {
+                Ok(playlist) => {
+                    let _ = serve_bytes(
+                        playlist.as_bytes(),
+                        &["public.m3u-playlist", "com.apple.mpegurl"],
+                        request,
+                    );
+                }
+                Err(error) => {
+                    if !request.is_cancelled() {
+                        finish_with_error(request, &error.to_string());
+                    }
+                }
+            }
+        }
+        HlsResource::Init => match reader.init_bytes() {
+            Ok(bytes) => {
+                let _ = redirect_data_uri(&bytes, format.mime(), request);
+            }
+            Err(error) => finish_with_error(request, &error.to_string()),
+        },
+        HlsResource::Segment(seq) => match reader.segment_bytes(seq) {
+            Ok(bytes) => {
+                if redirect_data_uri(&bytes, format.mime(), request) {
+                    reader.mark_segment_served(seq);
+                }
+            }
+            Err(error) => finish_with_error(request, &error.to_string()),
+        },
+    }
+}
+
+/// Redirects an HLS init or media segment request (HTTP 302) to an in-memory `data:` URI.
+///
+/// CoreMedia's HLS engine accepts inline `respondWithData:` for custom-scheme `.m3u8` playlists,
+/// but rejects inline responses for custom-scheme media segments (`CoreMediaErrorDomain -12881`,
+/// "custom url not redirect"). Redirecting to a `data:` URI satisfies CoreMedia entirely in
+/// memory with `AVAssetReferenceRestrictions::ForbidAll`, without opening a loopback socket
+/// (which would require a server-network sandbox entitlement) or writing temporary files.
+fn redirect_data_uri(
+    bytes: &[u8],
+    mime: &str,
+    request: &AVAssetResourceLoadingRequest,
+) -> bool {
+    if request.is_cancelled() {
+        return false;
+    }
+    let data_uri = encode_data_uri(mime, bytes);
+    let Some(url) = NSURL::with_string(&NSString::from_str(&data_uri)) else {
+        finish_with_error(request, "failed to construct in-memory HLS segment URL");
+        return false;
+    };
+    drop(data_uri);
+    let redirect = NSURLRequest::with_url(&url);
+    let version = NSString::from_str("HTTP/1.1");
+    let Some(response) = NSHTTPURLResponse::with_url_status_code(&url, 302, Some(&version), None)
+    else {
+        finish_with_error(request, "failed to construct in-memory HLS redirect response");
+        return false;
+    };
+    if request.is_cancelled() {
+        return false;
+    }
+    request.set_redirect(Some(&redirect));
+    request.set_response(Some(&response));
+    // SAFETY: `request` is live, not yet finished, and is being completed as an HTTP 302 redirect
+    // (no `contentInformationRequest.contentType` is assigned).
+    unsafe { request.finish_loading() };
+    true
+}
+
+/// Serves an immutable in-memory byte slice, returning `true` when a data request was fulfilled
+/// through the final byte of `bytes` (so partial 2-byte probes do not mark a segment consumed).
+fn serve_bytes(
+    bytes: &[u8],
+    preferred_utis: &[&'static str],
+    request: &AVAssetResourceLoadingRequest,
+) -> bool {
+    if request.is_cancelled() {
+        return false;
+    }
+    if let Some(info) = request.content_information_request() {
+        let uti = match select_content_type(&info, preferred_utis) {
+            Ok(uti) => uti,
+            Err(message) => {
+                finish_with_error(request, &message);
+                return false;
+            }
+        };
+        info.set_content_type(Some(&NSString::from_str(&uti)));
+        info.set_content_length(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
+        info.set_byte_range_access_supported(true);
+        info.set_entire_length_available_on_demand(true);
+    }
+    let reached_end = match request.data_request() {
+        Some(data) => respond_slice(bytes, &data, request),
+        None => false,
+    };
+    if request.is_cancelled() {
+        return false;
+    }
+    // SAFETY: `request` is live and not yet finished; when `content_information_request()` was
+    // present, `select_content_type` validated the assigned UTI against any non-empty
+    // `allowed_content_types()` list above.
+    unsafe { request.finish_loading() };
+    reached_end
+}
+
+fn respond_slice(
+    bytes: &[u8],
+    data: &AVAssetResourceLoadingDataRequest,
+    request: &AVAssetResourceLoadingRequest,
+) -> bool {
+    let len = bytes.len();
+    let start = usize::try_from(data.current_offset().max(0)).unwrap_or(len).min(len);
+    let end = if data.requests_all_data_to_end_of_resource() {
+        len
+    } else {
+        let want = usize::try_from(data.requested_length().max(0)).unwrap_or(usize::MAX);
+        start.saturating_add(want).min(len)
+    };
+    if start >= end {
+        return false;
+    }
+    let mut offset = start;
+    while offset < end {
+        if request.is_cancelled() {
+            return false;
+        }
+        let next = offset.saturating_add(CHUNK).min(end);
+        let chunk = NSData::with_bytes(&bytes[offset..next]);
+        data.respond_with_data(&chunk);
+        offset = next;
+    }
+    end == len
+}
+
 /// The UTI to announce: the extension's mapping, or a MIME fallback. Only when neither says what
 /// the container is (`public.data`) does one of the request's own allowed types win, so a known
 /// UTI is never replaced by an unrelated one. When `allowed_content_types()` is present and
@@ -248,33 +424,50 @@ fn content_type(
     stream: &dyn ByteStream,
 ) -> Result<Cow<'static, str>, String> {
     let preferred = uti_for(stream.ext(), stream.mime());
+    select_content_type(info, &[preferred])
+}
+
+fn select_content_type(
+    info: &AVAssetResourceLoadingContentInformationRequest,
+    preferred: &[&'static str],
+) -> Result<Cow<'static, str>, String> {
+    let primary = preferred.first().copied().unwrap_or("public.data");
     let Some(allowed) = info.allowed_content_types() else {
-        return Ok(Cow::Borrowed(preferred));
+        return Ok(Cow::Borrowed(primary));
     };
     let count = allowed.count();
     if count == 0 {
-        return Ok(Cow::Borrowed(preferred));
+        return Ok(Cow::Borrowed(primary));
     }
     let mut first = None;
+    let mut best_rank: Option<usize> = None;
     for i in 0..count {
         let Some(obj) = allowed.object_at_index(i) else {
             continue;
         };
         // SAFETY: `allowedContentTypes` contains `NSString` UTI objects.
         let s = unsafe { NSString::read_ptr(obj.as_ptr().cast_const()) };
-        if s == preferred {
-            return Ok(Cow::Borrowed(preferred));
+        if let Some(rank) = preferred.iter().position(|&candidate| candidate == s)
+            && best_rank.is_none_or(|prev| rank < prev)
+        {
+            if rank == 0 {
+                return Ok(Cow::Borrowed(preferred[0]));
+            }
+            best_rank = Some(rank);
         }
         if first.is_none() {
             first = Some(s);
         }
     }
-    if preferred == "public.data" {
+    if let Some(rank) = best_rank {
+        return Ok(Cow::Borrowed(preferred[rank]));
+    }
+    if primary == "public.data" {
         return first
             .map(Cow::Owned)
-            .ok_or_else(|| format!("content type '{preferred}' is not in allowedContentTypes"));
+            .ok_or_else(|| format!("content type '{primary}' is not in allowedContentTypes"));
     }
-    Err(format!("content type '{preferred}' is not in allowedContentTypes"))
+    Err(format!("content type '{primary}' is not in allowedContentTypes"))
 }
 
 /// The `public.` UTI for a container extension, falling back to the MIME type.
@@ -377,8 +570,28 @@ impl Drop for SerialQueue {
 
 /// The retained resource-loader delegate and its serial queue.
 pub(in crate::video) struct StreamHandle {
+    loader: Retained<AVAssetResourceLoader>,
+    cancel: Option<ReadCancel>,
     _delegate: Retained<AnyObject>,
     _queue: SerialQueue,
+}
+
+impl StreamHandle {
+    /// Cancels any in-flight blocking live-playlist wait on the delegate queue.
+    pub(super) fn cancel(&self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.cancel();
+        // SAFETY: clearing the delegate and queue with null pointers detaches our delegate before
+        // it is released, preventing new callbacks on a torn-down asset.
+        unsafe { self.loader.set_delegate_queue(None, ptr::null()) };
+    }
 }
 
 impl StreamAsset {
@@ -407,18 +620,35 @@ impl std::ops::Deref for StreamAsset {
 }
 
 pub(super) const LIVE_UNSUPPORTED_ERROR: &str = if cfg!(target_os = "ios") {
-    "raw live byte streams aren't supported on iOS (AVFoundation requires a known-length random-access stream or an HLS .m3u8 URL); use Player::url with HLS or a finite MediaStream"
+    "raw live byte streams aren't supported on iOS (AVFoundation requires a known-length random-access stream or HLS); use MediaStream::live_segments, Player::url with HLS, or a finite MediaStream"
 } else {
-    "raw live byte streams aren't supported on macOS (AVFoundation requires a known-length random-access stream or an HLS .m3u8 URL); use Player::url with HLS or a finite MediaStream"
+    "raw live byte streams aren't supported on macOS (AVFoundation requires a known-length random-access stream or HLS); use MediaStream::live_segments, Player::url with HLS, or a finite MediaStream"
 };
 
-/// Opens `stream` behind a synthetic `rune-stream://<id>.<ext>` URL served by a loader delegate.
+/// Opens `stream` behind a synthetic `rune-stream://<id>.<ext>` (finite) or
+/// `rune-hls://<id>/playlist.m3u8` (live segments) URL served by a loader delegate.
 pub(super) fn open(stream: &MediaStream) -> Result<StreamAsset, String> {
-    if stream.is_live() {
+    let (text, kind, cancel) = if let Some(reader) = stream.live_segments_reader() {
+        let cancel = ReadCancel::new();
+        (
+            playlist_url(stream.id()),
+            LoaderKind::LiveSegments {
+                stream_id: stream.id(),
+                reader: reader.clone(),
+                cancel: cancel.clone(),
+            },
+            Some(cancel),
+        )
+    } else if stream.is_live() {
         return Err(LIVE_UNSUPPORTED_ERROR.to_owned());
-    }
-    let ext = if stream.ext().is_empty() { "bin" } else { stream.ext() };
-    let text = format!("{SCHEME}://{}.{ext}", stream.id());
+    } else {
+        let ext = if stream.ext().is_empty() { "bin" } else { stream.ext() };
+        (
+            format!("{SCHEME}://{}.{ext}", stream.id()),
+            LoaderKind::Bytes(Arc::clone(stream.byte_stream())),
+            None,
+        )
+    };
     let url = NSURL::with_string(&NSString::from_str(&text)).ok_or_else(|| format!("invalid media stream URL: {text}"))?;
     let restrictions = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
     #[cfg(target_os = "macos")]
@@ -446,14 +676,17 @@ pub(super) fn open(stream: &MediaStream) -> Result<StreamAsset, String> {
     };
     // SAFETY: `url` is a live `NSURL` and `options` is a live dictionary of AVURLAsset options.
     let asset = unsafe { AVURLAsset::with_url_options(&url, Some(&options)) };
-    let delegate = new_stream_loader(LoaderIvars { stream: Arc::clone(stream.byte_stream()) });
+    let delegate = new_stream_loader(LoaderIvars { kind });
     let queue = SerialQueue::new(c"rune.media.stream")?;
     let loader = asset.resource_loader();
     // SAFETY: `delegate` implements `AVAssetResourceLoaderDelegate`, `queue` is a valid serial
-    // `dispatch_queue_t`, `LoaderIvars` holds only `Arc<dyn ByteStream>` (`'static + Send + Sync`),
-    // and the returned `StreamHandle` keeps both alive for the asset's whole life.
+    // `dispatch_queue_t`, `LoaderIvars` holds only `'static + Send + Sync` handles, and the
+    // returned `StreamHandle` keeps both alive and detaches the delegate on drop.
     unsafe { loader.set_delegate_queue(Some(&delegate), queue.as_raw()) };
-    Ok(StreamAsset { asset, handle: Some(StreamHandle { _delegate: delegate, _queue: queue }) })
+    Ok(StreamAsset {
+        asset,
+        handle: Some(StreamHandle { loader, cancel, _delegate: delegate, _queue: queue }),
+    })
 }
 
 #[cfg(test)]

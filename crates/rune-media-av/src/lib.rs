@@ -272,6 +272,8 @@ pub use thumbnail::resolve_thumbnail_layout;
 pub use video::AudioTrackInfo;
 pub use video::ByteStream;
 pub use video::Chapter;
+pub use video::LiveSegmentFormat;
+pub use video::LiveSegmentWriter;
 pub use video::LiveStreamError;
 pub use video::LiveStreamWriter;
 pub use video::MediaInfo;

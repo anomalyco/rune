@@ -198,7 +198,7 @@ pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Resul
 /// Whether `source` is an HLS playlist URL whose tracks AVFoundation populates only once an
 /// `AVPlayerItem` loads it.
 pub(super) fn is_hls_source(source: &MediaSource) -> bool {
-    matches!(source, MediaSource::Url(url) if looks_like_hls_url(url))
+    source.is_live_segments() || matches!(source, MediaSource::Url(url) if looks_like_hls_url(url))
 }
 
 /// Opens a clip and reads its facts, blocking. Audio AVFoundation can't read plays from a WAV
@@ -250,7 +250,8 @@ pub(super) fn is_local(source: &MediaSource, decoded: &Decoded) -> bool {
     #[cfg(not(feature = "ogg-audio"))]
     let Decoded = decoded;
     match source {
-        MediaSource::File(_) | MediaSource::Stream(_) => true,
+        MediaSource::File(_) => true,
+        MediaSource::Stream(stream) => !stream.is_live(),
         // Byte prefix: never slices a `str` mid-character (`url[..5]` panics on a non-ASCII byte 5).
         MediaSource::Url(url) => url
             .as_bytes()

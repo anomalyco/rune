@@ -11,7 +11,8 @@ use crate::runtime::{AnyObject, BOOL, NSInteger, from_objc_bool, objc_bool};
 use crate::{class, msg_send};
 
 use super::sys::{
-    FoundationResult, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSNumber, NSURL,
+    FoundationResult, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSMutableURLRequest,
+    NSNumber, NSURL,
     NSURLComponents, NSURLConnection, NSURLRequest, NSURLResponse, finish_autoreleased_err,
 };
 
@@ -325,6 +326,32 @@ impl NSURLResponse {
 }
 
 impl NSHTTPURLResponse {
+    /// Creates an HTTP response (`initWithURL:statusCode:HTTPVersion:headerFields:`),
+    /// returning `None` if initialization fails.
+    #[inline]
+    pub fn with_url_status_code(
+        url: &NSURL,
+        status_code: NSInteger,
+        http_version: Option<&NSString>,
+        header_fields: Option<&NSDictionary>,
+    ) -> Option<Retained<Self>> {
+        let cls = class!(NSHTTPURLResponse);
+        // SAFETY: `alloc` + `initWithURL:statusCode:HTTPVersion:headerFields:` returns `+1` or
+        // null (releasing the shell on null); all arguments are live or null.
+        let raw: *mut Self = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            msg_send![
+                alloc,
+                initWithURL: url.as_ptr(),
+                statusCode: status_code,
+                HTTPVersion: opt_ns_str(http_version),
+                headerFields: opt_ptr(header_fields)
+            ]
+        };
+        // SAFETY: `raw` is `+1` retained per the `init` method family when non-null.
+        unsafe { Retained::from_retained(raw) }
+    }
+
     /// Returns the HTTP status code.
     #[inline]
     pub fn status_code(&self) -> NSInteger {
