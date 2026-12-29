@@ -55,3 +55,28 @@ fn grade_dxbc_archive_and_table_are_valid_and_sorted() {
         );
     }
 }
+
+#[test]
+fn grade_wgsl_gen_sentinels_match_sources() {
+    let gen_src = include_str!("wgsl_gen.rs.inc").replace("\r\n", "\n");
+    rune_gpu::register_builtin_dxbc_library(dxbc_archive::LIBRARY, dxbc_archive::table::ENTRIES);
+    for (name, raw, entry) in [
+        ("PASS_SINGLE_WGSL", include_str!("pass_single.wgsl"), "fs_primary"),
+        ("PASS_LUT_WGSL", include_str!("pass_lut.wgsl"), "fs_lut_tetrahedral"),
+        ("PASS_DUAL_WGSL", include_str!("pass_dual.wgsl"), "fs_ingest"),
+        ("PASS_EXTERNAL_WGSL", include_str!("pass_external.wgsl"), "fs_external"),
+    ] {
+        let lf = raw.replace("\r\n", "\n");
+        let hex = rune_core::blake3::hash(lf.as_bytes()).to_hex();
+        let sentinel = format!("b3:{hex}");
+        let needle = format!("pub(crate) const {name}: &str = \"{sentinel}\";");
+        assert!(
+            gen_src.contains(&needle),
+            "grade/wgsl_gen.rs.inc sentinel drifted for {name}; expected {needle}"
+        );
+        assert!(
+            rune_gpu::lookup_builtin_dxbc(&sentinel, entry).is_some(),
+            "grade sentinel {name} ({sentinel}::{entry}) must resolve in grade_dx12.dxbc"
+        );
+    }
+}
