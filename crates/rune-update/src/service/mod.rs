@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rune_core::Waker;
 use rune_core::time::now;
@@ -18,11 +19,10 @@ use crate::hooks::{DefaultHooks, ProfileLease, UpdateHooks};
 use crate::machine::{self, Attempt, Effect, Event, Plan, State, View};
 use crate::model::BuildChannel;
 use crate::platform::Platform;
-use crate::schedule::{
-    AutoCheckEffect, AutoCheckEvent, AutoCheckState, StageBackoff, ready_refresh_interval,
-};
+use crate::schedule::{AutoCheckEffect, AutoCheckEvent, AutoCheckState, StageBackoff};
 use crate::store::{FailedApply, MemoryUpdateStore, UpdateStore};
 
+mod cadence;
 mod channel;
 mod handover;
 mod quit;
@@ -66,6 +66,8 @@ pub struct UpdaterService {
     own: HashSet<Ticket>,
     answers: HashMap<Ticket, Answer>,
     build_channel: BuildChannel,
+    ready_refresh_override: Option<Duration>,
+    ready_tick_seq: Arc<AtomicU64>,
     auto_check_enabled: bool,
     auto_install_on_ready: bool,
     auto_install_attempted: Option<(String, Option<String>)>,
@@ -164,6 +166,8 @@ impl UpdaterService {
             own: HashSet::new(),
             answers: HashMap::new(),
             build_channel: config.build_channel,
+            ready_refresh_override: config.ready_refresh_interval.filter(|d| !d.is_zero()),
+            ready_tick_seq: Arc::new(AtomicU64::new(0)),
             auto_check_enabled: config.auto_check,
             auto_install_on_ready: config.auto_install_on_ready,
             auto_install_attempted: None,
@@ -384,6 +388,11 @@ impl UpdaterService {
 
     pub fn set_auto_check_enabled(&mut self, enabled: bool) {
         self.auto_check_enabled = enabled;
+        if enabled {
+            self.arm_ready_refresh_tick_if_configured();
+        } else {
+            self.cancel_ready_refresh_tick();
+        }
     }
 
     pub fn set_install_on_quit(&mut self, enabled: bool) {
@@ -451,18 +460,8 @@ impl UpdaterService {
                 Ok(Message::FailedApply(failed_apply)) => {
                     self.failed_apply = failed_apply;
                 }
-                Ok(Message::Tick) => {
-                    if self.auto_check_enabled {
-                        let ready_refresh = ready_refresh_interval(self.build_channel);
-                        if self.auto_check.step(AutoCheckEvent::Tick {
-                            now: now(),
-                            ready_refresh,
-                        }) == AutoCheckEffect::CheckNow
-                        {
-                            self.start_scheduled_check();
-                        }
-                    }
-                }
+                Ok(Message::Tick) => self.handle_scheduled_tick(false),
+                Ok(Message::ReadyTick) => self.handle_scheduled_tick(true),
                 Ok(Message::Event(event)) => {
                     if event == Event::Unavailable {
                         self.cancel_pending_channel_switch(View::Disabled);
@@ -623,8 +622,10 @@ impl UpdaterService {
             {
                 self.auto_check
                     .step(AutoCheckEvent::EnteredReady { now: now() });
+                self.arm_ready_refresh_tick_if_configured();
             } else if was_ready && !is_ready {
                 self.auto_check.step(AutoCheckEvent::LeftReady);
+                self.cancel_ready_refresh_tick();
             }
         }
         if stage_succeeded && let View::Ready(ref ver) = view {

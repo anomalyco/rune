@@ -1,0 +1,1 @@
+- **Updater (`rune-update`):** add opt-in `UpdaterConfig::ready_refresh_interval` and `with_ready_refresh_interval` to override how often scheduled background checks refresh while an update is already `Ready` (keeping channel defaults when `None`, preserving focus deferral, and keeping the staged update `Ready` until a newer release finishes staging) (#13489).

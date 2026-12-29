@@ -112,6 +112,7 @@ pub(super) enum Message {
     ChannelSwitchFailed(Attempt, String, String),
     FailedApply(Option<FailedApply>),
     Tick,
+    ReadyTick,
     Event(Event),
 }
 
@@ -166,6 +167,28 @@ fn schedule_tick(target: TickTarget, delay: Duration) {
             return;
         }
         schedule_tick(target, next_interval);
+    })
+    .ok();
+}
+
+pub(super) fn schedule_ready_tick(
+    messages: Sender<Message>,
+    wakers: Arc<Mutex<Vec<Waker>>>,
+    stopped: Arc<AtomicBool>,
+    seq_cell: Arc<AtomicU64>,
+    seq: u64,
+    delay: Duration,
+) {
+    if stopped.load(Ordering::Acquire) || delay.is_zero() {
+        return;
+    }
+    rune_core::task::spawn_after("rune-updater-ready-tick", delay, move || {
+        if stopped.load(Ordering::Acquire) || seq_cell.load(Ordering::Acquire) != seq {
+            return;
+        }
+        if messages.send(Message::ReadyTick).is_ok() {
+            wake_all(&wakers);
+        }
     })
     .ok();
 }
