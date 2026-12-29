@@ -887,3 +887,32 @@ fn select_only_rows_skip_tab_and_keep_an_outside_field_focused() {
     assert_eq!(focused(&rt), ["input"], "selection change never pulls focus from the field");
     assert!(row(&rt, 0).item_selected && !row(&rt, 2).item_selected);
 }
+
+#[test]
+fn virtual_sidebar_inline_rename_keeps_focus_when_scrolled_offscreen() {
+    let mut rt = runtime(S { rows: Some(200), ..state() });
+    settle(&mut rt, 1.0 / 60.0, 10);
+    rt.update(|s, _| {
+        s.renaming = Some(1);
+        s.edit = TextEdit::new("a");
+        s.edit.focused = true;
+    });
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Text("b".into()));
+    assert_eq!(rt.state.edit.text, "ab");
+
+    let (sx, sy) = rt.find("sidebar-scroll").expect("sidebar-scroll");
+    rt.wheel(sx, sy, -4000.0);
+    settle(&mut rt, 1.0 / 60.0, 60);
+    assert!(rt.find("row1").is_none(), "renaming row scrolled out of the mounted window");
+
+    press(&mut rt, Key::Text("c".into()));
+    assert_eq!(rt.state.edit.text, "abc", "typing continues after the renaming row scrolls away");
+
+    rt.update(|_, tx| tx.scroll_to("sidebar-scroll", 0.0, 0.0));
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!((rt.state.renaming, rt.state.committed.as_deref()), (None, Some("abc")));
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("row1"), "committing returns focus to the sidebar list");
+}

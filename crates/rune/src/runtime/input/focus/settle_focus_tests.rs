@@ -748,3 +748,178 @@ fn exempt_scoped_modal_walks_parent_slot_above_live_len() {
     assert_eq!(focused_key(&rt).as_deref(), Some("exempt-btn"));
     assert_eq!(rt.core().modal_tab_scope(), Some(slot_of(&rt, "scoped-m")));
 }
+
+#[test]
+fn focus_return_keeps_offscreen_virtual_row_focus_and_restores_on_close() {
+    struct S {
+        edit: crate::TextEdit,
+        editing: bool,
+        wrap_return: bool,
+        pane_open: bool,
+        show_pane: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(320.0, 200.0)
+            .child(btn("trigger"))
+            .child(btn("pane-trigger"));
+        if s.show_pane {
+            let mut pane = col().key("pane").size(320.0, 120.0).focus_return("pane-trigger");
+            if s.pane_open {
+                pane = pane.child(
+                    el().key("pane-open")
+                        .size(0.0, 0.0)
+                        .a11y_hidden()
+                        .focus_return("pane-trigger"),
+                );
+            }
+            let list = col()
+                .key("rows")
+                .w_full()
+                .growth(crate::GrowthSpec::default())
+                .virtual_rows(
+                    120,
+                    30.0,
+                    |_: &S, i| std::borrow::Cow::Owned(format!("r{i}")),
+                    |s: &S, i| match i {
+                        0 if s.editing => {
+                            let field = crate::text_input(&s.edit, crate::TextStyle::new(14.0, 400.0))
+                                .key("field")
+                                .label("field")
+                                .w_full()
+                                .h(30.0)
+                                .on_edit(|s: &mut S| &mut s.edit);
+                            if s.wrap_return {
+                                col().w_full().h(30.0).child(
+                                    col().key("wrap").w_full().h(30.0).focus_return("trigger").child(field),
+                                )
+                            } else {
+                                col().w_full().h(30.0).child(field.focus_return("trigger"))
+                            }
+                        }
+                        1 => col().w_full().h(30.0).child(btn("row-btn").focus_return("trigger")),
+                        _ => el().w_full().h(30.0),
+                    },
+                );
+            root = root.child(
+                pane.child(
+                    col()
+                        .key("viewport")
+                        .size(320.0, 100.0)
+                        .scroll(crate::ScrollSpec { stick_bottom: false })
+                        .child(list),
+                ),
+            );
+        }
+        root
+    }
+
+    let type_text = |rt: &mut Runtime<S>, ch: &str| {
+        rt.key(crate::KeyEvent { key: crate::Key::Text(ch.into()), mods: crate::Mods::default() });
+        rt.frame(0.0);
+    };
+
+    for wrap_return in [false, true] {
+        let mut rt = Runtime::new(
+            S {
+                edit: crate::TextEdit::new("a"),
+                editing: true,
+                wrap_return,
+                pane_open: true,
+                show_pane: true,
+            },
+            view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| s.edit.focused = true);
+        rt.frame(0.0);
+        type_text(&mut rt, "b");
+        assert_eq!(rt.state.edit.text, "ab", "wrap_return={wrap_return}");
+
+        // Scrolling row 0 out of the mounted window must not trigger focus_return.
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 2500.0));
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_none(), "wrap_return={wrap_return}: row 0 should be culled");
+        assert!(rt.core().focused_input().is_some(), "wrap_return={wrap_return}: field stays live offscreen");
+
+        type_text(&mut rt, "c");
+        assert_eq!(rt.state.edit.text, "abc", "wrap_return={wrap_return}: typing continues offscreen");
+
+        // Scrolling back and genuinely closing the field still returns focus to its trigger.
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 0.0));
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("field"), "wrap_return={wrap_return}");
+        rt.update(|s, _| {
+            s.editing = false;
+            s.edit.focused = false;
+        });
+        rt.frame(0.0);
+        assert_eq!(focused_key(&rt).as_deref(), Some("trigger"), "wrap_return={wrap_return}");
+    }
+
+    // Removing a still-mounted outer pane's zero-size sentinel or unmounting the outer pane still
+    // returns focus while the focused virtual-row field is offscreen.
+    for unmount_pane in [false, true] {
+        let mut rt = Runtime::new(
+            S {
+                edit: crate::TextEdit::new("a"),
+                editing: true,
+                wrap_return: false,
+                pane_open: true,
+                show_pane: true,
+            },
+            view,
+            (320.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| s.edit.focused = true);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to("viewport", 0.0, 2500.0));
+        rt.frame(0.0);
+        assert!(rt.core().focused_index().is_none() && rt.core().focused_input().is_some());
+        rt.update(|s, _| {
+            if unmount_pane { s.show_pane = false; } else { s.pane_open = false; }
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            focused_key(&rt).as_deref(),
+            Some("pane-trigger"),
+            "unmount_pane={unmount_pane}: outer focus_return still restores focus",
+        );
+    }
+
+    // A focused non-input control with focus_return in a culled virtual row also keeps focus.
+    let mut rt = Runtime::new(
+        S {
+            edit: crate::TextEdit::new(""),
+            editing: false,
+            wrap_return: false,
+            pane_open: true,
+            show_pane: true,
+        },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("row-btn", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row-btn"));
+    rt.update(|_, tx| tx.scroll_to_instant("viewport", 0.0, 2500.0));
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) { break; }
+    }
+    assert!(rt.core().focused_index().is_none(), "row 1 should be culled");
+    assert_eq!(rt.core().focused_key().as_deref(), Some("row-btn"), "non-input control keeps focus offscreen");
+    rt.update(|_, tx| tx.scroll_to_instant("viewport", 0.0, 0.0));
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) { break; }
+    }
+    assert_eq!(focused_key(&rt).as_deref(), Some("row-btn"));
+}

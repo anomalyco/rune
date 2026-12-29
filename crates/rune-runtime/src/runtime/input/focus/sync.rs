@@ -431,12 +431,18 @@ impl RuntimeCore {
             if old_subtree_exiting(i) || any_present_node_at_path(&self.tree, old.path.as_str(), |_, _| true) { return None; }
             let focused = self.kbd.focus.now_or_blurred()?;
             let has_children = old_view.old_children(i).next().is_some();
-            let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
-                && { let (ow, oh) = old_geom.size_old(old_view, old); ow == 0.0 && oh == 0.0 } {
+            let is_sentinel = !has_children && !self.takes_focus(old) && old.input.is_none()
+                && { let (ow, oh) = old_geom.size_old(old_view, old); ow == 0.0 && oh == 0.0 };
+            let scope = if is_sentinel {
                 let p = old_view.old_node(old.parent()?)?;
                 if p.path.is_empty() { self.tree.get_node(self.tree.slot_of_id(p.id)?)?.path.as_str() } else { p.path.as_str() }
             } else { old.path.as_str() };
             if !path_within(focused, scope) { return None; }
+            // A culled virtual row keeps its focused control alive offscreen; do not return focus yet.
+            let kept_offscreen = self.kbd.focus.is(focused)
+                && (self.commit.virtual_inputs.get(focused).is_some_and(|inp| inp.edit.focused)
+                    || self.virtual_focus_can_keep_in(new_geom, focused));
+            if kept_offscreen && !(is_sentinel && any_present_node_at_path(&self.tree, scope, |_, _| true)) { return None; }
             let by_key = self.tree.walk_present_nodes().find(|(_, n)| n.key.as_deref() == Some(key)).and_then(|(anchor_idx, anchor)| {
                 let (mut first, mut picked) = (None, None);
                 visit_present_subtree(&self.tree, anchor_idx, |j| {
