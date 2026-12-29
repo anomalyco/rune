@@ -148,7 +148,7 @@ fn ref_diff_with_shadow(
             }
             if !outcome.rebatch
                 && (params(h) != params(i)
-                    || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph))
+                    || (matches!(i.kind(), Some(Kind::Rect | Kind::Image | Kind::Glyph | Kind::Gradient))
                         && RunKind::of(h) != RunKind::of(i)))
             {
                 outcome.rebatch = true;

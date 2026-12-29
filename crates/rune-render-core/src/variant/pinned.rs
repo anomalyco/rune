@@ -45,7 +45,7 @@ use super::{
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
-    PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_RECT,
+    PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_GRADIENT, PINNED_SLOT_IMAGE, PINNED_SLOT_RECT,
     PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, pinned_classic_wgsl, pinned_wgsl,
     should_build_vulkan_pinned,
 };
@@ -738,6 +738,7 @@ fn make_pinned_vulkan(
         .ok()
         .map(|(_, p)| p),
         PINNED_SLOT_LAYER_OPAQUE => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot_blend(&w, "uber pinned layer opaque", None)),
+        PINNED_SLOT_GRADIENT => pinned_classic_wgsl(Kind::Gradient.as_u32()).and_then(|w| slot(&w, "uber pinned gradient")),
         _ => None,
     })?;
     Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })

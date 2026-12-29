@@ -19,13 +19,13 @@ pub(crate) const MACOS_SOURCES: &[&str] = &[
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) const IOS_SOURCES: &[&str] = &[
     "0db2cd3fcd505962ac3541b87738ce99",
-    "19e663dc380c36bbb049c99e33844350",
     "4343fbf90cafa0aa851a1d93985def8f",
     "5a5c19095cfb20f0b1281ffe424e89fe",
+    "60d6fde1b2e7b0b054da8934a045c9a3",
     "6adf89182c4df756c19b511a9b0a767e",
     "79147f988c72afb4dcbc0e49de2872ba",
-    "9cf735ed6e322ff3cca460d29fd777dc",
     "a489e435363cf745a1a58b57501fb797",
+    "ba47100f6019af96c1725fe077669d4f",
     "e3bfeb2fd0c9fa777694f5686c6903e1",
     "f7a0aa1e99089f11f0fcd0a634ecbbf0",
 ];
@@ -71,11 +71,9 @@ pub(crate) const IOS_FUNCTIONS: &[Function] = &[
     ("k0034505e92f881d38a1bae623ae214cf", "ma8be62a8d48294b8ed7257fbd2437931::vs", &[], [1, 1, 1], &[]),
     ("k07c69c8f4f7207ee410a64b37acf8d13", "ma57638834d3d627d3794745d2e7a03c5::vs", &[], [1, 1, 1], &[]),
     ("k09f9572761723c174a1978e9747a6cd3", "mda5060a483b5fdc2a8af91cd0cec211b::fs", &[], [1, 1, 1], &[]),
-    ("k160cdff19b73d8ab3a88fcb28f7dfd49", "m447157a788558680a998f79ebcd19a4a::fs", &[], [1, 1, 1], &[]),
-    ("k170346d9be90997b6211e1cb2363771e", "m62639452949f4bb2ddb11f8a804a4573::fs", &[], [1, 1, 1], &[]),
-    ("k1846398ab4f3f04140e5868884497406", "m82ed27aafc9b57a877e1e116dbc13a27::vs", &[], [1, 1, 1], &[]),
     ("k2155de35c1a9ffc2a024c530c85f8c5e", "m561e70fd6e72f202cc050bd2357fa7d5::fs", &[], [1, 1, 1], &[]),
     ("k2730de3a6b65562ec29a1cedd92ecf65", "m3c5e38089713df19a33e96721330ce6e::vs", &[], [1, 1, 1], &[]),
+    ("k4ba288cd913c6884da3c91e26b7ade05", "m792891c39dac0d5446585cebac566c94::fs", &[], [1, 1, 1], &[]),
     ("k4e93c60121aa57ef5cd472f419d9655e", "m879df5e3544ecfac40a5e32d6a551368::fs", &[], [1, 1, 1], &[]),
     ("k54fc9aab364166c3adab524bbaa950ee", "m79e2a1fbd4c61b6ad389c2a414c13f09::vs_glyph_compact", &[], [1, 1, 1], &[]),
     ("k66a2d22764c5281804d91b117968dbbb", "m5777e0902636bdab4d9bb02e87889272::fs_glyph_compact_unfaded", &[], [1, 1, 1], &[]),
@@ -85,6 +83,7 @@ pub(crate) const IOS_FUNCTIONS: &[Function] = &[
     ("ka3242cd1dc876024c630b48a47321cab", "m4449582e11e059fee71ad87ef05a0a17::vs_glyph_compact_unfaded", &[], [1, 1, 1], &[]),
     ("kae18e69384811ee3d2a69da846f10154", "m5777e0902636bdab4d9bb02e87889272::fs_glyph_compact_unfaded", &[], [1, 1, 1], &[]),
     ("kb943fcfc04971020ced0555f7e0a3f75", "m63bc386b1211bca1b9737729a9e73384::vs", &[], [1, 1, 1], &[]),
+    ("kbfab489c55843bcdac6d299c75e7fa39", "m7d3ec7bd3a98e3aedb82b629302b27d9::vs", &[], [1, 1, 1], &[]),
     ("kbfb40b68240f2f41cde8c91772aff3d6", "ma57638834d3d627d3794745d2e7a03c5::vs", &[], [1, 1, 1], &[]),
     ("kc95e8d3aafad292bbd9ffc25ee3c102d", "m879df5e3544ecfac40a5e32d6a551368::fs", &[], [1, 1, 1], &[]),
     ("kce3c1b5574521c8488161d6da55e8989", "mbcec345d77b1edcb1cc5d168f37fb2ed::fs_glyph_compact", &[], [1, 1, 1], &[]),
@@ -92,7 +91,8 @@ pub(crate) const IOS_FUNCTIONS: &[Function] = &[
     ("kdf716358669d7be83cdf88d6473688ec", "m4dd468b00ad1f0eaed345030ad63b2f6::fs", &[], [1, 1, 1], &[]),
     ("ke3c539f6f69de975d007fa909c73982c", "m55765ffc9cfdf2677012bffa6d5e6743::fs_glyph_compact_lcd_gray", &[], [1, 1, 1], &[]),
     ("ke8bf78c1bac32fbe31306bd94031b309", "ma57638834d3d627d3794745d2e7a03c5::vs", &[], [1, 1, 1], &[]),
-    ("kf1460eaff966fc932f0dce14e595023d", "m1685de8b75f260e8a22df1490e0184ab::vs", &[], [1, 1, 1], &[]),
+    ("kff2df630272783fdd8a8fc091dc6e037", "m23fc9cd9966dd6fa64eeb50cb35e6c6c::fs", &[], [1, 1, 1], &[]),
+    ("kff989bff63011006b47fb72c8e974fd2", "m6ed33312927ee19078d3d95693d34001::vs", &[], [1, 1, 1], &[]),
 ];
 
 #[cfg(target_os = "macos")]

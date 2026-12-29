@@ -287,6 +287,7 @@ fn check_spv(
             ("pinned_windfoil (k2)", short(&pin(&uber.windfoil, 2))),
             ("pinned_windfoil (k6)", short(&pin(&uber.windfoil, 6))),
             ("pinned_classic (k2)", short(&pin(&uber.classic, 2))),
+            ("pinned_classic (k4)", short(&pin(&uber.classic, 4))),
             ("pinned_classic (k7)", short(&pin(&uber.classic, 7))),
             ("pinned_classic (k8)", short(&pin(&uber.classic, 8))),
             ("damage_blit", short(precompiled_check::extract_const(&damaged_rs, "BLIT_WGSL"))),

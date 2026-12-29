@@ -112,6 +112,10 @@ pub enum RunKind {
     /// `Kind::Triangle` (`variant::PINNED_SLOT_TRIANGLE`): routes to `PinnedTriangle` when built
     /// and the contiguous triangle run reaches [`MIN_TRIANGLE_PINNED_RUN`].
     Triangle,
+    /// Small (`< LARGE_IMAGE_MIN_AREA`) two-colour `Kind::Gradient` (`PINNED_SLOT_GRADIENT`).
+    Gradient,
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) two-colour `Kind::Gradient`.
+    GradientLarge,
     /// Any other known non-glyph `Kind` (never writes `lcd_cov`): uses single-source `self.pipeline`.
     Other,
     /// Unrecognised / non-integer `params[1]`: conservatively routes to the pass's fallback pipeline.
@@ -131,6 +135,7 @@ pub enum RunPipeline {
     PinnedImage,
     PinnedImageFast,
     PinnedTriangle,
+    PinnedGradient,
     General,
     Lcd,
 }
@@ -365,16 +370,10 @@ impl RunKind {
                 (false, false) => Self::Image,
             },
             Some(Kind::Triangle) => Self::Triangle,
+            Some(Kind::Gradient) => if is_large_tile(instance) { Self::GradientLarge } else { Self::Gradient },
             Some(
-                Kind::Inset
-                | Kind::Gradient
-                | Kind::Segment
-                | Kind::Layer
-                | Kind::LayerEnd
-                | Kind::Dashed
-                | Kind::Radial
-                | Kind::Effect
-                | Kind::BackdropBlur,
+                Kind::Inset | Kind::Segment | Kind::Layer | Kind::LayerEnd
+                | Kind::Dashed | Kind::Radial | Kind::Effect | Kind::BackdropBlur,
             ) => Self::Other,
             None => Self::Unknown,
         }
@@ -426,6 +425,7 @@ impl RunKind {
             },
             Self::Image | Self::ImageLarge => if pinned[variant::PINNED_SLOT_IMAGE] { RunPipeline::PinnedImage } else { RunPipeline::General },
             Self::Triangle => if pinned[variant::PINNED_SLOT_TRIANGLE] { RunPipeline::PinnedTriangle } else { RunPipeline::General },
+            Self::Gradient | Self::GradientLarge => if pinned[variant::PINNED_SLOT_GRADIENT] { RunPipeline::PinnedGradient } else { RunPipeline::General },
             Self::Other => RunPipeline::General,
             Self::Unknown => fallback_pipeline(lcd_pass),
         }
@@ -439,13 +439,10 @@ impl RunKind {
         match self {
             Self::FastImageLarge => pinned[variant::PINNED_SLOT_IMAGE_FAST] || pinned[variant::PINNED_SLOT_IMAGE],
             Self::ImageLarge => pinned[variant::PINNED_SLOT_IMAGE],
+            Self::GradientLarge => pinned[variant::PINNED_SLOT_GRADIENT],
             Self::RectLarge => count_rects && pinned[variant::PINNED_SLOT_RECT],
             Self::RectFastLarge => count_rects && (pinned[variant::PINNED_SLOT_RECT_FAST] || pinned[variant::PINNED_SLOT_RECT]),
-            Self::RectOpaqueFlatLarge => count_rects && (
-                pinned[variant::PINNED_SLOT_RECT_OPAQUE]
-                    || pinned[variant::PINNED_SLOT_RECT_FAST]
-                    || pinned[variant::PINNED_SLOT_RECT]
-            ),
+            Self::RectOpaqueFlatLarge => count_rects && (pinned[variant::PINNED_SLOT_RECT_OPAQUE] || pinned[variant::PINNED_SLOT_RECT_FAST] || pinned[variant::PINNED_SLOT_RECT]),
             _ => false,
         }
     }
@@ -617,7 +614,7 @@ pub fn few_pipeline_runs(
             let has_image_pinned =
                 pinned[variant::PINNED_SLOT_IMAGE] || pinned[variant::PINNED_SLOT_IMAGE_FAST];
             let has_atlas_glyph = pinned[variant::PINNED_SLOT_GLYPH_ATLAS];
-            let large_tiles = if has_image_pinned || has_atlas_glyph {
+            let large_tiles = if has_image_pinned || has_atlas_glyph || pinned[variant::PINNED_SLOT_GRADIENT] {
                 kinds[start..end]
                     .iter()
                     .filter(|k| k.is_large_pinned_tile(pinned, has_atlas_glyph))
@@ -700,8 +697,8 @@ fn try_collect_hybrid_runs(
             (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedRectOpaque) => true,
             (
                 HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy,
-                RunPipeline::PinnedRect | RunPipeline::PinnedRectFast,
-            ) => slice.iter().any(|k| k.is_large_rect()),
+                RunPipeline::PinnedRect | RunPipeline::PinnedRectFast | RunPipeline::PinnedGradient,
+            ) => slice.iter().any(|k| k.is_large_rect() || *k == RunKind::GradientLarge),
             (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedShadow) => true,
             (HybridTier::Full, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= glyph_min,
             (HybridTier::LongGlyphs, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= MIN_RUN,

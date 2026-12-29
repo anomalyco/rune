@@ -28,7 +28,12 @@ pub(crate) fn wide_vertex_count(
         return FAST_SHAPE_VERTICES;
     }
     if let Some(p) = pinned
-        && [variant::PINNED_SLOT_RECT_FAST, variant::PINNED_SLOT_IMAGE_FAST]
+        && [
+            variant::PINNED_SLOT_RECT,
+            variant::PINNED_SLOT_RECT_FAST,
+            variant::PINNED_SLOT_IMAGE_FAST,
+            variant::PINNED_SLOT_GRADIENT,
+        ]
             .iter()
             .any(|&slot| p.get(slot).and_then(Option::as_ref).is_some_and(|q| std::ptr::eq(q, pipeline)))
     {
@@ -134,6 +139,7 @@ pub(super) fn resolve_flat_wide_pipeline<'a>(
         (Some(p), RunPipeline::PinnedImage) => pick(p, variant::PINNED_SLOT_IMAGE),
         (Some(p), RunPipeline::PinnedImageFast) => pick(p, variant::PINNED_SLOT_IMAGE_FAST),
         (Some(p), RunPipeline::PinnedTriangle) => pick(p, variant::PINNED_SLOT_TRIANGLE),
+        (Some(p), RunPipeline::PinnedGradient) => pick(p, variant::PINNED_SLOT_GRADIENT),
         (Some(_), RunPipeline::General) => base_pipeline,
     }
 }

@@ -153,7 +153,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         ("inline_cutout.wgsl".into(), format!("{clip}\n{}", extract_raw_wgsl(&read_lf(&root, "crates/rune-render-fx/src/layers/cutout/wgsl.rs"), "pub const WGSL: &str = r#\"")), Vec::new()),
         ("glyph_compact.wgsl".into(), format!("{clip}\n{}", read_lf(&root, "crates/rune-render-core/src/shaders/glyph_compact.wgsl")), Vec::new()),
     ];
-    for kind in [0u32, 1, 2, 7, 8] {
+    for kind in [0u32, 1, 2, 4, 7, 8] {
         cases.push((format!("uber_pinned_k{kind}"), pinned_wgsl(&windfoil, kind), Vec::new()));
         cases.push((format!("uber_pinned_classic_k{kind}"), pinned_wgsl(&classic, kind), Vec::new()));
     }

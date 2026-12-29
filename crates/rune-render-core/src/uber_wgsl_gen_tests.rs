@@ -291,6 +291,7 @@ fn render_uber_wgsl_gen(root: &Path) -> String {
     let pin_c0_b3 = pin_b3(&uber.classic, 0);
     let pin_c1_b3 = pin_b3(&uber.classic, 1);
     let pin_c2_b3 = pin_b3(&uber.classic, 2);
+    let pin_c4_b3 = pin_b3(&uber.classic, 4);
     let pin_c7_b3 = pin_b3(&uber.classic, 7);
     let pin_c8_b3 = pin_b3(&uber.classic, 8);
     let pin_w0_b3 = pin_b3(&uber.windfoil, 0);
@@ -347,6 +348,7 @@ pub(crate) const fn pinned_classic_b3(kind: u32) -> Option<&'static str> {{\n\
         0 => Some(\"{pin_c0_b3}\"),\n\
         1 => Some(\"{pin_c1_b3}\"),\n\
         2 => Some(\"{pin_c2_b3}\"),\n\
+        4 => Some(\"{pin_c4_b3}\"),\n\
         7 => Some(\"{pin_c7_b3}\"),\n\
         8 => Some(\"{pin_c8_b3}\"),\n\
         _ => None,\n\
@@ -370,6 +372,8 @@ pub const CLASSIC_BLAKE3: &str = \"{classic_hash}\";\n\
 pub const WINDFOIL_BLAKE3: &str = \"{windfoil_hash}\";\n\
 #[cfg(target_os = \"windows\")]\n\
 pub(crate) const UBER_DXBC_VS_KEY: &str = \"{windfoil_short}:vs\";\n\
+#[cfg(target_os = \"windows\")]\n\
+pub(crate) const PINNED_RECT_DXBC_VS_KEY: &str = \"{pin_c0_short}:vs\";\n\
 #[cfg(target_os = \"windows\")]\n\
 pub(crate) const UBER_DXBC_FS_KEY: &str = \"{windfoil_short}:fs\";\n\
 #[cfg(target_os = \"windows\")]\n\
