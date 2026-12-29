@@ -227,6 +227,11 @@ impl RuneView {
         }
     }
 
+    fn emit_direct_commit(&self, text: String, replacement: Option<Range<usize>>) {
+        if replacement.is_some() { self.ivars().ime_replacement.set(replacement); }
+        self.queue_event(WindowEvent::Ime(Ime::Commit(text)));
+    }
+
     pub(crate) fn ime_selected_range(&self) -> NSRange {
         compute_selected_range(
             self.ivars().marked_text.borrow().length(),
@@ -243,8 +248,6 @@ impl RuneView {
         selected_range: NSRange,
         replacement_range: NSRange,
     ) {
-        self.record_ime_replacement(replacement_range);
-
         let (marked_text, ns_string) =
             if let Some(attr) = down_ref::<NSAttributedString>(string, class!(NSAttributedString)) {
                 let text = attr.string();
@@ -262,11 +265,15 @@ impl RuneView {
                 return;
             };
 
-        let existing_origin = self.ime_has_marked_text().then(|| self.ivars().marked_origin.get()).flatten();
         let marked_len = marked_text.length();
-        *self.ivars().marked_text.borrow_mut() = marked_text;
-
         let has_marked = marked_len > 0;
+        let pending = has_marked.then(|| {
+            self.ivars().active_key_down.borrow_mut().last_mut().and_then(ActiveDirectKeyDown::take_commit_for_preedit)
+        }).flatten();
+        if let Some((commit, rep)) = pending { self.emit_direct_commit(commit, rep); }
+        self.record_ime_replacement(replacement_range);
+        let existing_origin = self.ime_has_marked_text().then(|| self.ivars().marked_origin.get()).flatten();
+        *self.ivars().marked_text.borrow_mut() = marked_text;
         if has_marked {
             let origin = compute_marked_origin(existing_origin, replacement_range, self.ivars().ime_document.borrow().as_ref());
             let sel_loc = selected_range.location.min(marked_len);
@@ -600,6 +607,8 @@ impl RuneView {
                     dead_key_preedit: None,
                 },
             );
+        } else if let Some(text) = direct_commit {
+            self.emit_direct_commit(text, direct_commit_replacement.flatten());
         }
     }
 

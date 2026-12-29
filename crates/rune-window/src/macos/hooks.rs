@@ -389,6 +389,17 @@ pub(crate) struct ActiveDirectKeyDown {
     pub(crate) deferred_preedit: Option<(String, Option<(usize, usize)>)>,
 }
 
+impl ActiveDirectKeyDown {
+    /// Takes a buffered direct commit and its paired replacement range before a subsequent
+    /// `setMarkedText:` opens a new preedit in the same `keyDown:`, canceling Option dead-key
+    /// deferral because text has already been committed.
+    pub(crate) fn take_commit_for_preedit(&mut self) -> Option<(String, Option<Range<usize>>)> {
+        let commit = self.commit.take()?;
+        self.defer_dead_key_preedit = false;
+        Some((commit, self.replacement.take()))
+    }
+}
+
 /// Decides whether an `insertText:replacementRange:` call without marked text during `keyDown:`
 /// is text substituted by an input method (such as full-width CJK punctuation `，` for `,`) or
 /// non-alphabetic, non-whitespace layout output produced under `Ctrl` that differs from
