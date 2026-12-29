@@ -1,0 +1,1 @@
+- Vulkan (`rune-gpu`): pin already-loaded Vulkan ICD shared objects (such as Mesa Lavapipe's `libvulkan_lvp.so` and its `libLLVM` dependency) with `RTLD_NOLOAD | RTLD_NODELETE` and a retained `dlopen` handle on the default Linux loader path so `vkDestroyInstance` cannot unmap driver code ahead of process-exit `atexit` and TLS destructors (#13440).
