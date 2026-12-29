@@ -466,3 +466,70 @@ fn delivered_on_and_remove_group_on_read_metadata_and_filter_group() {
     });
     assert_eq!(*REMOVED.lock().unwrap_or_else(|e| e.into_inner()), vec!["n-1".to_owned()]);
 }
+
+#[test]
+fn a_stuck_notification_service_blocks_neither_remove_nor_flush() {
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
+
+    static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static ENTERED_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
+    static REPLY_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+
+    fn record(event: &'static str) {
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    }
+    // Stands in for the center waiting on a service that answers only once the test lets it.
+    unsafe extern "C-unwind" fn remove_pending_stuck(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+        let entered = ENTERED_TX.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let reply = REPLY_RX.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = entered {
+            tx.send(()).ok();
+        }
+        if let Some(rx) = reply {
+            rx.recv_timeout(Duration::from_secs(10)).ok();
+        }
+        record("remove_pending");
+    }
+    unsafe extern "C-unwind" fn remove_delivered_stuck(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+        record("remove_delivered");
+    }
+    unsafe fn stuck_center() -> *mut AnyObject {
+        const NAME: &std::ffi::CStr = c"RuneMacStuckCenter";
+        let cls = lookup_class(NAME).unwrap_or_else(|| {
+            let mut b = ClassBuilder::new(class!(NSObject), NAME).expect("stuck test center class");
+            // SAFETY: both methods match UNUserNotificationCenter's Objective-C selector ABIs.
+            unsafe {
+                b.add_method(sel!(removePendingNotificationRequestsWithIdentifiers:), transmute::<ObjArgImp, Imp>(remove_pending_stuck), c"v@:@");
+                b.add_method(sel!(removeDeliveredNotificationsWithIdentifiers:), transmute::<ObjArgImp, Imp>(remove_delivered_stuck), c"v@:@");
+            }
+            b.register()
+        });
+        // SAFETY: `cls` is registered above; the leaked instance outlives the queued job.
+        unsafe { msg_send![cls, new] }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    *ENTERED_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(entered_tx);
+    *REPLY_RX.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply_rx);
+
+    remove_from(stuck_center, &["n-stuck"]);
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("the queued removal must start");
+    assert!(
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "remove must return while the service is still stuck"
+    );
+
+    // Callers never take a lock the stuck removal holds, and later work waits its turn.
+    remove_from(stuck_center, &["n-stuck"]);
+    queue::run("a test job", || record("later"));
+    assert!(!queue::flush(Duration::from_millis(20)), "flush must give up at its timeout");
+
+    reply_tx.send(()).expect("the stuck removal must still be waiting");
+    assert!(queue::flush(Duration::from_secs(10)), "flush must see the queue drain");
+    assert_eq!(
+        *EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+        ["remove_pending", "remove_delivered", "remove_pending", "remove_delivered", "later"]
+    );
+}

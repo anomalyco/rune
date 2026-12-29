@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use rune_objc::{AnyObject, BOOL, Block, RcBlock, autoreleasepool, from_objc_bool, msg_send, sel};
 
-use super::{center, string};
+use super::{center, queue, string};
 use crate::DeliveredNotification;
 
 unsafe fn get_delivered_notifications(
@@ -99,9 +99,11 @@ unsafe fn extract_pending_group_ids(requests: *mut AnyObject, group: &str) -> Ve
 }
 
 pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
-    // SAFETY: `delivered` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { delivered_on(center(), cb) };
+    queue::run("a delivered-notifications query", move || {
+        // SAFETY: `delivered` is gated on `bundled()`, so `center()` returns the app's singleton
+        // `UNUserNotificationCenter` without throwing.
+        unsafe { delivered_on(center(), cb) };
+    });
 }
 
 pub(in crate::mac) unsafe fn delivered_on(
@@ -136,9 +138,12 @@ pub(crate) fn remove_group(group: &str) {
     if group.is_empty() {
         return;
     }
-    // SAFETY: `remove_group` is gated on `bundled()`, so `center()` returns the app's singleton
-    // `UNUserNotificationCenter` without throwing.
-    unsafe { remove_group_on(center(), group, super::remove) };
+    let group = group.to_owned();
+    queue::run("a notification group removal", move || {
+        // SAFETY: `remove_group` is gated on `bundled()`, so `center()` returns the app's
+        // singleton `UNUserNotificationCenter` without throwing.
+        unsafe { remove_group_on(center(), &group, super::remove) };
+    });
 }
 
 pub(in crate::mac) unsafe fn remove_group_on(

@@ -10,10 +10,10 @@
 //!   identifier reports `available` (otherwise `UNUserNotificationCenter` calls return early so
 //!   `currentNotificationCenter` does not throw); `permission` reads the current authorization and
 //!   `request_permission` asks without posting (otherwise the first post asks, and posts are
-//!   dropped until allowed). On macOS, every call runs directly on the calling thread with no
-//!   internal thread check or main-queue dispatch, completion and click callbacks run on
-//!   `UNUserNotificationCenter`'s own queues, and `prepare` is a no-op with no click buffer—call
-//!   `on_click` on the main thread before `App::run` (before `applicationDidFinishLaunching:`
+//!   dropped until allowed). On macOS, requests to the center run in order on one background queue,
+//!   so a stuck notification service never blocks the caller (`flush` waits for them before the
+//!   app exits), completion and click callbacks run on `UNUserNotificationCenter`'s own queues,
+//!   and `prepare` is a no-op with no click buffer—call `on_click` on the main thread before `App::run` (before `applicationDidFinishLaunching:`
 //!   returns) to receive launch-triggering clicks. On iOS, call `prepare` (or `on_click`) before
 //!   `App::run` to install the delegate before `application:didFinishLaunchingWithOptions:` returns;
 //!   early and cold-launch taps buffer until `on_click` is installed and then drain in FIFO order.
@@ -118,6 +118,7 @@ use dispatch::{caught, deliver};
 use dispatch::{deliver_or_buffer, pending};
 
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 // The Apple backend: iOS and macOS share one `UNUserNotificationCenter` surface.
 #[cfg(target_os = "ios")]
@@ -230,10 +231,9 @@ pub fn available() -> bool {
 /// registered `AppUserModelID` as allowed), when Windows refused the toast, or on web when
 /// `Notification.permission` is not `"granted"` or `new Notification(...)` throws.
 ///
-/// On macOS, `requestAuthorizationWithOptions:completionHandler:` is invoked on the calling thread
-/// (with no internal thread check or main-queue dispatch), scheduling submission asynchronously and
-/// returning `true` without waiting for completion; `addNotificationRequest:withCompletionHandler:`
-/// runs from `UNUserNotificationCenter`'s completion queue, and any `expires_after` timer triggers
+/// On macOS, `requestAuthorizationWithOptions:completionHandler:` is invoked on a serial background
+/// queue, scheduling submission asynchronously, and this returns `true` without waiting for it;
+/// `addNotificationRequest:withCompletionHandler:` runs from `UNUserNotificationCenter`'s completion queue, and any `expires_after` timer triggers
 /// [`remove`] on libdispatch's `QOS_CLASS_UTILITY` global queue. Internal generation and category
 /// tables are mutex-protected.
 #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(unused_variables))]
@@ -274,8 +274,9 @@ pub fn post(n: &Notification) -> bool {
 /// `Notification` instances matching `ids`).
 ///
 /// On macOS, returns early when `ids` is empty or not [`available`]; otherwise cancels pending
-/// expiry timers and calls `UNUserNotificationCenter` directly on the calling thread (no internal
-/// thread check or main-queue dispatch; also invoked from libdispatch's utility queue on expiry).
+/// expiry timers and calls `UNUserNotificationCenter` on a serial background queue, after the
+/// requests made before it, and returns without waiting. Call [`flush`] before exiting to be sure
+/// a removal made while quitting goes through.
 pub fn remove(ids: &[&str]) {
     if ids.is_empty() || !available() {
         return;
@@ -292,6 +293,25 @@ pub fn remove(ids: &[&str]) {
     windows::remove(ids);
 }
 
+/// Waits until the [`remove`], [`post`] and other requests made so far have been handed to the
+/// system, for at most `timeout`. Returns true when they have, or when nothing is waiting.
+///
+/// macOS only: requests run on a background queue there, so an app that takes notifications out as
+/// it quits calls this before it exits. It blocks the calling thread, so keep `timeout` short and
+/// don't call it while the app is in use. A post still asking for permission counts as handed over.
+/// Elsewhere it returns true at once.
+pub fn flush(timeout: Duration) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::flush(timeout)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = timeout;
+        true
+    }
+}
+
 /// Lists the app's notifications currently delivered in the system's notification center and
 /// passes their metadata to `cb`.
 ///
@@ -299,9 +319,9 @@ pub fn remove(ids: &[&str]) {
 /// (wake the app's loop from it). Reports an empty list when not [`available`].
 ///
 /// - **macOS & iOS:** queries `UNUserNotificationCenter::getDeliveredNotificationsWithCompletionHandler:`
-///   directly on the calling thread (no internal thread check or main-queue dispatch). When not
-///   [`available`] or when `currentNotificationCenter` is null, `cb(Vec::new())` runs synchronously
-///   on the calling thread; otherwise `cb` runs on `UNUserNotificationCenter`'s completion queue.
+///   on the calling thread on iOS and a serial background queue on macOS. When not [`available`],
+///   `cb(Vec::new())` runs synchronously on the calling thread; otherwise `cb` runs on
+///   `UNUserNotificationCenter`'s completion queue.
 /// - **Windows:** queries `ToastNotificationManager::History()::GetHistoryWithId`.
 /// - **Android:** queries `NotificationManager.getActiveNotifications()` (API 23+).
 /// - **Linux:** returns the active notifications tracked in-process (neither
@@ -334,8 +354,8 @@ pub fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
 /// [`available`].
 ///
 /// - **macOS & iOS:** queries delivered and pending notifications matching `threadIdentifier`
-///   directly on the calling thread (no internal thread check or main-queue dispatch) and removes
-///   matching identifiers from `UNUserNotificationCenter`'s completion callbacks.
+///   on the calling thread on iOS and a serial background queue on macOS, and removes matching
+///   identifiers from `UNUserNotificationCenter`'s completion callbacks.
 /// - **Windows:** calls `ToastNotificationHistory::RemoveGroupWithId` and detaches tracked
 ///   in-process `Activated` handlers for that group.
 /// - **Android:** cancels every active notification whose `Notification.getGroup()` matches
