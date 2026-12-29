@@ -19,8 +19,21 @@ use crate::video::linux::state::{
 use super::{GstBusRef, GstCapsRef, GstSampleRef};
 
 // Chunk bounds for `appsrc` reads.
-const APPSRC_DEFAULT_CHUNK: usize = 64 * 1024;
-const APPSRC_MAX_CHUNK: usize = 256 * 1024;
+pub(super) const APPSRC_DEFAULT_CHUNK: usize = 64 * 1024;
+pub(super) const APPSRC_MAX_CHUNK: usize = 256 * 1024;
+
+/// Computes how many bytes `on_appsrc_need_data` reads for a GStreamer `need-data` length hint.
+///
+/// A zero length falls back to [`APPSRC_DEFAULT_CHUNK`]. Non-zero lengths are honored without a
+/// minimum floor so random-access demuxers (such as `qtdemux` pulling 8–16 byte MP4 box headers)
+/// receive buffers no larger than requested, while still capping reads at [`APPSRC_MAX_CHUNK`].
+pub(super) fn appsrc_chunk_size(length: c_uint) -> usize {
+    if length == 0 {
+        APPSRC_DEFAULT_CHUNK
+    } else {
+        (length as usize).min(APPSRC_MAX_CHUNK)
+    }
+}
 
 /// Owned, sunk reference to a `GstElement` (always released with `gst_object_unref` on `Drop`).
 pub(crate) struct GstElementRef {
@@ -709,11 +722,7 @@ unsafe extern "C" fn on_appsrc_need_data(
             let _flow = unsafe { (ctx.api.gst_app_src_end_of_stream)(appsrc) };
             return;
         }
-        let want = if length == 0 {
-            APPSRC_DEFAULT_CHUNK
-        } else {
-            (length as usize).clamp(4096, APPSRC_MAX_CHUNK)
-        };
+        let want = appsrc_chunk_size(length);
         let remaining = usize::try_from(total - pos).unwrap_or(APPSRC_MAX_CHUNK);
         let mut buf = vec![0u8; want.min(remaining)];
         let read = match stream.read_at(pos, &mut buf) {

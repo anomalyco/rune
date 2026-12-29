@@ -1,0 +1,1 @@
+- **Linux media: stop clamping small GStreamer `appsrc` reads up to 4 KiB (`rune-media-av`, #13330).** Honor non-zero `need-data` length hints below 4096 bytes (capped only by `APPSRC_MAX_CHUNK`, keeping the 64 KiB default when `length == 0`) so random-access demuxers like `qtdemux` receive exact small header reads when playing in-memory `MediaSource::Stream` / `AppSrc` streams.

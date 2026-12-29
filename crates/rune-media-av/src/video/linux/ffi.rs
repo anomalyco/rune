@@ -9,6 +9,8 @@
 mod dmabuf;
 mod element;
 #[cfg(test)]
+mod element_tests;
+#[cfg(test)]
 mod seek_pts_tests;
 
 pub(crate) use element::GstElementRef;
