@@ -4,7 +4,10 @@ use super::binds::{BindRef, LutBind, UniformBinding, uniform_entry};
 use super::{GradeError, GradeInput, GradeRunner, ScheduledStep};
 use crate::grade::lut::LutInterpolation;
 use crate::grade::params::{GradeStage, GradingSpace};
-use crate::grade::shader::{BuiltInPass, PassUniforms, UNIFORM_SIZE_BYTES};
+use crate::grade::shader::{
+    BuiltInPass, PassUniforms, TEMPORAL_UNIFORM_SIZE_BYTES, TemporalUniforms, UNIFORM_SIZE_BYTES,
+};
+use std::num::NonZeroU64;
 use crate::grade::uniforms::{
     blur_uniforms, cdl_uniforms, grain_uniforms, ingest_uniforms, lut_uniforms, primary_uniforms,
     wipe_uniforms,
@@ -20,7 +23,16 @@ const UNIFORM_SIZE_USIZE: usize = UNIFORM_SIZE_BYTES as usize;
 pub(super) enum PassDst {
     Output,
     Secondary,
+    IngestCapture,
     PingPong(usize),
+}
+
+/// Shared temporal uniform slot and optional previous-frame views for one `encode_temporal` call.
+#[derive(Clone, Copy)]
+pub(super) struct TemporalPassInput<'a> {
+    pub(super) slot: usize,
+    pub(super) prev: Option<&'a rune_gpu::TextureView>,
+    pub(super) prev2: Option<&'a rune_gpu::TextureView>,
 }
 
 /// Fully resolved render pass queued before flushing the uniform slab and opening render passes.
@@ -44,6 +56,7 @@ pub(super) struct PassTarget {
 pub(super) struct PassInputs<'a> {
     pub(super) src_view: &'a rune_gpu::TextureView,
     pub(super) secondary_view: Option<&'a rune_gpu::TextureView>,
+    pub(super) temporal: Option<TemporalPassInput<'a>>,
     pub(super) size: [u32; 2],
 }
 
@@ -213,6 +226,32 @@ impl UniformSlab {
         )?;
         dst.copy_from_slice(bytemuck::bytes_of(&uniforms.to_words()));
         Ok(UniformBinding { slot, buffer, offset: offset_u64 })
+    }
+
+    pub(super) fn write_temporal_slot(
+        &mut self,
+        slot: usize,
+        uniforms: &TemporalUniforms,
+    ) -> Result<(), GradeError> {
+        let offset_u64 = (slot as u64) * self.stride;
+        let offset = offset_u64 as usize;
+        let len = TEMPORAL_UNIFORM_SIZE_BYTES as usize;
+        let dst = self.staging.get_mut(offset..offset + len).ok_or(
+            GradeError::PoolBudgetExceeded {
+                required: offset_u64.saturating_add(TEMPORAL_UNIFORM_SIZE_BYTES),
+                budget: self.max_buffer_size,
+            },
+        )?;
+        dst.copy_from_slice(bytemuck::bytes_of(&uniforms.to_words()));
+        Ok(())
+    }
+
+    fn slot_binding(&self, slot: usize) -> Result<UniformBinding<'_>, GradeError> {
+        let buffer = self.buffer.as_deref().ok_or(GradeError::PoolBudgetExceeded {
+            required: (slot.saturating_add(1) as u64).saturating_mul(self.stride),
+            budget: self.max_buffer_size,
+        })?;
+        Ok(UniformBinding { slot, buffer, offset: (slot as u64) * self.stride })
     }
 
     /// Uploads slots `0..pass_count` to the GPU slab in a single `Queue::write_buffer` call.
@@ -477,8 +516,62 @@ impl GradeRunner {
                             v3: custom.params[3],
                             u0: [size[0], size[1], target.uniform_idx as u32, 0],
                         };
-                        let uniform = self.uniforms.write_slot(target.uniform_idx, &u)?;
+                        let _ = self.uniforms.write_slot(target.uniform_idx, &u)?;
+                        let uniform = self.uniforms.slot_binding(target.uniform_idx)?;
                         // `GradeRunner::encode_inner` validates every active custom stage once up front.
+                        if custom.is_temporal() {
+                            let t = inputs.temporal.ok_or(GradeError::ZeroDimensions)?;
+                            let t_uniform = self.uniforms.slot_binding(t.slot)?;
+                            let (bgl, pipeline) = self.pipelines.get_custom_temporal(
+                                device,
+                                custom,
+                                target.format,
+                                true,
+                            )?;
+                            let prev = t.prev.unwrap_or(src_view);
+                            let prev2 = if custom.clamped_history_frames() >= 2 {
+                                t.prev2.unwrap_or(prev)
+                            } else {
+                                prev
+                            };
+                            let view_entry = |binding, view| rune_gpu::BindGroupEntry {
+                                binding,
+                                resource: rune_gpu::BindingResource::TextureView(view),
+                            };
+                            let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+                                label: Some("grade custom temporal bg"),
+                                layout: &bgl,
+                                entries: &[
+                                    uniform_entry(0, uniform),
+                                    view_entry(1, src_view),
+                                    view_entry(2, sec),
+                                    rune_gpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: rune_gpu::BindingResource::Sampler(
+                                            &self.sampler_linear,
+                                        ),
+                                    },
+                                    view_entry(4, prev),
+                                    view_entry(5, prev2),
+                                    rune_gpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: rune_gpu::BindingResource::Buffer(
+                                            rune_gpu::BufferBinding {
+                                                buffer: t_uniform.buffer,
+                                                offset: t_uniform.offset,
+                                                size: NonZeroU64::new(TEMPORAL_UNIFORM_SIZE_BYTES),
+                                            },
+                                        ),
+                                    },
+                                ],
+                            });
+                            return Ok(Some(PreparedPass {
+                                label: "grade custom temporal",
+                                dst: target.dst,
+                                pipeline,
+                                bind,
+                            }));
+                        }
                         let pipeline =
                             self.pipelines.get_custom(device, custom, target.format, true)?;
                         let bind = self

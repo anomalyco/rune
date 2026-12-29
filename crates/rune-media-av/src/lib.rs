@@ -149,9 +149,9 @@ pub use frame::WarmupPlan;
 pub use frame::WeakVideoFrame;
 pub use grade::{
     AscCdl, BuiltInPass, CustomPass, FilmGrain, GradeChain, GradeConfig, GradeError, GradeInput,
-    GradeOutput, GradePassReport, GradeRunner, GradeStage, GradingSpace, Lut3d, LutError,
-    LutInterpolation, LutStage, PipelineCacheStats, PipelineKey, PreviewBlur, PrimaryGrade,
-    RgbaImageF32, TargetPool, TargetPoolStats, WipeComposite, WipeMode,
+    GradeOutput, GradePassReport, GradeRunner, GradeStage, GradeTemporalInput, GradingSpace, Lut3d,
+    LutError, LutInterpolation, LutStage, MAX_TEMPORAL_HISTORY, PipelineCacheStats, PipelineKey,
+    PreviewBlur, PrimaryGrade, RgbaImageF32, TargetPool, TargetPoolStats, WipeComposite, WipeMode,
 };
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
@@ -272,6 +272,7 @@ pub use thumbnail::resolve_thumbnail_layout;
 pub use video::AudioTrackInfo;
 pub use video::ByteStream;
 pub use video::Chapter;
+pub use video::GradeCadence;
 pub use video::LiveSegmentFormat;
 pub use video::LiveSegmentWriter;
 pub use video::LiveStreamError;

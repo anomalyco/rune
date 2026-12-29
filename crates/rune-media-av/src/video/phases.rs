@@ -49,6 +49,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                 Run::Ended => {
                     c.pending = Some(Pending::Seek(Seek::exact(0.0)));
                     c.time = 0.0;
+                    c.bump_discontinuity();
                 }
                 Run::Paused | Run::Playing { .. } => {
                     // Playing overrides any unapplied paused step.
@@ -86,6 +87,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             let seconds = c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(seconds, |d| seconds.min(d));
             c.pending = Some(Pending::Seek(Seek { at: seconds, exact }));
             c.time = seconds;
+            c.bump_discontinuity();
             if let Stage::Ready { settle, cursor, .. } = &mut c.stage {
                 if matches!(*settle, Settle::Snapping { .. }) {
                     *settle = Settle::Still;
@@ -155,9 +157,10 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                     c.pending = Some(Pending::Step(frames));
                 }
             }
+            c.bump_discontinuity();
         }
         Event::Rate(rate) => {
-            c.rate = rate;
+            c.set_rate_value(rate);
             if let Run::Playing { .. } = c.run {
                 c.run = Run::Playing { anchor: None };
             }
@@ -427,7 +430,7 @@ fn advance(c: &mut Control, now: f64) {
     let t = sanitize_non_neg(start_time + sanitize_non_neg(now - start_clock) * rate);
     match duration {
         Some(d) if t < d => c.time = t,
-        Some(d) if c.looping => c.time = t % d,
+        Some(d) if c.looping => c.wrap_loop(t % d),
         Some(d) => {
             c.time = d;
             c.run = Run::Ended;
@@ -780,7 +783,7 @@ impl Control {
             return false;
         }
         if self.looping {
-            self.time = 0.0;
+            self.wrap_loop(0.0);
             return true;
         }
         self.run = Run::Ended;

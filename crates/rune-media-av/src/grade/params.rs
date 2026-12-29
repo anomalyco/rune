@@ -9,6 +9,9 @@ pub const MAX_BLUR_RADIUS: f32 = 32.0;
 /// Default middle-grey contrast pivot in linear light (`18%` reflectance).
 pub const DEFAULT_CONTRAST_PIVOT: f32 = 0.18;
 
+/// Maximum number of previous decoded frames retained for a temporal [`CustomPass`].
+pub const MAX_TEMPORAL_HISTORY: u8 = 2;
+
 const IDENTITY_EPS: f32 = 1e-6;
 
 /// Generates `#[must_use]` by-value `const` builder setters that each assign one field.
@@ -451,6 +454,20 @@ impl WipeComposite {
 /// - `grade_texel_size() -> vec2<f32>` — `1.0 / grade_source_size()` for neighbor offsets.
 /// - `grade_output_size() -> vec2<f32>` — pixel dimensions of this pass's render target (may
 ///   differ from `grade_source_size()` when upscaling or downscaling).
+///
+/// Temporal passes ([`Self::with_history_frames`] `1` or `2`) additionally receive a dedicated
+/// temporal bind-group layout exposing previous ingested decoded frames (in the chain's
+/// [`GradingSpace`], at native decoded resolution before grading/upscaling) and timing helpers:
+/// - `grade_sample_prev(uv: vec2<f32>) -> vec4<f32>` — previous frame (`t - 1`), or current input
+///   when `grade_history_count() == 0`.
+/// - `grade_sample_prev2(uv: vec2<f32>) -> vec4<f32>` — frame `t - 2`, falling back to `t - 1`
+///   (or current input) when fewer than 2 previous frames are available.
+/// - `grade_history_count() -> u32` — valid previous frames available (`0..=history_frames`).
+/// - `grade_frame_index() -> u32` — decoded frame counter since start or the last history flush.
+/// - `grade_pts() -> f32` — current frame presentation timestamp in seconds.
+/// - `grade_prev_pts() -> f32` — previous frame timestamp in seconds (`grade_pts()` when empty).
+/// - `grade_frame_duration() -> f32` — nominal or observed frame duration in seconds.
+/// - `grade_phase() -> f32` — interpolation phase in `[0.0, 1.0]` across `prev -> curr`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomPass {
     /// User WGSL source defining `grade_custom(...)`.
@@ -463,6 +480,9 @@ pub struct CustomPass {
     pub enabled: bool,
     /// Set `true` if `grade_custom` reads `secondary` (enforces secondary input validation).
     pub uses_secondary: bool,
+    /// Number of previous ingested decoded frames requested (`0` default = zero-cost single-frame
+    /// path; values above [`MAX_TEMPORAL_HISTORY`] clamp to `2`).
+    pub history_frames: u8,
 }
 
 impl CustomPass {
@@ -475,12 +495,20 @@ impl CustomPass {
             params: [[0.0; 4]; 4],
             enabled: true,
             uses_secondary: false,
+            history_frames: 0,
         }
     }
 
     #[must_use]
     pub fn with_define(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.defines.push((name.into(), value.into()));
+        self
+    }
+
+    /// Requests `frames` previous ingested decoded frames (`0..=MAX_TEMPORAL_HISTORY`, clamped).
+    #[must_use]
+    pub const fn with_history_frames(mut self, frames: u8) -> Self {
+        self.history_frames = if frames > MAX_TEMPORAL_HISTORY { MAX_TEMPORAL_HISTORY } else { frames };
         self
     }
 
@@ -495,18 +523,33 @@ impl CustomPass {
         !self.enabled
     }
 
+    /// Returns `true` when this pass requests at least one previous frame.
+    #[must_use]
+    pub const fn is_temporal(&self) -> bool {
+        self.history_frames > 0
+    }
+
+    #[must_use]
+    pub(crate) const fn clamped_history_frames(&self) -> u8 {
+        if self.history_frames > MAX_TEMPORAL_HISTORY {
+            MAX_TEMPORAL_HISTORY
+        } else {
+            self.history_frames
+        }
+    }
+
     /// Deterministic 64-bit hash of the custom WGSL source text.
     #[must_use]
     pub fn shader_hash(&self) -> u64 {
         fnv1a_update(FNV1A_OFFSET_BASIS, self.wgsl.as_bytes())
     }
 
-    /// Deterministic 64-bit hash of sorted compile-time defines (independent of insertion order
-    /// and independent of runtime [`Self::params`]).
+    /// Deterministic 64-bit hash of sorted compile-time defines and temporal depth (independent of
+    /// insertion order and independent of runtime [`Self::params`]).
     #[must_use]
     pub fn variant_hash(&self) -> u64 {
         const INLINE_DEFINE_CAP: usize = 8;
-        match self.defines.as_slice() {
+        let base = match self.defines.as_slice() {
             [] => FNV1A_OFFSET_BASIS,
             [(k, v)] => hash_define(FNV1A_OFFSET_BASIS, k, v),
             defines if defines.len() <= INLINE_DEFINE_CAP => {
@@ -524,6 +567,12 @@ impl CustomPass {
                 rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| a < b);
                 hash_defines(&sorted)
             }
+        };
+        let depth = self.clamped_history_frames();
+        if depth == 0 {
+            base
+        } else {
+            fnv1a_update(base, &[0, b't', depth])
         }
     }
 }
@@ -567,6 +616,16 @@ impl GradeStage {
             Self::Primary(_) | Self::Cdl(_) | Self::Lut3d(_) | Self::Grain(_) | Self::Blur(_) => {
                 false
             }
+        }
+    }
+
+    /// Number of previous ingested decoded frames requested by this stage (`0..=2`, `0` when
+    /// identity or non-temporal).
+    #[must_use]
+    pub fn history_frames(&self) -> u8 {
+        match self {
+            Self::Custom(c) if !c.is_identity() => c.clamped_history_frames(),
+            _ => 0,
         }
     }
 
@@ -651,6 +710,19 @@ impl GradeChain {
     #[must_use]
     pub fn uses_secondary(&self) -> bool {
         self.stages.iter().any(GradeStage::uses_secondary)
+    }
+
+    /// Maximum previous-frame history depth (`0..=MAX_TEMPORAL_HISTORY`) requested by any active
+    /// stage in this chain.
+    #[must_use]
+    pub fn history_frames(&self) -> u8 {
+        self.stages.iter().map(GradeStage::history_frames).max().unwrap_or(0)
+    }
+
+    /// Returns `true` when at least one active stage requests previous-frame history.
+    #[must_use]
+    pub fn is_temporal(&self) -> bool {
+        self.history_frames() > 0
     }
 }
 
