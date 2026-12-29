@@ -406,6 +406,19 @@ impl NativeSurface {
         self.push_bytes_inner(frame, None, None, frame_id, orient, None, None)
     }
 
+    /// Like [`Self::push_bytes_oriented`], attaching optional HDR peak luminance in `cd/m²`.
+    #[doc(hidden)]
+    pub fn push_bytes_oriented_with_peak_nits(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        orient: Orient,
+        peak_nits: Option<f32>,
+    ) -> Result<(), String> {
+        let peak = peak_nits.map(hdr::sanitize_peak_nits);
+        self.push_bytes_inner(frame, None, None, frame_id, orient, peak, None)
+    }
+
     pub(super) fn push_bytes_inner(
         &self,
         frame: ByteFrame,
@@ -553,10 +566,11 @@ impl NativeSurface {
         Ok(())
     }
 
-    /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
-    /// `value`.
+    /// Shows a decoded NV12 or P010 picture (`video::windows`), sampled in place once its fence
+    /// reaches `value`.
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn push_decoded(
         &self,
         planes: Arc<windows::DecodedPlanes>,
@@ -564,16 +578,19 @@ impl NativeSurface {
         frame_id: u64,
         format: Format,
         color: ColorInfo,
+        hdr_peak_nits: Option<f32>,
         orient: Orient,
     ) {
         let size = planes.size;
+        let hdr_peak_nits =
+            gpu_frame::resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || None);
         self.replace(Frame::from_source(
             frame_id,
             Source::Decoded(planes, value),
             size,
             format,
             color,
-            None,
+            hdr_peak_nits,
             orient,
             crate::frame::FrameStorageKind::Gpu,
         ));

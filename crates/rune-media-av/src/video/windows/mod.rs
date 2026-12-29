@@ -304,6 +304,11 @@ impl Native {
                     }
                     self.event(shared, c, Event::Opened);
                 }
+                News::Picture(picture) => {
+                    if let Some(facts) = &mut self.facts {
+                        facts.picture = Some(picture);
+                    }
+                }
                 News::Chapters(chapters) => {
                     c.chapters_loaded = true;
                     c.set_chapters(chapters);
@@ -658,9 +663,9 @@ impl Native {
         let Some(picture) = facts.picture else { return };
         let id = c.next_frame_id();
         match frame.picture {
-            Pic::Gpu(planes, value) => surface.push_decoded(planes, value, id, picture.format, picture.color, picture.orient),
+            Pic::Gpu(planes, value) => surface.push_decoded(planes, value, id, picture.format, picture.color, picture.hdr_peak_nits, picture.orient),
             Pic::Cpu(bytes) => {
-                if let Err(e) = surface.push_bytes_oriented(bytes, id, picture.orient) {
+                if let Err(e) = surface.push_bytes_oriented_with_peak_nits(bytes, id, picture.orient, picture.hdr_peak_nits) {
                     c.fail(e);
                     return;
                 }

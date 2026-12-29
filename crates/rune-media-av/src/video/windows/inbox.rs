@@ -54,6 +54,8 @@ pub(super) struct Inbox {
 
 pub(super) enum News {
     Opened(Facts),
+    /// Updated video color/HDR metadata reported by a decoder `CURRENTMEDIATYPECHANGED` notice.
+    Picture(super::mf::Picture),
     /// Embedded container chapters parsed on the decoder thread.
     Chapters(Vec<crate::video::Chapter>),
     /// Video stream metadata discovered on the opened `IMFSourceReader` and container headers.

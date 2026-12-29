@@ -272,7 +272,8 @@ impl Decoder {
             // Software decoding still uploads its pictures from this thread, not the UI's.
             let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
             let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
-            (device, mf::open(lib, source.take()?, job.kind, decode, job.audio_source.is_none())?, t_device, t_source)
+            let opened = mf::open_with_p010(lib, source.take()?, job.kind, decode, job.audio_source.is_none(), || device.as_ref().is_none_or(|d| d.supports_p010()))?;
+            (device, opened, t_device, t_source)
         };
         let (audio_reader, video_duration) = paired::open_paired_audio(lib, job.audio_source.as_ref(), &mut opened, cancel)?;
         let (t_reader, duration) = (us(t0), opened.duration);
@@ -523,6 +524,7 @@ impl Decoder {
             }
             let fmt_changed = MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0
                 | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0;
+            if video && read.flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 { self.refresh_video_color(pipe, job, read.stream); }
             if !video && self.audio.matches_stream(read.stream) && read.flags & fmt_changed != 0 {
                 self.refresh_audio_format(pipe, job, generation, read.stream, read.flags, epoch + read.time, audio_skip.push_threshold(), &mut read.sample, &mut audio_pts, &mut audio_end)?;
             }

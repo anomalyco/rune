@@ -99,10 +99,14 @@ impl Drop for Layer {
 }
 
 impl Layer {
-    /// A layer `size` device pixels for `picture`'s clip. Rotated clips stay in the UI.
+    /// A layer `size` device pixels for `picture`'s clip. Rotated, 10-bit, HDR, and wide-gamut
+    /// clips stay in the UI so `SurfaceRenderer` preserves precision and tone mapping.
     pub(super) fn new(device: Arc<Device>, picture: Picture, size: (u32, u32)) -> Result<Layer, String> {
         if picture.orient != Orient::default() {
             return Err("a rotated clip draws in the UI".into());
+        }
+        if !super::machine::layer_supports_picture(picture.format, picture.color) {
+            return Err("an HDR, wide-gamut, or 10-bit clip draws in the UI".into());
         }
         let buffer = super::machine::even_layer_size(size);
         let create = create_surface_handle_fn()?;

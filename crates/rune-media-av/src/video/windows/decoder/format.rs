@@ -551,4 +551,40 @@ impl Decoder {
         self.pending_audio.push_back(pending);
         Ok(())
     }
+
+    /// Refreshes video color, nominal range, and HDR peak luminance when the decoder emits
+    /// `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (for example, HEVC/AV1 SPS/SEI HDR10 metadata
+    /// populated on the first decoded sample) without changing the ring's bit depth or crop.
+    pub(super) fn refresh_video_color(&mut self, pipe: &Pipe, job: &Job, stream: u32) {
+        let Some(cur) = self.facts.picture else { return };
+        let Ok(next) = mf::current_picture(&self.reader, stream) else { return };
+        if mf::sample_bytes(next.format) != mf::sample_bytes(cur.format) || next.crop != cur.crop {
+            return;
+        }
+        let hdr_peak_nits = next.hdr_peak_nits.or(cur.hdr_peak_nits);
+        if next.format == cur.format && next.color == cur.color && hdr_peak_nits == cur.hdr_peak_nits {
+            return;
+        }
+        let updated = mf::Picture {
+            format: next.format,
+            color: next.color,
+            hdr_peak_nits,
+            ..cur
+        };
+        self.facts.picture = Some(updated);
+        let drop_layer = self.layer.is_some()
+            && !super::super::machine::layer_supports_picture(updated.format, updated.color);
+        if drop_layer {
+            self.layer = None;
+            self.presented_at = None;
+        }
+        {
+            let mut s = pipe.lock();
+            if drop_layer {
+                super::super::state::step_layer(&mut s.layer, super::super::state::LayerEvent::Refuse);
+            }
+            s.news.push(News::Picture(updated));
+        }
+        (job.notify)();
+    }
 }

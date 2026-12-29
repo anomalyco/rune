@@ -41,26 +41,30 @@ pub(in crate::video) fn probe_info(source: &MediaSource, headers: &[(String, Str
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
         mf::streams(&reader)
     };
-    let meta = match (video, audio) {
+    let (meta, gamut) = match (video, audio) {
         (Some(index), audio_index) => {
             let picture = probe_video_picture(lib, &reader, index)?;
             // SAFETY: `reader` is a live `IMFSourceReader` uniquely owned by this thread.
             let duration = unsafe { mf::duration(&reader) };
-            Meta {
-                duration,
-                size: Some(picture.natural),
-                frame: picture.frame_duration,
-                sound: audio_index.is_some(),
-            }
+            (
+                Meta {
+                    duration,
+                    size: Some(picture.natural),
+                    frame: picture.frame_duration,
+                    sound: audio_index.is_some(),
+                },
+                picture.color.gamut,
+            )
         }
         (None, Some(_)) => {
             // SAFETY: `reader` is a live `IMFSourceReader` uniquely owned by this thread.
             let duration = unsafe { mf::duration(&reader) };
-            Meta { duration, size: None, frame: None, sound: true }
+            (Meta { duration, size: None, frame: None, sound: true }, ColorGamut::Srgb)
         }
         (None, None) => return Err("no playable video or audio track".into()),
     };
-    let mut info = MediaInfo::from_meta(meta, ColorGamut::Srgb);
+    let initial_gamut = if gamut == ColorGamut::Srgb { ColorGamut::Srgb } else { ColorGamut::DisplayP3 };
+    let mut info = MediaInfo::from_meta(meta, initial_gamut);
     info.video_streams = mf::list_video_streams_raw(&reader);
     info.audio_streams = mf::list_audio_tracks_raw(&reader)
         .into_iter()

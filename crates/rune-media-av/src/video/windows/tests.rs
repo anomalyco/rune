@@ -21,7 +21,7 @@ fn rig() -> Rig {
     let player = Player::file("missing.mp4");
     let pipe = Pipe::new(Inbox::default());
     let meta = Meta { duration: 10.0, size: Some((2, 2)), frame: Some(FRAME), sound: false };
-    let picture = mf::Picture { coded: (2, 2), crop: (0, 0, 2, 2), natural: (2, 2), format: Format::Nv12Video, color: ColorInfo::default(), orient: Orient::UP, frame_duration: Some(FRAME) };
+    let picture = mf::Picture { coded: (2, 2), crop: (0, 0, 2, 2), natural: (2, 2), format: Format::Nv12Video, color: ColorInfo::default(), hdr_peak_nits: None, orient: Orient::UP, frame_duration: Some(FRAME) };
     player.shared.ctl.lock().unwrap().open(Ok(meta));
     let mut native = player.shared.native.lock().unwrap();
     native.pipe = Some(pipe.clone());
