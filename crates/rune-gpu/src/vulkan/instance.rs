@@ -700,7 +700,7 @@ impl VulkanAdapter {
 
     #[must_use]
     pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
-        format.guaranteed_format_features(self.features)
+        super::format_features::texture_format_features(self, format)
     }
 
     #[must_use]

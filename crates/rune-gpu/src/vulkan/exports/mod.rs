@@ -451,7 +451,7 @@ impl Device {
             Ok(t) => Texture::valid(t),
             Err(err) => {
                 let hub = Arc::clone(&self.0.shared.error_hub);
-                resources::report_vk_error_for(&hub, desc.label, &err);
+                resources::report_texture_error(&hub, desc, &err);
                 Texture::invalid(hub, desc)
             }
         }

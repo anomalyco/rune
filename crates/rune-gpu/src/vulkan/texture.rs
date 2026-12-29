@@ -9,7 +9,7 @@ use super::vk_ffi as vk;
 
 use crate::types::{
     Extent3d, Features, Label, Origin3d, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureUsages,
+    TextureDimension, TextureFormat, TextureUsages,
     TextureViewDescriptor, TextureViewDimension,
 };
 
@@ -289,7 +289,7 @@ pub(crate) fn validate_texture_desc(
     if desc.format.is_compressed() {
         validate_compressed_texture_desc(shared.features, desc)?;
     }
-    validate_sample_count(shared, desc)?;
+    super::format_features::validate_sample_count(shared, desc)?;
     for &vf in desc.view_formats {
         if vf.remove_srgb_suffix() != desc.format.remove_srgb_suffix() {
             return Err(VulkanError::InvalidArgument(
@@ -345,76 +345,6 @@ fn validate_compressed_texture_desc(
     Ok(())
 }
 
-fn validate_sample_count(
-    shared: &VulkanDeviceShared,
-    desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
-) -> Result<(), VulkanError> {
-    if desc.sample_count != 1 && desc.sample_count != 4 {
-        return Err(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"));
-    }
-    if desc.sample_count == 1 {
-        return Ok(());
-    }
-    if desc.dimension != TextureDimension::D2
-        || desc.mip_level_count != 1
-        || desc.size.depth_or_array_layers != 1
-        || !desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
-        || desc.usage.intersects(TextureUsages::STORAGE_BINDING | TextureUsages::STORAGE_ATOMIC)
-        || desc.format.is_compressed()
-    {
-        return Err(VulkanError::InvalidArgument(
-            "multisampled texture must be 2D, 1 mip, 1 layer, uncompressed, with RENDER_ATTACHMENT and no STORAGE_BINDING",
-        ));
-    }
-    let fmt_flags = desc
-        .format
-        .guaranteed_format_features(
-            shared.features | Features::DEPTH32FLOAT_STENCIL8 | Features::TEXTURE_FORMAT_16BIT_NORM,
-        )
-        .flags;
-    if !fmt_flags.contains(TextureFormatFeatureFlags::MULTISAMPLE_X4) {
-        return Err(VulkanError::InvalidArgument("texture format does not support multisampling"));
-    }
-    let sample = super::try_sample_count_to_vk(desc.sample_count)
-        .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"))?;
-    if !device_supports_sample_count(shared, desc, sample) {
-        return Err(VulkanError::Unsupported(
-            "device does not support requested sample_count for texture",
-        ));
-    }
-    Ok(())
-}
-
-fn device_supports_sample_count(
-    shared: &VulkanDeviceShared,
-    desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
-    sample: vk::SampleCountFlags,
-) -> bool {
-    if !shared.instance.raw.has_props2() {
-        return true;
-    }
-    let info = vk::PhysicalDeviceImageFormatInfo2 {
-        format: super::texture_format_to_vk(desc.format),
-        ty: super::texture_dim_to_vk(desc.dimension),
-        tiling: vk::ImageTiling::OPTIMAL,
-        usage: owned_image_usage_to_vk(desc.usage, desc.format),
-        flags: vk::ImageCreateFlags::empty(),
-        ..Default::default()
-    };
-    let mut props = vk::ImageFormatProperties2::default();
-    // SAFETY: `info` and `props` are stack-allocated with valid Vulkan headers.
-    match unsafe {
-        shared.instance.raw.get_physical_device_image_format_properties2(
-            shared.physical_device,
-            &info,
-            &mut props,
-        )
-    } {
-        Ok(()) => props.image_format_properties.sample_counts.contains(sample),
-        Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT) => true,
-        Err(_) => false,
-    }
-}
 
 pub(crate) struct VulkanTextureInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
@@ -692,11 +622,11 @@ impl VulkanTexture {
                 }
             }
         }
-        if self.inner.sample_count > 1 && view_dim != TextureViewDimension::D2 {
-            return Err(VulkanError::InvalidArgument(
-                "multisampled texture view must have dimension D2",
-            ));
-        }
+        super::format_features::validate_multisampled_view_dim(
+            self.inner.sample_count,
+            view_dim,
+            self.inner.shared.features,
+        )?;
 
         let raw = match view_plan {
             VulkanViewUsagePlan::SkipVkImageView => vk::ImageView::null(),
