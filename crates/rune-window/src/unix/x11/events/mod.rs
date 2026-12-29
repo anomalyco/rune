@@ -30,7 +30,7 @@ use super::connection::XConnection;
 use super::dnd::Dnd;
 #[cfg(test)]
 use super::dnd::matches_pending_dnd_request;
-use super::input::DeviceValuators;
+use super::input::{DeviceValuators, should_refresh_on_device_changed};
 use super::make_window_id;
 use super::window::inner::{
     HIDDEN_EWMH, HIDDEN_ICONIC, HIDDEN_UNMAPPED, OCCLUDED_OBSCURED, WM_STATE_ICONIC,
@@ -270,7 +270,7 @@ impl X11EventProcessor {
             XrbEvent::XinputMotion(ev) => self.on_xi_motion(&ev, windows),
             XrbEvent::XinputEnter(ev) => {
                 if windows.contains_key(&ev.event) {
-                    self.valuators.reset_device(ev.sourceid);
+                    self.valuators.sync_baselines(&self.xconn);
                     self.events_sink.push_window_event(
                         WindowEvent::CursorEntered { device_id: DeviceId(u64::from(ev.deviceid)) },
                         make_window_id(ev.event),
@@ -335,8 +335,13 @@ impl X11EventProcessor {
                     );
                 }
             }
-            XrbEvent::XinputHierarchy(_) | XrbEvent::XinputDeviceChanged(_) => {
+            XrbEvent::XinputHierarchy(_) => {
                 self.valuators.refresh(&self.xconn);
+            }
+            XrbEvent::XinputDeviceChanged(ev) => {
+                if should_refresh_on_device_changed(&ev) {
+                    self.valuators.refresh(&self.xconn);
+                }
             }
             XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => {
                 self.reload_keymap_from_x11();

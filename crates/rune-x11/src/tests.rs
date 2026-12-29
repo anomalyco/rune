@@ -395,11 +395,11 @@ fn extension_events_and_replies_decode_correctly() {
     assert_eq!(oi.modes, vec![1001]);
     assert_eq!(oi.name, b"DP-1");
 
-    // XIQueryDevice ScrollClass parsing
-    let mut qd = vec![0u8; 32 + 12 + 4 + 8 + 24];
+    // XIQueryDevice ScrollClass and ValuatorClass parsing
+    let mut qd = vec![0u8; 32 + 12 + 4 + 8 + 24 + 44 + 40];
     wr_u16(&mut qd, 8, 1); // num_infos = 1
     wr_u16(&mut qd, 32, 5); // deviceid = 5
-    wr_u16(&mut qd, 38, 2); // num_classes = 2 (1 dummy + 1 scroll)
+    wr_u16(&mut qd, 38, 4); // num_classes = 4 (dummy + scroll + valuator + short valuator)
     wr_u16(&mut qd, 40, 4); // name_len = 4
     qd[44..48].copy_from_slice(b"mice");
     // class 0: unknown type 99, len = 2 words (8 bytes)
@@ -412,11 +412,56 @@ fn extension_events_and_replies_decode_correctly() {
     wr_u16(&mut qd, 62, 3); // number
     wr_u16(&mut qd, 64, xinput::ScrollType::VERTICAL.0);
     wr_i32(&mut qd, 72, 15); // increment = 15.0
+    // class 2: ValuatorClass type 2, len = 11 words (44 bytes)
+    wr_u16(&mut qd, 80, 2);
+    wr_u16(&mut qd, 82, 11);
+    wr_u16(&mut qd, 84, 5); // sourceid
+    wr_u16(&mut qd, 86, 3); // number
+    wr_i32(&mut qd, 108, 120); // value.integral @ +28
+    wr_u32(&mut qd, 112, 0x8000_0000); // value.frac @ +32 (120.5)
+    qd[120] = 1; // mode @ +40
+    // class 3: truncated ValuatorClass type 2, len = 10 words (40 bytes) -> Other
+    wr_u16(&mut qd, 124, 2);
+    wr_u16(&mut qd, 126, 10);
     let parsed_qd = xinput::parse_xi_query_device(&qd).expect("parse XIQueryDevice");
     let scroll = parsed_qd.infos[0].classes[1].data.as_scroll().expect("scroll class");
     assert_eq!(scroll.number, 3);
     assert_eq!(scroll.scroll_type, xinput::ScrollType::VERTICAL);
     assert_eq!(scroll.increment.integral, 15);
+    assert!(parsed_qd.infos[0].classes[1].data.as_valuator().is_none());
+    let valuator = parsed_qd.infos[0].classes[2].data.as_valuator().expect("valuator class");
+    assert_eq!(valuator.number, 3);
+    assert_eq!(valuator.value, xinput::Fp3232 { integral: 120, frac: 0x8000_0000 });
+    assert_eq!(valuator.mode, 1);
+    assert!(parsed_qd.infos[0].classes[2].data.as_scroll().is_none());
+    assert_eq!(parsed_qd.infos[0].classes[3].data, xinput::DeviceClassData::Other);
+
+    // XI_DeviceChanged reason parsing (offset 20, before libxcb's byte-32 full_sequence splice)
+    let mut xi_exts = ExtensionSet::default();
+    xi_exts.xinput =
+        Some(ExtensionInformation { major_opcode: 131, first_event: 0, first_error: 0 });
+    for reason in [xinput::ChangeReason::SLAVE_SWITCH, xinput::ChangeReason::DEVICE_CHANGE] {
+        let mut dc = [0u8; 36];
+        dc[0] = 35; // GE_GENERIC_EVENT
+        dc[1] = 131;
+        wr_u16(&mut dc, 2, 88);
+        wr_u16(&mut dc, 8, 1); // XI_DeviceChanged
+        wr_u16(&mut dc, 10, 2); // deviceid (master)
+        wr_u32(&mut dc, 12, 54_321); // time
+        wr_u16(&mut dc, 18, 10); // sourceid (slave)
+        dc[20] = reason.0;
+        wr_u32(&mut dc, 32, 0xCAFE_BABE);
+        match parse_xcb_event(&dc, &xi_exts).expect("parse XI_DeviceChanged") {
+            Event::XinputDeviceChanged(ev) => {
+                assert_eq!(ev.sequence, 88);
+                assert_eq!(ev.deviceid, 2);
+                assert_eq!(ev.time, 54_321);
+                assert_eq!(ev.sourceid, 10);
+                assert_eq!(ev.reason, reason);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     // RENDER QueryPictFormats
     let mut pf = vec![0u8; 32 + 28];

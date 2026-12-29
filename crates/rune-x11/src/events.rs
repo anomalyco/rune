@@ -437,6 +437,7 @@ fn parse_generic_event(
             deviceid: rd_u16(buf, 10)?,
             time: rd_u32(buf, 12)?,
             sourceid: rd_u16(buf, 18)?,
+            reason: xinput::ChangeReason(rd_u8(buf, 20)?),
         })),
         11 => Ok(Event::XinputHierarchy(xinput::HierarchyEvent {
             sequence,
