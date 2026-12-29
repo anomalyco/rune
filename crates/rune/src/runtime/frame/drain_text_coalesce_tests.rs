@@ -345,10 +345,12 @@ fn callback_free_policy_and_binding_changes_do_not_coalesce_without_opt_in() {
         for use_ime in [false, true] {
             let mut edit = TextEdit::new("");
             edit.focused = true;
+            let mut other = TextEdit::new("");
+            other.focused = true;
             let mut rt = Runtime::new(
                 PolicyState {
                     edit,
-                    other: TextEdit::new(""),
+                    other,
                     mode,
                 },
                 policy_view,

@@ -357,7 +357,13 @@ mod unwind {
                             },
                             |_| text("fb").key("inner-fb"),
                         );
-                        assert_eq!(memo_stack_depths(), before);
+                        let expected = if s.should_panic {
+                            before
+                        } else {
+                            // A non-panicking rebuild keeps `inner-memo` registered on the outer region.
+                            (before.0, before.1, before.2, before.3 + 1)
+                        };
+                        assert_eq!(memo_stack_depths(), expected);
                         assert!(rune_core::tracked::is_recording());
                         assert_eq!(cx.provided::<u32>().map(|p| *p), Some(10));
                         assert_eq!(provided::<u32>().map(|p| *p), Some(10));

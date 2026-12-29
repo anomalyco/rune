@@ -417,7 +417,8 @@ fn keyboard_resize_pair_flex_uses_current_widths_after_viewport_reflow() {
 
     fn view(s: &ReflowApp, _: &mut Cx<ReflowApp>) -> El {
         let k = Kit::neutral(true);
-        col().size(s.width, 240.0).child(
+        // Wrap the sized box because root sizing pins the root element to the 600pt viewport.
+        col().child(col().size(s.width, 240.0).child(
             Table::new(
                 |s: &ReflowApp| &s.table,
                 |s: &mut ReflowApp| &mut s.table,
@@ -430,7 +431,7 @@ fn keyboard_resize_pair_flex_uses_current_widths_after_viewport_reflow() {
             .cell(|_, i, c| Cell::text(format!("{c}-{i}")))
             .build(s, &k)
             .h(240.0),
-        )
+        ))
     }
 
     let mut rt =
@@ -447,7 +448,7 @@ fn keyboard_resize_pair_flex_uses_current_widths_after_viewport_reflow() {
     settle(&mut rt);
 
     // Reflow both flex columns from 200/200 to 250/250 while the divider stays focused.
-    rt.update(|s, _| s.width = 500.0);
+    rt.update(|s, tx| { s.width = 500.0; tx.instant(); });
     settle(&mut rt);
     assert_close(col_w(&rt, "name"), 250.0, "reflowed name");
     assert_close(col_w(&rt, "size"), 250.0, "reflowed size");

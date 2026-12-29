@@ -338,7 +338,14 @@ impl PaintIsolatedNodeWith for RuntimeCore {
             None => 0.0,
         };
         let m = filter_margin + outline_margin + 2.0;
-        let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.geom(&self.commit.layout).inset(n), screen_r, sc, s) };
+        let mut vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.geom(&self.commit.layout).inset(n), screen_r, sc, s) };
+        if self.tree.has_secure_nodes
+            && (n.in_secure() || n.is_secure())
+            && let Some(laid) = n.text_layout()
+        {
+            let ins = self.tree.geom(&self.commit.layout).inset(n);
+            vis_r[2] = vis_r[2].max(vis_r[0] + ins[0] * sc * s + laid.view().full_width() * sc);
+        }
         let visible = match node_turn {
             None => clip[2] > clip[0] && clip[3] > clip[1] && target.visible(vis_r, clip, m),
             Some(t) => !t.is_singular()

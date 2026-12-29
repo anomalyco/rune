@@ -876,15 +876,21 @@ fn follow_keeps_delivers_identical_post_keep_scroll_pos_to_sync_and_stateful_obs
     // Growing above a kept row triggers `follow_keeps()` across multiple animation frames.
     rt.update(|s, tx| { s.grow_h = 130.0; tx.keep_on_screen("tail"); });
     let mut moved_frames = 0usize;
+    let mut prev_offset = 300.0_f32;
     for _ in 0..80 {
         let prev_len = rt.state.tx_log.len();
         rt.frame(1.0 / 120.0);
         if rt.state.tx_log.len() > prev_len {
-            moved_frames += 1;
             let last_sync = sync_log.borrow().last().copied().unwrap();
             let last_tx = *rt.state.tx_log.last().unwrap();
             assert_eq!(last_sync, last_tx, "sync and stateful observers must match post-follow_keeps()");
-            assert_eq!(last_tx.source, ScrollSource::Programmatic);
+            if (last_tx.offset[1] - prev_offset).abs() > 1e-4 {
+                moved_frames += 1;
+                assert_eq!(last_tx.source, ScrollSource::Programmatic);
+            } else {
+                assert_eq!(last_tx.source, ScrollSource::None);
+            }
+            prev_offset = last_tx.offset[1];
             assert!((y(&rt, "marker") + last_tx.offset[1]).abs() < 0.05);
         }
     }

@@ -102,6 +102,15 @@ impl SyncHost {
     }
 
     fn tap(&mut self, id: u64, x: f32, y: f32, t: f64) -> (Vec<Effect>, WindowSync) {
+        // Advance the runtime clock to `t` so separate taps spaced by >= 1s are not paired as
+        // double/triple clicks by `record_input_clicks` (which reads `now_clock()`).
+        for _ in 0..64 {
+            let gap = t - self.rt.core().clock;
+            if gap <= 1e-6 {
+                break;
+            }
+            self.rt.frame(gap.min(0.1));
+        }
         self.rt.touch(id, TouchPhase::Started, x, y, t);
         self.rt.frame(0.016);
         self.rt.touch(id, TouchPhase::Ended, x, y, t + 0.04);

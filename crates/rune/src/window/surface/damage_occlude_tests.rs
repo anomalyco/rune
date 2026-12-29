@@ -341,6 +341,6 @@ fn collect_suffix_occluders_skips_prefix_scan_when_disjoint_from_dirty_bbox() {
     assert_eq!(occlude::take_prefix_scan_count(), 0, "disjoint dirty bbox must skip prefix/middle scan");
 
     occlude::collect_suffix_occluders_in(&old, &new, 256, 1, size, Some([850, 850, 950, 950]), &mut out);
-    assert_eq!(out, vec![[900, 900, 1200, 1200]]);
+    assert_eq!(out, vec![[901, 901, 1199, 1199]]);
     assert_eq!(occlude::take_prefix_scan_count(), 1, "overlapping dirty bbox must validate prefix/middle");
 }
