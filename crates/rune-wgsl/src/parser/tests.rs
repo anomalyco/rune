@@ -375,3 +375,49 @@ fn break_if_local_var_address_space_and_const_assert_enforce_wgsl_grammar() {
         assert!(parse_module(invalid).is_err(), "invalid WGSL must be rejected: `{invalid}`");
     }
 }
+
+#[test]
+fn wgsl_reserved_words_are_rejected_at_parse_time() {
+    use super::reserved::{WGSL_RESERVED_COUNT, is_reserved_word, reserved_word};
+
+    let words: Vec<&str> = (0..WGSL_RESERVED_COUNT).map(reserved_word).collect();
+    assert!(words.windows(2).all(|w| w[0] < w[1]), "reserved table must stay strictly sorted");
+    for word in words {
+        assert!(is_reserved_word(word));
+        let src = format!("struct S {{ {word}: u32 }}");
+        let Err(err) = parse_module(&src) else {
+            panic!("reserved word `{word}` must be rejected");
+        };
+        assert!(
+            err.message.contains("reserved WGSL keyword") && err.message.contains(word),
+            "unexpected error for `{word}`: {err}"
+        );
+    }
+
+    for invalid in [
+        "struct EffectUniforms { meta: vec4<u32>, }",
+        "fn f(filter: f32) -> f32 { return filter; }",
+        "fn f() { let target = 1u; }",
+        "fn meta() {}",
+        "fn f(u: vec4<u32>) -> u32 { return u.meta; }",
+    ] {
+        let err = parse_module(invalid).expect_err(invalid);
+        assert!(err.message.contains("reserved WGSL keyword"), "unexpected error: {err}");
+    }
+
+    let valid = r#"
+// meta filter target final (comments are ignored)
+/* nested /* meta */ comment */
+struct S {
+    effect_meta: vec4<u32>,
+    shader_meta: vec4<u32>,
+    temporal_meta: vec4<u32>,
+    meta2: vec4<u32>,
+    point: vec4<f32>,
+}
+"#;
+    parse_module(valid).expect("non-reserved identifiers and comments must parse");
+    for ok in ["", "a", "meta2", "effect_meta", "point", "reinterpret_cast_x"] {
+        assert!(!is_reserved_word(ok), "`{ok}` must not be reserved");
+    }
+}

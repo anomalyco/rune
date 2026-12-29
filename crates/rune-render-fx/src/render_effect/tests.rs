@@ -389,3 +389,11 @@ fn gpu_render_effect_tile_modes_compose_blend_and_in_place() {
     pool.release();
     assert_eq!(pass.aux_bytes(), 0);
 }
+
+#[cfg(feature = "sksl")]
+#[test]
+fn render_effect_wgsl_parses_and_validates() {
+    let src = [crate::paint_shader::wgsl::COMMON_WGSL, "\n", super::wgsl::BODY_WGSL].concat();
+    rune_wgsl::parse_and_validate(&src)
+        .unwrap_or_else(|err| panic!("render effect WGSL failed validation: {err}"));
+}

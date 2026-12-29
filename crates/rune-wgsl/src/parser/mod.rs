@@ -5,6 +5,7 @@
 use super::WgslError;
 use super::ast::*;
 mod expr;
+mod reserved;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -17,6 +18,7 @@ pub const MAX_PARSE_DEPTH: u32 = 128;
 
 pub fn parse_module(source: &str) -> Result<Module, WgslError> {
     let tokens = tokenize_raw_pooled(source)?;
+    reserved::reject_reserved_words(source, &tokens)?;
     let mut p = Parser { source, tokens, pos: 0, pending_gt: 0, depth: 0, in_continuing: false };
     p.parse_file()
 }

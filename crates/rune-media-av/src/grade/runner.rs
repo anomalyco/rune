@@ -101,7 +101,7 @@ impl GradeTemporalInput<'_> {
         let phase = sanitize_clamped(self.phase, 0.0, 1.0, 1.0);
         TemporalUniforms {
             timing: [pts, prev_pts, frame_duration, phase],
-            meta: [self.frame_index, count, 0, 0],
+            temporal_meta: [self.frame_index, count, 0, 0],
         }
     }
 }

@@ -138,4 +138,13 @@ fn pipeline_key_ignores_uniforms_and_canonicalizes_defines() {
     assert!(validate_custom_defines(&[("1BAD".into(), "1.0".into())]).is_err());
     assert!(validate_custom_defines(&[("OK".into(), "1.0; hack()".into())]).is_err());
     assert!(validate_custom_defines(&[("OK".into(), "1.0\nfn evil() {}".into())]).is_err());
+
+    // Temporal custom-pass prelude must avoid the WGSL reserved keyword `meta`.
+    for depth in [1u8, 2u8] {
+        let temporal = p1.clone().with_history_frames(depth);
+        let wgsl = compose_custom_wgsl(&temporal).expect("compose temporal custom WGSL");
+        assert!(wgsl.contains("temporal_meta: vec4<u32>,"), "depth {depth}");
+        assert!(!wgsl.contains("    meta:"), "depth {depth} used reserved field name");
+        assert!(!wgsl.contains("u_temporal.meta"), "depth {depth} referenced reserved field name");
+    }
 }

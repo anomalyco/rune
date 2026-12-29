@@ -303,8 +303,8 @@ fn float_fmod_pack_bit_tex_dims_keywords_continuing_scope_and_exhaustive_switch_
 
     let src = r#"
 const C_DIV: u32 = 8u / 2u;
-const unorm: f32 = 0.5;
-override precise: f32 = 1.0;
+const row_major: f32 = 0.5;
+override globallycoherent: f32 = 1.0;
 
 struct Params {
     d_u: u32,
@@ -411,7 +411,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let sampled = textureSample(texture, tbuffer, uv);
     let acc = f32(C_DIV + uq + vq.x + sh + bu + d0.x + d1.y + d2.x + d3.z + tq
         + has_match(4u) + nested_loop(2u) + arrayLength(&ro_arr))
-        + f32(bi) + double(fm) + pick(uq) + hyp + fw + _r_keep_sum(unorm, precise);
+        + f32(bi) + double(fm) + pick(uq) + hyp + fw + _r_keep_sum(row_major, globallycoherent);
     return vec4<f32>(sampled.rgb + vec3<f32>(acc * 0.0), 1.0);
 }
 
@@ -422,8 +422,8 @@ fn _r_keep_sum(a: f32, b: f32) -> f32 {
     let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile builtins/control");
     for snippet in [
         "static const uint C_DIV = (8u / 2u);",
-        "static const float _r_unorm = 0.5;",
-        "static const float _r_precise = 1.0;",
+        "static const float _r_row_major = 0.5;",
+        "static const float _r_globallycoherent = 1.0;",
         "Texture2D<float4> _r_texture",
         "SamplerState _r_tbuffer",
         "float _r_double(float v)",

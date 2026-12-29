@@ -62,14 +62,14 @@ pub(crate) struct TemporalUniforms {
     /// `[pts, prev_pts, frame_duration, phase]`.
     pub(crate) timing: [f32; 4],
     /// `[frame_index, history_count, 0, 0]`.
-    pub(crate) meta: [u32; 4],
+    pub(crate) temporal_meta: [u32; 4],
 }
 
 const _: () = {
     assert!(std::mem::size_of::<TemporalUniforms>() == 32);
     assert!(std::mem::size_of::<TemporalUniforms>() <= std::mem::size_of::<PassUniforms>());
     assert!(std::mem::offset_of!(TemporalUniforms, timing) == 0);
-    assert!(std::mem::offset_of!(TemporalUniforms, meta) == 16);
+    assert!(std::mem::offset_of!(TemporalUniforms, temporal_meta) == 16);
 };
 
 impl TemporalUniforms {
@@ -80,10 +80,10 @@ impl TemporalUniforms {
             self.timing[1].to_bits(),
             self.timing[2].to_bits(),
             self.timing[3].to_bits(),
-            self.meta[0],
-            self.meta[1],
-            self.meta[2],
-            self.meta[3],
+            self.temporal_meta[0],
+            self.temporal_meta[1],
+            self.temporal_meta[2],
+            self.temporal_meta[3],
         ]
     }
 }
@@ -652,7 +652,7 @@ fn grade_output_size() -> vec2<f32> {
             r#"
 struct TemporalUniforms {
     timing: vec4<f32>,
-    meta: vec4<u32>,
+    temporal_meta: vec4<u32>,
 };
 @group(0) @binding(4) var t_prev: texture_2d<f32>;
 @group(0) @binding(5) var t_prev2: texture_2d<f32>;
@@ -664,7 +664,7 @@ fn grade_sample_prev2(uv: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(t_prev2, s_lin, uv, 0.0);
 }
 fn grade_frame_index() -> u32 {
-    return u_temporal.meta.x;
+    return u_temporal.temporal_meta.x;
 }
 fn grade_pts() -> f32 {
     return u_temporal.timing.x;
@@ -681,9 +681,9 @@ fn grade_phase() -> f32 {
 "#,
         );
         if depth == 1 {
-            out.push_str("fn grade_history_count() -> u32 { return min(u_temporal.meta.y, 1u); }\n");
+            out.push_str("fn grade_history_count() -> u32 { return min(u_temporal.temporal_meta.y, 1u); }\n");
         } else {
-            out.push_str("fn grade_history_count() -> u32 { return u_temporal.meta.y; }\n");
+            out.push_str("fn grade_history_count() -> u32 { return u_temporal.temporal_meta.y; }\n");
         }
     }
     out.push_str(&custom.wgsl);
