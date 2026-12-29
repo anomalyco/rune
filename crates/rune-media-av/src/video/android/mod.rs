@@ -5,6 +5,9 @@
 //! contracts (`bridge`) compile on every test target so Linux CI exercises YUV_420_888 conversion,
 //! bounds checks, PTS sync/clamping, and lifecycle state transitions without an Android emulator.
 
+pub(crate) mod ahb;
+#[cfg(test)]
+mod ahb_tests;
 mod audio_tracks;
 #[cfg(test)]
 mod audio_tracks_tests;
@@ -24,26 +27,36 @@ mod tests;
 pub(crate) mod yuv;
 
 #[cfg(target_os = "android")]
-use self::bridge::{AndroidAudioFocusState, AndroidOpenSpec, AndroidPlayerSession, AndroidSourceSpec};
+use self::ahb::{
+    AhbDeliveryState, AhbPolicyInput, AndroidVideoPath, force_cpu_env, log_video,
+    select_video_path, should_defer_video_open,
+};
+#[cfg(target_os = "android")]
+use self::bridge::{
+    AndroidAudioFocusState, AndroidHardwareFrame, AndroidOpenSpec, AndroidPlayerSession,
+    AndroidSourceSpec,
+};
 #[cfg(target_os = "android")]
 use self::state::{
     AndroidMediaHost, clamp_pts, decode_frame_to_byte_frame, decode_frame_to_pooled_frame,
-    meta_from_status, next_due, resolve_source_for_open, run_android_turn, secs_to_us, us_to_secs,
-    validate_source_syntax,
+    meta_from_status, next_due, orient_from_rotation_degrees, resolve_source_for_open,
+    run_android_turn, secs_to_us, us_to_secs, validate_source_syntax,
 };
 #[cfg(target_os = "android")]
-use super::phases::Item;
+use super::phases::{Event, Item, step};
 #[cfg(target_os = "android")]
 use super::{
-    Kind, MediaInfo, MediaSource, Meta, Shared, VirtualFrameRequest, VirtualPicture,
+    Control, Kind, MediaInfo, MediaSource, Meta, Shared, VirtualFrameRequest, VirtualPicture,
     playback_enabled,
 };
+#[cfg(target_os = "android")]
+use crate::frame::VideoFrame;
 #[cfg(target_os = "android")]
 use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
 #[cfg(target_os = "android")]
 use crate::lock::lock;
 #[cfg(target_os = "android")]
-use crate::native_surface::{NativeSurface, Orient};
+use crate::native_surface::{GpuFrame, NativeSurface, Orient};
 #[cfg(target_os = "android")]
 use rune_core::time::Instant;
 #[cfg(target_os = "android")]
@@ -59,6 +72,77 @@ pub(crate) struct Native {
     pub(super) session: Option<Box<dyn AndroidPlayerSession>>,
     pub(super) plane_pool: Option<PlaneBufferPool>,
     pub(super) audio_tracks: audio_tracks::AndroidAudioTrackSync,
+    pub(super) ahb_state: AhbDeliveryState,
+}
+
+#[cfg(target_os = "android")]
+enum PendingAndroidFrame {
+    Cpu(PooledByteFrame),
+    Hardware(AndroidHardwareFrame),
+}
+
+#[cfg(target_os = "android")]
+fn current_ahb_policy_input(kind: Kind, ahb_state: AhbDeliveryState) -> AhbPolicyInput {
+    let can_import_external_ycbcr = crate::native_surface::android::import_capabilities()
+        .map(crate::native_surface::android::ImportCapabilities::can_import_external_ycbcr);
+    AhbPolicyInput {
+        video_enabled: kind == Kind::Video,
+        force_cpu: force_cpu_env(),
+        downgraded: ahb_state.is_downgraded(),
+        cpu_renderer: bridge::is_cpu_renderer_active(),
+        can_import_external_ycbcr,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn downgrade_to_cpu(
+    native: &mut Native,
+    ctl: &mut Control,
+    deferred_close: &mut DeferredClose,
+    reason: &str,
+) {
+    if native.ahb_state.is_downgraded() {
+        return;
+    }
+    log_video(format_args!("downgrading AHardwareBuffer delivery to CPU YUV_420_888: {reason}"));
+    rune_core::marks::note("video.pictures", "cpu");
+    if ctl.live()
+        && !ctl.is_seeking()
+        && !ctl.failed()
+        && !ctl.ended()
+        && let Some(pos_us) = native.session.as_ref().and_then(|s| {
+            let st = s.status();
+            (st.ready && !st.seeking).then_some(st.position_us)
+        })
+        && let Some(secs) = us_to_secs(pos_us)
+    {
+        ctl.time = clamp_pts(secs, ctl.duration);
+    }
+    native.ahb_state = AhbDeliveryState::Downgraded;
+    if let Some(session) = native.session.take() {
+        deferred_close.sessions.push(session);
+    }
+    if let Some(pool) = native.plane_pool.take() {
+        deferred_close.pools.push(pool);
+    }
+    let _ = step(ctl, Event::Release);
+}
+
+#[cfg(target_os = "android")]
+fn push_hardware_frame(
+    surface: &NativeSurface,
+    frame: AndroidHardwareFrame,
+    orient: Orient,
+    frame_id: u64,
+) -> Result<(), String> {
+    let gpu = GpuFrame::from_hardware_buffer(frame.buffer).with_orient(orient);
+    let mut builder = VideoFrame::builder_from_gpu(gpu, frame_id).map_err(|e| e.to_string())?;
+    if let Some(crop) = frame.crop {
+        builder = builder.crop(crop).map_err(|e| e.to_string())?;
+    }
+    let video_frame = builder.build();
+    surface.push_video_frame(&video_frame);
+    Ok(())
 }
 
 #[cfg(target_os = "android")]
@@ -100,13 +184,15 @@ struct LiveAndroidHost<'a> {
     native: &'a mut Native,
     kind: Kind,
     /// Deferred frame upload executed after releasing `shared.native` and `shared.ctl` locks.
-    pending_push: Option<(PooledByteFrame, Orient, u64)>,
+    pending_push: Option<(PendingAndroidFrame, Orient, u64)>,
+    /// Hard `AHardwareBuffer` acquisition/validation error requesting downgrade to CPU.
+    ahb_error: Option<String>,
     deferred_close: &'a mut DeferredClose,
 }
 
 #[cfg(target_os = "android")]
 impl AndroidMediaHost for LiveAndroidHost<'_> {
-    type Frame = PooledByteFrame;
+    type Frame = PendingAndroidFrame;
 
     fn has_session(&self) -> bool {
         self.native.session.is_some()
@@ -142,17 +228,34 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
                 }
             }
         });
+        let path = select_video_path(current_ahb_policy_input(kind, self.native.ahb_state));
+        if kind == Kind::Video {
+            match path {
+                AndroidVideoPath::HardwareBuffer => {
+                    log_video(format_args!("opening session with AHardwareBuffer (AImageReader)"));
+                }
+                AndroidVideoPath::CpuYuv(reason) => {
+                    log_video(format_args!(
+                        "opening session with CPU YUV_420_888 ({})",
+                        reason.as_str()
+                    ));
+                    rune_core::marks::note("video.pictures", "cpu");
+                }
+            }
+        }
         let session = factory.open(AndroidOpenSpec {
             source: source.clone(),
             headers: headers.to_vec(),
             audio_source,
             audio_headers,
             video_enabled: kind == Kind::Video,
+            prefer_hardware_buffer: path.prefers_hardware_buffer(),
             muted,
             volume,
             wake,
         })?;
         self.native.audio_tracks = audio_tracks::AndroidAudioTrackSync::default();
+        self.native.ahb_state = self.native.ahb_state.on_session_opened(path);
         if let Some(old_session) = self.native.session.replace(session) {
             self.deferred_close.sessions.push(old_session);
         }
@@ -256,15 +359,32 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
         }
     }
 
-    fn take_frame(&mut self) -> Option<Result<(PooledByteFrame, Orient, f64), String>> {
-        let frame = self.native.session.as_ref()?.take_frame()?;
+    fn take_frame(&mut self) -> Option<Result<(PendingAndroidFrame, Orient, f64), String>> {
+        let session = self.native.session.as_ref()?;
+        if let Some(hw_result) = session.take_hardware_frame() {
+            return match hw_result {
+                Ok(hw) => {
+                    let orient = orient_from_rotation_degrees(hw.rotation_degrees);
+                    let pts = us_to_secs(hw.pts_us).unwrap_or(0.0);
+                    Some(Ok((PendingAndroidFrame::Hardware(hw), orient, pts)))
+                }
+                Err(err) => {
+                    self.ahb_error = Some(err);
+                    None
+                }
+            };
+        }
+        let frame = session.take_frame()?;
         let pool = self.native.plane_pool.get_or_insert_with(PlaneBufferPool::new);
-        Some(decode_frame_to_pooled_frame(frame, pool))
+        Some(
+            decode_frame_to_pooled_frame(frame, pool)
+                .map(|(f, orient, pts)| (PendingAndroidFrame::Cpu(f), orient, pts)),
+        )
     }
 
     fn push_frame(
         &mut self,
-        frame: PooledByteFrame,
+        frame: PendingAndroidFrame,
         orient: Orient,
         frame_id: u64,
     ) -> Result<(), String> {
@@ -358,11 +478,16 @@ pub(super) fn drive(shared: &Arc<Shared>) {
     {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
+        let policy = current_ahb_policy_input(shared.kind, native.ahb_state);
+        if should_defer_video_open(policy, native.session.is_some(), ctl.failed(), false) {
+            return;
+        }
         let mut host = LiveAndroidHost {
             shared,
             native: &mut native,
             kind: shared.kind,
             pending_push: None,
+            ahb_error: None,
             deferred_close: &mut deferred_close,
         };
         let _active = run_android_turn(
@@ -434,15 +559,34 @@ pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
 
 #[cfg(target_os = "android")]
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Instant) -> bool {
+    let surface_err = surface.last_error();
     let mut deferred_close = DeferredClose::default();
-    let (active, pending_push) = {
+    let mut clear_surface_err = false;
+    let (active, pending_push, was_first_ahb, reopen_for_downgrade) = {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
+        if native.ahb_state.should_downgrade_on_surface_error(surface_err.is_some()) {
+            downgrade_to_cpu(
+                &mut native,
+                &mut ctl,
+                &mut deferred_close,
+                surface_err.as_deref().unwrap_or("Vulkan AHardwareBuffer import failed"),
+            );
+            clear_surface_err = true;
+        } else if native.ahb_state.is_ahb() && bridge::is_cpu_renderer_active() {
+            downgrade_to_cpu(
+                &mut native,
+                &mut ctl,
+                &mut deferred_close,
+                "host switched to CPU renderer",
+            );
+        }
         let mut host = LiveAndroidHost {
             shared,
             native: &mut native,
             kind: shared.kind,
             pending_push: None,
+            ahb_error: None,
             deferred_close: &mut deferred_close,
         };
         let active = run_android_turn(
@@ -453,27 +597,75 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
             rune_core::time::now(),
             true,
         );
-        (active, host.pending_push)
+        let pending_push = host.pending_push;
+        let ahb_error = host.ahb_error;
+        let was_first_ahb = matches!(native.ahb_state, AhbDeliveryState::Ahb { pushed_any: false });
+        let reopen = if let Some(err) = ahb_error {
+            downgrade_to_cpu(&mut native, &mut ctl, &mut deferred_close, &err);
+            true
+        } else {
+            false
+        };
+        (active, pending_push, was_first_ahb, reopen)
     };
     deferred_close.close_all();
+    if clear_surface_err {
+        surface.set_error(None);
+    }
     super::chapters::spawn_if_needed(shared);
     super::stream_info::spawn_if_needed(shared);
-    if let Some((frame, orient, frame_id)) = pending_push
-        && let Err(err) = frame.push_oriented_to(surface, frame_id, orient)
-    {
-        let (session, pool) = {
-            let mut native = lock(&shared.native);
-            let mut ctl = lock(&shared.ctl);
-            ctl.fail(err);
-            (native.session.take(), native.plane_pool.take())
-        };
-        if let Some(session) = session {
-            session.close();
+    if let Some((frame, orient, frame_id)) = pending_push {
+        match frame {
+            PendingAndroidFrame::Hardware(hw) => {
+                if was_first_ahb && surface.last_error().is_some() {
+                    surface.set_error(None);
+                }
+                match push_hardware_frame(surface, hw, orient, frame_id) {
+                    Ok(()) => {
+                        if lock(&shared.native).ahb_state.note_ahb_pushed() {
+                            rune_core::marks::note("video.pictures", "gpu");
+                            log_video(format_args!("delivering AHardwareBuffer frames to NativeSurface"));
+                        }
+                    }
+                    Err(err) => {
+                        let mut retired = DeferredClose::default();
+                        {
+                            let mut native = lock(&shared.native);
+                            let mut ctl = lock(&shared.ctl);
+                            downgrade_to_cpu(&mut native, &mut ctl, &mut retired, &err);
+                        }
+                        retired.close_all();
+                        shared.wake_windows();
+                        return true;
+                    }
+                }
+            }
+            PendingAndroidFrame::Cpu(cpu) => {
+                if lock(&shared.native).ahb_state.note_cpu_frame() {
+                    rune_core::marks::note("video.pictures", "cpu");
+                    log_video(format_args!("session delivering CPU YUV_420_888 frames"));
+                }
+                if let Err(err) = cpu.push_oriented_to(surface, frame_id, orient) {
+                    let (session, pool) = {
+                        let mut native = lock(&shared.native);
+                        let mut ctl = lock(&shared.ctl);
+                        ctl.fail(err);
+                        (native.session.take(), native.plane_pool.take())
+                    };
+                    if let Some(session) = session {
+                        session.close();
+                    }
+                    if let Some(pool) = pool {
+                        pool.close();
+                    }
+                    return false;
+                }
+            }
         }
-        if let Some(pool) = pool {
-            pool.close();
-        }
-        return false;
+    }
+    if reopen_for_downgrade {
+        shared.wake_windows();
+        return true;
     }
     active
 }

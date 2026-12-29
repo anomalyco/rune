@@ -506,6 +506,8 @@ impl AndroidSurface {
         crate::window::configure(surface, gpu, &config)?;
         let target_format = crate::window::blend_target(config.format, srgb_blend);
         let alpha_surface = crate::window::alpha_pass(gpu, alpha.transparent, &config, target_format);
+        #[cfg(feature = "native-surface")]
+        rune_media_surface::native_surface::note_device(&gpu.device, true);
         let size = (px_w as f32 / scale, px_h as f32 / scale);
         Ok((config, alpha_surface, alpha.transparent, size, scale))
     }

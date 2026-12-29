@@ -79,6 +79,7 @@ pub(super) fn to_audio_track_info(raw: AndroidAudioTrack) -> AudioTrackInfo {
         channels: raw.channels.filter(|&ch| ch > 0),
         codec: android_mime_codec(&raw.mime),
         is_default: raw.is_default,
+        ..AudioTrackInfo::default()
     }
 }
 

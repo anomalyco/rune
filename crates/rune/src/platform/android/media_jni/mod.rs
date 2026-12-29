@@ -8,6 +8,7 @@
 
 #![allow(unsafe_code)]
 
+mod ahb;
 mod marshal;
 mod session;
 mod stream;
@@ -22,9 +23,9 @@ use rune_core::android_ffi::{
     JNI_FALSE, JNI_TRUE, JNIEnv, jclass, jint, jlong, jmethodID, jobject, jvalue,
 };
 use rune_media_av::video::android_bridge::{
-    AndroidActiveAudioTrack, AndroidAudioTrack, AndroidDecodedFrame, AndroidOpenSpec,
-    AndroidPlayerFactory, AndroidPlayerSession, AndroidSessionStatus, AndroidSourceSpec,
-    install_android_player_factory,
+    AndroidActiveAudioTrack, AndroidAudioTrack, AndroidDecodedFrame, AndroidHardwareFrame,
+    AndroidOpenSpec, AndroidPlayerFactory, AndroidPlayerSession, AndroidSessionStatus,
+    AndroidSourceSpec, install_android_player_factory,
 };
 
 use self::marshal::{
@@ -131,6 +132,22 @@ pub(super) unsafe fn register_media_natives(env: *mut JNIEnv) {
         jni_method(c"nativeStreamRead", c"(JJ[BIIJ)I", native_stream_read as *const () as *mut c_void),
         jni_method(c"nativeStreamCancel", c"(JJ)V", native_stream_cancel as *const () as *mut c_void),
         jni_method(c"nativeStreamClose", c"(J)V", native_stream_close as *const () as *mut c_void),
+        jni_method(
+            c"nativeAhbCreateSurface",
+            c"(JII)Landroid/view/Surface;",
+            ahb::native_ahb_create_surface as *const () as *mut c_void,
+        ),
+        jni_method(
+            c"nativeAhbAcquireFrame",
+            c"(JJIIIIIIIII)I",
+            ahb::native_ahb_acquire_frame as *const () as *mut c_void,
+        ),
+        jni_method(c"nativeAhbFlush", c"(J)V", ahb::native_ahb_flush as *const () as *mut c_void),
+        jni_method(
+            c"nativeAhbRelease",
+            c"(J)V",
+            ahb::native_ahb_release as *const () as *mut c_void,
+        ),
     ];
     // SAFETY: `env` is valid and descriptors match `RuneMediaPlayer.kt`.
     if !unsafe { bridge::register_natives(env, c"dev/rune/RuneMediaPlayer", &methods) } {
@@ -274,6 +291,10 @@ impl AndroidPlayerFactory for JniMediaFactory {
             return Err("dev.rune.RuneMediaPlayer.openPaired is unavailable".to_owned());
         }
         let wake_id = register_wake(spec.wake);
+        let ahb_enabled = spec.video_enabled && spec.prefer_hardware_buffer;
+        if ahb_enabled {
+            ahb::register_slot(wake_id);
+        }
         let (source_kind, source_str, stream_id) = prepare_source_spec(&spec.source);
         let paired_audio = spec.audio_source.as_ref().map(prepare_source_spec);
         let audio_stream_id = paired_audio.as_ref().map_or(0, |(_, _, id)| *id);
@@ -353,6 +374,7 @@ impl AndroidPlayerFactory for JniMediaFactory {
                 closed: AtomicBool::new(false),
             })),
             Err(err) => {
+                ahb::unregister_slot(wake_id);
                 unregister_wake(wake_id);
                 unregister_stream(stream_id);
                 unregister_stream(audio_stream_id);
@@ -556,6 +578,13 @@ impl AndroidPlayerSession for JniPlayerSession {
         .flatten()
     }
 
+    fn take_hardware_frame(&self) -> Option<Result<AndroidHardwareFrame, String>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        ahb::take_frame(self.wake_id)
+    }
+
     fn audio_tracks(&self) -> (Vec<AndroidAudioTrack>, AndroidActiveAudioTrack) {
         if self.closed.load(Ordering::Acquire) {
             return (Vec::new(), AndroidActiveAudioTrack::None);
@@ -660,6 +689,7 @@ impl AndroidPlayerSession for JniPlayerSession {
                 }
             });
         }
+        ahb::unregister_slot(self.wake_id);
     }
 }
 

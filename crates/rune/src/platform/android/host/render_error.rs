@@ -96,6 +96,8 @@ impl Host {
         if let Some(cpu) = &mut self.cpu_surface {
             cpu.detach_surface();
         }
+        #[cfg(feature = "media")]
+        rune_media_av::video::android_bridge::set_android_cpu_renderer_active(false);
     }
 
     #[cfg(not(feature = "cpu-boot"))]
@@ -145,7 +147,12 @@ impl Host {
             .get_or_insert_with(crate::platform::android::surface::cpu::CpuSurface::new);
         // SAFETY: `self.native_window` stays alive until `release_native_window`, which always
         // calls `detach_cpu_surface()` first.
-        unsafe { cpu.attach_native_window(self.native_window, viewport, scale) }
+        let res = unsafe { cpu.attach_native_window(self.native_window, viewport, scale) };
+        #[cfg(feature = "media")]
+        if res.is_ok() {
+            rune_media_av::video::android_bridge::set_android_cpu_renderer_active(true);
+        }
+        res
     }
 
     #[cfg(not(feature = "cpu-boot"))]
