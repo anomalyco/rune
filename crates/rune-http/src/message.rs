@@ -18,6 +18,7 @@ pub enum Method {
     Post,
     Put,
     Delete,
+    Patch,
 }
 
 impl Method {
@@ -29,6 +30,7 @@ impl Method {
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
         }
     }
 }
@@ -382,7 +384,7 @@ pub(crate) fn build_request_head(
     if let Some(body) = &request.body {
         total_headers += 1;
         write!(wire, "Content-Length: {}\r\n", body.len()).ok();
-    } else if matches!(request.method, Method::Post | Method::Put) {
+    } else if matches!(request.method, Method::Post | Method::Put | Method::Patch) {
         total_headers += 1;
         wire.push_str("Content-Length: 0\r\n");
     }
